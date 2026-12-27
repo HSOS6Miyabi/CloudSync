@@ -9816,6 +9816,31 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(!body)throw std::runtime_error("wizard notice fixture missing review body");
                     body.ChangeView(nullptr,box_value(body.ScrollableHeight()).as<Windows::Foundation::IReference<double>>(),nullptr,true);
                     layoutWizard->first_sync_protective_hold(std::wstring(450,L'a'));verifyNotice();
+                    auto heldCancel=layoutWizard->cancel_button();auto heldNotice=layoutWizard->error_block();
+                    fixture.MaxWidth(420);fixture.MaxHeight(520);
+                    co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
+                    verifyNotice();
+                    if(layoutWizard->cancel_button()!=heldCancel||layoutWizard->error_block()!=heldNotice)
+                        throw std::runtime_error("wizard narrow footer rebuilt the active controls");
+                    auto detail=findById(findById,fixture,L"WizardErrorDetailScroll").try_as<ScrollViewer>();
+                    if(!detail||!detail.IsTabStop()||detail.ScrollableHeight()<=0)
+                        throw std::runtime_error("wizard long error detail is not keyboard-scrollable in narrow layout");
+                    detail.ChangeView(nullptr,box_value(detail.ScrollableHeight()).as<Windows::Foundation::IReference<double>>(),nullptr,true);
+                    co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
+                    auto cancelAt=heldCancel.TransformToVisual(fixture).TransformPoint({0,0});
+                    if(detail.VerticalOffset()+1<detail.ScrollableHeight()||cancelAt.Y<0||cancelAt.Y+heldCancel.ActualHeight()>fixture.ActualHeight()+1||!heldCancel.IsEnabled())
+                        throw std::runtime_error("wizard long error scroll obscured cancellation");
+                    // All four actual action instances must fit the narrow
+                    // layout without overlapping one another.
+                    struct ActionBounds{double x,y,w,h;};std::vector<ActionBounds> actionBounds;
+                    for(auto const& action:{layoutWizard->skip_button(),heldCancel,layoutWizard->back_button(),layoutWizard->next_button()}){
+                        auto pt=action.TransformToVisual(fixture).TransformPoint({0,0});ActionBounds b{pt.X,pt.Y,action.ActualWidth(),action.ActualHeight()};
+                        if(b.w<=0||b.h<=0||b.x<0||b.y<0||b.x+b.w>fixture.ActualWidth()+1||b.y+b.h>fixture.ActualHeight()+1)
+                            throw std::runtime_error("wizard narrow action lies outside the viewport");
+                        for(auto const& a:actionBounds)if(b.x<a.x+a.w-1&&a.x<b.x+b.w-1&&b.y<a.y+a.h-1&&a.y<b.y+b.h-1)
+                            throw std::runtime_error("wizard narrow footer actions overlap");
+                        actionBounds.push_back(b);
+                    }
                     layoutWizard->mark_connected();
                     if(!layoutWizard->waiting_for_reconnect()||layoutWizard->step()!=setup_ui::Step::Review)
                         throw std::runtime_error("wizard notice layout fixture released protective hold");

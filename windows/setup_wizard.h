@@ -7,6 +7,7 @@
 // echo token or password contents.
 #pragma once
 #include "folder_path_input.h"
+#include "wizard_footer_layout.h"
 #include "direct_deletion_notice.h"
 #include <cstddef>
 #include <cwctype>
@@ -1595,7 +1596,7 @@ private:
         }
     }
     void render_footer(){
-        auto grid=Grid();col_def(grid,GridUnitType::Star);col_def(grid,GridUnitType::Auto);
+        auto grid=Grid();col_def(grid,GridUnitType::Star);col_def(grid,GridUnitType::Auto);row_def(grid,GridUnitType::Auto);row_def(grid,GridUnitType::Auto);grid.ColumnSpacing(8);
         auto left=StackPanel();left.Orientation(Orientation::Horizontal);left.Spacing(8);left.VerticalAlignment(VerticalAlignment::Center);
         auto right=StackPanel();right.Orientation(Orientation::Horizontal);right.Spacing(8);right.HorizontalAlignment(HorizontalAlignment::Right);Grid::SetColumn(right,1);
         if(step_==Step::Result){
@@ -1626,7 +1627,36 @@ private:
             }
             right.Children().Append(nextBtn_);
         }
+        // These remain the same buttons and handlers for every width. A group
+        // can stack without revisiting the wizard state or focus.
+        for(auto const& group:{left,right})for(auto const& child:group.Children())
+            if(auto b=child.try_as<Button>())if(auto label=b.Content().try_as<TextBlock>())label.TextWrapping(TextWrapping::Wrap);
         grid.Children().Append(left);grid.Children().Append(right);
+        struct FooterMeasureState{double width=-1;wizard_footer_layout::arrangement last{};bool applied=false;};
+        auto measureState=std::make_shared<FooterMeasureState>();
+        grid.SizeChanged([left,right,measureState](auto const& sender,SizeChangedEventArgs const& args){
+            auto layout=sender.template try_as<Grid>();auto width=static_cast<double>(args.NewSize().Width);
+            if(!layout||!std::isfinite(width)||width<=0||measureState->width==width)return;
+            measureState->width=width;
+            auto intrinsic=[](StackPanel const& group){
+                double result=0;auto children=group.Children();
+                for(auto const& child:children){child.Measure({10000.0f,10000.0f});result+=child.DesiredSize().Width;}
+                if(children.Size()>1)result+=group.Spacing()*(children.Size()-1);
+                return result;
+            };
+            auto next=wizard_footer_layout::choose(width,intrinsic(left),intrinsic(right),layout.ColumnSpacing());
+            if(measureState->applied&&next==measureState->last)return;
+            measureState->applied=true;measureState->last=next;
+            Grid::SetRow(left,0);Grid::SetColumn(left,0);Grid::SetColumnSpan(left,next.separate_rows?2:1);
+            Grid::SetRow(right,next.separate_rows?1:0);Grid::SetColumn(right,next.separate_rows?0:1);Grid::SetColumnSpan(right,next.separate_rows?2:1);
+            layout.RowSpacing(next.separate_rows?8:0);
+            left.Orientation(next.left_vertical?Orientation::Vertical:Orientation::Horizontal);
+            right.Orientation(next.right_vertical?Orientation::Vertical:Orientation::Horizontal);
+            left.HorizontalAlignment(next.left_vertical?HorizontalAlignment::Stretch:HorizontalAlignment::Left);
+            right.HorizontalAlignment(next.right_vertical?HorizontalAlignment::Stretch:HorizontalAlignment::Right);
+            for(auto const& group:{left,right})for(auto const& child:group.Children())if(auto b=child.try_as<Button>())
+                b.HorizontalAlignment(group.Orientation()==Orientation::Vertical?HorizontalAlignment::Stretch:HorizontalAlignment::Left);
+        });
         if(fixed_review_error()){
             // Keep one assertive WizardError peer in a stationary area. The
             // bounded detail viewport preserves room for the cancellation action.
@@ -1635,6 +1665,8 @@ private:
             auto detail=ScrollViewer();detail.MaxHeight(96);detail.Content(notice);
             detail.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
             detail.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+            detail.IsTabStop(true);Automation::AutomationProperties::SetAutomationId(detail,hstring(L"WizardErrorDetailScroll"));
+            Automation::AutomationProperties::SetName(detail,hstring(ui::chinese()?L"首次同步错误详情":L"First synchronization error details"));
             fixed.Children().Append(detail);fixed.Children().Append(grid);footer_.Child(fixed);
         }else footer_.Child(grid);
     }
