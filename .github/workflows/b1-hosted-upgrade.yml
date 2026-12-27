@@ -17,23 +17,23 @@ permissions:
   actions: read
 jobs:
   visible-ordinary-x64:
-    if: ${{ github.repository == 'HSOS6Miyabi/CloudSync' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/review/b1-p0-visible-hosted-r1' && github.run_attempt == '1' }}
+    if: ${{ github.repository == 'HSOS6Miyabi/CloudSync' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/review/b1-p0-visible-hosted-observer-r2' && github.run_attempt == '1' }}
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 5
       - name: Verify exact independently reviewed isolated companion source
         shell: pwsh
         env:
           EXPECTED_SOURCE: ${{ inputs.source_sha }}
         run: |
           $ErrorActionPreference='Stop'
-          if($env:EXPECTED_SOURCE -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_SHA -cne $env:EXPECTED_SOURCE -or (git rev-parse HEAD) -cne $env:EXPECTED_SOURCE -or (git rev-parse HEAD~2) -cne'667eea957f6470adad635df816f6752548a86cac' -or @(git status --porcelain --untracked-files=all).Count){throw 'Exact isolated source identity differs'}
+          if($env:EXPECTED_SOURCE -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_SHA -cne $env:EXPECTED_SOURCE -or (git rev-parse HEAD) -cne $env:EXPECTED_SOURCE -or (git rev-parse HEAD~4) -cne'667eea957f6470adad635df816f6752548a86cac' -or (git rev-parse HEAD^) -cne'4d49bcaf27506ab63d91cacae65fd3eec51f9935' -or @(git status --porcelain --untracked-files=all).Count){throw 'Exact isolated source identity differs'}
           $expected=@('.github/workflows/b1-hosted-upgrade.yml','docs/B1-HOSTED-P0-ORDINARY-VISIBLE-ZH.md','tests/B1VisibleOwnedJob.cs','tests/windows-b1-hosted-visible-p0.ps1')
-          $delta=@(git diff --name-only HEAD~2 HEAD)
+          $delta=@(git diff --name-only HEAD~4 HEAD)
           if($delta.Count-ne4 -or @($delta|Where-Object{$_-cnotin$expected}).Count){throw 'Unexpected non-test companion source changes'}
       - name: Qualify actual already-elevated ordinary active desktop before artifact downloads
         shell: pwsh

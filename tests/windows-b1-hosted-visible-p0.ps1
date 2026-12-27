@@ -72,6 +72,9 @@ function GetOwnedRoot($job,$window){
  }catch{$p.Dispose();throw}
 }
 function VisibleElements($root,$type){$cond=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$type);return @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond)|Where-Object{!$_.Current.IsOffscreen -and $_.Current.IsEnabled})}
+function ObserveJobMembers($job,$ids){
+ $rows=@();foreach($idValue in $ids){$member=$null;try{$member=[Diagnostics.Process]::GetProcessById([int]$idValue);if($member.HasExited -or !$job.Contains($member.Handle)){throw 'Membership expired'};$leaf=[IO.Path]::GetFileName($member.MainModule.FileName);$rows+=@([ordered]@{pid=$member.Id;birth=$member.StartTime.ToUniversalTime().ToFileTimeUtc();session=$member.SessionId;imageLeaf=$leaf;jobMember=$true;elevated=[B1VisibleOwnedJob]::Elevated($member.Handle)})}catch{$rows+=@([ordered]@{pid=$idValue;jobMember=$false;state='terminal-or-unknown'})}finally{if($member){$member.Dispose()}}};return $rows
+}
 function ObserveUi($job,$window,$owned){
  if(!$job.ValidateWindow([IntPtr]$window.Hwnd,[uint32]$owned.Process.Id,$owned.Process.Handle)){throw 'Owned window changed before observation'}
  $types=@([System.Windows.Automation.ControlType]::Text,[System.Windows.Automation.ControlType]::Button,[System.Windows.Automation.ControlType]::Pane)
@@ -106,7 +109,7 @@ function RunVisible([string]$Exe,[string]$Tag,[ValidateSet('install','cancel-uni
   [void]$job.Start($Exe,$cmd,(Split-Path $Exe -Parent),$false)
   while($clock.Elapsed.TotalSeconds-lt240){
    if(![B1VisibleOwnedJob]::DefaultInputDesktop()){throw 'HOLD: non-Default input desktop, no action'}
-   $jobWindows=@($job.Windows());$jobView=[ordered]@{pids=@($job.Pids());windows=@($jobWindows|Select-Object Hwnd,Pid,Class,Title);rootExited=$job.RootExited()};$jobKey=$jobView|ConvertTo-Json -Depth 4 -Compress
+   $jobWindows=@($job.Windows());$currentMembers=@($job.Pids());$jobView=[ordered]@{pids=$currentMembers;members=@(ObserveJobMembers $job $currentMembers);windows=@($jobWindows|Select-Object Hwnd,Pid,Class,Title);rootExited=$job.RootExited()};$jobKey=$jobView|ConvertTo-Json -Depth 4 -Compress
    if($jobSampleCount-lt64 -and ($jobSeen.Add($jobKey) -or $clock.Elapsed.TotalSeconds-$lastJobSample-ge5)){$jobSampleCount++;$lastJobSample=$clock.Elapsed.TotalSeconds;$jobView.elapsedSeconds=$lastJobSample;Save "$Tag-job-observation-$jobSampleCount.json" $jobView}
    if(@($jobWindows|Where-Object{$_.Class-eq'#32770' -and $_.Title-notmatch 'CloudSync'}).Count){throw 'HOLD: unknown actual owned dialog; no input'};$windows=@($jobWindows|Where-Object{$_.Class-in @('TWizardForm','#32770','TUninstallProgressForm') -and $_.Title-match 'CloudSync'})
    if($windows.Count-gt1){throw 'HOLD: ambiguous owned setup dialogs'}
