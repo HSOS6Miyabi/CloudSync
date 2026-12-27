@@ -688,8 +688,10 @@ impl Mounted{
 mod tests{
     use super::*;
     #[test]
+    #[ignore = "requires disposable Windows Cloud Filter integration"]
     fn restic_workspace_hydration_and_backup(){
-        if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return}
+        assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(),Ok("1"));
+        cloud::expose_placeholders().unwrap();
         let mut t=cloud::sync_root_tempdir("restic-cf-").unwrap();
         let source=t.path().join("source");let root=t.path().join("workspace");fs::create_dir(&source).unwrap();fs::create_dir(&root).unwrap();
         let cfg=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
@@ -698,14 +700,20 @@ mod tests{
         let bytes=vec![0xA3;2*1024*1024];fs::write(source.join("file.bin"),&bytes).unwrap();
         let snap=restic::backup(&source,&t.path().join("source-state"),&cfg,password,"mount-test").unwrap().unwrap();
         // Do not let TempDir delete the registered tree when attach or detach
-        // fails. Retain this opt-in native fixture even on success; its
-        // disposable runner owns the evidence and eventual environment cleanup.
+        // fails. Re-enable cleanup only after verifying strict absence.
         t.disable_cleanup(true);
         let mounted=Mounted::open(&root,&t.path().join("state"),&cfg,password,"mount-test").unwrap();
         mounted.attach(Some(&snap.id),"workspace").unwrap();
+        assert!(cloud::owned_root(&root).unwrap());
+        let explorer=cloud::explorer_registered(&root).unwrap();
+        eprintln!("Restic mounted: Cloud Filter owned, Explorer registered={explorer}");
+        if std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()==Ok("1"){assert!(explorer);}
         let p=root.join("file.bin");
+        assert!(cloud::restic_placeholder(&p).unwrap().is_some());
         assert_eq!(cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
         assert_eq!(fs::read(&p).unwrap(),bytes);
+        assert!(cloud::placeholder_on_disk_bytes(&p).unwrap().unwrap()>0);
+        eprintln!("Restic read verified {} hydrated bytes",bytes.len());
         assert!(std::process::Command::new("attrib.exe").args(["-P","+U"]).arg(&p).status().unwrap().success());
         mounted.policy(Scan::Full(false)).unwrap();
         assert_eq!(cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
@@ -742,6 +750,9 @@ mod tests{
         assert!(!cloud::explorer_registered(&root).unwrap());
         eprintln!("Drop detached workspace");
         drop(mounted);
+        cloud::ensure_retirement_unregistered_root(&root).unwrap();
+        cloud::ensure_plain_tree(&root).unwrap();
         t.disable_cleanup(false);
+        println!("RESTIC_CF_COMPLETE restic_workspace::tests::restic_workspace_hydration_and_backup");
     }
 }

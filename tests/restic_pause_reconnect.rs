@@ -82,8 +82,8 @@ fn restic_watch_retains_paused_refresh_until_snapshot_after_reconnect() {
 #[ignore = "requires explicit Cloud Filter integration and a private NTFS TEMP"]
 fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
     use cloudsync::cloud;
-    cloud::expose_placeholders().unwrap();
     assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(), Ok("1"));
+    cloud::expose_placeholders().unwrap();
     let mut temp = cloud::sync_root_tempdir("restic-mount-resume-").unwrap();
     temp.disable_cleanup(true);
     let base = temp.path().to_path_buf();
@@ -141,6 +141,9 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
     let edited = root.join("offline.txt");
     let check_cold = || {
         assert!(cloud::owned_root(&root).unwrap());
+        if std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() == Ok("1") {
+            assert!(cloud::explorer_registered(&root).unwrap());
+        }
         assert!(cloud::restic_placeholder(&original).unwrap().is_some());
         assert_eq!(
             cloud::placeholder_on_disk_bytes(&original).unwrap(),
@@ -185,6 +188,9 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
     eprintln!("Reconnected mount published the change");
     assert!(!refresh.exists());
     check_cold();
+    // Read through the reconnected provider before detach can hydrate for us.
+    assert_eq!(fs::read(&original).unwrap(), bytes);
+    assert!(cloud::placeholder_on_disk_bytes(&original).unwrap().unwrap() > 0);
     fs::write(&detach, b"1\n").unwrap();
     child.wait_for("DETACH START", timeout);
     child.wait_for("DETACH OK", timeout);
@@ -210,4 +216,5 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
         );
     }
     temp.disable_cleanup(false);
+    println!("RESTIC_CF_COMPLETE mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit");
 }
