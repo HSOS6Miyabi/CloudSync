@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <winsvc.h>
 #include <combaseapi.h>
 #include <shobjidl.h>
 #include <shlobj.h>
@@ -599,6 +600,73 @@ extern "C" int32_t cs_machine_removal_census_context(const wchar_t* expectedGene
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
+namespace {
+struct SearchPrerequisite {
+    const char* state="unknown";
+    const char* startup="unknown";
+};
+SearchPrerequisite read_search_prerequisite() noexcept {
+    SearchPrerequisite result;
+    // Advisory only. No service start, configuration, index scope, or
+    // non-CloudSync data operation. Query only the documented indexer.
+    struct Handle {
+        SC_HANDLE value=nullptr;
+        ~Handle(){if(value)CloseServiceHandle(value);}
+    };
+    try{
+        Handle manager{OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CONNECT)};
+        if(!manager.value)return result;
+        Handle service{OpenServiceW(manager.value,L"WSearch",SERVICE_QUERY_STATUS|SERVICE_QUERY_CONFIG)};
+        if(!service.value){
+            if(GetLastError()==ERROR_SERVICE_DOES_NOT_EXIST)result={"missing","missing"};
+            return result;
+        }
+        SERVICE_STATUS status{};
+        if(QueryServiceStatus(service.value,&status)){
+            switch(status.dwCurrentState){
+                case SERVICE_RUNNING:result.state="running";break;
+                case SERVICE_STOPPED:result.state="stopped";break;
+                case SERVICE_PAUSED:result.state="paused";break;
+                default:result.state="transitioning";break;
+            }
+        }
+        DWORD needed=0;
+        if(!QueryServiceConfigW(service.value,nullptr,0,&needed)&&GetLastError()==ERROR_INSUFFICIENT_BUFFER&&needed>=sizeof(QUERY_SERVICE_CONFIGW)&&needed<=64*1024){
+            std::vector<uint8_t> buffer(needed);
+            auto cfg=reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data());
+            if(QueryServiceConfigW(service.value,cfg,needed,&needed)){
+                if(cfg->dwStartType==SERVICE_DISABLED)result.startup="disabled";
+                else if(cfg->dwStartType==SERVICE_AUTO_START)result.startup="automatic";
+                else if(cfg->dwStartType==SERVICE_DEMAND_START)result.startup="manual";
+                else result.startup="other";
+            }
+        }
+    }catch(...){}
+    return result;
+}
+constexpr int progress_commit_failure_class(HRESULT value){
+    return SUCCEEDED(value)?0:(value==HRESULT_FROM_WIN32(ERROR_SERVICE_DISABLED)?1:2);
+}
+static_assert(progress_commit_failure_class(S_OK)==0);
+static_assert(progress_commit_failure_class(HRESULT_FROM_WIN32(ERROR_SERVICE_DISABLED))==1);
+static_assert(progress_commit_failure_class(E_ACCESSDENIED)==2);
+std::atomic<bool> g_progress_commit_service_disabled_reported{false};
+std::atomic<bool> g_progress_commit_other_reported{false};
+void report_progress_commit_failure(HRESULT value) noexcept {
+    const int kind=progress_commit_failure_class(value);
+    if(kind==0)return;
+    auto& already=kind==1?g_progress_commit_service_disabled_reported:g_progress_commit_other_reported;
+    if(already.exchange(true,std::memory_order_relaxed))return;
+    if(kind==1){
+        const auto search=read_search_prerequisite();
+        std::fprintf(stderr,"CloudSync: Explorer transfer progress Commit failed (0x%08lx, Windows service disabled). Windows Search state=%s, startup=%s. Explorer progress depends on the Search indexer; actual disabled dependency is not inferred. File synchronization continues independently.\n",
+            static_cast<unsigned long>(value),search.state,search.startup);
+    }else{
+        std::fprintf(stderr,"CloudSync: Explorer transfer progress Commit failed (0x%08lx); display feedback only. File synchronization continues independently.\n",
+            static_cast<unsigned long>(value));
+    }
+}
+}
 extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t completed,uint64_t total,int active){
     try{
         if(!path||!*path||!valid_progress_request(completed,total,active!=0))return E_INVALIDARG;
@@ -614,7 +682,8 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
         check_hresult(store->SetValue(transfer_progress_key,progress.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
-        check_hresult(store->Commit());
+        const auto committed=store->Commit();
+        if(FAILED(committed)){report_progress_commit_failure(committed);return committed;}
         return notify_property_update(item.get(),path,parent_refresh_for_status(before,after));
     }catch(...){return winrt::to_hresult();}
 }
