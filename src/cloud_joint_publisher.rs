@@ -123,6 +123,7 @@ fn split_hex_identity(id: &str) -> Option<(u64, u64)> {
 // Windows handle is retained until SQLite closes. Neither an orphaned DB
 // nor an orphaned marker is eligible for silent reconstruction.
 struct QueueGrant {
+    generation: [u8; 16],
     marker: File,
     root: PathBuf,
     root_id: String,
@@ -148,7 +149,7 @@ fn ordinary_id(file: &File) -> Result<String> {
 }
 
 impl QueueGrant {
-    fn acquire(root: &Path, db: &Path) -> Result<Self> {
+    fn acquire(root: &Path, db: &Path, generation: [u8; 16]) -> Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
         use std::io::Read;
         let state = db.parent().context("joint state folder")?;
@@ -179,7 +180,7 @@ impl QueueGrant {
             marker.read_exact(&mut bytes)?;
             Some(bytes)
         } else { None };
-        Ok(Self { marker, root: root.to_owned(), root_id, state_id, expected })
+        Ok(Self { generation, marker, root: root.to_owned(), root_id, state_id, expected })
     }
     fn binding(&self, db: &Path, held: &File) -> Result<[u8; 32]> {
         let id = ordinary_id(held)?;
@@ -187,7 +188,7 @@ impl QueueGrant {
             && super::file_id(db.parent().context("joint state folder")?)? == self.state_id,
             "joint queue file or workspace changed");
         Ok(nonzero_hash("joint-queue-v1", &[self.root_id.as_bytes(), self.state_id.as_bytes(),
-            id.as_bytes(), ordinary_id(&self.marker)?.as_bytes()]))
+            id.as_bytes(), ordinary_id(&self.marker)?.as_bytes(), &self.generation]))
     }
 }
 
@@ -271,15 +272,20 @@ impl JointWorkspacePublisher {
         if load_verified_explorer_processor_policy(state_dir)?.is_none() {
             return Ok(None);
         }
-        if !super::shell_joint_schema_qualified(root).unwrap_or(false) {
+        let Some(generation) = super::joint_generation(root)? else {
             return Ok(None);
-        }
-        Self::open_owned_queue(root, state_dir).map(Some)
+        };
+        Self::open_bound(root, state_dir, generation).map(Some)
     }
 
+    #[cfg(test)]
     fn open_owned_queue(root: &Path, state_dir: &Path) -> Result<Self> {
+        Self::open_bound(root, state_dir, [1; 16])
+    }
+
+    fn open_bound(root: &Path, state_dir: &Path, generation: [u8; 16]) -> Result<Self> {
         let db_path = state_dir.canonicalize()?.join(EXPLORER_JOINT_QUEUE_DB);
-        let mut grant = QueueGrant::acquire(root, &db_path)?;
+        let mut grant = QueueGrant::acquire(root, &db_path, generation)?;
         let root_id = &grant.root_id;
         let pid = std::process::id().to_le_bytes();
         let now = std::time::SystemTime::now()
@@ -327,9 +333,14 @@ impl JointWorkspacePublisher {
         excluded: bool,
         badge_evidence: &JointBadgeEvidence,
     ) -> Result<bool> {
+        let generation = self.grant.generation;
+        if super::joint_generation(root)? != Some(generation) {
+            return Ok(false);
+        }
         self.publish_with(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
             excluded, badge_evidence, |target, (rv, rf), (iv, file), is_dir, resources| {
-                super::shell_publish_joint_vector(root, target, rv, rf, iv, file, is_dir, resources)?;
+                super::publish_in_generation(root, target, &generation, rv, rf, iv, file, is_dir, resources)?;
+                ensure!(super::joint_generation(root)? == Some(generation), "registration changed during publication");
                 Ok(super::shell_read_item_properties(target)?.custom_states)
             })
     }
@@ -544,6 +555,7 @@ mod joint_queue_workspace_tests {
         drop(first);
         let content = fs::read(&db)?;
         assert!(JointWorkspacePublisher::open_owned_queue(other.path(), state.path()).is_err());
+        assert!(JointWorkspacePublisher::open_bound(root.path(), state.path(), [2; 16]).is_err());
         let second = open()?;
         assert_ne!(original, second.lease);
         drop(second);

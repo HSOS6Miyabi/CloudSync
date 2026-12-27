@@ -31,15 +31,6 @@ fn run_phase(base: &Path, second: bool) -> Result<bool> {
     ensure!(report.by_id_id == report.by_folder_id);
     ensure!(report.by_id_property_ids == [1, 2, 3, 4, 5, 6]);
     ensure!(report.by_folder_property_ids == report.by_id_property_ids);
-    if let Ok(seconds) = std::env::var("CLOUDSYNC_JOINT_OBSERVE_SECONDS") {
-        fs::write(
-            state.join(if second { "reconnected" } else { "registered" }),
-            b"ready",
-        )?;
-        std::thread::sleep(std::time::Duration::from_secs(
-            seconds.parse::<u64>()?.min(60),
-        ));
-    }
     let qualified = cloud::shell_joint_schema_qualified(&root)?;
     eprintln!(
         "reconnect={second} root={} properties={:?} qualified={qualified}",
@@ -64,6 +55,31 @@ fn run_phase(base: &Path, second: bool) -> Result<bool> {
     for name in ["vault", "vault/sample.txt"] {
         let item = root.join(name);
         let original = cloud::file_id(&item)?;
+        if !second {
+            let id = |path: &Path| -> Result<(u64, u64)> {
+                let key = cloud::file_id(path)?;
+                let (v, f) = key.split_once(':').context("physical identity")?;
+                Ok((u64::from_str_radix(v, 16)?, u64::from_str_radix(f, 16)?))
+            };
+            let (rv, rf) = id(&root)?;
+            let (iv, f) = id(&item)?;
+            for (wrong_root, wrong_item) in [(rf ^ 1, f), (rf, f ^ 1)] {
+                ensure!(cloud::shell_publish_joint_vector(
+                    &root,
+                    &item,
+                    rv,
+                    wrong_root,
+                    iv,
+                    wrong_item,
+                    item.is_dir(),
+                    &[(1, 231)]
+                )
+                .is_err());
+                ensure!(cloud::shell_read_item_properties(&item)?
+                    .custom_states
+                    .is_empty());
+            }
+        }
         let wrote = queue.publish_item(
             &root,
             &state,
@@ -95,6 +111,15 @@ fn run_phase(base: &Path, second: bool) -> Result<bool> {
             ensure!(after[1..] == states[1..]);
         }
         ensure!(original == cloud::file_id(&item)?);
+    }
+    if let Ok(seconds) = std::env::var("CLOUDSYNC_JOINT_OBSERVE_SECONDS") {
+        fs::write(
+            state.join(if second { "reconnected" } else { "registered" }),
+            b"ready",
+        )?;
+        std::thread::sleep(std::time::Duration::from_secs(
+            seconds.parse::<u64>()?.min(60),
+        ));
     }
     Ok(true)
 }
@@ -189,6 +214,37 @@ fn registered_joint_queue_survives_provider_process_restart() -> Result<()> {
             |r| r.get(0),
         )?;
         ensure!(n == 2, "missing second-generation receipts");
+        drop(db);
+
+        // Re-register the very same NTFS directory. A stale publisher and a
+        // queue issued for its predecessor must both lose publication rights.
+        let mut stale = cloud::JointWorkspacePublisher::open_fresh_if_configured(&root, &state)?
+            .context("expected live persisted registration")?;
+        cloud::revert_tree(&root, false)?;
+        cloud::unregister(&root)?;
+        let _new_provider = cloud::Provider::start_with_options(
+            &root,
+            "http://127.0.0.1:9".into(),
+            "isolated-joint-restart".into(),
+            false,
+            true,
+        )?;
+        ensure!(cloud::shell_joint_schema_qualified(&root)?);
+        ensure!(identities()? == original);
+        let prior = cloud::shell_read_item_properties(&root.join("vault"))?.custom_states;
+        ensure!(!stale.publish_item(
+            &root,
+            &state,
+            "stable-epoch",
+            "vault",
+            "v3",
+            true,
+            &cloud::JointBadgeEvidence::KnownAbsent
+        )?);
+        drop(stale);
+        ensure!(cloud::JointWorkspacePublisher::open_fresh_if_configured(&root, &state).is_err());
+        ensure!(cloud::shell_read_item_properties(&root.join("vault"))?.custom_states == prior);
+        eprintln!("same-directory re-registration rejected previous publisher and previous queue");
         Ok(())
     })();
     let bytes = fs::read(root.join("vault/sample.txt"));

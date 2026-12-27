@@ -42,6 +42,7 @@ fn main(){
         println!("cargo:rustc-link-lib=Crypt32");
         println!("cargo:rustc-link-lib=Bcrypt");
     }
+    println!("cargo:rerun-if-changed=native/joint_registration.h");
     println!("cargo:rerun-if-changed=native/cloud.cpp");
     println!("cargo:rerun-if-changed=native/workspace_retirement_idle.h");
     println!("cargo:rerun-if-changed=native/hydration_admission.h");

@@ -804,7 +804,15 @@ impl Client{
                     }
                 }
             }
+            // The local version is now preserved. History accepts ordinary
+            // files only, so detach the resident CF identity before pulling.
+            #[cfg(windows)]
+            let repin=if let Some(provider)=self.cloud.as_ref().filter(|_|l.kind=="file"){
+                provider.prepare_preserved_conflict(&self.w.root,p,&l)?
+            }else{false};
             action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l,None,interrupt)?;
+            #[cfg(windows)]
+            if repin&&r.kind=="file"{crate::cloud::keep_local(&self.w.path(p)?)?;}
             if self.cloud.is_some()&&l.kind=="file"{
                 if let Ok(fp)=self.w.path(p){
                     if fp.exists(){

@@ -516,6 +516,15 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         assert!(cf_props.custom_states.iter().any(|s| s.id == 2 && s.icon_reference.ends_with(",-233")));
     }
 
+    // Both edits must survive converting the dirty resident placeholder for history.
+    assert_eq!(fs::read(client_root.join("conflict.txt")).unwrap(), b"remote-peer-concurrent-edit");
+    let copies: Vec<_> = fs::read_dir(&server_root).unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("conflict.txt.conflict-"))
+        .collect();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(fs::read(&copies[0]).unwrap(), b"local-client-concurrent-edit");
+
     // 5. Real permanent sync error (HTTP 403 Forbidden)
     reject_upload_403.store(true, Ordering::SeqCst);
     fs::write(client_root.join("forbidden.txt"), b"rejected-by-server-403").unwrap();

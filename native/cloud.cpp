@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <winternl.h>
 #include <cfapi.h>
+#include "joint_registration.h"
 #include <shlobj.h>
 #include <tlhelp32.h>
 #include <winioctl.h>
@@ -698,8 +699,18 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,int32_t reject_
     // Only the current fresh-root admission may add a custom definition.
     // An old CF-only root must not be migrated during ordinary reconnection.
     const int32_t new_scope_registration=own!=S_OK?wps_scope_capability:0;
+    cs_registration::Identity joint{};
+    if(new_scope_registration==2){
+        auto h=open(root,FILE_READ_ATTRIBUTES,sharing);
+        BY_HANDLE_FILE_INFORMATION f{};
+        if(!h||!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
+        joint.volume=f.dwVolumeSerialNumber;joint.high=f.nFileIndexHigh;joint.low=f.nFileIndexLow;
+        auto generated=CoCreateGuid(&joint.generation);
+        if(FAILED(generated))return generated;
+        reg.SyncRootIdentity=&joint;reg.SyncRootIdentityLength=sizeof joint;
+    }
     int32_t shell_fallback_safe=0,shell_retry_safe=0;
-    auto shell=cs_shell_register_with_outcome(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity),new_scope_registration,&shell_fallback_safe,&shell_retry_safe);
+    auto shell=cs_shell_register_with_outcome(root,static_cast<const uint8_t*>(reg.SyncRootIdentity),reg.SyncRootIdentityLength,new_scope_registration,&shell_fallback_safe,&shell_retry_safe);
     own=cs_root_owned(root);
     if(FAILED(own))return own;
     HRESULT hr=S_OK;
@@ -713,7 +724,7 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,int32_t reject_
         if(FAILED(hr))return hr;
         // The initial driver registration can attach Cloud Filter to a volume.
         // Retry Shell integration without unregistering any existing files.
-        if(shell_retry_safe==1)shell=cs_shell_register_with_outcome(root,reinterpret_cast<const uint8_t*>(rootIdentity),sizeof(rootIdentity),new_scope_registration,&shell_fallback_safe,&shell_retry_safe);
+        if(shell_retry_safe==1)shell=cs_shell_register_with_outcome(root,static_cast<const uint8_t*>(reg.SyncRootIdentity),reg.SyncRootIdentityLength,new_scope_registration,&shell_fallback_safe,&shell_retry_safe);
     }
     if(FAILED(shell))std::fprintf(stderr,"CloudSync: Explorer registration unavailable (0x%08lx); using Cloud Filter registration.\n",static_cast<unsigned long>(shell));
     static const CF_CALLBACK_REGISTRATION callbacks[]={
@@ -788,11 +799,12 @@ int32_t cs_root_owned(const wchar_t* root){
     if(FAILED(hr))return hr;
     if(used<offsetof(CF_SYNC_ROOT_STANDARD_INFO,SyncRootIdentity))return E_INVALIDARG;
     auto* i=reinterpret_cast<CF_SYNC_ROOT_STANDARD_INFO*>(data.data());
-    const char id[]="CloudSync.Native";
+    cs_registration::Identity joint{};
     uint64_t fileId=(uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow;
     if(static_cast<uint64_t>(i->SyncRootFileId.QuadPart)!=fileId)return S_FALSE;
     if(used<offsetof(CF_SYNC_ROOT_STANDARD_INFO,SyncRootIdentity)||i->SyncRootIdentityLength>used-offsetof(CF_SYNC_ROOT_STANDARD_INFO,SyncRootIdentity))return E_INVALIDARG;
-    if(i->SyncRootIdentityLength!=sizeof(id)||memcmp(i->SyncRootIdentity,id,sizeof(id))!=0)return S_FALSE;
+    if(!cs_registration::is_legacy(i->SyncRootIdentity,i->SyncRootIdentityLength)&&
+       !cs_registration::decode(i->SyncRootIdentity,i->SyncRootIdentityLength,f,joint))return S_FALSE;
     return S_OK;
 }
 static HRESULT revert_eligibility(HANDLE h,int allow_hydration){
@@ -817,6 +829,31 @@ int32_t cs_check_local_revert(const wchar_t* path){
     }
     auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     return revert_eligibility(h,0);
+}
+// The conflict copy is already preserved remotely. Convert only the exact
+// locally changed, fully resident item before ordinary history takes over.
+int32_t cs_revert_conflict(const wchar_t* path,uint64_t volume,uint64_t file,uint64_t root_file,
+                           const uint8_t* identity,uint32_t length,uint64_t size){
+    if(!identity||!length)return E_INVALIDARG;
+    ShellRefresh refresh(path);
+    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);
+    if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    BY_HANDLE_FILE_INFORMATION f{};
+    if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
+    if(f.dwVolumeSerialNumber!=volume||f.nNumberOfLinks!=1||
+       ((uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow)!=file||
+       ((uint64_t(f.nFileSizeHigh)<<32)|f.nFileSizeLow)!=size)return S_FALSE;
+    auto eligible=revert_eligibility(h,0);
+    if(eligible!=S_OK)return eligible;
+    std::vector<uint8_t> data;CF_PLACEHOLDER_STANDARD_INFO* info=nullptr;
+    auto hr=standard_info(h,data,info);
+    if(FAILED(hr))return hr;
+    if(uint64_t(info->SyncRootFileId.QuadPart)!=root_file||info->InSyncState==CF_IN_SYNC_STATE_IN_SYNC||
+       info->PinState==CF_PIN_STATE_EXCLUDED||info->FileIdentityLength!=length||
+       memcmp(info->FileIdentity,identity,length)!=0)return S_FALSE;
+    hr=CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
+    if(SUCCEEDED(hr))refresh.changed=true;
+    return hr;
 }
 int32_t cs_revert(const wchar_t* path,int allow_hydration){
     ShellRefresh refresh(path);

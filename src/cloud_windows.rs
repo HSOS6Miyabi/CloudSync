@@ -38,8 +38,8 @@ extern "C"{
     fn cs_shell_notification_stats(item_updates:*mut u64,dir_refreshes:*mut u64,reset:i32)->i32;
     fn cs_shell_query_sync_root(root:*const u16,out:*mut u8,cap:u32,written:*mut u32)->i32;
     fn cs_shell_read_item_properties(p:*const u16,out:*mut u8,cap:u32,written:*mut u32)->i32;
-    fn cs_shell_joint_schema_qualified(root:*const u16)->i32;
-    fn cs_shell_publish_joint_vector(root:*const u16,path:*const u16,root_volume:u64,root_file:u64,
+    fn cs_shell_joint_generation(root:*const u16,generation:*mut u8)->i32;
+    fn cs_shell_publish_joint_vector(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,
         volume:u64,file:u64,is_directory:i32,prop_ids:*const u8,icon_ids:*const u16,count:u32)->i32;
     fn cs_machine_witness_context(base:*mut u16,base_cap:u32,sid:*mut u16,sid_cap:u32)->i32;
     fn cs_machine_removal_census_context(expected_generation:*const u16,base:*mut u16,base_cap:u32)->i32;
@@ -60,6 +60,7 @@ extern "C"{
     fn cs_root_owned(p:*const u16)->i32;
     fn cs_check_local_revert(p:*const u16)->i32;
     fn cs_revert(p:*const u16,allow_hydration:i32)->i32;
+    fn cs_revert_conflict(path:*const u16,volume:u64,file:u64,root_file:u64,identity:*const u8,len:u32,size:u64)->i32;
     fn cs_create(dir:*const u16,name:*const u16,size:i64,id:*const u8,len:u32)->i32;
     fn cs_create_version(dir:*const u16,name:*const u16,size:i64,modified:u64,id:*const u8,len:u32)->i32;
     fn cs_replace(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:i64,remove:i32)->i32;
@@ -240,14 +241,23 @@ pub fn shell_read_item_properties(p:&Path)->Result<ShellItemProperties>{
     Ok(serde_json::from_slice(&buf)?)
 }
 pub fn shell_joint_schema_qualified(root:&Path)->Result<bool>{
-    Ok(hr(unsafe{cs_shell_joint_schema_qualified(wide(root).as_ptr())})?==0)
+    Ok(joint_generation(root)?.is_some())
+}
+fn joint_generation(root:&Path)->Result<Option<[u8;16]>>{
+    let mut generation=[0;16];
+    let code=hr(unsafe{cs_shell_joint_generation(wide(root).as_ptr(),generation.as_mut_ptr())})?;
+    Ok((code==0 && generation!=[0;16]).then_some(generation))
 }
 pub fn shell_publish_joint_vector(root:&Path,path:&Path,root_volume:u64,root_file:u64,volume:u64,file:u64,is_directory:bool,resources:&[(u8,u16)])->Result<()>{
+    let generation=joint_generation(root)?.context("missing joint registration")?;
+    publish_in_generation(root,path,&generation,root_volume,root_file,volume,file,is_directory,resources)
+}
+fn publish_in_generation(root:&Path,path:&Path,generation:&[u8;16],root_volume:u64,root_file:u64,volume:u64,file:u64,is_directory:bool,resources:&[(u8,u16)])->Result<()>{
     ensure!(!resources.is_empty()&&resources.len()<=6,"joint custom property count out of bounds");
     let prop_ids:Vec<u8>=resources.iter().map(|(p,_)|*p).collect();
     let icon_ids:Vec<u16>=resources.iter().map(|(_,i)|*i).collect();
     let code=hr(unsafe{cs_shell_publish_joint_vector(
-        wide(root).as_ptr(),wide(path).as_ptr(),root_volume,root_file,volume,file,i32::from(is_directory),
+        wide(root).as_ptr(),wide(path).as_ptr(),generation.as_ptr(),root_volume,root_file,volume,file,i32::from(is_directory),
         prop_ids.as_ptr(),icon_ids.as_ptr(),resources.len() as u32
     )})?;
     ensure!(code==0,"joint custom property vector qualification declined (S_FALSE)");
@@ -957,6 +967,23 @@ impl Provider{
             }
         }
         Ok(())
+    }
+    pub(crate) fn prepare_preserved_conflict(&self,root:&Path,p:&str,old:&Entry)->Result<bool>{
+        let target=root.join(p);
+        let Some(d)=details(&target)? else{return Ok(false)};
+        ensure!(parse(&d.identity)?.path==p&&d.state!=1&&d.pin!=3&&d.size==old.size,
+            "conflicting placeholder changed");
+        let parse_key=|s:&str|->Result<(u64,u64)>{
+            let (v,f)=s.split_once(':').context("missing conflict physical identity")?;
+            Ok((u64::from_str_radix(v,16)?,u64::from_str_radix(f,16)?))
+        };
+        let (volume,file)=parse_key(&old.file_key)?;
+        let (root_volume,root_file)=parse_key(&file_id(root)?)?;
+        ensure!(volume==root_volume&&owned_root(root)?,"conflict root changed");
+        ensure!(hr(unsafe{cs_revert_conflict(wide(&target).as_ptr(),volume,file,root_file,
+            d.identity.as_ptr(),d.identity.len() as u32,d.size)})?==0,"conflicting placeholder identity changed");
+        ensure!(file_id(&target)?==old.file_key,"conflict file replaced");
+        Ok(d.pin==1)
     }
     pub fn install(&self,root:&Path,p:&str,old:&Entry,e:&Entry)->Result<bool>{
         let target=root.join(p);

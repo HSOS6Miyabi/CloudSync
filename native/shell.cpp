@@ -1014,7 +1014,7 @@ extern "C" int32_t cs_shell_read_item_properties(const wchar_t* path,uint8_t* ou
 
         constexpr PROPERTYKEY placeholder_status_key={{0xB2F9B9D6,0xFEC4,0x4DD5,{0x94,0xD7,0x89,0x57,0x48,0x8C,0x80,0x7B}},2};
         constexpr PROPERTYKEY provider_state_key={{0xE77E90DF,0x6271,0x4F5B,{0x83,0x4F,0x2D,0xD1,0xF2,0x45,0xDD,0xA4}},3};
-        constexpr PROPERTYKEY custom_states_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},118};
+        constexpr PROPERTYKEY custom_states_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},120};
         constexpr PROPERTYKEY custom_fqid_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},119};
         constexpr PROPERTYKEY custom_ids_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},121};
         constexpr PROPERTYKEY custom_vals_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},122};
@@ -1034,12 +1034,25 @@ extern "C" int32_t cs_shell_read_item_properties(const wchar_t* path,uint8_t* ou
 
         std::wstring custom_fqid;
         std::vector<std::wstring> state_ids,state_vals,state_icons;
+        // System.StorageProviderCustomStates (120) contains serialized
+        // per-item properties. 118 is DescendantSharingStatus, not a blob.
         PropertyValue blob;
-        if(SUCCEEDED(item->GetProperty(custom_states_key,&blob.value))&&blob.value.vt==VT_BLOB&&blob.value.blob.cbSize>0&&blob.value.blob.pBlobData){
+        const BYTE* bytes=nullptr;
+        ULONG length=0;
+        if(SUCCEEDED(item->GetProperty(custom_states_key,&blob.value))){
+            if(blob.value.vt==(VT_VECTOR|VT_UI1)){
+                bytes=blob.value.caub.pElems;
+                length=blob.value.caub.cElems;
+            }else if(blob.value.vt==VT_BLOB){
+                bytes=blob.value.blob.pBlobData;
+                length=blob.value.blob.cbSize;
+            }
+        }
+        if(bytes&&length>0&&length<=1024*1024){
             winrt::com_ptr<IPropertyStore> mem;
             if(SUCCEEDED(PSCreateMemoryPropertyStore(__uuidof(IPropertyStore),mem.put_void()))){
                 auto persist=mem.try_as<IPersistSerializedPropStorage>();
-                if(persist&&SUCCEEDED(persist->SetPropertyStorage(reinterpret_cast<PCUSERIALIZEDPROPSTORAGE>(blob.value.blob.pBlobData),blob.value.blob.cbSize))){
+                if(persist&&SUCCEEDED(persist->SetPropertyStorage(reinterpret_cast<PCUSERIALIZEDPROPSTORAGE>(bytes),length))){
                     PropertyValue fqid,ids,vals,icons;
                     if(SUCCEEDED(mem->GetValue(custom_fqid_key,&fqid.value))&&fqid.value.vt==VT_LPWSTR&&fqid.value.pwszVal)
                         custom_fqid=fqid.value.pwszVal;
