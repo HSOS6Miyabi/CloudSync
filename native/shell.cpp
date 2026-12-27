@@ -121,6 +121,23 @@ static_assert(update_notification(true,0)==UpdateNotification::ItemIdList);
 static_assert(update_notification(false,MAX_PATH-1)==UpdateNotification::ShortPath);
 static_assert(update_notification(false,MAX_PATH)==UpdateNotification::Unavailable);
 static_assert(update_notification(false,MAX_PATH+100)==UpdateNotification::Unavailable);
+// Invalidate the containing view only when the stored status bits change.
+// Byte-only progress updates must retain their existing item-only notification.
+constexpr bool parent_refresh_for_status(UINT32 before,UINT32 after){return before!=after;}
+constexpr bool parent_update_eligible(bool changed,bool cloned,bool removed,bool nonempty,bool immediate){
+    return changed&&cloned&&removed&&nonempty&&immediate;
+}
+static_assert(!parent_refresh_for_status(STS_TRANSFERRING,STS_TRANSFERRING));
+static_assert(parent_refresh_for_status(0,STS_TRANSFERRING));
+static_assert(parent_refresh_for_status(STS_TRANSFERRING,0));
+static_assert(parent_refresh_for_status(0,STS_EXCLUDED));
+static_assert(!parent_refresh_for_status(STS_HASERROR,STS_HASERROR));
+static_assert(parent_update_eligible(true,true,true,true,true));
+static_assert(!parent_update_eligible(false,true,true,true,true));
+static_assert(!parent_update_eligible(true,false,true,true,true));
+static_assert(!parent_update_eligible(true,true,false,true,true));
+static_assert(!parent_update_eligible(true,true,true,false,true));
+static_assert(!parent_update_eligible(true,true,true,true,false));
 struct UpdatePidl {
     PIDLIST_ABSOLUTE value=nullptr;
     ~UpdatePidl(){CoTaskMemFree(value);}
@@ -128,12 +145,25 @@ struct UpdatePidl {
 // The property store and its already resolved Shell item are both alive.
 // Obtain the desktop-relative PIDL from that item, not by parsing/opening a
 // second pathname. SHChangeNotify is advisory, not an Explorer display ACK.
-HRESULT notify_property_update(IShellItem2* item,const wchar_t* path){
+HRESULT notify_property_update(IShellItem2* item,const wchar_t* path,bool changedStatus){
     UpdatePidl pidl;
     const auto hr=SHGetIDListFromObject(item,&pidl.value);
     const bool available=SUCCEEDED(hr)&&pidl.value;
     if(update_notification(available,0)==UpdateNotification::ItemIdList){
         SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_IDLIST|SHCNF_FLUSHNOWAIT,pidl.value,nullptr);
+        // A property status transition can also change the visible containing
+        // directory row. Clone the already resolved item PIDL; never parse a
+        // second path, infer a parent of an unresolved item, or refresh desktop.
+        // Parent invalidation is best-effort advisory, not a display ACK.
+        if(changedStatus){
+            struct ParentPidl { PIDLIST_ABSOLUTE value=nullptr;~ParentPidl(){if(value)ILFree(value);} } parent;
+            parent.value=ILCloneFull(pidl.value);
+            const bool removed=parent.value&&ILRemoveLastID(parent.value);
+            const bool nonempty=removed&&!ILIsEmpty(parent.value);
+            const bool immediate=nonempty&&ILIsParent(parent.value,pidl.value,TRUE);
+            if(parent_update_eligible(changedStatus,parent.value!=nullptr,removed,nonempty,immediate))
+                SHChangeNotify(SHCNE_UPDATEDIR,SHCNF_IDLIST|SHCNF_FLUSHNOWAIT,parent.value,nullptr);
+        }
         return S_OK;
     }
     auto display=shell_path(path);
@@ -534,11 +564,13 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
             values[1]=precision;
         }
         check_hresult(InitPropVariantFromUInt64Vector(values,2,&progress.value));
-        check_hresult(InitPropVariantFromUInt32(progress_flags(existing_sync_flags(store.get()),active!=0),&status.value));
+        const UINT32 before=existing_sync_flags(store.get());
+        const UINT32 after=progress_flags(before,active!=0);
+        check_hresult(InitPropVariantFromUInt32(after,&status.value));
         check_hresult(store->SetValue(transfer_progress_key,progress.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
         check_hresult(store->Commit());
-        return notify_property_update(item.get(),path);
+        return notify_property_update(item.get(),path,parent_refresh_for_status(before,after));
     }catch(...){return winrt::to_hresult();}
 }
 // Standard Explorer state flags. Only call following verified provider
@@ -550,12 +582,13 @@ extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
         PropertyApartment apartment;
         winrt::com_ptr<IShellItem2> item;
         auto store=volatile_properties(path,&item);
-        const UINT32 value=feedback_flags(existing_sync_flags(store.get()),state);
+        const UINT32 before=existing_sync_flags(store.get());
+        const UINT32 after=feedback_flags(before,state);
         PropertyValue status;
-        check_hresult(InitPropVariantFromUInt32(value,&status.value));
+        check_hresult(InitPropVariantFromUInt32(after,&status.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
         check_hresult(store->Commit());
-        return notify_property_update(item.get(),path);
+        return notify_property_update(item.get(),path,parent_refresh_for_status(before,after));
     }catch(...){return winrt::to_hresult();}
 }
 extern "C" int32_t cs_shell_read_sync_flags(const wchar_t* path,uint32_t* value){

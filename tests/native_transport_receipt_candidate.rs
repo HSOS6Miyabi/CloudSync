@@ -564,15 +564,89 @@ async fn ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits()
         }
         (hashes,count)
     }
+    // Read-only, best-effort classification of the exact A-side fixture file.
+    // Never emit a path, SID, descriptor, native error or identity. No new
+    // authority, writes, retries, or substitutions for a product failure.
+    #[derive(Clone,Copy)]
+    enum OwnerPhase{AfterBaseline,BeforeOverlap,AfterOverlap,BeforeReconcile,AfterReconcile}
+    impl OwnerPhase{
+        fn label(self)->&'static str{match self{
+            Self::AfterBaseline=>"after_baseline",Self::BeforeOverlap=>"before_overlap",
+            Self::AfterOverlap=>"after_overlap",Self::BeforeReconcile=>"before_reconcile",
+            Self::AfterReconcile=>"after_reconcile",
+        }}
+    }
+    fn observe_a_owner(root:&Path,phase:OwnerPhase){
+        use std::{ffi::c_void,os::windows::{fs::OpenOptionsExt,io::AsRawHandle},ptr::null_mut};
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle,LocalFree,HANDLE},
+            Security::{GetTokenInformation,TokenUser,TOKEN_USER,TOKEN_QUERY,PSID,IsValidSid,
+                EqualSid,ACL,OWNER_SECURITY_INFORMATION,GROUP_SECURITY_INFORMATION,DACL_SECURITY_INFORMATION},
+            Security::Authorization::{GetSecurityInfo,SE_FILE_OBJECT},
+            Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION,
+                READ_CONTROL,FILE_READ_ATTRIBUTES,FILE_FLAG_OPEN_REPARSE_POINT},
+            System::Threading::{GetCurrentProcess,OpenProcessToken},
+        };
+        struct Token(HANDLE);
+        impl Drop for Token{fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
+        struct Descriptor(*mut c_void);
+        impl Drop for Descriptor{fn drop(&mut self){if !self.0.is_null(){unsafe{LocalFree(self.0);}}}}
+        let path=root.join(NAME);
+        let mut ordinary=false;let mut opened=false;let mut descriptor=false;
+        let mut owner_present=false;let mut group_present=false;let mut dacl_present=false;
+        let mut token_available=false;let mut owner_current=false;
+        'observation:{
+            if root.ancestors().any(|p|!fs::symlink_metadata(p).is_ok_and(|m|m.is_dir()&&m.file_attributes()&0x400==0)){break 'observation;}
+            if !fs::symlink_metadata(&path).is_ok_and(|m|m.is_file()&&m.file_attributes()&0x400==0){break 'observation;}
+            ordinary=true;
+            let Ok(file)=fs::OpenOptions::new().read(true).access_mode(READ_CONTROL|FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path) else{break 'observation;};
+            unsafe{
+                let mut info:BY_HANDLE_FILE_INFORMATION=std::mem::zeroed();
+                if GetFileInformationByHandle(file.as_raw_handle() as _,&mut info)==0
+                    ||info.dwFileAttributes&0x410!=0||info.nNumberOfLinks!=1{break 'observation;}
+                opened=true;
+                let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=
+                    (null_mut(),null_mut(),null_mut(),null_mut());
+                let code=GetSecurityInfo(file.as_raw_handle() as _,SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,
+                    &mut owner,&mut group,&mut acl,null_mut(),&mut sd);
+                let _descriptor=Descriptor(sd);
+                if code!=0||sd.is_null(){break 'observation;}
+                descriptor=true;
+                owner_present=!owner.is_null()&&IsValidSid(owner)!=0;
+                group_present=!group.is_null()&&IsValidSid(group)!=0;
+                dacl_present=!acl.is_null();
+                let mut handle:HANDLE=null_mut();
+                if OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut handle)==0{break 'observation;}
+                let token=Token(handle);
+                let mut len=0;
+                GetTokenInformation(token.0,TokenUser,null_mut(),0,&mut len);
+                if len<std::mem::size_of::<TOKEN_USER>() as u32||len>65536{break 'observation;}
+                let words=(len as usize+std::mem::size_of::<usize>()-1)/std::mem::size_of::<usize>();
+                let mut data=vec![0usize;words];
+                if GetTokenInformation(token.0,TokenUser,data.as_mut_ptr().cast(),len,&mut len)==0{break 'observation;}
+                let user=(*(data.as_ptr() as *const TOKEN_USER)).User.Sid;
+                if user.is_null()||IsValidSid(user)==0{break 'observation;}
+                token_available=true;
+                owner_current=owner_present&&EqualSid(owner,user)!=0;
+            }
+        }
+        eprintln!("OWN_NATIVE_TWO_CLIENT_A_OWNER phase={} ordinary={} opened={} descriptor={} owner_present={} group_present={} dacl_present={} token_available={} owner_current={}",
+            phase.label(),u8::from(ordinary),u8::from(opened),u8::from(descriptor),u8::from(owner_present),
+            u8::from(group_present),u8::from(dacl_present),u8::from(token_available),u8::from(owner_current));
+    }
     fs::write(a.join(NAME),OLD).unwrap();
     one(&peer,&a,&sa,&auth).await.unwrap();
     one(&peer,&b,&sb,&auth).await.unwrap();
+    observe_a_owner(&a,OwnerPhase::AfterBaseline);
     let old=digest(OLD);
     for dir in [&root,&a,&b]{assert_eq!(visible(dir),(BTreeSet::from([old.clone()]),1));}
     let (baseline_seq,baseline_id)={let db=server.db.lock().unwrap();let e=db.entry(NAME).unwrap();
         assert_eq!(e.hash,old);assert!(!e.object_id.is_empty());(db.seq().unwrap(),e.object_id)};
     assert_eq!(stale.load(Ordering::SeqCst),0);assert_eq!(other.load(Ordering::SeqCst),0);
     fs::write(a.join(NAME),A).unwrap();fs::write(b.join(NAME),B).unwrap();
+    observe_a_owner(&a,OwnerPhase::BeforeOverlap);
     let ha=digest(A);let hb=digest(B);assert_ne!(ha,hb);
     let expected=BTreeSet::from([ha.clone(),hb.clone()]);
     let gate=Arc::new(Barrier::new(2));
@@ -583,6 +657,7 @@ async fn ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits()
     let (ra,rb)=timeout(Duration::from_secs(60),async{tokio::join!(ja,jb)})
         .await.expect("own concurrent sync timed out");
     let (ra,rb)=(ra.expect("client A task panicked"),rb.expect("client B task panicked"));
+    observe_a_owner(&a,OwnerPhase::AfterOverlap);
     // Do not assume the losing client must fail or must already reconcile:
     // normal stale revision rejection or completed keep-both are both valid.
     assert!(ra.is_ok()||rb.is_ok(),"neither client completed the first pass");
@@ -611,7 +686,9 @@ async fn ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits()
     // Bound ordinary retries and require eventual keep-both; never inject a
     // fake mutation, bypass permission, or replace a product refusal.
     for _ in 0..2{
+        observe_a_owner(&a,OwnerPhase::BeforeReconcile);
         activity+=one(&peer,&a,&sa,&auth).await.unwrap();
+        observe_a_owner(&a,OwnerPhase::AfterReconcile);
         activity+=one(&peer,&b,&sb,&auth).await.unwrap();
     }
     for dir in [&root,&a,&b]{assert_eq!(visible(dir),(expected.clone(),2),"exactly one visible file per conflicting version must remain");}

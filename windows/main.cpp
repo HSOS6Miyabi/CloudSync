@@ -39,6 +39,7 @@
 #include <fstream>
 #include <string>
 #include "agent_line_framer.h"
+#include "native_sync_activity_fallback.h"
 #include "wps_thumbnail_policy.h"
 #include "cloud_media_http.h"
 #include "agent_exit_drain_contract.h"
@@ -1592,6 +1593,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     struct TransferSummary{bool active=false,known=false,zeroTotal=false;uint64_t done=0,total=0;};
     std::map<std::wstring,TransferRecord> activeTransfers;
     bool transferOverflow=false;
+    native_sync_activity_fallback::Pass nativeSyncActivity;bool panelNativeActivityLabel=false;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
     bool testTaskbarIntermediateApplied=false,testTaskbarUnknownApplied=false,testTaskbarCleared=false,testTransferStartZero=false;
     uint64_t testTransferMaxDone=0,testTransferIncreases=0;
@@ -1748,11 +1750,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!result.active||result.total==0)result.known=false;
         return result;
     }
+    bool native_activity_visible(bool measured) const noexcept {
+        return nativeSyncActivity.visible(reinterpret_cast<std::uintptr_t>(child),connectedWorkspaceMode==0,
+            child&&wasBusy&&panelStatusState==state_syncing&&!paused&&pauseTransition==PauseTransition::Idle&&
+            !detaching&&!quitting&&!restart&&panelStatusTitle!=L"Disconnecting",measured)&&
+            !exitObserved&&WaitForSingleObject(child,0)==WAIT_TIMEOUT;
+    }
     void apply_taskbar_progress(){
         if(!settings)return;
         try{
             auto summary=current_transfer_progress();
-            if(!settingsVisible||!summary.active){
+            const bool nativeActivity=native_activity_visible(summary.active);
+            if(!settingsVisible||(!summary.active&&!nativeActivity)){
                 if(taskbarList){
                     auto hr=taskbarList->SetProgressState(hwnd(settings),TBPF_NOPROGRESS);
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
@@ -1762,6 +1771,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 return;
             }
             ensure_taskbar_list();
+            if(nativeActivity){
+                // An authoritative native pass is active, but it reports no
+                // transfer bytes. Never call SetProgressValue for this case.
+                taskbarList->SetProgressState(hwnd(settings),TBPF_INDETERMINATE);return;
+            }
             if(!summary.known){
                 // Windows cannot show a paused/error percentage for an
                 // unknown total. The real paused/error overlay remains.
@@ -1781,13 +1795,26 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #endif
         }catch(...){}
     }
-    void render_panel_transfer(){if(!panelTransferBar||!panelTransferDetail)return;auto transfer=current_transfer_progress();bool active=transfer.active;bool uncertain=!transfer.known;bool stopped=paused||state_stops_transfer(panelStatusState);panelTransferDetail.Visibility(active?Visibility::Visible:Visibility::Collapsed);panelTransferBar.Visibility(active&&(!uncertain||!stopped)?Visibility::Visible:Visibility::Collapsed);panelTransferBar.IsIndeterminate(active&&uncertain&&!stopped);double percentage=active&&transfer.known?std::clamp(100.0*static_cast<double>(transfer.done)/static_cast<double>(transfer.total),0.0,100.0):0;panelTransferBar.Value(percentage);panelTransferBar.Foreground(panelStatusState==state_permanent_error?critical_brush(panel_theme()):panelStatusState==state_conflict?warning_brush(panel_theme()):paused||panelStatusState==state_error?brush(91,108,126):brush(31,121,218));auto prefix=paused?L"Paused transfers: ":stopped?L"Transfer progress before interruption: ":L"Active transfers: ";auto quantity=[stopped](auto const& part){
+    void render_panel_transfer(){if(!panelTransferBar||!panelTransferDetail)return;auto transfer=current_transfer_progress();
+        const bool nativeActivity=native_activity_visible(transfer.active);
+        if(std::exchange(panelNativeActivityLabel,nativeActivity)!=nativeActivity){
+            Automation::AutomationProperties::SetName(panelTransferBar,nativeActivity?
+                hstring(ui::chinese()?L"同步活动":L"Synchronization activity"):ui::htr(L"Active transfer progress"));
+        }
+        if(nativeActivity){
+            auto label=hstring(ui::chinese()?L"正在同步，暂无字节级进度":L"Synchronizing; byte-level progress is not reported.");
+            panelTransferDetail.Visibility(Visibility::Visible);panelTransferBar.Visibility(Visibility::Visible);
+            panelTransferBar.IsIndeterminate(true);panelTransferBar.Foreground(brush(31,121,218));
+            panelTransferDetail.Text(label);Automation::AutomationProperties::SetHelpText(panelTransferBar,label);
+            ToolTipService::SetToolTip(panelTransferDetail,box_value(label));return;
+        }
+        bool active=transfer.active;bool uncertain=!transfer.known;bool stopped=paused||state_stops_transfer(panelStatusState);panelTransferDetail.Visibility(active?Visibility::Visible:Visibility::Collapsed);panelTransferBar.Visibility(active&&(!uncertain||!stopped)?Visibility::Visible:Visibility::Collapsed);panelTransferBar.IsIndeterminate(active&&uncertain&&!stopped);double percentage=active&&transfer.known?std::clamp(100.0*static_cast<double>(transfer.done)/static_cast<double>(transfer.total),0.0,100.0):0;panelTransferBar.Value(percentage);panelTransferBar.Foreground(panelStatusState==state_permanent_error?critical_brush(panel_theme()):panelStatusState==state_conflict?warning_brush(panel_theme()):paused||panelStatusState==state_error?brush(91,108,126):brush(31,121,218));auto prefix=paused?L"Paused transfers: ":stopped?L"Transfer progress before interruption: ":L"Active transfers: ";auto quantity=[stopped](auto const& part){
             if(part.known){auto value=size_text(part.done)+L" / "+size_text(part.total);if(!stopped&&part.done==part.total)value+=L" · "+std::wstring(ui::chinese()?L"等待传输结果":L"Waiting for transfer result");return value;}
             if(part.zeroTotal)return stopped?size_text(0):size_text(0)+L" · "+(ui::chinese()?L"等待传输结果":L"Waiting for transfer result");
             return ui::tr(L"total size not reported");
         };auto label=ui::tr(prefix)+quantity(transfer);for(auto const& [direction,key]:std::array<std::pair<TransferDirection,wchar_t const*>,3>{{{TransferDirection::Upload,L"Upload: "},{TransferDirection::Download,L"Download: "},{TransferDirection::Unknown,L"Direction not reported: "}}}){auto part=current_transfer_progress(direction);if(part.active){label+=L"\n"+ui::tr(key)+quantity(part);}}panelTransferDetail.Text(hstring(label));Automation::AutomationProperties::SetHelpText(panelTransferBar,hstring(label));ToolTipService::SetToolTip(panelTransferDetail,box_value(hstring(label)));} void render_current_transfers(){apply_taskbar_progress();render_panel_transfer();}
     void clear_current_transfers(){
-        activeTransfers.clear();transferOverflow=false;render_current_transfers();
+        activeTransfers.clear();transferOverflow=false;nativeSyncActivity.clear();render_current_transfers();
     }
     void read_transfer_event(Windows::Data::Json::JsonObject const& value){
         using Windows::Data::Json::JsonValueType;
@@ -1870,6 +1897,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         refresh_pause_actions();refresh_sync_page_controls();
     } void update_status(hstring const& title,hstring const& description,bool busy,int icon=0){
         if(icon<0||icon>=state_icon_count)icon=state_offline;
+        if(!busy||icon!=state_syncing)nativeSyncActivity.clear();
         auto rawTitle=std::wstring(title),shownTitle=ui::tr(rawTitle),shownDescription=ui::tr(std::wstring(description));panelStatusTitle=rawTitle;panelStatusDetail=std::wstring(description);panelStatusState=icon;
         status.Text(hstring(shownTitle));render_workspace_overview();detail.Text(hstring(capped_text(shownDescription)));ToolTipService::SetToolTip(detail,box_value(hstring(capped_text(shownDescription))));render_settings_sync_status();
         Automation::AutomationProperties::SetLiveSetting(detail,icon==state_permanent_error||icon==state_conflict?Automation::Peers::AutomationLiveSetting::Assertive:Automation::Peers::AutomationLiveSetting::Polite);
@@ -2330,7 +2358,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }else ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&si,&pi);
         SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));CloseHandle(writer);
         if(!ok){CloseHandle(pipe);pipe=nullptr;throw std::runtime_error("cannot start synchronization agent");}
-        pending.reset();child=pi.hProcess;sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
+        nativeSyncActivity.clear();pending.reset();child=pi.hProcess;sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
         if(job)AssignProcessToJobObject(job,child);
     }
     // Future explicit one-shot test UI admission seam only. Not connected to
@@ -3677,6 +3705,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!wpsUnstructuredNotice){wpsUnstructuredNotice=true;add_log(ui::chinese()?L"WPS 提供了未分类诊断，原始细节不显示。":L"WPS supplied an unclassified diagnostic; raw details are not displayed.");}
     }
     void handle_line(std::string const& line){
+        if(line=="SYNC OK"||line.starts_with("SYNC ERROR")||line=="SYNC PAUSED"||
+           line=="SYNC RESUMED"||line=="DETACH START"||line=="DETACH OK"||line.starts_with("DETACH ERROR")){
+            if(nativeSyncActivity.clear())render_current_transfers();
+        }
         // The typed SYNC STATUS belongs only to the immediately adjacent SYNC ERROR.
         // Auxiliary lines have early returns below: invalidate before dispatch.
         if(!line.starts_with("SYNC STATUS ")&&!line.starts_with("SYNC ERROR")){pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false;}
@@ -3766,6 +3798,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             wpsStartup.next_attempt();tlsStartupFailure=TlsStartupFailure::None;
             if(pauseTransition!=PauseTransition::Idle&&!persisted_pause_requested()){pauseTransition=PauseTransition::Idle;paused=false;}
             if(!paused&&pauseTransition!=PauseTransition::Pausing&&!detaching&&panelStatusTitle!=L"Disconnecting"){
+                nativeSyncActivity.begin(reinterpret_cast<std::uintptr_t>(child),connectedWorkspaceMode==0,
+                    child&&!quitting&&!restart&&pauseTransition==PauseTransition::Idle,
+                    child&&connectedWorkspaceMode==0&&!exitObserved&&WaitForSingleObject(child,0)==WAIT_TIMEOUT);
                 update_status(L"Syncing files",L"Applying local and remote changes.",true,1);
                 if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_started();
             }
@@ -3973,6 +4008,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             nextUpdateCheck=unix_time()+86400;check_updates(false,true);
         }
         if(!child)return;
+        // Never present an exited native child as live while its buffered output drains.
+        if(connectedWorkspaceMode==0&&WaitForSingleObject(child,0)==WAIT_OBJECT_0&&nativeSyncActivity.clear())
+            try{render_current_transfers();}catch(...){/* advisory UI must not interrupt drain */}
         DWORD avail=0;size_t total=0;
         while(total<131072&&PeekNamedPipe(pipe,nullptr,0,nullptr,&avail,nullptr)&&avail){
             char data[4096];DWORD n=0;if(!ReadFile(pipe,data,std::min<DWORD>(avail,sizeof data),&n,nullptr)||!n)break;total+=n;
@@ -3985,6 +4023,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(WaitForSingleObject(child,0)==WAIT_OBJECT_0){
             auto now=std::chrono::steady_clock::now();
             if(!exitObserved)exitObserved=now;
+            if(nativeSyncActivity.clear())
+                try{render_current_transfers();}catch(...){/* advisory UI must not interrupt drain */}
             DWORD left=0;
             const auto pipeState=PeekNamedPipe(pipe,nullptr,0,nullptr,&left,nullptr)
                 ?(left?AgentPipeObservation::Buffered:AgentPipeObservation::EmptyOpen)
