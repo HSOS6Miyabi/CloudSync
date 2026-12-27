@@ -1,0 +1,94 @@
+name: Owned storage quota restore retry diagnostic (x64)
+# Isolated diagnostic only. Never publish or replace business acceptance.
+on:
+  push:
+    branches: [review/hosted-quota-retry-4813f4c-r1]
+permissions:
+  contents: read
+concurrency:
+  group: owned-quota-retry-diagnostic-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  quota-retry:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-quota-retry-4813f4c-r1' && github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require exact owned diagnostic source and hosted x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Genuine disposable hosted Windows x64 required' }
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-quota-retry-4813f4c-r1' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Exact dedicated review event required' }
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          $parent = '4813f4cb2bd0448f5929cca300ba6f206318ddb2'
+          $parents = (git rev-list --parents -n 1 HEAD).Trim().Split(' ')
+          if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $parent) { throw 'Exact reviewed diagnostic parent required' }
+          $delta = @(git diff --name-status $parent HEAD)
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -cne "A`t.github/workflows/owned-quota-retry-diagnostic.yml") { throw 'Only dedicated workflow addition allowed' }
+          $test = (git rev-parse HEAD:tests/storage.rs).Trim()
+          if ($LASTEXITCODE -ne 0 -or $test -cne 'e16a88ad6a139decc474757822b0cc8be409d1a2') { throw 'Diagnostic fixture bytes differ' }
+          $admission = (git rev-parse HEAD:tests/hosted-storage-quota-fixture.ps1).Trim()
+          if ($LASTEXITCODE -ne 0 -or $admission -cne 'ec3178daa084bddcdff5fd5039352d904103df82') { throw 'Existing owned fixture admission differs' }
+          if (@(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Tracked source not clean' }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: Run sole existing owned storage quota fixture, report fixed failure only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Disposable fixture admission unavailable' }
+          $selector = 'history_restore_stage_quota_failure_preserves_live_history_and_retry_identity'
+          $prefix = 'OWNED_QUOTA_RESTORE_RETRY_FAILURE'
+          $details = 'owner_current_user|owner_or_acl|private_acl|restore_acl|staging_quota|workspace_quota|stale_revision|epoch_changed|destination_changed|history_identity|restore_journal|body_empty|body_oversize|unrecognized'
+          $marker = '^' + [regex]::Escape($prefix) + ' status=([1-5][0-9]{2}) detail=(' + $details + ')$'
+          $testPrefix = "test $selector ... "
+          $counts = [ordered]@{ running = 0; passed = 0; failed = 0; markers = 0; selected = 0; selectedMarker = 0; fixed = '' }
+          $fixtureFailed = $false
+          try {
+            # This existing script provisions the exact fresh owned D: fixture,
+            # readbacks owner/ACL, runs one --exact test and preserves its RED.
+            # Keep arbitrary build/fixture output and exception body off the job
+            # log; only the bounded schema below can be emitted.
+            & ./tests/hosted-storage-quota-fixture.ps1 -Fixture $selector *>&1 | ForEach-Object {
+              $line = $_.ToString()
+              if ($line -ceq 'running 1 test') { $counts.running++ }
+              if ($line -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;') { $counts.passed++ }
+              if ($line -cmatch '^test result: FAILED\. 0 passed; 1 failed; 0 ignored;') { $counts.failed++ }
+              if ($line -ceq ($testPrefix + 'ok') -or $line -ceq ($testPrefix + 'FAILED')) { $counts.selected++ }
+              if ($line.Contains($prefix)) {
+                $counts.markers++
+                $markerHasSelector = $line.StartsWith($testPrefix,[StringComparison]::Ordinal)
+                if ($markerHasSelector) {
+                  $line = $line.Substring($testPrefix.Length)
+                }
+                if ($line.Length -le 128 -and $line -cmatch $marker) {
+                  $counts.fixed = "$prefix status=$($Matches[1]) detail=$($Matches[2])"
+                  if ($markerHasSelector) { $counts.selectedMarker++ }
+                }
+              }
+            }
+          } catch { $fixtureFailed = $true }
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or $LASTEXITCODE -ne 0 -or @(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Source changed during fixture' }
+          if (!$fixtureFailed -and $counts.running -eq 1 -and $counts.passed -eq 1 -and $counts.failed -eq 0 -and $counts.selected -eq 1 -and $counts.markers -eq 0) {
+            Write-Output 'OWNED_QUOTA_RESTORE_DIAGNOSTIC_FIXTURE_PASS'
+            exit 0
+          }
+          if ($fixtureFailed -and $counts.running -eq 1 -and $counts.passed -eq 0 -and $counts.failed -eq 1 -and ($counts.selected -eq 1 -or ($counts.selected -eq 0 -and $counts.selectedMarker -eq 1)) -and $counts.markers -eq 1 -and $counts.fixed) {
+            Write-Output $counts.fixed
+          } else {
+            Write-Output 'OWNED_QUOTA_RESTORE_RETRY_FAILURE detail=unqualified'
+          }
+          throw 'Required owned quota restore fixture failed or evidence was unqualified; no retry'
