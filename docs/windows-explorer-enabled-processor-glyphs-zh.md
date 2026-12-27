@@ -11,6 +11,20 @@
 
 复测命令为 `cargo test --locked --offline -j 96 --lib --features owned-wps-loopback-fixture,resident-preview-worker -- explorer_ joint_ --test-threads=1`。跨进程测试使用真实 Windows 文件和 SQLite，替换了 Shell 写入和图标读回。注册 GUID、实际图标和四视图截图分别由 A2、A3 验收。以下保留历史基线，当前队列行为以上述更新为准。
 
+## A1 真实 Windows 复验未通过
+
+在隔离 NTFS 同步根上用两个进程先后连接。Windows 按 ID 和文件夹查询均能读回同一注册与属性定义 1–6。枚举、按 ID、按文件夹查询均得到空 ProviderId。两次连接的发布资格检查都返回 false，文件和目录自定义状态为空，发布器没有创建队列。因此真实重复发布抑制与第二代回执尚未验证。测试保留正向身份要求。
+
+Windows Explorer 详细信息视图中，首次截图没有状态列，重连后可见系统同步箭头。两张截图均由 explorer.exe 的 CabinetWClass 窗口取得，UIA 找到 vault。系统箭头不能证明自定义图标生效。文件内容和物理标识未变化，退出后注册表、CFAPI、WinRT 均确认该根已移除。
+
+复测环境需设置 CLOUDSYNC_CFAPI_TEST=1、CLOUDSYNC_EXPLORER_TEST=1，并用 CLOUDSYNC_DESKTOP_ICON_EXE 指向包含图标资源的 CloudSyncDesktop.exe。使用独立 NTFS 临时目录。以下命令单独执行真实用例，默认测试不触碰桌面注册。
+
+```powershell
+cargo test --locked --features owned-wps-loopback-fixture,resident-preview-worker --test explorer_joint_restart -- --ignored --exact registered_joint_queue_survives_provider_process_restart --nocapture --test-threads=1
+```
+
+通过条件包括两个进程连接同一物理根，首次发布目录和文件的 ID 1、3、4、5、6，重连不重复发布，切换排除后两条记录均推进到第 2 代并持有有效回执，最终反注册且保留原始字节。另须重跑 shell_lifetime 的完整真实同步用例。
+
 ## 历史基线与显示验收要求
 
 本说明对应 92160c8 源码。用户需要显示当前对象**包含、启用的处理器**，不是声称其内容已成功处理、预览已生成或已上传。真实 Explorer 四种视图验收仍为 0/4；以下不是注册、运行或截图回执。
