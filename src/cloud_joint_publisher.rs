@@ -231,6 +231,8 @@ struct NativeReadbackProof<'a> {
     expected_lease: [u8; 32],
     expected_receipt: [u8; 32],
     verified_ok: bool,
+    expected_states: &'a [super::CustomStateEntry],
+    observe_again: &'a dyn Fn(&Path) -> Result<Vec<super::CustomStateEntry>>,
 }
 
 impl JointPublicationProof for NativeReadbackProof<'_> {
@@ -240,6 +242,10 @@ impl JointPublicationProof for NativeReadbackProof<'_> {
             && receipt == self.expected_receipt
             && receipt != [0; 32]
             && job == self.expected_job
+            && super::file_id(self.target).ok().and_then(|s| split_hex_identity(&s)) == Some(self.item_id)
+            // Every ACK verification must observe the current property store.
+            && (self.observe_again)(self.target).is_ok_and(|states|
+                states.as_slice() == self.expected_states)
             && super::file_id(self.target).ok().and_then(|s| split_hex_identity(&s)) == Some(self.item_id)
             && load_verified_explorer_processor_policy(self.state_dir).ok().flatten().is_some_and(|cfg| {
                 cfg.policy_digest == self.config.policy_digest
@@ -337,14 +343,22 @@ impl JointWorkspacePublisher {
         if super::joint_generation(root)? != Some(generation) {
             return Ok(false);
         }
-        self.publish_with(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
+        self.publish_with_live_readback(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
             excluded, badge_evidence, |target, (rv, rf), (iv, file), is_dir, resources| {
                 super::publish_in_generation(root, target, &generation, rv, rf, iv, file, is_dir, resources)?;
                 ensure!(super::joint_generation(root)? == Some(generation), "registration changed during publication");
                 Ok(super::shell_read_item_properties(target)?.custom_states)
+            }, |target| {
+                ensure!(super::joint_generation(root)? == Some(generation), "registration changed before ACK readback");
+                let states = super::shell_read_item_properties(target)?.custom_states;
+                ensure!(super::joint_generation(root)? == Some(generation), "registration changed during ACK readback");
+                Ok(states)
             })
     }
 
+    // Existing queue tests model a stable observer; production always uses
+    // the live registration/property-store observer above.
+    #[cfg(test)]
     fn publish_with(
         &mut self,
         root: &Path,
@@ -356,6 +370,28 @@ impl JointWorkspacePublisher {
         badge_evidence: &JointBadgeEvidence,
         publish: impl FnOnce(&Path, (u64, u64), (u64, u64), bool, &[(u8, u16)])
             -> Result<Vec<super::CustomStateEntry>>,
+    ) -> Result<bool> {
+        let observed = std::cell::RefCell::new(None);
+        self.publish_with_live_readback(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
+            excluded, badge_evidence, |target, root_id, item_id, is_dir, icons| {
+                let states = publish(target, root_id, item_id, is_dir, icons)?;
+                observed.replace(Some(states.clone()));
+                Ok(states)
+            }, |_| observed.borrow().clone().context("no fixture readback"))
+    }
+
+    fn publish_with_live_readback(
+        &mut self,
+        root: &Path,
+        state_dir: &Path,
+        owner_epoch_label: &str,
+        rel_path: &str,
+        source_identity_tag: &str,
+        excluded: bool,
+        badge_evidence: &JointBadgeEvidence,
+        publish: impl FnOnce(&Path, (u64, u64), (u64, u64), bool, &[(u8, u16)])
+            -> Result<Vec<super::CustomStateEntry>>,
+        observe_again: impl Fn(&Path) -> Result<Vec<super::CustomStateEntry>>,
     ) -> Result<bool> {
         if !crate::model::valid_path(rel_path)
             || super::file_id(root)? != self.grant.root_id
@@ -533,6 +569,8 @@ impl JointWorkspacePublisher {
             expected_lease: self.lease,
             expected_receipt: receipt,
             verified_ok: matches_readback,
+            expected_states: &states,
+            observe_again: &observe_again,
         };
         let acked = joint::acknowledge(&mut self.queue, &owner, policy_state, job, receipt, &proof)?;
         Ok(acked)
@@ -697,6 +735,48 @@ mod joint_queue_workspace_tests {
             "SELECT count(*) FROM explorer_joint_policy_item_v1 WHERE attempt=1 AND ack IS NULL AND receipt IS NULL",
             [], |r| r.get(0))?;
         assert_eq!(pending, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_final_readback_keeps_file_and_directory_attempts_uncertain() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        fs::write(root.path().join("file"), b"sample")?;
+        fs::create_dir(root.path().join("folder"))?;
+        set_policy(state.path(), 1)?;
+        let mut publisher = JointWorkspacePublisher::open_owned_queue(root.path(), state.path())?;
+        for (name, expected_dir) in [("file", false), ("folder", true)] {
+            let observed = std::cell::RefCell::new(Vec::new());
+            let checks = std::cell::Cell::new(0);
+            assert!(!publisher.publish_with_live_readback(root.path(), state.path(), "epoch", name, "v1", false,
+                &JointBadgeEvidence::KnownAbsent,
+                |_, _, _, is_dir, icons| {
+                    assert_eq!(is_dir, expected_dir);
+                    let states = fake_readback(icons);
+                    observed.replace(states.clone());
+                    Ok(states)
+                }, |_| {
+                    let n = checks.get() + 1;
+                    checks.set(n);
+                    let mut states = observed.borrow().clone();
+                    if n == 3 {
+                        // Same icon ID, different full resource reference.
+                        states[0].icon_reference = "replacement,-202".into();
+                    }
+                    Ok(states)
+                })?);
+            assert_eq!(checks.get(), 3);
+            assert!(!publisher.publish_with(root.path(), state.path(), "epoch", name, "v1", false,
+                &JointBadgeEvidence::KnownAbsent, |_, _, _, _, _| panic!("retried uncertain write"))?);
+        }
+        drop(publisher);
+        let db = rusqlite::Connection::open_with_flags(state.path().join(EXPLORER_JOINT_QUEUE_DB),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let pending: i64 = db.query_row(
+            "SELECT count(*) FROM explorer_joint_policy_item_v1 WHERE attempt=1 AND ack IS NULL AND receipt IS NULL",
+            [], |r| r.get(0))?;
+        assert_eq!(pending, 2);
         Ok(())
     }
 
