@@ -80,7 +80,19 @@ function Shoot($Folder,$Names,$Stage,$Label,$Mode,$Size){
   $visible+=$name
  }
  $headers=@()
- if($Mode -eq 4){$cond=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::HeaderItem);$headers=@($ae.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)|Where-Object{!$_.Current.IsOffscreen}|ForEach-Object{@{name=$_.Current.Name;width=$_.Current.BoundingRectangle.Width}})}
+ if($Mode -eq 4){
+  $cond=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::HeaderItem)
+  $status=@($ae.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)|Where-Object{!$_.Current.IsOffscreen -and $_.Current.Name -in @('Status','状态')})
+  # Optional semantic UIA resize only, never global pointer or keyboard.
+  if($status.Count -eq 1 -and $status[0].Current.BoundingRectangle.Width -lt 160){
+   $pattern=$null
+   if($status[0].TryGetCurrentPattern([Windows.Automation.TransformPattern]::Pattern,[ref]$pattern) -and $pattern.Current.CanResize){
+    $pattern.Resize(200,$status[0].Current.BoundingRectangle.Height)
+   }
+  }
+  $headers=@($ae.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)|Where-Object{!$_.Current.IsOffscreen}|ForEach-Object{@{name=$_.Current.Name;width=$_.Current.BoundingRectangle.Width}})
+  if(!(@($headers|Where-Object{$_.name -in @('Status','状态') -and $_.width -gt 0}).Count)){throw 'Actual Details Status header is not visible'}
+ }
  $r=New-Object A3Window+RECT;if([A3Window]::DwmGetWindowAttribute($ownedHwnd,9,[ref]$r,16) -ne 0){throw 'Actual Explorer bounds unavailable'}
  $b=[Windows.Forms.Screen]::FromHandle($ownedHwnd).Bounds
  # Maximized Win32 window may extend invisible borders; crop to physical screen.

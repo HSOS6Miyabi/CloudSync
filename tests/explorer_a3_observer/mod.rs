@@ -26,8 +26,12 @@ impl Observer {
         let glyphs:Vec<_>=p.custom_states.iter().map(|s|json!({"id":s.id,"resource":s.icon_reference.rsplit_once(',').and_then(|(_,n)|n.strip_prefix('-')).and_then(|n|n.parse::<u16>().ok())})).collect();
         let flags=cloud::shell_read_sync_flags(&path)?;
         let progress=cloud::shell_read_transfer_progress(&path)?;
+        let online_bytes=if relative=="status-online.bin"{
+            ensure!(cloud::is_placeholder(&path),"online control lost its actual placeholder");
+            let n=cloud::placeholder_on_disk_bytes(&path)?;ensure!(n==Some(0),"online control hydrated during visual capture");n
+        }else{None};
         ensure!(cloud::file_id(&path)?==id&&cloud::file_id(&self.root)?==self.root_id,"visual target physical identity changed");
-        Ok(json!({"relative":relative,"physical":id,"glyphs":glyphs,"flags":flags,"progress":progress}))
+        Ok(json!({"relative":relative,"physical":id,"glyphs":glyphs,"flags":flags,"progress":progress,"online_bytes":online_bytes}))
     }
     pub fn capture(&self,stage:&str,targets:&[&str],active:bool)->Result<()> {
         ensure!(!stage.is_empty()&&stage.bytes().all(|v|matches!(v,b'a'..=b'z'|b'-'))&&targets.len()>0&&targets.len()<=8,"invalid visual stage");
