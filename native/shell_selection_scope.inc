@@ -316,7 +316,7 @@ bool root_witness(HANDLE h,uint64_t id){
     return uint64_t(r->SyncRootFileId.QuadPart)==id&&r->SyncRootIdentityLength==sizeof own&&
        used-offset>=sizeof own&&memcmp(r->SyncRootIdentity,own,sizeof own)==0;
 }
-bool item_witness(HANDLE h,uint64_t root_file,uint64_t id,const uint8_t* expected,uint32_t len,bool excluded){
+bool item_witness(HANDLE h,uint64_t root_file,uint64_t id,const uint8_t* expected,uint32_t len,bool excluded,bool require_resolved=false){
     if(!expected||!len||len>4096)return false;
     std::vector<uint8_t> buffer(8192);DWORD used=0;
     auto hr=CfGetPlaceholderInfo(h,CF_PLACEHOLDER_INFO_STANDARD,buffer.data(),static_cast<DWORD>(buffer.size()),&used);
@@ -325,7 +325,7 @@ bool item_witness(HANDLE h,uint64_t root_file,uint64_t id,const uint8_t* expecte
     auto* i=reinterpret_cast<CF_PLACEHOLDER_STANDARD_INFO*>(buffer.data());
     return uint64_t(i->SyncRootFileId.QuadPart)==root_file&&uint64_t(i->FileId.QuadPart)==id&&
        i->FileIdentityLength==len&&used-offset>=len&&memcmp(i->FileIdentity,expected,len)==0&&
-       (i->PinState==CF_PIN_STATE_EXCLUDED)==excluded;
+       (i->PinState==CF_PIN_STATE_EXCLUDED)==excluded&&(!require_resolved||(i->InSyncState==CF_IN_SYNC_STATE_IN_SYNC&&i->ModifiedDataSize.QuadPart==0));
 }
 }
 extern "C" int32_t cs_shell_selection_scope_qualified(const wchar_t* root){
@@ -440,14 +440,27 @@ extern "C" int32_t cs_shell_joint_schema_qualified(const wchar_t* root){
         return same_owned_registration(info,root)&&joint_schema_definition(info)?S_OK:S_FALSE;
     }catch(...){return winrt::to_hresult();}
 }
-extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar_t* path,uint64_t root_volume,uint64_t root_file,
-    uint64_t volume,uint64_t file,int32_t is_directory,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count){
+static int32_t publish_joint_vector_impl(const wchar_t* root,const wchar_t* path,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,int32_t is_directory,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,
+    const uint8_t* expected=nullptr,uint32_t expected_len=0,int32_t expected_excluded=0,int32_t resolved_prior=0,
+    int32_t(*current)(void*)=nullptr,void* context=nullptr){
     bool attempted=false;
+    const bool checked=current!=nullptr;
+    const auto current_ok=[&]{return !checked||current(context)==1;};
     try{
         if(!root||!path||(is_directory!=0&&is_directory!=1)||count==0||count>6||!prop_ids||!icon_ids)return E_INVALIDARG;
+        if(checked){
+            constexpr char marker[]="CloudSync.Excluded";
+            if(is_directory||!expected||!expected_len||expected_len>4096||
+                (expected_excluded!=0&&expected_excluded!=1)||
+                (expected_len==sizeof marker-1&&memcmp(expected,marker,sizeof marker-1)==0)||
+                prop_ids[0]!=1||icon_ids[0]!=(expected_excluded?231:202)||!current_ok())return E_INVALIDARG;
+        }
+        if(resolved_prior&&(!checked||expected_excluded||(resolved_prior!=1&&resolved_prior!=2)))return E_INVALIDARG;
         ScopeApartment apartment;
         ScopeIcons icons;
         if(!joint_schema_icons(icons))return S_FALSE;
+        if(resolved_prior&&!FindResourceW(icons.image.value,MAKEINTRESOURCEW(237),MAKEINTRESOURCEW(14)))return S_FALSE;
         auto registered=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
         if(!same_owned_registration(registered,root)||!joint_schema_definition(registered))return S_FALSE;
         const auto rp=std::filesystem::path(root),ip=std::filesystem::path(path);
@@ -489,8 +502,13 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
             bool(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=bool(is_directory!=0)||
             !cloud_placeholder_or_plain_dir_tag(tag))return S_FALSE;
         auto verify=[&]{
-            if(!identity(rh.h,root_volume,root_file)||!identity(ih.h,volume,file)||root_volume!=volume||
+            if(!current_ok()||!identity(rh.h,root_volume,root_file)||!identity(ih.h,volume,file)||root_volume!=volume||
                 !root_witness(rh.h,root_file)||!root_witness(ih.h,root_file)||!same_path(final_name(rh.h),root_final))return false;
+            if(checked){
+                BY_HANDLE_FILE_INFORMATION f{};
+                if(!GetFileInformationByHandle(ih.h,&f)||f.nNumberOfLinks!=1||
+                    !item_witness(ih.h,root_file,file,expected,expected_len,expected_excluded!=0,resolved_prior!=0))return false;
+            }
             auto last=root_final;
             for(auto const& parent:ancestors){
                 FILE_ATTRIBUTE_TAG_INFO meta{};
@@ -507,14 +525,22 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
         };
         if(!verify())return S_FALSE;
         auto properties=winrt::single_threaded_vector<StorageProviderItemProperty>();
-        uint8_t prev_id=0;
+        uint8_t prev_id=0;bool resolved_written=false;
         for(uint32_t k=0;k<count;++k){
             if(prop_ids[k]<=prev_id)return E_INVALIDARG;
             prev_id=prop_ids[k];
             StorageProviderItemProperty prop;
-            if(!map_joint_property_entry(prop_ids[k],icon_ids[k],icons.module,prop))return E_INVALIDARG;
+            if(prop_ids[k]==2&&icon_ids[k]==237){
+                if(!resolved_prior)return E_INVALIDARG;
+                prop.Id(2);prop.Value(L"Sync issue resolved / \u540C\u6B65\u95EE\u9898\u5DF2\u89E3\u51B3");
+                prop.IconResource(icons.module+L",-237");resolved_written=true;
+            }else{
+                if(resolved_prior&&prop_ids[k]==2)return E_INVALIDARG;
+                if(!map_joint_property_entry(prop_ids[k],icon_ids[k],icons.module,prop))return E_INVALIDARG;
+            }
             properties.Append(prop);
         }
+        if(resolved_prior&&!resolved_written)return E_INVALIDARG;
         IStorageItem item=is_directory?
             StorageFolder::GetFolderFromPathAsync(shell_path(path)).get().as<IStorageItem>():
             StorageFile::GetFileFromPathAsync(shell_path(path)).get().as<IStorageItem>();
@@ -523,6 +549,10 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
         if(!same_owned_registration(latest,root)||!joint_schema_definition(latest)||!verify())return S_FALSE;
         attempted=true;
         StorageProviderItemProperties::SetAsync(item,properties).get();
+        if(checked){
+            auto after=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
+            if(!same_owned_registration(after,root)||!joint_schema_definition(after))return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
         if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
         winrt::com_ptr<IShellItem2> shellItem;
         if(SUCCEEDED(SHCreateItemFromParsingName(shell_path(path).c_str(),nullptr,__uuidof(IShellItem2),shellItem.put_void()))&&shellItem){
@@ -538,8 +568,23 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
         return S_OK;
     }catch(...){if(attempted)return HRESULT_FROM_WIN32(ERROR_RETRY);return static_cast<int32_t>(winrt::to_hresult());}
 }
-
-
+extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar_t* path,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,int32_t is_directory,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count){
+    return publish_joint_vector_impl(root,path,root_volume,root_file,volume,file,is_directory,prop_ids,icon_ids,count);
+}
+// Ordinary remote-placeholder status publication. Caller owns the verified
+// complete desired vector, exclusive root lifetime, current committed source
+// and durable pre-dispatch receipt. For a resolved diagnostic the caller also
+// proves the actual prior issue and successful same-object recovery; never
+// infer it from a missing entry or the additional native in-sync evidence.
+extern "C" int32_t cs_shell_publish_joint_vector_checked(const wchar_t* root,const wchar_t* path,
+    uint64_t root_volume,uint64_t root_file,uint64_t volume,uint64_t file,const uint8_t* expected,uint32_t expected_len,
+    int32_t expected_excluded,int32_t resolved_prior,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,
+    int32_t(*current)(void*),void* context){
+    if(!current)return E_INVALIDARG;
+    return publish_joint_vector_impl(root,path,root_volume,root_file,volume,file,0,prop_ids,icon_ids,count,
+        expected,expected_len,expected_excluded,resolved_prior,current,context);
+}
 // Native no-timestamp creation, preserving cs_create's existing semantics.
 // The separate attempted flag is authoritative for whether the ordinary
 // create was dispatched; no caller may retry a possibly attempted create.
