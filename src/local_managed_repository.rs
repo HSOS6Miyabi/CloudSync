@@ -913,7 +913,7 @@ impl ManagedNativePreviewWorkerGrant{
    opaque(&self.active_policy_digest)&&opaque(&self.shared_publication_scope)&&self.shared_publication_generation>0&&
    opaque(&self.shared_policy_digest)&&opaque(&self.package_digest),"native preview shared owner grant mismatch");
   let ext=Path::new(&w.current.relative_path).extension().and_then(|e|e.to_str()).map(str::to_ascii_lowercase);
-  ensure!(matches!(ext.as_deref(),Some("pdf"|"mp4"|"docx"|"xlsx"|"pptx")),"native preview shared grant extension mismatch");
+  ensure!(matches!(ext.as_deref(),Some("pdf"|"mp4")),"native preview shared grant extension mismatch");
   crate::preview_pack::native_shared_publication_reference(&self.shared_publication_scope,self.shared_publication_generation,&self.shared_policy_digest,&self.package_digest)
  }
 }
@@ -996,7 +996,7 @@ impl<A:Authority,W:AuthenticatedManagedPreviewWitness> crate::preview_pack::Auth
   let ext=Path::new(path).extension().and_then(|e|e.to_str()).map(str::to_ascii_lowercase);
   match ext.as_deref(){
    Some("png"|"jpg"|"jpeg")=>WorkerAuthority::Ordinary,
-   Some("pdf"|"mp4"|"docx"|"xlsx"|"pptx")=>{
+   Some("pdf"|"mp4")=>{
     let Some(w)=self.witness.current_witness(&self.expected,path) else{return WorkerAuthority::NativeRequired(None)};
     if w.scope!=self.expected||w.repo_id!=self.repo.marker.repo_id||w.catalog_generation!=self.catalog_generation||w.current!=current{
      return WorkerAuthority::NativeRequired(None)
