@@ -145,6 +145,7 @@ try{
  if($proc.ExitCode -ne 0 -or $seen.Count -ne 7){throw "Actual test failed or incomplete: exit=$($proc.ExitCode), stages=$($seen.Count)"}
  foreach($s in $seen.Keys){if(!(Test-Path -LiteralPath (Join-Path $control "$s.native-after.json"))){throw "Missing actual post-capture native proof: $s"}}
  Write-Host "A3 actual capture completed. Human/agent screenshot inspection still required: $control"
+ return $control
 }finally{
  if($window -and $rootPath){try{$folder=Normal $window.Document.Folder.Self.Path;if(($folder -eq $rootPath -or $folder.StartsWith($rootPath+'\',[StringComparison]::OrdinalIgnoreCase)) -and (CurrentWindow $folder)){$window.Quit()}}catch{Write-Warning 'Owned window cleanup not observed'}}
 }
