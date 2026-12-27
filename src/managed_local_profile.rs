@@ -652,10 +652,44 @@ impl<I:crate::preview_pack::AuthorizedPreviewIndex,W:ManagedPreviewPublicationAu
  }
  fn current_native_worker_local_reference(&self,p:&crate::desktop_preview::ProfileBinding,path:&str)->Option<[u8;32]>{self.check(p,path).ok()?;self.grant.native_local_reference}
 }
+// Pin the ordinary local file and its workspace ancestors through the
+// digest copy. render_verified reads through EOF before accepting bytes.
+struct WorkspacePreviewReader(security::PreviewMetadataReadLease);
+impl Read for WorkspacePreviewReader {
+ fn read(&mut self,buf:&mut [u8])->std::io::Result<usize>{
+  let n=self.0.file().read(buf)?;
+  if n==0{self.0.verify().map_err(std::io::Error::other)?;}
+  Ok(n)
+ }
+}
+struct WorkspacePreviewSource<'a>{authority:&'a ProfileAuthority,relative:&'a str}
+impl crate::preview_pack::HydratedSource for WorkspacePreviewSource<'_>{
+ fn open_complete_local(&self,ticket:&crate::preview_pack::PreviewTicket)->Result<Box<dyn Read>>{
+  let request=ticket.request();
+  ensure!(request.path==self.relative&&valid_path(self.relative)&&!reserved_index(self.relative),
+    "managed preview source path mismatch");
+  let a=self.authority;
+  a.work_ok()?;
+  let mut path=a.workspace.clone();path.extend(self.relative.split('/'));
+  // Reject recall/reparse entries before resolving the final file name.
+  let mut lease=security::open_preview_metadata_read(&a.workspace,&path)?;
+  safe_workspace_canonical(a,&path)?;
+  ensure!(lease.file().metadata()?.len()==request.version.size,"managed preview source size changed");
+  lease.verify()?;
+  a.work_ok()?;
+  Ok(Box::new(WorkspacePreviewReader(lease)))
+ }
+}
 impl ManagedSession{
- // No caller-supplied key: authenticated catalog and pack codec originate
- // from the same live session. No startup or request-selected caller exists.
+ // No caller-supplied source or key. Authorization still precedes local I/O.
  pub(crate) fn publish_authorized_preview<W:ManagedPreviewPublicationAuthority>(
+  &self,scope:&crate::local_managed_repository::ManagedPreviewScope,path:&str,owner:&W,
+  renderer:&impl crate::preview_pack::TrustedRenderer,max_source_bytes:u64
+ )->Result<crate::preview_pack::PublishedPreview>{
+  let source=WorkspacePreviewSource{authority:&self.authority,relative:path};
+  self.publish_from_source(scope,path,owner,&source,renderer,max_source_bytes.min(DATA_LIMIT))
+ }
+ fn publish_from_source<W:ManagedPreviewPublicationAuthority>(
   &self,scope:&crate::local_managed_repository::ManagedPreviewScope,path:&str,owner:&W,
   source:&impl crate::preview_pack::HydratedSource,renderer:&impl crate::preview_pack::TrustedRenderer,
   max_source_bytes:u64)->Result<crate::preview_pack::PublishedPreview>{
@@ -688,8 +722,6 @@ impl ManagedSession{
   let ticket=preview_pack::capture(&guarded,&scope.profile,path)?;
   let expected=guarded.grant.expected_pack_generation;
   let stage=stage_dir(&self.state)?;
-  // Caller is the trusted fully-local HydratedSource; no source opener is
-  // installed here. Existing rendering checks exact input digest/size.
   let rendered=preview_pack::render_verified(&guarded,&ticket,source,renderer,max_source_bytes,stage.path())?;
   guarded.check(&scope.profile,path)?;ensure!(repo.latest_pack()?==expected,"pack head changed before publication");
   // Existing append_generation creates immutable, authenticates footer and
@@ -778,7 +810,7 @@ mod managed_preview_publisher_tests{
   validate_locations(&workspace,&repo_path,&state)?;validate_locations(&receiver,&repo_path,&reader_state)?;
   let id=random_id()?;let pubp=PublicProfile{schema:1,mode:"managed_local_v1".into(),
    binding:Binding::new("managed-local",&id,&id).map_err(|_|anyhow::anyhow!("fixture binding"))?,repo_id:id,
-   parameters:PublicParameters::generate(1)?,compression:Compression::Raw,content_crypt:true};
+   parameters:PublicParameters::generate(1)?,compression:Compression::Zstd,content_crypt:true};
   let master="synthetic managed publisher session fixture only";
   let k=keys(&pubp,master)?;let a=profile_authority(workspace.clone(),repo_path.clone(),&pubp,None,true)?;
   let repo=LocalManagedRepository::initialize(&repo_path,pubp.binding.clone(),&pubp.repo_id,&a)?;
@@ -806,20 +838,25 @@ mod managed_preview_publisher_tests{
   let source=OwnSource{path:source_path,relative:relative.into(),opens:Cell::new(0)};
   let grant=ManagedPreviewPublicationGrant{witness:witness.clone(),expected_pack_generation:0,grant_id:"3".repeat(64),active_policy_digest:"4".repeat(64),native_local_reference:None};
   let normal=Renderer{owner:&owner,revoke:false};
-  assert!(session.publish_authorized_preview(&scope,relative,&owner,&source,&normal,1024*1024).is_err());assert_eq!(source.opens.get(),0);
+  assert!(session.publish_from_source(&scope,relative,&owner,&source,&normal,1024*1024).is_err());assert_eq!(source.opens.get(),0);
   let mut stale=grant.clone();stale.expected_pack_generation=1;*owner.grant.borrow_mut()=Some(stale);
-  assert!(session.publish_authorized_preview(&scope,relative,&owner,&source,&normal,1024*1024).is_err());assert_eq!(source.opens.get(),0);
+  assert!(session.publish_from_source(&scope,relative,&owner,&source,&normal,1024*1024).is_err());assert_eq!(source.opens.get(),0);
   *owner.grant.borrow_mut()=Some(grant.clone());let mut wrong=scope.clone();wrong.profile.root_identity="wrong-root".into();
-  assert!(session.publish_authorized_preview(&wrong,relative,&owner,&source,&normal,1024*1024).is_err());assert_eq!(source.opens.get(),0);
+  assert!(session.publish_from_source(&wrong,relative,&owner,&source,&normal,1024*1024).is_err());assert_eq!(source.opens.get(),0);
   let revoke=Renderer{owner:&owner,revoke:true};
-  assert!(session.publish_authorized_preview(&scope,relative,&owner,&source,&revoke,1024*1024).is_err());assert_eq!(source.opens.get(),1);
+  assert!(session.publish_from_source(&scope,relative,&owner,&source,&revoke,1024*1024).is_err());assert_eq!(source.opens.get(),1);
   let repo=LocalManagedRepository::open(&repo_path,pubp.binding.clone(),&pubp.repo_id,&session.authority)?;assert_eq!(repo.latest_pack()?,0);drop(repo);
   *owner.grant.borrow_mut()=Some(grant.clone());
-  let published=session.publish_authorized_preview(&scope,relative,&owner,&source,&normal,1024*1024)?;
-  assert!(published.still_current);assert_eq!(published.manifest.generation,1);assert_eq!(source.opens.get(),2);
+  let mut changed=raw.clone();changed[0]^=1;
+  fs::write(&source.path,&changed)?;
+  let error=session.publish_authorized_preview(&scope,relative,&owner,&normal,1024*1024).err().context("modified input accepted")?;
+  assert!(error.to_string().contains("private source does not match authenticated version"));
+  fs::write(&source.path,&raw)?;
+  let published=session.publish_authorized_preview(&scope,relative,&owner,&normal,1024*1024)?;
+  assert!(published.still_current);assert_eq!(published.manifest.generation,1);assert_eq!(source.opens.get(),1);
   assert_eq!(published.manifest.entries.len(),1);
   assert!(published.manifest.entries.values().all(|e|e.identity.encrypted&&e.identity.domain==Domain::Preview&&e.identity.key_version==Some(1)));
-  assert!(session.publish_authorized_preview(&scope,relative,&owner,&source,&normal,1024*1024).is_err());assert_eq!(source.opens.get(),2);
+  assert!(session.publish_from_source(&scope,relative,&owner,&source,&normal,1024*1024).is_err());assert_eq!(source.opens.get(),1);
   let reader=ManagedSession::open_owned_master(&reader_state,Zeroizing::new(master.into()))?;
   let mut w=witness;w.scope.profile=ProfileBinding{profile:"receiver-synthetic".into(),root_identity:remote_profile.workspace_id};
   w.scope.owner_session="5".repeat(64);w.scope.owner_epoch="6".repeat(64);w.current.profile=w.scope.profile.clone();
@@ -832,7 +869,11 @@ mod managed_preview_publisher_tests{
   assert_eq!(got.source,crate::desktop_preview::Source::Cloud);assert_eq!((got.width,got.height),(64,48));
   assert_eq!(original,0);assert!(ranges>0);assert!(!receiver.join("Projects").exists());
   let pixels=image::load_from_memory(&got.bytes)?.to_rgb8();assert!(pixels.pixels().all(|p|p.0==[81,43,121]));
-  println!("managed_publication_fixture generation=1 encrypted=1 local_opens=2 cold_original_reads={original} cold_range_reads={ranges} negatives=5 local_surrogate=1");
+  // Explicit content recovery happens only after measuring the cold preview.
+  let restored=reader.execute(Action::Get{path:relative.into()})?;
+  assert_eq!(number(&restored,"size")?,raw.len() as u64);
+  assert_eq!(fs::read(receiver.join("Projects").join("Docs").join("fixture.png"))?,raw);
+  println!("managed_publication_fixture generation=1 encrypted=1 fixture_opens=1 cold_original_reads={original} cold_range_reads={ranges} negatives=6 local_surrogate=1 zstd_requested=1 content_roundtrip=1");
   Ok(())
  }
 }
