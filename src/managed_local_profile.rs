@@ -627,9 +627,18 @@ pub(crate) struct ManagedPreviewPublicationGrant{
 pub(crate) trait ManagedPreviewPublicationAuthority:crate::local_managed_repository::AuthenticatedManagedPreviewWitness{
  fn current_publication_grant(&self,_w:&crate::local_managed_repository::ManagedPreviewWitness)->Option<ManagedPreviewPublicationGrant>{None}
 }
-struct SessionPublicationIndex<'a,I,W>{session:&'a ManagedSession,inner:&'a I,owner:&'a W,grant:ManagedPreviewPublicationGrant,native_grant:Option<crate::local_managed_repository::ManagedNativePreviewWorkerGrant>}
+struct SessionPublicationIndex<'a,I,W>{
+ #[cfg(feature="resident-preview-worker")]renderer:&'a dyn crate::preview_pack::TrustedRenderer,
+ session:&'a ManagedSession,inner:&'a I,owner:&'a W,grant:ManagedPreviewPublicationGrant,native_grant:Option<crate::local_managed_repository::ManagedNativePreviewWorkerGrant>}
 impl<I:crate::preview_pack::AuthorizedPreviewIndex,W:ManagedPreviewPublicationAuthority> SessionPublicationIndex<'_,I,W>{
  fn check(&self,p:&crate::desktop_preview::ProfileBinding,path:&str)->Result<()>{
+  #[cfg(feature="resident-preview-worker")]
+  if let Some(n)=&self.native_grant{
+   let live=self.renderer.native_worker_publication_reference().context("native worker retired during publication")?;
+   ensure!(Some(live.local)==self.grant.native_local_reference&&
+    live.shared==crate::preview_pack::native_shared_publication_reference(&n.shared_publication_scope,n.shared_publication_generation,&n.shared_policy_digest,&n.package_digest)?,
+    "native worker publication references changed");
+  }
   let w=&self.grant.witness;
   ensure!(p==&w.scope.profile&&path==w.current.relative_path&&
    self.owner.current_witness(&w.scope,path).as_ref()==Some(w)&&
@@ -680,19 +689,50 @@ impl crate::preview_pack::HydratedSource for WorkspacePreviewSource<'_>{
   Ok(Box::new(WorkspacePreviewReader(lease)))
  }
 }
+struct ManagedImageRenderer;
+impl crate::preview_pack::TrustedRenderer for ManagedImageRenderer{
+ fn render_private(&self,input:&Path,max_edge:u32)->Result<crate::preview_pack::RenderedBytes>{
+  let format=image::ImageFormat::from_path(input)?;
+  ensure!(matches!(format,image::ImageFormat::Png|image::ImageFormat::Jpeg),"unsupported managed image");
+  let mut limits=image::Limits::default();
+  limits.max_image_width=Some(8192);limits.max_image_height=Some(8192);limits.max_alloc=Some(64*1024*1024);
+  let mut reader=image::ImageReader::with_format(std::io::BufReader::new(fs::File::open(input)?),format);
+  reader.limits(limits);
+  let image=reader.decode()?;
+  let scaled=if image.width().max(image.height())>max_edge{image.thumbnail(max_edge,max_edge)}else{image};
+  let mut out=std::io::Cursor::new(Vec::new());
+  scaled.write_to(&mut out,image::ImageFormat::Png)?;
+  Ok(crate::preview_pack::RenderedBytes{bytes:out.into_inner(),mime:"image/png".into()})
+ }
+}
 impl ManagedSession{
- // No caller-supplied source or key. Authorization still precedes local I/O.
+ // Fixed renderers only. No request-selected source, executable, handler or key.
  pub(crate) fn publish_authorized_preview<W:ManagedPreviewPublicationAuthority>(
-  &self,scope:&crate::local_managed_repository::ManagedPreviewScope,path:&str,owner:&W,
-  renderer:&impl crate::preview_pack::TrustedRenderer,max_source_bytes:u64
+  &self,scope:&crate::local_managed_repository::ManagedPreviewScope,path:&str,owner:&W,max_source_bytes:u64
  )->Result<crate::preview_pack::PublishedPreview>{
   let source=WorkspacePreviewSource{authority:&self.authority,relative:path};
-  self.publish_from_source(scope,path,owner,&source,renderer,max_source_bytes.min(DATA_LIMIT))
+  self.publish_from_source(scope,path,owner,&source,|native|{
+   ensure!(!native,"native worker required");
+   Ok((ManagedImageRenderer,max_source_bytes.min(PREVIEW_METADATA_LOCAL_READ_LIMIT)))
+  })
  }
- fn publish_from_source<W:ManagedPreviewPublicationAuthority>(
+ #[cfg(feature="resident-preview-worker")]
+ pub(crate) fn publish_authorized_native_preview<W:ManagedPreviewPublicationAuthority>(
   &self,scope:&crate::local_managed_repository::ManagedPreviewScope,path:&str,owner:&W,
-  source:&impl crate::preview_pack::HydratedSource,renderer:&impl crate::preview_pack::TrustedRenderer,
-  max_source_bytes:u64)->Result<crate::preview_pack::PublishedPreview>{
+  installation:&impl crate::preview_pack::TrustedNativeWorkerProvision,max_source_bytes:u64
+ )->Result<crate::preview_pack::PublishedPreview>{
+  let source=WorkspacePreviewSource{authority:&self.authority,relative:path};
+  self.publish_from_source(scope,path,owner,&source,|native|{
+   ensure!(native,"native worker not authorized for this item");
+   let renderer=crate::preview_pack::NativeRenderer::from_owner(installation)?;
+   let limit=max_source_bytes.min(DATA_LIMIT).min(renderer.source_limit());
+   Ok((renderer,limit))
+  })
+ }
+ fn publish_from_source<W:ManagedPreviewPublicationAuthority,R:crate::preview_pack::TrustedRenderer>(
+  &self,scope:&crate::local_managed_repository::ManagedPreviewScope,path:&str,owner:&W,
+  source:&impl crate::preview_pack::HydratedSource,prepare:impl FnOnce(bool)->Result<(R,u64)>
+ )->Result<crate::preview_pack::PublishedPreview>{
   use crate::preview_pack::{self,AuthorizedPreviewIndex,PreviewWorkerAuthority as A};
   use crate::immutable_pack::{RecordCodec,Domain};
   let facts=self.current_preview_session_facts()?;
@@ -718,11 +758,15 @@ impl ManagedSession{
    }
    _=>anyhow::bail!("managed worker authorization unavailable"),
   };
-  let guarded=SessionPublicationIndex{session:self,inner:&idx,owner,grant,native_grant};guarded.check(&scope.profile,path)?;
+  let (renderer,max_source_bytes)=prepare(native_grant.is_some())?;
+  ensure!(w.current.source.size<=max_source_bytes,"managed preview exceeds source budget");
+  let guarded=SessionPublicationIndex{
+   #[cfg(feature="resident-preview-worker")]renderer:&renderer,
+   session:self,inner:&idx,owner,grant,native_grant};guarded.check(&scope.profile,path)?;
   let ticket=preview_pack::capture(&guarded,&scope.profile,path)?;
   let expected=guarded.grant.expected_pack_generation;
   let stage=stage_dir(&self.state)?;
-  let rendered=preview_pack::render_verified(&guarded,&ticket,source,renderer,max_source_bytes,stage.path())?;
+  let rendered=preview_pack::render_verified(&guarded,&ticket,source,&renderer,max_source_bytes,stage.path())?;
   guarded.check(&scope.profile,path)?;ensure!(repo.latest_pack()?==expected,"pack head changed before publication");
   // Existing append_generation creates immutable, authenticates footer and
   // record readback, then CAS publishes the next manifest.
@@ -749,6 +793,7 @@ mod managed_preview_publisher_tests{
    ensure!(t.request().path==self.relative,"fixture source mismatch");self.opens.set(self.opens.get()+1);Ok(Box::new(security::open_regular_read(&self.path)?))
   }
  }
+ #[derive(Clone,Copy)]
  struct Renderer<'a>{owner:&'a Owner,revoke:bool}
  impl TrustedRenderer for Renderer<'_>{
   fn render_private(&self,input:&Path,max_edge:u32)->Result<RenderedBytes>{
@@ -838,25 +883,35 @@ mod managed_preview_publisher_tests{
   let source=OwnSource{path:source_path,relative:relative.into(),opens:Cell::new(0)};
   let grant=ManagedPreviewPublicationGrant{witness:witness.clone(),expected_pack_generation:0,grant_id:"3".repeat(64),active_policy_digest:"4".repeat(64),native_local_reference:None};
   let normal=Renderer{owner:&owner,revoke:false};
-  assert!(session.publish_from_source(&scope,relative,&owner,&source,&normal,1024*1024).is_err());assert_eq!(source.opens.get(),0);
+  assert!(session.publish_from_source(&scope,relative,&owner,&source,|_|Ok((normal,1024*1024))).is_err());assert_eq!(source.opens.get(),0);
   let mut stale=grant.clone();stale.expected_pack_generation=1;*owner.grant.borrow_mut()=Some(stale);
-  assert!(session.publish_from_source(&scope,relative,&owner,&source,&normal,1024*1024).is_err());assert_eq!(source.opens.get(),0);
+  assert!(session.publish_from_source(&scope,relative,&owner,&source,|_|Ok((normal,1024*1024))).is_err());assert_eq!(source.opens.get(),0);
   *owner.grant.borrow_mut()=Some(grant.clone());let mut wrong=scope.clone();wrong.profile.root_identity="wrong-root".into();
-  assert!(session.publish_from_source(&wrong,relative,&owner,&source,&normal,1024*1024).is_err());assert_eq!(source.opens.get(),0);
+  assert!(session.publish_from_source(&wrong,relative,&owner,&source,|_|Ok((normal,1024*1024))).is_err());assert_eq!(source.opens.get(),0);
+  #[cfg(feature="resident-preview-worker")]
+  {
+   struct NoWorker;
+   impl crate::preview_pack::TrustedNativeWorkerProvision for NoWorker{}
+   let err=session.publish_authorized_native_preview(&scope,relative,&owner,&NoWorker,1024*1024)
+    .err().context("image routed to native worker")?;
+   assert!(err.to_string().contains("native worker not authorized for this item"));
+  }
+  assert!(session.publish_authorized_preview(&scope,relative,&owner,raw.len() as u64-1)
+   .err().context("over-budget image accepted")?.to_string().contains("managed preview exceeds source budget"));
   let revoke=Renderer{owner:&owner,revoke:true};
-  assert!(session.publish_from_source(&scope,relative,&owner,&source,&revoke,1024*1024).is_err());assert_eq!(source.opens.get(),1);
+  assert!(session.publish_from_source(&scope,relative,&owner,&source,|_|Ok((revoke,1024*1024))).is_err());assert_eq!(source.opens.get(),1);
   let repo=LocalManagedRepository::open(&repo_path,pubp.binding.clone(),&pubp.repo_id,&session.authority)?;assert_eq!(repo.latest_pack()?,0);drop(repo);
   *owner.grant.borrow_mut()=Some(grant.clone());
   let mut changed=raw.clone();changed[0]^=1;
   fs::write(&source.path,&changed)?;
-  let error=session.publish_authorized_preview(&scope,relative,&owner,&normal,1024*1024).err().context("modified input accepted")?;
+  let error=session.publish_authorized_preview(&scope,relative,&owner,1024*1024).err().context("modified input accepted")?;
   assert!(error.to_string().contains("private source does not match authenticated version"));
   fs::write(&source.path,&raw)?;
-  let published=session.publish_authorized_preview(&scope,relative,&owner,&normal,1024*1024)?;
+  let published=session.publish_authorized_preview(&scope,relative,&owner,1024*1024)?;
   assert!(published.still_current);assert_eq!(published.manifest.generation,1);assert_eq!(source.opens.get(),1);
   assert_eq!(published.manifest.entries.len(),1);
   assert!(published.manifest.entries.values().all(|e|e.identity.encrypted&&e.identity.domain==Domain::Preview&&e.identity.key_version==Some(1)));
-  assert!(session.publish_from_source(&scope,relative,&owner,&source,&normal,1024*1024).is_err());assert_eq!(source.opens.get(),1);
+  assert!(session.publish_from_source(&scope,relative,&owner,&source,|_|Ok((normal,1024*1024))).is_err());assert_eq!(source.opens.get(),1);
   let reader=ManagedSession::open_owned_master(&reader_state,Zeroizing::new(master.into()))?;
   let mut w=witness;w.scope.profile=ProfileBinding{profile:"receiver-synthetic".into(),root_identity:remote_profile.workspace_id};
   w.scope.owner_session="5".repeat(64);w.scope.owner_epoch="6".repeat(64);w.current.profile=w.scope.profile.clone();
@@ -873,7 +928,7 @@ mod managed_preview_publisher_tests{
   let restored=reader.execute(Action::Get{path:relative.into()})?;
   assert_eq!(number(&restored,"size")?,raw.len() as u64);
   assert_eq!(fs::read(receiver.join("Projects").join("Docs").join("fixture.png"))?,raw);
-  println!("managed_publication_fixture generation=1 encrypted=1 fixture_opens=1 cold_original_reads={original} cold_range_reads={ranges} negatives=6 local_surrogate=1 zstd_requested=1 content_roundtrip=1");
+  println!("managed_publication_fixture generation=1 encrypted=1 fixture_opens=1 cold_original_reads={original} cold_range_reads={ranges} source_limit_rejected=1 local_surrogate=1 zstd_requested=1 content_roundtrip=1");
   Ok(())
  }
 }

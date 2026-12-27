@@ -230,6 +230,7 @@ fn installed_digest(file:&File,expected:&HandleIdentity)->Result<[u8;32]>{
  Ok(hash.finalize().into())
 }
 impl<'a> NativeRenderer<'a>{
+ pub(crate) fn source_limit(&self)->u64{self.max_source_bytes}
  pub(crate) fn from_owner(owner:&'a impl TrustedNativeWorkerProvision)->Result<Self>{
   let reference=owner.current_native_worker_reference().context("approved current native worker package reference unavailable")?;
   ensure!(reference.valid(),"invalid native worker package reference");
