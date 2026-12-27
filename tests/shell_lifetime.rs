@@ -814,9 +814,19 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
 
                 let mut out_gen = [0u8; 16];
                 let gen_hr = unsafe { cs_shell_joint_generation(rw.as_ptr(), out_gen.as_mut_ptr()) };
-                assert_eq!(gen_hr, 1, "{case_name}: cs_shell_joint_generation must return S_FALSE");
-                assert_eq!(out_gen, [0u8; 16]);
-                assert!(!cloud::shell_joint_schema_qualified(&root).unwrap(), "{case_name}: must not qualify");
+                // Windows can project the replacement CFAPI identity back
+                // through both WinRT queries. Only the new generation may
+                // qualify. The original publisher must still fail below.
+                if case_name == "split-winrt-cfapi-generation" && gen_hr == 0 {
+                    assert_eq!(out_gen, guid_bytes(&alt_gen));
+                    assert_ne!(out_gen, attempt_gen);
+                    assert!(cloud::shell_joint_schema_qualified(&root).unwrap());
+                    println!("A2_REPROJECTED updated CFAPI generation visible through both WinRT queries");
+                } else {
+                    assert_eq!(gen_hr, 1, "{case_name}: cs_shell_joint_generation must return S_FALSE");
+                    assert_eq!(out_gen, [0u8; 16]);
+                    assert!(!cloud::shell_joint_schema_qualified(&root).unwrap(), "{case_name}: must not qualify");
+                }
 
                 let (rv, rf) = parse_phys(&root);
                 let (dv, df) = parse_phys(&root.join("vault"));
@@ -905,6 +915,8 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
             )
             .unwrap();
 
+            let _cleanup_a = RootCleanupGuard(root_a.clone());
+            let _cleanup_b = RootCleanupGuard(root_b.clone());
             let prov_a1 = cloud::Provider::start_with_options(&root_a, endpoint.clone(), token.into(), false, true).unwrap();
             let prov_b = cloud::Provider::start_with_options(&root_b, endpoint.clone(), token.into(), false, true).unwrap();
             let mut gen_a1 = [0u8; 16];
@@ -928,7 +940,9 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
             assert_eq!(raw_publish(&root_b, &root_b.join("vault/other.bin"), &gen_b, (rv_a, rf_a), (iv_b, f_b), false, &[(1, 202)]), 1);
             assert!(cloud::shell_read_item_properties(&root_b.join("vault/other.bin")).unwrap().custom_states.is_empty());
             // Different Root 3: unregistered directory
-            assert_eq!(raw_publish(&unreg_root, &unreg_root.join("plain.bin"), &gen_a1, (rv_u, rf_u), (iv_u, f_u), false, &[(1, 202)]), 1);
+            let rejected = raw_publish(&unreg_root, &unreg_root.join("plain.bin"), &gen_a1, (rv_u, rf_u), (iv_u, f_u), false, &[(1, 202)]);
+            // WinRT can reject a missing registration before qualification.
+            assert!(matches!(rejected as u32, 1 | 0x80070490), "unexpected result {rejected:#x}");
             assert!(cloud::shell_read_item_properties(&unreg_root.join("plain.bin")).unwrap().custom_states.is_empty());
             println!("A2_NEGATIVE_PASS case=different-root-and-unregistered");
 

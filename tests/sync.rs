@@ -1572,16 +1572,24 @@ fn ordinary_native_f1_watch_409_error_then_recovery_clears_interrupted_and_conve
     // Pass 3: warm no-op sync.request -> expect zero chunk/commit calls and clean SYNC OK.
     let commits_before_warm=commits.load(Ordering::SeqCst);
     fs::write(cli_state.join("sync.request"),b"2\n").unwrap();
-    let mut saw_pass3_anchor=false;
+    // The client opens an advisory stream only when there is work.
+    // The summary counts the entire workspace, not just transferred files.
+    let mut warm_summary=false;
     let warm_deadline=Instant::now()+Duration::from_secs(15);
     loop{
         let rem=warm_deadline.saturating_duration_since(Instant::now());
         let line=line_rx.recv_timeout(rem).expect("timed out waiting for Pass 3 warm SYNC OK");
-        if line==format!("ADVISORY V2 PASS {gen_hex} 3"){saw_pass3_anchor=true;continue;}
+        if let Some(raw)=line.strip_prefix("SYNC SUMMARY "){
+            let summary:serde_json::Value=serde_json::from_str(raw).unwrap();
+            assert_eq!(summary["files"],1);
+            assert_eq!(summary["bytes"],payload.len() as u64);
+            warm_summary=true;
+        }
+        assert!(!line.starts_with("ADVISORY V2 PASS "),"unexpected warm transfer: {line}");
         assert!(!line.starts_with("SYNC ERROR"),"warm pass unexpectedly emitted SYNC ERROR: {line}");
         if line=="SYNC OK"{break;}
     }
-    assert!(saw_pass3_anchor,"expected ADVISORY V2 PASS 3 anchor on warm pass");
+    assert!(warm_summary,"expected unchanged workspace SYNC SUMMARY before warm SYNC OK");
     assert_eq!(put_chunks.load(Ordering::SeqCst),expected_chunks,"warm pass must make zero chunk uploads");
     assert_eq!(commits.load(Ordering::SeqCst),commits_before_warm,"warm pass must make zero commit requests");
 
