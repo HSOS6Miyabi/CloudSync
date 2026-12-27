@@ -119,22 +119,99 @@ fn split_hex_identity(id: &str) -> Option<(u64, u64)> {
     Some((u64::from_str_radix(v, 16).ok()?, u64::from_str_radix(f, 16).ok()?))
 }
 
-struct ScopedJointOwner {
+// The marker is created once, only for a new private queue. Its exclusive
+// Windows handle is retained until SQLite closes. Neither an orphaned DB
+// nor an orphaned marker is eligible for silent reconstruction.
+struct QueueGrant {
+    marker: File,
+    root: PathBuf,
+    root_id: String,
+    state_id: String,
+    expected: Option<[u8; 32]>,
+}
+
+fn ordinary_id(file: &File) -> Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    ensure!(info.nNumberOfLinks == 1 &&
+        info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) == 0,
+        "joint queue requires an unaliased ordinary file");
+    let id = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    Ok(format!("{:x}:{id:x}", info.dwVolumeSerialNumber))
+}
+
+impl QueueGrant {
+    fn acquire(root: &Path, db: &Path) -> Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::io::Read;
+        let state = db.parent().context("joint state folder")?;
+        let root_id = super::file_id(root)?;
+        let state_id = super::file_id(state)?;
+        let existing = match fs::symlink_metadata(db) {
+            Ok(m) => { ensure!(m.is_file(), "joint queue not regular"); true }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut side = db.as_os_str().to_owned();
+            side.push(suffix);
+            match fs::symlink_metadata(PathBuf::from(side)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => anyhow::bail!("joint DB sidecar retained"),
+            }
+        }
+        let mut marker = fs::OpenOptions::new().read(true).write(true)
+            .create_new(!existing).share_mode(0)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(db.with_extension("owner-v1"))?;
+        ordinary_id(&marker)?;
+        let expected = if existing {
+            ensure!(marker.metadata()?.len() == 32, "incomplete joint queue marker");
+            let mut bytes = [0; 32];
+            marker.read_exact(&mut bytes)?;
+            Some(bytes)
+        } else { None };
+        Ok(Self { marker, root: root.to_owned(), root_id, state_id, expected })
+    }
+    fn binding(&self, db: &Path, held: &File) -> Result<[u8; 32]> {
+        let id = ordinary_id(held)?;
+        ensure!(super::file_id(db)? == id && super::file_id(&self.root)? == self.root_id
+            && super::file_id(db.parent().context("joint state folder")?)? == self.state_id,
+            "joint queue file or workspace changed");
+        Ok(nonzero_hash("joint-queue-v1", &[self.root_id.as_bytes(), self.state_id.as_bytes(),
+            id.as_bytes(), ordinary_id(&self.marker)?.as_bytes()]))
+    }
+}
+
+struct ScopedJointOwner<'a> {
+    grant: &'a QueueGrant,
     lease: [u8; 32],
     db_path: PathBuf,
     item: Option<JointItem>,
     policy: Option<VerifiedPolicyGlyphState>,
 }
 
-impl JointOwner for ScopedJointOwner {
+impl JointOwner for ScopedJointOwner<'_> {
     fn lease_id(&self) -> Option<[u8; 32]> {
         Some(self.lease)
     }
     fn may_create_database(&self, path: &Path) -> bool {
-        path == self.db_path
+        path == self.db_path && self.grant.expected.is_none()
     }
     fn owns_database(&self, path: &Path, held: &File) -> bool {
-        path == self.db_path && held.metadata().is_ok_and(|m| m.is_file())
+        path == self.db_path && self.grant.binding(path, held)
+            .is_ok_and(|actual| self.grant.expected.is_none_or(|expected| expected == actual))
+    }
+    fn may_reopen_database(&self, path: &Path, held: &File) -> bool {
+        self.grant.expected.is_some() && self.owns_database(path, held)
     }
     fn current(&self) -> Option<JointItem> {
         self.item
@@ -163,12 +240,14 @@ impl JointPublicationProof for NativeReadbackProof {
 struct TrackedItemMeta {
     scope_epoch: u64,
     last_excluded: bool,
+    witness: Option<[u8; 32]>,
     catalog_generation: u64,
     last_source_digest: [u8; 32],
 }
 
 pub struct JointWorkspacePublisher {
     queue: JointQueue,
+    grant: QueueGrant,
     db_path: PathBuf,
     lease: [u8; 32],
     owner_scope: [u8; 32],
@@ -183,11 +262,13 @@ impl JointWorkspacePublisher {
         if !super::shell_joint_schema_qualified(root).unwrap_or(false) {
             return Ok(None);
         }
-        let db_path = state_dir.canonicalize().unwrap_or_else(|_| state_dir.to_path_buf()).join(EXPLORER_JOINT_QUEUE_DB);
-        if db_path.exists() {
-            return Ok(None);
-        }
-        let root_id = super::file_id(root)?;
+        Self::open_owned_queue(root, state_dir).map(Some)
+    }
+
+    fn open_owned_queue(root: &Path, state_dir: &Path) -> Result<Self> {
+        let db_path = state_dir.canonicalize()?.join(EXPLORER_JOINT_QUEUE_DB);
+        let mut grant = QueueGrant::acquire(root, &db_path)?;
+        let root_id = &grant.root_id;
         let pid = std::process::id().to_le_bytes();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -197,19 +278,31 @@ impl JointWorkspacePublisher {
         let lease = nonzero_hash("joint-lease", &[root_id.as_bytes(), &pid, &now]);
         let owner_scope = nonzero_hash("joint-owner-scope", &[root_id.as_bytes()]);
         let bootstrap = ScopedJointOwner {
+            grant: &grant,
             lease,
             db_path: db_path.clone(),
             item: None,
             policy: None,
         };
-        let queue = JointQueue::initialize_fresh(&db_path, &bootstrap)?;
-        Ok(Some(Self {
+        let queue = if grant.expected.is_some() {
+            JointQueue::reopen_existing(&db_path, &bootstrap)?
+        } else {
+            use std::io::Write;
+            let queue = JointQueue::initialize_fresh(&db_path, &bootstrap)?;
+            let binding = grant.binding(&db_path, queue.database_file())?;
+            grant.marker.write_all(&binding)?;
+            grant.marker.sync_all()?;
+            grant.expected = Some(binding);
+            queue
+        };
+        Ok(Self {
+            grant,
             queue,
             db_path,
             lease,
             owner_scope,
             tracked: HashMap::new(),
-        }))
+        })
     }
 
     pub fn publish_item(
@@ -222,6 +315,12 @@ impl JointWorkspacePublisher {
         excluded: bool,
         badge_evidence: &JointBadgeEvidence,
     ) -> Result<bool> {
+        if super::file_id(root)? != self.grant.root_id
+            || super::file_id(state_dir)? != self.grant.state_id
+            || state_dir.canonicalize()?.join(EXPLORER_JOINT_QUEUE_DB) != self.db_path
+        {
+            return Ok(false);
+        }
         let Some(cfg) = load_verified_explorer_processor_policy(state_dir)? else {
             return Ok(false);
         };
@@ -249,18 +348,35 @@ impl JointWorkspacePublisher {
         let source_digest = nonzero_hash("source-tag", &[source_identity_tag.as_bytes()]);
 
         let track_key = (item_vol, item_fid, rel_path.to_string());
-        let is_first = !self.tracked.contains_key(&track_key);
-        let entry = self.tracked.entry(track_key).or_insert(TrackedItemMeta {
-            scope_epoch: 1,
-            last_excluded: excluded,
-            catalog_generation: 1,
-            last_source_digest: source_digest,
-        });
-        if !is_first && entry.last_excluded != excluded {
+        if !self.tracked.contains_key(&track_key) {
+            let owner = ScopedJointOwner {
+                grant: &self.grant, lease: self.lease, db_path: self.db_path.clone(),
+                item: None, policy: None,
+            };
+            let previous = self.queue.prior(&owner, ItemKey {
+                root: root_digest, item: item_digest, physical: phys_digest,
+            })?;
+            let meta = match previous {
+                Some(v) => TrackedItemMeta {
+                    scope_epoch: v.item.scope_epoch, last_excluded: v.item.excluded,
+                    catalog_generation: v.policy.catalog_generation,
+                    last_source_digest: v.policy.source_digest,
+                    witness: v.item.fresh_never_attempted,
+                },
+                None => TrackedItemMeta {
+                    scope_epoch: 1, last_excluded: excluded, catalog_generation: 1,
+                    last_source_digest: source_digest,
+                    witness: Some(nonzero_hash("fresh-witness", &[&self.lease, &item_digest])),
+                },
+            };
+            self.tracked.insert(track_key.clone(), meta);
+        }
+        let entry = self.tracked.get_mut(&track_key).context("joint tracking entry")?;
+        if entry.last_excluded != excluded {
             entry.scope_epoch = entry.scope_epoch.saturating_add(1);
             entry.last_excluded = excluded;
         }
-        if !is_first && entry.last_source_digest != source_digest {
+        if entry.last_source_digest != source_digest {
             entry.catalog_generation = entry.catalog_generation.saturating_add(1);
             entry.last_source_digest = source_digest;
         }
@@ -278,7 +394,7 @@ impl JointWorkspacePublisher {
                 PositiveBadge::KnownAbsent { proof: nonzero_hash("absent-proof", &[rel_path.as_bytes(), &phys_digest]) }
             }
         };
-        let fresh_witness = Some(nonzero_hash("fresh-witness", &[&self.lease, &item_digest]));
+        let fresh_witness = entry.witness;
         let joint_item = JointItem {
             key: ItemKey {
                 root: root_digest,
@@ -327,6 +443,7 @@ impl JointWorkspacePublisher {
             });
 
         let owner = ScopedJointOwner {
+            grant: &self.grant,
             lease: self.lease,
             db_path: self.db_path.clone(),
             item: Some(joint_item),
@@ -382,5 +499,74 @@ impl JointWorkspacePublisher {
         };
         let acked = joint::acknowledge(&mut self.queue, &owner, policy_state, job, receipt, &proof)?;
         Ok(acked)
+    }
+}
+#[cfg(test)]
+mod joint_queue_workspace_tests {
+    use super::*;
+
+    #[test]
+    fn restart_requires_exclusive_marker_and_same_root_and_file() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let db = state.path().join(EXPLORER_JOINT_QUEUE_DB);
+        let open = || JointWorkspacePublisher::open_owned_queue(root.path(), state.path());
+        let first = open()?;
+        assert!(open().is_err());
+        let original = first.lease;
+        drop(first);
+        let content = fs::read(&db)?;
+        assert!(JointWorkspacePublisher::open_owned_queue(other.path(), state.path()).is_err());
+        let second = open()?;
+        assert_ne!(original, second.lease);
+        drop(second);
+        assert_eq!(fs::read(&db)?, content);
+        fs::rename(&db, db.with_extension("retained"))?;
+        assert!(open().is_err());
+        assert!(!db.exists());
+        fs::write(&db, &content)?;
+        assert!(open().is_err());
+        assert_eq!(fs::read(&db)?, content);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_queue_and_sqlite_sidecars_are_never_adopted() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        let db = state.path().join(EXPLORER_JOINT_QUEUE_DB);
+        let open = || JointWorkspacePublisher::open_owned_queue(root.path(), state.path());
+        for suffix in ["-journal", "-shm", "-wal"] {
+            let side = state.path().join(format!("{EXPLORER_JOINT_QUEUE_DB}{suffix}"));
+            fs::write(&side, b"keep")?;
+            assert!(open().is_err());
+            assert!(!db.exists());
+            assert_eq!(fs::read(&side)?, b"keep");
+            fs::remove_file(side)?;
+        }
+        fs::write(&db, b"foreign")?;
+        assert!(open().is_err());
+        assert!(!db.with_extension("owner-v1").exists());
+        assert_eq!(fs::read(db)?, b"foreign");
+        Ok(())
+    }
+
+    #[test]
+    fn alias_or_damaged_marker_cannot_authorize_reopen() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let db = state.path().join(EXPLORER_JOINT_QUEUE_DB);
+        let open = || JointWorkspacePublisher::open_owned_queue(root.path(), state.path());
+        drop(open()?);
+        let bytes = fs::read(&db)?;
+        let alias = state.path().join("alias");
+        fs::hard_link(&db, &alias)?;
+        assert!(open().is_err());
+        fs::remove_file(alias)?;
+        fs::write(db.with_extension("owner-v1"), [0; 32])?;
+        assert!(open().is_err());
+        assert_eq!(fs::read(db)?, bytes);
+        Ok(())
     }
 }

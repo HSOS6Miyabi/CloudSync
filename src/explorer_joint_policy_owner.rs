@@ -1,10 +1,10 @@
-//! Fresh-only, single joint policy+ID1/ID2 publication queue contract.
-//! No registration, legacy migration, WinRT/SetAsync or production caller.
+//! Single joint policy+ID1/ID2 queue with explicit, owner-qualified reopen.
+//! Registration and WinRT/SetAsync stay in the publisher. No legacy migration.
 //! A native owner must prove an exact physical item, typed ID2 cause or verified absence, real
 //! authenticated per-path policy and durable never-published/receipt witness.
 use anyhow::{ensure,Result};
 use rusqlite::{Connection,OpenFlags,OptionalExtension,TransactionBehavior,params};
-use std::{fs::{File,OpenOptions},path::{Path,PathBuf}};
+use std::{fs::{File,OpenOptions},io::Read,path::{Path,PathBuf}};
 use serde::{Serialize,Deserialize};
 use crate::explorer_processor_policy_vector::VerifiedPolicyGlyphState;
 type Digest=[u8;32];
@@ -62,6 +62,11 @@ pub(crate) trait JointOwner{
  // identity locked until the borrow ends. Default deny; no legacy adapter.
  fn lease_id(&self)->Option<Digest>{None}
  fn may_create_database(&self,_path:&Path)->bool{false}
+ // Separate authority for a known existing journal. Must prove this exact
+ // durable file is the root's prior queue, under an exclusive owner lease
+ // which also fences the ordinary parent and all SQLite sidecar names.
+ // A path match or permission to create a new queue is not this proof.
+ fn may_reopen_database(&self,_path:&Path,_held:&File)->bool{false}
  fn owns_database(&self,_path:&Path,_held:&File)->bool{false}
  fn current(&self)->Option<JointItem>{None}
  // Re-run the authenticated repository reader under the current grant; no cached snapshot is authority.
@@ -114,10 +119,11 @@ const SCHEMA:&str="CREATE TABLE explorer_joint_policy_item_v1(
  desired BLOB NOT NULL,ack BLOB,attempt INTEGER NOT NULL CHECK(attempt IN (0,1)),
  receipt BLOB CHECK(receipt IS NULL OR length(receipt)=32),
  PRIMARY KEY(root,item)) WITHOUT ROWID;";
-/// No caller-supplied SQLite connection, no open-existing or migration path.
-/// Future owner implementation must attest the held identity and private
-/// ordinary parent under its exclusive lease (including sidecar namespace).
-pub(crate) struct JointQueue{c:Connection,path:PathBuf,held:File,lease:Digest}
+/// No caller-supplied SQLite connection and no schema migration. Existing
+/// journals require their own positive durable owner/identity grant.
+/// The owner must hold the private ordinary parent and sidecar namespace
+/// exclusively for the lifetime of the queue.
+pub(crate) struct JointQueue{c:Connection,path:PathBuf,held:File,lease:Digest,reopened:bool}
 fn durable(c:&Connection)->Result<()>{
  let journal:String=c.query_row("PRAGMA main.journal_mode",[],|r|r.get(0))?;
  let sync:i64=c.query_row("PRAGMA main.synchronous",[],|r|r.get(0))?;
@@ -142,10 +148,71 @@ impl JointQueue{
   let t=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
   ensure!(owner.lease_id()==Some(lease)&&owner.owns_database(path,&held),"joint DB owner changed");
   t.execute_batch(SCHEMA)?;t.commit()?;
-  let q=Self{c,path:path.to_path_buf(),held,lease};q.verify(owner)?;Ok(q)
+  let q=Self{c,path:path.to_path_buf(),held,lease,reopened:false};q.verify(owner)?;Ok(q)
  }
+ /// Reopen only a previously known, clean rollback-journal database.
+ /// Uncertain attempts are left untouched and never replayed. A hot or
+ /// ambiguous journal remains HOLD; SQLite must not recover it on admission.
+ pub(crate) fn reopen_existing(path:&Path,owner:&impl JointOwner)->Result<Self>{
+  let lease=owner.lease_id().filter(|v|*v!=[0;32]).ok_or_else(||anyhow::anyhow!("joint owner lease absent"))?;
+  ensure!(path.is_absolute()&&path.file_name().is_some(),"joint DB absolute private path required");
+  ensure!(std::fs::symlink_metadata(path)?.file_type().is_file(),"joint DB ordinary file required");
+  let mut options=OpenOptions::new();options.read(true).write(true);
+  #[cfg(windows)]{use std::os::windows::fs::OpenOptionsExt;options.share_mode(3).custom_flags(0x0020_0000);}
+  let held=options.open(path)?;
+  let qualified=||owner.lease_id()==Some(lease)&&owner.owns_database(path,&held)&&owner.may_reopen_database(path,&held);
+  ensure!(held.metadata()?.is_file()&&qualified(),"joint DB reopen ownership unproved");
+  // Refuse all existing sidecars, including symlink/dangling names and empty
+  // journals. The exclusive owner grant must hold this negative namespace
+  // evidence against creation/replacement by other processes.
+  for suffix in ["-journal","-wal","-shm"]{
+   let mut side=path.as_os_str().to_os_string();side.push(suffix);
+   match std::fs::symlink_metadata(PathBuf::from(side)){
+    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+    Ok(_)=>anyhow::bail!("joint DB sidecar present; retain without recovery"),
+    Err(e)=>return Err(e.into()),
+   }
+  }
+  let mut header=[0u8;100];(&held).read_exact(&mut header)?;
+  ensure!(&header[..16]==b"SQLite format 3\0"&&header[18]==1&&header[19]==1,"joint DB rollback format unproved");
+  ensure!(qualified(),"joint DB reopen owner changed");
+  // No CREATE, no journal-mode switch and no ALTER. FULL is a connection
+  // setting, not a persisted migration. The exact SQL is from initialize_fresh.
+  let c=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+  c.execute_batch("PRAGMA main.synchronous=FULL;")?;durable(&c)?;
+  ensure!(qualified(),"joint DB reopen owner changed");
+  let objects:i64=c.query_row("SELECT count(*) FROM sqlite_master",[],|r|r.get(0))?;
+  let sql:String=c.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='explorer_joint_policy_item_v1'",[],|r|r.get(0))?;
+  ensure!(objects==1&&sql==SCHEMA.trim_end_matches(';'),"joint DB schema mismatch");
+  // Bounded validation of the actual persisted keys and ACK/attempt rows.
+  // No UPDATE/INSERT/DELETE on reopen; malformed state remains on disk.
+  let count:i64=c.query_row("SELECT count(*) FROM explorer_joint_policy_item_v1",[],|r|r.get(0))?;
+  ensure!((0..=MAX_ROWS).contains(&count),"joint queue cap; no automatic eviction");
+  {
+   let mut stmt=c.prepare("SELECT root,item,witness FROM explorer_joint_policy_item_v1")?;
+   let mut keys=stmt.query([])?;
+   while let Some(key)=keys.next()?{
+    let digest=|index:usize|->Result<Digest>{let bytes:Vec<u8>=key.get(index)?;bytes.try_into().map_err(|_|anyhow::anyhow!("joint DB key length"))};
+    let k=ItemKey{root:digest(0)?,item:digest(1)?,physical:digest(2)?};
+    let r=row(&c,k)?.ok_or_else(||anyhow::anyhow!("joint DB row absent"))?;
+    ensure!(r.generation>0&&r.ack.is_none_or(|ack|r.desired.monotonic(ack)&&positive(r.desired,ack))
+      &&!(r.attempt&&r.ack==Some(r.desired)),"joint DB row state invalid; retain");
+   }
+  }
+  ensure!(qualified(),"joint DB reopen owner changed");
+  let q=Self{c,path:path.to_path_buf(),held,lease,reopened:true};q.verify(owner)?;Ok(q)
+ }
+ // Reuse the recorded witness and generation, never infer freshness from absence.
+ pub(crate) fn prior(&self,owner:&impl JointOwner,key:ItemKey)->Result<Option<FullVector>>{
+  self.verify(owner)?;
+  let saved=row(&self.c,key)?.map(|r|r.desired);
+  self.verify(owner)?;
+  Ok(saved)
+ }
+ pub(crate) fn database_file(&self)->&File{&self.held}
  fn verify(&self,owner:&impl JointOwner)->Result<()>{
-  ensure!(owner.lease_id()==Some(self.lease)&&owner.owns_database(&self.path,&self.held),"joint DB owner lease changed");
+  ensure!(owner.lease_id()==Some(self.lease)&&owner.owns_database(&self.path,&self.held)
+    &&(!self.reopened||owner.may_reopen_database(&self.path,&self.held)),"joint DB owner lease changed");
   durable(&self.c)
  }
 }
@@ -182,18 +249,18 @@ fn positive(next:FullVector,old:FullVector)->bool{
 /// Store only complete current authenticated positive vectors. Unknown, stale,
 /// unsupported clear and uncertain attempts leave durable prior bytes untouched.
 pub(crate) fn observe(q:&mut JointQueue,owner:&impl JointOwner,p:Option<VerifiedPolicyGlyphState>)->Result<Decision>{
- q.verify(owner)?;let lease=q.lease;let path=&q.path;let held=&q.held;let c=&mut q.c;
+ q.verify(owner)?;let lease=q.lease;let reopened=q.reopened;let path=&q.path;let held=&q.held;let c=&mut q.c;
  let Some(v)=current(owner,lease,p)else{return Ok(Decision::UnknownRetained)};
  let t=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
  let Some(old)=row(&t,v.item.key)? else{
-  if v.item.fresh_never_attempted.is_none(){return Ok(Decision::UnknownRetained)}
+  if reopened||v.item.fresh_never_attempted.is_none(){return Ok(Decision::UnknownRetained)}
   let n:i64=t.query_row("SELECT count(*) FROM explorer_joint_policy_item_v1",[],|r|r.get(0))?;
   ensure!(n<MAX_ROWS,"joint queue cap; no automatic eviction");
-  if !owner.owns_database(path,held)||current(owner,lease,Some(v.policy))!=Some(v){return Ok(Decision::UnknownRetained)}
+  if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(v.policy))!=Some(v){return Ok(Decision::UnknownRetained)}
   let bytes=serde_json::to_vec(&v)?;
   t.execute("INSERT INTO explorer_joint_policy_item_v1(root,item,witness,generation,desired,ack,attempt,receipt) VALUES(?1,?2,?3,1,?4,NULL,0,NULL)",
    params![v.item.key.root.as_slice(),v.item.key.item.as_slice(),v.item.key.physical.as_slice(),bytes])?;
-  if !owner.owns_database(path,held)||current(owner,lease,Some(v.policy))!=Some(v){return Ok(Decision::UnknownRetained)}
+  if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(v.policy))!=Some(v){return Ok(Decision::UnknownRetained)}
   t.commit()?;return Ok(Decision::Ready(Job{vector:v,generation:1}))
  };
  if old.attempt{return Ok(Decision::AttemptUncertain)}
@@ -202,25 +269,25 @@ pub(crate) fn observe(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Verified
  if v==old.desired{
   return Ok(if old.ack==Some(v){Decision::NoChange}else{Decision::Ready(Job{vector:v,generation:old.generation})})
  }
- if !owner.owns_database(path,held)||current(owner,lease,Some(v.policy))!=Some(v){return Ok(Decision::UnknownRetained)}
+ if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(v.policy))!=Some(v){return Ok(Decision::UnknownRetained)}
  let next=old.generation.checked_add(1).ok_or_else(||anyhow::anyhow!("joint generation exhausted"))?;
  ensure!(t.execute("UPDATE explorer_joint_policy_item_v1 SET desired=?4,generation=?5 WHERE root=?1 AND item=?2 AND witness=?3 AND generation=?6 AND attempt=0",
   params![v.item.key.root.as_slice(),v.item.key.item.as_slice(),v.item.key.physical.as_slice(),serde_json::to_vec(&v)?,next,old.generation])?==1,"joint CAS");
- if !owner.owns_database(path,held)||current(owner,lease,Some(v.policy))!=Some(v){return Ok(Decision::UnknownRetained)}
+ if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(v.policy))!=Some(v){return Ok(Decision::UnknownRetained)}
  t.commit()?;Ok(Decision::Ready(Job{vector:v,generation:next}))
 }
 /// Persist the exact pending full-vector attempt *before* any eventual native
 /// call. No caller/SetAsync is installed; uncertainty is intentionally sticky.
 pub(crate) fn begin_attempt(q:&mut JointQueue,owner:&impl JointOwner,p:Option<VerifiedPolicyGlyphState>,wanted:Job)->Result<bool>{
- q.verify(owner)?;let lease=q.lease;let path=&q.path;let held=&q.held;let c=&mut q.c;
+ q.verify(owner)?;let lease=q.lease;let reopened=q.reopened;let path=&q.path;let held=&q.held;let c=&mut q.c;
  if current(owner,lease,p)!=Some(wanted.vector){return Ok(false)}
  let k=wanted.vector.item.key;let t=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
  let Some(r)=row(&t,k)?else{return Ok(false)};
  if r.attempt||r.generation!=wanted.generation||r.desired!=wanted.vector||r.ack==Some(wanted.vector)||r.ack.is_some_and(|a|!positive(wanted.vector,a)){return Ok(false)}
- if !owner.owns_database(path,held)||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
+ if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
  let n=t.execute("UPDATE explorer_joint_policy_item_v1 SET attempt=1 WHERE root=?1 AND item=?2 AND witness=?3 AND generation=?4 AND attempt=0",
   params![k.root.as_slice(),k.item.as_slice(),k.physical.as_slice(),wanted.generation])?;
- if n!=1||!owner.owns_database(path,held)||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
+ if n!=1||(!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
  t.commit()?;Ok(true)
 }
 /// Receipt verifier is a future actual native owner exact same-vector/current
@@ -229,17 +296,17 @@ pub(crate) trait JointPublicationProof{
  fn verified(&self,_owner_lease:Digest,_job:Job,_receipt:Digest)->bool{false}
 }
 pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<VerifiedPolicyGlyphState>,wanted:Job,receipt:Digest,proof:&impl JointPublicationProof)->Result<bool>{
- q.verify(owner)?;let lease=q.lease;let path=&q.path;let held=&q.held;let c=&mut q.c;
+ q.verify(owner)?;let lease=q.lease;let reopened=q.reopened;let path=&q.path;let held=&q.held;let c=&mut q.c;
  if receipt==[0;32]||current(owner,lease,p)!=Some(wanted.vector)||!proof.verified(lease,wanted,receipt){return Ok(false)}
  let k=wanted.vector.item.key;let t=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
  let Some(r)=row(&t,k)?else{return Ok(false)};
  if !r.attempt||r.generation!=wanted.generation||r.desired!=wanted.vector||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
- if owner.lease_id()!=Some(lease)||!owner.owns_database(path,held)||!proof.verified(lease,wanted,receipt)||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
+ if owner.lease_id()!=Some(lease)||(!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||!proof.verified(lease,wanted,receipt)||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
  let n=t.execute("UPDATE explorer_joint_policy_item_v1 SET ack=desired,attempt=0,receipt=?5 WHERE root=?1 AND item=?2 AND witness=?3 AND generation=?4 AND attempt=1",
   params![k.root.as_slice(),k.item.as_slice(),k.physical.as_slice(),wanted.generation,receipt.as_slice()])?;
  // Failed final verification drops and rolls back this immediate transaction,
  // retaining the sticky attempt; a successful native call alone is not ACK.
- if n!=1||!proof.verified(lease,wanted,receipt)||owner.lease_id()!=Some(lease)||!owner.owns_database(path,held)||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
+ if n!=1||!proof.verified(lease,wanted,receipt)||owner.lease_id()!=Some(lease)||(!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
  t.commit()?;Ok(true)
 }
 #[cfg(test)]mod tests{
@@ -250,6 +317,14 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
   fn lease_id(&self)->Option<Digest>{self.3.get().then_some([21;32])}
   fn may_create_database(&self,p:&Path)->bool{self.3.get()&&p==self.2}
   fn owns_database(&self,p:&Path,f:&File)->bool{self.may_create_database(p)&&f.metadata().is_ok_and(|m|m.is_file())}
+ }
+ struct Reopen<'a>{owner:&'a Owner,granted:Cell<bool>}
+ impl JointOwner for Reopen<'_>{
+  fn current(&self)->Option<JointItem>{self.owner.current()}
+  fn current_policy(&self)->Option<VerifiedPolicyGlyphState>{self.owner.current_policy()}
+  fn lease_id(&self)->Option<Digest>{self.owner.lease_id()}
+  fn owns_database(&self,p:&Path,f:&File)->bool{self.owner.owns_database(p,f)}
+  fn may_reopen_database(&self,p:&Path,f:&File)->bool{self.granted.get()&&self.owner.owns_database(p,f)}
  }
  struct Proof(bool);impl JointPublicationProof for Proof{fn verified(&self,lease:Digest,_:Job,_:Digest)->bool{lease==[21;32]&&self.0}}
  fn fixture()->(JointItem,VerifiedPolicyGlyphState){
@@ -298,6 +373,79 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
   assert!(!acknowledge(&mut c,&owner,Some(p),j,[15;32],&Proof(false))?);assert!(row(&c.c,i.key)?.unwrap().attempt);
   assert!(acknowledge(&mut c,&owner,Some(p),j,[15;32],&Proof(true))?);
   assert_eq!(observe(&mut c,&owner,Some(p))?,Decision::NoChange);Ok(())
+ }
+ #[test]fn reopened_empty_queue_cannot_mint_first_publication()->Result<()>{
+  let d=tempfile::tempdir()?;let(i,p)=fixture();
+  let owner=Owner(Cell::new(Some(i)),Cell::new(Some(p)),d.path().join("joint.db"),Cell::new(true));
+  drop(JointQueue::initialize_fresh(&owner.2,&owner)?);
+  let before=std::fs::read(&owner.2)?;
+  let permit=Reopen{owner:&owner,granted:Cell::new(true)};
+  let mut reopened=JointQueue::reopen_existing(&owner.2,&permit)?;
+  assert_eq!(reopened.prior(&permit,i.key)?,None);
+  assert_eq!(observe(&mut reopened,&permit,Some(p))?,Decision::UnknownRetained);
+  drop(reopened);
+  assert_eq!(std::fs::read(&owner.2)?,before);
+  Ok(())
+ }
+ #[test]fn existing_joint_queue_requires_new_grant_and_retains_attempt_and_ack()->Result<()>{
+  let d=tempfile::tempdir()?;let(i,p)=fixture();
+  let owner=Owner(Cell::new(Some(i)),Cell::new(Some(p)),d.path().join("joint.db"),Cell::new(true));
+  let file=&owner.2;let permit=Reopen{owner:&owner,granted:Cell::new(true)};
+  // A reopen never creates the file; creation authority alone is insufficient.
+  assert!(JointQueue::reopen_existing(file,&permit).is_err());assert!(!file.exists());
+  let mut q=JointQueue::initialize_fresh(file,&owner)?;
+  let Decision::Ready(j)=observe(&mut q,&owner,Some(p))?else{panic!("ready")};
+  assert!(begin_attempt(&mut q,&owner,Some(p),j)?);drop(q);
+  let before=std::fs::read(file)?;
+  assert!(JointQueue::reopen_existing(file,&owner).is_err());
+  permit.granted.set(false);assert!(JointQueue::reopen_existing(file,&permit).is_err());
+  permit.granted.set(true);
+  let foreign=d.path().join("foreign.db");std::fs::write(&foreign,&before)?;
+  assert!(JointQueue::reopen_existing(&foreign,&permit).is_err());
+  // Any existing journal/sidecar is unresolved; don't let SQLite replay it.
+  for suffix in ["-journal","-wal","-shm"]{
+   let mut side=file.as_os_str().to_os_string();side.push(suffix);let side=PathBuf::from(side);
+   std::fs::write(&side,b"ambiguous journal")?;
+   assert!(JointQueue::reopen_existing(file,&permit).is_err());
+   assert_eq!(std::fs::read(&side)?,b"ambiguous journal");
+   std::fs::remove_file(&side)?;
+  }
+  let mut q=JointQueue::reopen_existing(file,&permit)?;
+  assert_eq!(observe(&mut q,&permit,Some(p))?,Decision::AttemptUncertain);
+  assert!(!begin_attempt(&mut q,&permit,Some(p),j)?);
+  assert!(row(&q.c,i.key)?.unwrap().attempt);
+  permit.granted.set(false);
+  assert!(acknowledge(&mut q,&permit,Some(p),j,[15;32],&Proof(true)).is_err());
+  permit.granted.set(true);drop(q);assert_eq!(std::fs::read(file)?,before);
+  // Exact independent terminal proof may acknowledge this attempt; reopen
+  // after the ACK must preserve NoChange and never infer a fresh item.
+  let mut q=JointQueue::reopen_existing(file,&permit)?;
+  // A grant revoked after the UPDATE but before commit must roll back the ACK.
+  struct Revokes<'a>{grant:&'a Cell<bool>,calls:Cell<u8>}
+  impl JointPublicationProof for Revokes<'_>{
+   fn verified(&self,_:Digest,_:Job,_:Digest)->bool{
+    let calls=self.calls.get()+1;self.calls.set(calls);
+    if calls==3{self.grant.set(false);}
+    true
+   }
+  }
+  assert!(!acknowledge(&mut q,&permit,Some(p),j,[15;32],&Revokes{grant:&permit.granted,calls:Cell::new(0)})?);
+  assert!(row(&q.c,i.key)?.unwrap().attempt);
+  permit.granted.set(true);
+  assert_eq!(row(&q.c,i.key)?.unwrap().ack,None);
+  assert!(acknowledge(&mut q,&permit,Some(p),j,[15;32],&Proof(true))?);drop(q);
+  let acked=std::fs::read(file)?;
+  let mut q=JointQueue::reopen_existing(file,&permit)?;
+  assert_eq!(observe(&mut q,&permit,Some(p))?,Decision::NoChange);
+  assert!(!begin_attempt(&mut q,&permit,Some(p),j)?);drop(q);
+  assert_eq!(std::fs::read(file)?,acked);
+  // Foreign schema or malformed sticky state is held, not replaced/repaired.
+  let q=JointQueue::reopen_existing(file,&permit)?;
+  q.c.execute_batch("CREATE TABLE wrong_schema (id INTEGER);")?;drop(q);
+  let malformed=std::fs::read(file)?;
+  assert!(JointQueue::reopen_existing(file,&permit).is_err());
+  assert_eq!(std::fs::read(file)?,malformed);
+  Ok(())
  }
  #[test]fn joint_policy_generation_and_badge_clear_are_fail_closed()->Result<()>{
   let d=tempfile::tempdir()?;let(i,p)=fixture();let owner=Owner(Cell::new(Some(i)),Cell::new(Some(p)),d.path().join("joint.db"),Cell::new(true));
