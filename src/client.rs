@@ -156,6 +156,47 @@ fn joint_diagnostic_snapshot(locked:std::sync::LockResult<std::sync::MutexGuard<
     locked.ok().map(|m|m.clone())
 }
 
+// Explicit selection exclusion is a positive rule observation. Otherwise
+// a failed metadata query is unknown, not an included placeholder.
+#[cfg(windows)]
+fn joint_scope_observation<E>(manual_excluded:bool,query:impl FnOnce()->std::result::Result<Option<bool>,E>)->Option<bool>{
+    if manual_excluded{return Some(true);}
+    query().ok().map(|pin|pin.unwrap_or(false))
+}
+
+// Preserve the existing observed missing-entry fallback, but never turn a
+// failed SQLite query or decode into a fabricated filesystem source tag.
+#[cfg(windows)]
+fn joint_index_source<E>(entry:std::result::Result<Entry,E>,is_dir:bool,size:u64)->Option<String>{
+    let entry=entry.ok()?;
+    Some(if entry.exists(){format!("{}:{}:{}",entry.kind,entry.size,entry.hash)}
+        else{format!("fs:{}:{}",if is_dir{"dir"}else{"file"},size)})
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn joint_scope_query_unknown_does_not_become_included(){
+    assert_eq!(joint_scope_observation(true,||->std::result::Result<Option<bool>,()>{panic!("manual rule is sufficient")}),Some(true));
+    assert_eq!(joint_scope_observation(false,||Ok::<_,()>(Some(true))),Some(true));
+    assert_eq!(joint_scope_observation(false,||Ok::<_,()>(Some(false))),Some(false));
+    assert_eq!(joint_scope_observation(false,||Ok::<_,()>(None)),Some(false));
+    assert_eq!(joint_scope_observation(false,||Err(())),None);
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn joint_index_query_unknown_does_not_become_filesystem_source(){
+    let db=rusqlite::Connection::open_in_memory().unwrap();
+    assert_eq!(joint_index_source(crate::clientdb::entry(&db,0,"a"),false,10),None);
+    db.execute_batch("CREATE TABLE client_entries(scope INTEGER,path TEXT,entry TEXT);").unwrap();
+    assert_eq!(joint_index_source(crate::clientdb::entry(&db,0,"a"),false,10).as_deref(),Some("fs:file:10"));
+    assert_eq!(joint_index_source(crate::clientdb::entry(&db,0,"a"),true,0).as_deref(),Some("fs:dir:0"));
+    db.execute("INSERT INTO client_entries VALUES(0,'a','invalid JSON')",[]).unwrap();
+    assert_eq!(joint_index_source(crate::clientdb::entry(&db,0,"a"),false,10),None);
+    let entry=Entry{kind:"file".into(),hash:digest(b"abc"),size:3,..Entry::default()};
+    db.execute("UPDATE client_entries SET entry=?1",[serde_json::to_string(&entry).unwrap()]).unwrap();
+    assert_eq!(joint_index_source(crate::clientdb::entry(&db,0,"a"),false,10),Some(format!("file:3:{}",entry.hash)));
+}
 // Independent positive item updates are advisory. An unreadable walk entry
 // does not prove absence, and it cannot suppress an unrelated later entry.
 #[cfg(windows)]
@@ -1008,17 +1049,16 @@ impl Client{
             if !valid_path(&rel){continue;}
             let Ok(meta)=fs::symlink_metadata(path) else{incomplete=true;continue};
             if meta.file_type().is_symlink(){continue;}
-            let excluded=self.exclusions.excludes(&rel)
-                ||crate::cloud::placeholder_is_excluded(path).ok().flatten()==Some(true);
+            let Some(excluded)=joint_scope_observation(self.exclusions.excludes(&rel),||crate::cloud::placeholder_is_excluded(path)) else{
+                incomplete=true;continue;
+            };
             let badge=match diag_snapshot.get(&rel){
                 Some(JointDiagKind::Failure(c))=>crate::cloud::JointBadgeEvidence::Failure(c.clone()),
                 Some(JointDiagKind::Conflict(c))=>crate::cloud::JointBadgeEvidence::Conflict(c.clone()),
                 None=>crate::cloud::JointBadgeEvidence::KnownAbsent,
             };
-            let db_entry=crate::clientdb::entry(&self.db.db,0,&rel).ok().filter(|e|e.exists());
-            let source_tag=match db_entry{
-                Some(e)=>format!("{}:{}:{}",e.kind,e.size,e.hash),
-                None=>format!("fs:{}:{}",if meta.is_dir(){"dir"}else{"file"},meta.len()),
+            let Some(source_tag)=joint_index_source(crate::clientdb::entry(&self.db.db,0,&rel),meta.is_dir(),meta.len()) else{
+                incomplete=true;continue;
             };
             if joint.publish_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,excluded,&badge).is_err(){
                 incomplete=true;
