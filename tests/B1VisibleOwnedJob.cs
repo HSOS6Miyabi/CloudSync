@@ -48,6 +48,16 @@ public sealed class B1VisibleOwnedJob : IDisposable
     public sealed class Window {public long Hwnd{get;set;} public uint Pid{get;set;} public string Class{get;set;} public string Title{get;set;}}
     public Window[] Windows(){var own=new HashSet<uint>(Pids());var result=new List<Window>();EnumWindows((h,a)=>{uint p;GetWindowThreadProcessId(h,out p);if(!own.Contains(p)||!IsWindowVisible(h))return true;var c=new StringBuilder(256);var t=new StringBuilder(512);GetClassName(h,c,c.Capacity);GetWindowText(h,t,t.Capacity);result.Add(new Window{Hwnd=h.ToInt64(),Pid=p,Class=c.ToString(),Title=t.ToString()});return true;},IntPtr.Zero);return result.ToArray();}
     public static bool VisibleWindow(IntPtr hwnd,uint pid){uint observed;return GetWindowThreadProcessId(hwnd,out observed)!=0&&observed==pid&&IsWindowVisible(hwnd)&&DefaultInputDesktop();}
+    [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent,IntPtr child);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr hwnd,uint objectId,ref Guid iid,[MarshalAs(UnmanagedType.Interface)] out object accessible);
+    public string ExactButtonClass(IntPtr parent,IntPtr child,uint pid,IntPtr process){
+        uint observed;if(child==IntPtr.Zero||child==parent||!ValidateWindow(parent,pid,process)||!IsChild(parent,child)||GetWindowThreadProcessId(child,out observed)==0||observed!=pid||!IsWindowVisible(child)||!IsWindowEnabled(child))return "";
+        var name=new StringBuilder(256);GetClassName(child,name,name.Capacity);string c=name.ToString();return c=="TNewButton"||c=="Button"?c:"";
+    }
+    // Standard MSAA client object only. No window messages, coordinate input,
+    // keyboard injection, or arbitrary object traversal.
+    public static object AccessibleClient(IntPtr hwnd){var iid=new Guid("618736e0-3c3d-11cf-810c-00aa00389b71");object acc;return AccessibleObjectFromWindow(hwnd,0xfffffffcu,ref iid,out acc)==0?acc:null;}
     public bool ValidateWindow(IntPtr hwnd,uint pid,IntPtr process){uint observed;return GetWindowThreadProcessId(hwnd,out observed)!=0&&observed==pid&&IsWindowVisible(hwnd)&&Contains(process)&&DefaultInputDesktop();}
     IntPtr job,port,root;
     public uint RootPid { get; private set; }

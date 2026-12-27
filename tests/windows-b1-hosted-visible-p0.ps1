@@ -12,7 +12,7 @@
 Set-StrictMode -Version Latest;$ErrorActionPreference='Stop'
 if(!$IsWindows -or !$RunDisposableHosted -or $env:GITHUB_ACTIONS-cne'true' -or $env:RUNNER_ENVIRONMENT-cne'github-hosted' -or $env:RUNNER_OS-cne'Windows' -or $env:RUNNER_ARCH-cne'X64' -or $env:COMPUTERNAME-cne$ExpectedComputerName -or [Diagnostics.Process]::GetCurrentProcess().SessionId-eq0 -or ![Environment]::UserInteractive){throw 'HOLD: exact disposable interactive hosted x64 required'}
 if(Test-Path Env:GH_TOKEN){throw 'HOLD: download credential must not be inherited by installer'}
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,Accessibility
 Add-Type -Path "$PSScriptRoot/B1VisibleOwnedJob.cs"
 $token=(& "$PSScriptRoot/windows-setup-token-diagnostic.ps1")|ConvertFrom-Json
 if(!$token.effectiveAdministrators -or !$token.tokenElevated -or $token.tokenElevationType-notin @('Default','Full') -or ![B1VisibleOwnedJob]::DefaultInputDesktop()){throw 'HOLD: already elevated ordinary active Default desktop required; no UAC or privilege action'}
@@ -83,9 +83,37 @@ function ObserveUi($job,$window,$owned){
  }
  return $rows
 }
+function LegacyButton($job,$window,$owned,$element,[bool]$Invoke){
+ $actualName=[string]$element.Current.Name;$normalized=Normalize $actualName
+ $allowed=if($Language-eq'english'){@('Next','Install','Finish','Cancel','No','Yes','OK')}else{@('下一步','安装','完成','取消','否','是','确定')}
+ if($normalized-cnotin$allowed){return $null}
+ $proof=[ordered]@{name=$actualName;nativeHwnd=[long]$element.Current.NativeWindowHandle;class='';role=$null;state=$null;defaultAction=$null;qualified=$false}
+ if($element.Current.ProcessId-ne$owned.Process.Id-or$element.Current.IsOffscreen-or!$element.Current.IsEnabled){return $proof}
+ $h=[IntPtr]$proof.nativeHwnd;$proof.class=$job.ExactButtonClass([IntPtr]$window.Hwnd,$h,[uint32]$owned.Process.Id,$owned.Process.Handle);if(!$proof.class){return $proof}
+ $object=[B1VisibleOwnedJob]::AccessibleClient($h);if(!$object){return $proof}
+ try{
+  $acc=[Accessibility.IAccessible]$object;$self=[object]0
+  $proof.role=[int]$acc.get_accRole($self);$proof.state=[int]$acc.get_accState($self);$proof.defaultAction=[string]$acc.get_accDefaultAction($self);$proof.msaaName=[string]$acc.get_accName($self)
+  # ROLE_SYSTEM_PUSHBUTTON (0x2b), no unavailable/invisible/offscreen, exact
+  # same allowlisted localized name, known semantic press action. Never use
+  # raw BM_CLICK, mouse, key, or an unknown accessibility default action.
+  $proof.qualified=($proof.role-eq0x2b-and($proof.state-band0x18001)-eq0-and(Normalize $proof.msaaName)-ceq$normalized-and$proof.defaultAction-cin@('Press','Click','按下','点击','按'))
+  if($Invoke){if(!$proof.qualified-or$job.ExactButtonClass([IntPtr]$window.Hwnd,$h,[uint32]$owned.Process.Id,$owned.Process.Handle)-cne$proof.class){throw 'HOLD: exact MSAA pushbutton no longer qualified'};$acc.accDoDefaultAction($self)}
+  return $proof
+ }catch{if($Invoke){throw};return $proof}finally{[void][Runtime.InteropServices.Marshal]::ReleaseComObject($object)}
+}
 function InvokeExact($job,$window,$owned,$button){
  if(!$job.ValidateWindow([IntPtr]$window.Hwnd,[uint32]$owned.Process.Id,$owned.Process.Handle) -or $owned.Process.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$owned.Birth -or $button.Current.ProcessId-ne$owned.Process.Id -or $button.Current.IsOffscreen -or !$button.Current.IsEnabled){throw 'UI action scope changed'}
  # Re-find the exact active button beneath the same owned UIA root immediately.
+ $kind=$button.Current.ControlType
+ if($kind-eq[System.Windows.Automation.ControlType]::Pane){
+  $same=@(VisibleElements $owned.Root ([System.Windows.Automation.ControlType]::Pane)|Where-Object{[System.Windows.Automation.Automation]::Compare($_,$button)})
+  if($same.Count-ne1){throw 'Exact owned legacy UIA pane no longer unique'}
+  # Same process, exact actual child HWND and actual MSAA pushbutton evidence
+  # are checked immediately before one standard semantic default action.
+  $probe=LegacyButton $job $window $owned $button $false;if(!$probe-or!$probe.qualified){throw 'HOLD: MSAA action not qualified'}
+  [void](LegacyButton $job $window $owned $button $true);return
+ }
  $same=@(VisibleElements $owned.Root ([System.Windows.Automation.ControlType]::Button)|Where-Object{[System.Windows.Automation.Automation]::Compare($_,$button)})
  if($same.Count-ne1){throw 'Exact UIA button no longer unique'};$pattern=$null
  if(!$button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)){throw 'HOLD: semantic UIA InvokePattern unavailable; no raw input fallback'}
@@ -104,7 +132,7 @@ function RunVisible([string]$Exe,[string]$Tag,[ValidateSet('install','cancel-uni
  $log=Join-Path $EvidenceDirectory "$Tag.log";$args=@("/LANG=$Language",'/NORESTART','/RESTARTEXITCODE=3010',"/LOG=$log")
  if($Mode-eq'install'){$args+=@('/TASKS=desktopicon')}
  $cmd='"'+$Exe+'" '+(($args|ForEach-Object{if($_.Contains('"') -or $_.EndsWith('\')){throw 'Invalid setup argument'};'"'+$_+'"'})-join' ')
- $job=[B1VisibleOwnedJob]::new();$wizard=$null;$observations=[Collections.Generic.List[object]]::new();$clock=[Diagnostics.Stopwatch]::StartNew();$stage=0;$nextCount=0;$finish=$false;$lastClick=0.0;$jobSeen=[Collections.Generic.HashSet[string]]::new();$uiSeen=[Collections.Generic.HashSet[string]]::new();$jobSampleCount=0;$uiSampleCount=0;$lastJobSample=-5.0;$lastUiSample=-5.0
+ $job=[B1VisibleOwnedJob]::new();$wizard=$null;$observations=[Collections.Generic.List[object]]::new();$clock=[Diagnostics.Stopwatch]::StartNew();$stage=0;$nextCount=0;$finish=$false;$lastClick=0.0;$legacyMissingSince=-1.0;$jobSeen=[Collections.Generic.HashSet[string]]::new();$uiSeen=[Collections.Generic.HashSet[string]]::new();$jobSampleCount=0;$uiSampleCount=0;$lastJobSample=-5.0;$lastUiSample=-5.0
  try{
   [void]$job.Start($Exe,$cmd,(Split-Path $Exe -Parent),$false)
   while($clock.Elapsed.TotalSeconds-lt240){
@@ -116,11 +144,15 @@ function RunVisible([string]$Exe,[string]$Tag,[ValidateSet('install','cancel-uni
    if($windows.Count-eq0){if($job.RootExited() -and $job.Pids().Count-eq0){break};Start-Sleep -Milliseconds 300;continue}
    $window=$windows[0];$owned=GetOwnedRoot $job $window
    try{
-    $buttons=@(VisibleElements $owned.Root ([System.Windows.Automation.ControlType]::Button));$texts=@(VisibleElements $owned.Root ([System.Windows.Automation.ControlType]::Text)|ForEach-Object{$_.Current.Name})
+    $buttons=@(VisibleElements $owned.Root ([System.Windows.Automation.ControlType]::Button));$texts=@(VisibleElements $owned.Root ([System.Windows.Automation.ControlType]::Text)|ForEach-Object{$_.Current.Name});$legacyProof=@()
+    if(!$buttons.Count){
+     $panes=@(VisibleElements $owned.Root ([System.Windows.Automation.ControlType]::Pane));$texts+=@($panes|ForEach-Object{$_.Current.Name})
+     foreach($pane in $panes){$proof=LegacyButton $job $window $owned $pane $false;if($proof){$legacyProof+=@($proof);if($proof.qualified){$buttons+=@($pane)}}}
+    }
     $names=@($buttons|ForEach-Object{$_.Current.Name});$joined=$texts-join' '
     # Actual raw semantic shape from exact own normal window, even if no action
     # qualifies. Never use observations to widen the allowlisted action gate.
-    $ui=[ordered]@{pid=$owned.Process.Id;birth=$owned.Birth;hwnd=$window.Hwnd;class=$window.Class;title=$window.Title;stage=$stage;buttons=$names;text=$texts;controls=@(ObserveUi $job $window $owned)};$uiKey=$ui|ConvertTo-Json -Depth 5 -Compress
+    $ui=[ordered]@{pid=$owned.Process.Id;birth=$owned.Birth;hwnd=$window.Hwnd;class=$window.Class;title=$window.Title;stage=$stage;buttons=$names;text=$texts;legacy=$legacyProof;controls=@(ObserveUi $job $window $owned)};$uiKey=$ui|ConvertTo-Json -Depth 5 -Compress
     if($uiSampleCount-lt64 -and ($uiSeen.Add($uiKey) -or $clock.Elapsed.TotalSeconds-$lastUiSample-ge5)){$uiSampleCount++;$lastUiSample=$clock.Elapsed.TotalSeconds;$ui.elapsedSeconds=$lastUiSample;Save "$Tag-ui-observation-$uiSampleCount.json" $ui}
     $action=$null;$button=$null
     if($Mode-eq'install'){
@@ -137,11 +169,15 @@ function RunVisible([string]$Exe,[string]$Tag,[ValidateSet('install','cancel-uni
       $chosen=@($buttons|Where-Object{IsLocalized $_.Current.Name 'OK' '确定'});if($chosen.Count-ne1){throw 'HOLD: exact terminal dialog button unavailable'};$button=$chosen[0];$action='ok';$stage=2
      }
     }
+    if(!$action -and $legacyProof.Count -gt 0 -and !$buttons.Count){
+     if($legacyMissingSince-lt0){$legacyMissingSince=$clock.Elapsed.TotalSeconds}
+     elseif($clock.Elapsed.TotalSeconds-$legacyMissingSince-ge5){throw 'HOLD: actual visible legacy pushbutton/default action unsupported; no fallback'}
+    }else{$legacyMissingSince=-1.0}
     if($action){
      # Distinct exact page/control state required; allow no repeated click on same page.
      $fingerprint=$window.Class+'|'+$window.Title+'|'+($texts-join'|')+'|'+($names-join'|')
      if(@($observations|Where-Object{$_.fingerprint-ceq$fingerprint}).Count){throw 'HOLD: repeated unchanged UI page; no retry'}
-     $observations.Add([ordered]@{action=$action;pid=$owned.Process.Id;birth=$owned.Birth;hwnd=$window.Hwnd;class=$window.Class;title=$window.Title;visible=$true;buttons=$names;text=$texts;otherOwnedVisible=@($jobWindows|Where-Object{$_.Hwnd-ne$window.Hwnd}|Select-Object Pid,Class);fingerprint=$fingerprint;elapsed=$clock.Elapsed.TotalSeconds})
+     $observations.Add([ordered]@{action=$action;pid=$owned.Process.Id;birth=$owned.Birth;hwnd=$window.Hwnd;class=$window.Class;title=$window.Title;visible=$true;buttons=$names;text=$texts;legacy=$legacyProof;otherOwnedVisible=@($jobWindows|Where-Object{$_.Hwnd-ne$window.Hwnd}|Select-Object Pid,Class);fingerprint=$fingerprint;elapsed=$clock.Elapsed.TotalSeconds})
      if($wizard -and $wizard.Id-ne$owned.Process.Id){throw 'HOLD: different wizard process; no false terminal'}
      if(!$wizard -or $wizard.Id-ne$owned.Process.Id){if($wizard){$wizard.Dispose()};$wizard=[Diagnostics.Process]::GetProcessById($owned.Process.Id);[void]$wizard.Handle;if($wizard.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$owned.Birth){throw 'Wizard process changed'}}
      Save "$Tag-action-$($observations.Count).json" $observations[$observations.Count-1]
