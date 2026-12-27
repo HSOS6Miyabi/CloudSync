@@ -9,6 +9,8 @@ use crate::local_managed_repository::{
 use crate::preview_pack::CurrentPreview;
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+thread_local!{static FIXTURE_SCOPE_PREVIEW:std::cell::RefCell<Option<(crate::managed_scope_gate::ManagedScopeGate,Vec<String>)>>=const{std::cell::RefCell::new(None)};}
 const EDGE: u32 = 256;
 const POLICY: &str = "CloudSync/managed-local/resident-only/preview-v1";
 
@@ -593,6 +595,24 @@ impl ManagedSession {
     }
     pub(super) fn sync_with_previews(&self) -> Result<serde_json::Value> {
         let report = self.sync_once()?;
+        #[cfg(test)] {self.preview_after_sync(report,None)}
+        #[cfg(not(test))] {self.preview_after_sync(report)}
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_preview_under_sync_lock(&self,selection:crate::allow_roots::Selection,report:super::managed_sync::SyncReport,
+        verify_admission:&dyn Fn(&str)->Result<bool>)->Result<serde_json::Value>{
+        use crate::managed_scope_gate::ManagedScopeGate;
+        let witness=ManagedScopeGate::checked(Some(selection))?;
+        struct Reset;
+        impl Drop for Reset{fn drop(&mut self){FIXTURE_SCOPE_PREVIEW.with(|slot|{slot.borrow_mut().take();});}}
+        ensure!(FIXTURE_SCOPE_PREVIEW.with(|slot|slot.borrow().is_none()),"scoped preview fixture already armed");
+        FIXTURE_SCOPE_PREVIEW.with(|slot|{slot.replace(Some((witness,Vec::new())));});
+        let _reset=Reset;
+        let result=self.preview_after_sync(report,Some(verify_admission))?;
+        let calls=FIXTURE_SCOPE_PREVIEW.with(|slot|slot.borrow().as_ref().map(|(_,paths)|paths.clone())).context("scoped preview fixture missing observation")?;
+        Ok(serde_json::json!({"report":result,"preview_calls":calls}))
+    }
+    fn preview_after_sync(&self,report:super::managed_sync::SyncReport,#[cfg(test)] verify_admission:Option<&dyn Fn(&str)->Result<bool>>)->Result<serde_json::Value>{
         let mut result = serde_json::to_value(&report)?;
         let (mut published, mut hits, mut deferred) = (0usize, 0usize, 0usize);
         // A preview failure must not roll back or falsely report failure of a
@@ -607,6 +627,10 @@ impl ManagedSession {
             )?;
             let generation = repo.catalog_latest(&self.keys.catalog)?;
             for f in repo.read_catalog(generation, &self.keys.catalog)?.files() {
+                // Controlled scope fixture only; owner/session and version
+                // checks in preview_item remain unchanged once admitted.
+                #[cfg(test)]
+                if let Some(verify)=verify_admission{if !verify(&f.path)?{continue}}
                 if media(&f.path).is_none() {
                     continue;
                 }
@@ -619,6 +643,8 @@ impl ManagedSession {
                     Ok(Outcome::Hit(_)) => hits += 1,
                     Err(_) => deferred += 1,
                 }
+                #[cfg(test)]
+                if let Some(verify)=verify_admission{ensure!(verify(&f.path)?,"scoped preview item admission changed");}
             }
             Ok(())
         })();
@@ -669,6 +695,8 @@ impl ManagedSession {
         }))
     }
     fn preview_item(&self, path: &str, publish: bool) -> Result<Outcome> {
+        #[cfg(test)]
+        FIXTURE_SCOPE_PREVIEW.with(|slot|{if let Some((gate,paths))=slot.borrow_mut().as_mut(){assert!(publish&&gate.file(path,false).unwrap(),"scoped fixture attempted excluded preview_item");paths.push(path.to_owned());}});
         self.ensure_preview_gate_active()?;
         let native = media(path).context("unsupported preview type")?;
         ensure!(

@@ -38,8 +38,7 @@ impl ManagedScopeGate{
       Some(s)=>s.classify(path,false).map_err(|_|anyhow::anyhow!("invalid managed scope item")),
    }
  }
- #[cfg(test)]
- pub(crate) fn fixture_only_roots(&self)->Option<&[String]>{match &self.selection{Some(Selection::Only(roots)) if !roots.is_empty()=>Some(roots),_=>None}}
+ pub(crate) fn only_roots(&self)->Option<&[String]>{match &self.selection{Some(Selection::Only(roots)) if !roots.is_empty()=>Some(roots),_=>None}}
  #[cfg(test)]
  pub(crate) fn fixture_qualified_parents(&self,path:&str)->Result<bool>{
     if !self.file(path,false)?{return Ok(false)}

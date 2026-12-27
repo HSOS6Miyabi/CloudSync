@@ -6,6 +6,8 @@
  use crate::ordinary_file::Identity;
  use std::collections::{BTreeMap,BTreeSet};
  use rusqlite::{Connection,OptionalExtension,params};
+ #[path="managed_active_selection_store.rs"] mod active_selection_store;
+ #[path="managed_active_selection_preflight.rs"] mod active_selection_preflight;
  const INDEX_NAME:&str=".cloudsync-managed-state";
  const ENTRY_LIMIT:usize=8192;
  // Test-only opt-in operation counts for the ordinary synthetic no-op fixture.
@@ -45,6 +47,7 @@
  #[derive(Clone,Debug,Serialize,Deserialize)]struct Pending{op:String,path:String,before:Snapshot,after:Snapshot,remote_id:String,#[serde(default,skip_serializing_if="Option::is_none")]acl:Option<AclPending>}
  #[derive(Clone,Debug,Serialize,Deserialize)]struct AclPending{fingerprint:String,original_id:String,stage_id:Option<String>,parent_id:String,#[serde(default)]same_parent:bool}
  struct IndexDb{root:PathBuf,root_id:String,history_id:String,db:Connection,_lock:std::fs::File}
+ #[cfg_attr(test,derive(Clone))]
  #[derive(Default,Debug,Serialize)]pub struct SyncReport{pub uploaded:usize,pub downloaded:usize,pub local_updates:usize,pub adopted:usize,pub local_directories:usize,pub remote_directories:usize,pub conflicts:Vec<String>,pub deferred:Vec<String>,pub conflict_proposals:BTreeMap<String,String>}
  fn key(p:&str)->String{p.to_lowercase()}
  fn require_ack_identity(expected_id:&str,expected_acl:&str,actual_id:&str,actual_acl:&str)->Result<()>{
@@ -215,7 +218,6 @@
  fn valid_local_id(id:&str)->bool{id.split_once(':').is_some_and(|(a,b)|a.len()==8&&b.len()==16&&a.bytes().chain(b.bytes()).all(|x|x.is_ascii_digit()||matches!(x,b'a'..=b'f')))}
  fn local_id_for(s:&ManagedSession,path:&str,dir:bool)->Result<String>{#[cfg(test)] note_count(|c|c.local_id_attempts+=1);let p=workspace_target(&s.authority,path,false)?;let id=security::identity(&p,dir)?;ensure!(valid_local_id(&id),"invalid local identity");Ok(id)}
  fn scan(s:&ManagedSession)->Result<(BTreeMap<String,String>,BTreeMap<String,String>)>{scan_workspace(&s.authority)}
-#[cfg(test)]
 fn scoped_fixture_ids(s:&ManagedSession,files:&BTreeMap<String,String>,dirs:&BTreeMap<String,String>)->Result<BTreeMap<String,String>>{
  let mut identities=BTreeSet::new();let mut observed=BTreeMap::new();
  for (is_dir,paths) in [(false,files),(true,dirs)]{for (key,path) in paths{let id=local_id_for(s,path,is_dir)?;
@@ -367,17 +369,17 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    }Ok(())
   }
   pub fn sync_once(&self)->Result<SyncReport>{
-   #[cfg(test)] {self.sync_once_inner(None,false)}
+   #[cfg(test)] {self.sync_once_inner(None,false,None)}
    #[cfg(not(test))] {self.sync_once_inner()}
   }
   #[cfg(test)]
   pub(super) fn fixture_sync_once_scoped_files(&self,selection:crate::allow_roots::Selection)->Result<SyncReport>{
-   self.fixture_sync_once_scoped_inner(selection,false)
+   self.fixture_sync_once_scoped_inner(selection,false,None)
   }
   #[cfg(test)]
   pub(super) fn fixture_sync_once_scoped_directories(&self,selection:crate::allow_roots::Selection)->Result<SyncReport>{
    ensure!(matches!(&selection,crate::allow_roots::Selection::Only(roots) if !roots.is_empty()&&roots.iter().all(|r|!r.is_empty())),"scoped directory fixture requires explicit roots");
-   self.fixture_sync_once_scoped_inner(selection,true)
+   self.fixture_sync_once_scoped_inner(selection,true,None)
   }
   #[cfg(test)]
   pub(super) fn fixture_sync_once_scoped_directory_failure(&self,selection:crate::allow_roots::Selection,path:&str,remote:bool)->Result<SyncReport>{
@@ -388,24 +390,51 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
     ensure!(consumed,"fixture directory failure not consumed");result
   }
   #[cfg(test)]
-  fn fixture_sync_once_scoped_inner(&self,selection:crate::allow_roots::Selection,scope_dirs:bool)->Result<SyncReport>{
+  pub(super) fn fixture_sync_scoped_with_previews(&self,selection:crate::allow_roots::Selection)->Result<serde_json::Value>{
+    ensure!(std::thread::current().name()==Some("managed_local_profile::managed_sync_tests::sync_worker"),"scoped preview fixture worker not exact");
+    let root=PathBuf::from(std::env::var_os("CS_OWN_SYNC_ROOT").context("fixture root missing")?).canonicalize()?;
+    ensure!(root.parent()==Some(std::env::temp_dir().canonicalize()?.as_path())&&root.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-"))&&self.state==root.join("state-a")&&self.profile.workspace==root.join("workspace-a")&&self.profile.repository==root.join("repo"),"scoped preview fixture profile escaped scope");
+    ensure!(matches!(&selection,crate::allow_roots::Selection::Only(roots) if !roots.is_empty()&&roots.iter().all(|r|!r.is_empty())),"scoped preview fixture requires explicit roots");
+    let mut output=None;
+    self.fixture_sync_once_scoped_inner(selection.clone(),true,Some((selection,&mut output)))?;
+    output.context("scoped preview fixture did not execute under sync lock")
+  }
+  #[cfg(test)]
+  fn fixture_sync_once_scoped_inner(&self,selection:crate::allow_roots::Selection,scope_dirs:bool,preview:Option<(crate::allow_roots::Selection,&mut Option<serde_json::Value>)>)->Result<SyncReport>{
    let gate=crate::managed_scope_gate::ManagedScopeGate::checked(Some(selection.clone()))?;
    let read_guard=crate::managed_scope_gate::ManagedScopeGate::checked(Some(selection))?;
    struct Reset;
    impl Drop for Reset{fn drop(&mut self){FIXTURE_SCOPE_READ_GUARD.with(|slot|{slot.borrow_mut().take();});}}
    FIXTURE_SCOPE_READ_GUARD.with(|slot|{assert!(slot.borrow().is_none());*slot.borrow_mut()=Some(read_guard);});
    let _reset=Reset;
-   self.sync_once_inner(Some(&gate),scope_dirs)
+   self.sync_once_inner(Some(&gate),scope_dirs,preview)
   }
-  fn sync_once_inner(&self,#[cfg(test)] gate:Option<&crate::managed_scope_gate::ManagedScopeGate>,#[cfg(test)] scope_dirs:bool)->Result<SyncReport>{
+  fn sync_once_inner(&self,#[cfg(test)] gate:Option<&crate::managed_scope_gate::ManagedScopeGate>,#[cfg(test)] scope_dirs:bool,#[cfg(test)] preview:Option<(crate::allow_roots::Selection,&mut Option<serde_json::Value>)>)->Result<SyncReport>{
    let initial=self.sync_catalog()?;ensure!(!initial.files().iter().any(|f|reserved(&f.path))&&!initial.directories().iter().any(|d|reserved(&d.path)),"repository contains reserved workspace index name; rename it before automatic sync");
    let mut db=IndexDb::open(self)?;let mut report=SyncReport::default();let mut blocked=BTreeSet::new();
+   #[cfg(test)]
+   let preview_revision=if let Some((selection,_))=preview.as_ref(){
+      use crate::managed_active_selection_contract::ActivationConfirmation;
+      let mut store=active_selection_store::ActiveStore::open(self,&db)?;
+      ensure!(store.latest()?.is_none(),"scoped preview fixture expected fresh active history");
+      let page=self.workspace_selection_tree_json("",None,0,128)?;
+      let context:ManagedWorkspaceContext=serde_json::from_value(page["context"].clone())?;
+      let raw=serde_json::to_vec(&ManagedWorkspaceSelectionDraft{context,selection:selection.clone()})?;
+      let receipt=store.review(&raw)?;
+      let record=store.append(&raw,&ActivationConfirmation{expected_revision:0,receipt})?;
+      let canonical=selection.clone().checked().map_err(|_|anyhow::anyhow!("scoped preview fixture selection invalid"))?;
+      ensure!(record.revision()==1&&record.selection()==&canonical,"scoped preview active selection mismatch");
+      Some(store.fixture_revision_expectation()?)
+   }else{None};
    // Partial scoped-file acceptance is available only in an owned test fixture.
    // All shipping calls compile without a scope parameter. Fixed existing
    // directories/identity anchors are required until the full directory,
    // move, legacy-anchor and automatic-preview gates are implemented.
    #[cfg(test)]
    let scoped_fixture_inventory=if let Some(gate)=gate{
+     if scope_dirs{let observed=active_selection_preflight::observe(self,&db,gate,&initial,false,None)?;
+        Some((observed.files,observed.dirs,observed.context.catalog.generation,Some(observed.ids)))
+     }else{
      use crate::managed_scope_gate::{PendingScope,PendingKind};
      let uploads=db.uploads()?;let pending=db.pendings()?;
      gate.preflight_pending(uploads.iter().map(|(r,status)|PendingScope{path:&r.path,
@@ -414,42 +443,22 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
      ensure!(uploads.is_empty()&&pending.is_empty(),"scoped file fixture requires no unresolved operations");
      let(files,dirs)=scan(self)?;
      let remote_dirs=remote_directory_paths(&initial);
-     if !scope_dirs{ensure!(dirs.keys().eq(remote_dirs.keys()),"scoped file fixture requires fixed matching directories");}
+     ensure!(dirs.keys().eq(remote_dirs.keys()),"scoped file fixture requires fixed matching directories");
      let known_files=db.file_anchors()?;let known_dirs=db.dir_anchors()?;
      let remote_files=initial.files();
-     if !scope_dirs{ensure!(known_files.len()==files.len()&&remote_files.len()==files.len()&&known_dirs.len()==dirs.len(),
-       "scoped file fixture requires existing complete anchors");}else{
-       let roots=gate.fixture_only_roots().context("scoped directory fixture requires explicit roots")?;
-       ensure!(roots.iter().all(|root|dirs.contains_key(root)||remote_dirs.contains_key(root)),"scoped directory fixture root not observed directory");
-       // A catalog path implied solely by descendants is not a typed
-       // admitted parent. Keep legacy implicit history untouched; only
-       // transit-only ancestors may be materialized for admitted children.
-       let explicit=initial.directories();for (k,path) in &remote_dirs{
-         if gate.directory(path,false)?==crate::managed_scope_gate::DirectoryAdmission::Admitted{
-           ensure!(explicit.iter().any(|d|key(&d.path)==*k),"scoped directory fixture admitted remote directory lacks explicit proof");
-         }
-       }
-       // Controlled additions only. No old identity may disappear/move, no
-       // cross-side type collision or unanchored same-path file merge.
-       ensure!(!files.keys().any(|k|remote_dirs.contains_key(k))&&!remote_files.iter().any(|f|dirs.contains_key(&key(&f.path))),"scoped directory fixture type collision");
-       ensure!(!remote_files.iter().any(|f|files.contains_key(&key(&f.path))&&!known_files.iter().any(|r|r.path==f.path)),"scoped directory fixture unanchored same-path file");
-
-     }
+     ensure!(known_files.len()==files.len()&&remote_files.len()==files.len()&&known_dirs.len()==dirs.len(),"scoped file fixture requires existing complete anchors");
      for r in &known_files{
        let path=files.get(&key(&r.path)).context("scoped file fixture local path changed")?;
        ensure!(r.local_id.as_deref()==Some(local_id_for(self,path,false)?.as_str())&&
-         remote_files.iter().any(|f|key(&f.path)==key(&r.path)&&f.id==r.logical_id&&(!scope_dirs||f.path==r.path))&&(!scope_dirs||path==&r.path),
+         remote_files.iter().any(|f|key(&f.path)==key(&r.path)&&f.id==r.logical_id),
          "scoped file fixture identity changed");
      }
      for r in &known_dirs{
        let path=dirs.get(&key(&r.path)).context("scoped file fixture directory changed")?;
        ensure!(r.local_id.as_deref()==Some(local_id_for(self,path,true)?.as_str()),"scoped file fixture directory identity changed");
-       if scope_dirs{ensure!(path==&r.path&&remote_dirs.get(&key(&r.path))==Some(&r.path)&&
-           initial.directories().iter().find(|d|d.path==r.path).map(|d|d.id.as_str())==r.logical_id.as_deref(),
-           "scoped directory fixture anchor moved or missing");}
      }
-     let ids=if scope_dirs{Some(scoped_fixture_ids(self,&files,&dirs)?)}else{None};
-     Some((files,dirs,initial.generation(),ids))
+     Some((files,dirs,initial.generation(),None))
+     }
    }else{None};
    for(r,status)in db.uploads()?{blocked.insert(key(&r.path));if status=="conflict"{if self.finish_sync(&mut db,&r.path)?{db.clear_upload(&r)?;report.adopted+=1}else{report.conflicts.push(r.path.clone());report.conflict_proposals.insert(r.path.clone(),r.proposal.clone());}}else if self.process_upload(&mut db,&r,&mut report).is_err(){report.deferred.push(r.path.clone());}}
    for r in db.pendings()?{match self.recover_pending(&mut db,&r){Ok(true)=>{},Err(e) if e.downcast_ref::<security::LockedRenameIssue>().is_some()=>{blocked.insert(key(&r.path));report.deferred.push(r.path.clone());},_=>{blocked.insert(key(&r.path));report.conflicts.push(r.path.clone());}}}
@@ -567,7 +576,51 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
     if actual_dirs.contains_key(&k)&&!inside_blocked(&k,&blocked_dirs){let id=explicit.iter().find(|d|key(&d.path)==k).map(|d|d.id.as_str());
     #[cfg(test)] if scope_dirs&&id.is_none(){report.deferred.push(path.clone());continue}
     let actual=actual_dirs.get(&k).context("directory disappeared")?;let local_id=local_id_for(self,actual,true)?;db.save_dir(&path,id,&local_id)?;}}
-   report.conflicts.sort();report.conflicts.dedup();report.deferred.sort();report.deferred.dedup();Ok(report)
+   report.conflicts.sort();report.conflicts.dedup();report.deferred.sort();report.deferred.dedup();
+   #[cfg(test)]
+   if let Some((selection,output))=preview{
+     let expected=preview_revision.as_ref().context("scoped preview revision missing")?;
+     let store=active_selection_store::ActiveStore::open(self,&db)?;
+     store.fixture_verify_revision_expectation(expected)?;
+     let lease=store.read_revision_lease()?;
+     let canonical=selection.clone().checked().map_err(|_|anyhow::anyhow!("scoped preview fixture selection invalid"))?;
+     ensure!(lease.revision()==1&&lease.selection()==canonical,"scoped preview held revision mismatch");
+     let gate=gate.context("scoped preview gate missing")?;
+     let verify=|path:&str|->Result<bool>{
+       store.fixture_verify_revision_expectation(expected)?;
+       if !lease.file(path,false)?{return Ok(false)}
+       let cat=self.sync_catalog()?;
+       ensure!(scoped_fixture_remote_parents(gate,path,&cat)?&&scoped_fixture_local_parents(self,gate,path,&cat)?,"scoped preview admitted parent proof missing");
+       let explicit=cat.directories();let dirs=db.dir_anchors()?;
+       for(i,_)in path.match_indices('/'){
+         let parent=&path[..i];
+         match gate.directory(parent,false)?{
+           crate::managed_scope_gate::DirectoryAdmission::Admitted=>{
+             let remote=explicit.iter().find(|d|d.path==parent).context("scoped preview typed parent missing")?;
+             let local=dirs.iter().find(|d|d.path==parent).context("scoped preview parent anchor missing")?;
+             ensure!(local.logical_id.as_deref()==Some(remote.id.as_str())&&local.local_id.as_deref()==Some(local_id_for(self,parent,true)?.as_str()),"scoped preview parent identity changed");
+           },
+           crate::managed_scope_gate::DirectoryAdmission::TransitOnly=>{
+             ensure!(gate.transit_needed(parent,false,path,false)?,"scoped preview transit not required");
+             let _=local_id_for(self,parent,true)?;
+           },
+           _=>anyhow::bail!("scoped preview ancestor excluded"),
+         }
+       }
+       let remote=cat.file_by_path(path).context("scoped preview current item missing")?;
+       let anchors=db.file_anchors()?;
+       let anchor=anchors.iter().find(|a|a.path==path).context("scoped preview actual item anchor missing")?;
+       ensure!(remote.path==path&&anchor.logical_id==remote.id&&anchor.digest==remote.digest&&anchor.size==remote.size&&anchor.local_id.as_deref()==Some(local_id_for(self,path,false)?.as_str()),"scoped preview current item identity changed");
+       Ok(true)
+     };
+     let mut result=self.fixture_preview_under_sync_lock(selection,report.clone(),&verify)?;
+     lease.verify_current()?;store.fixture_verify_revision_expectation(expected)?;
+     ensure!(result["report"]["previews"]["scan_complete"]==true,"scoped preview held scan incomplete");
+     result["fixture_active_revision"]=serde_json::json!(lease.revision());
+     result["fixture_same_sync_lock"]=serde_json::json!(true);
+     *output=Some(result);
+   }
+   Ok(report)
   }
  }
 
@@ -640,6 +693,101 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
 
  #[cfg(test)]
  impl ManagedSession{
+  #[cfg(test)]
+  pub(super) fn fixture_active_selection_preflight_hold(&self)->Result<serde_json::Value>{
+   use crate::managed_active_selection_contract::{ActivationConfirmation,ACTIVE_PREFIX};
+   ensure!(std::thread::current().name()==Some("managed_local_profile::managed_sync_tests::sync_worker"),"active preflight fixture worker not exact");
+   let root=PathBuf::from(std::env::var_os("CS_OWN_SYNC_ROOT").context("fixture root missing")?).canonicalize()?;
+   ensure!(root.parent()==Some(std::env::temp_dir().canonicalize()?.as_path())&&root.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-"))&&self.state==root.join("state-a")&&self.profile.workspace==root.join("workspace-a")&&self.profile.repository==root.join("repo"),"active preflight scope mismatch");
+   let index_root=self.profile.workspace.join(INDEX_NAME);security::ordinary(&index_root.join("index.sqlite"),false)?;security::ordinary(&index_root.join("sync.lock"),false)?;
+   let db=IndexDb::open(self)?;let mut store=active_selection_store::ActiveStore::open(self,&db)?;
+   ensure!(store.latest()?.is_none(),"active preflight unexpected prior");
+   let page=self.workspace_selection_tree_json("",None,0,128)?;
+   let context:ManagedWorkspaceContext=serde_json::from_value(page["context"].clone())?;
+   let submitted=serde_json::to_vec(&ManagedWorkspaceSelectionDraft{context,selection:crate::allow_roots::Selection::Only(vec!["LegacyImplicit".into()])})?;
+   let receipt=store.review(&submitted)?;
+   ensure!(store.append(&submitted,&ActivationConfirmation{expected_revision:0,receipt}).err().is_some_and(|e|e.to_string()=="scoped directory fixture admitted remote directory lacks explicit proof"),"active preflight implied parent not held");
+   ensure!(store.latest()?.is_none()&&!fs::read_dir(&self.state)?.any(|entry|entry.ok().is_some_and(|e|e.file_name().to_string_lossy().starts_with(ACTIVE_PREFIX))),"active preflight published record");
+   Ok(serde_json::json!({"reviewed":true,"held":true,"published":false}))
+  }
+  #[cfg(test)]
+
+  pub(super) fn fixture_active_selection_store_review_and_reopen(&self)->Result<serde_json::Value>{
+   use crate::managed_active_selection_contract::{ActivationConfirmation,ACTIVE_PREFIX};
+   ensure!(std::thread::current().name()==Some("managed_local_profile::managed_sync_tests::sync_worker"),"active selection fixture worker not exact");
+   let root=PathBuf::from(std::env::var_os("CS_OWN_SYNC_ROOT").context("fixture root missing")?).canonicalize()?;
+   let temp=std::env::temp_dir().canonicalize()?;
+   ensure!(root.parent()==Some(temp.as_path())&&root.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-")),"fixture root not owned temp child");
+   ensure!(self.state==root.join("state-a")&&self.profile.workspace==root.join("workspace-a")&&self.profile.repository==root.join("repo"),"active selection fixture profile escaped scope");
+   // Require existing initialized workspace index; no setup/migration in writer.
+   let index_root=self.profile.workspace.join(INDEX_NAME);security::ordinary(&index_root.join("index.sqlite"),false)?;security::ordinary(&index_root.join("sync.lock"),false)?;
+   let catalog=self.selection_preview_context()?;
+   let old_draft=self.save_selection_draft(0,ManagedSelectionDraft{context:catalog,selection:crate::allow_roots::Selection::Only(vec!["Included".into()])})?;
+   let old_draft_path=self.state.join(".cloudsync-managed-selection-draft-v1-00000000000000000001");
+   let old_bytes=fs::read(&old_draft_path)?;let old_id=security::identity(&old_draft_path,false)?;
+   let db=IndexDb::open(self)?;
+   let mut store=active_selection_store::ActiveStore::open(self,&db)?;
+   ensure!(store.latest()?.is_none(),"active fixture history already exists");
+   let default_store=active_selection_store::ActiveStore::open(self,&db)?;let legacy=default_store.read_revision_lease()?;
+   ensure!(legacy.revision()==0&&legacy.selection()==crate::allow_roots::Selection::All&&legacy.file("Excluded/file.txt",false)?&&!legacy.file("Included/file.txt",true)?,"active default observation mismatch");
+   let page=self.workspace_selection_tree_json("",None,0,128)?;
+   let context:ManagedWorkspaceContext=serde_json::from_value(page["context"].clone())?;
+   let draft=ManagedWorkspaceSelectionDraft{context:context.clone(),selection:crate::allow_roots::Selection::Only(vec!["Included".into()])};
+   let raw=serde_json::to_vec(&draft)?;
+   let receipt=store.review(&raw)?;
+   let confirmation=ActivationConfirmation{expected_revision:0,receipt};
+   let first=store.append(&raw,&confirmation)?;
+   ensure!(first.revision()==1&&store.latest()?.as_ref()==Some(&first)&&legacy.verify_current().is_err(),"active selection first revision readback or stale lease");
+   let selected_store=active_selection_store::ActiveStore::open(self,&db)?;let selected=selected_store.read_revision_lease()?;
+   ensure!(selected.revision()==1&&selected.file("Included/file.txt",false)?&&!selected.file("Excluded/file.txt",false)?&&
+     selected.directory("Included",false)?==crate::managed_scope_gate::DirectoryAdmission::Admitted,"active selected lease mismatch");
+   use active_selection_store::{ScopeBatchItem as Item,ScopeBatchDecision as Decision};
+   use crate::managed_scope_gate::DirectoryAdmission;
+   let items=[
+     Item::File{path:"Included/file.txt",existing_exclusion:false},
+     Item::File{path:"Excluded/file.txt",existing_exclusion:false},
+     Item::Directory{path:"Included",existing_exclusion:false},
+     Item::Directory{path:"Excluded",existing_exclusion:false},
+     Item::File{path:"Included/file.txt",existing_exclusion:true},
+   ];
+   ensure!(selected.classify_batch(&items)?==vec![Decision::File(true),Decision::File(false),Decision::Directory(DirectoryAdmission::Admitted),Decision::Directory(DirectoryAdmission::Excluded),Decision::File(false)],"active batch observation mismatch");
+   ensure!(legacy.classify_batch(&items).is_err(),"stale active revision batch accepted");
+   let too_many=vec![items[0];4097];ensure!(selected.classify_batch(&too_many).is_err(),"active classification item bound missing");
+   let long_path="x".repeat(8192);let too_many_bytes=vec![Item::File{path:&long_path,existing_exclusion:false};129];
+   ensure!(selected.classify_batch(&too_many_bytes).is_err(),"active classification byte bound missing");
+   let first_path=self.state.join(format!("{ACTIVE_PREFIX}{:020}",1));
+   let first_bytes=fs::read(&first_path)?;let first_id=security::identity(&first_path,false)?;
+   ensure!(store.append(&raw,&confirmation).is_err(),"stale active selection review accepted");
+   ensure!(store.latest()?.as_ref()==Some(&first)&&fs::read(&first_path)?==first_bytes&&security::identity(&first_path,false)?==first_id,"stale active selection overwrote prior record");
+   let restore=serde_json::to_vec(&ManagedWorkspaceSelectionDraft{context,selection:crate::allow_roots::Selection::All})?;
+   let receipt=store.review(&restore)?;
+   let mut second=None;
+   let stale_batch=selected.fixture_classify_batch_reobserve(&items,||{
+      second=Some(store.append(&restore,&ActivationConfirmation{expected_revision:1,receipt})?);
+      Ok(())
+   });
+   ensure!(stale_batch.is_err(),"active classification returned scratch decisions after revision drift");
+   let second=second.context("active classification fixture did not publish successor")?;
+   ensure!(second.revision()==2&&second.selection()==&crate::allow_roots::Selection::All&&selected.verify_current().is_err(),"active selection restore record or stale selected lease");
+   drop(selected);drop(selected_store);drop(legacy);drop(default_store);
+   drop(store);
+   let reopened=active_selection_store::ActiveStore::open(self,&db)?;
+   let restored=reopened.read_revision_lease()?;ensure!(restored.revision()==2&&restored.selection()==crate::allow_roots::Selection::All&&restored.file("Excluded/file.txt",false)?,"active restored lease mismatch");drop(restored);
+   ensure!(reopened.latest()?.as_ref()==Some(&second)&&fs::read(&first_path)?==first_bytes&&security::identity(&first_path,false)?==first_id,"active selection history reopened mismatch");
+   ensure!(old_draft.revision==1&&fs::read(&old_draft_path)?==old_bytes&&security::identity(&old_draft_path,false)?==old_id,"active store changed prior draft");
+   let second_path=self.state.join(format!("{ACTIVE_PREFIX}{:020}",2));let second_bytes=fs::read(&second_path)?;let second_id=security::identity(&second_path,false)?;
+   drop(reopened);drop(db);
+   // Deliberately stage one existing synthetic outbox operation, then
+   // demonstrate that candidate publication does not resolve it or advance.
+   self.fixture_stage_new_upload_before_candidate("Excluded/file.txt")?;
+   let db=IndexDb::open(self)?;let prior_row=db.db.query_row("SELECT body,status FROM upload_outbox WHERE k='excluded/file.txt'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+   let mut store=active_selection_store::ActiveStore::open(self,&db)?;let receipt=store.review(&raw)?;
+   ensure!(store.append(&raw,&ActivationConfirmation{expected_revision:2,receipt}).err().is_some_and(|e|e.to_string()=="managed active selection unresolved operations; review later"),"active store unresolved publication not held");
+   let current_row=db.db.query_row("SELECT body,status FROM upload_outbox WHERE k='excluded/file.txt'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+   ensure!(current_row==prior_row&&store.latest()?.as_ref()==Some(&second)&&fs::read(&second_path)?==second_bytes&&security::identity(&second_path,false)?==second_id,"active store unresolved row or prior revision changed");
+   Ok(serde_json::json!({"candidate_records":2,"reopened":true,"stale_review_held":true,"old_draft_preserved":true,"unresolved_held":true,"revision_lease_verified":true,"sync_activated":false}))
+  }
+
   pub fn fixture_stage_new_upload_before_candidate(&self,path:&str)->Result<()>{
    let db=IndexDb::open(self)?;ensure!(db.uploads()?.is_empty(),"fixture requires empty outbox");let cat=self.sync_catalog()?;
    let Seen::File(content)=read_seen(&self.authority,path)else{anyhow::bail!("fixture source missing")};
