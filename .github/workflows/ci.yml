@@ -4,6 +4,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      observe_explorer_status:
+        description: 'Capture the real Status cell before and after pin and release on Windows 11'
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       sign_release:
@@ -794,17 +799,20 @@ jobs:
       - name: Reject renamed workspace and index descendants before Direct initialization
         shell: pwsh
         run: pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyRenameOnly
-      - name: Verify the replacement wizard opens with an independent identity after retirement
-        shell: pwsh
-        run: pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected reuse -Language zh-CN
-      - name: Verify the chooser clears retired settings without changing the replacement
-        shell: pwsh
-        run: pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected cleanup -Language en-US
-      - name: Verify workspace removal and retired profile admission on an idle machine
+      - name: Verify isolated busy, idle, reuse and cleanup flows in both desktop languages
         shell: pwsh
         run: |
-          pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected idle -Language en-US
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Each test owns a fresh profile. Keep the process census serial.
+          foreach ($language in 'zh-CN', 'en-US') {
+            foreach ($mode in 'busy', 'idle', 'reuse', 'cleanup') {
+              Write-Host "Desktop retirement $language $mode"
+              pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected $mode -Language $language
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+      - name: Verify first-open failure and idle retirement with the paired CLI
+        shell: pwsh
+        run: |
           pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyUnstarted
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe
@@ -884,7 +892,10 @@ jobs:
       - run: cargo build
       - name: Verify native Windows 11 Explorer menu and availability status
         shell: powershell
-        run: ./tests/windows-explorer.ps1 -Executable target/debug/cloudsync.exe
+        env:
+          OBSERVE_STATUS: ${{ inputs.observe_explorer_status }}
+        run: |
+          ./tests/windows-explorer.ps1 -Executable target/debug/cloudsync.exe -VerifyNativeStatusRefresh:($env:OBSERVE_STATUS -eq 'true')
       - uses: actions/upload-artifact@v4
         if: always()
         with:
