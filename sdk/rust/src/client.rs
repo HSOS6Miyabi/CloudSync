@@ -4566,9 +4566,7 @@ mod tests {
                         socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                         socket.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
                         let mut request=Vec::new();let mut one=[0u8;1];
-                        while !request.ends_with(b"
-
-") {
+                        while !request.ends_with(b"\r\n\r\n") {
                             assert!(request.len()<8192,"fixture header limit");
                             socket.read_exact(&mut one).unwrap();request.push(one[0]);
                         }
@@ -4601,12 +4599,7 @@ mod tests {
                             },
                             _=>unreachable!(),
                         };
-                        write!(socket,"HTTP/1.1 {status}
-Content-Type: application/json
-Content-Length: {}
-Connection: close
-
-{body}",body.len()).unwrap();
+                        write!(socket,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
                         socket.flush().unwrap();seen+=1;
                     }
                     assert_eq!(seen,expected,"exact fixture request count");
