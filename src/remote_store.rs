@@ -1057,6 +1057,22 @@ impl Store{
             }
         }
     }
+    pub(crate) fn qualify_s3_addition(&self,size:u64)->Result<()>{
+        ensure!(size<=8*1024*1024,"Direct additions supports S3 uploads up to 8 MiB");
+        ensure!(matches!(self,Self::Remote{op,..} if op.info().scheme()=="s3"&&op.info().capability().write_with_if_not_exists),"conditional S3 creation unavailable");
+        Ok(())
+    }
+    pub(crate) fn create_s3_addition(&self,p:&str,source:&Path,size:u64)->Result<()>{
+        self.qualify_s3_addition(size)?;
+        checked_relative(p)?;
+        ensure!(p.starts_with("files/"),"invalid Direct S3 creation target");
+        let Self::Remote{op,runtime,..}=self else{bail!("S3 unavailable")};
+        runtime.block_on(async{
+            let data=read_small_publish_source(tokio::fs::File::open(source).await?,size).await?;
+            op.write_with(p,data).if_not_exists(true).await?;
+            Ok::<_,anyhow::Error>(())
+        })
+    }
     pub(crate) fn is_s3(&self)->bool{matches!(self,Self::Remote{op,..} if op.info().scheme()=="s3")}
     /// Direct data-file acknowledgement only. A successful PUT or multipart
     /// completion and equal length are not evidence of the current body.
@@ -1078,7 +1094,7 @@ impl Store{
     /// retain their existing routes. The callback must commit intent before
     /// this function sends the one prepared MOVE; no local pre-dispatch
     /// failure invokes it. Once invoked, unknown outcome survives restart.
-    pub(crate) fn direct_webdav_publish<T>(&self,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,
+    pub(crate) fn direct_webdav_publish<T>(&self,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,overwrite:bool,
         before_move:impl FnOnce(&DirectWebdavMoveWitness)->Result<T>)->Result<(T,DirectWebdavPublished)>{
         let Self::Remote{op,runtime,webdav_empty:Some(session),..}=self else{bail!("Direct WebDAV authenticated stage unavailable")};
         ensure!(op.info().scheme()=="webdav"&&op.info().capability().rename,"Direct WebDAV MOVE unavailable");
@@ -1109,7 +1125,7 @@ impl Store{
                 Err(e) if e.kind()==ErrorKind::NotFound=>serde_json::json!({"exists":false}),
                 Err(_)=>serde_json::json!({"exists":null}),
             };
-            let prepared=session.prepare_direct_move(&stage,p).await?;
+            let prepared=session.prepare_direct_move(&stage,p,overwrite).await?;
             Ok::<_,anyhow::Error>((DirectWebdavMoveWitness{stage,target:p.to_owned(),size,digest:observed.digest,stage_strong_etag:observed.strong_etag,prior_observation:serde_json::to_string(&prior)?},prepared))
         })?;
         // No await or request-building work between committing the intent

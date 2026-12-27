@@ -234,7 +234,15 @@ Initialize and start mirroring:
 
     cloudsync direct --root ./documents --state ./state --storage storage.json --initialize
 
-Direct is one-way: the agent uploads ordinary local files under `files/` and maintains sharded SQLite indexes under `.cloudsync-direct/index/`. The destination belongs to one synchronization instance. Remote modification-time checking and propagation of local deletions are opt-in (`--check-remote-mtime`, `--delete-remote`). Modification-time checking compares selected baseline file metadata before a pass; it does not make uploads conditional or protect against every concurrent remote change.
+For a Windows CLI workspace that only receives new files and folders in either direction, start with a separate local folder, a fresh index and an empty Local, S3 or WebDAV destination. Run the following once, then repeat without `--initialize` for each pass.
+
+    cloudsync direct --root ./incoming --state ./incoming-state --storage incoming.json --sync-additions --once --initialize
+
+This experimental mode permanently binds the index to `--sync-additions`. Add remote files under `files/`. Each pass checks selected content in full, with two remote reads for a new download. The client stages and verifies the bytes before an exclusive local rename. If index settlement fails after rename, the next pass can adopt the equal pair after checking both copies. A failed pass can leave earlier files committed. A crash before rename can leave an unpublished stage in the work directory.
+
+Edits, removals, type changes and differing same-name files stop the pass. Preserve both versions and resolve the difference before retrying. Discovery is limited to 100,000 selected or traversed entries. S3 uploads require conditional creation and are limited to 8 MiB each. WebDAV requires a server honoring MOVE with `Overwrite: F`. Uncertain HTTP writes still require separate recovery. This mode has no continuous or desktop support.
+
+Direct defaults to one-way synchronization. The agent uploads ordinary local files under `files/` and maintains sharded SQLite indexes under `.cloudsync-direct/index/`. The destination belongs to one synchronization instance. Remote modification-time checking and propagation of local deletions are opt-in (`--check-remote-mtime`, `--delete-remote`). Modification-time checking compares selected baseline file metadata before a pass; it does not make uploads conditional or protect against every concurrent remote change.
 
 Deletion propagation requires verified file identity and a qualified backend operation. File deletion currently uses retained identity evidence on Windows Local storage; unqualified backends, including ordinary S3, FTP, SFTP and WebDAV, refuse unsafe file deletion and preserve the pending baseline. Directory removal is planned from known, selected descendants, and removes only verified empty directories rather than blindly deleting a remote subtree. A directory-to-file replacement requires `--delete-remote` and the same safety checks, or explicit resolution of the existing remote directory. With deletion propagation disabled, deleting local files or directories retains their remote versions. Exclusions retain existing local and remote versions.
 

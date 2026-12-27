@@ -39,7 +39,7 @@ impl EmptyCollection{
     }
     // Prepare every local/fallible request component before the caller
     // commits its durable intent. No MOVE is sent by this method.
-    pub(super) async fn prepare_direct_move(&self,stage:&str,target:&str)->Result<PreparedDirectMove>{
+    pub(super) async fn prepare_direct_move(&self,stage:&str,target:&str,overwrite:bool)->Result<PreparedDirectMove>{
         checked_relative(stage)?;checked_relative(target)?;
         let (sp,leaf)=stage.rsplit_once('/').context("missing Direct stage parent")?;
         let (tp,_)=target.rsplit_once('/').context("missing Direct target parent")?;
@@ -49,7 +49,7 @@ impl EmptyCollection{
         let source=url(stage)?;let destination=url(target)?;
         let method=reqwest013::Method::from_bytes(b"MOVE")?;
         let request=self.plan.staged_mutation_request(method,source.clone()).await?
-            .header("Destination",destination.as_str()).header("Overwrite","T").header(reqwest013::header::CONTENT_LENGTH,"0");
+            .header("Destination",destination.as_str()).header("Overwrite",if overwrite{"T"}else{"F"}).header(reqwest013::header::CONTENT_LENGTH,"0");
         let request=match &self.auth{Auth::None=>request,Auth::Basic(u,p)=>request.basic_auth(u,Some(p)),Auth::Bearer(t)=>request.bearer_auth(t)};
         let (client,request)=request.build_split();
         Ok(PreparedDirectMove{client,request:request.context("prepare Direct WebDAV MOVE")?,source})
