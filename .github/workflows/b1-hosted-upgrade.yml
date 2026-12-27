@@ -144,8 +144,9 @@ jobs:
           [IO.File]::WriteAllText((Join-Path $repoRoot 'dist\installer\package-inputs.json'), ($verifyJson -join [Environment]::NewLine), [Text.UTF8Encoding]::new($false))
           Copy-Item -LiteralPath $packageLog -Destination (Join-Path $repoRoot 'dist\installer\package-build.log') -Force
 
-          $manifests = @(Get-ChildItem -Path (Join-Path $repoRoot 'dist\installer\shell-generation-proof-*') -Filter 'shell-generation-*.manifest' -File)
-          if ($manifests.Count -ne 1 -or $manifests[0].Name -cnotmatch '^shell-generation-([a-f0-9]{64})\.manifest$') {
+          $proofDirs = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'dist\installer') -Directory -Filter 'shell-generation-proof-*')
+          $manifests = @($proofDirs | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Filter 'shell-generation-*.manifest' -File })
+          if ($proofDirs.Count -ne 1 -or $manifests.Count -ne 1 -or $manifests[0].Name -cnotmatch '^shell-generation-([a-f0-9]{64})\.manifest$') {
             throw 'Expected exact single shell-generation manifest in dist/installer'
           }
           $genSha = $Matches[1]
