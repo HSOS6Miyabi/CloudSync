@@ -996,4 +996,134 @@ mod tests {
         assert!(ready.manifest_snapshot().is_err());
         Ok(())
     }
+    struct FreshObserver {
+        root: PathBuf,
+        marker: String,
+        catalog: u64,
+        deny_post_at: Option<u8>,
+        post_checks: Cell<u8>,
+        allow: Cell<bool>,
+    }
+    impl crate::large_file_chunk_external_root_v2::ExternalRootObserverV2 for FreshObserver {
+        fn observe(&self,r:&crate::large_file_chunk_external_root_v2::ExternalRootRequestV2,
+            phase:crate::large_file_chunk_external_root_v2::ExternalFreshBoundaryV2)
+            ->Option<crate::large_file_chunk_external_root_v2::ExternalRootObservationV2>{
+            use crate::large_file_chunk_external_root_v2::{ExternalFreshBoundaryV2 as B,ExternalRootObservationV2 as O};
+            let post_ok=if phase==B::AfterMarker{self.post_checks.set(self.post_checks.get()+1);self.deny_post_at.is_none_or(|n|self.post_checks.get()<n)}else{true};
+            Some(O{request:r.clone(),current_profile_token:[8;32],current_catalog_generation:self.catalog,
+                explicit_opt_in:self.allow.get(),external_fresh_create_authorized:self.allow.get()&&post_ok,
+                dedicated_local:true,replacement:false,actual_standard_logical_absence:matches!(fs::symlink_metadata(self.root.join(&self.marker)),Err(e)if e.kind()==std::io::ErrorKind::NotFound)})
+        }
+    }
+    fn fresh_writer_fixture(deny_post_at:Option<u8>,official:bool)->Result<()> {
+        use crate::large_file_chunk_external_root_v2::writer::{FreshLocalPublicationV2 as C,FreshLocalOutcomeV2 as O,publish_fresh_raw_v2};
+        use crate::large_file_chunk_local::writer_official_oracle::{Tool,verify_new_writer_group};
+        let tool=if official{Some(Tool::open()?)}else{None};
+        let owned=tempfile::tempdir()?;
+        let fixture_root=owned.path().to_owned();
+        // Only the explicit official oracle keeps its fresh fixture for raw
+        // evidence inspection. Ordinary unit cases retain previous cleanup.
+        let _cleanup=if official{let _=owned.keep();None}else{Some(owned)};
+        let (source,target)=roots(&fixture_root)?;
+        let root=private(&fixture_root.join("standard-root"))?;
+        let journal=private(&fixture_root.join("private-journal"))?;
+        let c=context();let mk=codec(&c)?;let grant=Grant::new(&c);
+        let l=ManifestLimitsV2::current();let input:Vec<u8>=(0..131089usize).map(|n|((n*17+n/251)%251)as u8).collect();
+        let original=streaming_object::prepare_stream(c.binding.clone(),&c.logical_path,Cursor::new(&input),
+            ExpectedLogical{len:input.len() as u64,blake3:*blake3::hash(&input).as_bytes()},StreamMode::Raw,
+            PlainNaming::RcloneNoSuffix,false,None,None,1,streaming_object::Limits{max_logical:l.max_logical,max_stored:l.max_wire_object,max_metadata:256*1024},&source)?;
+        let recipe=WireRecipeV2::RcloneSimpleJson{part_bytes:65536,pattern:"*.rclone_chunk.###".into(),start_from:1,txn:Some("abcd1234".into()),small_wrapper:false,
+            hashes:WireHashes{md5:Some(format!("{:x}",Md5::digest(&input))),sha1:None,sha256:None}};
+        let mut prepared=prepare_verified_chunks(&grant,&original,&mk,&c,1,recipe,None,l,&source,&target,QUOTA)?;
+        let (m,_)=prepared.manifest_snapshot()?;
+        let observer=FreshObserver{root:root.clone(),marker:m.groups[0].original.wire_name.clone(),catalog:c.expected_catalog_generation,deny_post_at,post_checks:Cell::new(0),allow:Cell::new(true)};
+        let cfg=C::Explicit{profile_token:[8;32],root:root.clone(),root_id:security::identity(&root,true)?,journal:journal.clone(),journal_id:security::identity(&journal,true)?,max_bytes:QUOTA,reserve_bytes:0};
+        if let Some(tool)=tool.as_ref(){
+            // Only one new standard group for this oracle. No earlier
+            // collision/late-revoke/pure reader fixture is repeated.
+            let result=publish_fresh_raw_v2(&cfg,&mut prepared,&mk,&c,l,&observer)?;
+            let O::CommittedRaw{marker_id,wire_digest,wire_bytes}=result else{anyhow::bail!("new writer outcome HOLD")};
+            assert_eq!(wire_digest,m.base.logical_digest);assert_eq!(wire_bytes,input.len() as u64);
+            let runtime=private(&fixture_root.join("official-runtime"))?;
+            return verify_new_writer_group(tool,&root,&journal,&runtime,&m,&marker_id,&input);
+        }
+        assert!(publish_fresh_raw_v2(&C::default(),&mut prepared,&mk,&c,l,&observer).is_err());
+        assert_eq!(fs::read_dir(&root)?.count(),0);assert_eq!(fs::read_dir(&journal)?.count(),0);
+        // Existing logical marker is not a fresh target. It remains exact.
+        let occupied=private(&fixture_root.join("occupied-root"))?;
+        let held_journal=private(&fixture_root.join("occupied-journal"))?;
+        let sentinel_old=occupied.join(&observer.marker);fs::write(&sentinel_old,b"owned occupied fixture")?;
+        let sentinel_id=security::identity(&sentinel_old,false)?;
+        let occupied_observer=FreshObserver{root:occupied.clone(),marker:observer.marker.clone(),catalog:c.expected_catalog_generation,deny_post_at:None,post_checks:Cell::new(0),allow:Cell::new(true)};
+        let occupied_cfg=C::Explicit{profile_token:[8;32],root:occupied.clone(),root_id:security::identity(&occupied,true)?,journal:held_journal.clone(),journal_id:security::identity(&held_journal,true)?,max_bytes:QUOTA,reserve_bytes:0};
+        assert!(publish_fresh_raw_v2(&occupied_cfg,&mut prepared,&mk,&c,l,&occupied_observer).is_err());
+        assert_eq!(security::identity(&sentinel_old,false)?,sentinel_id);assert_eq!(fs::read(&sentinel_old)?,b"owned occupied fixture");assert_eq!(fs::read_dir(&held_journal)?.count(),0);
+        let sentinel=root.join(&observer.marker);
+        let result=publish_fresh_raw_v2(&cfg,&mut prepared,&mk,&c,l,&observer)?;
+        let marker_id=security::identity(&sentinel,false)?;
+        if deny_post_at.is_none(){assert_eq!(result,O::CommittedRaw{marker_id:marker_id.clone(),wire_digest:m.base.logical_digest.clone(),wire_bytes:input.len() as u64});assert!(journal.join("candidate-observation-v2.json").is_file());}
+        else{assert_eq!(result,O::UncertainAfterAttempt);assert_eq!(journal.join("candidate-observation-v2.json").exists(),deny_post_at==Some(3));}
+        if journal.join("candidate-observation-v2.json").exists(){let record:serde_json::Value=serde_json::from_slice(&fs::read(journal.join("candidate-observation-v2.json"))?)?;assert_eq!(record["historical_observation_only"],true);assert_eq!(record["requires_current_requalification"],true);assert_eq!(record["catalog_attached"],false);}
+        assert!(journal.join("intent-v2.json").is_file()&&journal.join("attempt-v2.json").is_file());
+        // Independent post-return ordinary reader of the exact standard names
+        // and actual marker bytes. No private stage or source fallback.
+        let mut members=Vec::new();for e in fs::read_dir(&root)?{let e=e?;members.push(crate::large_file_chunk::Member{path:e.file_name().into_string().unwrap(),size:e.metadata()?.len(),is_file:e.file_type()?.is_file()});}
+        assert_eq!(members.len(),4);
+        let metadata=fs::read(&sentinel)?;
+        let p=crate::large_file_chunk::read_rclone(&observer.marker,65536,&crate::large_file_chunk::RcloneFormat::default(),&metadata,&members,
+            crate::large_file_chunk::Limits{max_object_bytes:l.max_wire_object,max_part_bytes:l.max_part,max_parts:l.max_members as u32,max_name_bytes:l.max_name_bytes})?;
+        let mut actual=Vec::new();p.reassemble(|n|Ok(File::open(root.join(n))?),&mut actual,Some(*blake3::hash(&input).as_bytes()))?;assert_eq!(actual,input);
+        // Even an exact retry after a lost observer result must not publish
+        // again; retain the same marker and the durable attempt.
+        let attempt=fs::read(journal.join("attempt-v2.json"))?;
+        assert!(publish_fresh_raw_v2(&cfg,&mut prepared,&mk,&c,l,&observer).is_err());
+        assert_eq!(security::identity(&sentinel,false)?,marker_id);assert_eq!(fs::read(&sentinel)?,metadata);assert_eq!(fs::read(journal.join("attempt-v2.json"))?,attempt);assert_eq!(security::identity(&sentinel_old,false)?,sentinel_id);assert_eq!(fs::read(&sentinel_old)?,b"owned occupied fixture");Ok(())
+    }
+    #[test]
+    fn fresh_standard_local_raw_writes_once_and_independent_readback()->Result<()> {fresh_writer_fixture(None,false)}
+    #[test]
+    fn fresh_standard_local_post_attempt_hold_never_replays()->Result<()> {fresh_writer_fixture(Some(1),false)?;fresh_writer_fixture(Some(3),false)}
+    #[test]
+    #[ignore="explicit root-authorized pinned official local-only standard reader against new writer"]
+    fn fresh_standard_local_official_rclone_reads_new_writer_group()->Result<()> {fresh_writer_fixture(None,true)}
+    const LARGE_SYNTHETIC_BYTES:u64=128*1024*1024+17;
+    struct LargeFixtureInput<'a>{pos:u64,reads:&'a Cell<u64>,bytes:&'a Cell<u64>}
+    impl Read for LargeFixtureInput<'_>{fn read(&mut self,out:&mut[u8])->io::Result<usize>{
+        self.reads.set(self.reads.get()+1);let n=(LARGE_SYNTHETIC_BYTES-self.pos).min(out.len() as u64) as usize;
+        for(i,b)in out[..n].iter_mut().enumerate(){let offset=self.pos+i as u64;*b=((offset*17+offset/251)%251)as u8;}
+        self.pos+=n as u64;self.bytes.set(self.bytes.get()+n as u64);Ok(n)
+    }}
+    impl Seek for LargeFixtureInput<'_>{fn seek(&mut self,from:SeekFrom)->io::Result<u64>{
+        let n=match from{SeekFrom::Start(n)=>n as i128,SeekFrom::Current(n)=>self.pos as i128+n as i128,SeekFrom::End(n)=>LARGE_SYNTHETIC_BYTES as i128+n as i128};
+        if !(0..=LARGE_SYNTHETIC_BYTES as i128).contains(&n){return Err(io::Error::other("large synthetic seek outside extent"));}self.pos=n as u64;Ok(self.pos)
+    }}
+    #[test]
+    #[ignore="separate explicit root-authorized 128MiB streaming Local fixture after earlier writer qualification"]
+    fn fresh_standard_local_experimental_4mib_128mib_streaming_oracle()->Result<()> {
+        use crate::large_file_chunk_external_root_v2::writer::{FreshLocalPublicationV2 as C,FreshLocalOutcomeV2 as O,publish_fresh_raw_v2};
+        use crate::large_file_chunk_local::writer_official_oracle::{Tool,verify_large_new_writer_group};
+        ensure!(std::env::var("CS_OWN_RCLONE_WRITER_LARGE").ok().as_deref()==Some("EXACT_128MIB_STREAMING_4MIB_LOCAL"),"explicit larger synthetic scope required");
+        let tool=Tool::open()?;let owned=tempfile::tempdir()?;let fixture_root=owned.keep();
+        ensure!(fs2::available_space(&fixture_root)? >= 1024*1024*1024,"large fixture retained wire quota+reserve");
+        let (source,target)=roots(&fixture_root)?;let root=private(&fixture_root.join("standard-root"))?;let journal=private(&fixture_root.join("private-journal"))?;
+        let c=context();let mk=codec(&c)?;let grant=Grant::new(&c);let l=ManifestLimitsV2::current();
+        let expected_reads=Cell::new(0);let expected_bytes=Cell::new(0);let mut independent=LargeFixtureInput{pos:0,reads:&expected_reads,bytes:&expected_bytes};
+        let mut b=[0u8;65536];let mut bh=blake3::Hasher::new();let mut md5=Md5::new();let start=std::time::Instant::now();
+        loop{let n=independent.read(&mut b)?;if n==0{break}bh.update(&b[..n]);md5.update(&b[..n]);}ensure!(expected_bytes.get()==LARGE_SYNTHETIC_BYTES,"large expected generator extent");
+        let expected=*bh.finalize().as_bytes();let md5=format!("{:x}",md5.finalize());let expected_ms=start.elapsed().as_millis() as u64;
+        let source_reads=Cell::new(0);let source_bytes=Cell::new(0);let start=std::time::Instant::now();
+        let original=streaming_object::prepare_stream(c.binding.clone(),&c.logical_path,LargeFixtureInput{pos:0,reads:&source_reads,bytes:&source_bytes},
+            ExpectedLogical{len:LARGE_SYNTHETIC_BYTES,blake3:expected},StreamMode::Raw,PlainNaming::RcloneNoSuffix,false,None,None,1,streaming_object::Limits{max_logical:l.max_logical,max_stored:l.max_wire_object,max_metadata:256*1024},&source)?;let original_ms=start.elapsed().as_millis() as u64;
+        let recipe=WireRecipeV2::RcloneSimpleJson{part_bytes:4*1024*1024,pattern:"*.rclone_chunk.###".into(),start_from:1,txn:Some("abcd1234".into()),small_wrapper:false,hashes:WireHashes{md5:Some(md5),sha1:None,sha256:None}};
+        let start=std::time::Instant::now();let mut prepared=prepare_verified_chunks(&grant,&original,&mk,&c,1,recipe,None,l,&source,&target,160*1024*1024)?;let prepare_ms=start.elapsed().as_millis() as u64;
+        let (m,_)=prepared.manifest_snapshot()?;ensure!(m.groups[0].parts.len()==33&&m.base.logical_size==LARGE_SYNTHETIC_BYTES,"large actual plan extent");
+        let observer=FreshObserver{root:root.clone(),marker:m.groups[0].original.wire_name.clone(),catalog:c.expected_catalog_generation,deny_post_at:None,post_checks:Cell::new(0),allow:Cell::new(true)};
+        let old=C::Explicit{profile_token:[8;32],root:root.clone(),root_id:security::identity(&root,true)?,journal:journal.clone(),journal_id:security::identity(&journal,true)?,max_bytes:160*1024*1024,reserve_bytes:128*1024*1024};
+        ensure!(publish_fresh_raw_v2(&old,&mut prepared,&mk,&c,l,&observer).is_err()&&fs::read_dir(&root)?.next().is_none()&&fs::read_dir(&journal)?.next().is_none(),"64KiB profile admitted larger format");
+        let cfg=C::Experimental4MiB{profile_token:[8;32],root:root.clone(),root_id:security::identity(&root,true)?,journal:journal.clone(),journal_id:security::identity(&journal,true)?,max_bytes:160*1024*1024,reserve_bytes:128*1024*1024};
+        let start=std::time::Instant::now();let result=publish_fresh_raw_v2(&cfg,&mut prepared,&mk,&c,l,&observer)?;let writer_ms=start.elapsed().as_millis() as u64;
+        let O::CommittedRaw{marker_id,wire_digest,wire_bytes}=result else{anyhow::bail!("large synthetic writer HOLD")};ensure!(wire_digest==blake3::Hash::from_bytes(expected).to_hex().as_str()&&wire_bytes==LARGE_SYNTHETIC_BYTES,"large exact writer outcome");
+        let runtime=private(&fixture_root.join("official-runtime"))?;let official=verify_large_new_writer_group(&tool,&root,&journal,&runtime,&m,&marker_id)?;
+        println!("RCLONE_NEW_LARGE_WRITER_ORACLE {}",serde_json::json!({"official":official,"parts":33,"expected_bytes":expected_bytes.get(),"expected_read_calls":expected_reads.get(),"expected_ms":expected_ms,"actual_source_bytes":source_bytes.get(),"actual_source_read_calls":source_reads.get(),"original_prepare_ms":original_ms,"split_prepare_ms":prepare_ms,"writer_ms":writer_ms,"per_stream_buffer_bytes":65536,"production_route":false}));Ok(())
+    }
 }

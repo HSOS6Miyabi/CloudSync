@@ -16,12 +16,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path="large_file_chunk_external_writer_v2.rs"]
+pub(crate) mod writer;
+
 const EXACT_TESTED_PART_BYTES: u64 = 64 * 1024;
 const MAX_MEMBERS: usize = 128;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExternalFreshBoundaryV2 {
     BeforePart,
     BeforeMarker,
+    AfterMarker,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExternalRootRequestV2 {
@@ -69,6 +73,10 @@ impl ExternalRootRequestV2 {
         root: &Path,
         root_id: &str,
     ) -> Result<Self> {
+        Self::from_sealed_part_profile(codec,sealed,context,limits,profile_token,root,root_id,EXACT_TESTED_PART_BYTES)
+    }
+    fn from_sealed_part_profile(codec:&ChunkManifestCodecV2,sealed:&[u8],context:&ManifestContextV2,limits:ManifestLimitsV2,profile_token:[u8;32],root:&Path,root_id:&str,part_profile:u64)->Result<Self>{
+        ensure!(part_profile==EXACT_TESTED_PART_BYTES || (cfg!(test) && part_profile==4*1024*1024),"external part profile not admitted");
         ensure!(
             profile_token != [0; 32] && root.is_absolute() && physical_id(root_id),
             "external root request identity"
@@ -97,7 +105,7 @@ impl ExternalRootRequestV2 {
             anyhow::bail!("external fresh route format is not qualified");
         };
         ensure!(
-            *part_bytes == EXACT_TESTED_PART_BYTES
+            *part_bytes == part_profile
                 && pattern == "*.rclone_chunk.###"
                 && *start_from == 1
                 && hashes.md5.is_some()
@@ -222,6 +230,7 @@ impl QualifiedExternalRootShapeV2 {
             match boundary {
                 ExternalFreshBoundaryV2::BeforePart => count < expected.len(),
                 ExternalFreshBoundaryV2::BeforeMarker => count == expected.len(),
+                ExternalFreshBoundaryV2::AfterMarker => false,
             },
             "external transaction prefix completeness"
         );
