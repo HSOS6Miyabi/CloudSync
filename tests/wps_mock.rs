@@ -256,6 +256,8 @@ struct MockState {
     namespace_duplicate_result_after_apply: bool,
     #[cfg(feature="owned-wps-loopback-fixture")]
     namespace_omit_renamed_listing_once: bool,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    omit_hello_once: bool,
 }
 
 impl MockState {
@@ -351,6 +353,8 @@ impl MockState {
             namespace_duplicate_result_after_apply: false,
             #[cfg(feature="owned-wps-loopback-fixture")]
             namespace_omit_renamed_listing_once: false,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            omit_hello_once: false,
         }
     }
 }
@@ -1074,6 +1078,14 @@ fn handle_list_files(st: &mut MockState, req: &HttpRequest, group: i64) -> Resul
         let wrong=st.nodes.get(&203).ok_or("sdk delete wrong-parent fixture missing")?;
         if wrong.group_id!=group||wrong.parent_id==parent{return Err("sdk delete wrong-parent scope invalid".into())}
         return Ok(HttpResponse::json(200,json!({"result":"ok","files":[wrong.listing_json()],"next_offset":-1})));
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if st.omit_hello_once && offset == 0 && parent == ROOT_ID {
+        st.omit_hello_once = false;
+        let files: Vec<_> = st.nodes.values()
+            .filter(|n| n.group_id == group && n.parent_id == parent && n.name != "hello.txt")
+            .map(Node::listing_json).collect();
+        return Ok(HttpResponse::json(200, json!({"result":"ok","files":files,"next_offset":-1})));
     }
     #[cfg(feature="owned-wps-loopback-fixture")]
     if st.namespace_omit_renamed_listing_once&&offset==0&&parent==ROOT_ID&&
@@ -2538,6 +2550,32 @@ fn simultaneous_edit_keeps_remote_canonical_and_uploads_conflict_copy_without_lo
     assert_eq!(local_files(&h.root), tree);
     assert_eq!(tree.keys().filter(|path| path.starts_with("Root/hello (conflict copy ")).count(), 1);
     assert_eq!(h.server.children(200).len(), 3, "hello.txt, docs folder and the conflict copy");
+}
+
+#[test]
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn owned_local_delete_rechecks_one_scan_remote_omission() {
+    let h = Harness::new();
+    let mut sync = open_fixed_owned_deletion_fixture(&h);
+    sync_ok(&h, &mut sync);
+    let path = "Root/hello.txt";
+    let baseline = owned_fixture_baseline_raw(&h, path);
+    let bytes = local_files(&h.root);
+    let mutations = h.server.mutations();
+    let downloads = h.server.blob_downloads().len();
+    state_lock(&h.server.state).omit_hello_once = true;
+    let err = sync.sync(false).expect_err("second listing must veto local deletion");
+    assert!(format!("{err:#}").contains("remote object or name still present"), "{err:#}");
+    assert!(!state_lock(&h.server.state).omit_hello_once);
+    assert_eq!(local_files(&h.root), bytes);
+    assert_eq!(owned_fixture_baseline_raw(&h, path), baseline);
+    drop(sync);
+    let mut reopened = open_fixed_owned_deletion_fixture(&h);
+    sync_ok(&h, &mut reopened);
+    assert_eq!(local_files(&h.root), bytes);
+    assert_eq!(owned_fixture_baseline_raw(&h, path), baseline);
+    assert_eq!(h.server.mutations(), mutations);
+    assert_eq!(h.server.blob_downloads().len(), downloads);
 }
 
 /// (4) Local delete removes the remote file (delete_remote=true); remote delete

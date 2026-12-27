@@ -4009,10 +4009,23 @@ impl WpsSync {
     /// The remote file was deleted while our local copy is still the clean
     /// placeholder for that version. Remove it through Cloud Filter so no
     /// hydration or ordinary file deletion is involved.
+    // A filtered scan can miss an existing or newly restored leaf. Recheck
+    // its unfiltered parent before acquiring local deletion handles.
+    fn verify_remote_absence_for_local_delete(&self, base: &Baseline) -> Result<()> {
+        ensure!(base.kind == "file", "WPS local deletion requires a file baseline");
+        let found = self.client.observe_delete_target(
+            base.group_id, base.parent_id, base.remote_id, &base.remote_name,
+        ).context("WPS remote absence unverified; local file retained")?;
+        ensure!(found.is_none(), "WPS remote object or name still present; local file retained");
+        self.client.check_bound_sync_session()?;
+        Ok(())
+    }
+
     fn apply_delete_placeholder(&mut self, path: &str, local: &BTreeMap<String, Entry>) -> Result<()> {
         let _route=local_delete_dispatch(self.options.delete_local,self.explicit_local_recycle_requested,true)?;
         let Some(base) = self.baseline.get(path).cloned() else { return Ok(()) };
         if self.seed_only_scope.is_none(){ensure_pending_upload_action_clear(&self.db,path,base.group_id,base.parent_id,&base.remote_name,base.remote_id,None)?;}
+        self.verify_remote_absence_for_local_delete(&base)?;
         let le = local.get(path).with_context(|| format!("missing local entry for placeholder delete {path}"))?;
         self.ensure_local_unchanged(path, Some(le))?;
         let dest = self.w.path(path)?;
@@ -4202,6 +4215,9 @@ impl WpsSync {
                 if self.seed_only_scope.is_none(){
                     ensure_pending_upload_action_clear(&self.db,&path,base.group_id,base.parent_id,&base.remote_name,base.remote_id,
                         (base.kind=="dir").then_some((remote,true)))?;
+                }
+                if !local_directory_delete {
+                    self.verify_remote_absence_for_local_delete(&base)?;
                 }
                 let le = local.get(&path).cloned().with_context(|| format!("missing local entry for local delete {path}"))?;
                 self.ensure_local_unchanged(&path, Some(&le))?;
