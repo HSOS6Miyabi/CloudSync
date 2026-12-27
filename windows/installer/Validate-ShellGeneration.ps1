@@ -17,15 +17,26 @@ function Assert-Directory([string]$Path,[bool]$MayBeAbsent){
   if($null -eq $i){return}
   if(-not $i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Expected ordinary generation directory'}
 }
+# Windows PowerShell may not resolve Get-FileHash under installer launch.
+# Read the same literal file bytes with the same File.OpenRead sharing behavior,
+# no module import and no alternative reader on failure.
+function Get-GenerationFileSha256([string]$Path){
+  $stream=[IO.File]::OpenRead($Path)
+  try {
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
+    finally { $sha.Dispose() }
+  } finally { $stream.Dispose() }
+}
 function Assert-File([string]$Path,[long]$Bytes,[string]$Hash,[bool]$MayBeAbsent){
   $i=Get-OrdinaryEntry $Path $MayBeAbsent
   if($null -eq $i){return}
-  if($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $i.Length -ne $Bytes -or (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Hash){throw 'Generation member differs; refusing overwrite or registration'}
+  if($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $i.Length -ne $Bytes -or (Get-GenerationFileSha256 $Path) -ne $Hash){throw 'Generation member differs; refusing overwrite or registration'}
 }
 $phase='manifest_item'
 $mi=Get-Item -LiteralPath $ManifestPath -Force
 $phase='manifest_identity'
-if($mi.PSIsContainer -or ($mi.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $mi.Length -lt 1 -or $mi.Length -gt 65536 -or (Get-FileHash -LiteralPath $ManifestPath -Algorithm SHA256).Hash -ne $Generation){throw 'Generation manifest mismatch'}
+if($mi.PSIsContainer -or ($mi.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $mi.Length -lt 1 -or $mi.Length -gt 65536 -or (Get-GenerationFileSha256 $ManifestPath) -ne $Generation){throw 'Generation manifest mismatch'}
 $phase='manifest_decode'
 $text=[Text.UTF8Encoding]::new($false,$true).GetString([IO.File]::ReadAllBytes($ManifestPath))
 $lines=$text.Split([char]10)
