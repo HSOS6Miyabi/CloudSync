@@ -21,7 +21,7 @@ pub trait AuthorizedPreviewIndex{
  fn current_preview_worker_authority(&self,_profile:&ProfileBinding,path:&str)->PreviewWorkerAuthority{
   match renderer_extension(path).ok().map(str::to_ascii_lowercase).as_deref(){
    Some("png"|"jpg"|"jpeg")=>PreviewWorkerAuthority::Ordinary,
-   Some("pdf"|"mp4")=>PreviewWorkerAuthority::NativeRequired(None),
+   Some("pdf"|"mp4"|"docx"|"xlsx"|"pptx")=>PreviewWorkerAuthority::NativeRequired(None),
    _=>PreviewWorkerAuthority::NotAuthorized,
   }
  }
@@ -70,7 +70,7 @@ pub(crate) fn worker_reference(index:&impl AuthorizedPreviewIndex,t:&PreviewTick
   let ext=renderer_extension(&t.current.relative_path)?.to_ascii_lowercase();
   match index.current_preview_worker_authority(&t.current.profile,&t.current.relative_path){
    PreviewWorkerAuthority::Ordinary if matches!(ext.as_str(),"png"|"jpg"|"jpeg")=>Ok(None),
-   PreviewWorkerAuthority::NativeRequired(Some(reference)) if matches!(ext.as_str(),"pdf"|"mp4")&&reference!=[0;32]=>Ok(Some(reference)),
+   PreviewWorkerAuthority::NativeRequired(Some(reference)) if matches!(ext.as_str(),"pdf"|"mp4"|"docx"|"xlsx"|"pptx")&&reference!=[0;32]=>Ok(Some(reference)),
    _=>anyhow::bail!("preview worker authority unavailable or incompatible"),
   }
  }
@@ -545,6 +545,16 @@ mod private_stage_tests{
   let unsupported=capture(&i,&i.c.profile,&i.c.relative_path).unwrap();assert!(worker_reference(&i,&unsupported).is_err());
   i.c.relative_path="docs/item.mp4".into();let video=capture(&i,&i.c.profile,&i.c.relative_path).unwrap();
   assert!(check_render_worker_authority(&i,&video,reference).is_ok());
+  for office_ext in ["docx","xlsx","pptx"]{
+   i.c.relative_path=format!("docs/item.{office_ext}");
+   let office=capture(&i,&i.c.profile,&i.c.relative_path).unwrap();
+   assert!(check_render_worker_authority(&i,&office,reference).is_ok());
+   i.authority=PreviewWorkerAuthority::Ordinary;
+   assert!(worker_reference(&i,&office).is_err());
+   i.authority=PreviewWorkerAuthority::NativeRequired(None);
+   assert!(worker_reference(&i,&office).is_err());
+   i.authority=PreviewWorkerAuthority::NativeRequired(Some([1;32]));
+  }
   i.c.relative_path="docs/item.jpg".into();i.authority=PreviewWorkerAuthority::Ordinary;
   let ordinary=capture(&i,&i.c.profile,&i.c.relative_path).unwrap();assert!(check_render_worker_authority(&i,&ordinary,None).is_ok());
  }
