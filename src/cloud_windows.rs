@@ -846,6 +846,12 @@ fn begin_machine_terminal(root:&Path,registration_present:bool)->Result<Option<M
 pub(crate) struct JointRootLease<'a>{
     root:std::path::PathBuf,identity:(u64,u64),witness:&'a MachineWitness,active:&'a bool,
 }
+/// Read-only observation, not an owner/item grant or a retained file handle.
+/// The actual native publisher must separately check the raw identity, root
+/// relationship and physical identity while its own handles are held.
+pub(crate) struct JointNativePlaceholder{
+    pub physical:(u64,u64),pub entry:Entry,pub identity:Vec<u8>,pub excluded:bool,pub in_sync:bool,
+}
 impl<'a> JointRootLease<'a>{
     fn acquire(root:&Path,witness:Option<&'a MachineWitness>,active:&'a bool)->Option<Self>{
         if !*active{return None}
@@ -854,6 +860,46 @@ impl<'a> JointRootLease<'a>{
         let identity=split_file_identity(&root)?;
         let lease=Self{root,identity,witness,active};
         lease.current_identity().map(|_|lease)
+    }
+    /// Only an actual current Native file identity on this exact relative path.
+    /// Refuse ordinary files and local exclusion markers: neither is freshly
+    /// created/genesis proof, and a foreign placeholder cannot be a source.
+    pub(crate) fn native_placeholder(&self,path:&Path,relative:&str)->Option<JointNativePlaceholder>{
+        use std::os::windows::fs::MetadataExt;
+        let root_id=self.current_identity()?;
+        if !valid_path(relative)||!selection_scope::scope_path_valid(&self.root,path)||
+            path.strip_prefix(&self.root).ok()?.to_str()?.replace('\',"/")!=relative{return None}
+        // A nested reparse directory is not a qualified ordinary ancestor.
+        // Conservatively decline it instead of opening an unknown target.
+        let mut parents=Vec::new();
+        let mut parent=path.parent()?;
+        while parent!=self.root{
+            let meta=std::fs::symlink_metadata(parent).ok()?;
+            if !meta.is_dir()||meta.file_type().is_symlink()||meta.file_attributes()&0x400!=0{return None}
+            let id=split_file_identity(parent)?;
+            if id.0!=root_id.0{return None}
+            parents.push((parent.to_path_buf(),id));
+            parent=parent.parent()?;
+        }
+        let physical=split_file_identity(path)?;
+        if physical.0!=root_id.0{return None}
+        let meta=std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file()||meta.file_type().is_symlink()||!is_placeholder(path){return None}
+        let first=details(path).ok()??;
+        let id=parse(&first.identity).ok()?;
+        if id.path!=relative||id.entry.size!=first.size||
+            !matches!(first.state,0|1)||!matches!(first.pin,0..=4){return None}
+        let second=details(path).ok()??;
+        if second.identity!=first.identity||second.state!=first.state||
+            second.size!=first.size||second.pin!=first.pin||
+            split_file_identity(path)!=Some(physical)||self.current_identity()!=Some(root_id){return None}
+        for (parent,id) in parents{
+            let meta=std::fs::symlink_metadata(&parent).ok()?;
+            if !meta.is_dir()||meta.file_type().is_symlink()||meta.file_attributes()&0x400!=0||
+                split_file_identity(&parent)!=Some(id){return None}
+        }
+        Some(JointNativePlaceholder{physical,entry:id.entry,identity:first.identity,
+            excluded:first.pin==PIN_EXCLUDED,in_sync:first.state==1})
     }
     pub(crate) fn root(&self)->&Path{&self.root}
     pub(crate) fn current_identity(&self)->Option<(u64,u64)>{
