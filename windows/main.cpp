@@ -3917,7 +3917,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(child&&setupWizard&&setupWizard->waiting_for_reconnect()){
                 bool matchingPending=directPendingFirstChild==child&&connectedWorkspaceMode==1&&
                     !quitting&&!restart&&!detaching&&!setupWizard->stopping_connection();
-                if(!directPendingFirstChild||matchingPending){
+                const bool matchingFirstWizard=firstWizardRetryHoldChild==child&&
+                    !quitting&&!restart&&!detaching&&!setupWizard->stopping_connection();
+                if((!directPendingFirstChild||matchingPending)&&(!firstWizardRetryHoldChild||matchingFirstWizard)){
                     directPendingFullPass=matchingPending;
                     try{setupWizard->mark_connected(completionNotice);}
                     catch(...){directPendingFullPass=false;throw;}
@@ -6897,19 +6899,40 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(recorded)RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardSkipped");
                 }catch(...){}
             }
+        }else if(firstWizardRetryHoldChild){
+            // The guarded child must be the live, non-transitioning first-pass child.
+            // Persist completion before removing the resumable WPS draft, and only
+            // release the manual-connect hold after readback and durable flush.
+            const bool matchingChild=child==firstWizardRetryHoldChild&&!quitting&&!restart&&!detaching;
+            bool flushed=false;
+            if(matchingChild){
+                try{
+                    save_setting(L"SetupWizardCompleted",L"1");
+                    recorded=true;
+                    flushed=flush_direct_setup_settings()&&load_setting(L"SetupWizardCompleted")==L"1";
+                    if(flushed){
+                        const auto skip=RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardSkipped");
+                        const auto pending=RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardPendingWps");
+                        flushed=(skip==ERROR_SUCCESS||skip==ERROR_FILE_NOT_FOUND)&&
+                            (pending==ERROR_SUCCESS||pending==ERROR_FILE_NOT_FOUND)&&flush_direct_setup_settings();
+                    }
+                }catch(...){flushed=false;}
+            }
+            if(first_wizard_retry_hold::release(true,matchingChild,recorded,flushed)){
+                try{
+                    save_setting(L"ManualDisconnectV1",L"0");
+                    if(!flush_direct_setup_settings()||load_setting(L"ManualDisconnectV1")!=L"0")
+                        throw std::runtime_error("Automatic reconnect setting could not be confirmed");
+                }catch(...){
+                    // A failed durable clear may already have changed the in-memory
+                    // registry view. Re-arm conservatively, and report uncertainty.
+                    try{hold_automatic_connection();}catch(...){}
+                    add_log(L"Automatic reconnect setting could not be confirmed.");
+                }
+            }else recorded=false;
+            firstWizardRetryHoldChild=nullptr;
         }else{
             try{save_setting(L"SetupWizardCompleted",L"1");recorded=true;RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardSkipped");RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardPendingWps");}catch(...){}
-        }
-        if(firstWizardRetryHoldChild){
-            // Only the first pass of the exact guarded child can clear the pre-launch hold.
-            // Flush the completed setup first; if that fails, keep the manual-connect marker.
-            const bool matchingChild=child==firstWizardRetryHoldChild;
-            const bool flushed=matchingChild&&recorded&&flush_direct_setup_settings()&&load_setting(L"SetupWizardCompleted")==L"1";
-            if(first_wizard_retry_hold::release(true,matchingChild,recorded,flushed)){
-                try{save_setting(L"ManualDisconnectV1",L"0");if(!flush_direct_setup_settings())add_log(L"Automatic reconnect setting could not be confirmed.");}
-                catch(...){add_log(L"Automatic reconnect setting could not be confirmed.");}
-            }else if(matchingChild){recorded=false;}
-            firstWizardRetryHoldChild=nullptr;
         }
         refresh_storage_summary();refresh_wps_card();update_mode_cards();
         if(durableDirect&&!recorded){
