@@ -2908,10 +2908,18 @@ impl WpsClient {
         let len = first
             .to_str()
             .ok()
+            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|v| v.parse::<u64>().ok())
             .with_context(|| format!("{context} has invalid Content-Length"))?;
+        // Conservative policy: reject multiple field values even if equal.
+        // An absent header remains legal for a correctly framed chunked body.
         ensure!(values.next().is_none(), "{context} has duplicate Content-Length headers");
         Ok(Some(len))
+    }
+
+    fn download_resolution_result<T>(result: Result<T>, attempt: usize, group_id: i64, file_id: i64) -> Result<T> {
+        if attempt == 0 { result }
+        else { result.with_context(|| format!("download WPS file {group_id}/{file_id}")) }
     }
 
     /// Download the raw stored object (ciphertext when transforms are on).
@@ -2922,17 +2930,23 @@ impl WpsClient {
         let max_attempts = if self.seed_only_provider_signed_storage||self.is_owned_loopback_fixture(){1}else{3};
         let mut last_error = None;
         for attempt in 0..max_attempts {
-            let url=if self.seed_only_provider_signed_storage{
-                self.get_download_url(group_id,file_id).map_err(|e|seed_only_dynamic_api_error(e,SeedOnlyStorageFault::DownloadUrlUnverified))?
-            }else{self.get_download_url(group_id,file_id)?};
-            let dynamic_storage=if self.is_owned_loopback_fixture(){
-                Some(self.ordinary_storage_client(&url)?)
-            }else if self.seed_only_provider_signed_storage{
-                Some(seed_only_provider_storage_client(&url)?)
-            }else{
-                if self.seed_only_ephemeral{seed_only_qualify_storage(&url,"download",&self.seed_only_storage_hosts)?;}
-                None
-            };
+            let resolved=(|| -> Result<(String,Option<Client>)> {
+                let url=if self.seed_only_provider_signed_storage{
+                    self.get_download_url(group_id,file_id).map_err(|e|seed_only_dynamic_api_error(e,SeedOnlyStorageFault::DownloadUrlUnverified))?
+                }else{self.get_download_url(group_id,file_id)?};
+                let dynamic_storage=if self.is_owned_loopback_fixture(){
+                    Some(self.ordinary_storage_client(&url)?)
+                }else if self.seed_only_provider_signed_storage{
+                    Some(seed_only_provider_storage_client(&url)?)
+                }else{
+                    if self.seed_only_ephemeral{seed_only_qualify_storage(&url,"download",&self.seed_only_storage_hosts)?;}
+                    None
+                };
+                Ok((url,dynamic_storage))
+            })();
+            // Preserve initial resolution errors (including typed seed faults).
+            // Later resolution failures now belong to the started download.
+            let (url,dynamic_storage)=Self::download_resolution_result(resolved,attempt,group_id,file_id)?;
             let storage=dynamic_storage.as_ref().unwrap_or(&self.http);
             let request=storage.get(&url).header(USER_AGENT,&self.user_agent).timeout(Duration::from_secs(300));
             let request=if self.seed_only_provider_signed_storage{request}else{request.header(REFERER,"https://drive.wps.cn/")};
@@ -3033,7 +3047,7 @@ impl WpsClient {
             if let Some(expected) = expected_len {
                 if size != expected {
                     last_error = Some(anyhow!("WPS download was truncated: expected {expected} bytes, got {size}"));
-                    if attempt < 2 {
+                    if attempt + 1 < max_attempts {
                         std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
                     }
                     continue;
@@ -3551,8 +3565,10 @@ impl WpsClient {
             if item.get("success").and_then(Value::as_bool) == Some(false) {
                 bail!("WPS {action} reported per-item failure for file {file_id}: {item}");
             }
-            let status = item.get("result").and_then(Value::as_str).or_else(|| item.get("status").and_then(Value::as_str)).or_else(|| item.get("state").and_then(Value::as_str));
-            if let Some(status) = status {
+            // Legacy absent/non-string aliases remain ignored. If several
+            // textual aliases are present, none may explicitly contradict
+            // the requested successful operation.
+            for status in ["result","status","state"].into_iter().filter_map(|k| item.get(k).and_then(Value::as_str)) {
                 let ok_status = match status.to_ascii_lowercase().as_str() {
                     "ok" | "success" | "succeed" | "succeeded" => true,
                     "deleted" => action == "delete",
@@ -4473,6 +4489,48 @@ pub fn parse_folders(value: &str) -> Result<Vec<(i64, i64)>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strict_download_length_decimal_and_duplicate_policy() {
+        use reqwest::header::{HeaderMap,HeaderValue};
+        let mut h=HeaderMap::new();
+        assert_eq!(super::WpsClient::parse_single_content_length(&h,"fixture").unwrap(),None);
+        for (raw,expected) in [("0",0),("0005",5),("18446744073709551615",u64::MAX)] {
+            h.insert(super::CONTENT_LENGTH,HeaderValue::from_static(raw));
+            assert_eq!(super::WpsClient::parse_single_content_length(&h,"fixture").unwrap(),Some(expected));
+        }
+        for raw in ["+5","-0","", "5, 5","x","18446744073709551616"] {
+            h.insert(super::CONTENT_LENGTH,HeaderValue::from_static(raw));
+            assert!(super::WpsClient::parse_single_content_length(&h,"fixture").is_err());
+        }
+        h.insert(super::CONTENT_LENGTH,HeaderValue::from_static("5"));
+        h.append(super::CONTENT_LENGTH,HeaderValue::from_static("5"));
+        assert!(super::WpsClient::parse_single_content_length(&h,"fixture").is_err());
+        h.remove(super::CONTENT_LENGTH);
+        assert_eq!(super::WpsClient::parse_single_content_length(&h,"fixture").unwrap(),None);
+    }
+
+    #[test]
+    fn refreshed_download_resolution_preserves_initial_and_later_error_context() {
+        let err=|| anyhow::anyhow!("synthetic resolution failure");
+        let first=super::WpsClient::download_resolution_result::<()>(Err(err()),0,19,23).unwrap_err();
+        assert_eq!(first.to_string(),"synthetic resolution failure");
+        let later=super::WpsClient::download_resolution_result::<()>(Err(err()),1,19,23).unwrap_err();
+        assert_eq!(later.to_string(),"download WPS file 19/23");
+        assert_eq!(later.chain().nth(1).unwrap().to_string(),"synthetic resolution failure");
+        assert_eq!(super::WpsClient::download_resolution_result(Ok(7),2,19,23).unwrap(),7);
+    }
+
+    #[test]
+    fn ordinary_batch_text_aliases_accept_consistent_and_reject_contradiction() {
+        use serde_json::json;
+        for (operation,success,other) in [("move","moved","deleted"),("delete","deleted","moved")] {
+            assert!(super::WpsClient::validate_batch_ack(&json!({}),operation,7).is_ok());
+            assert!(super::WpsClient::validate_batch_ack(&json!({"fileinfo":[{"result":"ok","status":success,"state":"SUCCESS"}]}),operation,7).is_ok());
+            assert!(super::WpsClient::validate_batch_ack(&json!({"fileinfo":[{"result":"ok","status":other}]}),operation,7).is_err());
+            assert!(super::WpsClient::validate_batch_ack(&json!({"fileinfo":[{"result":"ok","state":"failed"}]}),operation,7).is_err());
+        }
+    }
+
     #[test]
     fn host_namespace_ack_rejects_duplicate_result_and_pending_envelope(){
         for body in [r#"{"result":"ok"}"#,r#"{"result":"ok","msg":"accepted","extra":{"value":1},"failed":[],"failed_count":0}"#]{
