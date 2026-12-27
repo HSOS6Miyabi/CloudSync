@@ -320,8 +320,10 @@ impl NativeReincludeCandidate{
     /// The actual policy call may strip custom-state reparse data via
     /// CfRevertPlaceholder. Only its exact same-item receipt can authorize
     /// later empty readback; a no-op or arbitrary absence cannot.
-    fn apply_reinclude_policy(&mut self,path:&Path,raw:&[u8])->Option<Result<i32>>{
+    fn apply_reinclude_policy(&mut self,path:&Path,raw:&[u8],rules:&crate::exclusions::Rules)->Option<Result<i32>>{
         if self.failure.is_some()||path!=self.path||self.prior_raw.as_deref()!=Some(raw)||
+            rules.excludes(&self.relative)||serde_json::to_vec(rules).ok().as_ref()!=Some(&self.next_rules)||
+            shell_read_item_properties(path).ok().is_none_or(|p|p.custom_states!=self.prior)||
             split_file_identity(path)!=Some(self.physical)||split_file_identity(&self.root)!=Some(self.root_id)||
             joint_generation(&self.root).ok().flatten()!=Some(self.generation){return None}
         let mut reverted=0;
@@ -1157,7 +1159,7 @@ impl Provider{
                 if !exclude||attrs&SPECIAL_ATTRS!=0{return Ok(());}
                 Vec::new()
             };
-            let actual_reinclude=if !exclude{reinclude.borrow_mut().as_deref_mut().and_then(|m|m.get_mut(&name)).and_then(|candidate|candidate.apply_reinclude_policy(path,&identity))}else{None};
+            let actual_reinclude=if !exclude{reinclude.borrow_mut().as_deref_mut().and_then(|m|m.get_mut(&name)).and_then(|candidate|candidate.apply_reinclude_policy(path,&identity,rules))}else{None};
             let result=actual_reinclude.unwrap_or_else(||hr(unsafe{cs_cache_policy(wide(path).as_ptr(),identity.as_ptr(),identity.len() as u32,i32::from(exclude))}))
                 .with_context(||format!("apply file availability policy to {name}"));
             // A browser or editor may still hold an ordinary temporary file.
