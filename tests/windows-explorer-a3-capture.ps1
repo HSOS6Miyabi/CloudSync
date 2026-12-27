@@ -125,6 +125,18 @@ $proc=Start-Process -FilePath $TestExe -ArgumentList @($selector,'--exact','--no
    $m=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json
    if($m.stage -notin @('active-upload','glyphs','excluded','reincluded','conflict','permanent-error','error-recovered') -or $m.nonce -ne $nonce -or $m.pid -ne $proc.Id){throw 'Invalid actual fixture marker'}
    if($seen.ContainsKey($m.stage)){continue}
+   $expectedTargets=switch($m.stage){
+    'active-upload' {@('vault','vault/secret-a.bin')}
+    'glyphs' {@('vault','vault/secret-a.bin','compressed.bin','plain.txt','status-online.bin')}
+    'excluded' {@('excluded.txt')}
+    'reincluded' {@('excluded.txt')}
+    'conflict' {@('conflict.txt')}
+    'permanent-error' {@('forbidden.txt')}
+    'error-recovered' {@('forbidden.txt')}
+   }
+   $expectedTargets=@($expectedTargets)
+   $actualTargets=@($m.targets|ForEach-Object{[string]$_.relative})
+   if($m.schema -ne 1 -or !$m.root_id -or $m.active -ne ($m.stage -eq 'active-upload') -or $actualTargets.Count -ne $expectedTargets.Count -or ($actualTargets -join '|') -cne ($expectedTargets -join '|')){throw 'Wrong exact real stage/target set'}
    $root=Normal $m.root;$parent=Split-Path -Parent $root
    if((Split-Path -Leaf $root) -ne 'workspace' -or (Split-Path -Leaf $parent) -notlike 'shell-real-cf-sync-*' -or !(Test-Path -LiteralPath $root)){throw 'Not exact synthetic root'}
    $base=Normal (Split-Path -Parent $parent);$expectedBases=@((Normal ([IO.Path]::GetTempPath())),(Normal (Join-Path $env:USERPROFILE '.cloudsync-cf-tmp')))
@@ -144,7 +156,9 @@ $proc=Start-Process -FilePath $TestExe -ArgumentList @($selector,'--exact','--no
       $captures+=Shoot $folder $names $m.stage "$suffix-small" 2 16
     }
    }
-   $allDetailsVisible=@($captures|Where-Object{$_.view -eq 4 -and !$_.statusVisible}).Count -eq 0
+   $expectedDetails=if($m.stage -in @('active-upload','glyphs')){2}else{1}
+   $expectedCaptures=if($m.stage -eq 'glyphs'){8}else{$expectedDetails}
+   $allDetailsVisible=$captures.Count -eq $expectedCaptures -and @($captures|Where-Object{$_.view -eq 4 -and $_.statusVisible}).Count -eq $expectedDetails
    $receipt=@{stage=$m.stage;nonce=$nonce;pid=$proc.Id;captured=$allDetailsVisible;captures=$captures}
    $tmp=Join-Path $control "$($m.stage).ack.tmp";$ack=Join-Path $control "$($m.stage).ack.json"
    [IO.File]::WriteAllText($tmp,($receipt|ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false));[IO.File]::Move($tmp,$ack)
