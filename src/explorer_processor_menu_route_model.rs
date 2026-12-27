@@ -25,7 +25,7 @@ impl Selection{
     fn valid(self)->bool{
         self.profile!=[0;32]&&self.repository!=[0;32]&&self.registration!=[0;16]&&self.root_file!=0
         &&self.item!=[0;32]&&self.physical!=0&&self.canonical_path!=[0;32]
-        &&self.policy_digest!=[0;32]
+        &&self.catalog_generation>0&&self.policy_digest!=[0;32]
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -84,6 +84,11 @@ mod tests{
     let edit=Edit::ContentCrypt(Choice::Set(true));
     let now=Some((ITEM,CAPS));
     assert_eq!(review_route(now,now,true,true,NameMode::Plain,edit),Route::ReviewOnly{selection:ITEM,edit});
+    let zero_catalog=Some((Selection{catalog_generation:0,..ITEM},CAPS));
+    assert_eq!(review_route(zero_catalog,zero_catalog,true,true,NameMode::Plain,edit),Route::Hidden);
+    let legacy=Selection{policy_revision:0,..ITEM};
+    let legacy_observed=Some((legacy,CAPS));
+    assert_eq!(review_route(legacy_observed,legacy_observed,true,true,NameMode::Plain,edit),Route::ReviewOnly{selection:legacy,edit});
     let hidden=Capabilities{per_item_edit:false,..CAPS};
     assert_eq!(review_route(Some((ITEM,hidden)),now,true,true,NameMode::Plain,edit),Route::Hidden);
     for changed in [Selection{physical:12,..ITEM},Selection{registration:[11;16],..ITEM},
