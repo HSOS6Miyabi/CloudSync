@@ -217,3 +217,76 @@ fn load_allows_one_valid_intent_row() {
     assert!(shield.direct.contains(&valid.path));
     assert!(shield.target("elsewhere", valid.group, valid.parent, "renamed", valid.remote_id));
 }
+
+// Existing v1 rows only: this models persisted observations, not a real
+// Shell restore, provider acknowledgement, or permission to retire a shield.
+fn observed_restore_db() -> (Connection, IntentRow) {
+    let db = fresh_db();
+    let mut observed = row(1);
+    observed.phase = "observed-current-only".into();
+    observed.receipt = Some("e".repeat(64));
+    insert_row(&db, &observed);
+    db.execute_batch(recycle_restore::DDL).unwrap();
+    assert_eq!(db.execute(
+        "INSERT INTO main.wps_local_restore_verified_v1
+         SELECT path,scope,nonce,receipt_digest,group_id,parent_id,remote_id,
+                remote_ver,remote_name,local_key,full_key,hash,size,base_data
+         FROM main.wps_local_recycle_intent_v1 WHERE path=?1",
+        [&observed.path],
+    ).unwrap(), 1);
+    (db, observed)
+}
+
+#[test]
+fn persisted_exact_restore_history_is_audit_only_and_never_retires_intent() {
+    let (db, observed) = observed_restore_db();
+    for _ in 0..2 {
+        assert!(recycle_restore::check_history(&db).unwrap());
+        let shield = LocalRecycleShield::load(&db).unwrap();
+        assert!(shield.active());
+        assert!(shield.path_direct(&observed.path));
+        assert!(shield.target("other", observed.group, observed.parent, "renamed", observed.remote_id));
+        assert!(require_resolved_journals(&db).unwrap_err().to_string().contains("local recycle recovery pending"));
+        let saved: (String, Option<String>, String) = db.query_row(
+            "SELECT phase,receipt_digest,base_data FROM main.wps_local_recycle_intent_v1 WHERE path=?1",
+            [&observed.path], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        ).unwrap();
+        assert_eq!(saved, (observed.phase.clone(), observed.receipt.clone(), observed.base_data.clone()));
+        assert_eq!(db.query_row("SELECT data FROM main.wps_base WHERE path=?1",
+            [&observed.path], |r| r.get::<_,String>(0)).unwrap(), observed.base_data);
+    }
+}
+
+#[test]
+fn persisted_restore_history_refuses_each_identity_or_prior_baseline_mismatch() {
+    // Each fixed mutation is evaluated on a separate in-memory fixture.
+    // No OS path, provider, or real user content is involved.
+    for sql in [
+        "UPDATE main.wps_local_restore_verified_v1 SET path='different'",
+        "UPDATE main.wps_local_restore_verified_v1 SET scope='different'",
+        "UPDATE main.wps_local_restore_verified_v1 SET nonce='different'",
+        "UPDATE main.wps_local_restore_verified_v1 SET receipt_digest='different'",
+        "UPDATE main.wps_local_restore_verified_v1 SET group_id=99",
+        "UPDATE main.wps_local_restore_verified_v1 SET parent_id=99",
+        "UPDATE main.wps_local_restore_verified_v1 SET remote_id=99",
+        "UPDATE main.wps_local_restore_verified_v1 SET remote_ver=99",
+        "UPDATE main.wps_local_restore_verified_v1 SET remote_name='different'",
+        "UPDATE main.wps_local_restore_verified_v1 SET local_key='different'",
+        "UPDATE main.wps_local_restore_verified_v1 SET full_key='different'",
+        "UPDATE main.wps_local_restore_verified_v1 SET hash='different'",
+        "UPDATE main.wps_local_restore_verified_v1 SET size=99",
+        "UPDATE main.wps_local_restore_verified_v1 SET base_data='different'",
+        "UPDATE main.wps_local_recycle_intent_v1 SET phase='armed-unknown',receipt_digest=NULL",
+        "UPDATE main.wps_base SET data='different'",
+        "DELETE FROM main.wps_base",
+        "DELETE FROM main.wps_local_recycle_intent_v1",
+    ] {
+        let (db, _) = observed_restore_db();
+        assert_eq!(db.execute(sql, []).unwrap(), 1);
+        assert!(recycle_restore::check_history(&db).is_err(), "{sql}");
+        assert!(LocalRecycleShield::load(&db).is_err(), "{sql}");
+        assert!(require_resolved_journals(&db).is_err(), "{sql}");
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM main.wps_local_restore_verified_v1",
+            [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+    }
+}
