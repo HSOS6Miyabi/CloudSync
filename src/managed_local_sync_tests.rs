@@ -21,6 +21,18 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "init-a"=>run(&a,Action::Init{workspace:r.join("workspace-a"),repository:r.join("repo"),compression:Compression::Zstd,content_crypt:true}).unwrap(),
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
+ "native-deployment-status-a"=>ManagedSession::open(&a).unwrap().native_preview_deployment_status().unwrap(),
+ #[cfg(feature="resident-preview-worker")]
+ "native-activation-mismatched-repository-a"=>{
+  use super::resident_owner::{SharedNativePublicationGrant,RevocationGate,WorkerResourceBudgets};
+  let s=ManagedSession::open(&a).unwrap();
+  let grant=SharedNativePublicationGrant{repository:"0".repeat(64),shared_scope:"1".repeat(64),
+   generation:1,shared_policy_digest:"2".repeat(64),package_digest:"3".repeat(64)};
+  let install_parent=r.join("must-not-be-created");
+  let err=s.activate_signed_native_preview(&grant,RevocationGate::new(),&install_parent,
+    "must-not-be-created",1,WorkerResourceBudgets::default()).err().unwrap();
+  serde_json::json!({"denied":err.to_string()=="native preview owner grant belongs to a different repository","installation_absent":!install_parent.exists()})
+ },
  "sync-previews-a"=>run(&a,Action::SyncOnceWithPreviews).unwrap(),
  #[cfg(feature="resident-preview-worker")]
  "deny-native-previews-a"=>{
@@ -510,4 +522,23 @@ fn managed_sync_cold_preview_wire_result_and_readiness(){
  assert_eq!(wire["version"]["size"],png.len() as u64);assert_eq!(wire["version"]["hash"],blake3::hash(&png).to_hex().as_str());
  let data=base64::engine::general_purpose::STANDARD.decode(wire["image_base64"].as_str().unwrap()).unwrap();
  assert!(data.len()<=crate::desktop_preview::MAX_PREVIEW_BYTES);assert_eq!(image::load_from_memory(&data).unwrap().to_rgb8().get_pixel(0,0).0,[17,83,29]);
+}
+
+#[test]fn managed_sync_native_deployment_inspection_does_not_publish(){
+ let r=root();worker(&r,"init-a");
+ let before=worker(&r,"list-a");
+ let objects=own_inventory(&r.join("repo/logical"));
+ let status=worker(&r,"native-deployment-status-a");
+ assert_eq!(status["schema"],1);assert_eq!(status["native_worker_ready"],false);
+ assert_eq!(status["image_previews_available"],true);assert_eq!(status["independent_owner_policy_required"],true);
+ #[cfg(not(feature="resident-preview-worker"))]
+ assert_eq!(status["native_worker_status"],"native_worker_not_compiled");
+ #[cfg(feature="resident-preview-worker")]
+ assert!(matches!(status["native_worker_status"].as_str(),Some("portable_install"|"worker_verification_unavailable")));
+ #[cfg(feature="resident-preview-worker")]
+ {
+  let denied=worker(&r,"native-activation-mismatched-repository-a");
+  assert_eq!(denied["denied"],true);assert_eq!(denied["installation_absent"],true);
+ }
+ assert_eq!(worker(&r,"list-a"),before);assert_eq!(own_inventory(&r.join("repo/logical")),objects);
 }

@@ -269,7 +269,7 @@ mod windows_qualified_host {
         io::{Read, Seek, SeekFrom, Write},
         os::windows::{
             ffi::OsStrExt,
-            fs::OpenOptionsExt,
+            fs::{MetadataExt, OpenOptionsExt},
             io::{AsRawHandle, FromRawHandle},
         },
         path::{Path, PathBuf},
@@ -291,7 +291,7 @@ mod windows_qualified_host {
             CreateDirectoryW, CreateFileW, FileIdInfo, GetFileInformationByHandleEx, CREATE_NEW,
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
             FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, READ_CONTROL,
+            FILE_SHARE_WRITE, READ_CONTROL, DELETE, FILE_LIST_DIRECTORY,
         },
         System::{
             SystemServices::ACCESS_ALLOWED_ACE_TYPE,
@@ -601,6 +601,90 @@ mod windows_qualified_host {
         }
     }
 
+    /// The ordinary release may omit the native Worker. This observation
+    /// neither issues a repository grant nor installs an AppContainer.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum MachineWorkerStatus {
+        Portable,
+        Missing,
+        Unverified,
+        SignedPresent,
+    }
+    impl MachineWorkerStatus {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Portable => "portable_install",
+                Self::Missing => "worker_not_installed",
+                Self::Unverified => "worker_verification_unavailable",
+                Self::SignedPresent => "signed_worker_present_owner_policy_required",
+            }
+        }
+    }
+
+    struct SignedMachineWorker {
+        path: PathBuf,
+        digest: String,
+        _admission: File,
+        _desktop: File,
+        _worker: File,
+    }
+    fn probe_signed_machine_worker() -> Result<(MachineWorkerStatus, Option<SignedMachineWorker>)> {
+        unsafe extern "C" {
+            fn cs_lock_verified_update(desktop: *const u16, path: *const u16,
+                expected: *const u8, locked: *mut HANDLE) -> i32;
+        }
+        let Some(admission) = crate::cloud::machine_runtime_admission()? else {
+            return Ok((MachineWorkerStatus::Portable, None));
+        };
+        let running = std::env::current_exe()?.canonicalize()?;
+        let root = running.parent().context("machine product executable has no parent")?;
+        ensure!(running == root.join("cloudsync.exe") || running == root.join("CloudSyncDesktop.exe"),
+            "unexpected machine product executable");
+        let desktop = root.join("CloudSyncDesktop.exe");
+        let path = root.join("CloudSyncResidentWorker.exe");
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((MachineWorkerStatus::Missing, None)),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        // Lock both exact ordinary files before the existing native signature
+        // verifier opens them by name. Machine admission excludes maintenance.
+        for p in [&desktop, &path] {
+            verify_ordinary_ancestors(p, false)?;
+            ensure!(p.canonicalize()? == *p, "machine package path changed");
+        }
+        let open = |p: &Path| -> Result<File> {
+            Ok(fs::OpenOptions::new().read(true).access_mode(FILE_GENERIC_READ)
+                .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?)
+        };
+        let desktop_file = open(&desktop)?;
+        let desktop_identity = file_id_24(&desktop_file)?;
+        let observed = open(&path)?;
+        let identity = file_id_24(&observed)?;
+        let len = observed.metadata()?.len();
+        ensure!(len > 0 && len <= 128 * 1024 * 1024, "machine worker file size out of range");
+        let digest = hex_lower(&sha256_exact(&observed, len)?);
+        let mut locked: HANDLE = null_mut();
+        let hr = unsafe { cs_lock_verified_update(wide_nul(desktop.as_os_str()).as_ptr(),
+            wide_nul(path.as_os_str()).as_ptr(), digest.as_ptr(), &mut locked) };
+        ensure!(hr == 0 && !locked.is_null(), "machine worker publisher verification unavailable");
+        let worker = unsafe { File::from_raw_handle(locked as _) };
+        ensure!(file_id_24(&worker)? == identity && file_id_24(&open(&path)?)? == identity
+            && file_id_24(&open(&desktop)?)? == desktop_identity
+            && hex_lower(&sha256_exact(&worker, len)?) == digest, "machine package observation changed");
+        Ok((MachineWorkerStatus::SignedPresent, Some(SignedMachineWorker {
+            path, digest, _admission: admission, _desktop: desktop_file, _worker: worker,
+        })))
+    }
+
+    /// Fixed local installation observation. Errors mean unknown/unverified,
+    /// not a missing file; no renderer is started and no repository is changed.
+    pub fn machine_worker_status() -> MachineWorkerStatus {
+        match probe_signed_machine_worker() {
+            Ok((status, _)) => status,
+            Err(_) => MachineWorkerStatus::Unverified,
+        }
+    }
     pub struct QualifiedAppContainerPreviewHost {
         profile_name: String,
         ac_sid_str: String,
@@ -804,9 +888,46 @@ mod windows_qualified_host {
         }
     }
 
+    // Cleanup operates on the original physical identity checked on the
+    // actual opened deletion handle. Unknown/replaced objects stay intact.
+    fn open_cleanup_identity(path: &Path, directory: bool, access: u32, expected: [u8; 24]) -> Result<File> {
+        security::ordinary(path, directory)?;
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT | if directory { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
+        let f = fs::OpenOptions::new().read(true).access_mode(access)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).custom_flags(flags).open(path)?;
+        let meta = f.metadata()?;
+        ensure!(meta.is_dir() == directory && meta.file_attributes() & 0x400 == 0
+            && file_id_24(&f)? == expected, "native worker cleanup identity changed");
+        if !directory { let _ = security::locked_id(&f)?; }
+        Ok(f)
+    }
+    fn cleanup_owned_install(root: &Path, root_id: Option<[u8; 24]>, worker_id: Option<[u8; 24]>) -> Result<()> {
+        let Some(root_id) = root_id else { return Ok(()) };
+        // Hold the original ordinary root against replacement while
+        // acquiring and disposing the exact child. Never follow a replacement.
+        let root_lease = open_cleanup_identity(root, true, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, root_id)?;
+        if let Some(worker_id) = worker_id {
+            let worker_path = root.join("CloudSyncResidentWorker.exe");
+            match fs::symlink_metadata(&worker_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    let child = open_cleanup_identity(&worker_path, false, FILE_READ_ATTRIBUTES | DELETE, worker_id)?;
+                    security::delete_locked(&child)?;
+                }
+            }
+        }
+        drop(root_lease);
+        // Root is again compared on its own delete handle. Windows refuses
+        // disposition of a nonempty directory; no recursive removal.
+        let root = open_cleanup_identity(root, true, FILE_READ_ATTRIBUTES | DELETE, root_id)?;
+        security::delete_locked(&root)
+    }
     pub struct QualifiedWorkerDeployment {
         profile_name: String,
         install_root: PathBuf,
+        install_root_id: [u8; 24],
+        installed_worker_id: [u8; 24],
         owner_incarnation: String,
         package_generation: u64,
         grant: SharedNativePublicationGrant,
@@ -814,6 +935,28 @@ mod windows_qualified_host {
         cleaned: bool,
     }
     impl QualifiedWorkerDeployment {
+        /// Product host entry for an independently issued repository grant and
+        /// the machine distribution's signed worker. The locked observed
+        /// binary remains unchanged through the existing isolated provisioning
+        /// transaction. Does not manufacture a grant from a local session.
+        pub fn provision_signed_machine(
+            install_parent: &Path,
+            profile_name: &str,
+            grant: &SharedNativePublicationGrant,
+            package_generation: u64,
+            budgets: WorkerResourceBudgets,
+        ) -> Result<Self> {
+            let _ = grant.shared_reference()?;
+            let (_, signed) = probe_signed_machine_worker()?;
+            let signed = signed.context("signed machine native worker unavailable")?;
+            ensure!(signed.digest == grant.package_digest, "installed worker differs from independently approved package");
+            let deployment = Self::provision_fresh(&signed.path, install_parent, profile_name,
+                &grant.repository, &grant.shared_scope, grant.generation,
+                &grant.shared_policy_digest, package_generation, budgets)?;
+            ensure!(deployment.shared_grant() == grant, "provisioned worker differs from approved package");
+            Ok(deployment)
+        }
+
         pub fn provision_fresh(
             source_worker_exe: &Path,
             install_parent: &Path,
@@ -827,6 +970,14 @@ mod windows_qualified_host {
         ) -> Result<Self> {
             verify_ordinary_ancestors(install_parent, true)?;
             let parent = install_parent.canonicalize()?;
+            let requested_root = parent.join("install");
+            match fs::symlink_metadata(&requested_root) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => anyhow::bail!("install root already exists"),
+            }
+            let mut created_root_id = None;
+            let mut created_worker_id = None;
             let mut src = security::open_regular_read(source_worker_exe)?;
             let src_len = src.metadata()?.len();
             ensure!(
@@ -911,6 +1062,13 @@ mod windows_qualified_host {
                     "CreateDirectoryW failed for qualified worker install root"
                 );
                 let install_root = install_root.canonicalize()?;
+                let root_lease = fs::OpenOptions::new().read(true).access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL | FILE_LIST_DIRECTORY)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&install_root)?;
+                verify_qualified_install_acl(&root_lease, &derive_appcontainer_sid(profile_name)?.0)?;
+                let root_id = file_id_24(&root_lease)?;
+                created_root_id = Some(root_id);
                 let exe_path = install_root.join("CloudSyncResidentWorker.exe");
                 let exe_w = wide_nul(exe_path.as_os_str());
                 let raw_file = unsafe {
@@ -928,6 +1086,8 @@ mod windows_qualified_host {
                     return Err(std::io::Error::last_os_error().into());
                 }
                 let mut writer = unsafe { File::from_raw_handle(raw_file as _) };
+                let worker_id = file_id_24(&writer)?;
+                created_worker_id = Some(worker_id);
                 writer.write_all(&worker_bytes)?;
                 writer.sync_all()?;
                 drop(writer);
@@ -957,6 +1117,8 @@ mod windows_qualified_host {
                 Ok(Self {
                     profile_name: profile_name.into(),
                     install_root,
+                    install_root_id: root_id,
+                    installed_worker_id: worker_id,
                     owner_incarnation,
                     package_generation,
                     grant,
@@ -965,7 +1127,7 @@ mod windows_qualified_host {
                 })
             })();
             if result.is_err() {
-                let _ = fs::remove_dir_all(parent.join("install"));
+                let _ = cleanup_owned_install(&requested_root, created_root_id, created_worker_id);
                 unsafe {
                     let _ = DeleteAppContainerProfile(name_w.as_ptr());
                 }
@@ -1000,13 +1162,7 @@ mod windows_qualified_host {
                 return Ok(());
             }
             self.cleaned = true;
-            let exe = self.install_root.join("CloudSyncResidentWorker.exe");
-            if exe.exists() {
-                let _ = fs::remove_file(&exe);
-            }
-            if self.install_root.exists() {
-                let _ = fs::remove_dir(&self.install_root);
-            }
+            let cleanup = cleanup_owned_install(&self.install_root, Some(self.install_root_id), Some(self.installed_worker_id));
             let name_w = wide_nul(OsStr::new(&self.profile_name));
             let hr = unsafe { DeleteAppContainerProfile(name_w.as_ptr()) };
             ensure!(
@@ -1015,8 +1171,55 @@ mod windows_qualified_host {
                 self.profile_name,
                 hr as u32
             );
-            Ok(())
+            cleanup
         }
+    }
+    #[cfg(test)]
+    #[test]
+    fn fresh_worker_provision_keeps_existing_install_untouched() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let existing = parent.join("install");
+        fs::create_dir(&existing)?;
+        let marker = existing.join("existing-data");
+        fs::write(&marker, b"retained")?;
+        let err = QualifiedWorkerDeployment::provision_fresh(
+            &parent.join("must-not-be-opened"), &parent, "not-created",
+            "", "", 0, "", 0, WorkerResourceBudgets::default(),
+        ).err().context("existing install should reject fresh provisioning")?;
+        assert_eq!(err.to_string(), "install root already exists");
+        assert_eq!(fs::read(marker)?, b"retained");
+        assert_eq!(fs::read_dir(&existing)?.count(), 1);
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn owned_worker_cleanup_rejects_replacement_and_disposes_only_matching_ids() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let make = |name: &str| -> Result<(PathBuf, [u8; 24], [u8; 24])> {
+            let root = temp.path().join(name);
+            fs::create_dir(&root)?;
+            let lease = fs::OpenOptions::new().read(true).access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(&root)?;
+            let id = file_id_24(&lease)?;
+            let exe = root.join("CloudSyncResidentWorker.exe");
+            fs::write(&exe, b"original worker bytes")?;
+            let exe_id = file_id_24(&File::open(exe)?)?;
+            Ok((root, id, exe_id))
+        };
+        let (root, id, exe_id) = make("replacement")?;
+        let exe = root.join("CloudSyncResidentWorker.exe");
+        let held = root.join("retained-original.exe");
+        fs::rename(&exe, &held)?;
+        fs::write(&exe, b"replacement user bytes")?;
+        assert!(cleanup_owned_install(&root, Some(id), Some(exe_id)).is_err());
+        assert_eq!(fs::read(&exe)?, b"replacement user bytes");
+        assert_eq!(fs::read(&held)?, b"original worker bytes");
+
+        let (root, id, exe_id) = make("matching")?;
+        cleanup_owned_install(&root, Some(id), Some(exe_id))?;
+        assert!(!root.exists());
+        Ok(())
     }
     impl Drop for QualifiedWorkerDeployment {
         fn drop(&mut self) {
@@ -1026,7 +1229,7 @@ mod windows_qualified_host {
 }
 #[cfg(all(windows, feature = "resident-preview-worker"))]
 pub use windows_qualified_host::{
-    QualifiedAppContainerPreviewHost, QualifiedWorkerDeployment, WorkerResourceBudgets,
+    machine_worker_status, MachineWorkerStatus, QualifiedAppContainerPreviewHost, QualifiedWorkerDeployment, WorkerResourceBudgets,
 };
 
 #[cfg(test)]

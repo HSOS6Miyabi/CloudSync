@@ -49,3 +49,26 @@ The process regression `managed_sync_resident_worker_requires_live_item_owner_in
 The additive normal CLI preview and preview-capabilities commands read only the authenticated packed record and report host-dependent readiness honestly. The standalone CLI does not instantiate the production native host; no PDF/MP4/OOXML readiness is asserted.
 
 The manual Windows Managed Local window now offers a capability-gated, explicit synchronization-and-encrypted-thumbnail button, separate from ordinary synchronization. It reports thumbnail counts/incomplete work separately from committed file sync. Native renderer readiness is not inferred.
+
+### Optional installed native Worker inspection (candidate)
+
+The current managed workspace session can explicitly request
+`cloudsync managed-local --state <state> native-preview-deployment-status`.
+This is read-only and does not render, download or create an AppContainer.
+Ordinary image publication and previously qualified independent-host rendering
+continue unchanged. "Signed Worker present" is not a native readiness or
+cross-device acceptance result: the same installed publisher is verified on the
+actual locked binary, and the existing product host must still receive its
+independent repository grant. The typed `provision_signed_machine` helper
+requires that grant's exact binary digest before using the existing
+`provision_fresh` flow. No CLI option imports or issues the grant.
+
+The default installer may omit the optional Worker. A verified native signed
+release, actual issuer wiring, and physical two-device product acceptance remain
+separate outstanding work.
+The owner-facing in-process `ManagedSession::activate_signed_native_preview`
+checks the existing authenticated repository before provisioning, retains the
+deployment for the session lifetime and revokes the live owner gate before
+teardown. The normal CLI intentionally cannot construct an independent owner
+grant. The explicit native deployment status command is the reachable
+inspection path until the product owner issuer is connected.

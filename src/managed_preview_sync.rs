@@ -210,7 +210,54 @@ impl ManagedPreviewHttpSessionAuthority for ResidentSessionHttpAuthority {
         .then(|| self.scope.clone())
     }
 }
+/// Holds the qualified local Worker deployment for exactly one authenticated
+/// ManagedSession. Dropping it revokes the same gate observed by the host
+/// before the deployment is torn down.
+#[cfg(feature = "resident-preview-worker")]
+pub struct ManagedNativePreviewActivation {
+    session: ManagedSession,
+    gate: resident_owner::RevocationGate,
+    _deployment: resident_owner::QualifiedWorkerDeployment,
+}
+#[cfg(feature = "resident-preview-worker")]
+impl ManagedNativePreviewActivation {
+    pub fn session(&self) -> &ManagedSession { &self.session }
+    pub fn revoke(&self) { self.gate.revoke(); }
+}
+#[cfg(feature = "resident-preview-worker")]
+impl Drop for ManagedNativePreviewActivation {
+    fn drop(&mut self) {
+        self.gate.revoke();
+        self.session.preview_worker.take();
+    }
+}
 impl ManagedSession {
+    /// Explicit product-host activation, with an independently issued grant
+    /// and a live owner gate. Merely opening the user's repository does not
+    /// activate it. No change to ordinary image or previously qualified host
+    /// APIs; the owner is responsible for observing policy revocation.
+    #[cfg(feature = "resident-preview-worker")]
+    pub fn activate_signed_native_preview(
+        mut self,
+        grant: &resident_owner::SharedNativePublicationGrant,
+        gate: resident_owner::RevocationGate,
+        install_parent: &std::path::Path,
+        profile_name: &str,
+        package_generation: u64,
+        budgets: resident_owner::WorkerResourceBudgets,
+    ) -> Result<ManagedNativePreviewActivation> {
+        let boundary = self.preview_session_boundary()?;
+        ensure!(boundary.checked_facts()?.repo_id == grant.repository,
+            "native preview owner grant belongs to a different repository");
+        ensure!(self.preview_worker.is_none() && gate.is_active(),
+            "native preview owner activation unavailable");
+        let deployment = resident_owner::QualifiedWorkerDeployment::provision_signed_machine(
+            install_parent, profile_name, grant, package_generation, budgets)?;
+        boundary.checked_facts()?;
+        let host = deployment.host(gate.clone())?;
+        self.preview_worker = Some(Box::new(host));
+        Ok(ManagedNativePreviewActivation { session: self, gate, _deployment: deployment })
+    }
     pub fn open_with_preview_host(
         state: &Path,
         host: Box<dyn resident_owner::ResidentPreviewHost>,
@@ -218,6 +265,24 @@ impl ManagedSession {
         let mut session = Self::open(state)?;
         session.preview_worker = Some(host);
         Ok(session)
+    }
+    /// Session-bound, side-effect-free inspection of the optional deployment.
+    /// A signed executable alone never grants native preview publication.
+    pub fn native_preview_deployment_status(&self) -> Result<serde_json::Value> {
+        let boundary = self.preview_session_boundary()?;
+        boundary.checked_facts()?;
+        #[cfg(feature = "resident-preview-worker")]
+        let status = resident_owner::machine_worker_status().as_str();
+        #[cfg(not(feature = "resident-preview-worker"))]
+        let status = "native_worker_not_compiled";
+        boundary.checked_facts()?;
+        Ok(serde_json::json!({
+            "schema": 1,
+            "image_previews_available": true,
+            "native_worker_ready": false,
+            "native_worker_status": status,
+            "independent_owner_policy_required": true
+        }))
     }
     pub fn preview_catalog_snapshot_entries(
         &self,
