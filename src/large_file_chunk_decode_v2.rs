@@ -765,9 +765,15 @@ mod tests {
         );
         // Actual immutable member and complete wire digest are consistent,
         // but the authenticated sidecar content disagrees with logical mode.
-        let mut metadata: serde_json::Value = serde_json::from_slice(&wires[1].1)?;
-        metadata["size"] = serde_json::json!(data.len() as u64 + 1);
+        let mut metadata: transform::RcloneObjectMetadata = serde_json::from_slice(&wires[1].1)?;
+        assert_eq!(metadata.size, i64::try_from(data.len())?);
+        metadata.size = metadata
+            .size
+            .checked_add(1)
+            .context("synthetic sidecar size")?;
         wires[1].1 = serde_json::to_vec(&metadata)?;
+        let wrong: transform::RcloneObjectMetadata = serde_json::from_slice(&wires[1].1)?;
+        assert_eq!(wrong.size, i64::try_from(data.len())? + 1);
         let side_id = hash(&wires[1].1);
         let side_size = wires[1].1.len() as u64;
         wires[1].0.id = side_id;
