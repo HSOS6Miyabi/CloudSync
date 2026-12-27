@@ -32,7 +32,23 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+fn hosted_openssh_only() -> bool {
+    std::env::var("CLOUDSYNC_W29_HOSTED_OPENSSH_ONLY").as_deref() == Ok("1")
+}
+
 fn cloudsync_exe() -> PathBuf {
+    if hosted_openssh_only() {
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
+        );
+        let exe = PathBuf::from(
+            std::env::var_os("CLOUDSYNC_W29_HOSTED_CLI")
+                .expect("qualified shipping CLI required"),
+        );
+        assert!(exe.is_absolute() && exe.is_file());
+        return exe;
+    }
     PathBuf::from(env!("CARGO_BIN_EXE_cloudsync"))
 }
 
@@ -181,20 +197,26 @@ impl OpenSshServerGuard {
             &known_hosts,
         )?;
 
+        let current_user = std::env::var("USERNAME").context("USERNAME env missing")?;
+        let hosted_scope = if hosted_openssh_only() {
+            ensure!(current_user.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "unexpected disposable runner username");
+            format!("AllowUsers {}\nDisableForwarding yes\nPermitTTY no\n", current_user.to_ascii_lowercase())
+        } else { String::new() };
         let cfg = format!(
             "Port {port}\n\
              ListenAddress 127.0.0.1\n\
              HostKey \"{}\"\n\
              PidFile \"{}\"\n\
              AuthorizedKeysFile \"{}\"\n\
-             StrictModes no\n\
+             StrictModes {}\n\
              PubkeyAuthentication yes\n\
              PasswordAuthentication no\n\
              KbdInteractiveAuthentication no\n\
-             Subsystem sftp {}\n",
+             Subsystem sftp {}\n{hosted_scope}",
             host_key.to_string_lossy().replace('\\', "/"),
             pid_file.to_string_lossy().replace('\\', "/"),
             auth_keys.to_string_lossy().replace('\\', "/"),
+            if hosted_openssh_only() { "yes" } else { "no" },
             sftp_server.to_string_lossy().replace('\\', "/"),
         );
         fs::write(&sshd_cfg, cfg)?;
@@ -206,8 +228,11 @@ impl OpenSshServerGuard {
             .stderr(Stdio::piped())
             .spawn()
             .context("spawn OpenSSH sshd.exe")?;
-        wait_tcp_ready(port, &mut child, Duration::from_secs(10))?;
-        let current_user = std::env::var("USERNAME").context("USERNAME env missing")?;
+        if let Err(error) = wait_tcp_ready(port, &mut child, Duration::from_secs(10)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         Ok(Self {
             child: Some(child),
             port,
@@ -247,7 +272,11 @@ impl OpenSshServerGuard {
             .stderr(Stdio::piped())
             .spawn()
             .context("restart OpenSSH sshd.exe")?;
-        wait_tcp_ready(self.port, &mut child, Duration::from_secs(10))?;
+        if let Err(error) = wait_tcp_ready(self.port, &mut child, Duration::from_secs(10)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         self.child = Some(child);
         Ok(())
     }
@@ -2256,6 +2285,8 @@ fn w29_sftp_disconnect_reconnect_and_identity_change_rejection() -> Result<()> {
         fs::write(st.join("stop.request"), "stop")?;
         let _ = daemon.wait()?;
     }
+
+    if hosted_openssh_only() { return Ok(()); }
 
     // -------------------------------------------------------------------------
     // 2) Controllable AsyncSSH `/volume1` mapped live TCP abort & automatic reconnect
