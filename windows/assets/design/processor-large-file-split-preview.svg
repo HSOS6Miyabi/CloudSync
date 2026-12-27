@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="112" viewBox="0 0 360 112" role="img" aria-label="Design preview of split-file glyph in light and dark, at 16, 20 and 24 pixels">
+  <defs>
+    <g id="split" fill="none" stroke="#627FAD" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5 10V4.5Q5 3 6.5 3H14L19 8V10Z"/>
+      <path d="M14 3V8H19"/>
+      <path d="M5 14H19V19.5Q19 21 17.5 21H6.5Q5 21 5 19.5Z"/>
+    </g>
+  </defs>
+  <rect width="180" height="112" rx="8" fill="#F7F7F7"/>
+  <rect x="180" width="180" height="112" rx="8" fill="#202020"/>
+  <g font-family="Segoe UI, sans-serif" font-size="11" fill="#252525" text-anchor="middle">
+    <text x="90" y="21">Light · outline</text>
+    <text x="38" y="86">16 px</text><text x="90" y="86">20 px</text><text x="142" y="86">24 px</text>
+  </g>
+  <g font-family="Segoe UI, sans-serif" font-size="11" fill="#F5F5F5" text-anchor="middle">
+    <text x="270" y="21">Dark · outline</text>
+    <text x="218" y="86">16 px</text><text x="270" y="86">20 px</text><text x="322" y="86">24 px</text>
+  </g>
+  <use href="#split" transform="translate(30 46) scale(.666667)"/>
+  <use href="#split" transform="translate(80 44) scale(.833333)"/>
+  <use href="#split" transform="translate(130 42)"/>
+  <use href="#split" transform="translate(210 46) scale(.666667)"/>
+  <use href="#split" transform="translate(260 44) scale(.833333)"/>
+  <use href="#split" transform="translate(310 42)"/>
+</svg>

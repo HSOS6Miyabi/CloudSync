@@ -27,6 +27,7 @@ pub(crate) mod explorer_processor_policy_vector;
 pub(crate) mod explorer_joint_policy_owner;
 pub mod logical_object;
 pub mod streaming_object;
+pub mod large_file_chunk;
 pub mod local_managed_repository;
 #[cfg(windows)]
 mod managed_local_security;

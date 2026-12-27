@@ -8,6 +8,7 @@
  use crate::{allow_roots::Binding,local_managed_repository::{Authority,LocalManagedRepository,CatalogKey,PutOutcome},repository_key_codec::{PublicParameters,KeySuite},streaming_object::{self,Limits,VerifiedObject},logical_object::{PlainNaming,StreamMode},model::valid_path};
  use wps365_sdk::transform::{ExpectedLogical,RcloneCrypt};
  use crate::managed_local_security as security;
+ #[path="managed_selection_tree.rs"] mod managed_selection_tree;
  const CONFIG_LIMIT:usize=64*1024;
  const DATA_LIMIT:u64=1024*1024*1024;
  const STORED_LIMIT:u64=DATA_LIMIT+64*1024*1024;
@@ -172,6 +173,22 @@ impl Keys{
   let policy=Policy::new(p.binding.clone(),Effective{content_crypt:p.content_crypt,compress,..Effective::default()},vec![])?;
   let digest=ManagedWriteRecipe::policy_digest(&policy)?;
   Ok(ManagedWriteRecipe::freeze(&policy,&p.binding,path,true,self.keys.read_content().is_some(),p.parameters.key_version,0,&digest)?)
+ }
+ /// Read authenticated logical names only; never enumerate physical objects or hydrate.
+ /// The returned generation is a read observation, not a write grant.
+ pub fn selection_tree_json(&self,parent:&str,expected:Option<u64>,offset:usize,page_size:usize)->Result<serde_json::Value>{
+   let(state,profile)=existing_profile(&self.state)?;
+   ensure!(state==self.state&&profile==self.profile,"managed profile changed; reopen session");
+   let(p,k,a)=(&self.profile,&self.keys,&self.authority);
+   let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a)?;
+   let g=object.catalog_latest(&k.catalog)?;
+   let current=object.read_catalog(g,&k.catalog)?;
+   let page=managed_selection_tree::project(g,parent,expected,offset,page_size,&current.files(),&current.directories(),p.public.compression,p.public.content_crypt)?;
+   let(final_state,final_profile)=existing_profile(&self.state)?;
+   ensure!(final_state==self.state&&final_profile==self.profile,"managed profile changed; reopen session");
+   a.work_ok()?;
+   ensure!(object.catalog_latest(&k.catalog)?==g,"managed selection catalog changed");
+   Ok(serde_json::to_value(page)?)
  }
  pub fn execute(&self,other:Action)->Result<serde_json::Value>{
    let(state,current_profile)=existing_profile(&self.state)?;ensure!(state==self.state&&current_profile==self.profile,"managed profile changed; reopen session");
