@@ -1,36 +1,60 @@
 param([Parameter(Mandatory=$true)][string]$InstallDirectory,
       [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{64}$')][string]$ShellGeneration,
       [Parameter(Mandatory=$true)][ValidateSet('x64','arm64')][string]$Architecture,
-      [switch]$Preflight,[switch]$Remove,[switch]$Existing)
+      [switch]$Preflight,[switch]$Remove,[switch]$Existing,[switch]$OwnedPreflightDiagnostic)
 $ErrorActionPreference='Stop'
+# Diagnostic switch never grants authority and is passed only by the
+# disposable compile-time probe. All existing checks/throws remain.
+$script:OwnedShellDiag=($OwnedPreflightDiagnostic -and $Preflight -and -not $Remove)
+$script:OwnedShellStage='entry'
+$script:OwnedShellDetail='none'
+function Set-OwnedShellStage([string]$Stage){
+ if($script:OwnedShellDiag){$script:OwnedShellStage=$Stage;$script:OwnedShellDetail='none'}
+}
+function Set-OwnedShellDetail([string]$Detail){
+ if($script:OwnedShellDiag){$script:OwnedShellDetail=$Detail}
+}
+try{
+Set-OwnedShellStage 'administrator'
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Machine install requires administrator'}
+Set-OwnedShellStage 'active_process'
 if($Preflight -or $Remove){
   $active=@(Get-Process -Name 'CloudSyncDesktop','CloudSyncShellHost','cloudsync','cloudsync-mount-helper' -ErrorAction SilentlyContinue)
   if($active.Count){throw 'A CloudSync process is active; close CloudSync normally before machine maintenance'}
 }
+Set-OwnedShellStage 'protected_path'
 $base=[IO.Path]::GetFullPath($InstallDirectory).TrimEnd('\')
 $expected=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) 'CloudSync'
 if(-not [string]::Equals($base,$expected,[StringComparison]::OrdinalIgnoreCase)){throw 'Machine installation must use protected Program Files CloudSync directory'}
 $trusted=@('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
 $writeMask=[Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership
 function Assert-MachineProtected([string]$Path,[bool]$MayBeAbsent){
+  Set-OwnedShellDetail 'path_read'
   try{$item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop}catch [Management.Automation.ItemNotFoundException]{if($MayBeAbsent){return};throw}
-  if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Redirected machine install path'}
+  if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){Set-OwnedShellDetail 'path_reparse';throw 'Redirected machine install path'}
+  Set-OwnedShellDetail 'acl_read'
   $acl=Get-Acl -LiteralPath $Path
+  Set-OwnedShellDetail 'owner_read'
   $owner=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-  if($trusted -notcontains $owner){throw 'Unexpected machine file owner'}
+  if($trusted -notcontains $owner){Set-OwnedShellDetail 'owner_untrusted';throw 'Unexpected machine file owner'}
+  Set-OwnedShellDetail 'acl_rules_read'
   foreach($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
     if($ace.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow){continue}
     if($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly){continue}
-    if(($ace.FileSystemRights -band $writeMask) -and $trusted -notcontains $ace.IdentityReference.Value){throw 'Machine code path permits untrusted write'}
+    if(($ace.FileSystemRights -band $writeMask) -and $trusted -notcontains $ace.IdentityReference.Value){Set-OwnedShellDetail 'write_ace_untrusted';throw 'Machine code path permits untrusted write'}
   }
 }
+Set-OwnedShellStage 'programfiles_parent'
 Assert-MachineProtected ([IO.Path]::GetDirectoryName($base)) $false
+Set-OwnedShellStage 'application_directory'
 Assert-MachineProtected $base $Preflight.IsPresent
+Set-OwnedShellStage 'fresh_directory'
 if($Preflight -and -not $Existing -and (Test-Path -LiteralPath $base) -and @(Get-ChildItem -LiteralPath $base -Force).Count){throw 'Clean machine installation requires a fresh empty application directory'}
 $dir=Join-Path (Join-Path $base 'shell-generations') $ShellGeneration
+Set-OwnedShellStage 'generations_directory'
 Assert-MachineProtected (Join-Path $base 'shell-generations') $Preflight.IsPresent
+Set-OwnedShellStage 'generation_directory'
 Assert-MachineProtected $dir $Preflight.IsPresent
 if(-not $Preflight -and -not $Remove){
   Assert-MachineProtected (Join-Path $base 'Validate-ShellGeneration.ps1') $false
@@ -53,11 +77,13 @@ $verbs=@(
 @{Name='Open';Id='c41ee697-c171-4b53-bc66-d48830897a46';Types=@('*','Directory','Drive')},
 @{Name='Pin';Id='c41ee697-c171-4b53-bc66-d48830897a47';Types=@('Directory','Drive')})
 $thumb='{c41ee697-c171-4b53-bc66-d48830897a50}'
+Set-OwnedShellStage 'registry_open'
 $machine=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
 $classes='Software\Classes'
 $shortcutPaths=@((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)) 'CloudSync.lnk'),(Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonDesktopDirectory)) 'CloudSync.lnk'))
 $ownedShortcuts=@()
 foreach($path in $shortcutPaths){
+  Set-OwnedShellStage 'common_shortcut'
   try{$item=Get-Item -LiteralPath $path -Force -ErrorAction Stop}catch [System.Management.Automation.ItemNotFoundException]{continue}
   if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (-not $Existing -and -not $Remove)){throw 'Unexpected common CloudSync shortcut'}
   Assert-MachineProtected $path $false
@@ -66,6 +92,7 @@ foreach($path in $shortcutPaths){
 }
 $allowedGenerations=@($ShellGeneration)
 if($Existing -or $Remove){
+    Set-OwnedShellStage 'existing_marker'
     $marker=$machine.OpenSubKey('Software\CloudSync\MachineInstallV1',$false)
     if(-not $marker){throw 'Existing machine marker missing'}
     try{
@@ -102,19 +129,27 @@ function Set-Value([string]$Key,[string]$Name,$Value,[Microsoft.Win32.RegistryVa
 try{
   foreach($v in $verbs){
     $id='{'+$v.Id+'}';$class="$classes\CLSID\$id";$inproc="$class\InprocServer32"
+    Set-OwnedShellStage 'verb_class'
     Assert-Shape $class @() @('InprocServer32')
+    Set-OwnedShellStage 'verb_inproc'
     Assert-Shape $inproc @('','ThreadingModel') @()
+    Set-OwnedShellStage 'verb_owned'
     Assert-Owned (Get-Value $inproc '') 'CloudSyncShell.dll'
+    Set-OwnedShellStage 'verb_threading'
     $thread=Get-Value $inproc 'ThreadingModel';if($thread -and $thread -ine 'Apartment'){throw 'Unknown threading model'}
     foreach($type in $v.Types){
       $key="$classes\$type\shell\CloudSync.$($v.Name)"
+      Set-OwnedShellStage 'verb_mapping'
       Assert-Shape $key @('ExplorerCommandHandler') @()
       $current=Get-Value $key 'ExplorerCommandHandler';if($current -and $current -ine $id){throw 'Unknown machine verb'}
     }
   }
   $class="$classes\CLSID\$thumb";$inproc="$class\InprocServer32"
+  Set-OwnedShellStage 'thumbnail_class'
   Assert-Shape $class @('','DisableProcessIsolation') @('InprocServer32')
+  Set-OwnedShellStage 'thumbnail_inproc'
   Assert-Shape $inproc @('','ThreadingModel') @()
+  Set-OwnedShellStage 'thumbnail_owned'
   Assert-Owned (Get-Value $inproc '') 'CloudSyncThumbnail.dll'
   if($Preflight){return}
   if($Remove){
@@ -144,3 +179,7 @@ try{
   if(-not $Preflight -and -not $Remove){Write-Output "MACHINE_SHELL_PARTIAL_HOLD $ShellGeneration"}
   throw
 }finally{$machine.Dispose()}
+}catch{
+ if($script:OwnedShellDiag){Write-Output ('CS_SHELL_PREFLIGHT_FAILURE stage='+$script:OwnedShellStage+' detail='+$script:OwnedShellDetail)}
+ throw
+}

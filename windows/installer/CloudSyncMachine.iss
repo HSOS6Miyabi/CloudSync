@@ -26,6 +26,11 @@
 #ifndef ShellGenerationManifest
 #error ShellGenerationManifest is required for unsigned installer
 #endif
+#ifdef OwnedShellPreflightDiagnostic
+#ifdef SignBuild
+#error Owned shell preflight diagnostic must not be signed
+#endif
+#endif
 #define GenerationDir "{app}\shell-generations\" + ShellGeneration
 #define MachineRootHash0 GetSHA256OfFile(StageDir + "\CloudSyncDesktop.exe")
 #define MachineRootHash1 GetSHA256OfFile(StageDir + "\cloudsync.exe")
@@ -340,6 +345,66 @@ begin
   end;
 end;
 
+#ifdef OwnedShellPreflightDiagnostic
+{ Only this disposable diagnostic build captures a fixed child marker.
+  Results and old failure recording remain independent of marker parsing. }
+function FixedShellDiagnostic(Line: String): Boolean;
+var Stage, Detail: String; P: Integer;
+begin
+  Result := False;
+  if Pos('CS_SHELL_PREFLIGHT_FAILURE stage=', Line) <> 1 then exit;
+  Delete(Line, 1, Length('CS_SHELL_PREFLIGHT_FAILURE stage='));
+  P := Pos(' detail=', Line);
+  if P = 0 then exit;
+  Stage := Copy(Line, 1, P - 1);
+  Detail := Copy(Line, P + Length(' detail='), Length(Line));
+  Result := ((Stage = 'entry') or
+    (Stage = 'administrator') or
+    (Stage = 'active_process') or
+    (Stage = 'protected_path') or
+    (Stage = 'programfiles_parent') or
+    (Stage = 'application_directory') or
+    (Stage = 'fresh_directory') or
+    (Stage = 'generations_directory') or
+    (Stage = 'generation_directory') or
+    (Stage = 'registry_open') or
+    (Stage = 'common_shortcut') or
+    (Stage = 'existing_marker') or
+    (Stage = 'verb_class') or
+    (Stage = 'verb_inproc') or
+    (Stage = 'verb_owned') or
+    (Stage = 'verb_threading') or
+    (Stage = 'verb_mapping') or
+    (Stage = 'thumbnail_class') or
+    (Stage = 'thumbnail_inproc') or
+    (Stage = 'thumbnail_owned')) and
+    ((Detail = 'none') or (Detail = 'path_read') or (Detail = 'path_reparse') or (Detail = 'acl_read') or (Detail = 'owner_read') or (Detail = 'owner_untrusted') or (Detail = 'acl_rules_read') or (Detail = 'write_ace_untrusted'));
+end;
+function RunOwnedShellDiagnostic(Args: String): Boolean;
+var ExitCode, I, Count: Integer; Started: Boolean; Output: TExecOutput; Marker: String;
+begin
+  ExitCode := -1;
+  Started := ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output);
+  Result := Started and (ExitCode = 0);
+  if not Result and (SetupFailureHelper = 'none') then
+  begin
+    SetupFailureHelper := 'shell_configure';
+    if Started then SetupFailureChildExit := ExitCode;
+    Count := 0; Marker := '';
+    if Started and not Output.Error and (GetArrayLength(Output.StdOut) <= 64) then
+      for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+        if Pos('CS_SHELL_PREFLIGHT_FAILURE', Output.StdOut[I]) > 0 then
+        begin
+          Count := Count + 1;
+          if FixedShellDiagnostic(Output.StdOut[I]) then Marker := Output.StdOut[I];
+        end;
+    if (Count = 1) and (Marker <> '') then Log(Marker)
+    else Log('CS_SHELL_PREFLIGHT_FAILURE stage=unknown detail=none');
+  end;
+end;
+#endif
+
 function VerifyShellGeneration(Preflight: Boolean): Boolean;
 var
   Args, Script, Manifest: String;
@@ -397,7 +462,15 @@ begin
   if IsUninstaller then begin
     if Removing then Result := RunUninstallHelper(Args, 'com-remove') else
       Result := RunUninstallHelper(Args, 'com-probe');
-  end else Result := RunSetupHelper(Args, 'shell_configure');
+  end else begin
+#ifdef OwnedShellPreflightDiagnostic
+    if Preflight and not Removing then begin
+      Result := RunOwnedShellDiagnostic(Args + ' -OwnedPreflightDiagnostic');
+      exit;
+    end;
+#endif
+    Result := RunSetupHelper(Args, 'shell_configure');
+  end;
 end;
 
 function ConfigureMachineAdmission(Mode: String): Boolean;
