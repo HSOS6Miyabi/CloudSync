@@ -830,6 +830,22 @@ fn download_scratch_len(expected:Option<u64>)->usize{
     const MAX:u64=1024*1024;
     expected.map_or(MAX,|n|n.saturating_add(1).clamp(MIN,MAX)) as usize
 }
+// Tag only errors from the local staging writer, not response reads. A broken
+// local destination cannot be repaired by downloading the same bytes again.
+#[derive(Debug)]
+struct LocalDownloadWriteFailure;
+impl std::fmt::Display for LocalDownloadWriteFailure {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("write WPS download staging file failed")
+    }
+}
+fn write_download_chunk(mut writer:impl Write,bytes:&[u8])->Result<()> {
+    writer.write_all(bytes).context(LocalDownloadWriteFailure)
+}
+fn ordinary_download_retry_error(error:anyhow::Error)->Result<anyhow::Error> {
+    if error.is::<LocalDownloadWriteFailure>() { return Err(error); }
+    Ok(error.context("WPS download was truncated or interrupted"))
+}
 fn read_commit_exact_bytes(mut reader:impl Read,mut output:impl Write,size:u64,expected_sha1:&str,expected_sha256:&str,deadline:Instant)->Result<(String,String,String)>{
     ensure!(size<=i64::MAX as u64,"WPS readback size out of range");
     let mut remaining=size;let mut buffer=vec![0u8;download_scratch_len(Some(size))];let mut sha=sha1::Sha1::new();let mut sha256=sha2::Sha256::new();let mut blake=blake3::Hasher::new();
@@ -2959,7 +2975,7 @@ impl WpsClient {
                     ensure!(seed_expected.is_none_or(|expected|next<=expected),"saved-seed download exceeded exact length");
                     blake.update(&buffer[..count]);
                     sha1.update(&buffer[..count]);
-                    tmp.write_all(&buffer[..count])?;
+                    write_download_chunk(&mut tmp,&buffer[..count])?;
                     size=next;
                     if let (Some(cb),Some(total))=(progress,display_total){
                         if size>=total||last.elapsed()>=Duration::from_millis(250){
@@ -2972,7 +2988,7 @@ impl WpsClient {
             if let Err(error) = transfer {
                 if self.seed_only_provider_signed_storage{return Err(SeedOnlyStorageFault::BytesUnverified.into())}
                 if self.seed_only_ephemeral{return Err(anyhow!("saved-seed exact download failed before publication"))}
-                last_error = Some(error.context("WPS download was truncated or interrupted"));
+                last_error = Some(ordinary_download_retry_error(error)?);
                 // A truncated stream is resumed by requesting a fresh URL.
                 continue;
             }
@@ -4886,6 +4902,34 @@ mod tests {
         assert!(ordinary_rapid_block_commit_result(&json!({"fileid":"71","fver":"3"})).unwrap().is_none());
         // Dedicated provider-signed testing never inherits the direct shape.
         assert_eq!(seed_only_dynamic_commit_result(Ok(json!({"id":71,"fver":3}))).unwrap_err().downcast_ref::<SeedOnlyStorageFault>(),Some(&SeedOnlyStorageFault::CommitResponseIdentityUnverified));
+    }
+    #[test]
+    fn download_local_write_failures_are_terminal_but_read_failures_keep_retry_category(){
+        struct FailingWriter { written: usize, fail_after: usize }
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self,buf:&[u8])->std::io::Result<usize>{
+                let n=buf.len().min(self.fail_after-self.written);
+                if n==0{return Err(std::io::Error::other("injected local write failure"));}
+                self.written+=n;Ok(n)
+            }
+            fn flush(&mut self)->std::io::Result<()>{Ok(())}
+        }
+        for fail_after in [0,3] {
+            let mut writer=FailingWriter{written:0,fail_after};
+            let error=write_download_chunk(&mut writer,b"abcdef").unwrap_err();
+            assert_eq!(writer.written,fail_after);
+            let terminal=ordinary_download_retry_error(error).unwrap_err();
+            assert!(terminal.is::<LocalDownloadWriteFailure>());
+            assert_eq!(terminal.to_string(),"write WPS download staging file failed");
+            assert_eq!(terminal.downcast_ref::<std::io::Error>().unwrap().to_string(),"injected local write failure");
+        }
+        let mut output=Vec::new();
+        write_download_chunk(&mut output,b"abcdef").unwrap();
+        assert_eq!(output,b"abcdef");
+        let network=ordinary_download_retry_error(std::io::Error::other("injected read failure").into()).unwrap();
+        assert!(!network.is::<LocalDownloadWriteFailure>());
+        assert_eq!(network.to_string(),"WPS download was truncated or interrupted");
+        assert_eq!(network.downcast_ref::<std::io::Error>().unwrap().to_string(),"injected read failure");
     }
     #[test]
     fn download_scratch_known_small_length_is_bounded_without_changing_exact_eof_errors(){
