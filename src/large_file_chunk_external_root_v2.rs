@@ -100,6 +100,8 @@ impl ExternalRootRequestV2 {
             *part_bytes == EXACT_TESTED_PART_BYTES
                 && pattern == "*.rclone_chunk.###"
                 && *start_from == 1
+                && hashes.md5.is_some()
+                && hashes.sha1.is_none()
                 && hashes.sha256.is_none()
                 && g.parts.len() >= 2
                 && g.parts.len() < MAX_MEMBERS
@@ -350,7 +352,11 @@ mod tests {
                 start_from: 1,
                 txn: Some("abcd1234".into()),
                 small_wrapper: false,
-                hashes: WireHashes::default(),
+                hashes: WireHashes {
+                    md5: Some(format!("{:x}", <md5::Md5 as md5::Digest>::digest(&bytes))),
+                    sha1: None,
+                    sha256: None,
+                },
             },
             parts: vec![],
             markers: vec![],
