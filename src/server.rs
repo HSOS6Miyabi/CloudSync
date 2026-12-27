@@ -613,7 +613,11 @@ impl Server{
         let old=db.entry(&m.path)?;
         ensure!(old.revision==m.basis,"stale revision");
         let actual=self.w.inspect(&m.path,None,true)?;
-        ensure!(actual.same(&old),"local server change not yet indexed");
+        // Equal bytes can belong to a newly replaced file. Reject a stale
+        // indexed identity before reserving quota or journaling a restore.
+        // The apply-time handle check still covers a later replacement.
+        ensure!(actual.same(&old)&&(old.kind!="file"||old.file_key.is_empty()||actual.file_key==old.file_key),
+            "local server change not yet indexed");
         Ok(old)
     }
     fn upload_path(&self,id:&str)->Result<std::path::PathBuf>{ensure!(valid_hash(id),"invalid upload ID");Ok(self.w.work.join(format!("upload-{id}")))}

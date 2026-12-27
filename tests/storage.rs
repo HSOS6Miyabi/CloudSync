@@ -1888,3 +1888,98 @@ async fn native_restore_oversized_history_refuses_before_stage_or_ack(){
     let a:i64=db.db.query_row("SELECT COUNT(*) FROM receipts WHERE id=?1",[&operation],|r|r.get(0)).unwrap();
     assert_eq!(a,1);
 }
+
+#[cfg(any(windows, unix))]
+#[tokio::test]
+async fn native_restore_replaced_file_refuses_before_quota_and_retries_once() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("root");
+    let state = t.path().join("state");
+    fs::create_dir(&root).unwrap();
+    let mut policy = Policy { workspace_bytes: 12, staging_bytes: 16, ..Policy::default() };
+    let s = Server::open_with_policy(&root, &state, TOKEN.into(), policy.clone()).unwrap();
+    let app = s.router();
+    let epoch = s.db.lock().unwrap().epoch().unwrap();
+    let original: &[u8] = b"original";
+    let current: &[u8] = b"live";
+    for bytes in [original, current] {
+        let basis = s.db.lock().unwrap().entry("file").unwrap().revision;
+        let m = Mutation { id: digest(bytes), path: "file".into(), epoch: epoch.clone(), basis,
+            entry: manifest(bytes).unwrap().entry() };
+        assert_eq!(upload(&app, m, bytes).await, StatusCode::OK);
+    }
+    let (old, version, seq) = {
+        let db = s.db.lock().unwrap();
+        let versions = cloudsync::storage::list(&db, Some("file"), None, 8).unwrap();
+        assert_eq!(versions.len(), 1);
+        (db.entry("file").unwrap(), versions[0].clone(), db.seq().unwrap())
+    };
+    let operation = digest(b"replace stale target");
+    let restore = |path: &str, basis: u64, op: &str| serde_json::to_vec(&serde_json::json!({
+        "id":version.id, "path":path, "operation":op, "epoch":epoch, "basis":basis
+    })).unwrap();
+    let body = restore("file", old.revision, &operation);
+    let uri = "/v1/history/restore";
+    // Hold the original outside the sync tree to prevent FileID reuse.
+    let path = root.join("file");
+    let held = t.path().join("held.bin");
+    fs::rename(&path, &held).unwrap();
+    fs::write(&path, current).unwrap();
+    let replaced = s.w.inspect("file", None, true).unwrap();
+    assert!(replaced.same(&old) && !old.file_key.is_empty() && !replaced.file_key.is_empty());
+    assert_ne!(replaced.file_key, old.file_key);
+    let (a, b) = tokio::join!(request(&app, Method::POST, uri, body.clone()),
+                              request(&app, Method::POST, uri, body.clone()));
+    for reply in [a, b] {
+        assert_eq!(reply.0, StatusCode::CONFLICT);
+        assert!(String::from_utf8_lossy(&reply.1).contains("local server change not yet indexed"));
+    }
+    let receipts = |s: &Server| -> i64 {
+        s.db.lock().unwrap().db.query_row("SELECT COUNT(*) FROM receipts WHERE id=?1",
+            [&operation], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(receipts(&s), 0);
+    {
+        let db = s.db.lock().unwrap();
+        assert!(db.pending().unwrap().is_none());
+        assert_eq!(db.seq().unwrap(), seq);
+        assert_eq!(db.entry("file").unwrap(), old);
+        let u = cloudsync::storage::usage(&s.w, &db).unwrap();
+        assert_eq!((u.live_bytes, u.history_bytes, u.staging_bytes), (4, 8, 0));
+    }
+    assert_eq!(s.w.inspect("file", None, true).unwrap().file_key, replaced.file_key);
+    assert_eq!(fs::read(&path).unwrap(), current);
+    fs::rename(&path, t.path().join("other.bin")).unwrap();
+    fs::rename(&held, &path).unwrap();
+    let other = restore("copy", 0, &digest(b"fill remaining quota"));
+    assert_eq!(request(&app, Method::POST, uri, other).await.0, StatusCode::OK);
+    let denied = request(&app, Method::POST, uri, body.clone()).await;
+    assert_eq!(denied.0, StatusCode::CONFLICT);
+    assert!(String::from_utf8_lossy(&denied.1).contains("workspace storage quota exceeded"));
+    assert_eq!(receipts(&s), 0);
+    assert_eq!(cloudsync::storage::staging(&s.w).unwrap(), 0);
+    assert_eq!(fs::read(&path).unwrap(), current);
+    drop(app);
+    drop(s);
+
+    // A reopened server can admit exactly one replacement with the same ID.
+    policy.workspace_bytes = 16;
+    policy.staging_bytes = 8;
+    let s = Server::open_with_policy(&root, &state, TOKEN.into(), policy).unwrap();
+    let app = s.router();
+    let (a, b) = tokio::join!(request(&app, Method::POST, uri, body.clone()),
+                              request(&app, Method::POST, uri, body));
+    assert_eq!(a.0, StatusCode::OK);
+    assert_eq!(a, b);
+    assert_eq!(receipts(&s), 1);
+    let db = s.db.lock().unwrap();
+    assert_eq!(db.seq().unwrap(), seq + 2);
+    assert!(db.pending().unwrap().is_none());
+    assert_eq!(serde_json::from_slice::<Entry>(&a.1).unwrap(), db.entry("file").unwrap().wire());
+    let u = cloudsync::storage::usage(&s.w, &db).unwrap();
+    assert_eq!((u.live_bytes, u.history_bytes, u.staging_bytes), (16, 12, 0));
+    for target in [path, root.join("copy"), s.w.work.join(format!("retired-{}", version.id))] {
+        assert_eq!(fs::read(target).unwrap(), original);
+    }
+    assert_eq!(fs::read(t.path().join("other.bin")).unwrap(), current);
+}
