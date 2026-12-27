@@ -82,11 +82,46 @@ function Assert-RuntimeBeforeMaintenance([string]$Iss){
  foreach($fragment in $ordered){$next=$code.IndexOf($fragment,[StringComparison]::Ordinal);if($next -le $pos){throw "Missing or reordered prerequisite gate: $fragment"};$pos=$next}
  if([regex]::Matches($code,"ConfigureMachineAdmission\('BeginUpgrade'\)").Count -ne 1 -or [regex]::Matches($code,"WindowsAppRuntimeInstall-\{#AppArch\}\.exe'\), '--quiet'").Count -ne 1){throw 'Runtime/maintenance call count changed'}
 }
+# Pure source fence: ensure the cmdlet-independent reader still applies the
+# old protected-path checks, never changes ACLs, and does not retry errors.
+function Assert-MachineShellAclReadSource([string]$Source){
+ $body=[regex]::Match($Source,'(?ms)^function Assert-MachineProtected\(.*?^\}').Value
+ if(!$body){throw 'Machine shell ACL source missing'}
+ $tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseInput($body,[ref]$tokens,[ref]$errors)
+ if(@($errors).Count){throw 'Machine shell ACL source parse failed'}
+ $commands=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.CommandAst]},$true))
+ if($commands.Count-ne1 -or $commands[0].GetCommandName()-cne'Get-Item'){throw 'Machine shell ACL dependency or mutation changed'}
+ $need=@(
+  'Get-Item -LiteralPath $Path -Force -ErrorAction Stop',
+  'catch [Management.Automation.ItemNotFoundException]{if($MayBeAbsent){return};throw}',
+  '[IO.FileAttributes]::ReparsePoint',
+  '$item -isnot [IO.DirectoryInfo] -and $item -isnot [IO.FileInfo]',
+  '[Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group -bor [Security.AccessControl.AccessControlSections]::Access',
+  '$PSVersionTable.PSEdition -eq ''Desktop''',
+  '$acl=$item.GetAccessControl($sections)',
+  '$PSVersionTable.PSEdition -eq ''Core''',
+  '$acl=[IO.FileSystemAclExtensions]::GetAccessControl($item,$sections)',
+  'else{throw ''Unsupported PowerShell edition for machine ACL read''}',
+  '$owner=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value',
+  '$trusted -notcontains $owner',
+  '$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])',
+  '$ace.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow',
+  '$ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly',
+  '($ace.FileSystemRights -band $writeMask) -and $trusted -notcontains $ace.IdentityReference.Value'
+ )
+ $at=-1;foreach($part in $need){$next=$body.IndexOf($part,[StringComparison]::Ordinal);if($next-le$at){throw 'Machine shell ACL source guard/order changed'};$at=$next}
+ if([regex]::Matches($body,'\bcatch\b').Count-ne1 -or [regex]::Matches($body,'GetAccessControl\(').Count-ne2){throw 'Machine shell ACL reader fallback/shape changed'}
+}
 if($SelfTest){
  $passed=0
  function NeedReject([scriptblock]$Action){try{&$Action}catch{$script:passed++;return};throw 'Expected rejection'}
  $iss=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../windows/installer/CloudSyncMachine.iss'))
  Assert-RuntimeBeforeMaintenance $iss;$passed++
+ $shell=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../windows/installer/register-shell-machine.ps1'))
+ Assert-MachineShellAclReadSource $shell;$passed++
+ NeedReject{Assert-MachineShellAclReadSource ($shell.Replace('[Security.AccessControl.AccessControlSections]::Owner -bor ',''))}
+ NeedReject{Assert-MachineShellAclReadSource ($shell.Replace('GetAccessRules($true,$true','GetAccessRules($true,$false'))}
+ NeedReject{Assert-MachineShellAclReadSource ($shell.Replace('$acl=$item.GetAccessControl($sections)','$acl=Get-Acl -LiteralPath $Path'))}
  $marker='2026-12-26 12:34:56.789   CS_SETUP blocked stage=generation_preflight helper=generation_verify child_exit=1'
  $d=Get-SetupFailureDiagnostic @($marker)
  if($d.stage -cne 'generation_preflight' -or $d.helper -cne 'generation_verify' -or $d.child_exit -ne 1){throw 'Fixed setup stage parser positive'};$passed++

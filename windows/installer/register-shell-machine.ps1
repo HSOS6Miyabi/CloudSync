@@ -17,7 +17,16 @@ $writeMask=[Security.AccessControl.FileSystemRights]::Write -bor [Security.Acces
 function Assert-MachineProtected([string]$Path,[bool]$MayBeAbsent){
   try{$item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop}catch [Management.Automation.ItemNotFoundException]{if($MayBeAbsent){return};throw}
   if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Redirected machine install path'}
-  $acl=Get-Acl -LiteralPath $Path
+  # The installer uses Windows PowerShell. Read the same owner/group/DACL
+  # sections through the filesystem object, without a cmdlet/module dependency.
+  # Do not switch readers on a permission/read failure; it remains fatal.
+  if($item -isnot [IO.DirectoryInfo] -and $item -isnot [IO.FileInfo]){throw 'Machine code path is not an ordinary filesystem item'}
+  $sections=[Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group -bor [Security.AccessControl.AccessControlSections]::Access
+  if($PSVersionTable.PSEdition -eq 'Desktop'){
+    $acl=$item.GetAccessControl($sections)
+  }elseif($PSVersionTable.PSEdition -eq 'Core'){
+    $acl=[IO.FileSystemAclExtensions]::GetAccessControl($item,$sections)
+  }else{throw 'Unsupported PowerShell edition for machine ACL read'}
   $owner=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
   if($trusted -notcontains $owner){throw 'Unexpected machine file owner'}
   foreach($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
