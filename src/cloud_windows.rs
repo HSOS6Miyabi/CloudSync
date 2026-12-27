@@ -245,7 +245,11 @@ pub fn shell_joint_schema_qualified(root:&Path)->Result<bool>{
 }
 fn joint_generation(root:&Path)->Result<Option<[u8;16]>>{
     let mut generation=[0;16];
-    let code=hr(unsafe{cs_shell_joint_generation(wide(root).as_ptr(),generation.as_mut_ptr())})?;
+    let result=unsafe{cs_shell_joint_generation(wide(root).as_ptr(),generation.as_mut_ptr())};
+    // WinRT returns HRESULT_FROM_WIN32(ERROR_NOT_FOUND) for an ordinary,
+    // unregistered workspace. Other lookup failures must still propagate.
+    if result as u32==0x80070490{return Ok(None);}
+    let code=hr(result)?;
     Ok((code==0 && generation!=[0;16]).then_some(generation))
 }
 pub fn shell_publish_joint_vector(root:&Path,path:&Path,root_volume:u64,root_file:u64,volume:u64,file:u64,is_directory:bool,resources:&[(u8,u16)])->Result<()>{
