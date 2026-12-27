@@ -28,7 +28,12 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
   let second=s.workspace_selection_tree_json("",Some(&context),2,2).unwrap();
   let shared=s.workspace_selection_tree_json("shared",Some(&context),0,10).unwrap();
   let local=s.workspace_selection_tree_json("local",Some(&context),0,10).unwrap();
-  serde_json::json!({"first":first,"second":second,"shared":shared,"local":local})
+  let preview=s.preview_workspace_selection(super::ManagedWorkspaceSelectionDraft{context:context.clone(),
+   selection:crate::allow_roots::Selection::Only(vec!["Local".into(),"Shared".into()])}).unwrap();
+  let mut stale=context;stale.local_inventory="0".repeat(64);
+  let drift=s.preview_workspace_selection(super::ManagedWorkspaceSelectionDraft{context:stale,
+   selection:crate::allow_roots::Selection::All}).err().is_some_and(|e|e.to_string()=="managed workspace draft context changed; review again");
+  serde_json::json!({"first":first,"second":second,"shared":shared,"local":local,"preview":preview,"drift":drift})
  },
  "native-deployment-status-a"=>ManagedSession::open(&a).unwrap().native_preview_deployment_status().unwrap(),
  "gated-preview-session-revocation-a"=>{
@@ -174,6 +179,12 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
  for p in ["first","second","shared","local"]{
   assert_eq!(output[p]["selection_commit"],false);assert_eq!(output[p]["synced_or_deleted"],false);
  }
+ assert_eq!(output["preview"]["files"]["local"]["included"],1);
+ assert_eq!(output["preview"]["files"]["both"]["included"],1);
+ assert_eq!(output["preview"]["files"]["remote"]["excluded"],1);
+ assert_eq!(output["preview"]["selection_commit"],false);
+ assert_eq!(output["preview"]["synced_or_deleted"],false);
+ assert_eq!(output["drift"],true);
  assert_eq!(worker(&r,"list-a"),logical_before);
  assert_eq!(own_inventory(&r.join("repo")),repo_before);
  assert_eq!(own_inventory(&r.join("state-b")),state_before);
