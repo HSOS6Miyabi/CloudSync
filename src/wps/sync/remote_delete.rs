@@ -21,10 +21,55 @@ fn qualified_schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Accept the existing two TEXT columns and one key primary index. Old
+/// nullable value columns and rowid/non-rowid layouts remain compatible.
+/// Additional unique constraints could replace a different metadata row.
+fn qualified_table(db: &Connection, table: &str, key: &str, value: &str) -> Result<()> {
+    let kind: String = db.query_row(
+        "SELECT type FROM main.sqlite_master WHERE name=?1 COLLATE NOCASE", [table],
+        |r| r.get(0),
+    )?;
+    ensure!(kind == "table", "WPS remote deletion journal table differs");
+    let mut q = db.prepare("SELECT name,type,pk,hidden FROM pragma_table_xinfo(?1,'main') ORDER BY cid")?;
+    let columns = q.query_map([table], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+        r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(columns.len()==2
+        && columns[0].0 == key && columns[0].1.eq_ignore_ascii_case("TEXT")
+        && columns[0].2 == 1 && columns[0].3 == 0
+        && columns[1].0 == value && columns[1].1.eq_ignore_ascii_case("TEXT")
+        && columns[1].2 == 0 && columns[1].3 == 0,
+        "WPS remote deletion journal column or primary key differs");
+    let mut q = db.prepare("SELECT origin,partial FROM pragma_index_list(?1,'main') WHERE [unique]=1")?;
+    let indexes = q.query_map([table], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(indexes.len()==1 && indexes[0].0=="pk" && indexes[0].1==0,
+        "WPS remote deletion journal unique constraint differs");
+    Ok(())
+}
+
+fn read_unique(db: &Connection, sql: &str, key: &str) -> Result<Option<String>> {
+    let mut query = db.prepare(sql)?;
+    let mut rows = query.query([key])?;
+    let value = rows.next()?.map(|row| row.get::<_,String>(0)).transpose()?;
+    ensure!(rows.next()?.is_none(), "WPS remote deletion journal duplicate binding");
+    Ok(value)
+}
+
+fn pending(db: &Connection) -> Result<Option<String>> {
+    read_unique(db, "SELECT value FROM main.wps_meta WHERE key=?1 LIMIT 2", KEY)
+}
+
+fn require_no_intent(db: &Connection) -> Result<()> {
+    ensure!(pending(db)?.is_none(), "WPS remote deletion already pending");
+    Ok(())
+}
+
 /// A committed arm must survive a process restart before external mutation.
 /// The ordinary WPS index uses file-backed WAL with synchronous FULL.
 fn qualified_mutation(db: &Connection) -> Result<()> {
     qualified_schema(db)?;
+    qualified_table(db, "wps_meta", "key", "value")?;
+    qualified_table(db, "wps_base", "path", "data")?;
     let synchronous: i64 = db.query_row("PRAGMA main.synchronous", [], |r| r.get(0))?;
     let journal: String = db.query_row("PRAGMA main.journal_mode", [], |r| r.get(0))?;
     ensure!(
@@ -46,11 +91,8 @@ pub(super) struct Intent {
 }
 
 fn meta(db: &Connection, key: &str) -> Result<String> {
-    Ok(
-        db.query_row("SELECT value FROM main.wps_meta WHERE key=?1", [key], |r| {
-            r.get(0)
-        })?,
-    )
+    read_unique(db, "SELECT value FROM main.wps_meta WHERE key=?1 LIMIT 2", key)?
+        .context("WPS remote deletion journal binding unavailable")
 }
 
 impl Intent {
@@ -72,11 +114,8 @@ impl Intent {
                 && meta(db, "transform_fingerprint")? == self.transform,
             "WPS delete intent binding changed"
         );
-        let raw: String = db.query_row(
-            "SELECT data FROM main.wps_base WHERE path=?1",
-            [&self.path],
-            |r| r.get(0),
-        )?;
+        let raw = read_unique(db, "SELECT data FROM main.wps_base WHERE path=?1 LIMIT 2", &self.path)?
+            .context("WPS remote deletion baseline unavailable")?;
         ensure!(
             serde_json::from_str::<Baseline>(&raw)? == *b,
             "WPS delete intent baseline changed"
@@ -86,14 +125,11 @@ impl Intent {
 
     pub(super) fn load(db: &Connection) -> Result<Option<Self>> {
         qualified_schema(db)?;
-        let raw: Option<String> = db
-            .query_row("SELECT value FROM main.wps_meta WHERE key=?1", [KEY], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let Some(raw) = raw else { return Ok(None) };
+        qualified_table(db, "wps_meta", "key", "value")?;
+        let Some(raw) = pending(db)? else { return Ok(None) };
         let intent: Self =
             serde_json::from_str(&raw).context("decode pending WPS file deletion")?;
+        qualified_table(db, "wps_base", "path", "data")?;
         intent.check(db)?;
         Ok(Some(intent))
     }
@@ -106,6 +142,7 @@ impl Intent {
     ) -> Result<Self> {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         qualified_mutation(&tx)?;
+        require_no_intent(&tx)?;
         let intent = Self {
             path: path.to_owned(),
             baseline: b.clone(),
@@ -113,14 +150,17 @@ impl Intent {
             transform: meta(&tx, "transform_fingerprint")?,
         };
         intent.check(&tx)?;
-        // A single in-flight deletion. Never overwrite an unresolved intent.
+        // A single in-flight deletion. Explicitly ABORT even if a legacy
+        // primary-key conflict policy would otherwise replace the row.
+        let raw=serde_json::to_string(&intent)?;
         ensure!(
             tx.execute(
-                "INSERT INTO main.wps_meta(key,value) VALUES(?1,?2)",
-                params![KEY, serde_json::to_string(&intent)?]
+                "INSERT OR ABORT INTO main.wps_meta(key,value) VALUES(?1,?2)",
+                params![KEY, raw]
             )? == 1,
             "cannot arm WPS file deletion"
         );
+        ensure!(pending(&tx)?.as_deref()==Some(raw.as_str()), "WPS remote deletion intent readback differs");
         // Exercise SQLite transaction rollback without installing a prohibited trigger.
         #[cfg(feature = "owned-wps-loopback-fixture")]
         ensure!(!fail_before_commit, "intent write failed");
@@ -141,10 +181,12 @@ impl Intent {
         let tx = sync.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         qualified_mutation(&tx)?;
         self.check(&tx)?;
+        let raw=serde_json::to_string(self)?;
+        ensure!(pending(&tx)?.as_deref()==Some(raw.as_str()), "pending WPS deletion changed");
         ensure!(
             tx.execute(
                 "DELETE FROM main.wps_meta WHERE key=?1 AND value=?2",
-                params![KEY, serde_json::to_string(self)?]
+                params![KEY, raw]
             )? == 1,
             "pending WPS deletion changed"
         );
@@ -252,5 +294,45 @@ mod tests {
         assert!(Intent::load(&db).err().expect("read must refuse").to_string().contains("decode pending WPS file deletion"));
         assert_eq!(db.query_row("SELECT COUNT(*) FROM main.wps_meta WHERE key=?1", [KEY],
             |r| r.get::<_,i64>(0)).unwrap(), 1);
+    }
+    #[test]
+    fn remote_delete_reader_refuses_missing_keys_duplicate_rows_and_extra_unique_constraints() {
+        for ddl in [
+            "CREATE TABLE wps_meta(key TEXT,value TEXT)",
+            "CREATE TABLE wps_meta(key TEXT,value TEXT UNIQUE)",
+            "CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT UNIQUE ON CONFLICT REPLACE)",
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(ddl).unwrap();
+            db.execute("INSERT INTO main.wps_meta VALUES(?1,'pending')",[KEY]).unwrap();
+            assert!(Intent::load(&db).is_err());
+            assert_eq!(db.query_row("SELECT value FROM main.wps_meta WHERE key=?1",[KEY],
+                |r|r.get::<_,String>(0)).unwrap(),"pending");
+        }
+
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE wps_meta(key TEXT,value TEXT);
+            CREATE TABLE wps_base(path TEXT,data TEXT);").unwrap();
+        db.execute("INSERT INTO main.wps_meta VALUES(?1,'old'),(?1,'new')",[KEY]).unwrap();
+        db.execute_batch("INSERT INTO main.wps_base VALUES('root/file','old'),('root/file','new')").unwrap();
+        assert!(pending(&db).is_err());
+        assert!(read_unique(&db,"SELECT data FROM main.wps_base WHERE path=?1 LIMIT 2","root/file").is_err());
+        assert!(Intent::load(&db).is_err());
+        assert!(qualified_table(&db,"wps_base","path","data").is_err());
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM main.wps_meta WHERE key=?1",[KEY],
+            |r|r.get::<_,i64>(0)).unwrap(),2);
+    }
+
+    #[test]
+    fn remote_delete_preinsert_guard_refuses_pending_even_with_replace_policy() {
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY ON CONFLICT REPLACE,value TEXT);
+            CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT);").unwrap();
+        qualified_table(&db,"wps_meta","key","value").unwrap();
+        qualified_table(&db,"wps_base","path","data").unwrap();
+        require_no_intent(&db).unwrap();
+        db.execute("INSERT INTO main.wps_meta VALUES(?1,'original')",[KEY]).unwrap();
+        assert!(require_no_intent(&db).unwrap_err().to_string().contains("already pending"));
+        assert_eq!(pending(&db).unwrap().as_deref(),Some("original"));
     }
 }
