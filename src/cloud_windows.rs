@@ -840,7 +840,34 @@ fn begin_machine_terminal(root:&Path,registration_present:bool)->Result<Option<M
     let Some((base,sid))=machine_context()?else{return Ok(None)};
     Ok(Some(MachineWitness::terminal_begin(&base,&sid,root,registration_present)?))
 }
-pub struct Provider{ptr:*mut c_void,_net:Option<Box<Network>>,_machine_witness:Option<MachineWitness>}
+/// Borrowed proof of the active real machine-owned CF root. A provider cannot
+/// be disconnected while this borrow exists. The lifetime is deliberately
+/// not a logical item, policy grant, genesis receipt, or status publisher.
+pub(crate) struct JointRootLease<'a>{
+    root:std::path::PathBuf,identity:(u64,u64),witness:&'a MachineWitness,active:&'a bool,
+}
+impl<'a> JointRootLease<'a>{
+    fn acquire(root:&Path,witness:Option<&'a MachineWitness>,active:&'a bool)->Option<Self>{
+        if !*active{return None}
+        let witness=witness?;
+        let root=root.canonicalize().ok()?;
+        let identity=split_file_identity(&root)?;
+        let lease=Self{root,identity,witness,active};
+        lease.current_identity().map(|_|lease)
+    }
+    pub(crate) fn root(&self)->&Path{&self.root}
+    pub(crate) fn current_identity(&self)->Option<(u64,u64)>{
+        let current=||*self.active&&self.witness.matches_active_root(&self.root)
+            &&split_file_identity(&self.root)==Some(self.identity);
+        if !current()||owned_root(&self.root).ok()!=Some(true)
+            ||shell_joint_schema_qualified(&self.root).ok()!=Some(true)||!current(){
+            return None
+        }
+        Some(self.identity)
+    }
+}
+
+pub struct Provider{ptr:*mut c_void,_net:Option<Box<Network>>,_machine_witness:Option<MachineWitness>,joint_root_active:bool}
 impl Provider{
     pub fn start(root:&Path,endpoint:String,token:String)->Result<Self>{
         Self::start_with_pause_hydration(root,endpoint,token,false)
@@ -855,8 +882,12 @@ impl Provider{
         let mut ptr=std::ptr::null_mut();
         let machine_witness=arm_machine_witness(root)?;
         let cap=if joint_schema{2}else{0};
-        hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),i32::from(reject_initial),cap,&mut ptr)}).context("CF provider stage: native connect")?;
-        Ok(Self{ptr,_net:Some(net),_machine_witness:machine_witness})
+        let code=hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),i32::from(reject_initial),cap,&mut ptr)}).context("CF provider stage: native connect")?;
+        let joint_root_active=joint_schema&&code==0&&!ptr.is_null();
+        Ok(Self{ptr,_net:Some(net),_machine_witness:machine_witness,joint_root_active})
+    }
+    pub(crate) fn joint_root_lease(&self,root:&Path)->Option<JointRootLease<'_>>{
+        JointRootLease::acquire(root,self._machine_witness.as_ref(),&self.joint_root_active)
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
     /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
@@ -1004,6 +1035,7 @@ impl Provider{
 impl Provider{
     pub fn disconnect(&mut self)->Result<()>{self.disconnect_inner(false)}
     fn disconnect_inner(&mut self,terminal:bool)->Result<()>{
+        self.joint_root_active=false; // Revoke before attempting disconnect, even on refusal.
         hr(unsafe{cs_disconnect(self.ptr,i32::from(terminal))})?;
         self.ptr=std::ptr::null_mut();self._machine_witness.take();Ok(())
     }
@@ -1343,7 +1375,7 @@ pub struct WpsReadContext {
 }
 /// Online-only Cloud Filter projection of WPS cloud files.
 pub struct WpsCloud{ptr:*mut c_void,_context:Option<Box<WpsReadContext>>,
-    scope:Option<selection_scope::ScopeQueue>,scope_root:Option<(u64,u64)>,_machine_witness:Option<Arc<MachineWitness>>}
+    scope:Option<selection_scope::ScopeQueue>,scope_root:Option<(u64,u64)>,_machine_witness:Option<Arc<MachineWitness>>,joint_root_active:bool}
 fn split_file_identity(p:&Path)->Option<(u64,u64)>{
     let identity=file_id(p).ok()?;let (v,i)=identity.split_once(':')?;
     Some((u64::from_str_radix(v,16).ok()?,u64::from_str_radix(i,16).ok()?))
@@ -1372,24 +1404,28 @@ impl WpsCloud{
         Self::start_with_pause_hydration(root,client,false)
     }
     pub fn start_with_pause_hydration(root:&Path,client:Arc<WpsClient>,reject_initial:bool)->Result<Self>{
-        Self::connect_reader(root,move||Ok(client.clone()),reject_initial)
+        Self::connect_reader(root,move||Ok(client.clone()),reject_initial,true)
     }
     /// Fully resident files can be detached offline. Only the first fetch
     /// needs to open the client and qualify the original account and scope.
     pub(crate) fn start_for_detach(root:&Path,open:impl Fn()->Result<Arc<WpsClient>>+Send+Sync+'static)->Result<Self>{
-        Self::connect_reader(root,open,false)
+        Self::connect_reader(root,open,false,false)
     }
-    fn connect_reader(root:&Path,open:impl Fn()->Result<Arc<WpsClient>>+Send+Sync+'static,reject_initial:bool)->Result<Self>{
+    fn connect_reader(root:&Path,open:impl Fn()->Result<Arc<WpsClient>>+Send+Sync+'static,reject_initial:bool,regular_connection:bool)->Result<Self>{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut context=Box::new(WpsReadContext{open:Box::new(open),client:Default::default()});let mut ptr=std::ptr::null_mut();
         let machine_witness=arm_machine_witness(root)?.map(Arc::new);
-        hr(unsafe{cs_connect(wide(root).as_ptr(),wps_read_range,(&mut *context as *mut WpsReadContext).cast(),i32::from(reject_initial),1,&mut ptr)})?;
+        let code=hr(unsafe{cs_connect(wide(root).as_ptr(),wps_read_range,(&mut *context as *mut WpsReadContext).cast(),i32::from(reject_initial),1,&mut ptr)})?;
+        let joint_root_active=regular_connection&&code==0&&!ptr.is_null();
         // The scope publisher may remain inside SetAsync after a bounded
         // close. Keep the same qualified machine admission/marker handles
         // alive in both owners until their actual lifetimes end.
         let (scope,scope_root)=start_selection_scope(root,machine_witness.clone());
-        Ok(Self{ptr,_context:Some(context),scope,scope_root,_machine_witness:machine_witness})
+        Ok(Self{ptr,_context:Some(context),scope,scope_root,_machine_witness:machine_witness,joint_root_active})
+    }
+    pub(crate) fn joint_root_lease(&self,root:&Path)->Option<JointRootLease<'_>>{
+        JointRootLease::acquire(root,self._machine_witness.as_deref(),&self.joint_root_active)
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
     /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
@@ -1576,6 +1612,7 @@ impl WpsCloud{
 impl WpsCloud{
     pub fn disconnect(&mut self)->Result<()>{self.disconnect_inner(false)}
     fn disconnect_inner(&mut self,terminal:bool)->Result<()>{
+        self.joint_root_active=false; // Revoke before any disconnect or queue drain.
         // Close new hydrate admission before even the bounded scope-queue drain.
         hr(unsafe{cs_begin_disconnect(self.ptr)})?;
         if let Some(queue)=self.scope.take(){
