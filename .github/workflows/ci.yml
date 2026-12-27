@@ -796,6 +796,22 @@ jobs:
       - name: Reject renamed workspace and index descendants before Direct initialization
         shell: pwsh
         run: pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyRenameOnly
+      - name: Qualify Cloud Filter absence on the desktop retirement volume
+        shell: pwsh
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+          CS_RETIRE_CF_FIXTURE: '1'
+        run: |
+          $case='cloud::windows::hosted_retirement_cf_volume_lifecycle'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $output=@(cargo test --locked --release --target ${{ matrix.target }} --features cloudsync/webdav-http3 --lib -- $case --ignored --exact --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
+          $code=$LASTEXITCODE
+          $output | Write-Output
+          if ($code -ne 0 -or @($output -cmatch '^running 1 test$').Count -ne 1 -or
+              @($output -cmatch 'RETIREMENT_CF_VOLUME_VERIFIED$').Count -ne 1 -or
+              @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
+            throw 'Missing explicit ordinary-directory absence after the owned registration lifecycle'
+          }
       - name: Verify isolated busy, idle, reuse and cleanup flows in both desktop languages
         shell: pwsh
         env:
