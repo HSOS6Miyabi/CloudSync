@@ -9751,6 +9751,23 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(!layoutWizard->waiting_for_reconnect()||layoutWizard->step()!=setup_ui::Step::Review)
                         throw std::runtime_error("wizard notice layout fixture released protective hold");
                     layoutWizard->abandon();
+                    // The same local layout-only host never connects to a provider.
+                    // Verify a saved On preference is editable for Local and
+                    // retained (but unavailable) for a network configuration.
+                    auto localConfig=tempRoot/L"wizard-local-deletion-layout.json";
+                    auto localDestination=tempRoot/L"local-layout-destination";if(!fs::create_directory(localDestination))throw std::runtime_error("wizard local layout destination not fresh");
+                    {std::ofstream out(localConfig,std::ios::binary|std::ios::trunc);out<<R"({"backend":"local","options":{"root":")"<<json_escape_utf8(localDestination.wstring())<<R"("}})";out.close();if(!out)throw std::runtime_error("wizard local layout config write failed");}
+                    setup_ui::Initial directInitial;directInitial.configured=true;directInitial.mode_index=1;directInitial.direct_delete=true;
+                    directInitial.root=directRoot.wstring();directInitial.state=directState.wstring();
+                    for(auto const& config:{localConfig,directConfig}){
+                        directInitial.storage_config=config.wstring();layoutWizard->open(directInitial);
+                        for(int i=0;i<3;++i)layoutWizard->next();
+                        if(layoutWizard->step()!=setup_ui::Step::Safety||!layoutWizard->delete_toggle()||
+                            !layoutWizard->delete_toggle().IsOn()||!layoutWizard->delete_propagation()||
+                            layoutWizard->delete_toggle().IsEnabled()!=(config==localConfig))
+                            throw std::runtime_error("wizard deletion availability changed or discarded saved preference");
+                        layoutWizard->abandon();
+                    }
                 }
                 invoke(wizardEntry);
                 for(int i=0;i<80&&(!setupWizard||!setupWizard->active()||setupWizard->title_block().ActualWidth()<=0);++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
@@ -9807,7 +9824,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(setupWizard->step()!=setup_ui::Step::Safety||!setupWizard->conflict_keep_button()||!setupWizard->delete_toggle()||!setupWizard->on_demand_toggle()||!setupWizard->mount_toggle())
                     throw std::runtime_error("wizard did not reach the Safety step with its controls");
                 if(!checked(setupWizard->conflict_keep_button())||checked(setupWizard->conflict_latest_button())||setupWizard->conflict_latest_button().IsEnabled()||setupWizard->conflict_keep_button().IsEnabled()||setupWizard->conflict_keep_button().Visibility()!=Visibility::Collapsed||setupWizard->conflict_latest_button().Visibility()!=Visibility::Collapsed||
-                    !setupWizard->conflict_keep_both()||toggleOn(setupWizard->delete_toggle())||!setupWizard->delete_toggle().IsEnabled()||setupWizard->delete_propagation()||
+                    !setupWizard->conflict_keep_both()||toggleOn(setupWizard->delete_toggle())||setupWizard->delete_toggle().IsEnabled()||setupWizard->delete_propagation()||
                     setupWizard->on_demand_toggle().IsEnabled()||toggleOn(setupWizard->on_demand_toggle())||setupWizard->on_demand()||toggleOn(setupWizard->mount_toggle())||setupWizard->mount_after())
                     throw std::runtime_error("wizard Direct Safety exposed an unavailable two-way conflict choice or wrong defaults");
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
@@ -9820,7 +9837,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     throw std::runtime_error("wizard Review lacks Test access or the expected Connect action");
                 auto review=std::wstring(setupWizard->review_block().Text());
                 if(review.find(ui::tr(L"Direct storage"))==std::wstring::npos||review.find(ui::tr(setup_ui::conflict_effect(setup_ui::Mode::Direct,true)))==std::wstring::npos||
-                    review.find(ui::tr(setup_ui::deletion_effect(setup_ui::Mode::Direct,false)))==std::wstring::npos||review.find(directRoot.wstring())==std::wstring::npos||
+                    review.find(direct_deletion_ui::unavailable(L"s3",false,ui::chinese()))==std::wstring::npos||review.find(directRoot.wstring())==std::wstring::npos||
                     review.find(directState.wstring())==std::wstring::npos||review.find(ui::tr(L"Do not mount automatically"))==std::wstring::npos)
                     throw std::runtime_error("wizard Review summary is incomplete or missing the safety defaults");
                 invoke(setupWizard->cancel_button());co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
