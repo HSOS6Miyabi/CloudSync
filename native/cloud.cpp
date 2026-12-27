@@ -9,7 +9,6 @@
 #pragma comment(lib,"shell32.lib")
 #include <cstddef>
 #include <algorithm>
-#include <filesystem>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -715,129 +714,9 @@ int32_t cs_disconnect(void* ptr,int32_t terminal){
     delete c;
     return S_OK;
 }
-static bool dos_paths_overlap(std::wstring_view a,std::wstring_view b){
-    while(a.size()>3&&(a.back()==L'\\'||a.back()==L'/'))a.remove_suffix(1);
-    while(b.size()>3&&(b.back()==L'\\'||b.back()==L'/'))b.remove_suffix(1);
-    const auto n=std::min(a.size(),b.size());
-    if(n==0||n>32767)return true;
-    if(CompareStringOrdinal(a.data(),static_cast<int>(n),b.data(),static_cast<int>(n),TRUE)!=CSTR_EQUAL)return false;
-    if(a.size()==b.size())return true;
-    if(n==3&&a[1]==L':'&&(a[2]==L'\\'||a[2]==L'/'))return true;
-    const wchar_t next=a.size()>n?a[n]:b[n];
-    return next==L'\\'||next==L'/';
-}
-// Windows CldFlt suppresses automatic volume attachment (Flags=1) and only
-// attaches to an NTFS volume after a sync root is registered on that volume.
-// Before any sync root has ever been registered on a fixed local NTFS volume,
-// FSCTL_CLOUD_FILES reaches Ntfs.sys directly and returns ERROR_INVALID_FUNCTION
-// (0x80070001). Never treat an unqualified 0x80070001 as absence: require
-// plain non-reparse directory & ancestor tags up to the fixed NTFS volume root,
-// volume-wide unattached CldFlt consistency across handle/root BASIC queries,
-// and zero overlapping SyncRootManager UserSyncRoots entries.
-static int32_t unattached_ntfs_volume_sync_root_absent(HANDLE h){
-    const int32_t unavailable=HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION);
-    FILE_ATTRIBUTE_TAG_INFO tag{};
-    if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
-    if(!(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(tag.FileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_OFFLINE))||tag.ReparseTag!=0)return S_FALSE;
-    if(CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag)!=CF_PLACEHOLDER_STATE_NO_STATES)return S_FALSE;
-
-    wchar_t finalBuf[32768]{};
-    DWORD n=GetFinalPathNameByHandleW(h,finalBuf,32768,VOLUME_NAME_DOS);
-    if(n<7||n>=32768||finalBuf[0]!=L'\\'||finalBuf[1]!=L'\\'||finalBuf[2]!=L'?'||finalBuf[3]!=L'\\'||
-       !((finalBuf[4]>=L'A'&&finalBuf[4]<=L'Z')||(finalBuf[4]>=L'a'&&finalBuf[4]<=L'z'))||
-       finalBuf[5]!=L':'||finalBuf[6]!=L'\\')return unavailable;
-
-    const wchar_t driveLetter=finalBuf[4];
-    const wchar_t driveRoot[]={driveLetter,L':',L'\\',0};
-    const wchar_t ntDriveRoot[]={L'\\',L'\\',L'?',L'\\',driveLetter,L':',L'\\',0};
-    if(GetDriveTypeW(driveRoot)!=DRIVE_FIXED)return unavailable;
-
-    wchar_t fsName[64]{};DWORD serial=0;
-    if(!GetVolumeInformationByHandleW(h,nullptr,0,&serial,nullptr,nullptr,fsName,64))return unavailable;
-    if(CompareStringOrdinal(fsName,-1,L"NTFS",-1,TRUE)!=CSTR_EQUAL)return unavailable;
-
-    std::wstring current(finalBuf,n);
-    for(;;){
-        auto ah=open(current.c_str(),FILE_READ_ATTRIBUTES,sharing);
-        if(!ah)return unavailable;
-        BY_HANDLE_FILE_INFORMATION af{};
-        if(!GetFileInformationByHandle(ah,&af)||af.dwVolumeSerialNumber!=serial)return unavailable;
-        FILE_ATTRIBUTE_TAG_INFO atag{};
-        if(!GetFileInformationByHandleEx(ah,FileAttributeTagInfo,&atag,sizeof(atag)))return unavailable;
-        if(!(atag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(atag.FileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_OFFLINE))||
-           atag.ReparseTag!=0||CfGetPlaceholderStateFromAttributeTag(atag.FileAttributes,atag.ReparseTag)!=CF_PLACEHOLDER_STATE_NO_STATES)
-            return S_FALSE;
-        if(current.size()<=7)break;
-        auto slash=current.find_last_of(L"\\/");
-        if(slash==std::wstring::npos||slash<6)return unavailable;
-        current.resize(slash==6?7:slash);
-    }
-
-    auto volDir=open(ntDriveRoot,FILE_READ_ATTRIBUTES,sharing);
-    if(!volDir)return unavailable;
-    CF_SYNC_ROOT_BASIC_INFO basic{};DWORD basicUsed=0;
-    if(CfGetSyncRootInfoByHandle(h,CF_SYNC_ROOT_INFO_BASIC,&basic,sizeof(basic),&basicUsed)!=unavailable)return unavailable;
-    if(CfGetSyncRootInfoByHandle(volDir,CF_SYNC_ROOT_INFO_BASIC,&basic,sizeof(basic),&basicUsed)!=unavailable)return unavailable;
-    if(CfGetSyncRootInfoByPath(driveRoot,CF_SYNC_ROOT_INFO_BASIC,&basic,sizeof(basic),&basicUsed)!=unavailable)return unavailable;
-
-    const std::wstring targetDos(finalBuf+4,n-4);
-    HKEY srm=nullptr;
-    auto rc=RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager",
-        0,KEY_READ|KEY_WOW64_64KEY,&srm);
-    if(rc==ERROR_FILE_NOT_FOUND||rc==ERROR_PATH_NOT_FOUND)return S_OK;
-    if(rc!=ERROR_SUCCESS)return unavailable;
-    struct CloseReg{HKEY h;~CloseReg(){if(h)RegCloseKey(h);}} closeSrm{srm};
-    for(DWORD i=0;;++i){
-        wchar_t subName[512]{};DWORD subLen=512;
-        rc=RegEnumKeyExW(srm,i,subName,&subLen,nullptr,nullptr,nullptr,nullptr);
-        if(rc==ERROR_NO_MORE_ITEMS)break;
-        if(rc!=ERROR_SUCCESS||i>=8192)return unavailable;
-        std::wstring usrPath(subName,subLen);usrPath+=L"\\UserSyncRoots";
-        HKEY usr=nullptr;
-        rc=RegOpenKeyExW(srm,usrPath.c_str(),0,KEY_READ|KEY_WOW64_64KEY,&usr);
-        if(rc==ERROR_FILE_NOT_FOUND||rc==ERROR_PATH_NOT_FOUND)continue;
-        if(rc!=ERROR_SUCCESS)return unavailable;
-        CloseReg closeUsr{usr};
-        for(DWORD j=0;;++j){
-            wchar_t valName[512]{};DWORD valNameLen=512,type=0,dataBytes=0;
-            rc=RegEnumValueW(usr,j,valName,&valNameLen,nullptr,&type,nullptr,&dataBytes);
-            if(rc==ERROR_NO_MORE_ITEMS)break;
-            if(rc!=ERROR_SUCCESS||j>=8192||(type!=REG_SZ&&type!=REG_EXPAND_SZ)||dataBytes<sizeof(wchar_t)||dataBytes>65536||dataBytes%sizeof(wchar_t))
-                return unavailable;
-            std::vector<wchar_t> valBuf(dataBytes/sizeof(wchar_t)+1,0);
-            valNameLen=512;
-            rc=RegEnumValueW(usr,j,valName,&valNameLen,nullptr,&type,reinterpret_cast<LPBYTE>(valBuf.data()),&dataBytes);
-            if(rc!=ERROR_SUCCESS)return unavailable;
-            std::wstring rawPath(valBuf.data());
-            if(type==REG_EXPAND_SZ){
-                wchar_t expBuf[32768]{};
-                DWORD en=ExpandEnvironmentStringsW(rawPath.c_str(),expBuf,32768);
-                if(!en||en>=32768)return unavailable;
-                rawPath.assign(expBuf,en-1);
-            }
-            if(rawPath.empty())continue;
-            for(auto& c:rawPath)if(c==L'/')c=L'\\';
-            if(rawPath.rfind(L"\\\\?\\",0)==0&&rawPath.size()>=7&&rawPath[5]==L':')rawPath.erase(0,4);
-            auto normLex=std::filesystem::path(rawPath).lexically_normal().wstring();
-            if(normLex.size()<3||!((normLex[0]>=L'A'&&normLex[0]<=L'Z')||(normLex[0]>=L'a'&&normLex[0]<=L'z'))||normLex[1]!=L':'||normLex[2]!=L'\\')
-                return unavailable;
-            if(dos_paths_overlap(targetDos,normLex))return S_FALSE;
-            if(auto rh=open(normLex.c_str(),FILE_READ_ATTRIBUTES,sharing)){
-                wchar_t rFinal[32768]{};
-                DWORD rn=GetFinalPathNameByHandleW(rh,rFinal,32768,VOLUME_NAME_DOS);
-                if(!rn||rn>=32768)return unavailable;
-                if(rn>=7&&rFinal[0]==L'\\'&&rFinal[1]==L'\\'&&rFinal[2]==L'?'&&rFinal[3]==L'\\'){
-                    if(dos_paths_overlap(targetDos,std::wstring_view(rFinal+4,rn-4)))return S_FALSE;
-                }else return unavailable;
-            }else{
-                auto err=GetLastError();
-                if(err!=ERROR_FILE_NOT_FOUND&&err!=ERROR_PATH_NOT_FOUND&&err!=ERROR_ACCESS_DENIED)return unavailable;
-            }
-        }
-    }
-    return S_OK;
-}
-// Return S_OK only when definitely not a sync root or under any sync root.
+// Return S_OK only for an explicit CF absence result. An unavailable CF query
+// (including ERROR_INVALID_FUNCTION) does not prove absence: the registry
+// and volume attachment state can change independently of this query.
 int32_t cs_sync_root_definitely_absent(const wchar_t* root){
     auto h=open(root,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     BY_HANDLE_FILE_INFORMATION f{};if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
@@ -845,7 +724,6 @@ int32_t cs_sync_root_definitely_absent(const wchar_t* root){
     std::vector<uint8_t> data(8192);DWORD used=0;
     auto status=CfGetSyncRootInfoByPath(root,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
     if(status==HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)||status==HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE))return S_OK;
-    if(status==HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION))return unattached_ntfs_volume_sync_root_absent(h);
     return FAILED(status)?status:S_FALSE;
 }
 int32_t cs_root_owned(const wchar_t* root){
