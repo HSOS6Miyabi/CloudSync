@@ -1,26 +1,23 @@
 name: W29 isolated OpenSSH standard minimal
 
 on:
-  workflow_dispatch:
-    inputs:
-      reviewed_source:
-        description: Exact independently reviewed test-only source SHA
-        required: true
-        type: string
+  push:
+    branches:
+      - 'review/w29-openssh-minimal-standalone-3f875-r1'
 
 permissions:
   contents: read
 
 jobs:
   owned-standard-minimal:
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/review/w29-openssh-minimal-standalone-3f875-r1' && github.run_attempt == 1
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.event_name == 'push' && github.ref == 'refs/heads/review/w29-openssh-minimal-standalone-3f875-r1' && github.run_attempt == 1 && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha
     runs-on: windows-2025
     timeout-minutes: 70
     defaults:
       run:
         shell: pwsh
     env:
-      REVIEWED_SOURCE: ${{ inputs.reviewed_source }}
+      REVIEWED_SOURCE: ${{ github.sha }}
       PRODUCT_BASE: 3f875580b24517e80aa08430da67b93fe9a6351a
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
@@ -28,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 4
+          fetch-depth: 6
           persist-credentials: false
       - name: Qualify exact source and existing host before build
         run: |
@@ -37,6 +34,9 @@ jobs:
           if($env:REVIEWED_SOURCE-cnotmatch'^[a-f0-9]{40}$'-or$env:GITHUB_SHA-cne$env:REVIEWED_SOURCE){throw 'exact reviewed source mismatch'}
           $head=(git rev-parse HEAD).Trim()
           if($LASTEXITCODE-ne0-or$head-cne$env:REVIEWED_SOURCE){throw 'checkout mismatch'}
+          $event=Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw|ConvertFrom-Json
+          if($env:GITHUB_EVENT_NAME-cne'push'-or$event.created-ne$true-or$event.deleted-ne$false-or$event.forced-ne$false-or$event.before-cne'0000000000000000000000000000000000000000'-or$event.after-cne$head-or$event.ref-cne$env:GITHUB_REF){throw 'HOLD: exact branch creation event required'}
+          if((git rev-parse 'HEAD~1').Trim()-cne'26f8e40238313887c7682cd750340ef6ed50285e'-or$LASTEXITCODE-ne0){throw 'reviewed producer parent mismatch'}
           git merge-base --is-ancestor $env:PRODUCT_BASE $head
           if($LASTEXITCODE-ne0){throw 'product base ancestry'}
           $paths=@(git diff --name-only $env:PRODUCT_BASE $head)
@@ -136,4 +136,4 @@ jobs:
             ${{ runner.temp }}/w29-openssh-minimal-build-${{ github.run_id }}-${{ github.run_attempt }}/build.json
             ${{ runner.temp }}/w29-openssh-minimal-evidence-${{ github.run_id }}-${{ github.run_attempt }}/*.json
           if-no-files-found: warn
-          retention-days: 7\n
+          retention-days: 7

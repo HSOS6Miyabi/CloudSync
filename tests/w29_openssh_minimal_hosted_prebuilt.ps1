@@ -21,7 +21,9 @@ if($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows
 $id=[Security.Principal.WindowsIdentity]::GetCurrent()
 $principal=[Security.Principal.WindowsPrincipal]::new($id)
 if(!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or $env:USERNAME -cnotmatch '^[a-zA-Z0-9_-]+$' -or $id.Name -ine ($env:COMPUTERNAME+'\'+$env:USERNAME)){throw 'HOLD: disposable local admin not qualified'}
-if($env:GITHUB_RUN_ATTEMPT-cne'1'-or$env:GITHUB_REPOSITORY-cne'HSOS6Miyabi/CloudSync'-or$env:GITHUB_EVENT_NAME-cne'workflow_dispatch'-or$env:GITHUB_REF-cne'refs/heads/review/w29-openssh-minimal-standalone-3f875-r1'){throw 'HOLD: exact authorized hosted branch/event/attempt required'}
+if($env:GITHUB_RUN_ATTEMPT-cne'1'-or$env:GITHUB_REPOSITORY-cne'HSOS6Miyabi/CloudSync'-or$env:GITHUB_EVENT_NAME-cne'push'-or$env:GITHUB_REF-cne'refs/heads/review/w29-openssh-minimal-standalone-3f875-r1'){throw 'HOLD: exact authorized hosted branch/event/attempt required'}
+$event=Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw|ConvertFrom-Json
+if($event.created-ne$true-or$event.deleted-ne$false-or$event.forced-ne$false-or$event.before-cne'0000000000000000000000000000000000000000'-or$event.after-cne$ExpectedSource-or$event.ref-cne$env:GITHUB_REF){throw 'HOLD: exact one-time branch creation evidence required'}
 if($ExpectedProductBase-cne'3f875580b24517e80aa08430da67b93fe9a6351a'){throw 'product base changed; independently re-pin before dispatch'}
 if($RootGo -cne 'OWNED_OPENSSH_MINIMAL_PREFLIGHT_AND_ONE_SELECTOR_AFTER_ROOT_GO'){throw 'Root release absent'}
 function OrdinaryDir([string]$p){
@@ -43,6 +45,7 @@ function SourcePin{
  OrdinaryDir $SourceWorktree
  $head=(& git -C $SourceWorktree rev-parse HEAD).Trim();if($LASTEXITCODE -ne 0){throw 'git source'}
  $tree=(& git -C $SourceWorktree rev-parse 'HEAD^{tree}').Trim();if($LASTEXITCODE -ne 0){throw 'git tree'}
+ if((& git -C $SourceWorktree rev-parse 'HEAD~1').Trim()-cne'26f8e40238313887c7682cd750340ef6ed50285e'-or$LASTEXITCODE-ne0){throw 'reviewed producer parent mismatch'}
  if($head -cne $ExpectedSource -or $tree -cne $ExpectedTree -or $env:GITHUB_SHA -cne $ExpectedSource){throw 'source/tree/host pin mismatch'}
  if(@(& git -C $SourceWorktree status --porcelain --untracked-files=normal).Count -ne 0 -or $LASTEXITCODE -ne 0){throw 'checkout not clean'}
  & git -C $SourceWorktree merge-base --is-ancestor $ExpectedProductBase $ExpectedSource
