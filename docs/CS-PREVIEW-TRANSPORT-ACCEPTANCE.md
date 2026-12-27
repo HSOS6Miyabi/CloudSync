@@ -95,3 +95,15 @@ zero original bytes read. No Worker is deployed on the receiver. This proves
 a two-device *snapshot* test, not a live shared provider or a production
 signed Worker deployment. A real signed distribution/owner policy and live
 provider acceptance remain distinct.
+
+The physical preview-only role additionally qualifies six exact unique format/path
+pairs, nonempty expected dimensions and digest, bounded pack placement, and
+matches the attached authenticated repository/catalog generation and actual pack
+graph to the publisher manifest. It compares repository-salted SHA-256 witnesses
+of the actual Windows installation ID using the 64-bit machine registry; raw
+installation IDs are never emitted. Missing or identical witnesses fail before
+receiver output/attachment. Two distinct installation witnesses do not by
+themselves prove separate physical computers; the orchestrator must independently
+observe the two attached Windows host identities. Legacy `device_b_verify` and
+same-device lifecycle tests still use their existing behavior. The optional new
+publisher manifest witness can be absent for legacy full verification.

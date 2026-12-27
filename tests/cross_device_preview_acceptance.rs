@@ -1008,6 +1008,8 @@ struct DeviceABundleManifest {
     schema: u32,
     device_a_hostname: String,
     device_a_os: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_a_machine_proof: Option<String>,
     repository_id: String,
     catalog_generation: u64,
     pack_generation: u64,
@@ -1015,6 +1017,101 @@ struct DeviceABundleManifest {
     worker_exe_sha256: String,
     shared_grant: SharedNativePublicationGrant,
     files: Vec<PublishedFileExpectation>,
+}
+
+// Repository-salted qualification witness for the explicit physical fixture only.
+// No raw installation ID leaves this process or appears in a fixture receipt.
+#[cfg(windows)]
+fn physical_machine_proof(repo_id: &str) -> Result<String> {
+    use std::ffi::c_void;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            key: *mut c_void, subkey: *const u16, value: *const u16,
+            flags: u32, ty: *mut u32, data: *mut c_void, bytes: *mut u32,
+        ) -> i32;
+    }
+    ensure!(!repo_id.is_empty(), "missing fixture repository identity");
+    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Cryptography\0".encode_utf16().collect();
+    let name: Vec<u16> = "MachineGuid\0".encode_utf16().collect();
+    let mut raw = [0u16; 64];
+    let mut size = std::mem::size_of_val(&raw) as u32;
+    let mut typ = 0;
+    let rc = unsafe { RegGetValueW(
+        (-2147483646i32 as isize) as *mut c_void, subkey.as_ptr(), name.as_ptr(),
+        0x00010002, &mut typ, raw.as_mut_ptr().cast(), &mut size,
+    ) }; // HKLM, 64-bit registry view, REG_SZ only.
+    ensure!(rc == 0 && typ == 1 && size == 74 && raw[36] == 0,
+        "physical fixture machine identity unavailable");
+    let mut normalized = [0u8; 36];
+    for (i, value) in raw[..36].iter().copied().enumerate() {
+        let c = u8::try_from(value).context("invalid physical fixture identity")?;
+        ensure!(if [8, 13, 18, 23].contains(&i) { c == b'-' } else { c.is_ascii_hexdigit() },
+            "invalid physical fixture identity");
+        normalized[i] = c.to_ascii_lowercase();
+    }
+    raw.fill(0);
+    let mut hash = Sha256::new();
+    hash.update(b"CloudSync/TaskD/physical-machine-v1\0");
+    hash.update(repo_id.as_bytes());
+    hash.update(b"\0");
+    hash.update(normalized);
+    normalized.fill(0);
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn lower_hex_sha(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn verify_physical_manifest_inventory(files: &[PublishedFileExpectation]) -> Result<()> {
+    ensure!(files.len() == ORDERED_ACCEPTANCE_FILES.len(), "physical manifest requires six exact files");
+    for ((format, name), row) in ORDERED_ACCEPTANCE_FILES.iter().zip(files) {
+        ensure!(row.format == *format && row.relative_path == format!("Projects/Docs/{name}"),
+            "physical manifest file inventory differs");
+        ensure!(row.original_bytes > 0 && lower_hex_sha(&row.original_sha256)
+            && row.device_a_preview_png_bytes > 0
+            && row.device_a_preview_png_bytes <= cloudsync::desktop_preview::MAX_PREVIEW_BYTES
+            && lower_hex_sha(&row.device_a_preview_sha256)
+            && row.device_a_preview_width > 0 && row.device_a_preview_height > 0
+            && !row.pack_id.is_empty() && row.pack_record_stored_bytes > 0
+            && row.pack_record_offset.checked_add(row.pack_record_stored_bytes)
+                .is_some_and(|end| end <= row.pack_total_bytes),
+            "physical manifest file metadata invalid");
+    }
+    Ok(())
+}
+
+fn verify_distinct_machine_proof(publisher: Option<&str>, receiver: &str) -> Result<()> {
+    ensure!(lower_hex_sha(receiver) && publisher.is_some_and(lower_hex_sha),
+        "physical fixture identity proof unavailable");
+    ensure!(publisher != Some(receiver), "physical fixture requires a distinct Windows installation");
+    Ok(())
+}
+
+#[test]
+fn physical_preview_manifest_requires_exact_unique_inventory_and_distinct_installations() -> Result<()> {
+    let mut files: Vec<_> = ORDERED_ACCEPTANCE_FILES.iter().map(|(format, name)| PublishedFileExpectation {
+        format: (*format).into(), relative_path: format!("Projects/Docs/{name}"), original_bytes: 32,
+        original_sha256: "a".repeat(64), device_a_preview_png_bytes: 16,
+        device_a_preview_sha256: "b".repeat(64), device_a_preview_width: 2,
+        device_a_preview_height: 2, pack_id: "fixture".into(), pack_total_bytes: 64,
+        pack_record_offset: 8, pack_record_stored_bytes: 16,
+    }).collect();
+    verify_physical_manifest_inventory(&files)?;
+    assert!(verify_physical_manifest_inventory(&files[..5]).is_err());
+    files[1] = files[0].clone();
+    assert!(verify_physical_manifest_inventory(&files).is_err());
+    files[1].format = "PDF".into(); files[1].relative_path = "Projects/Docs/architecture.pdf".into();
+    verify_physical_manifest_inventory(&files)?;
+    files[1].pack_record_offset = u64::MAX;
+    assert!(verify_physical_manifest_inventory(&files).is_err());
+    let a = "a".repeat(64); let b = "b".repeat(64);
+    verify_distinct_machine_proof(Some(&a), &b)?;
+    assert!(verify_distinct_machine_proof(Some(&a), &a).is_err());
+    assert!(verify_distinct_machine_proof(None, &b).is_err());
+    assert!(verify_distinct_machine_proof(Some("invalid"), &b).is_err());
+    Ok(())
 }
 
 #[cfg(all(windows, feature = "resident-preview-worker"))]
@@ -1614,6 +1711,7 @@ fn two_device_role_driver() -> Result<()> {
                         device_a_hostname: std::env::var("COMPUTERNAME")
                             .unwrap_or_else(|_| "DeviceA".into()),
                         device_a_os: std::env::var("OS").unwrap_or_else(|_| "Windows_NT".into()),
+                        device_a_machine_proof: physical_machine_proof(&repo_id).ok(),
                         repository_id: repo_id,
                         catalog_generation: pack_summary["catalog_generation"].as_u64().unwrap(),
                         pack_generation: pack_summary["pack_generation"].as_u64().unwrap(),
@@ -1648,12 +1746,20 @@ fn two_device_role_driver() -> Result<()> {
                     "Device B preview-only output must be a fresh path"
                 );
             }
-            fs::create_dir_all(&out_dir)?;
-            let out_dir = out_dir.canonicalize()?;
             let bundle_dir = bundle_dir.canonicalize()?;
             let repo = bundle_dir.join("repo");
             let manifest_a: DeviceABundleManifest =
                 serde_json::from_slice(&fs::read(bundle_dir.join("device-a-manifest.json"))?)?;
+            let receiver_machine_proof = if preview_only {
+                ensure!(manifest_a.schema == 1 && manifest_a.catalog_generation > 0
+                    && manifest_a.pack_generation > 0, "physical manifest generation unavailable");
+                verify_physical_manifest_inventory(&manifest_a.files)?;
+                let proof = physical_machine_proof(&manifest_a.repository_id)?;
+                verify_distinct_machine_proof(manifest_a.device_a_machine_proof.as_deref(), &proof)?;
+                Some(proof)
+            } else { None };
+            fs::create_dir_all(&out_dir)?;
+            let out_dir = out_dir.canonicalize()?;
 
             let local_b = tempfile::Builder::new()
                 .prefix("taskd-devb-local-")
@@ -1665,7 +1771,7 @@ fn two_device_role_driver() -> Result<()> {
             fs::create_dir_all(&ws_b)?;
             fs::create_dir_all(&srv_st_b)?;
 
-            with_master(&master, || {
+            let attached = with_master(&master, || {
                 run(
                     &st_b,
                     Action::Attach {
@@ -1674,6 +1780,11 @@ fn two_device_role_driver() -> Result<()> {
                     },
                 )
             })?;
+            if preview_only {
+                ensure!(attached["repository_id"].as_str() == Some(manifest_a.repository_id.as_str())
+                    && attached["generation"].as_u64() == Some(manifest_a.catalog_generation),
+                    "physical snapshot authenticated catalog differs from publisher manifest");
+            }
 
             let thumbs_b = out_dir.join("device-b-thumbnails");
             fs::create_dir_all(&thumbs_b)?;
@@ -1692,6 +1803,23 @@ fn two_device_role_driver() -> Result<()> {
                     )
                 })?;
 
+                if preview_only && file_reports.is_empty() {
+                    let summary = session_cold.inspect_preview_pack_summary()?;
+                    ensure!(summary["repository_id"].as_str() == Some(manifest_a.repository_id.as_str())
+                        && summary["catalog_generation"].as_u64() == Some(manifest_a.catalog_generation)
+                        && summary["pack_generation"].as_u64() == Some(manifest_a.pack_generation),
+                        "physical snapshot authenticated pack generation differs");
+                    let entries = summary["entries"].as_array().context("physical snapshot pack entries unavailable")?;
+                    for expected in &manifest_a.files {
+                        let mut hits = entries.iter().filter(|e| e["live_path"].as_str() == Some(expected.relative_path.as_str()));
+                        let row = hits.next().context("physical snapshot pack entry missing")?;
+                        ensure!(hits.next().is_none() && row["pack_id"].as_str() == Some(expected.pack_id.as_str())
+                            && row["pack_len"].as_u64() == Some(expected.pack_total_bytes)
+                            && row["offset"].as_u64() == Some(expected.pack_record_offset)
+                            && row["stored_len"].as_u64() == Some(expected.pack_record_stored_bytes),
+                            "physical snapshot authenticated pack placement differs");
+                    }
+                }
                 let caps = session_cold.packed_preview_capabilities()?;
                 ensure!(caps["schema"] == 1 && caps["read_only"] == true, "unexpected preview capabilities: {caps}");
                 let deploy_status = session_cold.native_preview_deployment_status()?;
@@ -1939,7 +2067,7 @@ fn two_device_role_driver() -> Result<()> {
                 ensure!(!ws_b.join("Projects").exists(), "preview-only Device B must never hydrate originals");
             }
 
-            let receipt = serde_json::json!({
+            let mut receipt = serde_json::json!({
                 "schema": 1,
                 "status": "PASS",
                 "device_a_hostname": manifest_a.device_a_hostname,
@@ -1952,6 +2080,11 @@ fn two_device_role_driver() -> Result<()> {
                 "original_hydration_performed": !preview_only,
                 "files": file_reports,
             });
+            if preview_only {
+                receipt["physical_distinct_installations"] = serde_json::json!(true);
+                receipt["device_a_machine_proof"] = serde_json::json!(manifest_a.device_a_machine_proof);
+                receipt["device_b_machine_proof"] = serde_json::json!(receiver_machine_proof);
+            }
             fs::write(
                 out_dir.join("device-b-receipt.json"),
                 serde_json::to_vec_pretty(&receipt)?,
