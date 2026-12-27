@@ -76,11 +76,17 @@ if(!(DefaultInputDesktop)){throw 'HOLD non-Default input desktop; no action'}
 $parent=(Get-Item -LiteralPath $env:USERPROFILE -Force).FullName
 if($parent-cne$env:USERPROFILE){throw 'Hosted profile path differs'}
 for($d=Get-Item -LiteralPath $parent -Force;$d;$d=$d.Parent){if($d-isnot[IO.DirectoryInfo]-or($d.Attributes-band[IO.FileAttributes]::ReparsePoint)){throw 'Nonordinary fixture parent'}}
-$node=(Get-Command node.exe -CommandType Application -ErrorAction Stop).Source
-$nodeItem=Get-Item -LiteralPath $node -Force
-if($nodeItem.PSIsContainer-or($nodeItem.Attributes-band[IO.FileAttributes]::ReparsePoint)-or!$nodeItem.FullName){throw 'Hosted Node image unqualified'}
-$nodeHash=(Get-FileHash -LiteralPath $node).Hash
-Save 'host.json' @{interactive=$true;defaultInput=$true;session=[Diagnostics.Process]::GetCurrentProcess().SessionId;nodeSha=$nodeHash;nodeVersion=(& $node --version)}
+Add-Type -Path (Join-Path $PSScriptRoot 'N2FixtureImageLease.cs')
+# Resolve configured tool once in PATH order. Bind the actual ordinary
+# image through a held read lease which denies write/delete; a parent junction
+# is acceptable only when final physical image and expected SHA match.
+$nodeSource=(Get-Command node.exe -CommandType Application -ErrorAction Stop|Select-Object -First 1).Source
+$nodePin=[N2FixtureImageLease]::Open($nodeSource);$node=$nodePin.Canonical;$nodeHash=$nodePin.Sha256
+$cliPin=[N2FixtureImageLease]::Open($cliExe);$guiPin=[N2FixtureImageLease]::Open($guiExe)
+if($cliPin.Sha256-cne'D50BE4CBFE5D041314EFE6F2D91DA825A61FA7606B6EF6C164D81AC2E9ED6218'-or$guiPin.Sha256-cne'4A6ED9DCE926D20192E80E3D2324CC9D23E6496D19CEB492A0D6F8751C60C726'){throw 'Exact held installed images differ'}
+$cliExe=$cliPin.Canonical;$guiExe=$guiPin.Canonical
+$processRecords=@{};$streamRecords=@{}
+Save 'host.json' @{interactive=$true;defaultInput=$true;session=[Diagnostics.Process]::GetCurrentProcess().SessionId;nodeSha=$nodeHash;nodeVersion=(& $node --version);heldOrdinaryNode=$true;canonicalNodeSourceMatches=($nodeSource-ieq$node)}
 $parentId=[NativePositiveFixture]::Identity($parent)
 $nonce=[guid]::NewGuid().ToString('N');$profile='dot-first-use-native-retry-'+$nonce
 $fixture=Join-Path $parent ('cs-n2-'+$nonce);$root=Join-Path $fixture 'workspace';$index=Join-Path $root '.cloudsync-work\index'
@@ -149,7 +155,7 @@ const server=http.createServer((req,res)=>{
 server.listen(listenPort,'127.0.0.1');
 "@|Set-Content -LiteralPath $proxyJs -Encoding utf8NoBOM
 function OwnedListener($proc,$port,$image){
- if(!$proc-or$proc.HasExited-or$proc.Path-cne$image){throw 'HOLD owned listener process identity'}
+ if(!(TestOwnedImage $proc $image)){return $false}
  $l=@(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue)
  if($l.Count-eq0){return $false}
  if($l.Count-ne1-or$l[0].OwningProcess-ne$proc.Id-or$l[0].LocalAddress-cne'127.0.0.1'){throw 'HOLD foreign listener; no request'}
@@ -184,7 +190,7 @@ function OwnedWindow {
  if($hits.Count-eq1){return $hits[0]};return $null
 }
 function Window {
- if(!(DefaultInputDesktop)-or$proc.HasExited-or$proc.StartTime.ToUniversalTime().ToString('o')-cne$DesktopStartedUtc-or$proc.Path-cne$guiExe){throw 'HOLD desktop process exited/changed'}
+ if(!(DefaultInputDesktop)-or$proc.HasExited-or$proc.StartTime.ToUniversalTime().ToString('o')-cne$DesktopStartedUtc-or!(TestOwnedImage $proc $guiExe)){throw 'HOLD desktop process exited/changed'}
  [uint32]$owner=0;[void][NativeRetryUiOwner]::GetWindowThreadProcessId($handle,[ref]$owner)
  if($owner-ne$DesktopPid-or![NativeRetryUiOwner]::IsWindowVisible($handle)){throw 'HOLD HWND no longer visibly owned'}
  $w=[Windows.Automation.AutomationElement]::FromHandle($handle)
@@ -217,7 +223,7 @@ function SelectWorkspaceNav {
  if($hits.Count-ne1){throw 'HOLD exact workspace nav list item unavailable'};Owned $hits[0];$hits[0].GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
 }
 function Require-OwnedDesktopStop($proc) {
-    if(!(DefaultInputDesktop)-or$proc.HasExited-or$proc.Id-ne$DesktopPid-or$proc.StartTime.ToUniversalTime().ToString('o')-cne$DesktopStartedUtc-or$proc.Path-cne$guiExe){throw 'Exact own GUI terminal request scope changed'}
+    if(!(DefaultInputDesktop)-or$proc.HasExited-or$proc.Id-ne$DesktopPid-or$proc.StartTime.ToUniversalTime().ToString('o')-cne$DesktopStartedUtc-or!(TestOwnedImage $proc $guiExe)){throw 'Exact own GUI terminal request scope changed'}
     $hwnd=[F1Win32]::FindWindowW('CloudSync.NotificationHost',"CloudSync $profile")
     if($hwnd -eq [IntPtr]::Zero){throw 'Owned notification host not found'}
     [uint32]$owner=0;[void][NativeRetryUiOwner]::GetWindowThreadProcessId($hwnd,[ref]$owner)
@@ -263,21 +269,77 @@ function DetachOwned {
 
 # Exact launched images, ordinary visible UIA; standard profile variables
 # only. The backend receives only the synthetic fixture token.
-function StartOwned([string]$exe,[string[]]$arguments,[hashtable]$extra,[bool]$gui=$false){
- $si=[Diagnostics.ProcessStartInfo]::new($exe);$si.UseShellExecute=$false;$si.CreateNoWindow=!$gui;$si.WorkingDirectory=$fixture
+function PinFor([string]$image){
+ if($image-ieq$node){return $nodePin}
+ if($image-ieq$cliExe){return $cliPin}
+ if($image-ieq$guiExe){return $guiPin}
+ throw 'Unexpected fixture image'
+}
+function StartOwned([string]$exe,[string[]]$arguments,[hashtable]$extra,[bool]$gui=$false,[string]$label=''){
+ $pin=PinFor $exe;$pin.CheckHeld()
+ $si=[Diagnostics.ProcessStartInfo]::new($pin.Canonical);$si.UseShellExecute=$false;$si.CreateNoWindow=!$gui;$si.WorkingDirectory=$fixture
+ if($label){$si.RedirectStandardOutput=$true;$si.RedirectStandardError=$true}
  $si.Environment.Clear()
  foreach($name in 'SystemRoot','WINDIR','SystemDrive','ProgramFiles','ProgramFiles(x86)','ProgramW6432','CommonProgramFiles','ProgramData','ALLUSERSPROFILE','OS','PROCESSOR_ARCHITECTURE','COMSPEC','LOCALAPPDATA','APPDATA','USERPROFILE','USERNAME','USERDOMAIN','TEMP','TMP','HOMEDRIVE','HOMEPATH','PATH'){
   $v=[Environment]::GetEnvironmentVariable($name);if($v){$si.Environment[$name]=$v}
  }
  foreach($name in $extra.Keys){$si.Environment[$name]=[string]$extra[$name]}
  foreach($arg in $arguments){$si.ArgumentList.Add($arg)}
- $p=[Diagnostics.Process]::Start($si);if(!$p){throw 'Owned process launch failed'};$null=$p.Handle;return $p
+ $out=$null;$err=$null;$p=$null
+ try{
+  if($label){$out=[IO.File]::Open((Join-Path $EvidenceDirectory "$label.stdout"),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read);$err=[IO.File]::Open((Join-Path $EvidenceDirectory "$label.stderr"),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)}
+  $p=[Diagnostics.Process]::Start($si);if(!$p){throw 'Owned process launch failed'};$null=$p.Handle
+  $birth=$p.StartTime.ToUniversalTime().ToFileTimeUtc()
+  if($processRecords.ContainsKey($p.Id)){throw 'Owned PID reuse before receipt'}
+  $processRecords[$p.Id]=@{process=$p;birth=$birth;pin=$pin;observed=$false;label=$label;last='initial'}
+  if($label){
+   $ot=[N2BoundedCapture]::Drain($p.StandardOutput.BaseStream,$out,256KB);$et=[N2BoundedCapture]::Drain($p.StandardError.BaseStream,$err,256KB)
+   $streamRecords[$p.Id]=@{out=$out;err=$err;outTask=$ot;errTask=$et;label=$label;done=$false}
+   Save "$label-started.json" @{pid=$p.Id;birth=[string]$birth;sha256=$pin.Sha256}
+  }
+  return $p
+ }catch{if(!$p-or$p.HasExited){if($out){$out.Dispose()};if($err){$err.Dispose()}};throw}
+}
+function TestOwnedImage($child,[string]$image){
+ if(!$child-or!$processRecords.ContainsKey($child.Id)){throw 'No exact owned process record'}
+ $record=$processRecords[$child.Id]
+ if(![object]::ReferenceEquals($record.process,$child)-or$record.pin.Canonical-ine(PinFor $image).Canonical){throw 'Owned process record changed'}
+ if($child.HasExited){$record.last='actual-terminal';throw 'Owned process terminal before image readiness'}
+ if($record.birth-ne$child.StartTime.ToUniversalTime().ToFileTimeUtc()){throw 'Owned process birth changed'}
+ $record.pin.CheckHeld()
+ try{$actual=$child.MainModule.FileName}catch{$record.last='module-unavailable';return $false}
+ if(!$actual){$record.last='module-empty';return $false}
+ try{$match=$record.pin.Matches($actual)}catch{$record.last='image-handle-unavailable';return $false}
+ if(!$match){$record.last='different-file-identity';throw 'Observed process image differs from held exact executable'}
+ if(!$record.observed){
+  $legacy=$null;try{$legacy=($child.Path-ceq$image)}catch{}
+  $record.observed=$true;$record.last='exact-held-image'
+  if($record.label){Save "$($record.label)-image.json" @{pid=$child.Id;birth=[string]$record.birth;sha256=$record.pin.Sha256;exactCanonicalAndPhysicalImage=$true;legacyStringEqual=$legacy}}
+ }
+ return $true
+}
+function WaitOwnedImage($child,[string]$image,[int]$seconds=10){
+ $watch=[Diagnostics.Stopwatch]::StartNew()
+ do{if(TestOwnedImage $child $image){return};Start-Sleep -Milliseconds 100}while($watch.Elapsed.TotalSeconds-lt$seconds)
+ throw 'Exact held process image readiness unavailable; no request'
+}
+function FinishCapture($child){
+ if(!$child-or!$streamRecords.ContainsKey($child.Id)){return}
+ $streams=$streamRecords[$child.Id];$record=$processRecords[$child.Id]
+ if($streams.done){return}
+ if(!$child.HasExited){return}
+ if(![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($streams.outTask,$streams.errTask),5000)){throw 'Actual terminal streams not drained'}
+ $stdoutReceipt=$streams.outTask.GetAwaiter().GetResult();$stderrReceipt=$streams.errTask.GetAwaiter().GetResult()
+ $streams.out.Flush($true);$streams.err.Flush($true);$streams.out.Dispose();$streams.err.Dispose();$streams.done=$true
+ $stdoutPath=Join-Path $EvidenceDirectory "$($streams.label).stdout";$stderrPath=Join-Path $EvidenceDirectory "$($streams.label).stderr"
+ if((Get-Item -LiteralPath $stdoutPath).Length-ne$stdoutReceipt.Written-or(Get-Item -LiteralPath $stderrPath).Length-ne$stderrReceipt.Written-or$stdoutReceipt.Written-gt256KB-or$stderrReceipt.Written-gt256KB){throw 'Actual bounded stream receipt differs'}
+ Save "$($streams.label)-terminal.json" @{pid=$child.Id;birth=[string]$record.birth;exit=$child.ExitCode;natural=$true;imageObserved=$record.observed;lastIdentity=$record.last;stdoutSha=(Get-FileHash -LiteralPath $stdoutPath).Hash;stderrSha=(Get-FileHash -LiteralPath $stderrPath).Hash;stdoutTotal=$stdoutReceipt.Total;stderrTotal=$stderrReceipt.Total;stdoutWritten=$stdoutReceipt.Written;stderrWritten=$stderrReceipt.Written;stdoutTruncated=$stdoutReceipt.Truncated;stderrTruncated=$stderrReceipt.Truncated;captureLimit=256KB}
 }
 function ExactChild($line){
  $m=[regex]::Match($line,('^DESKTOP SYNC AGENT START V1 pid='+$DesktopPid+' child_pid=([1-9][0-9]*)$'))
  if(!$m.Success){throw 'Expected exact traced child'}
  $child=[Diagnostics.Process]::GetProcessById([int]$m.Groups[1].Value);$null=$child.Handle
- if($child.HasExited-or$child.Path-cne$cliExe-or$child.SessionId-ne$proc.SessionId){throw 'Actual installed child identity unavailable'}
+ if($child.HasExited-or!$cliPin.Matches($child.MainModule.FileName)-or$child.SessionId-ne$proc.SessionId){throw 'Actual installed child identity unavailable'}
  $w=Get-CimInstance Win32_Process -Filter ("ProcessId="+$child.Id)
  if(!$w-or$w.ParentProcessId-ne$DesktopPid-or$w.ExecutablePath-ine$cliExe){throw 'Actual GUI child parent not qualified'}
  return $child
@@ -287,16 +349,28 @@ function Capsule([string]$name,$m,$tr,$stats){Save "$name.json" @{marker=$m;actu
 $srvProc=$null;$prxProc=$null;$guiExit=$null;$serverExit=$null;$proxyExit=$null;$first=$null;$second=$null
 $phase='server-start';$status='HOLD';$trace=Join-Path $fixture 'trace-positive.txt';$stopErrors=@();$errorLine=0;$errorType='';$finished=$false
 try{
- $srvProc=StartOwned $cliExe @('server','--root',$srvRoot,'--state',$srvState,'--listen',"127.0.0.1:$srvPort",'--interval','1','--shared-workspace') @{CLOUDSYNC_TOKEN=$token;CLOUDSYNC_USN_ACCESS='off'}
+ $phase='node-nonnetwork-preflight'
+ $nodePre=StartOwned $node @('-e','setTimeout(()=>{},3500)') @{} $false 'node-preflight'
+ WaitOwnedImage $nodePre $node 3
+ if(!$nodePre.WaitForExit(10000)-or$nodePre.ExitCode-ne0){throw 'Owned harmless Node preflight terminal unknown'}
+ FinishCapture $nodePre
+ $phase='proxy-source-syntax-preflight'
+ $syntax=StartOwned $node @('--check',$proxyJs) @{} $false 'proxy-syntax'
+ if(!$syntax.WaitForExit(10000)-or$syntax.ExitCode-ne0){throw 'Exact generated proxy syntax check failed'}
+ FinishCapture $syntax
+ $phase='server-start'
+ $srvProc=StartOwned $cliExe @('server','--root',$srvRoot,'--state',$srvState,'--listen',"127.0.0.1:$srvPort",'--interval','1','--shared-workspace') @{CLOUDSYNC_TOKEN=$token;CLOUDSYNC_USN_ACCESS='off'} $false 'server'
  $birth=$srvProc.StartTime.ToUniversalTime().ToFileTimeUtc(); WaitListener $srvProc $srvPort $cliExe
  [void](Invoke-RestMethod "$srvUrl/v1/snapshot" -Headers @{Authorization="Bearer $token"} -TimeoutSec 3 -MaximumRedirection 0)
  $phase='proxy-start';Pin $node $nodeHash
- $prxProc=StartOwned $node @($proxyJs) @{};WaitListener $prxProc $prxPort $node;[void](ProxyControl '__stats')
+ $prxProc=StartOwned $node @($proxyJs) @{} $false 'proxy'
  $proxyBirth=$prxProc.StartTime.ToUniversalTime().ToFileTimeUtc()
+ WaitOwnedImage $prxProc $node;WaitListener $prxProc $prxPort $node;[void](ProxyControl '__stats')
  $phase='gui-start';AssertNoProfile;Pin $guiExe '4A6ED9DCE926D20192E80E3D2324CC9D23E6496D19CEB492A0D6F8751C60C726'
  if(!(DefaultInputDesktop)-or[NativePositiveFixture]::Identity($parent)-cne$parentId-or[NativePositiveFixture]::Identity($root)-cne$rootId-or(ExactWinrt 'Absent')-cne'WINRT_EXACT_ROOT_ABSENT_80070490'){throw 'Root or input qualification changed'}
  $proc=StartOwned $guiExe @('--profile',$profile) @{CLOUDSYNC_UI_LANGUAGE='en-US';CLOUDSYNC_UI_TEST_TRACE=$trace;CLOUDSYNC_USN_ACCESS='off'} $true
  $DesktopPid=$proc.Id;$DesktopStartedUtc=$proc.StartTime.ToUniversalTime().ToString('o')
+ WaitOwnedImage $proc $guiExe
  $clock=[Diagnostics.Stopwatch]::StartNew();do{if($proc.HasExited){throw 'HOLD early GUI exit'};$w=OwnedWindow;if($w){$DesktopHwnd=$w.Current.NativeWindowHandle;$handle=[IntPtr]$DesktopHwnd;break};Start-Sleep -Milliseconds 200}while($clock.Elapsed.TotalSeconds-lt40)
  if(!$DesktopHwnd){throw 'HOLD no exact owned visible HWND'}
  Save 'owned-gui.json' @{pid=$DesktopPid;birth=$DesktopStartedUtc;hwnd=$DesktopHwnd;ordinaryInstalled=$true}
@@ -383,13 +457,20 @@ finally{
  # On ambiguous UI/child state preserve this fresh machine's private fixture.
  if(!$proc-or$proc.HasExited){
   if($srvProc-and!$srvProc.HasExited){try{
-   if($srvProc.Path-cne$cliExe-or$srvProc.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$birth-or[NativePositiveFixture]::Identity($srvState)-cne$serverStateId){throw 'Server identity'}
+   if(!(TestOwnedImage $srvProc $cliExe)-or$srvProc.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$birth-or[NativePositiveFixture]::Identity($srvState)-cne$serverStateId){throw 'Server identity'}
    $marker=Join-Path $srvState 'cloud-media.stop.request';$tmp=Join-Path $srvState ('cloud-media.stop-publish-'+[guid]::NewGuid().ToString('N')+'.tmp')
    if(Test-Path -LiteralPath $marker){throw 'Marker collision'};$f=[IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);try{$f.WriteByte(49);$f.Flush($true)}finally{$f.Dispose()};[IO.File]::Move($tmp,$marker,$false)
    if(!$srvProc.WaitForExit(30000)-or$srvProc.ExitCode-ne0-or(Test-Path -LiteralPath $marker)){throw 'Server natural stop'};$serverExit=$srvProc.ExitCode
   }catch{$stopErrors+='server cooperative terminal unknown'}}
   if((!$srvProc-or$srvProc.HasExited)-and$prxProc-and!$prxProc.HasExited){try{if($prxProc.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$proxyBirth){throw 'Proxy birth'};[void](ProxyControl '__stop' 'POST');if(!$prxProc.WaitForExit(30000)-or$prxProc.ExitCode-ne0){throw 'Proxy natural exit'};$proxyExit=$prxProc.ExitCode}catch{$stopErrors+='proxy cooperative terminal unknown'}}
  }else{$stopErrors+='GUI terminal unknown; preserve own endpoints'}
+ foreach($record in $processRecords.Values){
+  try{
+   FinishCapture $record.process
+   if(!$record.process.HasExited-and$record.label){Save "$($record.label)-identity-hold.json" @{pid=$record.process.Id;birth=[string]$record.birth;lastIdentity=$record.last;imageObserved=$record.observed;noForce=$true}}
+  }catch{$stopErrors+='owned process receipt unavailable'}
+ }
+ if(!@($processRecords.Values|Where-Object{!$_.process.HasExited}).Count){$nodePin.Dispose();$cliPin.Dispose();$guiPin.Dispose()}
  if($finished-and$guiExit-eq0-and$serverExit-eq0-and$proxyExit-eq0-and!$stopErrors.Count){$status='PASS_N2_SAME_ARMED_FAILURE_MANUAL_RETRY_DURABLE_SUCCESS_DETACH'}
  Save 'terminal.json' @{scope='normal delivered263f installed Native OnDemand actual wizard';status=$status;phase=$phase;firstNatural=($null-ne$first-and$first.HasExited-and$first.ExitCode-eq0);secondNatural=($null-ne$second-and$second.HasExited-and$second.ExitCode-eq0);guiExit=$guiExit;serverExit=$serverExit;proxyExit=$proxyExit;stopErrors=$stopErrors;profile=$profile;fixture=$fixture;noForce=$true}
  if(Test-Path -LiteralPath $trace -PathType Leaf){$lines=@(Get-Content -LiteralPath $trace|Where-Object {$_-match'^DESKTOP (STARTUP GATE|SYNC AGENT START) V1 |^f1-metrics\(sync-(ok|error)\):'});$lines|Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'fixed-trace.log')}
