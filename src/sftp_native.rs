@@ -6,7 +6,7 @@ use bytes::BytesMut;
 use openssh_sftp_client::{Sftp,SftpOptions};
 use std::{future::Future,io::{Read,Write,ErrorKind},net::TcpStream,num::NonZeroU64,path::{Path,PathBuf},
 sync::{Arc,OnceLock,atomic::{AtomicBool,Ordering}},time::Duration};
-use tokio::{io::{AsyncReadExt,AsyncWriteExt},sync::mpsc,task::JoinHandle};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt,AsyncSeekExt},sync::mpsc,task::JoinHandle};
 
 #[cfg(windows)]
 mod readiness{
@@ -118,6 +118,21 @@ pub(crate) fn same_sftp_canonical(actual:&Path,expected:&Path)->bool{
         _=>false,
     }
 }
+// openssh-sftp-client 0.15.12 advances its local File offset by the
+// requested length even when a legal server READ returns fewer bytes.
+// SeekFrom::Start updates only the client-side offset (no extra wire request).
+// Track accepted bytes explicitly for every verified native READ.
+struct NativeReadWindow { position:u64,end:u64 }
+impl NativeReadWindow {
+ fn new(start:u64,size:u64)->Result<Self>{Ok(Self{position:start,end:start.checked_add(size).context("native SFTP read offset overflow")?})}
+ fn request(&self)->Option<(u64,u32)>{let left=self.end-self.position;(left>0).then_some((self.position,left.min(256*1024) as u32))}
+ fn accept(&mut self,received:usize)->bool{
+    let Some((_,requested))=self.request()else{return false};
+    if received==0||received as u64>requested as u64{return false}
+    self.position+=received as u64;true
+ }
+ fn eof_offset(&self)->Option<u64>{(self.position==self.end).then_some(self.end)}
+}
 fn checked_statvfs_bytes(bsize:u64,frsize:u64,blocks:u64,bfree:u64,bavail:u64)->Option<(u64,u64)>{
     let unit=if frsize>0{frsize}else{bsize};
     if unit==0||bavail>blocks||bfree>blocks{return None}
@@ -170,8 +185,13 @@ impl NativeSftp{
  async fn matches_path(&self,p:&str,expected:&Exact)->Result<bool>{
     ensure!(expected.valid(),"invalid expected hash");let path=self.existing(p).await?;
     let mut f=self.s()?.open(&path).await?;if f.metadata().await?.len()!=Some(expected.size){f.close().await?;return Ok(false)}
-    let mut hasher=blake3::Hasher::new();let mut remaining=expected.size;
-    while remaining>0{let n=remaining.min(256*1024) as u32;let Some(b)=f.read(n,BytesMut::new()).await? else{f.close().await?;return Ok(false)};if b.is_empty()||b.len() as u64>remaining{f.close().await?;return Ok(false)}hasher.update(&b);remaining-=b.len() as u64;}
+    let mut hasher=blake3::Hasher::new();let mut window=NativeReadWindow::new(0,expected.size)?;
+    while let Some((offset,n))=window.request(){
+       f.seek(std::io::SeekFrom::Start(offset)).await?;
+       let Some(b)=f.read(n,BytesMut::new()).await? else{f.close().await?;return Ok(false)};
+       if !window.accept(b.len()){f.close().await?;return Ok(false)}hasher.update(&b);
+    }
+    f.seek(std::io::SeekFrom::Start(window.eof_offset().context("native SFTP read incomplete")?)).await?;
     let end=f.read(1,BytesMut::new()).await?.is_none();let same=f.metadata().await?.len()==Some(expected.size);f.close().await?;Ok(end&&same&&hasher.finalize().to_hex().as_str()==expected.blake3)
  }
  async fn preserve_old(&self,dest:&str,history:&str,old:&Exact)->Result<bool>{
@@ -180,7 +200,14 @@ impl NativeSftp{
     let mut options=self.s()?.options();options.write(true).create_new(true);
     let mut dst=options.open(&to).await?;let mut src=self.s()?.open(&from).await?;
     if old.size>0&&self.caps.copy_data{src.copy_to(&mut dst,NonZeroU64::new(old.size).unwrap()).await?;}
-    else if old.size>0{let mut left=old.size;while left>0{let Some(b)=src.read(left.min(256*1024) as u32,BytesMut::new()).await? else{bail!("native SFTP history source changed")};ensure!(!b.is_empty()&&b.len() as u64<=left,"native SFTP history source changed");dst.write_all(&b).await?;left-=b.len() as u64}}
+    else if old.size>0{
+       let mut window=NativeReadWindow::new(0,old.size)?;
+       while let Some((offset,n))=window.request(){
+          src.seek(std::io::SeekFrom::Start(offset)).await?;
+          let Some(b)=src.read(n,BytesMut::new()).await? else{bail!("native SFTP history source changed")};
+          ensure!(window.accept(b.len()),"native SFTP history source changed");dst.write_all(&b).await?;
+       }
+    }
     src.close().await?;
     if self.caps.fsync{dst.sync_all().await?;}
     dst.close().await?;ensure!(self.matches_path(history,old).await?,"native SFTP history verification failed");Ok(self.caps.fsync)
@@ -239,6 +266,12 @@ impl Drop for NativeSftp{
 
 #[derive(Clone,Debug,PartialEq,Eq)]pub struct RangePart{pub source:String,pub source_exact:Exact,pub offset:u64,pub range:Exact}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum StageCopy{Verified{durability_verified:bool},Unsupported,Conflict,Pending}
+// A fixed phase only: no provider path, contents, credentials or error text.
+// The stage remains PENDING/Conflict exactly as before; diagnostics are not
+// authorization to retry, overwrite, or retire a partially observed stage.
+fn stage_unconfirmed(phase:&'static str,status:StageCopy)->StageCopy{
+    eprintln!("SYNC SFTP STAGE HOLD phase={phase}");status
+}
 fn bounded_deadline(bytes:u64)->Duration{
     // Allow long real file verification; exceeding budget is an uncertain/pending
     // stage, not permission to replay or remove it.
@@ -246,18 +279,19 @@ fn bounded_deadline(bytes:u64)->Duration{
 }
 impl NativeSftp{
  async fn region_matches(&self,part:&RangePart)->Result<bool>{
-    use tokio::io::AsyncSeekExt;
     ensure!(part.range.valid()&&part.range.size>0&&part.offset.checked_add(part.range.size).is_some_and(|end|end<=part.source_exact.size),"invalid native SFTP range");
     let path=self.existing(&part.source).await?;let mut f=self.s()?.open(&path).await?;
-    f.seek(std::io::SeekFrom::Start(part.offset)).await?;
-    let mut hasher=blake3::Hasher::new();let mut remaining=part.range.size;
-    while remaining>0{let Some(b)=f.read(remaining.min(256*1024) as u32,BytesMut::new()).await? else{f.close().await?;return Ok(false)};if b.is_empty()||b.len() as u64>remaining{f.close().await?;return Ok(false)}hasher.update(&b);remaining-=b.len() as u64;}
+    let mut hasher=blake3::Hasher::new();let mut window=NativeReadWindow::new(part.offset,part.range.size)?;
+    while let Some((offset,n))=window.request(){
+       f.seek(std::io::SeekFrom::Start(offset)).await?;
+       let Some(b)=f.read(n,BytesMut::new()).await? else{f.close().await?;return Ok(false)};
+       if !window.accept(b.len()){f.close().await?;return Ok(false)}hasher.update(&b);
+    }
     f.close().await?;Ok(hasher.finalize().to_hex().as_str()==part.range.blake3)
  }
  /// Copy verified immutable-source ranges to a new stage, NEVER publish or remove original packs.
  /// A caller must separately verify the resulting manifest/identity before normal publication.
  async fn do_ranges(&self,parts:&[RangePart],dest:&str,expected:&Exact)->Result<StageCopy>{
-    use tokio::io::AsyncSeekExt;
     if !self.caps.copy_data{return Ok(StageCopy::Unsupported)}
     ensure!(!parts.is_empty()&&parts.len()<=256&&expected.valid(),"invalid native SFTP range set");
     let mut total=0u64;let mut sources=std::collections::BTreeMap::<&str,&Exact>::new();
@@ -309,11 +343,13 @@ impl NativeSftp {
     ensure!(size<=limit,"native SFTP observation limit exceeded");
     let mut f=self.s()?.open(&path).await?;
     ensure!(f.metadata().await?.len()==Some(size),"native SFTP observation changed");
-    let mut hasher=blake3::Hasher::new();let mut left=size;
-    while left>0{
-       let Some(b)=f.read(left.min(256*1024) as u32,BytesMut::new()).await? else{bail!("native SFTP observation shortened")};
-       ensure!(!b.is_empty()&&b.len() as u64<=left,"native SFTP observation changed");left-=b.len() as u64;hasher.update(&b);
+    let mut hasher=blake3::Hasher::new();let mut window=NativeReadWindow::new(0,size)?;
+    while let Some((offset,n))=window.request(){
+       f.seek(std::io::SeekFrom::Start(offset)).await?;
+       let Some(b)=f.read(n,BytesMut::new()).await? else{bail!("native SFTP observation shortened")};
+       ensure!(window.accept(b.len()),"native SFTP observation changed");hasher.update(&b);
     }
+    f.seek(std::io::SeekFrom::Start(window.eof_offset().context("native SFTP read incomplete")?)).await?;
     ensure!(f.read(1,BytesMut::new()).await?.is_none()&&f.metadata().await?.len()==Some(size),"native SFTP observation changed");
     f.close().await?;
     ensure!(self.existing(p).await?==path,"native SFTP observation path changed");
@@ -357,40 +393,80 @@ impl NativeSftp {
      let res=tokio::time::timeout(bounded_deadline(expected.size),async{
        match self.observe(p,expected.size).await{
          Ok(Some(found))=>{
-           if found!=*expected{return Ok(StageCopy::Conflict)}
+           if found!=*expected{return Ok(stage_unconfirmed("existing_identity",StageCopy::Conflict))}
            let mut hasher=blake3::Hasher::new();let mut left=expected.size;let mut buffer=vec![0u8;256*1024];
            while left>0{
                let n=input.read(&mut buffer[..left.min(256*1024) as usize])?;
-               if n==0{return Ok(StageCopy::Conflict)}left-=n as u64;hasher.update(&buffer[..n]);
+               if n==0{return Ok(stage_unconfirmed("source_short",StageCopy::Conflict))}left-=n as u64;hasher.update(&buffer[..n]);
            }
-           if input.read(&mut buffer[..1])?!=0||hasher.finalize().to_hex().as_str()!=expected.blake3{return Ok(StageCopy::Conflict)}
+           if input.read(&mut buffer[..1])?!=0||hasher.finalize().to_hex().as_str()!=expected.blake3{return Ok(stage_unconfirmed("source_identity",StageCopy::Conflict))}
            return Ok(StageCopy::Verified{durability_verified:false})
          },
          Ok(None)=>{},
-         Err(_)=>return Ok(StageCopy::Pending),
+         Err(_)=>return Ok(stage_unconfirmed("pre_observation",StageCopy::Pending)),
        }
        let path=self.checked_parent(p).await?;
        let mut opts=self.s()?.options();opts.write(true).create_new(true);
-       let mut dst=match opts.open(&path).await{Ok(f)=>f,Err(_)=>return Ok(StageCopy::Pending)};
+       let mut dst=match opts.open(&path).await{Ok(f)=>f,Err(_)=>return Ok(stage_unconfirmed("exclusive_open",StageCopy::Pending))};
        let mut buffer=vec![0u8;256*1024];let mut hasher=blake3::Hasher::new();let mut left=expected.size;
        while left>0{
           let len=left.min(buffer.len() as u64) as usize;
           let n=input.read(&mut buffer[..len])?;
-          if n==0{return Ok(StageCopy::Conflict)}
-          hasher.update(&buffer[..n]);if dst.write_all(&buffer[..n]).await.is_err(){return Ok(StageCopy::Pending)}left-=n as u64;
+          if n==0{return Ok(stage_unconfirmed("source_short",StageCopy::Conflict))}
+          hasher.update(&buffer[..n]);if dst.write_all(&buffer[..n]).await.is_err(){return Ok(stage_unconfirmed("write",StageCopy::Pending))}left-=n as u64;
        }
-       if input.read(&mut buffer[..1])?!=0||hasher.finalize().to_hex().as_str()!=expected.blake3{return Ok(StageCopy::Conflict)}
-       if self.caps.fsync&&dst.sync_all().await.is_err(){return Ok(StageCopy::Pending)}
-       if dst.close().await.is_err(){return Ok(StageCopy::Pending)}
-       Ok(if self.matches_path(p,expected).await.unwrap_or(false){StageCopy::Verified{durability_verified:self.caps.fsync}}else{StageCopy::Pending})
+       if input.read(&mut buffer[..1])?!=0||hasher.finalize().to_hex().as_str()!=expected.blake3{return Ok(stage_unconfirmed("source_identity",StageCopy::Conflict))}
+       if self.caps.fsync&&dst.sync_all().await.is_err(){return Ok(stage_unconfirmed("fsync",StageCopy::Pending))}
+       if dst.close().await.is_err(){return Ok(stage_unconfirmed("close",StageCopy::Pending))}
+       Ok(match self.matches_path(p,expected).await{
+           Ok(true)=>StageCopy::Verified{durability_verified:self.caps.fsync},
+           Ok(false)=>stage_unconfirmed("readback_identity",StageCopy::Pending),
+           Err(_)=>stage_unconfirmed("readback_observation",StageCopy::Pending),
+       })
      }).await;
-     match res{Ok(r)=>r,Err(_)=>Ok(StageCopy::Pending)}
+     match res{Ok(r)=>r,Err(_)=>Ok(stage_unconfirmed("deadline",StageCopy::Pending))}
    })
  }
 }
 #[cfg(test)]
 mod negotiation_tests{
     use super::*;
+    #[test]
+    fn native_verified_read_window_handles_legal_short_reads_and_exact_eof(){
+        let data=b"abcdefghijk";
+        let mut window=NativeReadWindow::new(0,data.len() as u64).unwrap();
+        let mut observed=Vec::new();let mut offsets=Vec::new();
+        while let Some((offset,n))=window.request(){
+            offsets.push(offset);
+            // Simulate a legal server returning only three bytes.
+            let actual=(n as usize).min(3);
+            let returned=&data[offset as usize..offset as usize+actual];
+            assert!(window.accept(returned.len()));observed.extend_from_slice(returned);
+            if observed.len()<data.len(){assert_eq!(window.eof_offset(),None);}
+        }
+        assert_eq!(offsets,[0,3,6,9]);
+        assert_eq!(observed.as_slice(),data.as_slice());
+        assert_eq!(window.eof_offset(),Some(data.len() as u64));
+        assert_eq!(blake3::hash(&observed),blake3::hash(data));
+        let mut range=NativeReadWindow::new(4,5).unwrap();
+        assert_eq!(range.request(),Some((4,5)));assert!(range.accept(2));
+        assert_eq!(range.request(),Some((6,3)));assert!(range.accept(3));
+        assert_eq!(range.eof_offset(),Some(9));
+        assert_eq!(NativeReadWindow::new(7,0).unwrap().eof_offset(),Some(7));
+    }
+    #[test]
+    fn native_verified_read_window_refuses_empty_oversized_and_overflow(){
+        assert!(NativeReadWindow::new(u64::MAX,1).is_err());
+        let mut window=NativeReadWindow::new(1,3).unwrap();
+        assert!(!window.accept(0));assert!(!window.accept(4));
+        assert_eq!(window.request(),Some((1,3)));assert_eq!(window.eof_offset(),None);
+        assert!(window.accept(3));assert_eq!(window.request(),None);
+        assert!(!window.accept(1));assert_eq!(window.eof_offset(),Some(4));
+        let mut long=NativeReadWindow::new(0,300*1024).unwrap();
+        assert_eq!(long.request(),Some((0,256*1024)));
+        assert!(!long.accept(256*1024+1));assert!(long.accept(4096));
+        assert_eq!(long.request(),Some((4096,256*1024)));
+    }
     #[test]
     fn native_sftp_negotiation_bounds_root_proof_after_ready_handshake(){
         // No SSH, sockets, filesystem or provider. The ready handshake
