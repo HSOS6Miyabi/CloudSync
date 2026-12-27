@@ -137,6 +137,19 @@ pub(crate) struct DirectWebdavPublished{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Multipart{part:usize,concurrency:usize}
+// Small writes must read the same handle that supplied the threshold size.
+// Never reopen its path or allocate/read through an unbounded EOF scan.
+async fn read_small_publish_source(mut source:impl tokio::io::AsyncRead+Unpin,expected:u64)->Result<Vec<u8>>{
+    use tokio::io::AsyncReadExt;
+    let len=usize::try_from(expected).context("small publication source size does not fit memory")?;
+    let mut data=Vec::new();
+    data.try_reserve_exact(len).context("reserve small publication source buffer")?;
+    data.resize(len,0);
+    source.read_exact(&mut data).await.context("read exact small publication source")?;
+    let mut extra=[0u8;1];
+    ensure!(source.read(&mut extra).await?==0,"small publication source exceeds expected size");
+    Ok(data)
+}
 fn s3_multipart_abort_notice(s3:bool,abort_confirmed:bool)->Option<&'static str>{
     (s3&&!abort_confirmed).then_some("S3 multipart upload failed; cleanup of temporary upload state could not be confirmed.")
 }
@@ -1163,7 +1176,8 @@ impl Store{
                     let upload=multipart.map(|v|v.for_size(size)).transpose()?;
                     let threshold=upload.map_or(8*1024*1024,|v|v.part) as u64;
                     if size<=threshold{
-                        op.write(dest,tokio::fs::read(source).await?).await?;
+                        let data=read_small_publish_source(&mut f,size).await?;
+                        op.write(dest,data).await?;
                     }else if op.info().scheme()=="webdav"{
                         ensure!(cap.rename&&dest==name,"WebDAV large-file staging requires rename support");
                         let session=webdav_empty.as_ref().context("WebDAV large-file authenticated staging scope unavailable")?;
@@ -1647,6 +1661,29 @@ impl Ftp{
 #[cfg(test)]
 mod multipart_boundary_contract {
     use super::*;
+
+    #[test]
+    fn small_publish_source_reads_exact_length_plus_one_at_most(){
+        let rt=tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async{
+            for input in [b"".as_slice(),b"abc".as_slice(),b"a".as_slice()] {
+                let mut held=input;
+                assert_eq!(read_small_publish_source(&mut held,input.len() as u64).await.unwrap(),input);
+                assert!(held.is_empty());
+            }
+            let mut short=b"ab".as_slice();
+            let error=read_small_publish_source(&mut short,3).await.unwrap_err();
+            assert_eq!(error.to_string(),"read exact small publication source");
+            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(),std::io::ErrorKind::UnexpectedEof);
+            assert!(short.is_empty());
+            for expected in [0,3] {
+                let mut grown=b"abcdef".as_slice();
+                let error=read_small_publish_source(&mut grown,expected).await.unwrap_err();
+                assert_eq!(error.to_string(),"small publication source exceeds expected size");
+                assert_eq!(grown,&b"abcdef"[(expected as usize+1)..]);
+            }
+        });
+    }
 
     #[test]
     fn configured_part_and_concurrency_exact_resource_boundaries() {
