@@ -926,11 +926,10 @@ fn decode_wps_metadata(value: Value, requested_id: i64) -> Result<(WpsFile, bool
 /// Closed, non-secret type evidence for diagnostics only. It must never
 /// reinterpret an unrecognized or contradictory value as a folder.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum FolderMetadataType { File, Shortcut, ShareFile, ShareFolder, OtherNonempty, Missing, AliasConflict }
+pub enum FolderMetadataType { File, Shortcut, OtherNonempty, Missing, AliasConflict }
 impl FolderMetadataType {
     pub const fn key(self)->&'static str {match self{
-        Self::File=>"file",Self::Shortcut=>"shortcut",Self::ShareFile=>"sharefile",
-        Self::ShareFolder=>"sharefolder",Self::OtherNonempty=>"other-nonempty",
+        Self::File=>"file",Self::Shortcut=>"shortcut",Self::OtherNonempty=>"other-nonempty",
         Self::Missing=>"missing",Self::AliasConflict=>"alias-conflict",
     }}
 }
@@ -940,14 +939,16 @@ impl std::fmt::Display for FolderMetadataType {
 fn rejected_folder_type(value:&str)->FolderMetadataType {
     if value.eq_ignore_ascii_case("file"){FolderMetadataType::File}
     else if value.eq_ignore_ascii_case("shortcut"){FolderMetadataType::Shortcut}
-    else if value.eq_ignore_ascii_case("sharefile"){FolderMetadataType::ShareFile}
+
     else{FolderMetadataType::OtherNonempty}
 }
 fn needs_parent_folder_confirmation(ftype:&str)->Option<FolderMetadataType> {
     if ftype.is_empty() {
         Some(FolderMetadataType::Missing)
     } else if ftype.eq_ignore_ascii_case("sharefolder") {
-        Some(FolderMetadataType::ShareFolder)
+        // The wire distinction is private. Keep the existing public enum
+        // and its diagnostic key stable for exhaustive downstream matches.
+        Some(FolderMetadataType::OtherNonempty)
     } else {
         None
     }
@@ -991,7 +992,9 @@ fn folder_from_metadata(file: WpsFile, group_id: i64, file_id: i64, listed: Opti
             && listed.parentid==file.parentid
             && !listed.deleted
             && listed.is_folder()
-            && (file.fname.is_empty() || listed.fname == file.fname))
+            // Preserve the old missing-type listing contract. A sharefolder
+            // alias specifically requires corroborating the reported name.
+            && (!file.ftype.eq_ignore_ascii_case("sharefolder") || file.fname.is_empty() || listed.fname == file.fname))
         {
             return Err(anyhow::Error::new(FolderResolutionError::TypeUnconfirmed).context(category));
         }
@@ -5046,7 +5049,7 @@ mod tests {
         for (kind,category) in [
             ("file",FolderMetadataType::File),
             ("shortcut",FolderMetadataType::Shortcut),
-            ("sharefile",FolderMetadataType::ShareFile),
+            ("sharefile",FolderMetadataType::OtherNonempty),
             ("synthetic-private-type",FolderMetadataType::OtherNonempty),
         ] {
             let (file,_)=decode_wps_metadata(json!({"id":42,"groupid":7,"parentid":9,"ftype":kind}),42).unwrap();
@@ -5065,14 +5068,19 @@ mod tests {
         let (sharefolder,_)=decode_wps_metadata(json!({"id":42,"groupid":7,"parentid":9,"fname":"Shared","ftype":"sharefolder"}),42).unwrap();
         let unconfirmed=folder_from_metadata(sharefolder.clone(),7,42,None).unwrap_err();
         assert_eq!(unconfirmed.downcast_ref::<FolderResolutionError>(),Some(&FolderResolutionError::TypeUnconfirmed));
-        assert_eq!(unconfirmed.downcast_ref::<FolderMetadataType>(),Some(&FolderMetadataType::ShareFolder));
+        assert_eq!(unconfirmed.downcast_ref::<FolderMetadataType>(),Some(&FolderMetadataType::OtherNonempty));
         let contradicted=folder_from_metadata(sharefolder.clone(),7,42,Some(WpsFile{ftype:"file".into(),..listed.clone()})).unwrap_err();
         assert_eq!(contradicted.downcast_ref::<FolderResolutionError>(),Some(&FolderResolutionError::TypeUnconfirmed));
-        assert_eq!(contradicted.downcast_ref::<FolderMetadataType>(),Some(&FolderMetadataType::ShareFolder));
+        assert_eq!(contradicted.downcast_ref::<FolderMetadataType>(),Some(&FolderMetadataType::OtherNonempty));
         let renamed=folder_from_metadata(sharefolder.clone(),7,42,Some(WpsFile{fname:"Different".into(),..listed.clone()})).unwrap_err();
         assert_eq!(renamed.downcast_ref::<FolderResolutionError>(),Some(&FolderResolutionError::TypeUnconfirmed));
         let verified=folder_from_metadata(sharefolder,7,42,Some(listed)).unwrap();
         assert_eq!((verified.group_id,verified.root_folder_id,verified.name.as_str()),(7,42,"Shared"));
+        // Legacy missing-type metadata may carry a stale display name. The
+        // explicitly selected parent listing remains the authority by ID.
+        let (missing_named,_)=decode_wps_metadata(json!({"id":42,"groupid":7,"parentid":9,"fname":"Old Name"}),42).unwrap();
+        let current=WpsFile{id:42,groupid:7,parentid:9,fname:"Current Name".into(),ftype:"folder".into(),..Default::default()};
+        assert_eq!(folder_from_metadata(missing_named,7,42,Some(current)).unwrap().name,"Current Name");
         let (folder,_)=decode_wps_metadata(json!({"id":42,"groupid":7,"ftype":"folder"}),42).unwrap();
         assert!(folder_from_metadata(folder,7,42,None).is_ok());
     }
