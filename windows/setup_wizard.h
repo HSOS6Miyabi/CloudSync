@@ -1498,10 +1498,25 @@ private:
         }
     }
     void add_review_row(StackPanel const& target,std::wstring const& label,std::wstring const& value,bool translate=true,Brush accent=nullptr){
-        auto row=Grid();row.ColumnSpacing(12);row.Padding({0,4,0,4});col_def(row,GridUnitType::Pixel,150);col_def(row,GridUnitType::Star);
-        auto left=text(hstring(label),13,true);left.Opacity(.86);target.Children().Append(left);
+        auto row=Grid();row.Padding({0,4,0,4});row.RowSpacing(2);
+        // Start with the existing stacked reading order. On a wide summary,
+        // put the same label/value peers into the intended two-column row.
+        col_def(row,GridUnitType::Star);col_def(row,GridUnitType::Pixel,0);
+        row_def(row,GridUnitType::Auto);row_def(row,GridUnitType::Auto);
+        auto left=text(hstring(label),13,true);left.Opacity(.86);row.Children().Append(left);
         auto right=translate?text(hstring(value),13):raw_text(hstring(value),13);
-        right.TextWrapping(TextWrapping::Wrap);right.IsTextSelectionEnabled(true);Grid::SetColumn(right,1);if(accent)right.Foreground(accent);target.Children().Append(right);
+        right.TextWrapping(TextWrapping::Wrap);right.IsTextSelectionEnabled(true);Grid::SetRow(right,1);if(accent)right.Foreground(accent);row.Children().Append(right);
+        row.SizeChanged([](auto const& sender,SizeChangedEventArgs const& args){
+            auto layout=sender.template try_as<Grid>();if(!layout||layout.Children().Size()!=2)return;
+            auto right=layout.Children().GetAt(1).template try_as<TextBlock>();if(!right)return;
+            bool stacked=wizard_footer_layout::stack_review_row(args.NewSize().Width);
+            if(Grid::GetRow(right)==(stacked?1:0))return;
+            layout.ColumnDefinitions().GetAt(0).Width({stacked?1.0:150.0,stacked?GridUnitType::Star:GridUnitType::Pixel});
+            layout.ColumnDefinitions().GetAt(1).Width({stacked?0.0:1.0,stacked?GridUnitType::Pixel:GridUnitType::Star});
+            layout.ColumnSpacing(stacked?0:12);layout.RowSpacing(stacked?2:0);
+            Grid::SetColumn(right,stacked?0:1);Grid::SetRow(right,stacked?1:0);
+        });
+        target.Children().Append(row);
         review_text_+=label+L": "+value+L"\n";
     }
     void render_review(){

@@ -9784,6 +9784,26 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         for(int i=0;i<VisualTreeHelper::GetChildrenCount(node);++i)count+=self(self,VisualTreeHelper::GetChild(node,i),id);
                         return count;
                     };
+                    auto findSummaryRow=[](auto&& self,DependencyObject const& node)->Grid{
+                        if(!node)return nullptr;
+                        if(auto grid=node.try_as<Grid>();grid&&grid.Children().Size()==2){
+                            auto label=grid.Children().GetAt(0).try_as<TextBlock>();auto value=grid.Children().GetAt(1).try_as<TextBlock>();
+                            if(label&&value&&std::wstring(label.Text())==ui::tr(L"Local folder"))return grid;
+                        }
+                        for(int i=0;i<VisualTreeHelper::GetChildrenCount(node);++i)if(auto found=self(self,VisualTreeHelper::GetChild(node,i)))return found;
+                        return nullptr;
+                    };
+                    auto verifySummaryRow=[&](Grid const& row,bool stacked){
+                        if(!row||wizard_footer_layout::stack_review_row(row.ActualWidth())!=stacked||row.Children().Size()!=2)
+                            throw std::runtime_error("wizard summary row width/layout is unavailable");
+                        auto label=row.Children().GetAt(0).as<TextBlock>();auto value=row.Children().GetAt(1).as<TextBlock>();
+                        auto l=label.TransformToVisual(row).TransformPoint({0,0});auto v=value.TransformToVisual(row).TransformPoint({0,0});
+                        if(!value.IsTextSelectionEnabled()||value.TextWrapping()!=TextWrapping::Wrap||label.ActualWidth()<=0||value.ActualWidth()<=0||
+                            l.X<0||v.X<0||v.X+value.ActualWidth()>row.ActualWidth()+1||
+                            (stacked?(std::abs(l.X-v.X)>1||v.X+value.ActualWidth()+1<row.ActualWidth()||v.Y+1<l.Y+label.ActualHeight()||Grid::GetRow(value)!=1):
+                                (v.X+1<l.X+label.ActualWidth()||std::abs(l.Y-v.Y)>1||Grid::GetColumn(value)!=1)))
+                            throw std::runtime_error("wizard summary label/value overlap or lose readable width");
+                    };
                     auto verifyNotice=[&]{
                         fixture.UpdateLayout();auto error=layoutWizard->error_block();auto cancel=layoutWizard->cancel_button();
                         auto body=findById(findById,fixture,L"WizardBodyScroll").try_as<ScrollViewer>();
@@ -9799,14 +9819,32 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                             throw std::runtime_error("wizard fixed error is not outside the review scroll above a visible Cancel");
                     };
                     co_await winrt::resume_after(std::chrono::milliseconds(90));co_await ui;
+                    fixture.Width(620);fixture.UpdateLayout();co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
+                    auto reviewPair=findSummaryRow(findSummaryRow,fixture);verifySummaryRow(reviewPair,false);
+                    auto reviewValue=reviewPair.Children().GetAt(1).as<TextBlock>();auto reviewMirror=layoutWizard->review_block();auto mirrorText=reviewMirror.Text();
+                    if(std::wstring(mirrorText).find(initial.token)!=std::wstring::npos)throw std::runtime_error("wizard review mirror exposes token");
+                    fixture.MaxWidth(420);fixture.Width(420);fixture.UpdateLayout();co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
+                    verifySummaryRow(reviewPair,true);
+                    if(findSummaryRow(findSummaryRow,fixture)!=reviewPair||reviewPair.Children().GetAt(1).as<TextBlock>()!=reviewValue||layoutWizard->review_block()!=reviewMirror||reviewMirror.Text()!=mirrorText)
+                        throw std::runtime_error("wizard review resize recreated summary peers or changed the masked mirror");
+                    fixture.MaxWidth(620);fixture.Width(620);fixture.UpdateLayout();co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
+                    verifySummaryRow(reviewPair,false);
                     layoutWizard->first_sync_retry();verifyNotice();
                     auto previous=layoutWizard->error_block();layoutWizard->first_sync_retry();
                     if(layoutWizard->error_block()!=previous)throw std::runtime_error("identical first sync retry notice recreated the peer");
                     layoutWizard->mark_connected();fixture.UpdateLayout();
                     if(countId(countId,fixture,L"WizardError")!=0||layoutWizard->step()!=setup_ui::Step::Result)
                         throw std::runtime_error("wizard fixed error did not clear on completion");
+                    co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
+                    auto resultPair=findSummaryRow(findSummaryRow,fixture);verifySummaryRow(resultPair,false);
+                    auto resultValue=resultPair.Children().GetAt(1).as<TextBlock>();auto resultMirror=layoutWizard->review_block();auto resultText=resultMirror.Text();
+                    fixture.MaxWidth(420);fixture.Width(420);fixture.UpdateLayout();co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
+                    verifySummaryRow(resultPair,true);
+                    if(findSummaryRow(findSummaryRow,fixture)!=resultPair||resultPair.Children().GetAt(1).as<TextBlock>()!=resultValue||layoutWizard->review_block()!=resultMirror||resultMirror.Text()!=resultText)
+                        throw std::runtime_error("wizard result resize recreated summary peers or changed the mirror");
                     // Protective holds intentionally forbid completion. Reopen the
                     // local fixture for that separate presentation-only assertion.
+                    fixture.ClearValue(FrameworkElement::WidthProperty());
                     layoutWizard->abandon();fixture.MaxWidth(880);fixture.MaxHeight(720);
                     layoutWizard->open(initial);
                     for(int i=0;i<5;++i)layoutWizard->next();

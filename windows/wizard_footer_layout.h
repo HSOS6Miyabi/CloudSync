@@ -1,6 +1,11 @@
 #pragma once
 #include <cmath>
 namespace wizard_footer_layout {
+// Below this width the review value must retain the full reading width.
+// Invalid/unmeasured widths use the same conservative stacked presentation.
+inline bool stack_review_row(double available) noexcept {
+    return !std::isfinite(available)||available<360;
+}
 struct arrangement {
     bool separate_rows=false,left_vertical=false,right_vertical=false;
     constexpr bool operator==(arrangement const&) const=default;
