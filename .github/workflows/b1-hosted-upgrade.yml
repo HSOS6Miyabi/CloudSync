@@ -20,14 +20,14 @@ permissions:
 
 jobs:
   fresh-installed-cli:
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/fresh-installed-basic-8534-reuse-fbfa-r1' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.architecture == 'x64' && inputs.confirm_disposable_install
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/fresh-installed-basic-8534-peer-index-6da-r1' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.architecture == 'x64' && inputs.confirm_disposable_install
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Reuse prior successful exact artifact by run ID and archive digest
         shell: pwsh
@@ -36,7 +36,7 @@ jobs:
         run: |
           #requires -Version 7.4
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_ACTIONS -cne 'true' -or (git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git rev-parse HEAD^).Trim() -cne 'fbfa188a916d004880d20405b1659de44ad3e866') { throw 'Hosted exact source only' }
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_ACTIONS -cne 'true' -or (git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or (git rev-parse HEAD^).Trim() -cne '6da4affe06f25da9902f20e2630b63f85698e941' -or (git rev-parse HEAD~2).Trim() -cne 'fbfa188a916d004880d20405b1659de44ad3e866') { throw 'Hosted exact source only' }
           $delta = @(git diff --name-only fbfa188a916d004880d20405b1659de44ad3e866 HEAD)
           if ($delta.Count -ne 2 -or @($delta | Where-Object { $_ -cnotin @('.github/workflows/b1-hosted-upgrade.yml','tests/windows-machine-installed-cf-lifecycle.ps1') }).Count -or @(git status --porcelain --untracked-files=all).Count) { throw 'Unexpected fixture correction scope' }
           $repo = 'HSOS6Miyabi/CloudSync'

@@ -58,16 +58,22 @@ public static class CsInstalledCfFixtureNative {
    try{var p=Process.GetProcessById((int)pi.dwProcessId);var h=p.Handle;return p;}
    finally{CloseHandle(pi.hThread);CloseHandle(pi.hProcess);}
  }
- public static Meta Read(string path,bool leaf){
+ public static Meta Read(string path,bool leaf){return ReadCore(path,leaf,!leaf);}
+  public static Meta ReadOrdinaryDirectory(string path){
+    var m=ReadCore(path,false,false);
+    if((m.Attributes&0x10u)==0||(m.Attributes&0x441400u)!=0||m.Tag!=0||m.CfState!=0||String.IsNullOrEmpty(m.PhysicalId))throw new InvalidOperationException("Ordinary peer-index directory metadata rejected");
+    return m;
+  }
+  static Meta ReadCore(string path,bool leaf,bool queryRoot){
    using(var h=CreateFileW(path,0x80,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)){
       Need(!h.IsInvalid);
       byte[] a=new byte[8],id=new byte[24];Need(GetFileInformationByHandleEx(h,9,a,8));Need(GetFileInformationByHandleEx(h,18,id,24));
       var m=new Meta{Attributes=BitConverter.ToUInt32(a,0),Tag=BitConverter.ToUInt32(a,4),PhysicalId=Convert.ToHexString(id)};
       m.CfState=CfGetPlaceholderStateFromAttributeTag(m.Attributes,m.Tag);
-      if(!leaf){
+      if(queryRoot){
         byte[] root=new byte[8192];uint used;int hr=CfGetSyncRootInfoByPath(path,1,root,(uint)root.Length,out used);
         m.RootQueryStatus=hr;m.RootRegistered=hr==0;m.RootDefinitelyAbsent=(uint)hr==0x80070176u||(uint)hr==0x80070186u;
-        if(!m.RootRegistered&&!m.RootDefinitelyAbsent)throw new InvalidOperationException("CF root status unknown");
+        if(!m.RootRegistered&&!m.RootDefinitelyAbsent)throw new InvalidOperationException("CF root status unknown phase=actual-sync-root-query HRESULT=0x"+unchecked((uint)hr).ToString("X8"));
       }
       if(leaf && m.CfState!=0xffffffff && (m.CfState&1)!=0){
         byte[] b=new byte[8192];uint n;int hr=CfGetPlaceholderInfo(h,1,b,(uint)b.Length,out n);
@@ -144,11 +150,19 @@ public static class CsInstalledCfFixtureNative {
         }finally{$p.Dispose()}
     }
     function Quote-Own([string]$s){if($s.Contains('"') -or $s.Contains([char]0) -or $s.EndsWith('\')){throw 'Unsafe fixture argument'};return '"'+$s+'"'}
+    function Read-OwnPeerState([string]$Phase){
+        try {
+            [void](Assert-Ordinary $peerState $true)
+            return [CsInstalledCfFixtureNative]::ReadOrdinaryDirectory($peerState)
+        } catch {
+            throw "Ordinary peer-index metadata failed at $Phase`: $($_.Exception.Message)"
+        }
+    }
     function Start-OwnServer([int]$Port,[string]$Phase){
         if((Get-FileHash -LiteralPath $agent).Hash -cne $agentHash){throw 'Installed agent changed'}
         $serverArgs=@($agent,'server','--root',$remote,'--state',$peerState,'--listen',"127.0.0.1:$Port",'--interval','1')
         $stateId=$null
-        if($FreshBasic){$serverArgs+=@('--shared-workspace');[void](Assert-Ordinary $peerState $true);$m=[CsInstalledCfFixtureNative]::Read($peerState,$false);if(!$m.RootDefinitelyAbsent -or !$m.PhysicalId){throw 'Owned state not ordinary'};$stateId=$m.PhysicalId}
+        if($FreshBasic){$serverArgs+=@('--shared-workspace');$m=Read-OwnPeerState 'before-server-start';$stateId=$m.PhysicalId}
         $envs=FixtureEnvironment
         $block=([string]::Join([char]0,@($envs.Keys|Sort-Object|ForEach-Object {"$_=$($envs[$_])"})))+[char]0+[char]0
         $p=[CsInstalledCfFixtureNative]::StartPrivateConsole($agent,(($serverArgs|ForEach-Object {Quote-Own $_}) -join ' '),$block,$fixture)
@@ -185,9 +199,8 @@ public static class CsInstalledCfFixtureNative {
             if($proc.HasExited -or $proc.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$s.Birth -or $proc.Path-ine$agent -or (Get-FileHash -LiteralPath $agent).Hash-cne$agentHash -or (Get-FileHash -LiteralPath $s.Receipt).Hash-cne$s.ReceiptSHA){throw 'Owned cooperative server identity differs'}
             $proofData=Get-Content -LiteralPath $s.Receipt -Raw|ConvertFrom-Json
             if($proofData.state-cne'OWN_FIXTURE_SERVER_COOPERATIVE_STOP' -or $proofData.pid-ne$proc.Id -or [long]$proofData.birth-ne$s.Birth -or $proofData.stateDirectory-cne$peerState -or $proofData.stateId-cne$s.StateId -or $proofData.fixture-cne$fixture -or $proofData.agentSha256-cne$agentHash){throw 'Owned cooperative receipt differs'}
-            [void](Assert-Ordinary $peerState $true)
-            $meta=[CsInstalledCfFixtureNative]::Read($peerState,$false)
-            if(!$meta.RootDefinitelyAbsent -or $meta.PhysicalId-cne$s.StateId){throw 'Owned cooperative state identity differs'}
+            $meta=Read-OwnPeerState 'before-cooperative-stop'
+            if($meta.PhysicalId-cne$s.StateId){throw 'Owned cooperative state identity differs'}
             $marker=Join-Path $peerState 'cloud-media.stop.request'
             $f=[IO.File]::Open($marker,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
             try{$f.WriteByte(49);$f.Flush($true)}finally{$f.Dispose()}
@@ -195,10 +208,10 @@ public static class CsInstalledCfFixtureNative {
                 [void](Write-OwnJson ("stop-"+$proc.Id+'.json') ([ordered]@{server=$proc.Id;state='OWN_COOPERATIVE_STOP_HOLD';naturalExit=$null;noForce=$true}))
                 throw 'Owned cooperative stop deadline; preserve'
             }
-            $after=[CsInstalledCfFixtureNative]::Read($peerState,$false)
+            $after=Read-OwnPeerState 'after-cooperative-stop'
             $consumed=!(Test-Path -LiteralPath $marker)
             [void](Write-OwnJson ("stop-"+$proc.Id+'.json') ([ordered]@{server=$proc.Id;state='OWN_COOPERATIVE_STOP_TERMINAL';naturalExit=$proc.ExitCode;markerConsumed=$consumed;stateIdUnchanged=($after.PhysicalId-ceq$s.StateId);noForce=$true}))
-            if($proc.ExitCode-ne0 -or !$consumed -or !$after.RootDefinitelyAbsent -or $after.PhysicalId-cne$s.StateId){throw 'Natural cooperative server stop unproved'}
+            if($proc.ExitCode-ne0 -or !$consumed -or $after.PhysicalId-cne$s.StateId){throw 'Natural cooperative server stop unproved'}
             return
         }
         $psi=[Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'));$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
