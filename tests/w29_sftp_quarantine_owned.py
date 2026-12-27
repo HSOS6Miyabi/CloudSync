@@ -137,6 +137,8 @@ def run_case(mode):
                 except subprocess.TimeoutExpired:
                     server.kill();server.wait()
                     receipt["server_natural"]=False
+            if metrics.is_file():
+                receipt["final_metrics_sha256"]=sha(metrics)
             (scope/"receipt.json").write_text(json.dumps(receipt,indent=2),encoding="utf-8")
     assert receipt["status"]=="PASS" and receipt["server_natural"]
     return dict(mode=mode,receipt_sha256=sha(scope/"receipt.json"),passed=True)

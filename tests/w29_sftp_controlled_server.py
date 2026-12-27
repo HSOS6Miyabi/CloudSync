@@ -344,8 +344,8 @@ class ControlledSFTPServer(SFTPServer):
             return super().rename(oldpath, newpath)
         old = self._decode_norm(oldpath)
         new = self._decode_norm(newpath)
-        quarantine = bool(re.fullmatch(r'/direct/files/.cloudsync-upload-[0-9a-f]{32}-quarantine', new))
-        probe = bool(re.fullmatch(r'/direct/.cloudsync-direct/rename-probe-[0-9a-f]{32}/(?:occupied|moved)', new))
+        quarantine = bool(re.fullmatch(r'/direct/files/[.]cloudsync-upload-[0-9a-f]{32}-quarantine', new))
+        probe = bool(re.fullmatch(r'/direct/[.]cloudsync-direct/rename-probe-[0-9a-f]{32}/(?:occupied|moved)', new))
         if not quarantine and not probe:
             return super().rename(oldpath, newpath)
         injected = False
