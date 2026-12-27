@@ -475,6 +475,17 @@ impl Index{
         set(&self.db,"pending",&json(&TaggedRestorePending{
             restore_pending_v1:RestorePendingV1{request:q.clone(),pending:p.clone()}})?)
     }
+    // The only new archive-creation route is an immediately prepared, exact
+    // tagged server restore. Existing pending recovery still uses w.apply().
+    pub(crate) fn prepare_and_apply_restore(&self,p:&Pending,q:&RestoreQuery,w:&Workspace)->Result<()>{
+        self.prepare_restore(p,q)?;
+        #[cfg(windows)]
+        if p.apply.old.kind=="file"&&p.apply.new.kind=="file"&&!p.apply.old.same(&p.apply.new){
+            ensure!(Self::restore_binding_at_finish(&self.db,p,Some(q))?.is_some(),"fresh restore journal not bound");
+            return w.apply_fresh_server_restore(&p.apply);
+        }
+        w.apply(&p.apply)
+    }
     fn pending_record(db:&Connection)->Result<Option<PendingRecord>>{
         let record=meta(db,"pending")?.map(|v|->Result<PendingRecord>{
             let record:PendingRecord=serde_json::from_str(&v)

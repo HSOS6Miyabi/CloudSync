@@ -821,7 +821,7 @@ impl Server{
         copy_restore_stage_file(&self.w,&target,&mut source,&version.entry,true)?;drop(reservation);
         verify_file(&target,&version.entry)?;sync_dir(&self.w.work)?;
         let p=Pending{apply:Apply{path:name.clone(),old,new:version.entry,stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(m)};
-        db.prepare_restore(&p,&q)?;self.w.apply(&p.apply)?;
+        db.prepare_and_apply_restore(&p,&q,&self.w)?;
         let e=db.finish_restore(&p,self.w.inspect(&name,None,true)?,&self.w,&q)?;
         let _=fs::remove_file(target);self.notice.send_replace(db.seq()?);Ok(e.wire())
     }
@@ -2205,6 +2205,60 @@ fn ordinary_server_fresh_private_history_preserves_owned_old_and_collision()->Re
     Ok(())
 }
 
+#[cfg(all(test,windows))]
+#[test]
+fn ordinary_server_fresh_restore_private_history_owner_and_receipt()->Result<()>{
+    use crate::managed_local_security as security;
+    use std::io::Read;
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("files");let state=t.path().join("state");fs::create_dir(&root)?;
+    let prior=b"owned restore source bytes";let current=b"owned pre-restore visible bytes";
+    security::fixture_create_owned_server_import(&t,prior)?;
+    let live=root.join("item.bin");let neighbor=root.join("neighbor.bin");fs::write(&neighbor,b"owned neighbor")?;
+    let server=Server::open(&root,&state,"owned-fresh-restore-history-fixture".into())?;
+    let (initial,epoch)={let db=server.db.lock().unwrap();(db.entry("item.bin")?,db.epoch()?)};
+    let data=manifest(&current[..])?;
+    let m=Mutation{id:digest(b"owned restore seed replacement"),path:"item.bin".into(),epoch:epoch.clone(),basis:initial.revision,entry:data.entry()};
+    let u=Upload{mutation:m.clone(),manifest:data};
+    let missing=server.prepare_upload(u.clone())?;
+    for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&current[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
+    server.commit_mutation(m)?;
+    let (head,seq,original)={
+        let db=server.db.lock().unwrap();let versions=crate::storage::list(&db,Some("item.bin"),None,16)?;
+        ensure!(versions.len()==1&&versions[0].entry.hash==digest(prior),"restore fixture original archive unavailable");
+        (db.entry("item.bin")?,db.seq()?,versions.into_iter().next().context("missing original archive")?)
+    };
+    let original_path=server.w.work.join(format!("retired-{}",original.id));
+    let original_id=security::identity(&original_path,false)?;
+    let original_acl=security::acl_fingerprint(&original_path)?;
+    let current_id=security::identity(&live,false)?;
+    ensure!(fs::read(&live)?==current&&fs::read(&original_path)?==prior,"restore fixture bytes differ");
+    let q=RestoreQuery{id:original.id.clone(),operation:digest(b"owned fresh restore operation"),epoch,basis:head.revision,path:Some("item.bin".into())};
+    let target=server.restore_target(&q)?;
+    let restored=server.restore_version(q.clone(),target.clone())?;
+    let restored_id=security::identity(&live,false)?;
+    ensure!(restored.hash==digest(prior)&&fs::read(&live)?==prior&&restored_id!=original_id&&restored_id!=current_id,"fresh restored content or identity differs");
+    let archive={
+        let db=server.db.lock().unwrap();let versions=crate::storage::list(&db,Some("item.bin"),None,16)?;
+        ensure!(db.seq()?==seq+1&&db.pending()?.is_none()&&db.restore_receipt(&q)?==Some((target.clone(),restored.clone()))&&versions.len()==2,"fresh restore receipt differs");
+        let previous=versions.into_iter().find(|v|v.id!=original.id&&v.entry.hash==digest(current)).context("missing new private history")?;
+        server.w.work.join(format!("retired-{}",previous.id))
+    };
+    let mut archived=security::private_archive_locked(&archive)?;
+    let archive_id=security::locked_id(&archived)?;
+    let archive_acl=security::acl_fingerprint_handle(&archived)?;
+    let mut bytes=Vec::new();archived.read_to_end(&mut bytes)?;
+    ensure!(security::fixture_server_owner_matches_user(&archived)==Some(true)&&archive_id!=current_id&&archive_id!=original_id&&archive_id!=restored_id&&bytes.as_slice()==current,"new restore history owner, identity, or bytes differ");
+    drop(archived);
+    let replay=server.restore_version(q.clone(),server.restore_target(&q)?)?;
+    ensure!(replay==restored&&security::identity(&live,false)?==restored_id&&security::identity(&archive,false)?==archive_id&&security::acl_fingerprint(&archive)?==archive_acl&&security::identity(&original_path,false)?==original_id&&security::acl_fingerprint(&original_path)?==original_acl&&fs::read(&original_path)?==prior&&fs::read(&neighbor)?==b"owned neighbor","restore replay changed owned history or neighboring content");
+    {
+        let db=server.db.lock().unwrap();
+        ensure!(db.seq()?==seq+1&&db.pending()?.is_none()&&crate::storage::list(&db,Some("item.bin"),None,16)?.len()==2,"restore replay changed journal/history");
+    }
+    drop(server);t.disable_cleanup(false);Ok(())
+}
 #[cfg(all(test,windows))]
 #[test]
 fn ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage()->Result<()>{

@@ -868,6 +868,13 @@ impl Workspace {
         ensure!(valid_hash(mutation_id)&&a.stage.is_empty()&&a.old.kind=="file"&&a.new.kind.is_empty()&&a.new.valid()&&crate::storage::independent_history_id(&a.backup).is_some(),"fresh server tombstone history scope changed");
         self.apply_inner(a,true)
     }
+    // Called only after a new server restore has durably prepared its exact
+    // tagged request and Pending. Never used by generic recovery or import.
+    #[cfg(windows)]
+    pub(crate) fn apply_fresh_server_restore(&self,a:&Apply)->Result<()>{
+        ensure!(fresh_server_restore_history_scope_matches(a),"fresh server restore history scope changed");
+        self.apply_inner(a,true)
+    }
     fn apply_inner(&self,a:&Apply,server_private_history:bool)->Result<()>{
         #[cfg(not(windows))] let _=server_private_history;
         let p=self.path(&a.path)?;
@@ -914,6 +921,32 @@ impl Workspace {
         else if a.new.exists(){bail!("unsupported entry");}
         sync_dir(p.parent().unwrap())?;Ok(())
     }
+}
+#[cfg(any(windows,test))]
+fn fresh_server_restore_history_scope_matches(a:&Apply)->bool{
+    valid_path(&a.path)&&a.old.kind=="file"&&a.new.kind=="file"&&
+        a.old.valid()&&a.new.valid()&&!a.old.same(&a.new)&&!a.old.file_key.is_empty()&&
+        a.stage.strip_prefix("restore-").is_some_and(|id|id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()))&&
+        crate::storage::independent_history_id(&a.backup).is_some()
+}
+#[cfg(test)]
+#[test]
+fn fresh_server_restore_history_scope_is_exact(){
+    let mut old=manifest(&b"owned old"[..]).unwrap().entry();old.file_key="synthetic original identity".into();
+    let new=manifest(&b"owned restored"[..]).unwrap().entry();
+    let base=Apply{path:"file.bin".into(),old,new,stage:format!("restore-{}","a".repeat(32)),backup:format!("retired-{}","b".repeat(32))};
+    assert!(fresh_server_restore_history_scope_matches(&base));
+    for stage in ["restore-invalid".into(),format!("restore-{}","A".repeat(32)),format!("publish-{}","a".repeat(64)),format!("nested/restore-{}","a".repeat(32))]{
+        let mut a=base.clone();a.stage=stage;assert!(!fresh_server_restore_history_scope_matches(&a));
+    }
+    for backup in ["retired-invalid".into(),format!("retired-{}","B".repeat(32)),format!("nested/retired-{}","b".repeat(32))]{
+        let mut a=base.clone();a.backup=backup;assert!(!fresh_server_restore_history_scope_matches(&a));
+    }
+    let mut a=base.clone();a.old.file_key.clear();assert!(!fresh_server_restore_history_scope_matches(&a));
+    let mut a=base.clone();a.old=Entry::default();assert!(!fresh_server_restore_history_scope_matches(&a));
+    let mut a=base.clone();a.new=Entry::directory();assert!(!fresh_server_restore_history_scope_matches(&a));
+    let mut a=base.clone();a.new=a.old.clone();assert!(!fresh_server_restore_history_scope_matches(&a));
+    let mut a=base.clone();a.path="../file.bin".into();assert!(!fresh_server_restore_history_scope_matches(&a));
 }
 pub fn new_id()->String{uuid::Uuid::new_v4().simple().to_string()}
 pub fn prefix(name:&str)->u8{blake3::hash(name.as_bytes()).as_bytes()[0]}
