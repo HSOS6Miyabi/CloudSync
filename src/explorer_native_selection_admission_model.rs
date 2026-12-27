@@ -114,6 +114,42 @@ fn hydration(configured:bool,persisted:Option<PolicyEpoch>,before:Option<PolicyE
     if grant!=Some(expected){return Hydration::Hold}
     Hydration::RequiresCurrentNativeReadAuthority
 }
+// This adapter is available only to the Windows queue fixture. Its synthetic
+// catalog observations and epoch are not a real scope-owner/CF authorization.
+#[cfg(windows)]
+pub(crate) fn fixture_directory_feedback(
+    root:(u64,u64), observed:(u64,u64), path:&str, selection:&crate::allow_roots::Selection,
+    committed:&crate::model::Entry, local:&crate::model::Entry,
+    generation:u64, admitted_generation:u64,
+    parents:&[(&str,(u64,u64),(u64,u64),Option<&crate::model::Entry>,Option<&crate::model::Entry>)],
+)->bool{
+    let physical=|v:(u64,u64)|Physical{volume:v.0,file:v.1};
+    let epoch=PolicyEpoch{root:physical(root),registration:[1;16],owner:[2;32],
+        policy_revision:1,scope_epoch:1,digest:[3;32]};
+    let identity=|e:&crate::model::Entry| {
+        if e.kind=="dir"&&e.valid()&&!e.object_id.is_empty()&&e.revision>0{
+            Some(*blake3::hash(&serde_json::to_vec(&e.wire()).ok()?).as_bytes())
+        }else{None}
+    };
+    let Some(current_scope)=selection.classify(path,false).ok() else{return false};
+    let object=identity(committed).unwrap_or([0;32]);
+    let committed_ok=identity(committed).is_some()&&committed.file_key.is_empty()
+        &&local.wire()==*committed&&local.file_key==format!("{:x}:{:x}",observed.0,observed.1);
+    let item=Item{path,physical:physical(observed),committed_physical:physical(observed),
+        committed_epoch:epoch,observed_epoch:epoch,current_scope,manual_excluded:false,directory:true,
+        committed:committed_ok,object,revision:committed.revision,size:committed.size,
+        catalog_generation:generation,committed_catalog_generation:admitted_generation};
+    let ancestors=parents.iter().map(|&(name,actual,admitted,typed,prior_typed)|{
+        let current_scope=selection.classify(name,false).ok()?;
+        let typed=typed.and_then(identity);
+        Some(Ancestor{path:name,physical:physical(actual),admitted_physical:physical(admitted),
+            admitted_epoch:epoch,observed_epoch:epoch,current_scope,actual_directory:true,
+            admission_complete:true,manual_excluded:false,catalog_generation:generation,
+            typed_directory:typed,admitted_catalog_generation:admitted_generation,admitted_typed_directory:prior_typed.and_then(identity)})
+    }).collect::<Option<Vec<_>>>();
+    ancestors.is_some_and(|a|feedback(true,Some(epoch),Some(epoch),item,&a)==Feedback::IncludedRequiresCurrentV2Owner)
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
