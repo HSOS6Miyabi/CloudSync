@@ -92,10 +92,36 @@ fn root_path(root:&str)->Result<String>{
     ensure!(ok,"invalid native SFTP root");
     Ok(r.to_string())
 }
+fn normalize_sftp_canonical_str(raw:&str)->Option<String>{
+    if raw.is_empty()||raw.contains('\\')||raw.chars().any(char::is_control){return None}
+    if raw=="/"{return Some("/".into())}
+    let maybe_drive=raw.strip_prefix('/').unwrap_or(raw);
+    let bytes=maybe_drive.as_bytes();
+    if bytes.len()>=2&&bytes[0].is_ascii_alphabetic()&&bytes[1]==b':'{
+        let drive=(bytes[0].to_ascii_uppercase()) as char;
+        let rest=&maybe_drive[2..];
+        if rest.is_empty()||rest=="/"{return Some(format!("/{drive}:"))}
+        let sub=rest.strip_prefix('/')?.trim_end_matches('/');
+        if sub.is_empty(){return Some(format!("/{drive}:"))}
+        if !relative(sub){return None}
+        return Some(format!("/{drive}:/{sub}"));
+    }
+    let tail=raw.strip_prefix('/')?.trim_end_matches('/');
+    if tail.is_empty(){return Some("/".into())}
+    if !relative(tail){return None}
+    Some(format!("/{tail}"))
+}
 pub(crate) fn same_sftp_canonical(actual:&Path,expected:&Path)->bool{
-    if actual==expected{return true}
-    let (Some(a),Some(e))=(actual.to_str(),expected.to_str()) else{return false};
-    a.strip_prefix('/')==Some(e)||e.strip_prefix('/')==Some(a)
+    let (Some(a),Some(e))=(actual.to_str(),expected.to_str()) else{return actual==expected};
+    match (normalize_sftp_canonical_str(a),normalize_sftp_canonical_str(e)){
+        (Some(na),Some(ne))=>na==ne,
+        _=>false,
+    }
+}
+fn checked_statvfs_bytes(bsize:u64,frsize:u64,blocks:u64,bfree:u64,bavail:u64)->Option<(u64,u64)>{
+    let unit=if frsize>0{frsize}else{bsize};
+    if unit==0||bavail>blocks||bfree>blocks{return None}
+    blocks.checked_mul(unit).zip(bavail.checked_mul(unit))
 }
 impl NativeSftp{
  /// Takes a *dedicated* verified authenticated session, not the ordinary Store's legacy SFTP session.
@@ -184,7 +210,23 @@ impl NativeSftp{
  }
  pub fn capacity_root(&self)->Result<Option<(u64,u64)>>{
    if !self.caps.statvfs{return Ok(None)}
-   wait(&self.rt,async{let r=tokio::time::timeout(Duration::from_secs(10),self.s()?.fs().statvfs(Path::new(&self.root))).await;match r{Ok(Ok(v)) if v.frsize>0&&v.bavail<=v.blocks=>Ok(v.blocks.checked_mul(v.frsize).zip(v.bavail.checked_mul(v.frsize))),_=>Ok(None)}})
+   wait(&self.rt,async{
+     let r=tokio::time::timeout(Duration::from_secs(10),async{
+       let mut fs=self.s()?.fs();
+       let root=Path::new(&self.root);
+       if !fs.symlink_metadata(root).await?.file_type().is_some_and(|t|t.is_dir())
+          ||!same_sftp_canonical(&fs.canonicalize(root).await?,&self.canonical_root){
+          return Ok::<Option<(u64,u64)>,anyhow::Error>(None);
+       }
+       let v=fs.statvfs(root).await?;
+       if !fs.symlink_metadata(root).await?.file_type().is_some_and(|t|t.is_dir())
+          ||!same_sftp_canonical(&fs.canonicalize(root).await?,&self.canonical_root){
+          return Ok(None);
+       }
+       Ok(checked_statvfs_bytes(v.bsize,v.frsize,v.blocks,v.bfree,v.bavail))
+     }).await;
+     match r{Ok(Ok(cap))=>Ok(cap),_=>Ok(None)}
+   })
  }
 }
 impl Drop for NativeSftp{
@@ -363,5 +405,24 @@ mod negotiation_tests{
         })).unwrap_err();
         assert!(entered.load(Ordering::SeqCst));
         assert!(error.to_string().contains("native SFTP negotiation timeout"));
+    }
+    #[test]
+    fn canonical_comparison_handles_windows_drives_and_preserves_posix_case(){
+        assert!(same_sftp_canonical(Path::new("/D:"),Path::new("D:/")));
+        assert!(same_sftp_canonical(Path::new("/d:/Users/example/课题"),Path::new("D:/Users/example/课题/")));
+        assert!(!same_sftp_canonical(Path::new("/D:/Users/Example"),Path::new("/D:/Users/example")));
+        assert!(same_sftp_canonical(Path::new("/volume1/share/课题"),Path::new("/volume1/share/课题/")));
+        assert!(!same_sftp_canonical(Path::new("/volume1/Share"),Path::new("/volume1/share")));
+        assert!(!same_sftp_canonical(Path::new("/volume1/share"),Path::new("volume1/share")));
+        assert!(!same_sftp_canonical(Path::new("/volume1/../etc"),Path::new("/etc")));
+    }
+    #[test]
+    fn statvfs_geometry_checks_bounds_and_overflow(){
+        assert_eq!(checked_statvfs_bytes(4096,4096,1000,600,500),Some((4_096_000,2_048_000)));
+        assert_eq!(checked_statvfs_bytes(4096,0,1000,500,500),Some((4_096_000,2_048_000)));
+        assert_eq!(checked_statvfs_bytes(0,0,1000,500,500),None);
+        assert_eq!(checked_statvfs_bytes(4096,4096,100,50,101),None);
+        assert_eq!(checked_statvfs_bytes(4096,4096,100,101,50),None);
+        assert_eq!(checked_statvfs_bytes(4096,4096,u64::MAX,10,10),None);
     }
 }

@@ -9,14 +9,27 @@ const HOST:&str="ssh_mapping_root";
 pub(crate) struct LexicalMapping{
  selected:Vec<String>,visible:Vec<String>,host:Vec<String>,
 }
+fn is_drive_segment(part:&str)->bool{
+ part.len()==2&&part.as_bytes()[0].is_ascii_alphabetic()&&part.as_bytes()[1]==b':'
+}
 fn segments(text:&str,absolute:bool)->Result<Vec<String>>{
- ensure!(text.starts_with('/')==absolute&&!text.contains(['\\',':'])&&!text.chars().any(char::is_control),"invalid SFTP mapping path");
+ ensure!(text.starts_with('/')==absolute&&!text.contains('\\')&&!text.chars().any(char::is_control),"invalid SFTP mapping path");
  if absolute&&text=="/"{return Ok(Vec::new())}
  let body=if absolute{text.strip_prefix('/').unwrap()}else{text};
  let body=if absolute{body.strip_suffix('/').unwrap_or(body)}else{body};
  let parts:Vec<_>=body.split('/').collect();
- ensure!(!parts.is_empty()&&parts.iter().all(|p|!p.is_empty()&&*p!="."&&*p!=".."),"invalid SFTP mapping path");
- Ok(parts.into_iter().map(str::to_owned).collect())
+ ensure!(!parts.is_empty(),"invalid SFTP mapping path");
+ let mut out=Vec::with_capacity(parts.len());
+ for (idx,part) in parts.into_iter().enumerate(){
+  ensure!(!part.is_empty()&&part!="."&&part!="..","invalid SFTP mapping path");
+  if absolute&&idx==0&&is_drive_segment(part){
+   out.push(format!("{}:",(part.as_bytes()[0].to_ascii_uppercase()) as char));
+  }else{
+   ensure!(!part.contains(':'),"invalid SFTP mapping path");
+   out.push(part.to_owned());
+  }
+ }
+ Ok(out)
 }
 impl LexicalMapping{
  pub(crate) fn from_options(backend:&str,options:&BTreeMap<String,String>,credentials:&BTreeMap<String,String>)->Result<Option<Self>>{
@@ -77,5 +90,34 @@ impl LexicalMapping{
   let m=LexicalMapping::from_options("sftp",&cfg("/docs/selected","/docs","/vol"),&empty).unwrap().unwrap();
   for p in ["../file","/absolute","a//b","a/./b","a\\b","a:b","a\0b",""]{assert!(m.lexical_relative(p).is_err());}
   for p in ["/docs/other/file","/docs/selected-other/file","/docs/selected/../other","/outside/file","docs/selected/a"]{assert!(m.lexical_absolute(p).is_err());}
+ }
+ #[test]fn sftp_mapping_supports_windows_drive_and_volume1_dual_namespaces(){
+  let empty=BTreeMap::new();
+  let win_host=LexicalMapping::from_options("sftp",&cfg("/documents/课题","/documents","/D:/sftp_chroot/documents/"),&empty).unwrap().unwrap();
+  assert_eq!(win_host.mapped_root().unwrap(),"/D:/sftp_chroot/documents/课题");
+  assert_eq!(win_host.lexical_relative("实验/数据.txt").unwrap(),"/D:/sftp_chroot/documents/课题/实验/数据.txt");
+  assert!(win_host.lexical_relative("../越界.txt").is_err());
+  assert!(win_host.lexical_absolute("/documents/其他/数据.txt").is_err());
+
+  let bare_drive=LexicalMapping::from_options("sftp",&cfg("/share/project","/share","/d:/"),&empty).unwrap().unwrap();
+  assert_eq!(bare_drive.host_root(),"/D:");
+  assert_eq!(bare_drive.mapped_root().unwrap(),"/D:/project");
+  assert_eq!(bare_drive.lexical_relative("a/b.bin").unwrap(),"/D:/project/a/b.bin");
+
+  let drive_to_drive=LexicalMapping::from_options("sftp",&cfg("/d:/sftp_alias/课题","/D:/sftp_alias","/E:/storage/share"),&empty).unwrap().unwrap();
+  assert_eq!(drive_to_drive.mapped_root().unwrap(),"/E:/storage/share/课题");
+  assert_eq!(drive_to_drive.lexical_absolute("/D:/sftp_alias/课题/报告.md").unwrap(),"/E:/storage/share/课题/报告.md");
+
+  let chroot_vol1=LexicalMapping::from_options("sftp",&cfg("/documents/课题","/","/volume1/homes/team"),&empty).unwrap().unwrap();
+  assert_eq!(chroot_vol1.visible_root(),"/");
+  assert_eq!(chroot_vol1.mapped_root().unwrap(),"/volume1/homes/team/documents/课题");
+  assert_eq!(chroot_vol1.lexical_relative("子目录/文件.txt").unwrap(),"/volume1/homes/team/documents/课题/子目录/文件.txt");
+
+  for bad_host in ["D:/no_leading_slash","/1:/numeric_drive","/CD:/two_letters","/docs/D:/mid_drive","/D:/share/ads:stream","/D:\\backslash"]{
+   assert!(LexicalMapping::from_options("sftp",&cfg("/docs","/docs",bad_host),&empty).is_err(),"expected error for {bad_host}");
+  }
+  for bad_rel in ["D:/rel","D:rel","sub/ads:stream"]{
+   assert!(win_host.lexical_relative(bad_rel).is_err(),"expected relative error for {bad_rel}");
+  }
  }
 }
