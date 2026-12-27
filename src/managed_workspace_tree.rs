@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use anyhow::{ensure,Result};
 use serde::{Deserialize,Serialize};
-use crate::local_managed_repository::{CatalogDirectoryInfo,CatalogFileInfo};
+use crate::{allow_roots::{Selection,Scope},local_managed_repository::{CatalogDirectoryInfo,CatalogFileInfo}};
 use super::{reserved_index,valid_path,ManagedSelectionContext};
 
 const MAX:usize=8192;
@@ -58,12 +58,8 @@ fn offer_side(side:&mut Option<(String,bool)>,path:String,explicit:bool)->Result
  }else{*side=Some((path,explicit));}
  Ok(())
 }
-pub(super) fn project(current:ManagedWorkspaceContext,expected:Option<&ManagedWorkspaceContext>,parent:&str,offset:usize,page_size:usize,
- local:&(Names,Names),remote_files:&[CatalogFileInfo],remote_dirs:&[CatalogDirectoryInfo])->Result<Page>{
- ensure!(current.schema==1&&expected.is_none_or(|e|e==&current),"managed workspace catalog or inventory changed");
- ensure!(offset==0||expected.is_some(),"managed workspace continuation needs exact context");
- ensure!(parent.is_empty()||eligible(parent),"invalid managed workspace parent");
- ensure!((1..=PAGE_MAX).contains(&page_size)&&offset<=MAX*2,"managed workspace page bound");
+fn inventory(local:&(Names,Names),remote_files:&[CatalogFileInfo],remote_dirs:&[CatalogDirectoryInfo])->Result<BTreeMap<String,(Kind,u8)>>{
+ ensure!(local.0.len().checked_add(local.1.len()).is_some_and(|n|n<=MAX),"managed workspace local bound");
  ensure!(remote_files.len().checked_add(remote_dirs.len()).is_some_and(|n|n<=MAX),"managed workspace remote bound");
  // Verify the explicit union before projection. A file may not be a parent
  // of any local or remote object. Cross-side case-equivalent spelling is OK,
@@ -85,6 +81,16 @@ pub(super) fn project(current:ManagedWorkspaceContext,expected:Option<&ManagedWo
      ensure!(!inventory.range(prefix.clone()..).next().is_some_and(|(k,_)|k.starts_with(&prefix)),"managed workspace file/directory collision");
    }
  }
+ Ok(inventory)
+}
+pub(super) fn project(current:ManagedWorkspaceContext,expected:Option<&ManagedWorkspaceContext>,parent:&str,offset:usize,page_size:usize,
+ local:&(Names,Names),remote_files:&[CatalogFileInfo],remote_dirs:&[CatalogDirectoryInfo])->Result<Page>{
+ ensure!(current.schema==1&&expected.is_none_or(|e|e==&current),"managed workspace catalog or inventory changed");
+ ensure!(offset==0||expected.is_some(),"managed workspace continuation needs exact context");
+ ensure!(parent.is_empty()||eligible(parent),"invalid managed workspace parent");
+ ensure!((1..=PAGE_MAX).contains(&page_size)&&offset<=MAX*2,"managed workspace page bound");
+ ensure!(remote_files.len().checked_add(remote_dirs.len()).is_some_and(|n|n<=MAX),"managed workspace remote bound");
+ let _=inventory(local,remote_files,remote_dirs)?;
  let parent_parts:Vec<_>=if parent.is_empty(){vec![]}else{parent.split('/').map(str::to_lowercase).collect()};
  let depth=parent_parts.len();
  let mut found=parent.is_empty();
@@ -130,6 +136,70 @@ pub(super) fn project(current:ManagedWorkspaceContext,expected:Option<&ManagedWo
  Ok(Page{schema:1,context:current,parent:parent.to_owned(),entries:entries.drain(offset..end).collect(),next_offset,selection_commit:false,synced_or_deleted:false})
 }
 
+/// Independent workspace-observation draft; not compatible with the
+/// catalog-only persisted draft and never consumed by the sync engine.
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkspaceSelectionDraft{
+ pub context:ManagedWorkspaceContext,
+ pub selection:Selection,
+}
+#[derive(Clone,Debug,Default,Serialize,PartialEq,Eq)]
+pub struct ManagedWorkspaceSelectionCounts{
+ pub included:usize,pub traverse_only:usize,pub excluded:usize,
+}
+impl ManagedWorkspaceSelectionCounts{
+ fn add(&mut self,scope:Scope){match scope{Scope::Include=>self.included+=1,Scope::TraverseOnly=>self.traverse_only+=1,Scope::Exclude=>self.excluded+=1}}
+}
+#[derive(Clone,Debug,Default,Serialize,PartialEq,Eq)]
+pub struct ManagedWorkspacePresenceCounts{
+ pub local:ManagedWorkspaceSelectionCounts,
+ pub remote:ManagedWorkspaceSelectionCounts,
+ pub both:ManagedWorkspaceSelectionCounts,
+}
+impl ManagedWorkspacePresenceCounts{
+ fn add(&mut self,side:u8,scope:Scope)->Result<()>{
+  match side{1=>self.local.add(scope),2=>self.remote.add(scope),3=>self.both.add(scope),_=>anyhow::bail!("managed workspace unknown presence")};Ok(())
+ }
+}
+#[derive(Clone,Debug,Serialize)]
+pub struct ManagedWorkspaceSelectionPreview{
+ pub context:ManagedWorkspaceContext,pub selection:Selection,
+ pub files:ManagedWorkspacePresenceCounts,
+ // Explicit directory objects only (not invented catalog identities).
+ pub explicit_directories:ManagedWorkspacePresenceCounts,
+ pub selection_commit:bool,pub synced_or_deleted:bool,
+}
+pub(super) fn preview(current:ManagedWorkspaceContext,draft:ManagedWorkspaceSelectionDraft,
+ local:&(Names,Names),remote_files:&[CatalogFileInfo],remote_dirs:&[CatalogDirectoryInfo])->Result<ManagedWorkspaceSelectionPreview>{
+ ensure!(current.schema==1&&current==draft.context,"managed workspace draft context changed; review again");
+ let inventory=inventory(local,remote_files,remote_dirs)?;
+ let mut count=0usize;let mut raw=0usize;let mut folded=0usize;
+ let mut rule=|path:&str|->Result<()>{
+  ensure!(eligible(path),"invalid managed workspace draft directory");
+  count+=1;let key=path.to_lowercase();
+  raw=raw.checked_add(path.len()).ok_or_else(||anyhow::anyhow!("managed workspace draft byte bound"))?;
+  folded=folded.checked_add(key.len()).ok_or_else(||anyhow::anyhow!("managed workspace draft byte bound"))?;
+  ensure!(count<=4096&&raw<=1024*1024&&folded<=1024*1024,"managed workspace draft bound");
+  if let Some((kind,_))=inventory.get(&key){ensure!(*kind==Kind::Directory,"managed workspace draft path is file");}
+  else{let prefix=format!("{key}/");ensure!(inventory.range(prefix.clone()..).next().is_some_and(|(p,_)|p.starts_with(&prefix)),"managed workspace draft directory absent");}
+  Ok(())
+ };
+ // Examine the original rule set before canonicalization or redundant-rule pruning.
+ match &draft.selection{
+  Selection::All=>{},
+  Selection::Only(roots)=>{ensure!(roots.len()<=4096,"managed workspace draft rule bound");for p in roots{rule(p)?;}},
+  Selection::Overrides{prefix,..}=>{ensure!(prefix.len()<=4096,"managed workspace draft rule bound");for(p,_)in prefix{rule(p)?;}},
+ }
+ let selection=draft.selection.checked().map_err(|e|anyhow::anyhow!("invalid managed workspace draft: {e:?}"))?;
+ let(mut files,mut dirs)=(ManagedWorkspacePresenceCounts::default(),ManagedWorkspacePresenceCounts::default());
+ for(path,(kind,side))in inventory{
+  let state=selection.classify(&path,false).map_err(|e|anyhow::anyhow!("managed workspace draft: {e:?}"))?;
+  if kind==Kind::File{ensure!(state!=Scope::TraverseOnly,"managed workspace file cannot be a traversal directory");files.add(side,state)?;}
+  else{dirs.add(side,state)?;}
+ }
+ Ok(ManagedWorkspaceSelectionPreview{context:current,selection,files,explicit_directories:dirs,selection_commit:false,synced_or_deleted:false})
+}
 #[cfg(test)]
 mod tests{
  use super::*;
@@ -164,5 +234,22 @@ mod tests{
    let mut generation=c.clone();generation.catalog.generation+=1;
    assert!(project(generation,Some(&c),"",0,10,&local,&[],&[]).is_err());
    Ok(())
+ }
+ #[test]
+ fn workspace_recursive_draft_local_only_and_snapshot_drift()->Result<()>{
+   let local=(names(&["Local/a.txt","Shared/b.txt","Local-other/c.txt"]),names(&["Local","Shared","Local-other"]));
+   let rf=vec![f("Shared/b.txt"),f("Remote/legacy/d.txt")];let rd=vec![d("Shared")];let c=ctx(&local);
+   let draft=ManagedWorkspaceSelectionDraft{context:c.clone(),selection:Selection::Only(vec!["Local".into(),"Shared".into()])};
+   let p=preview(c.clone(),draft.clone(),&local,&rf,&rd)?;
+   assert_eq!(p.files.local.included,1);assert_eq!(p.files.local.excluded,1);
+   assert_eq!(p.files.both.included,1);assert_eq!(p.files.remote.excluded,1);
+   assert_eq!(p.explicit_directories.local.included,1);assert_eq!(p.explicit_directories.both.included,1);
+   assert!(!p.selection_commit&&!p.synced_or_deleted);
+   let implicit=ManagedWorkspaceSelectionDraft{context:c.clone(),selection:Selection::Only(vec!["Remote/legacy".into()])};
+   assert_eq!(preview(c.clone(),implicit,&local,&rf,&rd)?.files.remote.included,1);
+   let wrong=ManagedWorkspaceSelectionDraft{context:c.clone(),selection:Selection::Only(vec!["Local/a.txt".into()])};
+   assert!(preview(c.clone(),wrong,&local,&rf,&rd).is_err());
+   let changed=(names(&["Local/new.txt"]),names(&["Local"]));
+   assert!(preview(ctx(&changed),draft,&changed,&rf,&rd).is_err());Ok(())
  }
 }
