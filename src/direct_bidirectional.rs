@@ -166,6 +166,32 @@ fn inspect_local_file_exact(path: &Path) -> Result<Option<LocalObserved>> {
     Ok(Some(LocalObserved { identity, file_id }))
 }
 
+// Hold the observed physical generation and its verified bytes across the
+// same-handle no-replace archive rename, rather than reopen an observed name.
+#[cfg(windows)]
+fn archive_verified_local_delete(
+    root: &Path, relative: &str, archive: &Path, observed: &LocalObserved,
+) -> Result<bool> {
+    let Some(physical) = observed.file_id.as_deref() else { return Ok(false) };
+    let Some((path, _source_parents)) =
+        crate::remote_store::direct_local_path_lease(root, relative)? else { return Ok(false) };
+    let parent = archive.parent().context("missing local archive parent")?;
+    let _archive_parent = crate::model::ordinary_directory_lease(parent)?;
+    let mut file = crate::managed_local_security::open_move_locked(&path, false)?;
+    if crate::remote_store::direct_local_file_id(&file)? != physical
+        || file.metadata()?.len() != observed.identity.size {
+        return Ok(false);
+    }
+    let actual = crate::ordinary_file::copy_checked(
+        &mut file, &mut std::io::sink(), observed.identity.size,
+    )?;
+    if actual != observed.identity || crate::remote_store::direct_local_file_id(&file)? != physical {
+        return Ok(false);
+    }
+    crate::managed_local_security::rename_locked(&file, archive)?;
+    Ok(true)
+}
+
 fn conflict_copy_sibling(path: &str, remote_digest: &str) -> Result<String> {
     let short = &remote_digest[..remote_digest.len().min(8)];
     let (dir, leaf) = match path.rsplit_once('/') {
@@ -1003,11 +1029,18 @@ impl Direct {
         Ok((true, used_sftp_copy))
     }
 
-    fn delete_local_bidirectional(&self, path: &str, expected: &Identity) -> Result<bool> {
+    fn delete_local_bidirectional(
+        &self, path: &str, expected: &Identity, observed: &LocalObserved,
+    ) -> Result<bool> {
         let op_id = self.record_journal_begin(path, "DELETE_LOCAL", Some(expected), None, None)?;
+        if &observed.identity != expected {
+            self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
+            return Ok(false);
+        }
+        #[cfg(not(windows))]
         let target_path = self.w.path(path)?;
-        let current = inspect_local_file_exact(&target_path)?;
-        if current.as_ref().map(|c| &c.identity) != Some(expected) {
+        #[cfg(not(windows))]
+        if inspect_local_file_exact(&target_path)?.as_ref().map(|c| &c.identity) != Some(expected) {
             self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
             return Ok(false);
         }
@@ -1016,8 +1049,12 @@ impl Direct {
         let archive_path = archive_dir.join(format!("deleted-{op_id}"));
         #[cfg(windows)]
         {
-            let handle = crate::managed_local_security::open_move_locked(&target_path, false)?;
-            crate::managed_local_security::rename_locked(&handle, &archive_path)?;
+            self.w.verify()?;
+            let _work_parent = crate::model::ordinary_directory_lease(&self.w.work)?;
+            if !archive_verified_local_delete(&self.w.root, path, &archive_path, observed)? {
+                self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
+                return Ok(false);
+            }
         }
         #[cfg(not(windows))]
         fs::rename(&target_path, &archive_path)?;
@@ -1341,7 +1378,7 @@ impl Direct {
                             applied += 1;
                             handled_files.insert(new_p.to_owned());
                             if opts.delete_local {
-                                if self.delete_local_bidirectional(old_p, &base.identity())? {
+                                if self.delete_local_bidirectional(old_p, &base.identity(), &local_scan.files[old_p])? {
                                     applied += 1;
                                     handled_files.insert(old_p.clone());
                                 }
@@ -1483,7 +1520,7 @@ impl Direct {
                     side: Side::Local,
                     expected,
                 } => {
-                    if self.delete_local_bidirectional(&p, &expected)? {
+                    if self.delete_local_bidirectional(&p, &expected, &local_scan.files[&p])? {
                         applied += 1;
                     } else {
                         conflict_paths.insert(p.clone());
@@ -1661,6 +1698,87 @@ mod tests {
     ) -> Result<Direct> {
         let pre = Direct::preflight_index(root, state, init)?;
         Direct::open_bidirectional(root, state, cfg, init, opts, pre)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bidirectional_local_delete_rejects_replaced_or_changed_observed_file() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let archive = tmp.path().join("archive");
+        fs::create_dir(&root)?;
+        fs::create_dir(&archive)?;
+        let file = root.join("item");
+        let prior = root.join("prior");
+        let neighboring = root.join("neighbor");
+        let retired = archive.join("retired");
+        fs::write(&file, b"oldA")?;
+        fs::write(&neighboring, b"untouched")?;
+        let observed = inspect_local_file_exact(&file)?.unwrap();
+        ensure!(observed.file_id.is_some(), "physical identity fixture unavailable");
+
+        // Even equal bytes at the same pathname do not prove the observed file.
+        fs::rename(&file, &prior)?;
+        fs::write(&file, b"oldA")?;
+        ensure!(inspect_local_file_exact(&file)?.unwrap().file_id != observed.file_id,
+            "replacement fixture did not change generation");
+        assert!(!archive_verified_local_delete(&root, "item", &retired, &observed)?);
+        assert_eq!(fs::read(&file)?, b"oldA");
+        assert_eq!(fs::read(&prior)?, b"oldA");
+        assert!(!retired.exists());
+
+        let replacement = inspect_local_file_exact(&file)?.unwrap();
+        fs::write(&file, b"newA")?;
+        assert_eq!(inspect_local_file_exact(&file)?.unwrap().file_id, replacement.file_id);
+        assert!(!archive_verified_local_delete(&root, "item", &retired, &replacement)?);
+        assert_eq!(fs::read(&file)?, b"newA");
+        assert!(!retired.exists());
+
+        let valid = inspect_local_file_exact(&file)?.unwrap();
+        fs::write(&retired, b"occupied")?;
+        assert!(archive_verified_local_delete(&root, "item", &retired, &valid).is_err());
+        assert_eq!(fs::read(&retired)?, b"occupied");
+        assert_eq!(fs::read(&file)?, b"newA");
+        let valid_archive = archive.join("qualified");
+        assert!(archive_verified_local_delete(&root, "item", &valid_archive, &valid)?);
+        assert!(!file.exists());
+        let final_archive = inspect_local_file_exact(&valid_archive)?.unwrap();
+        assert_eq!(final_archive.file_id, valid.file_id);
+        assert_eq!(final_archive.identity, valid.identity);
+        assert_eq!(fs::read(&prior)?, b"oldA");
+        assert_eq!(fs::read(&neighboring)?, b"untouched");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bidirectional_local_delete_marks_stale_generation_conflict_without_baseline_loss() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        for directory in [&root, &state, &peer] { fs::create_dir(directory)?; }
+        let item = root.join("item");
+        let previous = tmp.path().join("previous");
+        fs::write(&item, b"prior")?;
+        let cfg = local_cfg(&peer);
+        let mut d = open_bidir(&root, &state, &cfg, true, BidirectionalOptions::default())?;
+        d.sync(true)?;
+        let observed = inspect_local_file_exact(&item)?.unwrap();
+        fs::remove_file(peer.join("files/item"))?;
+        fs::rename(&item, &previous)?;
+        fs::write(&item, b"prior")?;
+        assert!(!d.delete_local_bidirectional("item", &observed.identity, &observed)?);
+        let baseline: u64 = d.db.db.query_row(
+            "SELECT COUNT(*) FROM direct_bidirectional_baseline_v1 WHERE path='item'", [], |r| r.get(0))?;
+        let journal: u64 = d.db.db.query_row(
+            "SELECT COUNT(*) FROM direct_bidirectional_journal_v1 WHERE path='item' AND action='DELETE_LOCAL' AND state='CONFLICT_HELD'", [], |r| r.get(0))?;
+        assert_eq!(baseline, 1);
+        assert_eq!(journal, 1);
+        assert_eq!(fs::read(&item)?, b"prior");
+        assert_eq!(fs::read(&previous)?, b"prior");
+        assert!(!peer.join("files/item").exists());
+        Ok(())
     }
 
     #[test]
