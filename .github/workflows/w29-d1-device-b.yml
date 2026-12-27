@@ -1,0 +1,59 @@
+name: W29 D1 Independent Device B Preview Acceptance
+
+on:
+  push:
+    branches: [wave29/d1-device-b-run]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  device-b:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-11-arm
+            arch: arm64
+            cmake: ARM64
+            target: aarch64-pc-windows-msvc
+          - os: windows-latest
+            arch: x64
+            cmake: x64
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            windows/.winapp
+            windows/build/winapp-tools
+          key: windows-app-sdk-${{ matrix.arch }}-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
+      - name: Build Shell & Thumbnail DLLs (no Resident Worker)
+        run: |
+          cmake -S windows -B windows/build -A ${{ matrix.cmake }}
+          cmake --build windows/build --config Release --parallel --target CloudSyncThumbnail CloudSyncShell CloudSyncThumbnailTest
+      - name: Build cloudsync CLI & cross_device_preview_acceptance WITHOUT resident-preview-worker
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }} -p cloudsync --features webdav-http3 --bin cloudsync
+          cargo test --locked --release --target ${{ matrix.target }} -p cloudsync --features webdav-http3 --test cross_device_preview_acceptance --no-run
+      - name: Execute Device B 6-format cold/warm/HTTP-206/revocation/zero-hydration/Explorer acceptance
+        shell: pwsh
+        run: ./tests/run-w29-d1-device-b.ps1 -Architecture ${{ matrix.arch }} -Target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: w29-d1-device-b-${{ matrix.arch }}
+          path: ${{ runner.temp }}/w29-d1-device-b-${{ matrix.arch }}/**
+          retention-days: 3
+          if-no-files-found: error
