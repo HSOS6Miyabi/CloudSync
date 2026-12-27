@@ -16,6 +16,9 @@ impl Direct {
         use std::collections::{BTreeMap, BTreeSet};
         let mut todo = vec!["files".to_owned()];
         let mut paths = BTreeMap::new();
+        // Traversal-only remote directories may be needed as structural local
+        // parents. They are never additions/baseline/transfer targets.
+        let mut traversal_only = BTreeSet::new();
         let mut names = BTreeSet::new();
         while let Some(dir) = todo.pop() {
             for (child, is_dir) in self.store.direct_list_children(&dir)? {
@@ -41,6 +44,8 @@ impl Direct {
                 );
                 if !rules.excludes(p) {
                     paths.insert(p.to_owned(), is_dir);
+                } else if is_dir && rules.scope(p) == crate::allow_roots::Scope::TraverseOnly {
+                    traversal_only.insert(p.to_owned());
                 }
                 if is_dir {
                     todo.push(child);
@@ -61,24 +66,69 @@ impl Direct {
         }
         drop(query);
         for (p, is_dir) in paths {
-            self.receive_addition(&p, is_dir)?;
+            self.receive_addition(&p, is_dir, rules, &traversal_only)?;
         }
         Ok(())
     }
 
-    fn receive_addition(&self, p: &str, is_dir: bool) -> Result<()> {
+    fn receive_addition(
+        &self, p: &str, is_dir: bool, rules: &Rules,
+        traversal_only: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
         use crate::managed_local_security as security;
         use std::io::{Seek, SeekFrom};
+        ensure!(model::valid_path(p) && !rules.excludes(p), "unselected Direct addition");
+        // Qualify the selected target before creating any missing structure.
+        // The actual selected entry remains separately checked by its normal
+        // content/type and commit gates below.
+        let target = self.w.path(p)?;
         let mut parents = vec![
             model::ordinary_directory_lease(&self.w.root)?,
             model::ordinary_directory_lease(&self.w.work)?,
         ];
-        let mut parent = self.w.root.clone();
+        let mut prefix = String::new();
         for part in p.split('/').take(p.matches('/').count()) {
-            parent.push(part);
-            parents.push(model::ordinary_directory_lease(&parent)?);
+            if !prefix.is_empty() { prefix.push('/'); }
+            prefix.push_str(part);
+            let parent = self.w.path(&prefix)?;
+            match fs::symlink_metadata(&parent) {
+                Ok(m) => {
+                    use std::os::windows::fs::MetadataExt;
+                    ensure!(m.is_dir() && !m.file_type().is_symlink() && m.file_attributes() & 0x441400 == 0,
+                        "Direct additions structural parent occupied or nonordinary");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Selected ancestors should have been processed first by
+                    // the ordered discovery map. Only an observed traversal-
+                    // only remote directory may acquire a structural local
+                    // counterpart here; never adopt an excluded baseline.
+                    ensure!(traversal_only.contains(&prefix)
+                        && rules.scope(&prefix) == crate::allow_roots::Scope::TraverseOnly,
+                        "Direct additions missing qualified structural parent");
+                    ensure!(self.store.stat_dir_or_file(&Self::remote_path(&prefix))?
+                        .is_some_and(|s| !s.file), "Direct additions remote structural parent changed");
+                    self.w.verify()?;
+                    // Single directory creation, no replacement or implicit
+                    // acceptance of an already-exists race. If a later check
+                    // fails, retain the empty structure; never delete it.
+                    fs::create_dir(&parent)?;
+                    crate::model::sync_dir(parent.parent().context("Direct structural parent ancestry")?)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let lease = model::ordinary_directory_lease(&parent)?;
+            use std::os::windows::{io::AsRawHandle,fs::MetadataExt,ffi::OsStringExt};
+            let md = lease.metadata()?;
+            ensure!(md.is_dir() && md.file_attributes() & 0x441400 == 0,
+                "Direct additions structural parent lease nonordinary");
+            let mut name = vec![0u16;32768];
+            let n = unsafe { windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW(
+                lease.as_raw_handle() as _,name.as_mut_ptr(),name.len() as u32,0) } as usize;
+            ensure!(n > 0 && n < name.len()
+                && std::path::PathBuf::from(std::ffi::OsString::from_wide(&name[..n])) == parent
+                && parent.canonicalize()? == parent, "Direct additions structural parent name changed");
+            parents.push(lease);
         }
-        let target = self.w.path(p)?;
         let key = Self::remote_path(p);
         let old: Option<String> = self
             .db
@@ -196,6 +246,69 @@ impl Direct {
         }
         drop(held);
         drop(parents);
+        Ok(())
+    }
+}
+
+#[cfg(all(test,windows))]
+mod tests {
+    use super::*;
+    use crate::allow_roots::{LocalPolicyStore,Outcome,Proposal,Selection};
+    #[test]
+    #[ignore="requires independently qualified private NTFS TEMP; synthetic Local destination only"]
+    fn direct_additions_selected_remote_child_creates_only_structural_ancestors()->Result<()> {
+        let mut t=tempfile::Builder::new().prefix("cs-direct-selection-additions-").tempdir()?;
+        t.disable_cleanup(true);
+        let root=t.path().join("root");
+        let state=t.path().join("state");
+        let remote=t.path().join("remote");
+        fs::create_dir(&root)?;
+        let cfg=Config{backend:"local".into(),options:std::collections::BTreeMap::from([
+            ("root".into(),remote.to_str().context("fixture path")?.into())
+        ]),credentials:Default::default()};
+        let open=|initialize|Direct::open_additions(&root,&state,&cfg,initialize,
+            Direct::preflight_index(&root,&state,initialize)?);
+        let mut d=open(true)?;
+        let binding=d.selection_binding().clone();
+        let selection=LocalPolicyStore::open(state.clone(),binding.clone()).unwrap();
+        assert_eq!(selection.apply(0,&binding,Proposal::Replace(Selection::Only(vec![
+            "outer/middle/selected".into(),"blocked/selected".into()
+        ]))).unwrap(),Outcome::Committed(1));
+        let owner=fs::read(remote.join(OWNER))?;
+        fs::create_dir_all(remote.join("files/outer/middle/selected"))?;
+        fs::write(remote.join("files/outer/middle/selected/in.txt"),b"selected incoming")?;
+        fs::write(remote.join("files/outer/middle/excluded.txt"),b"remote excluded sibling")?;
+        assert!(!root.join("outer").exists());
+        d.sync(true)?;
+        assert_eq!(fs::read(root.join("outer/middle/selected/in.txt"))?,b"selected incoming");
+        assert!(!root.join("outer/middle/excluded.txt").exists());
+        let rows=|d:&Direct|->Result<Vec<String>>{
+            let mut q=d.db.db.prepare("SELECT path FROM direct_files ORDER BY path")?;
+            let rows=q.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(rows)
+        };
+        let baseline=vec!["outer/middle/selected".to_owned(),"outer/middle/selected/in.txt".to_owned()];
+        assert_eq!(rows(&d)?,baseline);
+        let absent:u64=d.db.db.query_row("SELECT COUNT(*) FROM client_entries WHERE scope=2 AND path IN('outer','outer/middle')",[],|r|r.get(0))?;
+        assert_eq!(absent,0);
+        fs::write(root.join("outer/middle/local-excluded.txt"),b"local excluded sibling")?;
+        drop(d);
+        let mut d=open(false)?;
+        d.sync(true)?;
+        assert_eq!(rows(&d)?,baseline);
+        assert!(!remote.join("files/outer/middle/local-excluded.txt").exists());
+        assert_eq!(fs::read(root.join("outer/middle/local-excluded.txt"))?,b"local excluded sibling");
+        assert_eq!(fs::read(remote.join("files/outer/middle/excluded.txt"))?,b"remote excluded sibling");
+        // A structural name occupied by an ordinary file stays untouched.
+        fs::create_dir_all(remote.join("files/blocked/selected"))?;
+        fs::write(remote.join("files/blocked/selected/in.txt"),b"blocked remote")?;
+        fs::write(root.join("blocked"),b"retain occupied local parent")?;
+        assert!(d.sync(true).is_err());
+        assert_eq!(fs::read(root.join("blocked"))?,b"retain occupied local parent");
+        assert_eq!(fs::read(remote.join("files/blocked/selected/in.txt"))?,b"blocked remote");
+        assert_eq!(rows(&d)?,baseline);
+        assert_eq!(fs::read(remote.join(OWNER))?,owner);
+        println!("DIRECT_ADDITIONS_SELECTED_STRUCTURAL_ANCESTORS_PASS");
         Ok(())
     }
 }
