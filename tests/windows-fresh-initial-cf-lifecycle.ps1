@@ -59,6 +59,10 @@ public static class CsInstalledCfFixtureNative {
  [DllImport("cldapi.dll",CharSet=CharSet.Unicode)] static extern int CfGetSyncRootInfoByPath(string path,int cls,[Out]byte[] b,uint size,out uint returned);
  [DllImport("cldapi.dll")] static extern int CfGetPlaceholderInfo(SafeFileHandle h,int cls,[Out]byte[] b,uint size,out uint returned);
  [DllImport("cldapi.dll")] static extern int CfGetSyncRootInfoByHandle(SafeFileHandle h,int cls,[Out]byte[] b,uint size,out uint returned);
+ // Match the installed CLI's cs_expose_placeholders() in this disposable
+ // observer process only. The return is the previous mode; negative fails.
+ [DllImport("ntdll.dll",ExactSpelling=true)] static extern sbyte RtlSetProcessPlaceholderCompatibilityMode(sbyte mode);
+ public static int EnableExpose(){int previous=RtlSetProcessPlaceholderCompatibilityMode(2);if(previous<0)throw new InvalidOperationException("Placeholder exposure mode failed");return previous;}
  // The prefix follows CF_SYNC_ROOT_STANDARD_INFO from the x64 Windows SDK.
  [StructLayout(LayoutKind.Sequential)] struct RootPrefix { public long RootId; public uint Hydration,Population,InSync,Hardlink,ProviderStatus; [MarshalAs(UnmanagedType.ByValArray,SizeConst=512)] public byte[] ProviderName; [MarshalAs(UnmanagedType.ByValArray,SizeConst=512)] public byte[] ProviderVersion; public uint IdentityLength; public byte IdentityFirst; }
  public class RootObservation { public int Hr=int.MinValue;public uint Returned;public long RootFileId;public bool NativeContext,NativeProviderName,MatchesPhysicalRoot; }
@@ -135,13 +139,16 @@ public static class CsInstalledCfFixtureNative {
    try{var p=Process.GetProcessById((int)pi.dwProcessId);var h=p.Handle;return p;}
    finally{CloseHandle(pi.hThread);CloseHandle(pi.hProcess);}
  }
- public static string ReadFullyResidentHash(string path,string expectedPhysical,long expectedLength){
+ public static string ReadFullyResidentHash(string path,string expectedPhysical,long expectedLength,long expectedRoot){
    // Check the exact CF physical item and actual resident data before a
    // read. Hold the opened data file without share-delete/write; no remote
    // cold-file read, no product policy changes, no synthetic data result.
-   var before=ReadCore(path,true,false);
-   if(before.PhysicalId!=expectedPhysical||before.CfState==0xffffffff||(before.CfState&1)==0||before.OnDiskBytes<expectedLength)
-     throw new InvalidOperationException("Fully resident CF identity not proved");
+   var before=Observe(path,expectedRoot);
+   if(before.PhysicalId!=expectedPhysical||before.OpenWin32Error!=0||before.AttributeWin32Error!=0||before.IdWin32Error!=0||before.StandardWin32Error!=0||
+      before.PlaceholderHr!=0||!before.PlaceholderIdMatchesPhysical||!before.PlaceholderRootMatchesExpected||!before.PlaceholderNativeIdentity||
+      !before.ByHandle.MatchesPhysicalRoot||!before.ByHandle.NativeContext||!before.ByPath.MatchesPhysicalRoot||!before.ByPath.NativeContext||
+      before.LogicalBytes!=expectedLength||before.OnDiskBytes!=expectedLength||before.ValidatedBytes!=expectedLength||before.ModifiedBytes!=0||before.InSyncState!=1)
+     throw new InvalidOperationException("Fully resident exact CF standard identity not proved");
    using(var h=CreateFileW(path,0x80000080u,1,IntPtr.Zero,3,0,IntPtr.Zero)){
      Need(!h.IsInvalid);
      byte[] id=new byte[24];Need(GetFileInformationByHandleEx(h,18,id,24));
@@ -188,9 +195,9 @@ public static class CsInstalledCfFixtureNative {
         if(!$FreshBasic){return File-Pin $localFile}
         $rootNow=[CsInstalledCfFixtureNative]::Read($local,$false)
         if(!$rootNow.RootRegistered -or $rootNow.PhysicalId-cne$rootBefore.PhysicalId){throw 'Qualified resident parent root changed'}
-        $hash=[CsInstalledCfFixtureNative]::ReadFullyResidentHash($localFile,$residentOriginal.PhysicalId,$localPin.bytes)
-        $after=[CsInstalledCfFixtureNative]::Read($localFile,$true)
-        if($after.PhysicalId-cne$residentOriginal.PhysicalId -or $after.CfState-eq0xffffffff -or ($after.CfState-band 1)-eq0 -or $after.OnDiskBytes-lt$localPin.bytes){throw 'Resident proof changed after same-handle read'}
+        $hash=[CsInstalledCfFixtureNative]::ReadFullyResidentHash($localFile,$residentOriginal.PhysicalId,$localPin.bytes,$rootIdObserved)
+        $after=[CsInstalledCfFixtureNative]::Observe($localFile,$rootIdObserved)
+        Assert-OwnedCfObservedItem $after $residentOriginal.PhysicalId $localPin.bytes $localPin.bytes 'resident after same-handle read'
         return [ordered]@{bytes=$localPin.bytes;sha256=$hash}
     }
     function Write-OwnJson([string]$name,$value){
@@ -206,11 +213,41 @@ public static class CsInstalledCfFixtureNative {
         $rootMeta=[CsInstalledCfFixtureNative]::Observe($local,0)
         $coldMeta=[CsInstalledCfFixtureNative]::Observe($leaf,$rootMeta.PhysicalLow64)
         $residentMetaObservation=[CsInstalledCfFixtureNative]::Observe($localFile,$rootMeta.PhysicalLow64)
-        [void](Write-OwnJson "$Phase-cf-metadata.json" ([ordered]@{
+        $observation=[ordered]@{
             phase=$Phase;installedAgentSha256=$agentHash;root=$rootMeta;coldItem=$coldMeta;matchedResident=$residentMetaObservation
             coldExpectedSize=$remotePin.bytes;residentExpectedSize=$localPin.bytes
             observation='CF attribute/tag/file ID/standard metadata only; no file contents read'
-        }))
+        }
+        [void](Write-OwnJson "$Phase-cf-metadata.json" $observation)
+        return $observation
+    }
+    function Assert-OwnedCfObservedRoot($Observation,[string]$ExpectedPhysical,[string]$Stage){
+        if($Observation.OpenWin32Error -or $Observation.AttributeWin32Error -or $Observation.IdWin32Error -or $Observation.StandardWin32Error -or
+           ($Observation.Attr-band 16)-eq0 -or $Observation.PhysicalId-cne$ExpectedPhysical -or !$Observation.PhysicalLow64 -or
+           $Observation.ByPath.Hr-ne0 -or $Observation.ByHandle.Hr-ne0 -or
+           !$Observation.ByPath.NativeContext -or !$Observation.ByHandle.NativeContext -or !$Observation.ByPath.NativeProviderName -or !$Observation.ByHandle.NativeProviderName -or
+           !$Observation.ByPath.MatchesPhysicalRoot -or !$Observation.ByHandle.MatchesPhysicalRoot){throw "Exact same actual CF root not proved: $Stage"}
+    }
+    function Assert-OwnedCfObservedItem($Observation,[string]$ExpectedPhysical,[long]$ExpectedSize,[long]$ExpectedResident,[string]$Stage){
+        # Tag suppression is process-dependent. Require affirmative CF
+        # standard identity, exact root association, actual size/residency
+        # and same physical item, never tag0/no-state as absence.
+        if($Observation.OpenWin32Error -or $Observation.AttributeWin32Error -or $Observation.IdWin32Error -or $Observation.StandardWin32Error -or
+           $Observation.PhysicalId-cne$ExpectedPhysical -or ($Observation.Attr-band 16)-ne0 -or
+           $Observation.ByPath.Hr-ne0 -or $Observation.ByHandle.Hr-ne0 -or !$Observation.ByPath.NativeContext -or !$Observation.ByHandle.NativeContext -or
+           !$Observation.ByPath.NativeProviderName -or !$Observation.ByHandle.NativeProviderName -or !$Observation.ByPath.MatchesPhysicalRoot -or !$Observation.ByHandle.MatchesPhysicalRoot -or
+           $Observation.PlaceholderHr-ne0 -or !$Observation.PlaceholderIdMatchesPhysical -or !$Observation.PlaceholderRootMatchesExpected -or !$Observation.PlaceholderNativeIdentity -or
+           $Observation.LogicalBytes-ne$ExpectedSize -or $Observation.OnDiskBytes-ne$ExpectedResident -or $Observation.ValidatedBytes-ne$ExpectedResident -or
+           $Observation.ModifiedBytes-ne0 -or $Observation.InSyncState-ne1){throw "Exact actual CF item size/residency/identity not proved: $Stage"}
+    }
+    function Assert-StrictObservedAbsence($Observation,[bool]$Directory,[string]$ExpectedPhysical,[string]$Stage){
+        $known=@([uint32]2147942776,[uint32]2147942790) # HRESULT 0x80070178 / 0x80070186 only
+        $unsigned={param([int]$hr) [BitConverter]::ToUInt32([BitConverter]::GetBytes($hr),0)}
+        if($Observation.OpenWin32Error -or $Observation.AttributeWin32Error -or $Observation.IdWin32Error -or $Observation.StandardWin32Error -or
+           $Observation.PhysicalId-cne$ExpectedPhysical -or [bool]($Observation.Attr-band16)-ne$Directory -or
+           $Observation.Tag-ne0 -or $Observation.CfState-ne0 -or ($Observation.Attr-band0x441400)-ne0 -or
+           (&$unsigned $Observation.ByPath.Hr)-notin$known -or (&$unsigned $Observation.ByHandle.Hr)-notin$known){throw "Strict CF absence not proved: $Stage"}
+        if(!$Directory -and (&$unsigned $Observation.PlaceholderHr)-notin$known){throw "Ordinary file CF standard absence not proved: $Stage"}
     }
     function FixtureEnvironment {
         $m=[ordered]@{}
@@ -377,9 +414,14 @@ public static class CsInstalledCfFixtureNative {
             }
         }
         $server=Start-OwnServer $port 'initial';Wait-OwnServer $server $port
-        Observe-OwnCfPhase 'before-client'
+        $beforeClientObservation=Observe-OwnCfPhase 'before-client'
         $made=Run-FixtureCli @('client','--root',$local,'--state',$index,'--server',$url,'--cloud-files','--once') 'real-installed-cloud-client'
-        Observe-OwnCfPhase 'after-client'
+        $hiddenObservation=Observe-OwnCfPhase 'after-client-before-expose'
+        if($FreshBasic){
+            $previousMode=[CsInstalledCfFixtureNative]::EnableExpose()
+            [void](Write-OwnJson 'observer-exposure-mode.json' ([ordered]@{previousProcessMode=$previousMode;requestedMode=2;result='nonnegative native return; same process mode as installed CLI'}))
+        }
+        $afterClientObservation=Observe-OwnCfPhase 'after-client'
         if($FreshBasic){
             $afterClientCensus=Run-FixtureCli @('machine-uninstall-census') 'after-client-observed-census'
             # Record independent actual census even if it reports HOLD/error.
@@ -387,13 +429,23 @@ public static class CsInstalledCfFixtureNative {
         }
         if($made.Code -ne 0){throw 'Installed client did not create fixture'}
         $rootBefore=[CsInstalledCfFixtureNative]::Read($local,$false);$leafBefore=[CsInstalledCfFixtureNative]::Read($leaf,$true)
-        if(!$rootBefore.RootRegistered -or $leafBefore.CfState -eq 0xffffffff -or ($leafBefore.CfState -band 1) -eq 0 -or $leafBefore.OnDiskBytes -ne 0){throw 'Actual registered root and zero-resident leaf not proved'}
+        if($FreshBasic){
+            $rootIdObserved=$afterClientObservation.root.PhysicalLow64
+            Assert-OwnedCfObservedRoot $hiddenObservation.root $beforeClientObservation.root.PhysicalId 'before observer expose'
+            Assert-OwnedCfObservedRoot $afterClientObservation.root $beforeClientObservation.root.PhysicalId 'after observer expose'
+            if(!$rootBefore.RootRegistered -or $rootBefore.PhysicalId-cne$afterClientObservation.root.PhysicalId -or
+               !$leafBefore.PhysicalId -or $leafBefore.PhysicalId-cne$afterClientObservation.coldItem.PhysicalId){throw 'Held path metadata differs from actual positive CF standard'}
+            Assert-OwnedCfObservedItem $hiddenObservation.coldItem $leafBefore.PhysicalId $remotePin.bytes 0 'cold before exposure'
+            Assert-OwnedCfObservedItem $afterClientObservation.coldItem $leafBefore.PhysicalId $remotePin.bytes 0 'cold after exposure'
+            Assert-OwnedCfObservedItem $hiddenObservation.matchedResident $residentOriginal.PhysicalId $localPin.bytes $localPin.bytes 'resident before exposure'
+            Assert-OwnedCfObservedItem $afterClientObservation.matchedResident $residentOriginal.PhysicalId $localPin.bytes $localPin.bytes 'resident after exposure'
+        }elseif(!$rootBefore.RootRegistered -or $leafBefore.CfState -eq 0xffffffff -or ($leafBefore.CfState -band 1) -eq 0 -or $leafBefore.OnDiskBytes -ne 0){throw 'Actual registered root and zero-resident leaf not proved'}
         # Keep a separate pre-existing resident local file and the exact
         # remote source identity. The online-only leaf itself is deliberately
         # cold here; do not read it while the one-shot provider is offline.
         if($FreshBasic){
-            $residentMeta=[CsInstalledCfFixtureNative]::Read($localFile,$true)
-            if($residentMeta.PhysicalId-cne$residentOriginal.PhysicalId -or $residentMeta.CfState-eq0xffffffff -or ($residentMeta.CfState-band 1)-eq0 -or $residentMeta.OnDiskBytes-lt$localPin.bytes){throw 'Actual same fully resident CF item not proved'}
+            $residentMeta=$afterClientObservation.matchedResident
+            Assert-OwnedCfObservedItem $residentMeta $residentOriginal.PhysicalId $localPin.bytes $localPin.bytes 'matched resident before data read'
             $remoteResidentNow=[CsInstalledCfFixtureNative]::Read($remoteResident,$true)
             if($remoteResidentNow.PhysicalId-cne$remoteResidentOriginal.PhysicalId -or $remoteResidentNow.CfState-ne0 -or ($remoteResidentNow.Attributes-band 0x441400)-ne0){throw 'Resident backend item changed'}
             Assert-SnapshotEqual $remoteResidentPin (File-Pin $remoteResident) 'read-only matched backend bytes'
@@ -429,10 +481,21 @@ public static class CsInstalledCfFixtureNative {
         Assert-CensusState $held.Out $held.Code 1 'hold' 1 1 $true
         }else{Assert-OwnOriginalBytes 'initial fixture before reconnect'}
         $server=Start-OwnServer $port 'reconnect';Wait-OwnServer $server $port
-        Observe-OwnCfPhase 'before-detach'
+        $beforeDetachObservation=Observe-OwnCfPhase 'before-detach'
+        if($FreshBasic){
+            Assert-OwnedCfObservedRoot $beforeDetachObservation.root $rootBefore.PhysicalId 'before detach'
+            Assert-OwnedCfObservedItem $beforeDetachObservation.coldItem $leafBefore.PhysicalId $remotePin.bytes 0 'cold before detach'
+            Assert-OwnedCfObservedItem $beforeDetachObservation.matchedResident $residentOriginal.PhysicalId $localPin.bytes $localPin.bytes 'resident before detach'
+        }
         $detach=Run-FixtureCli @('detach','--root',$local,'--server',$url) 'own-real-online-detach'
-        Observe-OwnCfPhase 'after-detach'
+        $afterDetachObservation=Observe-OwnCfPhase 'after-detach'
         if($detach.Code -ne 0 -or $detach.Out.Trim() -cne 'DETACH OK'){throw 'Own online detach not proved'}
+        if($FreshBasic){
+
+            Assert-StrictObservedAbsence $afterDetachObservation.root $true $rootBefore.PhysicalId 'detached root'
+            Assert-StrictObservedAbsence $afterDetachObservation.coldItem $false $leafBefore.PhysicalId 'restored cold leaf'
+            Assert-StrictObservedAbsence $afterDetachObservation.matchedResident $false $residentOriginal.PhysicalId 'restored resident'
+        }
         $rootDone=[CsInstalledCfFixtureNative]::Read($local,$false);$leafDone=[CsInstalledCfFixtureNative]::Read($leaf,$true)
         if(!$rootDone.RootDefinitelyAbsent -or $rootDone.PhysicalId -cne $rootBefore.PhysicalId -or $leafDone.PhysicalId -cne $leafBefore.PhysicalId -or $rootDone.CfState -ne 0 -or $leafDone.CfState -ne 0 -or ($rootDone.Attributes -band 0x441400) -ne 0 -or ($leafDone.Attributes -band 0x441400) -ne 0){throw 'Root/leaf still special or unknown'}
         if((File-Pin $leaf).sha256 -cne $remotePin.sha256 -or (File-Pin $leaf).bytes -ne $remotePin.bytes -or (File-Pin $remoteFile).sha256 -cne $remotePin.sha256 -or (File-Pin $localFile).sha256 -cne $localPin.sha256 -or (File-Pin $sentinel).sha256 -cne $indexPin.sha256){throw 'Actual detached/restored or sentinel bytes differ'}
