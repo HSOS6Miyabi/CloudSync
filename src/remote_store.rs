@@ -2274,11 +2274,42 @@ pub(crate) trait S3PreviewOwner {
     // The owner must validate the full manifest graph, referenced immutable
     // packs, source/policy authority and exact next transition before any PUT.
     fn authorizes_manifest_transition(&self,_op:&Operator,_scope:&S3PreviewNamespace,_next:&crate::immutable_pack::Manifest)->Result<bool>{Ok(false)}
+    // After a successful conditional PUT, a separately authenticated fresh
+    // owner must independently authorize the exact new head and full graph,
+    // including referenced immutable objects and retained reader pins. The
+    // old transition grant alone can never establish this receipt.
+    fn authorizes_manifest_receipt(&self,_op:&Operator,_previous:&S3PreviewNamespace,_current:&S3PreviewNamespace,_manifest:&crate::immutable_pack::Manifest)->Result<bool>{Ok(false)}
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub(crate) enum S3PreviewCasOutcome {
     Conflict,
     WrittenAwaitingAuthoritativeReadback,
+}
+/// Only the successful conditional-write path below can construct this token.
+/// Consuming it requires a fresh, separately observed strict readback.
+pub(crate) struct S3PreviewPendingHead {
+    previous: S3PreviewNamespace,
+    next: crate::immutable_pack::Manifest,
+    sealed_len: u64,
+    sealed_digest: String,
+}
+pub(crate) enum S3PreviewPendingOutcome {
+    Conflict,
+    Written(S3PreviewPendingHead),
+}
+/// Receipt of the exact current head, not a general writable PackStore grant.
+#[derive(Debug,Eq,PartialEq)]
+pub(crate) struct S3PreviewHeadReceipt {
+    previous: S3PreviewNamespace,
+    current: S3PreviewNamespace,
+}
+impl S3PreviewHeadReceipt {
+    pub(crate) fn current_head(&self)->&S3PreviewHead {
+        self.current.head.as_ref().expect("verified receipt always has a head")
+    }
+    pub(crate) fn previous_generation(&self)->u64 {
+        self.previous.head.as_ref().map_or(0,|h|h.generation)
+    }
 }
 pub(crate) struct S3PreviewCas<'a,A:S3PreviewOwner>{op:&'a Operator,runtime:&'a tokio::runtime::Runtime,owner:&'a A,scope:S3PreviewNamespace}
 impl<'a,A:S3PreviewOwner>S3PreviewCas<'a,A>{
@@ -2325,11 +2356,28 @@ impl<'a,A:S3PreviewOwner>S3PreviewCas<'a,A>{
     // Only the fixed head key and a sealed, authenticated next generation.
     // No fallback PUT, retry, replacement of immutable packs, or cleanup.
     pub(crate) fn cas_head(&self,expected:u64,sealed:&[u8],codec:&impl crate::immutable_pack::RecordCodec)->Result<S3PreviewCasOutcome>{
+        Ok(self.cas_head_inner(expected,sealed,codec,false)?.0)
+    }
+    /// Opt-in typed handoff. Preserve the existing raw CAS outcome API, but
+    /// validate the graph before a write when a receipt will be requested.
+    pub(crate) fn cas_head_pending(&self,expected:u64,sealed:&[u8],codec:&impl crate::immutable_pack::RecordCodec)->Result<S3PreviewPendingOutcome>{
+        let (outcome,next)=self.cas_head_inner(expected,sealed,codec,true)?;
+        match outcome{
+            S3PreviewCasOutcome::Conflict=>Ok(S3PreviewPendingOutcome::Conflict),
+            S3PreviewCasOutcome::WrittenAwaitingAuthoritativeReadback=>Ok(S3PreviewPendingOutcome::Written(S3PreviewPendingHead{
+                previous:self.scope.clone(),next,sealed_len:sealed.len() as u64,
+                sealed_digest:blake3::hash(sealed).to_hex().to_string(),
+            })),
+        }
+    }
+    fn cas_head_inner(&self,expected:u64,sealed:&[u8],codec:&impl crate::immutable_pack::RecordCodec,validate_graph:bool)
+        ->Result<(S3PreviewCasOutcome,crate::immutable_pack::Manifest)>{
         self.check()?;
         ensure!(expected==self.scope.head.as_ref().map_or(0,|v|v.generation)&&!sealed.is_empty()&&sealed.len() as u64<=S3_PREVIEW_MANIFEST_MAX&&codec.authenticated_manifest(),"wrong expected S3 preview generation");
         let next=expected.checked_add(1).context("preview generation overflow")?;
         let manifest=codec.open_manifest(sealed,next)?;
         ensure!(manifest.generation==next&&manifest.binding_id==self.scope.binding_id,"sealed preview manifest binding mismatch");
+        if validate_graph{crate::immutable_pack::validate_manifest(&manifest)?;}
         ensure!(self.owner.authorizes_manifest_transition(self.op,&self.scope,&manifest)?,"S3 preview manifest transition not authorized");
         let path=self.head_path();
         // The grant must bind the authenticated content identity. Independently
@@ -2350,9 +2398,9 @@ impl<'a,A:S3PreviewOwner>S3PreviewCas<'a,A>{
             }
         });
         match result{
-            Ok(_)=>Ok(S3PreviewCasOutcome::WrittenAwaitingAuthoritativeReadback),
-            Err(e) if e.kind()==ErrorKind::ConditionNotMatch=>Ok(S3PreviewCasOutcome::Conflict),
-            Err(e)=>Err(e.into()), // Outcome unknown: no retry or cleanup.
+            Ok(_)=>Ok((S3PreviewCasOutcome::WrittenAwaitingAuthoritativeReadback,manifest)),
+            Err(e) if e.kind()==ErrorKind::ConditionNotMatch=>Ok((S3PreviewCasOutcome::Conflict,manifest)),
+            Err(e)=>Err(e.into()), // Outcome unknown: no retry or cleanup; no pending receipt.
         }
     }
     pub(crate) fn create_pack(&self,id:&str,bytes:&[u8])->Result<()>{
