@@ -822,8 +822,16 @@ public final class Wps365Client {
             if (item.get("success") instanceof Boolean b && !b) {
                 throw new WpsApiException(200, "batchPartialFailure", "WPS " + operation + " reported per-item failure: " + Json.stringify(item));
             }
-            String status = Json.string(item, "result", "status", "state");
-            if (!status.isEmpty()) {
+            // Generic success and the matching operation-specific status may
+            // coexist. A first successful alias must not hide a later failure.
+            for (String alias : new String[]{"result", "status", "state"}) {
+                Object explicit = item.get(alias);
+                if (explicit == null) continue; // legacy optional/null status
+                if (!(explicit instanceof String status)) {
+                    throw new WpsApiException(200, "batchPartialFailure",
+                            "WPS " + operation + " reported malformed per-item " + alias);
+                }
+                if (status.isEmpty()) continue; // legacy empty status
                 String lower = status.toLowerCase(java.util.Locale.ROOT);
                 boolean okStatus = switch (lower) {
                     case "ok", "success", "succeed", "succeeded" -> true;
@@ -898,8 +906,12 @@ public final class Wps365Client {
             throw new WpsIntegrityException("WPS download returned duplicate Content-Length headers");
         }
         String raw = values.get(0);
+        String digits = raw.trim();
+        if (digits.isEmpty() || !digits.chars().allMatch(c -> c >= '0' && c <= '9')) {
+            throw new WpsIntegrityException("WPS download returned invalid Content-Length: " + raw);
+        }
         try {
-            long parsed = Long.parseLong(raw.trim());
+            long parsed = Long.parseLong(digits);
             if (parsed < 0) {
                 throw new WpsIntegrityException("WPS download returned negative Content-Length: " + raw);
             }

@@ -12,6 +12,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class WpsDownloadReliabilityTest {
     public static void main(String[] args) throws Exception {
@@ -73,7 +74,10 @@ public final class WpsDownloadReliabilityTest {
     private static void testMalformedAndDuplicateContentLengthRejected() throws Exception {
         String[] badHeaderBlocks = new String[]{
                 "Content-Length: not-a-number\r\n",
-                "Content-Length: 5\r\nContent-Length: 6\r\n"
+                "Content-Length: 5\r\nContent-Length: 6\r\n",
+                "Content-Length: 5\r\nContent-Length: 5\r\n",
+                "Content-Length: +5\r\n",
+                "Content-Length: -0\r\n"
         };
         for (String headerBlock : badHeaderBlocks) {
             try (ServerSocket ss = new ServerSocket(0, 4, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}))) {
@@ -202,11 +206,11 @@ public final class WpsDownloadReliabilityTest {
     private static void testBatchOperationSpecificStatusesAndCrossSdkDecimalIds() throws Exception {
         var server = HttpServer.create(new InetSocketAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), 0), 6);
         String base = "http://127.0.0.1:" + server.getAddress().getPort();
-        final String[] nextStatus = new String[]{"moved"};
+        final AtomicReference<String> nextFields = new AtomicReference<>("\"status\":\"moved\"");
 
         server.createContext("/api/v3/groups/100/files/batch/", e -> {
             try (e) {
-                byte[] body = ("{\"result\":\"ok\",\"fileinfo\":[{\"id\":200,\"status\":\"" + nextStatus[0] + "\"}]}").getBytes(StandardCharsets.UTF_8);
+                byte[] body = ("{\"result\":\"ok\",\"fileinfo\":[{\"id\":200," + nextFields.get() + "}]}").getBytes(StandardCharsets.UTF_8);
                 e.getResponseHeaders().add("Content-Type", "application/json");
                 e.sendResponseHeaders(200, body.length);
                 e.getResponseBody().write(body);
@@ -229,7 +233,7 @@ public final class WpsDownloadReliabilityTest {
                     .driveBase(base).accountBase(base).plusBase(base)
                     .build());
 
-            nextStatus[0] = "moved";
+            nextFields.set("\"status\":\"moved\"");
             client.move(100L, 200L, 100L, 300L);
             try {
                 client.delete(100L, 200L);
@@ -238,7 +242,7 @@ public final class WpsDownloadReliabilityTest {
                 // expected
             }
 
-            nextStatus[0] = "copied";
+            nextFields.set("\"status\":\"copied\"");
             client.copy(100L, 200L, 100L, 300L);
             try {
                 client.move(100L, 200L, 100L, 300L);
@@ -247,13 +251,32 @@ public final class WpsDownloadReliabilityTest {
                 // expected
             }
 
-            nextStatus[0] = "deleted";
+            nextFields.set("\"status\":\"deleted\"");
             client.delete(100L, 200L);
             try {
                 client.move(100L, 200L, 100L, 300L);
                 throw new AssertionError("move must reject 'deleted' status");
             } catch (WpsApiException expected) {
                 // expected
+            }
+
+            nextFields.set("\"result\":\"OK\",\"status\":\"moved\",\"state\":\"succeeded\"");
+            client.move(100L, 200L, 100L, 300L);
+            nextFields.set("\"result\":null,\"status\":\"\",\"state\":\"moved\"");
+            client.move(100L, 200L, 100L, 300L);
+            for (String aliases : new String[]{
+                    "\"result\":\"moved\",\"status\":\"failed\"",
+                    "\"result\":\"moved\",\"state\":\"deleted\"",
+                    "\"result\":\"ok\",\"status\":\"moved\",\"state\":\"copied\"",
+                    "\"result\":\"moved\",\"status\":{}"
+            }) {
+                nextFields.set(aliases);
+                try {
+                    client.move(100L, 200L, 100L, 300L);
+                    throw new AssertionError("contradictory or malformed status must fail");
+                } catch (WpsApiException expected) {
+                    // expected
+                }
             }
 
             var meta = client.getMetadata(9_007_199_254_740_991L);
