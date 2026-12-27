@@ -208,6 +208,36 @@ fn verified_source_buffer_len(expected:u64)->usize{
     // reads until EOF, so an unexpected growth cannot be silently accepted.
     expected.clamp(4096,1024*1024) as usize
 }
+// Observe the exact predecessor of an ordinary FTP/FTPS pending file
+// publication before any remote stage or rename. Standard FTP has no CAS;
+// this detects pre-existing divergence, never promises a conditional update.
+fn verify_ftp_file_predecessor(store:&Store,dest:&str,old:&Entry,p:&str)->Result<()>{
+    if old.exists(){
+        ensure!(old.kind=="file"&&old.valid(),"invalid Direct FTP file baseline: {p}");
+        let actual=store.copy_full_checked(dest,old.size,&mut std::io::sink())
+            .with_context(||format!("Direct cannot verify previous FTP file: {p}"))?;
+        ensure!(actual.size==old.size&&actual.digest==old.hash,"Direct remote content conflict: {p}");
+    }else{
+        ensure!(old.valid(),"invalid Direct FTP absent baseline: {p}");
+        ensure!(store.stat_dir_or_file(dest)?.is_none(),"Direct remote create conflict: {p}");
+    }
+    Ok(())
+}
+// An acknowledged standard FTP rename is not a verified final target.
+// Read the complete actual published ordinary file before advancing the Direct
+// baseline; a failure leaves local pending/baseline unchanged. This is not an
+// atomic compare-and-swap or a guarantee of the target after this observation.
+fn verified_ftp_published_stamp(store:&Store,dest:&str,new:&Entry,p:&str)->Result<Stat>{
+    ensure!(new.kind=="file"&&new.valid(),"invalid Direct FTP published file: {p}");
+    let before=store.stat_dir_or_file(dest)?.context("Direct FTP published file missing")?;
+    ensure!(before.file&&before.size==new.size,"Direct FTP published target extent differs: {p}");
+    let actual=store.copy_full_checked(dest,new.size,&mut std::io::sink())
+        .with_context(||format!("Direct cannot verify published FTP target: {p}"))?;
+    ensure!(actual.size==new.size&&actual.digest==new.hash,"Direct FTP published target content differs: {p}");
+    let after=store.stat_dir_or_file(dest)?.context("Direct FTP published file missing after read")?;
+    ensure!(after==before,"Direct FTP published target changed during read: {p}");
+    Ok(after)
+}
 pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,summary_cache:Option<SummaryReadCache>,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
@@ -564,6 +594,14 @@ impl Direct{
                         .with_context(||format!("Direct cannot verify previous remote file: {p}"))?;
                     ensure!(actual.digest==old.hash,"Direct remote content conflict: {p}");
                 }
+                // FTP/FTPS verified upload stages do not qualify the previous
+                // destination. Observe file replacements and first creates
+                // even when the optional pass-wide Stat scan is disabled.
+                // Existing explicit directory-to-file removal is a separate
+                // path with its existing deletion guard; do not reclassify it.
+                if matches!(&self.store,Store::Ftp(_))&&(old.kind=="file"||!old.exists()){
+                    verify_ftp_file_predecessor(&self.store,&dest,old,p)?;
+                }
                 // Keep the verified staged bytes alive before removing the old
                 // remote directory. Failed source verification must not mutate it.
                 if type_changed&&old.kind=="dir"{
@@ -599,6 +637,11 @@ impl Direct{
                 // readback. Failure returns before any baseline/pending commit.
                 let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
                 self.store.direct_s3_published_stamp(&dest,&expected)?
+            }
+            else if !old.same(e)&&matches!(&self.store,Store::Ftp(_)){
+                // Stage verification predates the server rename; independently
+                // verify the final target before the pending/baseline SQL.
+                verified_ftp_published_stamp(&self.store,&dest,e,p)?
             }
             else{self.store.stat(&dest)?.context("uploaded file missing")?};
             if let Some(gap)=gap.as_deref_mut(){gap.stat_us+=gap_lap(&mut at);}
@@ -1034,6 +1077,74 @@ mod tests{
         let changed=before.iter().zip(&after).filter(|(a,b)|a!=b).count();
         assert_eq!(changed,2);
         assert_eq!(db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0))?,"ok");
+        Ok(())
+    }
+    #[test]
+    fn ftp_pending_file_predecessor_observation_rejects_old_content_and_occupied_create()->Result<()>{
+        // The exact production helper receives a real ordinary owned Local
+        // store here, to exercise complete read/metadata/absence with no FTP
+        // service or actual publication. Transport coverage is separate.
+        let t=tempfile::tempdir()?;
+        let remote=t.path().join("remote");fs::create_dir(&remote)?;
+        fs::create_dir(remote.join("files"))?;
+        let store=Store::Local(remote.clone());
+        let target=remote.join("files/item.bin");
+        let neighbor=remote.join("files/neighbor.bin");
+        fs::write(&neighbor,b"owned neighbor")?;
+        let prior=b"owned old content";
+        let divergent=b"owned new content";
+        assert_eq!(prior.len(),divergent.len());
+        let old=Entry{kind:"file".into(),hash:blake3::hash(prior).to_hex().to_string(),size:prior.len() as u64,..Entry::default()};
+        let missing=Entry::default();
+        let check=|old:&Entry|verify_ftp_file_predecessor(&store,"files/item.bin",old,"item.bin");
+        fs::write(&target,prior)?;
+        check(&old)?;
+        assert_eq!(fs::read(&target)?,prior);
+        fs::write(&target,divergent)?;
+        let held=check(&old).expect_err("same-size pre-existing divergence must HOLD");
+        assert!(held.to_string().contains("Direct remote content conflict"));
+        assert_eq!(fs::read(&target)?,divergent);
+        let held=check(&missing).expect_err("occupied first create must HOLD");
+        assert!(held.to_string().contains("Direct remote create conflict"));
+        assert_eq!(fs::read(&target)?,divergent);
+        fs::remove_file(&target)?;
+        check(&missing)?;
+        assert!(check(&old).is_err(),"missing prior is not a confirmed old file");
+        fs::create_dir(&target)?;
+        assert!(check(&missing).is_err(),"occupied directory is not absence");
+        assert!(check(&old).is_err(),"directory is not a verified prior file");
+        assert!(target.is_dir());
+        assert_eq!(fs::read(&neighbor)?,b"owned neighbor");
+        assert_eq!(fs::read_dir(remote.join("files"))?.count(),2);
+        Ok(())
+    }
+    #[test]
+    fn ftp_published_target_readback_rejects_same_size_edits_before_ack()->Result<()>{
+        // Actual ordinary own Local observer exercises the same final-target
+        // helper without claiming a standard FTP server or running a product
+        // publication/rename. The helper must not modify any observed bytes.
+        let t=tempfile::tempdir()?;
+        let remote=t.path().join("remote");fs::create_dir(&remote)?;
+        fs::create_dir(remote.join("files"))?;
+        let store=Store::Local(remote.clone());
+        let target=remote.join("files/item.bin");let neighbor=remote.join("files/neighbor.bin");
+        let intended=b"intended publication";let divergent=b"diverted publication";
+        assert_eq!(intended.len(),divergent.len());fs::write(&neighbor,b"owned neighbor")?;
+        let new=Entry{kind:"file".into(),hash:blake3::hash(intended).to_hex().to_string(),size:intended.len() as u64,..Entry::default()};
+        let verify=||verified_ftp_published_stamp(&store,"files/item.bin",&new,"item.bin");
+        fs::write(&target,intended)?;
+        let stamp=verify()?;assert!(stamp.file&&stamp.size==new.size);
+        assert_eq!(fs::read(&target)?,intended);
+        fs::write(&target,divergent)?;
+        let held=verify().expect_err("same-size final target divergence must HOLD");
+        assert!(held.to_string().contains("Direct FTP published target content differs"));
+        assert_eq!(fs::read(&target)?,divergent);
+        fs::write(&target,b"short")?;
+        assert!(verify().is_err());assert_eq!(fs::read(&target)?,b"short");
+        fs::remove_file(&target)?;assert!(verify().is_err());
+        fs::create_dir(&target)?;assert!(verify().is_err());assert!(target.is_dir());
+        assert_eq!(fs::read(&neighbor)?,b"owned neighbor");
+        assert_eq!(fs::read_dir(remote.join("files"))?.count(),2);
         Ok(())
     }
     include!("direct_s3_publication_readback_fixture.rs");
