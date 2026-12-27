@@ -1676,7 +1676,24 @@ impl<R:Read> Read for BlockPartReader<R>{
     }
 }
 #[derive(Debug,PartialEq,Eq)]
-enum RapidUploadLookup{Miss,Hit{store:String,etag:String,key:String}}
+enum RapidUploadLookup{Unavailable,Miss,Hit{store:String,etag:String,key:String}}
+// Only the optional read-only GET can choose an ordinary upload. Treat a
+// missing route separately from a real miss: the former must not enable
+// with_rapid on create_update. Never infer availability from a transport
+// error, auth failure, ambiguous body or any mutating request.
+fn rapid_lookup_response(status:u16,bytes:&[u8])->Result<RapidUploadLookup>{
+    if matches!(status,404|405|501) && bytes.is_empty(){
+        return Ok(RapidUploadLookup::Unavailable);
+    }
+    let value:Value=serde_json::from_slice(bytes).map_err(|_|anyhow!("WPS rapid response invalid"))?;
+    if value.as_object().is_some_and(|obj|obj.len()==1) && matches!(
+        (status,value.get("result").and_then(Value::as_str)),
+        (404,Some("notFound"))|(405,Some("methodNotAllowed"))|(501,Some("notImplemented"))
+    ){
+        return Ok(RapidUploadLookup::Unavailable);
+    }
+    decode_rapid_lookup(status,&value)
+}
 fn decode_rapid_lookup(status:u16,value:&Value)->Result<RapidUploadLookup>{
     ensure!(value.is_object(),"WPS rapid response unavailable");
     if status==403&&value.get("result").and_then(Value::as_str)==Some("fileNotExists"){
@@ -4502,6 +4519,11 @@ impl WpsClient {
 
     /// A documented explicit miss may fall back to ordinary upload.
     /// Unknown transport/business/shape outcomes never start a second path.
+    #[doc(hidden)]
+    pub fn plain_block_recovery_enabled(&self)->bool{
+        !self.enable_rapid_upload && !self.seed_only_ephemeral && self.transform.is_none() && self.drive_base==DEFAULT_DRIVE
+    }
+
     fn rapid_upload_lookup(&self, size: u64, md5: &str, sha1: &str, sha256: &str) -> Result<RapidUploadLookup> {
         // Preserve the existing public failure text when the ordinary
         // rapid endpoint is not supported. The explicit fixture keeps
@@ -4525,8 +4547,7 @@ impl WpsClient {
         let size=lens.next().map(|v|v.to_str().ok().and_then(|s|s.parse::<u64>().ok()).context("WPS rapid response length invalid")).transpose()?;
         ensure!(lens.next().is_none(),"WPS rapid response length ambiguous");
         let bytes=read_seed_only_metadata_body(response,size)?;
-        let value:Value=serde_json::from_slice(&bytes).map_err(|_|anyhow!("WPS rapid response invalid"))?;
-        decode_rapid_lookup(status,&value)
+        rapid_lookup_response(status,&bytes)
     }
 
     fn commit_upload(
@@ -4603,10 +4624,12 @@ impl WpsClient {
                 existing.fver, current.fver
             );
         }
+        let mut rapid_context=None;
         if existing.is_none() {
-            let rapid=if self.seed_only_ephemeral||!self.enable_rapid_upload{RapidUploadLookup::Miss}else{
+            let rapid=if self.seed_only_ephemeral||!self.enable_rapid_upload{RapidUploadLookup::Unavailable}else{
                 self.rapid_upload_lookup(expected_size,&md5_hex,&sha1_hex,&sha256_hex)?
             };
+            if matches!(rapid,RapidUploadLookup::Miss){rapid_context=Some(md5_hex.as_str());}
             if let RapidUploadLookup::Hit{store,etag,key}=rapid{
                 // Some deployments expect the rapid-capable create_update
                 // context before accepting the direct commit. Its returned
@@ -4626,7 +4649,6 @@ impl WpsClient {
                 return self.upload_block_new(group_id,parent_id,name,direct_file.take().context("WPS block held source unavailable")?,expected_size,&sha1_hex,&sha256_hex,progress,commit_hint,block_transport_display);
             }
         }
-        let rapid_context = if existing.is_none()&&!self.seed_only_ephemeral&&self.enable_rapid_upload { Some(md5_hex.as_str()) } else { None };
         let ticket_result=self.create_upload(group_id,parent_id,name,expected_size,&sha1_hex,&sha256_hex,existing,rapid_context);
         let ticket=if self.seed_only_provider_signed_storage{ticket_result.map_err(|e|seed_only_dynamic_api_error(e,SeedOnlyStorageFault::TicketInitUnverified))?}else{ticket_result?};
         let store = if ticket.store.trim().is_empty() { "ks3".to_owned() } else { ticket.store.trim().to_owned() };
@@ -4815,7 +4837,9 @@ impl WpsClient {
         // An unverified existing session is not an automatic retry permit.
         // This private, per-scoped-content session receipt remains even on
         // success; only an explicit owner reconciliation may remove it.
-        ensure!(group_id>0&&parent_id>0&&self.drive_base==DEFAULT_DRIVE&&!self.seed_only_ephemeral,
+        // Drive roots use parent ID zero, including ordinary multipart creates.
+        require_group_parent(group_id,parent_id)?;
+        ensure!(self.drive_base==DEFAULT_DRIVE&&!self.seed_only_ephemeral,
             "WPS block owner or endpoint unavailable");
         let state=self.state_path.as_ref().and_then(|p|p.parent()).context("WPS block requires private state")?;
         let legacy=state.join("wps-block-cache.json");
@@ -6299,6 +6323,21 @@ mod tests {
         assert_eq!(*failed_events.lock().unwrap(),vec![(12,14)]);
         let p=failed.lock().unwrap();assert!(p.failed&&p.bytes==1);
         assert_eq!(hex(&p.md5.clone().finalize()),md5_hex(b"x"));
+    }
+    #[test]
+    fn rapid_lookup_unsupported_route_only_allows_unambiguous_fallback(){
+        for status in [404,405,501]{
+            assert_eq!(rapid_lookup_response(status,b"").unwrap(),RapidUploadLookup::Unavailable);
+            assert!(rapid_lookup_response(status,br#"{"result":"Forbidden"}"#).is_err());
+            assert!(rapid_lookup_response(status,br#"{"result":"notFound","key":"unexpected"}"#).is_err());
+            assert!(rapid_lookup_response(status,b"invalid").is_err());
+        }
+        for status in [200,302,401,403,408,429,500,503]{
+            assert!(rapid_lookup_response(status,b"").is_err());
+            assert!(rapid_lookup_response(status,br#"{"result":"notFound"}"#).is_err());
+        }
+        assert_eq!(rapid_lookup_response(405,br#"{"result":"methodNotAllowed"}"#).unwrap(),RapidUploadLookup::Unavailable);
+        assert_eq!(rapid_lookup_response(403,br#"{"result":"fileNotExists"}"#).unwrap(),RapidUploadLookup::Miss);
     }
     #[test]
     fn documented_rapid_lookup_only_explicit_miss_and_unambiguous_hit_are_accepted(){

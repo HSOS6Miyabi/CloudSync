@@ -1819,6 +1819,8 @@ mod windows_cloud {
         let mut copies: Vec<PathBuf> = fs::read_dir(&team).unwrap().filter_map(|entry| entry.ok().map(|e| e.path())).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("conflict (conflict copy "))).collect();
         assert_eq!(copies.len(), 1, "local placeholder edit should be preserved as one conflict copy");
         let copy = copies.pop().unwrap();
+        let status=cloudsync::cloud::shell_read_sync_flags(&copy).unwrap().unwrap_or_default();
+        assert_eq!(status & (0x80|0x04),0x80,"conflict copy must warn without stale transfer");
         assert_eq!(fs::read(&copy).unwrap(), local_edit);
         let before_commits = mock.commits().len();
         sync.sync(true).unwrap();
@@ -2662,6 +2664,35 @@ mod windows_cloud {
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
         assert_eq!(mock.content(id),png);
         assert!(mock.errors().is_empty(),"{:?}",mock.errors());
+    }
+
+    #[test]
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    fn wps_fod_internal_index_restart_upload_and_detach(){
+        if !live(){return;}
+        let mock=MockWps::start();
+        mock.add_file(0,"remote.bin",&data(17,4096));
+        mock.add_folder(0,"Settled");
+        let temp=tempfile::tempdir().unwrap();
+        let root=temp.path().join("workspace");
+        let _cleanup=Cleanup{root:root.clone()};
+        let state=root.join(cloudsync::model::WORK).join(cloudsync::model::INTERNAL_INDEX);
+        let cfg=config(&mock,true);
+        let mut sync=WpsSync::open_owned_internal_drive_fixture(&temp,&mock.fixture_listener).unwrap();
+        sync.sync(true).unwrap();
+        let local=root.join("Team").join("CloudSyncShell.dll");
+        let bytes=data(18,8192);
+        fs::write(&local,&bytes).unwrap();
+        sync.sync(false).unwrap();
+        assert!(!mock.commits().is_empty());
+        assert!(cloudsync::cloud::is_placeholder(&root.join("Team/Settled")));
+        drop(sync);
+        let mut sync=WpsSync::open_owned_internal_drive_fixture(&temp,&mock.fixture_listener).unwrap();
+        sync.sync(false).unwrap();
+        drop(sync);
+        cloudsync::wps::sync::detach(&root,&state,&cfg).unwrap();
+        assert_eq!(fs::read(local).unwrap(),bytes);
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap());
     }
 
     #[test]

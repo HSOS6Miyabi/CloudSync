@@ -64,6 +64,7 @@ extern "C"{
     fn cs_create(dir:*const u16,name:*const u16,size:i64,id:*const u8,len:u32)->i32;
     fn cs_create_version(dir:*const u16,name:*const u16,size:i64,modified:u64,id:*const u8,len:u32)->i32;
     fn cs_replace(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:i64,remove:i32)->i32;
+    fn cs_mark_wps_directory(p:*const u16,volume:u64,file_id:u64)->i32;
     fn cs_mark(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64,volume:u64,file_id:u64)->i32;
 }
 #[derive(Serialize,Deserialize)]
@@ -489,6 +490,11 @@ fn ordinary_long_file_id(p:&Path)->Result<String>{
     let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
     if unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut info)}==0{return Err(std::io::Error::last_os_error().into())}
     Ok(format!("{:x}:{:x}",info.dwVolumeSerialNumber,((info.nFileIndexHigh as u64)<<32)|info.nFileIndexLow as u64))
+}
+pub(crate) fn mark_wps_directory(path:&Path,key:&str)->Result<()>{
+    let (volume,id)=key.split_once(':').context("missing directory identity")?;
+    hr(unsafe{cs_mark_wps_directory(wide(path).as_ptr(),u64::from_str_radix(volume,16)?,u64::from_str_radix(id,16)?)})?;
+    Ok(())
 }
 pub fn file_id(p:&Path)->Result<String>{
     let w=wide(p);let mut v=0;let mut i=0;let result=unsafe{cs_file_id(w.as_ptr(),&mut v,&mut i)};
@@ -1476,6 +1482,11 @@ impl WpsCloud{
                     if d.identity==EXCLUDED_ID{
                         if exclude&&d.pin==PIN_EXCLUDED{continue;}
                         hr(unsafe{cs_cache_policy(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))})
+                    }else if meta.is_dir() && d.identity==b"CloudSync.WPS.Directory.v1" {
+                        // Our fully enumerated directory has no WPS file token.
+                        // Continue traversal so descendant pin changes still run.
+                        if (d.pin==PIN_EXCLUDED)==exclude{continue;}
+                        hr(unsafe{cs_exclusion_pin(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))})
                     }else if parse_wps(&d.identity).is_ok(){
                         let before=if epoch.is_some()&&selection_scope::scope_path_valid(&w.root,path)&&!meta.is_dir(){
                             split_file_identity(path)

@@ -1602,7 +1602,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     unsigned short cloudServerPort=0;
     bool cloudServerReady=false,cloudServerStopping=false,cloudMediaAutoAttempted=false;
     uint64_t cloudServerStartedAt=0,cloudServerStopAt=0;
-    int settingsStatusKind=0; std::wstring settingsOperationMessage;
+    int settingsStatusKind=0; std::wstring settingsOperationMessage,wpsPassMessage;
     bool storageEditorOpen=false,storageTestBusy=false;
     ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};bool historyOpen=false,nativeCloudPreference=true;
     ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr},automaticUpdates{nullptr};
@@ -2697,7 +2697,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }else ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&si,&pi);
         SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));CloseHandle(writer);
         if(!ok){CloseHandle(pipe);pipe=nullptr;throw std::runtime_error("cannot start synchronization agent");}
-        nativeSyncActivity.clear();pending.reset();child=pi.hProcess;currentChildPid=pi.dwProcessId;sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
+        clear_wps_pass_message();nativeSyncActivity.clear();pending.reset();child=pi.hProcess;currentChildPid=pi.dwProcessId;sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
         if(job)AssignProcessToJobObject(job,child);
     }
     // Future explicit one-shot test UI admission seam only. Not connected to
@@ -3920,7 +3920,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto changed=[expanded=a.filenameExpanded,showName](auto const& sender,auto&&){auto control=sender.template as<Primitives::ToggleButton>();*expanded=toggle_checked(control);showName(control);};
             nameToggle.Checked(changed);nameToggle.Unchecked(changed);
             labels.Children().Append(nameToggle);
-            auto action=ui::tr(std::wstring(a.action==L"uploaded"?L"Uploaded":a.action==L"downloaded"?L"Downloaded":a.action==L"removed"?L"Removed":a.action==L"conflict"?L"Conflict copy saved":L"File activity"));
+            auto action=a.action==L"wps-pending-upload"?std::wstring(ui::chinese()?L"上传待核对":L"Upload unconfirmed"):std::wstring(ui::tr(std::wstring(a.action==L"uploaded"?L"Uploaded":a.action==L"downloaded"?L"Downloaded":a.action==L"removed"?L"Removed":a.action==L"conflict"?L"Conflict copy saved":L"File activity")));
             auto sub=raw_subdued(hstring(std::wstring(action)+(a.action==L"removed"?L"":L" · "+size_text(a.size))),12);ellipsis(sub);labels.Children().Append(sub);
             auto location=raw_subdued(hstring(p.parent_path().wstring()),11);ellipsis(location);if(!p.parent_path().empty())labels.Children().Append(location);
             Grid::SetColumn(labels,1);row.Children().Append(labels);
@@ -4079,6 +4079,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
     }
     bool current_wps_diagnostic_child()const noexcept{return child&&wpsDiagnosticChild==child;}
+    void clear_wps_pass_message(){
+        if(!wpsPassMessage.empty()&&settingsOperationMessage==wpsPassMessage)settings_message(L"",0);
+        wpsPassMessage.clear();
+    }
+    void show_wps_pass_error(std::wstring const& message){
+        clear_connected_setup_success();
+        if(settingsOperationMessage.empty()||settingsOperationMessage==wpsPassMessage||settingsStatusKind==1){
+            wpsPassMessage=message;
+            settings_message(message,2);
+        }
+    }
     void log_wps_child_line(std::string const& line,bool detach=false){
         if(!current_wps_diagnostic_child()){add_log(to_hstring(line).c_str());return;}
         auto fault=wps_watch_ui::parse(line);
@@ -4091,9 +4102,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(fault->code==L"reconciliation-required"&&fault->stage==L"synchronization"){auto copy=wps_watch_ui::attention_copy(wps_watch_ui::Attention::Reconcile);message+=std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);}
             else message+=ui::tr(reason);
             message+=L" ["+fault->stage+L"/"+fault->code+L"]";
+            if(!detach&&line.starts_with("SYNC ERROR"))show_wps_pass_error(message);
             add_log(message);return;
         }
         if(detach||line.starts_with("SYNC ERROR")){
+            if(!detach)show_wps_pass_error(ui::chinese()?L"WPS 同步中断。请查看活动记录。":L"WPS sync interrupted. Check activity.");
             add_log(ui::chinese()?L"WPS 操作失败；配套程序未提供可核验的错误类别。原始请求细节不显示。":L"WPS operation failed; the companion did not provide a verified category. Raw request detail is not displayed.");return;
         }
         if(auto known=wps_watch_ui::auxiliary(line)){add_log(std::wstring(ui::chinese()?known->zh:known->en));return;}
@@ -4173,6 +4186,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(line.starts_with("ACTIVITY ")){
             auto value=JsonObject::Parse(to_hstring(line.substr(9)));
             Activity a{std::wstring(value.GetNamedString(L"path")),std::wstring(value.GetNamedString(L"action")),static_cast<uint64_t>(value.GetNamedNumber(L"size")),static_cast<uint64_t>(value.GetNamedNumber(L"time"))};
+            if(a.action==L"wps-pending-upload"){
+                if(!current_wps_diagnostic_child())return;
+                std::erase_if(events,[&](auto const& old){return old.action==a.action&&old.path==a.path;});
+            }
             if(a.action==L"conflict")pendingConflictCopyNotice=true;
             events.push_front(std::move(a));if(events.size()>50)events.pop_back();recentDirty=true;return;
         }
@@ -4255,7 +4272,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(conflictCopy||newRetainedNotice){
                 if(notifyError.IsOn())balloon(L"CloudSync needs attention",conflictCopy?L"Synchronization completed with conflict copies.":L"Synchronization completed with retained folders.",NIIF_WARNING,conflictCopy?cs_notice::Kind::conflict:cs_notice::Kind::retained);
             }else if(!retainedDirectoryNotice&&wasBusy&&notifyComplete.IsOn())balloon(L"CloudSync",L"Synchronization completed.",NIIF_INFO);
-            wasError=false;paused=false;wpsStartup.success();tlsStartupFailure=TlsStartupFailure::None;
+            if(std::erase_if(events,[](auto const& a){return a.action==L"wps-pending-upload";}))recentDirty=true;
+            clear_wps_pass_message();wasError=false;paused=false;wpsStartup.success();tlsStartupFailure=TlsStartupFailure::None;
             nativeCfFirstUseStage=native_cf_first_use_notice::Stage::None;
             if(conflictCopy||retainedDirectoryNotice)update_status(completionTitle,hstring(completionNotice),false,state_conflict);
             else update_status(completionTitle,hstring(completionNotice.empty()?ui::tr(L"The selected sync scope is up to date."):completionNotice),false);
@@ -4343,7 +4361,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto copy=wps_watch_ui::attention_copy(wpsAttention);
                 auto title=std::wstring(ui::chinese()?copy.title.zh:copy.title.en);
                 auto detail=std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);
-                if((!wasError||panelStatusTitle!=title)&&notifyError.IsOn())balloon(title,detail,NIIF_WARNING);
+                if(wpsAttention==wps_watch_ui::Attention::Reconcile){
+                    auto it=std::find_if(events.begin(),events.end(),[](auto const& a){return a.action==L"wps-pending-upload";});
+                    if(it!=events.end()){
+                        detail=(ui::chinese()?L"上传待核对：":L"Upload unconfirmed: ")+it->path;
+                        show_wps_pass_error(detail);
+                    }
+                }
+                if((!wasError||panelStatusTitle!=title)&&notifyError.IsOn())balloon(title,std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en),NIIF_WARNING);
                 wasError=true;update_status(hstring(title),hstring(detail),false,state_error);
                 flush_transfer_render();
                 emit_f1_metrics_trace("sync-error");
@@ -7334,7 +7359,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }else if(durableDirect&&!recorded){
             settings_message(ui::chinese()?L"首轮同步已完成，但待办标记暂未清除。重开后仅复核该标记，不会自动开始连接。":
                 L"The first sync completed, but its setup marker was not cleared. Restart to review the marker without starting a connection.",2);
-        }else settings_message(recorded?L"Setup complete. CloudSync is connected.":L"First synchronization completed, but setup completion could not be saved. Review settings before restarting.",recorded?1:2);
+        }else if(!wasError||!recorded)settings_message(recorded?L"Setup complete. CloudSync is connected.":L"First synchronization completed, but setup completion could not be saved. Review settings before restarting.",recorded?1:2);
         if(mount_after&&(!directPendingFirstChild||recorded))wizard_mount();
     }
     void wizard_closed(bool skipped,bool connected){

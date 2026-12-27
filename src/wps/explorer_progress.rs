@@ -39,6 +39,9 @@ pub(super) struct ExplorerPlan{
     files:BTreeMap<PathBuf,(Option<u64>,Direction)>,
     folders:BTreeMap<PathBuf,Folder>,
     started:BTreeMap<PathBuf,Current>,
+    // Never hold the event mutex across Shell calls. Fence a previously
+    // admitted progress write before issuing the terminal property clear.
+    rendering:Arc<Mutex<()>>,
     touched:BTreeMap<PathBuf,NativeWitness>,
     root_witness:Option<NativeWitness>,
 }
@@ -99,7 +102,12 @@ fn observed_display_with(scope:&NativeWitness,scope_current:impl FnOnce()->Nativ
 }
 fn observed_display(root:&Path,scope:&NativeWitness,path:&Path,target:&NativeWitness,done:u64,total:u64,active:bool){
     observed_display_with(scope,||observe_native_identity(root),target,||observe_native_identity(path),
-        ||display(path,done,total,active));
+        ||{
+            display(path,done,total,active);
+            // Directory totals can be abandoned on error or interrupted
+            // before reaching 100%. Invalidate the actual item in either case.
+            if !active&&path.is_dir(){cloud::notify_sync_result(path);}
+        });
 }
 fn parents(path:&Path,root:&Path)->Vec<PathBuf>{
     let mut result=Vec::new();
@@ -115,6 +123,15 @@ fn parents(path:&Path,root:&Path)->Vec<PathBuf>{
 fn display(path:&Path,done:u64,total:u64,active:bool){
     // Explorer availability depends on Windows and shell registration. A
     // presentation failure must never prevent the actual sync operation.
+    // Explorer may aggregate STS_EXCLUDED from an excluded child onto
+    // its ordinary parent. A planned, included descendant is transferring;
+    // the parent itself is not an excluded placeholder.
+    #[cfg(windows)]
+    if active && done==0 && path.is_dir()
+        && matches!(cloud::shell_read_sync_flags(path),Ok(Some(flags)) if flags&0x100!=0)
+        && matches!(cloud::placeholder_is_excluded(path),Ok(None|Some(false))){
+        cloud::shell_feedback_status(path,cloud::ShellFeedbackState::Included);
+    }
     if let Err(err)=cloud::shell_transfer_progress(path,done,total,active){
         if std::env::var_os("CLOUDSYNC_CFAPI_TEST").is_some(){eprintln!("shell transfer update failed: {err:#}");}
     }
@@ -168,6 +185,16 @@ fn permanent_failure_feedback_with(path:&Path,witness:Option<&FailureFeedbackWit
     // Unknown/replaced targets may refresh their view without writing the
     // previous object's permanent error to a newly observed name.
     refresh(path);
+}
+// A held/retryable item has no verified success or permanent diagnostic.
+// Reset the transfer tuple only for the original object, even when no byte
+// callback was started (e.g. a retained unconfirmed upload on restart).
+pub(super) fn stopped_feedback(path:&Path,witness:Option<&FailureFeedbackWitness>){
+    if let Some(w)=witness.filter(|w|w.path.as_path()==path){
+        observed_display_with(&w.scope,||observe_native_identity(&w.root),
+            &w.target,||observe_native_identity(path),||display(path,0,0,false));
+    }
+    cloud::notify_sync_result(path);
 }
 pub(super) fn permanent_failure_feedback(path:&Path,witness:Option<&FailureFeedbackWitness>){
     permanent_failure_feedback_with(path,witness,
@@ -329,7 +356,7 @@ impl ExplorerPlan{
                 }
             }
         }
-        Self{root:root.to_path_buf(),shell,files,folders,started:BTreeMap::new(),touched:BTreeMap::new(),root_witness:None}
+        Self{root:root.to_path_buf(),shell,files,folders,started:BTreeMap::new(),rendering:Arc::new(Mutex::new(())),touched:BTreeMap::new(),root_witness:None}
     }
     pub(super) fn begin(&mut self,path:&Path,planned_id:Option<&str>,planned_absent:bool)->Option<TransferProgress>{
         let &(expected,direction)=self.files.get(path)?;
@@ -363,13 +390,15 @@ impl ExplorerPlan{
             observed_display(&root,scope,&file,target,0,size,true);
             for (parent,state,witness) in &folders{observed_display(&root,scope,parent,witness,state.done,state.total,true);}
         }
+        let rendering=self.rendering.clone();
         let cb:TransferProgress=Arc::new(move|completed,total|{
             let done=completed.min(total);
             if !record_progress(&current,done,total,||event(&name,"progress",direction,done,Some(total))){return;}
             // Only compatible totals contribute to the original planned
             // directory bytes. Do not invent transformed/plaintext figures.
-            // Do not submit new advisory Shell work after close. This is not
-            // cancellation of a Shell call already admitted/in flight.
+            // Recheck after acquiring the render fence. A late callback
+            // waiting behind finish must not restore a blue transfer icon.
+            let _render=rendering.lock().unwrap_or_else(|e|e.into_inner());
             if expected==Some(total)&&progress_open(&current){
                 if let (Some(scope),Some(target))=(&scope,&target){
                     observed_display(&root,scope,&file,target,done,total,true);
@@ -394,6 +423,7 @@ impl ExplorerPlan{
     pub(super) fn finish(&mut self,path:&Path,success:bool,verified_new_file_id:Option<&str>){
         let Some(current)=self.started.remove(path) else{return;};
         let (terminal,done,total)=finish_progress(&current,success);
+        let _render=self.rendering.lock().unwrap_or_else(|e|e.into_inner());
         let Some(&(_,direction))=self.files.get(path) else{return;};
         event(&relative(path,&self.root),terminal,direction,done,total);
         if !self.shell{return;}
@@ -431,6 +461,7 @@ impl Drop for ExplorerPlan{
             let (done,total)=close_progress(current);
             if let Some(&(_,direction))=self.files.get(path){event(&relative(path,&self.root),"error",direction,done,total);}
         }
+        let _render=self.rendering.lock().unwrap_or_else(|e|e.into_inner());
         if let Some(scope)=&self.root_witness{
             for (path,target) in &self.touched{observed_display(&self.root,scope,path,target,0,0,false);}
         }

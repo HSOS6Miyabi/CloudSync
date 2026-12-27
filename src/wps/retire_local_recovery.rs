@@ -214,7 +214,7 @@ pub(super) fn recover_known(record:&crate::workspaces::Registration,config:&Conf
     ensure!(record.is_retired()&&record.mode=="wps"&&record.cloud==record.cleanup_pending()&&config.backend=="wps",
         "only an explicitly retired WPS workspace qualifies");
     let db_path=record.state.join("wps-sync.db");
-    verify_history_local_path(&db_path,false)?;
+    verify_index_path(&db_path,&record.state)?;
     let db=Connection::open_with_flags(&db_path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     db.busy_timeout(Duration::from_secs(3))?;
     let binding:String=db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;

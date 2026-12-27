@@ -2297,6 +2297,18 @@ impl WpsSync {
 
     #[cfg(feature="owned-wps-loopback-fixture")]
     #[doc(hidden)]
+    pub fn open_owned_internal_drive_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener)->Result<Self>{
+        let root=temp.path().join("workspace");
+        fs::create_dir_all(&root)?;
+        let state=root.join(model::WORK).join(model::INTERNAL_INDEX);
+        let config=Config{backend:"wps".into(),options:BTreeMap::from([
+            ("scope".into(),"drive".into()),("cloud_files".into(),"true".into())]),credentials:BTreeMap::new()};
+        let client=WpsClient::from_owned_loopback_fixture_with_rapid(listener,false)?;
+        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client))
+    }
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[doc(hidden)]
     pub fn open_owned_drive_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener,cloud:bool,policy:&str)->Result<Self>{
         ensure!(matches!(policy,"copy"|"local"|"remote"|"latest"),"unknown fixture conflict policy");
         let (root,state)=Self::owned_sync_paths(temp)?;
@@ -3534,6 +3546,26 @@ impl WpsSync {
         ensure!(model::valid_path(path)&&crate::ordinary_file::valid_digest(hash)&&size<=i64::MAX as u64,"invalid upload revision");let expected_id=existing.map_or(0,|n|n.id);let expected_ver=existing.map_or(0,|n|n.fver);
         if let Some(prior)=pending_upload_revision_for_target(&self.db,path,group_id,parent_id,remote_name,expected_id)?{
             self.read_upload_revision(&prior,&mut std::io::sink())?;
+            // Explicit single-revision recovery for legacy drive-root creates.
+            // Never infer permission to replay from a missing listing alone.
+            if self.seed_only_scope.is_none() && existing.is_none() && parent_id==0 && group_id>0
+                && self.client.plain_block_recovery_enabled() && size>=20*1024*1024
+                && prior.size==size && prior.hash==hash && prior.id.len()==32
+                && std::env::var("CLOUDSYNC_WPS_RECOVER_ROOT_BLOCK_REVISION").as_deref()==Ok(prior.id.as_str())
+            {
+                let exact:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision WHERE id=?1 AND path=?2 AND group_id=?3 AND parent_id=0 AND remote_name=?4 AND expected_id=0 AND expected_ver=0 AND confirmed_id IS NULL AND confirmed_ver IS NULL)",
+                    params![prior.id,path,group_id,remote_name],|r|r.get(0))?;
+                ensure!(exact && !self.baseline.contains_key(path),"WPS block recovery scope changed");
+                let children=self.client.list_children(group_id,0)?;
+                ensure!(children.iter().all(|f|f.fname.to_lowercase()!=remote_name.to_lowercase() &&
+                    safe_segment(&f.fname,f.id).to_lowercase()!=remote_name.to_lowercase()),"WPS block recovery target occupied");
+                // Single-use even across crashes. SDK separately requires a
+                // create_new block journal before any network mutation.
+                let claimed=self.db.execute("INSERT OR IGNORE INTO wps_meta(key,value) VALUES(?1,'claimed')",
+                    [format!("root_block_recovery_{}",prior.id)])?;
+                ensure!(claimed==1,"WPS block recovery already attempted");
+                return Ok(prior);
+            }
             if self.seed_only_scope.is_none(){
                 return Err(super::startup::reconciliation_required("A previous upload remains unconfirmed. Reconcile its stored revision before any retry; local history is preserved."));
             }
@@ -4582,6 +4614,16 @@ impl WpsSync {
             provider.status(1);
         }
         let result = self.sync_pass();
+        if result.is_err() && self.seed_only_scope.is_none(){
+            // Keep diagnostic reads independent of the original failure.
+            if let Ok(mut stmt)=self.db.prepare("SELECT path,size FROM wps_upload_revision WHERE confirmed_id IS NULL OR confirmed_ver IS NULL ORDER BY rowid DESC LIMIT 20"){
+                if let Ok(rows)=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?))){
+                    for (path,size) in rows.flatten(){
+                        if model::valid_path(&path){Self::activity(&path,"wps-pending-upload",size);}
+                    }
+                }
+            }
+        }
         if result.is_ok() {
             self.reconcile_pin_states();
         }
@@ -4675,6 +4717,7 @@ impl WpsSync {
             let failure_witness=explorer.failure_witness(&target,planned_local.map(|entry|entry.file_key.as_str()));
             let unchanged_upload_path=matches!(&action,Action::UploadNew{..}|Action::UpdateFile{..}).then(||action.path().to_owned());
             let namespace_removal=action.namespace_removal();
+            let directory_action=matches!(&action,Action::CreateLocalDir{..}|Action::CreateRemoteDir{..});
             let absent_download=matches!(&action,Action::DownloadFile{..})&&!local.contains_key(action.path());
             let mut representation_pending=false;
             let mut created_feedback_id=None;
@@ -4685,6 +4728,11 @@ impl WpsSync {
             // Cloud Filter file callback. Refresh the affected view only after
             // the existing action and its baseline have settled.
             if self.provider.is_some(){
+                if directory_action&&result.is_ok(){
+                    // The generic status clear only touches SyncTransferStatus.
+                    // Clear the independent byte tuple for known directories too.
+                    super::explorer_progress::stopped_feedback(&target,failure_witness.as_ref());
+                }
                 let feedback=cloud::ShellFeedbackState::after_verified_action(result.is_ok(),representation_pending);
                 if feedback.is_some()&&representation_pending{
                     eprintln!("WPS upload committed; Explorer representation pending.");
@@ -4715,7 +4763,13 @@ impl WpsSync {
             match result {
                 Ok(()) => {}
                 Err(error) => {
-                    if self.provider.is_some()&&super::explorer_progress::failure_state(&error)=="permanent-error"{super::explorer_progress::permanent_failure_feedback(&target,failure_witness.as_ref());}
+                    if self.provider.is_some(){
+                        if super::explorer_progress::failure_state(&error)=="permanent-error"{
+                            super::explorer_progress::permanent_failure_feedback(&target,failure_witness.as_ref());
+                        }else{
+                            super::explorer_progress::stopped_feedback(&target,failure_witness.as_ref());
+                        }
+                    }
                     failed = Some(error.context(format!("WPS sync action {label}")));
                     break;
                 }
@@ -4760,6 +4814,17 @@ impl WpsSync {
                 "name":scope.name,"scope_digest":scope.expected_scope_digest.as_deref().context("saved-seed scope receipt unavailable")?,
                 "operation":if scope.remote.is_some(){"download"}else{"upload"},"local_bytes":baseline.size,"local_blake3":baseline.hash,"download":download}));
         }else{self.retrofit_in_sync_placeholders(&rules,&remote)?;}
+        #[cfg(windows)]
+        if self.provider.is_some() && cloud::owned_root(&self.w.root).unwrap_or(false){
+            for (name,base) in self.baseline.iter().rev(){
+                if base.kind!="dir" || base.local_file_key.is_empty() || rules.intersects(name) || !self.is_synced_path(&rules,name)
+                    || !remote.get(name).is_some_and(|node|matches_base_remote(base,node))
+                    || !local.get(name).is_some_and(|entry|entry.kind=="dir"&&entry.file_key==base.local_file_key){continue;}
+                if let Ok(path)=self.w.path(name){
+                    let _=cloud::mark_wps_directory(&path,&base.local_file_key);
+                }
+            }
+        }
         let (files, bytes): (u64, u64) = self.db.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CAST(json_extract(data,'$.size') AS INTEGER)),0) FROM wps_base WHERE json_extract(data,'$.kind')='file'",
             [],
@@ -4946,6 +5011,18 @@ pub struct WpsPathHistory {
 }
 
 fn verify_history_local_path(path: &Path, allow_cloud: bool) -> Result<()> {
+    verify_wps_path(path,allow_cloud,None)
+}
+
+fn verify_index_path(path:&Path,state:&Path)->Result<()> {
+    // Only the exact registered root above the recommended index can
+    // carry a Cloud Files reparse point. Never exempt the index or DB.
+    let root=state.parent().and_then(Path::parent)
+        .filter(|root|root.join(model::WORK).join(model::INTERNAL_INDEX)==state);
+    verify_wps_path(path,false,root)
+}
+
+fn verify_wps_path(path:&Path,allow_cloud:bool,_registered_root:Option<&Path>)->Result<()> {
     ensure!(path.is_absolute(), "Choose an absolute local file path");
     for item in path.ancestors().filter(|p| p.file_name().is_some()) {
         let metadata=fs::symlink_metadata(item)?;
@@ -4956,7 +5033,9 @@ fn verify_history_local_path(path: &Path, allow_cloud: bool) -> Result<()> {
             const REPARSE_POINT:u32=0x400;
             ensure!(
                 metadata.file_attributes() & REPARSE_POINT == 0
-                    || (allow_cloud && cloud::is_placeholder(item)),
+                    || (allow_cloud && cloud::is_placeholder(item))
+                    || (Some(item)==_registered_root && metadata.is_dir()
+                        && item.canonicalize()?==item && cloud::owned_root(item)?),
                 "Unrecognized reparse point in file history path"
             );
         }
@@ -5174,7 +5253,7 @@ impl WpsPathHistory {
             ensure!(fs::symlink_metadata(&selected)?.is_file(), "Select a synchronized WPS file in this workspace");
             w.inspect(&registration.relative, None, true)?
         };
-        let history_db=state.join("wps-sync.db"); ensure!(history_db.is_file(),"No synchronized WPS version is available for this file yet");verify_history_local_path(&history_db,false)?;let db = Connection::open_with_flags(
+        let history_db=state.join("wps-sync.db"); ensure!(history_db.is_file(),"No synchronized WPS version is available for this file yet");verify_index_path(&history_db,state)?;let db = Connection::open_with_flags(
             &history_db,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
@@ -5270,7 +5349,7 @@ fn require_resolved_journals(db:&Connection)->Result<()> {
 // Never create an empty database in a workspace that has not started syncing.
 #[cfg(windows)]
 pub(crate) fn check_removal_journals(state:&Path)->Result<()> {
-    verify_history_local_path(state,false)?;
+    verify_index_path(state,state)?;
     ensure!(state.is_dir(),"WPS removal index unavailable");
     let path=state.join("wps-sync.db");
     let mut present=false;
@@ -5280,7 +5359,7 @@ pub(crate) fn check_removal_journals(state:&Path)->Result<()> {
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,
             metadata=>{
                 ensure!(metadata?.is_file(),"WPS index journal is not a file");
-                verify_history_local_path(&file,false)?;
+                verify_index_path(&file,state)?;
                 if file==path {present=true}
                 else {ensure!(present,"WPS index journal without database")}
             }
@@ -5328,7 +5407,7 @@ pub fn detach(root: &Path, state: &Path, config: &Config) -> Result<()> {
 #[cfg(windows)]
 fn open_detach_client(state:&Path,config:&Config)->Result<Arc<WpsClient>>{
     let path=state.join("wps-sync.db");
-    verify_history_local_path(&path,false)?;
+    verify_index_path(&path,state)?;
     let db=Connection::open_with_flags(&path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(3))?;
     let binding:String=db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
