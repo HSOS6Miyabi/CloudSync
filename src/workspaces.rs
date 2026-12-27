@@ -52,12 +52,14 @@ pub struct Registry{directory:PathBuf}
 thread_local!{
     static RETIRE_FAILURE_STAGE:std::cell::Cell<Option<&'static str>>=const{std::cell::Cell::new(None)};
     static RETIRE_CF_HRESULT:std::cell::Cell<Option<u32>>=const{std::cell::Cell::new(None)};
+    static RETIRE_CF_HANDLE_BASIC:std::cell::Cell<Option<(&'static str,Option<u32>)>>=const{std::cell::Cell::new(None)};
 }
 macro_rules! retire_failure_stage{
     ($label:literal)=>{
         #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
         RETIRE_FAILURE_STAGE.with(|s|if s.get().is_some(){
             s.set(Some($label));RETIRE_CF_HRESULT.with(|h|h.set(None));
+            RETIRE_CF_HANDLE_BASIC.with(|h|h.set(None));
         });
     }
 }
@@ -81,6 +83,23 @@ pub(crate) fn retire_cf_absence_origin(result:&Result<i32>,origin:i32,raw:i32){
         // Numeric HRESULT only, never any error text, path, SID or identity.
         RETIRE_CF_HRESULT.with(|h|h.set((raw<0).then_some(raw as u32)));
     });
+}
+#[cfg(all(windows,feature="owned-retirement-diagnostic"))]
+pub(crate) fn retire_cf_handle_probe_armed()->bool{
+    RETIRE_FAILURE_STAGE.with(|s|s.get()==Some("cloud_shell_absence"))
+}
+#[cfg(all(windows,feature="owned-retirement-diagnostic"))]
+pub(crate) fn retire_cf_handle_basic(status:i32,raw:i32){
+    if !RETIRE_FAILURE_STAGE.with(|s|s.get()==Some("cf_api_query_failed"))||
+       !RETIRE_CF_HRESULT.with(|h|h.get()==Some(0x80070001)){return;}
+    let observation=match (status,raw){
+        (1,r) if r<0=>Some(("failed",Some(r as u32))),
+        (2,r) if r>=0=>Some(("invalid_shape",None)),
+        (3,0)=>Some(("same_root",None)),
+        (4,0)=>Some(("containing_root",None)),
+        _=>None,
+    };
+    RETIRE_CF_HANDLE_BASIC.with(|h|h.set(observation));
 }
 #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
 pub(crate) fn retire_shell_absence_result(result:&Result<bool>){
@@ -128,6 +147,34 @@ fn owned_retire_absence_labels_only_refine_current_stage(){
     retire_shell_absence_result(&Err(anyhow::anyhow!("synthetic")));
     RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some("shell_query_failed")));
 }
+#[cfg(all(test,windows,feature="owned-retirement-diagnostic"))]
+#[test]
+fn owned_retire_handle_basic_never_changes_original_failure(){
+    assert!(!retire_cf_handle_probe_armed());
+    retire_cf_handle_basic(3,0);
+    RETIRE_CF_HANDLE_BASIC.with(|h|assert!(h.get().is_none()));
+    let _trace=RetireFailureTrace::begin(true);
+    retire_failure_stage!("cloud_shell_absence");
+    assert!(retire_cf_handle_probe_armed());
+    let failure=Err(anyhow::anyhow!("synthetic original"));
+    retire_cf_absence_origin(&failure,3,0x80070001u32 as i32);
+    assert!(!retire_cf_handle_probe_armed());
+    for (status,raw,expected) in [
+        (1,0x80070001u32 as i32,Some(("failed",Some(0x80070001)))),
+        (2,0,Some(("invalid_shape",None))),(3,0,Some(("same_root",None))),
+        (4,0,Some(("containing_root",None))),(3,1,None),(1,0,None),
+    ]{
+        retire_cf_handle_basic(status,raw);
+        RETIRE_CF_HANDLE_BASIC.with(|h|assert_eq!(h.get(),expected));
+        RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some("cf_api_query_failed")));
+        RETIRE_CF_HRESULT.with(|h|assert_eq!(h.get(),Some(0x80070001)));
+        assert!(failure.is_err());
+    }
+    retire_failure_stage!("cloud_shell_absence");
+    retire_cf_absence_origin(&failure,3,0x80070005u32 as i32);
+    retire_cf_handle_basic(3,0);
+    RETIRE_CF_HANDLE_BASIC.with(|h|assert!(h.get().is_none()));
+}
 #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
 fn owned_retire_diagnostic_shape(directory:&Path,profile:&str,root:&Path,state:&Path)->bool{
     let hex32=|s:&str|s.len()==32&&s.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c));
@@ -158,11 +205,12 @@ fn owned_retire_diagnostic_shape_is_exact_fixture_only(){
     assert!(!owned_retire_diagnostic_shape(&outer.join("CloudSync").join("Workspaces"),profile,&root,&state));
 }
 #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
-struct RetireFailureTrace(Option<&'static str>,Option<u32>);
+struct RetireFailureTrace(Option<&'static str>,Option<u32>,Option<(&'static str,Option<u32>)>);
 #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
 impl RetireFailureTrace{
     fn begin(enabled:bool)->Self{Self(RETIRE_FAILURE_STAGE.with(|s|s.replace(enabled.then_some("retire_entry"))),
-        RETIRE_CF_HRESULT.with(|h|h.replace(None)))}
+        RETIRE_CF_HRESULT.with(|h|h.replace(None)),
+        RETIRE_CF_HANDLE_BASIC.with(|h|h.replace(None)))}
     fn finish(&self,result:&Result<()>){
         if result.is_err(){RETIRE_FAILURE_STAGE.with(|s|if let Some(stage)=s.get(){
             let _=writeln!(std::io::stderr().lock(),"OWNED_RETIRE_FAILURE stage={stage}");
@@ -171,11 +219,20 @@ impl RetireFailureTrace{
                     let _=writeln!(std::io::stderr().lock(),"OWNED_RETIRE_CF_HRESULT code=0x{code:08X}");
                 });
             }
+            if stage=="cf_api_query_failed"&&RETIRE_CF_HRESULT.with(|h|h.get()==Some(0x80070001)){
+                RETIRE_CF_HANDLE_BASIC.with(|h|if let Some((label,code))=h.get(){
+                    if let Some(code)=code{
+                        let _=writeln!(std::io::stderr().lock(),"OWNED_RETIRE_CF_HANDLE_BASIC status={label} hresult=0x{code:08X}");
+                    }else{
+                        let _=writeln!(std::io::stderr().lock(),"OWNED_RETIRE_CF_HANDLE_BASIC status={label} hresult=none");
+                    }
+                });
+            }
         });}
     }
 }
 #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
-impl Drop for RetireFailureTrace{fn drop(&mut self){RETIRE_FAILURE_STAGE.with(|s|s.set(self.0));RETIRE_CF_HRESULT.with(|h|h.set(self.1));}}
+impl Drop for RetireFailureTrace{fn drop(&mut self){RETIRE_FAILURE_STAGE.with(|s|s.set(self.0));RETIRE_CF_HRESULT.with(|h|h.set(self.1));RETIRE_CF_HANDLE_BASIC.with(|h|h.set(self.2));}}
 #[cfg(windows)]
 pub struct RecoveryTarget{path:PathBuf,parent_id:String}
 #[cfg(windows)]
