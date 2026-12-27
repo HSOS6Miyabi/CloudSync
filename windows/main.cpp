@@ -98,6 +98,7 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "workspace_name_reuse.h"
 #include "workspace_profile_cleanup.h"
 #include "workspace_reconnect_guard.h"
+#include "first_wizard_retry_hold.h"
 #include "workspace_retirement_failure.h"
 #include "pause_marker_contract.h"
 #include "workspace_fresh_layout.h"
@@ -1536,6 +1537,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     std::shared_ptr<setup_ui::WizardUi> setupWizard;
     setup_ui::Initial wizardOriginal;
     HANDLE directPendingFirstChild=nullptr;
+    HANDLE firstWizardRetryHoldChild=nullptr;
     bool directPendingFullPass=false;
     std::wstring directPendingFirstUseId;
     bool wizardActive=false,wizardWpsDefaults=false;
@@ -3210,7 +3212,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             L"无法核实工作区与索引的绑定。请恢复原目录和索引，或为新工作区选择两个独立目录。":
             L"Cannot verify the workspace and index. Restore the original folders or choose two independent folders for a new workspace."))){}
     };
-    void launch(){
+    void launch(bool preserveFirstWizardHold=false){
         if(freshRecoveryBusy)throw std::runtime_error(to_string(hstring(fresh_recovery_wait_message())));
         if(workspaceRetireBusy||workspaceRetirementUncertain||workspaceRetiredConfirmed||profile_retired_marker(profileId)||profile_retirement_pending(profileId))throw std::runtime_error("Workspace removal is active, uncertain or complete");
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
@@ -3219,6 +3221,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         require_known_profile_mode();
         if(directSelectionBusy||manualExclusionEditorBusy)throw std::runtime_error("Close the folder selection or exclusion editor before connecting.");
         if(child)return;
+        firstWizardRetryHoldChild=nullptr;
         directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
         directFirstUseFailure.clear();directMoveStartupHold=false;pendingMoveReason=false;pendingS3Reason=false;wpsStartup.reset();tlsStartupFailure=TlsStartupFailure::None;
         auto selectedMode=mode();
@@ -3340,7 +3343,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             wpsStartupStop.root=std::move(startupRoot);wpsStartupStop.state=std::move(startupState);
         }
         connectedWorkspaceMode=selectedMode;if(selectedMode==3)wpsDiagnosticChild=child;
-        if(load_setting(L"ManualDisconnectV1")==L"1"){try{save_setting(L"ManualDisconnectV1",L"0");}catch(...){add_log(L"Automatic reconnect remains disabled.");}}
+        if(preserveFirstWizardHold)firstWizardRetryHoldChild=child;
+        else if(load_setting(L"ManualDisconnectV1")==L"1"){try{save_setting(L"ManualDisconnectV1",L"0");}catch(...){add_log(L"Automatic reconnect remains disabled.");}}
         reset_capacity_connection(std::move(capacityScope),true);
         activeConfig=selectedMode==3?config:std::wstring{};
         clear_webdav_protocol();clear_retained_remote_directories();
@@ -4107,7 +4111,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(child&&setupWizard&&setupWizard->waiting_for_reconnect()){
                 bool matchingPending=directPendingFirstChild==child&&connectedWorkspaceMode==1&&
                     !quitting&&!restart&&!detaching&&!setupWizard->stopping_connection();
-                if(!directPendingFirstChild||matchingPending){
+                const bool matchingFirstWizard=firstWizardRetryHoldChild==child&&
+                    !quitting&&!restart&&!detaching&&!setupWizard->stopping_connection();
+                if((!directPendingFirstChild||matchingPending)&&(!firstWizardRetryHoldChild||matchingFirstWizard)){
                     directPendingFullPass=matchingPending;
                     try{setupWizard->mark_connected(completionNotice);}
                     catch(...){directPendingFullPass=false;throw;}
@@ -4327,6 +4333,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             wpsStartupStop.reset();CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;pending.reset();sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
             clear_protected_missing_pass();
             directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
+            firstWizardRetryHoldChild=nullptr;
             reset_capacity_connection({});
             if(cloudServer){request_cloud_media_stop();stop_cloud_media_server_now();}
             update_cloud_preview_controls();apply_cloud_preview_result();
@@ -6866,7 +6873,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             pending.Insert(L"state",StorageValue::CreateStringValue(hstring(index)));
             pending.Insert(L"polling",StorageValue::CreateStringValue(hstring(wpsPolling)));
             save_setting(L"SetupWizardPendingWps",std::wstring(pending.Stringify()));
-            return true;
+            return flush_direct_setup_settings();
         }catch(...){return false;}
     }
     void restore_pending_wps_setup(setup_ui::Initial& value){
@@ -7045,7 +7052,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         throw std::runtime_error("CloudSync could not save the pending Direct setup. Nothing was started.");
                 }
             }
-            if(final.mode==setup_ui::Mode::Wps)remember_pending_wps_setup(final.storage_config,final.root,final.state);
+            // Do not start a first-run WPS agent if its non-secret resume point could not be saved.
+            if(final.mode==setup_ui::Mode::Wps&&!remember_pending_wps_setup(final.storage_config,final.root,final.state))
+                throw std::runtime_error(to_string(hstring(ui::chinese()?L"无法保存首次 WPS 设置。尚未开始同步，请检查设置后重试。":L"Could not save the initial WPS setup. Synchronization has not started. Review settings and retry.")));
+            const bool preserveFirstWizardHold=first_wizard_retry_hold::arm(!load_setting(L"SetupWizardCompleted").empty(),child!=nullptr,
+                final.mode==setup_ui::Mode::Wps,final.mode==setup_ui::Mode::Server&&final.on_demand);
+            // Durable existing manual-connect marker covers process exit or restart before the first pass.
+            // It is not permission to remove or rebind any Cloud Filter registration.
+            if(preserveFirstWizardHold)hold_automatic_connection();
             storageMode.SelectedIndex(std::clamp(final.mode_index,0,3));
             server.Text(hstring(final.server_url));token.Password(hstring(final.token));remember.IsOn(final.remember_token);
             storageConfig.Text(hstring(final.storage_config));repositoryPassword.Password(hstring(final.restic_password));repositoryLabel.Text(hstring(final.restic_label));
@@ -7060,7 +7074,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             update_mode_cards();refresh_storage_summary();refresh_wps_card();
             if(child){stop_agent(true);return setup_ui::ConnectResult::Reconnecting;}
-            trace("wizard_connect: launching");launch();trace("wizard_connect: launch returned");
+            trace("wizard_connect: launching");launch(preserveFirstWizardHold);trace("wizard_connect: launch returned");
             if(!trackedDirectId.empty()){
                 if(!child||connectedWorkspaceMode!=1)throw std::runtime_error("Could not start synchronization agent. Review the activity log.");
                 directPendingFirstUseId=std::move(trackedDirectId);directPendingFirstChild=child;
@@ -7103,6 +7117,38 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(recorded)RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardSkipped");
                 }catch(...){}
             }
+        }else if(firstWizardRetryHoldChild){
+            // The guarded child must be the live, non-transitioning first-pass child.
+            // Persist completion before removing the resumable WPS draft, and only
+            // release the manual-connect hold after readback and durable flush.
+            const bool matchingChild=child==firstWizardRetryHoldChild&&!quitting&&!restart&&!detaching;
+            bool flushed=false;
+            if(matchingChild){
+                try{
+                    save_setting(L"SetupWizardCompleted",L"1");
+                    recorded=true;
+                    flushed=flush_direct_setup_settings()&&load_setting(L"SetupWizardCompleted")==L"1";
+                    if(flushed){
+                        const auto skip=RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardSkipped");
+                        const auto pending=RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardPendingWps");
+                        flushed=(skip==ERROR_SUCCESS||skip==ERROR_FILE_NOT_FOUND)&&
+                            (pending==ERROR_SUCCESS||pending==ERROR_FILE_NOT_FOUND)&&flush_direct_setup_settings();
+                    }
+                }catch(...){flushed=false;}
+            }
+            if(first_wizard_retry_hold::release(true,matchingChild,recorded,flushed)){
+                try{
+                    save_setting(L"ManualDisconnectV1",L"0");
+                    if(!flush_direct_setup_settings()||load_setting(L"ManualDisconnectV1")!=L"0")
+                        throw std::runtime_error("Automatic reconnect setting could not be confirmed");
+                }catch(...){
+                    // A failed durable clear may already have changed the in-memory
+                    // registry view. Re-arm conservatively, and report uncertainty.
+                    try{hold_automatic_connection();}catch(...){}
+                    add_log(L"Automatic reconnect setting could not be confirmed.");
+                }
+            }else recorded=false;
+            firstWizardRetryHoldChild=nullptr;
         }else{
             try{save_setting(L"SetupWizardCompleted",L"1");recorded=true;RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardSkipped");RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardPendingWps");}catch(...){}
         }
