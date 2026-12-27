@@ -77,11 +77,13 @@ struct Apartment {
     Apartment(const Apartment&)=delete;
     Apartment& operator=(const Apartment&)=delete;
 };
-// Windows SDK propkey.h: System.StorageProviderTransferProgress is a
-// VT_VECTOR|VT_UI4 of exactly two UInt32 values (maximum,current). Keep
-// the exact PKEY value available when compiling against older SDK headers.
-// The public CloudSync call remains (completed,total) in u64 bytes; only
-// Explorer's volatile display property is converted to a bounded ratio.
+// Windows volatile Shell property store (CVolatilePropertyStore) follows Microsoft's
+// CloudMirror contract: SetValue requires VT_VECTOR|VT_UI8 of two values in
+// (current, maximum) order (each <= UINT32_MAX), normalizes storage to
+// VT_VECTOR|VT_UI4 [current, maximum], projects item percentage [percent, 100],
+// and transitions PKEY_StorageProviderState to STORAGEPROVIDERSTATE_TRANSFERRING (6).
+// Passing VT_VECTOR|VT_UI4 directly is silently ignored on Windows 11, and
+// passing [maximum, current] fails with E_INVALIDARG (0x80070057) when current < maximum.
 constexpr PROPERTYKEY transfer_progress_key={{0xE77E90DF,0x6271,0x4F5B,{0x83,0x4F,0x2D,0xD1,0xF2,0x45,0xDD,0xA4}},4};
 struct TransferPropertyProgress { uint32_t maximum,current; };
 constexpr bool valid_progress_request(uint64_t completed,uint64_t total,bool active){
@@ -148,6 +150,7 @@ UINT32 existing_sync_flags(IPropertyStore* store){
 }
 std::wstring shell_path(const wchar_t* root){
     std::wstring p(root);
+    for(auto& ch:p){if(ch==L'/')ch=L'\\';}
     if(p.rfind(L"\\\\?\\UNC\\",0)==0)return L"\\\\"+p.substr(8);
     if(p.rfind(L"\\\\?\\",0)==0)return p.substr(4);
     return p;
@@ -603,8 +606,8 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
         auto store=volatile_properties(path,&item);
         PropertyValue progress,status;
         const auto wire=transfer_property_progress(completed,total,active!=0);
-        ULONG values[]{wire.maximum,wire.current};
-        check_hresult(InitPropVariantFromUInt32Vector(values,2,&progress.value));
+        UINT64 values[]{wire.current,wire.maximum};
+        check_hresult(InitPropVariantFromUInt64Vector(values,2,&progress.value));
         const UINT32 before=existing_sync_flags(store.get());
         const UINT32 after=progress_flags(before,active!=0);
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
@@ -650,18 +653,31 @@ extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t*
         if(!path||!completed||!total||!active)return E_INVALIDARG;
         *completed=0;*total=0;*active=0;
         PropertyApartment apartment;
-        auto store=volatile_properties(path);
+        winrt::com_ptr<IShellItem2> item;
+        auto store=volatile_properties(path,&item);
         PropertyValue progress,status;
         check_hresult(store->GetValue(PKEY_SyncTransferStatus,&status.value));
-        if(status.value.vt!=VT_UI4||!(status.value.ulVal&STS_TRANSFERRING))return S_FALSE;
+        bool transferring=(status.value.vt==VT_UI4&&(status.value.ulVal&STS_TRANSFERRING)!=0);
+        if(!transferring&&item){
+            constexpr PROPERTYKEY provider_state_key={{0xE77E90DF,0x6271,0x4F5B,{0x83,0x4F,0x2D,0xD1,0xF2,0x45,0xDD,0xA4}},3};
+            PropertyValue st;
+            if(SUCCEEDED(item->GetProperty(provider_state_key,&st.value))&&st.value.vt==VT_UI4&&st.value.ulVal==6)transferring=true;
+        }
+        if(!transferring)return S_FALSE;
         check_hresult(store->GetValue(transfer_progress_key,&progress.value));
-        uint64_t maximum=0,current=0;
+        if((progress.value.vt==VT_EMPTY||progress.value.vt==VT_NULL)&&item){
+            // During kernel CFAPI placeholder hydration, CfReportProviderProgress
+            // projects live progress through IShellItem2::GetProperty rather than
+            // the raw volatile property bag.
+            PropVariantClear(&progress.value);
+            if(FAILED(item->GetProperty(transfer_progress_key,&progress.value)))return S_FALSE;
+        }
+        if(progress.value.vt==VT_EMPTY||progress.value.vt==VT_NULL)return S_FALSE;
+        uint64_t current=0,maximum=0;
         if(progress.value.vt==(VT_VECTOR|VT_UI4)&&progress.value.caul.cElems==2&&progress.value.caul.pElems){
-            maximum=progress.value.caul.pElems[0];current=progress.value.caul.pElems[1];
+            current=progress.value.caul.pElems[0];maximum=progress.value.caul.pElems[1];
         }else if(progress.value.vt==(VT_VECTOR|VT_UI8)&&progress.value.cauh.cElems==2&&progress.value.cauh.pElems){
-            // Tolerate a widened property variant only within the documented
-            // UInt32 domain and the same maximum,current ordering.
-            maximum=progress.value.cauh.pElems[0].QuadPart;current=progress.value.cauh.pElems[1].QuadPart;
+            current=progress.value.cauh.pElems[0].QuadPart;maximum=progress.value.cauh.pElems[1].QuadPart;
         }else{return E_INVALIDARG;}
         if(!valid_transfer_property_progress(maximum,current))return E_INVALIDARG;
         *completed=current;*total=maximum;*active=1;

@@ -122,3 +122,450 @@ fn explorer_volatile_five_status_and_progress_roundtrip() {
     assert!(!cloud::explorer_registered(&root).unwrap());
     temp.disable_cleanup(false);
 }
+
+#[test]
+fn sync_root_dual_query_by_id_and_folder_persists_across_disconnect_and_clears_on_unregister() {
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
+        || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")
+    {
+        return;
+    }
+    let mut temp = cloud::sync_root_tempdir("shell-dual-query-").unwrap();
+    temp.disable_cleanup(true);
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let mut provider = cloud::Provider::start(
+        &root,
+        "http://127.0.0.1:9".into(),
+        "shell-dual-query-test-token".into(),
+    )
+    .unwrap();
+
+    // 1. Connected: both ById and ByFolder return matching registration
+    let connected = cloud::shell_query_sync_root(&root).unwrap();
+    assert!(connected.registry_present);
+    assert!(connected.cf_owned);
+    assert!(!connected.cf_definitely_absent);
+    assert!(connected.by_id_found, "ById failed: 0x{:08X}", connected.by_id_hr);
+    assert!(connected.by_folder_found, "ByFolder failed: 0x{:08X}", connected.by_folder_hr);
+    assert_eq!(connected.by_id_id, connected.expected_id);
+    assert_eq!(connected.by_folder_id, connected.expected_id);
+    assert!(connected.by_id_path.eq_ignore_ascii_case(&connected.by_folder_path));
+
+    // 2. Disconnected (before unregister): registration persists in Registry, CFAPI, and WinRT ById/ByFolder
+    provider.disconnect().unwrap();
+    drop(provider);
+    let disconnected = cloud::shell_query_sync_root(&root).unwrap();
+    assert!(disconnected.registry_present);
+    assert!(disconnected.cf_owned);
+    assert!(disconnected.by_id_found);
+    assert!(disconnected.by_folder_found);
+    assert_eq!(disconnected.by_id_id, connected.expected_id);
+    assert_eq!(disconnected.by_folder_id, connected.expected_id);
+
+    // 3. Unregistered: Registry, CFAPI (0x80070186), and WinRT ById/ByFolder (0x80070490) all confirm absence
+    cloud::unregister(&root).unwrap();
+    let removed = cloud::shell_query_sync_root(&root).unwrap();
+    assert!(!removed.registry_present);
+    assert!(!removed.cf_owned);
+    assert!(removed.cf_definitely_absent);
+    assert!(!removed.by_id_found);
+    assert!(!removed.by_folder_found);
+    assert_eq!(removed.by_id_hr, 0x8007_0490);
+    assert_eq!(removed.by_folder_hr, 0x8007_0490);
+    cloud::ensure_plain_tree(&root).unwrap();
+    temp.disable_cleanup(false);
+}
+
+#[test]
+fn notification_stats_suppress_whole_dir_refresh_on_byte_progress_and_inplace_updates() {
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
+        || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")
+    {
+        return;
+    }
+    let mut temp = cloud::sync_root_tempdir("shell-notify-counts-").unwrap();
+    temp.disable_cleanup(true);
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let provider = cloud::Provider::start(
+        &root,
+        "http://127.0.0.1:9".into(),
+        "shell-notify-counts-token".into(),
+    )
+    .unwrap();
+    let target = root.join("progress.bin");
+    fs::write(&target, vec![0xABu8; 4096]).unwrap();
+
+    // Ensure clean status bit baseline
+    cloud::shell_transfer_progress(&target, 4096, 4096, false).unwrap();
+    let _ = cloud::shell_notification_stats(true).unwrap();
+
+    // Transition 0 -> STS_TRANSFERRING (1 parent dir refresh expected)
+    cloud::shell_transfer_progress(&target, 0, 1_048_576, true).unwrap();
+    let (items_start, dirs_start) = cloud::shell_notification_stats(true).unwrap();
+    assert!(items_start >= 1);
+    assert_eq!(dirs_start, 1, "starting transfer bit transition should refresh parent dir once");
+
+    // 5 byte-only progress ticks: 0 SHCNE_UPDATEDIR whole-directory refreshes!
+    for done in [131_072u64, 262_144, 524_288, 786_432, 917_504] {
+        cloud::shell_transfer_progress(&target, done, 1_048_576, true).unwrap();
+    }
+    let (items_mid, dirs_mid) = cloud::shell_notification_stats(true).unwrap();
+    assert_eq!(items_mid, 5);
+    assert_eq!(dirs_mid, 0, "byte-only progress ticks must not trigger whole-directory refresh");
+
+    // Transition STS_TRANSFERRING -> 0 (1 parent dir refresh expected)
+    cloud::shell_transfer_progress(&target, 1_048_576, 1_048_576, false).unwrap();
+    let (items_end, dirs_end) = cloud::shell_notification_stats(true).unwrap();
+    assert!(items_end >= 1);
+    assert_eq!(dirs_end, 1);
+
+    drop(provider);
+    cloud::unregister(&root).unwrap();
+    temp.disable_cleanup(false);
+}
+
+#[test]
+fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_and_joint_custom_properties() {
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
+        || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")
+    {
+        return;
+    }
+    use cloudsync::{
+        allow_roots::Binding,
+        client::Client,
+        processor_policy::{Compression, Effective, Kind, NameMode, Patch, Rule},
+        server::Server,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    };
+
+    let mut temp = cloud::sync_root_tempdir("shell-real-cf-sync-").unwrap();
+    temp.disable_cleanup(true);
+    let server_root = temp.path().join("server");
+    let server_state = temp.path().join("server-state");
+    let peer_root = temp.path().join("peer");
+    let peer_state = temp.path().join("peer-state");
+    let client_root = temp.path().join("workspace");
+    let client_state = temp.path().join("client-state");
+    for d in [&server_root, &server_state, &peer_root, &peer_state, &client_root, &client_state] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let client_root = client_root.canonicalize().unwrap();
+    struct RootCleanupGuard(PathBuf);
+    impl Drop for RootCleanupGuard {
+        fn drop(&mut self) {
+            let _ = cloud::revert_tree(&self.0, false);
+            let _ = cloud::unregister(&self.0);
+        }
+    }
+    let _cleanup_client = RootCleanupGuard(client_root.clone());
+    let token = "real-cf-sync-explorer-token-2026";
+
+    // Seed remote multi-chunk download placeholder file (5.25 MiB -> >4 MiB CFAPI multi-slice + multi-chunk)
+    fs::create_dir_all(server_root.join("downloads")).unwrap();
+    let remote_payload: Vec<u8> = (0..(5 * 1024 * 1024 + 262_144)).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    fs::write(server_root.join("downloads/remote-big.bin"), &remote_payload).unwrap();
+    fs::write(server_root.join("conflict.txt"), b"base-version").unwrap();
+
+    let chunk_delay_ms = Arc::new(AtomicU64::new(0));
+    let reject_upload_403 = Arc::new(AtomicBool::new(false));
+
+    let srv = Server::open(&server_root, &server_state, token.into()).unwrap();
+    let srv_clone = srv.clone();
+    let delay_state = chunk_delay_ms.clone();
+    let reject_state = reject_upload_403.clone();
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            addr_tx.send(endpoint).unwrap();
+            let router = srv_clone.router().layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let d = delay_state.clone();
+                let r = reject_state.clone();
+                async move {
+                    let path = req.uri().path().to_string();
+                    if r.load(Ordering::SeqCst) && path == "/v1/upload" {
+                        return axum::http::Response::builder()
+                            .status(axum::http::StatusCode::FORBIDDEN)
+                            .body(axum::body::Body::from("forbidden by policy"))
+                            .unwrap();
+                    }
+                    let ms = d.load(Ordering::SeqCst);
+                    if ms > 0 && (path == "/v1/upload/chunk" || path == "/v1/chunk") {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    }
+                    next.run(req).await
+                }
+            }));
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async { let _ = stop_rx.await; })
+                .await
+                .unwrap();
+        });
+    });
+    let endpoint = addr_rx.recv().unwrap();
+
+    // Configure verified processor policy for ID 1..6 joint publication
+    let binding = Binding::new("native", "explorer-acceptance", "workspace").unwrap();
+    cloud::write_verified_explorer_processor_policy(
+        &client_state,
+        binding,
+        1,
+        Effective::default(),
+        vec![
+            Rule {
+                kind: Kind::Directory,
+                path: "vault".into(),
+                patch: Patch {
+                    content_crypt: Some(true),
+                    name: Some(NameMode::Plain),
+                    compress: Some(Compression::Zstd),
+                    pack: Some(true),
+                    self_preview: Some(true),
+                },
+            },
+            Rule {
+                kind: Kind::File,
+                path: "compressed.bin".into(),
+                patch: Patch {
+                    content_crypt: Some(false),
+                    name: None,
+                    compress: Some(Compression::Zstd),
+                    pack: Some(false),
+                    self_preview: Some(true),
+                },
+            },
+        ],
+        1,
+        true,
+    )
+    .unwrap();
+
+    let has_desktop_icons = std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE")
+        .is_some_and(|p| PathBuf::from(p).is_file());
+
+    let mut client = Client::open(&client_root, &client_state, endpoint.clone(), token.into(), true).unwrap();
+    client.set_parallelism(1).unwrap();
+
+    let reg_report = cloud::shell_query_sync_root(&client_root).unwrap();
+    assert!(reg_report.by_id_found && reg_report.by_folder_found);
+    if has_desktop_icons {
+        assert_eq!(reg_report.by_id_property_ids, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(reg_report.by_folder_property_ids, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    // Initial sync pulls online-only placeholders
+    client.sync_once(true).unwrap();
+    assert!(cloud::is_placeholder(&client_root.join("downloads/remote-big.bin")));
+    assert_eq!(cloud::placeholder_on_disk_bytes(&client_root.join("downloads/remote-big.bin")).unwrap(), Some(0));
+
+    // 1. Real multi-chunk hydration download + parent folder aggregated progress
+    chunk_delay_ms.store(160, Ordering::SeqCst);
+    let dl_file = client_root.join("downloads").join("remote-big.bin");
+    let dl_dir = client_root.join("downloads");
+    let dl_seen = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+    let dl_stop = Arc::new(AtomicBool::new(false));
+    let obs_thread = {
+        let f = dl_file.clone();
+        let d = dl_dir.clone();
+        let seen = dl_seen.clone();
+        let stop = dl_stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                if let Ok(Some(dp)) = cloud::shell_read_transfer_progress(&d) {
+                    if dp.0 > 0 && dp.0 < dp.1 {
+                        seen.lock().unwrap().1.push(dp);
+                    }
+                }
+                if let Ok(Some(flags)) = cloud::shell_read_sync_flags(&f) {
+                    if flags & 0x04 != 0 {
+                        seen.lock().unwrap().0.push(flags);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        })
+    };
+    let hydrated = fs::read(&dl_file).unwrap();
+    dl_stop.store(true, Ordering::SeqCst);
+    obs_thread.join().unwrap();
+    assert_eq!(hydrated, remote_payload);
+    let (dl_file_flags, dl_dir_samples) = dl_seen.lock().unwrap().clone();
+    assert!(!dl_file_flags.is_empty(), "expected live STS_TRANSFERRING (0x04) on hydrating file");
+    assert!(!dl_dir_samples.is_empty(), "expected live intermediate download byte progress on parent folder");
+    assert!(
+        dl_dir_samples.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 == remote_payload.len() as u64),
+        "folder download progress must advance monotonically against exact file size: {dl_dir_samples:?}"
+    );
+    assert_eq!(cloud::shell_read_sync_flags(&dl_file).unwrap().unwrap_or(0) & 0x04, 0);
+    assert_eq!(cloud::shell_read_transfer_progress(&dl_file).unwrap(), None);
+    assert_eq!(cloud::shell_read_transfer_progress(&dl_dir).unwrap(), None);
+
+    // 2. Real multi-file multi-chunk upload + directory aggregation + processor custom properties
+    fs::create_dir_all(client_root.join("vault")).unwrap();
+    let up_a: Vec<u8> = (0..(2 * 1024 * 1024 + 300_000)).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+    let up_b: Vec<u8> = (0..(1 * 1024 * 1024 + 500_000)).map(|i| ((i * 29 + 11) & 0xFF) as u8).collect();
+    fs::write(client_root.join("vault/secret-a.bin"), &up_a).unwrap();
+    fs::write(client_root.join("vault/secret-b.bin"), &up_b).unwrap();
+    fs::write(client_root.join("compressed.bin"), b"zstd-preview-configured").unwrap();
+    fs::write(client_root.join("plain.txt"), b"unconfigured-negative-control").unwrap();
+
+    let up_file = client_root.join("vault/secret-a.bin");
+    let up_dir = client_root.join("vault");
+    let up_seen = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+    let up_stop = Arc::new(AtomicBool::new(false));
+    let up_obs = {
+        let f = up_file.clone();
+        let d = up_dir.clone();
+        let seen = up_seen.clone();
+        let stop = up_stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                if let Ok(Some(fp)) = cloud::shell_read_transfer_progress(&f) {
+                    if fp.0 < fp.1 {
+                        seen.lock().unwrap().0.push(fp);
+                    }
+                }
+                if let Ok(Some(dp)) = cloud::shell_read_transfer_progress(&d) {
+                    if dp.0 > 0 && dp.0 < dp.1 {
+                        seen.lock().unwrap().1.push(dp);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        })
+    };
+    client.sync_once(true).unwrap();
+    up_stop.store(true, Ordering::SeqCst);
+    up_obs.join().unwrap();
+    chunk_delay_ms.store(0, Ordering::SeqCst);
+
+    let (up_file_samples, up_dir_samples) = up_seen.lock().unwrap().clone();
+    assert!(!up_file_samples.is_empty(), "expected live intermediate upload progress on file");
+    assert!(!up_dir_samples.is_empty(), "expected live aggregated upload progress on vault directory");
+    assert!(
+        up_dir_samples.iter().any(|&(_, tot)| tot as usize == up_a.len() + up_b.len()),
+        "vault folder total must aggregate both uploading files: {up_dir_samples:?}"
+    );
+    assert_eq!(cloud::shell_read_transfer_progress(&up_file).unwrap(), None);
+    assert_eq!(cloud::shell_read_transfer_progress(&up_dir).unwrap(), None);
+
+    if has_desktop_icons {
+        let vault_dir_props = cloud::shell_read_item_properties(&up_dir).unwrap();
+        let vault_ids: Vec<i32> = vault_dir_props.custom_states.iter().map(|s| s.id).collect();
+        assert_eq!(vault_ids, vec![1, 3, 4, 5, 6], "directory must receive Crypt/Compress/Pack/Preview IDs");
+
+        let vault_file_props = cloud::shell_read_item_properties(&up_file).unwrap();
+        let file_ids: Vec<i32> = vault_file_props.custom_states.iter().map(|s| s.id).collect();
+        assert_eq!(file_ids, vec![1, 3, 4, 5, 6]);
+
+        let comp_props = cloud::shell_read_item_properties(&client_root.join("compressed.bin")).unwrap();
+        let comp_ids: Vec<i32> = comp_props.custom_states.iter().map(|s| s.id).collect();
+        assert_eq!(comp_ids, vec![1, 4, 6]);
+
+        // Negative control: plain.txt has only ID 1 (202), zero 3..6 processor icons
+        let plain_props = cloud::shell_read_item_properties(&client_root.join("plain.txt")).unwrap();
+        let plain_ids: Vec<i32> = plain_props.custom_states.iter().map(|s| s.id).collect();
+        assert_eq!(plain_ids, vec![1]);
+        assert!(plain_props.custom_states[0].icon_reference.ends_with(",-202"));
+    }
+
+    // 3. Real exclusion & dynamic re-inclusion
+    fs::write(client_root.join("excluded.txt"), b"local-excluded").unwrap();
+    fs::write(client_state.join("exclusions.txt"), "excluded.txt\n").unwrap();
+    client.sync_once(true).unwrap();
+    assert_eq!(cloud::placeholder_is_excluded(&client_root.join("excluded.txt")).unwrap(), Some(true));
+    assert_ne!(cloud::shell_read_sync_flags(&client_root.join("excluded.txt")).unwrap().unwrap_or(0) & 0x100, 0);
+    if has_desktop_icons {
+        let ex_props = cloud::shell_read_item_properties(&client_root.join("excluded.txt")).unwrap();
+        assert!(ex_props.custom_states.iter().any(|s| s.id == 1 && s.icon_reference.ends_with(",-231")));
+    }
+    fs::write(client_state.join("exclusions.txt"), "").unwrap();
+    client.sync_once(true).unwrap();
+    assert_eq!(cloud::shell_read_sync_flags(&client_root.join("excluded.txt")).unwrap().unwrap_or(0) & 0x100, 0);
+
+    // 4. Real concurrent conflict via second client (hydrate base locally first so CFAPI does not hydrate newer server bytes on write)
+    assert_eq!(fs::read(client_root.join("conflict.txt")).unwrap(), b"base-version");
+    let mut peer = Client::open(&peer_root, &peer_state, endpoint.clone(), token.into(), false).unwrap();
+    peer.sync_once(true).unwrap();
+    fs::write(peer_root.join("conflict.txt"), b"remote-peer-concurrent-edit").unwrap();
+    peer.sync_once(true).unwrap();
+
+    fs::write(client_root.join("conflict.txt"), b"local-client-concurrent-edit").unwrap();
+    client.sync_once(true).unwrap();
+    assert_ne!(cloud::shell_read_sync_flags(&client_root.join("conflict.txt")).unwrap().unwrap_or(0) & 0x80, 0);
+    if has_desktop_icons {
+        let cf_props = cloud::shell_read_item_properties(&client_root.join("conflict.txt")).unwrap();
+        assert!(cf_props.custom_states.iter().any(|s| s.id == 2 && s.icon_reference.ends_with(",-233")));
+    }
+
+    // 5. Real permanent sync error (HTTP 403 Forbidden)
+    reject_upload_403.store(true, Ordering::SeqCst);
+    fs::write(client_root.join("forbidden.txt"), b"rejected-by-server-403").unwrap();
+    let err = client.sync_once(true).unwrap_err();
+    assert!(err.to_string().contains("forbidden.txt"));
+    assert_ne!(cloud::shell_read_sync_flags(&client_root.join("forbidden.txt")).unwrap().unwrap_or(0) & 0x10, 0);
+    if has_desktop_icons {
+        let err_props = cloud::shell_read_item_properties(&client_root.join("forbidden.txt")).unwrap();
+        assert!(err_props.custom_states.iter().any(|s| s.id == 2 && s.icon_reference.ends_with(",-232")));
+    }
+    reject_upload_403.store(false, Ordering::SeqCst);
+
+    // Hydrate, disconnect, revert, unregister, verify clean removal
+    cloud::hydrate_tree(&client_root).unwrap();
+    drop(client);
+    cloud::revert_tree(&client_root, false).unwrap();
+    cloud::ensure_plain_tree(&client_root).unwrap();
+    cloud::unregister(&client_root).unwrap();
+    let final_q = cloud::shell_query_sync_root(&client_root).unwrap();
+    assert!(!final_q.registry_present && !final_q.cf_owned && final_q.cf_definitely_absent);
+    assert!(!final_q.by_id_found && !final_q.by_folder_found);
+
+    // 6. Negative control: missing key (key_ready = false) with encryption policy -> zero custom states published
+    if has_desktop_icons {
+        let neg_root = temp.path().join("neg-workspace");
+        let neg_state = temp.path().join("neg-state");
+        fs::create_dir_all(&neg_root).unwrap();
+        fs::create_dir_all(&neg_state).unwrap();
+        let neg_root = neg_root.canonicalize().unwrap();
+        let neg_binding = Binding::new("native", "explorer-neg", "neg-workspace").unwrap();
+        cloud::write_verified_explorer_processor_policy(
+            &neg_state,
+            neg_binding,
+            1,
+            Effective {
+                content_crypt: true,
+                name: NameMode::Plain,
+                compress: Compression::Zstd,
+                pack: false,
+                self_preview: true,
+            },
+            vec![],
+            1,
+            false, // key_ready = false!
+        )
+        .unwrap();
+        let mut neg_client = Client::open(&neg_root, &neg_state, endpoint.clone(), token.into(), true).unwrap();
+        fs::write(neg_root.join("no-key.bin"), b"missing-key-payload").unwrap();
+        neg_client.sync_once(true).unwrap();
+        let neg_props = cloud::shell_read_item_properties(&neg_root.join("no-key.bin")).unwrap();
+        assert!(neg_props.custom_states.is_empty(), "missing key must fail closed with zero processor glyphs");
+        cloud::hydrate_tree(&neg_root).unwrap();
+        drop(neg_client);
+        cloud::revert_tree(&neg_root, false).unwrap();
+        cloud::unregister(&neg_root).unwrap();
+    }
+
+    let _ = stop_tx.send(());
+    temp.disable_cleanup(false);
+}

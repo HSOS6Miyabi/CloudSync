@@ -30,6 +30,7 @@ extern "C"{
     fn cs_provider_status(p:*mut c_void,status:i32)->i32;
     fn cs_notify_sync_result(p:*const u16)->i32;
     fn cs_shell_transfer_progress(p:*const u16,completed:u64,total:u64,active:i32)->i32;
+    fn cs_report_hydration_progress(completed:u64,total_hint:u64);
     fn cs_shell_sync_status(p:*const u16,state:i32)->i32;
     fn cs_shell_read_sync_flags(p:*const u16,value:*mut u32)->i32;
     fn cs_shell_read_transfer_progress(p:*const u16,completed:*mut u64,total:*mut u64,active:*mut i32)->i32;
@@ -1037,7 +1038,7 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
         let start=offset as u64;let end=start.checked_add(len as u64).ok_or_else(||anyhow::anyhow!("range overflow"))?;
         let total=id.entry.size;
         ensure!(end<=total,"range out of bounds");
-        let target=net.root.join(&id.path);
+        let target=id.path.split('/').filter(|s|!s.is_empty()).fold(net.root.clone(),|acc,seg|acc.join(seg));
         let ancestors=ancestor_dirs_to_root(&target,&net.root);
         struct HydrationProgressClear<'a>{target:&'a Path,ancestors:&'a [std::path::PathBuf],total:u64,armed:bool}
         impl Drop for HydrationProgressClear<'_>{
@@ -1050,6 +1051,7 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
         }
         let mut clear_guard=HydrationProgressClear{target:&target,ancestors:&ancestors,total,armed:total>0&&start==0};
         if total>0&&start==0{
+            unsafe{cs_report_hydration_progress(0,total);}
             let _=shell_transfer_progress(&target,0,total,true);
             for dir in &ancestors{let _=shell_transfer_progress(dir,0,total,true);}
             clear_guard.armed=true;
@@ -1063,6 +1065,7 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
             out[(a-start) as usize..(z-start) as usize].copy_from_slice(&bytes[(a-c.offset) as usize..(z-c.offset) as usize]);
             if total>0{
                 clear_guard.armed=true;
+                unsafe{cs_report_hydration_progress(z,total);}
                 if z<total{
                     let _=shell_transfer_progress(&target,z,total,true);
                     for dir in &ancestors{let _=shell_transfer_progress(dir,z,total,true);}

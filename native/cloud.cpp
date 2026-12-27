@@ -243,6 +243,16 @@ void CALLBACK notify_dehydrate(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARA
 }
 // Informational only: dehydration is already complete, no response is expected.
 void CALLBACK notify_dehydrate_completion(const CF_CALLBACK_INFO*,const CF_CALLBACK_PARAMETERS*) noexcept{}
+struct ActiveHydrationContext {
+    CF_CONNECTION_KEY connection{};
+    CF_TRANSFER_KEY transfer{};
+    int64_t file_size=0;
+    bool active=false;
+};
+thread_local ActiveHydrationContext g_hydration_tls{};
+void set_active_hydration(CF_CONNECTION_KEY c,CF_TRANSFER_KEY t,int64_t s,bool a) noexcept{
+    g_hydration_tls={c,t,s,a};
+}
 void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) noexcept{
     auto* ctx=static_cast<Context*>(ci->CallbackContext);
     const int64_t start=p->FetchData.RequiredFileOffset.QuadPart;
@@ -261,9 +271,13 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
         if(FAILED(hr))std::fprintf(stderr,"CloudSync: paused hydration rejection could not be reported (0x%08lx).\n",static_cast<unsigned long>(hr));
         return;
     }
+    struct HydrationTlsGuard {
+        HydrationTlsGuard(CF_CONNECTION_KEY c,CF_TRANSFER_KEY t,int64_t s){set_active_hydration(c,t,s,true);}
+        ~HydrationTlsGuard(){set_active_hydration({},{},0,false);}
+    } tlsGuard{ci->ConnectionKey,ci->TransferKey,size};
     try{
         while(off<end){
-            LARGE_INTEGER total{},completed{};total.QuadPart=length;completed.QuadPart=std::clamp<int64_t>(off-start,0,length);
+            LARGE_INTEGER total{},completed{};total.QuadPart=size;completed.QuadPart=std::clamp<int64_t>(off,0,size);
             CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,completed);
             const auto n=static_cast<uint32_t>(std::min<int64_t>(end-off,4*1024*1024));
             std::vector<uint8_t> data(n);
@@ -272,7 +286,7 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
             }
             if(FAILED(transfer(ci,off,n,data.data(),0)))return;
             off+=n;
-            completed.QuadPart=std::clamp<int64_t>(off-start,0,length);
+            completed.QuadPart=std::clamp<int64_t>(off,0,size);
             CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,completed);
         }
     }catch(...){if(off<end)transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));}
@@ -282,6 +296,15 @@ CF_FS_METADATA metadata(int64_t size){
 }
 }
 extern "C" {
+void cs_report_hydration_progress(uint64_t completed,uint64_t total_hint){
+    if(!g_hydration_tls.active)return;
+    const int64_t denom=g_hydration_tls.file_size>0?g_hydration_tls.file_size:static_cast<int64_t>(total_hint);
+    if(denom<=0)return;
+    LARGE_INTEGER tot{},comp{};
+    tot.QuadPart=denom;
+    comp.QuadPart=std::clamp<int64_t>(static_cast<int64_t>(std::min<uint64_t>(completed,static_cast<uint64_t>(INT64_MAX))),0,denom);
+    CfReportProviderProgress(g_hydration_tls.connection,g_hydration_tls.transfer,tot,comp);
+}
 int32_t cs_usn_open(const wchar_t* root,void** handle,uint64_t* volume,uint64_t* root_id){
     *handle=nullptr;
     wchar_t setting[32]{};

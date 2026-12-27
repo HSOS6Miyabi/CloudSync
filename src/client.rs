@@ -154,7 +154,7 @@ impl CloudTransferBatch{
             let _=crate::cloud::shell_transfer_progress(fp,f.total,f.total,false);
             for dir in &f.ancestors{
                 if let Some(fd)=self.folders.get(dir){
-                    let prev=fd.remaining_files.fetch_update(SeqCst,SeqCst,|x|Some(x.saturating_sub(1))).unwrap_or(1);
+                    let prev=fd.remaining_files.fetch_sub(1,SeqCst);
                     if prev<=1&&fd.active.swap(false,SeqCst){
                         let _=crate::cloud::shell_transfer_progress(dir,fd.total,fd.total,false);
                     }
@@ -201,7 +201,7 @@ pub struct Client{
     idle:Option<(String,u64,u64,u64)>,
     exclusions:crate::exclusions::Rules,
     pause_hydration:crate::pause_hydration::Policy,
-    cloud_progress:std::sync::Mutex<Option<std::sync::Arc<CloudTransferBatch>>>,
+    cloud_progress:std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<CloudTransferBatch>>>>,
     joint_diagnostics:std::sync::Mutex<HashMap<String,JointDiagKind>>,
     #[cfg(windows)]
     joint:Option<crate::cloud::JointWorkspacePublisher>,
@@ -236,7 +236,7 @@ impl Client{
         Ok(Self{
             w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,
             idle:None,exclusions:crate::exclusions::Rules::default(),pause_hydration,
-            cloud_progress:std::sync::Mutex::new(None),
+            cloud_progress:std::sync::Arc::new(std::sync::Mutex::new(None)),
             joint_diagnostics:std::sync::Mutex::new(HashMap::new()),
             #[cfg(windows)]
             joint,
@@ -849,15 +849,15 @@ impl Client{
             self.preserve_tree_indexed(&epoch,&root)?;after=root;
         }
         d::adopt_matching(&self.db,self.cloud.is_some())?;
-        struct BatchProgressReset<'a>{slot:&'a std::sync::Mutex<Option<std::sync::Arc<CloudTransferBatch>>>}
-        impl Drop for BatchProgressReset<'_>{
+        struct BatchProgressReset{slot:std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<CloudTransferBatch>>>>}
+        impl Drop for BatchProgressReset{
             fn drop(&mut self){
                 if let Ok(mut g)=self.slot.lock(){
                     if let Some(b)=g.take(){b.clear_all();}
                 }
             }
         }
-        let _batch_reset=BatchProgressReset{slot:&self.cloud_progress};
+        let _batch_reset=BatchProgressReset{slot:self.cloud_progress.clone()};
         let mut errors=Vec::new();let mut started=false;
         loop{
             let work=d::work(&self.db)?;
