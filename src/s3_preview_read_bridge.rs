@@ -458,4 +458,107 @@ mod tests{
   }
   Ok(())
  }
+
+ #[test]
+ #[ignore="requires separately approved owned standard loopback S3 fixture"]
+ fn standard_s3_pending_head_authoritative_receipt_and_cold_preview()->Result<()>{
+  use crate::allow_roots::Binding;
+  use crate::immutable_pack::{Manifest,PackBuilder,Placement,Format,GroupMode,RecordCodec,prepare_scoped,RemotePreviewReadStore,read_committed_record};
+  use crate::repository_key_codec::{KeySuite,PublicParameters,pack_binding};
+  use std::collections::BTreeMap;
+  let required=|n:&str|std::env::var(format!("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_{n}")).context("owned loopback fixture input required");
+  let endpoint=required("ENDPOINT")?;
+  let addr=endpoint.strip_prefix("http://").context("literal loopback only")?.parse::<std::net::SocketAddrV4>()?;
+  ensure!(*addr.ip()==std::net::Ipv4Addr::LOCALHOST&&addr.port()!=0&&endpoint==format!("http://{addr}"),"literal loopback only");
+  let nonce=required("NONCE")?;
+  ensure!(nonce.len()==32&&nonce.bytes().all(|v|v.is_ascii_hexdigit()&&!v.is_ascii_uppercase()),"fixture nonce");
+  for n in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy","AWS_PROFILE","AWS_DEFAULT_PROFILE","AWS_SHARED_CREDENTIALS_FILE","AWS_CONFIG_FILE","AWS_SESSION_TOKEN","AWS_SECURITY_TOKEN","AWS_WEB_IDENTITY_TOKEN_FILE","AWS_ROLE_ARN","AWS_CONTAINER_CREDENTIALS_RELATIVE_URI","AWS_CONTAINER_CREDENTIALS_FULL_URI","AWS_ACCESS_KEY_ID","AWS_SECRET_ACCESS_KEY"]{
+   ensure!(std::env::var_os(n).is_none(),"ambient fixture setting");
+  }
+  let access=required("ACCESS")?;let secret=required("SECRET")?;
+  ensure!(!access.is_empty()&&!secret.is_empty(),"synthetic fixture credentials missing");
+  let bucket=format!("dot-preview-{nonce}");let root=format!("/preview-fixture-{nonce}/");
+  let rt=Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build()?);
+  let open=||->Result<Arc<Operator>>{
+   let _r=rt.enter();
+   let client=reqwest013::Client::builder().no_proxy().redirect(reqwest013::redirect::Policy::none())
+    .retry(reqwest013::retry::never()).connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15)).http1_only().build()?;
+   Ok(Arc::new(Operator::from_iter::<opendal::services::S3>([
+    ("endpoint",endpoint.clone()),("bucket",bucket.clone()),("root",root.clone()),("region","us-east-1".into()),
+    ("access_key_id",access.clone()),("secret_access_key",secret.clone()),("disable_config_load","true".into()),
+    ("disable_ec2_metadata","true".into()),("enable_virtual_host_style","false".into())
+   ].into_iter().map(|(k,v)|(k.to_owned(),v)))?.with_context(OperationContext::new().with_http_transport(HttpTransporter::new(ReqwestTransport::new(client))))))
+  };
+  let a=open()?;let b=open()?;ensure!(!Arc::ptr_eq(&a,&b),"independent fixture Operators");
+  let binding=Binding::new("managed-local",&opaque(nonce.as_bytes()),&opaque(nonce.as_bytes()))
+   .map_err(|_|anyhow::anyhow!("synthetic binding unavailable"))?;
+  let binding_id=pack_binding(&binding)?;
+  let codec=KeySuite::new("synthetic standard receipt only",&PublicParameters{scheme:1,salt:[8;32],key_version:1},&binding)?;
+  let dir=tempfile::tempdir()?;
+  let directory_id=opaque(b"standard receipt directory");let logical=opaque(b"standard receipt item");
+  let build=|revision:u64,color:u8|->Result<(Manifest,Vec<u8>)>{
+   let image=image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(16,16,image::Rgba([color,17,33,255])));
+   let mut png=std::io::Cursor::new(Vec::new());image.write_to(&mut png,image::ImageFormat::Png)?;let png=png.into_inner();
+   let encoded=prepare_scoped(logical.clone(),opaque(&png),revision,1,binding_id.clone(),directory_id.clone(),
+    Placement{parent_id:opaque(b"standard receipt parent"),temperature:1},Domain::Preview,Format::Raw,true,Some(1),&png,&codec)?;
+   let (stages,entries)=PackBuilder::new(dir.path().to_path_buf(),crate::immutable_pack::DEFAULT_PREVIEW_SOFT)?
+    .build(Domain::Preview,&[encoded],GroupMode::Directory,&codec)?;
+   ensure!(stages.len()==1&&entries.len()==1,"fixture pack stage");
+   let pack=stages[0].info().clone();let entry=entries[0].clone();
+   Ok((Manifest{generation:revision,binding_id:binding_id.clone(),entries:BTreeMap::from([(format!("preview:{logical}"),entry)]),
+    packs:BTreeMap::from([(pack.id.clone(),pack)]),tombstones:BTreeMap::new()},png))
+  };
+  let (old,_)=build(1,11)?;let (mut next,png)=build(2,21)?;
+  let old_pack=old.packs.values().next().context("old fixture pack")?.clone();
+  let new_pack=next.packs.values().next().context("new fixture pack")?.clone();
+  next.packs.insert(old_pack.id.clone(),old_pack.clone());
+  crate::immutable_pack::validate_manifest(&old)?;crate::immutable_pack::validate_manifest(&next)?;
+  let old_sealed=codec.seal_manifest(&old)?;let sealed=codec.seal_manifest(&next)?;
+  let pack_key=|p:&crate::immutable_pack::PackInfo|format!("preview/{binding_id}/packs/{}",p.id);
+  let head_key=format!("preview/{binding_id}/head");
+  let staged=|p:&crate::immutable_pack::PackInfo|->Result<Vec<u8>>{Ok(std::fs::read(dir.path().join(format!("{}.pack",p.id)))?)};
+  ensure!(rt.block_on(a.stat(&head_key)).is_err_and(|e|e.kind()==ErrorKind::NotFound),"fixture head must be absent");
+  let genesis=S3PreviewNamespace{owner_incarnation:opaque(nonce.as_bytes()),remote_epoch:opaque(b"standard receipt epoch"),binding_id:binding_id.clone(),
+    operator_name:a.info().name().to_owned(),operator_root:a.info().root().to_owned(),head:None};
+  {
+   let publisher=ReceiptPublisher{op:a.clone(),scope:genesis.clone(),next:old.clone()};let cas=S3PreviewCas::open(a.as_ref(),rt.as_ref(),&publisher)?;
+   cas.create_pack(&old_pack.id,&staged(&old_pack)?)?;
+   ensure!(matches!(cas.cas_head(0,&old_sealed,&codec)?,S3PreviewCasOutcome::WrittenAwaitingAuthoritativeReadback),"fixture prior head");
+  }
+  let old_meta=rt.block_on(b.stat(&head_key))?;let old_etag=old_meta.etag().context("previous head ETag")?.to_owned();
+  ensure!(s3_preview_strong_etag(&old_etag)&&old_meta.content_length()==old_sealed.len() as u64,"previous head identity");
+  let old_observed=rt.block_on(async{b.read_with(&head_key).if_match(&old_etag).await})?.to_vec();
+  ensure!(old_observed==old_sealed&&codec.open_manifest(&old_observed,1)?==old,"previous authenticated graph");
+  let old_pack_meta=rt.block_on(b.stat(&pack_key(&old_pack)))?;let old_pack_etag=old_pack_meta.etag().context("old pack ETag")?.to_owned();
+  ensure!(s3_preview_strong_etag(&old_pack_etag)&&old_pack_meta.content_length()==old_pack.len,"old pinned pack identity");
+  let old_pack_bytes=rt.block_on(async{b.read_with(&pack_key(&old_pack)).if_match(&old_pack_etag).await})?.to_vec();
+  ensure!(old_pack_bytes==staged(&old_pack)?&&opaque(&old_pack_bytes)==old_pack.id,"actual prior pack pin");
+  let mut previous=genesis;previous.head=Some(S3PreviewHead{generation:1,etag:old_etag,sealed_digest:opaque(&old_observed),sealed_len:old_observed.len() as u64});
+  let publisher=ReceiptPublisher{op:a.clone(),scope:previous.clone(),next:next.clone()};let cas=S3PreviewCas::open(a.as_ref(),rt.as_ref(),&publisher)?;
+  cas.create_pack(&new_pack.id,&staged(&new_pack)?)?;
+  let S3PreviewPendingOutcome::Written(pending)=cas.cas_head_pending(1,&sealed,&codec)? else{anyhow::bail!("pending conditional publication not confirmed")};
+  let observed=rt.block_on(b.stat(&head_key))?;let new_etag=observed.etag().context("new head ETag")?.to_owned();
+  ensure!(s3_preview_strong_etag(&new_etag)&&new_etag!=previous.head.as_ref().unwrap().etag&&observed.content_length()==sealed.len() as u64,"fresh head observation");
+  let new_pack_meta=rt.block_on(b.stat(&pack_key(&new_pack)))?;let new_pack_etag=new_pack_meta.etag().context("new pack ETag")?.to_owned();
+  let prior_after=rt.block_on(b.stat(&pack_key(&old_pack)))?;
+  ensure!(s3_preview_strong_etag(&new_pack_etag)&&new_pack_meta.content_length()==new_pack.len&&prior_after.etag()==Some(old_pack_etag.as_str())
+   &&prior_after.content_length()==old_pack.len&&next.packs.get(&old_pack.id)==Some(&old_pack),"current/prior immutable pack pins");
+  let mut current=previous.clone();current.head=Some(S3PreviewHead{generation:2,etag:new_etag,sealed_digest:opaque(&sealed),sealed_len:sealed.len() as u64});
+  let head=current.head.as_ref().unwrap();let entry=next.entries.get(&format!("preview:{logical}")).context("fixture selected entry")?;
+  let view=RemotePreviewReadView{owner_incarnation:current.owner_incarnation.clone(),remote_epoch:current.remote_epoch.clone(),binding_id:binding_id.clone(),
+   directory_id:directory_id.clone(),logical_id:logical.clone(),generation:head.generation,manifest_len:head.sealed_len,manifest_digest:head.sealed_digest.clone(),
+   pack:new_pack,offset:entry.offset,range_len:entry.stored_len,range_digest:entry.stored_digest.clone()};
+  let grant=S3PreviewReadGrant{view,pack_etag:new_pack_etag,canonical_base:reqwest013::Url::parse(&format!("{endpoint}/{bucket}{root}"))?};
+  let calls=Arc::new(AtomicUsize::new(0));let reader=Arc::new(ReceiptReader{op:b.clone(),previous,current:current.clone(),grant,expected:next,
+   active:Arc::new(AtomicBool::new(true)),pack_and_pins_observed:true,calls:calls.clone()});
+  let bridge=S3PreviewReadBridge::open(b,rt.clone(),reader)?;
+  let receipt=bridge.confirm_pending_head(pending,&codec)?;
+  ensure!(receipt.previous_generation()==1&&receipt.current_head()==head&&calls.load(Ordering::SeqCst)==2,"actual authoritative receipt");
+  let cold=RemotePreviewReadStore::open(&bridge)?;
+  let decoded=read_committed_record(&cold,&binding_id,2,&logical,Domain::Preview,&codec)?;
+  ensure!(decoded==png,"independent cold preview bytes");
+  let image=image::load_from_memory_with_format(&decoded,image::ImageFormat::Png)?;
+  ensure!(image.width()==16&&image.height()==16,"independent cold PNG dimensions");
+  Ok(())
+ }
 }

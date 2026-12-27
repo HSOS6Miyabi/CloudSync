@@ -1,6 +1,6 @@
 """Run the ignored preview CAS test in a fresh, in-memory loopback Moto service.
 
-Usage: python tests/s3_preview_loopback.py <cloudsync-lib-test.exe>
+Usage: python tests/s3_preview_loopback.py <cloudsync-lib-test.exe> [--receipt]
 Requires boto3 and moto[server]. No persistent bucket or AWS configuration.
 """
 from pathlib import Path
@@ -22,7 +22,7 @@ class Quiet(WSGIRequestHandler):
         pass
 
 
-def main(binary):
+def main(binary, receipt=False):
     nonce = secrets.token_hex(16)
     access = secrets.token_hex(12)
     secret = secrets.token_hex(24)
@@ -51,9 +51,30 @@ def main(binary):
                if not k.upper().startswith("AWS_") and not k.upper().endswith("_PROXY")}
         for key, value in dict(ENDPOINT=endpoint, NONCE=nonce, ACCESS=access, SECRET=secret).items():
             env["CLOUDSYNC_DEFENSIVE_PREVIEW_S3_" + key] = value
-        test = "immutable_pack::standard_s3_conditional_preview_same_head_race_and_cold_read"
+        test = ("remote_store::s3_preview_read_bridge::tests::standard_s3_pending_head_authoritative_receipt_and_cold_preview"
+                if receipt else "immutable_pack::standard_s3_conditional_preview_same_head_race_and_cold_read")
         subprocess.run([binary, "--ignored", "--exact", test], env=env, timeout=120, check=True)
         writes = [x for x in events if x[0] == "PUT" and x[1].endswith("/head")]
+        if receipt:
+            # One prior create-only generation and one typed conditional update.
+            # No concurrent same-head race was rerun by this distinct selector.
+            if len(writes) != 2 or writes[0][2:5] != (200, None, "*") or writes[1][2] != 200 or not writes[1][3]:
+                raise RuntimeError("Expected only prior create and pending conditional update")
+            scoped = f"/{bucket}/preview-fixture-{nonce}/preview/"
+            after = events[events.index(writes[-1]) + 1:]
+            reads = [x for x in after if x[0] == "GET"]
+            if len(reads) != 3 or any(not x[3] or not x[1].startswith(scoped) for x in reads):
+                raise RuntimeError("Expected bounded independent receipt plus cold read")
+            head_reads = [x for x in reads if x[1].endswith("/head")]
+            range_reads = [x for x in reads if "/packs/" in x[1] and x[5]]
+            if (len(head_reads) != 2 or any(x[2] != 200 or x[5] for x in head_reads)
+                or head_reads[0][3] != head_reads[1][3] or head_reads[0][3] == writes[-1][3]
+                or len(range_reads) != 1 or range_reads[0][2] != 206):
+                raise RuntimeError("Missing strict current head or single conditional pack range")
+            print(json.dumps({"receipt_head_gets": 1, "cold_head_gets": 1,
+                              "cold_range_gets": 1, "conditional_write_status": 200,
+                              "range_status": 206, "old_race_repeated": False}))
+            return
         race = [x for x in writes if x[3]]
         if sorted(x[2] for x in race) != [200, 412] or race[0][3] != race[1][3]:
             raise RuntimeError("Expected one success and one 412 on the same If-Match")
@@ -72,4 +93,6 @@ def main(binary):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve(strict=True))
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--receipt"):
+        raise SystemExit("usage: s3_preview_loopback.py <test-binary> [--receipt]")
+    main(Path(sys.argv[1]).resolve(strict=True), len(sys.argv) == 3)
