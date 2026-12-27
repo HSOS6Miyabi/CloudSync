@@ -432,12 +432,17 @@ async fn ordinary_native_localized_edit_counts_chunk_requests_and_preserves_hist
     assert_eq!(old_keys.len(),mo.chunks.len());assert_eq!(new_keys.len(),mn.chunks.len());
     let changed=new_keys.difference(&old_keys).count();
     assert!(changed>0&&changed<mn.chunks.len(),"fixture lacks real unique unchanged and changed chunks");
-    fs::write(a.join(NAME),&old).unwrap();
-    let initial=counts.snapshot();ordinary_sync(&peer,&a,&sa,&auth).await;
+    // Both editing peers must receive a real Native download. A synthetic
+    // fs::write seed can be owned by the hosted token's default group.
+    let seed_root=scratch.path().join("seed");fs::create_dir(&seed_root).unwrap();
+    fs::write(seed_root.join(NAME),&old).unwrap();
+    let initial=counts.snapshot();ordinary_sync(&peer,&seed_root,&scratch.path().join("seed-state"),&auth).await;
     let upload=counts.snapshot();
     assert_eq!(difference(initial,upload),(mo.chunks.len(),mo.chunks.len(),0,0));
+    ordinary_sync(&peer,&a,&sa,&auth).await;let first_download=counts.snapshot();
+    assert_eq!(difference(upload,first_download),(0,0,mo.chunks.len(),mo.chunks.len()));
     ordinary_sync(&peer,&b,&sb,&auth).await;let download=counts.snapshot();
-    assert_eq!(difference(upload,download),(0,0,mo.chunks.len(),mo.chunks.len()));
+    assert_eq!(difference(first_download,download),(0,0,mo.chunks.len(),mo.chunks.len()));
     for path in [&root,&a,&b]{assert_eq!(digest(&fs::read(path.join(NAME)).unwrap()),mo.hash);}
     fs::write(a.join(NAME),&next).unwrap();
     ordinary_sync(&peer,&a,&sa,&auth).await;let edit=counts.snapshot();
@@ -635,8 +640,13 @@ async fn ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits()
         eprintln!("OWN_NATIVE_TWO_CLIENT_A_OWNER phase={} ordinary={} opened={} descriptor={} owner_present={} group_present={} dacl_present={} token_available={} owner_current={}",
             phase.label(),u8::from(ordinary),u8::from(opened),u8::from(descriptor),u8::from(owner_present),
             u8::from(group_present),u8::from(dacl_present),u8::from(token_available),u8::from(owner_current));
+        assert!(owner_current,"downloaded baseline lost current-user ownership");
     }
-    fs::write(a.join(NAME),OLD).unwrap();
+    // Seed through an independent uploader so both contenders exercise the
+    // actual client download owner and history paths, whichever loses.
+    let seed=scratch.path().join("seed");fs::create_dir(&seed).unwrap();
+    fs::write(seed.join(NAME),OLD).unwrap();
+    one(&peer,&seed,&scratch.path().join("seed-state"),&auth).await.unwrap();
     one(&peer,&a,&sa,&auth).await.unwrap();
     one(&peer,&b,&sb,&auth).await.unwrap();
     observe_a_owner(&a,OwnerPhase::AfterBaseline);

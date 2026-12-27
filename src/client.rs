@@ -309,6 +309,9 @@ impl Client{
     fn download(&self,p:&str,e:&Entry,l:&Entry,progress:Option<&client_native_progress::Attempt<'_>>)->Result<String>{
         let progress=if self.cloud.is_none(){progress}else{None};let mf=self.manifest(p,e)?;
         let stage=format!("download-{}",digest(format!("{p}\0{}",e.hash).as_bytes()));
+        #[cfg(windows)]
+        let mut out=crate::managed_local_security::open_native_download_stage(&self.w,&self.w.work.join(&stage))?;
+        #[cfg(not(windows))]
         let mut out=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.w.work.join(&stage))?;
         let mut reuse=HashMap::new();
         let mut local=if l.kind=="file"{
@@ -324,7 +327,8 @@ impl Client{
             if let Some(data)=crate::catalog::reuse(&self.w,c,sources){write_chunk(&mut out,c,&data)?;continue;}
             missing.push(i);
         }
-        out.set_len(e.size)?;drop(local);drop(out);
+        out.set_len(e.size)?;drop(local);
+        #[cfg(not(windows))] drop(out);
         let ledger=client_native_progress::begin(progress,&mf,&missing);let stage_path=self.w.work.join(&stage);
         let http=&self.http;let url=format!("{}/v1/chunk",self.endpoint);let token=&self.token;
         transfer::parallel(missing.len(),self.parallelism,|n|{
@@ -333,6 +337,9 @@ impl Client{
             let b=bounded_chunk(response,c)?;
             write_chunk(&mut OpenOptions::new().write(true).open(&stage_path)?,c,&b)?;client_native_progress::acknowledge(progress,&ledger,missing[n]);Ok(())
         })?;
+        // Retain the no-delete handle across parallel chunk writes.
+        #[cfg(windows)] {out.sync_all()?;drop(out);}
+        #[cfg(not(windows))]
         OpenOptions::new().write(true).open(&stage_path)?.sync_all()?;
         verify_manifest(&self.w.work.join(&stage),&mf)?;crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;sync_dir(&self.w.work)?;Ok(stage)
     }
@@ -353,7 +360,13 @@ impl Client{
         }
         let stage=if e.kind=="file"{self.download(p,e,l,progress)?}else{String::new()};
         let op=Pending{apply:Apply{path:p.into(),old:l.clone(),new:e.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:None};
-        self.db.prepare(&op)?;self.w.apply(&op.apply)?;self.db.finish(&op,e.clone(),&self.w)?;
+        self.db.prepare(&op)?;
+        #[cfg(windows)]
+        if l.kind=="file"&&e.kind=="file"{self.w.apply_fresh_client_download(&op.apply)?;}
+        else{self.w.apply(&op.apply)?;}
+        #[cfg(not(windows))]
+        self.w.apply(&op.apply)?;
+        self.db.finish(&op,e.clone(),&self.w)?;
         if !stage.is_empty(){let _=fs::remove_file(self.w.work.join(stage));}
         if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,e)?;}}
         Ok(())

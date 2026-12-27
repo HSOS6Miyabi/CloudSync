@@ -325,7 +325,7 @@
    // Preserve the existing saved-seed move-stage rights and exclusive share.
    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,FILE_FLAG_OPEN_REPARSE_POINT)
   }
-  // Only the fresh ordinary server history path calls this wrapper. The
+  // Fresh Native server and client history use this wrapper. The
   // stage parent is an exact newly-created private history-copy directory;
   // preserve native tempfile access/share/attributes, without DELETE access.
   pub(crate) fn create_server_private_history_child(p:&Path)->std::io::Result<File>{
@@ -435,12 +435,12 @@
    ensure!(create_preview_render_child(&rejected).is_err()&&fs::symlink_metadata(&rejected).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"unqualified preview parent created child");
    Ok(())
   }
-  // Ordinary native server staging is intentionally not a managed/private
-  // ACL: the existing parent DACL/group inheritance is preserved. Only these
-  // two fresh create-new paths set the current user as the initial owner,
+  // Ordinary native staging is intentionally not a managed/private
+  // ACL: the existing parent DACL/group inheritance is preserved. Only
+  // fresh create-new paths set the current user as the initial owner,
   // as required by the unchanged ordinary publication fingerprint guard.
   // No existing leaf is opened or changed, no fallback or path cleanup.
-  fn create_server_fresh_child(p:&Path,share:u32,flags:u32)->std::io::Result<File>{
+  fn create_native_fresh_child(p:&Path,share:u32,flags:u32)->std::io::Result<File>{
    use std::{io,os::windows::io::FromRawHandle};
    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_GENERIC_READ,FILE_GENERIC_WRITE}};
    let invalid=||io::Error::other("ordinary server new stage qualification failed");
@@ -469,11 +469,50 @@
    verified.map_err(|_|invalid())?;
    Ok(file)
   }
+  // A downloaded stage becomes the visible file by rename. An elevated
+  // token's default owner may be Administrators, which would prevent the
+  // next replacement from preserving history. Never re-own a resumed file.
+  pub(crate) fn open_native_download_stage(w:&crate::model::Workspace,p:&Path)->Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_ATTRIBUTE_NORMAL};
+   w.verify()?;
+   ensure!(p.parent()==Some(w.work.as_path())&&p.file_name().and_then(|s|s.to_str())
+    .and_then(|s|s.strip_prefix("download-")).is_some_and(crate::model::valid_hash),"invalid native download stage");
+   let share=FILE_SHARE_READ|FILE_SHARE_WRITE;
+   let f=match create_native_fresh_child(p,share,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL){
+    Ok(f)=>f,
+    Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{
+     fs::OpenOptions::new().read(true).write(true).share_mode(share).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?
+    }
+    Err(e)=>return Err(e.into()),
+   };
+   locked_id(&f)?;locked_path_matches(&f,p)?;acl_fingerprint_handle(&f)?;w.verify()?;
+   Ok(f)
+  }
+  #[cfg(test)]
+  #[test]
+  fn native_download_stage_owner_resume_and_link_refusal()->Result<()>{
+   use std::io::Write;
+   let t=tempfile::tempdir()?;let root=t.path().join("root");fs::create_dir(&root)?;
+   let w=crate::model::Workspace::open(&root,&t.path().join("state"))?;
+   let name=format!("download-{}",crate::model::digest(b"fixture"));
+   let p=w.work.join(&name);
+   ensure!(open_native_download_stage(&w,&root.join(&name)).is_err()&&!root.join(&name).exists(),"wrong parent accepted");
+   let reference=tempfile::tempfile_in(&w.work)?;
+   let mut f=open_native_download_stage(&w,&p)?;
+   ensure!(fixture_server_owner_matches_user(&f)==Some(true)&&fixture_server_group_dacl(&f)?==fixture_server_group_dacl(&reference)?,"download security differs");
+   let id=locked_id(&f)?;f.write_all(b"partial")?;drop(f);
+   let resumed=open_native_download_stage(&w,&p)?;
+   ensure!(locked_id(&resumed)?==id&&fs::read(&p)?==b"partial","resume lost original bytes or identity");
+   drop(resumed);
+   let link=w.work.join("neighbor");fs::hard_link(&p,&link)?;
+   ensure!(open_native_download_stage(&w,&p).is_err()&&fs::read(&link)?==b"partial","linked stage accepted or modified");
+   Ok(())
+  }
   pub(crate) fn create_server_upload_stage(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_ATTRIBUTE_NORMAL};
    let valid=p.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("upload-")).is_some_and(crate::model::valid_hash);
    if !valid{return Err(std::io::Error::other("ordinary server upload name refused"));}
-   create_server_fresh_child(p,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL)
+   create_native_fresh_child(p,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL)
   }
   pub(crate) fn create_server_upload_candidate(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE,FILE_ATTRIBUTE_TEMPORARY};
@@ -481,7 +520,7 @@
    if !valid{return Err(std::io::Error::other("ordinary server candidate name refused"));}
    // Preserve tempfile 3.27 named-file read/write/share/temporary behavior;
    // do not request DELETE access, and do not combine NORMAL with TEMPORARY.
-   create_server_fresh_child(p,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_ATTRIBUTE_TEMPORARY)
+   create_native_fresh_child(p,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_ATTRIBUTE_TEMPORARY)
   }
   #[cfg(test)]
   pub(crate) fn fixture_server_owner_matches_user(f:&File)->Option<bool>{
@@ -566,7 +605,7 @@
    // sibling. Its NamedTempFile is an independent fresh test object.
    let reference=tempfile::Builder::new().prefix("fixture-inherited-acl-").tempfile_in(&root)?;
    let expected=fixture_server_group_dacl(reference.as_file())?;
-   let mut file=create_server_fresh_child(&dest,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL)?;
+   let mut file=create_native_fresh_child(&dest,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL)?;
    let id=locked_id(&file)?;let acl=acl_fingerprint_handle(&file)?;
    locked_path_matches(&file,&dest)?;
    ensure!(file.metadata()?.len()==0&&fixture_server_group_dacl(&file)?==expected,"fixture initial group or DACL changed");

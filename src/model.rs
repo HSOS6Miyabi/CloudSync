@@ -774,10 +774,10 @@ impl Workspace{
         ensure!(server_upload_scope_matches(&self.work,source,target),"ordinary upload publication scope changed");
         self.independent_history_copy_inner(source,target,e,false,false,true,false)
     }
-    fn independent_history_copy_inner(&self,source:&Path,target:&Path,e:&Entry,private:bool,replay:bool,server_upload:bool,server_private_history:bool)->Result<()> {
-        #[cfg(not(windows))] let _=(server_upload,server_private_history);
-        #[cfg(windows)] if server_private_history{
-            ensure!(private&&replay&&!server_upload&&target.parent()==Some(self.work.as_path()),"fresh server private history scope changed");
+    fn independent_history_copy_inner(&self,source:&Path,target:&Path,e:&Entry,private:bool,replay:bool,server_upload:bool,native_private_history:bool)->Result<()> {
+        #[cfg(not(windows))] let _=(server_upload,native_private_history);
+        #[cfg(windows)] if native_private_history{
+            ensure!(private&&replay&&!server_upload&&target.parent()==Some(self.work.as_path()),"fresh native private history scope changed");
         }
         self.verify()?;ensure!(e.kind=="file"&&e.valid(),"invalid history copy entry");
         let mut from=open_history_read(source)?;
@@ -813,8 +813,8 @@ impl Workspace{
         let mut stage=if server_upload{
             ensure!(!private&&!replay&&stage_parent==self.work.as_path(),"ordinary upload candidate scope changed");
             builder.make_in(stage_parent,crate::managed_local_security::create_server_upload_candidate)?
-        }else if server_private_history{
-            ensure!(stage_dir.is_some()&&stage_parent.parent()==Some(self.work.as_path()),"fresh server private history stage scope changed");
+        }else if native_private_history{
+            ensure!(stage_dir.is_some()&&stage_parent.parent()==Some(self.work.as_path()),"fresh native private history stage scope changed");
             builder.make_in(stage_parent,crate::managed_local_security::create_server_private_history_child)?
         }else{builder.tempfile_in(stage_parent)?};
         #[cfg(not(windows))]
@@ -853,6 +853,14 @@ impl Workspace {
     pub fn apply(&self,a:&Apply)->Result<()>{
         self.apply_inner(a,false)
     }
+    // Fresh Native client replacement only. Bind the private history
+    // creator to the exact download key before any old bytes are copied.
+    #[cfg(windows)]
+    pub(crate) fn apply_fresh_client_download(&self,a:&Apply)->Result<()>{
+        let key=digest(format!("{}\0{}",a.path,a.new.hash).as_bytes());
+        ensure!(a.old.kind=="file"&&a.new.kind=="file"&&a.stage==format!("download-{key}")&&crate::storage::independent_history_id(&a.backup).is_some(),"fresh client history scope changed");
+        self.apply_inner(a,true)
+    }
     // Fresh server file replacement only. Recovery and ordinary callers still
     // enter apply() and cannot opt in to a new archive stage creator.
     #[cfg(windows)]
@@ -877,8 +885,8 @@ impl Workspace {
         ensure!(fresh_server_restore_history_scope_matches(a),"fresh server restore history scope changed");
         self.apply_inner(a,true)
     }
-    fn apply_inner(&self,a:&Apply,server_private_history:bool)->Result<()>{
-        #[cfg(not(windows))] let _=server_private_history;
+    fn apply_inner(&self,a:&Apply,native_private_history:bool)->Result<()>{
+        #[cfg(not(windows))] let _=native_private_history;
         let p=self.path(&a.path)?;
         let before=self.inspect(&a.path,None,true)?;
         let backup=self.work.join(&a.backup);
@@ -900,7 +908,7 @@ impl Workspace {
             if before.kind=="file"{
                 ensure!(!backup.exists(),"retired version already exists");
                 #[cfg(windows)]
-                if server_private_history{
+                if native_private_history{
                     // Only the existing visible old object can enter the new
                     // stage creator, after the unchanged source checks.
                     self.independent_history_copy_inner(&p,path,&a.old,true,true,false,true)?;
