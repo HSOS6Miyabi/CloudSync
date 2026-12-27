@@ -4,6 +4,64 @@
 use super::*;
 use rusqlite::{Transaction, TransactionBehavior};
 
+// Only the exact normal Direct index schema is allowed to authorize
+// recovery moves. The original tables already have these definitions; no
+// migration or repair of a malformed database is attempted by this gate.
+const RECOVERY_TABLES:&[(&str,&str)]=&[
+    ("meta","CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)"),
+    ("direct_files","CREATE TABLE direct_files(path TEXT PRIMARY KEY,shard INTEGER NOT NULL,entry TEXT NOT NULL,stamp TEXT NOT NULL) WITHOUT ROWID"),
+    ("direct_dirty","CREATE TABLE direct_dirty(shard INTEGER PRIMARY KEY)"),
+    ("client_pending","CREATE TABLE client_pending(path TEXT PRIMARY KEY) WITHOUT ROWID"),
+    ("direct_delete_identity","CREATE TABLE direct_delete_identity(path TEXT PRIMARY KEY,physical TEXT NOT NULL) WITHOUT ROWID"),
+];
+fn normalized_ddl(sql:&str)->String{
+    let compact=sql.chars().filter(|c|!c.is_ascii_whitespace()).collect::<String>().to_ascii_lowercase();
+    compact.strip_prefix("createtableifnotexists").map(|tail|format!("createtable{tail}"))
+        .or_else(||compact.strip_prefix("createindexifnotexists").map(|tail|format!("createindex{tail}")))
+        .unwrap_or(compact)
+}
+pub(in crate::direct) fn qualify_recovery_schema(db:&Connection)->Result<()>{
+    const PROTECTED:&str="('meta','direct_files','direct_dirty','client_pending','direct_delete_identity')";
+    for &(name,expected) in RECOVERY_TABLES{
+        let row:Option<(String,String,String)>=db.query_row(
+            "SELECT type,name,sql FROM main.sqlite_schema WHERE name=?1 COLLATE NOCASE",
+            [name],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        ensure!(row.is_some_and(|(kind,actual,sql)|kind=="table"&&actual==name
+            &&normalized_ddl(&sql)==normalized_ddl(expected)),"Direct Local recovery unexpected table schema");
+        let key=if name=="meta"{"key"}else if name=="direct_dirty"{"shard"}else{"path"};
+        let mut pk=db.prepare("SELECT name,pk FROM pragma_table_xinfo(?1,'main') WHERE pk>0 ORDER BY pk")?;
+        let keys=pk.query_map([name],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ensure!(keys==vec![(key.to_owned(),1)],"Direct Local recovery unexpected primary key");
+        let mut ix=db.prepare("SELECT name,\"unique\",origin,partial FROM pragma_index_list(?1,'main') ORDER BY name")?;
+        let actual=ix.query_map([name],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut expected_indexes=Vec::new();
+        if name=="direct_files"{expected_indexes.push(("direct_shard".to_owned(),0,"c".to_owned(),0));}
+        if name!="direct_dirty"{expected_indexes.push((format!("sqlite_autoindex_{name}_1"),1,"pk".to_owned(),0));}
+        ensure!(actual==expected_indexes,"Direct Local recovery unexpected index topology");
+    }
+    ensure!(!db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name COLLATE NOCASE IN {PROTECTED})"),[],|r|r.get::<_,bool>(0))?,
+        "Direct Local recovery unexpected temporary schema");
+    ensure!(!db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name COLLATE NOCASE IN {PROTECTED}) OR EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE type='trigger' AND tbl_name COLLATE NOCASE IN {PROTECTED})"),[],|r|r.get::<_,bool>(0))?,
+        "Direct Local recovery found an unexpected settlement trigger");
+    // The only explicit normal index on these tables is this nonunique
+    // lookup index; implicit primary-key indexes are defined by exact DDL.
+    let mut q=db.prepare(&format!("SELECT name,tbl_name,sql FROM main.sqlite_schema WHERE type='index' AND sql IS NOT NULL AND tbl_name COLLATE NOCASE IN {PROTECTED}"))?;
+    let indexes=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(indexes.len()==1&&indexes[0].0=="direct_shard"&&indexes[0].1=="direct_files"
+        &&normalized_ddl(&indexes[0].2)==normalized_ddl("CREATE INDEX direct_shard ON direct_files(shard,path)"),
+        "Direct Local recovery unexpected index schema");
+    drop(q);
+    // No FK can cascade a settlement into another table. Never toggle
+    // foreign_keys to make a malformed schema appear safe.
+    ensure!(!db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema AS s, pragma_foreign_key_list(s.name,'main') AS f WHERE s.type='table' AND f.\"table\" COLLATE NOCASE IN {PROTECTED})"),[],|r|r.get::<_,bool>(0))?,
+        "Direct Local recovery unexpected incoming foreign key");
+    Ok(())
+}
+
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
@@ -49,15 +107,19 @@ impl Direct {
             anyhow::bail!("Direct Local recovery requires a local peer")
         };
         let db = &self.db.db;
+        let owner_lease=self.local_update_owner.as_ref().context("Direct Local recovery owner lease missing")?;
+        owner_lease.verify(&self.owner)?;
         ensure!(
             self.mode == DirectMode::LocalRecovery
                 && db.is_autocommit()
+                && db.query_row("PRAGMA main.journal_mode",[],|r|r.get::<_,String>(0))?.eq_ignore_ascii_case("wal")
                 && db.query_row("PRAGMA main.synchronous", [], |r| r.get::<_, i64>(0))? >= 2,
             "Direct Local recovery requires an independent durable transaction"
         );
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
         direct_mode_gate(&tx, self.mode)?;
-        ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name COLLATE NOCASE IN ('meta','direct_files','direct_dirty','client_pending','direct_delete_identity')) OR EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE type='trigger' AND tbl_name COLLATE NOCASE IN ('meta','direct_files','direct_dirty','client_pending','direct_delete_identity'))",[],|row|row.get::<_,bool>(0))?,"Direct Local recovery found an unexpected settlement trigger");
+        qualify_recovery_schema(&tx)?;
+
         ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM main.meta WHERE key='direct_reverse_required_v1' AND value='local-updates-v1')",[],|r|r.get::<_,bool>(0))?,"Direct Local recovery binding missing");
         let raw: String =
             tx.query_row("SELECT value FROM main.meta WHERE key=?1", [PENDING], |r| {
@@ -126,10 +188,7 @@ impl Direct {
         let stage = target.with_file_name(format!(".cloudsync-upload-{id}"));
         let retained = archive.with_file_name(format!("retained-{id}"));
         self.w.verify()?;
-        ensure!(
-            self.store.read_all(OWNER)? == self.owner,
-            "Direct Local recovery owner changed"
-        );
+        owner_lease.verify(&self.owner)?;
         let mut source = hold(&source, &r.source_id, &r.new)?;
         let slots = (
             present(&target)?,
@@ -146,7 +205,8 @@ impl Direct {
                 self.w.verify()?;
                 ensure!(!present(&stage)?&&!present(&retained)?,"Direct Local recovery contender appeared");
                 let peer=if r.upload{&published}else{&source};
-                settle(tx,peer,&raw,&original,&stamp)?;
+                settle(tx,peer,&raw,&original,&stamp,owner_lease,&self.owner)?;
+                owner_lease.verify(&self.owner)?;
                 Ok("SETTLED")
             }
             (false,true,true,false)|(true,false,true,false)|(true,false,false,true)=>{
@@ -155,7 +215,9 @@ impl Direct {
                 let mut previous=hold(if slots.1{&archive}else{&target},&r.old_id,&r.old)?;
                 let mut proposed=hold(if slots.2{&stage}else{&retained},&r.stage_id,&r.new)?;
                 self.w.verify()?;
+                owner_lease.verify(&self.owner)?;
                 if slots.1{sec::rename_locked(&previous,&target)?;}
+                owner_lease.verify(&self.owner)?;
                 if slots.2{sec::rename_locked(&proposed,&retained)?;}
                 verify(&mut previous,&r.old_id,&r.old)?;
                 verify(&mut proposed,&r.stage_id,&r.new)?;
@@ -164,7 +226,9 @@ impl Direct {
                 self.w.verify()?;
                 ensure!(tx.execute("UPDATE main.meta SET key=?1 WHERE key=?2 AND value=?3",
                     params![format!("direct_local_rollback_v1_{id}"),PENDING,raw])?==1,"Direct Local recovery marker changed");
+                owner_lease.verify(&self.owner)?;
                 tx.commit()?;
+                owner_lease.verify(&self.owner)?;
                 Ok("ROLLED_BACK")
             }
             _=>anyhow::bail!("Direct Local recovery ambiguous or occupied; preserve all versions for manual resolution"),
@@ -178,7 +242,10 @@ pub(super) fn settle(
     receipt: &str,
     original: &str,
     stamp: &str,
+    owner_lease: &LocalUpdateOwnerLease,
+    expected_owner: &[u8],
 ) -> Result<()> {
+    owner_lease.verify(expected_owner)?;
     let r: Receipt = serde_json::from_str(receipt)?;
     let p = &r.path;
     let id = &r.id;
@@ -211,6 +278,32 @@ pub(super) fn settle(
         )? == 1,
         "Direct Local recovery descriptor changed"
     );
+    owner_lease.verify(expected_owner)?;
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod schema_tests{
+    use super::*;
+    fn fixture()->Result<Connection>{
+        let db=Connection::open_in_memory()?;
+        for &(_,ddl) in RECOVERY_TABLES{db.execute_batch(ddl)?;}
+        db.execute_batch("CREATE INDEX direct_shard ON direct_files(shard,path)")?;
+        qualify_recovery_schema(&db)?;
+        Ok(db)
+    }
+    #[test]
+    fn local_recovery_schema_rejects_temp_shadow_extra_index_and_incoming_fk()->Result<()>{
+        let db=fixture()?;
+        db.execute_batch("CREATE TEMP TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)")?;
+        assert!(qualify_recovery_schema(&db).unwrap_err().to_string().contains("temporary schema"));
+        let db=fixture()?;
+        db.execute_batch("CREATE INDEX unexpected_content ON direct_files(entry)")?;
+        assert!(qualify_recovery_schema(&db).unwrap_err().to_string().contains("index"));
+        let db=fixture()?;
+        db.execute_batch("CREATE TABLE child(path TEXT REFERENCES direct_files(path) ON DELETE CASCADE)")?;
+        assert!(qualify_recovery_schema(&db).unwrap_err().to_string().contains("incoming foreign key"));
+        Ok(())
+    }
 }

@@ -8,6 +8,89 @@ use std::io::{Seek, SeekFrom};
 
 const PENDING: &str = "direct_local_update_pending_v1";
 
+// Session-held owner binding for this Local-only mode. This is not an
+// authenticated immutable generation and must not be used across reopen.
+const OWNER_LIMIT:usize=4096;
+const UNORDINARY:u32=0x400|0x1000|0x40000|0x400000;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct OwnerObjectId{volume:u64,file:[u8;16]}
+fn owner_object_id(f:&File)->Result<OwnerObjectId>{
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileIdInfo,FILE_ID_INFO};
+    let mut info:FILE_ID_INFO=unsafe{std::mem::zeroed()};
+    ensure!(unsafe{GetFileInformationByHandleEx(f.as_raw_handle() as _,FileIdInfo,
+        (&mut info as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32)}!=0
+        &&info.VolumeSerialNumber!=0&&info.FileId.Identifier!=[0;16],"Direct Local owner object identity unavailable");
+    Ok(OwnerObjectId{volume:info.VolumeSerialNumber,file:info.FileId.Identifier})
+}
+fn owner_exact_name(f:&File,path:&Path,dir:bool)->Result<OwnerObjectId>{
+    use std::os::windows::{io::AsRawHandle,ffi::OsStringExt,fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let md=f.metadata()?;
+    ensure!((if dir{md.is_dir()}else{md.is_file()})&&md.file_attributes()&UNORDINARY==0,
+        "Direct Local owner lease is nonordinary");
+    if !dir{let _=direct_local_file_id(f)?;}
+    let mut out=vec![0u16;32768];
+    let n=unsafe{GetFinalPathNameByHandleW(f.as_raw_handle() as _,out.as_mut_ptr(),out.len() as u32,0)} as usize;
+    ensure!(n>0&&n<out.len()&&std::path::PathBuf::from(std::ffi::OsString::from_wide(&out[..n]))==path,
+        "Direct Local owner lease name changed");
+    owner_object_id(f)
+}
+pub(super) struct LocalUpdateOwnerLease{
+    root:std::path::PathBuf,path:std::path::PathBuf,parents:Vec<File>,parent_ids:Vec<OwnerObjectId>,
+    root_id:OwnerObjectId,marker:File,marker_id:OwnerObjectId,expected:Vec<u8>,
+}
+impl LocalUpdateOwnerLease{
+    // Called only during LocalUpdates open under the existing destination
+    // writer lock, with exact owner bytes already derived from this index.
+    pub(super) fn open(store:&Store,expected:&[u8])->Result<Self>{
+        use std::os::windows::fs::{OpenOptionsExt,MetadataExt};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ};
+        let Store::Local(root)=store else{anyhow::bail!("Direct Local owner lease requires Local storage")};
+        ensure!(root.is_absolute()&&root.canonicalize()?==*root&&!expected.is_empty()&&expected.len()<=OWNER_LIMIT,
+            "Direct Local owner lease binding invalid");
+        let (path,parents)=direct_local_path_lease(root,OWNER)?.context("Direct Local owner parent missing")?;
+        let mut names=path.parent().context("Direct Local owner parent")?.ancestors().collect::<Vec<_>>();
+        names.reverse();
+        ensure!(names.len()==parents.len(),"Direct Local owner ancestry unavailable");
+        let parent_ids=parents.iter().zip(&names).map(|(f,p)|owner_exact_name(f,p,true)).collect::<Result<Vec<_>>>()?;
+        let at=names.iter().position(|p|*p==root.as_path()).context("Direct Local owner root lease missing")?;
+        let root_id=parent_ids[at];
+        let md=fs::symlink_metadata(&path)?;
+        ensure!(md.is_file()&&md.file_attributes()&UNORDINARY==0,"Direct Local owner marker nonordinary");
+        let marker=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+        let marker_id=owner_exact_name(&marker,&path,false)?;
+        ensure!(marker_id.volume==root_id.volume,"Direct Local owner marker volume changed");
+        let lease=Self{root:root.clone(),path,parents,parent_ids,root_id,marker,marker_id,expected:expected.to_vec()};
+        lease.verify(expected)?;
+        Ok(lease)
+    }
+    // Marker read handle excludes file data writes/deletes without giving this
+    // helper write or DELETE access. Parent handles exclude name replacement.
+    // Verification is in-process only; a later open must requalify the owner.
+    pub(super) fn verify(&self,expected:&[u8])->Result<()>{
+        ensure!(self.expected==expected&&self.root.canonicalize()?==self.root,"Direct Local owner binding changed");
+        let mut names=self.path.parent().context("Direct Local owner parent")?.ancestors().collect::<Vec<_>>();
+        names.reverse();
+        ensure!(names.len()==self.parents.len()&&names.len()==self.parent_ids.len(),"Direct Local owner ancestry changed");
+        for ((handle,path),id) in self.parents.iter().zip(&names).zip(&self.parent_ids){
+            ensure!(owner_exact_name(handle,path,true)?==*id,"Direct Local owner ancestor identity changed");
+            if *path==self.root.as_path(){ensure!(*id==self.root_id,"Direct Local owner root identity changed");}
+        }
+        ensure!(owner_exact_name(&self.marker,&self.path,false)?==self.marker_id
+            &&self.marker.metadata()?.len()==expected.len() as u64,"Direct Local owner marker identity or size changed");
+        let mut input=&self.marker;
+        input.rewind()?;
+        let mut raw=Vec::with_capacity(expected.len());
+        input.take((OWNER_LIMIT+1) as u64).read_to_end(&mut raw)?;
+        ensure!(raw==expected&&owner_exact_name(&self.marker,&self.path,false)?==self.marker_id,
+            "Direct Local owner marker bytes changed");
+        Ok(())
+    }
+}
+
+
 fn content(file: &mut File) -> Result<Entry> {
     let size = file.metadata()?.len();
     file.rewind()?;
@@ -40,6 +123,8 @@ impl Direct {
         );
         let db = &self.db.db;
         direct_mode_gate(db, self.mode)?;
+        let owner_lease=self.local_update_owner.as_ref().context("Direct Local owner lease missing")?;
+        owner_lease.verify(&self.owner)?;
         let shard = model::prefix(p) as i64;
         let (original, stamp): (String, String) = db.query_row(
             "SELECT entry,stamp FROM direct_files WHERE path=?1 AND shard=?2",
@@ -89,10 +174,7 @@ impl Direct {
                 "Direct Local prepublication drift"
             );
             self.w.verify()?;
-            ensure!(
-                self.store.read_all(OWNER)? == self.owner,
-                "Direct Local owner changed"
-            );
+            owner_lease.verify(&self.owner)?;
             ensure!(
                 db.query_row("PRAGMA main.synchronous", [], |r| r.get::<_, i64>(0))? >= 2,
                 "Direct Local update requires durable SQLite"
@@ -118,8 +200,10 @@ impl Direct {
             "Direct Local update requires its own durable intent"
         );
         ensure!(db.execute("INSERT INTO main.meta(key,value) SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM main.direct_files WHERE path=?3 AND entry=?4 AND stamp=?5 AND shard=?6) AND EXISTS(SELECT 1 FROM main.meta WHERE key='direct_reverse_required_v1' AND value='local-updates-v1')",params![PENDING,receipt,p,original,stamp,shard])?==1,"Direct Local baseline or mode changed");
+        owner_lease.verify(&self.owner)?;
         sec::rename_locked(old, &archive)?;
         after_archive(target)?;
+        owner_lease.verify(&self.owner)?;
         sec::rename_locked(&stage, target)?;
         ensure!(
             content(&mut stage)?.same(&desired)
@@ -135,11 +219,15 @@ impl Direct {
             &receipt,
             &original,
             &stamp,
-        )
+            owner_lease,
+            &self.owner,
+        )?;
+        owner_lease.verify(&self.owner)
     }
 }
 #[path = "direct_local_recovery.rs"]
 mod recovery;
+pub(super) use recovery::qualify_recovery_schema;
 
 #[cfg(test)]
 mod tests {
@@ -487,6 +575,99 @@ mod tests {
             .to_string()
             .contains("receipt invalid"));
         assert!(!f.root.join("a").exists());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore="requires independently qualified private NTFS TEMP; owned Local fixture"]
+    fn local_updates_owner_lease_spans_actual_archive_and_settlement()->Result<()> {
+        // Same actual LocalUpdates path as the existing physical fixtures,
+        // with an independently qualified temp parent at execution.
+        let f=Fixture::new()?;
+        let d=f.open(false)?;
+        let base=baseline(&d)?;
+        let owner=f.remote.join(OWNER);
+        let original=fs::read(&owner)?;
+        let moved_owner=f.remote.join(".cloudsync-direct/fixture-moved-owner");
+        let moved_root=f.remote.with_file_name("fixture-moved-remote");
+        assert!(!moved_owner.exists()&&!moved_root.exists());
+        fs::write(f.remote.join("files/a"),b"pull")?;
+        assert!(File::options().write(true).open(&owner).is_err());
+        let writer=d.store.lock(".cloudsync-direct/write.lock")?;
+        let mut entered=false;
+        d.update_local_pair("a",&base,|_|{
+            entered=true;
+            assert!(File::options().write(true).open(&owner).is_err());
+            assert!(fs::rename(&owner,&moved_owner).is_err());
+            assert!(fs::rename(&f.remote,&moved_root).is_err());
+            Ok(())
+        })?;
+        writer.release()?;
+        assert!(entered);
+        assert_eq!(fs::read(f.root.join("a"))?,b"pull");
+        assert_eq!(fs::read(f.remote.join("files/a"))?,b"pull");
+        assert_eq!(baseline(&d)?.hash,model::digest(b"pull"));
+        assert_eq!(fs::read(&owner)?,original);
+        assert!(fs::rename(&owner,&moved_owner).is_err());
+        let record=receipt(&d,"direct_local_archive_v1_*")?;
+        let id=record["id"].as_str().context("fixture archive receipt")?;
+        assert_eq!(fs::read(f.root.join(model::WORK).join(format!("previous-{id}")))?,b"base");
+        direct_mode_gate(&d.db.db,DirectMode::LocalUpdates)?;
+        drop(d);
+        assert_eq!(fs::read(&owner)?,original);
+        println!("DIRECT_LOCAL_UPDATE_OWNER_LEASE_PASS");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore="requires independently qualified private NTFS TEMP; owned Local fixture"]
+    fn local_recovery_refuses_malformed_baseline_and_busy_owner_before_moves()->Result<()>{
+        for malformed in [true,false]{
+            let f=Fixture::new()?;
+            let (base,id)=f.interrupt(false)?;
+            let owner=f.remote.join(OWNER);
+            let marker=fs::read(&owner)?;
+            let target=f.root.join("a");
+            let archive=f.root.join(model::WORK).join(format!("previous-{id}"));
+            let stage=f.root.join(format!(".cloudsync-upload-{id}"));
+            assert!(!target.exists());
+            let mut busy=None;
+            if malformed{
+                let db=Connection::open(f.state.join("direct.db"))?;
+                crate::clientdb::register(&db)?;crate::range_tree::register(&db)?;
+                // Retain original table as evidence, create a deliberately
+                // nonunique shadow baseline in this synthetic DB only.
+                db.execute_batch("ALTER TABLE direct_files RENAME TO fixture_original_files;
+                    CREATE TABLE direct_files(path TEXT,shard INTEGER,entry TEXT,stamp TEXT);
+                    INSERT INTO direct_files SELECT * FROM fixture_original_files;
+                    INSERT INTO direct_files SELECT * FROM fixture_original_files;")?;
+            }else{
+                // Do not modify owner bytes; only hold incompatible write
+                // access to prove recovery cannot acquire its read lease.
+                busy=Some(File::options().write(true).open(&owner)?);
+            }
+            let db=Connection::open(f.state.join("direct.db"))?;
+            let schema_before:i64=db.query_row("PRAGMA main.schema_version",[],|r|r.get(0))?;
+            let pending:String=db.query_row("SELECT value FROM main.meta WHERE key=?1",[PENDING],|r|r.get(0))?;
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM main.direct_files WHERE path='a'",[],|r|r.get::<_,i64>(0))?,if malformed{2}else{1});
+            drop(db);
+            let err=f.recover().unwrap_err();
+            if malformed{assert!(format!("{err:#}").contains("unexpected table schema"));}
+            assert!(!target.exists());
+            assert_eq!(fs::read(&archive)?,b"base");
+            assert_eq!(fs::read(&stage)?,b"next");
+            assert_eq!(fs::read(f.remote.join("files/a"))?,b"next");
+            assert_eq!(fs::read(&owner)?,marker);
+            drop(busy);
+            let db=Connection::open(f.state.join("direct.db"))?;
+            let still:String=db.query_row("SELECT value FROM main.meta WHERE key=?1",[PENDING],|r|r.get(0))?;
+            assert_eq!(still,pending);
+            if malformed{assert_eq!(db.query_row("PRAGMA main.schema_version",[],|r|r.get::<_,i64>(0))?,schema_before);}
+            let actual:String=db.query_row("SELECT entry FROM main.direct_files WHERE path='a'",[],|r|r.get(0))?;
+            assert_eq!(serde_json::from_str::<Entry>(&actual)?,base);
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM main.direct_files WHERE path='a'",[],|r|r.get::<_,i64>(0))?,if malformed{2}else{1});
+        }
+        println!("DIRECT_LOCAL_RECOVERY_SCHEMA_AND_OWNER_REFUSAL_PASS");
         Ok(())
     }
 
