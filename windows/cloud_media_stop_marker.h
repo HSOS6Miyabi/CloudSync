@@ -9,6 +9,14 @@ using manual_exclusions_ui::Handle;
 using manual_exclusions_ui::same_id;
 using manual_exclusions_ui::same_name;
 enum class Publication { Published, Existing, Uncertain, Hold };
+enum class Observation { Running, Terminal, Unknown };
+constexpr Observation classify_wait(DWORD result) noexcept{
+    return result==WAIT_TIMEOUT?Observation::Running:result==WAIT_OBJECT_0?Observation::Terminal:Observation::Unknown;
+}
+static_assert(classify_wait(WAIT_TIMEOUT)==Observation::Running);
+static_assert(classify_wait(WAIT_OBJECT_0)==Observation::Terminal);
+static_assert(classify_wait(WAIT_FAILED)==Observation::Unknown);
+static_assert(classify_wait(WAIT_ABANDONED)==Observation::Unknown);
 class StateLease {
     fs::path state_;
     Handle directory_;
