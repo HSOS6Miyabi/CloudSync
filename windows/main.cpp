@@ -1639,8 +1639,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     HICON trayIcon=nullptr;
     com_ptr<ITaskbarList3> taskbarList;
     enum class TransferDirection{Unknown,Upload,Download};
-    struct TransferRecord{uint64_t done=0,total=0;bool known=false;TransferDirection direction=TransferDirection::Unknown;};
-    struct TransferSummary{bool active=false,known=false,zeroTotal=false;uint64_t done=0,total=0;};
+    struct TransferRecord{uint64_t done=0,total=0,reused=0;bool known=false,reuseKnown=false;TransferDirection direction=TransferDirection::Unknown;};
+    struct TransferSummary{bool active=false,known=false,zeroTotal=false,reuseKnown=true;uint64_t done=0,total=0,reused=0;};
     std::map<std::wstring,TransferRecord> activeTransfers;
     bool transferOverflow=false;
     native_sync_activity_fallback::Pass nativeSyncActivity;bool panelNativeActivityLabel=false;
@@ -1795,6 +1795,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             result.active=true;
             if(!transfer.known||~uint64_t{0}-result.done<transfer.done||~uint64_t{0}-result.total<transfer.total){result.known=false;continue;}
             result.done+=transfer.done;result.total+=transfer.total;
+            result.reuseKnown=result.reuseKnown&&transfer.reuseKnown;
+            if(result.reuseKnown)result.reused+=transfer.reused; // each contribution is bounded by done
         }
         result.zeroTotal=result.active&&result.known&&result.total==0;
         if(!result.active||result.total==0)result.known=false;
@@ -1862,7 +1864,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(part.known){auto value=size_text(part.done)+L" / "+size_text(part.total);if(!stopped&&part.done==part.total)value+=L" · "+std::wstring(ui::chinese()?L"等待传输结果":L"Waiting for transfer result");return value;}
             if(part.zeroTotal)return stopped?size_text(0):size_text(0)+L" · "+(ui::chinese()?L"等待传输结果":L"Waiting for transfer result");
             return ui::tr(L"total size not reported");
-        };auto label=ui::tr(prefix)+quantity(transfer);for(auto const& [direction,key]:std::array<std::pair<TransferDirection,wchar_t const*>,3>{{{TransferDirection::Upload,L"Upload: "},{TransferDirection::Download,L"Download: "},{TransferDirection::Unknown,L"Direction not reported: "}}}){auto part=current_transfer_progress(direction);if(part.active){label+=L"\n"+ui::tr(key)+quantity(part);}}panelTransferDetail.Text(hstring(label));Automation::AutomationProperties::SetHelpText(panelTransferBar,hstring(label));ToolTipService::SetToolTip(panelTransferDetail,box_value(hstring(label)));} void render_current_transfers(){apply_taskbar_progress();render_panel_transfer();}
+        };auto label=ui::tr(prefix)+quantity(transfer);for(auto const& [direction,key]:std::array<std::pair<TransferDirection,wchar_t const*>,3>{{{TransferDirection::Upload,L"Upload: "},{TransferDirection::Download,L"Download: "},{TransferDirection::Unknown,L"Direction not reported: "}}}){auto part=current_transfer_progress(direction);if(part.active){
+            label+=L"\n"+ui::tr(key)+quantity(part);
+            if(part.known&&part.reuseKnown&&part.reused){
+                label+=ui::chinese()?L"\n本次传输 ":L"\nTransferred this attempt ";
+                label+=size_text(part.done-part.reused);
+                label+=ui::chinese()?L" · 已复用 ":L" · Reused ";
+                label+=size_text(part.reused);
+            }
+        }}panelTransferDetail.Text(hstring(label));Automation::AutomationProperties::SetHelpText(panelTransferBar,hstring(label));ToolTipService::SetToolTip(panelTransferDetail,box_value(hstring(label)));} void render_current_transfers(){apply_taskbar_progress();render_panel_transfer();}
     void clear_current_transfers(){
         activeTransfers.clear();transferOverflow=false;nativeSyncActivity.clear();render_current_transfers();
     }
@@ -1882,6 +1892,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(value.HasKey(L"direction")){auto field=value.GetNamedValue(L"direction");if(field.ValueType()==JsonValueType::String){auto direction=field.GetString();if(direction==L"upload")transfer.direction=TransferDirection::Upload;else if(direction==L"download")transfer.direction=TransferDirection::Download;}}
         auto haveDone=number(L"completed_bytes",transfer.done);
         transfer.known=haveDone&&number(L"total_bytes",transfer.total)&&transfer.done<=transfer.total;
+        transfer.reuseKnown=transfer.known&&number(L"reused_bytes",transfer.reused)&&transfer.reused<=transfer.done;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
         if(phase==L"start"&&transfer.known&&transfer.done==0)testTransferStartZero=true;
         if(phase==L"progress"&&transfer.known&&transfer.done>testTransferMaxDone){testTransferMaxDone=transfer.done;++testTransferIncreases;}
@@ -8966,6 +8977,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             handle_line("SYNC RESUMED");handle_line("SYNC ERROR temporary");if(panelStatusState!=state_error||!pendingConflictCopyNotice)throw std::runtime_error("conflict hid failure or lost preserved copy");
             handle_line("SYNC START");handle_line("SYNC OK");if(panelStatusState!=state_conflict||pendingConflictCopyNotice)throw std::runtime_error("verified preserved conflict not shown on completion");
             handle_line("SYNC START");handle_line(R"(ACTIVITY {"path":"not-a-conflict.txt","action":"uploaded","size":8,"time":1700000000})");handle_line("SYNC OK");if(panelStatusState!=state_synced)throw std::runtime_error("filename guessed conflict or stale warning not cleared");
+            handle_line("SYNC START");
+            handle_line(R"(TRANSFER {"path":"reuse.bin","direction":"download","phase":"progress","completed_bytes":75,"total_bytes":100,"reused_bytes":50})");
+            auto measuredReuse=current_transfer_progress(TransferDirection::Download);
+            if(!measuredReuse.known||!measuredReuse.reuseKnown||measuredReuse.reused!=50||measuredReuse.done!=75)
+                throw std::runtime_error("native reuse counted as new transfer");
+            handle_line(R"(TRANSFER {"path":"reuse.bin","direction":"download","phase":"progress","completed_bytes":75,"total_bytes":100,"reused_bytes":99})");
+            if(current_transfer_progress().reuseKnown)throw std::runtime_error("invalid reuse accepted");
+            handle_line(R"(TRANSFER {"path":"reuse.bin","phase":"error"})");
+            if(current_transfer_progress().active)throw std::runtime_error("failed native transfer retained");
             handle_line("SYNC START");handle_line(R"(TRANSFER {"path":"synthetic.bin","phase":"progress","completed_bytes":25,"total_bytes":100})");
             safe([]{throw std::runtime_error("Synthetic local operation error");});
             if(panelStatusState!=state_syncing||current_transfer_progress().done!=25||panelTransferBar.Value()!=25||settingsStatusKind!=2||std::wstring(settingsSyncStatus.Text())!=ui::tr(L"Syncing files")||panelOperationStatus.Visibility()!=Visibility::Visible)throw std::runtime_error("local operation failure changed real synchronization status");

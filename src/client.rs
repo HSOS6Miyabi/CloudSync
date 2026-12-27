@@ -430,7 +430,13 @@ impl Client{
     // The CF provider (including fallback paths), absent/replaced files and
     // forced/conflicting reconciliation are deliberately outside this slice.
     fn ordinary_progress<'p>(&self,p:&'p str,l:&Entry,direction:client_native_progress::Direction)->Option<client_native_progress::Attempt<'p>>{
-        if self.cloud.is_some()||l.kind!="file"||l.file_key.is_empty()||!valid_path(p){return None}
+        if self.cloud.is_some()||!valid_path(p){return None}
+        // pull verifies absence before starting the stage. Its ledger describes
+        // validated stage writes only and never opens an Explorer target.
+        if !l.exists()&&direction==client_native_progress::Direction::Download{
+            return Some(client_native_progress::Attempt::new(p,direction))
+        }
+        if l.kind!="file"||l.file_key.is_empty(){return None}
         let path=self.w.path(p).ok()?;let meta=fs::symlink_metadata(&path).ok()?;
         if !meta.is_file()||meta.file_type().is_symlink(){return None}
         #[cfg(windows)]{use std::os::windows::fs::MetadataExt;if meta.file_attributes()&0x400!=0{return None}}
@@ -466,7 +472,10 @@ impl Client{
             action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l,None)?;r
         };
         self.finish_reconcile(s,p,&l,&b,result,action)?;
-        if let Some(attempt)=progress.as_ref(){attempt.finish(true)}
+        if let Some(attempt)=progress.as_ref(){
+            let verified=s.base.get(p).zip(s.observed.get(p)).is_some_and(|(base,actual)|base.same(actual));
+            attempt.finish(verified)
+        }
         Ok(())
     }
     fn activity(&self,p:&str,action:&str,size:u64){

@@ -189,11 +189,12 @@ fn assert_ordinary_native_terminal(events:&[serde_json::Value],direction:&str,to
     let mut prior=0;
     for(index,event)in events.iter().enumerate(){
         let fields=event.as_object().expect("transfer event object");
-        assert_eq!(fields.len(),5,"existing transfer schema changed");
+        assert_eq!(fields.len(),6,"ordinary transfer schema changed");
         assert_eq!(event["path"].as_str(),Some("sample.bin"));
         assert_eq!(event["direction"].as_str(),Some(direction));
         assert_eq!(event["total_bytes"].as_u64(),Some(total));
         let done=event["completed_bytes"].as_u64().expect("logical bytes");
+        assert!(event["reused_bytes"].as_u64().expect("reuse basis")<=done);
         assert!(done>=prior&&done<=total,"nonmonotonic or overflowing logical progress");
         let expected=if index==0{"start"}else if index+1==events.len(){terminal}else{"progress"};
         assert_eq!(event["phase"].as_str(),Some(expected),"unexpected phase or duplicated terminal");
@@ -219,9 +220,7 @@ fn ordinary_native_loopback_progress_positive_and_noop(){
     assert!(get(&s.w.root,"sample.bin")==before,"seed remote bytes differ");
     assert!(s.db.lock().unwrap().pending().unwrap().is_none());
     assert!(ordinary_native_progress_once(&left,&left_state,&url,&home).is_empty(),"unchanged pass emitted transfer");
-    // A first download to an absent local path has no qualified physical
-    // identity under the current conservative event slice and emits nothing.
-    assert!(ordinary_native_progress_once(&right,&right_state,&url,&home).is_empty(),"absent target emitted transfer");
+    assert_ordinary_native_progress(&ordinary_native_progress_once(&right,&right_state,&url,&home),"download",before.len() as u64);
     assert!(get(&right,"sample.bin")==before,"first ordinary download bytes differ");
     put(&left,"sample.bin",&after);
     let upload=ordinary_native_progress_once(&left,&left_state,&url,&home);
@@ -233,6 +232,20 @@ fn ordinary_native_loopback_progress_positive_and_noop(){
     assert!(get(&right,"sample.bin")==after,"ordinary download bytes differ");
     assert!(ordinary_native_progress_once(&right,&right_state,&url,&home).is_empty(),"reopened no-op pass emitted transfer");
     assert!(ordinary_native_progress_once(&left,&left_state,&url,&home).is_empty(),"reopened upload no-op emitted transfer");
+    // Keep full prefix chunks, then append a new suffix. The original local
+    // file provides a verified reuse basis for the receiving client.
+    let mut extended=after.clone();
+    extended.extend_from_slice(&[0x67;4096]);
+    put(&left,"sample.bin",&extended);
+    let upload=ordinary_native_progress_once(&left,&left_state,&url,&home);
+    assert_ordinary_native_progress(&upload,"upload",extended.len() as u64);
+    let download=ordinary_native_progress_once(&right,&right_state,&url,&home);
+    assert_ordinary_native_progress(&download,"download",extended.len() as u64);
+    let basis=download[1]["reused_bytes"].as_u64().unwrap();
+    assert!(basis>0&&basis<extended.len() as u64);
+    assert_eq!(download[1]["completed_bytes"].as_u64(),Some(basis));
+    assert!(download[1..].iter().all(|e|e["reused_bytes"].as_u64()==Some(basis)));
+    assert!(get(&right,"sample.bin")==extended,"reused download bytes differ");
     assert!(get(&left,"sample.bin")==get(&right,"sample.bin"),"final local bytes differ");
     assert!(s.db.lock().unwrap().pending().unwrap().is_none());
     assert!(hosted.finish(),"owned Native progress server did not join naturally");

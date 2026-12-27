@@ -1,7 +1,7 @@
 //! Pure, advisory accounting for an ordinary native CloudSync file transfer.
 //! No Shell or native hydration calls. A valid progress ledger says
 //! nothing about a provider commit, baseline persistence, or file identity.
-//! Future upload callers supply the missing indices from the qualified
+//! Upload callers supply the missing indices from the qualified
 //! server preparation response; ordinary downloads supply indices after
 //! validated stage/local reuse. An acknowledgement means a successful chunk
 //! response (upload) or validated stage write (download), never bytes read.
@@ -43,10 +43,10 @@ pub(super) struct Accounting<'a> {
 impl<'a> Accounting<'a> {
     /// Return None for non-presentable input without changing sync decisions.
     /// The complement of `missing` is already validated by the caller.
-    /// No actual transfer exists when there are no missing chunks.
+    /// Full reuse is still provisional until commit and local reconciliation.
     pub(super) fn new(manifest: &'a Manifest, missing: &[usize]) -> Option<Self> {
         if manifest.size == 0 || manifest.size > MAX_PRESENTABLE_BYTES ||
-            missing.is_empty() || !manifest.valid() || missing.len() > manifest.chunks.len() {
+            !manifest.valid() || missing.len() > manifest.chunks.len() {
             return None;
         }
         let mut pending = Vec::new();
@@ -105,10 +105,11 @@ impl Direction { fn key(self)->&'static str { match self { Self::Upload=>"upload
 // Terminal authority remains with the enclosing successful reconcile, after
 // all transport workers have naturally joined. This state only drives display.
 #[derive(Default)]
-struct EventState { current: Option<Snapshot>, closed: bool }
+struct EventState { current: Option<Snapshot>, reused: u64, closed: bool }
 impl EventState {
     fn start(&mut self,s:Snapshot)->bool {
         if self.closed||self.current.is_some(){return false}
+        self.reused=s.completed;
         self.current=Some(s);true
     }
     fn update(&mut self,s:Snapshot)->bool {
@@ -129,25 +130,25 @@ impl<'a> Attempt<'a> {
     pub(super) fn new(path:&'a str,direction:Direction)->Self{
         Self{path,direction,slot:std::sync::Mutex::new(EventSlot{state:EventState::default(),last:std::time::Instant::now()})}
     }
-    fn emit(&self,phase:&str,s:Snapshot){
+    fn emit(&self,phase:&str,s:Snapshot,reused:u64){
         use std::io::Write;
-        let _=writeln!(std::io::stdout().lock(),"TRANSFER {}",serde_json::json!({"path":self.path,"phase":phase,"direction":self.direction.key(),"completed_bytes":s.completed,"total_bytes":s.total}));
+        let _=writeln!(std::io::stdout().lock(),"TRANSFER {}",serde_json::json!({"path":self.path,"phase":phase,"direction":self.direction.key(),"completed_bytes":s.completed,"total_bytes":s.total,"reused_bytes":reused}));
     }
     fn start(&self,s:Snapshot){
         let Ok(mut v)=self.slot.lock()else{return};
         if !v.state.start(s){return}
-        self.emit("start",Snapshot{completed:0,total:s.total});
-        if s.completed>0{self.emit("progress",s)}
+        self.emit("start",Snapshot{completed:0,total:s.total},0);
+        if s.completed>0{self.emit("progress",s,v.state.reused)}
         v.last=std::time::Instant::now();
     }
     fn update(&self,s:Snapshot){
         let Ok(mut v)=self.slot.lock()else{return};
         if !v.state.update(s){return}
-        if s.completed==s.total||v.last.elapsed()>=std::time::Duration::from_millis(250){self.emit("progress",s);v.last=std::time::Instant::now();}
+        if s.completed==s.total||v.last.elapsed()>=std::time::Duration::from_millis(250){self.emit("progress",s,v.state.reused);v.last=std::time::Instant::now();}
     }
     pub(super) fn finish(&self,verified:bool){
         let Ok(mut v)=self.slot.lock()else{return};
-        if let Some(t)=v.state.finish(verified){match t{Terminal::Complete(s)=>self.emit("complete",s),Terminal::Error(s)=>self.emit("error",s)}}
+        if let Some(t)=v.state.finish(verified){match t{Terminal::Complete(s)=>self.emit("complete",s,v.state.reused),Terminal::Error(s)=>self.emit("error",s,v.state.reused)}}
     }
 }
 impl Drop for Attempt<'_>{fn drop(&mut self){self.finish(false)}}
@@ -201,7 +202,7 @@ mod tests {
         let manifest = sample();
         assert!(Accounting::new(&manifest, &[0, 0]).is_none());
         assert!(Accounting::new(&manifest, &[3]).is_none());
-        assert!(Accounting::new(&manifest, &[]).is_none());
+        assert_eq!(Accounting::new(&manifest, &[]).unwrap().snapshot(),snap(10));
         let mut bad = sample(); bad.chunks[1].offset = 3;
         assert!(Accounting::new(&bad, &[0]).is_none());
         bad.size = MAX_PRESENTABLE_BYTES + 1;
@@ -240,7 +241,7 @@ mod tests {
         let mut e=EventState::default();
         assert!(e.start(snap(3)));assert!(!e.start(snap(3)));
         assert!(e.update(snap(8)));assert!(!e.update(snap(3)));
-        assert!(e.update(snap(10)));assert_eq!(e.finish(false),Some(Terminal::Error(snap(10))));
+        assert!(e.update(snap(10)));assert_eq!(e.reused,3);assert_eq!(e.finish(false),Some(Terminal::Error(snap(10))));
         assert!(!e.update(snap(10)));assert_eq!(e.finish(true),None);
         let mut next=EventState::default();assert!(next.start(snap(0)));
         assert!(next.update(snap(10)));assert_eq!(next.finish(true),Some(Terminal::Complete(snap(10))));
