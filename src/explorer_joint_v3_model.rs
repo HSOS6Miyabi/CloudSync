@@ -279,6 +279,114 @@ fn project(
     }
 }
 
+// V3 schema is root-wide, but property 7 is file-layout-only. A qualified
+// directory must not lose ordinary V2 prefix updates merely because no file
+// layout exists. This is a separate synthetic structural projection, not a
+// directory creation, real owner grant, or permission to clear ID7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectoryObservation {
+    registration: Generation,
+    vector: FullVector,
+    kind: ItemKind,
+    state: CommitState,
+    directory_entry_digest: Digest,
+    commit_receipt: Digest,
+}
+impl DirectoryObservation {
+    fn valid(self) -> bool {
+        self.kind == ItemKind::Directory
+            && self.state == CommitState::Committed
+            && self.registration != [0; 16]
+            && self.directory_entry_digest != [0; 32]
+            && self.commit_receipt != [0; 32]
+            && self.vector.resources().is_some()
+    }
+    fn same_item(self, other: Self) -> bool {
+        let a = self.vector.item;
+        let b = other.vector.item;
+        self.registration == other.registration
+            && a.key == b.key
+            && a.owner_scope == b.owner_scope
+            && a.owner_epoch == b.owner_epoch
+            && a.logical_item == b.logical_item
+            && a.binding_digest == b.binding_digest
+            && a.path_digest == b.path_digest
+    }
+}
+enum DirectoryPrior<'a> {
+    Unknown,
+    Fresh(Digest),
+    Acked {
+        directory: DirectoryObservation,
+        ack: Digest,
+        resources: &'a [Resource],
+    },
+}
+#[derive(Debug, PartialEq, Eq)]
+enum DirectoryPrefix {
+    Hold,
+    V3(Vec<Resource>),
+}
+
+/// The actual V2 queue, owner/registration and native ACK remain mandatory.
+/// A prior file receipt or an old ACK containing ID7 cannot establish that
+/// this directory is a known no-file-layout item. Never clear an unknown
+/// prior ID7 just because the current observation looks like a directory.
+fn project_directory_prefix(
+    registration: Registration<'_>,
+    vector: FullVector,
+    current: Option<DirectoryObservation>,
+    receipt: Option<DirectoryObservation>,
+    prior: DirectoryPrior<'_>,
+) -> DirectoryPrefix {
+    if registration.version != SchemaVersion::V3 || !registration.matches(vector) {
+        return DirectoryPrefix::Hold;
+    }
+    let Some(resources) = vector.resources() else {
+        return DirectoryPrefix::Hold;
+    };
+    let Some(directory) = current else {
+        return DirectoryPrefix::Hold;
+    };
+    if !directory.valid()
+        || receipt != Some(directory)
+        || directory.registration != registration.generation
+        || directory.vector != vector
+    {
+        return DirectoryPrefix::Hold;
+    }
+    match prior {
+        DirectoryPrior::Unknown => return DirectoryPrefix::Hold,
+        DirectoryPrior::Fresh(genesis) => {
+            if genesis == [0; 32] || vector.item.fresh_never_attempted != Some(genesis) {
+                return DirectoryPrefix::Hold;
+            }
+        }
+        DirectoryPrior::Acked { directory: old, ack, resources: old_resources } => {
+            let previous = old.vector.policy;
+            let next = vector.policy;
+            if ack == [0; 32]
+                || !old.valid()
+                || !directory.same_item(old)
+                || old.vector.resources().as_deref() != Some(old_resources)
+                || next.catalog_generation < previous.catalog_generation
+                || next.control_generation < previous.control_generation
+                || next.policy_revision < previous.policy_revision
+                || vector.item.scope_epoch < old.vector.item.scope_epoch
+                || (next.catalog_generation == previous.catalog_generation
+                    && (directory.directory_entry_digest != old.directory_entry_digest
+                        || directory.commit_receipt != old.commit_receipt
+                        || next.catalog_digest != previous.catalog_digest
+                        || next.manifest_digest != previous.manifest_digest
+                        || next.source_digest != previous.source_digest))
+            {
+                return DirectoryPrefix::Hold;
+            }
+        }
+    }
+    DirectoryPrefix::V3(resources)
+}
+
 mod tests {
     use super::*;
     use crate::explorer_joint_policy_owner::{ItemKey, JointItem, PositiveBadge};
@@ -433,6 +541,59 @@ mod tests {
             SPLIT_VALUE,
             "Large-file splitting active / 已采用大文件分片"
         );
+    }
+    #[test]
+    fn v3_directory_prefix_requires_typed_current_identity_and_prior_without_id7() {
+        let v = base();
+        let r = reg(SchemaVersion::V3, &V3_DEFINITIONS);
+        let dir = DirectoryObservation {
+            registration: r.generation,
+            vector: v,
+            kind: ItemKind::Directory,
+            state: CommitState::Committed,
+            directory_entry_digest: [31; 32],
+            commit_receipt: [32; 32],
+        };
+        let actual = |observation, prior| {
+            project_directory_prefix(r, v, Some(observation), Some(observation), prior)
+        };
+        assert_eq!(actual(dir, DirectoryPrior::Fresh([10; 32])), DirectoryPrefix::V3(OLD.to_vec()));
+        assert_eq!(actual(dir, DirectoryPrior::Unknown), DirectoryPrefix::Hold);
+        assert_eq!(actual(dir, DirectoryPrior::Fresh([0; 32])), DirectoryPrefix::Hold);
+        assert_eq!(project_directory_prefix(r, v, Some(dir), None, DirectoryPrior::Fresh([10; 32])), DirectoryPrefix::Hold);
+        assert_eq!(actual(DirectoryObservation { kind: ItemKind::File, ..dir }, DirectoryPrior::Fresh([10; 32])), DirectoryPrefix::Hold);
+        assert_eq!(actual(DirectoryObservation { state: CommitState::Staged, ..dir }, DirectoryPrior::Fresh([10; 32])), DirectoryPrefix::Hold);
+        assert_eq!(actual(DirectoryObservation { registration: [90; 16], ..dir }, DirectoryPrior::Fresh([10; 32])), DirectoryPrefix::Hold);
+        assert_eq!(project_directory_prefix(reg(SchemaVersion::V2, &V2_DEFINITIONS), v,
+            Some(dir), Some(dir), DirectoryPrior::Fresh([10; 32])), DirectoryPrefix::Hold);
+
+        let mut next = newer(v);
+        next.item.excluded = true;
+        next.item.scope_epoch += 1;
+        let successor = DirectoryObservation { vector: next, directory_entry_digest: [33; 32],
+            commit_receipt: [34; 32], ..dir };
+        let acked = |old, resources| DirectoryPrior::Acked { directory: old, ack: [35; 32], resources };
+        let expected = next.resources().unwrap();
+        assert!(!expected.contains(&SPLIT_RESOURCE));
+        assert_eq!(project_directory_prefix(r, next, Some(successor), Some(successor), acked(dir, &OLD)),
+            DirectoryPrefix::V3(expected));
+        let mut old_with_split = OLD.to_vec();
+        old_with_split.push(SPLIT_RESOURCE);
+        assert_eq!(project_directory_prefix(r, next, Some(successor), Some(successor), acked(dir, &old_with_split)),
+            DirectoryPrefix::Hold);
+        assert_eq!(project_directory_prefix(r, next, Some(successor), Some(successor),
+            acked(DirectoryObservation { kind: ItemKind::File, ..dir }, &OLD)), DirectoryPrefix::Hold);
+        let mut replaced = next;
+        replaced.item.key.physical = [36; 32];
+        let replacement = DirectoryObservation { vector: replaced, ..successor };
+        assert_eq!(project_directory_prefix(r, replaced, Some(replacement), Some(replacement), acked(dir, &OLD)),
+            DirectoryPrefix::Hold);
+        assert_eq!(project_directory_prefix(r, v, Some(dir), Some(dir), acked(successor, &next.resources().unwrap())),
+            DirectoryPrefix::Hold);
+        // Existing file-only projection is unchanged: directory cannot imply
+        // a committed split or non-split file layout.
+        let not_file = LayoutObservation { kind: ItemKind::Directory, ..split(v) };
+        assert_eq!(project(r, v, Some(not_file), Some(not_file), fresh()), Projection::Hold);
     }
     #[test]
     fn v3_requires_exact_positive_current_committed_multi_part_receipt() {
