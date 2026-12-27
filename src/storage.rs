@@ -642,6 +642,38 @@ fn history_prune_invalid_creation_order_retains_all_owned_archives()->Result<()>
 }
 // Do not prune an unverified retired file: a still-open writer may have
 // changed it after the original namespace operation.
+#[cfg(windows)]
+fn prune_verified_history(w:&Workspace,v:&Version)->Result<bool>{
+    use crate::managed_local_security as security;
+    use std::os::windows::fs::MetadataExt;
+    w.verify()?;
+    ensure!(valid_id(&v.id)&&v.entry.kind=="file"&&v.entry.valid(),"invalid historical file");
+    let path=w.work.join(format!("retired-{}",v.id));
+    // Hold the workspace metadata parent and exact ordinary file against
+    // rename/delete/write. Hash and dispose through the *same* held file;
+    // never reopen its pathname with removal access after verification.
+    let _parent=ordinary_directory_lease(&w.work)?;
+    w.verify()?;
+    let mut f=security::open_move_locked(&path,false)?;
+    let id=security::locked_id(&f)?;
+    let before=f.metadata()?;
+    const SPECIAL:u32=0x400|0x1000|0x40000|0x400000;
+    ensure!(before.file_attributes()&SPECIAL==0&&before.len()==v.entry.size,"historical file metadata changed");
+    let mut hash=blake3::Hasher::new();
+    let max=v.entry.size.checked_add(1).context("historical size overflow")?;
+    let count=std::io::copy(&mut std::io::Read::take(&mut f,max),&mut hash)?;
+    let after=f.metadata()?;
+    ensure!(count==v.entry.size&&hash.finalize().to_hex().as_str()==v.entry.hash
+        &&security::locked_id(&f)?==id&&after.len()==v.entry.size&&after.modified()?==before.modified()?
+        &&after.file_attributes()&SPECIAL==0,"historical file changed");
+    w.verify()?;
+    security::delete_locked(&f)?;
+    drop(f);
+    // A delete-pending, replaced, inaccessible or otherwise ambiguous name
+    // is not proof that the archive's history row can be retired.
+    w.verify()?;
+    Ok(fs::symlink_metadata(&path).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound))
+}
 pub fn prune_history(w:&Workspace,db:&Index,policy:&Policy)->Result<usize>{
     w.verify()?;
     verify_history_size_accounting(&db.db)?;
@@ -673,9 +705,14 @@ pub fn prune_history(w:&Workspace,db:&Index,policy:&Policy)->Result<usize>{
                 HistoryPathPresence::Unknown=>continue,
                 HistoryPathPresence::Present=>{},
             }
-            if let Ok(f)=file(w,&v){drop(f);}
-            else{continue;}
-            if fs::remove_file(&p).is_ok(){db.db.execute("DELETE FROM history WHERE id=?1",[&id])?;total=total.saturating_sub(v.entry.size);removed+=1;}
+            #[cfg(windows)]
+            let retired=prune_verified_history(w,&v).unwrap_or(false);
+            #[cfg(not(windows))]
+            let retired={
+                if let Ok(f)=file(w,&v){drop(f);}else{continue;}
+                fs::remove_file(&p).is_ok()
+            };
+            if retired{db.db.execute("DELETE FROM history WHERE id=?1",[&id])?;total=total.saturating_sub(v.entry.size);removed+=1;}
         }
     }
     Ok(removed)
@@ -751,4 +788,43 @@ fn ordinary_usage_reopen_repairs_only_missing_derived_accounting()->Result<()>{
         &&version(&db)?=="1","failed repair changed derived schema or counter");
     unchanged(&db,"{\"size\":-1}")?;
     Ok(())
+}
+
+
+#[cfg(all(test,windows))]
+#[test]
+fn history_prune_held_file_preserves_locked_changed_and_neighbor()->Result<()>{
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+    let w=Workspace::open(&root,&state)?;let db=Index::open(&w.state.join("index.db"),&w.root)?;
+    let good="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";let busy="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";let changed="cccccccccccccccccccccccccccccccc";
+    let gp=w.work.join(format!("retired-{good}"));let bp=w.work.join(format!("retired-{busy}"));let cp=w.work.join(format!("retired-{changed}"));
+    let neighbor=root.join("neighbor");fs::write(&neighbor,b"owned neighbor")?;
+    fs::write(&gp,b"oldA")?;fs::write(&bp,b"oldB")?;fs::write(&cp,b"newC")?;
+    for (id,name,bytes) in [(good,"good.bin",b"oldA"),(busy,"busy.bin",b"oldB"),(changed,"changed.bin",b"oldC")]{
+        record_version(&db.db,id,name,&manifest(&bytes[..])?.entry())?;
+    }
+    let busy_id=file_key(&bp,&fs::symlink_metadata(&bp)?);let changed_id=file_key(&cp,&fs::symlink_metadata(&cp)?);
+    ensure!(!busy_id.is_empty()&&!changed_id.is_empty(),"fixture identity unavailable");
+    let policy=Policy{history_bytes:1,..Default::default()};
+    let held=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&bp)?;
+    // No delete permission is available on the busy object; mismatched bytes
+    // likewise do not qualify even though the archive has the expected size.
+    ensure!(prune_history(&w,&db,&policy)?==1,"prune should remove only verified unlocked archive");
+    ensure!(fs::symlink_metadata(&gp).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"qualified archive remains");
+    ensure!(usage(&w,&db)?.history_bytes==8&&fs::read(&cp)?==b"newC","unexpected history quota or content");
+    drop(held);
+    ensure!(fs::read(&bp)?==b"oldB"&&file_key(&bp,&fs::symlink_metadata(&bp)?)==busy_id,"busy archive changed");
+    ensure!(prune_history(&w,&db,&policy)?==1,"released verified archive was not pruned");
+    ensure!(fs::symlink_metadata(&bp).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"released archive remains");
+    let ids:Vec<String>={
+        let mut q=db.db.prepare("SELECT id FROM history ORDER BY id")?;
+        let rows=q.query_map([],|r|r.get(0))?;rows.collect::<rusqlite::Result<_>>()?
+    };
+    ensure!(ids==vec![changed.to_owned()]&&usage(&w,&db)?.history_bytes==4&&fs::read(&cp)?==b"newC"
+        &&file_key(&cp,&fs::symlink_metadata(&cp)?)==changed_id&&fs::read(&neighbor)?==b"owned neighbor","retained archive or unrelated file changed");
+    ensure!(prune_history(&w,&db,&policy)?==0,"mismatched archive was later pruned");
+    drop(db);drop(w);t.disable_cleanup(false);Ok(())
 }
