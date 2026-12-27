@@ -60,7 +60,11 @@ fn actual_native_hydration_progress_producer_vs_projection(){
     }));
     let endpoint=addr_rx.recv().unwrap();
     let mut client=Client::open(&cr,&cs,endpoint,token.into(),true).unwrap();
-    client.set_parallelism(1).unwrap();client.sync_once(true).unwrap();
+    client.set_parallelism(1).unwrap();
+    let registered=cloud::shell_query_sync_root(&cr).unwrap();
+    assert!(registered.cf_owned&&registered.registry_present&&registered.by_id_found&&registered.by_folder_found&&!registered.cf_definitely_absent&&cloud::explorer_registered(&cr).unwrap(),"actual CF-only fallback is not a qualified Shell projection diagnostic");
+    println!("HYDRATION_DIAGNOSTIC_ROOT cf_owned=true registry_present=true by_id=true by_folder=true");
+    client.sync_once(true).unwrap();
     let file=cr.join("downloads/unique.bin");let dir=cr.join("downloads");
     assert!(cloud::is_placeholder(&file));
     assert_eq!(cloud::placeholder_on_disk_bytes(&file).unwrap(),Some(0));
@@ -135,4 +139,5 @@ fn actual_native_hydration_progress_producer_vs_projection(){
     cleanup.0=None;let _=stop_tx.send(());server_thread.join().unwrap();temp.disable_cleanup(false);
     assert!(wire_held&&gate.requests.load(Ordering::SeqCst)>=2,"actual later request was not held");
     assert!(held_samples>0,"no actual observation while wire response was held");
+    for domain in ["kernel","shell-file","shell-parent"]{assert!(producer_held.iter().any(|sample|sample.domain==domain),"actual producer diagnostic domain not observed: {domain}");}
 }
