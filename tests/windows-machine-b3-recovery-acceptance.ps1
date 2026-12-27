@@ -12,59 +12,32 @@ param(
   [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedCheckoutSha,
   [Parameter(Mandatory)][string]$EvidenceRoot
 )
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
-# This intentionally has no general local entry point. A separate exact
-# first-created hosted review workflow must explicitly bind this invocation.
-if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
-  throw 'Only disposable GitHub-hosted Windows x64 runner allowed'
-}
-if (!$RunDisposableMachine -or !$ExpectedComputerName -or $ExpectedComputerName -cne $env:COMPUTERNAME -or
-    $env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-b3-recovery-8515-r1' -or
-    $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cne $ExpectedRunId -or
-    $env:GITHUB_SHA -cne $ExpectedCheckoutSha -or $SetupBytes -le 0) { throw 'Exact disposable review gate mismatch' }
-$event=Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw|ConvertFrom-Json
-if($event.created-isnot[bool] -or !$event.created -or $event.deleted-isnot[bool] -or $event.deleted -or $event.forced-isnot[bool] -or $event.forced -or
-   $event.ref-cne$env:GITHUB_REF -or $event.after-cne$ExpectedCheckoutSha -or $event.before-cne('0'*40)){throw 'Exact first-created push required'}
-$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
-$principal=[Security.Principal.WindowsPrincipal]::new($identity)
-if($identity.IsSystem -or !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Enabled non-SYSTEM administrator token required; no elevation'}
-function Assert-Ordinary([string]$Path,[bool]$Directory) {
-  if(![IO.Path]::IsPathFullyQualified($Path) -or [IO.Path]::GetFullPath($Path)-cne$Path -or (Resolve-Path -LiteralPath $Path).ProviderPath-cne$Path){throw 'Exact ordinary path required'}
-  $i=Get-Item -LiteralPath $Path -Force
-  if($i.PSIsContainer-ne$Directory -or $i.FullName-cne$Path){throw 'Wrong ordinary item type'}
-  for($q=$Path;$q;$q=[IO.Path]::GetDirectoryName($q)){if([IO.File]::GetAttributes($q)-band[IO.FileAttributes]::ReparsePoint){throw 'Linked path prohibited'}}
-  return $i
-}
-$checkout=(Assert-Ordinary $env:GITHUB_WORKSPACE $true).FullName
-if($PSScriptRoot-cne(Join-Path $checkout 'tests') -or (git.exe -C $checkout rev-parse HEAD).Trim()-cne$ExpectedCheckoutSha -or $LASTEXITCODE-ne0 -or @(git.exe -C $checkout status --porcelain --untracked-files=no).Count-ne0 -or $LASTEXITCODE-ne0){throw 'Exact clean tracked checkout required'}
-$artifactDir=(Assert-Ordinary (Join-Path $checkout 'dist\installer') $true).FullName
-$setupItem=Assert-Ordinary $Setup $false
-if($setupItem.DirectoryName-cne$artifactDir -or $setupItem.Name-cnotmatch'^CloudSync-Setup-[0-9]+\.[0-9]+\.[0-9]+-x64\.exe$'){throw 'Exact x64 artifact scope required'}
-$sidecar=Assert-Ordinary ($Setup+'.sha256') $false
-$artifactEntries=@(Get-ChildItem -LiteralPath $artifactDir -Force)
-if($artifactEntries.Count-ne2 -or @($artifactEntries|Where-Object{$_.FullName-cnotin@($Setup,$sidecar.FullName)}).Count){throw 'Exact setup and sidecar only required'}
-function Assert-SetupPin {
-  $a=Assert-Ordinary $Setup $false;$b=Assert-Ordinary ($Setup+'.sha256') $false
-  if($a.Length-ne$SetupBytes -or (Get-FileHash -LiteralPath $a.FullName).Hash.ToLowerInvariant()-cne$SetupSHA256 -or $b.Length-le0 -or $b.Length-gt256 -or (Get-AuthenticodeSignature -LiteralPath $a.FullName).Status-ne'NotSigned'){throw 'Bound unsigned setup artifact differs'}
-  $record=(Get-Content -LiteralPath $b.FullName -Raw).TrimEnd("`r","`n")
-  if($record-cne($SetupSHA256+'  '+$a.Name)){throw 'Bound setup sidecar differs'}
-}
-Assert-SetupPin
+. (Join-Path $PSScriptRoot 'windows-machine-b3-admission.ps1')
+if($env:GITHUB_JOB -cne 'recovery'){throw 'Exact disposable recovery job required'}
 # HOLD unless an independent, root-pinned companion has proven exact installed
 # member bytes for this very package, including the runtime-created Inno
 # uninstaller and its data. Compiler input membership alone is insufficient.
-# No producer of this evidence is installed by this candidate.
 function Exact-JsonFields($Object,[string[]]$Fields) {
   $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   foreach($prop in $Object.EnumerateObject()){if(!$names.Add($prop.Name)){throw 'Duplicate evidence property'}}
   if(!$names.SetEquals($Fields)){throw 'Evidence schema differs'}
 }
+function Open-PinnedJson($Item,[string]$ExpectedHash) {
+  # Parse only the bytes whose digest we verified, even if the path is replaced.
+  $stream=[IO.File]::OpenRead($Item.FullName)
+  try{
+    if($stream.Length-ne$Item.Length -or $stream.Length-le0 -or $stream.Length-gt16384){throw 'HOLD companion length differs'}
+    $raw=[byte[]]::new([int]$stream.Length)
+    $stream.ReadExactly($raw,0,$raw.Length)
+  }finally{$stream.Dispose()}
+  if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw)).ToLowerInvariant()-cne$ExpectedHash){throw 'HOLD companion digest differs'}
+  return [System.Text.Json.JsonDocument]::Parse([Text.UTF8Encoding]::new($false,$true).GetString($raw))
+}
 function Read-MemberEvidence {
   if($InstalledMemberEvidence-cne(Join-Path $checkout 'dist\b3-installed-member-pins.json') -or $InstalledMemberEvidenceBytes-le0 -or $InstalledMemberEvidenceBytes-gt16384){throw 'HOLD exact companion member evidence required'}
   $item=Assert-Ordinary $InstalledMemberEvidence $false
-  if($item.Length-ne$InstalledMemberEvidenceBytes -or (Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()-cne$InstalledMemberEvidenceSHA256){throw 'HOLD companion evidence pin differs'}
-  $doc=[System.Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($item.FullName))
+  if($item.Length-ne$InstalledMemberEvidenceBytes){throw 'HOLD companion evidence pin differs'}
+  $doc=Open-PinnedJson $item $InstalledMemberEvidenceSHA256
   try{
     $r=$doc.RootElement
     Exact-JsonFields $r @('schema','checkout_sha','setup_sha256','setup_bytes','generation','qualification','qualification_receipt_sha256','files')
@@ -86,8 +59,8 @@ function Read-MemberEvidence {
     # Root's metadata must also bind an existing independently produced
     # readback receipt. This script cannot generate or substitute that receipt.
     $readback=Assert-Ordinary (Join-Path $checkout 'dist\b3-installed-member-readback.json') $false
-    if($readback.Length-le0 -or $readback.Length-gt16384 -or (Get-FileHash -LiteralPath $readback.FullName).Hash.ToLowerInvariant()-cne$r.GetProperty('qualification_receipt_sha256').GetString()){throw 'HOLD companion readback receipt pin differs'}
-    $proof=[System.Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($readback.FullName))
+    if($readback.Length-le0 -or $readback.Length-gt16384){throw 'HOLD companion readback receipt pin differs'}
+    $proof=Open-PinnedJson $readback ($r.GetProperty('qualification_receipt_sha256').GetString())
     try{
       $v=$proof.RootElement
       Exact-JsonFields $v @('schema','status','checkout_sha','setup_sha256','setup_bytes','generation','files')
@@ -106,35 +79,20 @@ function Read-MemberEvidence {
     return [pscustomobject]@{Generation=$gen;Members=$members}
   }finally{$doc.Dispose()}
 }
-$memberEvidence=Read-MemberEvidence
-$runnerTemp=(Assert-Ordinary $env:RUNNER_TEMP $true).FullName
-if([IO.Path]::GetDirectoryName($EvidenceRoot)-cne$runnerTemp -or [IO.Path]::GetFileName($EvidenceRoot)-cnotmatch('^b3-recovery-evidence-'+[regex]::Escape($ExpectedRunId)+'-[0-9a-f]{32}$') -or (Test-Path -LiteralPath $EvidenceRoot)){throw 'Fresh exact runner TEMP evidence required'}
-$install = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CloudSync'
-$data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'CloudSync'
-$userData=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'CloudSync'
-$baseStore = Join-Path $data 'MachineRegistrationV1'
-$lockPath = Join-Path $baseStore 'admission.lock'
-$shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'CloudSync.lnk'
-$desktopShortcut = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'CloudSync.lnk'
-$markerKey = 'Software\CloudSync\MachineInstallV1'
-$uninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}_is1'
-$ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$setupArgs = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/RESTARTEXITCODE=3010','/LANG=english')
-
-$admin = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
-$system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
-$users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
-$machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry64')
-
-$user = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser','Registry64')
-$ids=@('41','42','43','44','45','46','47','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
-$verbs=[ordered]@{Exclude=@('*','Directory');Include=@('*','Directory');History=@('*');Mount=@('*','Directory');Unmount=@('Drive','Directory');Open=@('*','Directory','Drive');Pin=@('Directory','Drive')}
-$comKeys=@($ids|ForEach-Object {'Software\Classes\CLSID\'+$_})
-foreach($v in $verbs.Keys){foreach($t in $verbs[$v]){$comKeys+="Software\Classes\$t\shell\CloudSync.$v"}}
-function Key-Present($Base,[string]$Name) { $k = $Base.OpenSubKey($Name, $false); if (!$k) { return $false }; $k.Dispose(); return $true }
-function Key-Value([string]$Key,[string]$Name) {
-  $k = $machine.OpenSubKey($Key, $false); if (!$k) { return $null }
-  try { return $k.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } finally { $k.Dispose() }
+$script:transactionData=$null
+function Install-FreshAndBind([string]$LogName) {
+  $logPath=Join-Path $EvidenceRoot $LogName
+  if((Test-Path -LiteralPath $logPath) -or (Test-Path -LiteralPath $install)){throw 'Fresh setup and log required'}
+  $script:transactionData=$null
+  $result=Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$logPath"))
+  if($result-ne0){throw "Fresh setup failed for $LogName with exit $result"}
+  Assert-SetupPin
+  $proof=Read-SetupUninstallProof $logPath $memberEvidence.Generation
+  if($proof.Exe -cne $memberEvidence.Members['unins000.exe'].Sha){throw 'Setup committed a different uninstaller'}
+  # Only a new successful fresh setup can establish this immutable per-install
+  # pin. In particular a denied reinstall cannot refresh it.
+  $script:transactionData=$proof
+  Assert-InstalledFiles
 }
 function Assert-InstalledFiles {
   $again=Read-MemberEvidence
@@ -142,8 +100,12 @@ function Assert-InstalledFiles {
   foreach($name in $memberEvidence.Members.Keys){
     $pin=$memberEvidence.Members[$name];$fresh=$again.Members[$name]
     if($null-eq$fresh -or $fresh.Bytes-ne$pin.Bytes -or $fresh.Sha-cne$pin.Sha){throw 'Companion member changed'}
+    if($name -ceq 'unins000.dat'){
+      if($null-eq$script:transactionData){throw 'Missing setup transaction data proof'}
+      $pin=$script:transactionData
+    }
     $item=Assert-Ordinary (Join-Path $install $name) $false
-    if($item.Length-ne$pin.Bytes -or (Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()-cne$pin.Sha){throw 'Exact installed member pin differs'}
+    if($item.Length-ne$pin.Bytes -or (Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()-cne$pin.Sha){throw "Exact installed member pin differs for $name"}
   }
   if((Key-Value $markerKey 'ShellGeneration')-cne$memberEvidence.Generation){throw 'Exact installed generation differs'}
   $manifest=Assert-Ordinary (Join-Path $install ('shell-generations\'+$memberEvidence.Generation+'\shell-generation.manifest')) $false
@@ -174,12 +136,6 @@ function Assert-RefusalLog([string]$Path,[int]$Code){
   $m=[regex]::Match($lines[0],'^\s*(?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\s+)?CS_SETUP blocked stage=owner_probe_before helper=admission child_exit=(-?[0-9]{1,10})$')
   $child=0
   if(!$m.Success -or ![int]::TryParse($m.Groups[1].Value,[ref]$child) -or $child-eq0){throw 'Expected exact admission refusal not established'}
-}
-function Known-Processes {return @(Get-Process -ErrorAction Stop|Where-Object ProcessName -in @('cloudsync','CloudSyncDesktop','CloudSyncShellHost','CloudSyncResidentWorker','cloudsync-mount-helper')).Count-ne0}
-function Assert-CleanMachine([string]$Label) {
-  if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $userData) -or (Test-Path -LiteralPath $shortcut) -or (Test-Path -LiteralPath $desktopShortcut) -or
-      (Key-Present $machine 'Software\CloudSync') -or (Key-Present $user 'Software\CloudSync') -or (Key-Present $machine $uninstallKey) -or (Key-Present $user $uninstallKey) -or (Known-Processes)) {throw "Machine not clean at $Label"}
-  foreach($k in $comKeys){if((Key-Present $machine $k) -or (Key-Present $user $k)){throw "Machine shell not clean at $Label"}}
 }
 function Assert-CensusState([string]$Json,[int]$Code,[int]$ExpectedCode,[string]$Status,[int]$OwnerCount,[int]$ShellCount,[bool]$Idle) {
   if($Code-ne$ExpectedCode){throw 'Unexpected census exit'}
@@ -308,6 +264,7 @@ function New-FreshKey($Parent,[string]$Name) {
 $script:witnessPath=$null
 $software=$null
 try {
+  $memberEvidence=Read-MemberEvidence
   Assert-CleanMachine 'b3-entry'
   $software=$machine.OpenSubKey('Software',$true)
   if(!$software -or $software.Name -cne 'HKEY_LOCAL_MACHINE\Software'){throw 'Existing exact machine Software parent required'}
@@ -318,9 +275,7 @@ try {
   # Phase 2A: Controlled PREPARED interruption, refusal checks, & recovery
   # =====================================================================
   Write-Output 'CS_B3_STAGE phase=2a_install_start'
-  $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2a-install.log')"))
-  if ($code -ne 0) { throw "2a install failed: $code" }
-  Assert-InstalledFiles
+  Install-FreshAndBind '2a-install.log'
   $gen = Key-Value $markerKey 'ShellGeneration'
   if ($gen -cnotmatch '^[0-9a-f]{64}$') { throw '2a missing generation' }
   $initPs1 = Join-Path $install 'Initialize-MachineRegistration.ps1'
@@ -364,9 +319,7 @@ try {
   # Phase 2B: Controlled CLOSED_INTENT interruption + narrow census + empty witness cleanup
   # =====================================================================
   Write-Output 'CS_B3_STAGE phase=2b_install_start'
-  $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2b-install.log')"))
-  if ($code -ne 0) { throw "2b install failed: $code" }
-  Assert-InstalledFiles
+  Install-FreshAndBind '2b-install.log'
   $gen = Key-Value $markerKey 'ShellGeneration'
   if ($gen -cnotmatch '^[0-9a-f]{64}$') { throw '2b missing generation' }
   $initPs1 = Join-Path $install 'Initialize-MachineRegistration.ps1'
@@ -437,30 +390,37 @@ try {
   # Phase 2C: Post-File-Deletion Finalizer Residue Recovery (Suffix 0 & Suffix 2)
   # =====================================================================
   # Suffix 0: {app}, COM, shortcuts, Uninstall entry absent; MachineInstallV1 in CLOSED_INTENT (old foreign gen) + empty 0-byte admission.lock present
-  $oldGen0 = 'a' * 64
-  Assert-CleanMachine '2c-suffix0-before-fixture'
-  New-FreshDirectory $data (New-ProtectedDirAcl 0x1200a9)
-  New-FreshDirectory $baseStore (New-ProtectedDirAcl 0x1200ad)
-  New-FreshLock (New-ProtectedFileAcl 0x12019f)
-  $rkOwner = New-FreshKey $software 'CloudSync'
-  try {
-    $rkMarker = (New-FreshKey $rkOwner 'MachineInstallV1')
+  # Replay both durable handoff boundaries with synthetic prior markers and real setup.
+  foreach($phase in @('removal','same-dual','same-pending','cross-dual','cross-pending')){
+    $oldGen0 = if($phase -like 'same-*'){$memberEvidence.Generation}else{'a' * 64}
+    Assert-CleanMachine "2c-suffix0-$phase-before-fixture"
+    New-FreshDirectory $data (New-ProtectedDirAcl 0x1200a9)
+    New-FreshDirectory $baseStore (New-ProtectedDirAcl 0x1200ad)
+    New-FreshLock (New-ProtectedFileAcl 0x12019f)
+    $rkOwner = New-FreshKey $software 'CloudSync'
     try {
-      $rkMarker.SetValue('ShellGeneration', $oldGen0, [Microsoft.Win32.RegistryValueKind]::String)
-      $rkMarker.SetValue('RemovalGeneration', $oldGen0, [Microsoft.Win32.RegistryValueKind]::String)
-      $rkMarker.Flush()
-    } finally { $rkMarker.Dispose() }
-  } finally { $rkOwner.Dispose() }
+      $rkMarker = (New-FreshKey $rkOwner 'MachineInstallV1')
+      try {
+        $rkMarker.SetValue('ShellGeneration', $oldGen0, [Microsoft.Win32.RegistryValueKind]::String)
+        $rkMarker.SetValue('RemovalGeneration', $oldGen0, [Microsoft.Win32.RegistryValueKind]::String)
+        if($phase -ne 'removal'){
+          $rkMarker.SetValue('PendingGeneration', $memberEvidence.Generation, [Microsoft.Win32.RegistryValueKind]::String)
+          $rkMarker.Flush()
+          if($phase -like '*-pending'){$rkMarker.DeleteValue('RemovalGeneration',$true)}
+        }
+        $rkMarker.Flush()
+      } finally { $rkMarker.Dispose() }
+    } finally { $rkOwner.Dispose() }
 
-  $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2c-suffix0-install.log')"))
-  if ($code -ne 0) { throw "2c Suffix-0 reinstall failed: $code" }
-  Assert-InstalledFiles
-  if ((Key-Value $markerKey 'InstallDirectory') -cne $install -or $null -ne (Key-Value $markerKey 'RemovalGeneration') -or (Key-Value $markerKey 'ShellGeneration') -ceq $oldGen0) {
-    throw '2c Suffix-0 active state not restored'
+    Install-FreshAndBind ('2c-suffix0-'+$phase+'-install.log')
+    if ((Key-Value $markerKey 'InstallDirectory') -cne $install -or $null -ne (Key-Value $markerKey 'RemovalGeneration') -or $null -ne (Key-Value $markerKey 'PendingGeneration')) {
+      throw '2c Suffix-0 active state not restored'
+    }
+    $unCode = Run-Exe (Join-Path $install 'unins000.exe') ($setupArgs + @("/LOG=$(Join-Path $EvidenceRoot ('2c-suffix0-'+$phase+'-uninstall.log'))"))
+    if ($unCode -ne 0) { throw "2c Suffix-0 uninstall failed: $unCode" }
+    Assert-CleanMachine "2c-suffix0-$phase-clean"
+    Write-Output "CS_B3_STAGE phase=2c_suffix0_$phase"
   }
-  $unCode = Run-Exe (Join-Path $install 'unins000.exe') ($setupArgs + @("/LOG=$(Join-Path $EvidenceRoot '2c-suffix0-uninstall.log')"))
-  if ($unCode -ne 0) { throw "2c Suffix-0 uninstall failed: $unCode" }
-  Assert-CleanMachine '2c-suffix0-clean'
 
   # Suffix 2: {app}, COM, shortcuts, Uninstall entry, admission.lock, MachineRegistrationV1 all absent; empty ProgramData\CloudSync + CLOSED_INTENT MachineInstallV1
   $oldGen2 = 'b' * 64
@@ -476,9 +436,7 @@ try {
     } finally { $rkMarker.Dispose() }
   } finally { $rkOwner.Dispose() }
 
-  $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2c-suffix2-install.log')"))
-  if ($code -ne 0) { throw "2c Suffix-2 reinstall failed: $code" }
-  Assert-InstalledFiles
+  Install-FreshAndBind '2c-suffix2-install.log'
   if ((Key-Value $markerKey 'InstallDirectory') -cne $install -or $null -ne (Key-Value $markerKey 'RemovalGeneration')) {
     throw '2c Suffix-2 active state not restored'
   }
