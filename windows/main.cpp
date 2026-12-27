@@ -99,6 +99,7 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "workspace_name_reuse.h"
 #include "workspace_profile_cleanup.h"
 #include "workspace_reconnect_guard.h"
+#include "launch_path_snapshot.h"
 #include "first_wizard_retry_hold.h"
 #include "native_cf_first_use_notice.h"
 #include "workspace_retirement_failure.h"
@@ -2605,11 +2606,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     uint64_t remote_check(){
         return parse_interval(std::wstring(remoteCheck.Text()),0,86400,L"Remote checking interval must be 0 to 86400 seconds");
     }
-    void check_workspace_settings(){
+    void check_workspace_settings(launch_path_snapshot::Paths const* launchPaths=nullptr){
         using namespace workspace_reconnect_guard;
         auto previous=registered_root();if(previous.empty())return;
-        const auto selected=mode();auto next=std::wstring(root.Text()),nextIndex=std::wstring(state.Text()),nextMode=std::to_wstring(selected);
-        auto nextEndpoint=selected==0?std::wstring(server.Text()):std::wstring(storageConfig.Text());auto nextLabel=std::wstring(repositoryLabel.Text());
+        const auto selected=mode();auto next=launchPaths?launchPaths->root:std::wstring(root.Text()),nextIndex=launchPaths?launchPaths->index:std::wstring(state.Text()),nextMode=std::to_wstring(selected);
+        auto nextEndpoint=selected==0?std::wstring(server.Text()):(launchPaths?launchPaths->config:std::wstring(storageConfig.Text()));auto nextLabel=std::wstring(repositoryLabel.Text());
         auto oldIndex=load_setting(L"RegisteredState",load_setting(L"State")),oldMode=load_setting(L"RegisteredMode",L"0"),oldEndpoint=registered_endpoint(),oldLabel=load_setting(L"RegisteredLabel",nextLabel);
         auto verdict=compare({previous,oldIndex,oldMode,oldEndpoint,oldLabel},{next,nextIndex,nextMode,nextEndpoint,nextLabel},selected==2||(selected==0&&cloud.IsOn())||(selected==3&&wps_config_cloud_files()));
         if(verdict==reason::none)return;
@@ -2630,9 +2631,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         return parse_interval(std::wstring(parallelism.Text()),1,32,L"Enter a transfer concurrency from 1 to 32.");
     }
     struct PersistNumbers{int mode;uint64_t remoteCheck;unsigned parallelism;uint64_t interval;std::optional<std::wstring> mountPoint;};
-    PersistNumbers validate_persist(){
+    PersistNumbers validate_persist(launch_path_snapshot::Paths const* launchPaths=nullptr){
         require_known_profile_mode();
-        check_workspace_settings();check_new_workspace_disjoint(std::wstring(root.Text()),std::wstring(state.Text()));auto selected=mode();auto remote=remote_check();auto parallel=transfer_parallelism();auto seconds=selected==3?wps_polling_interval():scan_interval();std::optional<std::wstring> point;if(mountPoint)try{point=normalize_mount_point(std::wstring(mountPoint.Text()));}catch(...){}
+        check_workspace_settings(launchPaths);check_new_workspace_disjoint(launchPaths?launchPaths->root:std::wstring(root.Text()),launchPaths?launchPaths->index:std::wstring(state.Text()));auto selected=mode();auto remote=remote_check();auto parallel=transfer_parallelism();auto seconds=selected==3?wps_polling_interval():scan_interval();std::optional<std::wstring> point;if(mountPoint)try{point=normalize_mount_point(std::wstring(mountPoint.Text()));}catch(...){}
         return {selected,remote,parallel,seconds,std::move(point)};
     }
     void persist(std::optional<PersistNumbers> preflight={}){
@@ -3353,10 +3354,24 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto selectedMode=mode();
         std::wstring endpoint(server.Text()),folder(root.Text()),db(state.Text()),secret(token.Password());
         std::wstring config(storageConfig.Text()),password(selectedMode==2?std::wstring(repositoryPassword.Password()):L""),label(repositoryLabel.Text());
+        // The GUI validates paths in its own CWD; the child starts beside the
+        // executable. Snapshot the same paths for validation, binding and launch.
+        const auto callerCwd=fs::current_path(),childCwd=executable_dir();
+        folder=launch_path_snapshot::in_caller(fs::path(setup_ui::trim_copy(folder)),callerCwd).wstring();
+        db=launch_path_snapshot::in_caller(fs::path(setup_ui::trim_copy(db)),callerCwd).wstring();
+        const auto originalConfig=config;fs::path configInput;
+        if(selectedMode!=0){configInput=fs::path(config);config=launch_path_snapshot::in_caller(configInput,callerCwd).wstring();}
         setup_ui::Values folderValues;folderValues.local_folder=folder;folderValues.state_folder=db;
         if(auto problem=setup_ui::folder_problem(folderValues);!problem.empty())throw std::runtime_error(to_string(hstring(problem)));
         if(selectedMode==0&&((!endpoint.starts_with(L"http://")&&!endpoint.starts_with(L"https://"))||secret.size()<16))throw std::runtime_error("Enter a server URL and an access token of at least 16 characters.");
         if(selectedMode!=0&&!fs::is_regular_file(config))throw std::runtime_error("Select a storage configuration JSON file.");
+        if(selectedMode!=0&&!configInput.is_absolute()){
+            // A legacy relative config may previously have selected another
+            // entry under the agent's CWD. Never silently rebind that destination.
+            auto legacy=launch_path_snapshot::legacy_child_config(configInput,callerCwd,childCwd);
+            if(!legacy||(*legacy!=fs::path(config)&&!workspace_reconnect_guard::same_existing_file_entry(config,legacy->wstring())))
+                throw std::runtime_error(to_string(hstring(ui::chinese()?L"存储配置的相对路径在程序与同步代理中不一致。请选择绝对路径后再连接。":L"The relative storage configuration path is ambiguous. Select an absolute path before connecting.")));
+        }
         if(selectedMode==2&&(password.empty()||label.empty()))throw std::runtime_error("Enter the repository password and workspace label.");
         bool wpsCloud=false;
         if(selectedMode==3){
@@ -3385,7 +3400,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 startupStopSupported=wpsStartupStopPipeCapability.value_or(false);
             }
         }
-        auto validated=validate_persist();auto secs=validated.interval;
+        if(fs::current_path()!=callerCwd)throw ReconnectBindingError();
+        const launch_path_snapshot::Paths boundPaths{folder,db,config};
+        auto validated=validate_persist(&boundPaths);auto secs=validated.interval;
+        if(fs::current_path()!=callerCwd)throw ReconnectBindingError();
         // Do not create an index or clear a stop/detach marker in a replacement
         // directory. The agent repeats this check under the registration lock.
         auto binding=retirement_command(L"workspace-check-reconnect --profile "+quote(profileId)+
@@ -3400,7 +3418,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         activeEndpoint=selectedMode==3?std::wstring(wps_ui::sign_in_url):endpoint;
         persist(validated);
         activeCloud=selectedMode==2||(selectedMode==0&&cloud.IsOn())||(selectedMode==3&&wpsCloud);detaching=false;detachOnly=false;detachSucceeded=false;
-        if(activeCloud){save_setting(L"RegisteredRoot",activeRoot.wstring());save_setting(L"RegisteredEndpoint",selectedMode==0?endpoint:config);save_setting(L"RegisteredMode",std::to_wstring(selectedMode));save_setting(L"RegisteredLabel",label);save_setting(L"RegisteredState",activeState.wstring());}
+        if(activeCloud){save_setting(L"RegisteredRoot",activeRoot.wstring());save_setting(L"RegisteredEndpoint",selectedMode==0?endpoint:originalConfig);save_setting(L"RegisteredMode",std::to_wstring(selectedMode));save_setting(L"RegisteredLabel",label);save_setting(L"RegisteredState",activeState.wstring());}
         for(auto marker:{L"stop.request",L"detach.request"}){
             if(!DeleteFileW((activeState/marker).c_str())){
                 auto error=GetLastError();
