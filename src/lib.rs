@@ -25,6 +25,8 @@ pub mod direct_remote_selection;
 pub mod processor_policy;
 pub(crate) mod explorer_processor_policy_vector;
 pub(crate) mod explorer_joint_policy_owner;
+#[cfg(test)]
+mod explorer_joint_v3_model;
 pub mod logical_object;
 pub mod streaming_object;
 pub mod large_file_chunk;

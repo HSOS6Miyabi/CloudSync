@@ -9,6 +9,10 @@
  use wps365_sdk::transform::{ExpectedLogical,RcloneCrypt};
  use crate::managed_local_security as security;
  #[path="managed_selection_tree.rs"] mod managed_selection_tree;
+ #[path="managed_selection_preview.rs"] mod managed_selection_preview;
+ pub use managed_selection_preview::{ManagedSelectionContext,ManagedSelectionDraft,ManagedSelectionPreview,SelectionCounts};
+ #[path="managed_selection_draft_store.rs"] mod managed_selection_draft_store;
+ pub use managed_selection_draft_store::{ManagedStoredSelectionDraft,ManagedSelectionDraftStatus};
  const CONFIG_LIMIT:usize=64*1024;
  const DATA_LIMIT:u64=1024*1024*1024;
  const STORED_LIMIT:u64=DATA_LIMIT+64*1024*1024;
@@ -189,6 +193,66 @@ impl Keys{
    a.work_ok()?;
    ensure!(object.catalog_latest(&k.catalog)?==g,"managed selection catalog changed");
    Ok(serde_json::to_value(page)?)
+ }
+ fn selection_context_for(&self,generation:u64)->Result<ManagedSelectionContext>{
+   ensure!(generation>0,"managed selection catalog missing");
+   let p=&self.profile;
+   // Scope is local-profile-specific even for two attachments to one repo;
+   // no raw physical FileID/path is returned to the caller.
+   let bytes=serde_json::to_vec(&("CloudSync/managed-selection-preview-v1",&p.public.repo_id,&p.workspace_id,&p.state_id,&p.repository_id))?;
+   Ok(ManagedSelectionContext{schema:1,profile_scope:blake3::hash(&bytes).to_hex().to_string(),generation})
+ }
+ /// Observe the exact authenticated catalog generation and local profile scope.
+ /// This comparison context is not a grant or durable selection setting.
+ pub fn selection_preview_context(&self)->Result<ManagedSelectionContext>{
+   let(state,profile)=existing_profile(&self.state)?;
+   ensure!(state==self.state&&profile==self.profile,"managed profile changed; reopen session");
+   let(p,k,a)=(&self.profile,&self.keys,&self.authority);
+   let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a)?;
+   let g=object.catalog_latest(&k.catalog)?;object.read_catalog(g,&k.catalog)?;
+   let result=self.selection_context_for(g)?;
+   let(final_state,final_profile)=existing_profile(&self.state)?;
+   ensure!(final_state==self.state&&final_profile==self.profile,"managed profile changed; reopen session");
+   a.work_ok()?;ensure!(object.catalog_latest(&k.catalog)?==g,"managed selection catalog changed");
+   Ok(result)
+ }
+ /// Dry-run recursive choices against the current authenticated catalog.
+ /// No persistence, engine integration, removal, transfer, or auto-rebase.
+ pub fn preview_selection(&self,draft:ManagedSelectionDraft)->Result<ManagedSelectionPreview>{
+   let(state,profile)=existing_profile(&self.state)?;
+   ensure!(state==self.state&&profile==self.profile,"managed profile changed; reopen session");
+   let(p,k,a)=(&self.profile,&self.keys,&self.authority);
+   let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a)?;
+   let g=object.catalog_latest(&k.catalog)?;
+   let context=self.selection_context_for(g)?;
+   ensure!(draft.context==context,"managed selection draft profile or generation changed");
+   let current=object.read_catalog(g,&k.catalog)?;
+   let result=managed_selection_preview::preview(context,draft,&current.files(),&current.directories())?;
+   let(final_state,final_profile)=existing_profile(&self.state)?;
+   ensure!(final_state==self.state&&final_profile==self.profile,"managed profile changed; reopen session");
+   a.work_ok()?;ensure!(object.catalog_latest(&k.catalog)?==g,"managed selection catalog changed");
+   Ok(result)
+ }
+ /// Read local saved draft and current authenticated review context only.
+ pub fn stored_selection_draft(&self)->Result<ManagedSelectionDraftStatus>{
+   let before=self.selection_preview_context()?;
+   let store=managed_selection_draft_store::DraftStore::open(&self.state,&self.profile.state_id,&before.profile_scope)?;
+   let draft=store.latest()?;
+   let current=self.selection_preview_context()?;
+   ensure!(before.profile_scope==current.profile_scope,"managed selection draft profile changed");
+   ManagedSelectionDraftStatus::new(draft,current)
+ }
+ /// Save a reviewed *draft* in private local state using local revision CAS.
+ /// This cannot activate selection, change sync, or alter any baseline/journal.
+ /// If the remote catalog advances after publication, report re-review required.
+ pub fn save_selection_draft(&self,expected_revision:u64,draft:ManagedSelectionDraft)->Result<ManagedSelectionDraftStatus>{
+   let preview=self.preview_selection(draft)?;
+   let store=managed_selection_draft_store::DraftStore::open(&self.state,&self.profile.state_id,&preview.context.profile_scope)?;
+   let current=self.selection_preview_context()?;
+   ensure!(current==preview.context,"managed selection draft profile or generation changed");
+   let record=store.append(expected_revision,&current,preview,||{ensure!(self.selection_preview_context()?==current,"managed selection draft profile or generation changed");Ok(())})?;
+   let after=self.selection_preview_context()?;
+   ManagedSelectionDraftStatus::new(Some(record),after)
  }
  pub fn execute(&self,other:Action)->Result<serde_json::Value>{
    let(state,current_profile)=existing_profile(&self.state)?;ensure!(state==self.state&&current_profile==self.profile,"managed profile changed; reopen session");
