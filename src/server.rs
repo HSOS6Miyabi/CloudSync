@@ -2261,6 +2261,104 @@ fn ordinary_server_fresh_restore_private_history_owner_and_receipt()->Result<()>
 }
 #[cfg(all(test,windows))]
 #[test]
+fn ordinary_server_tagged_restore_restart_before_private_history()->Result<()>{
+    use crate::managed_local_security as security;
+    use std::io::Read;
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("files");let state=t.path().join("state");fs::create_dir(&root)?;
+    let prior=b"owned tagged restart source";let current=b"owned tagged restart old visible";
+    security::fixture_create_owned_server_import(&t,prior)?;
+    let live=root.join("item.bin");let neighbor=root.join("neighbor.bin");fs::write(&neighbor,b"owned neighbor")?;
+    let neighbor_id=security::identity(&neighbor,false)?;
+    let server=Server::open(&root,&state,"owned-tagged-restart-fixture".into())?;
+    let (initial,epoch)={let db=server.db.lock().unwrap();(db.entry("item.bin")?,db.epoch()?)};
+    let data=manifest(&current[..])?;
+    let m=Mutation{id:digest(b"owned tagged restart seed"),path:"item.bin".into(),epoch:epoch.clone(),basis:initial.revision,entry:data.entry()};
+    let u=Upload{mutation:m.clone(),manifest:data};
+    let missing=server.prepare_upload(u.clone())?;
+    for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&current[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
+    server.commit_mutation(m)?;
+    let current_id=security::identity(&live,false)?;let current_acl=security::acl_fingerprint(&live)?;
+    let absent=|p:&Path|fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
+    // The production preparation sequence, cut only between the existing
+    // durable tagged prepare() and apply(). No forged DB row or injected hook.
+    let (q,p,seq,original_path,original_id,original_acl,stage,stage_id,backup,archive)={
+        let mut db=server.db.lock().unwrap();
+        db.recover(&server.w)?;
+        let head=db.entry("item.bin")?;let seq=db.seq()?;
+        let versions=crate::storage::list(&db,Some("item.bin"),None,16)?;
+        ensure!(versions.len()==1&&versions[0].entry.hash==digest(prior),"tagged restart seed history differs");
+        let original=&versions[0];
+        let original_path=server.w.work.join(format!("retired-{}",original.id));
+        let original_id=security::identity(&original_path,false)?;
+        let original_acl=security::acl_fingerprint(&original_path)?;
+        let q=RestoreQuery{id:original.id.clone(),operation:digest(b"owned tagged restart operation"),epoch:db.epoch()?,basis:head.revision,path:Some("item.bin".into())};
+        q.validate(&db.epoch()?)?;
+        ensure!(db.restore_receipt(&q)?.is_none(),"tagged restart receipt already exists");
+        let version=crate::storage::version(&db,&q.id)?;
+        ensure!(q.path.as_deref().unwrap_or(version.path.as_str())=="item.bin","tagged restart target differs");
+        let m=Mutation{id:q.operation.clone(),path:"item.bin".into(),epoch:q.epoch.clone(),basis:q.basis,entry:version.entry.clone()};
+        let old=server.validate_mutation(&m,&db)?;
+        ensure!(old.kind=="file"&&old.file_key==current_id&&!old.same(&version.entry),"tagged restart previous identity differs");
+        crate::storage::check_live(&db,&server.storage,old.size,version.entry.size)?;
+        let reservation=server.staging_gate.lock().unwrap();
+        crate::storage::check_stage(&server.w,&server.storage,0,version.entry.size)?;
+        let stage_name=format!("restore-{}",new_id());let stage=server.w.work.join(&stage_name);
+        let mut source=crate::storage::download_file(&server.w,&version)?;
+        copy_restore_stage_file(&server.w,&stage,&mut source,&version.entry,true)?;drop(reservation);
+        verify_file(&stage,&version.entry)?;sync_dir(&server.w.work)?;drop(source);
+        let p=Pending{apply:Apply{path:"item.bin".into(),old,new:version.entry,stage:stage_name,backup:format!("retired-{}",new_id())},mutation:Some(m)};
+        let backup=server.w.work.join(&p.apply.backup);
+        let history_id=crate::storage::independent_history_id(&p.apply.backup).context("tagged restart archive identity unavailable")?;
+        let archive=server.w.work.join(format!("retired-{history_id}"));
+        let stage_id=security::identity(&stage,false)?;
+        ensure!(absent(&backup)&&absent(&archive)&&stage_id!=current_id&&stage_id!=original_id&&fs::read(&stage)?==prior,"tagged restart cut point differs");
+        db.prepare_restore(&p,&q)?;
+        let saved=db.pending()?.context("tagged restart prepared journal absent")?;
+        ensure!(serde_json::to_vec(&saved)?==serde_json::to_vec(&p)?&&db.restore_receipt(&q)?.is_none()&&db.seq()?==seq,"tagged restart durable preparation differs");
+        (q,p,seq,original_path,original_id,original_acl,stage,stage_id,backup,archive)
+    };
+    ensure!(security::identity(&live,false)?==current_id&&security::acl_fingerprint(&live)?==current_acl&&fs::read(&live)?==current&&absent(&backup)&&absent(&archive),"tagged restart cut point mutated visible or history");
+    drop(server);
+    let w=Workspace::open(&root,&state)?;
+    let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+    let saved=db.pending()?.context("tagged restart reopened journal absent")?;
+    ensure!(serde_json::to_vec(&saved)?==serde_json::to_vec(&p)?&&db.restore_receipt(&q)?.is_none()&&db.seq()?==seq,"tagged restart journal did not survive reopen");
+    let recovered=db.recover(&w);
+    let receipt=db.restore_receipt(&q)?;
+    ensure!(security::identity(&original_path,false)?==original_id&&security::acl_fingerprint(&original_path)?==original_acl&&fs::read(&original_path)?==prior&&security::identity(&neighbor,false)?==neighbor_id&&fs::read(&neighbor)?==b"owned neighbor","tagged restart damaged original archive or neighbor");
+    if let Some((target,entry))=receipt{
+        ensure!(recovered.is_ok()&&target=="item.bin"&&entry.same(&p.apply.new)&&db.seq()?==seq+1&&db.pending()?.is_none()&&db.entry("item.bin")?.same(&entry)&&crate::storage::list(&db,Some("item.bin"),None,16)?.len()==2,"tagged restart invalid receipt or history");
+        ensure!(security::identity(&live,false)?==stage_id&&fs::read(&live)?==prior&&absent(&stage),"tagged restart published file or stage cleanup differs");
+        ensure!(security::identity(&backup,false)?==current_id&&security::acl_fingerprint(&backup)?==current_acl&&fs::read(&backup)?==current,"tagged restart old original rollback differs");
+        let mut held=security::private_archive_locked(&archive)?;let archive_id=security::locked_id(&held)?;
+        let mut bytes=Vec::new();held.read_to_end(&mut bytes)?;
+        ensure!(security::fixture_server_owner_matches_user(&held)==Some(true)&&archive_id!=current_id&&archive_id!=stage_id&&archive_id!=original_id&&bytes.as_slice()==current,"tagged restart independent archive differs");
+        drop(held);drop(db);drop(w);t.disable_cleanup(false);return Ok(())
+    }
+    // A safe refusal/unresolved outcome is explicitly RED, not a receipt or
+    // successful restart. Always preserve the only prepared source and old ID.
+    ensure!(security::identity(&stage,false)?==stage_id&&fs::read(&stage)?==prior&&db.seq()?==seq&&crate::storage::list(&db,Some("item.bin"),None,16)?.len()==1,"tagged restart lost staged source or changed committed history without receipt");
+    let old_live=!absent(&live)&&security::identity(&live,false)?==current_id;
+    let old_backup=!absent(&backup)&&security::identity(&backup,false)?==current_id;
+    ensure!(old_live!=old_backup&&(absent(&backup)||old_backup),"tagged restart original file identity or rollback differs without receipt");
+    let retained=if old_live{&live}else{&backup};
+    ensure!(security::acl_fingerprint(retained)?==current_acl&&fs::read(retained)?==current,"tagged restart original bytes or ACL differ without receipt");
+    if !absent(&archive){
+        let mut held=security::private_archive_locked(&archive)?;let id=security::locked_id(&held)?;
+        let mut bytes=Vec::new();held.read_to_end(&mut bytes)?;
+        ensure!(id!=current_id&&id!=stage_id&&id!=original_id&&bytes.as_slice()==current,"tagged restart retained independent archive differs");
+    }
+    if recovered.is_ok()&&db.pending()?.is_none()&&old_live&&absent(&backup){
+        anyhow::bail!("TAGGED_RESTORE_RESTART_REFUSED_NO_RECEIPT")
+    }
+    let saved=db.pending()?.context("tagged restart lost pending without qualified refusal")?;
+    ensure!(recovered.is_err()&&serde_json::to_vec(&saved)?==serde_json::to_vec(&p)?,"tagged restart unresolved journal differs");
+    anyhow::bail!("TAGGED_RESTORE_RESTART_UNRESOLVED_NO_RECEIPT")
+}
+#[cfg(all(test,windows))]
+#[test]
 fn ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage()->Result<()>{
     use crate::managed_local_security as secure;
     assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
