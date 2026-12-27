@@ -43,6 +43,9 @@
  struct IndexDb{root:PathBuf,root_id:String,history_id:String,db:Connection,_lock:std::fs::File}
  #[derive(Default,Debug,Serialize)]pub struct SyncReport{pub uploaded:usize,pub downloaded:usize,pub local_updates:usize,pub adopted:usize,pub local_directories:usize,pub remote_directories:usize,pub conflicts:Vec<String>,pub deferred:Vec<String>,pub conflict_proposals:BTreeMap<String,String>}
  fn key(p:&str)->String{p.to_lowercase()}
+ fn require_ack_identity(expected_id:&str,expected_acl:&str,actual_id:&str,actual_acl:&str)->Result<()>{
+  ensure!(actual_id==expected_id&&actual_acl==expected_acl,"published ACL identity changed");Ok(())
+ }
  fn identity_path(p:&Path)->Result<Identity>{#[cfg(test)] note_count(|c|c.full_digest_attempts+=1);let v=digest_file(p,DATA_LIMIT)?;Ok(Identity{size:v.len,digest:blake3::Hash::from_bytes(v.blake3).to_hex().to_string()})}
  fn remote_identity(f:&crate::local_managed_repository::CatalogFileInfo)->Identity{Identity{size:f.size,digest:f.digest.clone()}}
  fn to_seen(f:Option<&crate::local_managed_repository::CatalogFileInfo>)->Seen{f.map_or(Seen::Missing,|f|Seen::File(remote_identity(f)))}
@@ -206,11 +209,45 @@
   fn lock_history(&self,db:&IndexDb,r:&Pending)->Result<std::fs::File>{use std::io::{Seek,SeekFrom};db.check_history_dirs()?;let mut file=security::private_archive_locked(&db.archive(r))?;db.check_history_dirs()?;ensure!(Self::locked_digest(&mut file,r.before.size)?==r.before.identity(),"history integrity mismatch");file.seek(SeekFrom::Start(0))?;Ok(file)}
   fn verified_history(&self,db:&IndexDb,r:&Pending,old:&mut std::fs::File)->Result<()>{use std::io::{Seek,SeekFrom};let archive=db.archive(r);let private=stage_dir(&self.state)?;let copy=private.path().join("history-copy");let mut out=fs::OpenOptions::new().write(true).create_new(true).open(&copy)?;old.seek(SeekFrom::Start(0))?;let n=std::io::copy(&mut old.take(r.before.size+1),&mut out)?;out.sync_all()?;drop(out);ensure!(n==r.before.size&&identity_path(&copy)?==r.before.identity(),"private history copy mismatch");security::private_file(&copy)?;db.check_history_dirs()?;fs::hard_link(&copy,&archive)?;drop(private);let _history=self.lock_history(db,r)?;Ok(())}
   fn check_locked(f:&mut std::fs::File,id:&str,acl:&str,content:&Snapshot)->Result<()>{ensure!(security::locked_id(f)?==id&&security::acl_fingerprint_handle(f)?==acl&&Self::locked_digest(f,content.size)?==content.identity(),"locked replacement identity mismatch");Ok(())}
-  fn complete_acl_pending(&self,db:&mut IndexDb,r:&Pending)->Result<bool>{let a=r.acl.as_ref().context("ACL transaction")?;let id=a.stage_id.as_deref().context("stage identity")?;let(dest,_,_)=self.inherited_paths(db,r)?;ensure!(security::identity(&dest,false)?==id&&security::acl_fingerprint(&dest)?==a.fingerprint,"published ACL identity changed");ensure!(identity_path(&dest)?==r.after.identity(),"published content changed");let _history=self.lock_history(db,r)?;db.save(&r.path,Some((&r.remote_id,&r.after.identity(),id)))?;Ok(true)}
+  fn ack_parent(&self,r:&Pending,dest:&Path)->Result<security::ReplacementAckParentLease>{
+   let a=r.acl.as_ref().context("ACL transaction")?;
+   self.authority.work_ok()?;
+   security::ReplacementAckParentLease::open(&self.authority.workspace,&self.authority.workspace_id,dest,&a.parent_id)
+  }
+  fn complete_acl_pending(&self,db:&mut IndexDb,r:&Pending,parents:security::ReplacementAckParentLease,
+      mut next:std::fs::File,history:std::fs::File,mut old:Option<std::fs::File>)->Result<bool>{
+   let a=r.acl.as_ref().context("ACL transaction")?;
+   let id=a.stage_id.as_deref().context("stage identity")?;
+   let(dest,stage,quarantine)=self.inherited_paths(db,r)?;
+   let archive=db.archive(r);db.check_history_dirs()?;
+   let history_parents=security::ReplacementAckParentLease::open(&db.root,&db.root_id,&archive,&db.history_id)?;
+   // One exact leaf handle for identity, ACL, digest and the final pathname.
+   // The already verified old archive remains held; no use of an inferred
+   // content-only receipt or a reopened live publication.
+   parents.verify_leaf(&dest,&next)?;
+   Self::check_locked(&mut next,id,&a.fingerprint,&r.after)?;
+   history_parents.verify_leaf(&archive,&history)?;
+   ensure!(fs::symlink_metadata(&stage).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"unexpected surviving stage");
+   if let Some(file)=old.as_mut(){
+    parents.verify_leaf(&quarantine,file)?;
+    Self::check_locked(file,&a.original_id,&a.fingerprint,&r.before)?;
+    security::delete_locked(file)?;
+   }
+   drop(old);
+   ensure!(fs::symlink_metadata(&quarantine).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"quarantine removal unconfirmed");
+   self.authority.work_ok()?;db.check_history_dirs()?;
+   parents.verify_leaf(&dest,&next)?;
+   history_parents.verify_leaf(&archive,&history)?;
+   // Recheck identity/ACL after cleanup, while both content handles and all
+   // narrow ancestor handles remain alive through the exact baseline commit.
+   require_ack_identity(id,&a.fingerprint,&security::locked_id(&next)?,&security::acl_fingerprint_handle(&next)?)?;
+   db.save(&r.path,Some((&r.remote_id,&r.after.identity(),id)))?;
+   drop(next);drop(history);drop(parents);drop(history_parents);Ok(true)
+  }
   fn recover_acl_pending(&self,db:&mut IndexDb,r:&Pending)->Result<bool>{let a=r.acl.as_ref().context("ACL transaction")?;let(dest,stage,quarantine)=self.inherited_paths(db,r)?;let missing=|p:&Path|fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
    let old_at_dest=if missing(&dest){false}else{security::identity(&dest,false).is_ok_and(|id|id==a.original_id)&&security::acl_fingerprint(&dest).is_ok_and(|x|x==a.fingerprint)&&identity_path(&dest).is_ok_and(|x|x==r.before.identity())};
    let new_at_dest=if let Some(id)=a.stage_id.as_deref(){!missing(&dest)&&security::identity(&dest,false).is_ok_and(|x|x==id)&&security::acl_fingerprint(&dest).is_ok_and(|x|x==a.fingerprint)&&identity_path(&dest).is_ok_and(|x|x==r.after.identity())}else{false};
-   if new_at_dest{ensure!(missing(&stage),"unexpected surviving stage");let _history=self.lock_history(db,r)?;if !missing(&quarantine){let mut old=security::open_move_locked(&quarantine,false)?;Self::check_locked(&mut old,&a.original_id,&a.fingerprint,&r.before)?;security::delete_locked(&old)?;drop(old);}drop(_history);return self.complete_acl_pending(db,r)}
+   if new_at_dest{ensure!(missing(&stage),"unexpected surviving stage");let parents=self.ack_parent(r,&dest)?;let next=parents.open_recovery_leaf(&dest)?;let history=self.lock_history(db,r)?;let old=if missing(&quarantine){None}else{Some(security::open_move_locked(&quarantine,false)?)};return self.complete_acl_pending(db,r,parents,next,history,old)}
    if missing(&dest)&&!missing(&quarantine){let mut old=security::open_move_locked(&quarantine,false)?;Self::check_locked(&mut old,&a.original_id,&a.fingerprint,&r.before)?;self.authority.work_ok()?;replacement_rename(&r.path,ReplacementRenamePhase::RecoverOriginal,&old,&dest)?;drop(old);}else if !old_at_dest||!missing(&quarantine){return Ok(false)}
    if !missing(&stage){let Some(id)=a.stage_id.as_deref()else{return Ok(false)};let mut file=security::open_move_locked(&stage,false)?;if Self::check_locked(&mut file,id,&a.fingerprint,&r.after).is_err(){return Ok(false)}security::delete_locked(&file)?;drop(file);}
    db.clear_pending(&r.path)?;Ok(true)
@@ -224,7 +261,7 @@
    let src=security::open_regular_read(source_path)?;let n=std::io::copy(&mut src.take(new.size+1),&mut next)?;next.sync_all()?;ensure!(n==new.size,"replacement length mismatch");let a=r.acl.as_ref().context("ACL transaction")?;Self::check_locked(&mut next,a.stage_id.as_deref().context("stage id")?,&a.fingerprint,&r.after)?;Self::check_locked(&mut original,&a.original_id,&a.fingerprint,&r.before)?;let _=self.inherited_paths(db,&r)?;self.authority.work_ok()?;replacement_rename(path,ReplacementRenamePhase::Quarantine,&original,&quarantine)?;Self::check_locked(&mut original,&a.original_id,&a.fingerprint,&r.before)?;
    if stop_after_move{return Ok(false)}
    replacement_rename(path,ReplacementRenamePhase::Publish,&next,&dest)?;
-   Self::check_locked(&mut next,a.stage_id.as_deref().context("stage id")?,&a.fingerprint,&r.after)?;let history=self.lock_history(db,&r)?;Self::check_locked(&mut original,&a.original_id,&a.fingerprint,&r.before)?;security::delete_locked(&original)?;drop(original);drop(next);drop(history);self.complete_acl_pending(db,&r)
+   let parents=self.ack_parent(&r,&dest)?;let history=self.lock_history(db,&r)?;self.complete_acl_pending(db,&r,parents,next,history,Some(original))
   }
   fn try_upload(&self,r:&Upload)->Result<Option<PutOutcome>>{
    validate_upload(r)?;let recipe=self.legacy_write_recipe(&r.path,&r.logical_id)?;ensure!(r.recipe.as_ref().is_none_or(|v|v==&recipe),"frozen recipe not current; retain pending upload");let p=&self.profile;let content_key=self.keys.legacy_content_for_recipe(&p.public,&recipe)?;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let stage=stage_dir(&self.state)?;
@@ -440,5 +477,33 @@ mod durable_journal_bound_tests{
   let path="docs/extra.txt";db.execute("INSERT INTO upload_outbox VALUES(?1,?2,'pending')",params![key(path),serde_json::to_string(&upload(path)).unwrap()]).unwrap();db.execute("INSERT INTO pending VALUES(?1,?2)",params![key(path),serde_json::to_string(&pending(path)).unwrap()]).unwrap();let before=db.total_changes();
   assert!(format!("{:#}",read_upload_rows(&db).unwrap_err()).contains("upload count bound"));assert!(format!("{:#}",read_pending_rows(&db).unwrap_err()).contains("pending count bound"));assert_eq!(db.total_changes(),before);
   for table in ["pending","upload_outbox"]{assert_eq!(db.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r|r.get::<_,usize>(0)).unwrap(),ENTRY_LIMIT+1);}
+ }
+}
+
+// Pure mock of the acknowledgement eligibility check, not a claim about
+// Win32 sharing, rename, ACL mutation or real repository recovery.
+#[cfg(test)]
+mod held_ack_identity_model_tests{
+ use super::*;
+ #[test]
+ fn byte_identical_different_generation_is_not_eligible_for_ack()->Result<()>{
+  let prior="12345678:0000000000000001";let replacement="12345678:0000000000000002";
+  let acl="same synthetic acl";let content=b"same synthetic content";
+  let mut ledger=Connection::open_in_memory()?;
+  ledger.execute_batch("CREATE TABLE pending(k INTEGER PRIMARY KEY);CREATE TABLE baseline(id TEXT);INSERT INTO pending VALUES(1);")?;
+  let attempt=|ledger:&mut Connection,actual_id:&str,actual_acl:&str,actual_bytes:&[u8]|->Result<()>{
+   ensure!(actual_bytes==content,"content differs");
+   require_ack_identity(prior,acl,actual_id,actual_acl)?;
+   let t=ledger.transaction()?;t.execute("INSERT INTO baseline VALUES(?1)",[prior])?;
+   ensure!(t.execute("DELETE FROM pending WHERE k=1",[])?==1,"missing pending");t.commit()?;Ok(())
+  };
+  ensure!(attempt(&mut ledger,replacement,acl,content).is_err(),"same-byte replacement acknowledged");
+  ensure!(attempt(&mut ledger,prior,"wrong acl",content).is_err(),"wrong ACL acknowledged");
+  ensure!(ledger.query_row("SELECT COUNT(*) FROM pending",[],|r|r.get::<_,i64>(0))?==1,"mock pending retired");
+  ensure!(ledger.query_row("SELECT COUNT(*) FROM baseline",[],|r|r.get::<_,i64>(0))?==0,"mock baseline changed");
+  attempt(&mut ledger,prior,acl,content)?;
+  ensure!(ledger.query_row("SELECT COUNT(*) FROM pending",[],|r|r.get::<_,i64>(0))?==0,"mock exact pending not retired");
+  ensure!(ledger.query_row("SELECT id FROM baseline",[],|r|r.get::<_,String>(0))?==prior,"mock exact receipt differs");
+  Ok(())
  }
 }

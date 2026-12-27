@@ -189,6 +189,48 @@
    let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
    let lease=PreviewMetadataReadLease{file,path:p.to_path_buf(),id:expected,ancestors};lease.verify()?;Ok(lease)
   }
+  // Narrow same-parent acknowledgement fence: directory handles retain the
+  // ordinary names, not an exclusive workspace lock. No new native API.
+  // The live replacement file is already share(0); never reopen that file.
+  pub(crate) struct ReplacementAckParentLease{parent:PathBuf,ancestors:Vec<(PathBuf,File,String)>}
+  impl ReplacementAckParentLease{
+   pub(crate) fn open(root:&Path,root_id:&str,leaf:&Path,parent_id:&str)->Result<Self>{
+    ensure!(leaf!=root&&leaf.starts_with(root)&&root.canonicalize()?==root,"ack outside canonical workspace");
+    local_ntfs(root)?;
+    let parent=leaf.parent().context("ack parent missing")?.to_owned();
+    let mut names:Vec<_>=parent.ancestors().take_while(|p|p.starts_with(root)).collect();
+    ensure!(names.last().copied()==Some(root),"ack root unavailable");
+    names.reverse();let mut ancestors=Vec::new();
+    for path in names{
+     ordinary(path,true)?;let id=identity(path,true)?;
+     if path==root{ensure!(id==root_id,"ack root changed");}
+     if path==parent.as_path(){ensure!(id==parent_id,"ack parent changed");}
+     let file=crate::model::ordinary_directory_lease(path)?;
+     ensure!(preview_directory_handle_id(&file)?==id&&identity(path,true)?==id,"ack ancestor acquisition changed");
+     ancestors.push((path.to_owned(),file,id));
+    }
+    let lease=Self{parent,ancestors};lease.verify()?;Ok(lease)
+   }
+   fn verify(&self)->Result<()>{
+    ensure!(!self.ancestors.is_empty(),"ack ancestor unavailable");
+    for (p,f,id) in &self.ancestors{
+     ensure!(preview_directory_handle_id(f)?==*id&&identity(p,true)?==*id,"ack ancestor changed");
+    }Ok(())
+   }
+   pub(crate) fn verify_leaf(&self,path:&Path,file:&File)->Result<()>{
+    self.verify()?;ensure!(path.parent()==Some(self.parent.as_path()),"ack leaf outside held parent");
+    let _=locked_id(file)?;locked_path_matches(file,path)
+   }
+   pub(crate) fn open_recovery_leaf(&self,path:&Path)->Result<File>{
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    self.verify()?;ensure!(path.parent()==Some(self.parent.as_path()),"ack leaf outside held parent");
+    ordinary(path,false)?;
+    // Recovery does not need DELETE or WRITE access to the new file.
+    let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    self.verify_leaf(path,&file)?;Ok(file)
+   }
+  }
   pub fn open_move_locked(p:&Path,create:bool)->Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE};
    if !create{ordinary(p,false)?;}else{ordinary(p.parent().context("stage parent")?,true)?;}
