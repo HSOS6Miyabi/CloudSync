@@ -75,7 +75,7 @@ function DefaultInputDesktop {return [N2InputDesktop]::IsDefault()}
 if(!(DefaultInputDesktop)){throw 'HOLD non-Default input desktop; no action'}
 $parent=(Get-Item -LiteralPath $env:USERPROFILE -Force).FullName
 if($parent-cne$env:USERPROFILE){throw 'Hosted profile path differs'}
-for($d=Get-Item -LiteralPath $parent -Force;$d;$d=$d.Parent){if(!$d.PSIsContainer-or($d.Attributes-band[IO.FileAttributes]::ReparsePoint)){throw 'Nonordinary fixture parent'}}
+for($d=Get-Item -LiteralPath $parent -Force;$d;$d=$d.Parent){if($d-isnot[IO.DirectoryInfo]-or($d.Attributes-band[IO.FileAttributes]::ReparsePoint)){throw 'Nonordinary fixture parent'}}
 $node=(Get-Command node.exe -CommandType Application -ErrorAction Stop).Source
 $nodeItem=Get-Item -LiteralPath $node -Force
 if($nodeItem.PSIsContainer-or($nodeItem.Attributes-band[IO.FileAttributes]::ReparsePoint)-or!$nodeItem.FullName){throw 'Hosted Node image unqualified'}
@@ -102,7 +102,7 @@ function SameRoot($a,$b){return $a.volume-eq$b.volume-and$a.physicalHigh-eq$b.ph
 function PositiveRoot($p){return $p.byIdHr-eq0-and$p.byFolderHr-eq0-and$p.byIdFound-and$p.byFolderFound-and$p.byIdMatches-and$p.byFolderMatches-and$p.cfPathHr-eq0-and$p.cfHandleHr-eq0-and$p.cfPathOwned-and$p.cfHandleOwned-and$p.registryCode-eq0-and$p.registryMatches}
 function ExactWinrt([string]$expected){$o=Probe;if($expected-ceq'Present'-and(PositiveRoot $o)){return 'WINRT_EXACT_ROOT_PRESENT'};if($expected-ceq'Absent'-and!$o.byIdFound-and!$o.byFolderFound-and$o.byIdHr-eq2147943568-and$o.byFolderHr-eq2147943568-and!$o.registryMatches-and$o.registryCode-in@(2,3)){return 'WINRT_EXACT_ROOT_ABSENT_80070490'};throw 'Independent root state not qualified'}
 $initial=Probe;$rootCf=[uint32]$initial.cfPathHr
-if($rootCf-notin@(2147942401,2147942790,2147942774)-or$initial.cfHandleHr-notin@(2147942401,2147942790,2147942774)-or$initial.cfPathOwned-or$initial.cfHandleOwned-or(ExactWinrt 'Absent')-cne'WINRT_EXACT_ROOT_ABSENT_80070490'-or(Test-Path -LiteralPath $index)-or($initial.attributes-band0x400)){throw 'Fresh ordinary root not independently absent'}
+if($rootCf-notin@(2147942401,2147942790,2147942776)-or$initial.cfHandleHr-notin@(2147942401,2147942790,2147942776)-or$initial.cfPathOwned-or$initial.cfHandleOwned-or(ExactWinrt 'Absent')-cne'WINRT_EXACT_ROOT_ABSENT_80070490'-or(Test-Path -LiteralPath $index)-or($initial.attributes-band0x400)){throw 'Fresh ordinary root not independently absent'}
 Save 'before-root.json' $initial
 function StartupFingerprint {$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run',$false);try{if(!$k-or$k.GetValueNames()-cnotcontains'CloudSync'){return 'absent'};$v=$k.GetValue('CloudSync',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames);if($v-isnot[string]){throw 'HOLD startup entry type'};return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::Unicode.GetBytes($v)))}finally{if($k){$k.Dispose()}}}
 $startup=StartupFingerprint
@@ -250,13 +250,13 @@ function DetachOwned {
  Start-Sleep -Milliseconds 400
  ClickNamedButton 'Keep files'
  $timer=[Diagnostics.Stopwatch]::StartNew()
- do{if($proc.HasExited){throw 'HOLD unexpected desktop exit during detach'};$m=Marker;$c=[NativePositiveFixture]::CfState($root);if($m.registeredAbsent-and($c-eq0x80070176u-or$c-eq0x80070186u)){break};Start-Sleep -Milliseconds 300}while($timer.Elapsed.TotalSeconds-lt90)
+ do{if($proc.HasExited){throw 'HOLD unexpected desktop exit during detach'};$m=Marker;$c=[NativePositiveFixture]::CfState($root);if($m.registeredAbsent-and($c-eq0x80070178u-or$c-eq0x80070186u)){break};Start-Sleep -Milliseconds 300}while($timer.Elapsed.TotalSeconds-lt90)
  $m=Marker;$c=[NativePositiveFixture]::CfState($root)
- if(!$m.registeredAbsent-or($c-ne0x80070176u-and$c-ne0x80070186u)-or(ExactWinrt 'Absent')-cne'WINRT_EXACT_ROOT_ABSENT_80070490'){throw 'HOLD actual detach absence unverified'}
+ if(!$m.registeredAbsent-or($c-ne0x80070178u-and$c-ne0x80070186u)-or(ExactWinrt 'Absent')-cne'WINRT_EXACT_ROOT_ABSENT_80070490'){throw 'HOLD actual detach absence unverified'}
  if([NativePositiveFixture]::Identity($root)-cne$rootId-or[NativePositiveFixture]::Tag($dstFile)-ne0-or(Get-FileHash -LiteralPath $dstFile).Hash-cne$expected){throw 'HOLD postdetach bytes/root/leaf differ'}
  $leafCf=[NativePositiveFixture]::CfState($dstFile)
- if($leafCf-ne0x80070176u-and$leafCf-ne0x80070186u){throw 'HOLD leaf strict CF absence unverified'}
- $removed=Probe;if(!(SameRoot $initial $removed)-or$removed.cfPathOwned-or$removed.cfHandleOwned-or$removed.cfPathHr-notin@(2147942790,2147942774)-or$removed.cfHandleHr-notin@(2147942790,2147942774)-or$removed.tag-ne0-or($removed.attributes-band0x400)){throw 'HOLD independent CF absence'};Save 'removed-root.json' $removed
+ if($leafCf-ne0x80070178u-and$leafCf-ne0x80070186u){throw 'HOLD leaf strict CF absence unverified'}
+ $removed=Probe;if(!(SameRoot $initial $removed)-or$removed.cfPathOwned-or$removed.cfHandleOwned-or$removed.cfPathHr-notin@(2147942790,2147942776)-or$removed.cfHandleHr-notin@(2147942790,2147942776)-or$removed.tag-ne0-or($removed.attributes-band0x400)){throw 'HOLD independent CF absence'};Save 'removed-root.json' $removed
  return [ordered]@{rootCf=('0x{0:X8}'-f$c);leafCf=('0x{0:X8}'-f$leafCf);winrtAbsent=$true;registeredAbsent=$m.registeredAbsent;manualHold=$m.hold;rootIdSame=$true;leafTag=0;bytes=1048576;sha=$expected}
 }
 

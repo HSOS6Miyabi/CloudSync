@@ -1,13 +1,13 @@
 name: Actual delivered Native wizard same armed failure manual retry
 on:
   push:
-    branches: ['review/n2-delivered-native-wizard-retry-r1']
+    branches: ['review/n2-delivered-native-wizard-ancestry-r2']
 permissions:
   contents: read
   actions: read
 jobs:
   fresh-delivered-n2:
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/n2-delivered-native-wizard-retry-r1' && github.event_name == 'push' && github.run_attempt == 1 && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/n2-delivered-native-wizard-ancestry-r2' && github.event_name == 'push' && github.run_attempt == 1 && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -15,14 +15,14 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - name: Qualify exact delivered source and fresh interactive desktop
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if($env:RUNNER_ENVIRONMENT-cne'github-hosted' -or $env:GITHUB_ACTIONS-cne'true' -or $env:RUNNER_ARCH-cne'X64' -or (git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA -or (git rev-parse HEAD^).Trim()-cne'263f4937949fbb1ddf9638ca7a29ddbf505b9f00'){throw 'Exact delivered source plus test fixture only'}
+          if($env:RUNNER_ENVIRONMENT-cne'github-hosted' -or $env:GITHUB_ACTIONS-cne'true' -or $env:RUNNER_ARCH-cne'X64' -or (git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA -or (git rev-parse HEAD^).Trim()-cne'acc6725d92655188a64a2b1cffb1fa47625db1c9' -or (git rev-parse HEAD~2).Trim()-cne'263f4937949fbb1ddf9638ca7a29ddbf505b9f00'){throw 'Exact delivered source plus test fixture only'}
           $expected=@('.github/workflows/hosted-delivered-native-wizard-retry.yml','tests/windows-machine-installer-smoke.ps1','tests/windows-n2-installed-wizard-retry.ps1','tests/windows-n2-root-observer.cpp')
-          $delta=@(git diff --name-only HEAD^ HEAD)
+          $delta=@(git diff --name-only HEAD~2 HEAD)
           if($delta.Count-ne$expected.Count -or @($delta|Where-Object{$_-cnotin$expected}).Count -or @(git status --porcelain --untracked-files=all).Count){throw 'Unexpected product source change'}
           if([Diagnostics.Process]::GetCurrentProcess().SessionId-eq0-or![Environment]::UserInteractive-or!([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Fresh interactive hosted admin unavailable, no mutation'}
           Add-Type @"
