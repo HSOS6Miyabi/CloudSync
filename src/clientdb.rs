@@ -160,7 +160,7 @@ pub fn queue_remark(db:&Index,path:&str)->Result<()>{
     t.commit()?;Ok(())
 }
 pub fn finish_remark(db:&Index,path:&str)->Result<()>{
-    db.db.execute("DELETE FROM client_cloud_remark WHERE path=?1",[path])?;Ok(())
+    db.db.prepare_cached("DELETE FROM client_cloud_remark WHERE path=?1")?.execute([path])?;Ok(())
 }
 pub fn protected_count(db:&Index)->Result<u64>{
     Ok(db.db.query_row("SELECT count(*) FROM sync_protected_roots",[],|r|r.get(0))?)
@@ -506,9 +506,21 @@ pub fn settle(db:&Index)->Result<()>{
     t.execute("DELETE FROM client_move_origins WHERE NOT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=0 AND e.path=client_move_origins.path) OR EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=client_move_origins.path)",[])?;
     t.commit()?;Ok(())
 }
+// One snapshot per path. Keep the three primary-key probes explicit so a
+// sparse plan never scans unrelated paths, even with stale planner statistics.
+const PATH_STATE_SQL:&str="SELECT
+    (SELECT entry FROM client_entries WHERE scope=0 AND path=?1),
+    (SELECT entry FROM client_entries WHERE scope=1 AND path=?1),
+    (SELECT entry FROM client_entries WHERE scope=2 AND path=?1)";
 pub fn path_state(db:&Index,epoch:&str,seq:u64,p:&str)->Result<(ClientState,Entry)>{
     let mut s=ClientState{epoch:epoch.into(),seq,..ClientState::default()};
-    let b=entry(&db.db,0,p)?;let r=entry(&db.db,1,p)?;let l=entry(&db.db,2,p)?;
+    let raw:[Option<String>;3]=db.db.prepare_cached(PATH_STATE_SQL)?
+        .query_row([p],|r|Ok([r.get(0)?,r.get(1)?,r.get(2)?]))?;
+    let [b,r,l]=raw;
+    let decode=|v:Option<String>| -> Result<Entry> {
+        Ok(v.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default())
+    };
+    let (b,r,l)=(decode(b)?,decode(r)?,decode(l)?);
     if b.exists(){s.base.insert(p.into(),b);}
     if r.exists(){s.remote.insert(p.into(),r);}
     if l.exists(){s.observed.insert(p.into(),l.clone());}
@@ -519,6 +531,29 @@ pub fn path_state(db:&Index,epoch:&str,seq:u64,p:&str)->Result<(ClientState,Entr
 mod move_query_tests {
     use super::*;
     use rusqlite::StatementStatus;
+
+    #[test]
+    fn path_state_preserves_sparse_scopes_and_reads_fresh_values() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Index::open(&dir.path().join("index.db"), dir.path())?;
+        for mask in 0..8 {
+            db.db.execute("DELETE FROM client_entries", [])?;
+            for scope in 0..3 {
+                if mask & (1 << scope) != 0 {
+                    let e = Entry {kind:"file".into(),size:scope as u64 + 1,..Entry::default()};
+                    db.db.execute("INSERT INTO client_entries VALUES(?1,'p',?2)",
+                        params![scope,serde_json::to_string(&e)?])?;
+                }
+            }
+            let (state,local) = path_state(&db,"epoch",7,"p")?;
+            for (scope,entries) in [&state.base,&state.remote,&state.observed].iter().enumerate() {
+                let expected = (mask & (1 << scope) != 0).then_some(scope as u64 + 1);
+                assert_eq!(entries.get("p").map(|e|e.size),expected);
+            }
+            assert_eq!(local.size,if mask & 4 != 0 {3} else {0});
+        }
+        Ok(())
+    }
 
     #[test]
     fn move_lookup_work_is_bounded_by_pending_paths() {
@@ -537,6 +572,9 @@ mod move_query_tests {
             DELETE FROM client_pending; DELETE FROM client_move_origins;
             INSERT INTO client_pending VALUES('old'); INSERT INTO client_move_origins VALUES('old','v:move');
             COMMIT;"#).unwrap();
+        let mut lookup = db.db.prepare(PATH_STATE_SQL).unwrap();
+        lookup.query_row(["unchanged/06000"], |_| Ok(())).unwrap();
+        assert!(lookup.get_status(StatementStatus::VmStep)<200, "path lookup scanned unrelated entries");
         for (sql, destination) in [(LOCAL_MOVE_CANDIDATES,"local-new"),(REMOTE_MOVE_CANDIDATES,"remote-new")] {
             let mut q = db.db.prepare(sql).unwrap();
             let found = q.query_map([""], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))
