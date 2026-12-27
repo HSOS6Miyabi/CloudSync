@@ -868,7 +868,7 @@ impl<'a> JointRootLease<'a>{
         use std::os::windows::fs::MetadataExt;
         let root_id=self.current_identity()?;
         if !valid_path(relative)||!selection_scope::scope_path_valid(&self.root,path)||
-            path.strip_prefix(&self.root).ok()?.to_str()?.replace('\',"/")!=relative{return None}
+            path.strip_prefix(&self.root).ok()?.to_str()?.replace('\\',"/")!=relative{return None}
         // A nested reparse directory is not a qualified ordinary ancestor.
         // Conservatively decline it instead of opening an unknown target.
         let mut parents=Vec::new();
@@ -906,7 +906,7 @@ impl<'a> JointRootLease<'a>{
     /// identity. This proves only its exact local physical identity.
     pub(crate) fn ordinary_directory(&self,path:&Path,relative:&str)->Option<JointDirectoryHold<'_>>{
         if !valid_path(relative)||!selection_scope::scope_path_valid(&self.root,path)||
-            path.strip_prefix(&self.root).ok()?.to_str()?.replace('\',"/")!=relative{return None}
+            path.strip_prefix(&self.root).ok()?.to_str()?.replace('\\',"/")!=relative{return None}
         let root=self.current_identity()?;let mut names=Vec::new();let mut cursor=path;
         while cursor!=self.root{
             if names.len()>=32{return None}
