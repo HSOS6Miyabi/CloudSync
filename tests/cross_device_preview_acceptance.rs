@@ -1464,7 +1464,7 @@ fn real_worker_six_format_end_to_end_lifecycle_and_placeholder_matrix() -> Resul
 fn two_device_role_driver() -> Result<()> {
     std::env::set_var("CLOUDSYNC_USN_ACCESS", "off");
     let role = std::env::var("CLOUDSYNC_TASK_D_ROLE")
-        .context("CLOUDSYNC_TASK_D_ROLE (device_a_publish | device_b_verify | device_b_serve_http) required")?;
+        .context("CLOUDSYNC_TASK_D_ROLE (device_a_publish | device_b_verify | device_b_preview_only | device_b_serve_http) required")?;
     let bundle_dir = PathBuf::from(
         std::env::var_os("CLOUDSYNC_TASK_D_BUNDLE_DIR")
             .context("CLOUDSYNC_TASK_D_BUNDLE_DIR required")?,
@@ -1489,9 +1489,10 @@ fn two_device_role_driver() -> Result<()> {
                     std::env::var_os("CLOUDSYNC_TASK_D_MEDIA_V1_DIR")
                         .context("CLOUDSYNC_TASK_D_MEDIA_V1_DIR required")?,
                 );
-                if bundle_dir.exists() {
-                    fs::remove_dir_all(&bundle_dir)?;
-                }
+                ensure!(
+                    fs::symlink_metadata(&bundle_dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                    "Device A bundle must be a fresh path; existing content is retained"
+                );
                 fs::create_dir_all(&bundle_dir)?;
                 let bundle_dir = bundle_dir.canonicalize()?;
                 let repo = bundle_dir.join("repo");
@@ -1635,11 +1636,18 @@ fn two_device_role_driver() -> Result<()> {
                 );
             }
         }
-        "device_b_verify" => {
+        "device_b_verify" | "device_b_preview_only" => {
+            let preview_only = role == "device_b_preview_only";
             let out_dir = PathBuf::from(
                 std::env::var_os("CLOUDSYNC_TASK_D_DEVICE_B_OUT")
                     .context("CLOUDSYNC_TASK_D_DEVICE_B_OUT required")?,
             );
+            if preview_only {
+                ensure!(
+                    fs::symlink_metadata(&out_dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                    "Device B preview-only output must be a fresh path"
+                );
+            }
             fs::create_dir_all(&out_dir)?;
             let out_dir = out_dir.canonicalize()?;
             let bundle_dir = bundle_dir.canonicalize()?;
@@ -1704,6 +1712,22 @@ fn two_device_role_driver() -> Result<()> {
                     got_thumb_sha == f.device_a_preview_sha256,
                     "Device B preview digest mismatch vs Device A for {}",
                     f.relative_path
+                );
+                let catalog = session_cold.execute(Action::List)?;
+                let current = catalog["files"].as_array()
+                    .context("Device B authenticated catalog files unavailable")?
+                    .iter().find(|row| row["path"].as_str() == Some(f.relative_path.as_str()))
+                    .context("Device B authenticated catalog entry unavailable")?;
+                let decoded = image::load_from_memory_with_format(&cold.bytes, image::ImageFormat::Png)?;
+                ensure!(
+                    cold.version.size == f.original_bytes
+                        && current["size"].as_u64() == Some(f.original_bytes)
+                        && current["digest"].as_str() == Some(cold.version.hash.as_str())
+                        && cold.width == f.device_a_preview_width
+                        && cold.height == f.device_a_preview_height
+                        && decoded.width() == cold.width
+                        && decoded.height() == cold.height,
+                    "Device B packed preview authenticated source version or PNG dimensions differ"
                 );
 
                 reset_preview_access_telemetry();
@@ -1772,6 +1796,8 @@ fn two_device_role_driver() -> Result<()> {
                     "http_206_range_header": http206.range_header,
                     "preview_png_bytes": cold.bytes.len(),
                     "preview_sha256": got_thumb_sha,
+                    "preview_version_hash": cold.version.hash,
+                    "preview_version_size": cold.version.size,
                     "preview_width": cold.width,
                     "preview_height": cold.height,
                     "cold_read_ms": cold_ms,
@@ -1887,23 +1913,30 @@ fn two_device_role_driver() -> Result<()> {
                 "Device B workspace must still have zero downloaded files after all preview tests"
             );
 
-            let sync_b = with_master(&master, || run(&st_b, Action::SyncOnce))?;
-            ensure!(sync_b["downloaded"] == 6, "Device B expected 6 decoded files");
+            if !preview_only {
+                let sync_b = with_master(&master, || run(&st_b, Action::SyncOnce))?;
+                ensure!(sync_b["downloaded"] == 6, "Device B expected 6 decoded files");
+            }
             for (idx, f) in manifest_a.files.iter().enumerate() {
-                let mut disk_path = ws_b.clone();
-                disk_path.extend(f.relative_path.split('/'));
-                let restored = fs::read(&disk_path)?;
-                let restored_sha = sha256_hex(&restored);
-                ensure!(
-                    restored.len() as u64 == f.original_bytes && restored_sha == f.original_sha256,
-                    "Device B restored SHA-256 mismatch for {}",
-                    f.relative_path
-                );
                 file_reports[idx]["http_thumbnail_ms"] = serde_json::json!(http_cache_ms.get(&f.format));
                 file_reports[idx]["http_logout_revocation_status"] = serde_json::json!(404);
-                file_reports[idx]["restored_bytes"] = serde_json::json!(restored.len());
-                file_reports[idx]["restored_sha256"] = serde_json::json!(restored_sha);
-                file_reports[idx]["restored_matches_device_a"] = serde_json::json!(true);
+                if !preview_only {
+                    let mut disk_path = ws_b.clone();
+                    disk_path.extend(f.relative_path.split('/'));
+                    let restored = fs::read(&disk_path)?;
+                    let restored_sha = sha256_hex(&restored);
+                    ensure!(
+                        restored.len() as u64 == f.original_bytes && restored_sha == f.original_sha256,
+                        "Device B restored SHA-256 mismatch for {}",
+                        f.relative_path
+                    );
+                    file_reports[idx]["restored_bytes"] = serde_json::json!(restored.len());
+                    file_reports[idx]["restored_sha256"] = serde_json::json!(restored_sha);
+                    file_reports[idx]["restored_matches_device_a"] = serde_json::json!(true);
+                }
+            }
+            if preview_only {
+                ensure!(!ws_b.join("Projects").exists(), "preview-only Device B must never hydrate originals");
             }
 
             let receipt = serde_json::json!({
@@ -1915,6 +1948,8 @@ fn two_device_role_driver() -> Result<()> {
                 "catalog_generation": manifest_a.catalog_generation,
                 "pack_generation": manifest_a.pack_generation,
                 "local_worker_present_on_device_b": false,
+                "preview_only": preview_only,
+                "original_hydration_performed": !preview_only,
                 "files": file_reports,
             });
             fs::write(
