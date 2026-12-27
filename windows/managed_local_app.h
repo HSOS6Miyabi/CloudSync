@@ -4,7 +4,7 @@ std::shared_ptr<managed_setup_ui::Form> managedForm;
 std::optional<managed_local_manual::Record> managedRecord;
 std::optional<managed_local_manual::Result> managedLastResult;
 TransportCapabilities managedCapabilities{};
-TextBlock managedStatus{nullptr},managedGeneration{nullptr};PasswordBox managedReplacementKey{nullptr};Button managedListButton{nullptr},managedSyncButton{nullptr},managedPreviewSyncButton{nullptr};
+TextBlock managedStatus{nullptr},managedGeneration{nullptr};PasswordBox managedReplacementKey{nullptr};Button managedListButton{nullptr},managedSyncButton{nullptr},managedPreviewSyncButton{nullptr},managedNativePreviewStatusButton{nullptr};
 ProgressBar managedProgress{nullptr};bool managedBusy=false,managedFormEvents=false;
 Button managedAddButton{nullptr};TextBox managedNewProfileName{nullptr};TextBlock managedEntryHint{nullptr};bool managedEntryChecking=false,managedEntryChecked=false;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
@@ -109,7 +109,11 @@ void managed_render_summary(){
         managedPreviewSyncButton.Click([this](auto&&,auto&&){managed_operation(managed_local_manual::Action::SyncOnceWithPreviews);});
         body.Children().Append(managedPreviewSyncButton);
         body.Children().Append(raw_text(hstring(managed_text(L"Only previews of resident supported images are currently available. PDF, video and Office previews require an authorized renderer; an ordinary sync does not publish thumbnails.",L"当前可生成本地完整图片的缩略图。PDF、视频及 Office 文档需要已授权的渲染器；普通同步不生成缩略图。")),13));
-    }else managedPreviewSyncButton=nullptr;
+        managedNativePreviewStatusButton=button(hstring(managed_text(L"Check document and video thumbnail support",L"查看文档和视频缩略图支持情况")));
+        Automation::AutomationProperties::SetAutomationId(managedNativePreviewStatusButton,L"ManagedManualNativePreviewStatus");
+        managedNativePreviewStatusButton.Click([this](auto&&,auto&&){managed_operation(managed_local_manual::Action::NativePreviewStatus);});
+        body.Children().Append(managedNativePreviewStatusButton);
+    }else {managedPreviewSyncButton=nullptr;managedNativePreviewStatusButton=nullptr;}
     if(!managedCapabilities.managedSyncOnce)body.Children().Append(raw_text(hstring(managed_text(L"This companion has not confirmed manual synchronization support.",L"当前配套程序尚未确认支持手动同步。")),13));
     managedProgress=ProgressBar();managedProgress.IsIndeterminate(true);managedProgress.Visibility(Visibility::Collapsed);body.Children().Append(managedProgress);managedStatus=raw_text(L"",14);managedStatus.TextWrapping(TextWrapping::Wrap);body.Children().Append(managedStatus);
     auto close=button(hstring(managed_text(L"Close",L"关闭")));close.Click([this](auto&&,auto&&){if(!managedBusy)settings.Close();});body.Children().Append(close);ScrollViewer view;view.Content(body);settings.Content(view);
@@ -120,6 +124,7 @@ void managed_busy(bool value){
     if(managedListButton)managedListButton.IsEnabled(!value&&managedCapabilities.managedManual);
     if(managedSyncButton)managedSyncButton.IsEnabled(!value&&managedCapabilities.managedManual&&managedCapabilities.managedSyncOnce);
     if(managedPreviewSyncButton)managedPreviewSyncButton.IsEnabled(!value&&managedCapabilities.managedManual&&managedCapabilities.managedSyncOnce&&managedCapabilities.managedPackedPreviews);
+    if(managedNativePreviewStatusButton)managedNativePreviewStatusButton.IsEnabled(!value&&managedCapabilities.managedManual&&managedCapabilities.managedPackedPreviews);
     if(managedReplacementKey)managedReplacementKey.IsEnabled(!value);
 }
 winrt::fire_and_forget managed_submit(){
@@ -140,13 +145,14 @@ winrt::fire_and_forget managed_submit(){
 }
 winrt::fire_and_forget managed_operation(managed_local_manual::Action verb){
     auto lifetime=get_strong();winrt::apartment_context ui;
-    if(managedBusy||!managedCapabilities.managedManual||!managedRecord||(managed_local_manual::is_sync_action(verb)&&!managedCapabilities.managedSyncOnce)||(verb==managed_local_manual::Action::SyncOnceWithPreviews&&!managedCapabilities.managedPackedPreviews))co_return;
+    if(managedBusy||!managedCapabilities.managedManual||!managedRecord||(managed_local_manual::is_sync_action(verb)&&!managedCapabilities.managedSyncOnce)||((verb==managed_local_manual::Action::SyncOnceWithPreviews||verb==managed_local_manual::Action::NativePreviewStatus)&&!managedCapabilities.managedPackedPreviews))co_return;
     if(!managed_state_matches(*managedRecord)){managed_message(managed_error(L"binding-mismatch"));co_return;}
     auto record=*managedRecord;std::wstring master;bool entered=false;
     if(managedReplacementKey&&!managedReplacementKey.Password().empty()){master=std::wstring(managedReplacementKey.Password());managedReplacementKey.Password(L"");entered=true;}
     else if(auto cached=managed_cached_master(record))master=std::move(*cached);
     managed_master_cache::Wipe wipe{master};if(master.empty()){managed_message(managed_text(L"The local protected key is unavailable. Enter the original shared key and refresh.",L"本机保护的密钥不可用，请输入原共享密钥后刷新。"));co_return;}
-    managed_busy(true);managed_message(managed_local_manual::is_sync_action(verb)?managed_text(L"Authenticating and synchronizing once…",L"正在认证并手动同步一次…"):managed_text(L"Reading authenticated repository status…",L"正在读取认证仓库状态…"));
+    const bool statusOnly=verb==managed_local_manual::Action::NativePreviewStatus;
+    managed_busy(true);managed_message(statusOnly?managed_text(L"Checking local document and video thumbnail support…",L"正在查询本机文档和视频缩略图支持情况…"):managed_local_manual::is_sync_action(verb)?managed_text(L"Authenticating and synchronizing once…",L"正在认证并手动同步一次…"):managed_text(L"Reading authenticated repository status…",L"正在读取认证仓库状态…"));
     managed_local_manual::Result result;bool refreshed=false,cacheSaved=true;
     co_await winrt::resume_background();try{
         auto checked=managed_local_manual::run(managed_local_manual::Action::List,record,master);
@@ -154,13 +160,27 @@ winrt::fire_and_forget managed_operation(managed_local_manual::Action verb){
         else if(managed_local_manual::is_sync_action(verb)){
             result=managed_local_manual::run(verb,checked.record,master);
             if(result.success){auto after=managed_local_manual::run(managed_local_manual::Action::List,checked.record,master);if(after.success){result.record=after.record;result.files=after.files;result.directories=after.directories;refreshed=true;}else result.record=checked.record;}
-        }else{result=checked;refreshed=true;}
-        if(result.success){
+        }else if(statusOnly){result=managed_local_manual::run(verb,checked.record,master);}else{result=checked;refreshed=true;}
+        if(result.success&&!statusOnly){
             if(entered)try{managed_replace_cache(result.record,master);}catch(...){cacheSaved=false;}
             if(refreshed)try{save_setting(managedRecordName,managed_local_manual::record_json(result.record));}catch(...){cacheSaved=false;}
         }
     }catch(...){result=managed_local_manual::failure(L"local-operation-failed");}
-    co_await ui;managedLastResult=result;managed_busy(false);
+    co_await ui;if(!statusOnly)managedLastResult=result;managed_busy(false);
+    if(statusOnly){
+        using NativeStatus=managed_native_preview_readiness::Status;
+        if(!result.success){managed_message(managed_text(L"Could not check this local renderer. Synchronization and existing image previews are unchanged. Diagnostic code: ",L"无法查询本机渲染器，普通同步及已有图片缩略图不受影响。诊断代码：")+result.failure);co_return;}
+        std::wstring status;
+        switch(result.nativePreviewStatus){
+            case NativeStatus::NotCompiled:status=managed_text(L"This companion has no native document or video renderer.",L"当前配套程序未包含文档或视频渲染器。");break;
+            case NativeStatus::Portable:status=managed_text(L"Portable installation: document and video thumbnail rendering is not available.",L"当前为便携安装，文档和视频缩略图暂不可用。");break;
+            case NativeStatus::Missing:status=managed_text(L"The document and video renderer is not installed.",L"尚未安装文档和视频缩略图渲染器。");break;
+            case NativeStatus::Unverified:status=managed_text(L"The local renderer could not be verified; document and video thumbnails are not available.",L"未能验证本机渲染器，文档和视频缩略图暂不可用。");break;
+            case NativeStatus::SignedNeedsOwner:status=managed_text(L"A signed renderer is installed, but repository authorization is required before it can generate document or video thumbnails.",L"已安装签名渲染器，但生成文档或视频缩略图仍需仓库授权。");break;
+            default:status=managed_text(L"Renderer status is unavailable.",L"暂无法确认渲染器状态。");break;
+        }
+        managed_message(status+managed_text(L" Image previews and ordinary synchronization are unchanged. This check does not install or enable a renderer.",L" 图片缩略图及普通同步不受影响。本次仅查询，不会安装或启用渲染器。"));co_return;
+    }
     if(!result.success){managed_message(managed_error(result.failure));co_return;}
     if(refreshed){managedRecord=result.record;managedGeneration.Text(hstring(managed_text(L"Authenticated generation: ",L"认证代次：")+std::to_wstring(result.record.generation)));}
     std::wstring status;
