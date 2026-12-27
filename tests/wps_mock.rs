@@ -1586,7 +1586,10 @@ impl Harness {
     }
 
     fn with_server(server: MockWps) -> Self {
-        let temp = tempfile::tempdir().expect("temporary test directory");
+        Self::with_server_in(server, tempfile::tempdir().expect("temporary test directory"))
+    }
+
+    fn with_server_in(server: MockWps, temp: TempDir) -> Self {
         let root = temp.path().join("workspace");
         let state = temp.path().join("state");
         fs::create_dir_all(&root).expect("create workspace root");
@@ -4471,6 +4474,9 @@ fn owned_loopback_pending_file_conflict_allows_unrelated_sibling_upload_but_hold
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[path="fixtures/wps_fresh_scope_contract.rs"]
 mod fresh_scope_contract;
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[path="fixtures/wps_process_restart.rs"]
+mod process_restart;
 
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]

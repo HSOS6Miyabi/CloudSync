@@ -1,0 +1,165 @@
+//! A separate test process exits after an acknowledged delete and rolled-back
+//! settlement, while WpsSync still owns the database and workspace locks.
+use super::*;
+use std::process::{self, Command};
+
+const CHILD: &str = "CLOUDSYNC_OWNED_WPS_RESTART_CHILD";
+const TEST: &str = "process_restart::owned_pending_delete_process_restart_and_offline_batch";
+const INTERRUPTED: i32 = 73;
+const LEAF: &str = "Root/hello.txt";
+
+fn pending(state: &Path) -> String {
+    let db = rusqlite::Connection::open_with_flags(
+        state.join("wps-sync.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT coalesce((SELECT value FROM wps_meta WHERE key='remote_delete_intent_v1'),'')",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn inventory(server: &MockWps) -> Value {
+    let nodes: BTreeMap<_, _> = state_lock(&server.state)
+        .nodes
+        .iter()
+        .map(|(&id, n)| (id, (n.listing_json(), n.content.clone())))
+        .collect();
+    json!(nodes)
+}
+
+fn interrupt_after_ack() -> ! {
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(cwd.file_name(), std::env::var_os(CHILD).as_deref());
+    assert!(cwd
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("wps-restart-"));
+    let h = Harness::with_server_in(MockWps::start(), tempfile::tempdir_in(cwd).unwrap());
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    let mut sync = WpsSync::open_owned_sync_fixture(
+        &h.temp,
+        &h.server.fixture_listener,
+        OwnedSyncFixture::RemoteDeleteSettlementFailure,
+    )
+    .unwrap();
+    sync_ok(&h, &mut sync);
+    let baseline = owned_fixture_baseline_raw(&h, LEAF);
+    fs::rename(h.root.join(LEAF), h.temp.path().join("saved.bin")).unwrap();
+    let err = sync.sync(false).expect_err("settlement fault must fire");
+    assert!(
+        format!("{err:#}").contains("fixture settlement interrupted"),
+        "{err:#}"
+    );
+    assert_eq!(h.server.delete_requests().len(), 1);
+    assert_eq!(h.server.delete_requests()[0]["fileids"], json!([201]));
+    assert!(h.server.node(201).is_none());
+    assert!(h.server.protocol_errors().is_empty());
+    assert_eq!(owned_fixture_baseline_raw(&h, LEAF), baseline);
+    let intent = pending(&h.state);
+    assert!(!intent.is_empty());
+    let receipt = json!({
+        "pid": process::id(), "baseline": baseline, "intent": intent,
+        "remote": inventory(&h.server), "local": local_files(&h.root)
+    });
+    fs::write(
+        h.temp.path().join("receipt.json"),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+    // No drop(sync), SQLite close, workspace unlock or TempDir cleanup.
+    process::exit(INTERRUPTED)
+}
+
+#[test]
+fn owned_pending_delete_process_restart_and_offline_batch() {
+    if std::env::var_os(CHILD).is_some() {
+        interrupt_after_ack();
+    }
+    let owner = tempfile::Builder::new()
+        .prefix("wps-restart-")
+        .tempdir()
+        .unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .stdin(process::Stdio::null())
+        .stdout(process::Stdio::piped())
+        .stderr(process::Stdio::piped())
+        .current_dir(owner.path())
+        .env(CHILD, owner.path().file_name().unwrap())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert_ne!(pid, process::id());
+    let output = child.wait_with_output().unwrap();
+    let status = output.status;
+    assert_eq!(
+        status.code(),
+        Some(INTERRUPTED),
+        "wrong child exit: {status}\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut entries = fs::read_dir(owner.path()).unwrap();
+    let phase = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none());
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(phase.join("receipt.json")).unwrap()).unwrap();
+    assert_eq!(receipt["pid"], json!(pid));
+    // TempDir ownership cannot be transferred through an environment path.
+    // Keep both original directories and SQLite sidecars intact by renaming
+    // within the parent's private directory on the same filesystem.
+    for dir in ["workspace", "state"] {
+        fs::rename(phase.join(dir), owner.path().join(dir)).unwrap();
+    }
+    let h = Harness::with_server_in(MockWps::start(), owner);
+    h.server.fixture_delete(201);
+    assert_eq!(inventory(&h.server), receipt["remote"]);
+    assert_eq!(json!(local_files(&h.root)), receipt["local"]);
+    assert_eq!(pending(&h.state), receipt["intent"].as_str().unwrap());
+    assert_eq!(
+        owned_fixture_baseline_raw(&h, LEAF),
+        receipt["baseline"].as_str().unwrap()
+    );
+
+    // Both sides change while no sync engine is running.
+    let mut expected = local_files(&h.root);
+    for i in 0..4 {
+        let path = format!("Root/local-{i}.bin");
+        let bytes = vec![i as u8 + 1; 4097 + i];
+        h.write_local(&path, &bytes);
+        expected.insert(path, bytes);
+        let name = format!("remote-{i}.bin");
+        let bytes = vec![i as u8 + 11; 8193 + i];
+        h.server.fixture_add_file(ROOT_ID, &name, &bytes);
+        expected.insert(format!("Root/{name}"), bytes);
+    }
+    let mut resumed = open_fixed_owned_deletion_fixture(&h);
+    sync_ok(&h, &mut resumed);
+    assert!(pending(&h.state).is_empty());
+    let rows = baseline_rows(&h.state);
+    assert!(!rows.contains_key(LEAF));
+    assert!(expected.keys().all(|path| rows.contains_key(path)));
+    assert_eq!(local_files(&h.root), expected);
+    assert_eq!(h.server.remote_tree(ROOT_ID, "Root"), expected);
+    assert_eq!(
+        fs::read(phase.join("saved.bin")).unwrap(),
+        b"hello from remote\n"
+    );
+    assert_eq!(h.server.commits().len(), 4);
+    let remote = inventory(&h.server);
+    let writes = h.server.mutations();
+    let reads = h.server.blob_downloads();
+    sync_ok(&h, &mut resumed);
+    assert_eq!(baseline_rows(&h.state), rows);
+    assert_eq!(local_files(&h.root), expected);
+    assert_eq!(inventory(&h.server), remote);
+    assert_eq!(h.server.mutations(), writes);
+    assert_eq!(h.server.blob_downloads(), reads);
+    assert!(h.server.delete_requests().is_empty());
+    assert!(h.server.protocol_errors().is_empty());
+}
