@@ -30,7 +30,8 @@ int wmain(int argc,wchar_t** argv){
                         // Deliberately late parser input, not an actual listener.
                         std::cout<<"CloudSync listening on 127.0.0.1:54321\n"<<std::flush;
                         std::this_thread::sleep_for(std::chrono::seconds(5));
-                        return 0;
+                        std::cout<<"MEDIA STOP FIXTURE NATURAL TERMINAL v1\n"<<std::flush;
+                        return std::cout.good()?0:68;
                     }
                 }
             }
