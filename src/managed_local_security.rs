@@ -320,6 +320,19 @@
    ensure!(preview_directory_handle_id(&held)?==id&&identity(p,true)?==id,"managed operation directory changed");
    Ok(held)
   }
+  // Only a new managed decoded copy in the owned generated private operation
+  // directory. The existing decoded object is never re-owned or mutated.
+  pub(crate) fn create_managed_decoded_copy_child(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE};
+   let parent=p.parent();let outer=parent.and_then(Path::parent);
+   let operation=outer.and_then(Path::file_name).and_then(|s|s.to_str());
+   let stage=outer.and_then(Path::parent).and_then(Path::file_name).and_then(|s|s.to_str());
+   if p.file_name().and_then(|s|s.to_str())!=Some("verified-decoded-copy")||parent.and_then(Path::file_name).and_then(|s|s.to_str())!=Some("private")
+     ||stage!=Some("stage")||!operation.is_some_and(|s|s.starts_with("operation-")&&s.len()>"operation-".len()){
+    return Err(std::io::Error::other("managed decoded copy name refused"));
+   }
+   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT)
+  }
   pub(crate) fn create_managed_history_copy_child(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE};
    let parent=p.parent();
