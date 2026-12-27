@@ -47,6 +47,7 @@ jobs:
       # below; they remain required coverage, including when the other tests fail.
       - name: Core tests except separately gated owned fixtures
         run: >-
+          ${{ runner.os == 'Windows' && './tests/hosted-core-temp.ps1;' || '' }}
           cargo test --all-targets --
           --skip history_restore_stage_quota_failure_preserves_live_history_and_retry_identity
           ${{ runner.os == 'Windows' && '--skip complete_stage_cancel_before_commit_preserves_old_version_over_loopback_reopen' || '' }}
@@ -437,6 +438,7 @@ jobs:
       # below; they remain required coverage, including when the other tests fail.
       - name: Core tests except separately gated owned fixtures
         run: >-
+          ./tests/hosted-core-temp.ps1;
           cargo test --target aarch64-pc-windows-msvc --all-targets --
           --skip history_restore_stage_quota_failure_preserves_live_history_and_retry_identity
           --skip complete_stage_cancel_before_commit_preserves_old_version_over_loopback_reopen
