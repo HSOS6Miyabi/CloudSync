@@ -64,7 +64,7 @@ function Start-Own([string]$Exe,[string]$Expected,[string[]]$Arguments,[string]$
  return [pscustomobject]@{Process=$proc;Birth=$birth;Image=$Exe;Label=$Label;Out=$out;Err=$err;OutTask=$ot;ErrTask=$et;OutFile=$outFile;ErrFile=$errFile;Final=$false}
 }
 function Live($child){
- if($child.Process.HasExited){throw "Unexpected owned child terminal: $($child.Label)"}
+ if($child.Process.HasExited){[void](Finish $child 0);throw "Unexpected owned child terminal zero: $($child.Label)"}
  if($child.Process.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$child.Birth -or $child.Process.MainModule.FileName-ine$child.Image){throw 'Owned process identity changed'}
 }
 function Finish($child,[int]$Seconds){
@@ -190,7 +190,7 @@ Write-Output 'N1_ACTUAL_INSTALLED_WRITABLE_DUAL_QUERY_RECOVERY_PASS'
 }finally{
  # Bounded snapshots of only this exact fixture's four normal-server evidence
  # files. On failure a live log snapshot is diagnostic, never a terminal proof.
- foreach($name in 'server.stdout','server.stderr','server.started.json','server.terminal.json'){
+ foreach($name in 'server.stdout','server.stderr','server.started.json','server.terminal.json','server.controller-failure.json'){
   $src=Join-Path $fixture $name;$dst=Join-Path $EvidenceDirectory ('normal-'+$name)
   if(!(Test-Path -LiteralPath $src -PathType Leaf)-or(Test-Path -LiteralPath $dst)){continue}
   $item=Ordinary $src $false;if($item.Length-gt16MB){continue}

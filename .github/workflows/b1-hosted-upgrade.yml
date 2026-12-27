@@ -15,23 +15,23 @@ permissions:
   actions: read
 jobs:
   installed-native-dual-query:
-    if: ${{ github.repository == 'HSOS6Miyabi/CloudSync' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/review/n1-current-installed-1b-r1' && github.run_attempt == '1' && inputs.confirm_disposable }}
+    if: ${{ github.repository == 'HSOS6Miyabi/CloudSync' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/review/n1-current-installed-1b-observed-r1' && github.run_attempt == '1' && inputs.confirm_disposable }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 4
+          fetch-depth: 5
       - name: Qualify exact normal main source plus isolated N1 test fixture
         shell: pwsh
         env:
           EXPECTED_SOURCE: ${{ inputs.source_sha }}
         run: |
           $ErrorActionPreference='Stop'
-          if($env:RUNNER_ENVIRONMENT-cne'github-hosted' -or $env:RUNNER_ARCH-cne'X64' -or $env:EXPECTED_SOURCE-cnotmatch'^[0-9a-f]{40}$' -or $env:EXPECTED_SOURCE-cne$env:GITHUB_SHA -or (git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA -or (git rev-parse HEAD^).Trim()-cne'861386972069a94569ab111434bf825dfe43ba8e' -or (git rev-parse HEAD~3).Trim()-cne'1b713169a3cea56477a308db0ba5cd78c6d210ca'){throw 'Exact current normal artifact product source only'}
+          if($env:RUNNER_ENVIRONMENT-cne'github-hosted' -or $env:RUNNER_ARCH-cne'X64' -or $env:EXPECTED_SOURCE-cnotmatch'^[0-9a-f]{40}$' -or $env:EXPECTED_SOURCE-cne$env:GITHUB_SHA -or (git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA -or (git rev-parse HEAD^).Trim()-cne'3601c25381eb1f613bcb3f07effefff676ec68e5' -or (git rev-parse HEAD~4).Trim()-cne'1b713169a3cea56477a308db0ba5cd78c6d210ca'){throw 'Exact current normal artifact product source only'}
           $expected=@('.github/workflows/b1-hosted-upgrade.yml','tests/windows-machine-installer-smoke.ps1','tests/windows-n1-dual-query-observer.cpp','tests/windows-n1-installed-dual-query.ps1','tests/windows-n1-owned-console.cpp')
-          $delta=@(git diff --name-only HEAD~3 HEAD)
+          $delta=@(git diff --name-only HEAD~4 HEAD)
           if($delta.Count-ne5 -or @($delta|Where-Object{$_-cnotin$expected}).Count -or @(git status --porcelain --untracked-files=all).Count){throw 'Unexpected source changes'}
       - name: Reuse exact current normal x64 setup and same-run shipping CLI artifacts
         shell: pwsh

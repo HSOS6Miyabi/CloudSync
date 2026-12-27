@@ -66,32 +66,57 @@ int wmain(int argc,wchar_t** argv){
   PWSTR pf=nullptr;if(FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles,KF_FLAG_DEFAULT,nullptr,&pf))||!pf)return 66;
   auto agent=fs::path(pf)/L"CloudSync"/L"cloudsync.exe";CoTaskMemFree(pf);
   DWORD attrs=GetFileAttributesW(agent.c_str());if(attrs==INVALID_FILE_ATTRIBUTES||(attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))return 66;
+  auto fail=[&](int code,DWORD error=0,DWORD childPid=0,DWORD childExit=STILL_ACTIVE){
+   char bytes[256]{};
+   sprintf_s(bytes,"{\"stage\":%d,\"win32\":%lu,\"childPid\":%lu,\"childExit\":%lu}\n",code,error,childPid,childExit);
+   (void)write_atomic(fixture/(role+L".controller-failure.json"),bytes);
+   return code;
+  };
   // Detach only THIS helper from its inherited console. Allocate a brand-new
   // private console, never attach or signal an existing user's console.
-  FreeConsole();if(!AllocConsole()||!membership())return 67;
+  FreeConsole();if(!AllocConsole())return fail(67,GetLastError());if(!membership())return fail(67);
   if(auto hwnd=GetConsoleWindow())ShowWindow(hwnd,SW_HIDE);
   SECURITY_ATTRIBUTES inherit{sizeof(inherit),nullptr,TRUE};
   Handle out,err,nul;
   out.h=CreateFileW((fixture/(role+L".stdout")).c_str(),GENERIC_WRITE,FILE_SHARE_READ,&inherit,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+  if(out.h==INVALID_HANDLE_VALUE)return fail(681,GetLastError());
   err.h=CreateFileW((fixture/(role+L".stderr")).c_str(),GENERIC_WRITE,FILE_SHARE_READ,&inherit,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+  if(err.h==INVALID_HANDLE_VALUE)return fail(682,GetLastError());
   nul.h=CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&inherit,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-  if(out.h==INVALID_HANDLE_VALUE||err.h==INVALID_HANDLE_VALUE||nul.h==INVALID_HANDLE_VALUE)return 68;
+  if(nul.h==INVALID_HANDLE_VALUE)return fail(683,GetLastError());
   STARTUPINFOEXW si{};si.StartupInfo.cb=sizeof(si);si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;si.StartupInfo.hStdOutput=out.h;si.StartupInfo.hStdError=err.h;si.StartupInfo.hStdInput=nul.h;
-  SIZE_T bytes=0;InitializeProcThreadAttributeList(nullptr,1,0,&bytes);if(!bytes)return 69;
+  SIZE_T bytes=0;InitializeProcThreadAttributeList(nullptr,1,0,&bytes);if(!bytes)return fail(69,GetLastError());
   std::vector<unsigned char> buffer(bytes);si.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
-  if(!InitializeProcThreadAttributeList(si.lpAttributeList,1,0,&bytes))return 69;
+  if(!InitializeProcThreadAttributeList(si.lpAttributeList,1,0,&bytes))return fail(691,GetLastError());
   struct Attributes{LPPROC_THREAD_ATTRIBUTE_LIST p;~Attributes(){DeleteProcThreadAttributeList(p);}} guard{si.lpAttributeList};
   HANDLE inherited[]={out.h,err.h,nul.h};
-  if(!UpdateProcThreadAttribute(si.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,sizeof inherited,nullptr,nullptr))return 69;
+  if(!UpdateProcThreadAttribute(si.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,sizeof inherited,nullptr,nullptr))return fail(692,GetLastError());
   std::wstring cmd=quote(agent.wstring());
   cmd+=L" server --root "+quote((fixture/L"server").wstring())+L" --state "+quote((fixture/L"server-state").wstring())+L" --listen 127.0.0.1:"+port+L" --interval 1";
-  PROCESS_INFORMATION pi{};if(!CreateProcessW(agent.c_str(),cmd.data(),nullptr,nullptr,TRUE,EXTENDED_STARTUPINFO_PRESENT,nullptr,fixture.c_str(),&si.StartupInfo,&pi))return 70;
+  PROCESS_INFORMATION pi{};if(!CreateProcessW(agent.c_str(),cmd.data(),nullptr,nullptr,TRUE,EXTENDED_STARTUPINFO_PRESENT,nullptr,fixture.c_str(),&si.StartupInfo,&pi))return fail(70,GetLastError());
   Handle child,thread;child.h=pi.hProcess;thread.h=pi.hThread;auto started=birth(child.h);
-  if(!started||!matches_image(child.h,agent)||!membership(pi.dwProcessId))return 71;
+  auto terminal_code=[&](){DWORD result=STILL_ACTIVE;if(WaitForSingleObject(child.h,0)==WAIT_OBJECT_0&&GetExitCodeProcess(child.h,&result))return result;return STILL_ACTIVE;};
+  if(!started){DWORD error=GetLastError();return fail(711,error,pi.dwProcessId,terminal_code());}
+  if(!matches_image(child.h,agent))return fail(712,0,pi.dwProcessId,terminal_code());
+  // Console association may be reported after CreateProcess returns. Poll
+  // only this exact new console, still requiring precisely our own helper
+  // and retained child; never issue a signal until the strict equality.
+  auto joinDeadline=GetTickCount64()+2000;
+  for(;;){
+   std::array<DWORD,8> members{};
+   auto count=GetConsoleProcessList(members.data(),(DWORD)members.size());
+   auto self=GetCurrentProcessId();
+   if(count==2&&((members[0]==self&&members[1]==pi.dwProcessId)||(members[1]==self&&members[0]==pi.dwProcessId)))break;
+   // A solo observation is the only pending state. Any other membership holds.
+   if(count!=1||members[0]!=self)return fail(715,count?0:GetLastError(),pi.dwProcessId,terminal_code());
+   auto state=WaitForSingleObject(child.h,20);
+   if(state!=WAIT_TIMEOUT||GetTickCount64()>=joinDeadline)return fail(713,0,pi.dwProcessId,terminal_code());
+   if(birth(child.h)!=started||!matches_image(child.h,agent))return fail(714,0,pi.dwProcessId,terminal_code());
+  }
   // Token was not printed; receipt binds one retained child of this fresh
   // console and this helper. Parent determines readiness by actual endpoint.
   char start[256]{};sprintf_s(start,"{\"pid\":%lu,\"birth\":\"%llu\",\"privateConsole\":true}\n",pi.dwProcessId,(unsigned long long)started);
-  if(!write_atomic(fixture/(role+L".started.json"),start))return 72;
+  if(!write_atomic(fixture/(role+L".started.json"),start))return fail(72,GetLastError(),pi.dwProcessId,terminal_code());
   bool requested=false;DWORD exitCode=1;
   auto deadline=GetTickCount64()+300000;
   while(GetTickCount64()<deadline){
