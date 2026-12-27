@@ -308,6 +308,9 @@ add_executable(CloudSyncNotificationPayloadTest EXCLUDE_FROM_ALL ../tests/notifi
 target_compile_options(CloudSyncNotificationPayloadTest PRIVATE /utf-8 /W4)
 add_executable(CloudSyncAgentExitDrainContractTest EXCLUDE_FROM_ALL agent_exit_drain_contract_test.cpp)
 target_compile_options(CloudSyncAgentExitDrainContractTest PRIVATE /utf-8 /W4)
+add_executable(CloudSyncAgentPipeReplayContractTest EXCLUDE_FROM_ALL agent_pipe_replay_contract_test.cpp)
+target_compile_features(CloudSyncAgentPipeReplayContractTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncAgentPipeReplayContractTest PRIVATE /utf-8 /W4)
 
 # Opt-in only. LiveTest requires --live or --click and is never packaged.
 foreach(case Routing Live)
