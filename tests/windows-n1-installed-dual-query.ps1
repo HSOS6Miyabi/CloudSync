@@ -121,6 +121,7 @@ function WaitBytes($child,[string]$Path,[string]$Expected,[string]$Label){
  }
  throw 'Actual writable peer/readback not verified'
 }
+try{
 Census 'before-machine-census'
 ProfileStatus 'before-profile' 'unregistered'
 $initial=Probe
@@ -186,3 +187,14 @@ Census 'after-machine-census'
 # machine itself is removed by the hosting infrastructure after acceptance.
 Save 'n1-final.json' @{actualInstalledAgentSha256=$AgentSHA256;actualWritableServer=$true;firstLiveDualQuery=$true;disconnectedDualQuery=$true;reconnectedDualQuery=$true;ordinaryRemovedDualQuery=$true;downloads=2;uploads=2;fourLocalRemoteBytesMatched=$true;normalNaturalStops=$true;machineCensusClear=$true;fixture=$fixture;noForce=$true}
 Write-Output 'N1_ACTUAL_INSTALLED_WRITABLE_DUAL_QUERY_RECOVERY_PASS'
+}finally{
+ # Bounded snapshots of only this exact fixture's four normal-server evidence
+ # files. On failure a live log snapshot is diagnostic, never a terminal proof.
+ foreach($name in 'server.stdout','server.stderr','server.started.json','server.terminal.json'){
+  $src=Join-Path $fixture $name;$dst=Join-Path $EvidenceDirectory ('normal-'+$name)
+  if(!(Test-Path -LiteralPath $src -PathType Leaf)-or(Test-Path -LiteralPath $dst)){continue}
+  $item=Ordinary $src $false;if($item.Length-gt16MB){continue}
+  $in=[IO.File]::Open($src,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+  try{$out=[IO.File]::Open($dst,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);try{$length=[Math]::Min($in.Length,16MB);$buffer=[byte[]]::new(65536);while($length-gt0){$n=$in.Read($buffer,0,[int][Math]::Min($length,$buffer.Length));if(!$n){break};$out.Write($buffer,0,$n);$length-=$n};$out.Flush($true)}finally{$out.Dispose()}}finally{$in.Dispose()}
+ }
+}
