@@ -1,16 +1,15 @@
-name: Owned idle workspace removal uncertainty diagnostic (x64)
+name: Owned idle workspace removal child capture diagnostic (x64)
 on:
   push:
-    branches: [review/hosted-idle-removal-uncertain-5a61235]
-  workflow_dispatch:
+    branches: [review/hosted-idle-removal-child-capture-bf37f3a]
 permissions:
   contents: read
 concurrency:
-  group: owned-idle-removal-uncertain-diagnostic-${{ github.ref }}
+  group: owned-idle-removal-child-capture-diagnostic-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   idle-removal:
-    if: github.ref == 'refs/heads/review/hosted-idle-removal-uncertain-5a61235'
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-idle-removal-child-capture-bf37f3a' && github.event_name == 'push'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -18,6 +17,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-idle-removal-child-capture-bf37f3a' -or $env:GITHUB_EVENT_NAME -cne 'push') {
+            throw 'Exact repository push branch required'
+          }
           if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
             throw 'Disposable hosted x64 Windows required'
           }
@@ -46,10 +48,10 @@ jobs:
           $head = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
           $parent = git rev-parse HEAD^
-          if ($LASTEXITCODE -ne 0 -or $parent -cne '5a612358402dc503d4c5c8bf2fb81dd44fb03bb6') { throw 'Unexpected diagnostic source parent' }
+          if ($LASTEXITCODE -ne 0 -or $parent -cne 'bf37f3a2c43bb2b34908cf3c79450da82350c8e3') { throw 'Unexpected diagnostic source parent' }
           $changed = @(git diff --name-only HEAD^ HEAD)
           if ($LASTEXITCODE -ne 0 -or $changed.Count -ne 1 -or $changed[0] -cne '.github/workflows/owned-idle-removal-diagnostic.yml') { throw 'Unexpected source change' }
-          Write-Output 'OWNED_IDLE_UNCERTAIN_SOURCE_5A61235_VERIFIED'
+          Write-Output 'OWNED_IDLE_CHILD_CAPTURE_SOURCE_BF37F3A_VERIFIED'
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
