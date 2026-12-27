@@ -3867,17 +3867,7 @@ impl WpsSync {
             self.client.download_seed_only_exact(node.group_id,node.id,&self.w.work,node.size,progress)?
         }else if !self.client.transform_active()&&Self::placeholder_eligible(path){self.client.download_ordinary_with_listing_progress(node.group_id,node.id,&self.w.work,node.size,progress)?}
         else{self.client.download_to_with_progress(node.group_id,node.id,&self.w.work,progress)?};
-        // WPS listing size/sha1 describe the real bytes for regular files.
-        // Converted `.pof` exports may legitimately differ, so they keep only
-        // the streamed download's own BLAKE3/size verification below.
-        if Self::placeholder_eligible(path) {
-            // Remote listing size/sha1 describe the stored object; download.size
-            // and download.sha1 describe the decoded plaintext.
-            ensure!(download.stored_size == node.size, "downloaded file size mismatch for {path}: expected {}, got {}", node.size, download.stored_size);
-            if !node.fsha.is_empty() {
-                ensure!(download.stored_sha1.eq_ignore_ascii_case(&node.fsha), "downloaded file sha1 mismatch for {path}");
-            }
-        }
+        Self::verify_listed_download(path, &node, &download)?;
         // The local file may have changed while the download was in flight.
         self.ensure_local_unchanged(path, expected_local)?;
         if !seed_only{
@@ -4053,6 +4043,23 @@ impl WpsSync {
         Ok(())
     }
 
+    // Both ordinary restores and conflicts must verify the stored bytes before
+    // moving a local edit or adopting the remote revision as already identical.
+    fn verify_listed_download(path: &str, node: &RemoteNode, download: &wps365_sdk::Download) -> Result<()> {
+        // WPS listing size/sha1 describe the real bytes for regular files.
+        // Converted `.pof` exports may legitimately differ, so they keep only
+        // the streamed download's own BLAKE3/size verification below.
+        if Self::placeholder_eligible(path) {
+            // Remote listing size/sha1 describe the stored object; download.size
+            // and download.sha1 describe the decoded plaintext.
+            ensure!(download.stored_size == node.size, "downloaded file size mismatch for {path}: expected {}, got {}", node.size, download.stored_size);
+            if !node.fsha.is_empty() {
+                ensure!(download.stored_sha1.eq_ignore_ascii_case(&node.fsha), "downloaded file sha1 mismatch for {path}");
+            }
+        }
+        Ok(())
+    }
+
     fn apply_conflict(&mut self, path: &str, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
         let le = local.get(path).with_context(|| format!("conflict planner lost local entry {path}"))?.clone();
         let Some(re) = remote.get(path).cloned() else {
@@ -4065,6 +4072,7 @@ impl WpsSync {
         self.ensure_local_unchanged(path, Some(&le))?;
         if le.kind == "file" && re.kind == "file" {
             let download = self.client.download_to(re.group_id, re.id, &self.w.work)?;
+            Self::verify_listed_download(path, &re, &download)?;
             // Preserve edits made while the remote version was downloading.
             self.ensure_local_unchanged(path, Some(&le))?;
             if self.seed_only_scope.is_none(){ensure_pending_upload_action_clear(&self.db,path,re.group_id,re.parent_id,&re.remote_name,re.id,None)?;}

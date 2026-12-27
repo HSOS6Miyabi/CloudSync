@@ -206,6 +206,7 @@ struct MockState {
     upload_read_delay_ms:u64,
     chunked_blob_fixture:Option<(i64,bool)>, // exact owned blob id, optionally short
     interrupt_chunked_once: Option<i64>,
+    corrupt_blob_once: Option<i64>,
     omit_listing_sha:bool, verification_blob_unavailable:bool, receipt_interrupted_fault:bool, receipt_failed_blobs:Vec<i64>,
     omit_commit_identity_once:Option<String>,
     #[cfg(feature="owned-wps-loopback-fixture")]
@@ -305,6 +306,7 @@ impl MockState {
             upload_read_delay_ms:0,
             chunked_blob_fixture:None,
             interrupt_chunked_once: None,
+            corrupt_blob_once: None,
             omit_listing_sha:false, verification_blob_unavailable:false, receipt_interrupted_fault:false, receipt_failed_blobs:Vec::new(),
             omit_commit_identity_once:None,
             #[cfg(feature="owned-wps-loopback-fixture")]
@@ -1143,6 +1145,10 @@ fn handle_blob(st: &mut MockState, file_id: i64) -> Result<HttpResponse, String>
     let fixture=st.chunked_blob_fixture.filter(|(id,_)|*id==file_id);
     let mut body=node.content.clone();
     if fixture.is_some_and(|(_,short)|short){body.pop();}
+    if st.corrupt_blob_once == Some(file_id) {
+        st.corrupt_blob_once = None;
+        *body.last_mut().ok_or("empty corrupt blob fixture")? ^= 1;
+    }
     let interrupted = fixture.is_some() && st.interrupt_chunked_once == Some(file_id);
     if interrupted {
         st.interrupt_chunked_once = None;
@@ -4501,6 +4507,9 @@ mod process_restart;
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[path="fixtures/wps_large_download.rs"]
 mod large_download;
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[path="fixtures/wps_restore_conflict.rs"]
+mod restore_conflict;
 
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
