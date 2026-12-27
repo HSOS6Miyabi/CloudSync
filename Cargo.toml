@@ -36,7 +36,7 @@ opendal-http-transport-reqwest = "=0.59.5"
 reqwest013 = { package = "reqwest", version = "=0.13.5", default-features = false, features = ["rustls", "http2", "stream"] }
 bytes = "1"
 ssh2 = { version = "0.9", features = ["vendored-openssl"] }
-suppaftp = { version = "=8.0.0", features = ["native-tls"] }
+suppaftp = { version = "=10.0.2", features = ["native-tls"] }
 rustic_core = "=0.13.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 notify = "8"
