@@ -1,0 +1,117 @@
+name: Actual native hydration producer vs Shell projection diagnostic
+on:
+  push:
+    branches: ['review/hosted-hydration-projection-diagnostic-1c10-r1']
+permissions:
+  contents: read
+jobs:
+  diagnostic-only:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-hydration-projection-diagnostic-1c10-r1' && github.event_name == 'push' && github.run_attempt == 1 && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 6
+      - name: Qualify isolated native CF host and exact diagnostic-only source before build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT-cne'github-hosted' -or $env:GITHUB_ACTIONS-cne'true' -or (git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA -or (git rev-parse HEAD^).Trim()-cne'f603acf839bda992181c95830aac86c35e222079' -or (git rev-parse HEAD~5).Trim()-cne'1c10a18004c35e000520fd51dd0d6da520195a70'){throw 'Exact isolated diagnostic source only'}
+          $expected=@('.github/workflows/hosted-hydration-projection-diagnostic.yml','native/cloud.cpp','native/shell.cpp','src/cloud_windows.rs','tests/native_hydration_projection.rs')
+          $delta=@(git diff --name-only 1c10a18004c35e000520fd51dd0d6da520195a70 HEAD)
+          if($delta.Count-ne$expected.Count -or @($delta|Where-Object{$_-cnotin$expected}).Count -or @(git status --porcelain --untracked-files=all).Count){throw 'Unexpected non-diagnostic source change'}
+          $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          if(!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Native CF fixture requires a qualified hosted administrator'}
+          $os=Get-CimInstance Win32_OperatingSystem
+          if([int]$os.BuildNumber-lt22000){throw 'Modern native CF Windows host required'}
+          $drive=[IO.Path]::GetPathRoot($env:USERPROFILE).Substring(0,1)
+          $volume=Get-Volume -DriveLetter $drive
+          if($volume.FileSystem-cne'NTFS' -or $volume.DriveType-ne'Fixed'){throw 'Expected ordinary fixed NTFS user volume'}
+          $service=Get-Service CldFlt -ErrorAction Stop
+          $profile=Get-Item -LiteralPath $env:USERPROFILE -Force
+          if(!$profile.PSIsContainer -or ($profile.Attributes-band[IO.FileAttributes]::ReparsePoint)){throw 'Hosted profile not ordinary'}
+          $install=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CloudSync'
+          $data=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'CloudSync'
+          $roots='HKLM:\Software\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager'
+          if((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath 'HKLM:\Software\CloudSync\MachineInstallV1') -or @(Get-Process cloudsync,CloudSyncDesktop -ErrorAction SilentlyContinue).Count -or (Test-Path Env:CLOUDSYNC_DESKTOP_ICON_EXE)){throw 'Unexpected installed product/process/icon context'}
+          if((Test-Path -LiteralPath $roots) -and @(Get-ChildItem -LiteralPath $roots|Where-Object PSChildName -like 'CloudSync!*').Count){throw 'Existing CloudSync root, no fixture'}
+          $out=Join-Path $env:RUNNER_TEMP 'native-hydration-diagnostic-evidence'
+          if(Test-Path -LiteralPath $out){throw 'Fresh evidence scope required'}
+          [void][IO.Directory]::CreateDirectory($out)
+          @{source=$env:GITHUB_SHA;os=$os.Caption;build=$os.BuildNumber;productType=$os.ProductType;fs=$volume.FileSystem;driveType=[string]$volume.DriveType;cldfltStatus=[string]$service.Status;installedProductAbsent=$true;existingCloudSyncRootsAbsent=$true;scope='real-CF-diagnostic-no-pixel-no-normal-package';actualRootPending=$true}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $out 'host-preflight.json')
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build only the exact native hydration Release diagnostic selector
+        shell: pwsh
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'native-hydration-diagnostic-evidence'
+          if((git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA -or @(git status --porcelain --untracked-files=all).Count -or (Test-Path Env:RUSTC_WRAPPER) -or (Test-Path Env:RUSTC_WORKSPACE_WRAPPER)){throw 'Source or native compiler context differs'}
+          $cargo=(& rustup which cargo).Trim();if($LASTEXITCODE-ne0){throw 'Native cargo missing'}
+          $rustc=(& rustup which rustc).Trim();if($LASTEXITCODE-ne0){throw 'Native rustc missing'}
+          $rustdoc=(& rustup which rustdoc).Trim();if($LASTEXITCODE-ne0){throw 'Native rustdoc missing'}
+          function NativePin([string]$Path,[string]$Leaf){
+            if(![IO.Path]::IsPathFullyQualified($Path) -or [IO.Path]::GetFileName($Path)-ine$Leaf -or (Resolve-Path -LiteralPath $Path).ProviderPath-ine$Path){throw 'Native tool path differs'}
+            $p=Get-Item -LiteralPath $Path -Force
+            if($p.PSIsContainer -or ($p.Attributes-band[IO.FileAttributes]::ReparsePoint)){throw 'Native tool not ordinary'}
+            for($d=$p.Directory;$d;$d=$d.Parent){if($d.Attributes-band[IO.FileAttributes]::ReparsePoint){throw 'Native tool ancestry differs'}}
+            @{sha=(Get-FileHash -LiteralPath $Path).Hash;bytes=$p.Length}
+          }
+          if([IO.Path]::GetDirectoryName($cargo)-ine[IO.Path]::GetDirectoryName($rustc) -or [IO.Path]::GetDirectoryName($cargo)-ine[IO.Path]::GetDirectoryName($rustdoc)){throw 'Native tool split'}
+          $cp=NativePin $cargo 'cargo.exe';$rp=NativePin $rustc 'rustc.exe';$dp=NativePin $rustdoc 'rustdoc.exe'
+          $rv=@(& $rustc -vV);if($LASTEXITCODE-ne0 -or @($rv|Where-Object{$_-ceq'host: x86_64-pc-windows-msvc'}).Count-ne1){throw 'Native x64 compiler unavailable'}
+          $env:RUSTC=$rustc;$env:RUSTDOC=$rustdoc;$env:PATH=[IO.Path]::GetDirectoryName($cargo)+';'+$env:PATH
+          $messages=Join-Path $out 'cargo-actual-artifacts.jsonl'
+          & $cargo test --no-run --locked --release --target x86_64-pc-windows-msvc -p cloudsync --features cloudsync/webdav-http3 --test native_hydration_projection --message-format=json > $messages
+          if($LASTEXITCODE-ne0){throw 'Actual Release diagnostic compile failed'}
+          if((git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA -or @(git status --porcelain --untracked-files=all).Count -or (Get-FileHash -LiteralPath $cargo).Hash-cne$cp.sha -or (Get-FileHash -LiteralPath $rustc).Hash-cne$rp.sha -or (Get-FileHash -LiteralPath $rustdoc).Hash-cne$dp.sha){throw 'Source or native tools changed'}
+          $art=@(Get-Content -LiteralPath $messages|ForEach-Object{$_|ConvertFrom-Json -AsHashtable}|Where-Object{$_.reason-ceq'compiler-artifact' -and $_.target.name-ceq'native_hydration_projection' -and $_.target.kind-contains'test' -and $_.profile.test -and $_.executable})
+          if($art.Count-ne1){throw 'Expected one actual Release diagnostic artifact'}
+          $exe=Get-Item -LiteralPath $art[0].executable -Force
+          $release=(Join-Path (Get-Location).Path 'target/x86_64-pc-windows-msvc/release')+[IO.Path]::DirectorySeparatorChar
+          if($exe.PSIsContainer -or ($exe.Attributes-band[IO.FileAttributes]::ReparsePoint) -or !$exe.FullName.StartsWith($release,[StringComparison]::OrdinalIgnoreCase)){throw 'Actual executable outside Release target'}
+          $sha=(Get-FileHash -LiteralPath $exe.FullName).Hash;$dest=Join-Path $out 'native_hydration_projection.exe'
+          [IO.File]::Copy($exe.FullName,$dest,$false)
+          if((Get-FileHash -LiteralPath $dest).Hash-cne$sha){throw 'Frozen diagnostic artifact differs'}
+          $listed=@(& $dest --list --ignored);if($LASTEXITCODE-ne0 -or @($listed|Where-Object{$_-ceq'actual_native_hydration_progress_producer_vs_projection: test'}).Count-ne1){throw 'Exact diagnostic test selector not found'}
+          @{source=$env:GITHUB_SHA;base='1c10a18004c35e000520fd51dd0d6da520195a70';target='native_hydration_projection';profile='release';shippingFeatures='cloudsync/webdav-http3';sha256=$sha;bytes=$exe.Length;toolchain=@{host='x86_64-pc-windows-msvc';cargo=$cp;rustc=$rp;rustdoc=$dp;rustcVersion=$rv[0]};compilerArtifactSHA256=(Get-FileHash -LiteralPath $messages).Hash}|ConvertTo-Json -Depth 6|Set-Content -LiteralPath (Join-Path $out 'fixture-build.json')
+      - name: Actual controlled later HTTP response hold and native progress observations
+        shell: pwsh
+        env:
+          CLOUDSYNC_CFAPI_TEST: '1'
+          CLOUDSYNC_EXPLORER_TEST: '1'
+          CLOUDSYNC_HYDRATION_PROGRESS_DIAGNOSTICS: '1'
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'native-hydration-diagnostic-evidence'
+          $receipt=Get-Content -LiteralPath (Join-Path $out 'fixture-build.json') -Raw|ConvertFrom-Json -AsHashtable
+          $exe=Get-Item -LiteralPath (Join-Path $out 'native_hydration_projection.exe') -Force
+          if($receipt.source-cne$env:GITHUB_SHA -or $receipt.profile-cne'release' -or $exe.Length-ne$receipt.bytes -or (Get-FileHash -LiteralPath $exe.FullName).Hash-cne$receipt.sha256){throw 'Exact frozen diagnostic artifact differs'}
+          $stdout=Join-Path $out 'diagnostic.stdout';$stderr=Join-Path $out 'diagnostic.stderr'
+          $terminal=[ordered]@{source=$receipt.source;test_sha256=$receipt.sha256;scope='diagnostic-only-not-progress-acceptance';natural_exit=$null;completed=$false}
+          try{
+            $p=Start-Process -FilePath $exe.FullName -ArgumentList @('actual_native_hydration_progress_producer_vs_projection','--ignored','--exact','--nocapture','--test-threads=1') -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+            if(!$p.WaitForExit(240000)){throw 'Diagnostic did not exit naturally; preserve evidence and HOLD'}
+            $terminal.natural_exit=$p.ExitCode
+            $lines=@(Get-Content -LiteralPath $stdout|Where-Object{$_ -like 'HYDRATION_DIAGNOSTIC *'})
+            if($lines.Count-eq1){
+              $diagnostic=$lines[0].Substring('HYDRATION_DIAGNOSTIC '.Length)|ConvertFrom-Json -AsHashtable
+              $diagnostic|ConvertTo-Json -Depth 20|Set-Content -LiteralPath (Join-Path $out 'actual-hydration-diagnostic.json')
+            }
+            if($p.ExitCode-ne0 -or $lines.Count-ne1){throw 'Actual diagnostic failed or incomplete'}
+            if(@(Get-Content -LiteralPath $stdout|Where-Object{$_-ceq'HYDRATION_DIAGNOSTIC_ROOT cf_owned=true registry_present=true by_id=true by_folder=true'}).Count-ne1 -or !$diagnostic.wire_hold_observed -or $diagnostic.held_projection_samples-le0 -or !$diagnostic.actual_content_equal -or !$diagnostic.same_file_id -or $diagnostic.scope-cne'diagnostic-only-not-progress-acceptance'){throw 'Actual qualified CF/held-wire diagnostic not observed'}
+            $terminal.completed=$true
+          }finally{$terminal|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $out 'terminal.json')}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-hydration-projection-diagnostic-evidence
+          path: ${{ runner.temp }}/native-hydration-diagnostic-evidence
+          if-no-files-found: warn
+          retention-days: 7
