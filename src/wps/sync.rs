@@ -34,6 +34,8 @@ mod recycle_restore;
 mod recycle_read_tests;
 #[cfg(all(test, windows))]
 mod live_block_test;
+#[cfg(any(debug_assertions, all(test, windows)))]
+mod probe_block;
 
 #[cfg(all(test,windows,debug_assertions,feature="owned-wps-recycle-fixture"))]
 pub(crate) fn audit_fixture_restore(
@@ -55,7 +57,7 @@ pub(crate) fn check_fixture_shield(db:&Connection,path:&str,restored:bool)->Resu
 #[cfg(debug_assertions)]
 mod probe_pair;
 #[cfg(debug_assertions)]
-pub use probe_pair::{probe_sync_pair,probe_sync_revision};
+pub use probe_pair::{probe_sync_large,probe_sync_pair,probe_sync_revision};
 
 const MAX_REMOTE_NODES: usize = 500_000;
 const MAX_DEPTH: usize = 96;
@@ -2414,7 +2416,11 @@ impl WpsSync {
         #[cfg(debug_assertions)]
         let info = if probe_pair::active() {
             ensure!(!client.transform_active() && options.cloud_files == probe_pair::placeholder_pass() && !cloud::owned_root(&w.root)?, "probe workspace");
-            client.login_info()?
+            let info = client.login_info()?;
+            if probe_pair::large_pass() {
+                ensure!(info.userid > 0 && info.companyid >= 0 && (!info.is_company_account || info.companyid > 0), "probe account");
+            }
+            info
         } else { client.authenticate_for_bound_sync().context("sign in to WPS")? };
         #[cfg(not(debug_assertions))]
         let info = client.authenticate_for_bound_sync().context("sign in to WPS")?;

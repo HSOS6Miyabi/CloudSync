@@ -9995,7 +9995,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                 auto const& folder=args[3];auto const& mode=args[4];
                 if(!folder.starts_with(L"CloudSync-")||folder.size()>80||
                    folder.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")!=std::wstring::npos||
-                   (mode!=L"check"&&mode!=L"write-direct"&&mode!=L"write-rapid"&&mode!=L"sync-pair"&&mode!=L"sync-revision"&&mode!=L"sync-placeholder"))return 64;
+                   (mode!=L"check"&&mode!=L"write-direct"&&mode!=L"write-rapid"&&mode!=L"sync-pair"&&mode!=L"sync-large"&&mode!=L"sync-revision"&&mode!=L"sync-placeholder"))return 64;
                 if(spaceProbe||mode.starts_with(L"sync-")){
                     constexpr std::wstring_view prefix=L"CloudSync-Acceptance-";
                     if(!folder.starts_with(prefix)||folder.size()!=prefix.size()+32||
@@ -10132,13 +10132,14 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                         if(args[4]==L"check"&&verified("WPS PROBE EMPTY"))report("empty");
                         else if(args[4]==L"sync-revision"&&verified("WPS REVISION VERIFIED"))report("sync-revision verified");
                         else if(args[4]==L"sync-pair"&&verified("WPS PAIR VERIFIED"))report("sync-pair verified");
+                        else if(args[4]==L"sync-large"&&verified("WPS LARGE MULTIPART DOWNLOAD CLEANUP VERIFIED"))report("sync-large verified");
                         else if(args[4].starts_with(L"write-")&&verified("WPS CONNECTION TEST TRANSFER rapid-hit"))report("rapid-hit verified");
                         else if(args[4].starts_with(L"write-")&&verified("WPS CONNECTION TEST TRANSFER raw-put"))report("raw-put verified");
                         else return 66;
                         return 0;
                     }catch(std::exception const& e){
                         std::string line=e.what();
-                        if(args[4]==L"sync-pair"||args[4]==L"sync-revision"||args[4]==L"sync-placeholder"){
+                        if(args[4]==L"sync-pair"||args[4]==L"sync-large"||args[4]==L"sync-revision"||args[4]==L"sync-placeholder"){
                             auto pos=line.find("stage=pair-");
                             if(pos!=std::string::npos){
                                 auto stage=line.substr(pos+6,48);

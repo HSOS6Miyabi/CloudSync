@@ -17,6 +17,7 @@ enum Pass {
 }
 struct Expected {
     pass: Pass,
+    large: bool,
     group: i64,
     parent: i64,
     path: String,
@@ -33,6 +34,10 @@ impl Drop for Reset {
 }
 pub(super) fn active() -> bool {
     EXPECTED.with_borrow(Option::is_some)
+}
+
+pub(super) fn large_pass() -> bool {
+    EXPECTED.with_borrow(|e| e.as_ref().is_some_and(|v| v.large))
 }
 
 pub(super) fn placeholder_pass() -> bool {
@@ -102,14 +107,28 @@ pub(super) fn check_plan(actions: &[Action]) -> Result<()> {
 }
 
 pub fn probe_sync_pair(config: &Config, group: i64, parent: i64, folder: &str) -> Result<()> {
-    run_pair(config, group, parent, folder, false)
+    run_pair(config, group, parent, folder, Mode::Pair)
 }
 
 pub fn probe_sync_revision(config: &Config, group: i64, parent: i64, folder: &str) -> Result<()> {
-    run_pair(config, group, parent, folder, true)
+    run_pair(config, group, parent, folder, Mode::Revision)
 }
 
-fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool) -> Result<()> {
+pub fn probe_sync_large(config: &Config, folder: &str) -> Result<()> {
+    ensure!(cfg!(windows) && !active() && std::env::var_os("CS_OWNED_WPS_PAIR_FOD").is_none(), "stage=pair-scope");
+    probe_block::validate_scope(config, folder)?;
+    let mut config = config.clone();
+    config.options.insert("enable_rapid_upload".into(), "false".into());
+    let (group, parent) = wps365_sdk::ops::resolve_empty_probe(&config, folder, false)?;
+    run_pair(&config, group, parent, folder, Mode::Large)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode { Pair, Revision, Large }
+
+fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, mode: Mode) -> Result<()> {
+    let revise = mode == Mode::Revision;
+    let large = mode == Mode::Large;
     let mut stage = "stage=pair-preflight";
     let result = (|| -> Result<()> {
         ensure!(
@@ -132,18 +151,32 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
         stage = "stage=pair-workspace";
         let fod = match std::env::var_os("CS_OWNED_WPS_PAIR_FOD") {
             None => false,
-            Some(v) if cfg!(windows) && !revise && v == "verify-placeholder-detach-v1" => true,
+            Some(v) if cfg!(windows) && mode == Mode::Pair && v == "verify-placeholder-detach-v1" => true,
             _ => bail!("unexpected placeholder request"),
         };
         let mut temp = tempfile::tempdir()?;
         // Never recursively clean up an uncertain or still-registered Cloud Filter root.
-        temp.disable_cleanup(fod);
+        // Retain an unresolved multipart journal on failure. Successful large
+        // probes close the entire private tree explicitly after remote cleanup.
+        temp.disable_cleanup(fod || large);
+        let area = if large {
+            let area = temp.path().join("private-pair");
+            crate::managed_local_security::create_private(&area)?;
+            ensure!(fs2::available_space(&area)? > probe_block::SIZE * 8, "disk reserve");
+            area
+        } else {
+            temp.path().to_owned()
+        };
         for dir in ["A", "A-state", "B", "B-state"] {
-            fs::create_dir(temp.path().join(dir))?;
+            if large {
+                crate::managed_local_security::create_private(&area.join(dir))?;
+            } else {
+                fs::create_dir(area.join(dir))?;
+            }
         }
         if fod {
-            fs::create_dir(temp.path().join("C"))?;
-            fs::create_dir(temp.path().join("C-state"))?;
+            fs::create_dir(area.join("C"))?;
+            fs::create_dir(area.join("C-state"))?;
         }
         let mut scoped = config.clone();
         for key in ["delete_local", "delete_remote"] {
@@ -156,9 +189,14 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
             .options
             .insert("folders".into(), format!("{group}:{parent}"));
         scoped.options.insert("cloud_files".into(), "false".into());
-        let name = format!("probe-{}.txt", uuid::Uuid::new_v4().simple());
+        let ext = if large { "bin" } else { "txt" };
+        let name = format!("probe-{}.{ext}", uuid::Uuid::new_v4().simple());
         let path = format!("{folder}/{name}");
         let mut bytes = format!("CloudSync pair {}\n", uuid::Uuid::new_v4()).into_bytes();
+        if large {
+            bytes.resize(probe_block::SIZE as usize, 0);
+            getrandom::fill(&mut bytes).ok().context("random payload")?;
+        }
         if fod {
             // Known non-periodic data spans both 4 KiB and 64 KiB boundaries.
             // Only the synthetic file uploaded below may be read by this probe.
@@ -171,6 +209,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
         let set = |pass, receipt, prior, local_hash: &str| {
             EXPECTED.replace(Some(Expected {
                 pass,
+                large,
                 group,
                 parent,
                 path: path.clone(),
@@ -180,9 +219,10 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
             }));
         };
         let _reset = Reset;
+        let binding = std::cell::OnceCell::<String>::new();
         let open = |side: &str| -> Result<WpsSync> {
-            let root = temp.path().join(side);
-            let state = temp.path().join(format!("{side}-state"));
+            let root = area.join(side);
+            let state = area.join(format!("{side}-state"));
             let use_cloud = fod && matches!(side, "B" | "C");
             let mut scoped = scoped.clone();
             let deleting = EXPECTED.with_borrow(|e| e.as_ref().is_some_and(|v| v.pass == Pass::Delete));
@@ -194,7 +234,10 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
             if use_cloud {
                 scoped.options.insert("cloud_files".into(), "true".into());
             }
-            let client = WpsClient::from_config(config, None)?;
+            // Native block upload requires persistent state. Only the initial
+            // A client may create a session journal, never B or the delete pass.
+            let upload = large && side == "A" && binding.get().is_none();
+            let client = WpsClient::from_config(config, upload.then_some(state.as_path()))?;
             let sync = WpsSync::open_staged_inner(
                 &root,
                 &state,
@@ -214,6 +257,11 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
                     && sync.provider.is_some() == use_cloud,
                 "root"
             );
+            if large {
+                let current: String = sync.db.query_row("SELECT value FROM main.wps_meta WHERE key='binding'", [], |row| row.get(0))?;
+                ensure!(crate::ordinary_file::valid_digest(&current)
+                    && binding.get_or_init(|| current.clone()) == &current, "account or selection changed");
+            }
             Ok(sync)
         };
         let verify = |sync: &WpsSync, bytes: &[u8]| -> Result<(i64, i64)> {
@@ -227,6 +275,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
                     && b.remote_id > 0
                     && b.remote_id != parent
                     && b.fver > 0
+                    && (!large || (b.size == probe_block::SIZE && b.remote_size == probe_block::SIZE))
                     && b.hash == blake3::hash(bytes).to_hex().as_str()
                     && fs::read(sync.w.path(&path)?)? == bytes,
                 "bytes"
@@ -247,6 +296,10 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
         set(Pass::Upload, None, None, &hash);
         a.sync(true)?;
         let receipt = verify(&a, &bytes)?;
+        if large {
+            stage = "stage=pair-block-journal";
+            probe_block::verify_upload(&a.w.state, group, parent, &name, &bytes, receipt)?;
+        }
         drop(a);
         stage = "stage=pair-download";
         set(if fod { Pass::Placeholder } else { Pass::Download }, Some(receipt), None, &hash);
@@ -301,7 +354,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
                 c.sync(true)?;
                 let file = verify_placeholder(&c)?;
                 let root = c.w.root.clone();
-                let state = temp.path().join("C-state");
+                let state = area.join("C-state");
                 drop(c);
                 ensure!(cloud::owned_root(&root)? && cloud::is_placeholder(&file)
                     && cloud::placeholder_on_disk_bytes(&file)? == Some(0), "provider stopped");
@@ -348,6 +401,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
                 };
                 ensure!(
                     item.id == id
+                        && (!large || (item.groupid == group && item.parentid == parent))
                         && item.fver == version
                         && item.fname == name
                         && !item.deleted
@@ -375,12 +429,12 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
             };
             let readback = client.readback_commit_exact(
                 &meta,
-                temp.path(),
+                &area,
                 &format!("{:x}", sha1::Sha1::digest(&bytes)),
                 &format!("{:x}", sha2::Sha256::digest(&bytes)),
                 CommitReadbackBudget {
                     owner_max_bytes: bytes.len() as u64,
-                    owner_available_bytes: fs2::available_space(temp.path())?,
+                    owner_available_bytes: fs2::available_space(&area)?,
                     owner_reserve_bytes: 1024 * 1024,
                     timeout: Duration::from_secs(90),
                 },
@@ -440,7 +494,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
             // Preserve A outside the sync root. Only allow the ordinary engine
             // to remove this exact, fully read-back synthetic revision.
             let local = a.w.path(&path)?;
-            let saved = temp.path().join(&name);
+            let saved = area.join(&name);
             ensure!(verify(&a, bytes)? == (id, version) && !saved.try_exists()?, "local");
             fs::rename(&local, &saved)?;
             ensure!(fs::read(&saved)? == *bytes && !local.try_exists()?, "saved");
@@ -464,6 +518,15 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, revise: bool
                 "absence"
             );
             empty()?;
+            if large {
+                stage = "stage=pair-local-cleanup";
+                ensure!(fs::read(area.join("B").join(&path))? == *bytes, "B bytes");
+                drop(readback);
+                drop(reopened);
+                let cleanup = temp.path().to_owned();
+                temp.close()?;
+                ensure!(!cleanup.try_exists()?, "temporary probe directory remains");
+            }
             if fod { println!("WPS OVERLAPPING RANGES VERIFIED\nWPS PLACEHOLDER DETACH VERIFIED\nWPS STANDALONE AND REPEAT DETACH VERIFIED"); }
             return Ok(());
         }

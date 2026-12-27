@@ -7,79 +7,12 @@ use sha1::Digest;
 use std::{
     env, fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use wps365_sdk::{Config, WpsClient};
 
-const SIZE: u64 = 21 * 1024 * 1024 + 37;
-
-fn journal(path: &Path, scope: Value, id: i64, version: i64) -> Result<usize> {
-    let bytes = fs::read(path)?;
-    ensure!(bytes.ends_with(b"\n"), "incomplete journal");
-    let rows: Vec<Value> = bytes[..bytes.len() - 1]
-        .split(|b| *b == b'\n')
-        .map(serde_json::from_slice)
-        .collect::<serde_json::Result<_>>()?;
-    let mut records = rows.iter().enumerate();
-    let mut next = |phase: &str, count: usize| -> Result<&Value> {
-        let (index, row) = records.next().context("missing block journal phase")?;
-        ensure!(
-            row["schema"] == 2
-                && row["sequence"] == json!(index)
-                && row["observed_parts"] == json!(count)
-                && row["phase"] == phase,
-            "invalid multipart journal order"
-        );
-
-        Ok(row)
-    };
-    ensure!(
-        next("create-armed", 0)?["scope"] == scope,
-        "different block scope"
-    );
-    next("created", 0)?;
-    let mut parts = 0;
-    let mut length = 0u64;
-    while length < SIZE {
-        ensure!(parts < 10_000, "excess part count");
-        for phase in ["part-ticket-armed", "part-send-armed"] {
-            ensure!(
-                next(phase, parts)?["next_part"] == json!(parts + 1),
-                "unexpected part"
-            );
-        }
-        parts += 1;
-        let record = next("part-observed", parts)?;
-        ensure!(
-            record["part"]["part_number"] == json!(parts)
-                && record["part"]["etag"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty()),
-            "missing part observation"
-        );
-        let n = record["part_size"]
-            .as_u64()
-            .context("missing part length")?;
-        ensure!(n > 0 && n <= SIZE - length, "part size outside payload");
-        length += n;
-    }
-    ensure!(parts >= 2, "provider returned a single part");
-    for phase in [
-        "merge-ticket-armed",
-        "merge-send-armed",
-        "commit-armed",
-        "commit-response-seen",
-    ] {
-        next(phase, parts)?;
-    }
-    let identity = next("commit-identity-observed", parts)?;
-    ensure!(
-        identity["file_id"] == id && identity["version"] == version && records.next().is_none(),
-        "multipart commit identity mismatch"
-    );
-    Ok(parts)
-}
+use super::probe_block::{journal, SIZE};
 
 fn positive(key: &str) -> Result<i64> {
     env::var(key)?

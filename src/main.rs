@@ -416,6 +416,11 @@ fn run()->Result<()>{
                 let group = cloudsync::wps::ops::personal_probe_group(&config, &folder)?;
                 config.options.insert("folders".into(), format!("{group}:0"));
             }
+            if mode=="sync-large" {
+                cloudsync::wps::sync::probe_sync_large(&config,&folder)?;
+                println!("WPS LARGE MULTIPART DOWNLOAD CLEANUP VERIFIED");
+                return Ok(());
+            }
             if matches!(mode.as_str(),"sync-pair"|"sync-revision") {
                 let (group,parent)=cloudsync::wps::ops::resolve_empty_probe(&config,&folder,false)?;
                 if mode=="sync-revision" {

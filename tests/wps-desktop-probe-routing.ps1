@@ -50,6 +50,7 @@ function Assert-ExitCode([string]$Case, [string[]]$Arguments, [int]$Expected) {
 
 $profile = 'cs-probe-' + [guid]::NewGuid().ToString('N')
 $folder = 'CloudSync-Acceptance-' + [guid]::NewGuid().ToString('N')
+$largeProbe = @('--profile', $profile, '--wps-probe-folder', $folder, 'sync-large')
 $validProbe = @('--profile', $profile, '--wps-probe-folder', $folder, 'check')
 
 # SDK connection tests use a 16-character lowercase hexadecimal nonce.
@@ -61,6 +62,9 @@ $space = @('--profile', $profile, '--wps-probe-space', $folder, 'write-direct')
 Assert-ExitCode 'explicit space probe without configuration' $space $(if ($Configuration -eq 'Release') {64} else {65})
 $malformed = @(
     @{ Name = 'space probe requires a random child'; Args = @('--profile', $profile, '--wps-probe-space', 'CloudSync-Other', 'write-direct') },
+    @{ Name = 'large non-acceptance scope'; Args = @('--profile', $profile, '--wps-probe-folder', 'CloudSync-Other', 'sync-large') },
+    @{ Name = 'large nonhex suffix'; Args = @('--profile', $profile, '--wps-probe-folder', ($folder.Substring(0,$folder.Length-1) + 'x'), 'sync-large') },
+    @{ Name = 'large extra switch'; Args = $largeProbe + @('--background') },
     @{ Name = 'probe missing mode'; Args = @('--profile', $profile, '--wps-probe-folder', $folder) },
     @{ Name = 'probe extra arguments'; Args = @('--profile', $profile, '--wps-probe-folder', $folder, 'check', 'extra') },
     @{ Name = 'probe invalid folder'; Args = @('--profile', $profile, '--wps-probe-folder', 'Invalid_Folder', 'check') },
@@ -80,8 +84,10 @@ foreach ($case in $malformed) {
 if ($Configuration -eq 'Release') {
     # The syntax is valid, but the probe route is Debug-only.
     Assert-ExitCode 'release rejects valid probe syntax' $validProbe 64
+    Assert-ExitCode 'release rejects large probe' $largeProbe 64
 }
 else {
     # A random profile has no storage configuration, so this exits before any WPS work.
     Assert-ExitCode 'debug valid probe without configuration' $validProbe 65
+    Assert-ExitCode 'debug large probe without configuration' $largeProbe 65
 }
