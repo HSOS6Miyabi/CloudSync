@@ -260,7 +260,7 @@ pub(crate) struct NativeReincludeCandidate{
     root_id:(u64,u64),physical:(u64,u64),prior:Vec<CustomStateEntry>,next_rules:Vec<u8>,failure:Option<(String,Option<Entry>)>,directory:Option<crate::clientdb::DirectoryReincludeObservation>,
 }
 pub(crate) struct NativeReincludeGuard<'a>{
-    prior:&'a NativeReincludeCandidate,state:std::path::PathBuf,raw:Vec<u8>,
+    prior:&'a NativeReincludeCandidate,state:std::path::PathBuf,raw:Option<Vec<u8>>,
     names:Vec<(std::path::PathBuf,std::fs::File,(u64,u64),bool)>,directory_db:Option<&'a crate::index::Index>,
 }
 fn held_reinclude_id(file:&std::fs::File,directory:bool)->Option<(u64,u64)>{
@@ -350,11 +350,11 @@ impl NativeReincludeCandidate{
             let current=crate::clientdb::directory_reinclude_observation(directory_db?,&self.relative).ok()??;
             if !current.current_matches(prior,&file_id(&self.path).ok()?){return None}
             crate::managed_local_security::ordinary(&self.path,true).ok()?;
-            Vec::new()
+            None
         }else{
             let d=details(&self.path).ok()??;let id=parse(&d.identity).ok()?;
             if id.path!=self.relative||d.pin==PIN_EXCLUDED||d.state!=1{return None}
-            d.identity
+            Some(d.identity)
         };
         let mut paths:Vec<_>=self.path.parent()?.ancestors().take_while(|p|p.starts_with(&self.root)).collect();
         if paths.last().copied()!=Some(self.root.as_path())||paths.len()>32{return None}paths.reverse();
@@ -385,11 +385,11 @@ impl NativeReincludeGuard<'_>{
             if held_reinclude_id(file,*directory)!=Some(*physical)||split_file_identity(name)!=Some(*physical){return false}
         }
         if let Some(prior)=&p.directory{
-            return self.directory_db.is_some_and(|db|crate::clientdb::directory_reinclude_observation(db,&p.relative).ok().flatten()
+            return self.raw.is_none()&&self.directory_db.is_some_and(|db|crate::clientdb::directory_reinclude_observation(db,&p.relative).ok().flatten()
                 .is_some_and(|current|file_id(&p.path).ok().is_some_and(|key|current.current_matches(prior,&key))))&&
                 crate::managed_local_security::ordinary(&p.path,true).is_ok()&&joint_generation(&p.root).ok().flatten()==Some(p.generation)
         }
-        details(&p.path).ok().flatten().is_some_and(|d|d.identity==self.raw&&d.pin!=PIN_EXCLUDED&&d.state==1&&
+        details(&p.path).ok().flatten().is_some_and(|d|self.raw.as_deref()==Some(d.identity.as_slice())&&d.pin!=PIN_EXCLUDED&&d.state==1&&
             parse(&d.identity).ok().is_some_and(|id|id.path==p.relative&&p.failure_commit().is_none_or(|e|id.entry.wire()==*e)))&&
             joint_generation(&p.root).ok().flatten()==Some(p.generation)
     }
