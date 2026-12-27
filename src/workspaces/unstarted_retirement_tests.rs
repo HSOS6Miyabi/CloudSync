@@ -209,3 +209,45 @@ fn unstarted_handles_keep_directory_and_marker_names_until_release() -> Result<(
     assert_internal_marker_only(&f)?;
     Ok(())
 }
+
+// Run this selector only on an isolated ordinary fixture volume where the
+// actual CF absence query is unavailable. A host with explicit CF absence
+// must run the existing positive selector separately, never count a skip.
+#[test]
+fn unstarted_actual_cf_unavailable_preserves_active_binding_and_plain_bytes() -> Result<()> {
+    for mode in ["native", "wps"] {
+        for internal_index in [false, true] {
+            let fixture = fixture(mode, internal_index, false)?;
+            let registration_path = fixture.registry.directory.join("fixture.json");
+            let registration_before = fs::read(&registration_path)?;
+            assert_no_workspace_locks(&fixture);
+            if internal_index {
+                assert_internal_marker_only(&fixture)?;
+            } else {
+                assert!(fs::read_dir(&fixture.state)?.next().is_none());
+                assert!(!fixture.root.join(crate::model::WORK).exists());
+            }
+            // A genuine read-only CF result, not an injected HRESULT and not
+            // an inferred absence. Other errors or actual absence fail this
+            // exact unavailable-host acceptance before retirement is attempted.
+            let record = fixture.registry.list()?.pop().unwrap();
+            let unavailable = crate::cloud::ensure_retirement_unregistered_root(&record.root)
+                .expect_err("actual CF absence is not the unavailable-host fixture");
+            assert!(crate::cloud::retirement_cf_unavailable(&unavailable));
+            let err = retire(&fixture).expect_err("unavailable CF query must refuse retirement");
+            assert!(crate::cloud::retirement_cf_unavailable(&err));
+            assert_eq!(fs::read(&registration_path)?, registration_before);
+            assert_eq!(fixture.registry.retirement_status("fixture")?, "active");
+            fixture.registry.check_reconnect("fixture", &fixture.root, &fixture.state)?;
+            assert_eq!(fs::read(fixture.root.join("resident.txt"))?, b"user data");
+            assert_no_workspace_locks(&fixture);
+            if internal_index {
+                assert_internal_marker_only(&fixture)?;
+            } else {
+                assert!(fs::read_dir(&fixture.state)?.next().is_none());
+                assert!(!fixture.root.join(crate::model::WORK).exists());
+            }
+        }
+    }
+    Ok(())
+}
