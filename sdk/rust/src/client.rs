@@ -4509,6 +4509,123 @@ pub fn parse_folders(value: &str) -> Result<Vec<(i64, i64)>> {
 
 #[cfg(test)]
 mod tests {
+    // Explicit physical fixture: runner must qualify a fresh ordinary private
+    // parent and use a sterile environment before selecting this ignored test.
+    #[test]
+    #[ignore = "requires explicitly admitted private test parent and loopback"]
+    fn ordinary_history_refresh_owned_listener_preserves_exact_revision_and_no_failed_output() {
+        use super::*;
+        use std::net::{Ipv4Addr,TcpListener};
+        use std::io::{Read,Write,ErrorKind};
+        let parent=std::path::PathBuf::from(std::env::var_os("CS_SDK_HISTORY_FIXTURE_PARENT")
+            .expect("explicit private fixture parent required"));
+        assert!(parent.is_absolute() && parent.is_dir());
+        assert_eq!(parent.canonicalize().unwrap(),parent);
+        assert!(!std::fs::symlink_metadata(&parent).unwrap().file_type().is_symlink());
+        let root=tempfile::Builder::new().prefix("history-refresh-").tempdir_in(&parent).unwrap();
+        for success in [true,false] {
+            let listener=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let origin=format!("http://{}",listener.local_addr().unwrap());
+            let cookie="wps_sid=synthetic-history-refresh";
+            // Ordinary semantics are explicit, not achieved by weakening the
+            // owned-fixture constructor or changing any production gate.
+            // All fields are inert and local. No config/env/credential resolver.
+            let client=WpsClient{
+                http:Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(2))
+                    .timeout(Duration::from_secs(5)).build().unwrap(),
+                #[cfg(feature="owned-wps-loopback-fixture")]
+                owned_fixture_listener:None,
+                drive_base:origin.clone(),account_base:origin.clone(),plus_base:origin.clone(),
+                user_agent:DEFAULT_UA.into(),cookie:Mutex::new(cookie.into()),
+                source_hash:blake3::hash(cookie.as_bytes()).to_hex().to_string(),state_path:None,
+                seed_only_ephemeral:false,enable_rapid_upload:false,seed_only_storage_hosts:Vec::new(),
+                seed_only_provider_signed_storage:false,
+                next_refresh:Mutex::new(SystemTime::now()+Duration::from_secs(120)),
+                retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock:Mutex::new(()),failures:AtomicU32::new(0),
+                nwafu:None,wps_email:None,transform:None,just_logged_in:AtomicBool::new(false),
+                last_refresh_failed:AtomicBool::new(false),refresh_serial:AtomicU64::new(0),
+                sync_account:Mutex::new(None),sync_account_unverified:AtomicBool::new(false),
+            };
+            assert!(!client.is_owned_loopback_fixture());
+            let output=root.path().join(if success {"success.txt"} else {"never.txt"});
+            std::thread::scope(|scope| {
+                let server=scope.spawn(|| {
+                    let expected=if success {5}else{3};
+                    let mut seen=0usize;
+                    let deadline=Instant::now()+Duration::from_secs(15);
+                    while seen<expected && Instant::now()<deadline {
+                        let mut socket=match listener.accept(){
+                            Ok((s,addr))=>{assert!(addr.ip().is_loopback());s},
+                            Err(e) if e.kind()==ErrorKind::WouldBlock=>{
+                                std::thread::sleep(Duration::from_millis(10));continue;
+                            },
+                            Err(e)=>panic!("fixture accept failed: {e}"),
+                        };
+                        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        socket.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                        let mut request=Vec::new();let mut one=[0u8;1];
+                        while !request.ends_with(b"
+
+") {
+                            assert!(request.len()<8192,"fixture header limit");
+                            socket.read_exact(&mut one).unwrap();request.push(one[0]);
+                        }
+                        let text=std::str::from_utf8(&request).unwrap();
+                        let mut lines=text.lines();
+                        let line=lines.next().unwrap();
+                        let target=line.strip_prefix("GET ").unwrap().strip_suffix(" HTTP/1.1").unwrap();
+                        let headers:Vec<_>=lines.filter_map(|s|s.split_once(':')).collect();
+                        let cookies:Vec<_>=headers.iter().filter(|(k,_)|k.eq_ignore_ascii_case("cookie")).collect();
+                        assert!(!headers.iter().any(|(k,_)|k.eq_ignore_ascii_case("authorization")||k.eq_ignore_ascii_case("proxy-authorization")));
+                        let (status,body)=match seen {
+                            0=>{
+                                assert_eq!(target,"/api/v3/files/200/histories?groupid=100&offset=0&count=50");
+                                assert_eq!(cookies.len(),1);assert_eq!(cookies[0].1.trim(),cookie);
+                                ("200 OK",r#"{"result":"ok","histories":[{"id":77,"fileid":200,"groupid":100,"fname":"a.txt","fsize":5,"fver":2,"fsha":"AAF4C61DDCC5E8A2DABEDE0F3B482CD9AEA9434D"}]}"#.to_owned())
+                            },
+                            1|3=>{
+                                assert_eq!(target,"/api/v3/files/200/histories/77/download?groupid=100");
+                                assert_eq!(cookies.len(),1);assert_eq!(cookies[0].1.trim(),cookie);
+                                let path=if seen==1{"/storage/first"}else{"/storage/fresh"};
+                                ("200 OK",format!(r#"{{"result":"ok","fileinfo":{{"url":"{origin}{path}"}}}}"#))
+                            },
+                            2=>{
+                                assert_eq!(target,"/storage/first");assert!(cookies.is_empty());
+                                (if success{"403 Forbidden"}else{"404 Not Found"},"unavailable".to_owned())
+                            },
+                            4=>{
+                                assert_eq!(target,"/storage/fresh");assert!(cookies.is_empty());
+                                ("200 OK","hello".to_owned())
+                            },
+                            _=>unreachable!(),
+                        };
+                        write!(socket,"HTTP/1.1 {status}
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}",body.len()).unwrap();
+                        socket.flush().unwrap();seen+=1;
+                    }
+                    assert_eq!(seen,expected,"exact fixture request count");
+                });
+                let result=client.download_history_to(100,200,77,&output);
+                server.join().unwrap();
+                assert!(matches!(listener.accept(),Err(e) if e.kind()==ErrorKind::WouldBlock));
+                if success {
+                    let entry=result.unwrap();
+                    assert_eq!((entry.groupid,entry.fileid,entry.id,entry.fver),(100,200,77,2));
+                    assert_eq!(std::fs::read(&output).unwrap(),b"hello");
+                }else{
+                    assert!(result.unwrap_err().to_string().contains("HTTP 404"));
+                    assert!(matches!(std::fs::symlink_metadata(&output),Err(e) if e.kind()==ErrorKind::NotFound));
+                }
+            });
+        }
+    }
+
     #[test]
     fn history_retry_is_storage_status_only_and_exact_modes_never_repeat() {
         use reqwest::StatusCode;
