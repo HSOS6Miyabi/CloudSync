@@ -453,6 +453,74 @@ fn is_auth_error(error: &anyhow::Error) -> bool {
 fn json_i64(value: &Value) -> Option<i64> {
     value.as_i64().or_else(|| value.as_str()?.parse().ok())
 }
+fn strict_json_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+fn parse_strict_unique_json(bytes: &[u8]) -> Result<Value> {
+    struct StrictUniqueValue(Value);
+    impl<'de> Deserialize<'de> for StrictUniqueValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+            struct StrictVisitor;
+            impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+                type Value = StrictUniqueValue;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("valid JSON value without duplicate object keys")
+                }
+                fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                    Ok(StrictUniqueValue(Value::Bool(v)))
+                }
+                fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                    Ok(StrictUniqueValue(Value::Number(v.into())))
+                }
+                fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                    Ok(StrictUniqueValue(Value::Number(v.into())))
+                }
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                    let n = serde_json::Number::from_f64(v)
+                        .ok_or_else(|| E::custom("non-finite JSON number"))?;
+                    Ok(StrictUniqueValue(Value::Number(n)))
+                }
+                fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                    Ok(StrictUniqueValue(Value::String(v.to_owned())))
+                }
+                fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                    Ok(StrictUniqueValue(Value::String(v)))
+                }
+                fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(StrictUniqueValue(Value::Null))
+                }
+                fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(StrictUniqueValue(Value::Null))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(StrictUniqueValue(elem)) = seq.next_element::<StrictUniqueValue>()? {
+                        out.push(elem);
+                    }
+                    Ok(StrictUniqueValue(Value::Array(out)))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> std::result::Result<Self::Value, A::Error> {
+                    let mut map = serde_json::Map::new();
+                    while let Some((key, StrictUniqueValue(val))) = access.next_entry::<String, StrictUniqueValue>()? {
+                        if map.contains_key(&key) {
+                            return Err(serde::de::Error::custom(format!("duplicate JSON key: {key}")));
+                        }
+                        map.insert(key, val);
+                    }
+                    Ok(StrictUniqueValue(Value::Object(map)))
+                }
+            }
+            deserializer.deserialize_any(StrictVisitor)
+        }
+    }
+    let StrictUniqueValue(val) = serde_json::from_slice(bytes)
+        .context("decode strict unique-key WPS JSON response")?;
+    Ok(val)
+}
 fn json_u64(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
@@ -684,6 +752,200 @@ fn decode_provider_file(value:Value)->serde_json::Result<WpsFile>{
 fn decode_provider_files(value:Value)->serde_json::Result<Vec<WpsFile>>{
     serde_json::from_value::<Vec<ProviderWpsFile>>(value)
         .map(|files|files.into_iter().map(WpsFile::from).collect())
+}
+
+/// Baseline identity and content attributes required to qualify a unique WPS
+/// recycle-bin entry before submitting an original-object restore request.
+///
+/// Native `POST /api/v3/recycles/batch/recover` accepts only
+/// `{"fileids":[...],"groupids":[...]}` without a version, parent, or content
+/// hash CAS field. Callers must match every baseline field against a complete
+/// terminal recycle scan before issuing a single-shot restore, and
+/// independently read back live metadata afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WpsRecycleTarget {
+    pub group_id: i64,
+    pub file_id: i64,
+    pub parent_id: i64,
+    pub name: String,
+    pub ftype: String,
+    pub version: i64,
+    pub size: i64,
+    pub sha1: Option<String>,
+}
+
+impl WpsRecycleTarget {
+    pub fn new(
+        group_id: i64,
+        file_id: i64,
+        parent_id: i64,
+        name: impl Into<String>,
+        ftype: impl Into<String>,
+        version: i64,
+        size: i64,
+        sha1: Option<String>,
+    ) -> Result<Self> {
+        let target = Self {
+            group_id,
+            file_id,
+            parent_id,
+            name: name.into(),
+            ftype: ftype.into(),
+            version,
+            size,
+            sha1,
+        };
+        target.validate()?;
+        Ok(target)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.group_id > 0, "WPS recycle target group_id must be positive");
+        ensure!(self.file_id > 0, "WPS recycle target file_id must be positive");
+        ensure!(self.parent_id >= 0, "WPS recycle target parent_id must be >= 0");
+        ensure!(!self.name.is_empty(), "WPS recycle target name must not be empty");
+        ensure!(!self.ftype.is_empty(), "WPS recycle target ftype must not be empty");
+        ensure!(self.size >= 0, "WPS recycle target size must be >= 0");
+        let is_file = self.ftype.eq_ignore_ascii_case("file");
+        if is_file {
+            ensure!(self.version > 0, "WPS recycle file target version must be positive");
+        } else {
+            ensure!(self.version >= 0, "WPS recycle target version must be >= 0");
+        }
+        match &self.sha1 {
+            Some(sha) if !sha.is_empty() => {
+                ensure!(
+                    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "WPS recycle target sha1 must be 40 hexadecimal characters"
+                );
+            }
+            _ if is_file => bail!("WPS recycle file target requires a 40-character hexadecimal sha1"),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// One recycle-bin entry observed from `GET /api/v5/recycles`, retaining the
+/// full raw JSON object alongside normalized identity, expiry, and duplicate flags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WpsRecycleEntry {
+    pub page_index: usize,
+    pub entry_index: usize,
+    pub record_id: Option<String>,
+    pub group_id: Option<i64>,
+    pub file_id: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub name: Option<String>,
+    pub ftype: Option<String>,
+    pub version: Option<i64>,
+    pub size: Option<i64>,
+    pub sha1: Option<String>,
+    pub ctime: Option<i64>,
+    pub mtime: Option<i64>,
+    pub deleted_at: Option<i64>,
+    pub remaining_days: Option<i64>,
+    pub expire_time: Option<i64>,
+    pub deleted: Option<bool>,
+    pub expired: bool,
+    pub duplicate: bool,
+    pub raw: Value,
+}
+
+impl WpsRecycleEntry {
+    pub fn has_object_identity(&self) -> bool {
+        self.group_id.is_some_and(|g| g > 0) && self.file_id.is_some_and(|f| f > 0)
+    }
+}
+
+/// Complete multi-page observation of `GET /api/v5/recycles`.
+///
+/// A recycle listing observation does not prove server-side conditional restore.
+/// Qualify a unique non-expired candidate via [`Self::find_unique_recoverable`],
+/// issue at most one non-replaying [`WpsClient::recover_recycle_entry_once`],
+/// and independently verify live metadata and parent listing afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WpsRecycleScan {
+    pub corp_id: Option<i64>,
+    pub page_size: u32,
+    pub expire: Option<i64>,
+    pub terminal: bool,
+    pub pages: Vec<Value>,
+    pub entries: Vec<WpsRecycleEntry>,
+    pub active_entries: Vec<WpsRecycleEntry>,
+    pub expired_entries: Vec<WpsRecycleEntry>,
+    pub duplicate_entries: Vec<WpsRecycleEntry>,
+}
+
+impl WpsRecycleScan {
+    /// Count non-expired entries sharing `(group_id, parent_id, name)`.
+    pub fn same_path_candidate_count(&self, group_id: i64, parent_id: i64, name: &str) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                !e.expired
+                    && e.group_id == Some(group_id)
+                    && e.parent_id == Some(parent_id)
+                    && e.name.as_deref() == Some(name)
+            })
+            .count()
+    }
+
+    /// Qualify exactly one non-expired, non-duplicate recycle entry matching
+    /// every baseline identity and content attribute of `target`.
+    pub fn find_unique_recoverable(&self, target: &WpsRecycleTarget) -> Result<&WpsRecycleEntry> {
+        target.validate()?;
+        ensure!(self.terminal, "WPS recycle scan did not reach a terminal page");
+        let same_id: Vec<&WpsRecycleEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.group_id == Some(target.group_id) && e.file_id == Some(target.file_id))
+            .collect();
+        ensure!(
+            !same_id.is_empty(),
+            "WPS recycle target ({}/{}) was not found",
+            target.group_id,
+            target.file_id
+        );
+        ensure!(
+            same_id.len() == 1 && !same_id[0].duplicate,
+            "WPS recycle target ({}/{}) has ambiguous duplicate recycle entries",
+            target.group_id,
+            target.file_id
+        );
+        let candidate = same_id[0];
+        ensure!(
+            !candidate.expired,
+            "WPS recycle target ({}/{}) is expired",
+            target.group_id,
+            target.file_id
+        );
+        ensure!(
+            candidate.deleted != Some(false),
+            "WPS recycle target ({}/{}) explicitly reports deleted=false",
+            target.group_id,
+            target.file_id
+        );
+        ensure!(
+            candidate.parent_id == Some(target.parent_id)
+                && candidate.name.as_deref() == Some(target.name.as_str())
+                && candidate.ftype.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&target.ftype))
+                && candidate.version == Some(target.version)
+                && candidate.size == Some(target.size),
+            "WPS recycle entry attributes do not match expected original object ({}/{})",
+            target.group_id,
+            target.file_id
+        );
+        if let Some(expected_sha) = target.sha1.as_deref().filter(|s| !s.is_empty()) {
+            ensure!(
+                candidate.sha1.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(expected_sha)),
+                "WPS recycle entry SHA-1 does not match expected original object ({}/{})",
+                target.group_id,
+                target.file_id
+            );
+        }
+        Ok(candidate)
+    }
 }
 
 /// Entry returned by the native WPS file-history API. The `id` field is the
@@ -2408,6 +2670,14 @@ impl WpsClient {
     }
 
     fn send_json(&self, method: Method, url: &str, query: &[(String, String)], body: Option<&Value>) -> Result<Value> {
+        self.send_json_mode(method, url, query, body, false)
+    }
+
+    fn send_json_strict(&self, method: Method, url: &str, query: &[(String, String)], body: Option<&Value>) -> Result<Value> {
+        self.send_json_mode(method, url, query, body, true)
+    }
+
+    fn send_json_mode(&self, method: Method, url: &str, query: &[(String, String)], body: Option<&Value>, strict_unique_keys: bool) -> Result<Value> {
         self.enforce_owned_fixture_url(url)?;
         self.ensure_fresh()?;
         let mut auth_retried = false;
@@ -2465,8 +2735,16 @@ impl WpsClient {
                     }.into()),
                     Err(error)=>return Err(error),
                 };
-                serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-            }else{
+                if strict_unique_keys {
+                    parse_strict_unique_json(&bytes).unwrap_or(Value::Null)
+                } else {
+                    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+                }
+            } else if strict_unique_keys {
+                let advertised = Self::parse_single_content_length(response.headers(), "WPS control response")?;
+                let bytes = read_seed_only_metadata_body(response, advertised)?;
+                parse_strict_unique_json(&bytes).unwrap_or(Value::Null)
+            } else {
                 let bytes = response.bytes().unwrap_or_default();
                 serde_json::from_slice(&bytes).unwrap_or(Value::Null)
             };
@@ -3241,7 +3519,7 @@ impl WpsClient {
     /// Retains expire and the original entry fields; a listing does not
     /// establish an exact recovery identity or authorize a restore.
     pub fn list_recycles_page(&self, corp_id: Option<i64>, offset: u32, count: u32) -> Result<Value> {
-        ensure!(!self.seed_only_ephemeral && !self.is_owned_loopback_fixture(),
+        ensure!(!self.seed_only_ephemeral,
             "WPS recycle listing requires an ordinary session");
         ensure!(count > 0, "WPS recycle count must be positive");
         let mut query = Vec::new();
@@ -3252,13 +3530,454 @@ impl WpsClient {
         query.push(("offset".to_owned(), offset.to_string()));
         query.push(("count".to_owned(), count.to_string()));
         query.push(("withgroup".to_owned(), "true".to_owned()));
-        let page = self.request_json(Method::GET, &self.drive("/api/v5/recycles"), &query, None)?;
-        ensure!(page.get("result").and_then(Value::as_str) == Some("ok"),
-            "WPS recycle listing missing success acknowledgement");
+        let page = self.send_json_strict(Method::GET, &self.drive("/api/v5/recycles"), &query, None)?;
+        Self::validate_top_level_control_envelope(&page, "recycle_list")?;
+        if let Some(raw_expire) = page.get("expire").filter(|v| !v.is_null()) {
+            let expire = strict_json_i64(raw_expire)
+                .context("WPS recycle listing has non-integral expire field")?;
+            ensure!(expire >= 0, "WPS recycle listing has negative expire field: {expire}");
+        }
         let entries = page.get("recycles").and_then(Value::as_array)
             .context("WPS recycle listing missing recycles array")?;
+        ensure!(entries.len() <= count as usize, "WPS recycle listing returned {} entries exceeding requested count {count}", entries.len());
         ensure!(entries.iter().all(Value::is_object), "invalid WPS recycle entry");
         Ok(page)
+    }
+
+    /// Paginate `GET /api/v5/recycles` to terminal exhaustion (`entries.len() < page_size`),
+    /// retaining every raw page and entry, classifying expired entries, and
+    /// flagging cross-page duplicate identities (`(group_id, file_id)` or `record_id`).
+    pub fn scan_recycles(
+        &self,
+        corp_id: Option<i64>,
+        page_size: u32,
+        max_pages: usize,
+        observed_at_unix_secs: Option<i64>,
+    ) -> Result<WpsRecycleScan> {
+        if let Some(id) = corp_id {
+            ensure!(id > 0, "WPS recycle company id must be positive");
+        }
+        ensure!((1..=1000).contains(&page_size), "WPS recycle page_size must be in 1..=1000");
+        ensure!((1..=10_000).contains(&max_pages), "WPS recycle max_pages must be in 1..=10000");
+        if let Some(ts) = observed_at_unix_secs {
+            ensure!(ts >= 0, "WPS recycle observed_at_unix_secs must be >= 0");
+        }
+        let mut pages = Vec::new();
+        let mut raw_parsed = Vec::new();
+        let mut observed_expire: Option<i64> = None;
+        let mut offset = 0u32;
+        let mut terminal = false;
+
+        for page_idx in 0..max_pages {
+            let page = self.list_recycles_page(corp_id, offset, page_size)?;
+            if let Some(exp_val) = page.get("expire").filter(|v| !v.is_null()) {
+                let page_exp = strict_json_i64(exp_val)
+                    .context("WPS recycle listing has invalid expire field")?;
+                if let Some(prev) = observed_expire {
+                    ensure!(prev == page_exp, "inconsistent WPS recycle expire value across pages: {prev} vs {page_exp}");
+                }
+                observed_expire = Some(page_exp);
+            }
+            let items = page
+                .get("recycles")
+                .and_then(Value::as_array)
+                .context("WPS recycle listing missing recycles array")?;
+            let has_more = Self::parse_optional_bool_field(&page, &["has_more", "hasMore"])?;
+            let next_offset = Self::parse_optional_signed_field(&page, &["next_offset", "nextOffset"])?;
+            if has_more == Some(true) && items.len() < page_size as usize {
+                bail!("ambiguous non-terminal short WPS recycle page at offset {offset}");
+            }
+            if let Some(next) = next_offset.filter(|&n| n >= 0) {
+                ensure!(
+                    next > i64::from(offset) && items.len() == page_size as usize,
+                    "stalled or contradictory WPS recycle next_offset {next} at offset {offset}"
+                );
+            }
+            for (entry_idx, item) in items.iter().enumerate() {
+                raw_parsed.push(Self::parse_recycle_entry(
+                    page_idx,
+                    entry_idx,
+                    item,
+                    observed_expire,
+                    observed_at_unix_secs,
+                )?);
+            }
+            let item_len = items.len();
+            pages.push(page);
+            if item_len < page_size as usize && has_more != Some(true) && next_offset.is_none_or(|n| n < 0) {
+                terminal = true;
+                break;
+            }
+            offset = match next_offset.filter(|&n| n > i64::from(offset)) {
+                Some(next) => u32::try_from(next).context("WPS recycle pagination next_offset overflow")?,
+                None => offset.checked_add(page_size).context("WPS recycle pagination offset overflow")?,
+            };
+        }
+        ensure!(
+            terminal,
+            "WPS recycle listing exceeded max_pages ({max_pages}) without reaching a terminal page"
+        );
+
+        let mut object_counts: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+        let mut record_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for entry in &raw_parsed {
+            if let (Some(g), Some(f)) = (entry.group_id, entry.file_id) {
+                if g > 0 && f > 0 {
+                    *object_counts.entry((g, f)).or_insert(0) += 1;
+                }
+            }
+            if let Some(rec) = entry.record_id.as_ref().filter(|s| !s.is_empty()) {
+                *record_counts.entry(rec.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut entries = Vec::with_capacity(raw_parsed.len());
+        let mut active_entries = Vec::new();
+        let mut expired_entries = Vec::new();
+        let mut duplicate_entries = Vec::new();
+        for mut entry in raw_parsed {
+            let dup_obj = match (entry.group_id, entry.file_id) {
+                (Some(g), Some(f)) if g > 0 && f > 0 => object_counts.get(&(g, f)).copied().unwrap_or(0) > 1,
+                _ => false,
+            };
+            let dup_rec = entry
+                .record_id
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .is_some_and(|r| record_counts.get(r).copied().unwrap_or(0) > 1);
+            entry.duplicate = dup_obj || dup_rec;
+            if entry.expired {
+                expired_entries.push(entry.clone());
+            }
+            if entry.duplicate {
+                duplicate_entries.push(entry.clone());
+            }
+            if !entry.expired && !entry.duplicate && entry.has_object_identity() {
+                active_entries.push(entry.clone());
+            }
+            entries.push(entry);
+        }
+
+        Ok(WpsRecycleScan {
+            corp_id,
+            page_size,
+            expire: observed_expire,
+            terminal: true,
+            pages,
+            entries,
+            active_entries,
+            expired_entries,
+            duplicate_entries,
+        })
+    }
+
+    /// Submit at most one non-replaying original-object restore request to
+    /// `POST /api/v3/recycles/batch/recover` for a pre-qualified recycle entry.
+    ///
+    /// Returns the full raw JSON response object. Because the native endpoint
+    /// carries no server-side `fver`/`fsha`/`parentid` CAS guard, an HTTP 200
+    /// `result:"ok"` acknowledgement is NOT proof that the expected original
+    /// revision now occupies the target path; callers must independently read
+    /// back live metadata and parent directory state afterwards.
+    pub fn recover_recycle_entry_once(&self, entry: &WpsRecycleEntry) -> Result<Value> {
+        ensure!(!entry.expired, "cannot recover an expired WPS recycle entry");
+        ensure!(!entry.duplicate, "cannot recover an ambiguous duplicate WPS recycle entry");
+        let group_id = entry.group_id.filter(|&g| g > 0).context("WPS recycle entry missing positive group_id")?;
+        let file_id = entry.file_id.filter(|&f| f > 0).context("WPS recycle entry missing positive file_id")?;
+        self.recover_recycle_entries_once(&[(group_id, file_id)])
+    }
+
+    /// Submit at most one non-replaying restore request to
+    /// `POST /api/v3/recycles/batch/recover` with parallel 64-bit integer
+    /// `fileids` and `groupids` arrays (matching native `qingbangong.dll`
+    /// `batchRecoverRecycleFile`). Never retries on transport errors, 5xx, 429,
+    /// auth refresh, or `fileTaskDuplicated`.
+    pub fn recover_recycle_entries_once(&self, items: &[(i64, i64)]) -> Result<Value> {
+        ensure!(!self.seed_only_ephemeral, "WPS recycle recovery requires an ordinary session");
+        ensure!(!items.is_empty(), "WPS recycle recovery items must not be empty");
+        let mut file_ids = Vec::with_capacity(items.len());
+        let mut group_ids = Vec::with_capacity(items.len());
+        let mut seen_pairs = BTreeSet::new();
+        let mut allowed_file_ids = BTreeSet::new();
+        for &(group_id, file_id) in items {
+            ensure!(group_id > 0 && file_id > 0, "WPS recycle recovery requires positive (group_id, file_id)");
+            ensure!(
+                seen_pairs.insert((group_id, file_id)),
+                "duplicate (group_id, file_id) pair in WPS recycle recovery request: {group_id}/{file_id}"
+            );
+            group_ids.push(group_id);
+            file_ids.push(file_id);
+            allowed_file_ids.insert(file_id);
+        }
+        let url = self.drive("/api/v3/recycles/batch/recover");
+        self.enforce_owned_fixture_url(&url)?;
+        let parsed = reqwest::Url::parse(&url).context("invalid WPS recycle recovery endpoint URL")?;
+        ensure!(
+            parsed.scheme() == "https" || matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")),
+            "WPS recycle recovery requires an HTTPS or loopback control origin"
+        );
+        self.ensure_fresh()?;
+        self.check_bound_sync_session()?;
+        let cookie = self.cookie_header();
+        ensure!(!cookie.trim().is_empty(), "WPS recycle recovery session unavailable");
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(90))
+            .build()
+            .context("build single-shot WPS recycle recovery client")?;
+        let body = json!({
+            "fileids": file_ids,
+            "groupids": group_ids,
+        });
+        let response = client
+            .post(&url)
+            .header(COOKIE, cookie)
+            .header(ACCEPT, "application/json")
+            .header(USER_AGENT, &self.user_agent)
+            .header(ORIGIN, "https://365.kdocs.cn")
+            .header(REFERER, "https://365.kdocs.cn/")
+            .json(&body)
+            .send()
+            .map_err(|e| anyhow!("WPS recycle recovery submission outcome unverified: {e}"))?;
+        let status = response.status();
+        let advertised = Self::parse_single_content_length(response.headers(), "WPS recycle recovery acknowledgement")?;
+        let bytes = read_seed_only_metadata_body(response, advertised)
+            .context("WPS recycle recovery acknowledgement body unverified")?;
+        if status != reqwest::StatusCode::OK {
+            if let Ok(err_json) = parse_strict_unique_json(&bytes) {
+                let res_code = err_json.get("result").and_then(Value::as_str).unwrap_or_default();
+                let msg = err_json.get("msg").or_else(|| err_json.get("message")).and_then(Value::as_str).unwrap_or_default();
+                if !res_code.is_empty() {
+                    return Err(ApiError {
+                        status: status.as_u16(),
+                        result: res_code.to_owned(),
+                        message: msg.to_owned(),
+                    }
+                    .into());
+                }
+            }
+            bail!("WPS recycle recovery acknowledgement unverified (HTTP {})", status.as_u16());
+        }
+        let value = parse_strict_unique_json(&bytes)
+            .context("WPS recycle recovery acknowledgement invalid or contains duplicate JSON keys")?;
+        Self::validate_top_level_control_envelope(&value, "recover")?;
+        Self::validate_batch_ack(&value, "recover", items[0].1)?;
+        Self::validate_batch_recovered_items(&value, &allowed_file_ids, items.len())?;
+        Ok(value)
+    }
+
+    fn validate_top_level_control_envelope(value: &Value, action: &str) -> Result<()> {
+        ensure!(value.is_object(), "WPS {action} response is not a JSON object");
+        ensure!(
+            value.get("result").and_then(Value::as_str) == Some("ok"),
+            "WPS {action} missing exact result=\"ok\" acknowledgement"
+        );
+        if let Some(v) = value.get("success").filter(|v| !v.is_null()) {
+            ensure!(v.as_bool() == Some(true), "WPS {action} reported top-level failure");
+        }
+        if let Some(v) = value.get("code").filter(|v| !v.is_null()) {
+            ensure!(strict_json_i64(v) == Some(0), "WPS {action} reported non-zero top-level code: {v}");
+        }
+        Self::validate_batch_ack(value, action, 0)
+    }
+
+    fn validate_batch_recovered_items(value: &Value, allowed_file_ids: &BTreeSet<i64>, max_count: usize) -> Result<()> {
+        let Some(raw_info) = value.get("fileinfo").filter(|v| !v.is_null()) else {
+            return Ok(());
+        };
+        let entries: Vec<&Value> = match raw_info {
+            Value::Array(arr) => arr.iter().collect(),
+            obj @ Value::Object(_) => vec![obj],
+            _ => bail!("WPS recover acknowledgement has malformed fileinfo"),
+        };
+        ensure!(
+            entries.len() <= max_count,
+            "WPS recover acknowledgement returned {} fileinfo items for {} requested file(s)",
+            entries.len(),
+            max_count
+        );
+        for item in entries {
+            let obj = item.as_object().context("WPS recover acknowledgement has non-object fileinfo item")?;
+            for key in ["id", "fileid", "fileId", "file_id"] {
+                if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+                    let parsed_id = strict_json_i64(v)
+                        .context("WPS recover acknowledgement has non-integral fileinfo id")?;
+                    ensure!(
+                        allowed_file_ids.contains(&parsed_id),
+                        "WPS recover acknowledgement returned unexpected item id {parsed_id}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn recycle_expire_window_secs(raw_expire: i64) -> i64 {
+        if raw_expire <= 0 {
+            0
+        } else if raw_expire <= 3650 {
+            raw_expire.saturating_mul(86_400)
+        } else {
+            raw_expire
+        }
+    }
+
+    fn parse_optional_bool_field(obj: &Value, keys: &[&str]) -> Result<Option<bool>> {
+        let mut resolved: Option<bool> = None;
+        for &key in keys {
+            if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
+                let b = val.as_bool().with_context(|| format!("malformed boolean field {key}: {val}"))?;
+                if let Some(prev) = resolved {
+                    ensure!(prev == b, "contradictory boolean aliases for {key}");
+                }
+                resolved = Some(b);
+            }
+        }
+        Ok(resolved)
+    }
+
+    fn parse_optional_signed_field(obj: &Value, keys: &[&str]) -> Result<Option<i64>> {
+        let mut resolved: Option<i64> = None;
+        for &key in keys {
+            if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
+                let n = strict_json_i64(val).with_context(|| format!("malformed integer field {key}: {val}"))?;
+                if let Some(prev) = resolved {
+                    ensure!(prev == n, "contradictory integer aliases for {key}");
+                }
+                resolved = Some(n);
+            }
+        }
+        Ok(resolved)
+    }
+
+    fn parse_optional_string_field(obj: &Value, keys: &[&str]) -> Result<Option<String>> {
+        let mut resolved: Option<String> = None;
+        for &key in keys {
+            if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
+                let s = match val {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) if n.as_i64().is_some() || n.as_u64().is_some() => n.to_string(),
+                    _ => bail!("malformed string field {key}: {val}"),
+                };
+                if let Some(prev) = &resolved {
+                    ensure!(prev == &s, "contradictory string aliases for {key}");
+                }
+                resolved = Some(s);
+            }
+        }
+        Ok(resolved)
+    }
+
+    fn parse_recycle_entry(
+        page_index: usize,
+        entry_index: usize,
+        raw: &Value,
+        page_expire: Option<i64>,
+        observed_at_unix_secs: Option<i64>,
+    ) -> Result<WpsRecycleEntry> {
+        ensure!(raw.is_object(), "invalid non-object WPS recycle entry");
+        let explicit_file_id = Self::parse_optional_signed_field(raw, &["fileid", "fileId", "FileId", "file_id"])?;
+        let explicit_record_id = Self::parse_optional_string_field(raw, &["recycle_id", "recycleId"])?;
+        let mut generic_id = None;
+        let mut generic_record_id = None;
+        if let Some(id_val) = raw.get("id").filter(|v| !v.is_null()) {
+            if explicit_file_id.is_some() {
+                generic_record_id = Self::parse_optional_string_field(raw, &["id"])?;
+            } else if let Some(parsed_id) = strict_json_i64(id_val) {
+                generic_id = Some(parsed_id);
+            } else {
+                bail!("malformed WPS recycle entry id: {id_val}");
+            }
+        }
+        let file_id = explicit_file_id.or(generic_id);
+        if let Some(fid) = file_id {
+            ensure!(fid > 0, "WPS recycle entry file_id must be positive: {fid}");
+        }
+        if let (Some(a), Some(b)) = (&explicit_record_id, &generic_record_id) {
+            ensure!(a == b, "contradictory WPS recycle entry record_id aliases");
+        }
+        let record_id = explicit_record_id.or(generic_record_id);
+
+        let group_id = Self::parse_optional_signed_field(raw, &["groupid", "groupId", "GroupId", "group_id"])?;
+        if let Some(gid) = group_id {
+            ensure!(gid > 0, "WPS recycle entry group_id must be positive: {gid}");
+        }
+        let parent_id = Self::parse_optional_signed_field(raw, &["parentid", "parentId", "ParentId", "parent_id"])?;
+        if let Some(pid) = parent_id {
+            ensure!(pid >= 0, "WPS recycle entry parent_id must be >= 0: {pid}");
+        }
+        let name = Self::parse_optional_string_field(raw, &["fname", "name", "Name"])?;
+        let ftype = Self::parse_optional_string_field(raw, &["ftype", "type", "Type"])?;
+        let version = Self::parse_optional_signed_field(raw, &["fver", "version", "Version", "cloudVersion"])?;
+        if let Some(ver) = version {
+            ensure!(ver >= 0, "WPS recycle entry version must be >= 0: {ver}");
+        }
+        let size = Self::parse_optional_signed_field(raw, &["fsize", "size", "Size"])?;
+        if let Some(sz) = size {
+            ensure!(sz >= 0, "WPS recycle entry size must be >= 0: {sz}");
+        }
+        let sha1 = Self::parse_optional_string_field(raw, &["fsha", "sha1", "HexSha1", "hex_sha1"])?;
+        let ctime = Self::parse_optional_signed_field(raw, &["ctime", "CTime"])?;
+        let mtime = Self::parse_optional_signed_field(raw, &["mtime", "MTime"])?;
+        let dtime = Self::parse_optional_signed_field(
+            raw,
+            &["dtime", "delete_time", "deleted_time", "deleted_at", "deleteTime"],
+        )?;
+        let deleted_at = dtime.or(mtime);
+        let remaining_days = Self::parse_optional_signed_field(raw, &["remaining_days", "remainingDays", "left_days"])?;
+        let expire_time = Self::parse_optional_signed_field(raw, &["expire_time", "expireTime", "expire_at", "expired_at"])?;
+        if let Some(et) = expire_time {
+            ensure!(et >= 0, "WPS recycle entry expire_time must be >= 0: {et}");
+        }
+        let deleted = Self::parse_optional_bool_field(raw, &["deleted", "Deleted"])?;
+        let explicit_expired = Self::parse_optional_bool_field(raw, &["expired", "is_expired", "isExpired"])?;
+
+        let mut expired = false;
+        if explicit_expired == Some(true) {
+            expired = true;
+        } else if remaining_days.is_some_and(|d| d <= 0) {
+            expired = true;
+        } else if let (Some(et), Some(now)) = (expire_time.filter(|&t| t > 0), observed_at_unix_secs) {
+            if now >= et {
+                expired = true;
+            }
+        } else if let Some(exp) = page_expire {
+            if exp == 0 {
+                expired = true;
+            } else if let (Some(now), Some(del_ts)) = (observed_at_unix_secs, deleted_at.filter(|&t| t > 0)) {
+                if expire_time.is_none() && remaining_days.is_none() && explicit_expired.is_none() {
+                    let deadline = del_ts.saturating_add(Self::recycle_expire_window_secs(exp));
+                    if now >= deadline {
+                        expired = true;
+                    }
+                }
+            }
+        }
+
+        Ok(WpsRecycleEntry {
+            page_index,
+            entry_index,
+            record_id,
+            group_id,
+            file_id,
+            parent_id,
+            name,
+            ftype,
+            version,
+            size,
+            sha1,
+            ctime,
+            mtime,
+            deleted_at,
+            remaining_days,
+            expire_time,
+            deleted,
+            expired,
+            duplicate: false,
+            raw: raw.clone(),
+        })
     }
 
     /// List WPS native file history. The first entry is normally the current
@@ -3618,30 +4337,55 @@ impl WpsClient {
         // Batch endpoints may report `result:"ok"` while listing per-item
         // failures. Never treat those as a successful mutation.
         for key in ["failed", "failures", "failed_files", "failed_list"] {
-            if let Some(items) = value.get(key).and_then(Value::as_array) {
-                ensure!(items.is_empty(), "WPS {action} reported failed item(s) for file {file_id}: {}", items.iter().map(Value::to_string).collect::<Vec<_>>().join(", "));
+            if let Some(raw_field) = value.get(key).filter(|v| !v.is_null()) {
+                let items = raw_field
+                    .as_array()
+                    .with_context(|| format!("WPS {action} reported malformed {key} field for file {file_id}"))?;
+                ensure!(
+                    items.is_empty(),
+                    "WPS {action} reported failed item(s) for file {file_id}: {}",
+                    items.iter().map(Value::to_string).collect::<Vec<_>>().join(", ")
+                );
             }
         }
-        if let Some(count) = value.get("failed_count").and_then(json_i64) {
-            ensure!(count <= 0, "WPS {action} reported {count} failed item(s) for file {file_id}");
+        if let Some(raw_count) = value.get("failed_count").filter(|v| !v.is_null()) {
+            let count = strict_json_i64(raw_count)
+                .with_context(|| format!("WPS {action} reported malformed failed_count for file {file_id}: {raw_count}"))?;
+            ensure!(count == 0, "WPS {action} reported {count} failed item(s) for file {file_id}");
         }
         let entries: Vec<&Value> = match value.get("fileinfo") {
+            None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(items)) => items.iter().collect(),
             Some(item @ Value::Object(_)) => vec![item],
-            _ => Vec::new(),
+            Some(other) => bail!("WPS {action} reported malformed fileinfo for file {file_id}: {other}"),
         };
         for item in entries {
-            if item.get("success").and_then(Value::as_bool) == Some(false) {
-                bail!("WPS {action} reported per-item failure for file {file_id}: {item}");
+            ensure!(item.is_object(), "WPS {action} reported non-object fileinfo entry for file {file_id}: {item}");
+            if let Some(raw_success) = item.get("success").filter(|v| !v.is_null()) {
+                ensure!(
+                    raw_success.as_bool() == Some(true),
+                    "WPS {action} reported per-item failure for file {file_id}: {item}"
+                );
             }
-            // Legacy absent/non-string aliases remain ignored. If several
-            // textual aliases are present, none may explicitly contradict
-            // the requested successful operation.
-            for status in ["result","status","state"].into_iter().filter_map(|k| item.get(k).and_then(Value::as_str)) {
+            // Align with Java SDK & OpenList driver: null and "" are ignored as
+            // legacy empty status placeholders, non-string types fail closed,
+            // and if several textual aliases coexist none may contradict action.
+            for alias in ["result", "status", "state"] {
+                let Some(explicit) = item.get(alias).filter(|v| !v.is_null()) else {
+                    continue;
+                };
+                let status = explicit
+                    .as_str()
+                    .with_context(|| format!("WPS {action} reported malformed per-item {alias} for file {file_id}: {item}"))?;
+                if status.is_empty() {
+                    continue;
+                }
                 let ok_status = match status.to_ascii_lowercase().as_str() {
                     "ok" | "success" | "succeed" | "succeeded" => true,
                     "deleted" => action == "delete",
                     "moved" => action == "move",
+                    "copied" => action == "copy",
+                    "recovered" | "restored" => action == "recover",
                     _ => false,
                 };
                 ensure!(
@@ -3649,7 +4393,9 @@ impl WpsClient {
                     "WPS {action} reported per-item status {status} for file {file_id}: {item}"
                 );
             }
-            if let Some(code) = item.get("code").and_then(json_i64) {
+            if let Some(raw_code) = item.get("code").filter(|v| !v.is_null()) {
+                let code = strict_json_i64(raw_code)
+                    .with_context(|| format!("WPS {action} reported malformed per-item code for file {file_id}: {item}"))?;
                 ensure!(code == 0, "WPS {action} reported per-item code {code} for file {file_id}: {item}");
             }
         }

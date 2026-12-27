@@ -173,7 +173,7 @@ pub mod ops;
 pub mod sync;
 pub mod transform;
 
-pub use client::{parse_folders, ApiError, Download, HistoryDownloadBudget, HistoryPrivateStage, LoginInfo, UploadOutcome, ObservedUploadOutcome, CommitIdentityHint, WpsClient, WpsFile, WpsHistoryEntry, WpsIdentity, WpsSpace};
+pub use client::{parse_folders, ApiError, Download, HistoryDownloadBudget, HistoryPrivateStage, LoginInfo, UploadOutcome, ObservedUploadOutcome, CommitIdentityHint, WpsClient, WpsFile, WpsHistoryEntry, WpsIdentity, WpsRecycleEntry, WpsRecycleScan, WpsRecycleTarget, WpsSpace};
 pub use cloud_media::{CloudFileProperties, CloudGroupInfo, CloudMedia, CloudMediaOptions, CloudStorageZone, CloudThumbnail, ThumbnailFormat, ThumbnailInfo, ThumbnailPolicy, ThumbnailSource};
 pub use cloudpush::CloudPushAuthProbe;
 pub use config::{Config, WpsConfig};

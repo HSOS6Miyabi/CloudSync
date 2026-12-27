@@ -7,7 +7,7 @@ It is the WPS protocol implementation extracted from [CloudSync](../../README.md
 ## Features
 
 - **Client and session** — cookie-authenticated `WpsClient` with native `grant_token` renewal, automatic cookie rotation persisted to legacy unencrypted `state_dir/wps-session.json` only when a state directory is supplied, retry/backoff, and re-authentication on auth errors.
-- **File operations** — account/space discovery, paginated listing, metadata, folder creation, rename, move, delete, streaming download with BLAKE3/SHA-1 verification, random-access range reads, upload with rapid upload / direct ticket / block (multipart) handling, and native file history (list, download, recover).
+- **File operations** — account/space discovery, paginated listing, metadata, folder creation, rename, move, delete, streaming download with BLAKE3/SHA-1 verification, random-access range reads, upload with rapid upload / direct ticket / block (multipart) handling, native file history (list, download, recover), and v5 recycle-bin pagination/qualification plus single-shot v3 original-object restore submission (`list_recycles_page`, `scan_recycles`, `WpsRecycleScan::find_unique_recoverable`, `recover_recycle_entry_once`; see [`../../docs/wps-recycle-sdk-contract-g.md`](../../docs/wps-recycle-sdk-contract-g.md)).
 - **Cloudpush probe** — `cloudpush::auth_probe` performs the recovered native TCP Auth handshake with a fresh connector token.
 - **Two-way sync** — `Syncer` with a SQLite baseline, conflict policies (`copy`, `latest`, `local`, `remote`), independent local/remote delete switches and glob exclusions. See [`src/sync.rs`](src/sync.rs).
 - **Inspection** — `ops::inspect` and `ops::connection_test` back setup wizards without rotating a freshly entered session.
@@ -184,6 +184,29 @@ let folder = client.create_folder(group_id, 0, "Reports")?;
 client.rename(group_id, file.id, "report-final.pdf")?;
 client.move_node(group_id, file.id, group_id, folder.id)?;
 client.delete_node(group_id, file.id)?;
+```
+
+### Recycle-bin scan, pre-flight qualification and single-shot restore
+
+```rust
+use wps365_sdk::WpsRecycleTarget;
+
+let scan = client.scan_recycles(None, 100, 50, Some(now_unix_secs))?;
+let target = WpsRecycleTarget::new(
+    group_id,
+    file.id,
+    0,
+    "report-final.pdf",
+    "file",
+    file.fver,
+    file.fsize,
+    Some(file.fsha.clone()),
+)?;
+let qualified = scan.find_unique_recoverable(&target)?;
+let raw_ack = client.recover_recycle_entry_once(qualified)?;
+// Native POST /api/v3/recycles/batch/recover carries no server-side version/SHA-1 CAS guard.
+// Always independently read back live metadata & parent listing after submission before
+// treating the original object as restored at its original revision/path.
 ```
 
 ### Two-way sync

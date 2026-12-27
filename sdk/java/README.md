@@ -9,8 +9,11 @@ The library has five public surfaces:
 1. **`Wps365Client`** — direct-call file operations: Cookie session and
    `grant_token` refresh, spaces, paginated listing, metadata, download,
    upload (raw ticket, multipart update ticket, rapid lookup, native block
-   multipart), mkdir, rename, move, copy, delete, and file history
-   list/download/recover.
+   multipart), mkdir, rename, move, copy, delete, file history
+   list/download/recover, and v5 recycle-bin multi-page scan/qualification plus
+   single-shot v3 original-object restore submission (`listRecyclesPage`,
+   `scanRecycles`, `WpsRecycleScan.findUniqueRecoverable`,
+   `recoverRecycleEntryOnce`; see [`../../docs/wps-recycle-sdk-contract-g.md`](../../docs/wps-recycle-sdk-contract-g.md)).
 2. **`wps365://` NIO filesystem** — a `FileSystemProvider` registered through
    `META-INF/services`, so `java.nio.file.Files`, `Path`, `Paths.get(URI)` and
    `FileSystems.newFileSystem(...)` work over WPS fixed group/folder roots or
@@ -243,6 +246,15 @@ List<WpsHistory> history = client.listHistories(group, first.id(), 0, 20);
 WpsHistory old = history.stream().filter(h -> h.historyId() > 0).findFirst().orElseThrow();
 byte[] oldBytes = client.downloadHistory(group, first.id(), old.historyId()); // size + SHA-1 verified
 WpsFile recovered = client.recoverHistory(group, first.id(), old.historyId());
+
+// Recycle-bin multi-page scan, strict target qualification & single-shot restore
+WpsRecycleScan recycleScan = client.scanRecycles(null, 100, 50, Instant.now().getEpochSecond());
+WpsRecycleEntry recycleEntry = recycleScan.findUniqueRecoverable(new WpsRecycleTarget(
+        group, second.id(), sub.id(), "renamed.txt", "file",
+        second.fver(), second.size(), second.sha1()));
+var recoverAck = client.recoverRecycleEntryOnce(recycleEntry);
+// Always independently read back client.getMetadata(second.id()) and parent listing
+// afterwards; native /api/v3/recycles/batch/recover has no server-side version CAS guard.
 ```
 
 `uploadFile(group, parentId, name, bytes|Path)` looks up an existing child with

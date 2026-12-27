@@ -137,6 +137,8 @@ public final class AllTests {
         test("direct: bounded control response (loopback)", () -> WpsControlResponseTest.main(new String[0]));
         test("direct: interrupted download retry (loopback)", () -> WpsDownloadCancellationTest.main(new String[0]));
         test("direct: fresh URL retry and Content-Length framing integrity (loopback)", () -> WpsDownloadReliabilityTest.main(new String[0]));
+        test("direct: recycle multi-page scan, target qualification and single-shot recover (loopback)", WpsDownloadReliabilityTest::testRecycleScanExpiryDuplicatesAndRecoverOnce);
+        test("direct: history short-read shared retry budget and permanent 404 non-retry (loopback)", WpsDownloadReliabilityTest::testHistoryAndVerifiedDownloadShortReadSharedBudget);
         test("direct: current target metadata and atomic download publication (local)", () -> WpsMetadataAtomicTest.main(new String[0]));
         test("direct: mkdir, rename, move, copy, delete", AllTests::directMutations);
         test("direct: raw PUT, multipart update, rapid hit and native block upload", AllTests::uploadModesAndRapidBlock);
