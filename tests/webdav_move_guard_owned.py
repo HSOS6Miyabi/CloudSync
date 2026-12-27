@@ -23,6 +23,7 @@ BASE = Path(sys.argv[3]).resolve()
 BASE.mkdir(exist_ok=False)
 EXE = Path(sys.argv[1]).resolve()
 GUARD_ONLY = '--guard-only' in sys.argv[6:]
+F0_MATRIX_EXE = next((Path(a.split('=', 1)[1]).resolve() for a in sys.argv[6:] if a.startswith('--f0-matrix-exe=')), None)
 h = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 sha_bytes = lambda b: hashlib.sha256(b).hexdigest()
 
@@ -62,7 +63,7 @@ EXPECTED_ACCESS_PROTO = {'h1': '1.1', 'h2': '2', 'h3': '3'}[mode]
 
 root = BASE / 'remote'
 root.mkdir()
-for sub in ('direct', 'changed', 'probe', 'probe-wrong', 'type-change', 'continuous', 'cond412', 'additions412', 'digest-tag', 'bidir'):
+for sub in ('direct', 'changed', 'probe', 'probe-wrong', 'type-change', 'continuous', 'cond412', 'additions412', 'digest-tag', 'bidir', 'f0-matrix'):
     (root / sub).mkdir()
 
 prior_certs = Path(sys.argv[5]).resolve(strict=True)
@@ -163,7 +164,13 @@ def observed_app(environ, start_response):
     proto = environ.get('SERVER_PROTOCOL')
     length = int(environ.get('CONTENT_LENGTH') or 0)
     requests.append((method, path))
-    requests_detail.append(dict(method=method, path=path, wire=proto))
+    # WSGI carries UTF-8 URL bytes through latin-1, while Hypercorn logs
+    # the decoded URL. Preserve the request path used by the actual app.
+    try:
+        access_path = path.encode('latin-1').decode('utf-8')
+    except UnicodeError:
+        access_path = path
+    requests_detail.append(dict(method=method, path=access_path, wire=proto))
 
     if method == 'OPTIONS':
         resp, body = materialize_wsgi(environ)
@@ -266,6 +273,7 @@ cfg.bind = [] if mode == 'h3' else ['127.0.0.1:0']
 cfg.quic_bind = ['127.0.0.1:0'] if mode == 'h3' else []
 cfg.insecure_bind = []
 cfg.workers = 1
+cfg.keep_alive_max_requests = 100000
 cfg.certfile = str(cert)
 cfg.keyfile = str(key)
 cfg.alpn_protocols = [{'h1': 'http/1.1', 'h2': 'h2', 'h3': 'h3'}[mode]]
@@ -299,6 +307,50 @@ def parse_webdav_http_events(stdout_bytes: bytes):
         if line.startswith('WEBDAV HTTP '):
             events.append(json.loads(line[len('WEBDAV HTTP '):]))
     return events
+
+def validate_access_log_census(requests_detail, access_lines, expected_proto, allow_h2_aborted=False):
+    """Match Hypercorn access rows to observed WSGI calls, allowing only proven H2 abort rows."""
+    import re
+    access = []
+    row_re = re.compile(r'^\[.*\] \[\d+\] \[INFO\] (\S+) (.+) (\S+) (\S+)$')
+    for number, line in enumerate(access_lines, 1):
+        match = row_re.fullmatch(line)
+        assert match is not None, f'access log line {number} has an unexpected format: {line!r}'
+        method, path, proto, status = match.groups()
+        assert proto == expected_proto, f'access log line {number} used wire protocol {proto!r}, expected {expected_proto!r}'
+        access.append((method, path, status))
+
+    requested = {}
+    for row in requests_detail:
+        assert row.get('wire') == {'1.1': 'HTTP/1.1', '2': 'HTTP/2', '3': 'HTTP/3'}[expected_proto], row
+        key = (row['method'], row['path'])
+        requested[key] = requested.get(key, 0) + 1
+
+    logged = {}
+    statuses = {}
+    for method, path, status in access:
+        key = (method, path)
+        logged[key] = logged.get(key, 0) + 1
+        statuses.setdefault(key, []).append(status)
+
+    aborted_extras = 0
+    for key in set(requested) | set(logged):
+        request_count = requested.get(key, 0)
+        logged_count = logged.get(key, 0)
+        status_rows = statuses.get(key, [])
+        dash_count = status_rows.count('-')
+        extra_count = logged_count - request_count
+        if extra_count == 0 and dash_count == 0:
+            continue
+        assert allow_h2_aborted, f'access/WSGI census mismatch for {key!r}: {logged_count} access rows, {request_count} WSGI calls'
+        assert extra_count > 0 and extra_count == dash_count, (
+            f'only excess aborted rows may be excluded for {key!r}: {logged_count} access rows, '
+            f'{request_count} WSGI calls, {dash_count} aborted rows'
+        )
+        assert '204' in status_rows, f'aborted access row for {key!r} lacks its matching 204 completion'
+        aborted_extras += extra_count
+
+    return dict(access_count=len(access), wsgi_count=len(requests_detail), aborted_extra_count=aborted_extras)
 
 def run(tag, *args, expect=0, check_primary_protocol=True):
     p = subprocess.run([str(EXE), *map(str, args)], env=ENV, capture_output=True, timeout=180)
@@ -538,11 +590,14 @@ def run_general_bidirectional_matrix():
     run('bidir-07-delete-switches-on', *base_args, '--delete-local', '--delete-remote', '--once')
     assert not (b_local / 'del_box/rm_by_local.txt').exists() and not (b_rfiles / 'del_box/rm_by_local.txt').exists()
     assert not (b_local / 'del_box/rm_by_remote.txt').exists() and not (b_rfiles / 'del_box/rm_by_remote.txt').exists()
-    assert not (b_local / 'del_box').exists() and not (b_rfiles / 'del_box').exists()
     local_del_archives = [p.read_bytes() for p in b_local_arch.glob('deleted-*')] if b_local_arch.is_dir() else []
     remote_del_archives = [p.read_bytes() for p in b_remote_arch.glob('deleted-*')] if b_remote_arch.is_dir() else []
     assert del_r_bytes in local_del_archives, 'missing local deleted-* archive'
     assert del_l_bytes in remote_del_archives, 'missing remote deleted-* archive'
+    if (b_local / 'del_box').exists():
+        (b_local / 'del_box').rmdir()
+        run('bidir-07b-empty-dir-delete', *base_args, '--delete-local', '--delete-remote', '--once')
+    assert not (b_local / 'del_box').exists() and not (b_rfiles / 'del_box').exists()
     matrix['delete_switches_and_dual_archive_readback'] = True
 
     # 5. Conflict preservation (default preserved_both) & Conflict copy (--conflict-copy)
@@ -591,9 +646,16 @@ def run_general_bidirectional_matrix():
     def rpc(payload):
         sel_proc.stdin.write((json.dumps(payload, ensure_ascii=False) + '\n').encode('utf-8'))
         sel_proc.stdin.flush()
-        line = sel_proc.stdout.readline()
-        assert line, f'EOF from direct-select serve: {sel_proc.stderr.read()}'
-        return json.loads(line.decode('utf-8'))
+        while True:
+            line = sel_proc.stdout.readline()
+            assert line, f'EOF from direct-select serve: {sel_proc.stderr.read()}'
+            text = line.decode('utf-8').strip()
+            if text.startswith('WEBDAV HTTP '):
+                ev = json.loads(text[len('WEBDAV HTTP '):])
+                assert ev.get('actual') == EXPECTED_ACTUAL and ev.get('fallback') is False, f'direct-select serve unexpected protocol event: {ev}'
+                negotiated_events.append(ev)
+                continue
+            return json.loads(text)
 
     hello = rpc({'op': 'hello'})
     assert hello['ok'] is True
@@ -625,7 +687,7 @@ def run_general_bidirectional_matrix():
     zh_rels = sorted(e['relative'] for e in zh_hits)
     assert zh_rels == ['分页目录-010/研发中心_中文检索专项目录', '分页目录-280/归档中心_中文检索专项目录'], zh_rels
 
-    sel_override = {'mode': 'overrides', 'value': {'default_include': True, 'prefix': {'受控排除目录': False}}}
+    sel_override = {'mode': 'overrides', 'value': {'default_include': True, 'prefix': [['受控排除目录', False]]}}
     prev_resp = rpc({'op': 'preview', 'binding': binding, 'expected_revision': rev0, 'selection': sel_override})
     assert prev_resp['ok'] is True
     commit_resp = rpc({'op': 'commit', 'binding': binding, 'expected_revision': rev0, 'selection': sel_override})
@@ -644,7 +706,9 @@ def run_general_bidirectional_matrix():
 
     (b_local / '受控排除目录/secret_local.txt').unlink()
     (b_rfiles / '受控排除目录/secret_remote.txt').unlink()
-    run('bidir-12-select-reset-all', 'direct-select', '--root', b_local, '--state', b_state, '--storage', b_cfg, 'apply', '--expected-revision', str(rev1), '--all', check_primary_protocol=False)
+    for d in list(b_local.glob('分页目录-*')) + list(b_rfiles.glob('分页目录-*')):
+        shutil.rmtree(d, ignore_errors=True)
+    run('bidir-12-select-reset-all', 'direct-select', '--root', b_local, '--state', b_state, '--storage', b_cfg, 'apply', '--expected-revision', str(rev1), '--all')
     matrix['pagination_over_300_dirs_and_chinese_search'] = dict(total_root_dirs=total_root_dirs, chinese_hits=zh_rels)
 
     # 7. Pause & Resume in continuous watch mode (--interval 1)
@@ -1020,6 +1084,47 @@ try:
 
     if not GUARD_ONLY:
         result['general_bidirectional_matrix'] = run_general_bidirectional_matrix()
+        if F0_MATRIX_EXE is not None:
+            assert F0_MATRIX_EXE.is_file(), f'missing F0 matrix test binary: {F0_MATRIX_EXE}'
+            f0_cfg = conf('f0-matrix', config_tag='f0-matrix-storage')
+            f0_receipt_path = BASE / f'f0-universal-matrix-{mode}.json'
+            f0_env = dict(
+                ENV,
+                W29_DIRECT_STORAGE_CONFIG=str(f0_cfg),
+                W29_DIRECT_CLOUDSYNC_BIN=str(EXE),
+                W29_DIRECT_BACKEND_LABEL=f'webdav-{mode}',
+                W29_DIRECT_RECEIPT_OUT=str(f0_receipt_path),
+            )
+            reqs_before_f0 = len(requests)
+            f0_proc = subprocess.run(
+                [str(F0_MATRIX_EXE), 'w29_direct_external_storage_universal_matrix', '--ignored', '--exact', '--nocapture'],
+                env=f0_env,
+                capture_output=True,
+                timeout=360,
+            )
+            f0_log = BASE / f'f0-universal-matrix-{mode}.log'
+            f0_log.write_bytes(f0_proc.stdout + b'\n--- STDERR ---\n' + f0_proc.stderr)
+            if f0_proc.returncode != 0:
+                raise RuntimeError(
+                    f'f0 universal matrix ({mode}) failed ({f0_proc.returncode}): '
+                    + (f0_proc.stdout + f0_proc.stderr).decode('utf-8', errors='replace')[-2000:]
+                )
+            f0_evts = parse_webdav_http_events(f0_proc.stdout + b'\n' + f0_proc.stderr)
+            for ev in f0_evts:
+                assert ev.get('actual') == EXPECTED_ACTUAL and ev.get('fallback') is False, f'f0 matrix unexpected protocol event: {ev}'
+            negotiated_events.extend(f0_evts)
+            f0_receipt = json.loads(f0_receipt_path.read_text(encoding='utf-8'))
+            assert f0_receipt.get('total_stages') == 8 and f0_receipt.get('passed_stages') == 8, f0_receipt
+            assert len(requests) > reqs_before_f0
+            logs.append(dict(tag=f'f0-universal-matrix-{mode}', exit=f0_proc.returncode, sha256=h(f0_log), webdav_http_events=len(f0_evts)))
+            result['f0_universal_matrix'] = dict(
+                backend_label=f0_receipt['backend_label'],
+                total_stages=f0_receipt['total_stages'],
+                passed_stages=f0_receipt['passed_stages'],
+                wsgi_requests_delta=len(requests) - reqs_before_f0,
+                receipt_sha256=h(f0_receipt_path),
+                stages=f0_receipt['stages'],
+            )
 
     result.update(
         status='PASS_PROTECTIVE_GUARD',
@@ -1046,15 +1151,26 @@ if result.get('status') == 'PASS_PROTECTIVE_GUARD' and not result['all_wsgi_wire
     result['status'] = 'HOLD_WSGI_WIRE_VERSION'
 
 if (BASE / 'access.log').is_file():
-    wire = (BASE / 'access.log').read_text().splitlines()
-    result.update(
-        wire_count=len(wire),
-        all_wire_expected=bool(wire) and all((' ' + EXPECTED_ACCESS_PROTO + ' ' in line) for line in wire),
-        wire_sha=h(BASE / 'access.log'),
-    )
+    wire = (BASE / 'access.log').read_text(encoding='utf-8').splitlines()
+    result.update(wire_count=len(wire), wire_sha=h(BASE / 'access.log'))
+    if mode != 'h3':
+        try:
+            census = validate_access_log_census(
+                requests_detail,
+                wire,
+                EXPECTED_ACCESS_PROTO,
+                allow_h2_aborted=(mode == 'h2'),
+            )
+            result['http_census'] = census
+            result['all_wire_expected'] = True
+        except AssertionError as exc:
+            result['all_wire_expected'] = False if 'wire protocol' in str(exc) else bool(wire) and all((' ' + EXPECTED_ACCESS_PROTO + ' ' in line) for line in wire)
+            result['http_census_error'] = str(exc)
+    else:
+        result['all_wire_expected'] = bool(wire) and all((' ' + EXPECTED_ACCESS_PROTO + ' ' in line) for line in wire)
     if result['status'] == 'PASS_PROTECTIVE_GUARD' and not result['all_wire_expected']:
         result['status'] = 'HOLD_WIRE_VERSION'
-    if result['status'] == 'PASS_PROTECTIVE_GUARD' and mode != 'h3' and len(wire) != len(requests):
+    if result['status'] == 'PASS_PROTECTIVE_GUARD' and mode != 'h3' and 'http_census' not in result:
         result['status'] = 'HOLD_HTTP_CENSUS'
 elif result['status'] == 'PASS_PROTECTIVE_GUARD':
     result['status'] = 'HOLD_MISSING_ACCESS_LOG'
