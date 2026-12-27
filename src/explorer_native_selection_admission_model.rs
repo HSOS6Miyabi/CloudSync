@@ -17,11 +17,13 @@ impl PolicyEpoch{
 struct Ancestor<'a>{
     path:&'a str,physical:Physical,admitted_physical:Physical,admitted_epoch:PolicyEpoch,
     observed_epoch:PolicyEpoch,current_scope:Scope,actual_directory:bool,admission_complete:bool,manual_excluded:bool,
+    catalog_generation:u64,typed_directory:Option<Digest>,admitted_catalog_generation:u64,admitted_typed_directory:Option<Digest>,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Item<'a>{
     path:&'a str,physical:Physical,committed_physical:Physical,committed_epoch:PolicyEpoch,
     observed_epoch:PolicyEpoch,current_scope:Scope,manual_excluded:bool,directory:bool,committed:bool,object:Digest,revision:u64,size:u64,
+    catalog_generation:u64,committed_catalog_generation:u64,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Feedback{
@@ -33,7 +35,7 @@ enum Feedback{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct HydrationGrant<'a>{
-    epoch:PolicyEpoch,path:&'a str,physical:Physical,object:Digest,revision:u64,size:u64,
+    epoch:PolicyEpoch,path:&'a str,physical:Physical,object:Digest,revision:u64,size:u64,catalog_generation:u64,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Hydration{
@@ -44,14 +46,15 @@ enum Hydration{
 // Current scope observations must also refer to the exact ancestor chain,
 // even for an excluded ancestor that is intentionally not admitted.
 fn observed_chain(epoch:PolicyEpoch,item:Item<'_>,ancestors:&[Ancestor<'_>])->bool{
-    if !valid_path(item.path)||ancestors.len()>32||item.observed_epoch!=epoch
+    if !valid_path(item.path)||ancestors.len()>32||item.observed_epoch!=epoch||item.catalog_generation==0
        ||!item.physical.valid()||item.physical.volume!=epoch.root.volume||item.physical==epoch.root{return false}
     let expected:Vec<_>=item.path.match_indices('/').map(|(i,_)|&item.path[..i]).collect();
     if expected.len()!=ancestors.len(){return false}
     let mut physical=std::collections::BTreeSet::from([epoch.root.file,item.physical.file]);
     expected.into_iter().zip(ancestors).all(|(path,a)|
        a.path==path&&a.observed_epoch==epoch&&a.actual_directory&&a.physical.valid()
-       &&a.physical.volume==epoch.root.volume&&physical.insert(a.physical.file))
+       &&a.physical.volume==epoch.root.volume&&physical.insert(a.physical.file)
+       &&a.catalog_generation==item.catalog_generation)
 }
 // All ancestor receipts must be the exact canonical logical chain, same
 // active epoch/root, same observed physical directories and admitted scope.
@@ -66,7 +69,13 @@ fn chain_exact(epoch:PolicyEpoch,item:Item<'_>,ancestors:&[Ancestor<'_>])->bool{
     expected.into_iter().zip(ancestors).all(|(path,a)|
         path==a.path&&a.physical.valid()&&a.physical.volume==epoch.root.volume&&physical.insert(a.physical.file)
         &&a.actual_directory&&a.admission_complete&&a.admitted_epoch==epoch&&a.admitted_physical==a.physical
-        &&matches!(a.current_scope,Scope::Include|Scope::TraverseOnly)&&!a.manual_excluded)
+        &&matches!(a.current_scope,Scope::Include|Scope::TraverseOnly)&&!a.manual_excluded
+        // An explicit admitted ancestor needs a typed catalog directory ID;
+        // physical-only implied transit may lead to the exact admitted child.
+        &&a.catalog_generation==item.catalog_generation&&a.admitted_catalog_generation==item.catalog_generation
+        &&a.admitted_typed_directory==a.typed_directory
+        &&a.typed_directory.is_none_or(|id|id!=[0;32])
+        &&(a.current_scope!=Scope::Include||a.typed_directory.is_some()))
 }
 fn feedback(configured:bool,persisted:Option<PolicyEpoch>,current:Option<PolicyEpoch>,
     item:Item<'_>,ancestors:&[Ancestor<'_>])->Feedback{
@@ -83,7 +92,8 @@ fn feedback(configured:bool,persisted:Option<PolicyEpoch>,current:Option<PolicyE
         return if item.directory{Feedback::TransitRetainsPrevious}else{Feedback::RetainUnknown}
     }
     if !chain_exact(epoch,item,ancestors)||!item.committed||item.committed_epoch!=epoch
-        ||item.committed_physical!=item.physical||(!item.directory&&(item.object==[0;32]||item.revision==0)){
+        ||item.committed_physical!=item.physical||item.committed_catalog_generation!=item.catalog_generation||item.object==[0;32]||item.revision==0
+        ||(item.directory&&item.size!=0){
         return Feedback::RetainUnknown
     }
     // Not a SetAsync or clear receipt: existing V2 owner/queue/current
@@ -100,7 +110,7 @@ fn hydration(configured:bool,persisted:Option<PolicyEpoch>,before:Option<PolicyE
        ||offset.checked_add(u64::from(len)).is_none_or(|end|end>item.size){
         return Hydration::Hold
     }
-    let expected=HydrationGrant{epoch,path:item.path,physical:item.physical,object:item.object,revision:item.revision,size:item.size};
+    let expected=HydrationGrant{epoch,path:item.path,physical:item.physical,object:item.object,revision:item.revision,size:item.size,catalog_generation:item.catalog_generation};
     if grant!=Some(expected){return Hydration::Hold}
     Hydration::RequiresCurrentNativeReadAuthority
 }
@@ -110,12 +120,12 @@ mod tests{
     const ROOT:Physical=Physical{volume:1,file:2};
     const EPOCH:PolicyEpoch=PolicyEpoch{root:ROOT,registration:[3;16],owner:[4;32],policy_revision:5,scope_epoch:6,digest:[7;32]};
     const ITEM:Item<'static>=Item{path:"parent/selected/file",physical:Physical{volume:1,file:12},committed_physical:Physical{volume:1,file:12},
-       committed_epoch:EPOCH,observed_epoch:EPOCH,current_scope:Scope::Include,manual_excluded:false,directory:false,committed:true,object:[8;32],revision:9,size:64};
+       committed_epoch:EPOCH,observed_epoch:EPOCH,current_scope:Scope::Include,manual_excluded:false,directory:false,committed:true,object:[8;32],revision:9,size:64,catalog_generation:10,committed_catalog_generation:10};
     const PARENTS:[Ancestor<'static>;2]=[
        Ancestor{path:"parent",physical:Physical{volume:1,file:10},admitted_physical:Physical{volume:1,file:10},admitted_epoch:EPOCH,observed_epoch:EPOCH,
-         current_scope:Scope::TraverseOnly,actual_directory:true,admission_complete:true,manual_excluded:false},
+         current_scope:Scope::TraverseOnly,actual_directory:true,admission_complete:true,manual_excluded:false,catalog_generation:10,typed_directory:None,admitted_catalog_generation:10,admitted_typed_directory:None},
        Ancestor{path:"parent/selected",physical:Physical{volume:1,file:11},admitted_physical:Physical{volume:1,file:11},admitted_epoch:EPOCH,observed_epoch:EPOCH,
-         current_scope:Scope::Include,actual_directory:true,admission_complete:true,manual_excluded:false},
+         current_scope:Scope::Include,actual_directory:true,admission_complete:true,manual_excluded:false,catalog_generation:10,typed_directory:Some([11;32]),admitted_catalog_generation:10,admitted_typed_directory:Some([11;32])},
     ];
     #[test]
     fn native_selected_child_requires_exact_current_admitted_ancestor_chain(){
@@ -123,6 +133,17 @@ mod tests{
        assert_eq!(feedback(false,None,None,ITEM,&[]),Feedback::LegacyUnchanged);
        assert_eq!(decide(ITEM,&PARENTS),Feedback::IncludedRequiresCurrentV2Owner);
        assert_eq!(decide(ITEM,&PARENTS[..1]),Feedback::RetainUnknown);
+       assert_eq!(decide(ITEM,&[PARENTS[0],Ancestor{typed_directory:None,admitted_typed_directory:None,..PARENTS[1]}]),Feedback::RetainUnknown);
+       assert_eq!(decide(ITEM,&[PARENTS[0],Ancestor{typed_directory:Some([99;32]),..PARENTS[1]}]),Feedback::RetainUnknown);
+       assert_eq!(decide(ITEM,&[PARENTS[0],Ancestor{admitted_catalog_generation:9,..PARENTS[1]}]),Feedback::RetainUnknown);
+       assert_eq!(decide(ITEM,&[PARENTS[0],Ancestor{catalog_generation:9,..PARENTS[1]}]),Feedback::RetainUnknown);
+       assert_eq!(decide(ITEM,&[Ancestor{typed_directory:Some([0;32]),..PARENTS[0]},PARENTS[1]]),Feedback::RetainUnknown);
+       let directory=Item{directory:true,size:0,..ITEM};
+       assert_eq!(decide(directory,&PARENTS),Feedback::IncludedRequiresCurrentV2Owner);
+       assert_eq!(decide(Item{object:[0;32],..directory},&PARENTS),Feedback::RetainUnknown);
+       assert_eq!(decide(Item{revision:0,..directory},&PARENTS),Feedback::RetainUnknown);
+       assert_eq!(decide(Item{catalog_generation:0,..directory},&PARENTS),Feedback::RetainUnknown);
+       assert_eq!(decide(Item{committed_catalog_generation:9,..directory},&PARENTS),Feedback::RetainUnknown);
        for bad in [Ancestor{admission_complete:false,..PARENTS[0]},Ancestor{actual_directory:false,..PARENTS[0]},
           Ancestor{physical:Physical{volume:1,file:44},..PARENTS[0]},Ancestor{path:"other",..PARENTS[0]},
           Ancestor{admitted_epoch:PolicyEpoch{scope_epoch:5,..EPOCH},..PARENTS[0]}]{
@@ -147,11 +168,12 @@ mod tests{
     }
     #[test]
     fn native_selected_hydration_requires_exact_live_grant_and_range(){
-       let grant=HydrationGrant{epoch:EPOCH,path:ITEM.path,physical:ITEM.physical,object:ITEM.object,revision:ITEM.revision,size:ITEM.size};
+       let grant=HydrationGrant{epoch:EPOCH,path:ITEM.path,physical:ITEM.physical,object:ITEM.object,revision:ITEM.revision,size:ITEM.size,catalog_generation:ITEM.catalog_generation};
        let before=Some(EPOCH);let run=|item,parents:&[Ancestor<'_>],g,offset,len|hydration(true,before,before,before,item,parents,item,parents,g,offset,len);
        assert_eq!(hydration(false,None,None,None,ITEM,&[],ITEM,&[],None,0,1),Hydration::LegacyPathUnchanged);
        assert_eq!(run(ITEM,&PARENTS,Some(grant),5,10),Hydration::RequiresCurrentNativeReadAuthority);
        assert_eq!(run(ITEM,&PARENTS,None,5,10),Hydration::Hold);
+       assert_eq!(run(ITEM,&PARENTS,Some(HydrationGrant{catalog_generation:9,..grant}),5,10),Hydration::Hold);
        assert_eq!(run(ITEM,&PARENTS,Some(HydrationGrant{object:[99;32],..grant}),5,10),Hydration::Hold);
        assert_eq!(run(ITEM,&PARENTS,Some(grant),63,2),Hydration::Hold);
        assert_eq!(run(ITEM,&PARENTS,Some(grant),u64::MAX,2),Hydration::Hold);
