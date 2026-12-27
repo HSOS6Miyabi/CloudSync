@@ -171,6 +171,15 @@ function Assert-ResidentWorkerImportPlan($Proof,[string]$Architecture,[string]$W
         }else{throw 'Worker import classification unsupported'}
     }
 }
+# The actual signed runtime provisions only the verified Worker executable
+# into its per-session isolated directory. A package-stage CRT dependency is
+# therefore not sufficient proof that this executable loads there. Retain
+# the general import classifier for diagnostics, but qualify only system
+# loader targets for this signed single-file deployment.
+function Assert-IsolatedResidentWorkerImportPlan($Proof,[string]$Architecture,[string]$WorkerSHA){
+    Assert-ResidentWorkerImportPlan $Proof $Architecture $WorkerSHA
+    if(@($Proof.imports|Where-Object {$_.kind-cne'system'}).Count-ne0){throw 'Isolated Worker requires no app-local runtime dependencies'}
+}
 function Get-QualifiedResidentWorkerImportReceipt($WorkerReceipt,[string]$Architecture){
     # Receipt is an independently verified actual artifact/import inspection,
     # not a synthetic declaration by the packaging script. No external tool or
@@ -187,7 +196,7 @@ function Get-QualifiedResidentWorkerImportReceipt($WorkerReceipt,[string]$Archit
     }finally{$f.Dispose()}
     if($proof.sourceCommit-cne$WorkerReceipt.sourceCommit-or$proof.sourceTree-cne$WorkerReceipt.sourceTree-or$proof.inspectExit-ne0-or$proof.inspectNatural-ne$true-or$proof.inspectGone-ne$true){throw 'Worker import inspection lineage'}
     foreach($x in @($proof.tool,$proof.rawInspection)){Assert-ResidentWorkerPin $x $x.path}
-    Assert-ResidentWorkerImportPlan $proof $Architecture $WorkerReceipt.worker.sha
+    Assert-IsolatedResidentWorkerImportPlan $proof $Architecture $WorkerReceipt.worker.sha
     return $proof
 }
 function Assert-ResidentWorkerStageImportCoverage($Worker,[string]$Stage){
