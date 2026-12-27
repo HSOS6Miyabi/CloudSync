@@ -311,6 +311,12 @@ target_compile_options(CloudSyncAgentExitDrainContractTest PRIVATE /utf-8 /W4)
 add_executable(CloudSyncAgentPipeReplayContractTest EXCLUDE_FROM_ALL agent_pipe_replay_contract_test.cpp)
 target_compile_features(CloudSyncAgentPipeReplayContractTest PRIVATE cxx_std_20)
 target_compile_options(CloudSyncAgentPipeReplayContractTest PRIVATE /utf-8 /W4)
+add_executable(CloudSyncTransferAdvisoryV2ReceiverTest EXCLUDE_FROM_ALL transfer_advisory_v2_receiver_test.cpp)
+target_compile_features(CloudSyncTransferAdvisoryV2ReceiverTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncTransferAdvisoryV2ReceiverTest PRIVATE /utf-8 /W4)
+add_executable(CloudSyncNativeAdvisoryLaunchAdmissionTest EXCLUDE_FROM_ALL native_advisory_launch_admission_test.cpp)
+target_compile_features(CloudSyncNativeAdvisoryLaunchAdmissionTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncNativeAdvisoryLaunchAdmissionTest PRIVATE /utf-8 /W4)
 
 # Opt-in only. LiveTest requires --live or --click and is never packaged.
 foreach(case Routing Live)
