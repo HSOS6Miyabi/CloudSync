@@ -61,12 +61,12 @@ pub fn init(db:&Connection)->Result<()>{
         CREATE TABLE IF NOT EXISTS client_cloud_remark(path TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS client_move_origins(path TEXT PRIMARY KEY,file_key TEXT NOT NULL) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS client_joint_directory_receipts(path TEXT PRIMARY KEY,receipt TEXT NOT NULL) WITHOUT ROWID;
-        CREATE TRIGGER IF NOT EXISTS client_joint_directory_invalidate_update_v2 AFTER UPDATE ON client_entries
-          WHEN old.scope IN (0,1,2) AND (old.entry<>new.entry OR old.path<>new.path) BEGIN
+        CREATE TRIGGER IF NOT EXISTS client_joint_directory_invalidate_update AFTER UPDATE ON client_entries
+          WHEN old.scope IN (0,1,2) AND json_extract(old.entry,'$.kind')='dir' AND (old.entry<>new.entry OR old.path<>new.path) BEGIN
             DELETE FROM client_joint_directory_receipts WHERE path=old.path;
         END;
-        CREATE TRIGGER IF NOT EXISTS client_joint_directory_invalidate_delete_v2 AFTER DELETE ON client_entries
-          WHEN old.scope IN (0,1,2) BEGIN
+        CREATE TRIGGER IF NOT EXISTS client_joint_directory_invalidate_delete AFTER DELETE ON client_entries
+          WHEN old.scope IN (0,1,2) AND json_extract(old.entry,'$.kind')='dir' BEGIN
             DELETE FROM client_joint_directory_receipts WHERE path=old.path;
         END;
         CREATE TRIGGER IF NOT EXISTS client_joint_directory_invalidate_epoch_update AFTER UPDATE ON meta
