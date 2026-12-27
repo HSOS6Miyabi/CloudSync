@@ -360,6 +360,33 @@ if($SelfTest){
  foreach($invalid in '0.0.99-x64','0.0.98-x64','0.1.0-arm64','0.1-x64'){
   NeedReject{Get-UpgradeVersions 'CloudSync-Setup-0.0.99-x64.exe' "CloudSync-Setup-$invalid.exe" 'x64'}
  }
+ function Assert-ScriptAstHygiene([string]$ScriptText,[string]$Label){
+  $kw=@('if','else','elseif','foreach','for','while','do','until','switch','try','catch','finally','trap','return','throw','break','continue','exit','function','filter','param','begin','process','end')
+  $tok=$null;$err=$null
+  $ast=[System.Management.Automation.Language.Parser]::ParseInput($ScriptText,[ref]$tok,[ref]$err)
+  if($err -and $err.Count -gt 0){throw "AST parse error in $Label"}
+  foreach($cmd in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.CommandAst]},$true)){
+   $cn=$cmd.GetCommandName()
+   if($null -ne $cn -and ($kw -contains $cn.ToLowerInvariant())){throw "Keyword parsed as command in ${Label}:$($cmd.Extent.StartLineNumber) ($cn)"}
+  }
+  foreach($fd in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst]},$true)){
+   $pm=@{}
+   $pa=@();if($fd.Parameters){$pa+=$fd.Parameters};if($fd.Body -and $fd.Body.ParamBlock -and $fd.Body.ParamBlock.Parameters){$pa+=$fd.Body.ParamBlock.Parameters}
+   foreach($p in $pa){$pn=$p.Name.VariablePath.UserPath;$pm[$pn.ToLowerInvariant()]=$pn}
+   foreach($as in $fd.Body.FindAll({param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst]},$true)){
+    if($as.Left -is [System.Management.Automation.Language.VariableExpressionAst]){
+     $vn=$as.Left.VariablePath.UserPath;$lk=$vn.ToLowerInvariant()
+     if($pm.ContainsKey($lk) -and $pm[$lk] -cne $vn){throw "Case-insensitive param/local collision in ${Label}:$($fd.Name) ($($pm[$lk]) vs $vn)"}
+    }
+   }
+  }
+ }
+ foreach($rel in @('../windows/installer/Initialize-MachineRegistration.ps1','../windows/installer/register-shell-machine.ps1','../windows/installer/Validate-ShellGeneration.ps1','../windows/installer/New-ShellGenerationManifest.ps1','windows-machine-b3-admission.ps1','windows-machine-b3-companion.ps1','windows-machine-b3-recovery-acceptance.ps1','windows-machine-installer-smoke.ps1')){
+  $p=Join-Path $PSScriptRoot $rel
+  if(Test-Path -LiteralPath $p){Assert-ScriptAstHygiene (Get-Content -LiteralPath $p -Raw -ErrorAction Stop) $rel;$passed++}
+ }
+ NeedReject{Assert-ScriptAstHygiene 'Join-Path $a (if($b){"x"}else{"y"})' 'synthetic-kw-cmd'}
+ NeedReject{Assert-ScriptAstHygiene 'function F([bool]$Active){$active="C:\Program Files\CloudSync"}' 'synthetic-case-collision'}
  Write-Output "PASS $passed synthetic admission/snapshot/census/source-order checks; no registry or setup operations";exit 0
 }
 # Deliberately refuse ordinary development machines. A separately reviewed clean

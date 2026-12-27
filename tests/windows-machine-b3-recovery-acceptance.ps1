@@ -58,8 +58,8 @@ function Read-MemberEvidence {
     [string]$Role = 'candidate'
   )
   $isBaseline = $Role -ceq 'baseline'
-  $expectedPinPath = Join-Path $checkout (if($isBaseline){'dist\b3-baseline-member-pins.json'}else{'dist\b3-installed-member-pins.json'})
-  $expectedReadbackPath = Join-Path $checkout (if($isBaseline){'dist\b3-baseline-member-readback.json'}else{'dist\b3-installed-member-readback.json'})
+  $expectedPinPath = Join-Path $checkout $(if($isBaseline){'dist\b3-baseline-member-pins.json'}else{'dist\b3-installed-member-pins.json'})
+  $expectedReadbackPath = Join-Path $checkout $(if($isBaseline){'dist\b3-baseline-member-readback.json'}else{'dist\b3-installed-member-readback.json'})
   $actualPinPath = if($isBaseline){$BaselineMemberEvidence}else{$InstalledMemberEvidence}
   $pinSha = if($isBaseline){$BaselineMemberEvidenceSHA256}else{$InstalledMemberEvidenceSHA256}
   $pinBytes = if($isBaseline){$BaselineMemberEvidenceBytes}else{$InstalledMemberEvidenceBytes}
@@ -108,8 +108,8 @@ function Read-MemberEvidence {
     }finally{$proof.Dispose()}
     return [pscustomobject]@{
       Role=$Role
-      Version=if($isBaseline){'0.0.99'}else{'0.1.0'}
-      SetupPath=if($isBaseline){$BaselineSetup}else{$Setup}
+      Version=$(if($isBaseline){'0.0.99'}else{'0.1.0'})
+      SetupPath=$(if($isBaseline){$BaselineSetup}else{$Setup})
       SetupSha=$pkgSha
       SetupBytes=$pkgBytes
       PinSha=$pinSha
@@ -788,7 +788,7 @@ try {
     $snapClean2c=Capture-FullMachineSnapshot "2c_suffix0_${phase}_final_clean"
     Save-ScenarioEvidence ([ordered]@{
       scenario="2c_suffix0_$phase"
-      interruption=if($killInfo){'abrupt_process_kill_holding_lock_during_finalizer_transition'}else{'post_file_deletion_finalizer_LOCK_ONLY'}
+      interruption=$(if($killInfo){'abrupt_process_kill_holding_lock_during_finalizer_transition'}else{'post_file_deletion_finalizer_LOCK_ONLY'})
       killed_worker_exit_code=$(if($killInfo){$killInfo.KilledExitCode}else{$null})
       interrupted_before_recovery=$snapBefore2c
       refusals=$refusals2c
