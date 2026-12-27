@@ -2988,7 +2988,15 @@ impl WpsClient {
             if let Err(error) = transfer {
                 if self.seed_only_provider_signed_storage{return Err(SeedOnlyStorageFault::BytesUnverified.into())}
                 if self.seed_only_ephemeral{return Err(anyhow!("saved-seed exact download failed before publication"))}
-                last_error = Some(ordinary_download_retry_error(error)?);
+                match ordinary_download_retry_error(error) {
+                    Ok(error) => last_error=Some(error),
+                    Err(error) => {
+                        // Stop immediately but use the common final return so
+                        // the public group/file context is retained.
+                        last_error=Some(error);
+                        break;
+                    }
+                }
                 // A truncated stream is resumed by requesting a fresh URL.
                 continue;
             }
@@ -4922,6 +4930,12 @@ mod tests {
             assert!(terminal.is::<LocalDownloadWriteFailure>());
             assert_eq!(terminal.to_string(),"write WPS download staging file failed");
             assert_eq!(terminal.downcast_ref::<std::io::Error>().unwrap().to_string(),"injected local write failure");
+            // The common terminal return adds the existing group/file context.
+            let (group_id,file_id)=(19,23);
+            let scoped=Err::<(),_>(terminal).with_context(|| format!("download WPS file {group_id}/{file_id}")).unwrap_err();
+            assert_eq!(scoped.to_string(),"download WPS file 19/23");
+            assert_eq!(scoped.chain().nth(1).unwrap().to_string(),"write WPS download staging file failed");
+            assert_eq!(scoped.downcast_ref::<std::io::Error>().unwrap().to_string(),"injected local write failure");
         }
         let mut output=Vec::new();
         write_download_chunk(&mut output,b"abcdef").unwrap();
