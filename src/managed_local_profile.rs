@@ -267,7 +267,8 @@ impl Keys{
   security::private_dir(stage.path())?;
   let mut input=security::open_regular_read(source)?;let id=security::locked_id(&input)?;
   ensure!(security::identity(source,false)?==id,"decoded source identity mismatch");
-  if !for_publication&&security::private_file_locked(&input).is_ok(){
+  let owner_matches=security::managed_decoded_input_owner(&input,source)?;
+  if !for_publication&&owner_matches{
    let mut result=ManagedDecodedSource{path:source.to_owned(),file:input,id,expected,exclusive:false};result.check()?;return Ok(result)
   }
   let owned=stage.path().join("verified-decoded-copy");ensure!(source!=owned,"decoded copy collision");
@@ -359,6 +360,15 @@ fn generated_managed_decoded_source_retains_verified_owner_and_bytes()->Result<(
  let materialized_id=publication.id.clone();drop(publication);drop(raw);drop(stage);security::private_file(&target)?;
  assert_eq!(security::identity(&target,false)?,materialized_id);assert_eq!(fs::read(&occupied)?,b"not replaced");
  assert_eq!(fs::read(&target)?,bytes);
+ let stage=stage_dir(&state)?;let foreign=stage.path().join(".tmp-foreign-decoder-fixture");
+ let mut f=security::fixture_managed_decoded_foreign_acl(&foreign)?;f.write_all(bytes)?;f.sync_all()?;
+ let foreign_id=security::identity(&foreign,false)?;
+ let expected=ExpectedLogical{len:bytes.len() as u64,blake3:*blake3::hash(bytes).as_bytes()};
+ assert!(qualify_managed_decoded(&stage,&foreign,expected,false).is_err());
+ let expected=ExpectedLogical{len:bytes.len() as u64,blake3:*blake3::hash(bytes).as_bytes()};
+ assert!(qualify_managed_decoded(&stage,&foreign,expected,true).is_err());
+ assert_eq!(security::identity(&foreign,false)?,foreign_id);assert_eq!(fs::read(&foreign)?,bytes);
+ assert!(!stage.path().join("verified-decoded-copy").exists());drop(f);drop(stage);
  let stage=stage_dir(&state)?;let copy=stage.path().join("verified-decoded-copy");
  let mut f=security::create_managed_decoded_copy_child(&copy,false)?;
  f.write_all(b"no overwrite")?;f.sync_all()?;assert!(security::create_managed_decoded_copy_child(&copy,false).is_err());
