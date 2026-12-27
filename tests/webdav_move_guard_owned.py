@@ -522,12 +522,24 @@ def run_unqualified_bidirectional_hold():
 
     def baseline():
         db = state / 'direct.db'
-        with contextlib.closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)) as c:
+        # SQLite mode=ro can create zero-length WAL and SHM beside a
+        # read-only connection. Always inspect an owned diagnostic copy,
+        # never the actual Direct index which the next process must open.
+        dest = BASE / 'diagnostic-copies' / uuid.uuid4().hex
+        dest.mkdir(parents=True)
+        original = (db, db.with_name(db.name + '-wal'), db.with_name(db.name + '-shm'))
+        pin = lambda: {p.name: (p.stat().st_size, h(p)) for p in original if p.is_file()}
+        before = pin()
+        for p in original[:2]:
+            if p.is_file():
+                shutil.copyfile(p, dest / p.name)
+        with contextlib.closing(sqlite3.connect((dest / db.name).resolve().as_uri() + '?mode=ro', uri=True)) as c:
             rows = dict((r[0], tuple(r[1:])) for r in c.execute(
                 'SELECT path,size,digest,strong_etag FROM direct_bidirectional_baseline_v1'))
             journal = c.execute(
                 'SELECT path,action,state FROM direct_bidirectional_journal_v1').fetchall()
-            return rows, journal
+        assert pin() == before, "diagnostic snapshot must not touch original index or sidecars"
+        return rows, journal
     before, _ = baseline()
     assert update in before and delete in before and neighbor not in before
     (local / update).write_bytes(new_update)
