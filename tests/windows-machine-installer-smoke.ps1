@@ -386,7 +386,26 @@ try{
  $log=Join-Path $EvidenceDirectory 'reinstall.log'
  if((Get-FileHash -LiteralPath $setupItem.FullName).Hash -ine $SetupSHA256){throw 'Original setup changed'}
  $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'same-generation-reinstall'
- if($code -ne 0){throw "Reinstall exit $code; preserve evidence, no restart"}
+ if($code -ne 0){
+  $diagnostic=[ordered]@{stage='unknown';helper='none';child_exit=-1}
+  $generationPhase='unknown'
+  try{
+   $logItem=Assert-Ordinary $log $false
+   if($logItem.Length -le 16MB){
+    $lines=@(Get-Content -LiteralPath $log -ErrorAction Stop)
+    $diagnostic=Get-SetupFailureDiagnostic $lines
+    if($diagnostic.stage-ceq'generation_preflight' -and $diagnostic.helper-ceq'generation_verify' -and $diagnostic.child_exit-ne0){
+     $generationPhase=Get-GenerationVerifyFailurePhase $lines
+    }
+   }
+   Save-Evidence 'reinstall-failure-terminal.json' ([ordered]@{exit=$code;stage=$diagnostic.stage;helper=$diagnostic.helper;child_exit=$diagnostic.child_exit;generation_phase=$generationPhase;log=File-Pin $log})
+  }catch{} # Diagnostic unavailable cannot replace the original failure.
+  Write-Output ("CS_REINSTALL_SETUP_FAILURE exit={0} stage={1} helper={2} child_exit={3}" -f $code,$diagnostic.stage,$diagnostic.helper,$diagnostic.child_exit)
+  if($diagnostic.stage-ceq'generation_preflight' -and $diagnostic.helper-ceq'generation_verify' -and $diagnostic.child_exit-ne0){
+   Write-Output ("CS_REINSTALL_GENERATION_PREFLIGHT_DIAGNOSTIC phase={0}" -f $generationPhase)
+  }
+  throw "Reinstall exit $code; preserve evidence, no restart"
+ }
  $reinstalled=Snapshot;Save-Evidence 'machine-reinstalled.json' $reinstalled
  foreach($key in 'marker','installDirectory','generation','pending','removal','uninstallEntry','installTreePresent','machineStorePresent','currentUserSettingsPresent','com','verbs','shortcut','desktopShortcut','admissionLock','generationManifest'){
   Assert-SnapshotEqual $installed[$key] $reinstalled[$key] "reinstall stable $key"
