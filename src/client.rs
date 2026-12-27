@@ -916,10 +916,17 @@ impl Client{
                 None=>crate::cloud::JointBadgeEvidence::KnownAbsent,
             };
             let db_entry=crate::clientdb::entry(&self.db.db,0,&rel).ok().filter(|e|e.exists());
-            let source_tag=match db_entry{
+            let ordinary_source_tag=match db_entry{
                 Some(e)=>format!("{}:{}:{}",e.kind,e.size,e.hash),
                 None=>format!("fs:{}:{}",if meta.is_dir(){"dir"}else{"file"},meta.len()),
             };
+            // Only an actual indexed ordinary directory receives a typed
+            // source tag. Existing unqualified directory glyph publication
+            // remains available, but its old generic ACK cannot clear ID1.
+            let source_tag=if meta.is_dir()&&crate::managed_local_security::ordinary(path,true).is_ok(){
+                crate::clientdb::directory_reinclude_observation(&self.db,&rel).ok().flatten().and_then(|v|
+                    crate::cloud::file_id(path).ok().and_then(|key|v.source_tag(&key))).unwrap_or(ordinary_source_tag)
+            }else{ordinary_source_tag};
             if !excluded{
                 // ID2 may clear only with the actual failure witness and exact
                 // retained successful upload result. Never clear a conflict.

@@ -223,7 +223,15 @@ impl JointOwner for ScopedJointOwner<'_> {
     }
     fn current_reinclude(&self, next: FullVector, prior: FullVector) -> bool {
         self.item == Some(next.item) && self.policy == Some(next.policy) &&
-            self.reinclude.is_some_and(|g|g.failure_cause().is_none()&&prior.resources().is_some_and(|r|g.prior_matches(&r)))
+            self.reinclude.is_some_and(|g|{
+                if g.failure_cause().is_some(){return false}
+                if g.is_directory(){
+                    let Some(tag)=g.directory_source_tag() else{return false};
+                    let exact=nonzero_hash("source-tag",&[tag.as_bytes()]);
+                    if prior.policy.source_digest!=exact||next.policy.source_digest!=exact{return false}
+                }
+                prior.resources().is_some_and(|r|g.prior_matches(&r))
+            })
     }
     fn requires_guarded_transition(&self)->bool{self.reinclude.is_some()}
     fn current_failure_resolution(&self,next:FullVector,prior:FullVector)->bool{

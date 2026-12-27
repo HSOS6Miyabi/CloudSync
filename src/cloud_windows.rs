@@ -395,6 +395,11 @@ impl NativeReincludeGuard<'_>{
     }
     pub(crate) fn relative(&self)->&str{&self.prior.relative}
     pub(crate) fn is_directory(&self)->bool{self.prior.directory.is_some()}
+    pub(crate) fn directory_source_tag(&self)->Option<String>{
+        let prior=self.prior.directory.as_ref()?;
+        if !self.current_included(){return None}
+        prior.source_tag(&file_id(&self.prior.path).ok()?)
+    }
     pub(crate) fn failure_cause(&self)->Option<&str>{self.prior.failure_cause()}
     pub(crate) fn failure_resolution(&self)->Option<(&str,Vec<u8>)>{
         let cause=self.prior.failure_cause()?;
