@@ -25,6 +25,8 @@ BASE.mkdir(exist_ok=False)
 EXE = Path(sys.argv[1]).resolve()
 GUARD_ONLY = '--guard-only' in sys.argv[6:]
 UNQUALIFIED_BIDIR_HOLD = '--unqualified-bidir-hold' in sys.argv[6:]
+UNQUALIFIED_BIDIR_ONLY = '--unqualified-bidir-hold-only' in sys.argv[6:]
+assert not UNQUALIFIED_BIDIR_ONLY or UNQUALIFIED_BIDIR_HOLD, 'explicit narrow hold scope required'
 assert not UNQUALIFIED_BIDIR_HOLD or (GUARD_ONLY and sys.argv[4] == 'h2'), 'explicit H2 guard-only scope required'
 F0_MATRIX_EXE = next((Path(a.split('=', 1)[1]).resolve() for a in sys.argv[6:] if a.startswith('--f0-matrix-exe=')), None)
 h = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -935,10 +937,18 @@ def run_general_bidirectional_matrix():
     matrix['crash_journal_recovery_settled_and_rolled_back'] = True
     return matrix
 
+class _NarrowScopeComplete(Exception):
+    """Skip already accepted guard scope after executing the narrow actual case."""
+
 result = {}
 try:
     time.sleep(0.5)
     assert t.is_alive() and not errs
+    if UNQUALIFIED_BIDIR_ONLY:
+        result['unqualified_bidirectional_hold'] = run_unqualified_bidirectional_hold()
+        result.update(status='PASS_PROTECTIVE_GUARD', scope='unqualified-bidir-hold-only',
+                      guard_only=True, negotiated_event_count=len(negotiated_events))
+        raise _NarrowScopeComplete()
 
     wrong_probe_cfg = conf('probe-wrong', ca_path=wrong_ca, config_tag='probe-wrong-ca')
     p_wrong_probe = run('ca-wrong-storage-test-rejected', 'storage-test', '--storage', wrong_probe_cfg, '--write', expect=1, check_primary_protocol=False)
@@ -1236,6 +1246,8 @@ try:
         foreign_reconnect_no_remote_io=True,
         negotiated_event_count=len(negotiated_events),
     )
+except _NarrowScopeComplete:
+    pass
 except Exception as e:
     result = dict(status='HOLD', reason=repr(e), traceback=traceback.format_exc(), partial=result)
 finally:
