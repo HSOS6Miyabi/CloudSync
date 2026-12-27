@@ -111,20 +111,20 @@ function Assert-InstalledFiles {
   $manifest=Assert-Ordinary (Join-Path $install ('shell-generations\'+$memberEvidence.Generation+'\shell-generation.manifest')) $false
   if((Get-FileHash -LiteralPath $manifest.FullName).Hash.ToLowerInvariant()-cne$memberEvidence.Generation){throw 'Exact generation manifest differs'}
 }
-function Marker-Snapshot([bool]$Active){
+function Marker-Snapshot([bool]$ExpectActive){
   $marker=$machine.OpenSubKey($markerKey,$false)
   if(!$marker){throw 'Machine marker unavailable'}
   try{
     if($marker.SubKeyCount-ne0){throw 'Unexpected marker child'}
     $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach($n in $marker.GetValueNames()){if(!$names.Add($n) -or $marker.GetValueKind($n)-ne[Microsoft.Win32.RegistryValueKind]::String){throw 'Unexpected marker type'}}
-    $expected=if($Active){@('ShellGeneration','InstallDirectory','RemovalGeneration')}else{@('ShellGeneration','RemovalGeneration')}
+    $expected=if($ExpectActive){@('ShellGeneration','InstallDirectory','RemovalGeneration')}else{@('ShellGeneration','RemovalGeneration')}
     if(!$names.SetEquals([string[]]$expected)){throw 'Unexpected active/pending/removal marker set'}
     $gen=$marker.GetValue('ShellGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     $rem=$marker.GetValue('RemovalGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    $active=$marker.GetValue('InstallDirectory',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    if($gen-cne$memberEvidence.Generation -or $rem-cne$gen -or ($Active -and $active-cne$install) -or (!$Active -and $null-ne$active)){throw 'Exact marker phase differs'}
-    return ([ordered]@{generation=$gen;active=$active;removal=$rem;pending=$null}|ConvertTo-Json -Compress)
+    $activeDirectory=$marker.GetValue('InstallDirectory',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if($gen-cne$memberEvidence.Generation -or $rem-cne$gen -or ($ExpectActive -and $activeDirectory-cne$install) -or (!$ExpectActive -and $null-ne$activeDirectory)){throw 'Exact marker phase differs'}
+    return ([ordered]@{generation=$gen;active=$activeDirectory;removal=$rem;pending=$null}|ConvertTo-Json -Compress)
   }finally{$marker.Dispose()}
 }
 function Assert-RefusalLog([string]$Path,[int]$Code){
