@@ -3,12 +3,14 @@ Usage: python -I -B script.py exact-cli SHA256 product-source fresh-evidence-dir
 No real endpoint, account, existing service, or OpenSSH/NAS acceptance claim.
 """
 from pathlib import Path
-import asyncssh, contextlib, datetime, hashlib, json, os, secrets, shutil, sqlite3, subprocess, sys, time
+import asyncssh, contextlib, datetime, hashlib, json, os, secrets, shutil, sqlite3, subprocess, sys, time, errno
 
 exe=Path(sys.argv[1]).resolve(strict=True)
 expected=sys.argv[2].lower()
 source=sys.argv[3]
 base=Path(sys.argv[4]).resolve()
+assert len(sys.argv)==5 or (len(sys.argv)==6 and sys.argv[5]=="--collision-only")
+modes=("collision",) if len(sys.argv)==6 else ("observe","collision")
 server_script=Path(__file__).with_name("w29_sftp_controlled_server.py").resolve(strict=True)
 def sha(path):
     with path.open("rb") as stream:
@@ -111,7 +113,14 @@ def run_case(mode):
             events=mt.get("standard_rename_events",[])
             probe=[r for r in events if r["probe"]]
             actual=[r for r in events if r["quarantine"]]
-            assert any(r["new"].endswith("/occupied") and r["result"]=="rejected" and r.get("error_type")=="SFTPFileAlreadyExists" for r in probe)
+            def occupied_rejection(event):
+                specific=(event.get("error_type")=="SFTPFileAlreadyExists" or
+                          (event.get("error_type")=="FileExistsError" and event.get("error_errno")==errno.EEXIST))
+                return (event["result"]=="rejected" and specific and
+                        event.get("source_before") is not None and event.get("destination_before") is not None and
+                        event["source_before"]==event["source_after"] and
+                        event["destination_before"]==event["destination_after"])
+            assert any(r["new"].endswith("/occupied") and occupied_rejection(r) for r in probe)
             assert any(r["new"].endswith("/moved") and r["result"]=="success" for r in probe)
             assert len(actual)==1 and actual[0]["new"].endswith("/"+archive.name)
             assert "/direct/files/"+target not in mt.get("ordinary_unlink_paths",[])
@@ -121,7 +130,7 @@ def run_case(mode):
                 assert rows[0][2]=="SETTLED" and target not in after
                 receipt.update(quarantine_exact=True,prior_path_absent=True,neighbor_exact=True,settled=True)
             else:
-                assert actual[0]["result"]=="rejected" and actual[0]["collision_injected"] and actual[0].get("error_type")=="SFTPFileAlreadyExists"
+                assert actual[0]["collision_injected"] and occupied_rejection(actual[0])
                 assert (files/target).read_bytes()==old and archive.read_bytes()==sentinel
                 assert rows[0][2]=="PENDING" and after[target]==before[target]
                 invoke("reopen-held","--delete-remote")
@@ -160,16 +169,16 @@ def run_case(mode):
     return dict(mode=mode,receipt_sha256=sha(scope/"receipt.json"),passed=True)
 
 cases=[]
-for mode in ("observe","collision"):
+for mode in modes:
     try: cases.append(run_case(mode))
     except Exception as exc:
         cases.append(dict(mode=mode,passed=False,error_type=type(exc).__name__))
 summary=dict(source=source,cli_sha256=sha(exe),server_sha256=sha(server_script),
     standard_server=f"AsyncSSH-{asyncssh.__version__}",cases=cases,
-    passed=sum(c["passed"] for c in cases),total=2,
+    passed=sum(c["passed"] for c in cases),total=len(modes),
     scope="authenticated isolated SFTP v3 controlled loopback, not OpenSSH or NAS",
     finished_utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
 assert sha(exe)==expected
 (base/"receipt.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
 print(json.dumps(summary))
-sys.exit(0 if summary["passed"]==2 else 1)
+sys.exit(0 if summary["passed"]==summary["total"] else 1)

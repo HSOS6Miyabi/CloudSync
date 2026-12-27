@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import inspect
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -359,8 +360,17 @@ class ControlledSFTPServer(SFTPServer):
                 with target.open('xb') as stream:
                     stream.write(b'owned quarantine collision sentinel')
                 injected = True
+        source = self._to_host_path(self.map_path(oldpath)).resolve()
+        target = self._to_host_path(self.map_path(newpath)).resolve()
+        assert self._storage_root_path in source.parents and self._storage_root_path in target.parents
+        def owned_hash(path: Path) -> str | None:
+            if not path.exists():
+                return None
+            assert path.is_file() and not path.is_symlink() and path.stat().st_size <= 1024 * 1024
+            return hashlib.sha256(path.read_bytes()).hexdigest()
         record = dict(old=old, new=new, quarantine=quarantine, probe=probe,
-                      collision_injected=injected, result="unknown")
+                      collision_injected=injected, result="unknown",
+                      source_before=owned_hash(source), destination_before=owned_hash(target))
         try:
             result = super().rename(oldpath, newpath)
             assert not inspect.isawaitable(result), "unexpected async rename implementation"
@@ -369,8 +379,12 @@ class ControlledSFTPServer(SFTPServer):
         except Exception as exc:
             record["result"] = "rejected"
             record["error_type"] = type(exc).__name__
+            record["error_errno"] = getattr(exc, "errno", None)
+            record["error_winerror"] = getattr(exc, "winerror", None)
             raise
         finally:
+            record["source_after"] = owned_hash(source)
+            record["destination_after"] = owned_hash(target)
             self._telemetry.data.setdefault("standard_rename_events", []).append(record)
             self._telemetry.flush()
 
