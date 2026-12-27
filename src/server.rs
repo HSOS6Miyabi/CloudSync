@@ -2299,8 +2299,27 @@ fn ordinary_server_tagged_restore_restart_before_private_history()->Result<()>{
         let version=crate::storage::version(&db,&q.id)?;
         ensure!(q.path.as_deref().unwrap_or(version.path.as_str())=="item.bin","tagged restart target differs");
         let m=Mutation{id:q.operation.clone(),path:"item.bin".into(),epoch:q.epoch.clone(),basis:q.basis,entry:version.entry.clone()};
+        // The cached model key is unpadded hexadecimal; the independently
+        // inspected native identity is fixed-width. Compare numeric volume
+        // and FileID only in this test, without changing either contract.
+        let parts=|id:&str|->Option<(u32,u64)>{
+            let (volume,file)=id.split_once(':')?;
+            let hex=|s:&str,max:usize|!s.is_empty()&&s.len()<=max&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'));
+            if !hex(volume,8)||!hex(file,16){return None;}
+            Some((u32::from_str_radix(volume,16).ok()?,u64::from_str_radix(file,16).ok()?))
+        };
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT};
+        // Hold the same ordinary file read-share-only while validating the
+        // indexed model entry. Native identity before/after must remain exact.
+        let held=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&live)?;
+        let held_id=security::locked_id(&held)?;
+        ensure!(held_id==current_id,"tagged restart held previous identity differs");
         let old=server.validate_mutation(&m,&db)?;
-        ensure!(old.kind=="file"&&old.file_key==current_id&&!old.same(&version.entry),"tagged restart previous identity differs");
+        ensure!(old.kind=="file"&&parts(&old.file_key).is_some_and(|x|Some(x)==parts(&held_id))&&!old.same(&version.entry),"tagged restart previous model identity differs");
+        ensure!(security::locked_id(&held)?==held_id,"tagged restart held previous identity changed");
+        drop(held);
+        ensure!(security::identity(&live,false)?==current_id,"tagged restart visible previous identity changed");
         crate::storage::check_live(&db,&server.storage,old.size,version.entry.size)?;
         let reservation=server.staging_gate.lock().unwrap();
         crate::storage::check_stage(&server.w,&server.storage,0,version.entry.size)?;
