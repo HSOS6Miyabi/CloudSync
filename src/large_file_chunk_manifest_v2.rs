@@ -250,6 +250,22 @@ fn validate_base(r: &Record, ctx: &ManifestContextV2, l: ManifestLimitsV2) -> Re
         Ok(())
     };
     check_wire(&r.data, l.max_wire_object)?;
+    // Unencrypted raw/single layout has no transform between the original
+    // logical bytes and wire object. Both extent and digest are already
+    // structurally knowable; do not defer a contradiction to later decode.
+    if !r.content_crypt
+        && matches!(
+            r.layout,
+            Layout::LegacySingle {
+                mode: crate::logical_object::StreamMode::Raw
+            } | Layout::CompatibleSingle
+        )
+    {
+        ensure!(
+            r.data.size == r.logical_size && r.data.id == r.logical_digest,
+            "raw logical and wire identity differ"
+        );
+    }
     match r.layout {
         Layout::LegacySingle { .. } => ensure!(
             r.naming == PlainNaming::LegacyOriginal
@@ -802,6 +818,12 @@ mod tests {
         let m = fixture()?;
         let c = m.context.clone();
         let mut bad = m.clone();
+        bad.base.logical_digest = "e".repeat(64);
+        assert!(bad.validate(&c, limits()).is_err());
+        bad = m.clone();
+        bad.base.logical_size -= 1;
+        assert!(bad.validate(&c, limits()).is_err());
+        bad = m.clone();
         bad.groups[0].role = WireRoleV2::Sidecar;
         assert!(bad.validate(&c, limits()).is_err());
         bad = m.clone();
