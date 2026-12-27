@@ -1,0 +1,251 @@
+name: Managed Local exact held acknowledgement hosted fixture
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: Exact approved source commit
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: managed-held-ack-hosted-fixture
+  cancel-in-progress: false
+
+jobs:
+  exact-windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      EXACT_SOURCE: de5cde2963326152921a26508f792ecfb1ca1a30
+      APPROVED_SOURCE: ${{ inputs.source_commit }}
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: --cfg reqwest_unstable
+      CLOUDSYNC_USN_ACCESS: 'off'
+    steps:
+      - name: Admit genuine disposable runner and exact source
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or
+              $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+              $env:GITHUB_REF -cne 'refs/heads/codex/managed-local-held-ack-hosted-de5cde' -or
+              $env:APPROVED_SOURCE -cne $env:EXACT_SOURCE) { throw 'Exact hosted fixture admission denied' }
+      - uses: actions/checkout@v4
+        with:
+          ref: de5cde2963326152921a26508f792ecfb1ca1a30
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact hosted private fixture verification
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $actual = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXACT_SOURCE) { throw 'Exact fixture commit not checked out' }
+          $dirty = @(git status --porcelain)
+          if ($LASTEXITCODE -ne 0 -or $dirty.Count -ne 0) { throw 'Fixture source not clean' }
+          $runnerTemp = (Resolve-Path -LiteralPath $env:RUNNER_TEMP).ProviderPath
+          function OrdinaryDir([string]$path) {
+            if ((Resolve-Path -LiteralPath $path).ProviderPath -cne $path) { throw 'Directory path differs' }
+            for ($d=Get-Item -LiteralPath $path -Force; $null -ne $d; $d=$d.Parent) {
+              if ($d -isnot [IO.DirectoryInfo] -or ($d.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Nonordinary ancestor' }
+            }
+          }
+          OrdinaryDir $runnerTemp
+          $drive=[IO.Path]::GetPathRoot($runnerTemp)
+          if ($drive -cnotmatch '^[A-Za-z]:\\$') { throw 'Local volume required' }
+          $volume=Get-Volume -DriveLetter $drive.Substring(0,1)
+          if ($volume.FileSystem -ne 'NTFS' -or $volume.DriveType -ne 'Fixed' -or $volume.HealthStatus -ne 'Healthy') { throw 'Healthy fixed NTFS required' }
+          $who=[Security.Principal.WindowsIdentity]::GetCurrent()
+          $user=$who.User.Value
+          if ($user -ceq 'S-1-5-18' -or $who.IsSystem) { throw 'NonSYSTEM identity required' }
+          $allowed=@($user,'S-1-5-18','S-1-5-32-544')
+          $nonce=[Guid]::NewGuid().ToString('N')
+          # Only CREATE a new private root using the same protected SDDL/native
+          # creation pattern as managed_local_security::create_private.
+          # Never Set-Acl, take ownership, or change any preexisting object.
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.IO;
+          using System.ComponentModel;
+          using System.Runtime.InteropServices;
+          public static class OwnedHostedAckRoot {
+            [StructLayout(LayoutKind.Sequential)] struct SA {
+              public uint length; public IntPtr descriptor; public int inherit;
+            }
+            [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+            static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string text,uint revision,out IntPtr descriptor,out uint size);
+            [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+            static extern bool CreateDirectoryW(string path,ref SA attributes);
+            [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+            public static void CreateFresh(string path,string parent,string sid) {
+              if(Path.GetFullPath(path)!=path || Path.GetDirectoryName(path)!=parent ||
+                 !Path.GetFileName(path).StartsWith("owned-held-ack-hosted-",StringComparison.Ordinal))
+                throw new IOException("invalid new fixture path");
+              IntPtr sd; uint size;
+              string text="O:"+sid+"D:P(A;OICI;FA;;;"+sid+")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+              if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(text,1,out sd,out size))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+              try {
+                var a=new SA{length=(uint)Marshal.SizeOf<SA>(),descriptor=sd,inherit=0};
+                if(!CreateDirectoryW(path,ref a)) throw new Win32Exception(Marshal.GetLastWin32Error());
+              } finally { LocalFree(sd); }
+            }
+          }
+          "@
+          function ToSid([Security.Principal.IdentityReference]$identity) {
+            $identity.Translate([Security.Principal.SecurityIdentifier]).Value
+          }
+          function AssertPrivate([string]$path,[bool]$directory,[bool]$protected,[bool]$empty) {
+            if ($directory) { OrdinaryDir $path } else {
+              OrdinaryDir ([IO.Path]::GetDirectoryName($path))
+              $i=Get-Item -LiteralPath $path -Force
+              if ($i -isnot [IO.FileInfo] -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Nonordinary probe file' }
+            }
+            $acl=Get-Acl -LiteralPath $path
+            $owner=if ($acl.Owner -match '^S-[0-9]-') { $acl.Owner } else { ToSid ([Security.Principal.NTAccount]$acl.Owner) }
+            if ($owner -cne $user -or ($protected -and !$acl.AreAccessRulesProtected)) { throw 'Current owner/protection not established' }
+            $rules=@($acl.Access); $seen=@()
+            if ($rules.Count -ne 3) { throw 'Unexpected ACE count' }
+            foreach ($ace in $rules) {
+              $sid=ToSid $ace.IdentityReference
+              if ($sid -notin $allowed -or $sid -in $seen -or $ace.AccessControlType -ne 'Allow' -or
+                  (($ace.FileSystemRights -band [Security.AccessControl.FileSystemRights]::FullControl) -ne [Security.AccessControl.FileSystemRights]::FullControl) -or
+                  $ace.PropagationFlags -ne 'None') { throw 'Unexpected private rule' }
+              $inherit=if ($directory) {[Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit} else {[Security.AccessControl.InheritanceFlags]::None}
+              if ($ace.InheritanceFlags -ne $inherit -or $ace.IsInherited -eq $protected) { throw 'Private inheritance mismatch' }
+              $seen += $sid
+            }
+            if ($empty -and @(Get-ChildItem -LiteralPath $path -Force).Count -ne 0) { throw 'Fixture parent not fresh empty' }
+          }
+          function NewPrivate([string]$label) {
+            $path=Join-Path $runnerTemp ('owned-held-ack-hosted-'+$label+'-'+$nonce)
+            if (Test-Path -LiteralPath $path) { throw 'Fresh private path occupied' }
+            [OwnedHostedAckRoot]::CreateFresh($path,$runnerTemp,$user)
+            AssertPrivate $path $true $true $true
+            $path
+          }
+          # Probe ordinary creation on a separate owned root first. A hosted
+          # token with an incompatible default owner fails admission naturally;
+          # don't alter tokens or repair ACLs to make a test pass.
+          $probe=NewPrivate 'probe'
+          $probeDir=Join-Path $probe 'ordinary-child'
+          [void][IO.Directory]::CreateDirectory($probeDir)
+          AssertPrivate $probeDir $true $false $true
+          $probeFile=Join-Path $probeDir 'ordinary.bin'
+          $f=[IO.File]::Open($probeFile,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+          try {$f.WriteByte(42);$f.Flush($true)}finally{$f.Dispose()}
+          AssertPrivate $probeFile $false $false $false
+          $evidence=NewPrivate 'evidence'
+          "HELD_ACK_EVIDENCE_PATH=$evidence" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+          Write-Output 'HELD_ACK_HOSTED_QUALIFICATION_PASS current_owner=true strict_inheritance=true fixed_ntfs=true'
+          $env:CARGO_TARGET_DIR=Join-Path $runnerTemp ('managed-held-ack-target-'+$nonce)
+          $build=@(& cargo test --locked -p cloudsync --features webdav-http3 --lib --no-run --message-format=json 2>&1 | ForEach-Object {$_.ToString()})
+          $buildCode=$LASTEXITCODE
+          $build | Set-Content -LiteralPath (Join-Path $evidence 'compile.stdout.log') -Encoding utf8
+          if ($buildCode -ne 0) { throw 'Exact fixture build failed' }
+          $paths=@()
+          foreach ($line in $build) {
+            if (!$line.StartsWith('{')) { continue }
+            $j=$line | ConvertFrom-Json
+            if ($j.reason -eq 'compiler-artifact' -and $j.target.name -eq 'cloudsync' -and
+                @($j.target.kind) -contains 'lib' -and $j.profile.test -and $j.executable) { $paths += [string]$j.executable }
+          }
+          $paths=@($paths | Sort-Object -Unique)
+          if ($paths.Count -ne 1) { throw 'Exactly one test lib required' }
+          $exe=(Resolve-Path -LiteralPath $paths[0]).ProviderPath
+          if (!$exe.StartsWith($env:CARGO_TARGET_DIR+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Binary outside owned build' }
+          $i=Get-Item -LiteralPath $exe -Force
+          if ($i -isnot [IO.FileInfo] -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $i.Length -le 0) { throw 'Nonordinary test lib' }
+          $sha=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash;$size=$i.Length
+          function Pin {
+            $i=Get-Item -LiteralPath $exe -Force
+            OrdinaryDir $i.DirectoryName
+            if ($i -isnot [IO.FileInfo] -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $i.Length -ne $size -or
+                (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -cne $sha) { throw 'Test binary changed' }
+          }
+          function InvokeExact([string]$phase,[string]$selector,[string]$temp,[string]$work) {
+            Pin
+            $psi=[Diagnostics.ProcessStartInfo]::new();$psi.FileName=$exe;$psi.WorkingDirectory=$work
+            $psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;$psi.RedirectStandardOutput=$true;$psi.RedirectStandardError=$true
+            $psi.Environment.Clear()
+            foreach ($k in @('SystemRoot','WINDIR','SystemDrive','ComSpec')) {
+              $v=[Environment]::GetEnvironmentVariable($k)
+              if (![string]::IsNullOrEmpty($v)) {$psi.Environment.Add($k,$v)}
+            }
+            $psi.Environment['PATH']=(Join-Path $env:SystemRoot 'System32')+';'+$env:SystemRoot
+            $psi.Environment['TEMP']=$temp;$psi.Environment['TMP']=$temp
+            foreach ($k in @('HOME','USERPROFILE','APPDATA','LOCALAPPDATA')) {$psi.Environment[$k]=$work}
+            $psi.Environment['CLOUDSYNC_USN_ACCESS']='off'
+            if ($phase -ceq 'list') {$argv=@('--list','--exact',$selector)}
+            elseif ($phase -ceq 'run') {$argv=@('--exact',$selector,'--nocapture','--test-threads=1')}
+            else {throw 'Unexpected phase'}
+            foreach ($arg in $argv) {$psi.ArgumentList.Add($arg)}
+            $outPath=Join-Path $work ($phase+'.stdout');$errPath=Join-Path $work ($phase+'.stderr')
+            $out=[IO.File]::Open($outPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            $err=[IO.File]::Open($errPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            $child=[Diagnostics.Process]::new();$child.StartInfo=$psi;$started=$false
+            try {
+              if (!$child.Start()) {throw 'Exact child not started'}
+              $started=$true;$childPid=$child.Id
+              # Drain both pipes before any receipt operation that might fail.
+              $to=$child.StandardOutput.BaseStream.CopyToAsync($out)
+              $te=$child.StandardError.BaseStream.CopyToAsync($err)
+              @{pid=$childPid;phase=$phase;selector=$selector;artifactSha=$sha;artifactBytes=$size} | ConvertTo-Json |
+                Set-Content -LiteralPath (Join-Path $work ($phase+'.start.json')) -Encoding utf8
+              $child.WaitForExit();$to.GetAwaiter().GetResult();$te.GetAwaiter().GetResult();$code=$child.ExitCode
+              $out.Flush($true);$err.Flush($true)
+            } finally {
+              # No force/retry. Preserve partial evidence on any uncertainty.
+              if ($started -and !$child.HasExited) {$child.WaitForExit()}
+              $child.Dispose();$out.Dispose();$err.Dispose()
+            }
+            Pin
+            @{pid=$childPid;phase=$phase;selector=$selector;naturalExit=$code;artifactSha=$sha;artifactBytes=$size;stdoutSha=(Get-FileHash -LiteralPath $outPath -Algorithm SHA256).Hash;stderrSha=(Get-FileHash -LiteralPath $errPath -Algorithm SHA256).Hash} |
+              ConvertTo-Json | Set-Content -LiteralPath (Join-Path $work ($phase+'.terminal.json')) -Encoding utf8
+            [pscustomobject]@{pid=$childPid;code=$code;lines=@(Get-Content -LiteralPath $outPath -Encoding utf8)}
+          }
+          $cases=@(
+            [pscustomobject]@{name='baseline';selector='managed_local_profile::managed_sync_tests::managed_sync_real_rename_unknown_preserves_pending_and_versions'},
+            [pscustomobject]@{name='race';selector='managed_local_profile::managed_sync_tests::managed_sync_held_ack_same_bytes_different_file_id_race'}
+          )
+          foreach ($case in $cases) {
+            $temp=NewPrivate $case.name
+            $work=Join-Path $evidence $case.name
+            [void][IO.Directory]::CreateDirectory($work);AssertPrivate $work $true $false $true
+            $list=InvokeExact 'list' $case.selector $temp $work
+            $listed=@($list.lines | Where-Object {$_.EndsWith(': test')})
+            if ($list.code -ne 0 -or $listed.Count -ne 1 -or $listed[0] -cne ($case.selector+': test')) {throw 'Exact selector not listed'}
+            AssertPrivate $temp $true $true $true
+            $run=InvokeExact 'run' $case.selector $temp $work
+            if ($run.code -ne 0 -or @($run.lines -cmatch '^running 1 test$').Count -ne 1 -or
+                @($run.lines -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$').Count -ne 1) {throw 'Exact physical fixture failed or missing'}
+            $roots=@(Get-ChildItem -LiteralPath $temp -Force)
+            if ($roots.Count -ne 2) {throw 'Exact two synthetic roots required'}
+            foreach ($root in $roots) {
+              if ($root -isnot [IO.DirectoryInfo] -or $root.Name -cnotmatch ('^dot-cs-managed-sync-'+$run.pid+'-[0-9a-f]+$')) {throw 'Unexpected fixture root'}
+              OrdinaryDir $root.FullName
+            }
+            if ($case.name -ceq 'baseline') {
+              if (@($run.lines | Where-Object {$_ -ceq ('test '+$case.selector+' ... ok')}).Count -ne 1) {throw 'Exact baseline completion missing'}
+              Write-Output 'MANAGED_HELD_ACK_HOSTED_BASELINE_PASS cases=2 no_real_provider=true'
+            } else {
+              $marker='MANAGED_HELD_ACK_RACE_PASS cases=2 different_generation_rejected=1 sharing_violation=1 no_real_provider=true'
+              if (@($run.lines | Where-Object {$_ -ceq $marker -or $_ -ceq ('test '+$case.selector+' ... '+$marker)}).Count -ne 1) {throw 'Exact race marker missing'}
+              Write-Output $marker
+            }
+          }
+          Pin
+          Write-Output 'MANAGED_HELD_ACK_HOSTED_BOTH_PASS tests=2 no_real_provider=true'
+      - name: Retain only synthetic fixture raw output and receipts
+        if: always() && !cancelled() && env.HELD_ACK_EVIDENCE_PATH != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: managed-held-ack-hosted-evidence
+          path: ${{ env.HELD_ACK_EVIDENCE_PATH }}
+          if-no-files-found: error
