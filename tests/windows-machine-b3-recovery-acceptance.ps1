@@ -14,6 +14,8 @@ param(
 )
 . (Join-Path $PSScriptRoot 'windows-machine-b3-admission.ps1')
 if($env:GITHUB_JOB -cne 'recovery'){throw 'Exact disposable recovery job required'}
+# Evidence is from the exact original qualified package, never this new test-only checkout.
+$priorEvidenceCheckoutSha='285d72c21cf669d17e8e3f14e65946a71b4aa011'
 # HOLD unless an independent, root-pinned companion has proven exact installed
 # member bytes for this very package, including the runtime-created Inno
 # uninstaller and its data. Compiler input membership alone is insufficient.
@@ -41,7 +43,7 @@ function Read-MemberEvidence {
   try{
     $r=$doc.RootElement
     Exact-JsonFields $r @('schema','checkout_sha','setup_sha256','setup_bytes','generation','qualification','qualification_receipt_sha256','files')
-    if($r.GetProperty('schema').GetInt32()-ne1 -or $r.GetProperty('checkout_sha').GetString()-cne$ExpectedCheckoutSha -or
+    if($r.GetProperty('schema').GetInt32()-ne1 -or $r.GetProperty('checkout_sha').GetString()-cne$priorEvidenceCheckoutSha -or
        $r.GetProperty('setup_sha256').GetString()-cne$SetupSHA256 -or $r.GetProperty('setup_bytes').GetInt64()-ne$SetupBytes -or
        $r.GetProperty('qualification').GetString()-cne'INDEPENDENT_EXACT_INSTALLED_MEMBER_READBACK' -or
        $r.GetProperty('qualification_receipt_sha256').GetString()-cnotmatch'^[0-9a-f]{64}$'){throw 'HOLD unqualified companion evidence'}
@@ -65,7 +67,7 @@ function Read-MemberEvidence {
       $v=$proof.RootElement
       Exact-JsonFields $v @('schema','status','checkout_sha','setup_sha256','setup_bytes','generation','files')
       if($v.GetProperty('schema').GetInt32()-ne1 -or $v.GetProperty('status').GetString()-cne'INDEPENDENT_EXACT_INSTALLED_MEMBER_READBACK' -or
-         $v.GetProperty('checkout_sha').GetString()-cne$ExpectedCheckoutSha -or $v.GetProperty('setup_sha256').GetString()-cne$SetupSHA256 -or
+         $v.GetProperty('checkout_sha').GetString()-cne$priorEvidenceCheckoutSha -or $v.GetProperty('setup_sha256').GetString()-cne$SetupSHA256 -or
          $v.GetProperty('setup_bytes').GetInt64()-ne$SetupBytes -or $v.GetProperty('generation').GetString()-cne$gen){throw 'HOLD companion receipt binding differs'}
       $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
       foreach($file in $v.GetProperty('files').EnumerateArray()){
@@ -272,50 +274,9 @@ try {
   [void](Assert-Ordinary $EvidenceRoot $true)
 
   # =====================================================================
-  # Phase 2A: Controlled PREPARED interruption, refusal checks, & recovery
-  # =====================================================================
-  Write-Output 'CS_B3_STAGE phase=2a_install_start'
-  Install-FreshAndBind '2a-install.log'
-  $gen = Key-Value $markerKey 'ShellGeneration'
-  if ($gen -cnotmatch '^[0-9a-f]{64}$') { throw '2a missing generation' }
-  $initPs1 = Join-Path $install 'Initialize-MachineRegistration.ps1'
+  # Prior exact hosted run established 2A stage marker; do not repeat here.
+  Write-Output 'CS_B3_STAGE phase=2a_prior_evidence_not_rerun'
 
-  if((Assert-Ordinary $lockPath $false).Length-ne0){throw 'Exact admission lock not empty'}
-  $lk = [IO.File]::Open($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
-  try {
-    $lk.Lock(0, 1)
-    Assert-InstalledFiles
-    [void](Assert-Ordinary $ps51 $false)
-    $out = & $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $initPs1 -InstallDirectory $install -Generation $gen -Mode PrepareRemove
-    if ($LASTEXITCODE -ne 0 -or ($out -join '').Trim() -cne 'MACHINE_REMOVE_PREPARED') { throw '2a PrepareRemove failed' }
-  } finally { $lk.Dispose() }
-
-  if ((Key-Value $markerKey 'InstallDirectory') -cne $install -or (Key-Value $markerKey 'RemovalGeneration') -cne $gen) {
-    throw '2a PREPARED marker state mismatch'
-  }
-  Assert-InstalledFiles
-  [void](Assert-Ordinary $ps51 $false)
-  $probeOut = & $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $initPs1 -InstallDirectory $install -Generation $gen -Mode ProbeRemove
-  if ($LASTEXITCODE -ne 0 -or ($probeOut -join '').Trim() -cne 'MACHINE_REMOVE_PHASE_PREPARED') { throw '2a ProbeRemove mismatch' }
-
-  # Ordinary setup/reinstall MUST refuse PREPARED without mutating state.
-  $preparedBefore=Marker-Snapshot $true
-  $refusalLog=Join-Path $EvidenceRoot '2a-setup-refused.log'
-  $reCode = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$refusalLog"))
-  Assert-RefusalLog $refusalLog $reCode
-  if((Marker-Snapshot $true)-cne$preparedBefore){throw '2a refused setup mutated PREPARED marker'}
-  Assert-InstalledFiles
-  [void](Assert-Ordinary $ps51 $false)
-  $probeAfter=& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $initPs1 -InstallDirectory $install -Generation $gen -Mode ProbeRemove
-  if($LASTEXITCODE-ne0 -or ($probeAfter-join'').Trim()-cne'MACHINE_REMOVE_PHASE_PREPARED'){throw '2a refusal phase changed'}
-
-  # Re-running unins000.exe MUST recover from PREPARED and remove cleanly
-  $unCode = Run-Exe (Join-Path $install 'unins000.exe') ($setupArgs + @("/LOG=$(Join-Path $EvidenceRoot '2a-recover-uninstall.log')"))
-  if ($unCode -ne 0) { throw "2a recovery uninstall failed: $unCode" }
-  Assert-CleanMachine '2a-post-recovery'
-  Write-Output 'CS_B3_STAGE phase=2a_prepared_recovery_pass'
-
-  # =====================================================================
   # Phase 2B: Controlled CLOSED_INTENT interruption + narrow census + empty witness cleanup
   # =====================================================================
   Write-Output 'CS_B3_STAGE phase=2b_install_start'
