@@ -123,15 +123,6 @@ fn parents(path:&Path,root:&Path)->Vec<PathBuf>{
 fn display(path:&Path,done:u64,total:u64,active:bool){
     // Explorer availability depends on Windows and shell registration. A
     // presentation failure must never prevent the actual sync operation.
-    // Explorer may aggregate STS_EXCLUDED from an excluded child onto
-    // its ordinary parent. A planned, included descendant is transferring;
-    // the parent itself is not an excluded placeholder.
-    #[cfg(windows)]
-    if active && done==0 && path.is_dir()
-        && matches!(cloud::shell_read_sync_flags(path),Ok(Some(flags)) if flags&0x100!=0)
-        && matches!(cloud::placeholder_is_excluded(path),Ok(None|Some(false))){
-        cloud::shell_feedback_status(path,cloud::ShellFeedbackState::Included);
-    }
     if let Err(err)=cloud::shell_transfer_progress(path,done,total,active){
         if std::env::var_os("CLOUDSYNC_CFAPI_TEST").is_some(){eprintln!("shell transfer update failed: {err:#}");}
     }

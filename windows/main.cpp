@@ -2196,6 +2196,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         refresh_pause_actions();refresh_sync_page_controls();
     } void update_status(hstring const& title,hstring const& description,bool busy,int icon=0){
         if(icon<0||icon>=state_icon_count)icon=state_offline;
+        if(state_stops_transfer(icon))clear_connected_setup_success();
         if(!busy||icon!=state_syncing)nativeSyncActivity.clear();
         auto rawTitle=std::wstring(title),shownTitle=ui::tr(rawTitle),shownDescription=ui::tr(std::wstring(description));panelStatusTitle=rawTitle;panelStatusDetail=std::wstring(description);panelStatusState=icon;
         status.Text(hstring(shownTitle));render_workspace_overview();detail.Text(hstring(capped_text(shownDescription)));ToolTipService::SetToolTip(detail,box_value(hstring(capped_text(shownDescription))));render_settings_sync_status();
@@ -9516,6 +9517,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             handle_line("SYNC OK");if(panelStatusState!=state_synced||settingsStatusKind!=2||panelOperationStatus.Visibility()!=Visibility::Visible)throw std::runtime_error("agent event discarded independent operation failure");
             settings_message(L"Synthetic operation success",1);if(panelStatusState!=state_synced||panelOperationStatus.Visibility()!=Visibility::Collapsed)throw std::runtime_error("operation success changed synchronization state");
             handle_line("SYNC ERROR temporary");if(panelStatusState!=state_error)throw std::runtime_error("genuine synchronization error not reported");
+            if(settingsOperationMessage!=L"Synthetic operation success")throw std::runtime_error("sync interruption discarded unrelated feedback");
+            settings_message(L"Setup complete. CloudSync is connected.",1);
+            handle_line("SYNC ERROR temporary");if(!settingsOperationMessage.empty()||settingsStatusKind!=0)throw std::runtime_error("sync interruption retained stale setup success");
             record_taskbar_overlay_result(state_paused,E_FAIL);if(overlayIconState!=-1)throw std::runtime_error("failed overlay HRESULT was treated as applied");
             record_taskbar_overlay_result(state_paused,S_OK);if(overlayIconState!=state_paused)throw std::runtime_error("successful overlay HRESULT was not recorded");
             settings_message(L"",0);handle_line("SYNC START");handle_line("SYNC OK");

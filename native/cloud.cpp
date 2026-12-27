@@ -921,7 +921,35 @@ int32_t cs_replace(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const 
     }
     return hr;
 }
-int32_t cs_mark_wps_directory(const wchar_t* path,uint64_t volume,uint64_t file_id){
+static bool sync_directory_id(const CF_PLACEHOLDER_BASIC_INFO* state){
+    static constexpr char current[]="CloudSync.Directory.v1";
+    static constexpr char legacy[]="CloudSync.WPS.Directory.v1";
+    return (state->FileIdentityLength==sizeof(current)-1&&!memcmp(state->FileIdentity,current,sizeof(current)-1))||
+           (state->FileIdentityLength==sizeof(legacy)-1&&!memcmp(state->FileIdentity,legacy,sizeof(legacy)-1));
+}
+// An in-sync directory suppresses volatile Shell progress. Scope this change
+// to one read callback and the same open directory, never a replacement path.
+HANDLE cs_begin_directory_read(const wchar_t* path,int64_t* stamp){
+    auto h=open(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,sharing);
+    FILE_BASIC_INFO basic{};
+    if(!h||!GetFileInformationByHandleEx(h,FileBasicInfo,&basic,sizeof(basic))||
+       !(basic.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||!placeholder(h))return nullptr;
+    std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* state=nullptr;
+    if(FAILED(info(h,buf,state))||!sync_directory_id(state)||state->PinState==CF_PIN_STATE_EXCLUDED||
+       state->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC)return nullptr;
+    *stamp=basic.LastWriteTime.QuadPart;
+    if(FAILED(CfSetInSyncState(h,CF_IN_SYNC_STATE_NOT_IN_SYNC,CF_SET_IN_SYNC_FLAG_NONE,nullptr)))return nullptr;
+    HANDLE raw=h.value;h.value=INVALID_HANDLE_VALUE;return raw;
+}
+void cs_end_directory_read(HANDLE raw,int64_t stamp){
+    Handle h(raw);FILE_BASIC_INFO basic{};
+    std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* state=nullptr;
+    if(GetFileInformationByHandleEx(h,FileBasicInfo,&basic,sizeof(basic))&&basic.LastWriteTime.QuadPart==stamp&&
+       SUCCEEDED(info(h,buf,state))&&sync_directory_id(state)&&state->PinState!=CF_PIN_STATE_EXCLUDED&&
+       state->InSyncState==CF_IN_SYNC_STATE_NOT_IN_SYNC)
+        CfSetInSyncState(h,CF_IN_SYNC_STATE_IN_SYNC,CF_SET_IN_SYNC_FLAG_NONE,nullptr);
+}
+int32_t cs_mark_synced_directory(const wchar_t* path,uint64_t volume,uint64_t file_id){
     ShellRefresh refresh(path);
     auto h=open(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,FILE_SHARE_READ|FILE_SHARE_WRITE);
     if(!h)return HRESULT_FROM_WIN32(GetLastError());
@@ -929,17 +957,17 @@ int32_t cs_mark_wps_directory(const wchar_t* path,uint64_t volume,uint64_t file_
     if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
     if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||f.dwVolumeSerialNumber!=volume||
        ((uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow)!=file_id)return E_INVALIDARG;
-    static constexpr char marker[]="CloudSync.WPS.Directory.v1";
+    static constexpr char marker[]="CloudSync.Directory.v1";
     HRESULT hr;
     if(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT){
         if(!placeholder(h))return S_FALSE;
         std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* state=nullptr;
         hr=info(h,buf,state);if(FAILED(hr))return hr;
-        if(state->FileIdentityLength!=sizeof(marker)-1||memcmp(state->FileIdentity,marker,sizeof(marker)-1)||
+        if(!sync_directory_id(state)||
            state->PinState==CF_PIN_STATE_EXCLUDED||state->InSyncState==CF_IN_SYNC_STATE_IN_SYNC)return S_FALSE;
         hr=CfSetInSyncState(h,CF_IN_SYNC_STATE_IN_SYNC,CF_SET_IN_SYNC_FLAG_NONE,nullptr);
     }else{
-        // Fully enumerated by the WPS scanner, never enable on-demand population.
+        // Fully enumerated by the provider, never enable on-demand population.
         hr=CfConvertToPlaceholder(h,marker,sizeof(marker)-1,CF_CONVERT_FLAG_MARK_IN_SYNC,nullptr,nullptr);
     }
     refresh.changed=SUCCEEDED(hr);return hr;

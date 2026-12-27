@@ -4821,7 +4821,7 @@ impl WpsSync {
                     || !remote.get(name).is_some_and(|node|matches_base_remote(base,node))
                     || !local.get(name).is_some_and(|entry|entry.kind=="dir"&&entry.file_key==base.local_file_key){continue;}
                 if let Ok(path)=self.w.path(name){
-                    let _=cloud::mark_wps_directory(&path,&base.local_file_key);
+                    let _=cloud::mark_synced_directory(&path,&base.local_file_key);
                 }
             }
         }

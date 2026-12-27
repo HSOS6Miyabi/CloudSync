@@ -891,6 +891,51 @@ impl Client{
         Ok(())
     }
     #[cfg(windows)]
+    fn pending_directory_feedback(&self)->Result<BTreeSet<String>>{
+        // Capture changed directories and the parents of changed/deleted
+        // children before settle removes their rows. Sparse watches must
+        // not walk the whole local tree to deliver Explorer feedback.
+        let mut folders=BTreeSet::new();
+        let mut q=self.db.db.prepare_cached("SELECT p.path,COALESCE(json_extract(l.entry,'$.kind')='dir',0)
+            FROM client_pending p LEFT JOIN client_entries l ON l.scope=2 AND l.path=p.path")?;
+        let mut rows=q.query([])?;
+        while let Some(row)=rows.next()?{
+            let path:String=row.get(0)?;
+            if row.get::<_,bool>(1)?{folders.insert(path.clone());}
+            let mut current=path.as_str();
+            while let Some((parent,_))=current.rsplit_once('/'){
+                if !folders.insert(parent.to_owned()){break;}
+                current=parent;
+            }
+        }
+        Ok(folders)
+    }
+    #[cfg(windows)]
+    fn settle_directory_feedback(&self,changed:Option<BTreeSet<String>>)->Result<()>{
+        if self.cloud.is_none() || !crate::cloud::owned_root(&self.w.root)?{return Ok(());}
+        self.w.verify()?;
+        let mark=|name:&str|->Result<()>{
+            if !valid_path(name)||self.exclusions.intersects(name){return Ok(());}
+            let local=crate::clientdb::entry(&self.db.db,2,name)?;
+            if local.kind!="dir"||local.file_key.is_empty(){return Ok(());}
+            let base=crate::clientdb::entry(&self.db.db,0,name)?;
+            let remote=crate::clientdb::entry(&self.db.db,1,name)?;
+            if !local.same(&base)||!base.same(&remote)||base.revision!=remote.revision||base.object_id!=remote.object_id{return Ok(());}
+            let path=self.w.path(name)?;
+            // The native helper checks the indexed NTFS ID on its open
+            // handle, including after renames or replacement by another item.
+            crate::cloud::mark_synced_directory(&path,&local.file_key)
+        };
+        if let Some(names)=changed{
+            for name in names.iter().rev(){let _=mark(name);}
+        }else{
+            let mut q=self.db.db.prepare_cached("SELECT path FROM client_entries WHERE scope=2 AND json_extract(entry,'$.kind')='dir' ORDER BY path DESC")?;
+            let mut rows=q.query([])?;
+            while let Some(row)=rows.next()?{let _=mark(&row.get::<_,String>(0)?);}
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
     fn publish_joint_workspace_items(&mut self,epoch:&str){
         let Some(joint)=self.joint.as_mut() else{return};
         let owner_epoch=if epoch.is_empty(){self.id.as_str()}else{epoch};
@@ -999,12 +1044,16 @@ impl Client{
                 }
             }
         }
+        #[cfg(windows)]
+        let had_idle_checkpoint=self.idle.is_some();
         self.idle=None;
         if let Some(c)=&self.cloud{c.status(1);}
         let recovered=self.db.pending()?.is_some();
         self.db.recover(&self.w)?;
         let mode=if recovered{Scan::Full(true)}else{mode};
         let (mode,cursor)=crate::journal::plan_client(&self.w,&self.db,mode,resume&&!recovered)?;
+        #[cfg(windows)]
+        let sparse_feedback=had_idle_checkpoint&&!matches!(mode,Scan::Full(_));
         let scrub=matches!(mode,Scan::Full(true));
         if let Some(c)=&self.cloud{if let Err(e)=c.service_policy(&self.w,&mode,&self.exclusions,&self.db){if let Some(o)=observer{o.invalidate();}return Err(e);}}
         if let Err(e)=d::observe_filtered(&self.w,&self.db,mode,&self.exclusions){
@@ -1092,7 +1141,12 @@ impl Client{
                     }
                     if let Some(o)=observer{o.invalidate();}errors.push((p.clone(),e));
                 }
-                else{d::finish_remark(&self.db,&p)?;}
+                else{
+                    d::finish_remark(&self.db,&p)?;
+                    if let Ok(mut map)=self.joint_diagnostics.lock(){
+                        if matches!(map.get(&p),Some(JointDiagKind::Failure(_))){map.remove(&p);}
+                    }
+                }
                 d::done(&self.db,&p)?;
                 if errors.len()>=32{break;}
             }
@@ -1100,6 +1154,10 @@ impl Client{
         }
         drop(_batch_reset);
         drop(advisory_pass);
+        #[cfg(windows)]
+        let changed_dirs=if sparse_feedback&&self.cloud.is_some()&&!interrupted&&errors.is_empty(){
+            self.pending_directory_feedback().ok()
+        }else{None};
         d::settle(&self.db)?;
         if interrupted{
             if let Some(o)=observer{o.invalidate();}
@@ -1112,7 +1170,11 @@ impl Client{
         ensure!(d::protected_count(&self.db)?==0,"Synchronization deferred: a directory change affects excluded files or folders");
         if let Some(c)=&self.cloud{c.release_requests(&self.w,&self.db,&self.exclusions)?;}
         let (count,bytes)=d::summary(&self.db)?;
-        if !d::has_pending(&self.db)?&&!d::cache_pending(&self.db)?{self.idle=Some((epoch,seq,count,bytes));}
+        if !d::has_pending(&self.db)?&&!d::cache_pending(&self.db)?{
+            #[cfg(windows)]
+            if self.cloud.is_some(){let _=self.settle_directory_feedback(changed_dirs);}
+            self.idle=Some((epoch,seq,count,bytes));
+        }
         if let Some(c)=&self.cloud{c.status(0);}
         println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));Ok(true)
     }

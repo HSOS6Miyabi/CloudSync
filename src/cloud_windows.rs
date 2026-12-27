@@ -64,7 +64,9 @@ extern "C"{
     fn cs_create(dir:*const u16,name:*const u16,size:i64,id:*const u8,len:u32)->i32;
     fn cs_create_version(dir:*const u16,name:*const u16,size:i64,modified:u64,id:*const u8,len:u32)->i32;
     fn cs_replace(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:i64,remove:i32)->i32;
-    fn cs_mark_wps_directory(p:*const u16,volume:u64,file_id:u64)->i32;
+    fn cs_begin_directory_read(path:*const u16,stamp:*mut i64)->*mut c_void;
+    fn cs_end_directory_read(handle:*mut c_void,stamp:i64);
+    fn cs_mark_synced_directory(p:*const u16,volume:u64,file_id:u64)->i32;
     fn cs_mark(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64,volume:u64,file_id:u64)->i32;
 }
 #[derive(Serialize,Deserialize)]
@@ -106,6 +108,9 @@ const SPECIAL_ATTRS:u32=0x400|0x1000|0x40000|0x400000;
 fn identity(p:&str,e:&Entry)->Result<Vec<u8>>{
     let b=serde_json::to_vec(&Identity{provider:"CloudSync.Native".into(),path:p.into(),entry:e.wire()})?;
     ensure!(b.len()<=4096,"Cloud Filter identity exceeds 4096 bytes");Ok(b)
+}
+fn directory_marker(id:&[u8])->bool{
+    id==b"CloudSync.Directory.v1" || id==b"CloudSync.WPS.Directory.v1"
 }
 const EXCLUDED_ID:&[u8]=b"CloudSync.Excluded";
 struct Details{identity:Vec<u8>,state:i32,size:u64,on_disk:u64,pin:i32}
@@ -158,7 +163,17 @@ pub fn notify_sync_result(p:&Path){
         let _=writeln!(std::io::stderr().lock(),"Explorer refresh request failed; display feedback only.");
     }
 }
+fn publish_inclusion(path:&Path,exclude:bool){
+    use crate::cloud::{ShellFeedbackState,ShellSyncState};
+    shell_feedback_status(path,if exclude{ShellFeedbackState::Legacy(ShellSyncState::Excluded)}else{ShellFeedbackState::Included});
+}
 pub fn shell_transfer_progress(p:&Path,completed:u64,total:u64,active:bool)->Result<()>{
+    // Explorer can aggregate a child's exclusion onto an included parent.
+    if active && completed==0 && total>0 && p.is_dir()
+        && matches!(shell_read_sync_flags(p),Ok(Some(flags)) if flags&0x100!=0)
+        && matches!(placeholder_is_excluded(p),Ok(None|Some(false))){
+        publish_inclusion(p,false);
+    }
     hr(unsafe{cs_shell_transfer_progress(wide(p).as_ptr(),completed,total,i32::from(active))})?;Ok(())
 }
 pub fn shell_sync_status(p:&Path,state:crate::cloud::ShellSyncState){
@@ -437,7 +452,7 @@ fn validate_identity(b:&[u8])->Result<()>{
 pub fn restic_placeholder(p:&Path)->Result<Option<super::ResticInfo>>{
     if !is_placeholder(p){return Ok(None)}
     let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
-    if d.identity==EXCLUDED_ID{return Ok(None)}
+    if d.identity==EXCLUDED_ID || (directory_marker(&d.identity)&&p.is_dir()){return Ok(None)}
     let reference=parse_restic(&d.identity)?;
     let clean=d.pin!=3&&d.state==1&&d.size==reference.size;
     Ok(Some(super::ResticInfo{reference,clean,pinned:d.pin,on_disk:d.on_disk}))
@@ -491,9 +506,9 @@ fn ordinary_long_file_id(p:&Path)->Result<String>{
     if unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut info)}==0{return Err(std::io::Error::last_os_error().into())}
     Ok(format!("{:x}:{:x}",info.dwVolumeSerialNumber,((info.nFileIndexHigh as u64)<<32)|info.nFileIndexLow as u64))
 }
-pub(crate) fn mark_wps_directory(path:&Path,key:&str)->Result<()>{
+pub(crate) fn mark_synced_directory(path:&Path,key:&str)->Result<()>{
     let (volume,id)=key.split_once(':').context("missing directory identity")?;
-    hr(unsafe{cs_mark_wps_directory(wide(path).as_ptr(),u64::from_str_radix(volume,16)?,u64::from_str_radix(id,16)?)})?;
+    hr(unsafe{cs_mark_synced_directory(wide(path).as_ptr(),u64::from_str_radix(volume,16)?,u64::from_str_radix(id,16)?)})?;
     Ok(())
 }
 pub fn file_id(p:&Path)->Result<String>{
@@ -541,7 +556,7 @@ pub fn placeholder(p:&Path)->Result<Option<Entry>>{placeholder_at(p,"")}
 pub fn wps_identity_at(p:&Path)->Result<Option<WpsIdentity>>{
     if !is_placeholder(p){return Ok(None);}
     let Some(d)=details(p)? else{return Ok(None);};
-    if d.pin==3||d.identity==EXCLUDED_ID{return Ok(None);}
+    if d.pin==3||d.identity==EXCLUDED_ID||(directory_marker(&d.identity)&&p.is_dir()){return Ok(None);}
     Ok(match parse_wps(&d.identity){Ok(id)=>Some(id),Err(_)=>None})
 }
 /// Return the WPS identity of a clean placeholder. Dirty placeholders (including
@@ -552,7 +567,7 @@ pub fn wps_identity_at(p:&Path)->Result<Option<WpsIdentity>>{
 pub fn wps_placeholder_at(p:&Path,name:&str)->Result<Option<WpsIdentity>>{
     if !is_placeholder(p){return Ok(None);}
     let Some(d)=details(p)? else{return Ok(None);};
-    if d.pin==3||d.identity==EXCLUDED_ID{return Ok(None);}
+    if d.pin==3||d.identity==EXCLUDED_ID||(directory_marker(&d.identity)&&p.is_dir()){return Ok(None);}
     let Ok(id)=parse_wps(&d.identity) else{return Ok(None);};
     let clean=d.size==id.size&&(d.state==1||d.state==2&&!name.is_empty()&&name!=id.path);
     Ok(clean.then_some(id))
@@ -560,7 +575,7 @@ pub fn wps_placeholder_at(p:&Path,name:&str)->Result<Option<WpsIdentity>>{
 pub fn placeholder_at(p:&Path,name:&str)->Result<Option<Entry>>{
     if !is_placeholder(p){return Ok(None);}
     if let Some(d)=details(p)?{
-        if d.pin==3||d.identity==EXCLUDED_ID{return Ok(None);}
+        if d.pin==3||d.identity==EXCLUDED_ID||(directory_marker(&d.identity)&&p.is_dir()){return Ok(None);}
         if let Ok(id)=parse(&d.identity){
             // Renaming may clear the in-sync bit without changing any data.
             // Only reuse that identity for a namespace change of the same length.
@@ -898,7 +913,7 @@ impl Provider{
             if !exclude&&attrs&(SPECIAL_ATTRS|0x80000|0x100000)==0{return Ok(());}
             let identity=if is_placeholder(path){
                 let d=details(path)?.context("placeholder changed")?;
-                if d.identity!=EXCLUDED_ID{parse(&d.identity)?;}
+                if d.identity!=EXCLUDED_ID && !(m.is_dir() && directory_marker(&d.identity)){parse(&d.identity)?;}
                 if !exclude&&(d.pin==3||d.identity==EXCLUDED_ID)&&!m.is_dir(){crate::clientdb::queue_remark(db,&name)?;}
                 if !exclude&&d.pin==2&&!m.is_dir()&&d.identity!=EXCLUDED_ID&&d.on_disk>0{crate::clientdb::queue_cache(db,&name)?;}
                 if !exclude&&d.pin!=3&&d.identity!=EXCLUDED_ID&&d.pin!=1&&d.pin!=2{return Ok(());}
@@ -921,7 +936,7 @@ impl Provider{
                 }
             }
             result?;
-            shell_feedback_status(path,if exclude{crate::cloud::ShellFeedbackState::Legacy(crate::cloud::ShellSyncState::Excluded)}else{crate::cloud::ShellFeedbackState::Included});
+            publish_inclusion(path,exclude);
             Ok(())
         };
         let walk=|root:&Path,min_depth:usize|->Result<()>{
@@ -965,7 +980,7 @@ impl Provider{
                 let p=w.path(&name)?;
                 if !is_placeholder(&p){d::finish_cache(db,&name)?;continue;}
                 let Some(local)=details(&p)? else{d::finish_cache(db,&name)?;continue;};
-                if local.pin!=2||local.identity==EXCLUDED_ID||local.on_disk==0{d::finish_cache(db,&name)?;continue;}
+                if local.pin!=2||local.identity==EXCLUDED_ID||local.on_disk==0||(directory_marker(&local.identity)&&p.is_dir()){d::finish_cache(db,&name)?;continue;}
                 let id=parse(&local.identity)?;
                 let remote=d::entry(&db.db,1,&name)?;
                 if local.state!=1||!remote.same(&id.entry)||remote.object_id!=id.entry.object_id{
@@ -1196,6 +1211,15 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
         ensure!(end<=total,"range out of bounds");
         let target=id.path.split('/').filter(|s|!s.is_empty()).fold(net.root.clone(),|acc,seg|acc.join(seg));
         let ancestors=ancestor_dirs_to_root(&target,&net.root);
+        struct DirectoryRead(*mut c_void,i64);
+        impl Drop for DirectoryRead{
+            fn drop(&mut self){unsafe{cs_end_directory_read(self.0,self.1)}}
+        }
+        let _directory_reads:Vec<_>=ancestors.iter().filter_map(|path|{
+            let mut stamp=0;
+            let h=unsafe{cs_begin_directory_read(wide(path).as_ptr(),&mut stamp)};
+            (!h.is_null()).then(||DirectoryRead(h,stamp))
+        }).collect();
         struct HydrationProgressClear<'a>{target:&'a Path,ancestors:&'a [std::path::PathBuf],total:u64,armed:bool}
         impl Drop for HydrationProgressClear<'_>{
             fn drop(&mut self){
@@ -1305,17 +1329,20 @@ impl ResticCloud{
         let d=if is_placeholder(p){details(p)?}else{None};
         let action=if exclude{1}else if let Some(d)=&d{
             if d.pin==3||d.identity==EXCLUDED_ID||d.pin==1{0}
-            else if d.pin==2&&allow_release&&d.state==1&&d.on_disk>0{
+            else if !m.is_dir()&&d.pin==2&&allow_release&&d.state==1&&d.on_disk>0{
                 let r=parse_restic(&d.identity)?;
                 let session=self._session.as_ref().context("repository session unavailable")?.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
                 session.snapshot_available(&r)?;session.reference_node(&r)?;
                 2
             }else{return Ok(())}
         }else{return Ok(())};
-        if let Some(d)=&d{validate_identity(&d.identity)?;}
+        if let Some(d)=&d{if !(m.is_dir()&&directory_marker(&d.identity)){validate_identity(&d.identity)?;}}
         if d.is_none()&&m.file_attributes()&SPECIAL_ATTRS!=0{return Ok(())}
         let id=d.as_ref().map_or(&[][..],|d|d.identity.as_slice());
         let result=hr(unsafe{cs_cache_policy(wide(p).as_ptr(),id.as_ptr(),id.len() as u32,action)});
+        if result.is_ok() && (exclude || d.as_ref().is_some_and(|prior|prior.pin==PIN_EXCLUDED||prior.identity==EXCLUDED_ID)){
+            publish_inclusion(p,exclude);
+        }
         if exclude&&d.is_none(){if let Err(e)=result{eprintln!("Excluded local item: {e:#}");}return Ok(())}
         result.map(|_|())
     }
@@ -1482,7 +1509,7 @@ impl WpsCloud{
                     if d.identity==EXCLUDED_ID{
                         if exclude&&d.pin==PIN_EXCLUDED{continue;}
                         hr(unsafe{cs_cache_policy(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))})
-                    }else if meta.is_dir() && d.identity==b"CloudSync.WPS.Directory.v1" {
+                    }else if meta.is_dir() && directory_marker(&d.identity) {
                         // Our fully enumerated directory has no WPS file token.
                         // Continue traversal so descendant pin changes still run.
                         if (d.pin==PIN_EXCLUDED)==exclude{continue;}
@@ -1512,7 +1539,7 @@ impl WpsCloud{
                     if !exclude{return Err(error).context("clear WPS exclusion state");}
                     eprintln!("WPS exclusion icon unavailable for {name}: {error:#}");
                 }else{
-                    shell_feedback_status(path,if exclude{crate::cloud::ShellFeedbackState::Legacy(crate::cloud::ShellSyncState::Excluded)}else{crate::cloud::ShellFeedbackState::Included});
+                    publish_inclusion(path,exclude);
                 }
             }
         }

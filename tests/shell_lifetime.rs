@@ -106,6 +106,12 @@ fn explorer_volatile_five_status_and_progress_roundtrip() {
     assert_eq!(cloud::shell_read_transfer_progress(&excluded).unwrap(), None);
     assert_eq!(cloud::shell_read_sync_flags(&perm_err).unwrap(), Some(base_perm_err | 0x10));
     assert_eq!(cloud::shell_read_sync_flags(&conflict).unwrap(), Some(base_conflict | 0x80));
+    for (path,state,flag) in [(&conflict,cloud::ShellSyncState::Conflict,0x80),(&perm_err,cloud::ShellSyncState::PermanentError,0x10)] {
+        cloud::shell_transfer_progress(path,2,10,true).unwrap();
+        cloud::shell_sync_status(path,state);
+        assert_eq!(cloud::shell_read_sync_flags(path).unwrap().unwrap() & (flag|4),flag);
+        assert_eq!(cloud::shell_read_transfer_progress(path).unwrap(),None);
+    }
     assert_eq!(cloud::shell_read_sync_flags(&progress).unwrap(), Some(base_progress | 0x04));
     assert_eq!(
         cloud::shell_read_transfer_progress(&progress).unwrap(),
@@ -372,6 +378,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     // Initial sync pulls online-only placeholders
     client.sync_once(true).unwrap();
     assert!(cloud::is_placeholder(&client_root.join("downloads/remote-big.bin")));
+    assert!(cloud::is_placeholder(&client_root.join("downloads")), "managed directory must be settled");
     assert_eq!(cloud::placeholder_on_disk_bytes(&client_root.join("downloads/remote-big.bin")).unwrap(), Some(0));
 
     // 1. Real multi-chunk hydration download + parent folder aggregated progress

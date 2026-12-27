@@ -268,10 +268,27 @@ impl Mounted{
         self.db.db.execute("INSERT INTO restic_files VALUES(?1,?2,?3,?4) ON CONFLICT(path) DO UPDATE SET kind=excluded.kind,reference=excluded.reference",
             params![p,p.to_lowercase(),kind,r.map(serde_json::to_string).transpose()?])?;Ok(())
     }
+    // Only publish a conflict against the object observed during reconciliation.
+    // A replaced name, symlink or unregistered workspace has no status owner.
+    fn conflict(&self,path:&Path,key:&str,message:String)->anyhow::Error{
+        if self.provider.is_some() && !key.is_empty() && self.w.verify().is_ok()
+            && cloud::owned_root(&self.w.root).unwrap_or(false)
+            && fs::symlink_metadata(path).is_ok_and(|m|!m.file_type().is_symlink() && model::file_key(path,&m)==key){
+            cloud::shell_sync_status(path,cloud::ShellSyncState::Conflict);
+            cloud::notify_sync_result(path);
+        }
+        anyhow::anyhow!(message)
+    }
     /// Reconcile a complete staged namespace. Existing unverified data is
     /// never replaced. A conflict leaves the prior head and files recoverable.
     fn apply(&self,head:&Head,adopt:bool)->Result<()>{
         let rules=Rules::read(&self.w.state)?;
+        let mut directories=std::collections::BTreeMap::<String,String>::new();
+        // Stage enumeration is parent first. An intentionally deferred local
+        // edit must not be hidden by marking its ancestors as synchronized.
+        let defer=|dirs:&mut std::collections::BTreeMap<String,String>,name:&str|{
+            for (end,_) in name.match_indices('/') { dirs.remove(&name[..end]); }
+        };
         let mut after=String::new();
         loop{
             let rows=self.db.db.prepare_cached("SELECT path,kind,version FROM restic_stage WHERE path>?1 ORDER BY path LIMIT 512")?
@@ -280,6 +297,7 @@ impl Mounted{
             for(p,kind,raw)in rows{
                 after=p.clone();
                 if rules.excludes(&p){
+                    defer(&mut directories,&p);
                     // Remember the remote entry without projecting or changing
                     // it locally; retention must preserve its snapshot.
                     if kind=="file"{let v:FileVersion=serde_json::from_str(&raw)?;let r=Reference::from_version(&self.repository,&v)?;self.remember(&p,"file",Some(&r))?;}
@@ -291,16 +309,29 @@ impl Mounted{
                 let old:Option<(String,Option<String>)>=self.db.db.prepare_cached("SELECT kind,reference FROM restic_files WHERE path=?1")?.query_row([&p],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
                 let m=match fs::symlink_metadata(&target){Ok(m)=>Some(m),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,Err(e)=>return Err(e.into())};
                 if kind=="dir"{
-                    if let Some(m)=m{ensure!(m.is_dir()&&!m.file_type().is_symlink(),"directory conflict: {p}");}
-                    else if !adopt&&old.is_none(){fs::create_dir_all(&target)?;}
-                    else if !adopt{anyhow::bail!("directory removed locally: {p}")}
+                    let observed=if let Some(m)=m{
+                        if !m.is_dir()||m.file_type().is_symlink(){
+                            return Err(self.conflict(&target,&model::file_key(&target,&m),format!("directory conflict: {p}")))
+                        }
+                        Some(m)
+                    }else if !adopt&&old.is_none(){
+                        fs::create_dir_all(&target)?;
+                        Some(fs::symlink_metadata(&target)?)
+                    }else if !adopt{anyhow::bail!("directory removed locally: {p}")}
+                    else{defer(&mut directories,&p);None};
+                    if let Some(m)=observed.filter(|m|m.is_dir()&&!m.file_type().is_symlink()&&!rules.intersects(&p)){
+                        directories.insert(p.clone(),model::file_key(&target,&m));
+                    }
                     self.remember(&p,"dir",None)?;continue
                 }
                 let v:FileVersion=serde_json::from_str(&raw)?;
                 let next=Reference::from_version(&self.repository,&v)?;
                 let previous=old.as_ref().and_then(|(_,r)|r.as_deref()).map(serde_json::from_str::<Reference>).transpose()?;
                 if let Some(m)=m{
-                    ensure!(m.is_file()&&!m.file_type().is_symlink(),"file type conflict: {p}");
+                    let key=model::file_key(&target,&m);
+                    if !m.is_file()||m.file_type().is_symlink(){
+                        return Err(self.conflict(&target,&key,format!("file type conflict: {p}")))
+                    }
                     if let Some(info)=cloud::restic_placeholder(&target)?{
                         ensure!(info.reference.repository==self.repository,"foreign repository file: {p}");
                         if info.clean&&info.reference.content_id==next.content_id&&info.reference.size==next.size{
@@ -309,20 +340,22 @@ impl Mounted{
                             self.provider().update(&target,&info.reference,&next)?;
                         }else if !adopt&&previous.as_ref().is_some_and(|r|r.content_id==next.content_id){
                             // The local edit will be included in the next snapshot.
-                            continue
+                            defer(&mut directories,&p);continue
                         }else if !self.provider().mark(&target,&next)?{
-                            if adopt{continue}else{anyhow::bail!("local and repository versions differ: {p}")}
+                            if adopt{defer(&mut directories,&p);continue}
+                            return Err(self.conflict(&target,&key,format!("local and repository versions differ: {p}")))
                         }
                     }else if !self.provider().mark(&target,&next)?{
-                        if adopt||previous.as_ref().is_some_and(|r|r.content_id==next.content_id){continue}
-                        anyhow::bail!("local and repository versions differ: {p}")
+                        if adopt||previous.as_ref().is_some_and(|r|r.content_id==next.content_id){defer(&mut directories,&p);continue}
+                        return Err(self.conflict(&target,&key,format!("local and repository versions differ: {p}")))
                     }
                     self.remember(&p,"file",Some(&next))?;
                 }else if adopt{
                     // The file was removed after the snapshot. Never recreate it
                     // during local publication.
-                    continue
+                    defer(&mut directories,&p);continue
                 }else if previous.is_some(){
+                    defer(&mut directories,&p);
                     ensure!(previous.as_ref().is_some_and(|r|r.content_id==next.content_id),"local deletion conflicts with remote edit: {p}");
                 }else{
                     self.provider().create(&target,&next,v.modified)?;
@@ -340,6 +373,7 @@ impl Mounted{
             for(p,kind,r)in rows{
                 before=p.clone();
                 if rules.excludes(&p)||rules.intersects(&p){
+                    defer(&mut directories,&p);
                     if !adopt&&rules.excludes(&p){
                         self.db.db.execute("DELETE FROM restic_excluded WHERE path=?1",[&p])?;
                         self.db.db.execute("DELETE FROM restic_files WHERE path=?1",[&p])?;
@@ -350,14 +384,17 @@ impl Mounted{
                 if target.exists()&&!adopt{
                     if kind=="dir"{
                         if fs::read_dir(&target)?.next().is_none(){fs::remove_dir(&target)?;}
-                        else{continue}
+                        else{defer(&mut directories,&p);continue}
                     }else{
                         let r:Reference=serde_json::from_str(r.as_deref().context("missing tracked reference")?)?;
-                        let info=cloud::restic_placeholder(&target)?.context("remote deletion conflicts with local data")?;
-                        ensure!(info.clean&&info.reference==r,"remote deletion conflicts with local edit: {p}");
+                        let key=model::file_key(&target,&fs::symlink_metadata(&target)?);
+                        let info=cloud::restic_placeholder(&target)?.ok_or_else(||self.conflict(&target,&key,format!("remote deletion conflicts with local data: {p}")))?;
+                        if !info.clean||info.reference!=r{
+                            return Err(self.conflict(&target,&key,format!("remote deletion conflicts with local edit: {p}")))
+                        }
                         self.provider().remove(&target,&r)?;
                     }
-                }else if target.exists(){continue}
+                }else if target.exists(){defer(&mut directories,&p);continue}
                 self.db.db.execute("DELETE FROM restic_files WHERE path=?1",[&p])?;
             }
         }
@@ -365,6 +402,17 @@ impl Mounted{
         t.execute("INSERT INTO meta VALUES('restic_head',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(head)?])?;
         t.execute("DELETE FROM meta WHERE key=?1",[if adopt{"restic_publish_pending"}else{"restic_refresh_pending"}])?;
         t.commit()?;
+        #[cfg(windows)]
+        if self.provider.is_some() && !directories.is_empty() && self.w.verify().is_ok()
+            && cloud::owned_root(&self.w.root).unwrap_or(false)
+            && Rules::read(&self.w.state).is_ok_and(|current|serde_json::to_string(&current).ok()==serde_json::to_string(&rules).ok()){
+            for (name,key) in directories.into_iter().rev(){
+                if key.is_empty(){continue}
+                if let Ok(path)=self.w.path(&name){
+                    let _=cloud::mark_synced_directory(&path,&key);
+                }
+            }
+        }
         Ok(())
     }
     fn resume_published(&self)->Result<bool>{
@@ -672,7 +720,7 @@ impl Mounted{
                     last_remote=now;
                 }
                 if pending.due(now){
-                    if !remote_check.is_zero(){if let Err(e)=self.refresh(){eprintln!("SYNC ERROR: {e:#}");let _=rx.recv_timeout(Duration::from_secs(1));continue}}
+                    if !remote_check.is_zero(){if let Err(e)=self.refresh(){self.provider().status(2);eprintln!("SYNC ERROR: {e:#}");let _=rx.recv_timeout(Duration::from_secs(1));continue}}
                     pending.attempted(now);
                     match self.commit_changes(crate::backup_changes::pending(&self.db)?){
                         Ok(())=>{crate::backup_changes::complete(&self.db)?;pending.completed();println!("SYNC OK");}
@@ -697,6 +745,7 @@ mod tests{
         let cfg=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="test-repository-password";
         restic::init(&cfg,password).unwrap();
+        fs::create_dir(source.join("settled")).unwrap();
         let bytes=vec![0xA3;2*1024*1024];fs::write(source.join("file.bin"),&bytes).unwrap();
         let snap=restic::backup(&source,&t.path().join("source-state"),&cfg,password,"mount-test").unwrap().unwrap();
         // Do not let TempDir delete the registered tree when attach or detach
@@ -708,6 +757,7 @@ mod tests{
         let explorer=cloud::explorer_registered(&root).unwrap();
         eprintln!("Restic mounted: Cloud Filter owned, Explorer registered={explorer}");
         if std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()==Ok("1"){assert!(explorer);}
+        assert!(cloud::is_placeholder(&root.join("settled")));
         let p=root.join("file.bin");
         assert!(cloud::restic_placeholder(&p).unwrap().is_some());
         assert_eq!(cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
@@ -754,6 +804,7 @@ mod tests{
         eprintln!("Detach repository workspace");
         mounted.detach().unwrap();
         assert!(mounted.head().unwrap().is_none());
+        assert!(root.join("settled").is_dir()&&!cloud::is_placeholder(&root.join("settled")));
         let binding:Option<String>=mounted.db.db.query_row("SELECT value FROM meta WHERE key='restic_binding'",[],|r|r.get(0)).optional().unwrap();
         assert!(binding.is_none());
         assert_eq!(fs::read(&p).unwrap(),bytes);

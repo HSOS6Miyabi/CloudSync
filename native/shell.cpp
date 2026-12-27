@@ -127,14 +127,17 @@ constexpr UINT32 feedback_flags(UINT32 prior,int state){
     switch(state){
         case 0:return progress_flags(prior,false); // no ownership proof for older diagnostics
         case 1:return progress_flags(prior|STS_EXCLUDED,false);
-        case 2:return prior|STS_HASERROR;
-        case 3:case 4:return prior|STS_HASWARNING;
+        case 2:return progress_flags(prior|STS_HASERROR,false);
+        case 3:case 4:return progress_flags(prior|STS_HASWARNING,false);
         case 5:return prior&~static_cast<UINT32>(STS_EXCLUDED); // verified reinclusion only
         default:return prior;
     }
 }
 static_assert(progress_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED,true)
               ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
+static_assert(feedback_flags(STS_TRANSFERRING,2)==STS_HASERROR);
+static_assert(feedback_flags(STS_TRANSFERRING,3)==STS_HASWARNING);
+static_assert(feedback_flags(STS_TRANSFERRING,4)==STS_HASWARNING);
 static_assert(feedback_flags(STS_TRANSFERRING|STS_HASERROR,1)==(STS_EXCLUDED|STS_HASERROR));
 static_assert(progress_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING,false)
               ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
@@ -629,7 +632,7 @@ extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
         auto store=volatile_properties(path,&item);
         const UINT32 before=existing_sync_flags(store.get());
         const UINT32 after=feedback_flags(before,state);
-        if(state==1){
+        if(state>=1&&state<=4){
             PropertyValue cleared;
             UINT64 zero[]{0,0};
             check_hresult(InitPropVariantFromUInt64Vector(zero,2,&cleared.value));

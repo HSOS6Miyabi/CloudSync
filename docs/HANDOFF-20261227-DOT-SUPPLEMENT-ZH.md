@@ -136,3 +136,9 @@
 - 单独签名的 Worker 启用时，程序只把独立验证的 EXE 复制到 AppContainer 私有目录。旧默认 `/MD` 允许打包目录中的应用本地 VC 运行库依赖，但私有副本没有相同 DLL。独立 Worker 目标现显式使用 MSVC `/MT`（Debug `/MTd`）；可选的签名 Worker 导入回执必须仅包含经过独立校验的系统加载目标。普通安装器、原通用导入分类器、签名及 owner 授权流程保持原契约。
 - 独立实际验证源 `0d4a5fb48abdfe4032865530e2feb84226bfbe0c`。WVM MSVC x64 14.52.37025、Windows SDK 10.0.26100.0、CMake Ninja Multi-Config 正常 Release 独立 Worker：配置自然0（7.30s）、构建自然0（20.53s，实际 `/MT`）、dumpbin 自然0（4.24s），均 stderr0。未签名 x64 EXE SHA256 `DFDEA425E45F2FCA3152E538EEA4111AED1A6D069B038DB104F8787197B48D28` /280,064B，实际直接 PE 导入清单为31个 Windows API-set/system 模块，Delay Import Directory 0，未观察到 VC 应用本地运行库导入。结果 `D:\Users\azusa\CloudSync-resume-20261226\d-worker-static-crt-native-r1-abcec9057e314fb083d470efd93fb21c\native-result.json` SHA256 `C9EE2366B04A92F0C3F85A01ED2E4AD5F17241383C73875C6498F1E9447DCC3F`；实际合成回执门测试自然0/stderr0，终端 SHA256 `214D136504005BBB35F8D71EE61E81CB8C55CFCC757EC991609F5E8FAE17C9B2`。
 - 本轮仅验证独立未签名 x64 Worker 构建、直接/延迟导入观测和合成回执门；没有签名、安装、运行 Worker 或发行新版安装包。真实发行完整系统传递依赖回执、ARM64 构建、生产 owner 及跨物理设备验收仍待完成。
+### 公共 Explorer 状态处理（2026-12-28）
+
+- 托管同步、WPS 和 Restic 共用目录完成标记。各后端先核对自己的基线或仓库快照，公共层再通过打开的目录句柄校验卷号、文件 ID、标记及排除状态。旧版 WPS 目录可直接沿用。目录无须下载子文件，也不会启用按需列目录。
+- 错误、冲突、排除和本地表示待处理都会结束对应的传输进度。保留已有独立诊断标记。已纳入的目录可显示子项传输进度，排除项本身不同时显示传输箭头。
+- 托管文件按需下载时，Windows 会隐藏已同步目录的瞬时字节进度。读取回调仅临时调整本应用已同步的目录，在同一打开句柄上核验标记和最后写入时间后恢复。目录被修改时交由同步过程重新确认。
+- Direct（本地、S3、WebDAV、SFTP、FTP、FTPS）使用普通文件且无 Cloud Files 注册，不转换目录。所有后端共享桌面端中断、冲突和错误时清理过期连接成功提示的逻辑。
