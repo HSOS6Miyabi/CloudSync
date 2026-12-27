@@ -13,10 +13,18 @@ param(
  [Parameter(ParameterSetName='Machine')][ValidateSet('english','chinesesimplified')][string]$Language='english',
  [Parameter(ParameterSetName='Machine')][string]$UpgradeFrom,
  [Parameter(ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$UpgradeFromSHA256,
- [Parameter(ParameterSetName='Machine')][switch]$CloudFilesLifecycle
+ [Parameter(ParameterSetName='Machine')][switch]$CloudFilesLifecycle,
+ [Parameter(ParameterSetName='Machine')][switch]$N1DualQuery,
+ [Parameter(ParameterSetName='Machine')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$N1AgentSHA256,
+ [Parameter(ParameterSetName='Machine')][string]$N1Observer,
+ [Parameter(ParameterSetName='Machine')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$N1ObserverSHA256,
+ [Parameter(ParameterSetName='Machine')][string]$N1Controller,
+ [Parameter(ParameterSetName='Machine')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$N1ControllerSHA256
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+if($N1DualQuery -and (!$RunDisposableMachine -or $CloudFilesLifecycle -or $UpgradeFrom -or $UpgradeFromSHA256 -or !$N1AgentSHA256 -or !$N1Observer -or !$N1ObserverSHA256 -or !$N1Controller -or !$N1ControllerSHA256 -or $env:GITHUB_ACTIONS-cne'true' -or $env:RUNNER_ENVIRONMENT-cne'github-hosted')){throw 'N1 fresh normal hosted scope only'}
+if(!$N1DualQuery -and ($N1AgentSHA256 -or $N1Observer -or $N1ObserverSHA256 -or $N1Controller -or $N1ControllerSHA256)){throw 'Unexpected N1 arguments'}
 function Get-UpgradeVersions([string]$OldName,[string]$NewName,[string]$Architecture){
  $pattern='^CloudSync-Setup-([0-9]+\.[0-9]+\.[0-9]+)-(x64|arm64)\.exe$'
  if($OldName -cnotmatch $pattern -or $Matches[2] -cne $Architecture){throw 'Wrong baseline installer name or architecture'}
@@ -538,6 +546,19 @@ try{
  $stdout=& (Join-Path $install 'cloudsync.exe') machine-uninstall-census
  Assert-Census ($stdout -join [Environment]::NewLine) $LASTEXITCODE
  Assert-SnapshotEqual $installed (Snapshot) 'read-only census'
+ if($N1DualQuery){
+  if(!$installed.files['cloudsync.exe'] -or $installed.files['cloudsync.exe'].sha256-ine$N1AgentSHA256){throw 'Actual installed CLI differs from same-run ordinary shipping agent'}
+  & "$PSScriptRoot/windows-n1-installed-dual-query.ps1" -RunDisposableHosted -ExpectedComputerName $ExpectedComputerName -AgentSHA256 $N1AgentSHA256 -Observer $N1Observer -ObserverSHA256 $N1ObserverSHA256 -ServerController $N1Controller -ControllerSHA256 $N1ControllerSHA256 -EvidenceDirectory (Join-Path $EvidenceDirectory 'n1')
+  $stdout=& (Join-Path $install 'cloudsync.exe') machine-uninstall-census
+  Assert-Census ($stdout -join [Environment]::NewLine) $LASTEXITCODE
+  Assert-SnapshotEqual $installed (Snapshot) 'N1 fixture did not mutate fixed installed state'
+  $log=Join-Path $EvidenceDirectory 'uninstall.log';$code=Invoke-OwnedSetup (Join-Path $install 'unins000.exe') ($setupArgs+@("/LOG=$log")) 'uninstall'
+  if($code-ne0){throw 'N1 ordinary uninstall did not naturally succeed'}
+  $after=Snapshot;Save-Evidence 'machine-after.json' $after
+  Assert-SnapshotEqual $before $after 'N1 normal uninstall post-state'
+  Write-Output 'N1_CURRENT_NORMAL_INSTALLED_DUAL_QUERY_AND_UNINSTALL_PASS'
+  return
+ }
  # Exercise the normal existing-generation maintenance entry. It must refuse
  # a held real admission lock and not terminate processes or change machine
  # state; a later same-artifact reinstallation is not a distinct-generation

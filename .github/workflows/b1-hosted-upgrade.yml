@@ -1,166 +1,126 @@
-name: B1 hosted bilingual machine upgrade
-
+name: Actual installed writable Native first registration and dual-query recovery
 on:
   workflow_dispatch:
     inputs:
-      architecture:
-        type: choice
-        options: [x64, arm64]
-        default: x64
+      source_sha:
+        type: string
         required: true
-      confirm_disposable_install:
+        description: Exact reviewed fixture commit
+      confirm_disposable:
         type: boolean
-        description: Install and remove unsigned trial packages on disposable GitHub Windows runners
-        default: false
         required: true
-
+        default: false
 permissions:
   contents: read
-
+  actions: read
 jobs:
-  package:
-    if: inputs.confirm_disposable_install
-    runs-on: ${{ inputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        role: [baseline, candidate]
-    env:
-      ARCH: ${{ inputs.architecture }}
-      TARGET: ${{ inputs.architecture == 'arm64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.role == 'baseline' && '764304e97f65ed60e2390bfc3ee9c19542c2f9c7' || github.sha }}
-          persist-credentials: false
-      - name: Assign the historical checkout a trial version before compiling
-        if: matrix.role == 'baseline'
-        shell: pwsh
-        run: |
-          # Both original source revisions declare 0.1.0. Change only the baseline
-          # workspace package and lock record on its ephemeral build machine.
-          foreach ($file in 'Cargo.toml','Cargo.lock') {
-            $source = Get-Content -LiteralPath $file -Raw
-            $pattern = [regex]'(?m)^name = "cloudsync"\r?\nversion = "0\.1\.0"(?=\r?$)'
-            if ($pattern.Matches($source).Count -ne 1) { throw 'Unexpected pinned baseline package' }
-            $source = $pattern.Replace($source, "name = ""cloudsync""`nversion = ""0.0.99""")
-            Set-Content -LiteralPath $file -Value $source -Encoding utf8NoBOM -NoNewline
-          }
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-      - run: cmake -S windows -B windows/build -A ${{ inputs.architecture == 'arm64' && 'ARM64' || 'x64' }}
-      - run: cmake --build windows/build --config Release --parallel
-      - run: cargo build --locked --release --target ${{ env.TARGET }} --features cloudsync/webdav-http3
-        env:
-          RUSTFLAGS: --cfg reqwest_unstable
-      - name: Build exact architecture WPS captcha helper
-        run: cargo build --locked --release --target ${{ env.TARGET }} -p wps365-sdk --bin nwafu-captcha
-        env:
-          RUSTFLAGS: --cfg reqwest_unstable
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Restore exact WPS helper lockfile dependencies in isolated build input
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          . ./windows/installer/normal-machine-package-stage-guard.ps1
-          $helper = (Resolve-Path -LiteralPath tools/wps-email-login).Path
-          $modules = (Assert-NormalPackageOrdinary (Join-Path $helper 'node_modules') $true).FullName
-          $restore = (New-NormalPackageDirectory (Join-Path $env:RUNNER_TEMP 'wps-runtime-locked-restore')).FullName
-          foreach ($name in 'package.json','package-lock.json') {
-            Copy-NormalPackageFile (Join-Path $helper $name) (Join-Path $restore $name)
-          }
-          $lock = Get-Content -LiteralPath (Join-Path $helper 'package-lock.json') -Raw | ConvertFrom-Json -AsHashtable
-          $names = @($lock.packages.Keys | Where-Object { $_ })
-          if ($lock.lockfileVersion -ne 3 -or $names.Count -ne 18 -or @($names | Where-Object { $_ -cnotmatch '^node_modules/[a-z0-9][a-z0-9-]*$' }).Count -ne 0) { throw 'Unexpected approved runtime lock topology' }
-          foreach ($key in $names) {
-            if ($lock.packages[$key].resolved -cnotmatch '^https://mirrors\.tencent\.com/npm/' -or $lock.packages[$key].integrity -cnotmatch '^sha512-[A-Za-z0-9+/]+={0,2}$') { throw 'Unpinned runtime package' }
-          }
-          Push-Location $restore
-          try {
-            npm ci --omit=dev --no-audit --no-fund
-            if ($LASTEXITCODE -ne 0) { throw 'Locked WPS runtime restore failed' }
-          } finally { Pop-Location }
-          foreach ($key in $names) {
-            $leaf = $key.Substring('node_modules/'.Length)
-            $source = Join-Path $restore $key
-            if ($leaf -ceq 'playwright-core') { continue }
-            Copy-NormalPackageTree $source (Join-Path $modules $leaf)
-          }
-      - name: Build normal offline installer and record the staged agent
-        shell: pwsh
-        run: |
-          ./windows/installer/build.ps1 -Architecture $env:ARCH -AgentPath "target/$env:TARGET/release/cloudsync.exe"
-          $agent = Get-FileHash -LiteralPath windows/build/installer-stage/cloudsync.exe
-          $revision = git rev-parse HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'Source revision missing' }
-          @{agent=$agent.Hash;source=$revision} | ConvertTo-Json | Set-Content dist/installer/build.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: b1-${{ matrix.role }}
-          retention-days: 1
-          if-no-files-found: error
-          path: |
-            dist/installer/CloudSync-Setup-*.exe
-            dist/installer/CloudSync-Setup-*.exe.sha256
-            dist/installer/build.json
-
-  upgrade:
-    needs: package
-    runs-on: ${{ inputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        language: [english, chinesesimplified]
+  installed-native-dual-query:
+    if: ${{ github.repository == 'HSOS6Miyabi/CloudSync' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/review/n1-current-installed-1b-r1' && github.run_attempt == '1' && inputs.confirm_disposable }}
+    runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: b1-*
-          path: dist/pair
-      - name: Check admission and version rejection fixtures
-        shell: pwsh
-        run: ./tests/windows-machine-installer-smoke.ps1 -SelfTest
-      - name: Install baseline, upgrade, reinstall, check lock refusals and uninstall
+          fetch-depth: 4
+      - name: Qualify exact normal main source plus isolated N1 test fixture
         shell: pwsh
         env:
-          LANGUAGE_NAME: ${{ matrix.language }}
+          EXPECTED_SOURCE: ${{ inputs.source_sha }}
         run: |
-          function Read-Package([string]$role,[string]$revision) {
-            $dir = "dist/pair/b1-$role"
-            $files = @(Get-ChildItem -LiteralPath $dir -File)
-            $setup = @($files | Where-Object Extension -eq '.exe')
-            if ($files.Count -ne 3 -or $setup.Count -ne 1) { throw 'Expected one installer, digest and receipt' }
-            $exe = $setup[0]
-            $digest = (Get-Content -LiteralPath ($exe.FullName + '.sha256') -Raw).TrimEnd([char]13,[char]10)
-            if ($digest -cnotmatch '^([a-f0-9]{64})  ([^\r\n]+)$' -or $Matches[2] -cne $exe.Name) { throw 'Malformed installer digest' }
-            $sha = $Matches[1]
-            if ((Get-FileHash -LiteralPath $exe.FullName).Hash -ine $sha) { throw 'Installer digest mismatch' }
-            $proof = Get-Content -LiteralPath "$dir/build.json" -Raw | ConvertFrom-Json
-            if ($proof.source -cne $revision -or $proof.agent -notmatch '^[a-f0-9]{64}$') { throw 'Unexpected build receipt' }
-            return @{path=$exe.FullName;sha=$sha;agent=$proof.agent;source=$proof.source}
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT-cne'github-hosted' -or $env:RUNNER_ARCH-cne'X64' -or $env:EXPECTED_SOURCE-cnotmatch'^[0-9a-f]{40}$' -or $env:EXPECTED_SOURCE-cne$env:GITHUB_SHA -or (git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA -or (git rev-parse HEAD^).Trim()-cne'861386972069a94569ab111434bf825dfe43ba8e' -or (git rev-parse HEAD~3).Trim()-cne'1b713169a3cea56477a308db0ba5cd78c6d210ca'){throw 'Exact current normal artifact product source only'}
+          $expected=@('.github/workflows/b1-hosted-upgrade.yml','tests/windows-machine-installer-smoke.ps1','tests/windows-n1-dual-query-observer.cpp','tests/windows-n1-installed-dual-query.ps1','tests/windows-n1-owned-console.cpp')
+          $delta=@(git diff --name-only HEAD~3 HEAD)
+          if($delta.Count-ne5 -or @($delta|Where-Object{$_-cnotin$expected}).Count -or @(git status --porcelain --untracked-files=all).Count){throw 'Unexpected source changes'}
+      - name: Reuse exact current normal x64 setup and same-run shipping CLI artifacts
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $repo='HSOS6Miyabi/CloudSync'
+          $run=gh api "repos/$repo/actions/runs/52134177910"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0-or$run.id-ne52134177910-or$run.head_sha-cne'1b713169a3cea56477a308db0ba5cd78c6d210ca'-or$run.head_branch-cne'main'-or$run.event-cne'push'-or$run.run_attempt-ne1-or$run.path-cne'.github/workflows/ci.yml'){throw 'Current normal source provenance differs'}
+          $job=gh api "repos/$repo/actions/jobs/161209392938"|ConvertFrom-Json -AsHashtable
+          if($LASTEXITCODE-ne0-or$job.id-ne161209392938-or$job.run_id-ne$run.id-or$job.head_sha-cne$run.head_sha-or$job.name-cne'desktop (windows-latest, x64, x64, x86_64-pc-windows-msvc)'-or$job.conclusion-cne'success'-or$job.status-cne'completed'){throw 'Actual normal desktop build success missing'}
+          foreach($step in 'Build shipping agent with WebDAV H3','Require shipping transport capabilities','Build offline Windows installer'){
+            if(@($job.steps|Where-Object{$_.name-ceq$step-and$_.conclusion-ceq'success'}).Count-ne1){throw 'Required normal build step missing'}
           }
-          $old = Read-Package baseline '764304e97f65ed60e2390bfc3ee9c19542c2f9c7'
-          $new = Read-Package candidate $env:GITHUB_SHA
-          if ($old.agent -ieq $new.agent -or $old.source -eq $new.source) { throw 'Two distinct builds required' }
-          $evidence = Join-Path $env:RUNNER_TEMP 'b1-upgrade'
-          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $new.path -SetupSHA256 $new.sha -UpgradeFrom $old.path -UpgradeFromSHA256 $old.sha -Language $env:LANGUAGE_NAME -EvidenceDirectory $evidence
-          foreach ($stage in 'baseline','installed','reinstalled') {
-            $snapshot = Get-Content -LiteralPath "$evidence/machine-$stage.json" -Raw | ConvertFrom-Json
-            $build = if ($stage -eq 'baseline') { $old } else { $new }
-            if ($snapshot.files.'cloudsync.exe'.sha256 -ine $build.agent) { throw "Installed agent mismatch at $stage" }
-            Write-Output "B1 $stage source=$($build.source) setup=$($build.sha) agent=$($build.agent) version=$($snapshot.displayVersion) language=$($snapshot.setupLanguage)"
+          $root=Join-Path $env:RUNNER_TEMP 'n1-exact-current-artifacts'
+          if(Test-Path -LiteralPath $root){throw 'Fresh artifact scope required'};[void](New-Item -ItemType Directory -Path $root)
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          function Retrieve([long]$Id,[string]$Name,[long]$Size,[string]$Digest,[string[]]$Members){
+            $a=gh api "repos/$repo/actions/artifacts/$Id"|ConvertFrom-Json -AsHashtable
+            if($LASTEXITCODE-ne0-or$a.id-ne$Id-or$a.name-cne$Name-or$a.expired-or$a.size_in_bytes-ne$Size-or$a.digest-cne('sha256:'+$Digest.ToLowerInvariant())-or$a.workflow_run.id-ne$run.id-or$a.workflow_run.head_sha-cne$run.head_sha){throw 'Exact normal artifact metadata differs'}
+            $dir=Join-Path $root $Name;[void](New-Item -ItemType Directory -Path $dir)
+            $archive=Join-Path $dir 'exact.zip';gh api "repos/$repo/actions/artifacts/$Id/zip" > $archive
+            if($LASTEXITCODE-ne0-or(Get-Item -LiteralPath $archive).Length-ne$Size-or(Get-FileHash -LiteralPath $archive).Hash-ine$Digest){throw 'Raw archive bytes differ'}
+            $zip=[IO.Compression.ZipFile]::OpenRead($archive)
+            try{
+              $entries=@($zip.Entries)
+              if($entries.Count-ne$Members.Count-or@($entries|Where-Object{$_.FullName-cnotin$Members-or$_.Name-cne$_.FullName-or$_.Length-le0-or$_.Length-gt400MB}).Count-or@($entries.FullName|Select-Object -Unique).Count-ne$Members.Count){throw 'Exact archive membership differs'}
+              foreach($entry in $entries){[IO.Compression.ZipFileExtensions]::ExtractToFile($entry,(Join-Path $dir $entry.Name),$false)}
+            }finally{$zip.Dispose()}
+            return $dir
           }
+          $setupDir=Retrieve 17986343897 'cloudsync-installer-x64' 250135782 '711935238EA1FB7BDD4A4E8430A840760182907A9BDAE3C8E79462C3E0AEF1A8' @('CloudSync-Setup-0.1.0-x64.exe','CloudSync-Setup-0.1.0-x64.exe.sha256')
+          $agentDir=Retrieve 17986498934 'cloudsync-core-windows-latest' 17289999 '32B881F38184CD4752E2313DE0C9B52B9C68AFE884F0C3450F6B72612DAEE125' @('cloudsync.exe')
+          $setup=Get-Item -LiteralPath (Join-Path $setupDir 'CloudSync-Setup-0.1.0-x64.exe')
+          $side=(Get-Content -LiteralPath ($setup.FullName+'.sha256') -Raw).TrimEnd([char]13,[char]10)
+          if($side-cnotmatch'^([a-f0-9]{64})  ([^\r\n]+)$'-or$Matches[2]-cne$setup.Name){throw 'Exact setup digest sidecar differs'}
+          $setupSha=$Matches[1].ToUpperInvariant()
+          if((Get-FileHash -LiteralPath $setup.FullName).Hash-cne$setupSha-or(Get-AuthenticodeSignature -LiteralPath $setup.FullName).Status-ne'NotSigned'){throw 'Normal unsigned exact setup differs'}
+          $agent=Get-Item -LiteralPath (Join-Path $agentDir 'cloudsync.exe')
+          @{product=$run.head_sha;buildRun=$run.id;desktopJob=$job.id;setupArtifact=17986343897;agentArtifact=17986498934;setupSha=$setupSha;setupBytes=$setup.Length;agentSha=(Get-FileHash -LiteralPath $agent.FullName).Hash;agentBytes=$agent.Length}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $root 'actual-normal-source-receipt.json')
+      - name: Compile only independent native read-only observer and owned server controller
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'n1-native-observers'
+          if(Test-Path -LiteralPath $out){throw 'Fresh observer output required'};[void](New-Item -ItemType Directory -Path $out)
+          $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+          if($LASTEXITCODE-ne0-or!$vs){throw 'Expected native toolchain unavailable'}
+          $vc=Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat';if(!(Test-Path -LiteralPath $vc -PathType Leaf)){throw 'Native x64 tool setup missing'}
+          $root=(Get-Location).Path
+          $script=Join-Path $out 'compile.cmd'
+          $cmd=@('@echo off',('call "'+$vc+'"'),'if errorlevel 1 exit /b 91','where cl.exe','if errorlevel 1 exit /b 92',
+            ('cl.exe /nologo /std:c++20 /EHsc /utf-8 /MT /I"%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" /Fo"'+$out+'\observer.obj" /Fe:"'+$out+'\observer.exe" "'+$root+'\tests\windows-n1-dual-query-observer.cpp" cldapi.lib windowsapp.lib advapi32.lib shell32.lib ole32.lib uuid.lib'),
+            'if errorlevel 1 exit /b 93',
+            ('cl.exe /nologo /std:c++20 /EHsc /utf-8 /MT /Fo"'+$out+'\console.obj" /Fe:"'+$out+'\console.exe" "'+$root+'\tests\windows-n1-owned-console.cpp" shell32.lib ole32.lib advapi32.lib user32.lib'),
+            'exit /b %errorlevel%')
+          [IO.File]::WriteAllLines($script,$cmd,[Text.Encoding]::ASCII)
+          & $script > (Join-Path $out 'compile.stdout') 2> (Join-Path $out 'compile.stderr')
+          if($LASTEXITCODE-ne0){throw 'Standalone observation helpers failed to compile/link'}
+          if((git rev-parse HEAD).Trim()-cne$env:GITHUB_SHA-or@(git status --porcelain --untracked-files=all).Count){throw 'Source changed'}
+          $pins=@{}
+          foreach($name in 'observer.exe','console.exe'){
+            $f=Get-Item -LiteralPath (Join-Path $out $name);$s=[IO.File]::OpenRead($f.FullName)
+            try{$r=[IO.BinaryReader]::new($s);if($r.ReadUInt16()-ne0x5A4D){throw 'Expected PE image'};$s.Position=0x3c;$offset=$r.ReadUInt32();$s.Position=$offset;if($r.ReadUInt32()-ne0x4550-or$r.ReadUInt16()-ne0x8664){throw 'Native x64 image differs'}}finally{$s.Dispose()}
+            $pins[$name]=@{sha=(Get-FileHash -LiteralPath $f.FullName).Hash;bytes=$f.Length}
+          }
+          @{fixtureSource=$env:GITHUB_SHA;pins=$pins;standaloneNative=$true}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $out 'observers-receipt.json')
+      - name: Actual fresh native installation, writable sync, independent dual queries and natural detach/uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'n1-exact-current-artifacts';$out=Join-Path $env:RUNNER_TEMP 'n1-native-observers'
+          $r=Get-Content -LiteralPath (Join-Path $root 'actual-normal-source-receipt.json') -Raw|ConvertFrom-Json -AsHashtable
+          $o=Get-Content -LiteralPath (Join-Path $out 'observers-receipt.json') -Raw|ConvertFrom-Json -AsHashtable
+          if($r.product-cne'1b713169a3cea56477a308db0ba5cd78c6d210ca'-or$r.buildRun-ne52134177910-or$r.desktopJob-ne161209392938-or$r.setupArtifact-ne17986343897-or$r.agentArtifact-ne17986498934-or$o.fixtureSource-cne$env:GITHUB_SHA-or!$o.standaloneNative){throw 'Exact receipt lineage differs'}
+          $setup=Join-Path $root 'cloudsync-installer-x64/CloudSync-Setup-0.1.0-x64.exe';$agent=Join-Path $root 'cloudsync-core-windows-latest/cloudsync.exe'
+          if((Get-FileHash -LiteralPath $setup).Hash-cne$r.setupSha-or(Get-Item -LiteralPath $setup).Length-ne$r.setupBytes-or(Get-FileHash -LiteralPath $agent).Hash-cne$r.agentSha-or(Get-Item -LiteralPath $agent).Length-ne$r.agentBytes){throw 'Fresh prior artifact pins changed'}
+          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup -SetupSHA256 $r.setupSha -EvidenceDirectory (Join-Path $env:RUNNER_TEMP 'n1-current-installed-evidence') -Language chinesesimplified -N1DualQuery -N1AgentSHA256 $r.agentSha -N1Observer (Join-Path $out 'observer.exe') -N1ObserverSHA256 $o.pins['observer.exe'].sha -N1Controller (Join-Path $out 'console.exe') -N1ControllerSHA256 $o.pins['console.exe'].sha
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: upgrade-evidence-${{ inputs.architecture }}-${{ matrix.language }}
-          path: ${{ runner.temp }}/b1-upgrade/*.json
-          retention-days: 7
+          name: n1-current-installed-dual-query-evidence
+          path: |
+            ${{ runner.temp }}/n1-current-installed-evidence
+            ${{ runner.temp }}/n1-exact-current-artifacts/actual-normal-source-receipt.json
+            ${{ runner.temp }}/n1-native-observers/observers-receipt.json
+            ${{ runner.temp }}/n1-native-observers/compile.stdout
+            ${{ runner.temp }}/n1-native-observers/compile.stderr
           if-no-files-found: warn
+          retention-days: 7
