@@ -31,6 +31,8 @@ mod explorer_joint_v3_model;
 mod explorer_joint_registration_version_model;
 #[cfg(test)]
 mod explorer_processor_menu_route_model;
+#[cfg(test)]
+mod explorer_native_selection_admission_model;
 pub mod logical_object;
 pub mod streaming_object;
 pub mod large_file_chunk;

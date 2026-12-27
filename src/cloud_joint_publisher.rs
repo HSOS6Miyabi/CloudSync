@@ -860,6 +860,111 @@ mod joint_queue_workspace_tests {
     }
 
     #[test]
+    fn selected_directory_admission_bridge_gates_v2_queue_fixture() -> Result<()> {
+        use crate::{allow_roots::Selection, clientdb, model::Entry,
+            explorer_native_selection_admission_model::fixture_directory_feedback};
+        let root = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        let transit = root.path().join("parent");
+        let admitted = transit.join("selected");
+        let stable = admitted.join("stable");
+        let changed = admitted.join("changed");
+        fs::create_dir_all(&stable)?;
+        fs::create_dir_all(&changed)?;
+        let physical = |p: &Path| -> Result<(u64,u64)> {
+            ensure!(fs::symlink_metadata(p)?.is_dir(), "fixture directory missing");
+            split_hex_identity(&super::super::file_id(p)?).context("fixture physical identity")
+        };
+        let root_id = physical(root.path())?;
+        let transit_id = physical(&transit)?;
+        let admitted_id = physical(&admitted)?;
+        let index = rusqlite::Connection::open_in_memory()?;
+        index.execute_batch("CREATE TABLE client_entries(scope INTEGER,path TEXT,entry TEXT,PRIMARY KEY(scope,path));")?;
+        for (name,path) in [("parent/selected",&admitted),("parent/selected/stable",&stable),
+                            ("parent/selected/changed",&changed)] {
+            let entry=Entry{object_id:format!("fixture:{name}"),revision:7,
+                file_key:super::super::file_id(path)?,..Entry::directory()};
+            index.execute("INSERT INTO client_entries VALUES(0,?1,?2)",rusqlite::params![name,serde_json::to_string(&entry.wire())?])?;
+            index.execute("INSERT INTO client_entries VALUES(2,?1,?2)",rusqlite::params![name,serde_json::to_string(&entry)?])?;
+        }
+        let selection=Selection::Only(vec!["parent/selected".into()]).checked().map_err(|e|anyhow::anyhow!("{e:?}"))?;
+        let original_parent=clientdb::entry(&index,0,"parent/selected")?;
+        let generation=std::cell::Cell::new(10u64);
+        let allowed=|name:&str|->Result<bool>{
+            let committed=clientdb::entry(&index,0,name)?;
+            let local=clientdb::entry(&index,2,name)?;
+            let parent=clientdb::entry(&index,0,"parent/selected")?;
+            let local_parent=clientdb::entry(&index,2,"parent/selected")?;
+            let typed_parent=parent.kind=="dir"&&parent==local_parent.wire()
+                &&local_parent.file_key==super::super::file_id(&admitted)?;
+            let actual=physical(&root.path().join(name))?;
+            let parents=[("parent",physical(&transit)?,transit_id,None,None),
+                ("parent/selected",physical(&admitted)?,admitted_id,typed_parent.then_some(&parent),Some(&original_parent))];
+            let ancestors=if name=="parent" {&parents[..0]}else{&parents[..]};
+            // Deliberately feed the actual missing rows for the transit parent.
+            Ok(fixture_directory_feedback(root_id,actual,name,&selection,&committed,&local,
+                generation.get(),10,ancestors))
+        };
+        set_policy(state.path(),1)?;
+        let mut publisher=JointWorkspacePublisher::open_owned_queue(root.path(),state.path())?;
+        let counters=||->Result<(i64,i64,i64)>{
+            let db=rusqlite::Connection::open_with_flags(state.path().join(EXPLORER_JOINT_QUEUE_DB),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Ok(db.query_row("SELECT count(*),coalesce(sum(attempt),0),count(ack) FROM explorer_joint_policy_item_v1",
+                [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+        };
+        // No API dispatch or durable row for TransitOnly, missing typed parent
+        // or a changed catalog generation. This is a fixture gate, not COM.
+        let publish_case=|publisher:&mut JointWorkspacePublisher,name:&str,drift:bool|->Result<bool>{
+            if !allowed(name)?{return Ok(false)}
+            let observed=std::cell::RefCell::new(Vec::new());
+            let readbacks=std::cell::Cell::new(0);
+            let committed=clientdb::entry(&index,0,name)?;
+            let source=serde_json::to_string(&committed)?;
+            let acked=publisher.publish_with_live_readback(root.path(),state.path(),"fixture-epoch",name,&source,
+                false,&JointBadgeEvidence::KnownAbsent,
+                |_,_,item_id,is_dir,icons|{
+                    assert!(allowed(name)?&&is_dir);
+                    assert_eq!(item_id,physical(&root.path().join(name))?);
+                    assert_eq!(icons.first(),Some(&(1,202)));
+                    assert!(icons.iter().all(|&(id,_)|(1..=6).contains(&id)));
+                    let fake=fake_readback(icons);
+                    observed.replace(fake.clone());
+                    Ok(fake)
+                }, |_|{
+                    let n=readbacks.get()+1;readbacks.set(n);
+                    if drift&&n==3 {generation.set(11);}
+                    ensure!(allowed(name)?,"fixture scope generation drift");
+                    Ok(observed.borrow().clone())
+                })?;
+            assert_eq!(acked,!drift);
+            assert_eq!(readbacks.get(),3);
+            Ok(acked)
+        };
+        assert!(!publish_case(&mut publisher,"parent",false)?);
+        let saved=clientdb::entry(&index,0,"parent/selected")?;
+        assert_eq!(index.execute("DELETE FROM client_entries WHERE scope=0 AND path='parent/selected'",[])?,1);
+        assert!(!publish_case(&mut publisher,"parent/selected/stable",false)?);
+        index.execute("INSERT INTO client_entries VALUES(0,'parent/selected',?1)",[serde_json::to_string(&saved)?])?;
+        let prior_local=clientdb::entry(&index,2,"parent/selected")?;
+        let foreign=Entry{object_id:"different-parent".into(),..prior_local.clone()};
+        index.execute("UPDATE client_entries SET entry=?1 WHERE scope=0 AND path='parent/selected'",[serde_json::to_string(&foreign.wire())?])?;
+        index.execute("UPDATE client_entries SET entry=?1 WHERE scope=2 AND path='parent/selected'",[serde_json::to_string(&foreign)?])?;
+        assert!(!publish_case(&mut publisher,"parent/selected/stable",false)?);
+        index.execute("UPDATE client_entries SET entry=?1 WHERE scope=0 AND path='parent/selected'",[serde_json::to_string(&saved)?])?;
+        index.execute("UPDATE client_entries SET entry=?1 WHERE scope=2 AND path='parent/selected'",[serde_json::to_string(&prior_local)?])?;
+        generation.set(11);
+        assert!(!publish_case(&mut publisher,"parent/selected/stable",false)?);
+        generation.set(10);
+        assert_eq!(counters()?,(0,0,0));
+        assert!(publish_case(&mut publisher,"parent/selected/stable",false)?);
+        assert!(!publish_case(&mut publisher,"parent/selected/changed",true)?);
+        generation.set(10);
+        assert_eq!(counters()?,(2,1,1));
+        Ok(())
+    }
+
+    #[test]
     fn policy_change_during_publication_never_acknowledges_stale_readback() -> Result<()> {
         let root = tempfile::tempdir()?;
         let state = tempfile::tempdir()?;
