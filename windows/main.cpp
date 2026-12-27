@@ -832,6 +832,55 @@ struct SetupWindowGuard{
         windows.insert(root);return ShowWindowAsync(root,SW_HIDE)!=FALSE;
     }
 };
+bool retirement_capture_enabled(){
+    auto matches=[](const wchar_t* key,std::wstring_view expected){
+        wchar_t value[32]{};
+        return GetEnvironmentVariableW(key,value,32)==expected.size()&&expected==value;
+    };
+    return !smokeDirectory.empty()&&matches(L"CS_CAPTURE_RETIREMENT",L"1")&&
+        matches(L"GITHUB_ACTIONS",L"true")&&matches(L"CS_RETIRE_RUNNER",L"github-hosted")&&
+        matches(L"RUNNER_OS",L"Windows")&&matches(L"GITHUB_EVENT_NAME",L"workflow_dispatch");
+}
+// Print only our own WinUI window. Never sample the desktop, even on failure.
+void capture_retirement(Window const& window,const wchar_t* stage){
+    HWND h=hwnd(window);
+    RECT bounds{};
+    if(!is_our_window(h)||!IsWindowVisible(h)||IsIconic(h)||!GetWindowRect(h,&bounds))
+        throw std::runtime_error("Retirement window unavailable");
+    int width=bounds.right-bounds.left,height=bounds.bottom-bounds.top;
+    if(width<200||height<150||width>8192||height>8192)
+        throw std::runtime_error("Invalid retirement window size");
+    BITMAPINFO info{};
+    auto& format=info.bmiHeader;
+    format.biSize=sizeof(format);format.biWidth=width;format.biHeight=-height;
+    format.biPlanes=1;format.biBitCount=32;format.biCompression=BI_RGB;
+    format.biSizeImage=static_cast<DWORD>(width*height*4);
+    std::vector<uint8_t> pixels(format.biSizeImage);
+    DwmFlush();
+    void* data=nullptr;
+    HDC dc=CreateCompatibleDC(nullptr);
+    HBITMAP bitmap=dc?CreateDIBSection(dc,&info,DIB_RGB_COLORS,&data,nullptr,0):nullptr;
+    HGDIOBJ previous=bitmap?SelectObject(dc,bitmap):nullptr;
+    bool selected=previous&&previous!=HGDI_ERROR;
+    bool ok=selected&&data&&PrintWindow(h,dc,PW_RENDERFULLCONTENT)&&GdiFlush();
+    if(ok)CopyMemory(pixels.data(),data,pixels.size());
+    if(selected)SelectObject(dc,previous);
+    if(bitmap)DeleteObject(bitmap);
+    if(dc)DeleteDC(dc);
+    if(!ok)throw std::runtime_error("Retirement window capture failed");
+    std::set<uint32_t> colors;
+    for(size_t i=0;i<pixels.size()&&colors.size()<16;i+=4*13)
+        colors.insert((uint32_t(pixels[i])<<16)|(uint32_t(pixels[i+1])<<8)|pixels[i+2]);
+    if(colors.size()<16)throw std::runtime_error("Blank retirement window");
+    BITMAPFILEHEADER header{};header.bfType=0x4d42;
+    header.bfOffBits=sizeof(header)+sizeof(format);header.bfSize=header.bfOffBits+format.biSizeImage;
+    std::ofstream out(smokeDirectory.parent_path()/(std::wstring(stage)+L".bmp"),std::ios::binary);
+    out.write(reinterpret_cast<char const*>(&header),sizeof(header));
+    out.write(reinterpret_cast<char const*>(&format),sizeof(format));
+    out.write(reinterpret_cast<char const*>(pixels.data()),format.biSizeImage);
+    out.close();
+    if(!out)throw std::runtime_error("Cannot save retirement evidence");
+}
 void capture_visual(Window const& w,fs::path const& directory,std::wstring const& name,bool popup=false,SetupWindowGuard* setup=nullptr){
     auto h=hwnd(w);
     if(!IsWindowVisible(h)||IsIconic(h))throw std::runtime_error("Screenshot window is not visible");
@@ -9386,6 +9435,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         }
                         return nullptr;
                     };
+                    const bool captureRemoval=retirement_capture_enabled();
                     for(int attempt=0;attempt<2;++attempt){
                         require_busy_witness();
                         trace(attempt?"smoke: confirm workspace removal":"smoke: cancel workspace removal");
@@ -9398,6 +9448,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         }
                         if(!action||!action.IsEnabled()||action.Visibility()!=Visibility::Visible)
                             throw std::runtime_error("Workspace removal dialog button absent");
+                        if(captureRemoval){
+                            co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
+                            require_busy_witness();
+                            if(!smokeRetireDialog||!action.IsEnabled())throw std::runtime_error("Removal dialog changed");
+                            capture_retirement(settings,attempt?L"03-before-confirm":L"01-before-cancel");
+                        }
                         invoke(action);
                         for(int i=0;i<300&&(smokeRetireDialog||workspaceRetireProbeBusy||workspaceRetireBusy);++i){
                             co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
@@ -9410,6 +9466,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                            profile_retired_marker(profileId)!=retired||query_workspace_retirement(profileId)!=
                               (retired?WorkspaceRetireStatus::retired:WorkspaceRetireStatus::active))
                             throw std::runtime_error("Workspace removal state or file preservation failed");
+                        if(captureRemoval){
+                            co_await winrt::resume_after(std::chrono::milliseconds(450));co_await ui;
+                            require_busy_witness();
+                            capture_retirement(settings,!attempt?L"02-after-cancel":testBusy?L"04-busy-blocked":L"04-idle-retired");
+                        }
                     }
                     // Stay inside the synthetic registry. Never open a second desktop.
                     std::wstring replacement;

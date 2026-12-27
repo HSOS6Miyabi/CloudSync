@@ -5,6 +5,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      capture_retirement_ui:
+        description: 'Capture isolated removal dialogs and outcomes on hosted Windows'
+        type: boolean
+        default: false
       observe_explorer_status:
         description: 'Capture the real Status cell before and after pin and release on Windows 11'
         type: boolean
@@ -801,12 +805,17 @@ jobs:
         run: pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyRenameOnly
       - name: Verify isolated busy, idle, reuse and cleanup flows in both desktop languages
         shell: pwsh
+        env:
+          CS_RETIRE_RUNNER: ${{ runner.environment }}
+          CS_RETIRE_OPT_IN: ${{ github.event_name == 'workflow_dispatch' && inputs.capture_retirement_ui && 'true' || 'false' }}
         run: |
           # Each test owns a fresh profile. Keep the process census serial.
           foreach ($language in 'zh-CN', 'en-US') {
             foreach ($mode in 'busy', 'idle', 'reuse', 'cleanup') {
               Write-Host "Desktop retirement $language $mode"
-              pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected $mode -Language $language
+              $captureArgs=@()
+              if ($env:CS_RETIRE_OPT_IN -ceq 'true' -and $mode -in 'busy','idle') { $captureArgs+= '-CaptureRemoval' }
+              pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected $mode -Language $language @captureArgs
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }

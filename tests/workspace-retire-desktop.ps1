@@ -5,10 +5,16 @@
 param(
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][ValidateSet('busy','idle','reuse','cleanup')][string]$Expected,
-    [ValidateSet('en-US','zh-CN')][string]$Language='zh-CN'
+    [ValidateSet('en-US','zh-CN')][string]$Language='zh-CN',
+    [switch]$CaptureRemoval
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+if ($CaptureRemoval -and ($Expected -notin 'busy','idle' -or $env:GITHUB_ACTIONS -cne 'true' -or
+    $env:RUNNER_OS -cne 'Windows' -or $env:CS_RETIRE_RUNNER -cne 'github-hosted' -or
+    $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:CS_RETIRE_OPT_IN -cne 'true')) {
+    throw 'Removal screenshots require explicit hosted Windows workflow dispatch'
+}
 $exe=Get-Item -LiteralPath $Executable
 if (!$IsWindows -or $exe.Name -ine 'CloudSyncDesktop.exe' -or $exe.PSIsContainer -or
     ($exe.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Expected an ordinary Windows desktop' }
@@ -46,6 +52,10 @@ $start.Environment['CLOUDSYNC_UI_TEST_TRACE']=$trace
 $start.Environment['CLOUDSYNC_UI_LANGUAGE']=$Language
 $start.Environment['CLOUDSYNC_USN_ACCESS']='off'
 $start.Environment['CS_EXPECT_RETIRE_CENSUS']=$Expected.ToLowerInvariant()
+if ($CaptureRemoval) {
+    $start.Environment['CS_CAPTURE_RETIREMENT']='1'
+    $start.Environment['CS_RETIRE_RUNNER']=$env:CS_RETIRE_RUNNER
+}
 $process=[Diagnostics.Process]::Start($start)
 try {
     $birth=$process.StartTime.ToUniversalTime().ToString('o')
@@ -95,5 +105,24 @@ try {
     if (!(Select-String -LiteralPath $trace -SimpleMatch $marker)) { throw 'Missing removal outcome' }
     $nameMarker=if ($Expected -eq 'busy') {'smoke: busy workspace name retained'} else {'smoke: name reused with separate identity'}
     if (!(Select-String -LiteralPath $trace -SimpleMatch $nameMarker)) { throw 'Missing workspace name outcome' }
+    if ($CaptureRemoval) {
+        Add-Type -AssemblyName System.Drawing
+        $directory=Join-Path $PSScriptRoot '../dist/ui-screenshots'
+        $null=[IO.Directory]::CreateDirectory($directory)
+        $final=if ($Expected -eq 'busy') {'04-busy-blocked'} else {'04-idle-retired'}
+        foreach ($stage in '01-before-cancel','02-after-cancel','03-before-confirm',$final) {
+            $file=Get-Item -LiteralPath (Join-Path $scope "$stage.bmp")
+            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Redirected capture' }
+            $bitmap=[Drawing.Bitmap]::new($file.FullName)
+            try {
+                $png=Join-Path $directory "retire-$Language-$Expected-$stage.png"
+                $bitmap.Save($png,[Drawing.Imaging.ImageFormat]::Png)
+                $digest=(Get-FileHash -LiteralPath $png).Hash
+                if ($stage -like '*-before-*') { $before=$digest }
+                elseif ($before -ceq $digest) { throw "Unchanged removal screenshot at $stage" }
+                Write-Output "UI_CAPTURE $Language $Expected $stage pid=$($process.Id) $($bitmap.Width)x$($bitmap.Height) sha256=$digest"
+            } finally { $bitmap.Dispose() }
+        }
+    }
     Write-Output "PASS $Language $marker / $nameMarker"
 } finally { $process.Dispose() }
