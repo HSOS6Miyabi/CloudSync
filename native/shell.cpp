@@ -638,7 +638,30 @@ extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity
                 if(observe_admission)std::fprintf(stderr,"HOSTED_REGISTRATION_ADMISSION register_hresult=0x00000000\n");
 #endif
                 operation="verify registry";
-                if(registry_root(id,root))return S_OK;
+                if(registry_root(id,root)){
+#ifdef CLOUDSYNC_OWNED_HOSTED_REGISTRATION_WITNESS
+                    // Observe immediately, before leaving this registration apartment.
+                    // Neither WinRT outcome is authority or changes the original S_OK.
+                    if(observe_admission&&hosted_admission_matches(root)){
+                        const char* by_id="other";
+                        const char* by_folder="other";
+                        try{
+                            auto current=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+                            by_id=current?"present":"empty";
+                        }catch(hresult_error const& e){
+                            if(e.code().value==HRESULT_FROM_WIN32(ERROR_NOT_FOUND))by_id="not_found";
+                        }catch(...){}
+                        try{
+                            auto current=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
+                            by_folder=current?"present":"empty";
+                        }catch(hresult_error const& e){
+                            if(e.code().value==HRESULT_FROM_WIN32(ERROR_NOT_FOUND))by_folder="not_found";
+                        }catch(...){}
+                        std::fprintf(stderr,"HOSTED_REGISTRATION_ADMISSION immediate_by_id=%s immediate_by_folder=%s\n",by_id,by_folder);
+                    }
+#endif
+                    return S_OK;
+                }
                 throw_hresult(E_FAIL);
             }catch(hresult_error const& e){
 #ifdef CLOUDSYNC_OWNED_HOSTED_REGISTRATION_WITNESS
