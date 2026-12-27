@@ -186,6 +186,40 @@ fn conflict_copy_sibling(path: &str, remote_digest: &str) -> Result<String> {
     Ok(candidate)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PullOutcome {
+    Applied,
+    ConcurrentLocalDrift,
+    ConcurrentRemoteDrift,
+}
+
+fn is_concurrent_remote_read_drift(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(oe) = cause.downcast_ref::<opendal::Error>() {
+            if matches!(
+                oe.kind(),
+                opendal::ErrorKind::ConditionNotMatch | opendal::ErrorKind::NotFound
+            ) {
+                return true;
+            }
+        }
+        let msg = cause.to_string();
+        if msg.contains("remote content changed during download")
+            || msg.contains("remote strong ETag changed during download")
+            || msg.contains("remote file disappeared after download")
+            || msg.contains("remote file size changed after download")
+            || msg.contains("storage changed during complete read")
+            || msg.contains("storage file length changed")
+            || msg.contains("storage file missing")
+            || msg.contains("SFTP object changed during verified read")
+            || msg.contains("Local storage file length changed while reading")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl Direct {
     fn archive_dir_local(&self) -> PathBuf {
         self.w.work.join("bidirectional-archive")
@@ -228,6 +262,7 @@ impl Direct {
         local_file_id: Option<&str>,
         stamp: &Stat,
         op_id: Option<&str>,
+        webdav_attempt: Option<&direct_webdav_move::Attempt>,
     ) -> Result<()> {
         let shard = model::prefix(path) as i64;
         let entry = Entry {
@@ -237,6 +272,9 @@ impl Direct {
             ..Entry::default()
         };
         let tx = rusqlite::Transaction::new_unchecked(&self.db.db, TransactionBehavior::Immediate)?;
+        if let Some(attempt) = webdav_attempt {
+            attempt.verify_before_commit(&tx)?;
+        }
         tx.execute(
             "INSERT INTO direct_files(path,shard,entry,stamp) VALUES(?1,?2,?3,?4)
              ON CONFLICT(path) DO UPDATE SET shard=excluded.shard,entry=excluded.entry,stamp=excluded.stamp",
@@ -247,6 +285,7 @@ impl Direct {
                 serde_json::to_string(stamp)?
             ],
         )?;
+        tx.execute("DELETE FROM direct_delete_identity WHERE path=?1", [path])?;
         tx.execute(
             "INSERT INTO direct_bidirectional_baseline_v1(path,kind,size,digest,strong_etag,local_file_id)
              VALUES(?1,'file',?2,?3,?4,?5)
@@ -271,6 +310,9 @@ impl Direct {
                 "UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1",
                 [id],
             )?;
+        }
+        if let Some(attempt) = webdav_attempt {
+            attempt.retire(&tx)?;
         }
         tx.commit()?;
         Ok(())
@@ -429,6 +471,34 @@ impl Direct {
                             local_obs.as_ref().and_then(|l| l.file_id.as_deref()),
                             &stamp,
                             Some(&row.op_id),
+                            None,
+                        )?;
+                        "SETTLED"
+                    } else if local_obs.is_none()
+                        && base_id.is_none()
+                        && inspect_local_file_exact(&stage_path)?
+                            .as_ref()
+                            .is_some_and(|s| s.identity == desired)
+                        && remote_obs.as_ref().is_some_and(|r| r.identity == desired)
+                    {
+                        fs::rename(&stage_path, &local_path)?;
+                        let after = inspect_local_file_exact(&local_path)?
+                            .context("recovered created local file missing after rename")?;
+                        ensure!(after.identity == desired, "recovered created local file drifted");
+                        let r = remote_obs.as_ref().unwrap();
+                        let stamp = Stat {
+                            file: true,
+                            size: desired.size,
+                            modified: r.modified.clone(),
+                        };
+                        self.commit_file_baseline(
+                            &row.path,
+                            &desired,
+                            r.strong_etag.as_deref(),
+                            after.file_id.as_deref(),
+                            &stamp,
+                            Some(&row.op_id),
+                            None,
                         )?;
                         "SETTLED"
                     } else if local_obs.is_none()
@@ -460,6 +530,7 @@ impl Direct {
                                 after.file_id.as_deref(),
                                 &stamp,
                                 Some(&row.op_id),
+                                None,
                             )?;
                             "SETTLED"
                         } else {
@@ -508,6 +579,7 @@ impl Direct {
                             local_obs.as_ref().and_then(|l| l.file_id.as_deref()),
                             &stamp,
                             Some(&row.op_id),
+                            None,
                         )?;
                         "SETTLED"
                     } else if remote_obs.as_ref().map(|r| &r.identity) == base_id.as_ref() {
@@ -745,7 +817,7 @@ impl Direct {
         remote_dirs: &BTreeSet<String>,
         remote_traverse: &BTreeSet<String>,
         action_override: Option<(&str, &str)>,
-    ) -> Result<bool> {
+    ) -> Result<PullOutcome> {
         self.ensure_local_ancestors_for_pull(path, rules, remote_dirs, remote_traverse)?;
         let (action, aux) = match action_override {
             Some((act, a)) => (act, Some(a)),
@@ -809,6 +881,10 @@ impl Direct {
                     drop(stage_file);
                     let _ = fs::remove_file(&stage_path);
                 }
+                if is_concurrent_remote_read_drift(&e) {
+                    self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
+                    return Ok(PullOutcome::ConcurrentRemoteDrift);
+                }
                 self.mark_journal_state(&op_id, "ROLLED_BACK")?;
                 return Err(e);
             }
@@ -825,7 +901,7 @@ impl Direct {
                 self.archive_dir_local().join(format!("retained-{op_id}")),
             );
             self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
-            return Ok(false);
+            return Ok(PullOutcome::ConcurrentLocalDrift);
         }
 
         if expected_local.is_some() {
@@ -876,9 +952,97 @@ impl Direct {
                 final_local.file_id.as_deref(),
                 &stamp,
                 Some(&op_id),
+                None,
             )?;
         }
-        Ok(true)
+        Ok(PullOutcome::Applied)
+    }
+
+    fn ensure_remote_ancestors(&self, remote_key_or_dir: &str, is_dir: bool) -> Result<()> {
+        let mut prefix = String::new();
+        let count = if is_dir {
+            remote_key_or_dir.split('/').count()
+        } else {
+            remote_key_or_dir.matches('/').count()
+        };
+        for seg in remote_key_or_dir.split('/').take(count) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            self.store.mkdir(&prefix)?;
+        }
+        Ok(())
+    }
+
+    fn archive_remote_before_mutation(
+        &self,
+        remote_key: &str,
+        live_remote: &DirectRemoteObservation,
+        archive_leaf: &str,
+    ) -> Result<bool> {
+        let archive_dir = ".cloudsync-direct/bidirectional-archive";
+        let archive_key = format!("{archive_dir}/{archive_leaf}");
+        if self
+            .store
+            .observe_direct_verified(&archive_key, MAX_BIDIR_FILE_BYTES)?
+            .as_ref()
+            .is_some_and(|obs| obs.identity == live_remote.identity)
+        {
+            return Ok(false);
+        }
+
+        let mut used_sftp_copy = false;
+        match &self.store {
+            Store::Local(remote_root) => {
+                let existing_remote = remote_root.join(remote_key);
+                let dir_path = remote_root.join(archive_dir);
+                fs::create_dir_all(&dir_path)?;
+                fs::copy(&existing_remote, dir_path.join(archive_leaf))?;
+            }
+            Store::Sftp(_) => {
+                self.ensure_remote_ancestors(&archive_key, false)?;
+                if self.store.sftp_server_side_copy_verified(
+                    remote_key,
+                    &archive_key,
+                    &live_remote.identity,
+                )? {
+                    used_sftp_copy = true;
+                } else {
+                    let mut tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
+                    self.store
+                        .read_direct_verified(remote_key, live_remote, tmp.as_file_mut())?;
+                    tmp.as_file_mut().sync_all()?;
+                    self.store.sftp_owned_stage(
+                        &archive_key,
+                        &self.w.work,
+                        tmp.path(),
+                        &live_remote.identity,
+                    )?;
+                }
+            }
+            Store::Remote { .. } => {
+                self.ensure_remote_ancestors(&archive_key, false)?;
+                let mut tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
+                self.store
+                    .read_direct_verified(remote_key, live_remote, tmp.as_file_mut())?;
+                tmp.as_file_mut().sync_all()?;
+                self.store.publish(&archive_key, tmp.path())?;
+            }
+            Store::Ftp(_) => {
+                anyhow::bail!("Direct bidirectional remote archiving is unsupported on FTP/FTPS")
+            }
+        }
+
+        let archived = self
+            .store
+            .observe_direct_verified(&archive_key, MAX_BIDIR_FILE_BYTES)?
+            .with_context(|| format!("remote bidirectional archive missing after write: {archive_key}"))?;
+        ensure!(
+            archived.identity == live_remote.identity,
+            "remote bidirectional archive digest mismatch after write: {archive_key}"
+        );
+        Ok(used_sftp_copy)
     }
 
     fn push_local_to_remote(
@@ -923,7 +1087,10 @@ impl Direct {
             return Ok((false, false));
         }
 
+        self.ensure_remote_ancestors(&remote_key, false)?;
+
         let mut used_sftp_copy = false;
+        let mut webdav_attempt = None;
         if expected_remote.is_none() {
             if let Some(src_logical) = sftp_copy_source {
                 let src_key = Self::remote_path(src_logical);
@@ -938,6 +1105,15 @@ impl Direct {
         }
 
         if !used_sftp_copy {
+            if let Some(live_obs) = live_remote.as_ref() {
+                if self.archive_remote_before_mutation(
+                    &remote_key,
+                    live_obs,
+                    &format!("previous-{op_id}"),
+                )? {
+                    used_sftp_copy = true;
+                }
+            }
             let old_entry = match expected_remote {
                 Some(old) => Entry {
                     kind: "file".into(),
@@ -947,32 +1123,52 @@ impl Direct {
                 },
                 None => Entry::default(),
             };
-            if let Store::Local(ref remote_root) = self.store {
-                if expected_remote.is_some() {
-                    let existing_remote = remote_root.join(&remote_key);
-                    let archive_dir = remote_root.join(".cloudsync-direct/bidirectional-archive");
-                    fs::create_dir_all(&archive_dir)?;
-                    let archive_file = archive_dir.join(format!("previous-{op_id}"));
-                    fs::copy(&existing_remote, &archive_file)?;
-                }
-            }
             if self.store.is_webdav() {
                 ensure!(
                     self.store.direct_webdav_supported(),
                     "Direct WebDAV MOVE scope unavailable"
                 );
-                let (attempt, published) = self.store.direct_webdav_publish(
+                let prior_entry_json: Option<String> = self
+                    .db
+                    .db
+                    .query_row(
+                        "SELECT entry FROM main.direct_files WHERE path=?1",
+                        [path],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let actual_old_entry: Entry = prior_entry_json
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or_default();
+                self.db.db.execute(
+                    "INSERT OR IGNORE INTO main.client_pending(path) VALUES(?1)",
+                    [path],
+                )?;
+                let publish_res = self.store.direct_webdav_publish(
                     &remote_key,
                     snapshot.path(),
                     &local_obs.identity,
-                    true,
-                    |w| direct_webdav_move::begin(&self.db.db, path, &old_entry, &entry, w),
-                )?;
-                self.store.verify_direct_webdav_published(&published)?;
-                let tx = self.db.db.unchecked_transaction()?;
-                attempt.verify_before_commit(&tx)?;
-                attempt.retire(&tx)?;
-                tx.commit()?;
+                    expected_remote.is_some(),
+                    |w| direct_webdav_move::begin(&self.db.db, path, &actual_old_entry, &entry, w),
+                );
+                let (attempt, published) = match publish_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if direct_webdav_move::gate(&self.db.db).is_err() {
+                            return Err(direct_webdav_move::Hold.into());
+                        }
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = self.store.verify_direct_webdav_published(&published) {
+                    if direct_webdav_move::gate(&self.db.db).is_err() {
+                        return Err(direct_webdav_move::Hold.into());
+                    }
+                    return Err(e);
+                }
+                webdav_attempt = Some(attempt);
             } else {
                 let _lease =
                     self.publish_owned_file(&remote_key, snapshot.path(), &old_entry, &entry)?;
@@ -999,6 +1195,7 @@ impl Direct {
             local_obs.file_id.as_deref(),
             &stamp,
             Some(&op_id),
+            webdav_attempt.as_ref(),
         )?;
         Ok((true, used_sftp_copy))
     }
@@ -1031,9 +1228,20 @@ impl Direct {
         let current = self
             .store
             .observe_direct_verified(&remote_key, MAX_BIDIR_FILE_BYTES)?;
-        if current.as_ref().map(|c| &c.identity) != Some(expected) {
+        let Some(current_obs) = current.as_ref() else {
             self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
             return Ok(false);
+        };
+        if &current_obs.identity != expected {
+            self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
+            return Ok(false);
+        }
+        if !matches!(self.store, Store::Local(_) | Store::Sftp(_)) {
+            let _ = self.archive_remote_before_mutation(
+                &remote_key,
+                current_obs,
+                &format!("deleted-{op_id}"),
+            )?;
         }
         self.store
             .delete_direct_bidirectional_file(&remote_key, expected, &op_id)?;
@@ -1051,6 +1259,8 @@ impl Direct {
             self.mode == DirectMode::Bidirectional,
             "Direct bidirectional pass called in incompatible mode"
         );
+        direct_webdav_move::gate(&self.db.db)?;
+        direct_s3_publication::gate(&self.db.db)?;
         let opts = self.bidir_opts.unwrap_or_default();
         ensure_bidir_schema(&self.db.db)?;
 
@@ -1211,7 +1421,7 @@ impl Direct {
             let in_r = remote_scan.dirs.contains(dir);
             if !base_dirs.contains(dir) {
                 if in_l && !in_r {
-                    self.store.mkdir(&Self::remote_path(dir))?;
+                    self.ensure_remote_ancestors(&Self::remote_path(dir), true)?;
                     self.commit_dir_baseline(dir)?;
                     applied += 1;
                 } else if !in_l && in_r {
@@ -1329,7 +1539,7 @@ impl Direct {
                 {
                     if claimed_new_remote.insert(new_p.to_owned()) {
                         let remote_new_obs = &remote_scan.files[new_p];
-                        if self.pull_remote_to_local(
+                        match self.pull_remote_to_local(
                             new_p,
                             remote_new_obs,
                             None,
@@ -1338,15 +1548,32 @@ impl Direct {
                             &remote_scan.traverse_dirs,
                             Some(("RENAME_TO_LOCAL", old_p)),
                         )? {
-                            applied += 1;
-                            handled_files.insert(new_p.to_owned());
-                            if opts.delete_local {
-                                if self.delete_local_bidirectional(old_p, &base.identity())? {
-                                    applied += 1;
+                            PullOutcome::Applied => {
+                                applied += 1;
+                                handled_files.insert(new_p.to_owned());
+                                if opts.delete_local {
+                                    if self.delete_local_bidirectional(old_p, &base.identity())? {
+                                        applied += 1;
+                                        handled_files.insert(old_p.clone());
+                                    }
+                                } else {
                                     handled_files.insert(old_p.clone());
                                 }
-                            } else {
+                            }
+                            outcome => {
+                                let kind = match outcome {
+                                    PullOutcome::ConcurrentLocalDrift => "concurrent_local_drift",
+                                    PullOutcome::ConcurrentRemoteDrift => "concurrent_remote_drift",
+                                    PullOutcome::Applied => unreachable!(),
+                                };
+                                conflict_paths.insert(new_p.to_owned());
+                                conflict_paths.insert(old_p.clone());
+                                handled_files.insert(new_p.to_owned());
                                 handled_files.insert(old_p.clone());
+                                println!(
+                                    "SYNC CONFLICT {}",
+                                    serde_json::json!({"path": new_p, "kind": kind, "resolution": "preserved_both"})
+                                );
                             }
                         }
                     }
@@ -1416,6 +1643,7 @@ impl Direct {
                             l.and_then(|x| x.file_id.as_deref()),
                             &stamp,
                             None,
+                            None,
                         )?;
                     }
                 }
@@ -1430,7 +1658,7 @@ impl Direct {
                     ..
                 } => {
                     let r = &remote_scan.files[&p];
-                    if self.pull_remote_to_local(
+                    match self.pull_remote_to_local(
                         &p,
                         r,
                         expected.as_ref(),
@@ -1439,13 +1667,21 @@ impl Direct {
                         &remote_scan.traverse_dirs,
                         None,
                     )? {
-                        applied += 1;
-                    } else {
-                        conflict_paths.insert(p.clone());
-                        println!(
-                            "SYNC CONFLICT {}",
-                            serde_json::json!({"path": p, "kind": "concurrent_local_drift", "resolution": "preserved_both"})
-                        );
+                        PullOutcome::Applied => {
+                            applied += 1;
+                        }
+                        outcome => {
+                            let kind = match outcome {
+                                PullOutcome::ConcurrentLocalDrift => "concurrent_local_drift",
+                                PullOutcome::ConcurrentRemoteDrift => "concurrent_remote_drift",
+                                PullOutcome::Applied => unreachable!(),
+                            };
+                            conflict_paths.insert(p.clone());
+                            println!(
+                                "SYNC CONFLICT {}",
+                                serde_json::json!({"path": p, "kind": kind, "resolution": "preserved_both"})
+                            );
+                        }
                     }
                 }
                 Plan::Copy {
@@ -1526,7 +1762,8 @@ impl Direct {
                                     &remote_scan.dirs,
                                     &remote_scan.traverse_dirs,
                                     Some(("CONFLICT_COPY_PULL", &p)),
-                                )? {
+                                )? == PullOutcome::Applied
+                                {
                                     let copy_local =
                                         inspect_local_file_exact(&self.w.path(&copy_rel)?)?
                                             .context("local conflict copy missing")?;
@@ -1899,6 +2136,242 @@ mod tests {
             err.to_string().contains("Direct reverse state requires explicit qualified recovery"),
             "{err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bidirectional_fresh_same_name_same_timestamp_different_content_and_archives() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&state)?;
+        fs::create_dir_all(&peer)?;
+        let cfg = local_cfg(&peer);
+
+        // Initialize empty bidirectional workspace
+        {
+            let mut d = open_bidir(&root, &state, &cfg, true, BidirectionalOptions::default())?;
+            d.sync(true)?;
+        }
+
+        // Fresh two-way add with SAME filename, SAME size (20B), and IDENTICAL timestamp, DIFFERENT content
+        let l_path = root.join("same_name.txt");
+        let r_path = peer.join("files/same_name.txt");
+        fs::create_dir_all(peer.join("files"))?;
+        fs::write(&l_path, b"SAME-STAMP-LOCAL-V01")?;
+        let fixed_stamp = fs::metadata(&l_path)?.modified()?;
+        fs::write(&r_path, b"SAME-STAMP-REMOT-V01")?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&r_path)?
+            .set_modified(fixed_stamp)?;
+        assert_eq!(fs::metadata(&l_path)?.modified()?, fixed_stamp);
+        assert_eq!(fs::metadata(&r_path)?.modified()?, fixed_stamp);
+
+        // Default mode: preserve both untouched
+        {
+            let mut d = open_bidir(&root, &state, &cfg, false, BidirectionalOptions::default())?;
+            d.sync(true)?;
+        }
+        assert_eq!(fs::read(&l_path)?, b"SAME-STAMP-LOCAL-V01");
+        assert_eq!(fs::read(&r_path)?, b"SAME-STAMP-REMOT-V01");
+
+        // Opt-in conflict_copy: keep remote copy alongside AND archive replaced remote bytes
+        {
+            let mut d = open_bidir(
+                &root,
+                &state,
+                &cfg,
+                false,
+                BidirectionalOptions {
+                    delete_local: false,
+                    delete_remote: false,
+                    conflict_copy: true,
+                },
+            )?;
+            d.sync(true)?;
+        }
+        let remote_short = &model::digest(b"SAME-STAMP-REMOT-V01")[..8];
+        let copy_name = format!("same_name.conflict-remote-{remote_short}.txt");
+        assert_eq!(fs::read(&l_path)?, b"SAME-STAMP-LOCAL-V01");
+        assert_eq!(fs::read(&r_path)?, b"SAME-STAMP-LOCAL-V01");
+        assert_eq!(fs::read(root.join(&copy_name))?, b"SAME-STAMP-REMOT-V01");
+        assert_eq!(fs::read(peer.join("files").join(&copy_name))?, b"SAME-STAMP-REMOT-V01");
+
+        // Verify remote bidirectional archive holds the replaced remote payload
+        let r_arch_dir = peer.join(".cloudsync-direct/bidirectional-archive");
+        let mut found_prev = false;
+        for item in fs::read_dir(&r_arch_dir)? {
+            let item = item?;
+            if item.file_name().to_string_lossy().starts_with("previous-")
+                && fs::read(item.path())? == b"SAME-STAMP-REMOT-V01"
+            {
+                found_prev = true;
+            }
+        }
+        assert!(found_prev, "expected remote previous-* archive for overwritten conflict target");
+        Ok(())
+    }
+
+    #[test]
+    fn bidirectional_delete_switches_archive_readback_and_pull_create_crash_recovery() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&state)?;
+        fs::create_dir_all(&peer)?;
+        let cfg = local_cfg(&peer);
+
+        fs::write(root.join("l_del.txt"), b"local-delete-archive-check")?;
+        {
+            let mut d = open_bidir(&root, &state, &cfg, true, BidirectionalOptions::default())?;
+            fs::create_dir_all(peer.join("files"))?;
+            fs::write(peer.join("files/r_del.txt"), b"remote-delete-archive-check")?;
+            d.sync(true)?;
+        }
+        assert_eq!(fs::read(peer.join("files/l_del.txt"))?, b"local-delete-archive-check");
+        assert_eq!(fs::read(root.join("r_del.txt"))?, b"remote-delete-archive-check");
+
+        // Delete one on each side with delete switches OFF -> must defer without resurrecting or deleting
+        fs::remove_file(root.join("l_del.txt"))?;
+        fs::remove_file(peer.join("files/r_del.txt"))?;
+        {
+            let mut d = open_bidir(&root, &state, &cfg, false, BidirectionalOptions::default())?;
+            d.sync(true)?;
+        }
+        assert!(!root.join("l_del.txt").exists());
+        assert_eq!(fs::read(peer.join("files/l_del.txt"))?, b"local-delete-archive-check");
+        assert!(!peer.join("files/r_del.txt").exists());
+        assert_eq!(fs::read(root.join("r_del.txt"))?, b"remote-delete-archive-check");
+
+        // Turn delete switches ON -> propagate both deletions & verify archives on both sides
+        {
+            let mut d = open_bidir(
+                &root,
+                &state,
+                &cfg,
+                false,
+                BidirectionalOptions {
+                    delete_local: true,
+                    delete_remote: true,
+                    conflict_copy: false,
+                },
+            )?;
+            d.sync(true)?;
+        }
+        assert!(!peer.join("files/l_del.txt").exists());
+        assert!(!root.join("r_del.txt").exists());
+
+        let has_archive = |dir: &Path, prefix: &str, expected: &[u8]| -> Result<bool> {
+            for item in fs::read_dir(dir)? {
+                let item = item?;
+                if item.file_name().to_string_lossy().starts_with(prefix)
+                    && fs::read(item.path())? == expected
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        assert!(has_archive(
+            &root.join(".cloudsync-work/bidirectional-archive"),
+            "deleted-",
+            b"remote-delete-archive-check"
+        )?);
+        assert!(has_archive(
+            &peer.join(".cloudsync-direct/bidirectional-archive"),
+            "deleted-",
+            b"local-delete-archive-check"
+        )?);
+
+        // Simulate PULL_CREATE crash with complete verified stage ready -> must SETTLE directly
+        fs::write(peer.join("files/fresh_crash.txt"), b"fresh-create-staged-bytes")?;
+        let target_id = Identity {
+            size: 25,
+            digest: model::digest(b"fresh-create-staged-bytes"),
+        };
+        {
+            let d = open_bidir(&root, &state, &cfg, false, BidirectionalOptions::default())?;
+            let op_id = "op_pull_create_1";
+            d.db.db.execute(
+                "INSERT INTO direct_bidirectional_journal_v1(op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path,state)
+                 VALUES(?1,'fresh_crash.txt','PULL_CREATE',NULL,NULL,?2,?3,NULL,'PENDING')",
+                params![op_id, target_id.size as i64, target_id.digest],
+            )?;
+            fs::write(
+                d.w.work.join(format!("bidir-stage-{op_id}")),
+                b"fresh-create-staged-bytes",
+            )?;
+        }
+        {
+            let mut d = open_bidir(&root, &state, &cfg, false, BidirectionalOptions::default())?;
+            d.sync(true)?;
+            let st: String = d.db.db.query_row(
+                "SELECT state FROM direct_bidirectional_journal_v1 WHERE op_id='op_pull_create_1'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(st, "SETTLED");
+        }
+        assert_eq!(fs::read(root.join("fresh_crash.txt"))?, b"fresh-create-staged-bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn bidirectional_mid_read_remote_replacement_preserves_both_originals() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&state)?;
+        fs::create_dir_all(&peer)?;
+        let cfg = local_cfg(&peer);
+
+        fs::write(root.join("guarded.txt"), b"local-original-v0")?;
+        let mut d = open_bidir(&root, &state, &cfg, true, BidirectionalOptions::default())?;
+        d.sync(true)?;
+
+        // Remote first updates to v1 (observed during discovery), then swaps to v2 right before download
+        fs::write(peer.join("files/guarded.txt"), b"remote-observed-v1")?;
+        let stale_obs = d
+            .store
+            .observe_direct_verified("files/guarded.txt", MAX_BIDIR_FILE_BYTES)?
+            .context("expected remote v1")?;
+        fs::write(peer.join("files/guarded.txt"), b"remote-swapped-mid-read-v2")?;
+
+        let v0_id = Identity {
+            size: 17,
+            digest: model::digest(b"local-original-v0"),
+        };
+        let rules = d.read_rules()?;
+        let outcome = d.pull_remote_to_local(
+            "guarded.txt",
+            &stale_obs,
+            Some(&v0_id),
+            &rules,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            None,
+        )?;
+        assert_eq!(outcome, PullOutcome::ConcurrentRemoteDrift);
+        // Neither side was overwritten!
+        assert_eq!(fs::read(root.join("guarded.txt"))?, b"local-original-v0");
+        assert_eq!(
+            fs::read(peer.join("files/guarded.txt"))?,
+            b"remote-swapped-mid-read-v2"
+        );
+
+        // Also verify typed OpenDAL ConditionNotMatch (HTTP 412 If-Match) classification
+        let cond_err = anyhow::Error::from(opendal::Error::new(
+            opendal::ErrorKind::ConditionNotMatch,
+            "412 Precondition Failed",
+        ));
+        assert!(is_concurrent_remote_read_drift(&cond_err));
         Ok(())
     }
 }
