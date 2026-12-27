@@ -15,8 +15,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use w29_direct_support::{
-    run_universal_direct_matrix, verify_local_archive_contains, verify_remote_archive_contains,
-    DirectMatrixParams,
+    maybe_write_evidence_receipt, run_universal_direct_matrix, verify_local_archive_contains,
+    verify_remote_archive_contains, DirectMatrixParams,
 };
 
 fn write_local_storage_json(dir: &Path, peer: &Path) -> Result<PathBuf> {
@@ -53,6 +53,7 @@ fn w29_direct_local_universal_matrix_full_readback_and_archives() -> Result<()> 
     let receipt = run_universal_direct_matrix(&params)?;
     assert_eq!(receipt.total_stages, 8);
     assert_eq!(receipt.passed_stages, 8);
+    maybe_write_evidence_receipt("local-universal-matrix-receipt.json", &receipt)?;
     println!(
         "W29_F0_LOCAL_MATRIX_RECEIPT {}",
         serde_json::to_string(&receipt)?
@@ -352,7 +353,808 @@ fn w29_direct_crash_journal_all_boundaries_recovery() -> Result<()> {
     Ok(())
 }
 
-/// 4. Parameterized external-backend Universal Matrix entry for S3, WebDAV (H2/H3), and SFTP.
+/// 4. Affected-protocol regression: WebDAV loopback (`cloudsync::server::Server` `/dav/...`)
+/// full 8-stage universal matrix with atomic `direct_webdav_move` witness lifecycle,
+/// dual-side `previous-*` / `deleted-*` archive readback, and `WEBDAV HTTP` pipe banner handling.
+#[test]
+fn w29_direct_webdav_loopback_universal_matrix_full_readback() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .prefix("cs-w29-f0-webdav-matrix-")
+        .tempdir()?;
+    let server_root = tmp.path().join("dav-server-root");
+    let server_state = tmp.path().join("dav-server-state");
+    fs::create_dir_all(&server_root)?;
+    fs::create_dir_all(&server_state)?;
+
+    let token = "w29-f0-synthetic-loopback-token";
+    let server = cloudsync::server::Server::open(&server_root, &server_state, token.into())?;
+    let router = server.clone();
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            addr_tx.send(base).unwrap();
+            axum::serve(listener, router.router())
+                .with_graceful_shutdown(async {
+                    let _ = stop_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+    });
+
+    let base_url = addr_rx.recv().context("receive WebDAV loopback address")?;
+    {
+        let bootstrap = Config {
+            backend: "webdav".into(),
+            options: BTreeMap::from([
+                ("endpoint".into(), format!("{base_url}/dav")),
+                ("username".into(), "cloudsync".into()),
+                ("password".into(), token.into()),
+            ]),
+            credentials: BTreeMap::new(),
+        }
+        .open()?;
+        bootstrap.mkdir("w29-f0-dav")?;
+    }
+
+    let dav_cfg = Config {
+        backend: "webdav".into(),
+        options: BTreeMap::from([
+            ("endpoint".into(), format!("{base_url}/dav/w29-f0-dav")),
+            ("username".into(), "cloudsync".into()),
+            ("password".into(), token.into()),
+        ]),
+        credentials: BTreeMap::new(),
+    };
+    let storage_json = tmp.path().join("storage-webdav.json");
+    fs::write(&storage_json, serde_json::to_string_pretty(&dav_cfg)?)?;
+
+    let params = DirectMatrixParams {
+        backend_label: "webdav-http-loopback".into(),
+        storage_config_path: storage_json,
+        verify_storage_config_path: None,
+        cloudsync_bin: PathBuf::from(env!("CARGO_BIN_EXE_cloudsync")),
+        scratch_dir: tmp.path().join("matrix-work"),
+        extra_env: BTreeMap::new(),
+    };
+
+    let res = run_universal_direct_matrix(&params);
+    let _ = stop_tx.send(());
+    let _ = server_thread.join();
+
+    let receipt = res?;
+    assert_eq!(receipt.total_stages, 8);
+    assert_eq!(receipt.passed_stages, 8);
+    maybe_write_evidence_receipt("webdav-universal-matrix-receipt.json", &receipt)?;
+    println!(
+        "W29_F0_WEBDAV_MATRIX_RECEIPT {}",
+        serde_json::to_string(&receipt)?
+    );
+    Ok(())
+}
+
+/// 5. Affected-protocol regression: S3 conditional wire loopback (`If-Match` 412,
+/// `If-None-Match: *` 412, `Range` 206, `ListObjectsV2` XML pagination & `CommonPrefixes`)
+/// full 8-stage universal matrix + dual-side `previous-*` / `deleted-*` archive readback.
+#[test]
+fn w29_direct_s3_loopback_universal_matrix_full_readback() -> Result<()> {
+    use axum::{
+        body::Body,
+        extract::Request,
+        http::{header, Method, Response, StatusCode},
+        Router,
+    };
+    use md5::{Digest, Md5};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct S3Obj {
+        bytes: Vec<u8>,
+        etag: String,
+        last_modified_http: String,
+        last_modified_iso: String,
+    }
+
+    #[derive(Default)]
+    struct S3LoopbackState {
+        objects: BTreeMap<String, S3Obj>,
+        multiparts: BTreeMap<String, (String, BTreeMap<usize, Vec<u8>>)>,
+        seq: u64,
+    }
+
+    fn md5_etag(bytes: &[u8]) -> String {
+        let mut h = Md5::new();
+        h.update(bytes);
+        format!("\"{:x}\"", h.finalize())
+    }
+
+    fn xml_esc(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    fn parse_q(q: &str) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        for pair in q.split('&').filter(|s| !s.is_empty()) {
+            match pair.split_once('=') {
+                Some((k, v)) => {
+                    let dk = percent_encoding::percent_decode_str(k)
+                        .decode_utf8_lossy()
+                        .into_owned();
+                    let dv = percent_encoding::percent_decode_str(v)
+                        .decode_utf8_lossy()
+                        .into_owned();
+                    m.insert(dk, dv);
+                }
+                None => {
+                    m.insert(pair.to_owned(), String::new());
+                }
+            }
+        }
+        m
+    }
+
+    cloudsync::remote_store::initialize_tls();
+    let bucket = "w29-f0-s3-matrix";
+    let b_root = format!("/{bucket}");
+    let b_prefix = format!("/{bucket}/");
+    let state = Arc::new(Mutex::new(S3LoopbackState::default()));
+    let st_server = state.clone();
+
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            addr_tx.send(base).unwrap();
+
+            let app = Router::new().fallback(move |req: Request| {
+                let st = st_server.clone();
+                let b_root = b_root.clone();
+                let b_prefix = b_prefix.clone();
+                async move {
+                    let method = req.method().clone();
+                    let decoded_path = percent_encoding::percent_decode_str(req.uri().path())
+                        .decode_utf8_lossy()
+                        .into_owned();
+                    let qmap = parse_q(req.uri().query().unwrap_or(""));
+                    let if_match = req
+                        .headers()
+                        .get(header::IF_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let if_none_match = req
+                        .headers()
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let range_hdr = req
+                        .headers()
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let copy_src = req
+                        .headers()
+                        .get("x-amz-copy-source")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+
+                    let body = axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024)
+                        .await
+                        .unwrap_or_default();
+
+                    let mut g = st.lock().unwrap();
+
+                    if (method == Method::GET || method == Method::HEAD)
+                        && (decoded_path == b_root || decoded_path == format!("{b_root}/"))
+                    {
+                        if method == Method::HEAD {
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        let prefix = qmap.get("prefix").cloned().unwrap_or_default();
+                        let delimiter = qmap.get("delimiter").cloned().unwrap_or_default();
+                        let max_keys = qmap
+                            .get("max-keys")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(1000)
+                            .max(1);
+                        let after_token = qmap
+                            .get("continuation-token")
+                            .or_else(|| qmap.get("start-after"))
+                            .cloned();
+
+                        enum ListItem {
+                            Content(String, S3Obj),
+                            Prefix(String),
+                        }
+                        let mut combined = BTreeMap::<String, ListItem>::new();
+                        for (k, obj) in &g.objects {
+                            if !k.starts_with(&prefix) {
+                                continue;
+                            }
+                            let rest = &k[prefix.len()..];
+                            if !delimiter.is_empty() {
+                                if let Some(idx) = rest.find(&delimiter) {
+                                    let cp = format!("{}{}", prefix, &rest[..idx + delimiter.len()]);
+                                    combined
+                                        .entry(cp.clone())
+                                        .or_insert_with(|| ListItem::Prefix(cp));
+                                    continue;
+                                }
+                            }
+                            combined.insert(k.clone(), ListItem::Content(k.clone(), obj.clone()));
+                        }
+
+                        let filtered: Vec<(String, ListItem)> = combined
+                            .into_iter()
+                            .filter(|(k, _)| {
+                                after_token.as_ref().is_none_or(|tok| k.as_str() > tok.as_str())
+                            })
+                            .collect();
+                        let is_truncated = filtered.len() > max_keys;
+                        let page_slice = &filtered[..filtered.len().min(max_keys)];
+                        let next_tok = if is_truncated {
+                            page_slice.last().map(|(k, _)| k.clone())
+                        } else {
+                            None
+                        };
+
+                        let mut contents_xml = String::new();
+                        let mut cp_xml = String::new();
+                        for (_, item) in page_slice {
+                            match item {
+                                ListItem::Content(k, obj) => {
+                                    contents_xml.push_str(&format!(
+                                        "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
+                                        xml_esc(k),
+                                        obj.last_modified_iso,
+                                        xml_esc(&obj.etag),
+                                        obj.bytes.len()
+                                    ));
+                                }
+                                ListItem::Prefix(cp) => {
+                                    cp_xml.push_str(&format!(
+                                        "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                                        xml_esc(cp)
+                                    ));
+                                }
+                            }
+                        }
+                        let next_xml = match next_tok {
+                            Some(t) => format!(
+                                "<NextContinuationToken>{}</NextContinuationToken>",
+                                xml_esc(&t)
+                            ),
+                            None => String::new(),
+                        };
+                        let xml = format!(
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount><MaxKeys>{}</MaxKeys><IsTruncated>{}</IsTruncated>{}{}{}</ListBucketResult>",
+                            bucket,
+                            xml_esc(&prefix),
+                            page_slice.len(),
+                            max_keys,
+                            if is_truncated { "true" } else { "false" },
+                            next_xml,
+                            contents_xml,
+                            cp_xml
+                        );
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/xml")
+                            .body(Body::from(xml))
+                            .unwrap();
+                    }
+
+                    let Some(key) = decoded_path.strip_prefix(&b_prefix).map(str::to_owned) else {
+                        return Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::empty())
+                            .unwrap();
+                    };
+
+                    if method == Method::POST && qmap.contains_key("uploads") {
+                        g.seq += 1;
+                        let uid = format!("mpu-{}", g.seq);
+                        g.multiparts.insert(uid.clone(), (key.clone(), BTreeMap::new()));
+                        let xml = format!(
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId></InitiateMultipartUploadResult>",
+                            bucket,
+                            xml_esc(&key),
+                            uid
+                        );
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/xml")
+                            .body(Body::from(xml))
+                            .unwrap();
+                    }
+
+                    if method == Method::PUT
+                        && qmap.contains_key("uploadId")
+                        && qmap.contains_key("partNumber")
+                    {
+                        let uid = &qmap["uploadId"];
+                        let pnum: usize = qmap["partNumber"].parse().unwrap_or(0);
+                        let etag = md5_etag(&body);
+                        if let Some((_, parts)) = g.multiparts.get_mut(uid) {
+                            parts.insert(pnum, body.to_vec());
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::ETAG, etag)
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        return Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+
+                    if method == Method::POST && qmap.contains_key("uploadId") {
+                        let uid = &qmap["uploadId"];
+                        if let Some((k, parts)) = g.multiparts.remove(uid) {
+                            let mut combined = Vec::new();
+                            let mut h = Md5::new();
+                            let count = parts.len();
+                            for (_, pb) in parts {
+                                let mut ph = Md5::new();
+                                ph.update(&pb);
+                                h.update(ph.finalize());
+                                combined.extend_from_slice(&pb);
+                            }
+                            let etag = format!("\"{:x}-{count}\"", h.finalize());
+                            g.objects.insert(
+                                k.clone(),
+                                S3Obj {
+                                    bytes: combined,
+                                    etag: etag.clone(),
+                                    last_modified_http: "Sun, 27 Dec 2026 14:00:00 GMT".into(),
+                                    last_modified_iso: "2026-12-27T14:00:00.000Z".into(),
+                                },
+                            );
+                            let xml = format!(
+                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUploadResult><Bucket>{}</Bucket><Key>{}</Key><ETag>{}</ETag></CompleteMultipartUploadResult>",
+                                bucket,
+                                xml_esc(&k),
+                                xml_esc(&etag)
+                            );
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/xml")
+                                .body(Body::from(xml))
+                                .unwrap();
+                        }
+                        return Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+
+                    if method == Method::PUT {
+                        if if_none_match.as_deref() == Some("*") && g.objects.contains_key(&key) {
+                            return Response::builder()
+                                .status(StatusCode::PRECONDITION_FAILED)
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        if let Some(ref im) = if_match {
+                            if !g.objects.get(&key).is_some_and(|o| &o.etag == im) {
+                                return Response::builder()
+                                    .status(StatusCode::PRECONDITION_FAILED)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            }
+                        }
+                        if let Some(raw_src) = copy_src {
+                            let decoded_src = percent_encoding::percent_decode_str(&raw_src)
+                                .decode_utf8_lossy()
+                                .into_owned();
+                            let src_key = decoded_src
+                                .trim_start_matches('/')
+                                .strip_prefix(&format!("{bucket}/"))
+                                .unwrap_or(&decoded_src)
+                                .to_owned();
+                            let Some(src_obj) = g.objects.get(&src_key).cloned() else {
+                                return Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            };
+                            let etag = src_obj.etag.clone();
+                            g.objects.insert(key, src_obj);
+                            let xml = format!(
+                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><LastModified>2026-12-27T14:00:00.000Z</LastModified><ETag>{}</ETag></CopyObjectResult>",
+                                xml_esc(&etag)
+                            );
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/xml")
+                                .body(Body::from(xml))
+                                .unwrap();
+                        }
+
+                        let etag = md5_etag(&body);
+                        g.objects.insert(
+                            key,
+                            S3Obj {
+                                bytes: body.to_vec(),
+                                etag: etag.clone(),
+                                last_modified_http: "Sun, 27 Dec 2026 14:00:00 GMT".into(),
+                                last_modified_iso: "2026-12-27T14:00:00.000Z".into(),
+                            },
+                        );
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::ETAG, etag)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+
+                    if method == Method::HEAD {
+                        let Some(obj) = g.objects.get(&key).cloned() else {
+                            return Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Body::empty())
+                                .unwrap();
+                        };
+                        if let Some(ref im) = if_match {
+                            if im != "*" && &obj.etag != im {
+                                return Response::builder()
+                                    .status(StatusCode::PRECONDITION_FAILED)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            }
+                        }
+                        let ct = if key.ends_with('/') {
+                            "application/x-directory"
+                        } else {
+                            "application/octet-stream"
+                        };
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::ETAG, obj.etag)
+                            .header(header::CONTENT_LENGTH, obj.bytes.len().to_string())
+                            .header(header::LAST_MODIFIED, obj.last_modified_http)
+                            .header(header::CONTENT_TYPE, ct)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+
+                    if method == Method::GET {
+                        let Some(obj) = g.objects.get(&key).cloned() else {
+                            return Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Body::empty())
+                                .unwrap();
+                        };
+                        if let Some(ref im) = if_match {
+                            if im != "*" && &obj.etag != im {
+                                return Response::builder()
+                                    .status(StatusCode::PRECONDITION_FAILED)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            }
+                        }
+                        if let Some(ref r) = range_hdr {
+                            if let Some(spec) = r.strip_prefix("bytes=") {
+                                if let Some((s_str, e_str)) = spec.split_once('-') {
+                                    let start: usize = s_str.parse().unwrap_or(0);
+                                    let end: usize = if e_str.is_empty() {
+                                        obj.bytes.len().saturating_sub(1)
+                                    } else {
+                                        e_str
+                                            .parse::<usize>()
+                                            .unwrap_or(0)
+                                            .min(obj.bytes.len().saturating_sub(1))
+                                    };
+                                    if start <= end && end < obj.bytes.len() {
+                                        let slice = obj.bytes[start..=end].to_vec();
+                                        let cr = format!(
+                                            "bytes {start}-{end}/{}",
+                                            obj.bytes.len()
+                                        );
+                                        return Response::builder()
+                                            .status(StatusCode::PARTIAL_CONTENT)
+                                            .header(header::ETAG, obj.etag)
+                                            .header(header::LAST_MODIFIED, obj.last_modified_http)
+                                            .header(header::CONTENT_RANGE, cr)
+                                            .header(
+                                                header::CONTENT_LENGTH,
+                                                slice.len().to_string(),
+                                            )
+                                            .body(Body::from(slice))
+                                            .unwrap();
+                                    }
+                                }
+                            }
+                        }
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::ETAG, obj.etag)
+                            .header(header::LAST_MODIFIED, obj.last_modified_http)
+                            .header(header::CONTENT_LENGTH, obj.bytes.len().to_string())
+                            .body(Body::from(obj.bytes))
+                            .unwrap();
+                    }
+
+                    if method == Method::DELETE {
+                        if qmap.contains_key("uploadId") {
+                            g.multiparts.remove(&qmap["uploadId"]);
+                            return Response::builder()
+                                .status(StatusCode::NO_CONTENT)
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        if let Some(ref im) = if_match {
+                            if im != "*" && !g.objects.get(&key).is_some_and(|o| &o.etag == im) {
+                                return Response::builder()
+                                    .status(StatusCode::PRECONDITION_FAILED)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            }
+                        }
+                        g.objects.remove(&key);
+                        return Response::builder()
+                            .status(StatusCode::NO_CONTENT)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+
+                    Response::builder()
+                        .status(StatusCode::METHOD_NOT_ALLOWED)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            });
+
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stop_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+    });
+
+    let endpoint = addr_rx.recv().context("receive S3 loopback endpoint")?;
+    let tmp = tempfile::Builder::new()
+        .prefix("cs-w29-f0-s3-matrix-")
+        .tempdir()?;
+
+    std::env::set_var("W29_F0_S3_SYNTHETIC_AK", "w29-f0-synthetic-ak-only");
+    std::env::set_var("W29_F0_S3_SYNTHETIC_SK", "w29-f0-synthetic-sk-only");
+
+    let s3_cfg = Config {
+        backend: "s3".into(),
+        options: BTreeMap::from([
+            ("endpoint".into(), endpoint),
+            ("bucket".into(), bucket.into()),
+            ("root".into(), "/matrix-root".into()),
+            ("region".into(), "us-east-1".into()),
+            ("enable_virtual_host_style".into(), "false".into()),
+            ("disable_config_load".into(), "true".into()),
+            ("disable_ec2_metadata".into(), "true".into()),
+        ]),
+        credentials: BTreeMap::from([
+            ("access_key_id".into(), "W29_F0_S3_SYNTHETIC_AK".into()),
+            ("secret_access_key".into(), "W29_F0_S3_SYNTHETIC_SK".into()),
+        ]),
+    };
+    let storage_json = tmp.path().join("storage-s3.json");
+    fs::write(&storage_json, serde_json::to_string_pretty(&s3_cfg)?)?;
+
+    let extra_env = BTreeMap::from([
+        (
+            "W29_F0_S3_SYNTHETIC_AK".into(),
+            "w29-f0-synthetic-ak-only".into(),
+        ),
+        (
+            "W29_F0_S3_SYNTHETIC_SK".into(),
+            "w29-f0-synthetic-sk-only".into(),
+        ),
+    ]);
+    let params = DirectMatrixParams {
+        backend_label: "s3-conditional-loopback".into(),
+        storage_config_path: storage_json,
+        verify_storage_config_path: None,
+        cloudsync_bin: PathBuf::from(env!("CARGO_BIN_EXE_cloudsync")),
+        scratch_dir: tmp.path().join("matrix-work"),
+        extra_env,
+    };
+
+    let res = run_universal_direct_matrix(&params);
+    let _ = stop_tx.send(());
+    let _ = server_thread.join();
+
+    let receipt = res?;
+    assert_eq!(receipt.total_stages, 8);
+    assert_eq!(receipt.passed_stages, 8);
+    maybe_write_evidence_receipt("s3-universal-matrix-receipt.json", &receipt)?;
+    println!(
+        "W29_F0_S3_MATRIX_RECEIPT {}",
+        serde_json::to_string(&receipt)?
+    );
+    Ok(())
+}
+
+/// 6. Affected-protocol regression: real Windows OpenSSH (`sshd.exe` + `sftp-server.exe`)
+/// loopback full 8-stage universal matrix with native `posix-rename` & `copy-data`,
+/// dual-side `previous-*` / `deleted-*` archive readback, and `SYNC SFTP CAPABILITIES` banner handling.
+#[cfg(windows)]
+#[test]
+fn w29_direct_sftp_openssh_universal_matrix_full_readback() -> Result<()> {
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    struct SshdDropGuard(Option<Child>);
+    impl Drop for SshdDropGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let sshd_exe = PathBuf::from(r"C:\Windows\System32\OpenSSH\sshd.exe");
+    let sftp_server = PathBuf::from(r"C:\Windows\System32\OpenSSH\sftp-server.exe");
+    let ssh_keygen = PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh-keygen.exe");
+    ensure!(sshd_exe.is_file(), "OpenSSH sshd.exe missing");
+    ensure!(sftp_server.is_file(), "OpenSSH sftp-server.exe missing");
+    ensure!(ssh_keygen.is_file(), "OpenSSH ssh-keygen.exe missing");
+
+    let tmp = tempfile::Builder::new()
+        .prefix("cs-w29-f0-sftp-matrix-")
+        .tempdir()?;
+    let canon_tmp = fs::canonicalize(tmp.path())?;
+    let canon_str = canon_tmp.to_string_lossy();
+    let clean_base = PathBuf::from(canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str));
+
+    let sftp_storage_dir = clean_base.join("openssh_root");
+    fs::create_dir_all(&sftp_storage_dir)?;
+    let host_key = clean_base.join("ssh_host_rsa");
+    let user_key = clean_base.join("ssh_user_rsa");
+    let auth_keys = clean_base.join("authorized_keys");
+    let known_hosts = clean_base.join("known_hosts");
+    let sshd_cfg = clean_base.join("sshd_config");
+    let pid_file = clean_base.join("sshd.pid");
+
+    for kp in [&host_key, &user_key] {
+        let out = Command::new(&ssh_keygen)
+            .args(["-q", "-t", "rsa", "-b", "2048", "-m", "PEM", "-N", ""])
+            .arg("-f")
+            .arg(kp)
+            .output()
+            .context("invoke ssh-keygen")?;
+        ensure!(
+            out.status.success(),
+            "ssh-keygen failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    fs::copy(format!("{}.pub", user_key.display()), &auth_keys)?;
+
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let host_pub_raw = fs::read_to_string(format!("{}.pub", host_key.display()))?;
+    let pub_parts: Vec<&str> = host_pub_raw.split_whitespace().collect();
+    ensure!(pub_parts.len() >= 2, "malformed OpenSSH host public key");
+    fs::write(
+        &known_hosts,
+        format!("[127.0.0.1]:{port} {} {}\n", pub_parts[0], pub_parts[1]),
+    )?;
+
+    let cfg_text = format!(
+        "Port {port}\n\
+         ListenAddress 127.0.0.1\n\
+         HostKey \"{}\"\n\
+         PidFile \"{}\"\n\
+         AuthorizedKeysFile \"{}\"\n\
+         StrictModes no\n\
+         PubkeyAuthentication yes\n\
+         PasswordAuthentication no\n\
+         KbdInteractiveAuthentication no\n\
+         Subsystem sftp {}\n",
+        host_key.to_string_lossy().replace('\\', "/"),
+        pid_file.to_string_lossy().replace('\\', "/"),
+        auth_keys.to_string_lossy().replace('\\', "/"),
+        sftp_server.to_string_lossy().replace('\\', "/"),
+    );
+    fs::write(&sshd_cfg, cfg_text)?;
+
+    let mut sshd_child = Command::new(&sshd_exe)
+        .args(["-D", "-e", "-f"])
+        .arg(&sshd_cfg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawn OpenSSH sshd.exe")?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut listening = false;
+    while Instant::now() < deadline {
+        if let Some(st) = sshd_child.try_wait()? {
+            anyhow::bail!("OpenSSH sshd.exe exited prematurely: {st}");
+        }
+        if TcpStream::connect_timeout(
+            &format!("127.0.0.1:{port}").parse().unwrap(),
+            Duration::from_millis(200),
+        )
+        .is_ok()
+        {
+            listening = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let _guard = SshdDropGuard(Some(sshd_child));
+    ensure!(listening, "OpenSSH sshd.exe did not listen on 127.0.0.1:{port}");
+
+    let current_user = std::env::var("USERNAME").context("USERNAME env missing")?;
+    let sftp_root_unix = format!("/{}", sftp_storage_dir.to_string_lossy().replace('\\', "/"));
+
+    let sftp_cfg = Config {
+        backend: "sftp".into(),
+        options: BTreeMap::from([
+            ("endpoint".into(), format!("sftp://127.0.0.1:{port}")),
+            ("root".into(), sftp_root_unix),
+            ("user".into(), current_user),
+            ("private_key".into(), user_key.to_string_lossy().into_owned()),
+            (
+                "known_hosts".into(),
+                known_hosts.to_string_lossy().into_owned(),
+            ),
+        ]),
+        credentials: BTreeMap::new(),
+    };
+    let storage_json = clean_base.join("storage-sftp.json");
+    fs::write(&storage_json, serde_json::to_string_pretty(&sftp_cfg)?)?;
+
+    let params = DirectMatrixParams {
+        backend_label: "sftp-openssh-loopback".into(),
+        storage_config_path: storage_json,
+        verify_storage_config_path: None,
+        cloudsync_bin: PathBuf::from(env!("CARGO_BIN_EXE_cloudsync")),
+        scratch_dir: clean_base.join("matrix-work"),
+        extra_env: BTreeMap::new(),
+    };
+
+    let receipt = run_universal_direct_matrix(&params)?;
+    assert_eq!(receipt.total_stages, 8);
+    assert_eq!(receipt.passed_stages, 8);
+    ensure!(
+        receipt.total_sftp_server_copies_observed >= 1,
+        "expected OpenSSH copy-data server-side copy to be exercised and verified"
+    );
+    maybe_write_evidence_receipt("sftp-openssh-universal-matrix-receipt.json", &receipt)?;
+    println!(
+        "W29_F0_SFTP_MATRIX_RECEIPT {}",
+        serde_json::to_string(&receipt)?
+    );
+    Ok(())
+}
+
+/// 7. Parameterized external-backend Universal Matrix entry for S3, WebDAV (H2/H3), and SFTP.
 ///
 /// Environment variables:
 /// - `W29_DIRECT_STORAGE_CONFIG` (required): path to `storage.json` for an empty, dedicated remote test root/prefix

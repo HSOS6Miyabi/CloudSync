@@ -70,6 +70,14 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
     Ok(format!("{:X}", hasher.finalize()))
 }
 
+pub fn maybe_write_evidence_receipt(filename: &str, receipt: &DirectMatrixReceipt) -> Result<()> {
+    if let Some(dir) = std::env::var_os("W29_F0_EVIDENCE_DIR").map(PathBuf::from) {
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(filename), serde_json::to_string_pretty(receipt)?)?;
+    }
+    Ok(())
+}
+
 fn ensure_remote_parent_dirs(store: &Store, remote_key: &str) -> Result<()> {
     let mut prefix = String::new();
     let count = remote_key.matches('/').count();
@@ -869,10 +877,18 @@ pub fn run_universal_direct_matrix(params: &DirectMatrixParams) -> Result<Direct
         line.push('\n');
         child_in.write_all(line.as_bytes())?;
         child_in.flush()?;
-        let mut resp = String::new();
-        let n = child_out.read_line(&mut resp)?;
-        ensure!(n > 0, "unexpected EOF from direct-select serve");
-        Ok(serde_json::from_str(&resp)?)
+        loop {
+            let mut resp = String::new();
+            let n = child_out.read_line(&mut resp)?;
+            ensure!(n > 0, "unexpected EOF from direct-select serve");
+            let trimmed = resp.trim_start();
+            if !trimmed.starts_with('{') {
+                // Skip non-JSON diagnostic lines emitted on Store::open
+                // (e.g. "WEBDAV HTTP {...}", "SYNC SFTP CAPABILITIES {...}").
+                continue;
+            }
+            break Ok(serde_json::from_str(trimmed)?);
+        }
     };
 
     let hello = rpc(json!({"op": "hello"}))?;
