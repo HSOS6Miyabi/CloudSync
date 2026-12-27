@@ -518,7 +518,16 @@ int32_t cs_keep_local(const wchar_t* path){
     return hr;
 }
 // Operate on the identity observed by the agent. Never remove locally modified data.
-int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len,int action){
+static int32_t cache_policy_impl(const wchar_t* path,const uint8_t* expected,uint32_t len,int action,uint64_t receipt_root,uint64_t receipt_volume,uint64_t receipt_file,int32_t* reverted){
+    if(reverted)*reverted=0;
+    bool receipt_qualified=false;
+    const auto receipt_identity=[&](HANDLE h,bool dir){
+        if(!reverted)return false;
+        BY_HANDLE_FILE_INFORMATION f{};
+        return GetFileInformationByHandle(h,&f)&&f.dwVolumeSerialNumber==receipt_volume&&
+            ((uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow)==receipt_file&&
+            bool(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)==dir&&(dir||f.nNumberOfLinks==1);
+    };
     ShellRefresh refresh(path);
     const bool exclude=action==1;
     constexpr char marker[]="CloudSync.Excluded";
@@ -543,6 +552,8 @@ int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len
             if(!matches(i))return HRESULT_FROM_WIN32(ERROR_RETRY);
             marked=i->PinState==CF_PIN_STATE_EXCLUDED||
                 (i->FileIdentityLength==sizeof(marker)-1&&memcmp(i->FileIdentity,marker,sizeof(marker)-1)==0);
+            receipt_qualified=reverted&&action==0&&marked&&i->PinState==CF_PIN_STATE_EXCLUDED&&
+                uint64_t(i->SyncRootFileId.QuadPart)==receipt_root&&uint64_t(i->FileId.QuadPart)==receipt_file&&receipt_identity(h,directory);
             if(exclude&&i->PinState==CF_PIN_STATE_EXCLUDED)return S_OK;
             if(!exclude&&!marked&&directory)return S_OK;
             const auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
@@ -584,10 +595,18 @@ int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len
             if(SUCCEEDED(hr))refresh.changed=true;
             return hr;
         }
+        const bool exact_revert=receipt_qualified&&i->PinState==CF_PIN_STATE_EXCLUDED&&
+            uint64_t(i->SyncRootFileId.QuadPart)==receipt_root&&uint64_t(i->FileId.QuadPart)==receipt_file&&receipt_identity(h,directory);
         hr=CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);
         if(FAILED(hr))return hr;
         refresh.changed=true;
-        return CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
+        const auto result=CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
+        if(SUCCEEDED(result)&&exact_revert&&receipt_identity(h,directory)){
+            FILE_ATTRIBUTE_TAG_INFO after{};
+            if(GetFileInformationByHandleEx(h,FileAttributeTagInfo,&after,sizeof after)&&
+               !(after.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)&&!placeholder(h))*reverted=1;
+        }
+        return result;
     }
     if(action!=2||i->PinState!=CF_PIN_STATE_UNPINNED||i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||
         i->ModifiedDataSize.QuadPart!=0||i->OnDiskDataSize.QuadPart==0)return S_OK;
@@ -596,6 +615,15 @@ int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len
     if(FAILED(hr))return hr;
     refresh.changed=true;
     return CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);
+}
+int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len,int action){
+    return cache_policy_impl(path,expected,len,action,0,0,0,nullptr);
+}
+int32_t cs_cache_policy_reinclude_receipt(const wchar_t* path,const uint8_t* expected,uint32_t len,uint64_t root_file,uint64_t volume,uint64_t file,int32_t* reverted){
+    if(!reverted)return E_INVALIDARG;
+    // Optional proof only: retain the actual original policy result if receipt
+    // identity is uncertain, and never claim a no-op S_OK as a real revert.
+    return cache_policy_impl(path,expected,len,0,root_file,volume,file,reverted);
 }
 // WPS rules may exclude an existing remote placeholder without downloading it.
 // Preserve its validated identity and hydrated ranges. Unlike a marker created
