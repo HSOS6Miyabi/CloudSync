@@ -8,7 +8,7 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT 
   throw 'Only disposable GitHub-hosted Windows x64 runner allowed'
 }
 if (!$RunDisposableMachine -or !$ExpectedComputerName -or $ExpectedComputerName -cne $env:COMPUTERNAME -or
-    $env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-b3-recovery-8515-r1' -or
+    $env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-b3-recovery-8515-r2' -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cne $ExpectedRunId -or
     $env:GITHUB_SHA -cne $ExpectedCheckoutSha -or $SetupBytes -le 0) { throw 'Exact disposable review gate mismatch' }
 $event=Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw|ConvertFrom-Json
@@ -74,4 +74,19 @@ function Assert-CleanMachine([string]$Label) {
   if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $userData) -or (Test-Path -LiteralPath $shortcut) -or (Test-Path -LiteralPath $desktopShortcut) -or
       (Key-Present $machine 'Software\CloudSync') -or (Key-Present $user 'Software\CloudSync') -or (Key-Present $machine $uninstallKey) -or (Key-Present $user $uninstallKey) -or (Known-Processes)) {throw "Machine not clean at $Label"}
   foreach($k in $comKeys){if((Key-Present $machine $k) -or (Key-Present $user $k)){throw "Machine shell not clean at $Label"}}
+}
+
+function Read-SetupUninstallProof([string]$Path,[string]$Target) {
+  if([IO.Path]::GetDirectoryName($Path)-cne$EvidenceRoot){throw 'Unexpected setup evidence scope'}
+  $item=Assert-Ordinary $Path $false
+  if($item.Length-le0 -or $item.Length-gt16MB){throw 'Setup evidence outside expected bounds'}
+  $lines=@(Get-Content -LiteralPath $Path | Where-Object {$_.Contains('CS_INSTALL completed ')})
+  if($lines.Count-ne1){throw 'Expected one committed setup uninstall digest'}
+  $m=[regex]::Match($lines[0],'^\s*(?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\s+)?CS_INSTALL completed generation=([0-9a-f]{64}) uninstaller=([0-9a-fA-F]{64}) data=([0-9a-fA-F]{64})$')
+  if(!$m.Success -or $m.Groups[1].Value-cne$Target){throw 'Setup uninstall proof generation differs'}
+  $exe=Assert-Ordinary (Join-Path $install 'unins000.exe') $false
+  $dat=Assert-Ordinary (Join-Path $install 'unins000.dat') $false
+  if($exe.Length-le0 -or $dat.Length-le0 -or (Get-FileHash -LiteralPath $exe.FullName).Hash-ine$m.Groups[2].Value -or
+     (Get-FileHash -LiteralPath $dat.FullName).Hash-ine$m.Groups[3].Value){throw 'Installed uninstall pair differs from setup commit'}
+  return [pscustomobject]@{Exe=$m.Groups[2].Value.ToLowerInvariant();Sha=$m.Groups[3].Value.ToLowerInvariant();Bytes=$dat.Length}
 }

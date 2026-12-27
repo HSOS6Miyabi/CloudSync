@@ -3,14 +3,14 @@ name: Dedicated B3 independent installer qualification and recovery (x64)
 on:
   push:
     branches:
-      - review/hosted-b3-recovery-8515-r1
+      - review/hosted-b3-recovery-8515-r2
 
 permissions:
   contents: read
 
 jobs:
   build-normal-unsigned:
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-b3-recovery-8515-r1' && github.event_name == 'push' && github.run_attempt == 1 && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-b3-recovery-8515-r2' && github.event_name == 'push' && github.run_attempt == 1 && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha
     runs-on: windows-latest
     timeout-minutes: 60
     outputs:

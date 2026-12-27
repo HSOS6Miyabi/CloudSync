@@ -79,14 +79,33 @@ function Read-MemberEvidence {
     return [pscustomobject]@{Generation=$gen;Members=$members}
   }finally{$doc.Dispose()}
 }
+$script:transactionData=$null
+function Install-FreshAndBind([string]$LogName) {
+  $logPath=Join-Path $EvidenceRoot $LogName
+  if((Test-Path -LiteralPath $logPath) -or (Test-Path -LiteralPath $install)){throw 'Fresh setup and log required'}
+  $script:transactionData=$null
+  $result=Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$logPath"))
+  if($result-ne0){throw "Fresh setup failed for $LogName with exit $result"}
+  Assert-SetupPin
+  $proof=Read-SetupUninstallProof $logPath $memberEvidence.Generation
+  if($proof.Exe -cne $memberEvidence.Members['unins000.exe'].Sha){throw 'Setup committed a different uninstaller'}
+  # Only a new successful fresh setup can establish this immutable per-install
+  # pin. In particular a denied reinstall cannot refresh it.
+  $script:transactionData=$proof
+  Assert-InstalledFiles
+}
 function Assert-InstalledFiles {
   $again=Read-MemberEvidence
   if($again.Generation-cne$memberEvidence.Generation){throw 'Companion generation changed'}
   foreach($name in $memberEvidence.Members.Keys){
     $pin=$memberEvidence.Members[$name];$fresh=$again.Members[$name]
     if($null-eq$fresh -or $fresh.Bytes-ne$pin.Bytes -or $fresh.Sha-cne$pin.Sha){throw 'Companion member changed'}
+    if($name -ceq 'unins000.dat'){
+      if($null-eq$script:transactionData){throw 'Missing setup transaction data proof'}
+      $pin=$script:transactionData
+    }
     $item=Assert-Ordinary (Join-Path $install $name) $false
-    if($item.Length-ne$pin.Bytes -or (Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()-cne$pin.Sha){throw 'Exact installed member pin differs'}
+    if($item.Length-ne$pin.Bytes -or (Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()-cne$pin.Sha){throw "Exact installed member pin differs for $name"}
   }
   if((Key-Value $markerKey 'ShellGeneration')-cne$memberEvidence.Generation){throw 'Exact installed generation differs'}
   $manifest=Assert-Ordinary (Join-Path $install ('shell-generations\'+$memberEvidence.Generation+'\shell-generation.manifest')) $false
@@ -256,9 +275,7 @@ try {
   # Phase 2A: Controlled PREPARED interruption, refusal checks, & recovery
   # =====================================================================
   Write-Output 'CS_B3_STAGE phase=2a_install_start'
-  $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2a-install.log')"))
-  if ($code -ne 0) { throw "2a install failed: $code" }
-  Assert-InstalledFiles
+  Install-FreshAndBind '2a-install.log'
   $gen = Key-Value $markerKey 'ShellGeneration'
   if ($gen -cnotmatch '^[0-9a-f]{64}$') { throw '2a missing generation' }
   $initPs1 = Join-Path $install 'Initialize-MachineRegistration.ps1'
@@ -302,9 +319,7 @@ try {
   # Phase 2B: Controlled CLOSED_INTENT interruption + narrow census + empty witness cleanup
   # =====================================================================
   Write-Output 'CS_B3_STAGE phase=2b_install_start'
-  $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2b-install.log')"))
-  if ($code -ne 0) { throw "2b install failed: $code" }
-  Assert-InstalledFiles
+  Install-FreshAndBind '2b-install.log'
   $gen = Key-Value $markerKey 'ShellGeneration'
   if ($gen -cnotmatch '^[0-9a-f]{64}$') { throw '2b missing generation' }
   $initPs1 = Join-Path $install 'Initialize-MachineRegistration.ps1'
@@ -397,9 +412,7 @@ try {
       } finally { $rkMarker.Dispose() }
     } finally { $rkOwner.Dispose() }
 
-    $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot ('2c-suffix0-'+$phase+'-install.log'))"))
-    if ($code -ne 0) { throw "2c Suffix-0 reinstall failed: $code" }
-    Assert-InstalledFiles
+    Install-FreshAndBind ('2c-suffix0-'+$phase+'-install.log')
     if ((Key-Value $markerKey 'InstallDirectory') -cne $install -or $null -ne (Key-Value $markerKey 'RemovalGeneration') -or $null -ne (Key-Value $markerKey 'PendingGeneration')) {
       throw '2c Suffix-0 active state not restored'
     }
@@ -423,9 +436,7 @@ try {
     } finally { $rkMarker.Dispose() }
   } finally { $rkOwner.Dispose() }
 
-  $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2c-suffix2-install.log')"))
-  if ($code -ne 0) { throw "2c Suffix-2 reinstall failed: $code" }
-  Assert-InstalledFiles
+  Install-FreshAndBind '2c-suffix2-install.log'
   if ((Key-Value $markerKey 'InstallDirectory') -cne $install -or $null -ne (Key-Value $markerKey 'RemovalGeneration')) {
     throw '2c Suffix-2 active state not restored'
   }

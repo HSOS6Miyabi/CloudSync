@@ -535,6 +535,19 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  { Inno generates the uninstall log for this particular installation.
+    Emit its digest after commit for independent readback by disposable tests.
+    Diagnostic failure must never change the outcome of a real install. }
+  if CurStep = ssDone then
+  begin
+    try
+      Log('CS_INSTALL completed generation={#ShellGeneration} uninstaller=' +
+          GetSHA256OfFile(ExpandConstant('{app}\unins000.exe')) + ' data=' +
+          GetSHA256OfFile(ExpandConstant('{app}\unins000.dat')));
+    except
+      Log('CS_INSTALL uninstall digest unavailable');
+    end;
+  end;
   if CurStep = ssPostInstall then
   begin
     if not VerifyMachineRoot() or not VerifyShellGeneration(False) or not ConfigureMachineShell(False, False) then

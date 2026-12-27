@@ -45,6 +45,7 @@ try {
      $null-ne(Key-Value $markerKey 'PendingGeneration') -or $null-ne(Key-Value $markerKey 'RemovalGeneration')){throw 'Expected clean active generation'}
   $manifest=Assert-Ordinary (Join-Path $install "shell-generations\$Generation\shell-generation.manifest") $false
   if((Get-FileHash -LiteralPath $manifest.FullName).Hash.ToLowerInvariant()-cne$Generation){throw 'Build manifest differs'}
+  $committed=Read-SetupUninstallProof (Join-Path $EvidenceRoot 'qualification.log') $Generation
   $files=foreach($name in 'cloudsync.exe','Initialize-MachineRegistration.ps1','register-shell-machine.ps1','Validate-ShellGeneration.ps1','unins000.exe','unins000.dat'){
     $item=Assert-Ordinary (Join-Path $install $name) $false
     if($item.Length-le0){throw 'Empty installed member'}
@@ -57,16 +58,25 @@ try {
     }else{$hash=(Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()}
     if($name -ceq 'cloudsync.exe' -and $hash -cne $AgentSHA256){throw 'Build agent differs'}
     if($name.EndsWith('.ps1') -and (Get-FileHash -LiteralPath (Join-Path $checkout "windows\installer\$name")).Hash.ToLowerInvariant()-cne$hash){throw 'Checkout script differs'}
+    if($name -ceq 'unins000.exe' -and $hash -cne $committed.Exe){throw 'Uninstaller changed after setup proof'}
+    if($name -ceq 'unins000.dat' -and ($hash -cne $committed.Sha -or $item.Length-ne$committed.Bytes)){throw 'Uninstall data changed after setup proof'}
+    Write-Host "CS_B3_MEMBER name=$name bytes=$($item.Length) sha256=$hash"
     [ordered]@{name=$name;bytes=$item.Length;sha256=$hash}
   }
   $record=[ordered]@{schema=1;checkout_sha=$ExpectedCheckoutSha;setup_sha256=$SetupSHA256;setup_bytes=$SetupBytes;generation=$Generation;files=$files}
-  $canonical=[Text.Encoding]::UTF8.GetBytes(($record|ConvertTo-Json -Depth 5 -Compress))
+  # Cross-machine identity covers all executable members. Inno's transaction
+  # data is instead bound to the exact setup commit on each VM, never omitted
+  # from the six-member companion or from subsequent local byte comparisons.
+  $stable=[ordered]@{};foreach($key in $record.Keys){$stable[$key]=$record[$key]}
+  $stable.files=@($files | Where-Object {$_.name -cne 'unins000.dat'})
+  if($stable.files.Count-ne5){throw 'Unexpected stable member set'}
+  $canonical=[Text.Encoding]::UTF8.GetBytes(($stable|ConvertTo-Json -Depth 5 -Compress))
   $commitment=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($canonical)).ToLowerInvariant()
   if(!$readback){
     "capture_sha256=$commitment" >> $env:GITHUB_OUTPUT
     return
   }
-  if($commitment -cne $env:CAPTURE_SHA256){throw 'HOLD independent installs differ, including runtime uninstaller bytes'}
+  if($commitment -cne $env:CAPTURE_SHA256){throw 'HOLD independent executable member commitments differ'}
   $status='INDEPENDENT_EXACT_INSTALLED_MEMBER_READBACK'
   $receipt=Write-NewProof 'b3-installed-member-readback.json' ($record + @{status=$status})
   $pin=Write-NewProof 'b3-installed-member-pins.json' ($record + @{qualification=$status;qualification_receipt_sha256=$receipt})
