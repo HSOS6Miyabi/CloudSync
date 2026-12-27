@@ -234,6 +234,7 @@ fn validate_base(r: &Record, ctx: &ManifestContextV2, l: ManifestLimitsV2) -> Re
             && r.logical_path.rsplit('/').next() == Some(r.logical_name.as_str())
             && r.logical_size <= l.max_logical
             && lower_hex(&r.logical_digest, 64)
+            && (r.logical_size != 0 || r.logical_digest == hash(&[]))
             && (r.content_crypt || r.naming != PlainNaming::RcloneBinSuffix)
             && recorded_content_key_version_valid(r)
             && (!r.content_crypt || r.key_version.is_some()),
@@ -430,12 +431,22 @@ impl WireGroupV2 {
             );
             offer(&marker.path, marker.bytes)?;
         }
-        if matches!(&self.recipe, WireRecipeV2::Plain) {
+        // A sole part spans the complete original wire for every recipe,
+        // including metadata wrappers. Its exact digest is not inferential.
+        if self.parts.len() == 1 {
             ensure!(
                 self.parts[0].id == self.original.id,
-                "plain original digest differs"
+                "single-span original digest differs"
             );
         }
+        if self.original.size == 0 {
+            ensure!(
+                self.original.id == hash(&[]),
+                "empty original wire digest differs"
+            );
+        }
+        // For two or more parts the whole digest cannot be derived from the
+        // individual hashes; actual verified reassembly remains mandatory.
         Ok((nonempty, self.parts.len() + self.markers.len(), total))
     }
 }
@@ -860,6 +871,9 @@ mod tests {
         assert_eq!(summary.data_nonempty_parts, 1);
         assert_eq!(summary.physical_members, 2);
         assert!(!summary.any_wire_split_candidate());
+        let mut wrong_wrapper = m.clone();
+        wrong_wrapper.groups[0].parts[0].id = "a".repeat(64);
+        assert!(wrong_wrapper.validate(&c, limits()).is_err());
         m.groups[0] = group(
             WireRoleV2::Data,
             m.base.data.clone(),
@@ -891,15 +905,25 @@ mod tests {
             groups: vec![wrapped],
         };
         assert!(!empty.validate(&c, limits())?.any_wire_split_candidate());
+        let mut wrong_empty = empty.clone();
+        wrong_empty.base.data.id = "a".repeat(64);
+        wrong_empty.groups[0].original.id = "a".repeat(64);
+        wrong_empty.groups[0].parts[0].id = "a".repeat(64);
+        assert!(wrong_empty.validate(&c, limits()).is_err());
         // Structural compatible pair only; does not assert these synthetic
         // wire bytes are actually a decodable compressed rendition.
         let mut pair = fixture()?;
         let wire_bytes = vec![7; 145];
         let side_bytes = vec![8; 20];
-        pair.base.layout = Layout::CompatiblePair { actual_mode: 1 };
+        pair.base.layout = Layout::CompatiblePair {
+            actual_mode: transform::RCLONE_COMPRESS_MODE_GZIP,
+        };
         pair.base.naming = PlainNaming::RcloneNoSuffix;
-        let data_name =
-            transform::rclone_compress_data_name("payload.bin", pair.base.logical_size, 1)?;
+        let data_name = transform::rclone_compress_data_name(
+            "payload.bin",
+            pair.base.logical_size,
+            transform::RCLONE_COMPRESS_MODE_GZIP,
+        )?;
         pair.base.data = original(&data_name, &wire_bytes);
         pair.base.sidecar = Some(original("payload.bin.json", &side_bytes));
         pair.groups = vec![
