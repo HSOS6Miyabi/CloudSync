@@ -851,7 +851,8 @@ mod tests {
         bad.groups[0].parts.pop();
         assert!(bad.validate(&c, limits()).is_err());
         bad = m.clone();
-        bad.groups[0].parts.push(bad.groups[0].parts[0].clone());
+        let duplicate = bad.groups[0].parts[0].clone();
+        bad.groups[0].parts.push(duplicate);
         assert!(bad.validate(&c, limits()).is_err());
         let mut l = limits();
         l.max_members = 3;
