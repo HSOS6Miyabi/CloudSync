@@ -22,6 +22,17 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
  "native-deployment-status-a"=>ManagedSession::open(&a).unwrap().native_preview_deployment_status().unwrap(),
+ #[cfg(feature="resident-preview-worker")]
+ "native-activation-mismatched-repository-a"=>{
+  use super::resident_owner::{SharedNativePublicationGrant,RevocationGate,WorkerResourceBudgets};
+  let s=ManagedSession::open(&a).unwrap();
+  let grant=SharedNativePublicationGrant{repository:"0".repeat(64),shared_scope:"1".repeat(64),
+   generation:1,shared_policy_digest:"2".repeat(64),package_digest:"3".repeat(64)};
+  let install_parent=r.join("must-not-be-created");
+  let err=s.activate_signed_native_preview(&grant,RevocationGate::new(),&install_parent,
+    "must-not-be-created",1,WorkerResourceBudgets::default()).err().unwrap();
+  serde_json::json!({"denied":err.to_string()=="native preview owner grant belongs to a different repository","installation_absent":!install_parent.exists()})
+ },
  "sync-previews-a"=>run(&a,Action::SyncOnceWithPreviews).unwrap(),
  #[cfg(feature="resident-preview-worker")]
  "deny-native-previews-a"=>{
@@ -498,5 +509,10 @@ fn managed_sync_resident_worker_requires_live_item_owner_in_process(){
  assert_eq!(status["native_worker_status"],"native_worker_not_compiled");
  #[cfg(feature="resident-preview-worker")]
  assert!(matches!(status["native_worker_status"].as_str(),Some("portable_install"|"worker_verification_unavailable")));
+ #[cfg(feature="resident-preview-worker")]
+ {
+  let denied=worker(&r,"native-activation-mismatched-repository-a");
+  assert_eq!(denied["denied"],true);assert_eq!(denied["installation_absent"],true);
+ }
  assert_eq!(worker(&r,"list-a"),before);assert_eq!(own_inventory(&r.join("repo/logical")),objects);
 }

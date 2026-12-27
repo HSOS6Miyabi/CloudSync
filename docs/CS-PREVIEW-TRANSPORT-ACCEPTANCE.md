@@ -62,3 +62,9 @@ requires that grant's exact binary digest before using the existing
 The default installer may omit the optional Worker. A verified native signed
 release, actual issuer wiring, and physical two-device product acceptance remain
 separate outstanding work.
+The owner-facing in-process `ManagedSession::activate_signed_native_preview`
+checks the existing authenticated repository before provisioning, retains the
+deployment for the session lifetime and revokes the live owner gate before
+teardown. The normal CLI intentionally cannot construct an independent owner
+grant. The explicit native deployment status command is the reachable
+inspection path until the product owner issuer is connected.
