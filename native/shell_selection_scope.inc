@@ -473,8 +473,8 @@ extern "C" int32_t cs_shell_joint_generation(const wchar_t* root,uint8_t* genera
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
-extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar_t* path,const uint8_t* generation,uint64_t root_volume,uint64_t root_file,
-    uint64_t volume,uint64_t file,int32_t is_directory,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count){
+static int32_t publish_joint_vector_impl(const wchar_t* root,const wchar_t* path,const uint8_t* generation,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,int32_t is_directory,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,int32_t(*current_authority)(void*),void* context){
     bool attempted=false;
     try{
         if(!root||!path||(is_directory!=0&&is_directory!=1)||count==0||count>6||!prop_ids||!icon_ids)return E_INVALIDARG;
@@ -556,9 +556,10 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
         if(!same_path(item.Path().c_str(),shell_path(path))||!verify())return S_FALSE;
         auto latest=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
         cs_registration::Identity current{};if(!joint_registration(latest,root,current)||memcmp(&binding,&current,sizeof binding)!=0||!joint_schema_definition(latest)||!verify())return S_FALSE;
+        if(current_authority&&!current_authority(context))return S_FALSE;
         attempted=true;
         StorageProviderItemProperties::SetAsync(item,properties).get();
-        if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
+        if(!verify()||(current_authority&&!current_authority(context)))return HRESULT_FROM_WIN32(ERROR_RETRY);
         winrt::com_ptr<IShellItem2> shellItem;
         if(SUCCEEDED(SHCreateItemFromParsingName(shell_path(path).c_str(),nullptr,__uuidof(IShellItem2),shellItem.put_void()))&&shellItem){
             notify_property_update(shellItem.get(),path,false);
@@ -569,7 +570,17 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
                 cs_shell_record_notification(0);
             }
         }
-        if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
+        if(!verify()||(current_authority&&!current_authority(context)))return HRESULT_FROM_WIN32(ERROR_RETRY);
         return S_OK;
     }catch(...){if(attempted)return HRESULT_FROM_WIN32(ERROR_RETRY);return static_cast<int32_t>(winrt::to_hresult());}
+}
+
+extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar_t* path,const uint8_t* generation,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,int32_t is_directory,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count){
+    return publish_joint_vector_impl(root,path,generation,root_volume,root_file,volume,file,is_directory,prop_ids,icon_ids,count,nullptr,nullptr);
+}
+extern "C" int32_t cs_shell_publish_joint_reinclude(const wchar_t* root,const wchar_t* path,const uint8_t* generation,uint64_t root_volume,uint64_t root_file,
+    uint64_t volume,uint64_t file,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,int32_t(*current)(void*),void* context){
+    if(!current||!context)return E_INVALIDARG;
+    return publish_joint_vector_impl(root,path,generation,root_volume,root_file,volume,file,0,prop_ids,icon_ids,count,current,context);
 }

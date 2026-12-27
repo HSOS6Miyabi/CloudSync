@@ -281,6 +281,8 @@ pub struct Client{
     joint_diagnostics:std::sync::Mutex<HashMap<String,JointDiagKind>>,
     #[cfg(windows)]
     joint:Option<crate::cloud::JointWorkspacePublisher>,
+    #[cfg(windows)]
+    joint_failure_candidates:HashMap<String,crate::cloud::NativeReincludeCandidate>,
 }
 impl Client{
     pub fn open(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool)->Result<Self>{
@@ -324,6 +326,7 @@ impl Client{
             joint_diagnostics:std::sync::Mutex::new(HashMap::new()),
             #[cfg(windows)]
             joint,
+            #[cfg(windows)] joint_failure_candidates:HashMap::new(),
         })
     }
     pub fn set_parallelism(&mut self,n:usize)->Result<()>{ensure!((1..=transfer::MAX_PARALLELISM).contains(&n),"parallelism must be 1 to 32");self.parallelism=n;Ok(())}
@@ -845,6 +848,17 @@ impl Client{
             r
         };
         self.finish_reconcile(s,p,&l,&b,result,action)?;
+        #[cfg(windows)]
+        if action=="uploaded"&&l.kind=="file"{
+            // This branch follows an actual successful push response and mark,
+            // never the generic "already equal"/deferred/forced outcome.
+            if let Some(w)=self.joint_failure_candidates.get_mut(p){
+                let actual_cause=self.joint_diagnostics.lock().ok().and_then(|m|match m.get(p){Some(JointDiagKind::Failure(c))=>Some(c.clone()),_=>None});
+                if actual_cause.as_deref()==w.failure_cause(){
+                    if let Some((committed,observed))=s.base.get(p).zip(s.observed.get(p)){let _=w.commit_failure(&l,committed,observed);}
+                }
+            }
+        }
         if let Some(attempt)=progress.as_ref(){
             let verified=s.base.get(p).zip(s.observed.get(p)).is_some_and(|(base,actual)|base.same(actual));
             attempt.finish(verified);
@@ -856,7 +870,25 @@ impl Client{
         Ok(())
     }
     #[cfg(windows)]
-    fn publish_joint_workspace_items(&mut self,epoch:&str){
+    fn capture_joint_reinclude(&self,previous:&crate::exclusions::Rules)->std::collections::BTreeMap<String,crate::cloud::NativeReincludeCandidate>{
+        let mut candidates=std::collections::BTreeMap::new();
+        if self.joint.is_none(){return candidates}
+        let mut entries=walkdir::WalkDir::new(&self.w.root).min_depth(1).into_iter();
+        while let Some(Ok(entry))=entries.next(){
+            if entry.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){if entry.file_type().is_dir(){entries.skip_current_dir();}continue}
+            if !entry.file_type().is_file(){continue}
+            let path=entry.path();let Ok(relative)=path.strip_prefix(&self.w.root)else{continue};let Some(relative)=relative.to_str()else{continue};
+            let relative=relative.replace('\u{005c}',"/");
+            if !previous.excludes(&relative)||self.exclusions.excludes(&relative){continue}
+            if let Some(w)=crate::cloud::NativeReincludeCandidate::capture(&self.w.root,path,&relative,previous,&self.exclusions){
+                candidates.insert(w.relative().to_owned(),w);
+                if candidates.len()>=8192{break}
+            }
+        }
+        candidates
+    }
+    #[cfg(windows)]
+    fn publish_joint_workspace_items(&mut self,epoch:&str,reinclude:&std::collections::BTreeMap<String,crate::cloud::NativeReincludeCandidate>){
         let Some(joint)=self.joint.as_mut() else{return};
         let owner_epoch=if epoch.is_empty(){self.id.as_str()}else{epoch};
         let diag_snapshot=self.joint_diagnostics.lock().map(|m|m.clone()).unwrap_or_default();
@@ -885,6 +917,27 @@ impl Client{
                 Some(e)=>format!("{}:{}:{}",e.kind,e.size,e.hash),
                 None=>format!("fs:{}:{}",if meta.is_dir(){"dir"}else{"file"},meta.len()),
             };
+            if !excluded{
+                // ID2 may clear only with the actual failure witness and exact
+                // retained successful upload result. Never clear a conflict.
+                let resolved=self.joint_failure_candidates.get(&rel).is_some_and(|w|{
+                    if !matches!(diag_snapshot.get(&rel),Some(JointDiagKind::Failure(c)) if Some(c.as_str())==w.failure_cause()){return false}
+                    let Some(guard)=w.hold(&self.w.state) else{return false};
+                    if guard.failure_resolution().is_none(){return false}
+                    joint.publish_resolved_failure_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,&guard).unwrap_or(false)
+                });
+                if resolved{
+                    self.joint_failure_candidates.remove(&rel);
+                    if let Ok(mut m)=self.joint_diagnostics.lock(){if matches!(m.get(&rel),Some(JointDiagKind::Failure(_))){m.remove(&rel);}}
+                    continue
+                }
+                if let Some(candidate)=reinclude.get(&rel){
+                    if let Some(guard)=candidate.hold(&self.w.state){
+                        let _=joint.publish_reincluded_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,&badge,&guard);
+                        continue
+                    }
+                }
+            }
             let _=joint.publish_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,excluded,&badge);
         }
     }
@@ -951,6 +1004,7 @@ impl Client{
     }
     fn sync_scan_with_interrupt(&mut self,mode:Scan,observer:Option<&Observer>,resume:bool,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<bool>{
         use crate::clientdb as d;
+        #[cfg(windows)] let previous_rules=self.exclusions.clone();
         self.exclusions=crate::exclusions::Rules::read(&self.w.state)?;
         let scope_changed=d::configure_rules(&self.db,&self.exclusions)?;
         let mode=if scope_changed{Scan::Full(true)}else{mode};
@@ -971,6 +1025,8 @@ impl Client{
         let mode=if recovered{Scan::Full(true)}else{mode};
         let (mode,cursor)=crate::journal::plan_client(&self.w,&self.db,mode,resume&&!recovered)?;
         let scrub=matches!(mode,Scan::Full(true));
+        #[cfg(windows)]
+        let reinclude=if scope_changed{self.capture_joint_reinclude(&previous_rules)}else{Default::default()};
         if let Some(c)=&self.cloud{if let Err(e)=c.service_policy(&self.w,&mode,&self.exclusions,&self.db){if let Some(o)=observer{o.invalidate();}return Err(e);}}
         if let Err(e)=d::observe_filtered(&self.w,&self.db,mode,&self.exclusions){
             if let Some(o)=observer{o.invalidate();}return Err(e);
@@ -1032,6 +1088,7 @@ impl Client{
             for(p,side)in work{
                 if interrupt.is_some_and(|f|f()){interrupted=true;break;}
                 let (mut state,local)=d::path_state(&self.db,&epoch,seq,&p)?;
+                #[cfg(windows)] let failed_file_key=local.file_key.clone();
                 if !started{
                     println!("SYNC START");started=true;
                     if let Some(session)=self.advisory.as_mut(){
@@ -1043,8 +1100,19 @@ impl Client{
                     None=>self.reconcile(&mut state,&p,local,advisory_pass.as_ref(),interrupt),
                 };
                 if let Err(e)=outcome{
+                    #[cfg(windows)] self.joint_failure_candidates.remove(&p);
                     if is_watch_interrupted(&e){interrupted=true;break;}
                     if self.cloud.is_some()&&is_permanent_sync_error(&e){
+                        #[cfg(windows)]
+                        {
+                            if self.joint.is_some()&&self.joint_failure_candidates.len()<8192{
+                                if let Ok(fp)=self.w.path(&p){
+                                    if let Some(w)=crate::cloud::NativeReincludeCandidate::capture_failure(&self.w.root,&fp,&p,&failed_file_key,&format!("{e}"),&self.exclusions){
+                                        self.joint_failure_candidates.insert(p.clone(),w);
+                                    }
+                                }
+                            }
+                        }
                         if let Ok(mut map)=self.joint_diagnostics.lock(){
                             map.insert(p.clone(),JointDiagKind::Failure(format!("{e}")));
                         }
@@ -1072,7 +1140,7 @@ impl Client{
             return Ok(false);
         }
         #[cfg(windows)]
-        self.publish_joint_workspace_items(&epoch);
+        self.publish_joint_workspace_items(&epoch,&reinclude);
         if !errors.is_empty(){return Err(anyhow::Error::new(SyncFailures{failures:errors}));}
         ensure!(d::protected_count(&self.db)?==0,"Synchronization deferred: a directory change affects excluded files or folders");
         if let Some(c)=&self.cloud{c.release_requests(&self.w,&self.db,&self.exclusions)?;}
