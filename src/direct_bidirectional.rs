@@ -389,7 +389,7 @@ impl Direct {
         tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)", [shard])?;
         tx.execute("DELETE FROM client_pending WHERE path=?1", [path])?;
         if let Some(id) = op_id {
-            if webdav_attempt.is_some() {
+            if webdav_attempt.is_some() || cfg!(windows) && matches!(self.store, Store::Local(_)) {
                 ensure!(tx.execute("UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1 AND path=?2 AND state='PENDING'", params![id,path])? == 1, "WebDAV bidirectional journal no longer matches pending operation");
             } else {
             tx.execute(
@@ -451,10 +451,12 @@ impl Direct {
         tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)", [shard])?;
         tx.execute("DELETE FROM client_pending WHERE path=?1", [path])?;
         if let Some(id) = op_id {
-            tx.execute(
-                "UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1",
-                [id],
-            )?;
+            if cfg!(windows) && matches!(self.store,Store::Local(_)){
+                ensure!(tx.execute("UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1 AND path=?2 AND state='PENDING'",params![id,path])?==1,
+                    "Local peer deletion journal no longer matches pending operation");
+            }else{
+                tx.execute("UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1",[id])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -726,6 +728,15 @@ impl Direct {
                     }
                 }
                 "DELETE_REMOTE" => {
+                    #[cfg(windows)]
+                    if matches!(self.store,Store::Local(_)) &&
+                        (remote_obs.is_none()||self.store.local_peer_delete_archive_present(&row.op_id)?) {
+                        // No durable physical generation/disposition receipt:
+                        // absence or a recreated equal file cannot settle it.
+                        held_conflicts.insert(row.path.clone());
+                        println!("SYNC BIDIRECTIONAL RECOVERY {}",serde_json::json!({"op_id":row.op_id,"path":row.path,"outcome":"HOLD_PENDING"}));
+                        continue;
+                    }
                     let disposition=if self.store.is_sftp(){
                         let quarantine=self.store.sftp_delete_quarantine_observation(&remote_key,&row.op_id)?;
                         match classify_sftp_delete_recovery(local_obs.is_none(),remote_obs.as_ref().map(|r|&r.identity),quarantine.as_ref(),base_id.as_ref()){
@@ -1425,7 +1436,8 @@ impl Direct {
         Ok(true)
     }
 
-    fn delete_remote_bidirectional(&self, path: &str, expected: &Identity) -> Result<bool> {
+    fn delete_remote_bidirectional(&self, path: &str, observed: &DirectRemoteObservation) -> Result<bool> {
+        let expected=&observed.identity;
         let op_id = self.record_journal_begin(path, "DELETE_REMOTE", Some(expected), None, None)?;
         let remote_key = Self::remote_path(path);
         let current = self
@@ -1438,6 +1450,16 @@ impl Direct {
         if &current_obs.identity != expected {
             self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
             return Ok(false);
+        }
+        #[cfg(windows)]
+        if matches!(self.store,Store::Local(_)) {
+            let Some(lease)=self.store.direct_archive_local_peer_delete(&remote_key,observed,&op_id)? else{
+                self.mark_journal_state(&op_id,"CONFLICT_HELD")?;
+                return Ok(false);
+            };
+            self.remove_baseline_row(path,Some(&op_id))?;
+            drop(lease);
+            return Ok(true);
         }
         if self.store.is_webdav() {
             // Quoted HTTP syntax alone is not provider-proven version identity.
@@ -1703,7 +1725,8 @@ impl Direct {
                             applied += 1;
                             handled_files.insert(new_p.to_owned());
                             if opts.delete_remote {
-                                if self.delete_remote_bidirectional(old_p, &base.identity())? {
+                                if remote_scan.files.get(old_p).is_some_and(|o|o.identity==base.identity())
+                                    && self.delete_remote_bidirectional(old_p,&remote_scan.files[old_p])? {
                                     applied += 1;
                                     handled_files.insert(old_p.clone());
                                 }
@@ -1949,7 +1972,9 @@ impl Direct {
                     side: Side::Remote,
                     expected,
                 } => {
-                    if self.delete_remote_bidirectional(&p, &expected)? {
+                    let observed=&remote_scan.files[&p];
+                    ensure!(observed.identity==expected,"delete plan remote observation mismatch");
+                    if self.delete_remote_bidirectional(&p, observed)? {
                         applied += 1;
                     } else {
                         conflict_paths.insert(p.clone());

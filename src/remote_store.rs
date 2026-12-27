@@ -434,6 +434,38 @@ fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crat
     crate::model::sync_dir(&archive_dir)?;
     Ok(Some(DirectPublishedLease{file:stage,_parents:parents,physical,expected:desired.clone(),_retained_predecessor:Some(old)}))
 }
+#[cfg(windows)]
+pub(crate) struct DirectPeerArchiveLease{_file:File,_parents:Vec<File>}
+#[cfg(windows)]
+fn direct_local_peer_delete(root:&Path,p:&str,prior:&DirectRemoteObservation,op_id:&str)->Result<Option<DirectPeerArchiveLease>>{
+    checked_relative(p)?;
+    ensure!(p.starts_with("files/")&&op_id.len()==32&&op_id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
+        "invalid Local peer deletion scope");
+    let Some(prior_physical)=prior.local_file_id.as_deref() else{return Ok(None)};
+    let Some((target,mut parents))=direct_local_path_lease(root,p)? else{return Ok(None)};
+    let (_,metadata_parents)=direct_local_path_lease(root,".cloudsync-direct/owner.json")?
+        .context("missing Local peer metadata parent")?;
+    parents.extend(metadata_parents);
+    let archive_dir=root.join(".cloudsync-direct/bidirectional-archive");
+    match fs::create_dir(&archive_dir){
+        Ok(())=>{},
+        Err(error) if error.kind()==std::io::ErrorKind::AlreadyExists=>{},
+        Err(error)=>return Err(error.into()),
+    }
+    let archive_rel=format!(".cloudsync-direct/bidirectional-archive/deleted-{op_id}");
+    let (archive,archive_parents)=direct_local_path_lease(root,&archive_rel)?.context("missing Local peer archive parent")?;
+    parents.extend(archive_parents);
+    ensure!(fs::symlink_metadata(&archive).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+        "Local peer archive occupied or unknown; preserve it");
+    let mut held=crate::managed_local_security::open_move_locked(&target,false)?;
+    if direct_local_file_id(&held)?!=prior_physical||held.metadata()?.len()!=prior.identity.size{return Ok(None)}
+    let actual=crate::ordinary_file::copy_checked(&mut held,&mut std::io::sink(),prior.identity.size)?;
+    if actual!=prior.identity||direct_local_file_id(&held)?!=prior_physical{return Ok(None)}
+    crate::managed_local_security::rename_locked(&held,&archive)?;
+    crate::model::sync_dir(target.parent().context("missing Local target parent")?)?;
+    crate::model::sync_dir(&archive_dir)?;
+    Ok(Some(DirectPeerArchiveLease{_file:held,_parents:parents}))
+}
 impl Store {
     /// Qualified, native no-clobber publication for a new Local entry only.
     /// No token is produced by an unqualified ordinary overwrite or by any
@@ -461,6 +493,18 @@ impl Store {
         ensure!(op_id.len()==32&&op_id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
             "invalid Local peer history operation");
         Ok(self.observe_direct_verified(&format!(".cloudsync-direct/bidirectional-archive/previous-{op_id}"),4*1024*1024*1024)?.map(|v|v.identity))
+    }
+    #[cfg(windows)]
+    pub(crate) fn direct_archive_local_peer_delete(&self,p:&str,prior:&DirectRemoteObservation,op_id:&str)->Result<Option<DirectPeerArchiveLease>>{
+        let Self::Local(root)=self else{bail!("Local peer removal requires Local backend")};
+        direct_local_peer_delete(root,p,prior,op_id)
+    }
+    #[cfg(windows)]
+    pub(crate) fn local_peer_delete_archive_present(&self,op_id:&str)->Result<bool>{
+        let Self::Local(_)=self else{bail!("Local peer archive requires Local backend")};
+        ensure!(op_id.len()==32&&op_id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
+            "invalid Local peer removal operation");
+        Ok(self.observe_direct_verified(&format!(".cloudsync-direct/bidirectional-archive/deleted-{op_id}"),4*1024*1024*1024)?.is_some())
     }
     pub(crate) fn direct_prepare_delete(&self,p:&str,expected:&crate::ordinary_file::Identity,
         physical:Option<&str>)->Result<Option<DirectDeleteLease>>{
@@ -504,6 +548,32 @@ fn bidirectional_local_peer_held_replace_rejects_new_generation_and_retains_arch
     assert_eq!(fs::read(&item)?,b"new-version");
     assert_eq!(fs::read(&archive)?,b"predecessor");
     assert_eq!(store.local_peer_replacement_archive(op2)?.context("archive missing")?,prior.identity);
+    Ok(())
+}
+#[cfg(all(test,windows))]
+#[test]
+fn bidirectional_local_peer_delete_rejects_same_bytes_new_generation()->Result<()>{
+    let temp=tempfile::tempdir()?;let root=temp.path().join("peer");
+    fs::create_dir(&root)?;fs::create_dir(root.join("files"))?;
+    fs::create_dir(root.join(".cloudsync-direct"))?;
+    let root=root.canonicalize()?;let store=Store::Local(root.clone());
+    let item=root.join("files/item");let old=temp.path().join("observed");
+    fs::write(&item,b"owned predecessor")?;
+    let prior=store.observe_direct_verified("files/item",64)?.context("missing prior")?;
+    fs::rename(&item,&old)?;fs::write(&item,b"owned predecessor")?;
+    let op1="0123456789abcdef0123456789abcdef";
+    assert!(store.direct_archive_local_peer_delete("files/item",&prior,op1)?.is_none());
+    assert_eq!(fs::read(&item)?,b"owned predecessor");
+    assert_eq!(fs::read(&old)?,b"owned predecessor");
+    assert!(!store.local_peer_delete_archive_present(op1)?);
+    let prior=store.observe_direct_verified("files/item",64)?.context("missing current")?;
+    let op2="1123456789abcdef0123456789abcdef";
+    let lease=store.direct_archive_local_peer_delete("files/item",&prior,op2)?.context("verified deletion refused")?;
+    let archive=root.join(format!(".cloudsync-direct/bidirectional-archive/deleted-{op2}"));
+    assert!(!item.exists());assert!(fs::rename(&archive,temp.path().join("blocked")).is_err());
+    drop(lease);
+    assert_eq!(fs::read(&archive)?,b"owned predecessor");
+    assert!(store.local_peer_delete_archive_present(op2)?);
     Ok(())
 }
 #[cfg(all(test,windows))]
@@ -2059,17 +2129,8 @@ impl Store{
                 let path=local_path(root,p)?;
                 #[cfg(windows)]
                 {
-                    let mut handle=crate::managed_local_security::open_move_locked(&path,false)
-                        .with_context(||format!("Local peer file busy or missing before delete: {p}"))?;
-                    let size=handle.metadata()?.len();
-                    ensure!(size==expected.size,"Local peer file changed before delete: {p}");
-                    let actual=crate::ordinary_file::copy_checked(&mut handle,&mut std::io::sink(),size)?;
-                    ensure!(actual==*expected,"Local peer content changed before delete: {p}");
-                    let archive_dir=root.join(".cloudsync-direct/bidirectional-archive");
-                    fs::create_dir_all(&archive_dir)?;
-                    let archive_path=archive_dir.join(format!("deleted-{op_id}"));
-                    crate::managed_local_security::rename_locked(&handle,&archive_path)?;
-                    return Ok(());
+                    let _=(path,expected,op_id);
+                    bail!("Local peer deletion requires operation-bound observed generation");
                 }
                 #[cfg(not(windows))]
                 {
