@@ -92,3 +92,7 @@ mod direct_reverse_pull;
 mod direct_gap_publish;
 #[cfg(all(test, windows))]
 mod direct_gap_native;
+
+// Test-only advisory mailbox, not a live writer or producer.
+#[cfg(test)]
+mod native_progress_mailbox_model;
