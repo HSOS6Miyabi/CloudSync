@@ -488,6 +488,75 @@ mod tests {
     }
 
     #[test]
+    fn restarted_wal_complete_unproven_prior_extent_refuses_and_retains_origins(){
+        use std::io::Write;
+        // These are three independently generated, disposable, ordinary
+        // SQLite restart fixtures. The current committed prefix is never
+        // changed. No product repair or user WAL is written.
+        for case in 0..3 {
+            let(_t,root,state)=fixture();restarted_wal(&root,&state);
+            let wal_path=state.join(WAL);
+            let mut bytes=fs::read(&wal_path).unwrap();
+            assert!(bytes.len()>32,"synthetic WAL missing");
+            let page=wal_word(&bytes,8) as usize;
+            assert!((512..=65536).contains(&page)&&page.is_power_of_two(),"synthetic page size");
+            let frame=page+24;
+            assert_eq!((bytes.len()-32)%frame,0,"fixture must contain complete frames");
+            let current=(wal_word(&bytes,16),wal_word(&bytes,20));
+            let first_prior=bytes[32..].chunks_exact(frame)
+                .position(|h|(wal_word(h,8),wal_word(h,12))!=current)
+                .expect("fixture did not contain a previous-cycle extent");
+            assert!(first_prior>0,"fixture has no current prefix");
+            let end=32+first_prior*frame;
+            assert!((bytes.len()-end)/frame>=2,"fixture must have at least two prior frames");
+            // Establish the existing positive proof on the actual unmodified
+            // prior extent before making any negative fixture. An invalid
+            // baseline is a failed test, not a passing rejection.
+            let mut held=Held::open(&state,WAL).unwrap();
+            assert!(recognized_prior_wal_extent(&mut held,page as u64,end as u64).unwrap(),
+                "ordinary prior extent was not positively recognized");
+            drop(held);
+            let before_good=inventory(&state);
+            drop(DirectIndexPreflight::inspect(&root,&state,false,false).unwrap());
+            assert!(inventory(&state)==before_good,"positive preflight altered originals");
+            let original_prefix=bytes[..end].to_vec();
+            let original_len=bytes.len();
+            match case {
+                // Keep the complete second prior frame and change only its
+                // ignored checksum field (the first prior frame remains intact).
+                0=>bytes[end+frame+16]^=1,
+                // Keep complete lengths but invalidate the same prior salt chain.
+                1=>bytes[end+frame+12]^=1,
+                // A complete single prior frame is not a verifiable checksum chain.
+                2=>bytes.truncate(end+frame),
+                _=>unreachable!(),
+            }
+            assert!(bytes[..end]==original_prefix[..],"current prefix changed");
+            assert_eq!((bytes.len()-32)%frame,0,"negative is not a partial-frame case");
+            if case<2{assert_eq!(bytes.len(),original_len);}else{assert_eq!(bytes.len()-end,frame);}
+            let mut output=OpenOptions::new().write(true).truncate(true).open(&wal_path).unwrap();
+            output.write_all(&bytes).unwrap();output.sync_all().unwrap();drop(output);
+            let mut held=Held::open(&state,WAL).unwrap();
+            assert!(!recognized_prior_wal_extent(&mut held,page as u64,end as u64).unwrap(),
+                "unproven prior extent was recognized");
+            drop(held);
+            let before=inventory(&state);
+            let originals:Vec<_>=before.iter().map(|(name,_)|
+                (name.clone(),fingerprint(&state.join(name)).unwrap())).collect();
+            let error=match DirectIndexPreflight::inspect(&root,&state,false,false){
+                Err(e)=>e,Ok(_)=>panic!("an unproven complete-frame prior extent was admitted"),
+            };
+            assert!(format!("{error:#}").contains("ambiguous tail"),
+                "preflight did not reach the precise prior-tail qualification");
+            assert!(inventory(&state)==before,"negative preflight modified original bytes or membership");
+            assert!(originals.iter().all(|(name,id)|fingerprint(&state.join(name)).ok().as_ref()==Some(id)),
+                "negative preflight modified an original identity or metadata");
+            assert!(!root.join(model::WORK).exists(),"negative preflight created workspace state");
+        }
+        println!("DIRECT_WAL_COMPLETE_NEGATIVE_PASS checksum=1 salt=1 single_prior_frame=1 originals_retained=3 precise_ambiguous_tail=3");
+    }
+
+    #[test]
     fn wal_wrong_binding_rejected_without_origins_changed(){
         let(_t,root,state)=fixture();committed_wal(&root,&state,true);
         let before=inventory(&state);assert!(DirectIndexPreflight::inspect(&root,&state,false,false).is_err());
