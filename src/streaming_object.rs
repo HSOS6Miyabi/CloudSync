@@ -47,6 +47,18 @@
   pub fn record(&self)->&Record{&self.record}
   fn data_path(&self)->Result<&Path>{if let Some(f)=&self.encrypted_data{Ok(f.path())}else{Ok(self.pair.as_ref().context("missing prepared data stage")?.data_path())}}
  }
+ #[cfg(test)]
+ pub(crate) fn fixture_prepared_wire_v2(p:&PreparedStream)->Result<Vec<(ObjectRef,Vec<u8>)>>{
+  fn read(r:&ObjectRef,path:&Path)->Result<(ObjectRef,Vec<u8>)>{
+   ensure!(r.size<=512*1024,"V2 small encoding fixture bound");
+   let mut b=Vec::new();File::open(path)?.take(r.size+1).read_to_end(&mut b)?;
+   ensure!(b.len() as u64==r.size&&blake3::hash(&b).to_hex().as_str()==r.id,"V2 encoding fixture mismatch");
+   Ok((r.clone(),b))
+  }
+  let mut out=vec![read(&p.record.data,p.data_path()?)?];
+  if let Some(r)=&p.record.sidecar{out.push(read(r,p.sidecar.as_ref().context("V2 fixture missing sidecar")?.path())?);}
+  Ok(out)
+ }
  pub fn prepare_stream<R:Read+Seek>(binding:Binding,logical_path:&str,source:R,expected:ExpectedLogical,requested:StreamMode,naming:PlainNaming,encrypted:bool,key:Option<&RcloneCrypt>,key_version:Option<u32>,policy_revision:u64,limits:Limits,dir:&Path)->Result<PreparedStream>{
   let limits=limits.checked()?;ensure!(valid_path(logical_path)&&naming!=PlainNaming::LegacyOriginal,"invalid path or legacy write mode");
   let name=logical_path.rsplit('/').next().context("logical file name")?;leaf(name)?;
@@ -88,7 +100,7 @@
   ensure!(crate::logical_object::recorded_content_key_version_valid(r),"invalid content key version");
   let hash=blake3::Hash::from_hex(&r.logical_digest).context("invalid logical digest")?;Ok(ExpectedLogical{len:r.logical_size,blake3:*hash.as_bytes()})
  }
- fn decode_record(store:&impl StreamingObjectStore,r:&Record,key:Option<&RcloneCrypt>,limits:Limits,dir:&Path)->Result<VerifiedObject>{
+ pub(crate) fn decode_record(store:&impl StreamingObjectStore,r:&Record,key:Option<&RcloneCrypt>,limits:Limits,dir:&Path)->Result<VerifiedObject>{
   let expected=record_expected(r,limits)?;
   ensure!(store.permits(&r.binding,&r.logical_path),"logical scope not authorized");ensure!(!r.content_crypt||key.is_some(),"missing content key");
   // Validate explicit layout before requesting data; no extension sniff/fallback.
