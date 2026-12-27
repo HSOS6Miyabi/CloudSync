@@ -604,6 +604,7 @@ namespace {
 // prior flags, PROPVARIANT setup, progress SetValue, status SetValue,
 // Commit, notify]. INT32_MIN means that phase was not called.
 constexpr int progress_trace_phases=7;
+constexpr int progress_trace_words=progress_trace_phases+2; // final two words are actual prior/attempted status flags
 constexpr int32_t progress_trace_not_called=INT32_MIN;
 int32_t shell_transfer_progress_impl(const wchar_t* path,uint64_t completed,uint64_t total,int active,int32_t* trace){
     unsigned step=0;
@@ -616,11 +617,13 @@ int32_t shell_transfer_progress_impl(const wchar_t* path,uint64_t completed,uint
         record(S_OK);step=1;
         PropertyValue progress,status;
         const UINT32 before=existing_sync_flags(store.get());
+        if(trace)trace[7]=static_cast<int32_t>(before);
         record(S_OK);step=2;
         const auto wire=transfer_property_progress(completed,total,active!=0 && !(before&STS_EXCLUDED));
         UINT64 values[]{wire.current,wire.maximum};
         check_hresult(InitPropVariantFromUInt64Vector(values,2,&progress.value));
         const UINT32 after=progress_flags(before,active!=0);
+        if(trace)trace[8]=static_cast<int32_t>(after);
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
         record(S_OK);step=3;
         check_hresult(record(store->SetValue(transfer_progress_key,progress.value)));step=4;
@@ -638,8 +641,8 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
     return shell_transfer_progress_impl(path,completed,total,active,nullptr);
 }
 extern "C" int32_t cs_shell_transfer_progress_traced(const wchar_t* path,uint64_t completed,uint64_t total,int active,int32_t* trace,uint32_t count){
-    if(!trace||count!=progress_trace_phases)return E_INVALIDARG;
-    for(unsigned i=0;i<progress_trace_phases;++i)trace[i]=progress_trace_not_called;
+    if(!trace||count!=progress_trace_words)return E_INVALIDARG;
+    for(unsigned i=0;i<progress_trace_words;++i)trace[i]=progress_trace_not_called;
     return shell_transfer_progress_impl(path,completed,total,active,trace);
 }
 // Standard Explorer state flags. Only call following verified provider
