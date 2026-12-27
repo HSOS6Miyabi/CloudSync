@@ -42,7 +42,7 @@ function Get-NativeStatusObservation($Window,[IntPtr]$ExpectedHwnd,[uint32]$Expe
                 if ($cell.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$vp)) {$text=[string]$vp.Current.Value}
             }
             if ([string]::IsNullOrWhiteSpace($text) -or $text -ceq $headers[0].Current.Name -or $text -ceq $file.Name) { continue }
-            $candidates+= [pscustomobject]@{text=$text;tick=[Diagnostics.Stopwatch]::GetTimestamp();header=$headers[0].Current.Name}
+            $candidates+= [pscustomobject]@{text=$text;tick=[Diagnostics.Stopwatch]::GetTimestamp();header=$headers[0].Current.Name;bounds=$rect}
         } catch [Windows.Automation.ElementNotAvailableException] {}
     }
     if ($candidates.Count -ne 1) { return $null }
@@ -60,7 +60,7 @@ function Wait-NativeStatusObservation($Window,[IntPtr]$Hwnd,[uint32]$ExpectedPid
             if ($null -ne $prior -and $prior.header -ceq $value.header -and $prior.text -ceq $value.text) {
                 $spacing=($value.tick-$prior.tick)*1000.0/[Diagnostics.Stopwatch]::Frequency
                 if ($spacing -ge 200) {
-                    return [pscustomobject]@{text=$value.text;header=$value.header;tick=$value.tick;firstConsistentTick=$prior.tick;observationSpacingMs=$spacing}
+                    return [pscustomobject]@{text=$value.text;header=$value.header;tick=$value.tick;firstConsistentTick=$prior.tick;observationSpacingMs=$spacing;bounds=$value.bounds}
                 }
             }
             $prior=$value
@@ -73,4 +73,38 @@ function Wait-NativeStatusObservation($Window,[IntPtr]$Hwnd,[uint32]$ExpectedPid
 }
 function Get-NativeStatusElapsed([long]$Start,[long]$End) {
     return [Math]::Round(($End-$Start)*1000.0/[Diagnostics.Stopwatch]::Frequency,3)
+}
+# Bind the observed cell to physical pixels without requesting a refresh.
+function Save-NativeStatusFrame($Window,[IntPtr]$Hwnd,[uint32]$ExpectedPid,[string]$Directory,$Expected,[string]$Path) {
+    $r=$Expected.bounds
+    $left=[int][Math]::Floor($r.Left)
+    $top=[int][Math]::Floor($r.Top)
+    $width=[int][Math]::Ceiling($r.Right)-$left
+    $height=[int][Math]::Ceiling($r.Bottom)-$top
+    $area=[Drawing.Rectangle]::new($left,$top,$width,$height)
+    if (![Windows.Forms.Screen]::PrimaryScreen.Bounds.Contains($area)) {
+        throw 'HOLD: Status cell extends outside the captured display'
+    }
+    $bitmap=[Drawing.Bitmap]::new($width,$height)
+    try {
+        foreach ($phase in 'before','after') {
+            $current=Get-NativeStatusObservation $Window $Hwnd $ExpectedPid $Directory 'online.cloudsyncdemo'
+            if (!$current -or $current.text -cne $Expected.text -or $current.header -cne $Expected.header -or
+                !$r.Equals($current.bounds) -or [ExplorerInput]::GetForegroundWindow() -ne $Hwnd) {
+                throw "HOLD: visible Status cell changed $phase screen copy"
+            }
+            if ($phase -eq 'before') {
+                $graphics=[Drawing.Graphics]::FromImage($bitmap)
+                try { $graphics.CopyFromScreen($area.Location,[Drawing.Point]::Empty,$area.Size) }
+                finally { $graphics.Dispose() }
+            }
+        }
+        $stream=[IO.File]::Open($Path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $bitmap.Save($stream,[Drawing.Imaging.ImageFormat]::Png) }
+        finally { $stream.Dispose() }
+    } finally { $bitmap.Dispose() }
+    return [ordered]@{
+        file=[IO.Path]::GetFileName($Path);sha256=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+        text=$Expected.text;left=$left;top=$top;width=$width;height=$height
+    }
 }
