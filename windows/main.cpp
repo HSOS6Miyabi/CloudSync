@@ -658,24 +658,6 @@ std::string probe_transport_capabilities(bool selection=false,bool pauseHydratio
         }
     }catch(...){return {};}
 }
-TransportCapabilities parse_transport_capabilities(std::string const& raw){
-    if(raw.empty()||raw.size()>4096)return {};
-    try{
-        auto value=Windows::Data::Json::JsonObject::Parse(to_hstring(raw));
-        if(!value.HasKey(L"webdav_http2")||!value.HasKey(L"webdav_http3"))return {};
-        bool hasCa=value.HasKey(L"webdav_tls_ca"),hasManual=value.HasKey(L"managed_local_manual"),hasOnce=value.HasKey(L"managed_local_sync_once"),hasContinuous=value.HasKey(L"managed_local_continuous_auto");
-        if(value.Size()!=2u+hasCa+hasManual+hasOnce+hasContinuous)return {};
-        TransportCapabilities result{true,value.GetNamedBoolean(L"webdav_http2"),value.GetNamedBoolean(L"webdav_http3"),hasCa&&value.GetNamedBoolean(L"webdav_tls_ca")};
-        // All three managed fields must be explicitly present and correctly
-        // typed. Older companions retain WebDAV support but no managed entry.
-        if(hasManual&&hasOnce&&hasContinuous){
-            result.managedManual=value.GetNamedBoolean(L"managed_local_manual");
-            result.managedSyncOnce=result.managedManual&&value.GetNamedBoolean(L"managed_local_sync_once");
-            result.managedContinuous=result.managedManual&&value.GetNamedBoolean(L"managed_local_continuous_auto");
-        }
-        return result;
-    }catch(...){return {};}
-}
 // Fixed capability and actual runtime policy are deliberately independent of the saved preference.
 std::optional<bool> parse_pause_hydration_capability(std::string const& raw){
     if(raw.empty()||raw.size()>4096)return {};

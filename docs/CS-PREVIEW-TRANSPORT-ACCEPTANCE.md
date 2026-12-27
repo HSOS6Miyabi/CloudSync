@@ -45,3 +45,7 @@ fn sync(state: &std::path::Path, host: Box<dyn ResidentPreviewHost>)
 - An independent receiving session calls `read_packed_preview(path)` with a read-only item approval. It needs no local Worker lease and never invokes sync or opens a logical object. An authenticated preview stamp and a current packed record are both required. Current Managed Local catalog projection requires an explicit containing directory and parent directory.
 
 The process regression `managed_sync_resident_worker_requires_live_item_owner_in_process` covers absent and rejected authority. It does not qualify a deployment or demonstrate a successful native render.
+
+The additive normal CLI preview and preview-capabilities commands read only the authenticated packed record and report host-dependent readiness honestly. The standalone CLI does not instantiate the production native host; no PDF/MP4/OOXML readiness is asserted.
+
+The manual Windows Managed Local window now offers a capability-gated, explicit synchronization-and-encrypted-thumbnail button, separate from ordinary synchronization. It reports thumbnail counts/incomplete work separately from committed file sync. Native renderer readiness is not inferred.
