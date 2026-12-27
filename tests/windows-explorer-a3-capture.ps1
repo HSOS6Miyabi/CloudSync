@@ -16,6 +16,13 @@ $nonce=[Guid]::NewGuid().ToString('N')
 $control=Join-Path $env:RUNNER_TEMP "cs-a3-$nonce"
 if(Test-Path -LiteralPath $control){throw 'Control already exists'}
 [void](New-Item -ItemType Directory -Path $control)
+# Child Observer must see an empty control directory before its first marker.
+# Start-Process creates redirected stream files before the child starts, so
+# keep those files in a separate exact, fresh sibling retained as evidence.
+$streams=Join-Path $env:RUNNER_TEMP "cs-a3-$nonce-streams"
+if(Test-Path -LiteralPath $streams){throw 'Stream directory already exists'}
+[void](New-Item -ItemType Directory -Path $streams)
+if((Get-Item -LiteralPath $streams -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Stream directory not ordinary'}
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing,UIAutomationClient,UIAutomationTypes
 Add-Type @"
 using System;
@@ -111,7 +118,7 @@ $proc=$null;$seen=@{};$rootPath=$null;$rootId=$null
 try{
 $env:CLOUDSYNC_CFAPI_TEST='1';$env:CLOUDSYNC_EXPLORER_TEST='1';$env:CLOUDSYNC_DESKTOP_ICON_EXE=$DesktopExe;$env:CLOUDSYNC_A3_CONTROL=$control;$env:CLOUDSYNC_A3_NONCE=$nonce
 $selector='real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_and_joint_custom_properties'
-$proc=Start-Process -FilePath $TestExe -ArgumentList @($selector,'--exact','--nocapture','--test-threads=1') -PassThru -RedirectStandardOutput (Join-Path $control 'stdout.log') -RedirectStandardError (Join-Path $control 'stderr.log')
+$proc=Start-Process -FilePath $TestExe -ArgumentList @($selector,'--exact','--nocapture','--test-threads=1') -PassThru -RedirectStandardOutput (Join-Path $streams 'stdout.log') -RedirectStandardError (Join-Path $streams 'stderr.log')
  $until=[DateTime]::UtcNow.AddMinutes(12)
  do{
   foreach($file in @(Get-ChildItem -LiteralPath $control -Filter '*.ready.json' -File)){
