@@ -153,17 +153,22 @@ impl<'a> Attempt<'a> {
 }
 impl Drop for Attempt<'_>{fn drop(&mut self){self.finish(false)}}
 
-// A single per-attempt ledger lock serializes acknowledgement and publication
-// order. It is never held across network, storage, or CFAPI operations.
+// A single per-attempt ledger lock serializes accounting, not presentation.
+// EventState independently ignores regressive/coalesced snapshots. The
+// existing legacy sink may still block a publisher; never hold the accounting
+// mutex while invoking that sink. A dedicated transport is a separate change.
 pub(super) fn begin<'a>(attempt:Option<&Attempt<'_>>,manifest:&'a Manifest,missing:&[usize])->Option<std::sync::Mutex<Accounting<'a>>>{
     let attempt=attempt?;let accounting=Accounting::new(manifest,missing)?;
     attempt.start(accounting.snapshot());Some(std::sync::Mutex::new(accounting))
 }
+fn acknowledged_snapshot(ledger:&std::sync::Mutex<Accounting<'_>>,index:usize)->Option<Snapshot>{
+    let mut a=ledger.lock().ok()?;
+    match a.acknowledge(index){Acknowledge::Advanced(s)=>Some(s),_=>None}
+    // The guard is dropped before this copied snapshot reaches presentation.
+}
 pub(super) fn acknowledge(attempt:Option<&Attempt<'_>>,ledger:&Option<std::sync::Mutex<Accounting<'_>>>,index:usize){
     if let (Some(attempt),Some(ledger))=(attempt,ledger){
-        if let Ok(mut a)=ledger.lock(){
-            if let Acknowledge::Advanced(s)=a.acknowledge(index){attempt.update(s)}
-        }
+        if let Some(s)=acknowledged_snapshot(ledger,index){attempt.update(s)}
     }
 }
 
@@ -235,6 +240,21 @@ mod tests {
         assert_eq!(fresh.snapshot(), snap(0));
         assert_eq!(fresh.acknowledge(1), Acknowledge::Advanced(snap(3)));
         assert_eq!(fresh.close(false), Some(Terminal::Error(snap(3))));
+    }
+    #[test]
+    fn copied_acknowledgements_release_ledger_and_coalesce_reordered_presentation(){
+        let manifest=sample();
+        let ledger=std::sync::Mutex::new(Accounting::new(&manifest,&[0,1,2]).unwrap());
+        let mut events=EventState::default();assert!(events.start(snap(0)));
+        let first=acknowledged_snapshot(&ledger,0).unwrap();assert_eq!(first,snap(2));assert!(ledger.try_lock().is_ok());
+        let second=acknowledged_snapshot(&ledger,2).unwrap();assert_eq!(second,snap(7));assert!(ledger.try_lock().is_ok());
+        // Presentation can race after the accounting guard is released. Only
+        // the newer byte value may advance, not the delayed first snapshot.
+        assert!(events.update(second));assert!(!events.update(first));assert_eq!(events.current,Some(snap(7)));
+        assert_eq!(acknowledged_snapshot(&ledger,2),None);
+        let final_snapshot=acknowledged_snapshot(&ledger,1).unwrap();assert_eq!(final_snapshot,snap(10));assert!(ledger.try_lock().is_ok());
+        assert!(events.update(final_snapshot));assert!(!events.update(second));
+        assert_eq!(events.finish(true),Some(Terminal::Complete(snap(10))));assert_eq!(events.finish(true),None);
     }
     #[test]
     fn event_state_requires_terminal_authority_and_never_resurrects(){
