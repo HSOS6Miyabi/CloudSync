@@ -511,13 +511,16 @@ extern "C" int32_t cs_shell_joint_schema_qualified(const wchar_t* root){
 static int32_t publish_joint_vector_impl(const wchar_t* root,const wchar_t* path,uint64_t root_volume,uint64_t root_file,
     uint64_t volume,uint64_t file,int32_t is_directory,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,
     const uint8_t* expected=nullptr,uint32_t expected_len=0,int32_t expected_excluded=0,int32_t resolved_prior=0,
-    int32_t(*current)(void*)=nullptr,void* context=nullptr){
+    int32_t(*current)(void*)=nullptr,void* context=nullptr,bool directory_checked=false){
     bool attempted=false;
     const bool checked=current!=nullptr;
     const auto current_ok=[&]{return !checked||current(context)==1;};
     try{
         if(!root||!path||(is_directory!=0&&is_directory!=1)||count==0||count>6||!prop_ids||!icon_ids)return E_INVALIDARG;
-        if(checked){
+        if(directory_checked){
+            if(!checked||!is_directory||expected||expected_len||expected_excluded||resolved_prior||
+                prop_ids[0]!=1||icon_ids[0]!=202||!current_ok())return E_INVALIDARG;
+        }else if(checked){
             constexpr char marker[]="CloudSync.Excluded";
             if(is_directory||!expected||!expected_len||expected_len>4096||
                 (expected_excluded!=0&&expected_excluded!=1)||
@@ -563,7 +566,7 @@ static int32_t publish_joint_vector_impl(const wchar_t* root,const wchar_t* path
             const uint64_t parent_file=(uint64_t(physical.nFileIndexHigh)<<32)|physical.nFileIndexLow;
             ancestors.push_back(Ancestor{std::move(parent),parent_file,part.wstring()});parent_final=actual;
         }
-        Handle ih{CreateFileW(path,FILE_READ_ATTRIBUTES|(checked?FILE_READ_DATA:0),FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT|(checked?FILE_FLAG_OPEN_NO_RECALL:0),nullptr)};
+        Handle ih{CreateFileW(path,FILE_READ_ATTRIBUTES|(checked?(directory_checked?FILE_LIST_DIRECTORY:FILE_READ_DATA):0),FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT|(checked?FILE_FLAG_OPEN_NO_RECALL:0),nullptr)};
         if(ih.h==INVALID_HANDLE_VALUE)return S_FALSE;
         FILE_ATTRIBUTE_TAG_INFO tag{};
         if(!GetFileInformationByHandleEx(ih.h,FileAttributeTagInfo,&tag,sizeof tag)||
@@ -572,7 +575,11 @@ static int32_t publish_joint_vector_impl(const wchar_t* root,const wchar_t* path
         auto verify=[&]{
             if(!current_ok()||!identity(rh.h,root_volume,root_file)||!identity(ih.h,volume,file)||root_volume!=volume||
                 !root_witness(rh.h,root_file)||!root_witness(ih.h,root_file)||!same_path(final_name(rh.h),root_final))return false;
-            if(checked){
+            if(directory_checked){
+                FILE_ATTRIBUTE_TAG_INFO directory{};
+                if(!GetFileInformationByHandleEx(ih.h,FileAttributeTagInfo,&directory,sizeof directory)||
+                    !(directory.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(directory.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+            }else if(checked){
                 BY_HANDLE_FILE_INFORMATION f{};
                 if(!GetFileInformationByHandle(ih.h,&f)||f.nNumberOfLinks!=1||
                     !item_witness(ih.h,root_file,file,expected,expected_len,expected_excluded!=0,resolved_prior!=0))return false;
@@ -595,7 +602,7 @@ static int32_t publish_joint_vector_impl(const wchar_t* root,const wchar_t* path
         auto properties=winrt::single_threaded_vector<StorageProviderItemProperty>();
         uint8_t prev_id=0;bool resolved_written=false;
         for(uint32_t k=0;k<count;++k){
-            if(prop_ids[k]<=prev_id)return E_INVALIDARG;
+            if(prop_ids[k]<=prev_id||(directory_checked&&prop_ids[k]==2))return E_INVALIDARG;
             prev_id=prop_ids[k];
             StorageProviderItemProperty prop;
             if(prop_ids[k]==2&&icon_ids[k]==237){
@@ -652,6 +659,17 @@ extern "C" int32_t cs_shell_publish_joint_vector_checked(const wchar_t* root,con
     if(!current)return E_INVALIDARG;
     return publish_joint_vector_impl(root,path,root_volume,root_file,volume,file,0,prop_ids,icon_ids,count,
         expected,expected_len,expected_excluded,resolved_prior,current,context);
+}
+// Narrow ordinary-directory path. The callback must retain the exact live
+// root+directory handles and verify the committed directory receipt and the
+// authorized complete vector, including durable pre-dispatch state. An ordinary
+// directory without that receipt provides no raw placeholder identity.
+extern "C" int32_t cs_shell_publish_joint_indexed_directory_checked(const wchar_t* root,const wchar_t* path,
+    uint64_t root_volume,uint64_t root_file,uint64_t volume,uint64_t file,
+    const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,int32_t(*current)(void*),void* context){
+    if(!current)return E_INVALIDARG;
+    return publish_joint_vector_impl(root,path,root_volume,root_file,volume,file,1,prop_ids,icon_ids,count,
+        nullptr,0,0,0,current,context,true);
 }
 // Native no-timestamp creation, preserving cs_create's existing semantics.
 // The separate attempted flag is authoritative for whether the ordinary

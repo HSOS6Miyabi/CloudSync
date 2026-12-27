@@ -4,6 +4,23 @@ use rusqlite::{params,Connection,OptionalExtension,Transaction};
 use serde::{Deserialize,Serialize};
 use std::{collections::BTreeMap,path::Path};
 
+/// Local durable proof that an ordinary directory actually completed a
+/// reconciliation. Separate from wire Entry and from processor-policy grants.
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+pub(crate) struct JointDirectoryReceipt{
+    pub root:(u64,u64),pub physical:(u64,u64),pub path:String,pub remote_epoch:String,
+    pub object_id:String,pub revision:u64,pub observed_file_key:String,
+}
+impl JointDirectoryReceipt{
+    fn matches(&self,path:&str,epoch:&str,base:&Entry,actual:&Entry)->bool{
+        let physical=actual.file_key.split_once(':').and_then(|(v,f)|Some((u64::from_str_radix(v,16).ok()?,u64::from_str_radix(f,16).ok()?)));
+        valid_path(path)&&self.path==path&&!epoch.is_empty()&&self.remote_epoch==epoch&&
+            self.root.0!=0&&self.root.1!=0&&self.physical.0==self.root.0&&self.physical.1!=0&&
+            self.physical!=self.root&&physical==Some(self.physical)&&self.observed_file_key==actual.file_key&&
+            base.kind=="dir"&&base.valid()&&actual.kind=="dir"&&actual.valid()&&
+            !base.object_id.is_empty()&&base.object_id==self.object_id&&base.revision>0&&base.revision==self.revision
+    }
+}
 pub const RETENTION:u64=65536;
 const PARTIAL_COLLISION_SQL:&str="SELECT EXISTS(SELECT 1 FROM entries e
     WHERE cloudsync_fold(e.path)=?1 AND e.path<>?2
@@ -791,6 +808,20 @@ impl Index{
     }
     pub fn save_base(&self,p:&str,e:&Entry)->Result<()>{self.save_reconciled(p,e,None)}
     pub fn save_reconciled(&self,p:&str,e:&Entry,actual:Option<&Entry>)->Result<()>{
+        self.save_reconciled_with_joint_directory(p,e,actual,None)
+    }
+    pub(crate) fn joint_directory_receipt(&self,p:&str,epoch:&str)->Result<Option<JointDirectoryReceipt>>{
+        let raw:Option<String>=self.db.prepare_cached("SELECT receipt FROM client_joint_directory_receipts WHERE path=?1")?
+            .query_row([p],|r|r.get(0)).optional()?;
+        let Some(raw)=raw else{return Ok(None)};
+        let proof:JointDirectoryReceipt=serde_json::from_str(&raw)?;
+        let base=crate::clientdb::entry(&self.db,0,p)?;
+        let observed=crate::clientdb::entry(&self.db,2,p)?;
+        let remote=crate::clientdb::entry(&self.db,1,p)?;
+        let current_epoch=meta(&self.db,"remote_epoch")?.unwrap_or_default();
+        Ok((current_epoch==epoch&&remote.same(&base)&&remote.object_id==base.object_id&&remote.revision==base.revision&&proof.matches(p,epoch,&base,&observed)).then_some(proof))
+    }
+    pub(crate) fn save_reconciled_with_joint_directory(&self,p:&str,e:&Entry,actual:Option<&Entry>,proof:Option<&JointDirectoryReceipt>)->Result<()>{
         let t=self.db.unchecked_transaction()?;
         if e.exists(){t.execute("INSERT INTO client_entries VALUES (0,?1,?2) ON CONFLICT(scope,path) DO UPDATE SET entry=excluded.entry",params![p,json(e)?])?;}
         else{t.execute("DELETE FROM client_entries WHERE scope=0 AND path=?1",[p])?;}
@@ -799,6 +830,12 @@ impl Index{
             else{t.execute("DELETE FROM client_entries WHERE scope=2 AND path=?1",[p])?;}
             crate::catalog::set_path(&t,p,actual)?;
         }
+        if let Some(proof)=proof{
+            let epoch=meta(&t,"remote_epoch")?.unwrap_or_default();
+            ensure!(actual.is_some_and(|local|proof.matches(p,&epoch,e,local)),"joint directory receipt does not match reconciled item");
+            t.execute("INSERT INTO client_joint_directory_receipts (path,receipt) VALUES (?1,?2)
+                ON CONFLICT(path) DO UPDATE SET receipt=excluded.receipt",params![p,json(proof)?])?;
+        }
         t.execute("DELETE FROM client_operations WHERE path=?1",[p])?;
         t.commit()?;Ok(())
     }
@@ -806,6 +843,35 @@ impl Index{
 
 #[cfg(test)]
 mod indexed_observation_tests{
+    #[test]
+    fn joint_directory_receipt_only_survives_exact_reconciled_committed_item()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let db=Index::open(&temp.path().join("index.db"),temp.path())?;
+        set(&db.db,"remote_epoch","epoch-a")?;
+        let dir=Entry{object_id:"object-a".into(),revision:10,..Entry::directory()};
+        let actual=Entry{file_key:"4:5".into(),..Entry::directory()};
+        db.db.execute("INSERT INTO client_entries VALUES(1,'vault',?1)",[json(&dir)?])?;
+        let proof=JointDirectoryReceipt{root:(4,1),physical:(4,5),path:"vault".into(),remote_epoch:"epoch-a".into(),
+            object_id:"object-a".into(),revision:10,observed_file_key:"4:5".into()};
+        db.save_reconciled("vault",&dir,Some(&actual))?;
+        assert!(db.joint_directory_receipt("vault","epoch-a")?.is_none(),"ordinary observation is not a receipt");
+        db.save_reconciled_with_joint_directory("vault",&dir,Some(&actual),Some(&proof))?;
+        assert_eq!(db.joint_directory_receipt("vault","epoch-a")?,Some(proof.clone()));
+        assert!(db.joint_directory_receipt("vault","other-epoch")?.is_none());
+        assert!(db.joint_directory_receipt("other-directory","epoch-a")?.is_none());
+        let bad=JointDirectoryReceipt{physical:(4,6),..proof.clone()};
+        assert!(db.save_reconciled_with_joint_directory("vault",&dir,Some(&actual),Some(&bad)).is_err());
+        assert_eq!(db.joint_directory_receipt("vault","epoch-a")?,Some(proof.clone()));
+        let changed=Entry{revision:11,..dir.clone()};
+        db.db.execute("UPDATE client_entries SET entry=?1 WHERE scope=1 AND path='vault'",[json(&changed)?])?;
+        assert!(db.joint_directory_receipt("vault","epoch-a")?.is_none());
+        db.db.execute("UPDATE client_entries SET entry=?1 WHERE scope=1 AND path='vault'",[json(&dir)?])?;
+        let replacement=Entry{file_key:"4:6".into(),..actual.clone()};
+        db.save_reconciled("vault",&dir,Some(&replacement))?;
+        db.save_reconciled("vault",&dir,Some(&actual))?;
+        assert!(db.joint_directory_receipt("vault","epoch-a")?.is_none(),"old receipt must not resurrect after replacement");
+        Ok(())
+    }
     use super::*;
     #[test]
     fn move_finish_preserves_only_proven_child_identity(){

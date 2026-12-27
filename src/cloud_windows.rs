@@ -901,6 +901,28 @@ impl<'a> JointRootLease<'a>{
         Some(JointNativePlaceholder{physical,entry:id.entry,identity:first.identity,
             excluded:first.pin==PIN_EXCLUDED,in_sync:first.state==1})
     }
+    /// Hold actual ordinary directory names from the leaf back to this live
+    /// CF root. Unlike a placeholder, an indexed directory has no raw remote
+    /// identity. This proves only its exact local physical identity.
+    pub(crate) fn ordinary_directory(&self,path:&Path,relative:&str)->Option<JointDirectoryHold<'_>>{
+        if !valid_path(relative)||!selection_scope::scope_path_valid(&self.root,path)||
+            path.strip_prefix(&self.root).ok()?.to_str()?.replace('\',"/")!=relative{return None}
+        let root=self.current_identity()?;let mut names=Vec::new();let mut cursor=path;
+        while cursor!=self.root{
+            if names.len()>=32{return None}
+            names.push(cursor.to_path_buf());cursor=cursor.parent()?;
+        }
+        names.reverse();let mut ancestors=Vec::new();
+        for name in names{
+            let held=crate::model::ordinary_directory_lease(&name).ok()?;
+            let physical=split_file_identity(&name)?;
+            let (volume,file)=crate::model::ordinary_handle_identity(&held,true).ok()?.split_once(':')
+                .and_then(|(v,f)|Some((u64::from_str_radix(v,16).ok()?,u64::from_str_radix(f,16).ok()?)))?;
+            if physical!=(volume,file)||volume!=root.0{return None}
+            ancestors.push((name,held,physical));
+        }
+        let hold=JointDirectoryHold{lease:self,root,ancestors};hold.current_identity().map(|_|hold)
+    }
     pub(crate) fn root(&self)->&Path{&self.root}
     pub(crate) fn current_identity(&self)->Option<(u64,u64)>{
         let current=||*self.active&&self.witness.matches_active_root(&self.root)
@@ -913,6 +935,26 @@ impl<'a> JointRootLease<'a>{
     }
 }
 
+/// Exact ordinary directory path retained against delete/rename; not a
+/// processor-policy grant or a remote object identity.
+pub(crate) struct JointDirectoryHold<'a>{
+    lease:&'a JointRootLease<'a>,root:(u64,u64),
+    ancestors:Vec<(std::path::PathBuf,std::fs::File,(u64,u64))>,
+}
+impl JointDirectoryHold<'_>{
+    pub(crate) fn current_identity(&self)->Option<(u64,u64)>{
+        if self.lease.current_identity()!=Some(self.root){return None}
+        for(name,held,physical) in &self.ancestors{
+            let id=crate::model::ordinary_handle_identity(held,true).ok()?;
+            let (v,f)=id.split_once(':')?;
+            if (u64::from_str_radix(v,16).ok()?,u64::from_str_radix(f,16).ok()?)!=*physical||
+                split_file_identity(name)!=Some(*physical){return None}
+            crate::managed_local_security::ordinary(name,true).ok()?;
+        }
+        if self.lease.current_identity()!=Some(self.root){return None}
+        Some(self.ancestors.last()?.2)
+    }
+}
 pub struct Provider{ptr:*mut c_void,_net:Option<Box<Network>>,_machine_witness:Option<MachineWitness>,joint_root_active:bool}
 impl Provider{
     pub fn start(root:&Path,endpoint:String,token:String)->Result<Self>{
