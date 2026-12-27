@@ -71,6 +71,7 @@ jobs:
           ${{ runner.os == 'Windows' && '--skip server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_server_fresh_tombstone_preserves_owned_history_and_collision' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_pending_history_metadata_collision_prevents_acknowledgement' || '' }}
+          ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold' || '' }}
           ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage' || '' }}
@@ -126,6 +127,7 @@ jobs:
               'server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision',
               'server::ordinary_server_fresh_tombstone_preserves_owned_history_and_collision',
               'server::ordinary_pending_history_metadata_collision_prevents_acknowledgement',
+              'server::ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change',
               'server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write',
               'server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold',
               'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage',
@@ -455,6 +457,7 @@ jobs:
           --skip server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision
           --skip server::ordinary_server_fresh_tombstone_preserves_owned_history_and_collision
           --skip server::ordinary_pending_history_metadata_collision_prevents_acknowledgement
+          --skip server::ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change
           --skip server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write
           --skip server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold
           --skip server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage
@@ -509,6 +512,7 @@ jobs:
               'server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision',
               'server::ordinary_server_fresh_tombstone_preserves_owned_history_and_collision',
               'server::ordinary_pending_history_metadata_collision_prevents_acknowledgement',
+              'server::ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change',
               'server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write',
               'server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold',
               'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage',
