@@ -1768,3 +1768,76 @@ mod pin_reconcile_tests{
         assert!(machine_uninstall_census_closed_removal(&valid).is_err());
     }
 }
+
+#[cfg(test)]
+mod joint_guid_checked_runtime_tests {
+    use super::*;
+
+    extern "C" {
+        fn cs_shell_publish_joint_vector_checked(root:*const u16,path:*const u16,
+            root_volume:u64,root_file:u64,volume:u64,file:u64,expected:*const u8,expected_len:u32,
+            expected_excluded:i32,resolved_prior:i32,prop_ids:*const u8,icon_ids:*const u16,count:u32,
+            current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
+    }
+    extern "C" fn current(context:*mut c_void)->i32 {
+        if context.is_null(){return 0;}
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+            let lease=unsafe{&*(context.cast::<JointRootLease<'_>>())};
+            i32::from(lease.current_identity().is_some())
+        })).unwrap_or(0)
+    }
+
+    /// Explicitly requested installed-machine test: no permissive fallback for
+    /// a portable process, missing icon binary, or CF-only registration.
+    #[test]
+    #[ignore="requires isolated installed Windows CF root and desktop resources"]
+    fn checked_scope_reads_actual_file_property_and_declines_ordinary_directory() {
+        assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(),Ok("1"));
+        assert_eq!(std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref(),Ok("1"));
+        assert!(std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").is_some_and(|p|Path::new(&p).is_file()));
+        let mut fixture=sync_root_tempdir("joint-guid-checked-").unwrap();
+        fixture.disable_cleanup(true);
+        let root=fixture.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let root=root.canonicalize().unwrap();
+        let provider=Provider::start_with_options(&root,"http://127.0.0.1:9".into(),"isolated-joint-guid-test".into(),false,true).unwrap();
+        let report=shell_query_sync_root(&root).unwrap();
+        assert!(report.registry_present&&report.cf_owned&&report.by_id_found&&report.by_folder_found);
+        assert_eq!(report.by_id_property_ids,vec![1,2,3,4,5,6]);
+        assert_eq!(report.by_folder_property_ids,vec![1,2,3,4,5,6]);
+        let dir=root.join("ordinary-directory");std::fs::create_dir(&dir).unwrap();
+        let relative="ordinary-directory/empty.bin";
+        let file=root.join(relative);
+        let expected=Entry{kind:"file".into(),hash:digest(b""),revision:1,object_id:"synthetic-object".into(),..Default::default()};
+        assert!(provider.install(&root,relative,&Entry::default(),&expected).unwrap());
+        {
+            let lease=provider.joint_root_lease(&root).expect("active actual machine/root lease is mandatory");
+            let r=lease.current_identity().unwrap();
+            let item=lease.native_placeholder(&file,relative).unwrap();
+            assert!(item.in_sync&&!item.excluded&&item.entry.same(&expected));
+            assert!(lease.native_placeholder(&dir,"ordinary-directory").is_none());
+            let context=(&lease as *const JointRootLease<'_>).cast_mut().cast::<c_void>();
+            let invoke=|path:&Path,physical:(u64,u64),raw:&[u8],ctx:*mut c_void|{
+                unsafe {cs_shell_publish_joint_vector_checked(wide(&root).as_ptr(),wide(path).as_ptr(),
+                    r.0,r.1,physical.0,physical.1,raw.as_ptr(),raw.len() as u32,0,0,
+                    [1u8].as_ptr(),[202u16].as_ptr(),1,current,ctx)}
+            };
+            let before=shell_read_item_properties(&file).unwrap().custom_states;
+            let mut wrong=item.identity.clone();wrong[0]^=1;
+            assert_ne!(invoke(&file,item.physical,&wrong,context),0,"wrong raw identity must not dispatch");
+            assert_ne!(invoke(&file,item.physical,&item.identity,std::ptr::null_mut()),0,"missing root witness must not dispatch");
+            assert_eq!(shell_read_item_properties(&file).unwrap().custom_states,before);
+            let directory_before=shell_read_item_properties(&dir).unwrap().custom_states;
+            assert_ne!(invoke(&dir,split_file_identity(&dir).unwrap(),&item.identity,context),0,"ordinary directory must not inherit a file witness");
+            assert_eq!(shell_read_item_properties(&dir).unwrap().custom_states,directory_before);
+            assert_eq!(invoke(&file,item.physical,&item.identity,context),0,"actual witnessed native SetAsync failed");
+            let after=shell_read_item_properties(&file).unwrap();
+            assert!(after.custom_states.iter().any(|p|p.id==1&&p.icon_reference.ends_with(",-202")),"actual Details Shell property not read back");
+            assert_eq!(lease.native_placeholder(&file,relative).unwrap().physical,item.physical);
+        }
+        drop(provider);
+        revert_tree(&root,false).unwrap();ensure_plain_tree(&root).unwrap();unregister(&root).unwrap();
+        assert!(!owned_root(&root).unwrap());assert!(!explorer_registered(&root).unwrap());
+        fixture.disable_cleanup(false);
+    }
+}
