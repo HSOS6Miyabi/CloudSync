@@ -290,6 +290,31 @@ pub(crate) fn begin_attempt(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Ve
  if n!=1||(!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
  t.commit()?;Ok(true)
 }
+/// Created only immediately after a successful new durable begin_attempt. Old
+/// sticky attempts are never dispatch authority, even if the current item and
+/// vector happen to match them. The single closure runs under the borrowed
+/// queue and actual owner; native pre/post callbacks may only recheck it.
+pub(crate) struct CurrentDispatch<'a,O:JointOwner>{q:&'a JointQueue,owner:&'a O,wanted:Job}
+impl<O:JointOwner> CurrentDispatch<'_,O>{
+ pub(crate) fn current(&self)->bool{
+  let q=self.q;let owner=self.owner;let wanted=self.wanted;
+  if q.verify(owner).is_err()||current(owner,q.lease,Some(wanted.vector.policy))!=Some(wanted.vector){return false}
+  let Some(r)=row(&q.c,wanted.vector.item.key).ok().flatten() else{return false};
+  r.attempt&&r.generation==wanted.generation&&r.desired==wanted.vector&&r.ack!=Some(wanted.vector)&&
+   q.verify(owner).is_ok()&&current(owner,q.lease,Some(wanted.vector.policy))==Some(wanted.vector)
+ }
+}
+pub(crate) fn run_guarded_attempt<T,O:JointOwner>(q:&mut JointQueue,owner:&O,p:Option<VerifiedPolicyGlyphState>,wanted:Job,
+ dispatch:impl FnOnce(&CurrentDispatch<'_,O>)->Result<T>)->Result<Option<T>>{
+ if !begin_attempt(q,owner,p,wanted)?{return Ok(None)}
+ let guard=CurrentDispatch{q,owner,wanted};
+ if !guard.current(){return Ok(None)}
+ // A failed native call or lost current evidence keeps the sticky attempt;
+ // no automatic retry and no acknowledgement is fabricated here.
+ let result=dispatch(&guard)?;
+ if !guard.current(){return Ok(None)}
+ Ok(Some(result))
+}
 /// The publisher rechecks the exact job, item and policy before accepting
 /// a readback receipt and again before committing the acknowledgement.
 pub(crate) trait JointPublicationProof{
@@ -359,6 +384,19 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
   let excluded=FullVector{item:JointItem{scope_epoch:2,excluded:true,..healthy.item},policy:p};
   let fewer=FullVector{policy:VerifiedPolicyGlyphState{mask:7,..p},..healthy};
   assert!(positive(excluded,healthy));assert!(!positive(healthy,excluded));assert!(!positive(fewer,healthy));
+ }
+ #[test]fn guarded_attempt_is_only_available_for_a_new_durable_dispatch()->Result<()>{
+  let d=tempfile::tempdir()?;let(i,p)=fixture();let owner=Owner(Cell::new(Some(i)),Cell::new(Some(p)),d.path().join("joint.db"),Cell::new(true));
+  let mut c=JointQueue::initialize_fresh(&owner.2,&owner)?;
+  let Decision::Ready(j)=observe(&mut c,&owner,Some(p))?else{panic!("ready")};
+  let calls=Cell::new(0);
+  assert_eq!(run_guarded_attempt(&mut c,&owner,Some(p),j,|g|{
+   assert!(g.current());calls.set(calls.get()+1);owner.0.set(None);assert!(!g.current());Ok(())
+  })?,None);
+  owner.0.set(Some(i));
+  assert_eq!(run_guarded_attempt(&mut c,&owner,Some(p),j,|_|{calls.set(calls.get()+1);Ok(())})?,None);
+  assert_eq!(calls.get(),1);assert!(row(&c.c,i.key)?.unwrap().attempt);
+  Ok(())
  }
  #[test]fn unknown_fresh_and_uncertain_attempt_never_clear_or_replay()->Result<()>{
   let d=tempfile::tempdir()?;let(i,p)=fixture();
