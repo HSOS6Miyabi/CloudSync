@@ -327,6 +327,45 @@ fn history_download_verified_handle_reads_legacy_bytes_from_start(){
     assert_eq!(fs::read(&archive).unwrap(),original);
     assert_eq!(fs::read(root.join("visible")).unwrap(),original);
 }
+#[cfg(windows)]
+fn capture_windows_history(w:&Workspace,db:&Index,id:&str,path:&str,e:&Entry,from:&mut impl std::io::Read)->Result<()>{
+    use crate::managed_local_security as security;
+    use std::io::{Read,Seek,SeekFrom};
+    ensure!(valid_id(id)&&valid_path(path)&&e.kind=="file"&&e.valid(),"invalid historical capture");
+    w.verify()?;
+    let backup=w.work.join(format!("retired-{id}"));
+    let _parent=ordinary_directory_lease(&w.work)?;
+    w.verify()?;
+    // CREATE_NEW plus an exclusive DELETE-capable handle. On an occupied
+    // name or an unqualifiable new object we never attempt pathname cleanup.
+    let mut to=security::open_move_locked(&backup,true)?;
+    let identity=security::locked_id(&to)?;
+    let prepared=(||->Result<()>{
+        let limit=e.size.checked_add(1).context("history capture size overflow")?;
+        let n=std::io::copy(&mut from.take(limit),&mut to)?;
+        ensure!(n==e.size,"history capture size changed");
+        to.sync_all()?;
+        to.seek(SeekFrom::Start(0))?;
+        let mut hash=blake3::Hasher::new();
+        let n=std::io::copy(&mut (&mut to).take(limit),&mut hash)?;
+        ensure!(n==e.size&&hash.finalize().to_hex().as_str()==e.hash
+            &&to.metadata()?.len()==e.size&&security::locked_id(&to)?==identity,"history capture bytes or identity changed");
+        w.verify()?;
+        sync_dir(&w.work)?;
+        Ok(())
+    })();
+    if let Err(err)=prepared{
+        // Only a known pre-record failure of this process's newly-created
+        // ordinary object can be cleaned. Unknown qualification retains it.
+        if w.verify().is_ok()&&security::locked_id(&to).is_ok_and(|id|id==identity){
+            let _=security::delete_locked(&to);
+        }
+        return Err(err);
+    }
+    // A failed SQLite recording can be outcome-uncertain. Keep the complete
+    // held archive rather than deleting the name on any record error.
+    record_version(&db.db,id,path,e)
+}
 pub fn capture_tree(w:&Workspace,db:&Index,root:&str)->Result<()>{
     let entries=crate::moves::scan(w,root)?;
     for (path,mut e) in entries{
@@ -336,16 +375,21 @@ pub fn capture_tree(w:&Workspace,db:&Index,root:&str)->Result<()>{
         let duplicate:bool=db.db.query_row("SELECT EXISTS(SELECT 1 FROM history WHERE path=?1 AND json_extract(entry,'$.hash')=?2 AND json_extract(entry,'$.revision')=?3)",params![path,e.hash,e.revision],|r|r.get(0))?;
         if duplicate{continue;}
         let id=new_id();
-        let backup=w.work.join(format!("retired-{id}"));
         let mut from=File::open(w.path(&path)?)?;
-        let mut to=fs::OpenOptions::new().create_new(true).write(true).open(&backup)?;
-        let result=(||->Result<()>{
-            std::io::copy(&mut from,&mut to)?;to.sync_all()?;drop(to);
-            verify_file(&backup,&e)?;sync_dir(&w.work)?;
-            record_version(&db.db,&id,&path,&e)
-        })();
-        if result.is_err(){let _=fs::remove_file(&backup);}
-        result?;
+        #[cfg(windows)]
+        capture_windows_history(w,db,&id,&path,&e,&mut from)?;
+        #[cfg(not(windows))]
+        {
+            let backup=w.work.join(format!("retired-{id}"));
+            let mut to=fs::OpenOptions::new().create_new(true).write(true).open(&backup)?;
+            let result=(||->Result<()>{
+                std::io::copy(&mut from,&mut to)?;to.sync_all()?;drop(to);
+                verify_file(&backup,&e)?;sync_dir(&w.work)?;
+                record_version(&db.db,&id,&path,&e)
+            })();
+            if result.is_err(){let _=fs::remove_file(&backup);}
+            result?;
+        }
     }
     Ok(())
 }
@@ -751,4 +795,45 @@ fn ordinary_usage_reopen_repairs_only_missing_derived_accounting()->Result<()>{
         &&version(&db)?=="1","failed repair changed derived schema or counter");
     unchanged(&db,"{\"size\":-1}")?;
     Ok(())
+}
+
+
+#[cfg(all(test,windows))]
+#[test]
+fn webdav_history_capture_preserves_unknown_and_cleans_only_owned_partial()->Result<()>{
+    use std::io::{self,Read};
+    struct Broken(bool);
+    impl Read for Broken{
+        fn read(&mut self,b:&mut [u8])->io::Result<usize>{
+            if self.0{return Err(io::Error::other("synthetic source failure"));}
+            if b.is_empty(){return Ok(0);}
+            self.0=true;b[0]=b'x';Ok(1)
+        }
+    }
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+    let w=Workspace::open(&root,&state)?;let db=Index::open(&w.state.join("index.db"),&w.root)?;
+    let existing="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";let partial="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";let uncertain="cccccccccccccccccccccccccccccccc";
+    let occupied=w.work.join(format!("retired-{existing}"));let failed=w.work.join(format!("retired-{partial}"));let retained=w.work.join(format!("retired-{uncertain}"));
+    fs::write(&occupied,b"independent archive")?;
+    let occupied_id=file_key(&occupied,&fs::symlink_metadata(&occupied)?);
+    let expected=manifest(&b"oldA"[..])?.entry();
+    ensure!(capture_windows_history(&w,&db,existing,"item.bin",&expected,&mut &b"oldA"[..]).is_err(),"occupied history name was accepted");
+    ensure!(fs::read(&occupied)?==b"independent archive"&&file_key(&occupied,&fs::symlink_metadata(&occupied)?)==occupied_id,"unknown archive changed");
+    ensure!(capture_windows_history(&w,&db,partial,"item.bin",&expected,&mut Broken(false)).is_err(),"broken source was accepted");
+    ensure!(fs::symlink_metadata(&failed).is_err_and(|e|e.kind()==io::ErrorKind::NotFound),"owned partial archive not cleared");
+    db.db.execute_batch("CREATE TRIGGER fixture_record_failure BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT,'synthetic record failure'); END;")?;
+    ensure!(capture_windows_history(&w,&db,uncertain,"item.bin",&expected,&mut &b"oldA"[..]).is_err(),"failed history recording was acknowledged");
+    ensure!(fs::read(&retained)?==b"oldA"&&db.db.query_row("SELECT COUNT(*) FROM history",[],|r|r.get::<_,u64>(0))?==0,"record failure lost verified archive or changed history");
+    db.db.execute_batch("DROP TRIGGER fixture_record_failure;")?;
+    let item=root.join("item.bin");let neighbor=root.join("neighbor.bin");fs::write(&item,b"oldA")?;fs::write(&neighbor,b"keep")?;
+    capture_tree(&w,&db,"item.bin")?;
+    let versions=list(&db,Some("item.bin"),None,10)?;
+    ensure!(versions.len()==1&&versions[0].entry.hash==expected.hash,"actual capture_tree did not record verified history");
+    let archive=w.work.join(format!("retired-{}",versions[0].id));
+    ensure!(fs::read(&archive)?==b"oldA"&&fs::read(&item)?==b"oldA"&&fs::read(&neighbor)?==b"keep"
+        &&fs::read(&occupied)?==b"independent archive"&&fs::read(&retained)?==b"oldA","actual capture altered retained or live bytes");
+    capture_tree(&w,&db,"item.bin")?;
+    ensure!(list(&db,Some("item.bin"),None,10)?.len()==1,"duplicate capture semantics changed");
+    drop(db);drop(w);t.disable_cleanup(false);Ok(())
 }
