@@ -424,6 +424,13 @@ impl Client{
         let b=s.base.get(p).cloned().unwrap_or_default();
         let r=s.remote.get(p).cloned().unwrap_or_default();
         use crate::reconcile::Side;
+        // A new directory forces its whole subtree to one side, including
+        // ordinary file children. Reuse the normal transfer and terminal
+        // checks only when its decision agrees with the forced side.
+        if self.cloud.is_none()&&!l.same(&r)&&((side==Side::Remote&&r.kind=="file"&&l.kind!="dir"&&l.same(&b))
+            ||(side==Side::Local&&l.kind=="file"&&r.kind!="dir"&&r.same(&b))){
+            return self.reconcile(s,p,l)
+        }
         let (result,action)=if l.same(&r){
             if let Some(c)=&self.cloud{if r.kind=="file"{c.mark(&self.w.root,p,&r)?;}}
             (r,"")
@@ -438,10 +445,9 @@ impl Client{
         };
         self.finish_reconcile(s,p,&l,&b,result,action)
     }
-    // Only an ordinary same-path file whose existing physical identity is known
-    // qualifies for these events. This is advisory observation, not a lease.
-    // The CF provider (including fallback paths), absent/replaced files and
-    // forced/conflicting reconciliation are deliberately outside this slice.
+    // Same-path ordinary files qualify, including a verified absent download
+    // target. Existing files require a matching physical identity. Cloud Files,
+    // conflict copies and directory replacements stay outside this ledger.
     fn ordinary_progress<'p>(&self,p:&'p str,l:&Entry,direction:client_native_progress::Direction)->Option<client_native_progress::Attempt<'p>>{
         if self.cloud.is_some()||!valid_path(p){return None}
         // pull verifies absence before starting the stage. Its ledger describes

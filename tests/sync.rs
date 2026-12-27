@@ -185,12 +185,15 @@ fn ordinary_native_progress_capture(root:&Path,state:&Path,url:&str,home:&Path)-
 }
 fn assert_ordinary_native_progress(events:&[serde_json::Value],direction:&str,total:u64){assert_ordinary_native_terminal(events,direction,total,"complete")}
 fn assert_ordinary_native_terminal(events:&[serde_json::Value],direction:&str,total:u64,terminal:&str){
+    assert_ordinary_native_path_terminal(events,"sample.bin",direction,total,terminal)
+}
+fn assert_ordinary_native_path_terminal(events:&[serde_json::Value],path:&str,direction:&str,total:u64,terminal:&str){
     assert!(events.len()>=3,"expected start, positive progress and terminal");
     let mut prior=0;
     for(index,event)in events.iter().enumerate(){
         let fields=event.as_object().expect("transfer event object");
         assert_eq!(fields.len(),6,"ordinary transfer schema changed");
-        assert_eq!(event["path"].as_str(),Some("sample.bin"));
+        assert_eq!(event["path"].as_str(),Some(path));
         assert_eq!(event["direction"].as_str(),Some(direction));
         assert_eq!(event["total_bytes"].as_u64(),Some(total));
         let done=event["completed_bytes"].as_u64().expect("logical bytes");
@@ -203,6 +206,25 @@ fn assert_ordinary_native_terminal(events:&[serde_json::Value],direction:&str,to
         else{assert!(done>prior,"duplicate progress event")}
         prior=done;
     }
+}
+#[test]
+fn ordinary_native_progress_new_subtree_reports_both_directions(){
+    let(mut hosted,server,url)=native_progress_fixture();
+    let scratch=hosted.scratch.path();
+    let home=scratch.join("home");
+    let left=scratch.join("left");let right=scratch.join("right");
+    for dir in [&home,&left,&right]{fs::create_dir(dir).unwrap();}
+    let path="new/subtree/sample.bin";
+    let bytes=vec![0x53;2*MAX_CHUNK+17];
+    put(&left,path,&bytes);
+    let upload=ordinary_native_progress_once(&left,&scratch.join("left-state"),&url,&home);
+    assert_ordinary_native_path_terminal(&upload,path,"upload",bytes.len() as u64,"complete");
+    assert!(get(&server.w.root,path)==bytes);
+    let download=ordinary_native_progress_once(&right,&scratch.join("right-state"),&url,&home);
+    assert_ordinary_native_path_terminal(&download,path,"download",bytes.len() as u64,"complete");
+    assert!(get(&right,path)==bytes);
+    assert!(ordinary_native_progress_once(&right,&scratch.join("right-state"),&url,&home).is_empty());
+    assert!(hosted.finish(),"owned Native progress server did not join naturally");
 }
 #[test]
 fn ordinary_native_loopback_progress_positive_and_noop(){
