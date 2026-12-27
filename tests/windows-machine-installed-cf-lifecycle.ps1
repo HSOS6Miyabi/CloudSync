@@ -10,7 +10,7 @@ function Invoke-OwnedMachineCloudFilesGate(
     if(!$OnProtectedUninstall){throw 'Missing real uninstaller refusal callback'}
     $agent=(Assert-Ordinary (Join-Path $InstallDirectory 'cloudsync.exe') $false).FullName
     $agentHash=(Get-FileHash -LiteralPath $agent).Hash
-    $base=[Environment]::GetFolderPath('LocalApplicationData')
+    $base=[Environment]::GetFolderPath('UserProfile')
     [void](Assert-Ordinary $base $true)
     if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($base)).DriveFormat -cne 'NTFS'){throw 'Real CF fixture requires NTFS'}
     $fixture=Join-Path $base ('CloudSyncMachineCF-'+[guid]::NewGuid().ToString('N'))
