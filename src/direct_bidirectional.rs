@@ -170,13 +170,18 @@ fn inspect_local_file_exact(path: &Path) -> Result<Option<LocalObserved>> {
 // same-handle no-replace archive rename, rather than reopen an observed name.
 #[cfg(windows)]
 fn archive_verified_local_delete(
-    root: &Path, relative: &str, archive: &Path, observed: &LocalObserved,
+    w: &Workspace, relative: &str, archive: &Path, observed: &LocalObserved,
 ) -> Result<bool> {
     let Some(physical) = observed.file_id.as_deref() else { return Ok(false) };
     let Some((path, _source_parents)) =
-        crate::remote_store::direct_local_path_lease(root, relative)? else { return Ok(false) };
+        crate::remote_store::direct_local_path_lease(&w.root, relative)? else { return Ok(false) };
     let parent = archive.parent().context("missing local archive parent")?;
+    ensure!(parent == w.work.join("bidirectional-archive"), "invalid local archive scope");
+    let _work_parent = crate::model::ordinary_directory_lease(&w.work)?;
+    w.verify()?; // both source ancestors and stored workspace parent held
+    fs::create_dir_all(parent)?;
     let _archive_parent = crate::model::ordinary_directory_lease(parent)?;
+    w.verify()?;
     let mut file = crate::managed_local_security::open_move_locked(&path, false)?;
     if crate::remote_store::direct_local_file_id(&file)? != physical
         || file.metadata()?.len() != observed.identity.size {
@@ -188,6 +193,7 @@ fn archive_verified_local_delete(
     if actual != observed.identity || crate::remote_store::direct_local_file_id(&file)? != physical {
         return Ok(false);
     }
+    w.verify()?;
     crate::managed_local_security::rename_locked(&file, archive)?;
     Ok(true)
 }
@@ -1045,13 +1051,12 @@ impl Direct {
             return Ok(false);
         }
         let archive_dir = self.archive_dir_local();
+        #[cfg(not(windows))]
         fs::create_dir_all(&archive_dir)?;
         let archive_path = archive_dir.join(format!("deleted-{op_id}"));
         #[cfg(windows)]
         {
-            self.w.verify()?;
-            let _work_parent = crate::model::ordinary_directory_lease(&self.w.work)?;
-            if !archive_verified_local_delete(&self.w.root, path, &archive_path, observed)? {
+            if !archive_verified_local_delete(&self.w, path, &archive_path, observed)? {
                 self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
                 return Ok(false);
             }
@@ -1705,9 +1710,10 @@ mod tests {
     fn bidirectional_local_delete_rejects_replaced_or_changed_observed_file() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("root");
-        let archive = tmp.path().join("archive");
+        let state = tmp.path().join("state");
         fs::create_dir(&root)?;
-        fs::create_dir(&archive)?;
+        let w = Workspace::open(&root, &state)?;
+        let archive = w.work.join("bidirectional-archive");
         let file = root.join("item");
         let prior = root.join("prior");
         let neighboring = root.join("neighbor");
@@ -1722,7 +1728,7 @@ mod tests {
         fs::write(&file, b"oldA")?;
         ensure!(inspect_local_file_exact(&file)?.unwrap().file_id != observed.file_id,
             "replacement fixture did not change generation");
-        assert!(!archive_verified_local_delete(&root, "item", &retired, &observed)?);
+        assert!(!archive_verified_local_delete(&w, "item", &retired, &observed)?);
         assert_eq!(fs::read(&file)?, b"oldA");
         assert_eq!(fs::read(&prior)?, b"oldA");
         assert!(!retired.exists());
@@ -1730,17 +1736,17 @@ mod tests {
         let replacement = inspect_local_file_exact(&file)?.unwrap();
         fs::write(&file, b"newA")?;
         assert_eq!(inspect_local_file_exact(&file)?.unwrap().file_id, replacement.file_id);
-        assert!(!archive_verified_local_delete(&root, "item", &retired, &replacement)?);
+        assert!(!archive_verified_local_delete(&w, "item", &retired, &replacement)?);
         assert_eq!(fs::read(&file)?, b"newA");
         assert!(!retired.exists());
 
         let valid = inspect_local_file_exact(&file)?.unwrap();
         fs::write(&retired, b"occupied")?;
-        assert!(archive_verified_local_delete(&root, "item", &retired, &valid).is_err());
+        assert!(archive_verified_local_delete(&w, "item", &retired, &valid).is_err());
         assert_eq!(fs::read(&retired)?, b"occupied");
         assert_eq!(fs::read(&file)?, b"newA");
         let valid_archive = archive.join("qualified");
-        assert!(archive_verified_local_delete(&root, "item", &valid_archive, &valid)?);
+        assert!(archive_verified_local_delete(&w, "item", &valid_archive, &valid)?);
         assert!(!file.exists());
         let final_archive = inspect_local_file_exact(&valid_archive)?.unwrap();
         assert_eq!(final_archive.file_id, valid.file_id);
