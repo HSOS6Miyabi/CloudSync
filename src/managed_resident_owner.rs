@@ -1255,6 +1255,115 @@ mod tests {
             panic!("read approval attempted installation access")
         }
     }
+    // Test-only independently supplied read approvals. Architecture labels
+    // are synthetic package identities, not actual CPU binaries or authority.
+    #[test]
+    fn per_item_read_only_publisher_references_survive_distinct_local_package_identity() -> Result<()> {
+        struct PublisherReads {
+            first_request: ItemRequest,
+            second_request: ItemRequest,
+            first: ReadOnlyResidentPreviewHost,
+            second: ReadOnlyResidentPreviewHost,
+            first_publisher_changed: AtomicBool,
+        }
+        impl ResidentPreviewHost for PublisherReads {
+            fn current_approval(&self, r: &ItemRequest) -> Option<ItemApproval> {
+                if r.publish { return None; }
+                if r == &self.first_request {
+                    // Simulate an independent owner changing its publisher
+                    // approval, rather than deriving it from a local key.
+                    if self.first_publisher_changed.load(Ordering::SeqCst) {
+                        self.second.current_approval(r)
+                    } else {
+                        self.first.current_approval(r)
+                    }
+                } else if r == &self.second_request {
+                    self.second.current_approval(r)
+                } else { None }
+            }
+            #[cfg(all(windows, feature = "resident-preview-worker"))]
+            fn current_installation(&self, _: &ItemApproval) -> Option<NativeWorkerInstallReference> {
+                panic!("read-only publisher routing requested local installation")
+            }
+            #[cfg(all(windows, feature = "resident-preview-worker"))]
+            fn acquire_installation(&self, _: &ItemApproval) -> Option<OwnerNativeWorkerInstall> {
+                panic!("read-only publisher routing requested local execution")
+            }
+        }
+        let first_request = ItemRequest {
+            session: "a".repeat(64), epoch: "b".repeat(64), repository: "c".repeat(64),
+            workspace_identity: "synthetic-independent-receiver".into(), catalog_generation: 7,
+            key_version: 1, policy_digest: "d".repeat(64), path: "Projects/Docs/a.pdf".into(),
+            logical_id: "e".repeat(64), content_version: "f".repeat(64),
+            directory_id: "4".repeat(64), parent_id: "5".repeat(64), digest: "6".repeat(64),
+            size: 128, publish: false,
+        };
+        let second_request = ItemRequest {
+            path: "Projects/Docs/b.mp4".into(), logical_id: "7".repeat(64),
+            content_version: "8".repeat(64), digest: "9".repeat(64),
+            ..first_request.clone()
+        };
+        let first_grant = SharedNativePublicationGrant {
+            repository: first_request.repository.clone(), shared_scope: "1".repeat(64),
+            generation: 3, shared_policy_digest: "2".repeat(64), package_digest: "3".repeat(64),
+        };
+        let second_grant = SharedNativePublicationGrant {
+            package_digest: "4".repeat(64), ..first_grant.clone()
+        };
+        // A local receiver build can have a third digest, e.g. ARM64 rather
+        // than x64. Its identity cannot substitute for either publisher.
+        let local_reference = crate::preview_pack::native_shared_publication_reference(
+            &first_grant.shared_scope, first_grant.generation, &first_grant.shared_policy_digest,
+            &"5".repeat(64),
+        )?;
+        let first_gate = RevocationGate::new();
+        let second_gate = RevocationGate::new();
+        let host = PublisherReads {
+            first_request: first_request.clone(), second_request: second_request.clone(),
+            first: ReadOnlyResidentPreviewHost::new(first_grant.clone(), first_gate.clone())?,
+            second: ReadOnlyResidentPreviewHost::new(second_grant.clone(), second_gate.clone())?,
+            first_publisher_changed: AtomicBool::new(false),
+        };
+        let a = ItemLease::acquire(&host, first_request.clone())?;
+        let b = ItemLease::acquire(&host, second_request.clone())?;
+        assert_eq!(a.shared_reference(), first_grant.shared_reference()?);
+        assert_eq!(b.shared_reference(), second_grant.shared_reference()?);
+        assert_ne!(a.shared_reference(), b.shared_reference());
+        assert_ne!(a.shared_reference(), local_reference);
+        assert_ne!(b.shared_reference(), local_reference);
+        #[cfg(all(windows, feature = "resident-preview-worker"))]
+        {
+            assert!(a.approved_native_worker().is_none());
+            assert!(b.approved_native_worker().is_none());
+        }
+        for denied in [
+            ItemRequest { publish: true, ..first_request.clone() },
+            ItemRequest { publish: true, ..second_request.clone() },
+            ItemRequest { content_version: "0".repeat(64), ..first_request.clone() },
+            ItemRequest { path: second_request.path.clone(), ..first_request.clone() },
+            ItemRequest { catalog_generation: 8, ..second_request.clone() },
+        ] {
+            assert!(ItemLease::acquire(&host, denied).is_err());
+        }
+        // Existing in-flight read authorization cannot silently switch to
+        // a different package digest (nor recover if the owner switches back).
+        host.first_publisher_changed.store(true, Ordering::SeqCst);
+        assert!(!a.current());
+        assert!(b.current());
+        host.first_publisher_changed.store(false, Ordering::SeqCst);
+        assert!(!a.current());
+        let fresh_a = ItemLease::acquire(&host, first_request.clone())?;
+        assert_eq!(fresh_a.shared_reference(), first_grant.shared_reference()?);
+        first_gate.revoke();
+        assert!(!fresh_a.current());
+        assert!(ItemLease::acquire(&host, first_request).is_err());
+        assert!(b.current());
+        assert_eq!(ItemLease::acquire(&host, second_request)?.shared_reference(), second_grant.shared_reference()?);
+        second_gate.revoke();
+        assert!(!b.current());
+        Ok(())
+    }
+
     #[test]
     fn read_approval_never_installs_and_observed_logout_is_final() -> Result<()> {
         let request = ItemRequest {

@@ -72,3 +72,42 @@ deployment for the session lifetime and revokes the live owner gate before
 teardown. The normal CLI intentionally cannot construct an independent owner
 grant. The explicit native deployment status command is the reachable
 inspection path until the product owner issuer is connected.
+
+### Cross-architecture cached preview: separate publisher read reference (TODO)
+
+A local renderer's installed package digest and the authenticated publisher
+package digest on an existing encrypted preview can differ (for example x64
+publication and ARM64 reception, or separately approved package versions).
+`SharedNativePublicationGrant::shared_reference` deliberately includes the
+exact publisher package digest. A receiver without a Worker can use the
+existing `ReadOnlyResidentPreviewHost` and per-item `ResidentPreviewHost` /
+`ItemRequest` / `ItemApproval` interface; the independent product owner must
+select the approved publisher grant for that **read** item and current
+catalog/key/policy generation. The grant is not implied by a local master/key,
+installed renderer, matching extension, or a digest obtained from a manifest.
+The existing qualified local Worker grant/installation remains specific to
+**publication** and cannot substitute for a different publisher reference.
+
+The new synthetic `per_item_read_only_publisher_references_survive_distinct_local_package_identity`
+regression design routes two exact item requests to two independently supplied
+read-only fixture hosts with distinct synthetic publisher digest markers. It
+checks the references differ from each other and from a third local-package
+marker; no local Worker access or publication is possible, altered item/version
+and generation are rejected, an in-flight owner-reference change permanently
+retires the old lease, and revocation of one item leaves the other independent.
+It does not create a product owner, test an encrypted record, or establish a
+physical or architecture-specific acceptance result.
+
+Next real integration: on independently authorized devices with actual
+qualified publisher programs, create two synthetic PDF/video previews with
+explicit publisher references and encrypted pack identities. A cold receiver
+using the existing read-only per-item host path must return exact current PNG
+bytes/dimensions/version from the approved remote publisher reference without
+an installed local Worker or original hydration. A second local publisher
+program with a different binary identity cannot stand in for either prior
+publisher grant. Verify wrong publisher/owner/key/generation/version and
+revocation fail before immutable range access, and that unrelated approved
+items remain readable. Record actual distinct physical OS/architecture and
+transport evidence; snapshot transfer or a host label is not live shared
+provider or hardware proof. No implementation should remove package digest or
+shared generation from the authenticated source identity to make this pass.
