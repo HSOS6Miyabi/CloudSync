@@ -572,7 +572,9 @@ mod tests {
         next.item.scope_epoch += 1;
         let successor = DirectoryObservation { vector: next, directory_entry_digest: [33; 32],
             commit_receipt: [34; 32], ..dir };
-        let acked = |old, resources| DirectoryPrior::Acked { directory: old, ack: [35; 32], resources };
+        fn acked(old: DirectoryObservation, resources: &[Resource]) -> DirectoryPrior<'_> {
+            DirectoryPrior::Acked { directory: old, ack: [35; 32], resources }
+        }
         let expected = next.resources().unwrap();
         assert!(!expected.contains(&SPLIT_RESOURCE));
         assert_eq!(project_directory_prefix(r, next, Some(successor), Some(successor), acked(dir, &OLD)),
