@@ -1,5 +1,7 @@
 # CloudSync 交接手册（2026-12-26）
 
+[第 29 批十个工作包的合并记录与剩余验收](HANDOFF-W29-MERGE-ZH.md)
+
 [Explorer 注册身份、图标读回及 A1 跨进程实机验收通过](windows-explorer-enabled-processor-glyphs-zh.md)。旧登记不自动迁移。四视图完整验收另行跟踪。
 
 [A、D、F1、F2 已合入主线，查看测试结果和待验收项](HANDOFF-20261227-A-D-F1-F2-ZH.md)。
