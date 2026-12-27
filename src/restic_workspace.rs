@@ -37,6 +37,9 @@ fn persistent_restic_trust_gate_never_adopts_legacy_or_changed_ca(){
 fn pending_attach_receipt(db:&rusqlite::Connection)->Result<bool>{
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key IN ('restic_refresh_pending','restic_publish_pending'))",[],|r|r.get(0))?)
 }
+fn refresh_pending(db:&rusqlite::Connection)->Result<bool>{
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='restic_refresh_pending')",[],|r|r.get(0))?)
+}
 fn clear_detached_metadata(db:&rusqlite::Connection)->Result<()>{
     db.execute_batch("DELETE FROM meta WHERE key IN('restic_head','restic_refresh_pending','restic_publish_pending','restic_binding','restic_ca_trust','restic_availability_deferred','backup_rules','ntfs_usn_cursor');")?;
     Ok(())
@@ -53,6 +56,7 @@ fn restic_pending_first_attach_and_detach_binding_are_transactional(){
     for key in ["restic_refresh_pending","restic_publish_pending"]{
         db.execute("INSERT INTO meta VALUES(?1,'receipt')",[key]).unwrap();
         assert!(pending_attach_receipt(&db).unwrap());
+        assert_eq!(refresh_pending(&db).unwrap(),key=="restic_refresh_pending");
         let tx=db.transaction().unwrap();
         clear_detached_metadata(&tx).unwrap();
         assert!(!pending_attach_receipt(&tx).unwrap());
@@ -501,7 +505,7 @@ impl Mounted{
         println!("SYNC START");
         self.w.verify()?;
         self.resume_published()?;
-        let pending:bool=self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='restic_refresh_pending')",[],|r|r.get(0))?;
+        let pending:bool=refresh_pending(&self.db.db)?;
         ensure!(!pending,"resolve the pending remote change before publishing a snapshot");
         self.provider().status(1);
         let rules=Rules::read(&self.w.state)?;
@@ -530,18 +534,25 @@ impl Mounted{
             ensure!(!pending_attach_receipt(&self.db.db)?&&!restic::publication_pending(&self.w)?,
                 "Pending repository recovery is paused; resume syncing before detaching");
         }
+        // Standalone detach opens the provider without attach(). Never discard
+        // a partially applied remote tree while promising a complete local copy.
+        self.w.verify()?;
+        ensure!(!refresh_pending(&self.db.db)?,
+            "Repository refresh is incomplete; resume syncing before detaching");
         println!("DETACH START");
         self.provider().set_pause_hydration_reject(reject)?;
         self.resume_published()?;
         #[cfg(test)] eprintln!("Hydrate repository placeholders");
         let hydrated=cloud::hydrate_tree(&self.w.root);
         if reject{hydrated.context("Could not download files while pause hydration is rejected; resume syncing before detaching")?;}else{hydrated?;}
+        self.w.verify()?;
         #[cfg(test)] eprintln!("Disconnect repository callbacks");
         self.provider.as_mut().context("repository provider disconnected")?.disconnect()?;
         drop(self.provider.take());
         #[cfg(test)] eprintln!("Revert hydrated placeholders");
         cloud::revert_tree(&self.w.root,false)?;
         cloud::ensure_plain_tree(&self.w.root)?;
+        self.w.verify()?;
         #[cfg(test)] eprintln!("Unregister repository root");
         cloud::unregister(&self.w.root)?;
         self.store.delete_file(&format!("cloudsync/refs/{}.json",self.db.epoch()?))?;
@@ -594,7 +605,11 @@ impl Mounted{
                 mark_restic_availability_deferred(&self.db.db)?;
                 pending.changed(Instant::now());
             }
-            if crate::client::take_detach_request(&detach)?{
+            let detach_requested=crate::client::take_detach_request(&detach)?;
+            if detach_requested && refresh_pending(&self.db.db)? {
+                // Keep the provider running so the refresh below can recover.
+                eprintln!("DETACH ERROR: Repository refresh is incomplete; resume syncing and retry after recovery");
+            }else if detach_requested{
                 match self.detach_with_pause_hydration(observation.reject_new_fetch){
                     Ok(())=>return Ok(()),
                     Err(error)=>{if !observation.reject_new_fetch||self.provider.is_none(){return Err(error)}eprintln!("DETACH ERROR: {error:#}");}
@@ -651,7 +666,7 @@ impl Mounted{
             }
             crate::pause_hydration::announce(late_observation,&mut paused);
             if !late_observation.paused&&!restic_availability_deferred(&self.db.db)?{
-                let refresh_pending:bool=self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='restic_refresh_pending')",[],|r|r.get(0))?;
+                let refresh_pending:bool=refresh_pending(&self.db.db)?;
                 if refresh_pending||!remote_check.is_zero()&&last_remote.elapsed()>=remote_check{
                     match self.refresh(){Ok(_)=>{},Err(e)=>{self.provider().status(2);eprintln!("SYNC ERROR: {e:#}");last_remote=now;let _=rx.recv_timeout(Duration::from_secs(1));continue}}
                     last_remote=now;
@@ -705,10 +720,18 @@ mod tests{
             assert_eq!(session.read_range(&head.snapshot,"workspace/file.bin",0,16).unwrap(),vec![0xA3;16]);
             assert_eq!(session.read_range(&head.snapshot,"workspace/new.txt",0,17).unwrap(),b"new local content");
         }
+        // Simulate interruption after recording the refresh, before apply.
+        let mut mounted=mounted;
+        mounted.stage_refresh(&Head{paths:None,..head}).unwrap();
+        assert!(mounted.detach().unwrap_err().to_string().contains("refresh is incomplete"));
+        assert!(refresh_pending(&mounted.db.db).unwrap());
+        assert!(cloud::owned_root(&root).unwrap());
+        assert_eq!(cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
+        mounted.attach(None,"workspace").unwrap();
+        assert!(!refresh_pending(&mounted.db.db).unwrap());
         eprintln!("Hydrate before detach");
         assert_eq!(fs::read(&p).unwrap(),bytes);
         eprintln!("Detach repository workspace");
-        let mut mounted=mounted;
         mounted.detach().unwrap();
         assert!(mounted.head().unwrap().is_none());
         let binding:Option<String>=mounted.db.db.query_row("SELECT value FROM meta WHERE key='restic_binding'",[],|r|r.get(0)).optional().unwrap();
