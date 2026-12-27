@@ -68,6 +68,31 @@ impl EmptyCollection{
         }
         Ok(())
     }
+    // Standard conditional DELETE for one verified data file. OpenDAL's
+    // WebDAV deleter ignores OpDelete conditions, so use the same scoped
+    // authenticated, no-retry/no-redirect HTTP mutation transport as MOVE.
+    pub(super) async fn conditional_direct_delete(&self,path:&str,etag:&str)->Result<()>{
+        checked_relative(path)?;
+        ensure!(path.starts_with("files/")&&!path.ends_with('/')&&
+            super::remote_full_read::strong_etag(etag),"Direct WebDAV strong file version required");
+        let mut target=self.base.clone();{
+            let mut parts=target.path_segments_mut().map_err(|_|anyhow::anyhow!("invalid Direct WebDAV base"))?;
+            parts.pop_if_empty();for component in path.split('/'){parts.push(component);}
+        }
+        let request=self.plan.staged_mutation_request(reqwest013::Method::DELETE,target.clone()).await?
+            .header(reqwest013::header::IF_MATCH,etag).header(reqwest013::header::CONTENT_LENGTH,"0");
+        let request=match &self.auth{Auth::None=>request,Auth::Basic(u,p)=>request.basic_auth(u,Some(p)),Auth::Bearer(t)=>request.bearer_auth(t)};
+        let mut reply=request.send().await.map_err(|_|anyhow::anyhow!("Direct conditional WebDAV deletion outcome unknown; retain pending operation"))?;
+        self.plan.observe(reply.version());
+        ensure!(reply.url()==&target&&self.plan.staged_put_response_version_ok(reply.version())&&
+            matches!(reply.status().as_u16(),200|204),"Direct conditional WebDAV deletion refused or outcome unknown; retain pending operation");
+        let mut total=0usize;
+        while let Some(chunk)=reply.chunk().await.map_err(|_|anyhow::anyhow!("Direct conditional WebDAV deletion reply incomplete; retain pending operation"))?{
+            total=total.checked_add(chunk.len()).context("Direct conditional DELETE response overflow")?;
+            ensure!(total<=64*1024,"Direct conditional DELETE response too large; retain pending operation");
+        }
+        Ok(())
+    }
     fn capability(response:&reqwest013::Response)->bool{
         response.status().is_success()&&response.headers().get(CAP).is_some_and(|v|v=="1")
     }
@@ -99,6 +124,41 @@ impl EmptyCollection{
 #[cfg(test)]mod tests{
  use super::*;
  use std::sync::{Arc,Mutex,mpsc};
+ #[test]fn conditional_direct_webdav_delete_uses_one_strong_authenticated_request(){
+  use axum::response::IntoResponse;
+  let (tx,rx)=mpsc::channel();let (stop,done)=tokio::sync::oneshot::channel();
+  let seen=Arc::new(Mutex::new(Vec::<(String,String,String)>::new()));
+  let live=Arc::new(Mutex::new(true));let captured=seen.clone();let object=live.clone();
+  let h=std::thread::spawn(move||tokio::runtime::Runtime::new().unwrap().block_on(async{
+    let router=axum::Router::new().fallback(move|req:axum::extract::Request|{let c=captured.clone();let object=object.clone();async move{
+      let tag=req.headers().get("if-match").and_then(|v|v.to_str().ok()).unwrap_or("").to_owned();
+      assert_eq!(req.headers().get("authorization").and_then(|v|v.to_str().ok()),Some("Basic dGVzdDpzeW50aGV0aWMtb25seQ=="));
+      c.lock().unwrap().push((req.method().as_str().to_owned(),req.uri().path().to_owned(),tag.clone()));
+      if tag=="\"redirect\""{return (axum::http::StatusCode::TEMPORARY_REDIRECT,[("location","/elsewhere")],"").into_response();}
+      if tag=="\"unsupported\""{return axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response();}
+      if tag!="\"current\""{return axum::http::StatusCode::PRECONDITION_FAILED.into_response();}
+      *object.lock().unwrap()=false;
+      axum::http::StatusCode::NO_CONTENT.into_response()
+    }});
+    let l=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();tx.send(l.local_addr().unwrap()).unwrap();
+    axum::serve(l,router).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+  }));
+  let addr=rx.recv().unwrap();let options=HashMap::from([("endpoint".into(),format!("http://{addr}/dav")),("root".into(),"/own".into()),("username".into(),"test".into()),("password".into(),"synthetic-only".into())]);
+  let c=EmptyCollection::new(&options,webdav_transport::Prefs::default()).unwrap().unwrap();
+  let rt=tokio::runtime::Runtime::new().unwrap();
+  assert!(rt.block_on(c.conditional_direct_delete("files/item","W/\"weak\"")).is_err());
+  assert!(rt.block_on(c.conditional_direct_delete("other/item","\"current\"")).is_err());
+  assert!(seen.lock().unwrap().is_empty());
+  for tag in ["\"stale\"","\"unsupported\"","\"redirect\""]{
+    assert!(rt.block_on(c.conditional_direct_delete("files/item",tag)).is_err());
+    assert!(*live.lock().unwrap());
+  }
+  rt.block_on(c.conditional_direct_delete("files/item","\"current\"")).unwrap();
+  assert!(!*live.lock().unwrap());
+  assert_eq!(*seen.lock().unwrap(),["\"stale\"","\"unsupported\"","\"redirect\"","\"current\""].into_iter()
+    .map(|s|("DELETE".to_owned(),"/dav/own/files/item".to_owned(),s.to_owned())).collect::<Vec<_>>());
+  stop.send(()).unwrap();h.join().unwrap();
+ }
  #[test]fn generic_or_redirected_webdav_never_gets_custom_mutation(){
   for redirect in [false,true]{
    let (tx,rx)=mpsc::channel();let (stop,done)=tokio::sync::oneshot::channel();

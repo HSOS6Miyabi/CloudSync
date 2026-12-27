@@ -186,6 +186,21 @@ impl Multipart{
         Ok(Self{part,concurrency:self.concurrency.min((1024*1024*1024/part).max(1))})
     }
 }
+// Bind the S3 mutation to the freshly verified strong object validator.
+// The per-request transport does not redirect/retry a potentially applied
+// mutation; existing ordinary storage authentication stays with the Operator.
+async fn conditional_direct_s3_delete(op:&Operator,p:&str,etag:&str)->Result<()>{
+    checked_relative(p)?;
+    ensure!(p.starts_with("files/")&&op.info().scheme()=="s3"&&op.info().capability().delete_with_if_match
+        &&remote_full_read::strong_etag(etag),"Direct S3 conditional file version unavailable; preserve remote object");
+    let http=reqwest013::Client::builder()
+        .redirect(reqwest013::redirect::Policy::none()).retry(reqwest013::retry::never())
+        .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(60)).http1_only().build()?;
+    let transport=opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(http));
+    let isolated=op.clone().with_context(opendal::OperationContext::new().with_http_transport(transport));
+    isolated.delete_with(p).if_match(etag).await
+        .context("Direct conditional S3 deletion refused or outcome unknown; retain pending operation")
+}
 #[derive(Clone)]
 pub enum Store{
     Local(PathBuf),
@@ -1768,14 +1783,31 @@ impl Store{
                 ensure!(self.stat(p)?.is_none(),"SFTP file still present after unlink");
                 Ok(())
             }
-            Self::Remote{op,runtime,..}=>{
-                let scheme=op.info().scheme();
+            Self::Remote{op,runtime,webdav_empty,..}=>{
+                let info=op.info();
+                let scheme=info.scheme();
+                let caps=info.capability();
                 ensure!(matches!(scheme,"s3"|"webdav"),"Direct bidirectional delete unsupported for scheme {scheme}");
+                ensure!(caps.read_with_if_match,"Direct conditional read unsupported; preserve remote object");
+                if scheme=="s3"{
+                    ensure!(caps.delete_with_if_match,"Direct S3 conditional deletion unsupported; preserve remote object");
+                }else{
+                    ensure!(webdav_empty.is_some(),"Direct authenticated WebDAV conditional deletion unavailable; preserve remote object");
+                }
                 runtime.block_on(async{
                     let obs=remote_full_read::copy_observed(op,p,expected.size,&mut std::io::sink()).await
                         .with_context(||format!("verify remote object before delete: {p}"))?;
                     ensure!(obs.digest==expected.digest,"remote content changed before delete; preserving remote object: {p}");
-                    op.delete(p).await?;
+                    let tag=obs.strong_etag.as_deref().context("Direct remote strong version unavailable; preserve remote object")?;
+                    // A future version must not inherit this operation's
+                    // authorization. Never retry with a newly observed tag
+                    // or fall back to an unconditional deletion.
+                    if scheme=="s3"{
+                        conditional_direct_s3_delete(op,p,tag).await?;
+                    }else{
+                        webdav_empty.as_ref().context("Direct WebDAV session unavailable")?
+                            .conditional_direct_delete(p,tag).await?;
+                    }
                     Ok::<_,anyhow::Error>(())
                 })?;
                 ensure!(self.stat(p)?.is_none(),"remote object still present after delete: {p}");
@@ -2260,7 +2292,7 @@ fn standard_s3_conditional_delete_preserves_replaced_object_and_exact_match_remo
   let i=op.info();let cap=i.capability();
   assert_eq!(i.scheme(),"s3");assert!(cap.stat&&cap.read_with_if_match&&cap.write_with_if_match&&cap.write_with_if_not_exists&&cap.delete_with_if_match,"native conditional delete capability unavailable");
  }
- let object="conditional-delete/object";let neighbor="conditional-delete/neighbor";
+ let object="files/conditional-delete/object";let neighbor="files/conditional-delete/neighbor";
  let initial=b"owned initial bytes";let replaced=b"owned replacement bytes";let nearby=b"owned unrelated neighbor";
  fn observed(rt:&tokio::runtime::Runtime,op:&Operator,path:&str,expected:&[u8])->String{
   let m=rt.block_on(op.stat(path)).unwrap();assert!(m.is_file());assert_eq!(m.content_length(),expected.len() as u64);
@@ -2288,17 +2320,17 @@ fn standard_s3_conditional_delete_preserves_replaced_object_and_exact_match_remo
  // the previously observed ETag. Stale deleter must never remove that object.
  rt.block_on(async{b.write_with(object,replaced.to_vec()).if_match(&stale).await}).unwrap();
  let current=observed(&rt,&b,object,replaced);assert_ne!(stale,current);
- let fail=rt.block_on(async{a.delete_with(object).if_match(&stale).await});
- assert!(fail.is_err_and(|e|e.kind()==ErrorKind::ConditionNotMatch),"standard S3 stale conditional delete did not reject");
+ let fail=rt.block_on(conditional_direct_s3_delete(&a,object,&stale));
+ assert!(fail.is_err_and(|e|e.downcast_ref::<opendal::Error>().is_some_and(|e|e.kind()==ErrorKind::ConditionNotMatch)),"standard S3 stale conditional delete did not reject");
  assert_eq!(observed(&rt,&a,object,replaced),current);
  assert_eq!(observed(&rt,&b,neighbor,nearby),neighbor_etag);
  // Correct exact observed condition now deletes only this explicit own object.
- rt.block_on(async{a.delete_with(object).if_match(&current).await}).unwrap();
+ rt.block_on(conditional_direct_s3_delete(&a,object,&current)).unwrap();
  assert!(rt.block_on(b.stat(object)).is_err_and(|e|e.kind()==ErrorKind::NotFound));
  assert_eq!(observed(&rt,&b,neighbor,nearby),neighbor_etag);
  // A rejected condition must stay distinguishable on an absent object too.
  // Do not rely on any unconditional idempotent delete as a successful witness.
- assert!(rt.block_on(async{a.delete_with(object).if_match(&current).await}).is_err_and(|e|e.kind()==ErrorKind::ConditionNotMatch));
+ assert!(rt.block_on(conditional_direct_s3_delete(&a,object,&current)).is_err_and(|e|e.downcast_ref::<opendal::Error>().is_some_and(|e|e.kind()==ErrorKind::ConditionNotMatch)));
  assert!(rt.block_on(b.stat(object)).is_err_and(|e|e.kind()==ErrorKind::NotFound));
  assert_eq!(observed(&rt,&b,neighbor,nearby),neighbor_etag);
  // Keep the independent neighbor in the disposable server for owner evidence;
