@@ -70,6 +70,9 @@ function BuildPin{
   if($b.source-cne$ExpectedSource-or$b.tree-cne$ExpectedTree-or$b.product_base-cne$ExpectedProductBase-or$b.targeted_test_compile-ne$true-or$b.shipping_transport-ne$true-or$b.normal_natural_exit-ne0-or$b.test_natural_exit-ne0-or$b.normal_artifact_receipt_sha-cne$CliReceiptSHA-or$b.test_artifact_receipt_sha-cne$TestReceiptSHA){throw 'actual build gate not qualified'}
 }
 function NativePin{
+ # Match the fixed native Rust fixture binary root, never a different installation.
+ if($env:SystemRoot-cne'C:\Windows'){throw 'HOLD: unexpected Windows installation root'}
+ OrdinaryDir $env:SystemRoot
  $list=@()
  foreach($n in @('sshd.exe','sftp-server.exe','ssh-keygen.exe')){
   $p=Join-Path $env:SystemRoot ('System32\OpenSSH\'+$n)
