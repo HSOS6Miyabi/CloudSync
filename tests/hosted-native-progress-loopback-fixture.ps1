@@ -1,0 +1,76 @@
+#requires -Version 7.4
+# Narrow hosted Windows x64 admission derived from hosted-storage-quota-fixture.ps1.
+# Sole native two-client fixture; do not route through any broad test selector.
+$ErrorActionPreference='Stop'
+$PSNativeCommandUseErrorActionPreference=$false
+if(!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64'){throw 'Genuine disposable hosted Windows x64 required'}
+if($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-native-progress-7b97373-r1' -or $env:GITHUB_EVENT_NAME -cne 'push'){throw 'Exact dedicated hosted review event required'}
+if([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -or ![IO.Path]::IsPathFullyQualified($env:RUNNER_TEMP)){throw 'Runner TEMP is not a fully qualified local path'}
+$base=[IO.Path]::GetFullPath($env:RUNNER_TEMP)
+function Assert-OrdinaryAncestors([string]$Path){
+ foreach($current in @([IO.DirectoryInfo]::new($Path))){
+  for($q=$current;$null-ne$q;$q=$q.Parent){
+   $item=Get-Item -LiteralPath $q.FullName -Force
+   if(!$item.PSIsContainer -or ($item.Attributes-band[IO.FileAttributes]::ReparsePoint)){throw 'Runner TEMP ancestry is not an ordinary directory'}
+  }
+ }
+}
+Assert-OrdinaryAncestors $base
+if([IO.Path]::GetPathRoot($base) -cne 'D:\'){throw 'Fixture requires genuine hosted D: TEMP; no alternate path'}
+$volume=Get-Volume -DriveLetter D
+if($volume.FileSystem -ne 'NTFS' -or $volume.DriveType -ne 'Fixed'){throw 'Fixture requires actual fixed NTFS'}
+$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+if($sid.Value -in @('S-1-5-18','S-1-5-32-544')){throw 'Fixture requires current ordinary user owner'}
+$parent=Join-Path $base ('cs-native-progress-'+[guid]::NewGuid().ToString('N'))
+if(Test-Path -LiteralPath $parent){throw 'Private fixture parent already exists'}
+New-Item -ItemType Directory -Path $parent -ErrorAction Stop|Out-Null
+$acl=[Security.AccessControl.DirectorySecurity]::new()
+$acl.SetOwner($sid);$acl.SetAccessRuleProtection($true,$false)
+foreach($id in @($sid,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'),[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))){
+ $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+}
+Set-Acl -LiteralPath $parent -AclObject $acl
+function Assert-ExactOwnerAcl([string]$Path,[bool]$Protected){
+ $actual=Get-Acl -LiteralPath $Path
+ if(($Protected-and!$actual.AreAccessRulesProtected)-or $actual.GetOwner([Security.Principal.SecurityIdentifier])-ne$sid -or $actual.Access.Count-ne3){throw 'Private fixture owner/ACL not established'}
+ $actualIds=@($actual.Access|ForEach-Object {$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value})
+ if(@($actualIds|Sort-Object -Unique).Count-ne3 -or $sid.Value-notin$actualIds -or 'S-1-5-18'-notin$actualIds -or 'S-1-5-32-544'-notin$actualIds){throw 'Private fixture ACL identities mismatch'}
+ if(@($actual.Access|Where-Object {$_.AccessControlType-ne'Allow' -or ($Protected-and$_.IsInherited) -or $_.FileSystemRights-ne'FullControl'}).Count){throw 'Private fixture ACL rights mismatch'}
+}
+Assert-OrdinaryAncestors $parent
+Assert-ExactOwnerAcl $parent $true
+if(@(Get-ChildItem -LiteralPath $parent -Force).Count){throw 'Fixture parent not empty'}
+# Independent inherited child owner/readback before any Cargo or product launch.
+$probe=Join-Path $parent 'owner-probe';New-Item -ItemType Directory -Path $probe|Out-Null
+Assert-OrdinaryAncestors $probe;Assert-ExactOwnerAcl $probe $false
+$leaf=Join-Path $probe 'synthetic.probe';$f=[IO.File]::Open($leaf,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+try{$f.WriteByte(42);$f.Flush($true)}finally{$f.Dispose()}
+$item=Get-Item -LiteralPath $leaf -Force
+if($item.PSIsContainer -or ($item.Attributes-band[IO.FileAttributes]::ReparsePoint) -or $item.Length-ne1){throw 'Private fixture leaf not ordinary'}
+Assert-ExactOwnerAcl $leaf $false
+if([IO.File]::ReadAllBytes($leaf)[0]-ne42){throw 'Private fixture leaf readback mismatch'}
+# The Rust fixture uses tempfile::tempdir(); bind its real TEMP to the private parent.
+$selector='ordinary_native_loopback_progress_positive_and_noop'
+$target=Join-Path $parent 'cargo-target'
+if(Test-Path -LiteralPath $target){throw 'Fresh Cargo target required'}
+$keys=@('TEMP','TMP','TMPDIR','CLOUDSYNC_DEFENSIVE_LOCAL_TEST_PARENT','CLOUDSYNC_USN_ACCESS')
+$old=@{};foreach($k in $keys){$old[$k]=[Environment]::GetEnvironmentVariable($k,'Process')}
+$count=[ordered]@{running=0;selected=0;passed=0;failed=0}
+try{
+ foreach($k in 'TEMP','TMP','TMPDIR','CLOUDSYNC_DEFENSIVE_LOCAL_TEST_PARENT'){[Environment]::SetEnvironmentVariable($k,$parent,'Process')}
+ $env:CLOUDSYNC_USN_ACCESS='off'
+ $cargoArgs=@('test','--locked','--target-dir',$target,'--test','sync',$selector,'--','--exact','--test-threads=1')
+ # Stream arbitrary output into a fixed counter only. No raw path/body/token or
+ # collected output, no force-stop. Only report a genuine single exact outcome.
+ & cargo @cargoArgs 2>&1|ForEach-Object {
+  $line=$_.ToString()
+  if($line-ceq'running 1 test'){$count.running++}
+  if($line-ceq"test $selector ... ok"){$count.selected++}
+  if($line-cmatch'^test result: ok\. 1 passed; 0 failed; 0 ignored;'){$count.passed++}
+  if($line-cmatch'^test result: FAILED\. 0 passed; 1 failed; 0 ignored;'){$count.failed++}
+ }
+ $code=$LASTEXITCODE
+}finally{foreach($k in $keys){[Environment]::SetEnvironmentVariable($k,$old[$k],'Process')}}
+if($code-ne0 -or $count.running-ne1 -or $count.selected-ne1 -or $count.passed-ne1 -or $count.failed-ne0){throw 'Required exact hosted Native progress fixture failed or evidence unqualified; no retry'}
+Write-Output 'OWNED_NATIVE_PROGRESS_HOSTED_FIXTURE_PASS'
+# Do not recursively delete; the genuine disposable runner owns its lifecycle.

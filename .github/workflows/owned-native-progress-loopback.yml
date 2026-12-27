@@ -1,0 +1,57 @@
+name: Owned Native progress loopback acceptance (x64)
+# Dedicated diagnostic; never publish, deploy, run a broad test or claim Explorer acceptance.
+on:
+  push:
+    branches: [review/hosted-native-progress-7b97373-r1]
+permissions:
+  contents: read
+concurrency:
+  group: owned-native-progress-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  native-progress:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-native-progress-7b97373-r1' && github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require exact owned source and genuine hosted x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Genuine disposable hosted Windows x64 required' }
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-native-progress-7b97373-r1' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Exact dedicated review event required' }
+          $head=(git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          $parent='7b973730e856618e99876d08760844615881abb5'
+          $parents=(git rev-list --parents -n 1 HEAD).Trim().Split(' ')
+          if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $parent) { throw 'Exact reviewed parent required' }
+          $delta=@(git diff --name-status $parent HEAD)
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 2 -or $delta[0] -cne "A`t.github/workflows/owned-native-progress-loopback.yml" -or $delta[1] -cne "A`ttests/hosted-native-progress-loopback-fixture.ps1") { throw 'Only dedicated workflow and admission additions allowed' }
+          $pins=[ordered]@{'tests/sync.rs'='249c80f4c896183e7396625eb02b550752407afd';'tests/hosted-storage-quota-fixture.ps1'='ec3178daa084bddcdff5fd5039352d904103df82';'tests/hosted-native-progress-loopback-fixture.ps1'='ba85ec4ce989de97d1048f5d44807fa1584803b8'}
+          foreach($p in $pins.Keys){$actual=(git rev-parse "HEAD:$p").Trim();if($LASTEXITCODE-ne0 -or $actual-cne$pins[$p]){throw 'Exact reviewed fixture/admission bytes differ'}}
+          if (@(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Tracked source not clean' }
+      - uses: dtolnay/rust-toolchain@stable
+      # No workspace crate cache: dedicated fresh target for this exact source.
+      - name: Run sole owned ordinary Native progress fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $count=0;$failed=$false
+          try {
+            & ./tests/hosted-native-progress-loopback-fixture.ps1 *>&1|ForEach-Object {
+              if($_.ToString()-ceq'OWNED_NATIVE_PROGRESS_HOSTED_FIXTURE_PASS'){$count++}
+            }
+          }catch{$failed=$true}
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or $LASTEXITCODE -ne 0 -or @(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Source changed during fixture' }
+          if(!$failed-and$count-eq1){Write-Output 'OWNED_NATIVE_PROGRESS_HOSTED_FIXTURE_PASS';exit 0}
+          Write-Output 'OWNED_NATIVE_PROGRESS_HOSTED_FIXTURE_RED'
+          throw 'Required exact owned hosted fixture failed or evidence was unqualified; no retry'
