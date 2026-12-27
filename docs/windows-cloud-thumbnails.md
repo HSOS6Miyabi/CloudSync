@@ -21,7 +21,7 @@ Explorer `IThumbnailProvider`（`CloudSyncThumbnail.dll`）及其注册、回退
 | --- | --- |
 | `native/shell_thumbnail.cpp`、`windows/shell_thumbnail.def` | `CloudSyncThumbnail.dll`（CLSID `{c41ee697-c171-4b53-bc66-d48830897a50}`）：`IThumbnailProvider` + `IInitializeWithItem` + `IInitializeWithFile`。 |
 | `windows/main.cpp` | WPS 云端媒体服务就绪后写 `cloud-media.endpoint.json`（仅端口、pid、profile、root），停止/退出时删除；访问令牌仍为 profile 注册表键下的 DPAPI `CloudMediaToken`。 |
-| `windows/installer/register-shell.ps1` | 为 17 个常见类型写每用户 `HKCU\Software\Classes\.ext\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}`；保存原处理器/系统回退；注册/清理机器级 COM 类；`SHChangeNotify` 刷新。 |
+| `windows/installer/register-shell.ps1` | 为 18 个常见类型写每用户 `HKCU\Software\Classes\.ext\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}`；保存原处理器/系统回退；注册/清理机器级 COM 类；`SHChangeNotify` 刷新。 |
 | `windows/installer/register-thumbnail-class.ps1` | 非提权安装时以 `RunAs` 写/删 `HKLM\Software\Classes\CLSID\{...}` 的提权助手。 |
 | `windows/installer/build.ps1`、`CloudSync.iss` | 打包/签名/安装/分发 `CloudSyncThumbnail.dll` 与注册助手。 |
 | `windows/thumbnail_test.cpp` | `CloudSyncThumbnailTest`：回环 mock WPS 服务 + 直接 COM + 可选 `--live` Shell 路径测试。 |
@@ -70,9 +70,10 @@ Explorer 的缩略图流水线对 `IThumbnailProvider` 的**进程外隔离宿�
 - 可选诊断：`HKCU\Software\CloudSync\Thumbnail\Diag=1` 时在 DLL 旁写
   `cloudsync-thumbnail-diag.log`（只含路径/阶段，无令牌）；默认关闭。
 
-### 注册的扩展（17）
+### 注册的扩展（18）
 
 图片：`.jpg .jpeg .jpe .jfif .png .webp .bmp .gif .tif .tiff`；
+视频：`.mp4`；
 文档：`.pdf .pptx .docx .xlsx .ppt .doc .xls`。WPS 是否对某类型提供云缩略图由 WPS 决定；
 不支持的返回 404 时走本地回退或通用图标。
 

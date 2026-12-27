@@ -21,7 +21,13 @@ using namespace cloudsync_resident_renderer_candidate;
 using Nonce=std::array<BYTE,16>;
 using Request=std::array<BYTE,96>;
 using ReplyHeader=std::array<BYTE,32>;
-constexpr DWORD kVersion=1,kPdf=1,kMp4=2;
+constexpr DWORD kVersion=1,kPdf=1,kMp4=2,kDocx=3,kXlsx=4,kPptx=5;
+static constexpr bool valid_render_kind(DWORD kind) noexcept {
+    return kind>=kPdf && kind<=kPptx;
+}
+static constexpr bool uses_decoded_budget(DWORD kind) noexcept {
+    return kind!=kPdf;
+}
 constexpr DWORD kReplyCap=static_cast<DWORD>(kMaxPng+sizeof(ReplyHeader));
 
 static void put32(BYTE* p,std::uint32_t v){for(unsigned i=0;i<4;++i)p[i]=BYTE(v>>(i*8));}
@@ -57,13 +63,13 @@ static bool decode_request(const Request& q,FileIdentity& id,DWORD& kind,UINT& e
     if(std::memcmp(q.data(),"CSRP",4)||get32(q.data()+4)!=kVersion)return false;
     for(size_t i=80;i<q.size();++i)if(q[i])return false;
     kind=get32(q.data()+8);edge=get32(q.data()+12);
-    if((kind!=kPdf&&kind!=kMp4)||edge<kMinEdge||edge>kMaxEdge)return false;
+    if(!valid_render_kind(kind)||edge<kMinEdge||edge>kMaxEdge)return false;
     std::memcpy(nonce.data(),q.data()+16,nonce.size());
     if(std::all_of(nonce.begin(),nonce.end(),[](BYTE v){return v==0;}))return false;
     id.id.VolumeSerialNumber=get64(q.data()+32);
     std::memcpy(id.id.FileId.Identifier,q.data()+40,16);
     id.length=get64(q.data()+56);source_budget=get64(q.data()+64);decoded_budget=get64(q.data()+72);
-    return id.length&&source_budget>=id.length&&(kind==kMp4?decoded_budget>0:decoded_budget==0);
+    return id.length&&source_budget>=id.length&&(uses_decoded_budget(kind)?decoded_budget>0:decoded_budget==0);
 }
 static bool send_reply(HANDLE h,const Nonce& nonce,HRESULT hr,const std::vector<BYTE>& bytes){
     ReplyHeader out{};std::memcpy(out.data(),"CSRR",4);put32(out.data()+4,kVersion);
@@ -117,8 +123,14 @@ static int worker_main(HANDLE req,HANDLE reply,HANDLE stage){
     try{
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         struct Apartment { ~Apartment(){winrt::uninit_apartment();} } apartment;
-        hr=kind==kPdf?render_bound_pdf_stage(stage,identity,L"pdf",max_source,edge,png):
-            render_bound_mp4_stage(stage,identity,L"mp4",max_source,max_decoded,edge,png);
+        switch(kind){
+            case kPdf: hr=render_bound_pdf_stage(stage,identity,L"pdf",max_source,edge,png); break;
+            case kMp4: hr=render_bound_mp4_stage(stage,identity,L"mp4",max_source,max_decoded,edge,png); break;
+            case kDocx: hr=render_bound_office_stage(stage,identity,L"docx",max_source,max_decoded,edge,png); break;
+            case kXlsx: hr=render_bound_office_stage(stage,identity,L"xlsx",max_source,max_decoded,edge,png); break;
+            case kPptx: hr=render_bound_office_stage(stage,identity,L"pptx",max_source,max_decoded,edge,png); break;
+            default: hr=kUnsupported; break;
+        }
     }catch(const winrt::hresult_error& e){hr=e.code();png.clear();}
      catch(...){hr=E_UNEXPECTED;png.clear();}
     file.reset();
@@ -266,8 +278,8 @@ HRESULT run_supervised_candidate(const OwnerApprovedWorker& policy,HANDLE verifi
     if(!policy.existing_appcontainer_sid||!IsValidSid(policy.existing_appcontainer_sid)||
        !policy.deadline_ms||policy.deadline_ms>120000||!policy.memory_limit||
        !policy.max_source_bytes||expected.length>policy.max_source_bytes||
-       (type!=kPdf&&type!=kMp4)||edge<kMinEdge||edge>kMaxEdge||
-       (type==kMp4&&!policy.max_decoded_bytes))return E_INVALIDARG;
+       !valid_render_kind(type)||edge<kMinEdge||edge>kMaxEdge||
+       (uses_decoded_budget(type)&&!policy.max_decoded_bytes))return E_INVALIDARG;
     try{
         phase=kPhaseInput;
         FileIdentity before{};
@@ -291,7 +303,7 @@ HRESULT run_supervised_candidate(const OwnerApprovedWorker& policy,HANDLE verifi
         if(!make_pipe(req_read,req_write,false)||!make_pipe(rep_read,rep_write,true))return last_error();
         phase=kPhaseRequest;
         Nonce nonce{};if(BCryptGenRandom(nullptr,nonce.data(),static_cast<ULONG>(nonce.size()),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0)return E_FAIL;
-        const auto q=request(expected,type,edge,policy.max_source_bytes,type==kMp4?policy.max_decoded_bytes:0,nonce);
+        const auto q=request(expected,type,edge,policy.max_source_bytes,uses_decoded_budget(type)?policy.max_decoded_bytes:0,nonce);
         // Fixed 96-byte bounded request fits ordinary pipe capacity before spawn.
         // No decoder or child is started until it is written and the writer closed.
         if(!exact_write(req_write.get(),q.data(),static_cast<DWORD>(q.size())))return last_error();

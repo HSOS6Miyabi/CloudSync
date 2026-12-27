@@ -97,7 +97,7 @@ impl Drop for NativePreviewReadLease<'_>{
 // No UI/config parser/receipt deserializer grants this owner-scoped deployment.
 // Provider must independently establish immutable install root, exact executable
 // hash and length, existing AppContainer SID, ACL/network isolation and budgets.
-pub(crate) struct OwnerNativeWorkerInstall{
+pub struct OwnerNativeWorkerInstall{
  pub executable:File,pub sha256:[u8;32],pub executable_len:u64,pub approved_sid:Vec<u8>,
  pub deadline_ms:u32,pub memory_limit:u64,pub max_source_bytes:u64,pub max_decoded_bytes:u64,
 }
@@ -107,7 +107,7 @@ pub(crate) struct OwnerNativeWorkerInstall{
 // zero capabilities/no network exemption and exact package generation. No owner
 // implementation exists by default.
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct NativeWorkerInstallReference{
+pub struct NativeWorkerInstallReference{
  pub owner_incarnation:String,pub package_digest:String,pub package_generation:u64,
  pub shared_publication_scope:String,pub shared_publication_generation:u64,pub shared_policy_digest:String,
  pub install_root:std::path::PathBuf,pub install_root_identity:String,
@@ -275,7 +275,7 @@ impl TrustedRenderer for NativeRenderer<'_>{
  fn render_verified_readonly(&self,input:&NativePreviewReadLease<'_>,max_edge:u32)->Result<RenderedBytes>{
   self.verify_current_reference()?;
   input.verify()?;
-  let kind=match input.extension.as_str(){"pdf"=>1,"mp4"=>2,_=>anyhow::bail!("unsupported native preview source extension")};
+  let kind=match input.extension.as_str(){"pdf"=>1,"mp4"=>2,"docx"=>3,"xlsx"=>4,"pptx"=>5,_=>anyhow::bail!("unsupported native preview source extension")};
   ensure!(input.identity.len>0&&input.identity.len<=self.max_source_bytes&&
    (desktop_preview::MIN_EDGE..=desktop_preview::MAX_EDGE).contains(&max_edge),"native preview exceeds owner budget");
   let exe=self.executable.lock().map_err(|_|anyhow::anyhow!("native renderer lease unavailable"))?;
@@ -288,7 +288,7 @@ impl TrustedRenderer for NativeRenderer<'_>{
   let hr=unsafe{cs_resident_worker_render_v4(exe.as_raw_handle() as HANDLE,stage_handle,
    self.identity.wire.as_ptr(),self.identity.len,input.identity.wire.as_ptr(),input.identity.len,
    self.sid.as_ptr(),sid_len,kind,max_edge,self.deadline_ms,self.memory_limit,
-   self.max_source_bytes,if kind==2{self.max_decoded_bytes}else{0},
+   self.max_source_bytes,if kind==1{0}else{self.max_decoded_bytes},
    bytes.as_mut_ptr(),bytes.len() as u32,&mut n,&mut cleanup,&mut phase,&mut child_state,&mut collect_subphase,&mut exit_known,&mut exit_code,&mut wire_bytes,&mut job_api_error,&mut job_active_known,&mut job_active_count)};
   input.cleanup.set(cleanup==1);
   ensure!(cleanup==1,"native renderer child cleanup unconfirmed; private stage retained (kind={},phase={},child_state={},hr=0x{:08x},output_bytes={},cleanup={},collect_subphase={},worker_exit_known={},worker_exit_code=0x{:08x},reply_wire_bytes={},job_api_error={},job_active_known={},job_active_count={})",kind,phase,child_state,hr as u32,n,cleanup,collect_subphase,exit_known,exit_code,wire_bytes,job_api_error,job_active_known,job_active_count);

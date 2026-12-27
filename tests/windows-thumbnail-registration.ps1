@@ -6,7 +6,7 @@ $helper = (Resolve-Path (Join-Path $PSScriptRoot '..\windows\installer\register-
 $clsid = '{c41ee697-c171-4b53-bc66-d48830897a50}'
 $iface = '{e357fccd-a995-4576-b01f-234630154e96}'
 $extractIface = '{BB2E617C-0920-11d1-9A0B-00C04FC2D6C1}'
-$exts = @('.jpg','.jpeg','.jpe','.jfif','.png','.webp','.bmp','.gif','.tif','.tiff','.pdf','.pptx','.docx','.xlsx','.ppt','.doc','.xls')
+$exts = @('.jpg','.jpeg','.jpe','.jfif','.png','.webp','.bmp','.gif','.tif','.tiff','.pdf','.mp4','.pptx','.docx','.xlsx','.ppt','.doc','.xls')
 $hkcu = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, [Microsoft.Win32.RegistryView]::Registry64)
 $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
 $hkcr = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot, [Microsoft.Win32.RegistryView]::Registry64)
@@ -126,7 +126,7 @@ try {
         Assert (-not (Get-Value $hklm "Software\Classes\CLSID\$clsid\InprocServer32")) 'uninstall left HKLM thumbnail class'
         Assert (-not (Test-Path 'HKCU:\Software\CloudSync\Thumbnail')) 'uninstall left saved thumbnail fallback state'
         Assert (-not (Get-Value $hkcu 'Software\Classes\*\shell\CloudSync.Exclude' 'ExplorerCommandHandler')) 'uninstall left the Exclude verb'
-        Write-Host 'PASS: thumbnail handler registration (17 types), machine class + in-proc isolation, saved previous/effective .pptx/image fallback, existing verbs preserved, repeat registration idempotent, uninstall restored previous handler and removed CloudSync keys'
+        Write-Host 'PASS: thumbnail handler registration (18 types), machine class + in-proc isolation, saved previous/effective .pptx/image/video fallback, existing verbs preserved, repeat registration idempotent, uninstall restored previous handler and removed CloudSync keys'
     } finally {
         # A failed assertion must not leave our registration or synthetic
         # association active. Unregister before restoring fixture defaults.

@@ -122,7 +122,7 @@ impl Keys{
  /// A desktop process can retain derived keys for its one authorized profile,
  /// avoiding re-running scrypt per file. Raw master input is dropped at open.
  pub struct ManagedSession{
-  #[cfg(feature="resident-preview-worker")]preview_worker:Option<Box<dyn managed_preview_sync::ResidentOwner>>,
+  preview_worker:Option<Box<dyn resident_owner::ResidentPreviewHost>>,
   preview_session_id:String,state:PathBuf,profile:Profile,keys:Keys,authority:ProfileAuthority}
  impl ManagedSession{
   pub fn open(state:&Path)->Result<Self>{
@@ -138,7 +138,7 @@ impl Keys{
    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&a)?;
    let g=object.catalog_latest(&k.catalog)?;ensure!(g>0,"repository has no authenticated genesis");object.read_catalog(g,&k.catalog)?;drop(object);
    Ok(Self{
-    #[cfg(feature="resident-preview-worker")]preview_worker:None,
+    preview_worker:None,
     preview_session_id:random_id()?,state,profile:p,keys:k,authority:a})
   }
 
@@ -223,7 +223,8 @@ impl Keys{
   match fs::symlink_metadata(&target){Ok(_)=>{let got=digest_file(&target,expected.len).context("local destination conflict; no overwrite")?;ensure!(got.len==expected.len&&got.blake3==expected.blake3,"local destination conflict; no overwrite");return Ok(())},Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())}
   a.work_ok()?;ensure!(a.root(&a.binding,&a.repo_id,&a.repo),"managed repository authority changed");fs::hard_link(source,&target)?;let got=digest_file(&target,expected.len)?;ensure!(got.len==expected.len&&got.blake3==expected.blake3,"materialized file integrity");Ok(())
  }
-#[path="managed_preview_sync.rs"] pub(crate) mod managed_preview_sync;
+#[path="managed_resident_owner.rs"] pub mod resident_owner;
+#[path="managed_preview_sync.rs"] mod managed_preview_sync;
 #[path="managed_local_sync.rs"] mod managed_sync;
 pub use managed_sync::SyncReport;
 #[cfg(test)] #[path="managed_local_sync_tests.rs"] mod managed_sync_tests;
@@ -521,16 +522,18 @@ impl<W:ManagedPreviewHttpSessionAuthority> crate::local_managed_repository::Auth
 /// A cancelled run, startup failure or Drop revokes all router clones. In-flight
 /// blocking reads can retain key material until their observed final check,
 /// which is not atomic backend revocation or immediate memory erasure.
-pub(crate) struct ManagedPreviewHttpHost{
+pub struct ManagedPreviewHttpHost{
  server:crate::server::Server,lifetime:crate::local_managed_repository::ManagedThumbnailOwnerLifetime,
 }
 impl ManagedPreviewHttpHost{
  // Retain before moving the host into run. Logout never retains derived keys.
- pub(crate) fn logout_handle(&self)->crate::local_managed_repository::ManagedThumbnailLogout{
+ pub fn logout_handle(&self)->crate::local_managed_repository::ManagedThumbnailLogout{
   self.lifetime.logout_handle()
  }
- pub(crate) fn revoke(&self){self.lifetime.revoke();}
- pub(crate) async fn run(self,options:crate::listener::ListenOptions,interval:std::time::Duration)->Result<()>{
+ pub fn revoke(&self){self.lifetime.revoke();}
+ pub fn router(&self)->axum::Router{self.server.router()}
+ pub fn server(&self)->&crate::server::Server{&self.server}
+ pub async fn run(self,options:crate::listener::ListenOptions,interval:std::time::Duration)->Result<()>{
   let Self{server,lifetime}=self;
   let result=server.run(options,interval).await;
   lifetime.revoke();result

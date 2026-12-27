@@ -15,6 +15,41 @@ std::thread_local!{
  static FIXTURE_ORIGINAL_ACCESS_ATTEMPTS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
  static FIXTURE_PREVIEW_RANGE_ATTEMPTS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
 }
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
+pub struct PreviewAccessTelemetry{
+ pub original_open_attempts:u64,
+ pub original_bytes_read:u64,
+ pub pack_range_requests:u64,
+ pub pack_range_bytes_read:u64,
+ pub manifest_reads:u64,
+ pub manifest_bytes_read:u64,
+}
+static TELEMETRY_ORIGINAL_OPENS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+static TELEMETRY_ORIGINAL_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+static TELEMETRY_PACK_RANGE_REQS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+static TELEMETRY_PACK_RANGE_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+static TELEMETRY_MANIFEST_READS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+static TELEMETRY_MANIFEST_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+pub fn reset_preview_access_telemetry(){
+ use std::sync::atomic::Ordering::SeqCst;
+ TELEMETRY_ORIGINAL_OPENS.store(0,SeqCst);
+ TELEMETRY_ORIGINAL_BYTES.store(0,SeqCst);
+ TELEMETRY_PACK_RANGE_REQS.store(0,SeqCst);
+ TELEMETRY_PACK_RANGE_BYTES.store(0,SeqCst);
+ TELEMETRY_MANIFEST_READS.store(0,SeqCst);
+ TELEMETRY_MANIFEST_BYTES.store(0,SeqCst);
+}
+pub fn preview_access_telemetry()->PreviewAccessTelemetry{
+ use std::sync::atomic::Ordering::SeqCst;
+ PreviewAccessTelemetry{
+  original_open_attempts:TELEMETRY_ORIGINAL_OPENS.load(SeqCst),
+  original_bytes_read:TELEMETRY_ORIGINAL_BYTES.load(SeqCst),
+  pack_range_requests:TELEMETRY_PACK_RANGE_REQS.load(SeqCst),
+  pack_range_bytes_read:TELEMETRY_PACK_RANGE_BYTES.load(SeqCst),
+  manifest_reads:TELEMETRY_MANIFEST_READS.load(SeqCst),
+  manifest_bytes_read:TELEMETRY_MANIFEST_BYTES.load(SeqCst),
+ }
+}
 pub trait Authority{
  fn root(&self,_binding:&Binding,_repo_id:&str,_path:&Path)->bool{false}
  // Must be separately established for the exact local filesystem root; a
@@ -99,6 +134,7 @@ impl<'a,A:Authority> LocalManagedRepository<'a,A>{
   self.logical_access(logical_id,logical_id,path,path,create,max_object,false)
  }
  fn logical_access<'r>(&'r self,logical_id:&str,storage_id:&str,path:&str,auth_path:&str,create:bool,max_object:u64,historical:bool)->Result<LocalLogical<'r,'a,A>>{
+  TELEMETRY_ORIGINAL_OPENS.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
   #[cfg(all(test,windows))]
   FIXTURE_ORIGINAL_ACCESS_ATTEMPTS.with(|v|v.set(v.get()+1));
   self.check()?;ensure!(opaque(logical_id)&&opaque(storage_id)&&valid_path(path)&&valid_path(auth_path)&&max_object>0&&(if historical{!create&&self.authority.history(&self.marker.binding,logical_id,auth_path)}else{self.authority.object(&self.marker.binding,logical_id,auth_path)}),"logical object not authorized");
@@ -121,7 +157,7 @@ impl<A:Authority> StreamingObjectStore for LocalLogical<'_,'_,A>{
  fn permits(&self,b:&Binding,p:&str)->bool{b==&self.repo.marker.binding&&p==self.path&&self.check().is_ok()}
  fn conditional_publication(&self)->bool{!self.historical&&self.check().is_ok()}
  fn create_immutable_file(&self,r:&ObjectRef,source:&Path)->Result<()>{ensure!(!self.historical,"historical access is read only");let dst=self.ref_path(r)?;create_verified(&dst,source,&r.id,r.size,self.max_object,||self.check())}
- fn read_immutable(&self,r:&ObjectRef,out:&mut dyn Write)->Result<u64>{let p=self.ref_path(r)?;let(data,n)=digest_copy(&p,r.size,out)?;ensure!(data==r.id&&n==r.size,"immutable integrity");self.check()?;Ok(n)}
+ fn read_immutable(&self,r:&ObjectRef,out:&mut dyn Write)->Result<u64>{let p=self.ref_path(r)?;let(data,n)=digest_copy(&p,r.size,out)?;ensure!(data==r.id&&n==r.size,"immutable integrity");self.check()?;TELEMETRY_ORIGINAL_BYTES.fetch_add(n,std::sync::atomic::Ordering::SeqCst);Ok(n)}
  fn read_generation(&self,n:u64,limit:usize)->Result<Vec<u8>>{self.check()?;ensure!(n>0,"invalid generation");read_bytes(&gen(&self.di[2],n),limit.min(MANIFEST_MAX))}
  fn publish_generation(&self,expected:u64,sealed:&[u8])->Result<()>{ensure!(!self.historical,"historical access is read only");publish(&self.di[2],expected,sealed,MANIFEST_MAX,||self.check())}
 }
@@ -132,14 +168,15 @@ impl<A:Authority> PackStore for LocalManagedRepository<'_,A>{
  fn may_rebuild_index(&self,c:&PackClass)->bool{c.directory_id.as_ref().is_some_and(|d|self.permits(&c.binding_id,d))}
  fn create_immutable(&self,p:&PackInfo,source:&Path)->Result<()>{ensure!(self.may_rebuild_index(&p.class)&&p.domain==p.class.domain&&opaque(&p.id)&&p.payload_len<=p.len,"pack unauthorized");create_verified(&self.root.join("packs").join(&p.id),source,&p.id,p.len,PACK_MAX,||self.pack_guard())}
  fn read_range(&self,p:&PackInfo,off:u64,len:u64)->Result<Vec<u8>>{
+  TELEMETRY_PACK_RANGE_REQS.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
   #[cfg(all(test,windows))]
   FIXTURE_PREVIEW_RANGE_ATTEMPTS.with(|v|v.set(v.get()+1));
   ensure!(self.may_rebuild_index(&p.class)&&p.domain==p.class.domain&&opaque(&p.id)&&p.len<=PACK_MAX&&len<=RANGE_MAX&&off.checked_add(len).is_some_and(|n|n<=p.len),"invalid pack range");
   let path=self.root.join("packs").join(&p.id);ordinary(&path,false)?;let before=id(&path)?;let mut f=File::open(&path)?;
-  ensure!(f.metadata()?.len()==p.len,"pack size changed");f.seek(SeekFrom::Start(off))?;let mut b=vec![0;len as usize];f.read_exact(&mut b)?;ensure!(id(&path)?==before,"pack replaced");self.pack_guard()?;Ok(b)
+  ensure!(f.metadata()?.len()==p.len,"pack size changed");f.seek(SeekFrom::Start(off))?;let mut b=vec![0;len as usize];f.read_exact(&mut b)?;ensure!(id(&path)?==before,"pack replaced");self.pack_guard()?;TELEMETRY_PACK_RANGE_BYTES.fetch_add(len,std::sync::atomic::Ordering::SeqCst);Ok(b)
  }
  fn publish_manifest(&self,expected:u64,sealed:&[u8])->Result<()>{publish(&self.root.join("pack-generations"),expected,sealed,MANIFEST_MAX,||self.pack_guard())}
- fn read_manifest(&self,n:u64)->Result<Vec<u8>>{self.pack_guard()?;ensure!(n>0,"invalid generation");read_bytes(&gen(&self.root.join("pack-generations"),n),MANIFEST_MAX)}
+ fn read_manifest(&self,n:u64)->Result<Vec<u8>>{self.pack_guard()?;ensure!(n>0,"invalid generation");let bytes=read_bytes(&gen(&self.root.join("pack-generations"),n),MANIFEST_MAX)?;TELEMETRY_MANIFEST_READS.fetch_add(1,std::sync::atomic::Ordering::SeqCst);TELEMETRY_MANIFEST_BYTES.fetch_add(bytes.len() as u64,std::sync::atomic::Ordering::SeqCst);Ok(bytes)}
 }
 
  // The catalog uses the same shared master material with a distinct standard
@@ -936,7 +973,7 @@ impl ManagedNativePreviewWorkerGrant{
    opaque(&self.active_policy_digest)&&opaque(&self.shared_publication_scope)&&self.shared_publication_generation>0&&
    opaque(&self.shared_policy_digest)&&opaque(&self.package_digest),"native preview shared owner grant mismatch");
   let ext=Path::new(&w.current.relative_path).extension().and_then(|e|e.to_str()).map(str::to_ascii_lowercase);
-  ensure!(matches!(ext.as_deref(),Some("pdf"|"mp4")),"native preview shared grant extension mismatch");
+  ensure!(matches!(ext.as_deref(),Some("pdf"|"mp4"|"docx"|"xlsx"|"pptx")),"native preview shared grant extension mismatch");
   crate::preview_pack::native_shared_publication_reference(&self.shared_publication_scope,self.shared_publication_generation,&self.shared_policy_digest,&self.package_digest)
  }
 }
@@ -1019,7 +1056,7 @@ impl<A:Authority,W:AuthenticatedManagedPreviewWitness> crate::preview_pack::Auth
   let ext=Path::new(path).extension().and_then(|e|e.to_str()).map(str::to_ascii_lowercase);
   match ext.as_deref(){
    Some("png"|"jpg"|"jpeg")=>WorkerAuthority::Ordinary,
-   Some("pdf"|"mp4")=>{
+   Some("pdf"|"mp4"|"docx"|"xlsx"|"pptx")=>{
     let Some(w)=self.witness.current_witness(&self.expected,path) else{return WorkerAuthority::NativeRequired(None)};
     if w.scope!=self.expected||w.repo_id!=self.repo.marker.repo_id||w.catalog_generation!=self.catalog_generation||w.current!=current{
      return WorkerAuthority::NativeRequired(None)
@@ -1062,9 +1099,9 @@ type ThumbnailSlot=std::sync::Mutex<Option<std::sync::Arc<dyn ManagedThumbnailHt
 pub(crate) struct ManagedThumbnailOwnerLifetime{
  source:std::sync::Arc<ThumbnailSlot>,
 }
-pub(crate) struct ManagedThumbnailLogout(std::sync::Weak<ThumbnailSlot>);
+pub struct ManagedThumbnailLogout(std::sync::Weak<ThumbnailSlot>);
 impl ManagedThumbnailLogout{
- pub(crate) fn revoke(&self){
+ pub fn revoke(&self){
   if let Some(source)=self.0.upgrade(){
    let mut slot=source.lock().unwrap_or_else(|poison|poison.into_inner());
    let retired=slot.take();drop(slot);drop(retired);
