@@ -290,11 +290,12 @@ impl Keys{
   // new object, then publish that exact held handle without replacement.
   let mut qualified=qualify_managed_decoded(stage,v.path(),expected,true)?;
   let parent=target.parent().context("materialization parent")?;
-  let _parent=security::hold_managed_operation_directory(parent)?;
+  let parent_id=security::identity(parent,true)?;
+  let parents=security::ReplacementAckParentLease::open(&a.workspace,&a.workspace_id,&target,&parent_id)?;
   a.work_ok()?;ensure!(a.root(&a.binding,&a.repo_id,&a.repo),"managed repository authority changed");
   ensure!(workspace_target(a,path,false)?==target,"materialization path changed");
   qualified.check_binding()?;security::rename_locked(&qualified.file,&target)?;
-  qualified.path=target;qualified.check_binding()?;Ok(())
+  parents.verify_leaf(&target,&qualified.file)?;qualified.path=target;qualified.check_binding()?;Ok(())
  }
 #[path="managed_resident_owner.rs"] pub mod resident_owner;
 #[path="managed_preview_sync.rs"] mod managed_preview_sync;
@@ -375,6 +376,31 @@ fn generated_managed_decoded_source_retains_verified_owner_and_bytes()->Result<(
  assert!(security::create_managed_decoded_copy_child(&stage.path().join("foreign"),false).is_err());
  assert_eq!(fs::read(&copy)?,b"no overwrite");
  drop(f);drop(stage);Ok(())
+}
+#[cfg(test)]
+#[test]
+fn managed_materialization_holds_all_target_ancestors_and_rejects_changed_generation()->Result<()>{
+ let fixture=tempfile::tempdir()?;let base=fixture.path().canonicalize()?;
+ let state=base.join("state");security::create_private(&state)?;security::create_private(&state.join("stage"))?;
+ let workspace=base.join("workspace");fs::create_dir(&workspace)?;let root_id=security::identity(&workspace,true)?;
+ let outer=workspace.join("outer");let parent=outer.join("inner");fs::create_dir_all(&parent)?;
+ let target=parent.join("materialized");let parent_id=security::identity(&parent,true)?;
+ let stage=stage_dir(&state)?;let bytes=b"synthetic nested publication";
+ let mut raw=tempfile::NamedTempFile::new_in(stage.path())?;raw.write_all(bytes)?;raw.as_file().sync_all()?;
+ let expected=ExpectedLogical{len:bytes.len() as u64,blake3:*blake3::hash(bytes).as_bytes()};
+ let mut publication=qualify_managed_decoded(&stage,raw.path(),expected,true)?;
+ let old=workspace.join("old-outer");fs::rename(&outer,&old)?;fs::create_dir_all(&parent)?;
+ let next_parent_id=security::identity(&parent,true)?;assert_ne!(parent_id,next_parent_id);
+ assert!(security::ReplacementAckParentLease::open(&workspace,&root_id,&target,&parent_id).is_err());
+ publication.check_binding()?;assert!(!target.exists());
+ let ancestors=security::ReplacementAckParentLease::open(&workspace,&root_id,&target,&next_parent_id)?;
+ assert!(fs::rename(&outer,workspace.join("moved-outer")).is_err());
+ assert!(fs::rename(&parent,outer.join("moved-inner")).is_err());
+ security::rename_locked(&publication.file,&target)?;ancestors.verify_leaf(&target,&publication.file)?;
+ publication.path=target.clone();publication.check_binding()?;let file_id=publication.id.clone();
+ drop(publication);drop(ancestors);drop(raw);drop(stage);
+ assert_eq!(security::identity(&target,false)?,file_id);assert_eq!(fs::read(&target)?,bytes);
+ assert!(old.join("inner").is_dir());assert!(!old.join("inner").join("materialized").exists());Ok(())
 }
 #[cfg(test)]
 mod historical_content_key_availability_tests {
