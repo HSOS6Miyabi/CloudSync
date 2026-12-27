@@ -2,7 +2,7 @@
 
 本轮按用户要求在合并和更新文档后暂停。此页记录开发进度和验证边界。项目许可证为 [MITNC-1.0](../LICENSE)。原来的试用安装包不包含本轮全部修改。恢复时以 GitHub `main` 和下方工作流的实际终态为准。
 
-**后续更新**　[B3、C、G 完成交接及验收边界](HANDOFF-20261227-B3-C-G-ZH.md)。其余条目保留暂停时的快照。
+**后续更新**　[B2 完成交接](HANDOFF-20261227-B2-ZH.md) · [B3、C、G 完成交接及验收边界](HANDOFF-20261227-B3-C-G-ZH.md)。其余条目保留暂停时的快照。
 
 ## 十项工作包
 
@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | A Explorer | [Windows 11 ARM64 Explorer 复验](https://github.com/HSOS6Miyabi/CloudSync/actions/runs/52079941527) 成功。详细视图实测同一行蓝云 → 固定后绿色对勾 → 释放空间后蓝云，未手动刷新。托管机缺少 UIA 单元格文字时读取真实状态列的图标。另一个工作流中的 [NTFS USN 回放](https://github.com/HSOS6Miyabi/CloudSync/actions/runs/52078328476/job/161028887512) 成功。 | 逐个核对四种视图及冲突、错误、进度、前处理器状态，不能从单项通过推断全覆盖。 |
 | B1 安装升级 | `fd64703` 加入独立构建的双语升级流程。74 项脚本自检通过。旧版本用历史源码生成 0.0.99 测试包，候选 0.1.0。 | 核对 [x64](https://github.com/HSOS6Miyabi/CloudSync/actions/runs/52080812489) 和 [ARM64](https://github.com/HSOS6Miyabi/CloudSync/actions/runs/52080816437)。静默安装不能证明 UAC、真实中文界面及 Explorer 加载 DLL 后跨版本重启。 |
-| B2 断开与移除 | 本机普通工作区中英文矩阵通过。中文 busy 复验确认移除被阻止，文件和索引不变，自动测试窗口退出后临时注册项已清理。 | [托管双架构桌面](https://github.com/HSOS6Miyabi/CloudSync/actions/runs/52078328476) 中文 busy 通过，idle 在确认移除后失败。另核对 [Restic 真实挂载、读取、重连和严格解除注册](https://github.com/HSOS6Miyabi/CloudSync/actions/runs/52081091620)。 |
+| B2 断开与移除 | **已完成** · `135fa14`、`e2add58`。[双架构截图验收 52093168191](https://github.com/HSOS6Miyabi/CloudSync/actions/runs/52093168191) 与[全卷/Restic 复验 52105082397](https://github.com/HSOS6Miyabi/CloudSync/actions/runs/52105082397) 中桌面双语 8 项、配对 CLI、`workspaces::*` 22 项与双架构 Restic Cloud Filter 全部通过。 | 见 [B2 完成交接](HANDOFF-20261227-B2-ZH.md)；生产 `0x80070001` fail-closed 保持不变。 |
 | B3 中断恢复 | **已完成** · `174d616`。[6 个托管作业](https://github.com/HSOS6Miyabi/CloudSync/actions/runs/52092780305)和 16 个场景均通过。 | 正式签名及整树发行另验。 |
 | C WPS | **已完成** · `d68ea45`、`8534f92`。六项在线传输和同步、Windows 本地回收恢复通过。 | 远端原对象精确恢复与原子条件删除未获服务端保障，保持限制。 |
 | D 缩略图 | `e009586` 提供显式开启的 Managed Local 常驻图片预览发布。独立读取、缓存及版本变化的精确测试通过。 | 生产 PDF、MP4 授权和 Worker 安装，Office 实际渲染，两台设备的显示及读取量。 |
