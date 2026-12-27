@@ -3061,6 +3061,77 @@ fn standard_s3_conditional_publication_preserves_predecessor_for_put_and_multipa
  assert_eq!(observed(&rt,&a,&archive,nearby),archive_tag);
  assert_eq!(observed(&rt,&b,neighbor,nearby),neighbor_etag);
 }
+#[cfg(test)]
+#[test]
+#[ignore = "requires fresh owned standard S3 service with known unsupported multipart stale conditions"]
+fn standard_s3_unqualified_multipart_preserves_ordinary_objects_and_small_receipts(){
+ let required=|n:&str|std::env::var(n).expect("owned S3 fixture input required");
+ let endpoint=required("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_ENDPOINT");
+ let addr=endpoint.strip_prefix("http://").expect("literal loopback only").parse::<std::net::SocketAddrV4>().expect("literal IPv4 endpoint");
+ assert_eq!(*addr.ip(),std::net::Ipv4Addr::LOCALHOST);assert_ne!(addr.port(),0);assert_eq!(endpoint,format!("http://{addr}"));
+ let nonce=required("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_NONCE");
+ assert_eq!(nonce.len(),32);assert!(nonce.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()));
+ let bucket=format!("dot-preview-{nonce}");let root=format!("/preview-fixture-{nonce}/");
+ for n in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy","AWS_PROFILE","AWS_DEFAULT_PROFILE","AWS_SHARED_CREDENTIALS_FILE","AWS_CONFIG_FILE","AWS_SESSION_TOKEN","AWS_SECURITY_TOKEN","AWS_WEB_IDENTITY_TOKEN_FILE","AWS_ROLE_ARN","AWS_CONTAINER_CREDENTIALS_RELATIVE_URI","AWS_CONTAINER_CREDENTIALS_FULL_URI","AWS_ACCESS_KEY_ID","AWS_SECRET_ACCESS_KEY"]{
+  assert!(std::env::var_os(n).is_none(),"unexpected ambient fixture setting");
+ }
+ let access=required("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_ACCESS");let secret=required("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_SECRET");
+ assert!(!access.is_empty()&&!secret.is_empty());
+ let rt=Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+ let open=||{
+  let http=reqwest013::Client::builder().no_proxy().redirect(reqwest013::redirect::Policy::none()).retry(reqwest013::retry::never())
+   .connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15)).http1_only().build().unwrap();
+  let op=Operator::from_iter::<opendal::services::S3>([
+   ("endpoint",endpoint.clone()),("bucket",bucket.clone()),("root",root.clone()),
+   ("region","us-east-1".into()),("access_key_id",access.clone()),("secret_access_key",secret.clone()),
+   ("disable_config_load","true".into()),("disable_ec2_metadata","true".into()),("enable_virtual_host_style","false".into()),
+  ].into_iter().map(|(k,v)|(k.to_owned(),v))).unwrap();
+  let transport=opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(http));
+  op.with_context(opendal::OperationContext::new().with_http_transport(transport))
+ };
+ let guard=rt.enter();let a=open();let b=open();drop(guard);
+ let plan=Multipart{part:5*1024*1024,concurrency:2};
+ let qualification=Arc::new(std::sync::Mutex::new(S3ConditionQualification::default()));
+ let store=Store::Remote{op:a.clone(),runtime:rt.clone(),multipart:Some(plan),webdav_empty:None,
+    webdav_trust:None,s3_condition_qualification:qualification.clone()};
+ let object="files/conditional-publication/object";
+ let fresh="files/conditional-publication/fresh";
+ let neighbor="files/conditional-publication/neighbor";
+ let temp=tempfile::tempdir().unwrap();let source=temp.path().join("source");
+ let original=b"owned original";let nearby=b"owned neighbor";let next=b"owned revised";
+ let id=|bytes:&[u8]|crate::ordinary_file::Identity{size:bytes.len() as u64,digest:crate::model::digest(bytes)};
+ let write=|path:&str,bytes:&[u8],prior:Option<&str>|{
+  fs::write(&source,bytes).unwrap();
+  store.direct_s3_conditional_publish(path,&source,&id(bytes),prior)
+ };
+ let tag=write(object,original,None).unwrap().expect("qualified small creation");
+ let read=store.verify_direct_s3_receipt(object,&id(original),&tag).unwrap();
+ assert_eq!(read.strong_etag.as_deref(),Some(tag.as_str()));
+ let neighbor_tag=write(neighbor,nearby,None).unwrap().expect("qualified small neighbor");
+ store.verify_direct_s3_receipt(neighbor,&id(nearby),&neighbor_tag).unwrap();
+ let large=vec![0x5au8;11*1024*1024];
+ assert!(!store.supports_direct_s3_conditional_publish(Some(&tag),large.len() as u64),
+    "fixture must genuinely refuse the stale multipart gate");
+ assert!(write(object,&large,Some(&tag)).is_err(),"unqualified update dispatched");
+ assert!(write(fresh,&large,None).is_err(),"unqualified create dispatched");
+ store.verify_direct_s3_receipt(object,&id(original),&tag).unwrap();
+ assert!(rt.block_on(b.stat(fresh)).is_err_and(|e|e.kind()==ErrorKind::NotFound));
+ store.verify_direct_s3_receipt(neighbor,&id(nearby),&neighbor_tag).unwrap();
+ // Small write/delete qualification remains independent of multipart refusal.
+ let q=qualification.lock().unwrap();
+ assert_eq!(q.small,Some(true));assert_eq!(q.multipart,Some(false));assert_eq!(q.delete,Some(true));drop(q);
+ let updated=write(object,next,Some(&tag)).unwrap().expect("small update after multipart refusal");
+ assert_ne!(updated,tag);
+ store.verify_direct_s3_receipt(object,&id(next),&updated).unwrap();
+ assert!(store.verify_direct_s3_receipt(object,&id(next),&tag).is_err());
+ assert!(write(object,original,Some(&tag)).unwrap().is_none());
+ assert!(write(object,original,None).unwrap().is_none());
+ store.verify_direct_s3_receipt(object,&id(next),&updated).unwrap();
+ store.verify_direct_s3_receipt(neighbor,&id(nearby),&neighbor_tag).unwrap();
+ let empty_key="files/conditional-publication/empty";
+ let empty=write(empty_key,b"",None).unwrap().expect("qualified empty receipt");
+ store.verify_direct_s3_receipt(empty_key,&id(b""),&empty).unwrap();
+}
 #[path="s3_preview_read_bridge.rs"] pub(crate) mod s3_preview_read_bridge;
 
 #[path="s3_direct_read.rs"]
