@@ -335,4 +335,65 @@ mod tests {
         assert!(require_no_intent(&db).unwrap_err().to_string().contains("already pending"));
         assert_eq!(pending(&db).unwrap().as_deref(),Some("original"));
     }
+    #[test]
+    fn remote_delete_durable_wal_arm_reopen_preserves_exact_intent_and_baseline() {
+        // The only physical artifact is a fresh, own temporary SQLite DB.
+        // No provider, workspace file, or actual deletion request is opened.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("owned-delete-intent.sqlite");
+        let logical = "root/fixture.bin";
+        let binding = "a".repeat(64);
+        let payload = b"synthetic prior file bytes";
+        let local = Entry {
+            kind: "file".into(), size: payload.len() as u64,
+            hash: blake3::hash(payload).to_hex().to_string(), modified: 1,
+            file_key: "1:3".into(), ..Entry::default()
+        };
+        let remote = WpsFile {
+            id: 3, groupid: 1, parentid: 2, fname: "fixture.bin".into(),
+            ftype: "file".into(), fsize: payload.len() as i64,
+            fver: 4, mtime: 2, fsha: "c".repeat(40), ..WpsFile::default()
+        };
+        let baseline = Baseline::from_parts(&local, &remote, 2);
+        let baseline_raw = serde_json::to_string(&baseline).unwrap();
+        let open = || {
+            let db=Connection::open(&db_path).unwrap();
+            db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").unwrap();
+            db
+        };
+        let committed_raw = {
+            let mut db=open();
+            db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+                CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;").unwrap();
+            db.execute("INSERT INTO main.wps_meta VALUES('binding',?1),('transform_fingerprint','off')",[&binding]).unwrap();
+            db.execute("INSERT INTO main.wps_base VALUES(?1,?2)",params![logical,baseline_raw]).unwrap();
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            let arm=Intent::arm(&mut db,logical,&baseline,false);
+            #[cfg(not(feature="owned-wps-loopback-fixture"))]
+            let arm=Intent::arm(&mut db,logical,&baseline);
+            let arm=arm.unwrap();
+            let raw=serde_json::to_string(&arm).unwrap();
+            assert_eq!(pending(&db).unwrap().as_deref(),Some(raw.as_str()));
+            raw
+        };
+        for _ in 0..2 {
+            let mut db=open();
+            let loaded=Intent::load(&db).unwrap().unwrap();
+            assert_eq!(serde_json::to_string(&loaded).unwrap(),committed_raw);
+            assert_eq!(loaded.path,logical);
+            assert_eq!(loaded.binding,binding);
+            assert_eq!(loaded.transform,"off");
+            assert!(loaded.baseline == baseline);
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            let rearm=Intent::arm(&mut db,logical,&baseline,false);
+            #[cfg(not(feature="owned-wps-loopback-fixture"))]
+            let rearm=Intent::arm(&mut db,logical,&baseline);
+            assert!(rearm.err().expect("pending must not be replaced").to_string().contains("already pending"));
+            assert_eq!(pending(&db).unwrap().as_deref(),Some(committed_raw.as_str()));
+            assert_eq!(read_unique(&db,"SELECT data FROM main.wps_base WHERE path=?1 LIMIT 2",logical).unwrap().as_deref(),
+                Some(baseline_raw.as_str()));
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM main.wps_meta WHERE key=?1",[KEY],
+                |r|r.get::<_,i64>(0)).unwrap(),1);
+        }
+    }
 }
