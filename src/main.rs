@@ -151,6 +151,8 @@ enum ManagedLocalCommand{
     Attach{#[arg(long)]workspace:PathBuf,#[arg(long)]repository:PathBuf},
     /// List current authenticated repository files and directories.
     List,
+    /// Browse immediate logical folders and files in the authenticated Managed catalog (read-only).
+    SelectionTree{#[arg(long,default_value="")]parent:String,#[arg(long)]generation:Option<u64>,#[arg(long,default_value_t=0)]offset:usize,#[arg(long,default_value_t=128)]page_size:usize},
     /// Run one conservative managed synchronization pass (no automatic delete or rename).
     SyncOnce{
         /// Publish encrypted previews of fully resident files after this pass only.
@@ -185,6 +187,7 @@ impl ManagedLocalCommand{
             Self::Init{workspace,repository,compression,content_crypt}=>Action::Init{workspace:workspace.clone(),repository:repository.clone(),compression:match compression{ManagedCompression::Raw=>Compression::Raw,ManagedCompression::Gzip=>Compression::Gzip,ManagedCompression::Zstd=>Compression::Zstd},content_crypt:*content_crypt},
             Self::Attach{workspace,repository}=>Action::Attach{workspace:workspace.clone(),repository:repository.clone()},
             Self::List=>Action::List,
+            Self::SelectionTree{..}=>unreachable!("handled as read-only managed logical tree"),
             Self::Preview{..}|Self::PreviewCapabilities=>unreachable!("handled as read-only managed preview query"),
             Self::NativePreviewDeploymentStatus=>unreachable!("handled as read-only deployment status"),
             Self::SyncOnce{publish_previews}=>if *publish_previews{Action::SyncOnceWithPreviews}else{Action::SyncOnce},
@@ -407,6 +410,7 @@ fn run()->Result<()>{
     #[cfg(windows)]
     if let Command::ManagedLocal{state,command}=&a.command{
         let out=match command{
+            ManagedLocalCommand::SelectionTree{parent,generation,offset,page_size}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.selection_tree_json(parent,*generation,*offset,*page_size)?,
             ManagedLocalCommand::Preview{path}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.read_packed_preview_json(path)?,
             ManagedLocalCommand::PreviewCapabilities=>cloudsync::managed_local_profile::ManagedSession::open(state)?.packed_preview_capabilities()?,
             ManagedLocalCommand::NativePreviewDeploymentStatus=>cloudsync::managed_local_profile::ManagedSession::open(state)?.native_preview_deployment_status()?,
@@ -834,4 +838,13 @@ fn native_preview_deployment_inspection_is_explicit_and_has_no_grant_flags() {
     let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","native-preview-deployment-status"]).unwrap();
     assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::NativePreviewDeploymentStatus,..}));
     assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","native-preview-deployment-status","--package-digest","fixture"]).is_err());
+}
+#[cfg(all(test,windows))]
+#[test]
+fn managed_local_logical_tree_is_explicit_read_only_cli(){
+    let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selection-tree"]).unwrap();
+    assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::SelectionTree{parent,generation:None,offset:0,page_size:128},..} if parent.is_empty()));
+    let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selection-tree","--parent","资料","--generation","7","--offset","128","--page-size","256"]).unwrap();
+    assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::SelectionTree{parent,generation:Some(7),offset:128,page_size:256},..} if parent=="资料"));
+    assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selection-tree","--commit"]).is_err());
 }
