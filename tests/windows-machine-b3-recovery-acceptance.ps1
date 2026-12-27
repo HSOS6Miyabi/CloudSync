@@ -4,19 +4,55 @@ param(
   [Parameter(Mandatory)][string]$ExpectedComputerName,
   [Parameter(Mandatory)][string]$Setup,
   [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$SetupSHA256,
+  [Parameter(Mandatory)][long]$SetupBytes,
+  [Parameter(Mandatory)][ValidatePattern('^[1-9][0-9]*$')][string]$ExpectedRunId,
+  [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedCheckoutSha,
   [Parameter(Mandatory)][string]$EvidenceRoot
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
-  throw 'Only disposable GitHub-hosted Windows runner allowed'
+# This intentionally has no general local entry point. A separate exact
+# first-created hosted review workflow must explicitly bind this invocation.
+if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
+  throw 'Only disposable GitHub-hosted Windows x64 runner allowed'
 }
-if (!$RunDisposableMachine -or $ExpectedComputerName -cne $env:COMPUTERNAME) {
-  throw 'Computer gate mismatch'
+if (!$RunDisposableMachine -or !$ExpectedComputerName -or $ExpectedComputerName -cne $env:COMPUTERNAME -or
+    $env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-b3-recovery-8515-r1' -or
+    $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cne $ExpectedRunId -or
+    $env:GITHUB_SHA -cne $ExpectedCheckoutSha -or $SetupBytes -le 0) { throw 'Exact disposable review gate mismatch' }
+$event=Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw|ConvertFrom-Json
+if($event.created-isnot[bool] -or !$event.created -or $event.deleted-isnot[bool] -or $event.deleted -or $event.forced-isnot[bool] -or $event.forced -or
+   $event.ref-cne$env:GITHUB_REF -or $event.after-cne$ExpectedCheckoutSha -or $event.before-cne('0'*40)){throw 'Exact first-created push required'}
+$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+$principal=[Security.Principal.WindowsPrincipal]::new($identity)
+if($identity.IsSystem -or !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Enabled non-SYSTEM administrator token required; no elevation'}
+function Assert-Ordinary([string]$Path,[bool]$Directory) {
+  if(![IO.Path]::IsPathFullyQualified($Path) -or [IO.Path]::GetFullPath($Path)-cne$Path -or (Resolve-Path -LiteralPath $Path).ProviderPath-cne$Path){throw 'Exact ordinary path required'}
+  $i=Get-Item -LiteralPath $Path -Force
+  if($i.PSIsContainer-ne$Directory -or $i.FullName-cne$Path){throw 'Wrong ordinary item type'}
+  for($q=$Path;$q;$q=[IO.Path]::GetDirectoryName($q)){if([IO.File]::GetAttributes($q)-band[IO.FileAttributes]::ReparsePoint){throw 'Linked path prohibited'}}
+  return $i
 }
-
+$checkout=(Assert-Ordinary $env:GITHUB_WORKSPACE $true).FullName
+if($PSScriptRoot-cne(Join-Path $checkout 'tests') -or (git.exe -C $checkout rev-parse HEAD).Trim()-cne$ExpectedCheckoutSha -or $LASTEXITCODE-ne0 -or @(git.exe -C $checkout status --porcelain --untracked-files=no).Count-ne0 -or $LASTEXITCODE-ne0){throw 'Exact clean tracked checkout required'}
+$artifactDir=(Assert-Ordinary (Join-Path $checkout 'dist\installer') $true).FullName
+$setupItem=Assert-Ordinary $Setup $false
+if($setupItem.DirectoryName-cne$artifactDir -or $setupItem.Name-cnotmatch'^CloudSync-Setup-[0-9]+\.[0-9]+\.[0-9]+-x64\.exe$'){throw 'Exact x64 artifact scope required'}
+$sidecar=Assert-Ordinary ($Setup+'.sha256') $false
+$artifactEntries=@(Get-ChildItem -LiteralPath $artifactDir -Force)
+if($artifactEntries.Count-ne2 -or @($artifactEntries|Where-Object{$_.FullName-cnotin@($Setup,$sidecar.FullName)}).Count){throw 'Exact setup and sidecar only required'}
+function Assert-SetupPin {
+  $a=Assert-Ordinary $Setup $false;$b=Assert-Ordinary ($Setup+'.sha256') $false
+  if($a.Length-ne$SetupBytes -or (Get-FileHash -LiteralPath $a.FullName).Hash.ToLowerInvariant()-cne$SetupSHA256 -or $b.Length-le0 -or $b.Length-gt256){throw 'Bound setup artifact differs'}
+  $record=(Get-Content -LiteralPath $b.FullName -Raw).TrimEnd("`r","`n")
+  if($record-cne($SetupSHA256+'  '+$a.Name)){throw 'Bound setup sidecar differs'}
+}
+Assert-SetupPin
+$runnerTemp=(Assert-Ordinary $env:RUNNER_TEMP $true).FullName
+if([IO.Path]::GetDirectoryName($EvidenceRoot)-cne$runnerTemp -or [IO.Path]::GetFileName($EvidenceRoot)-cnotmatch('^b3-recovery-evidence-'+[regex]::Escape($ExpectedRunId)+'-[0-9a-f]{32}$') -or (Test-Path -LiteralPath $EvidenceRoot)){throw 'Fresh exact runner TEMP evidence required'}
 $install = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CloudSync'
 $data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'CloudSync'
+$userData=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'CloudSync'
 $baseStore = Join-Path $data 'MachineRegistrationV1'
 $lockPath = Join-Path $baseStore 'admission.lock'
 $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'CloudSync.lnk'
@@ -31,17 +67,40 @@ $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
 $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry64')
 
-function Key-Present([string]$Name) { $k = $machine.OpenSubKey($Name, $false); if (!$k) { return $false }; $k.Dispose(); return $true }
+$user = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser','Registry64')
+$ids=@('41','42','43','44','45','46','47','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
+$verbs=[ordered]@{Exclude=@('*','Directory');Include=@('*','Directory');History=@('*');Mount=@('*','Directory');Unmount=@('Drive','Directory');Open=@('*','Directory','Drive');Pin=@('Directory','Drive')}
+$comKeys=@($ids|ForEach-Object {'Software\Classes\CLSID\'+$_})
+foreach($v in $verbs.Keys){foreach($t in $verbs[$v]){$comKeys+="Software\Classes\$t\shell\CloudSync.$v"}}
+function Key-Present($Base,[string]$Name) { $k = $Base.OpenSubKey($Name, $false); if (!$k) { return $false }; $k.Dispose(); return $true }
 function Key-Value([string]$Key,[string]$Name) {
   $k = $machine.OpenSubKey($Key, $false); if (!$k) { return $null }
   try { return $k.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } finally { $k.Dispose() }
 }
+function Known-Processes {return @(Get-Process -ErrorAction Stop|Where-Object ProcessName -in @('cloudsync','CloudSyncDesktop','CloudSyncShellHost','CloudSyncResidentWorker','cloudsync-mount-helper')).Count-ne0}
 function Assert-CleanMachine([string]$Label) {
-  if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $shortcut) -or (Test-Path -LiteralPath $desktopShortcut) -or (Key-Present 'Software\CloudSync') -or (Key-Present $uninstallKey)) {
-    throw "Machine not clean at $Label"
-  }
+  if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $userData) -or (Test-Path -LiteralPath $shortcut) -or (Test-Path -LiteralPath $desktopShortcut) -or
+      (Key-Present $machine 'Software\CloudSync') -or (Key-Present $user 'Software\CloudSync') -or (Key-Present $machine $uninstallKey) -or (Key-Present $user $uninstallKey) -or (Known-Processes)) {throw "Machine not clean at $Label"}
+  foreach($k in $comKeys){if((Key-Present $machine $k) -or (Key-Present $user $k)){throw "Machine shell not clean at $Label"}}
+}
+function Assert-CensusState([string]$Json,[int]$Code,[int]$ExpectedCode,[string]$Status,[int]$OwnerCount,[int]$ShellCount,[bool]$Idle) {
+  if($Code-ne$ExpectedCode){throw 'Unexpected census exit'}
+  $doc=[System.Text.Json.JsonDocument]::Parse($Json)
+  try{
+    $root=$doc.RootElement;$names=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($prop in $root.EnumerateObject()){if(!$names.Add($prop.Name)){throw 'Duplicate census property'}}
+    if($names.Count-ne5 -or !$names.SetEquals([string[]]@('schema','status','pending_owner_directories','shell_registrations','known_processes_idle')) -or
+       $root.GetProperty('schema').GetInt32()-ne1 -or $root.GetProperty('status').GetString()-cne$Status -or
+       $root.GetProperty('pending_owner_directories').GetInt32()-ne$OwnerCount -or $root.GetProperty('shell_registrations').GetInt32()-ne$ShellCount -or
+       $root.GetProperty('known_processes_idle').GetBoolean()-ne$Idle){throw 'Census state does not match exact expected values'}
+  }finally{$doc.Dispose()}
 }
 function Run-Exe([string]$File,[string[]]$ArgsList) {
+  if(Known-Processes){throw 'Existing app process; no launch'}
+  [void](Assert-Ordinary $File $false)
+  if($File-ceq$Setup){Assert-SetupPin}
+  elseif($File-cne(Join-Path $install 'unins000.exe')){throw 'Unexpected executable scope'}
+  foreach($arg in $ArgsList){if($arg.Contains('"') -or $arg.Contains([char]0) -or $arg.EndsWith('\')){throw 'Invalid setup argument'}}
   if ([IO.Path]::GetFileName($File) -ieq 'unins000.exe') {
     $quoted = ($ArgsList | ForEach-Object { '"' + $_ + '"' }) -join ' '
     $p = Start-Process -FilePath $File -ArgumentList $quoted -Wait -PassThru -WindowStyle Hidden
@@ -79,9 +138,82 @@ function New-ProtectedRegAcl {
   return $a
 }
 
+# Native creation is atomic with the intended security descriptor. Never
+# create/open an existing object and then alter its security descriptor.
+Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+public static class B3FreshFixture {
+ [StructLayout(LayoutKind.Sequential)] struct SA { public uint Length; public IntPtr Descriptor; public int Inherit; }
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateDirectoryW(string path, ref SA s);
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern SafeFileHandle CreateFileW(string path, uint access, uint share, ref SA s, uint disposition, uint flags, IntPtr template);
+ [DllImport("advapi32.dll", CharSet=CharSet.Unicode)] static extern int RegCreateKeyExW(SafeRegistryHandle parent, string name, int reserved, string cls, int options, int access, ref SA s, out SafeRegistryHandle result, out int disposition);
+ static SA Security(byte[] bytes, out GCHandle pin) {
+   if(bytes==null || bytes.Length==0) throw new IOException("Missing fixture descriptor");
+   pin=GCHandle.Alloc(bytes,GCHandleType.Pinned);
+   return new SA{Length=(uint)Marshal.SizeOf<SA>(),Descriptor=pin.AddrOfPinnedObject(),Inherit=0};
+ }
+ public static void DirectoryOnly(string path,byte[] descriptor) {
+   GCHandle pin;var s=Security(descriptor,out pin);
+   try { if(!CreateDirectoryW(path,ref s)) throw new Win32Exception(Marshal.GetLastWin32Error()); } finally { pin.Free(); }
+ }
+ public static void EmptyFileOnly(string path,byte[] descriptor) {
+   GCHandle pin;var s=Security(descriptor,out pin);
+   try { using(var h=CreateFileW(path,0xC0000000u,0,ref s,1,0x80u,IntPtr.Zero)){if(h.IsInvalid)throw new Win32Exception(Marshal.GetLastWin32Error());} } finally { pin.Free(); }
+ }
+ public static RegistryKey KeyOnly(RegistryKey parent,string name,byte[] descriptor) {
+   GCHandle pin;var s=Security(descriptor,out pin);
+   try {
+     SafeRegistryHandle result;int disposition;
+     int rc=RegCreateKeyExW(parent.Handle,name,0,null,0,0x2011f,ref s,out result,out disposition);
+     if(rc!=0){if(result!=null)result.Dispose();throw new Win32Exception(rc);}
+     if(disposition!=1){result.Dispose();throw new IOException("Fixture registry key already exists");}
+     return RegistryKey.FromHandle(result,RegistryView.Registry64);
+   } finally { pin.Free(); }
+ }
+}
+"@
+function Assert-Absent([string]$Path) {
+  try{$null=Get-Item -LiteralPath $Path -Force -ErrorAction Stop;throw 'Fixture path already exists'}
+  catch [System.Management.Automation.ItemNotFoundException] {return}
+}
+function New-FreshDirectory([string]$Path,$Acl) {
+  $allowed=@($data,$baseStore)
+  if($script:witnessPath){$allowed+=@($script:witnessPath)}
+  if($Path-cnotin$allowed){throw 'Unexpected fresh directory scope'}
+  [void](Assert-Ordinary ([IO.Path]::GetDirectoryName($Path)) $true);Assert-Absent $Path
+  [B3FreshFixture]::DirectoryOnly($Path,$Acl.GetSecurityDescriptorBinaryForm())
+  [void](Assert-Ordinary $Path $true)
+}
+function New-FreshLock($Acl) {
+  [void](Assert-Ordinary $baseStore $true);Assert-Absent $lockPath
+  [B3FreshFixture]::EmptyFileOnly($lockPath,$Acl.GetSecurityDescriptorBinaryForm())
+  if((Assert-Ordinary $lockPath $false).Length-ne0){throw 'Fresh lock not empty'}
+}
+# Retain the actual newly-created RegistryKey object as the only eligible
+# parent for its child; do not infer identity from FromHandle.Name.
+$script:ownedParent=$null
+function New-FreshKey($Parent,[string]$Name) {
+  $isRoot=[object]::ReferenceEquals($Parent,$software) -and $Name-ceq'CloudSync'
+  $isChild=$null-ne$script:ownedParent -and [object]::ReferenceEquals($Parent,$script:ownedParent) -and $Name-ceq'MachineInstallV1'
+  if(!$isRoot -and !$isChild){throw 'Unexpected fixture registry parent/name'}
+  if(Key-Present $Parent $Name){throw 'Fixture registry key already exists'}
+  $key=[B3FreshFixture]::KeyOnly($Parent,$Name,(New-ProtectedRegAcl).GetSecurityDescriptorBinaryForm())
+  if($isRoot){$script:ownedParent=$key}
+  return $key
+}
+$script:witnessPath=$null
+$software=$null
 try {
-  New-Item -ItemType Directory -Path $EvidenceRoot -Force | Out-Null
   Assert-CleanMachine 'b3-entry'
+  $software=$machine.OpenSubKey('Software',$true)
+  if(!$software -or $software.Name -cne 'HKEY_LOCAL_MACHINE\Software'){throw 'Existing exact machine Software parent required'}
+  [void](New-Item -ItemType Directory -Path $EvidenceRoot -ErrorAction Stop)
+  [void](Assert-Ordinary $EvidenceRoot $true)
 
   # =====================================================================
   # Phase 2A: Controlled PREPARED interruption, refusal checks, & recovery
@@ -126,6 +258,7 @@ try {
   $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2b-install.log')"))
   if ($code -ne 0) { throw "2b install failed: $code" }
   $gen = Key-Value $markerKey 'ShellGeneration'
+  if ($gen -cnotmatch '^[0-9a-f]{64}$') { throw '2b missing generation' }
   $initPs1 = Join-Path $install 'Initialize-MachineRegistration.ps1'
   $cliExe = Join-Path $install 'cloudsync.exe'
 
@@ -140,9 +273,8 @@ try {
   foreach ($s in @($userSid, $system, $admin)) {
     $wAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($s, [Security.AccessControl.FileSystemRights]0x1f01ff, $inh, [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow))
   }
-  [void][IO.Directory]::CreateDirectory($witnessDir)
-  $wItem = Get-Item -LiteralPath $witnessDir -Force
-  [IO.FileSystemAclExtensions]::SetAccessControl($wItem, $wAcl)
+  $script:witnessPath=$witnessDir
+  New-FreshDirectory $witnessDir $wAcl
 
   $lk = [IO.File]::Open($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
   try {
@@ -154,9 +286,7 @@ try {
 
     # Under held exclusive admission lock, narrow census MUST succeed with clear / 0 pending owners
     $cJson = (& $cliExe machine-uninstall-census --closed-removal-generation $gen) -join ''
-    if ($LASTEXITCODE -ne 0 -or $cJson -notmatch '"status":"clear"' -or $cJson -notmatch '"pending_owner_directories":0') {
-      throw '2b narrow census under held lock failed'
-    }
+    Assert-CensusState $cJson $LASTEXITCODE 0 'clear' 0 0 $true
   } finally { $lk.Dispose() }
 
   if ($null -ne (Key-Value $markerKey 'InstallDirectory') -or (Key-Value $markerKey 'RemovalGeneration') -cne $gen) {
@@ -183,17 +313,13 @@ try {
   # =====================================================================
   # Suffix 0: {app}, COM, shortcuts, Uninstall entry absent; MachineInstallV1 in CLOSED_INTENT (old foreign gen) + empty 0-byte admission.lock present
   $oldGen0 = 'a' * 64
-  [void][IO.Directory]::CreateDirectory($data)
-  [IO.FileSystemAclExtensions]::SetAccessControl((Get-Item -LiteralPath $data -Force), (New-ProtectedDirAcl 0x1200a9))
-  [void][IO.Directory]::CreateDirectory($baseStore)
-  [IO.FileSystemAclExtensions]::SetAccessControl((Get-Item -LiteralPath $baseStore -Force), (New-ProtectedDirAcl 0x1200ad))
-  $fs = [IO.File]::Open($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-  $fs.Dispose()
-  [IO.FileSystemAclExtensions]::SetAccessControl((Get-Item -LiteralPath $lockPath -Force), (New-ProtectedFileAcl 0x12019f))
-
-  $rkOwner = $machine.CreateSubKey('Software\CloudSync', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::None, (New-ProtectedRegAcl))
+  Assert-CleanMachine '2c-suffix0-before-fixture'
+  New-FreshDirectory $data (New-ProtectedDirAcl 0x1200a9)
+  New-FreshDirectory $baseStore (New-ProtectedDirAcl 0x1200ad)
+  New-FreshLock (New-ProtectedFileAcl 0x12019f)
+  $rkOwner = New-FreshKey $software 'CloudSync'
   try {
-    $rkMarker = $rkOwner.CreateSubKey('MachineInstallV1', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::None, (New-ProtectedRegAcl))
+    $rkMarker = (New-FreshKey $rkOwner 'MachineInstallV1')
     try {
       $rkMarker.SetValue('ShellGeneration', $oldGen0, [Microsoft.Win32.RegistryValueKind]::String)
       $rkMarker.SetValue('RemovalGeneration', $oldGen0, [Microsoft.Win32.RegistryValueKind]::String)
@@ -212,11 +338,11 @@ try {
 
   # Suffix 2: {app}, COM, shortcuts, Uninstall entry, admission.lock, MachineRegistrationV1 all absent; empty ProgramData\CloudSync + CLOSED_INTENT MachineInstallV1
   $oldGen2 = 'b' * 64
-  [void][IO.Directory]::CreateDirectory($data)
-  [IO.FileSystemAclExtensions]::SetAccessControl((Get-Item -LiteralPath $data -Force), (New-ProtectedDirAcl 0x1200a9))
-  $rkOwner = $machine.CreateSubKey('Software\CloudSync', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::None, (New-ProtectedRegAcl))
+  Assert-CleanMachine '2c-suffix2-before-fixture'
+  New-FreshDirectory $data (New-ProtectedDirAcl 0x1200a9)
+  $rkOwner = New-FreshKey $software 'CloudSync'
   try {
-    $rkMarker = $rkOwner.CreateSubKey('MachineInstallV1', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::None, (New-ProtectedRegAcl))
+    $rkMarker = (New-FreshKey $rkOwner 'MachineInstallV1')
     try {
       $rkMarker.SetValue('ShellGeneration', $oldGen2, [Microsoft.Win32.RegistryValueKind]::String)
       $rkMarker.SetValue('RemovalGeneration', $oldGen2, [Microsoft.Win32.RegistryValueKind]::String)
@@ -236,5 +362,5 @@ try {
   $global:LASTEXITCODE = 0
   Write-Output 'PASS_B3_DISPOSABLE_RECOVERY_ALL'
 } finally {
-  $machine.Dispose()
+  if($software){$software.Dispose()};$user.Dispose();$machine.Dispose()
 }
