@@ -283,7 +283,7 @@ bool same_owned_registration(StorageProviderSyncRootInfo const& info,const wchar
     if(stage)*stage="current SID registry mapping";
     if(!registry_root(id,root))return false;
     if(stage)*stage="held Cloud Filter root identity";
-    Handle held{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+    Handle held{CreateFileW(root,FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
     BY_HANDLE_FILE_INFORMATION f{};
     if(held.h==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(held.h,&f)||
@@ -304,7 +304,7 @@ bool same_owned_registration(StorageProviderSyncRootInfo const& info,const wchar
     if(stage)*stage="symmetric property schema";
     if(!same_property_definitions(info,by_folder)||!same_property_definitions(info,by_id))return false;
     if(stage)*stage="final current SID and held Cloud Filter identity";
-    Handle reopen{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+    Handle reopen{CreateFileW(root,FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
     const bool exact=reopen.h!=INVALID_HANDLE_VALUE&&identity(held.h,volume,physical)&&
         identity(reopen.h,volume,physical)&&root_witness(held.h,physical)&&root_witness(reopen.h,physical)&&
@@ -541,7 +541,7 @@ static int32_t publish_joint_vector_impl(const wchar_t* root,const wchar_t* path
             if(text.empty()||text==L"."||text==L".."||text.find(L':')!=std::wstring::npos||++depth>32)return S_FALSE;
         }
         if(!depth)return S_FALSE;
-        Handle rh{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        Handle rh{CreateFileW(root,FILE_READ_ATTRIBUTES|(checked?FILE_LIST_DIRECTORY:0),FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
         if(rh.h==INVALID_HANDLE_VALUE||!identity(rh.h,root_volume,root_file)||!root_witness(rh.h,root_file))return S_FALSE;
         struct Ancestor { std::unique_ptr<Handle> handle; uint64_t id; std::wstring leaf; };
         std::vector<Ancestor> ancestors;
@@ -550,7 +550,7 @@ static int32_t publish_joint_vector_impl(const wchar_t* root,const wchar_t* path
             if(++i==depth)break;
             cursor/=part;
             std::unique_ptr<Handle> parent(new Handle{INVALID_HANDLE_VALUE});
-            parent->h=CreateFileW(cursor.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+            parent->h=CreateFileW(cursor.c_str(),FILE_READ_ATTRIBUTES|(checked?FILE_LIST_DIRECTORY:0),FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
             FILE_ATTRIBUTE_TAG_INFO meta{};BY_HANDLE_FILE_INFORMATION physical{};
             if(parent->h==INVALID_HANDLE_VALUE||!GetFileInformationByHandleEx(parent->h,FileAttributeTagInfo,&meta,sizeof meta)||
@@ -563,7 +563,7 @@ static int32_t publish_joint_vector_impl(const wchar_t* root,const wchar_t* path
             const uint64_t parent_file=(uint64_t(physical.nFileIndexHigh)<<32)|physical.nFileIndexLow;
             ancestors.push_back(Ancestor{std::move(parent),parent_file,part.wstring()});parent_final=actual;
         }
-        Handle ih{CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        Handle ih{CreateFileW(path,FILE_READ_ATTRIBUTES|(checked?FILE_READ_DATA:0),FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT|(checked?FILE_FLAG_OPEN_NO_RECALL:0),nullptr)};
         if(ih.h==INVALID_HANDLE_VALUE)return S_FALSE;
         FILE_ATTRIBUTE_TAG_INFO tag{};
         if(!GetFileInformationByHandleEx(ih.h,FileAttributeTagInfo,&tag,sizeof tag)||
@@ -685,7 +685,7 @@ extern "C" int32_t cs_create_joint_genesis(const wchar_t* root,const wchar_t* di
             if(!valid_joint_native_leaf(part.wstring())||++depth>32)return E_ACCESSDENIED;
         }
         if(!depth)return E_ACCESSDENIED;
-        Handle rh{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+        Handle rh{CreateFileW(root,FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
         if(rh.h==INVALID_HANDLE_VALUE||!identity(rh.h,root_volume,root_file)||!root_witness(rh.h,root_file))return E_ACCESSDENIED;
         struct Ancestor{std::unique_ptr<Handle> handle;uint64_t file;std::wstring leaf;};
@@ -696,7 +696,7 @@ extern "C" int32_t cs_create_joint_genesis(const wchar_t* root,const wchar_t* di
             if(++i==depth)break;
             cursor/=part;
             auto held=std::unique_ptr<Handle>(new Handle{INVALID_HANDLE_VALUE});
-            held->h=CreateFileW(cursor.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+            held->h=CreateFileW(cursor.c_str(),FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
             BY_HANDLE_FILE_INFORMATION f{};
             if(held->h==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(held->h,&f)||
@@ -723,7 +723,7 @@ extern "C" int32_t cs_create_joint_genesis(const wchar_t* root,const wchar_t* di
             }
             // Re-open the exact caller parent, without following a reparse leaf,
             // and compare its current physical object with the retained chain.
-            Handle current_parent{CreateFileW(dir,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+            Handle current_parent{CreateFileW(dir,FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
             return current_parent.h!=INVALID_HANDLE_VALUE&&identity(current_parent.h,root_volume,expected_parent_file)&&
                 root_witness(current_parent.h,root_file)&&same_path(final_name(current_parent.h),last)&&same_path(last,parent_final);
@@ -739,8 +739,8 @@ extern "C" int32_t cs_create_joint_genesis(const wchar_t* root,const wchar_t* di
         // no SUPERSEDE flag, no fallback to conversion, no automatic retry.
         dispatched=true;*attempted=1;result=cs_create(dir,name,size,id,len);
         if(result!=S_OK)return result;
-        Handle ih{CreateFileW(target.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        Handle ih{CreateFileW(target.c_str(),FILE_READ_ATTRIBUTES|FILE_READ_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL,nullptr)};
         BY_HANDLE_FILE_INFORMATION f{};
         if(ih.h==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(ih.h,&f)||
            (f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||f.nNumberOfLinks!=1||f.dwVolumeSerialNumber!=root_volume)return result;
