@@ -106,7 +106,7 @@ struct StoragePane{
     std::vector<StorageField> fields;
     std::vector<StorageCredential> credentials;
 };
-struct TransportCapabilities {bool confirmed=false,http2=false,http3=false,webdavCa=false,managedManual=false,managedSyncOnce=false,managedContinuous=false;};
+#include "transport_capabilities_parse.h"
 inline void validate_storage_ca_file(std::wstring const& value,char const* error){
     if(value.empty())return;
     auto path=fs::path(value);std::error_code ec;
