@@ -359,6 +359,8 @@ mod tests {
         let open = || {
             let db=Connection::open(&db_path).unwrap();
             db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;").unwrap();
+            assert_eq!(db.query_row("PRAGMA main.journal_mode", [], |r| r.get::<_,String>(0)).unwrap(), "wal");
+            assert_eq!(db.query_row("PRAGMA main.synchronous", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
             db
         };
         let committed_raw = {
