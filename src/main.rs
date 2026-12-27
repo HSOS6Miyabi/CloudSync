@@ -373,7 +373,7 @@ fn run()->Result<()>{
         return Ok(())
     }
     if matches!(&a.command,Command::TransportCapabilities){
-        println!("{{\"webdav_http2\":true,\"webdav_http3\":{},\"webdav_tls_ca\":true,\"managed_local_manual\":{},\"managed_local_sync_once\":{},\"managed_local_continuous_auto\":false,\"workspace_retirement_v1\":{},\"workspace_remove_local_recovery_v1\":{},\"workspace_remove_local_cloud_partial_v1\":{},\"workspace_finish_retired_keep_local_v1\":{}}}",cfg!(feature="webdav-http3"),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows));
+        println!("{{\"webdav_http2\":true,\"webdav_http3\":{},\"webdav_tls_ca\":true,\"managed_local_manual\":{},\"managed_local_sync_once\":{},\"managed_local_continuous_auto\":false,\"managed_local_packed_previews\":{},\"workspace_retirement_v1\":{},\"workspace_remove_local_recovery_v1\":{},\"workspace_remove_local_cloud_partial_v1\":{},\"workspace_finish_retired_keep_local_v1\":{}}}",cfg!(feature="webdav-http3"),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows));
         return Ok(())
     }
     #[cfg(windows)]

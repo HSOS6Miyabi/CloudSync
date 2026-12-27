@@ -4,7 +4,7 @@ std::shared_ptr<managed_setup_ui::Form> managedForm;
 std::optional<managed_local_manual::Record> managedRecord;
 std::optional<managed_local_manual::Result> managedLastResult;
 TransportCapabilities managedCapabilities{};
-TextBlock managedStatus{nullptr},managedGeneration{nullptr};PasswordBox managedReplacementKey{nullptr};Button managedListButton{nullptr},managedSyncButton{nullptr};
+TextBlock managedStatus{nullptr},managedGeneration{nullptr};PasswordBox managedReplacementKey{nullptr};Button managedListButton{nullptr},managedSyncButton{nullptr},managedPreviewSyncButton{nullptr};
 ProgressBar managedProgress{nullptr};bool managedBusy=false,managedFormEvents=false;
 Button managedAddButton{nullptr};TextBox managedNewProfileName{nullptr};TextBlock managedEntryHint{nullptr};bool managedEntryChecking=false,managedEntryChecked=false;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
@@ -102,6 +102,14 @@ void managed_render_summary(){
     managedReplacementKey=PasswordBox();managedReplacementKey.Header(box_value(hstring(managed_text(L"Shared master key (only if the saved local key is unavailable)",L"共享密钥（仅在本机已保存密钥不可用时输入）"))));managedReplacementKey.PasswordRevealMode(PasswordRevealMode::Hidden);Automation::AutomationProperties::SetAutomationId(managedReplacementKey,L"ManagedManualReplacementKey");body.Children().Append(managedReplacementKey);
     managedListButton=button(hstring(managed_text(L"Refresh authenticated repository status",L"刷新认证仓库状态")));Automation::AutomationProperties::SetAutomationId(managedListButton,L"ManagedManualList");managedListButton.Click([this](auto&&,auto&&){managed_operation(managed_local_manual::Action::List);});body.Children().Append(managedListButton);
     managedSyncButton=button(hstring(managed_text(L"Synchronize once",L"立即同步一次")));Automation::AutomationProperties::SetAutomationId(managedSyncButton,L"ManagedManualSyncOnce");managedSyncButton.IsEnabled(managedCapabilities.managedSyncOnce);managedSyncButton.Click([this](auto&&,auto&&){managed_operation(managed_local_manual::Action::SyncOnce);});body.Children().Append(managedSyncButton);
+    if(managedCapabilities.managedPackedPreviews){
+        managedPreviewSyncButton=button(hstring(managed_text(L"Synchronize once and publish encrypted thumbnails",L"同步一次并生成加密缩略图")));
+        Automation::AutomationProperties::SetAutomationId(managedPreviewSyncButton,L"ManagedManualSyncPreviews");
+        managedPreviewSyncButton.IsEnabled(managedCapabilities.managedSyncOnce);
+        managedPreviewSyncButton.Click([this](auto&&,auto&&){managed_operation(managed_local_manual::Action::SyncOnceWithPreviews);});
+        body.Children().Append(managedPreviewSyncButton);
+        body.Children().Append(raw_text(hstring(managed_text(L"Only previews of resident supported images are currently available. PDF, video and Office previews require an authorized renderer; an ordinary sync does not publish thumbnails.",L"当前可生成本地完整图片的缩略图。PDF、视频及 Office 文档需要已授权的渲染器；普通同步不生成缩略图。")),13));
+    }else managedPreviewSyncButton=nullptr;
     if(!managedCapabilities.managedSyncOnce)body.Children().Append(raw_text(hstring(managed_text(L"This companion has not confirmed manual synchronization support.",L"当前配套程序尚未确认支持手动同步。")),13));
     managedProgress=ProgressBar();managedProgress.IsIndeterminate(true);managedProgress.Visibility(Visibility::Collapsed);body.Children().Append(managedProgress);managedStatus=raw_text(L"",14);managedStatus.TextWrapping(TextWrapping::Wrap);body.Children().Append(managedStatus);
     auto close=button(hstring(managed_text(L"Close",L"关闭")));close.Click([this](auto&&,auto&&){if(!managedBusy)settings.Close();});body.Children().Append(close);ScrollViewer view;view.Content(body);settings.Content(view);
@@ -111,6 +119,7 @@ void managed_busy(bool value){
     if(managedForm)managedForm->set_running(value);
     if(managedListButton)managedListButton.IsEnabled(!value&&managedCapabilities.managedManual);
     if(managedSyncButton)managedSyncButton.IsEnabled(!value&&managedCapabilities.managedManual&&managedCapabilities.managedSyncOnce);
+    if(managedPreviewSyncButton)managedPreviewSyncButton.IsEnabled(!value&&managedCapabilities.managedManual&&managedCapabilities.managedSyncOnce&&managedCapabilities.managedPackedPreviews);
     if(managedReplacementKey)managedReplacementKey.IsEnabled(!value);
 }
 winrt::fire_and_forget managed_submit(){
@@ -131,18 +140,18 @@ winrt::fire_and_forget managed_submit(){
 }
 winrt::fire_and_forget managed_operation(managed_local_manual::Action verb){
     auto lifetime=get_strong();winrt::apartment_context ui;
-    if(managedBusy||!managedCapabilities.managedManual||!managedRecord||(verb==managed_local_manual::Action::SyncOnce&&!managedCapabilities.managedSyncOnce))co_return;
+    if(managedBusy||!managedCapabilities.managedManual||!managedRecord||(managed_local_manual::is_sync_action(verb)&&!managedCapabilities.managedSyncOnce)||(verb==managed_local_manual::Action::SyncOnceWithPreviews&&!managedCapabilities.managedPackedPreviews))co_return;
     if(!managed_state_matches(*managedRecord)){managed_message(managed_error(L"binding-mismatch"));co_return;}
     auto record=*managedRecord;std::wstring master;bool entered=false;
     if(managedReplacementKey&&!managedReplacementKey.Password().empty()){master=std::wstring(managedReplacementKey.Password());managedReplacementKey.Password(L"");entered=true;}
     else if(auto cached=managed_cached_master(record))master=std::move(*cached);
     managed_master_cache::Wipe wipe{master};if(master.empty()){managed_message(managed_text(L"The local protected key is unavailable. Enter the original shared key and refresh.",L"本机保护的密钥不可用，请输入原共享密钥后刷新。"));co_return;}
-    managed_busy(true);managed_message(verb==managed_local_manual::Action::SyncOnce?managed_text(L"Authenticating and synchronizing once…",L"正在认证并手动同步一次…"):managed_text(L"Reading authenticated repository status…",L"正在读取认证仓库状态…"));
+    managed_busy(true);managed_message(managed_local_manual::is_sync_action(verb)?managed_text(L"Authenticating and synchronizing once…",L"正在认证并手动同步一次…"):managed_text(L"Reading authenticated repository status…",L"正在读取认证仓库状态…"));
     managed_local_manual::Result result;bool refreshed=false,cacheSaved=true;
     co_await winrt::resume_background();try{
         auto checked=managed_local_manual::run(managed_local_manual::Action::List,record,master);
         if(!checked.success)result=checked;
-        else if(verb==managed_local_manual::Action::SyncOnce){
+        else if(managed_local_manual::is_sync_action(verb)){
             result=managed_local_manual::run(verb,checked.record,master);
             if(result.success){auto after=managed_local_manual::run(managed_local_manual::Action::List,checked.record,master);if(after.success){result.record=after.record;result.files=after.files;result.directories=after.directories;refreshed=true;}else result.record=checked.record;}
         }else{result=checked;refreshed=true;}
@@ -161,6 +170,12 @@ winrt::fire_and_forget managed_operation(managed_local_manual::Action verb){
         if(result.localDirectories)status+=managed_text(L"; local directories prepared: ",L"；已准备本地目录：")+std::to_wstring(result.localDirectories);
         if(result.remoteDirectories)status+=managed_text(L"; repository directories added: ",L"；已新增仓库目录：")+std::to_wstring(result.remoteDirectories);
         if(result.conflicts||result.deferred)status+=managed_text(L". Some entries need review; no overall completion is claimed.",L"。部分项目需要处理，不视为全部同步完成。");if(!refreshed)status+=managed_text(L". Refresh failed; check repository status before another change.",L"。刷新状态失败，请核对仓库再进行变更。");}
+    if(verb==managed_local_manual::Action::SyncOnceWithPreviews){
+        if(result.previewReceiptAvailable){
+            status+=managed_text(L". Encrypted thumbnails published: ",L"。已生成加密缩略图：")+std::to_wstring(result.previewsPublished)+managed_text(L"; reused: ",L"；已复用：")+std::to_wstring(result.previewsHits)+managed_text(L"; deferred: ",L"；待处理：")+std::to_wstring(result.previewsDeferred);
+            if(!result.previewScanComplete||result.previewsDeferred)status+=managed_text(L". Thumbnail pass incomplete.",L"。缩略图未全部处理完成。");
+        }else status+=managed_text(L". Thumbnail result unavailable; synchronization receipt retained.",L"。缩略图结果不可用，已保留同步结果。");
+    }
     if(!cacheSaved)status+=managed_text(L". Local key or status cache could not be saved.",L"。本机密钥或状态记录未能保存。");managed_message(status);
 }
 winrt::fire_and_forget initialize_managed_window(){

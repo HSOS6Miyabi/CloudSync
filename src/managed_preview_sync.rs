@@ -568,10 +568,7 @@ impl ManagedSession {
     /// feature or the existence of a local executable.
     pub fn packed_preview_capabilities(&self) -> Result<serde_json::Value> {
         self.preview_session_boundary()?.checked_facts()?;
-        #[cfg(feature = "resident-preview-worker")]
         let has_host = self.preview_worker.is_some();
-        #[cfg(not(feature = "resident-preview-worker"))]
-        let has_host = false;
         Ok(serde_json::json!({
             "schema":1,
             "read_only":true,
