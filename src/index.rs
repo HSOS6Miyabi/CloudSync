@@ -475,8 +475,9 @@ impl Index{
         set(&self.db,"pending",&json(&TaggedRestorePending{
             restore_pending_v1:RestorePendingV1{request:q.clone(),pending:p.clone()}})?)
     }
-    // The only new archive-creation route is an immediately prepared, exact
-    // tagged server restore. Existing pending recovery still uses w.apply().
+    // Windows exact tagged server replacements use the current-owner private
+    // history factory, both here and after revalidating the durable binding
+    // in recover(). Ordinary pending recovery still uses w.apply().
     pub(crate) fn prepare_and_apply_restore(&self,p:&Pending,q:&RestoreQuery,w:&Workspace)->Result<()>{
         self.prepare_restore(p,q)?;
         #[cfg(windows)]
@@ -641,12 +642,9 @@ impl Index{
                 }
                 if current.same(&p.apply.new){return Err(err);}
                 if !current.exists()&&p.apply.old.exists(){return Err(err);}
-                // A failed native upload with the previous file still visible
-                // is not evidence of a competing write. A legacy upload has
-                // no separate publish-candidate shield: clearing its journal
-                // could expose its only complete staged bytes to expiry.
-                // Preserve this exact upload pending record on the pre-apply
-                // failure; do not turn an unchanged old file into success.
+                // An exact tagged restore failure with the verified prior file
+                // still visible and no backup is not a competing write. Keep
+                // its pending binding (and any staged bytes) without a receipt.
                 if restore.is_some()&&!backup.exists()&&p.apply.old.kind=="file"&&p.apply.new.kind=="file"
                     &&current.same(&p.apply.old)&&!p.apply.old.file_key.is_empty()&&current.file_key==p.apply.old.file_key{
                     if let Some(q)=restore.as_ref(){
@@ -656,6 +654,12 @@ impl Index{
                         }
                     }
                 }
+                // A failed native upload with the previous file still visible
+                // is not evidence of a competing write. A legacy upload has
+                // no separate publish-candidate shield: clearing its journal
+                // could expose its only complete staged bytes to expiry.
+                // Preserve this exact upload pending record on the pre-apply
+                // failure; do not turn an unchanged old file into success.
                 if restore.is_none()&&p.apply.old.kind=="file"&&p.apply.new.kind=="file"&&current.same(&p.apply.old)
                     &&!p.apply.old.file_key.is_empty()&&current.file_key==p.apply.old.file_key{
                     if let Some(m)=&p.mutation{

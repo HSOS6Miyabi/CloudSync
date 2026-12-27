@@ -868,8 +868,10 @@ impl Workspace {
         ensure!(valid_hash(mutation_id)&&a.stage.is_empty()&&a.old.kind=="file"&&a.new.kind.is_empty()&&a.new.valid()&&crate::storage::independent_history_id(&a.backup).is_some(),"fresh server tombstone history scope changed");
         self.apply_inner(a,true)
     }
-    // Called only after a new server restore has durably prepared its exact
-    // tagged request and Pending. Never used by generic recovery or import.
+    // Called only for a durably bound, exact tagged server file replacement,
+    // including restart after recover() revalidates that binding. The private
+    // history factory creates a new current-owner child; ordinary recovery
+    // and import continue to use their existing entry points.
     #[cfg(windows)]
     pub(crate) fn apply_fresh_server_restore(&self,a:&Apply)->Result<()>{
         ensure!(fresh_server_restore_history_scope_matches(a),"fresh server restore history scope changed");
