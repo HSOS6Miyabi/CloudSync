@@ -5,6 +5,9 @@ param(
   [Parameter(Mandatory)][string]$Setup,
   [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$SetupSHA256,
   [Parameter(Mandatory)][long]$SetupBytes,
+  [Parameter(Mandatory)][string]$InstalledMemberEvidence,
+  [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$InstalledMemberEvidenceSHA256,
+  [Parameter(Mandatory)][long]$InstalledMemberEvidenceBytes,
   [Parameter(Mandatory)][ValidatePattern('^[1-9][0-9]*$')][string]$ExpectedRunId,
   [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedCheckoutSha,
   [Parameter(Mandatory)][string]$EvidenceRoot
@@ -43,11 +46,67 @@ $artifactEntries=@(Get-ChildItem -LiteralPath $artifactDir -Force)
 if($artifactEntries.Count-ne2 -or @($artifactEntries|Where-Object{$_.FullName-cnotin@($Setup,$sidecar.FullName)}).Count){throw 'Exact setup and sidecar only required'}
 function Assert-SetupPin {
   $a=Assert-Ordinary $Setup $false;$b=Assert-Ordinary ($Setup+'.sha256') $false
-  if($a.Length-ne$SetupBytes -or (Get-FileHash -LiteralPath $a.FullName).Hash.ToLowerInvariant()-cne$SetupSHA256 -or $b.Length-le0 -or $b.Length-gt256){throw 'Bound setup artifact differs'}
+  if($a.Length-ne$SetupBytes -or (Get-FileHash -LiteralPath $a.FullName).Hash.ToLowerInvariant()-cne$SetupSHA256 -or $b.Length-le0 -or $b.Length-gt256 -or (Get-AuthenticodeSignature -LiteralPath $a.FullName).Status-ne'NotSigned'){throw 'Bound unsigned setup artifact differs'}
   $record=(Get-Content -LiteralPath $b.FullName -Raw).TrimEnd("`r","`n")
   if($record-cne($SetupSHA256+'  '+$a.Name)){throw 'Bound setup sidecar differs'}
 }
 Assert-SetupPin
+# HOLD unless an independent, root-pinned companion has proven exact installed
+# member bytes for this very package, including the runtime-created Inno
+# uninstaller and its data. Compiler input membership alone is insufficient.
+# No producer of this evidence is installed by this candidate.
+function Exact-JsonFields($Object,[string[]]$Fields) {
+  $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach($prop in $Object.EnumerateObject()){if(!$names.Add($prop.Name)){throw 'Duplicate evidence property'}}
+  if(!$names.SetEquals($Fields)){throw 'Evidence schema differs'}
+}
+function Read-MemberEvidence {
+  if($InstalledMemberEvidence-cne(Join-Path $checkout 'dist\b3-installed-member-pins.json') -or $InstalledMemberEvidenceBytes-le0 -or $InstalledMemberEvidenceBytes-gt16384){throw 'HOLD exact companion member evidence required'}
+  $item=Assert-Ordinary $InstalledMemberEvidence $false
+  if($item.Length-ne$InstalledMemberEvidenceBytes -or (Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()-cne$InstalledMemberEvidenceSHA256){throw 'HOLD companion evidence pin differs'}
+  $doc=[System.Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($item.FullName))
+  try{
+    $r=$doc.RootElement
+    Exact-JsonFields $r @('schema','checkout_sha','setup_sha256','setup_bytes','generation','qualification','qualification_receipt_sha256','files')
+    if($r.GetProperty('schema').GetInt32()-ne1 -or $r.GetProperty('checkout_sha').GetString()-cne$ExpectedCheckoutSha -or
+       $r.GetProperty('setup_sha256').GetString()-cne$SetupSHA256 -or $r.GetProperty('setup_bytes').GetInt64()-ne$SetupBytes -or
+       $r.GetProperty('qualification').GetString()-cne'INDEPENDENT_EXACT_INSTALLED_MEMBER_READBACK' -or
+       $r.GetProperty('qualification_receipt_sha256').GetString()-cnotmatch'^[0-9a-f]{64}$'){throw 'HOLD unqualified companion evidence'}
+    $gen=$r.GetProperty('generation').GetString()
+    if($gen-cnotmatch'^[0-9a-f]{64}$'){throw 'HOLD invalid exact generation pin'}
+    $members=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $expected=@('cloudsync.exe','Initialize-MachineRegistration.ps1','register-shell-machine.ps1','Validate-ShellGeneration.ps1','unins000.exe','unins000.dat')
+    foreach($f in $r.GetProperty('files').EnumerateArray()){
+      Exact-JsonFields $f @('name','bytes','sha256')
+      $name=$f.GetProperty('name').GetString();$bytes=$f.GetProperty('bytes').GetInt64();$sha=$f.GetProperty('sha256').GetString()
+      if($name-cnotin$expected -or $bytes-le0 -or $sha-cnotmatch'^[0-9a-f]{64}$' -or $members.ContainsKey($name)){throw 'HOLD invalid member pin'}
+      $members.Add($name,[pscustomobject]@{Bytes=$bytes;Sha=$sha})
+    }
+    if($members.Count-ne$expected.Count){throw 'HOLD incomplete member evidence'}
+    # Root's metadata must also bind an existing independently produced
+    # readback receipt. This script cannot generate or substitute that receipt.
+    $readback=Assert-Ordinary (Join-Path $checkout 'dist\b3-installed-member-readback.json') $false
+    if($readback.Length-le0 -or $readback.Length-gt16384 -or (Get-FileHash -LiteralPath $readback.FullName).Hash.ToLowerInvariant()-cne$r.GetProperty('qualification_receipt_sha256').GetString()){throw 'HOLD companion readback receipt pin differs'}
+    $proof=[System.Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($readback.FullName))
+    try{
+      $v=$proof.RootElement
+      Exact-JsonFields $v @('schema','status','checkout_sha','setup_sha256','setup_bytes','generation','files')
+      if($v.GetProperty('schema').GetInt32()-ne1 -or $v.GetProperty('status').GetString()-cne'INDEPENDENT_EXACT_INSTALLED_MEMBER_READBACK' -or
+         $v.GetProperty('checkout_sha').GetString()-cne$ExpectedCheckoutSha -or $v.GetProperty('setup_sha256').GetString()-cne$SetupSHA256 -or
+         $v.GetProperty('setup_bytes').GetInt64()-ne$SetupBytes -or $v.GetProperty('generation').GetString()-cne$gen){throw 'HOLD companion receipt binding differs'}
+      $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+      foreach($file in $v.GetProperty('files').EnumerateArray()){
+        Exact-JsonFields $file @('name','bytes','sha256')
+        $n=$file.GetProperty('name').GetString()
+        if(!$members.ContainsKey($n) -or !$seen.Add($n) -or $file.GetProperty('bytes').GetInt64()-ne$members[$n].Bytes -or
+           $file.GetProperty('sha256').GetString()-cne$members[$n].Sha){throw 'HOLD companion receipt member differs'}
+      }
+      if($seen.Count-ne$members.Count){throw 'HOLD incomplete readback receipt'}
+    }finally{$proof.Dispose()}
+    return [pscustomobject]@{Generation=$gen;Members=$members}
+  }finally{$doc.Dispose()}
+}
+$memberEvidence=Read-MemberEvidence
 $runnerTemp=(Assert-Ordinary $env:RUNNER_TEMP $true).FullName
 if([IO.Path]::GetDirectoryName($EvidenceRoot)-cne$runnerTemp -or [IO.Path]::GetFileName($EvidenceRoot)-cnotmatch('^b3-recovery-evidence-'+[regex]::Escape($ExpectedRunId)+'-[0-9a-f]{32}$') -or (Test-Path -LiteralPath $EvidenceRoot)){throw 'Fresh exact runner TEMP evidence required'}
 $install = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CloudSync'
@@ -77,6 +136,45 @@ function Key-Value([string]$Key,[string]$Name) {
   $k = $machine.OpenSubKey($Key, $false); if (!$k) { return $null }
   try { return $k.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } finally { $k.Dispose() }
 }
+function Assert-InstalledFiles {
+  $again=Read-MemberEvidence
+  if($again.Generation-cne$memberEvidence.Generation){throw 'Companion generation changed'}
+  foreach($name in $memberEvidence.Members.Keys){
+    $pin=$memberEvidence.Members[$name];$fresh=$again.Members[$name]
+    if($null-eq$fresh -or $fresh.Bytes-ne$pin.Bytes -or $fresh.Sha-cne$pin.Sha){throw 'Companion member changed'}
+    $item=Assert-Ordinary (Join-Path $install $name) $false
+    if($item.Length-ne$pin.Bytes -or (Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()-cne$pin.Sha){throw 'Exact installed member pin differs'}
+  }
+  if((Key-Value $markerKey 'ShellGeneration')-cne$memberEvidence.Generation){throw 'Exact installed generation differs'}
+  $manifest=Assert-Ordinary (Join-Path $install ('shell-generations\'+$memberEvidence.Generation+'\shell-generation.manifest')) $false
+  if((Get-FileHash -LiteralPath $manifest.FullName).Hash.ToLowerInvariant()-cne$memberEvidence.Generation){throw 'Exact generation manifest differs'}
+}
+function Marker-Snapshot([bool]$Active){
+  $marker=$machine.OpenSubKey($markerKey,$false)
+  if(!$marker){throw 'Machine marker unavailable'}
+  try{
+    if($marker.SubKeyCount-ne0){throw 'Unexpected marker child'}
+    $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($n in $marker.GetValueNames()){if(!$names.Add($n) -or $marker.GetValueKind($n)-ne[Microsoft.Win32.RegistryValueKind]::String){throw 'Unexpected marker type'}}
+    $expected=if($Active){@('ShellGeneration','InstallDirectory','RemovalGeneration')}else{@('ShellGeneration','RemovalGeneration')}
+    if(!$names.SetEquals([string[]]$expected)){throw 'Unexpected active/pending/removal marker set'}
+    $gen=$marker.GetValue('ShellGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $rem=$marker.GetValue('RemovalGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $active=$marker.GetValue('InstallDirectory',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if($gen-cne$memberEvidence.Generation -or $rem-cne$gen -or ($Active -and $active-cne$install) -or (!$Active -and $null-ne$active)){throw 'Exact marker phase differs'}
+    return ([ordered]@{generation=$gen;active=$active;removal=$rem;pending=$null}|ConvertTo-Json -Compress)
+  }finally{$marker.Dispose()}
+}
+function Assert-RefusalLog([string]$Path,[int]$Code){
+  if($Code-in@(0,3010)){throw 'Setup unexpectedly succeeded'}
+  $item=Assert-Ordinary $Path $false
+  if($item.Length-le0 -or $item.Length-gt16MB){throw 'Bounded refusal evidence unavailable'}
+  $lines=@(Get-Content -LiteralPath $item.FullName -ErrorAction Stop|Where-Object{$_.Contains('CS_SETUP blocked stage=')})
+  if($lines.Count-ne1){throw 'Missing unique setup refusal marker'}
+  $m=[regex]::Match($lines[0],'^\s*(?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\s+)?CS_SETUP blocked stage=owner_probe_before helper=admission child_exit=(-?[0-9]{1,10})$')
+  $child=0
+  if(!$m.Success -or ![int]::TryParse($m.Groups[1].Value,[ref]$child) -or $child-eq0){throw 'Expected exact admission refusal not established'}
+}
 function Known-Processes {return @(Get-Process -ErrorAction Stop|Where-Object ProcessName -in @('cloudsync','CloudSyncDesktop','CloudSyncShellHost','CloudSyncResidentWorker','cloudsync-mount-helper')).Count-ne0}
 function Assert-CleanMachine([string]$Label) {
   if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $userData) -or (Test-Path -LiteralPath $shortcut) -or (Test-Path -LiteralPath $desktopShortcut) -or
@@ -99,7 +197,8 @@ function Run-Exe([string]$File,[string[]]$ArgsList) {
   if(Known-Processes){throw 'Existing app process; no launch'}
   [void](Assert-Ordinary $File $false)
   if($File-ceq$Setup){Assert-SetupPin}
-  elseif($File-cne(Join-Path $install 'unins000.exe')){throw 'Unexpected executable scope'}
+  elseif($File-ceq(Join-Path $install 'unins000.exe')){Assert-InstalledFiles}
+  else{throw 'Unexpected executable scope'}
   foreach($arg in $ArgsList){if($arg.Contains('"') -or $arg.Contains([char]0) -or $arg.EndsWith('\')){throw 'Invalid setup argument'}}
   if ([IO.Path]::GetFileName($File) -ieq 'unins000.exe') {
     $quoted = ($ArgsList | ForEach-Object { '"' + $_ + '"' }) -join ' '
@@ -221,13 +320,17 @@ try {
   Write-Output 'CS_B3_STAGE phase=2a_install_start'
   $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2a-install.log')"))
   if ($code -ne 0) { throw "2a install failed: $code" }
+  Assert-InstalledFiles
   $gen = Key-Value $markerKey 'ShellGeneration'
   if ($gen -cnotmatch '^[0-9a-f]{64}$') { throw '2a missing generation' }
   $initPs1 = Join-Path $install 'Initialize-MachineRegistration.ps1'
 
+  if((Assert-Ordinary $lockPath $false).Length-ne0){throw 'Exact admission lock not empty'}
   $lk = [IO.File]::Open($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
   try {
     $lk.Lock(0, 1)
+    Assert-InstalledFiles
+    [void](Assert-Ordinary $ps51 $false)
     $out = & $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $initPs1 -InstallDirectory $install -Generation $gen -Mode PrepareRemove
     if ($LASTEXITCODE -ne 0 -or ($out -join '').Trim() -cne 'MACHINE_REMOVE_PREPARED') { throw '2a PrepareRemove failed' }
   } finally { $lk.Dispose() }
@@ -235,15 +338,21 @@ try {
   if ((Key-Value $markerKey 'InstallDirectory') -cne $install -or (Key-Value $markerKey 'RemovalGeneration') -cne $gen) {
     throw '2a PREPARED marker state mismatch'
   }
+  Assert-InstalledFiles
+  [void](Assert-Ordinary $ps51 $false)
   $probeOut = & $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $initPs1 -InstallDirectory $install -Generation $gen -Mode ProbeRemove
   if ($LASTEXITCODE -ne 0 -or ($probeOut -join '').Trim() -cne 'MACHINE_REMOVE_PHASE_PREPARED') { throw '2a ProbeRemove mismatch' }
 
-  # Ordinary setup/reinstall MUST refuse PREPARED without mutating state
-  $reCode = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2a-setup-refused.log')"))
-  if ($reCode -eq 0 -or $reCode -eq 3010) { throw '2a ordinary setup unexpectedly succeeded during PREPARED' }
-  if ((Key-Value $markerKey 'InstallDirectory') -cne $install -or (Key-Value $markerKey 'RemovalGeneration') -cne $gen) {
-    throw '2a refused setup mutated PREPARED marker'
-  }
+  # Ordinary setup/reinstall MUST refuse PREPARED without mutating state.
+  $preparedBefore=Marker-Snapshot $true
+  $refusalLog=Join-Path $EvidenceRoot '2a-setup-refused.log'
+  $reCode = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$refusalLog"))
+  Assert-RefusalLog $refusalLog $reCode
+  if((Marker-Snapshot $true)-cne$preparedBefore){throw '2a refused setup mutated PREPARED marker'}
+  Assert-InstalledFiles
+  [void](Assert-Ordinary $ps51 $false)
+  $probeAfter=& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $initPs1 -InstallDirectory $install -Generation $gen -Mode ProbeRemove
+  if($LASTEXITCODE-ne0 -or ($probeAfter-join'').Trim()-cne'MACHINE_REMOVE_PHASE_PREPARED'){throw '2a refusal phase changed'}
 
   # Re-running unins000.exe MUST recover from PREPARED and remove cleanly
   $unCode = Run-Exe (Join-Path $install 'unins000.exe') ($setupArgs + @("/LOG=$(Join-Path $EvidenceRoot '2a-recover-uninstall.log')"))
@@ -257,6 +366,7 @@ try {
   Write-Output 'CS_B3_STAGE phase=2b_install_start'
   $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2b-install.log')"))
   if ($code -ne 0) { throw "2b install failed: $code" }
+  Assert-InstalledFiles
   $gen = Key-Value $markerKey 'ShellGeneration'
   if ($gen -cnotmatch '^[0-9a-f]{64}$') { throw '2b missing generation' }
   $initPs1 = Join-Path $install 'Initialize-MachineRegistration.ps1'
@@ -276,15 +386,21 @@ try {
   $script:witnessPath=$witnessDir
   New-FreshDirectory $witnessDir $wAcl
 
+  if((Assert-Ordinary $lockPath $false).Length-ne0){throw 'Exact admission lock not empty'}
   $lk = [IO.File]::Open($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
   try {
     $lk.Lock(0, 1)
+    Assert-InstalledFiles
+    [void](Assert-Ordinary $ps51 $false)
     $o1 = & $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $initPs1 -InstallDirectory $install -Generation $gen -Mode PrepareRemove
     if ($LASTEXITCODE -ne 0 -or ($o1 -join '').Trim() -cne 'MACHINE_REMOVE_PREPARED') { throw '2b PrepareRemove failed' }
+    Assert-InstalledFiles
+    [void](Assert-Ordinary $ps51 $false)
     $o2 = & $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $initPs1 -InstallDirectory $install -Generation $gen -Mode BeginRemove
     if ($LASTEXITCODE -ne 0 -or ($o2 -join '').Trim() -cne 'MACHINE_REMOVE_CLOSED_INTENT') { throw '2b BeginRemove failed' }
 
     # Under held exclusive admission lock, narrow census MUST succeed with clear / 0 pending owners
+    Assert-InstalledFiles
     $cJson = (& $cliExe machine-uninstall-census --closed-removal-generation $gen) -join ''
     Assert-CensusState $cJson $LASTEXITCODE 0 'clear' 0 0 $true
   } finally { $lk.Dispose() }
@@ -293,14 +409,23 @@ try {
     throw '2b CLOSED_INTENT marker state mismatch'
   }
   # Without held lock, BOTH normal census and narrow census MUST fail closed
+  Assert-InstalledFiles
   $null = & $cliExe machine-uninstall-census 2>$null
   if ($LASTEXITCODE -eq 0) { throw '2b normal census unexpectedly succeeded in CLOSED_INTENT' }
+  Assert-InstalledFiles
   $null = & $cliExe machine-uninstall-census --closed-removal-generation $gen 2>$null
   if ($LASTEXITCODE -eq 0) { throw '2b narrow census unexpectedly succeeded without held lock' }
 
-  # Ordinary setup MUST refuse CLOSED_INTENT when {app} binaries still exist
-  $reCode = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2b-setup-refused.log')"))
-  if ($reCode -eq 0 -or $reCode -eq 3010) { throw '2b ordinary setup unexpectedly succeeded during CLOSED_INTENT' }
+  # Ordinary setup MUST refuse CLOSED_INTENT when {app} binaries still exist.
+  $closedBefore=Marker-Snapshot $false
+  $refusalLog=Join-Path $EvidenceRoot '2b-setup-refused.log'
+  $reCode = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$refusalLog"))
+  Assert-RefusalLog $refusalLog $reCode
+  if((Marker-Snapshot $false)-cne$closedBefore){throw '2b refused setup mutated CLOSED_INTENT marker'}
+  Assert-InstalledFiles
+  [void](Assert-Ordinary $ps51 $false)
+  $probeAfter=& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $initPs1 -InstallDirectory $install -Generation $gen -Mode ProbeRemove
+  if($LASTEXITCODE-ne0 -or ($probeAfter-join'').Trim()-cne'MACHINE_REMOVE_PHASE_CLOSED_INTENT'){throw '2b refusal phase changed'}
 
   # Re-running unins000.exe MUST recover from CLOSED_INTENT, delete qualified empty witness dir, COM, files, and marker
   $unCode = Run-Exe (Join-Path $install 'unins000.exe') ($setupArgs + @("/LOG=$(Join-Path $EvidenceRoot '2b-recover-uninstall.log')"))
@@ -329,6 +454,7 @@ try {
 
   $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2c-suffix0-install.log')"))
   if ($code -ne 0) { throw "2c Suffix-0 reinstall failed: $code" }
+  Assert-InstalledFiles
   if ((Key-Value $markerKey 'InstallDirectory') -cne $install -or $null -ne (Key-Value $markerKey 'RemovalGeneration') -or (Key-Value $markerKey 'ShellGeneration') -ceq $oldGen0) {
     throw '2c Suffix-0 active state not restored'
   }
@@ -352,6 +478,7 @@ try {
 
   $code = Run-Exe $Setup ($setupArgs + @('/TASKS=desktopicon', "/LOG=$(Join-Path $EvidenceRoot '2c-suffix2-install.log')"))
   if ($code -ne 0) { throw "2c Suffix-2 reinstall failed: $code" }
+  Assert-InstalledFiles
   if ((Key-Value $markerKey 'InstallDirectory') -cne $install -or $null -ne (Key-Value $markerKey 'RemovalGeneration')) {
     throw '2c Suffix-2 active state not restored'
   }
