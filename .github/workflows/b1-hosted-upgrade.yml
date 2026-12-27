@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   package:
-    if: inputs.confirm_disposable_install
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/b1-runtime-restore-fd647-r1' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.confirm_disposable_install
     runs-on: ${{ inputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
     timeout-minutes: 120
     strategy:
@@ -110,6 +110,7 @@ jobs:
 
   upgrade:
     needs: package
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/b1-runtime-restore-fd647-r1' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && inputs.confirm_disposable_install
     runs-on: ${{ inputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
     timeout-minutes: 35
     strategy:
