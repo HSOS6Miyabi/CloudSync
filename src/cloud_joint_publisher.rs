@@ -274,11 +274,16 @@ impl JointWorkspacePublisher {
             JointBadgeEvidence::Conflict(cause) => {
                 PositiveBadge::Conflict { cause: nonzero_hash("conflict-cause", &[rel_path.as_bytes(), cause.as_bytes()]) }
             }
-            JointBadgeEvidence::KnownAbsent => {
-                PositiveBadge::KnownAbsent { proof: nonzero_hash("absent-proof", &[rel_path.as_bytes(), &phys_digest]) }
-            }
+            // This compatibility entry point has no affirmative owner receipt
+            // proving that both diagnostics are absent. A bare enum and a
+            // digest of an existing file do not establish that fact.
+            JointBadgeEvidence::KnownAbsent => return Ok(false),
         };
-        let fresh_witness = Some(nonzero_hash("fresh-witness", &[&self.lease, &item_digest]));
+        // Observation of an existing file is never genesis. Only the native
+        // non-clobber create receipt may later authorize a new journal row.
+        // Existing genuinely acknowledged rows retain their normal updates;
+        // observe() rejects an unknown row without a fresh witness.
+        let fresh_witness = None;
         let joint_item = JointItem {
             key: ItemKey {
                 root: root_digest,
