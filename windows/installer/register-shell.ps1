@@ -28,8 +28,9 @@ function Get-ClassicVerbTypes($Verb,[bool]$ModernInstalled) {
 $thumbClsid = '{c41ee697-c171-4b53-bc66-d48830897a50}'
 $thumbInterface = '{e357fccd-a995-4576-b01f-234630154e96}'
 $extractInterface = '{BB2E617C-0920-11d1-9A0B-00C04FC2D6C1}'
-$thumbExts = @('.jpg','.jpeg','.jpe','.jfif','.png','.webp','.bmp','.gif','.tif','.tiff','.pdf','.pptx','.docx','.xlsx','.ppt','.doc','.xls')
+$thumbExts = @('.jpg','.jpeg','.jpe','.jfif','.png','.webp','.bmp','.gif','.tif','.tiff','.pdf','.mp4','.pptx','.docx','.xlsx','.ppt','.doc','.xls')
 $imageExts = @('.jpg','.jpeg','.jpe','.jfif','.png','.webp','.bmp','.gif','.tif','.tiff')
+$videoExts = @('.mp4')
 $thumbSettings = 'Software\CloudSync\Thumbnail'
 $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
     [Microsoft.Win32.RegistryHive]::CurrentUser,
@@ -73,6 +74,11 @@ function Get-SystemThumbnailFallback([string]$Extension) {
     if ($imageExts -contains $Extension) {
         $value = Get-DefaultValue $hklm "Software\Classes\SystemFileAssociations\image\ShellEx\$thumbInterface"
         if (-not $value) { $value = Get-DefaultValue $hkcr "SystemFileAssociations\image\ShellEx\$thumbInterface" }
+        if ($value) { return $value }
+    }
+    if ($videoExts -contains $Extension) {
+        $value = Get-DefaultValue $hklm "Software\Classes\SystemFileAssociations\video\ShellEx\$thumbInterface"
+        if (-not $value) { $value = Get-DefaultValue $hkcr "SystemFileAssociations\video\ShellEx\$thumbInterface" }
         if ($value) { return $value }
     }
     $value = Get-DefaultValue $hkcr "SystemFileAssociations\$Extension\ShellEx\$thumbInterface"

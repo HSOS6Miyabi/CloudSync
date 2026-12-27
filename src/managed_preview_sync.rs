@@ -3,16 +3,16 @@
 use super::*;
 use crate::desktop_preview::{Preview, ProfileBinding, Version};
 use crate::local_managed_repository::{
-    AuthenticatedManagedPreviewWitness, ManagedPreviewIndex, ManagedPreviewScope,
-    ManagedPreviewWitness,
+    AuthenticatedManagedPreviewWitness, ManagedNativePreviewWorkerGrant, ManagedPreviewIndex,
+    ManagedPreviewScope, ManagedPreviewWitness,
 };
 use crate::preview_pack::CurrentPreview;
+use std::collections::BTreeMap;
 
 const EDGE: u32 = 256;
 const POLICY: &str = "CloudSync/managed-local/resident-only/preview-v1";
 
 struct PassItem<'a> {
-    #[cfg(feature = "resident-preview-worker")]
     lease: Option<resident_owner::ItemLease<'a>>,
     session: &'a ManagedSession,
     witness: ManagedPreviewWitness,
@@ -35,11 +35,10 @@ impl AuthenticatedManagedPreviewWitness for PassItem<'_> {
             && self.session.authority.work_ok().is_ok())
         .then(|| w.clone())
     }
-    #[cfg(feature = "resident-preview-worker")]
     fn current_native_worker_grant(
         &self,
         w: &ManagedPreviewWitness,
-    ) -> Option<crate::local_managed_repository::ManagedNativePreviewWorkerGrant> {
+    ) -> Option<ManagedNativePreviewWorkerGrant> {
         if w != &self.witness {
             return None;
         }
@@ -55,6 +54,9 @@ impl ManagedPreviewPublicationAuthority for PassItem<'_> {
         (g.witness == *w && g.active_policy_digest == self.policy).then(|| g.clone())
     }
 }
+pub fn supported_preview_media(path: &str) -> Option<bool> {
+    media(path)
+}
 fn media(path: &str) -> Option<bool> {
     match Path::new(path)
         .extension()?
@@ -63,16 +65,152 @@ fn media(path: &str) -> Option<bool> {
         .as_str()
     {
         "png" | "jpg" | "jpeg" => Some(false),
-        "pdf" | "mp4" => Some(true),
+        "pdf" | "mp4" | "docx" | "xlsx" | "pptx" => Some(true),
         _ => None,
+    }
+}
+fn policy_digest_for(native: bool, key_version: u32) -> Result<String> {
+    Ok(
+        blake3::hash(&serde_json::to_vec(&(POLICY, EDGE, native, key_version))?)
+            .to_hex()
+            .to_string(),
+    )
+}
+fn stamp_context_for(
+    policy: &str,
+    logical_id: &str,
+    content_version: &str,
+    digest: &str,
+    size: u64,
+    path: &str,
+    native_shared_ref: Option<[u8; 32]>,
+) -> Result<String> {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str());
+    if let Some(shared) = native_shared_ref {
+        Ok(blake3::hash(&serde_json::to_vec(&(
+            policy,
+            logical_id,
+            content_version,
+            digest,
+            size,
+            ext,
+            shared,
+        ))?)
+        .to_hex()
+        .to_string())
+    } else {
+        Ok(blake3::hash(&serde_json::to_vec(&(
+            policy,
+            logical_id,
+            content_version,
+            digest,
+            size,
+            ext,
+        ))?)
+        .to_hex()
+        .to_string())
     }
 }
 enum Outcome {
     Hit(Preview),
     Published,
 }
+#[derive(Clone)]
+struct StampedHttpPreviewItem {
+    current: CurrentPreview,
+    native: bool,
+    policy: String,
+}
+struct ResidentSessionHttpAuthority {
+    scope: ManagedPreviewScope,
+    repo_id: String,
+    catalog_generation: u64,
+    items: BTreeMap<String, StampedHttpPreviewItem>,
+    host: Option<Box<dyn resident_owner::ResidentPreviewHost>>,
+    gate: resident_owner::RevocationGate,
+    fence: crate::immutable_pack::ObservedPreviewAuthority,
+}
+impl ResidentSessionHttpAuthority {
+    fn acquire_read_lease(
+        &self,
+        entry: &StampedHttpPreviewItem,
+    ) -> Option<resident_owner::ItemLease<'_>> {
+        let host = self.host.as_deref()?;
+        let c = &entry.current;
+        let req = resident_owner::ItemRequest {
+            session: self.scope.owner_session.clone(),
+            epoch: self.scope.owner_epoch.clone(),
+            repository: self.repo_id.clone(),
+            workspace_identity: self.scope.profile.root_identity.clone(),
+            catalog_generation: self.catalog_generation,
+            key_version: c.key_version,
+            policy_digest: entry.policy.clone(),
+            path: c.relative_path.clone(),
+            logical_id: c.logical_id.clone(),
+            content_version: c.content_version.clone(),
+            directory_id: c.directory_id.clone(),
+            parent_id: c.parent_id.clone(),
+            digest: c.source.hash.clone(),
+            size: c.source.size,
+            publish: false,
+        };
+        resident_owner::ItemLease::acquire(host, req).ok()
+    }
+}
+impl AuthenticatedManagedPreviewWitness for ResidentSessionHttpAuthority {
+    fn current_witness(
+        &self,
+        scope: &ManagedPreviewScope,
+        path: &str,
+    ) -> Option<ManagedPreviewWitness> {
+        if scope != &self.scope || !self.fence.check(|| self.gate.is_active()) {
+            return None;
+        }
+        let entry = self.items.get(path)?;
+        if entry.native && self.acquire_read_lease(entry).is_none() {
+            return None;
+        }
+        Some(ManagedPreviewWitness {
+            scope: self.scope.clone(),
+            repo_id: self.repo_id.clone(),
+            catalog_generation: self.catalog_generation,
+            current: entry.current.clone(),
+        })
+    }
+    fn current_native_worker_grant(
+        &self,
+        w: &ManagedPreviewWitness,
+    ) -> Option<ManagedNativePreviewWorkerGrant> {
+        if w.scope != self.scope
+            || w.repo_id != self.repo_id
+            || w.catalog_generation != self.catalog_generation
+            || !self.fence.check(|| self.gate.is_active())
+        {
+            return None;
+        }
+        let entry = self.items.get(&w.current.relative_path)?;
+        if !entry.native || entry.current != w.current {
+            return None;
+        }
+        let lease = self.acquire_read_lease(entry)?;
+        lease.witness(w, &entry.policy)
+    }
+}
+impl ManagedPreviewHttpSessionAuthority for ResidentSessionHttpAuthority {
+    fn current_scope(
+        &self,
+        facts: &ManagedPreviewSessionFacts,
+    ) -> Option<ManagedPreviewScope> {
+        if !self.fence.check(|| self.gate.is_active()) {
+            return None;
+        }
+        (facts.repo_id == self.repo_id
+            && facts.catalog_generation == self.catalog_generation
+            && matching_preview_scope(facts, &self.scope))
+        .then(|| self.scope.clone())
+    }
+}
 impl ManagedSession {
-    #[cfg(feature = "resident-preview-worker")]
     pub fn open_with_preview_host(
         state: &Path,
         host: Box<dyn resident_owner::ResidentPreviewHost>,
@@ -80,6 +218,290 @@ impl ManagedSession {
         let mut session = Self::open(state)?;
         session.preview_worker = Some(host);
         Ok(session)
+    }
+    pub fn preview_catalog_snapshot_entries(
+        &self,
+    ) -> Result<BTreeMap<String, crate::model::Entry>> {
+        let (entries, _, _) = self.collect_stamped_http_items(None)?;
+        Ok(entries)
+    }
+    /// Read-only inspection of the authenticated repository's current packed
+    /// preview manifest, directory-grouped pack records, and `global_prune_plan`
+    /// reclamation eligibility across historical vs active pack descriptors.
+    pub fn inspect_preview_pack_summary(&self) -> Result<serde_json::Value> {
+        let boundary = self.preview_session_boundary()?;
+        let facts = boundary.checked_facts()?;
+        let p = &self.profile;
+        let repo = LocalManagedRepository::open(
+            &p.repository,
+            p.public.binding.clone(),
+            &p.public.repo_id,
+            &self.authority,
+        )?;
+        let binding_id = crate::repository_key_codec::pack_binding(&facts.binding)?;
+        let catalog = repo.read_catalog(facts.catalog_generation, &self.keys.catalog)?;
+        let mut live_paths = BTreeMap::new();
+        for f in catalog.files() {
+            if let Some(meta) = repo.current_preview_catalog_metadata(
+                &self.keys.catalog,
+                facts.catalog_generation,
+                &f.path,
+            )? {
+                live_paths.insert(meta.logical_id().to_owned(), f.path.clone());
+            }
+        }
+        let pack_gen = repo.latest_pack()?;
+        if pack_gen == 0 {
+            return Ok(serde_json::json!({
+                "catalog_generation": facts.catalog_generation,
+                "pack_generation": 0,
+                "entries": [],
+                "packs": [],
+                "prune_plan": { "whole_dead": [], "repack_count": 0, "remaining_dead": 0 }
+            }));
+        }
+        let mut all_packs = BTreeMap::new();
+        for g in 1..=pack_gen {
+            let m = crate::immutable_pack::load_manifest(&repo, &binding_id, g, &self.keys.manifest)?;
+            for (pid, info) in m.packs {
+                all_packs.entry(pid).or_insert(info);
+            }
+        }
+        let head = crate::immutable_pack::load_manifest(&repo, &binding_id, pack_gen, &self.keys.manifest)?;
+        let plan = crate::immutable_pack::global_prune_plan(
+            &all_packs,
+            std::slice::from_ref(&head),
+            true,
+            0,
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
+        )?;
+        let entries: Vec<serde_json::Value> = head
+            .entries
+            .iter()
+            .map(|(k, e)| {
+                let logical_id = k.strip_prefix("preview:").unwrap_or(k);
+                let pack_len = head.packs.get(&e.pack_id).map_or(0, |pi| pi.len);
+                serde_json::json!({
+                    "key": k,
+                    "logical_id": logical_id,
+                    "live_path": live_paths.get(logical_id),
+                    "pack_id": e.pack_id,
+                    "pack_len": pack_len,
+                    "offset": e.offset,
+                    "stored_len": e.stored_len,
+                    "logical_revision": e.identity.logical_revision,
+                    "directory_id": e.identity.directory_id,
+                    "parent_id": e.placement.parent_id,
+                    "source_version": e.identity.source_version,
+                    "encrypted": e.identity.encrypted,
+                })
+            })
+            .collect();
+        let packs: Vec<serde_json::Value> = head
+            .packs
+            .values()
+            .map(|pi| {
+                serde_json::json!({
+                    "pack_id": pi.id,
+                    "len": pi.len,
+                    "payload_len": pi.payload_len,
+                    "directory_id": pi.class.directory_id,
+                })
+            })
+            .collect();
+        boundary.checked_facts()?;
+        Ok(serde_json::json!({
+            "repository_id": facts.repo_id,
+            "catalog_generation": facts.catalog_generation,
+            "pack_generation": pack_gen,
+            "all_historical_pack_count": all_packs.len(),
+            "entries": entries,
+            "packs": packs,
+            "prune_plan": {
+                "whole_dead": plan.whole_dead,
+                "repack_count": plan.repack.len(),
+                "remaining_dead": plan.remaining_dead,
+                "remaining_payload": plan.remaining_payload,
+            }
+        }))
+    }
+    pub fn into_resident_thumbnail_http_host(
+        mut self,
+        server: crate::server::Server,
+        profile_name: Option<&str>,
+        gate: resident_owner::RevocationGate,
+    ) -> Result<ManagedPreviewHttpHost> {
+        ensure!(gate.is_active(), "resident thumbnail HTTP gate already revoked");
+        ensure!(
+            server.w.root == self.profile.workspace,
+            "resident thumbnail server workspace mismatch"
+        );
+        let (entries, scope, items) = self.collect_stamped_http_items(profile_name)?;
+        server
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("server index lock unavailable"))?
+            .observe_scan(entries)?;
+        let host = self.preview_worker.take();
+        let repo_id = self.profile.public.repo_id.clone();
+        let catalog_generation = scope.owner_generation;
+        let owner = ResidentSessionHttpAuthority {
+            scope,
+            repo_id,
+            catalog_generation,
+            items,
+            host,
+            gate,
+            fence: crate::immutable_pack::ObservedPreviewAuthority::default(),
+        };
+        self.into_authorized_thumbnail_host(server, owner)
+    }
+    fn collect_stamped_http_items(
+        &self,
+        profile_name: Option<&str>,
+    ) -> Result<(
+        BTreeMap<String, crate::model::Entry>,
+        ManagedPreviewScope,
+        BTreeMap<String, StampedHttpPreviewItem>,
+    )> {
+        let boundary = self.preview_session_boundary()?;
+        let facts = boundary.checked_facts()?;
+        let p = &self.profile;
+        let repo = LocalManagedRepository::open(
+            &p.repository,
+            p.public.binding.clone(),
+            &p.public.repo_id,
+            &self.authority,
+        )?;
+        ensure!(
+            repo.catalog_latest(&self.keys.catalog)? == facts.catalog_generation,
+            "preview catalog generation changed"
+        );
+        let epoch = random_id()?;
+        let profile = ProfileBinding {
+            profile: profile_name
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&facts.repo_id)
+                .to_owned(),
+            root_identity: facts.workspace_id.clone(),
+        };
+        let scope = ManagedPreviewScope {
+            profile: profile.clone(),
+            owner_session: facts.session_id.clone(),
+            owner_epoch: epoch.clone(),
+            owner_generation: facts.catalog_generation,
+            active_policy_generation: 1,
+            active_policy_revision: 1,
+            key_version: facts.key_version,
+        };
+        let binding_id = crate::repository_key_codec::pack_binding(&facts.binding)?;
+        let mut snapshot_entries = BTreeMap::new();
+        let mut stamped_items = BTreeMap::new();
+        for f in repo
+            .read_catalog(facts.catalog_generation, &self.keys.catalog)?
+            .files()
+        {
+            let Some(native) = media(&f.path) else {
+                continue;
+            };
+            if !crate::desktop_preview::valid_path(&f.path) || reserved_index(&f.path) {
+                continue;
+            }
+            let Some(item) = repo.current_preview_catalog_metadata(
+                &self.keys.catalog,
+                facts.catalog_generation,
+                &f.path,
+            )?
+            else {
+                continue;
+            };
+            let policy = policy_digest_for(native, facts.key_version)?;
+            let shared_ref = if native {
+                let Some(host) = self.preview_worker.as_deref() else {
+                    continue;
+                };
+                let req = resident_owner::ItemRequest {
+                    session: facts.session_id.clone(),
+                    epoch: epoch.clone(),
+                    repository: facts.repo_id.clone(),
+                    workspace_identity: facts.workspace_id.clone(),
+                    catalog_generation: facts.catalog_generation,
+                    key_version: facts.key_version,
+                    policy_digest: policy.clone(),
+                    path: f.path.clone(),
+                    logical_id: item.logical_id().into(),
+                    content_version: item.content_version().into(),
+                    directory_id: item.directory_id().into(),
+                    parent_id: item.parent_id().into(),
+                    digest: item.digest().into(),
+                    size: item.size(),
+                    publish: false,
+                };
+                let Ok(lease) = resident_owner::ItemLease::acquire(host, req) else {
+                    continue;
+                };
+                Some(lease.shared_reference())
+            } else {
+                None
+            };
+            let context = stamp_context_for(
+                &policy,
+                item.logical_id(),
+                item.content_version(),
+                item.digest(),
+                item.size(),
+                &f.path,
+                shared_ref,
+            )?;
+            let Some((modified_ns, stamp_policy)) =
+                repo.preview_stamp(&self.keys.catalog, &context)?
+            else {
+                continue;
+            };
+            if stamp_policy != policy {
+                continue;
+            }
+            let current = CurrentPreview {
+                profile: profile.clone(),
+                relative_path: f.path.clone(),
+                binding_id: binding_id.clone(),
+                logical_id: item.logical_id().into(),
+                content_version: item.content_version().into(),
+                directory_id: item.directory_id().into(),
+                parent_id: item.parent_id().into(),
+                source: Version {
+                    modified: modified_ns.to_string(),
+                    size: item.size(),
+                    hash: item.digest().into(),
+                },
+                policy_revision: 1,
+                key_version: facts.key_version,
+                renderer_version: 1,
+                max_edge: EDGE,
+                self_hosted: true,
+            };
+            snapshot_entries.insert(
+                f.path.clone(),
+                crate::model::Entry {
+                    kind: "file".into(),
+                    hash: item.digest().into(),
+                    size: item.size(),
+                    modified: modified_ns,
+                    ..Default::default()
+                },
+            );
+            stamped_items.insert(
+                f.path.clone(),
+                StampedHttpPreviewItem {
+                    current,
+                    native,
+                    policy,
+                },
+            );
+        }
+        boundary.checked_facts()?;
+        Ok((snapshot_entries, scope, stamped_items))
     }
     pub(super) fn sync_with_previews(&self) -> Result<serde_json::Value> {
         let report = self.sync_once()?;
@@ -128,9 +550,8 @@ impl ManagedSession {
             crate::desktop_preview::valid_path(path) && !reserved_index(path),
             "invalid preview path"
         );
-        #[cfg(not(feature = "resident-preview-worker"))]
-        ensure!(!native, "resident worker unavailable");
-        #[cfg(feature = "resident-preview-worker")]
+        #[cfg(not(all(windows, feature = "resident-preview-worker")))]
+        ensure!(!(native && publish), "resident worker unavailable");
         ensure!(
             !native || self.preview_worker.is_some(),
             "resident worker owner unavailable"
@@ -147,26 +568,8 @@ impl ManagedSession {
         let item = repo
             .current_preview_catalog_metadata(&self.keys.catalog, facts.catalog_generation, path)?
             .context("explicit preview directory metadata unavailable")?;
-        let policy = blake3::hash(&serde_json::to_vec(&(
-            POLICY,
-            EDGE,
-            native,
-            facts.key_version,
-        ))?)
-        .to_hex()
-        .to_string();
-        let context = blake3::hash(&serde_json::to_vec(&(
-            &policy,
-            item.logical_id(),
-            item.content_version(),
-            item.digest(),
-            item.size(),
-            Path::new(path).extension().and_then(|e| e.to_str()),
-        ))?)
-        .to_hex()
-        .to_string();
+        let policy = policy_digest_for(native, facts.key_version)?;
         let epoch = random_id()?;
-        #[cfg(feature = "resident-preview-worker")]
         let lease = if native {
             let request = resident_owner::ItemRequest {
                 session: facts.session_id.clone(),
@@ -194,6 +597,15 @@ impl ManagedSession {
         } else {
             None
         };
+        let context = stamp_context_for(
+            &policy,
+            item.logical_id(),
+            item.content_version(),
+            item.digest(),
+            item.size(),
+            path,
+            lease.as_ref().map(|l| l.shared_reference()),
+        )?;
         let stamp = repo.preview_stamp(&self.keys.catalog, &context)?;
         let mut observed = None;
         let modified = match &stamp {
@@ -203,7 +615,7 @@ impl ManagedSession {
             }
             None => {
                 ensure!(publish, "no published preview stamp");
-                #[cfg(feature = "resident-preview-worker")]
+                #[cfg(all(windows, feature = "resident-preview-worker"))]
                 if let Some(installation) = lease.as_ref() {
                     use crate::preview_pack::TrustedNativeWorkerProvision;
                     let reference = installation
@@ -271,7 +683,6 @@ impl ManagedSession {
             current,
         };
         let mut owner = PassItem {
-            #[cfg(feature = "resident-preview-worker")]
             lease,
             session: self,
             witness,
@@ -289,7 +700,7 @@ impl ManagedSession {
         }
         ensure!(publish, "current packed preview unavailable");
         let local = if native {
-            #[cfg(feature = "resident-preview-worker")]
+            #[cfg(all(windows, feature = "resident-preview-worker"))]
             {
                 use crate::preview_pack::TrustedNativeWorkerProvision;
                 let installation = owner.lease.as_ref().context("worker unavailable")?;
@@ -303,7 +714,7 @@ impl ManagedSession {
                         .local_publication_reference()?,
                 )
             }
-            #[cfg(not(feature = "resident-preview-worker"))]
+            #[cfg(not(all(windows, feature = "resident-preview-worker")))]
             {
                 anyhow::bail!("worker unavailable")
             }
@@ -318,7 +729,7 @@ impl ManagedSession {
             native_local_reference: local,
         });
         let result = if native {
-            #[cfg(feature = "resident-preview-worker")]
+            #[cfg(all(windows, feature = "resident-preview-worker"))]
             {
                 self.publish_authorized_native_preview(
                     &scope,
@@ -328,7 +739,7 @@ impl ManagedSession {
                     DATA_LIMIT,
                 )?
             }
-            #[cfg(not(feature = "resident-preview-worker"))]
+            #[cfg(not(all(windows, feature = "resident-preview-worker")))]
             {
                 anyhow::bail!("worker unavailable")
             }
@@ -357,7 +768,7 @@ impl ManagedSession {
                     == u128::from(modified),
                 "preview source timestamp changed"
             );
-            #[cfg(feature = "resident-preview-worker")]
+            #[cfg(all(windows, feature = "resident-preview-worker"))]
             if let Some(installation) = owner.lease.as_ref() {
                 use crate::preview_pack::TrustedNativeWorkerProvision;
                 ensure!(
