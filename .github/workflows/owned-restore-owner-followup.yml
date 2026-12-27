@@ -1,0 +1,178 @@
+name: Owned fresh restore history owner follow-up (x64)
+# Isolated diagnostic only. Never publish or replace business acceptance.
+on:
+  push:
+    branches: [review/hosted-restore-owner-e28ab40-r1]
+permissions:
+  contents: read
+concurrency:
+  group: owned-restore-owner-followup-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  quota-retry:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-restore-owner-e28ab40-r1' && github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require exact owned diagnostic source and hosted x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Genuine disposable hosted Windows x64 required' }
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-restore-owner-e28ab40-r1' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Exact dedicated review event required' }
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          $parent = 'e28ab4088b3211dccb09c5ed93a0d741d0b7d3cf'
+          $parents = (git rev-list --parents -n 1 HEAD).Trim().Split(' ')
+          if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $parent) { throw 'Exact reviewed diagnostic parent required' }
+          $delta = @(git diff --name-status $parent HEAD)
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 2 -or $delta[0] -cne "A`t.github/workflows/owned-restore-owner-followup.yml" -or $delta[1] -cne "M`ttests/storage.rs") { throw 'Only dedicated workflow and bounded diagnostic fixture allowed' }
+          $test = (git rev-parse HEAD:tests/storage.rs).Trim()
+          if ($LASTEXITCODE -ne 0 -or $test -cne 'e16a88ad6a139decc474757822b0cc8be409d1a2') { throw 'Diagnostic fixture bytes differ' }
+          $admission = (git rev-parse HEAD:tests/hosted-storage-quota-fixture.ps1).Trim()
+          if ($LASTEXITCODE -ne 0 -or $admission -cne 'ec3178daa084bddcdff5fd5039352d904103df82') { throw 'Existing owned fixture admission differs' }
+          $sourcePins = [ordered]@{
+            'src/index.rs' = 'd19ce38043d8907416850264d85a8d427c049186'
+            'src/model.rs' = '34dd31d640b52876e5373127708d45fb3bd1e15e'
+            'src/server.rs' = '158837d199049ce0fa7161e77d62647a9a568376'
+          }
+          foreach ($entry in $sourcePins.GetEnumerator()) {
+            $blob = (git rev-parse "HEAD:$($entry.Key)").Trim()
+            if ($LASTEXITCODE -ne 0 -or $blob -cne $entry.Value) { throw 'Reviewed product source differs' }
+          }
+          if (@(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Tracked source not clean' }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: Run existing owned storage quota fixture, report fixed failure only
+        id: quota
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Disposable fixture admission unavailable' }
+          $selector = 'history_restore_stage_quota_failure_preserves_live_history_and_retry_identity'
+          $prefix = 'OWNED_QUOTA_RESTORE_RETRY_FAILURE'
+          $details = 'owner_current_user|owner_or_acl|private_acl|restore_acl|staging_quota|workspace_quota|stale_revision|epoch_changed|destination_changed|history_identity|restore_journal|body_empty|body_oversize|unrecognized'
+          $marker = '^' + [regex]::Escape($prefix) + ' status=([1-5][0-9]{2}) detail=(' + $details + ')$'
+          $testPrefix = "test $selector ... "
+          $counts = [ordered]@{ running = 0; passed = 0; failed = 0; markers = 0; selected = 0; selectedMarker = 0; fixed = '' }
+          $fixtureFailed = $false
+          try {
+            # This existing script provisions the exact fresh owned D: fixture,
+            # readbacks owner/ACL, runs one --exact test and preserves its RED.
+            # Keep arbitrary build/fixture output and exception body off the job
+            # log; only the bounded schema below can be emitted.
+            & ./tests/hosted-storage-quota-fixture.ps1 -Fixture $selector *>&1 | ForEach-Object {
+              $line = $_.ToString()
+              if ($line -ceq 'running 1 test') { $counts.running++ }
+              if ($line -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;') { $counts.passed++ }
+              if ($line -cmatch '^test result: FAILED\. 0 passed; 1 failed; 0 ignored;') { $counts.failed++ }
+              if ($line -ceq ($testPrefix + 'ok') -or $line -ceq ($testPrefix + 'FAILED')) { $counts.selected++ }
+              if ($line.Contains($prefix)) {
+                $counts.markers++
+                $markerHasSelector = $line.StartsWith($testPrefix,[StringComparison]::Ordinal)
+                if ($markerHasSelector) {
+                  $line = $line.Substring($testPrefix.Length)
+                }
+                if ($line.Length -le 128 -and $line -cmatch $marker) {
+                  $counts.fixed = "$prefix status=$($Matches[1]) detail=$($Matches[2])"
+                  if ($markerHasSelector) { $counts.selectedMarker++ }
+                }
+              }
+            }
+          } catch { $fixtureFailed = $true }
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or $LASTEXITCODE -ne 0 -or @(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Source changed during fixture' }
+          if (!$fixtureFailed -and $counts.running -eq 1 -and $counts.passed -eq 1 -and $counts.failed -eq 0 -and $counts.selected -eq 1 -and $counts.markers -eq 0) {
+            Write-Output 'OWNED_QUOTA_RESTORE_DIAGNOSTIC_FIXTURE_PASS'
+            exit 0
+          }
+          if ($fixtureFailed -and $counts.running -eq 1 -and $counts.passed -eq 0 -and $counts.failed -eq 1 -and ($counts.selected -eq 1 -or ($counts.selected -eq 0 -and $counts.selectedMarker -eq 1)) -and $counts.markers -eq 1 -and $counts.fixed) {
+            Write-Output $counts.fixed
+          } else {
+            Write-Output 'OWNED_QUOTA_RESTORE_RETRY_FAILURE detail=unqualified'
+          }
+          throw 'Required owned quota restore fixture failed or evidence was unqualified; no retry'
+      - name: Run independent fresh private history owner unit fixture, fixed result only
+        if: ${{ !cancelled() && (steps.quota.outcome == 'success' || steps.quota.outcome == 'failure') }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Genuine disposable hosted Windows x64 required' }
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-restore-owner-e28ab40-r1' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Exact dedicated review event required' }
+          function Assert-Source {
+            if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or $LASTEXITCODE -ne 0 -or @(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Reviewed tracked source changed' }
+          }
+          Assert-Source
+          $selector = 'server::ordinary_server_fresh_restore_private_history_owner_and_receipt'
+          $failed = $false
+          $started = $false
+          $code = $null
+          $counts = [ordered]@{running=0; selected=0; passed=0; failed=0}
+          $oldTemp = $env:TEMP; $oldTmp = $env:TMP; $oldUsn = $env:CLOUDSYNC_USN_ACCESS
+          try {
+            if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -or ![IO.Path]::IsPathFullyQualified($env:RUNNER_TEMP)) { throw 'Hosted TEMP unavailable' }
+            $base = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
+            function Assert-OrdinaryAncestors([string]$Path) {
+              for ($current=[IO.DirectoryInfo]::new($Path); $null -ne $current; $current=$current.Parent) {
+                $item=Get-Item -LiteralPath $current.FullName -Force
+                if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Hosted TEMP ancestry not ordinary' }
+              }
+            }
+            Assert-OrdinaryAncestors $base
+            if ([IO.Path]::GetPathRoot($base) -cne 'D:\') { throw 'Hosted D: TEMP required' }
+            $volume=Get-Volume -DriveLetter D
+            if ($volume.FileSystem -ne 'NTFS' -or $volume.DriveType -ne 'Fixed') { throw 'Hosted fixed NTFS required' }
+            $parent=Join-Path $base ('cs-fresh-restore-owner-'+[guid]::NewGuid().ToString('N'))
+            if (Test-Path -LiteralPath $parent) { throw 'Fixture parent already exists' }
+            New-Item -ItemType Directory -Path $parent -ErrorAction Stop | Out-Null
+            $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+            $acl=[Security.AccessControl.DirectorySecurity]::new()
+            $acl.SetOwner($sid); $acl.SetAccessRuleProtection($true,$false)
+            foreach ($id in @($sid,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'),[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))) {
+              $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+            }
+            Set-Acl -LiteralPath $parent -AclObject $acl
+            $actual=Get-Acl -LiteralPath $parent
+            if (!$actual.AreAccessRulesProtected -or $actual.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or $actual.Access.Count -ne 3) { throw 'Private fixture ACL not established' }
+            $actualIds=@($actual.Access|ForEach-Object {$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value})
+            if (@($actualIds|Sort-Object -Unique).Count -ne 3 -or $sid.Value -notin $actualIds -or 'S-1-5-18' -notin $actualIds -or 'S-1-5-32-544' -notin $actualIds) { throw 'Private fixture ACL identities mismatch' }
+            if (@($actual.Access|Where-Object {$_.AccessControlType -ne 'Allow' -or $_.IsInherited -or $_.FileSystemRights -ne 'FullControl' -or $_.InheritanceFlags -ne ([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit) -or $_.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None}).Count) { throw 'Private fixture ACL rights mismatch' }
+            Assert-OrdinaryAncestors $parent
+            if (@(Get-ChildItem -LiteralPath $parent -Force).Count) { throw 'Fixture parent not empty' }
+            $env:TEMP=$parent; $env:TMP=$parent; $env:CLOUDSYNC_USN_ACCESS='off'
+            if ([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) -cne $parent) { throw 'Private fixture TEMP not selected' }
+            Assert-Source
+            $PSNativeCommandUseErrorActionPreference=$false
+            $started=$true
+            & cargo test --locked --lib $selector -- --exact --test-threads=1 2>&1 | ForEach-Object {
+              $line=$_.ToString()
+              if ($line -ceq 'running 1 test') { $counts.running++ }
+              if ($line -ceq "test $selector ... ok" -or $line -ceq "test $selector ... FAILED") { $counts.selected++ }
+              if ($line -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;') { $counts.passed++ }
+              if ($line -cmatch '^test result: FAILED\. 0 passed; 1 failed; 0 ignored;') { $counts.failed++ }
+            }
+            $code=$LASTEXITCODE
+          } catch { $failed=$true }
+          finally { $env:TEMP=$oldTemp; $env:TMP=$oldTmp; $env:CLOUDSYNC_USN_ACCESS=$oldUsn }
+          Assert-Source
+          if (!$failed -and $started -and $code -eq 0 -and $counts.running -eq 1 -and $counts.selected -eq 1 -and $counts.passed -eq 1 -and $counts.failed -eq 0) {
+            Write-Output 'OWNED_FRESH_RESTORE_PRIVATE_HISTORY_OWNER_PASS'
+            exit 0
+          }
+          if (!$failed -and $started -and $code -ne 0 -and $counts.running -eq 1 -and $counts.selected -eq 1 -and $counts.passed -eq 0 -and $counts.failed -eq 1) {
+            Write-Output 'OWNED_FRESH_RESTORE_PRIVATE_HISTORY_OWNER_RED'
+          } else {
+            Write-Output 'OWNED_FRESH_RESTORE_PRIVATE_HISTORY_OWNER_UNQUALIFIED'
+          }
+          throw 'Required exact owned fresh restore private history owner fixture failed or unqualified; no retry'
+          # The genuine disposable hosted runner owns the fixture lifecycle.
