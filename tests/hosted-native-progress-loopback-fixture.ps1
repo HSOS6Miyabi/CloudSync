@@ -10,7 +10,7 @@ function Set-FixtureStage([string]$Stage,[string]$Cause){$script:stage=$Stage;$s
 try{
 if(!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64'){throw 'Genuine disposable hosted Windows x64 required'}
 Set-FixtureStage 'admission' 'review_event'
-if($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-native-progress-7b97373-r1' -or $env:GITHUB_EVENT_NAME -cne 'push'){throw 'Exact dedicated hosted review event required'}
+if($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-native-progress-owner-split-06345cb-r1' -or $env:GITHUB_EVENT_NAME -cne 'push'){throw 'Exact dedicated hosted review event required'}
 Set-FixtureStage 'temp_root' 'qualified_path'
 if([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -or ![IO.Path]::IsPathFullyQualified($env:RUNNER_TEMP)){throw 'Runner TEMP is not a fully qualified local path'}
 $base=[IO.Path]::GetFullPath($env:RUNNER_TEMP)
@@ -44,10 +44,65 @@ foreach($id in @($sid,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'),[
 }
 Set-FixtureStage 'parent' 'acl_write'
 Set-Acl -LiteralPath $parent -AclObject $acl
+# TOKEN_QUERY on this process only. Compare internally, never report either
+# SID or token content. Failure is observational "unknown", not admission.
+function Get-ProcessDefaultOwnerRelation {
+ try{
+  Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class NativeProgressTokenOwnerObservation {
+ [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+ [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr p,uint access,out IntPtr token);
+ [DllImport("advapi32.dll",SetLastError=true)] static extern bool GetTokenInformation(IntPtr token,int kind,IntPtr data,uint cap,out uint used);
+ [DllImport("advapi32.dll")] static extern bool IsValidSid(IntPtr sid);
+ [DllImport("advapi32.dll")] static extern bool EqualSid(IntPtr a,IntPtr b);
+ [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+ static IntPtr Query(IntPtr token,int kind,out IntPtr buffer){
+  buffer=IntPtr.Zero;uint needed;
+  if(GetTokenInformation(token,kind,IntPtr.Zero,0,out needed)||Marshal.GetLastWin32Error()!=122||needed<(uint)IntPtr.Size||needed>4096)return IntPtr.Zero;
+  buffer=Marshal.AllocHGlobal((int)needed);
+  uint used;if(!GetTokenInformation(token,kind,buffer,needed,out used)||used<(uint)IntPtr.Size||used>needed)return IntPtr.Zero;
+  IntPtr sid=Marshal.ReadIntPtr(buffer);long offset=sid.ToInt64()-buffer.ToInt64();
+  if(offset<0||offset>(long)used-8)return IntPtr.Zero;
+  int count=Marshal.ReadByte(sid,1);if(count>15||offset+8+4L*count>used||!IsValidSid(sid))return IntPtr.Zero;
+  return sid;
+ }
+ public static int Observe(){
+  IntPtr token; if(!OpenProcessToken(GetCurrentProcess(),8,out token))return -1;
+  IntPtr userBuffer=IntPtr.Zero,ownerBuffer=IntPtr.Zero;
+  try{
+   var user=Query(token,1,out userBuffer);var owner=Query(token,4,out ownerBuffer);
+   if(user==IntPtr.Zero||owner==IntPtr.Zero)return -1;
+   return EqualSid(user,owner)?1:0;
+  } finally{
+   if(userBuffer!=IntPtr.Zero)Marshal.FreeHGlobal(userBuffer);
+   if(ownerBuffer!=IntPtr.Zero)Marshal.FreeHGlobal(ownerBuffer);
+   CloseHandle(token);
+  }
+ }
+}
+"@ -ErrorAction Stop
+  $relation=[NativeProgressTokenOwnerObservation]::Observe()
+  if($relation-eq1){return 'true'}elseif($relation-eq0){return 'false'}else{return 'unknown'}
+ }catch{return 'unknown'}
+}
 function Assert-ExactOwnerAcl([string]$Path,[bool]$Protected){
  $script:cause='acl_read'
  $actual=Get-Acl -LiteralPath $Path
  $script:cause='acl_owner_protection_count'
+ if($script:stage-ceq'child'){
+  $ownerCurrent=$actual.GetOwner([Security.Principal.SecurityIdentifier])-eq$sid
+  $exactCount=$actual.Access.Count-eq3
+  $isProtected=[bool]$actual.AreAccessRulesProtected
+  $allInherited=$actual.Access.Count-gt0 -and @($actual.Access|Where-Object {!$_.IsInherited}).Count-eq0
+  $tokenOwner=Get-ProcessDefaultOwnerRelation
+  $bit={param([bool]$x)if($x){'true'}else{'false'}}
+  Write-Output ('OWNED_NATIVE_PROGRESS_CHILD_ACL owner_current='+(& $bit $ownerCurrent)+' count_exact='+(& $bit $exactCount)+' protected='+(& $bit $isProtected)+' all_inherited='+(& $bit $allInherited)+' process_default_owner_is_user='+$tokenOwner)
+  if(!$ownerCurrent){$script:cause='acl_owner_current'}
+  elseif(!$exactCount){$script:cause='acl_count'}
+  elseif($Protected-and!$isProtected){$script:cause='acl_protection'}
+ }
  if(($Protected-and!$actual.AreAccessRulesProtected)-or $actual.GetOwner([Security.Principal.SecurityIdentifier])-ne$sid -or $actual.Access.Count-ne3){throw 'Private fixture owner/ACL not established'}
  $script:cause='acl_identities'
  $actualIds=@($actual.Access|ForEach-Object {$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value})

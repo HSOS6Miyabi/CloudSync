@@ -2,7 +2,7 @@ name: Owned Native progress loopback acceptance (x64)
 # Dedicated diagnostic; never publish, deploy, run a broad test or claim Explorer acceptance.
 on:
   push:
-    branches: [review/hosted-native-progress-7b97373-r1]
+    branches: [review/hosted-native-progress-owner-split-06345cb-r1]
 permissions:
   contents: read
 concurrency:
@@ -14,7 +14,7 @@ env:
   CARGO_INCREMENTAL: '0'
 jobs:
   native-progress:
-    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-native-progress-7b97373-r1' && github.event_name == 'push'
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-native-progress-owner-split-06345cb-r1' && github.event_name == 'push'
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -28,15 +28,15 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Genuine disposable hosted Windows x64 required' }
-          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-native-progress-7b97373-r1' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Exact dedicated review event required' }
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-native-progress-owner-split-06345cb-r1' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Exact dedicated review event required' }
           $head=(git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
-          $parent='19d41bc3b8610fab487a391ec10b862f4098ffc8'
+          $parent='06345cb4bbb657ec91595dfc19a2429262f1bede'
           $parents=(git rev-list --parents -n 1 HEAD).Trim().Split(' ')
           if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $parent) { throw 'Exact reviewed parent required' }
           $delta=@(git diff --name-status $parent HEAD)
           if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 2 -or $delta[0] -cne "M`t.github/workflows/owned-native-progress-loopback.yml" -or $delta[1] -cne "M`ttests/hosted-native-progress-loopback-fixture.ps1") { throw 'Only dedicated diagnostic workflow and admission modifications allowed' }
-          $pins=[ordered]@{'tests/sync.rs'='249c80f4c896183e7396625eb02b550752407afd';'tests/hosted-storage-quota-fixture.ps1'='ec3178daa084bddcdff5fd5039352d904103df82';'tests/hosted-native-progress-loopback-fixture.ps1'='a1c22df88dfbb792fb5734de9e82104ad80a26c6'}
+          $pins=[ordered]@{'tests/sync.rs'='249c80f4c896183e7396625eb02b550752407afd';'tests/hosted-storage-quota-fixture.ps1'='ec3178daa084bddcdff5fd5039352d904103df82';'tests/hosted-native-progress-loopback-fixture.ps1'='7459f6d66cd3526a35e690cf6dcaf0fb6efdae13'}
           foreach($p in $pins.Keys){$actual=(git rev-parse "HEAD:$p").Trim();if($LASTEXITCODE-ne0 -or $actual-cne$pins[$p]){throw 'Exact reviewed fixture/admission bytes differ'}}
           if (@(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Tracked source not clean' }
       - uses: dtolnay/rust-toolchain@stable
@@ -45,19 +45,24 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          $count=0;$failed=$false;$markers=0;$marker='';$badMarker=$false
+          $count=0;$failed=$false;$markers=0;$marker='';$badMarker=$false;$obsCount=0;$observation='';$badObservation=$false
           try {
             & ./tests/hosted-native-progress-loopback-fixture.ps1 *>&1|ForEach-Object {
               $line=$_.ToString()
               if($line-ceq'OWNED_NATIVE_PROGRESS_HOSTED_FIXTURE_PASS'){$count++}
+              if($line.StartsWith('OWNED_NATIVE_PROGRESS_CHILD_ACL')){
+                $obsCount++
+                if($line-cmatch '^OWNED_NATIVE_PROGRESS_CHILD_ACL owner_current=(?:true|false) count_exact=(?:true|false) protected=(?:true|false) all_inherited=(?:true|false) process_default_owner_is_user=(?:true|false|unknown)$'){$observation=$line}else{$badObservation=$true}
+              }
               if($line.StartsWith('OWNED_NATIVE_PROGRESS_HOSTED_FIXTURE_FAILURE')){
                 $markers++
-                if($line-cmatch '^OWNED_NATIVE_PROGRESS_HOSTED_FIXTURE_FAILURE stage=(?:admission cause=(?:hosted|review_event)|temp_root cause=(?:qualified_path|ordinary_ancestry|drive|fixed_ntfs)|parent cause=(?:current_owner|fresh_directory|acl_construct|acl_write|ordinary_ancestry|acl_read|acl_owner_protection_count|acl_identities|acl_rights|empty_directory)|child cause=(?:create|ordinary_ancestry|acl_read|acl_owner_protection_count|acl_identities|acl_rights)|leaf cause=(?:create|write_flush|ordinary_size|acl_read|acl_owner_protection_count|acl_identities|acl_rights|byte_readback)|cargo cause=(?:fresh_target|temp_bind|start_or_stream|result|exit_nonzero|exit_nonzero_no_test|selected_failed|result_mismatch))$'){$marker=$line}else{$badMarker=$true}
+                if($line-cmatch '^OWNED_NATIVE_PROGRESS_HOSTED_FIXTURE_FAILURE stage=(?:admission cause=(?:hosted|review_event)|temp_root cause=(?:qualified_path|ordinary_ancestry|drive|fixed_ntfs)|parent cause=(?:current_owner|fresh_directory|acl_construct|acl_write|ordinary_ancestry|acl_read|acl_owner_protection_count|acl_identities|acl_rights|empty_directory)|child cause=(?:create|ordinary_ancestry|acl_read|acl_owner_protection_count|acl_owner_current|acl_count|acl_protection|acl_identities|acl_rights)|leaf cause=(?:create|write_flush|ordinary_size|acl_read|acl_owner_protection_count|acl_identities|acl_rights|byte_readback)|cargo cause=(?:fresh_target|temp_bind|start_or_stream|result|exit_nonzero|exit_nonzero_no_test|selected_failed|result_mismatch))$'){$marker=$line}else{$badMarker=$true}
               }
             }
           }catch{$failed=$true}
           if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or $LASTEXITCODE -ne 0 -or @(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Source changed during fixture' }
-          if(!$failed-and$count-eq1-and$markers-eq0){Write-Output 'OWNED_NATIVE_PROGRESS_HOSTED_FIXTURE_PASS';exit 0}
+          if(!$failed-and$count-eq1-and$markers-eq0-and$obsCount-eq1-and!$badObservation-and$observation){Write-Output 'OWNED_NATIVE_PROGRESS_HOSTED_FIXTURE_PASS';exit 0}
           if($failed-and$count-eq0-and$markers-eq1-and!$badMarker-and$marker){Write-Output $marker}else{Write-Output 'OWNED_NATIVE_PROGRESS_HOSTED_FIXTURE_FAILURE stage=unknown cause=unknown'}
+          if($obsCount-eq1-and!$badObservation-and$observation){Write-Output $observation}else{Write-Output 'OWNED_NATIVE_PROGRESS_CHILD_ACL status=unqualified'}
           Write-Output 'OWNED_NATIVE_PROGRESS_HOSTED_FIXTURE_RED'
           throw 'Required exact owned hosted fixture failed or evidence was unqualified; no retry'
