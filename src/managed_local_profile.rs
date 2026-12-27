@@ -225,6 +225,8 @@ impl Keys{
  }
 #[path="managed_resident_owner.rs"] pub mod resident_owner;
 #[path="managed_preview_sync.rs"] mod managed_preview_sync;
+#[cfg(feature="resident-preview-worker")]
+pub use managed_preview_sync::ManagedNativePreviewActivation;
 #[path="managed_local_sync.rs"] mod managed_sync;
 pub use managed_sync::SyncReport;
 #[cfg(test)] #[path="managed_local_sync_tests.rs"] mod managed_sync_tests;
