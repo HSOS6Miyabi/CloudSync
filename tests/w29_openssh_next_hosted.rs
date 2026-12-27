@@ -417,6 +417,7 @@ fn run_owned_phase<F:FnMut()->Result<()>>(label:&str,args:&[&str],creds:&CliCred
     start_file.sync_all()?;lifecycle.sync_all()?;
     let mut child=cmd.spawn().context("owned fixture CLI spawn failed")?;
     let pid=child.id();
+    println!("OPENSSH_NEXT_CLI_SPAWNED phase={label}");
     let mut observed_birth=None;
     let mut observed_exit=None;
     let result=(|| -> Result<CmdRunOutput> {
@@ -482,6 +483,7 @@ fn run_owned_phase<F:FnMut()->Result<()>>(label:&str,args:&[&str],creds:&CliCred
         eprintln!("OPENSSH_MINIMAL_CLI_HOLD phase={label} pid={pid} birth={} natural_exit={:?} durable={durable}",
                   observed_birth.unwrap_or(0),observed_exit);
     }
+    if durable&&observed_birth.is_some()&&observed_exit.is_some(){println!("OPENSSH_NEXT_CLI_TERMINAL phase={label}");}
     ensure!(durable,"owned fixture CLI lifecycle receipt unavailable");
     result
 }
@@ -566,11 +568,11 @@ fn w29_sftp_openssh_mapped_initial_only()->Result<()>{
     let result=(||->Result<()>{
         let init=c.once("mapped-init",false,true)?;
         ensure!(init.code==0,"mapped initial publication HOLD");
-        verify_mapping(&init.stdout,&c)?;
+        verify_mapping(&init.stdout,&c)?;println!("OPENSSH_NEXT_MAPPING_QUALIFIED");
         ensure!(fs::read(c.remote.join("files/mapped.bin"))?==bytes&&fs::read(c.local.join("mapped.bin"))?==bytes,"mapped actual file bytes differ");
         c.check_neighbor()?;
         println!("OPENSSH_NEXT_MAPPED_INITIAL_PASS bytes=8193");Ok(())
-    })();let stop=c.srv.stop_daemon();result?;stop?;println!("OPENSSH_NEXT_OWNED_JOB_ABSENT");Ok(())
+    })();let stop=c.srv.stop_daemon();if stop.is_ok(){println!("OPENSSH_NEXT_OWNED_JOB_ABSENT");}result?;stop?;Ok(())
 }
 #[test]
 #[ignore="separate actual mapped SFTP verified server copy using new duplicate content, no delete flags"]
@@ -580,7 +582,7 @@ fn w29_sftp_openssh_server_copy_new_duplicate_only()->Result<()>{
     fs::write(c.local.join("donor.bin"),&bytes)?;
     let result=(||->Result<()>{
         let init=c.once("copy-init",true,true)?;
-        ensure!(init.code==0,"copy fixture mapped prerequisite HOLD");let caps=verify_mapping(&init.stdout,&c)?;ensure!(caps["copy_data"]==true,"copy-data capability not qualified");
+        ensure!(init.code==0,"copy fixture mapped prerequisite HOLD");let caps=verify_mapping(&init.stdout,&c)?;ensure!(caps["copy_data"]==true,"copy-data capability not qualified");println!("OPENSSH_NEXT_COPY_PREREQUISITE");
         ensure!(fs::read(c.remote.join("files/donor.bin"))?==bytes,"donor initial mismatch");
         // New same-content file; donor original retained on both sides.
         // Product bidirectional remote_by_digest can select an exact existing donor.
@@ -592,7 +594,7 @@ fn w29_sftp_openssh_server_copy_new_duplicate_only()->Result<()>{
         for leaf in ["donor.bin","recipient.bin"]{ensure!(fs::read(c.remote.join("files").join(leaf))?==bytes&&fs::read(c.local.join(leaf))?==bytes,"server copy readback mismatch");}
         c.check_neighbor()?;
         println!("OPENSSH_NEXT_VERIFIED_SERVER_COPY_PASS bytes=131089 copies=1 client_full_digest=true");Ok(())
-    })();let stop=c.srv.stop_daemon();result?;stop?;println!("OPENSSH_NEXT_OWNED_JOB_ABSENT");Ok(())
+    })();let stop=c.srv.stop_daemon();if stop.is_ok(){println!("OPENSSH_NEXT_OWNED_JOB_ABSENT");}result?;stop?;Ok(())
 }
 
 
@@ -671,12 +673,12 @@ fn reconnect_fixture(rotated:bool)->Result<()>{
                     c.srv.stop_daemon()?; // exact own Job accounting0 plus actual listener absence
                     fs::write(local.join(after_name),pending)?;
                     ensure!(!c.remote.join("files").join(after_name).try_exists()?,"new file unexpectedly reached stopped listener");
-                    phase=1;phase_start=Instant::now();
+                    println!("OPENSSH_NEXT_PRIOR_JOB_RETIRED");phase=1;phase_start=Instant::now();
                 }
                 1 if error.contains("SFTP transport disconnected before lock parent mutation")=>{
-                    if rotated{restart_rotated_fixture(&mut c,&initial_config,&initial_host,&initial_known)?;}
+                    println!("OPENSSH_NEXT_TYPED_TRANSPORT_LOSS");if rotated{restart_rotated_fixture(&mut c,&initial_config,&initial_host,&initial_known)?;}
                     else{restart_same_host(&mut c,&initial_config,&initial_host,&initial_known)?;}
-                    phase=2;phase_start=Instant::now();
+                    println!("OPENSSH_NEXT_RESTARTED_OWNED_JOB");phase=2;phase_start=Instant::now();
                 }
                 2 if rotated&&error.contains("SFTP_HOST_IDENTITY_REJECTED")=>{
                     ensure!(!c.remote.join("files").join(after_name).try_exists()?,"rotated host unexpectedly received owned file");
@@ -701,7 +703,7 @@ fn reconnect_fixture(rotated:bool)->Result<()>{
             println!("OPENSSH_NEXT_SAME_HOST_RECONNECT_PASS");
         }
         Ok(())
-    })();let stop=c.srv.stop_daemon();result?;stop?;println!("OPENSSH_NEXT_OWNED_JOB_ABSENT");Ok(())
+    })();let stop=c.srv.stop_daemon();if stop.is_ok(){println!("OPENSSH_NEXT_OWNED_JOB_ABSENT");}result?;stop?;Ok(())
 }
 #[test]
 #[ignore="separate actual standard same-host reconnect after exact owned Job and typed transport loss"]
