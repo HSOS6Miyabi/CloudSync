@@ -1605,8 +1605,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool cloudServerStopPublished=false,cloudServerStopNoReplay=false,cloudServerStopWarned=false;
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
     struct MediaStopGuiFixture {
-        fs::path a,b;manual_exclusions_ui::Handle witness;uint64_t started=0;
-        bool valid=false,lateReadySeen=false;
+        fs::path a,b;manual_exclusions_ui::Handle witness;uint64_t started=0,lateReadyAt=0,terminalLineAt=0;
+        bool valid=false,lateReadySeen=false,terminalLineSeen=false;
     };
     std::optional<MediaStopGuiFixture> mediaStopGuiFixture;
 #endif
@@ -5024,11 +5024,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto& f=*mediaStopGuiFixture;DWORD code=1;
         const bool terminal=f.witness&&WaitForSingleObject(f.witness.value,0)==WAIT_OBJECT_0&&GetExitCodeProcess(f.witness.value,&code)&&code==0;
         const auto elapsed=GetTickCount64()-f.started;
-        const bool ok=f.valid&&terminal&&elapsed>=4500&&f.lateReadySeen&&!child&&!cloudServer&&!cloudServerReady&&cloudServerEndpoint.empty()&&
+        const bool ok=f.valid&&terminal&&elapsed>=4500&&f.lateReadySeen&&f.terminalLineSeen&&f.terminalLineAt>=f.lateReadyAt&&f.terminalLineAt-f.lateReadyAt>=4500&&!child&&!cloudServer&&!cloudServerReady&&cloudServerEndpoint.empty()&&
             manual_exclusions_ui::missing(f.a/L"cloud-media.stop.request")&&manual_exclusions_ui::missing(f.a/L"cloud-media.endpoint.json")&&
             media_fixture_exact_bytes(f.b/L"cloud-media.stop.request","leave-b")&&media_fixture_exact_bytes(f.b/L"cloud-media.endpoint.json","leave-endpoint-b");
         isolated_first_use::report(ok?"PASS: actual GUI cooperative media quit; closed old marker; late ready ignored; child natural 0 after delay; neighbor retained":"HOLD: actual GUI media stop fixture terminal incomplete");
-        if(terminal)trace("MEDIA STOP GUI FIXTURE child natural 0 elapsed_ms="+std::to_string(elapsed));
+        if(terminal&&f.terminalLineSeen)trace("MEDIA STOP GUI FIXTURE child natural 0 elapsed_ms="+std::to_string(elapsed));
         mediaStopGuiFixture.reset();
     }
     void first_use_media_stop_gui_fixture(){
@@ -5143,7 +5143,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 // Buffered startup output must not republish an endpoint after stop begins.
                 if(cloudServerStopping){
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
-                    if(mediaStopGuiFixture&&line=="CloudSync listening on 127.0.0.1:54321")mediaStopGuiFixture->lateReadySeen=true;
+                    if(mediaStopGuiFixture){
+                        auto& f=*mediaStopGuiFixture;
+                        if(line=="CloudSync listening on 127.0.0.1:54321"&&!f.lateReadySeen){
+                            f.lateReadySeen=true;f.lateReadyAt=GetTickCount64();trace("MEDIA STOP GUI FIXTURE late ready ignored");
+                        }else if(line=="MEDIA STOP FIXTURE NATURAL TERMINAL v1"&&f.lateReadySeen&&!f.terminalLineSeen){
+                            f.terminalLineSeen=true;f.terminalLineAt=GetTickCount64();trace("MEDIA STOP GUI FIXTURE actual child completion line");
+                        }
+                    }
 #endif
                     continue;
                 }
