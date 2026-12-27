@@ -56,6 +56,43 @@ macro_rules! retire_failure_stage{
         RETIRE_FAILURE_STAGE.with(|s|if s.get().is_some(){s.set(Some($label))});
     }
 }
+// Only classify existing results for the exact already-armed smoke stage.
+#[cfg(all(windows,feature="owned-retirement-diagnostic"))]
+pub(crate) fn retire_cf_absence_result(result:&Result<i32>){
+    let label=match result{Ok(0)=>return,Ok(_)=>"cf_absence_not_proven",Err(_)=>"cf_query_failed"};
+    RETIRE_FAILURE_STAGE.with(|s|if s.get()==Some("cloud_shell_absence"){s.set(Some(label))});
+}
+#[cfg(all(windows,feature="owned-retirement-diagnostic"))]
+pub(crate) fn retire_shell_absence_result(result:&Result<bool>){
+    let label=match result{Ok(false)=>return,Ok(true)=>"shell_mapping_present",Err(_)=>"shell_query_failed"};
+    RETIRE_FAILURE_STAGE.with(|s|if s.get()==Some("cloud_shell_absence"){s.set(Some(label))});
+}
+#[cfg(all(test,windows,feature="owned-retirement-diagnostic"))]
+#[test]
+fn owned_retire_absence_labels_only_refine_current_stage(){
+    RETIRE_FAILURE_STAGE.with(|s|assert!(s.get().is_none()));
+    retire_cf_absence_result(&Err(anyhow::anyhow!("synthetic")));
+    RETIRE_FAILURE_STAGE.with(|s|assert!(s.get().is_none()));
+    let _trace=RetireFailureTrace::begin(true);
+    retire_failure_stage!("plain_tree");
+    retire_cf_absence_result(&Ok(1));
+    RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some("plain_tree")));
+    retire_failure_stage!("cloud_shell_absence");
+    retire_cf_absence_result(&Ok(0));
+    retire_shell_absence_result(&Ok(false));
+    RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some("cloud_shell_absence")));
+    retire_cf_absence_result(&Ok(1));
+    RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some("cf_absence_not_proven")));
+    retire_failure_stage!("cloud_shell_absence");
+    retire_cf_absence_result(&Err(anyhow::anyhow!("synthetic")));
+    RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some("cf_query_failed")));
+    retire_failure_stage!("cloud_shell_absence");
+    retire_shell_absence_result(&Ok(true));
+    RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some("shell_mapping_present")));
+    retire_failure_stage!("cloud_shell_absence");
+    retire_shell_absence_result(&Err(anyhow::anyhow!("synthetic")));
+    RETIRE_FAILURE_STAGE.with(|s|assert_eq!(s.get(),Some("shell_query_failed")));
+}
 #[cfg(all(windows,feature="owned-retirement-diagnostic"))]
 fn owned_retire_diagnostic_shape(directory:&Path,profile:&str,root:&Path,state:&Path)->bool{
     let hex32=|s:&str|s.len()==32&&s.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c));

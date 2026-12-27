@@ -363,7 +363,7 @@ bool review_interrupted_removal(std::wstring const& id){
 }
 constexpr char const* owned_retire_failure_stage(std::string_view text) noexcept{
     constexpr std::string_view prefix="OWNED_RETIRE_FAILURE stage=";
-    constexpr char const* labels[]={"retire_entry","primary_lease","auxiliary_lease","registry_lock","registration_lookup","registration_state","original_binding","qualification","final_binding","save_registration","expose_placeholders","workspace_pair_lock","unstarted_mode","cloud_shell_absence","plain_tree","wps_journals","native_idle_before","native_idle_after"};
+    constexpr char const* labels[]={"retire_entry","primary_lease","auxiliary_lease","registry_lock","registration_lookup","registration_state","original_binding","qualification","final_binding","save_registration","expose_placeholders","workspace_pair_lock","unstarted_mode","cloud_shell_absence","cf_absence_not_proven","cf_query_failed","shell_mapping_present","shell_query_failed","plain_tree","wps_journals","native_idle_before","native_idle_after"};
     char const* result="not_observed";bool seen=false;
     while(!text.empty()){
         auto end=text.find('\n');auto line=text.substr(0,end);
@@ -380,6 +380,10 @@ constexpr char const* owned_retire_failure_stage(std::string_view text) noexcept
 }
 static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE stage=primary_lease\r\nError: private"))=="primary_lease");
 static_assert(std::string_view(owned_retire_failure_stage("Error: private"))=="not_observed");
+static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE stage=cf_absence_not_proven"))=="cf_absence_not_proven");
+static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE stage=cf_query_failed"))=="cf_query_failed");
+static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE stage=shell_mapping_present"))=="shell_mapping_present");
+static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE stage=shell_query_failed"))=="shell_query_failed");
 static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE stage=unknown private"))=="unrecognized");
 static_assert(std::string_view(owned_retire_failure_stage("OWNED_RETIRE_FAILURE stage=primary_lease\nOWNED_RETIRE_FAILURE stage=plain_tree"))=="ambiguous");
 struct RetirementCommandResult{std::string output;bool terminal=false;char const* stage="not_started";char const* bad_reason="none";char const* exit_class="not_observed";char const* rust_failure="not_observed";};

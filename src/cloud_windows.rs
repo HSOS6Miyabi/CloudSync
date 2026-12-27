@@ -540,8 +540,19 @@ fn finish_detach(root:&Path,witness:Option<MachineWitness>)->Result<()>{
     }
 }
 pub(crate) fn ensure_retirement_unregistered_root(root:&Path)->Result<()>{
+    #[cfg(not(feature="owned-retirement-diagnostic"))]
     ensure!(hr(unsafe{cs_sync_root_definitely_absent(wide(root).as_ptr())})?==0
         &&!explorer_registered(root)?,"Cloud Filter or Explorer registration remains or is unknown");
+    #[cfg(feature="owned-retirement-diagnostic")]
+    {
+        let cf=hr(unsafe{cs_sync_root_definitely_absent(wide(root).as_ptr())});
+        crate::workspaces::retire_cf_absence_result(&cf);
+        ensure!(cf?==0&&{
+            let shell=explorer_registered(root);
+            crate::workspaces::retire_shell_absence_result(&shell);
+            !shell?
+        },"Cloud Filter or Explorer registration remains or is unknown");
+    }
     Ok(())
 }
 fn strict_machine_absence(root:&Path)->Result<()>{
