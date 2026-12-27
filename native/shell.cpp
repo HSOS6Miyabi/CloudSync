@@ -599,24 +599,48 @@ extern "C" int32_t cs_machine_removal_census_context(const wchar_t* expectedGene
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
-extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t completed,uint64_t total,int active){
+namespace {
+// Optional bounded trace of the actual producer path: [apartment/store,
+// prior flags, PROPVARIANT setup, progress SetValue, status SetValue,
+// Commit, notify]. INT32_MIN means that phase was not called.
+constexpr int progress_trace_phases=7;
+constexpr int32_t progress_trace_not_called=INT32_MIN;
+int32_t shell_transfer_progress_impl(const wchar_t* path,uint64_t completed,uint64_t total,int active,int32_t* trace){
+    unsigned step=0;
+    const auto record=[&](HRESULT hr){if(trace)trace[step]=hr;return hr;};
     try{
-        if(!path||!*path||!valid_progress_request(completed,total,active!=0))return E_INVALIDARG;
+        if(!path||!*path||!valid_progress_request(completed,total,active!=0))return record(E_INVALIDARG);
         PropertyApartment apartment;
         winrt::com_ptr<IShellItem2> item;
         auto store=volatile_properties(path,&item);
+        record(S_OK);step=1;
         PropertyValue progress,status;
         const UINT32 before=existing_sync_flags(store.get());
+        record(S_OK);step=2;
         const auto wire=transfer_property_progress(completed,total,active!=0 && !(before&STS_EXCLUDED));
         UINT64 values[]{wire.current,wire.maximum};
         check_hresult(InitPropVariantFromUInt64Vector(values,2,&progress.value));
         const UINT32 after=progress_flags(before,active!=0);
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
-        check_hresult(store->SetValue(transfer_progress_key,progress.value));
-        check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
-        check_hresult(store->Commit());
-        return notify_property_update(item.get(),path,parent_refresh_for_status(before,after));
-    }catch(...){return winrt::to_hresult();}
+        record(S_OK);step=3;
+        check_hresult(record(store->SetValue(transfer_progress_key,progress.value)));step=4;
+        check_hresult(record(store->SetValue(PKEY_SyncTransferStatus,status.value)));step=5;
+        check_hresult(record(store->Commit()));step=6;
+        return record(notify_property_update(item.get(),path,parent_refresh_for_status(before,after)));
+    }catch(...){
+        const auto hr=static_cast<int32_t>(winrt::to_hresult());
+        if(trace&&trace[step]==progress_trace_not_called)trace[step]=hr;
+        return hr;
+    }
+}
+}
+extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t completed,uint64_t total,int active){
+    return shell_transfer_progress_impl(path,completed,total,active,nullptr);
+}
+extern "C" int32_t cs_shell_transfer_progress_traced(const wchar_t* path,uint64_t completed,uint64_t total,int active,int32_t* trace,uint32_t count){
+    if(!trace||count!=progress_trace_phases)return E_INVALIDARG;
+    for(unsigned i=0;i<progress_trace_phases;++i)trace[i]=progress_trace_not_called;
+    return shell_transfer_progress_impl(path,completed,total,active,trace);
 }
 // Standard Explorer state flags. Only call following verified provider
 // events; display failures must not change synchronization decisions.

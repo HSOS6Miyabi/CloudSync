@@ -31,6 +31,8 @@ extern "C"{
     fn cs_notify_sync_result(p:*const u16)->i32;
     fn cs_shell_transfer_progress(p:*const u16,completed:u64,total:u64,active:i32)->i32;
     fn cs_report_hydration_progress(completed:u64,total_hint:u64);
+    fn cs_report_hydration_progress_result(completed:u64,total_hint:u64)->i32;
+    fn cs_shell_transfer_progress_traced(p:*const u16,completed:u64,total:u64,active:i32,trace:*mut i32,count:u32)->i32;
     fn cs_shell_sync_status(p:*const u16,state:i32)->i32;
     fn cs_shell_read_sync_flags(p:*const u16,value:*mut u32)->i32;
     fn cs_shell_read_transfer_progress(p:*const u16,completed:*mut u64,total:*mut u64,active:*mut i32)->i32;
@@ -159,6 +161,39 @@ pub fn notify_sync_result(p:&Path){
 }
 pub fn shell_transfer_progress(p:&Path,completed:u64,total:u64,active:bool)->Result<()>{
     hr(unsafe{cs_shell_transfer_progress(wide(p).as_ptr(),completed,total,i32::from(active))})?;Ok(())
+}
+// Opt-in bounded producer diagnostic. No paths, identities, endpoint,
+// credentials or data enter this trace; normal feedback ABI is unchanged.
+#[doc(hidden)]
+#[derive(Clone,Debug,Serialize,PartialEq,Eq)]
+pub struct NativeHydrationProgressSample{
+    pub domain:&'static str,pub completed:u64,pub total:u64,pub active:bool,
+    pub result:i32,pub phases:Option<[i32;7]>,
+}
+static HYDRATION_PROGRESS_DIAGNOSTIC:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+static HYDRATION_PROGRESS_SAMPLES:std::sync::Mutex<Vec<NativeHydrationProgressSample>>=std::sync::Mutex::new(Vec::new());
+fn hydration_progress_diagnostic()->bool{
+    *HYDRATION_PROGRESS_DIAGNOSTIC.get_or_init(||std::env::var("CLOUDSYNC_HYDRATION_PROGRESS_DIAGNOSTICS").as_deref()==Ok("1"))
+}
+fn record_hydration_progress(sample:NativeHydrationProgressSample){
+    if let Ok(mut samples)=HYDRATION_PROGRESS_SAMPLES.lock(){if samples.len()<96{samples.push(sample)}}
+}
+#[doc(hidden)]
+pub fn native_hydration_progress_samples()->Vec<NativeHydrationProgressSample>{
+    HYDRATION_PROGRESS_SAMPLES.lock().map(|v|v.clone()).unwrap_or_default()
+}
+fn hydration_kernel_progress(completed:u64,total:u64){
+    if hydration_progress_diagnostic(){
+        let result=unsafe{cs_report_hydration_progress_result(completed,total)};
+        record_hydration_progress(NativeHydrationProgressSample{domain:"kernel",completed,total,active:completed<total,result,phases:None});
+    }else{unsafe{cs_report_hydration_progress(completed,total);}}
+}
+fn hydration_shell_progress(p:&Path,completed:u64,total:u64,active:bool,parent:bool){
+    if hydration_progress_diagnostic(){
+        let mut phases=[i32::MIN;7];
+        let result=unsafe{cs_shell_transfer_progress_traced(wide(p).as_ptr(),completed,total,i32::from(active),phases.as_mut_ptr(),7)};
+        record_hydration_progress(NativeHydrationProgressSample{domain:if parent{"shell-parent"}else{"shell-file"},completed,total,active,result,phases:Some(phases)});
+    }else{let _=shell_transfer_progress(p,completed,total,active);}
 }
 pub fn shell_sync_status(p:&Path,state:crate::cloud::ShellSyncState){
     shell_feedback_status(p,crate::cloud::ShellFeedbackState::Legacy(state));
@@ -1194,16 +1229,16 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
         impl Drop for HydrationProgressClear<'_>{
             fn drop(&mut self){
                 if self.armed&&self.total>0{
-                    let _=shell_transfer_progress(self.target,self.total,self.total,false);
-                    for dir in self.ancestors{let _=shell_transfer_progress(dir,self.total,self.total,false);}
+                    hydration_shell_progress(self.target,self.total,self.total,false,false);
+                    for dir in self.ancestors{hydration_shell_progress(dir,self.total,self.total,false,true);}
                 }
             }
         }
         let mut clear_guard=HydrationProgressClear{target:&target,ancestors:&ancestors,total,armed:total>0&&start==0};
         if total>0&&start==0{
-            unsafe{cs_report_hydration_progress(0,total);}
-            let _=shell_transfer_progress(&target,0,total,true);
-            for dir in &ancestors{let _=shell_transfer_progress(dir,0,total,true);}
+            hydration_kernel_progress(0,total);
+            hydration_shell_progress(&target,0,total,true,false);
+            for dir in &ancestors{hydration_shell_progress(dir,0,total,true,true);}
             clear_guard.armed=true;
         }
         let m:Manifest=net.http.get(format!("{}/v1/manifest",net.endpoint)).bearer_auth(&net.token).query(&[("path",&id.path),("hash",&id.entry.hash),("object_id",&id.entry.object_id)]).send()?.error_for_status()?.json()?;
@@ -1215,10 +1250,10 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
             out[(a-start) as usize..(z-start) as usize].copy_from_slice(&bytes[(a-c.offset) as usize..(z-c.offset) as usize]);
             if total>0{
                 clear_guard.armed=true;
-                unsafe{cs_report_hydration_progress(z,total);}
+                hydration_kernel_progress(z,total);
                 if z<total{
-                    let _=shell_transfer_progress(&target,z,total,true);
-                    for dir in &ancestors{let _=shell_transfer_progress(dir,z,total,true);}
+                    hydration_shell_progress(&target,z,total,true,false);
+                    for dir in &ancestors{hydration_shell_progress(dir,z,total,true,true);}
                 }
             }
         }
