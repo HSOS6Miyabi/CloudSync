@@ -5050,7 +5050,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             while((nl=cloudServerPending.find('\n'))!=std::string::npos){
                 auto line=cloudServerPending.substr(0,nl);cloudServerPending.erase(0,nl+1);if(!line.empty()&&line.back()=='\r')line.pop_back();if(line.empty())continue;
                 // Buffered startup output must not republish an endpoint after stop begins.
-                if(cloudServerStopping||observation==cloud_media_stop::Observation::Terminal)continue;
+                if(cloudServerStopping)continue;
+                if(observation==cloud_media_stop::Observation::Terminal){
+                    // Keep actual buffered startup error detail, but never publish late readiness.
+                    if(line.starts_with("Error:"))cloudServerError=capped_text(widen_text(line),300);
+                    continue;
+                }
                 auto reportedPolicy=wps_reported_thumbnail_policy(line);
                 if(!reportedPolicy.empty()){cloudServerPolicy=std::move(reportedPolicy);apply_cloud_preview_result();continue;}
                 if(!cloudServerReady){
