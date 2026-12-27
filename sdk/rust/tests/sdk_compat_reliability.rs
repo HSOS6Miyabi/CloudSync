@@ -1,0 +1,448 @@
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use wps365_sdk::{Config, WpsClient};
+
+fn temp_work_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "wps365-sdk-compat-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    loop {
+        let n = stream.read(&mut chunk).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                for line in headers_str.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(end) = header_end {
+            if buf.len() >= end + content_len {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned()
+}
+
+struct TestServer {
+    base: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl TestServer {
+    fn spawn<F>(handler: F) -> Self
+    where
+        F: Fn(&str, &str) -> Vec<u8> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let base_srv = base.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let req_line = read_http_request(&mut stream);
+                        let resp = handler(&req_line, &base_srv);
+                        let _ = stream.write_all(&resp);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn make_client(base: &str) -> WpsClient {
+    let cfg = Config::wps()
+        .with_option("cookie", "wps_sid=synthetic-compat-test-sid")
+        .with_option("drive_base", base)
+        .with_option("account_base", base)
+        .with_option("plus_base", base);
+    WpsClient::from_config(&cfg, None).unwrap()
+}
+
+fn http_json(body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .into_bytes()
+}
+
+#[test]
+fn download_retry_requests_fresh_signed_url_after_http_403() {
+    let url_requests = Arc::new(AtomicUsize::new(0));
+    let url_requests_srv = Arc::clone(&url_requests);
+
+    let srv = TestServer::spawn(move |req_line, base| {
+        if req_line.contains("/download") {
+            let n = url_requests_srv.fetch_add(1, Ordering::SeqCst);
+            let path = if n == 0 {
+                "/storage/expired"
+            } else {
+                "/storage/fresh"
+            };
+            http_json(&format!(r#"{{"result":"ok","url":"{base}{path}"}}"#))
+        } else if req_line.contains("/storage/expired") {
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\nConnection: close\r\n\r\nexpired"
+                .to_vec()
+        } else if req_line.contains("/storage/fresh") {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec()
+        } else {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        }
+    });
+
+    let client = make_client(&srv.base);
+    let work = temp_work_dir("fresh-url-retry");
+    let dl = client.download_to(100, 200, &work).unwrap();
+    assert_eq!(std::fs::read(dl.file.path()).unwrap(), b"hello");
+    assert_eq!(dl.size, 5);
+    assert_eq!(
+        url_requests.load(Ordering::SeqCst),
+        2,
+        "download retry must request a fresh signed download URL"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn download_rejects_malformed_and_duplicate_content_length() {
+    for (label, bad_headers) in [
+        ("malformed", "Content-Length: not-a-number\r\n"),
+        ("duplicate", "Content-Length: 5\r\nContent-Length: 6\r\n"),
+    ] {
+        let bad_headers = bad_headers.to_owned();
+        let srv = TestServer::spawn(move |req_line, base| {
+            if req_line.contains("/download") {
+                http_json(&format!(
+                    r#"{{"result":"ok","url":"{base}/storage/bad"}}"#
+                ))
+            } else {
+                format!("HTTP/1.1 200 OK\r\n{bad_headers}Connection: close\r\n\r\nhello")
+                    .into_bytes()
+            }
+        });
+
+        let client = make_client(&srv.base);
+        let work = temp_work_dir(&format!("bad-cl-{label}"));
+        let err = client
+            .download_to(100, 200, &work)
+            .expect_err(&format!("{label} Content-Length must be rejected"));
+        let _ = format!("{err:#}");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}
+
+#[test]
+fn read_range_rejects_malformed_and_duplicate_content_length() {
+    for (label, status_and_headers) in [
+        (
+            "206-malformed",
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/5\r\nContent-Length: abc\r\n",
+        ),
+        (
+            "206-duplicate",
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/5\r\nContent-Length: 5\r\nContent-Length: 9\r\n",
+        ),
+        ("200-malformed", "HTTP/1.1 200 OK\r\nContent-Length: xyz\r\n"),
+    ] {
+        let status_and_headers = status_and_headers.to_owned();
+        let srv = TestServer::spawn(move |req_line, base| {
+            if req_line.contains("/download") {
+                http_json(&format!(
+                    r#"{{"result":"ok","url":"{base}/storage/range"}}"#
+                ))
+            } else {
+                format!("{status_and_headers}Connection: close\r\n\r\nhello").into_bytes()
+            }
+        });
+
+        let client = make_client(&srv.base);
+        let err = client
+            .read_range(100, 200, 0, 5)
+            .expect_err(&format!("{label} must be rejected by read_range"));
+        let _ = format!("{err:#}");
+    }
+}
+
+#[test]
+fn move_node_rejects_batch_partial_failures_and_accepts_moved() {
+    let cases: &[(&str, bool)] = &[
+        (
+            r#"{"result":"ok","failed":[{"fileid":200,"msg":"locked"}]}"#,
+            false,
+        ),
+        (r#"{"result":"ok","failed_count":1}"#, false),
+        (r#"{"result":"ok","fileinfo":[{"id":200,"success":false}]}"#, false),
+        (r#"{"result":"ok","fileinfo":[{"id":200,"status":"error"}]}"#, false),
+        (r#"{"result":"ok","fileinfo":[{"id":200,"code":403}]}"#, false),
+        (r#"{"result":"ok","fileinfo":[{"id":200,"status":"moved"}]}"#, true),
+        (r#"{"result":"ok"}"#, true),
+    ];
+
+    for (idx, (body, should_ok)) in cases.iter().enumerate() {
+        let body_owned = (*body).to_owned();
+        let srv = TestServer::spawn(move |_req, _base| http_json(&body_owned));
+        let client = make_client(&srv.base);
+        let res = client.move_node(100, 200, 100, 300);
+        if *should_ok {
+            res.unwrap_or_else(|e| panic!("case {idx} should succeed: {e:#}"));
+        } else {
+            assert!(
+                res.is_err(),
+                "case {idx} ({body}) must be rejected as batch move failure"
+            );
+        }
+    }
+}
+
+#[test]
+fn download_history_accepts_uppercase_sha1() {
+    // SHA-1("hello") = aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d
+    let upper_sha1 = "AAF4C61DDCC5E8A2DABEDE0F3B482CD9AEA9434D";
+    let srv = TestServer::spawn(move |req_line, base| {
+        if req_line.contains("/histories/77/download") {
+            http_json(&format!(
+                r#"{{"result":"ok","fileinfo":{{"url":"{base}/storage/hist77"}}}}"#
+            ))
+        } else if req_line.contains("/histories") {
+            http_json(&format!(
+                r#"{{"result":"ok","histories":[{{"id":77,"fileid":200,"groupid":100,"fname":"doc.txt","fsize":5,"fver":2,"fsha":"{upper_sha1}","ctime":1700000000,"mtime":1700000000}}]}}"#
+            ))
+        } else if req_line.contains("/storage/hist77") {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec()
+        } else {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        }
+    });
+
+    let client = make_client(&srv.base);
+    let work = temp_work_dir("hist-upper-sha1");
+    let out = work.join("restored.txt");
+    let entry = client.download_history_to(100, 200, 77, &out).unwrap();
+    assert_eq!(entry.id, 77);
+    assert_eq!(std::fs::read(&out).unwrap(), b"hello");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn cross_sdk_serialization_batch_status_and_restart_session_matrix() {
+    use wps365_sdk::client::{WpsHistoryEntry, WpsIdentity};
+    use wps365_sdk::WpsFile;
+
+    // 1. Cross-SDK 64-bit decimal string identity & fileid alias vector (shared with Java test)
+    let raw_file = r#"{
+        "fileid": "9007199254740991",
+        "groupid": "1000000000001",
+        "parentid": "2000000000002",
+        "fname": "cross-sdk-vector.txt",
+        "fsize": 5,
+        "ftype": "file",
+        "ctime": 1700000000,
+        "mtime": 1700000123,
+        "fver": 3,
+        "fsha": "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d",
+        "deleted": false
+    }"#;
+    let parsed: WpsFile = serde_json::from_str(raw_file).unwrap();
+    assert_eq!(parsed.id, 9_007_199_254_740_991);
+    assert_eq!(parsed.groupid, 1_000_000_000_001);
+    assert_eq!(parsed.parentid, 2_000_000_000_002);
+    assert_eq!(parsed.fname, "cross-sdk-vector.txt");
+    assert_eq!(parsed.fver, 3);
+
+    let hist_raw = r#"{
+        "id": 77,
+        "fileid": 9007199254740991,
+        "groupid": 1000000000001,
+        "fname": "cross-sdk-vector.txt",
+        "fsize": 5,
+        "fver": 2,
+        "fsha": "AAF4C61DDCC5E8A2DABEDE0F3B482CD9AEA9434D"
+    }"#;
+    let hist: WpsHistoryEntry = serde_json::from_str(hist_raw).unwrap();
+    assert_eq!(hist.id, 77);
+    assert_eq!(hist.fileid, 9_007_199_254_740_991);
+
+    // Deterministic placeholder identity invariant across rename/move
+    let id_a = WpsIdentity::new(
+        "Docs/a.txt",
+        parsed.groupid,
+        parsed.id,
+        parsed.fver,
+        parsed.fsize as u64,
+        parsed.mtime,
+        &parsed.fsha,
+    );
+    let id_b = WpsIdentity::new(
+        "Archive/renamed.txt",
+        parsed.groupid,
+        parsed.id,
+        parsed.fver,
+        parsed.fsize as u64,
+        parsed.mtime + 999,
+        &parsed.fsha,
+    );
+    assert_eq!(id_a.hash(), id_b.hash());
+
+    // 2. Operation-specific batch status cross-check (move vs delete)
+    {
+        let srv = TestServer::spawn(|_req, _base| {
+            http_json(r#"{"result":"ok","fileinfo":[{"id":200,"status":"deleted"}]}"#)
+        });
+        let client = make_client(&srv.base);
+        assert!(
+            client.move_node(100, 200, 100, 300).is_err(),
+            "move_node must not accept 'deleted' item status"
+        );
+        client.delete_node(100, 200).unwrap();
+    }
+    {
+        let srv = TestServer::spawn(|_req, _base| {
+            http_json(r#"{"result":"ok","fileinfo":[{"id":200,"status":"moved"}]}"#)
+        });
+        let client = make_client(&srv.base);
+        assert!(
+            client.delete_node(100, 200).is_err(),
+            "delete_node must not accept 'moved' item status"
+        );
+        client.move_node(100, 200, 100, 300).unwrap();
+    }
+
+    // 3. Restart session cache reuse and mismatched-seed isolation
+    let state_dir = temp_work_dir("restart-session-matrix");
+    let seed_a = "wps_sid=synthetic-seed-a";
+    let rotated_a = "wps_sid=synthetic-rotated-a; kso_sid=synthetic-kso";
+    let seed_b = "wps_sid=synthetic-seed-b";
+    let session_path = state_dir.join("wps-session.json");
+    let fixture = serde_json::to_vec(&serde_json::json!({
+        "source_hash": blake3::hash(seed_a.as_bytes()).to_hex().to_string(),
+        "cookie": rotated_a,
+    }))
+    .unwrap();
+    std::fs::write(&session_path, &fixture).unwrap();
+
+    // Restart #1 with matching seed_a reuses rotated_a
+    let cfg_a = Config::wps().with_option("cookie", seed_a);
+    let client_a = WpsClient::from_config(&cfg_a, Some(&state_dir)).unwrap();
+    assert!(client_a.cookie_header().contains("wps_sid=synthetic-rotated-a"));
+
+    // Restart #2 with different seed_b ignores rotated_a and does not overwrite session file before rotation
+    let cfg_b = Config::wps().with_option("cookie", seed_b);
+    let client_b = WpsClient::from_config(&cfg_b, Some(&state_dir)).unwrap();
+    assert_eq!(client_b.cookie_header(), seed_b);
+    assert_eq!(std::fs::read(&session_path).unwrap(), fixture);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[test]
+#[ignore = "synthetic benchmark; run explicitly with --release -- --ignored --nocapture"]
+fn streaming_transform_synthetic_benchmark_8mib_24mib() {
+    use std::io::Cursor;
+    use std::time::Instant;
+    use wps365_sdk::transform::{CompressModeV2, TransformConfigV2, TransformV2};
+
+    for size in [8 * 1024 * 1024usize, 24 * 1024 * 1024usize] {
+        let mut plain = Vec::with_capacity(size);
+        let mut state = 0x9E37_79B9u32;
+        while plain.len() < size {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let chunk = format!("row-{state:08x}-payload-{:08x}\n", state.rotate_left(11));
+            plain.extend_from_slice(chunk.as_bytes());
+        }
+        plain.truncate(size);
+
+        for (mode_label, compress) in [
+            ("gzip+crypt", CompressModeV2::Gzip),
+            ("zstd+crypt", CompressModeV2::Zstd),
+        ] {
+            let transform = TransformV2::new(TransformConfigV2 {
+                encrypt: true,
+                compress,
+                crypt_password: "synthetic-bench-pw".into(),
+                crypt_password2: Some("synthetic-bench-salt".into()),
+                gzip_level: 6,
+            })
+            .unwrap();
+
+            let mut encoded = Vec::new();
+            let t0 = Instant::now();
+            let stored_len = transform
+                .encode_reader(&mut Cursor::new(&plain), &mut encoded)
+                .unwrap();
+            let encode_us = t0.elapsed().as_micros();
+            assert_eq!(stored_len as usize, encoded.len());
+
+            let t1 = Instant::now();
+            let decoded = transform.decode_bytes(&encoded).unwrap();
+            let decode_us = t1.elapsed().as_micros();
+            assert_eq!(decoded.len(), plain.len());
+            assert_eq!(blake3::hash(&decoded), blake3::hash(&plain));
+
+            eprintln!(
+                "SYNTHETIC_RUST_TRANSFORM_BENCH mode={mode_label} plain_bytes={size} stored_bytes={stored_len} encode_us={encode_us} decode_us={decode_us}"
+            );
+        }
+    }
+}

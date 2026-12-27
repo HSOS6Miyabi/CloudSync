@@ -823,9 +823,19 @@ public final class Wps365Client {
                 throw new WpsApiException(200, "batchPartialFailure", "WPS " + operation + " reported per-item failure: " + Json.stringify(item));
             }
             String status = Json.string(item, "result", "status", "state");
-            if (!status.isEmpty() && !Set.of("ok", "success", "succeed", "succeeded", "deleted").contains(status.toLowerCase())) {
-                throw new WpsApiException(200, "batchPartialFailure",
-                        "WPS " + operation + " reported per-item status " + status + ": " + Json.stringify(item));
+            if (!status.isEmpty()) {
+                String lower = status.toLowerCase(java.util.Locale.ROOT);
+                boolean okStatus = switch (lower) {
+                    case "ok", "success", "succeed", "succeeded" -> true;
+                    case "moved" -> "move".equals(operation);
+                    case "copied" -> "copy".equals(operation);
+                    case "deleted" -> "delete".equals(operation);
+                    default -> false;
+                };
+                if (!okStatus) {
+                    throw new WpsApiException(200, "batchPartialFailure",
+                            "WPS " + operation + " reported per-item status " + status + ": " + Json.stringify(item));
+                }
             }
             if (item.containsKey("code") && Json.longValue(item, "code") != 0) {
                 throw new WpsApiException(200, "batchPartialFailure",
@@ -868,18 +878,45 @@ public final class Wps365Client {
 
     /**
      * Download the bytes of a current file. The signed storage request sends no
-     * WPS Cookie, only User-Agent/Referer. Retries transient storage errors.
+     * WPS Cookie, only User-Agent/Referer. Retries transient storage errors by
+     * requesting a fresh signed download URL on each attempt.
      */
     public byte[] downloadFile(long groupId, long fileId) {
-        return downloadFromUrl(getDownloadUrl(groupId, fileId));
+        return downloadWithRetries(() -> getDownloadUrl(groupId, fileId));
     }
 
     /** Download a signed storage URL without the WPS Cookie header. */
     public byte[] downloadFromUrl(String url) {
         if (url == null || url.isBlank()) throw new IllegalArgumentException("url is required");
+        return downloadWithRetries(() -> url);
+    }
+
+    private static long parseSingleContentLength(java.net.http.HttpHeaders headers) {
+        List<String> values = headers.allValues("Content-Length");
+        if (values.isEmpty()) return -1L;
+        if (values.size() > 1) {
+            throw new WpsIntegrityException("WPS download returned duplicate Content-Length headers");
+        }
+        String raw = values.get(0);
+        try {
+            long parsed = Long.parseLong(raw.trim());
+            if (parsed < 0) {
+                throw new WpsIntegrityException("WPS download returned negative Content-Length: " + raw);
+            }
+            return parsed;
+        } catch (NumberFormatException e) {
+            throw new WpsIntegrityException("WPS download returned invalid Content-Length: " + raw);
+        }
+    }
+
+    private byte[] downloadWithRetries(java.util.function.Supplier<String> urlSupplier) {
         Wps365Exception last = null;
         for (int attempt = 0; attempt < 3; attempt++) {
             try {
+                String url = urlSupplier.get();
+                if (url == null || url.isBlank()) {
+                    throw new WpsApiException(200, "invalidResponse", "WPS returned an empty download URL");
+                }
                 HttpRequest request = HttpRequest.newBuilder(URI.create(url))
                         .timeout(config.downloadTimeout())
                         .header("User-Agent", config.userAgent())
@@ -891,7 +928,7 @@ public final class Wps365Client {
                     last = new WpsApiException(response.statusCode(), "downloadFailed",
                             "WPS object storage returned HTTP " + response.statusCode());
                 } else {
-                    long expected = response.headers().firstValueAsLong("Content-Length").orElse(-1L);
+                    long expected = parseSingleContentLength(response.headers());
                     if (expected >= 0 && expected != response.body().length) {
                         last = new WpsIntegrityException("WPS download was truncated: expected " + expected
                                 + " bytes, got " + response.body().length);
@@ -899,8 +936,14 @@ public final class Wps365Client {
                         return response.body();
                     }
                 }
-            } catch (WpsApiException e) {
+            } catch (WpsApiException | WpsIntegrityException e) {
                 last = e;
+            } catch (IllegalArgumentException e) {
+                if (e instanceof NumberFormatException || e.getCause() instanceof NumberFormatException) {
+                    last = new WpsIntegrityException("WPS download returned invalid Content-Length: " + e.getMessage());
+                } else {
+                    throw e;
+                }
             }
             if (attempt < 2) sleepQuietly(250L * (attempt + 1));
         }
@@ -1031,14 +1074,7 @@ public final class Wps365Client {
         if (entry == null) {
             throw new WpsApiException(404, "historyNotFound", "WPS historical revision " + historyId + " was not found");
         }
-        Map<String, String> query = new LinkedHashMap<>();
-        query.put("groupid", Long.toString(groupId));
-        Map<String, Object> v = requestJson("GET",
-                config.driveBase() + "/api/v3/files/" + fileId + "/histories/" + historyId + "/download", query, null);
-        Map<String, Object> info = Json.map(v.get("fileinfo"));
-        String url = info == null ? "" : Json.string(info, "url");
-        if (url.isEmpty()) throw new WpsApiException(200, "invalidResponse", "WPS history download response has no URL");
-        byte[] data = downloadFromUrl(url);
+        byte[] data = downloadWithRetries(() -> resolveHistoryDownloadUrl(groupId, fileId, historyId));
         if (entry.size() >= 0 && data.length != entry.size()) {
             throw new WpsIntegrityException("WPS history size mismatch: expected " + entry.size() + ", got " + data.length);
         }
@@ -1049,6 +1085,17 @@ public final class Wps365Client {
             }
         }
         return data;
+    }
+
+    private String resolveHistoryDownloadUrl(long groupId, long fileId, long historyId) {
+        Map<String, String> query = new LinkedHashMap<>();
+        query.put("groupid", Long.toString(groupId));
+        Map<String, Object> v = requestJson("GET",
+                config.driveBase() + "/api/v3/files/" + fileId + "/histories/" + historyId + "/download", query, null);
+        Map<String, Object> info = Json.map(v.get("fileinfo"));
+        String url = info == null ? "" : Json.string(info, "url");
+        if (url.isEmpty()) throw new WpsApiException(200, "invalidResponse", "WPS history download response has no URL");
+        return url;
     }
 
     /** Download a historical revision to a new local file (does not overwrite). */

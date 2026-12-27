@@ -136,6 +136,7 @@ public final class AllTests {
         test("direct: held block sequence and byte integrity (local)", () -> HeldBlockSourceTest.main(new String[0]));
         test("direct: bounded control response (loopback)", () -> WpsControlResponseTest.main(new String[0]));
         test("direct: interrupted download retry (loopback)", () -> WpsDownloadCancellationTest.main(new String[0]));
+        test("direct: fresh URL retry and Content-Length framing integrity (loopback)", () -> WpsDownloadReliabilityTest.main(new String[0]));
         test("direct: current target metadata and atomic download publication (local)", () -> WpsMetadataAtomicTest.main(new String[0]));
         test("direct: mkdir, rename, move, copy, delete", AllTests::directMutations);
         test("direct: raw PUT, multipart update, rapid hit and native block upload", AllTests::uploadModesAndRapidBlock);

@@ -2900,25 +2900,40 @@ impl WpsClient {
             "saved-seed exact download size or policy unavailable");
         self.download_stored(group_id,file_id,work,progress,Some(expected_size),None)
     }
+    fn parse_single_content_length(headers: &reqwest::header::HeaderMap, context: &str) -> Result<Option<u64>> {
+        let mut values = headers.get_all(CONTENT_LENGTH).iter();
+        let Some(first) = values.next() else {
+            return Ok(None);
+        };
+        let len = first
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .with_context(|| format!("{context} has invalid Content-Length"))?;
+        ensure!(values.next().is_none(), "{context} has duplicate Content-Length headers");
+        Ok(Some(len))
+    }
+
     /// Download the raw stored object (ciphertext when transforms are on).
     fn download_stored(&self, group_id: i64, file_id: i64, work: &Path, progress:Option<&TransferProgress>,seed_expected:Option<u64>,listing_progress_size:Option<u64>) -> Result<Download> {
         require_group_file(group_id,file_id)?;
         self.ensure_fresh()?;
         ensure!(!self.seed_only_ephemeral||seed_expected.is_some_and(|n|n<=SEED_ONLY_MAX_TRANSFER_BYTES),"saved-seed download requires exact bounded size");
-        let url=if self.seed_only_provider_signed_storage{
-            self.get_download_url(group_id,file_id).map_err(|e|seed_only_dynamic_api_error(e,SeedOnlyStorageFault::DownloadUrlUnverified))?
-        }else{self.get_download_url(group_id,file_id)?};
-        let dynamic_storage=if self.is_owned_loopback_fixture(){
-            Some(self.ordinary_storage_client(&url)?)
-        }else if self.seed_only_provider_signed_storage{
-            Some(seed_only_provider_storage_client(&url)?)
-        }else{
-            if self.seed_only_ephemeral{seed_only_qualify_storage(&url,"download",&self.seed_only_storage_hosts)?;}
-            None
-        };
-        let storage=dynamic_storage.as_ref().unwrap_or(&self.http);
+        let max_attempts = if self.seed_only_provider_signed_storage||self.is_owned_loopback_fixture(){1}else{3};
         let mut last_error = None;
-        for attempt in 0..if self.seed_only_provider_signed_storage||self.is_owned_loopback_fixture(){1}else{3} {
+        for attempt in 0..max_attempts {
+            let url=if self.seed_only_provider_signed_storage{
+                self.get_download_url(group_id,file_id).map_err(|e|seed_only_dynamic_api_error(e,SeedOnlyStorageFault::DownloadUrlUnverified))?
+            }else{self.get_download_url(group_id,file_id)?};
+            let dynamic_storage=if self.is_owned_loopback_fixture(){
+                Some(self.ordinary_storage_client(&url)?)
+            }else if self.seed_only_provider_signed_storage{
+                Some(seed_only_provider_storage_client(&url)?)
+            }else{
+                if self.seed_only_ephemeral{seed_only_qualify_storage(&url,"download",&self.seed_only_storage_hosts)?;}
+                None
+            };
+            let storage=dynamic_storage.as_ref().unwrap_or(&self.http);
             let request=storage.get(&url).header(USER_AGENT,&self.user_agent).timeout(Duration::from_secs(300));
             let request=if self.seed_only_provider_signed_storage{request}else{request.header(REFERER,"https://drive.wps.cn/")};
             let response=match request.send(){
@@ -2926,7 +2941,7 @@ impl WpsClient {
                 Err(e) => {
                     if self.seed_only_provider_signed_storage{return Err(seed_only_dynamic_transport_error(e))}
                     last_error = Some(anyhow!(e));
-                    if attempt < 2 {
+                    if attempt + 1 < max_attempts {
                         std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
                         continue;
                     }
@@ -2936,13 +2951,25 @@ impl WpsClient {
             if response.status() != reqwest::StatusCode::OK {
                 if self.seed_only_provider_signed_storage{return Err(SeedOnlyStorageFault::HttpRejected.into())}
                 last_error = Some(anyhow!("WPS download HTTP {} (expected a complete 200 response)", response.status()));
-                if attempt < 2 {
+                if attempt + 1 < max_attempts {
                     std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
                     continue;
                 }
                 break;
             }
-            let expected_len = response.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+            let expected_len = match Self::parse_single_content_length(response.headers(), "WPS download") {
+                Ok(len) => len,
+                Err(err) => {
+                    if self.seed_only_provider_signed_storage{return Err(SeedOnlyStorageFault::BytesUnverified.into())}
+                    if self.seed_only_ephemeral{return Err(anyhow!("saved-seed download advertised length mismatch"))}
+                    last_error = Some(err);
+                    if attempt + 1 < max_attempts {
+                        std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
+                        continue;
+                    }
+                    break;
+                }
+            };
             if let Some(expected)=seed_expected{
                 if self.seed_only_provider_signed_storage{
                     seed_only_dynamic_check(!response.headers().contains_key(CONTENT_LENGTH)||expected_len==Some(expected),SeedOnlyStorageFault::BytesUnverified)?;
@@ -2950,8 +2977,7 @@ impl WpsClient {
             }
             // Only if framing omits Content-Length may the ordinary host
             // supply its listing size for presentation. A present malformed
-            // header is not absence. The actual read/validation logic below
-            // continues using expected_len and seed_expected, unchanged.
+            // header is already rejected above.
             let display_total=expected_len.or_else(||if response.headers().contains_key(CONTENT_LENGTH){None}else{listing_progress_size});
             let mut tmp = tempfile::NamedTempFile::new_in(work)?;
             let mut response = response;
@@ -3112,7 +3138,7 @@ impl WpsClient {
             if let Some(expected) = expected_size {
                 ensure!(total == expected, "WPS Content-Range total {total} differs from expected file size {expected}");
             }
-            if let Some(length) = response.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
+            if let Some(length) = Self::parse_single_content_length(response.headers(), "WPS 206 range response")? {
                 ensure!(length == len as u64, "WPS range Content-Length mismatch: expected {len}, got {length}");
             }
             let mut body = vec![0u8; len];
@@ -3122,7 +3148,7 @@ impl WpsClient {
         if status == reqwest::StatusCode::OK {
             // Storage ignored Range and sent the complete object. Skip to the
             // requested offset without buffering the prefix.
-            if let Some(length) = response.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
+            if let Some(length) = Self::parse_single_content_length(response.headers(), "WPS 200 range fallback response")? {
                 ensure!(length >= end, "WPS storage ignored Range but returned only {length} bytes for range {offset}..{end}");
                 if let Some(expected) = expected_size {
                     ensure!(length == expected, "WPS storage returned {length} bytes for a 200 fallback, expected complete file size {expected}");
@@ -3230,14 +3256,18 @@ impl WpsClient {
         let histories = self.list_histories(group_id, file_id, 0, 50)?;
         let entry = histories.iter().find(|h| h.id == history_id).context("WPS historical revision was not found in the first 50 history entries")?.clone();
         let info = self.history_download_info(group_id, file_id, history_id)?;
-        let url = info.get("url").and_then(Value::as_str).unwrap();
+        let url = info.get("url").and_then(Value::as_str).context("WPS history download response has no URL")?;
         self.enforce_owned_fixture_url(url)?;
         let response = self.http.get(url).header(USER_AGENT, &self.user_agent).timeout(Duration::from_secs(300)).send().context("download WPS historical revision")?;
         ensure!(response.status().as_u16() == 200, "WPS historical revision download returned HTTP {}", response.status());
+        let expected_cl = Self::parse_single_content_length(response.headers(), "WPS historical revision download")?;
         let bytes = response.bytes().context("read WPS historical revision body")?;
+        if let Some(cl) = expected_cl {
+            ensure!(bytes.len() as u64 == cl, "WPS historical revision Content-Length mismatch: expected {cl}, got {}", bytes.len());
+        }
         ensure!(bytes.len() as i64 == entry.fsize, "WPS historical revision size mismatch: expected {}, got {}", entry.fsize, bytes.len());
         let actual = hex(&sha1::Sha1::digest(&bytes));
-        ensure!(actual == entry.fsha, "WPS historical revision SHA-1 mismatch: expected {}, got {actual}", entry.fsha);
+        ensure!(!entry.fsha.is_empty() && actual.eq_ignore_ascii_case(&entry.fsha), "WPS historical revision SHA-1 mismatch: expected {}, got {actual}", entry.fsha);
         if let Some(parent) = output.parent() { fs::create_dir_all(parent)?; }
         if let Some(transform) = &self.transform {
             // History entries store the same transformed object bytes as the
@@ -3284,7 +3314,8 @@ impl WpsClient {
         self.enforce_owned_fixture_url(url)?;
         let response=self.http.get(url).header(USER_AGENT,&self.user_agent).timeout(Duration::from_secs(300)).send().context("download WPS historical revision")?;
         ensure!(response.status().as_u16()==200,"WPS historical revision download returned HTTP {}",response.status());
-        ensure!(response.content_length().is_none_or(|n|n==length),"WPS historical revision response length mismatch");
+        let declared_cl=Self::parse_single_content_length(response.headers(),"WPS historical revision download")?;
+        ensure!(declared_cl.is_none_or(|n|n==length),"WPS historical revision response length mismatch");
         validate_parent(parent,length)?;
         let mut staged=tempfile::NamedTempFile::new_in(parent).context("create bounded historical-copy stage")?;
         copy_history_stored(response,staged.as_file_mut(),length,&entry.fsha,budget)?;
@@ -3320,7 +3351,8 @@ impl WpsClient {
         self.enforce_owned_fixture_url(url)?;
         let response=self.http.get(url).header(USER_AGENT,&self.user_agent).timeout(Duration::from_secs(300)).send().context("download WPS historical revision")?;
         ensure!(response.status().as_u16()==200,"WPS historical revision download returned HTTP {}",response.status());
-        ensure!(response.content_length().is_none_or(|n|n==length),"WPS historical revision response length mismatch");
+        let declared_cl=Self::parse_single_content_length(response.headers(),"WPS historical revision download")?;
+        ensure!(declared_cl.is_none_or(|n|n==length),"WPS historical revision response length mismatch");
         publish_history_copy_from_declared_stream_v2(response,entry.fsize,&entry.fsha,self.transform.as_ref(),output,budget,stage)?;
         Ok(entry)
     }
@@ -3345,8 +3377,8 @@ impl WpsClient {
         require_group_file(source_group,file_id)?;
         require_group_parent(target_group,target_parent)?;
         let body = json!({"fileids": [file_id], "target_groupid": target_group, "target_parentid": target_parent});
-        self.request_json(Method::POST, &self.drive(&format!("/api/v3/groups/{source_group}/files/batch/move")), &[], Some(&body))?;
-        Ok(())
+        let value = self.request_json(Method::POST, &self.drive(&format!("/api/v3/groups/{source_group}/files/batch/move")), &[], Some(&body))?;
+        Self::validate_batch_ack(&value, "move", file_id)
     }
 
     /// Host-only namespace submission. The host must durably arm before calling.
@@ -3496,15 +3528,19 @@ impl WpsClient {
     }
 
     fn validate_delete_ack(value:&Value,file_id:i64)->Result<()>{
+        Self::validate_batch_ack(value, "delete", file_id)
+    }
+
+    fn validate_batch_ack(value:&Value,action:&str,file_id:i64)->Result<()>{
         // Batch endpoints may report `result:"ok"` while listing per-item
-        // failures. Never treat those as a successful deletion.
+        // failures. Never treat those as a successful mutation.
         for key in ["failed", "failures", "failed_files", "failed_list"] {
             if let Some(items) = value.get(key).and_then(Value::as_array) {
-                ensure!(items.is_empty(), "WPS delete reported failed item(s) for file {file_id}: {}", items.iter().map(Value::to_string).collect::<Vec<_>>().join(", "));
+                ensure!(items.is_empty(), "WPS {action} reported failed item(s) for file {file_id}: {}", items.iter().map(Value::to_string).collect::<Vec<_>>().join(", "));
             }
         }
         if let Some(count) = value.get("failed_count").and_then(json_i64) {
-            ensure!(count <= 0, "WPS delete reported {count} failed item(s) for file {file_id}");
+            ensure!(count <= 0, "WPS {action} reported {count} failed item(s) for file {file_id}");
         }
         let entries: Vec<&Value> = match value.get("fileinfo") {
             Some(Value::Array(items)) => items.iter().collect(),
@@ -3513,17 +3549,23 @@ impl WpsClient {
         };
         for item in entries {
             if item.get("success").and_then(Value::as_bool) == Some(false) {
-                bail!("WPS delete reported per-item failure for file {file_id}: {item}");
+                bail!("WPS {action} reported per-item failure for file {file_id}: {item}");
             }
             let status = item.get("result").and_then(Value::as_str).or_else(|| item.get("status").and_then(Value::as_str)).or_else(|| item.get("state").and_then(Value::as_str));
             if let Some(status) = status {
+                let ok_status = match status.to_ascii_lowercase().as_str() {
+                    "ok" | "success" | "succeed" | "succeeded" => true,
+                    "deleted" => action == "delete",
+                    "moved" => action == "move",
+                    _ => false,
+                };
                 ensure!(
-                    matches!(status.to_ascii_lowercase().as_str(), "ok" | "success" | "succeed" | "succeeded" | "deleted"),
-                    "WPS delete reported per-item status {status} for file {file_id}: {item}"
+                    ok_status,
+                    "WPS {action} reported per-item status {status} for file {file_id}: {item}"
                 );
             }
             if let Some(code) = item.get("code").and_then(json_i64) {
-                ensure!(code == 0, "WPS delete reported per-item code {code} for file {file_id}: {item}");
+                ensure!(code == 0, "WPS {action} reported per-item code {code} for file {file_id}: {item}");
             }
         }
         Ok(())
