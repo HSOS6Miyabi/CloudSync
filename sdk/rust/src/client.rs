@@ -3270,6 +3270,16 @@ impl WpsClient {
     }
 
     fn history_download_response(&self,group_id:i64,file_id:i64,history_id:i64)->Result<reqwest::blocking::Response> {
+        self.history_transfer(group_id,file_id,history_id,|response,_| Ok(Some(response)))
+    }
+
+    // A buffered caller may discard an incomplete body and ask for a new
+    // ticket. Status and body retries share one budget. Streaming callers
+    // take the response immediately and never replay writes.
+    fn history_transfer<T>(
+        &self, group_id:i64, file_id:i64, history_id:i64,
+        receive: impl Fn(reqwest::blocking::Response, bool) -> Result<Option<T>>,
+    ) -> Result<T> {
         let attempts=Self::history_response_attempts(self.seed_only_ephemeral||self.seed_only_provider_signed_storage,self.is_owned_loopback_fixture());
         for attempt in 0..attempts {
             // Keep the exact original group/file/history path. Resolve via the
@@ -3280,13 +3290,17 @@ impl WpsClient {
             let response=self.http.get(url).header(USER_AGENT,&self.user_agent)
                 .timeout(Duration::from_secs(300)).send().context("download WPS historical revision")?;
             let status=response.status();
-            if status==reqwest::StatusCode::OK {return Ok(response);}
-            if attempt+1<attempts && Self::history_refreshable_status(status) {
+            let can_retry = attempt + 1 < attempts;
+            if status == reqwest::StatusCode::OK {
+                if let Some(value) = receive(response, can_retry)? {
+                    return Ok(value);
+                }
+            } else {
+                ensure!(can_retry && Self::history_refreshable_status(status),
+                    "WPS historical revision download returned HTTP {}", status);
                 drop(response);
-                std::thread::sleep(Duration::from_millis(400*(attempt as u64+1)));
-                continue;
             }
-            bail!("WPS historical revision download returned HTTP {}",status);
+            std::thread::sleep(Duration::from_millis(400*(attempt as u64+1)));
         }
         unreachable!("historical response attempts are nonzero")
     }
@@ -3301,12 +3315,23 @@ impl WpsClient {
         }
         let histories = self.list_histories(group_id, file_id, 0, 50)?;
         let entry = histories.iter().find(|h| h.id == history_id).context("WPS historical revision was not found in the first 50 history entries")?.clone();
-        let response=self.history_download_response(group_id,file_id,history_id)?;
-        let expected_cl = Self::parse_single_content_length(response.headers(), "WPS historical revision download")?;
-        let bytes = response.bytes().context("read WPS historical revision body")?;
-        if let Some(cl) = expected_cl {
-            ensure!(bytes.len() as u64 == cl, "WPS historical revision Content-Length mismatch: expected {cl}, got {}", bytes.len());
-        }
+        let bytes = self.history_transfer(group_id, file_id, history_id, |response, can_retry| {
+            let declared = Self::parse_single_content_length(response.headers(), "WPS historical revision download")?;
+            let expected = u64::try_from(entry.fsize).context("invalid WPS historical revision size")?;
+            if let Some(cl) = declared {
+                ensure!(cl == expected, "WPS historical revision size mismatch: expected {expected}, got {cl}");
+            }
+            let mut bytes = Vec::new();
+            let read = response.take(expected + 1).read_to_end(&mut bytes);
+            if can_retry && (bytes.len() as u64) < expected {
+                return Ok(None);
+            }
+            read.context("read WPS historical revision body")?;
+            if let Some(cl) = declared {
+                ensure!(bytes.len() as u64 == cl, "WPS historical revision Content-Length mismatch: expected {cl}, got {}", bytes.len());
+            }
+            Ok(Some(bytes))
+        })?;
         ensure!(bytes.len() as i64 == entry.fsize, "WPS historical revision size mismatch: expected {}, got {}", entry.fsize, bytes.len());
         let actual = hex(&sha1::Sha1::digest(&bytes));
         ensure!(!entry.fsha.is_empty() && actual.eq_ignore_ascii_case(&entry.fsha), "WPS historical revision SHA-1 mismatch: expected {}, got {actual}", entry.fsha);

@@ -446,3 +446,40 @@ fn streaming_transform_synthetic_benchmark_8mib_24mib() {
         }
     }
 }
+
+#[test]
+fn history_refreshes_after_expiry_and_short_read_with_a_three_ticket_limit() {
+    for succeeds in [true, false] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let issued = count.clone();
+        let srv = TestServer::spawn(move |req, base| {
+            if req.contains("/histories/77/download") {
+                let n = issued.fetch_add(1, Ordering::SeqCst);
+                http_json(&format!(
+                    r#"{{"result":"ok","fileinfo":{{"url":"{base}/storage/rev-{n}"}}}}"#
+                ))
+            } else if req.contains("/histories") {
+                http_json(r#"{"result":"ok","histories":[{"id":77,"fileid":200,"groupid":100,"fname":"doc.txt","fsize":5,"fver":2,"fsha":"aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d","ctime":1,"mtime":1}]}"#)
+            } else if req.contains("/storage/rev-1") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhe".to_vec()
+            } else if !succeeds && req.contains("/storage/rev-2") {
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhe".to_vec()
+            } else if req.contains("/storage/rev-2") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec()
+            } else {
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+        });
+        let work = tempfile::tempdir().unwrap();
+        let out = work.path().join("restored.txt");
+        let result = make_client(&srv.base).download_history_to(100, 200, 77, &out);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        if succeeds {
+            assert_eq!(result.unwrap().id, 77);
+            assert_eq!(std::fs::read(&out).unwrap(), b"hello");
+        } else {
+            assert!(result.unwrap_err().to_string().contains("size mismatch"));
+            assert!(!out.exists());
+        }
+    }
+}
