@@ -195,6 +195,10 @@ fn copy_direct_shard_rows(source:&Connection,dest:&rusqlite::Transaction<'_>,sha
 }
 // A retained baseline entry is not proof of current remote existence. Count only
 // still-unobserved, currently selected protected entries; no new file scan/stat.
+// Exact bounded directory baseline and its protection bit in one SQL cursor.
+// Remote namespace observation still rechecks the current protection.
+const DIRECT_PROTECTED_PATH_QUERY:&str="SELECT EXISTS(SELECT 1 FROM direct_protected_missing WHERE path=?1)";
+const DIRECT_DIRECTORY_PLAN_QUERY:&str="SELECT f.path,f.entry,EXISTS(SELECT 1 FROM direct_protected_missing p WHERE p.path=f.path) FROM direct_files f WHERE f.path>=?1 AND f.path<?2 ORDER BY f.path";
 fn selected_protected_missing_count(db:&Connection)->Option<u64>{
     db.query_row("SELECT COUNT(*) FROM direct_protected_missing p WHERE NOT cloudsync_excluded(p.path) AND EXISTS(SELECT 1 FROM direct_files f WHERE f.path=p.path) AND NOT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=p.path)",[],|r|r.get(0)).ok()
 }
@@ -432,7 +436,7 @@ impl Direct{
     }
 
     fn protected_missing(&self,path:&str)->Result<bool>{
-        Ok(self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM direct_protected_missing WHERE path=?1)",[path],|r|r.get(0))?)
+        Ok(self.db.db.prepare_cached(DIRECT_PROTECTED_PATH_QUERY)?.query_row([path],|r|r.get(0))?)
     }
     /// Plan only known, selected objects; reject a protected or unknown
     /// descendant before mutating a directory. The actual deletion then
@@ -442,11 +446,11 @@ impl Direct{
         let lo=format!("{p}/");let hi=format!("{p}0");
         let mut known=BTreeMap::from([(p.to_owned(),old.clone())]);
         {
-            let mut q=self.db.db.prepare_cached("SELECT path,entry FROM direct_files WHERE path>=?1 AND path<?2 ORDER BY path")?;
+            let mut q=self.db.db.prepare_cached(DIRECT_DIRECTORY_PLAN_QUERY)?;
             let mut rows=q.query(params![lo,hi])?;
             while let Some(row)=rows.next()?{
                 let child:String=row.get(0)?;
-                if rules.excludes(&child)||self.protected_missing(&child)?{return Ok(false)}
+                if rules.excludes(&child)||row.get::<_,bool>(2)?{return Ok(false)}
                 ensure!(known.len()<100_000,"remote directory deletion plan exceeds safe limit: {p}");
                 let entry:Entry=serde_json::from_str(&row.get::<_,String>(1)?)?;
                 ensure!(model::valid_path(&child)&&matches!(entry.kind.as_str(),"file"|"dir"),"invalid direct directory baseline");
@@ -960,6 +964,78 @@ impl Direct{
 }
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn direct_directory_protection_projection_matches_live_point_queries_and_rollback()->anyhow::Result<()>{
+        use super::{DIRECT_DIRECTORY_PLAN_QUERY,DIRECT_PROTECTED_PATH_QUERY};
+        let mut db=rusqlite::Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE direct_files(path TEXT PRIMARY KEY,shard INTEGER NOT NULL,entry TEXT NOT NULL,stamp TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE direct_protected_missing(path TEXT PRIMARY KEY) WITHOUT ROWID;")?;
+        {
+            let tx=db.transaction()?;
+            let mut baseline=tx.prepare("INSERT INTO direct_files VALUES(?1,0,?2,'stamp')")?;
+            let mut protection=tx.prepare("INSERT INTO direct_protected_missing VALUES(?1)")?;
+            for n in 0..8192{
+                let path=format!("dir/{n:05}");
+                baseline.execute(rusqlite::params![path,format!("entry-{n}")])?;
+                if n%503==0{protection.execute([&path])?;}
+            }
+            for path in ["dir","dir0","dir/世界","dir/A","dir/a","dir/子/項","dir//nested","Dir/A","other","dir/unused"]{
+                baseline.execute(rusqlite::params![path,format!("entry-{path}")])?;
+            }
+            for path in ["dir/A","dir/世界","dir/子/項","dir0","Dir/A","dir/missing-only"]{
+                protection.execute([path])?;
+            }
+            drop(protection);drop(baseline);tx.commit()?;
+        }
+        let old=|db:&rusqlite::Connection,lo:&str,hi:&str|->anyhow::Result<Vec<(String,String,bool)>>{
+            let mut q=db.prepare("SELECT path,entry FROM direct_files WHERE path>=?1 AND path<?2 ORDER BY path")?;
+            let mut rows=q.query([lo,hi])?;let mut result=Vec::new();
+            while let Some(row)=rows.next()?{
+                let path:String=row.get(0)?;
+                let bit=db.query_row(DIRECT_PROTECTED_PATH_QUERY,[&path],|r|r.get(0))?;
+                result.push((path,row.get(1)?,bit));
+            }
+            Ok(result)
+        };
+        let projected=|db:&rusqlite::Connection,lo:&str,hi:&str|->anyhow::Result<Vec<(String,String,bool)>>{
+            let mut q=db.prepare_cached(DIRECT_DIRECTORY_PLAN_QUERY)?;
+            let result=q.query_map([lo,hi],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(result)
+        };
+        let point=|db:&rusqlite::Connection,p:&str|->anyhow::Result<bool>{
+            Ok(db.prepare_cached(DIRECT_PROTECTED_PATH_QUERY)?.query_row([p],|r|r.get(0))?)
+        };
+        let before=projected(&db,"dir/","dir0")?;
+        assert_eq!(before,old(&db,"dir/","dir0")?);
+        assert_eq!(before.len(),8198);
+        assert!(!before.iter().any(|(p,_,_)|p=="dir/missing-only"||p=="dir0"||p=="Dir/A"));
+        assert!(point(&db,"dir/A")?&&!point(&db,"dir/a")?);
+        assert_eq!(projected(&db,"dir/子/","dir/子0")?,old(&db,"dir/子/","dir/子0")?);
+        assert!(projected(&db,"absent/","absent0")?.is_empty());
+        {
+            let tx=db.transaction()?;
+            tx.execute("DELETE FROM direct_protected_missing WHERE path='dir/A'",[])?;
+            tx.execute("INSERT INTO direct_protected_missing VALUES('dir/a')",[])?;
+            assert!(!point(&tx,"dir/A")?&&point(&tx,"dir/a")?);
+            assert_eq!(projected(&tx,"dir/","dir0")?,old(&tx,"dir/","dir0")?);
+            tx.rollback()?;
+        }
+        assert_eq!(projected(&db,"dir/","dir0")?,before);
+        assert!(point(&db,"dir/A")?&&!point(&db,"dir/a")?);
+        {
+            let tx=db.transaction()?;
+            tx.execute("DELETE FROM direct_protected_missing WHERE path='dir/A'",[])?;
+            tx.execute("INSERT INTO direct_protected_missing VALUES('dir/a')",[])?;
+            tx.commit()?;
+        }
+        assert!(!point(&db,"dir/A")?&&point(&db,"dir/a")?);
+        let after=projected(&db,"dir/","dir0")?;
+        assert_eq!(after,old(&db,"dir/","dir0")?);
+        let changed=before.iter().zip(&after).filter(|(a,b)|a!=b).count();
+        assert_eq!(changed,2);
+        assert_eq!(db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0))?,"ok");
+        Ok(())
+    }
     include!("direct_s3_publication_readback_fixture.rs");
     use super::*;
     #[test]
