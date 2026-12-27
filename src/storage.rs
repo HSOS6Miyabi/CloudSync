@@ -429,13 +429,18 @@ fn verify_history_size_accounting(db:&Connection)->Result<()>{
     // The cursor starts at (0,""). A negative or noninteger creation
     // value can be charged by SUM but skipped or rejected after a partial
     // prune. Qualify it with the same whole-table pass; zero is valid.
-    let mut q=db.prepare("SELECT entry,size,created FROM main.history")?;
+    let mut q=db.prepare("SELECT entry,size,created,id,path FROM main.history")?;
     let mut rows=q.query([])?;
     while let Some(row)=rows.next()?{
         let raw:String=row.get(0).context("history size accounting unavailable; retain all history")?;
         let size:i64=row.get(1).context("history size accounting unavailable; retain all history")?;
         let created:i64=row.get(2).context("history creation order unavailable; retain all history")?;
         ensure!(created>=0,"history creation order differs; retain all history");
+        // NULL or empty IDs can be charged but fall outside the pruning
+        // cursor. Check every archive key before probing even missing files.
+        let id:String=row.get(3).context("history identifier unavailable; retain all history")?;
+        let path:String=row.get(4).context("history path unavailable; retain all history")?;
+        ensure!(valid_id(&id)&&valid_path(&path),"invalid history identity; retain all history");
         let entry:Entry=serde_json::from_str(&raw).context("history size accounting unavailable; retain all history")?;
         ensure!(size>=0&&entry.size==size as u64,"history size accounting differs; retain all history");
     }
@@ -461,14 +466,14 @@ fn history_size_accounting_refuses_malformed_and_mismatched_legacy_rows()->Resul
         (alternative(r#"3,"size":3"#),Value::Integer(3)),
         (valid.clone(),Value::Text("unknown".into())),
     ]{
-        db.execute("INSERT INTO history VALUES('owned','item.bin',?1,1,?2)",params![raw,&size])?;
+        db.execute("INSERT INTO history VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','item.bin',?1,1,?2)",params![raw,&size])?;
         ensure!(verify_history_size_accounting(&db).is_err(),"unqualified history accounting accepted");
-        let actual:(String,Value)=db.query_row("SELECT entry,size FROM history WHERE id='owned'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let actual:(String,Value)=db.query_row("SELECT entry,size FROM history WHERE id='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         ensure!(actual==(raw,size),"accounting check edited legacy row");
-        db.execute("DELETE FROM history WHERE id='owned'",[])?;
+        db.execute("DELETE FROM history WHERE id='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",[])?;
     }
     verify_history_size_accounting(&db)?;
-    for (id,raw,size) in [("one",valid.clone(),3),("zero",alternative("0"),0),("max",alternative("9223372036854775807"),i64::MAX)]{
+    for (id,raw,size) in [("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",valid.clone(),3),("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",alternative("0"),0),("cccccccccccccccccccccccccccccccc",alternative("9223372036854775807"),i64::MAX)]{
         db.execute("INSERT INTO history VALUES(?1,'item.bin',?2,1,?3)",params![id,raw,size])?;
     }
     verify_history_size_accounting(&db)?;
@@ -579,6 +584,18 @@ fn history_prune_invalid_creation_order_retains_all_owned_archives()->Result<()>
     // Restore only the disposable test metadata. The legitimate zero time
     // must be included in ordered pruning followed by the older valid row.
     db.db.execute("UPDATE history SET created=0 WHERE id=?1",[ids[0]])?;
+    // The first row still costs four bytes. An empty key at time zero
+    // would skip it and push both healthy archives out of the quota.
+    for (id,path) in [("","item-0.bin"),("invalid","item-0.bin"),(ids[0],"../invalid")]{
+        db.db.execute("UPDATE history SET id=?1,path=?2 WHERE created=0",params![id,path])?;
+        let malformed=rows()?;
+        ensure!(prune_history(&w,&db,&policy).is_err(),"invalid history identity accepted");
+        ensure!(rows()?==malformed&&usage(&w,&db)?.history_bytes==11,"identity failure changed history accounting");
+        for i in 0..3{
+            ensure!(fs::read(&paths[i])?==payloads[i]&&file_key(&paths[i],&fs::symlink_metadata(&paths[i])?)==identities[i],"identity failure changed archive");
+        }
+    }
+    db.db.execute("UPDATE history SET path='item-0.bin' WHERE created=0",[])?;
     ensure!(prune_history(&w,&db,&policy)?==2,"valid history ordering did not prune exact oldest two");
     for p in &paths[..2]{ensure!(fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"old fixture archive not removed");}
     ensure!(rows()?==vec![before[2].clone()]&&fs::read(&paths[2])?==payloads[2]&&file_key(&paths[2],&fs::symlink_metadata(&paths[2])?)==identities[2]&&usage(&w,&db)?.history_bytes==4&&fs::read(&neighbor)?==b"owned neighbor","valid order changed retained archive or neighbor");
