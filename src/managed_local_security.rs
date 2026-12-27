@@ -249,6 +249,34 @@
    use windows_sys::Win32::{Foundation::GENERIC_WRITE,Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_WRITE_THROUGH}};
    create_current_user_private_child(p,GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
   }
+  // Exact private Direct preflight snapshot children, never an original DB.
+  // Preserve the old exclusive read/write/DELETE no-follow CREATE_NEW rights.
+  pub(crate) fn create_direct_index_snapshot_child(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE};
+   let invalid=||std::io::Error::other("Direct snapshot child qualification failed");
+   let parent=p.parent().ok_or_else(invalid)?;
+   let stage=parent.parent().ok_or_else(invalid)?;
+   let role=parent.file_name().and_then(|s|s.to_str());
+   let leaf=p.file_name().and_then(|s|s.to_str());
+   let stage_name=stage.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("cloudsync-direct-index-check-"));
+   if !p.is_absolute()||!matches!((role,leaf),(Some("base"),Some("direct.db"))|(Some("full"),Some("direct.db"|"direct.db-wal")))
+    ||!stage_name.is_some_and(|id|id.len()==32&&id.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')))
+    ||stage.parent()!=Some(std::env::temp_dir().canonicalize()?.as_path()){return Err(invalid());}
+   // The originating PrivateStage already verifies its recorded directory
+   // identities. Keep a separate exact stage lease while the common helper
+   // holds/rechecks the qualified child parent and the created file.
+   private_dir(stage).map_err(|_|invalid())?;
+   let stage_id=identity(stage,true).map_err(|_|invalid())?;
+   let stage_lease=crate::model::ordinary_directory_lease(stage).map_err(|_|invalid())?;
+   let verify=||->Result<()>{
+    ensure!(preview_directory_handle_id(&stage_lease)?==stage_id&&identity(stage,true)?==stage_id,"Direct snapshot stage changed");
+    private_dir(stage)
+   };
+   verify().map_err(|_|invalid())?;
+   let file=create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,FILE_FLAG_OPEN_REPARSE_POINT)?;
+   verify().map_err(|_|invalid())?;
+   Ok(file)
+  }
   pub(crate) fn create_wps_saved_archive_child(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE};
    // Preserve the existing saved-seed move-stage rights and exclusive share.
@@ -310,15 +338,11 @@
    ensure!(create_wps_upload_archive_child(&leaf).is_err()&&fs::symlink_metadata(&leaf).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"unqualified parent created archive");
    Ok(())
   }
-  #[cfg(test)]
-  #[test]
-  fn wps_new_private_child_owner_preserves_inherited_group_dacl_and_refuses_existing()->Result<()>{
-   use std::io::Write;
-   use windows_sys::Win32::Security::GROUP_SECURITY_INFORMATION;
-   use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
    // Observe only the non-owner descriptor of exact newly-created synthetic
    // siblings. Never emit the SIDs, descriptor, or paths.
-   fn group_dacl(p:&Path)->Result<Vec<u16>>{
+  #[cfg(test)] pub(crate) fn fixture_private_child_group_dacl(p:&Path)->Result<Vec<u16>>{
+    use windows_sys::Win32::Security::GROUP_SECURITY_INFORMATION;
+    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
     let f=handle(p)?;
     unsafe{
      let(mut group,mut acl,mut sd):(PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut());
@@ -333,10 +357,14 @@
      Ok(std::slice::from_raw_parts(text,len as usize).to_vec())
     }
    }
+  #[cfg(test)]
+  #[test]
+  fn wps_new_private_child_owner_preserves_inherited_group_dacl_and_refuses_existing()->Result<()>{
+   use std::io::Write;
    let t=tempfile::tempdir()?;let root=t.path().canonicalize()?;
    let parent=root.join("private");create_private(&parent)?;
    let ordinary_child=parent.join("ordinary");drop(fs::OpenOptions::new().write(true).create_new(true).open(&ordinary_child)?);
-   let expected=group_dacl(&ordinary_child)?;
+   let expected=fixture_private_child_group_dacl(&ordinary_child)?;
    for (name,create) in [
     ("history",create_wps_history_child as fn(&Path)->std::io::Result<File>),
     ("journal",create_wps_recovery_journal as fn(&Path)->std::io::Result<File>),
@@ -350,11 +378,11 @@
      ensure!(fs::OpenOptions::new().write(true).open(&p).is_err(),"saved archive lost exclusive write exclusion");
     }
     let id=locked_id(&file)?;file.write_all(b"synthetic owned child")?;file.sync_all()?;drop(file);
-    ensure!(group_dacl(&p)?==expected,"new child changed inherited group or DACL");
+    ensure!(fixture_private_child_group_dacl(&p)?==expected,"new child changed inherited group or DACL");
     private_file(&p)?;ensure!(identity(&p,false)?==id,"synthetic child identity changed");
     let refusal=create(&p).err().context("existing child accepted")?;
     ensure!(refusal.kind()==std::io::ErrorKind::AlreadyExists,"existing child refusal was not create-new collision");
-    ensure!(fs::read(&p)?==b"synthetic owned child"&&identity(&p,false)?==id&&group_dacl(&p)?==expected,"existing child altered");
+    ensure!(fs::read(&p)?==b"synthetic owned child"&&identity(&p,false)?==id&&fixture_private_child_group_dacl(&p)?==expected,"existing child altered");
     private_file(&p)?;
    }
    let unqualified=root.join("unqualified");fs::create_dir(&unqualified)?;

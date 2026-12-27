@@ -110,7 +110,7 @@ fn create_private_dir(path:&Path)->Result<String>{
 }
 fn private_file(path:&Path)->Result<File>{
     #[cfg(windows)] {
-        let f=crate::managed_local_security::open_move_locked(path,true)?;
+        let f=crate::managed_local_security::create_direct_index_snapshot_child(path)?;
         crate::managed_local_security::private_file_locked(&f)?;return Ok(f);
     }
     #[cfg(unix)] {
@@ -332,6 +332,62 @@ mod tests {
         let t=tempfile::Builder::new().prefix("cloudsync-direct-wal-fixture-").tempdir().unwrap();
         let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root).unwrap();fs::create_dir(&state).unwrap();
         (t,root.canonicalize().unwrap(),state)
+    }
+    #[test]
+    fn direct_private_snapshot_child_owner_group_dacl_noclobber_readback()->Result<()>{
+        use std::io::Write;
+        use crate::managed_local_security as security;
+        let (_t,_root,state)=fixture();
+        let original=state.join(DB);
+        let db=Connection::open(&original)?;
+        db.execute_batch("CREATE TABLE fixture(v TEXT); INSERT INTO fixture VALUES ('owned snapshot');")?;
+        drop(db);
+        let original_bytes=fs::read(&original)?;
+        let mut held=Held::open(&state,DB)?;
+        let mut stage=PrivateStage::new()?;
+        let base=stage.child("base")?;stage.verify_child(&base)?;
+        // The default-created sibling is used ONLY to compare inherited
+        // group/DACL. It need not have the correct current-user owner.
+        let reference=base.join(SHM);
+        drop(OpenOptions::new().write(true).create_new(true).open(&reference)?);
+        let expected=security::fixture_private_child_group_dacl(&reference)?;
+        held.copy_to(&base)?;
+        let base_db=base.join(DB);
+        let copied_id=security::identity(&base_db,false)?;
+        security::private_file(&base_db)?;
+        ensure!(security::fixture_private_child_group_dacl(&base_db)?==expected&&fs::read(&base_db)?==original_bytes,"base snapshot descriptor or bytes differ");
+        ensure!(private_file(&base_db).is_err()&&security::identity(&base_db,false)?==copied_id&&fs::read(&base_db)?==original_bytes,"base collision altered existing snapshot");
+        held.verify(&state)?;
+        ensure!(fs::read(&original)?==original_bytes,"original changed");
+
+        let full=stage.child("full")?;stage.verify_child(&full)?;
+        let full_reference=full.join(SHM);
+        drop(OpenOptions::new().write(true).create_new(true).open(&full_reference)?);
+        let full_expected=security::fixture_private_child_group_dacl(&full_reference)?;
+        held.copy_to(&full)?;
+        let full_db=full.join(DB);security::private_file(&full_db)?;
+        ensure!(security::fixture_private_child_group_dacl(&full_db)?==full_expected&&fs::read(&full_db)?==original_bytes,"full snapshot descriptor or bytes differ");
+        held.verify(&state)?;
+        let wal=full.join(WAL);let mut f=private_file(&wal)?;
+        security::private_file_locked(&f)?;
+        let id=security::locked_id(&f)?;
+        ensure!(f.metadata()?.len()==0,"snapshot leaf not new");
+        ensure!(OpenOptions::new().read(true).open(&wal).is_err()&&OpenOptions::new().write(true).open(&wal).is_err(),"snapshot no longer exclusively held");
+        f.write_all(b"owned synthetic WAL payload")?;f.sync_all()?;
+        f.seek(SeekFrom::Start(0))?;let mut payload=Vec::new();f.read_to_end(&mut payload)?;
+        ensure!(payload==b"owned synthetic WAL payload"&&security::locked_id(&f)?==id,"held snapshot readback differs");
+        drop(f);
+        security::private_file(&wal)?;
+        ensure!(security::identity(&wal,false)?==id&&security::fixture_private_child_group_dacl(&wal)?==full_expected,"snapshot group/DACL or identity changed");
+        let collision=private_file(&wal).err().context("snapshot collision accepted")?;
+        ensure!(collision.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::AlreadyExists),"snapshot collision not CREATE_NEW refusal");
+        ensure!(fs::read(&wal)?==payload&&security::identity(&wal,false)?==id&&security::fixture_private_child_group_dacl(&wal)?==full_expected,"occupied snapshot changed");
+        let invalid=base.join(WAL);
+        ensure!(private_file(&invalid).is_err()&&metadata_if_present(&invalid)?.is_none(),"unsupported base WAL leaf created");
+        let outside=state.join(WAL);
+        ensure!(private_file(&outside).is_err()&&metadata_if_present(&outside)?.is_none(),"outside snapshot created");
+        stage.verify_child(&base)?;stage.verify_child(&full)?;
+        Ok(())
     }
     fn inventory(state:&Path)->Vec<(String,Vec<u8>)>{
         let mut v=fs::read_dir(state).unwrap().map(|e|{let e=e.unwrap();(e.file_name().into_string().unwrap(),fs::read(e.path()).unwrap())}).collect::<Vec<_>>();
