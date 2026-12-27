@@ -4,6 +4,38 @@ use super::*;
 
 const KEY: &str = "remote_delete_intent_v1";
 
+/// The journal refers to the persistent main index only. Ignore no ambiguous
+/// schema: temporary shadows or triggers can invalidate a successful write.
+fn qualified_schema(db: &Connection) -> Result<()> {
+    let interference: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM temp.sqlite_master WHERE
+                (type IN ('table','view','trigger') AND
+                 lower(tbl_name) IN ('wps_meta','wps_base'))
+            UNION ALL SELECT 1 FROM main.sqlite_master WHERE
+                (type='trigger' AND lower(tbl_name) IN ('wps_meta','wps_base'))
+                OR (type='view' AND lower(name) IN ('wps_meta','wps_base')))",
+        [], |r| r.get(0),
+    )?;
+    ensure!(!interference, "WPS remote deletion journal schema interference");
+    Ok(())
+}
+
+/// A committed arm must survive a process restart before external mutation.
+/// The ordinary WPS index uses file-backed WAL with synchronous FULL.
+fn qualified_mutation(db: &Connection) -> Result<()> {
+    qualified_schema(db)?;
+    let synchronous: i64 = db.query_row("PRAGMA main.synchronous", [], |r| r.get(0))?;
+    let journal: String = db.query_row("PRAGMA main.journal_mode", [], |r| r.get(0))?;
+    ensure!(
+        db.path().is_some_and(|p| !p.is_empty())
+            && matches!(synchronous, 2 | 3)
+            && matches!(journal.as_str(), "delete" | "truncate" | "persist" | "wal"),
+        "WPS remote deletion requires a file-backed durable journal"
+    );
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Intent {
@@ -15,7 +47,7 @@ pub(super) struct Intent {
 
 fn meta(db: &Connection, key: &str) -> Result<String> {
     Ok(
-        db.query_row("SELECT value FROM wps_meta WHERE key=?1", [key], |r| {
+        db.query_row("SELECT value FROM main.wps_meta WHERE key=?1", [key], |r| {
             r.get(0)
         })?,
     )
@@ -41,7 +73,7 @@ impl Intent {
             "WPS delete intent binding changed"
         );
         let raw: String = db.query_row(
-            "SELECT data FROM wps_base WHERE path=?1",
+            "SELECT data FROM main.wps_base WHERE path=?1",
             [&self.path],
             |r| r.get(0),
         )?;
@@ -53,8 +85,9 @@ impl Intent {
     }
 
     pub(super) fn load(db: &Connection) -> Result<Option<Self>> {
+        qualified_schema(db)?;
         let raw: Option<String> = db
-            .query_row("SELECT value FROM wps_meta WHERE key=?1", [KEY], |r| {
+            .query_row("SELECT value FROM main.wps_meta WHERE key=?1", [KEY], |r| {
                 r.get(0)
             })
             .optional()?;
@@ -71,7 +104,8 @@ impl Intent {
         b: &Baseline,
         #[cfg(feature = "owned-wps-loopback-fixture")] fail_before_commit: bool,
     ) -> Result<Self> {
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        qualified_mutation(&tx)?;
         let intent = Self {
             path: path.to_owned(),
             baseline: b.clone(),
@@ -82,7 +116,7 @@ impl Intent {
         // A single in-flight deletion. Never overwrite an unresolved intent.
         ensure!(
             tx.execute(
-                "INSERT INTO wps_meta(key,value) VALUES(?1,?2)",
+                "INSERT INTO main.wps_meta(key,value) VALUES(?1,?2)",
                 params![KEY, serde_json::to_string(&intent)?]
             )? == 1,
             "cannot arm WPS file deletion"
@@ -104,17 +138,18 @@ impl Intent {
         #[cfg(feature = "owned-wps-loopback-fixture")]
         let fail_before_commit =
             sync.take_namespace_fixture_fault(NamespaceFixtureFault::RemoteDeleteSettle);
-        let tx = sync.db.transaction()?;
+        let tx = sync.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        qualified_mutation(&tx)?;
         self.check(&tx)?;
         ensure!(
             tx.execute(
-                "DELETE FROM wps_meta WHERE key=?1 AND value=?2",
+                "DELETE FROM main.wps_meta WHERE key=?1 AND value=?2",
                 params![KEY, serde_json::to_string(self)?]
             )? == 1,
             "pending WPS deletion changed"
         );
         ensure!(
-            tx.execute("DELETE FROM wps_base WHERE path=?1", [&self.path])? == 1,
+            tx.execute("DELETE FROM main.wps_base WHERE path=?1", [&self.path])? == 1,
             "missing WPS deletion baseline"
         );
         #[cfg(feature = "owned-wps-loopback-fixture")]
@@ -167,5 +202,55 @@ impl Intent {
         }
         shield.project_baseline(&sync.baseline)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory_fixture() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+             CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;",
+        ).unwrap();
+        db
+    }
+
+    #[test]
+    fn remote_delete_reader_rejects_ambiguous_schema_and_preserves_main_intent() {
+        for ddl in [
+            "CREATE TEMP TABLE WPS_META(key TEXT PRIMARY KEY,value TEXT)",
+            "CREATE TEMP VIEW wps_base AS SELECT 'x' AS path,'y' AS data",
+            "CREATE TRIGGER main.test_delete_before BEFORE INSERT ON wps_meta BEGIN SELECT 1; END",
+            "CREATE TEMP TRIGGER test_delete_before BEFORE DELETE ON main.wps_base BEGIN SELECT 1; END",
+        ] {
+            let db = memory_fixture();
+            db.execute("INSERT INTO main.wps_meta VALUES(?1,'pending')", [KEY]).unwrap();
+            db.execute_batch(ddl).unwrap();
+            assert!(Intent::load(&db).err().expect("read must refuse").to_string().contains("schema interference"));
+            assert_eq!(db.query_row("SELECT value FROM main.wps_meta WHERE key=?1", [KEY],
+                |r| r.get::<_,String>(0)).unwrap(), "pending");
+        }
+    }
+
+    #[test]
+    fn remote_delete_memory_cannot_arm_and_ordinary_absent_reader_stays_compatible() {
+        let mut db = memory_fixture();
+        assert!(Intent::load(&db).unwrap().is_none());
+        // Call the actual arm entry point. It must fail before inspecting
+        // even the fixture baseline or writing an intent.
+        let baseline = Baseline::dir(1, 2, 0, "fixture", 1, 1);
+        #[cfg(feature = "owned-wps-loopback-fixture")]
+        let result = Intent::arm(&mut db, "root/fixture", &baseline, false);
+        #[cfg(not(feature = "owned-wps-loopback-fixture"))]
+        let result = Intent::arm(&mut db, "root/fixture", &baseline);
+        assert!(result.err().expect("arm must refuse").to_string().contains("file-backed durable journal"));
+        assert!(Intent::load(&db).unwrap().is_none());
+        db.execute("INSERT INTO main.wps_meta VALUES(?1,'pending')", [KEY]).unwrap();
+        assert!(Intent::load(&db).err().expect("read must refuse").to_string().contains("decode pending WPS file deletion"));
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM main.wps_meta WHERE key=?1", [KEY],
+            |r| r.get::<_,i64>(0)).unwrap(), 1);
     }
 }
