@@ -2,11 +2,11 @@
 # pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli target/release/cloudsync.exe
 # Exit 77 means the production idle gate blocked the test. Retain the private
 # synthetic fixture for inspection on all outcomes. Never stop another process.
-param([Parameter(Mandatory)][string]$Cli, [switch]$VerifyRenameOnly, [switch]$VerifyUnstarted)
+param([Parameter(Mandatory)][string]$Cli, [switch]$VerifyRenameOnly, [switch]$VerifyUnstarted, [switch]$VerifyUnstartedRegistration)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-function Invoke-FixtureCli([string[]]$Arguments) {
+function Invoke-FixtureCli([string[]]$Arguments, [hashtable]$ExtraEnv = $null) {
     $start = [Diagnostics.ProcessStartInfo]::new($binary.FullName)
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -20,6 +20,9 @@ function Invoke-FixtureCli([string[]]$Arguments) {
     }
     foreach ($key in 'TEMP','TMP','HOME','USERPROFILE') { $start.Environment[$key] = $scope }
     foreach ($key in 'LOCALAPPDATA','APPDATA') { $start.Environment[$key] = $app }
+    if ($null -ne $ExtraEnv) {
+        foreach ($k in $ExtraEnv.Keys) { $start.Environment[$k] = [string]$ExtraEnv[$k] }
+    }
     foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
     # Keep native streams and independent start/terminal evidence even when a
     # later assertion fails. The fixture never logs real account credentials.
@@ -102,7 +105,7 @@ try {
     [IO.File]::WriteAllText($localFile,'Synthetic Direct retirement proof')
     $digest = (Get-FileHash -LiteralPath $localFile).Hash
 
-    if ($VerifyUnstarted) {
+    if ($VerifyUnstarted -or $VerifyUnstartedRegistration) {
         if ($VerifyRenameOnly) { throw 'select one fixture mode' }
         $hashes = @{ $localFile = $digest }
         $registry = Join-Path $app 'CloudSync/Workspaces'
@@ -114,6 +117,7 @@ try {
                 @(Get-ChildItem -LiteralPath $app -Force).Count -ne 0 -or
                 @(Get-ChildItem -LiteralPath $peer -Force).Count -ne 0) { throw 'malformed startup changed the fixture' }
         }
+
 
         # The sterile child has no token. Validating connection options now
         # precedes desktop admission and registration. A rejected request must
@@ -130,6 +134,75 @@ try {
         Assert-FixtureStatus 'unregistered'
         Assert-PreflightUnchanged
         Write-Output 'PASS rejected Native preflight is unregistered; local file unchanged; no registry, index or workspace metadata'
+        if (!$VerifyUnstartedRegistration) { exit 0 }
+        $record = Join-Path $app "CloudSync/Workspaces/$id.json"
+        function Assert-UnstartedLayout {
+            Assert-FixturePreserved
+            if (@(Get-ChildItem -LiteralPath $root -Force).Count -ne 1 -or
+                !(Test-Path -LiteralPath $state -PathType Container) -or
+                @(Get-ChildItem -LiteralPath $state -Force).Count -ne 0) { throw 'unexpected metadata' }
+        }
+        function Assert-UnstartedActive([bool]$Cloud) {
+            Assert-FixtureStatus 'active'
+            $binding = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
+            if ($binding.profile -cne $id -or $binding.mode -cne 'native' -or
+                $binding.cloud -isnot [bool] -or $binding.cloud -ne $Cloud -or
+                $binding.root -notin @($root,"\\?\$root") -or
+                $binding.state -notin @($state,"\\?\$state")) { throw 'binding' }
+            Assert-UnstartedLayout
+        }
+
+        # Exercise an unstarted registration (registry record + empty external
+        # state written before Workspace::open can create .cloudsync-work/locks).
+        $stage = 'unstarted-register'
+        $tokenEnv = @{ CLOUDSYNC_TOKEN = 'synthetic-test-token' }
+        $rootInfo = [IO.DirectoryInfo]::new($root)
+        $savedAcl = [IO.FileSystemAclExtensions]::GetAccessControl($rootInfo)
+        $denyRule = [Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.WindowsIdentity]::GetCurrent().User,
+            [Security.AccessControl.FileSystemRights]::CreateDirectories,
+            [Security.AccessControl.InheritanceFlags]::None,
+            [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Deny)
+        $blockedAcl = [IO.FileSystemAclExtensions]::GetAccessControl($rootInfo)
+        $blockedAcl.AddAccessRule($denyRule)
+        [IO.FileSystemAclExtensions]::SetAccessControl($rootInfo, $blockedAcl)
+        try {
+            $startup = Invoke-FixtureCli $native $tokenEnv
+        } finally {
+            [IO.FileSystemAclExtensions]::SetAccessControl($rootInfo, $savedAcl)
+        }
+        if ($startup.Code -eq 0) { throw 'startup unexpectedly succeeded' }
+        Assert-UnstartedActive $true
+
+        $stage = 'unstarted-detach'
+        $detach = Invoke-FixtureCli @('detach','--desktop-profile',$id,'--root',$root)
+        if ($detach.Code -ne 0 -or $detach.Out.Trim() -cne 'DETACH OK') { throw 'detach' }
+        Assert-UnstartedActive $false
+        $original = (Get-FileHash -LiteralPath $record).Hash
+
+        $stage = 'unstarted-retire'
+        $retire = Invoke-FixtureCli @('workspace-retire','--profile',$id,'--root',$root,'--state',$state)
+        if ($retire.Code -ne 0) {
+            if ($retire.Err -notmatch 'agent or drive helper is active' -or $retire.Err -notmatch '0x800700AA') { throw 'retire' }
+            Assert-UnstartedActive $false
+            if ((Get-FileHash -LiteralPath $record).Hash -ne $original) { throw 'registration' }
+            Write-Output 'SKIP unstarted retirement busy; active detached registration and local file preserved'
+            exit 77
+        }
+        $receipt = $retire.Out | ConvertFrom-Json
+        if ($receipt.schema -ne 1 -or $receipt.profile -cne $id -or $receipt.status -cne 'retired' -or
+            $true -ne $receipt.local_files_preserved -or $false -ne $receipt.remote_mutations) { throw 'receipt' }
+        Assert-FixtureStatus 'retired'
+        Assert-UnstartedLayout
+
+        $stage = 'unstarted-reconnect'
+        $retry = Invoke-FixtureCli $native $tokenEnv
+        if ($retry.Code -eq 0 -or !$retry.Err.Contains('workspace is retired or cleanup pending')) { throw 'admission' }
+        Assert-FixtureStatus 'retired'
+        Assert-UnstartedLayout
+        Write-Output 'PASS unstarted native workspace detached and retired; local file preserved without metadata; reconnect rejected'
+
         exit 0
     }
 

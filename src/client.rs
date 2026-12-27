@@ -120,7 +120,13 @@ fn sync_failures_preserve_typed_causes_and_legacy_display(){
 fn native_connection_preflight_keeps_existing_error_contract(){
     let token="synthetic-test-token";
     assert_eq!(Client::validate_connection_options("http://127.0.0.1:1","tiny").unwrap_err().to_string(),"token must contain at least 16 characters");
-    for endpoint in ["ftp://example.invalid","https://user@example.invalid","https://example.invalid/?q=x","https://example.invalid/#fragment"] {
+    for endpoint in [
+        "ftp://example.invalid",
+        "https://user@example.invalid",
+        "https://:secret@example.invalid",
+        "https://example.invalid/?q=x",
+        "https://example.invalid/#fragment",
+    ] {
         assert_eq!(Client::validate_connection_options(endpoint,token).unwrap_err().to_string(),"invalid endpoint");
     }
     assert!(Client::validate_connection_options("not a URL",token).is_err());
@@ -294,6 +300,35 @@ impl Client{
         ensure!(token.len()>=16,"token must contain at least 16 characters");
         let u=reqwest::Url::parse(endpoint)?;
         ensure!(matches!(u.scheme(),"http"|"https")&&u.host().is_some()&&u.username().is_empty()&&u.password().is_none()&&u.query().is_none()&&u.fragment().is_none(),"invalid endpoint");
+        Ok(())
+    }
+    /// Read-only workspace/index layout preflight before desktop profile lease
+    /// acquisition or external state directory creation.
+    #[doc(hidden)]
+    pub fn validate_startup_layout(root:&Path,state:&Path)->Result<()>{
+        let root_meta=std::fs::symlink_metadata(root).context("open workspace")?;
+        ensure!(root_meta.is_dir()&&!root_meta.file_type().is_symlink(),"workspace must be a directory");
+        let root=root.canonicalize().context("open workspace")?;
+        let state_abs=std::path::absolute(state)?;
+        let intended_internal=state_abs.file_name().is_some_and(|n|n.to_string_lossy().eq_ignore_ascii_case(crate::model::INTERNAL_INDEX))
+            &&state_abs.parent().and_then(Path::file_name).is_some_and(|n|n.to_string_lossy().eq_ignore_ascii_case(crate::model::WORK))
+            &&state_abs.parent().and_then(Path::parent).and_then(|p|p.canonicalize().ok()).is_some_and(|p|p==root);
+        if let Ok(state_meta)=std::fs::symlink_metadata(&state_abs){
+            ensure!(state_meta.is_dir()&&!state_meta.file_type().is_symlink(),"state must be a directory");
+        }
+        if !intended_internal{
+            let proposed=crate::model::proposed_path(&state_abs)?;
+            let overlaps=|a:&Path,b:&Path|->bool{
+                #[cfg(windows)]
+                {let a=a.to_string_lossy().to_lowercase();let b=b.to_string_lossy().to_lowercase();let a=Path::new(&a);let b=Path::new(&b);a.starts_with(b)||b.starts_with(a)}
+                #[cfg(not(windows))]
+                {a.starts_with(b)||b.starts_with(a)}
+            };
+            ensure!(!overlaps(&root,&proposed),"workspace and index must be disjoint except reserved .cloudsync-work/index");
+            if let Ok(canon_state)=state_abs.canonicalize(){
+                ensure!(!overlaps(&root,&canon_state),"workspace and index must be disjoint except reserved .cloudsync-work/index");
+            }
+        }
         Ok(())
     }
     pub fn open_with_pause_hydration(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{

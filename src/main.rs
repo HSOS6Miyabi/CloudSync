@@ -290,11 +290,21 @@ fn run()->Result<()>{
     // Reject invalid Native startup before even obtaining a desktop profile
     // lease (which can create registry metadata), without changing the valid
     // registry-before-provider ownership sequence.
-    if let Command::Client{server,once,interval,pause_hydration,..}=&a.command{
+    let mut prequalified_desktop_advisory=None;
+    if let Command::Client{root,state,server,once,interval,pause_hydration,desktop_advisory_v2_pipe_handle,desktop_advisory_v2_generation,..}=&a.command{
         ensure!(*interval>0,"invalid interval");
         ensure!(!*once||*pause_hydration==cloudsync::pause_hydration::Policy::Allow,"pause hydration policy is for a connected watch; --once retains its explicit behavior");
+        prequalified_desktop_advisory=match (*desktop_advisory_v2_pipe_handle,desktop_advisory_v2_generation.as_deref()){
+            (None,None)=>None,
+            (Some(handle),Some(generation))=>{
+                ensure!(a.desktop_profile.is_some()&&!*once,"native desktop advisory pipe is for a paired desktop watch");
+                Some(cloudsync::client::qualify_desktop_advisory_v2(handle,generation)?)
+            }
+            _=>anyhow::bail!("native desktop advisory pipe requires both handle and generation"),
+        };
         let token=a.token.as_deref().ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?;
         Client::validate_connection_options(server,token)?;
+        Client::validate_startup_layout(root,state)?;
     }
     // A pre-signalled paired desktop stop exits before profile admission,
     // configuration reads or provider activity; ordinary callers cannot opt in.
@@ -787,21 +797,11 @@ fn run()->Result<()>{
         Command::MountStatus(args)=>cloudsync::vfs_mount::run_status(args),
         Command::StorageUsage(args)=>cloudsync::vfs_mount::run_storage_usage(args),
         Command::IpcServer{pipe,once}=>cloudsync::desktop_ipc::run_server(&pipe,once),
-  Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism,pause_hydration,desktop_advisory_v2_pipe_handle,desktop_advisory_v2_generation}=>{
-            ensure!(interval>0,"invalid interval");
-            ensure!(!once||pause_hydration==cloudsync::pause_hydration::Policy::Allow,"pause hydration policy is for a connected watch; --once retains its explicit behavior");
-            let desktop_advisory=match (desktop_advisory_v2_pipe_handle,desktop_advisory_v2_generation.as_deref()){
-                (None,None)=>None,
-                (Some(handle),Some(generation))=>{
-                    ensure!(a.desktop_profile.is_some()&&!once,"native desktop advisory pipe is for a paired desktop watch");
-                    Some(cloudsync::client::qualify_desktop_advisory_v2(handle,generation)?)
-                }
-                _=>anyhow::bail!("native desktop advisory pipe requires both handle and generation"),
-            };
+  Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism,pause_hydration,..}=>{
             let token=a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?;
             register(&root,&state,"native",cloud_files)?;
             let mut c=Client::open_with_pause_hydration(&root,&state,server,token,cloud_files,pause_hydration)?;
-            if let Some(pipe)=desktop_advisory{let _=c.install_desktop_advisory_v2(pipe);}
+            if let Some(pipe)=prequalified_desktop_advisory.take(){let _=c.install_desktop_advisory_v2(pipe);}
             c.set_parallelism(parallelism as usize)?;
             if once{c.sync_once(true)?;}else{c.run(Duration::from_secs(interval),&notify)?;}
             #[cfg(windows)]
