@@ -21,6 +21,7 @@ pub mod allow_roots;
 pub mod selection_tree;
 #[cfg(windows)]
 pub mod direct_selection;
+pub mod direct_remote_selection;
 pub mod processor_policy;
 pub(crate) mod explorer_processor_policy_vector;
 pub(crate) mod explorer_joint_policy_owner;

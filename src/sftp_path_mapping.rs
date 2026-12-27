@@ -34,18 +34,20 @@ impl LexicalMapping{
   ensure!(selected.starts_with(&visible),"SFTP selected folder is outside the configured mapping root");
   Ok(Some(Self{selected,visible,host}))
  }
- // This returns a lexical path only; it is not proof of the SSH namespace
- // or of the destination's ownership, and it cannot authorize an operation.
- #[allow(dead_code)]
- fn lexical_absolute(&self,path:&str)->Result<String>{
+ // This returns a lexical path only; callers pair it with live SFTP
+ // canonicalization/metadata checks before trusting dual-namespace scope.
+ pub(crate) fn visible_root(&self)->String{if self.visible.is_empty(){"/".into()}else{format!("/{}",self.visible.join("/"))}}
+ pub(crate) fn host_root(&self)->String{if self.host.is_empty(){"/".into()}else{format!("/{}",self.host.join("/"))}}
+ pub(crate) fn selected_root(&self)->String{if self.selected.is_empty(){"/".into()}else{format!("/{}",self.selected.join("/"))}}
+ pub(crate) fn mapped_root(&self)->Result<String>{self.lexical_absolute(&self.selected_root())}
+ pub(crate) fn lexical_absolute(&self,path:&str)->Result<String>{
   let file=segments(path,true)?;
   ensure!(file.starts_with(&self.selected),"SFTP path is outside the selected mapped root");
   let rest=file.strip_prefix(self.visible.as_slice()).ok_or_else(||anyhow::anyhow!("SFTP path is outside the configured mapping root"))?;
   let mut result=self.host.clone();result.extend_from_slice(rest);
   Ok(format!("/{}",result.join("/")))
  }
- #[allow(dead_code)]
- fn lexical_relative(&self,path:&str)->Result<String>{
+ pub(crate) fn lexical_relative(&self,path:&str)->Result<String>{
   let mut file=self.selected.clone();file.extend(segments(path,false)?);
   self.lexical_absolute(&format!("/{}",file.join("/")))
  }

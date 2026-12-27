@@ -714,4 +714,40 @@ mod tests {
         assert_eq!(sec::identity(&published, false)?, published_id);
         Ok(())
     }
+
+    #[test]
+    fn local_recovery_rejects_same_stat_different_content_in_place() -> Result<()> {
+        for slot in ["source", "stage", "archive"] {
+            let f = Fixture::new()?;
+            let (_, id) = f.interrupt(false)?;
+            let private = f.root.join(model::WORK);
+            let archive = private.join(format!("previous-{id}"));
+            let stage = f.root.join(format!(".cloudsync-upload-{id}"));
+            let source = f.remote.join("files/a");
+            let (target_file, mutated) = match slot {
+                "source" => (&source, b"nExt"),
+                "stage" => (&stage, b"nExt"),
+                "archive" => (&archive, b"bAse"),
+                _ => unreachable!(),
+            };
+            let orig_id = sec::identity(target_file, false)?;
+            let orig_mtime = fs::metadata(target_file)?.modified()?;
+            let mut handle = File::options().write(true).open(target_file)?;
+            handle.seek(SeekFrom::Start(0))?;
+            handle.write_all(mutated)?;
+            handle.sync_all()?;
+            handle.set_modified(orig_mtime)?;
+            drop(handle);
+            assert_eq!(sec::identity(target_file, false)?, orig_id);
+            assert_eq!(fs::metadata(target_file)?.modified()?, orig_mtime);
+            assert_eq!(fs::metadata(target_file)?.len(), 4);
+            let err = f.recover().unwrap_err();
+            assert!(
+                format!("{err:#}").contains("identity or content differs"),
+                "slot={slot} err={err:#}"
+            );
+            assert!(!f.root.join("a").exists());
+        }
+        Ok(())
+    }
 }

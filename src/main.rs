@@ -83,7 +83,9 @@ enum Command{
     #[cfg(windows)]
     ManagedLocal{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedLocalCommand},
     /// Mirror local files directly to a client-owned storage destination.
-    Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long,requires="once",conflicts_with_all=["check_remote_mtime","delete_remote"],help="Permanently bind this index to two-way additions only (Windows Local/S3/WebDAV). Edits and deletes stop sync.")]sync_additions:bool,#[arg(long,requires="once",conflicts_with_all=["sync_additions","check_remote_mtime","delete_remote"],help="Guarded two-way Local file updates on Windows. Dedicated index, retain prior versions and stop on conflicts or removals.")]sync_local_updates:bool,#[arg(long,requires="once",conflicts_with_all=["initialize","sync_additions","sync_local_updates","check_remote_mtime","delete_remote"],help="Recover one interrupted Windows Local update by exact receipt. No ordinary sync.")]recover_local_update:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
+    Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long,requires="once",conflicts_with_all=["check_remote_mtime","delete_remote"],help="Permanently bind this index to two-way additions only (Windows Local/S3/WebDAV). Edits and deletes stop sync.")]sync_additions:bool,#[arg(long,requires="once",conflicts_with_all=["sync_additions","check_remote_mtime","delete_remote"],help="Guarded two-way Local file updates on Windows. Dedicated index, retain prior versions and stop on conflicts or removals.")]sync_local_updates:bool,#[arg(long,requires="once",conflicts_with_all=["initialize","sync_additions","sync_local_updates","check_remote_mtime","delete_remote"],help="Recover one interrupted Windows Local update by exact receipt. No ordinary sync.")]recover_local_update:bool,#[arg(long,conflicts_with_all=["check_remote_mtime","sync_additions","sync_local_updates","recover_local_update"],help="Opt-in general Direct bidirectional synchronization (Local, S3, WebDAV, SFTP) with verified versions, conflict protection, and durable journal recovery.")]sync_bidirectional:bool,#[arg(long,requires="sync_bidirectional",help="Propagate verified remote deletions to local files and empty directories.")]delete_local:bool,#[arg(long,requires="sync_bidirectional",help="Converge two-way concurrent file edits by keeping the remote version alongside as a conflict copy.")]conflict_copy:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
+    /// Browse, search, paginate, preview, or commit Direct selective-sync folder policies across Local, S3, WebDAV, and SFTP.
+    DirectSelect{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:Option<PathBuf>,#[command(subcommand)]command:DirectSelectCommand},
     /// Synchronize WPS 365 spaces or selected folders bidirectionally.
     Wps{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long,hide=true)]desktop_startup_stop_pipe_handle:Option<usize>,#[arg(long)]once:bool,#[arg(long,requires="once",help="Explicit dedicated ordinary saved-seed test pass; no session cache or renewal")]seed_only_ephemeral:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_metadata_only:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_file:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_id:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_version:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_scope_digest:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_storage_authority:Vec<String>,#[arg(long,requires="seed_only_ephemeral",conflicts_with="seed_only_storage_authority",help="Explicit isolated signed-storage addresses returned by this authenticated WPS operation; no caller URL")]seed_only_provider_signed_storage:bool,#[arg(long,default_value_t=60)]interval:u64,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy},
     /// Restore online-only WPS files locally and remove their Cloud Filter registration.
@@ -125,6 +127,16 @@ enum Command{
         #[arg(long)]once:bool,
     },
     Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy,#[arg(long,hide=true)]desktop_advisory_v2_pipe_handle:Option<usize>,#[arg(long,hide=true)]desktop_advisory_v2_generation:Option<String>},
+}
+
+#[derive(Subcommand)]
+enum DirectSelectCommand{
+    /// Serve stateful JSONL selective-sync session over stdin/stdout.
+    Serve,
+    /// List or search Direct folders (merging local and remote trees) with optional auto-pagination.
+    List{#[arg(long,default_value="")]search:String,#[arg(long)]page_size:Option<usize>,#[arg(long)]all_pages:bool},
+    /// Preview and commit a Direct selective-sync folder policy at an expected revision.
+    Apply{#[arg(long)]expected_revision:u64,#[arg(long)]all:bool,#[arg(long,conflicts_with="all")]only:Vec<String>,#[arg(long,conflicts_with_all=["all","only"])]default_include:Option<bool>,#[arg(long,conflicts_with_all=["all","only"])]include:Vec<String>,#[arg(long,conflicts_with_all=["all","only"])]exclude:Vec<String>},
 }
 
 #[cfg(windows)]
@@ -548,9 +560,9 @@ fn run()->Result<()>{
             }
         }
         Command::OrdinaryLocal{root,peer,state,initialize,delete_local,delete_remote,once,interval,policy_revision,include,max_file_bytes}=>cloudsync::run_ordinary_local(cloudsync::OrdinaryLocalOptions{root,peer,state,initialize,delete_local,delete_remote,once,interval,policy_revision,include,max_file_bytes}),
-        Command::Direct{root,state,storage,initialize,check_remote_mtime,sync_additions,sync_local_updates,recover_local_update,delete_remote,once,interval}=>{
-            ensure!(a.desktop_profile.is_none()||!(sync_additions||sync_local_updates||recover_local_update),"Direct discovery is CLI only");
-            use cloudsync::direct::{Direct,StartupIssue};
+        Command::Direct{root,state,storage,initialize,check_remote_mtime,sync_additions,sync_local_updates,recover_local_update,sync_bidirectional,delete_local,conflict_copy,delete_remote,once,interval}=>{
+            ensure!(a.desktop_profile.is_none()||!(sync_additions||sync_local_updates||recover_local_update||sync_bidirectional),"Direct discovery is CLI only");
+            use cloudsync::direct::{BidirectionalOptions,Direct,StartupIssue};
             let cli_at=(once&&cloudsync::direct::direct_gap_timing_requested()).then(std::time::Instant::now);
             let desktop=a.desktop_profile.is_some();
             let preflight=StartupIssue::report(
@@ -564,7 +576,7 @@ fn run()->Result<()>{
                 Some(StartupIssue::report(cloudsync::workspaces::Registry::user()
                     .and_then(|registry|registry.begin_direct_registration(profile,&root,&state)),StartupIssue::RegistrationRejected,desktop)?)
             }else{None};
-            let mut d=StartupIssue::report(if sync_local_updates{Direct::open_local_updates(&root,&state,&config,initialize,preflight)}else if sync_additions{Direct::open_additions(&root,&state,&config,initialize,preflight)}else{Direct::open_preflight(&root,&state,&config,initialize,check_remote_mtime,delete_remote,preflight)},
+            let mut d=StartupIssue::report(if sync_bidirectional{Direct::open_bidirectional(&root,&state,&config,initialize,BidirectionalOptions{delete_local,delete_remote,conflict_copy},preflight)}else if sync_local_updates{Direct::open_local_updates(&root,&state,&config,initialize,preflight)}else if sync_additions{Direct::open_additions(&root,&state,&config,initialize,preflight)}else{Direct::open_preflight(&root,&state,&config,initialize,check_remote_mtime,delete_remote,preflight)},
                 StartupIssue::DestinationUnverified,desktop)?;
             if let Some(pending)=pending{StartupIssue::report(pending.commit(&d),StartupIssue::RegistrationRejected,desktop)?;}
             if let (Some(start),Some(preflight_us),Some(config_total_us))=(cli_at,preflight_us,config_us){
@@ -574,6 +586,54 @@ fn run()->Result<()>{
                 }
             }
             if once{d.sync(true)}else{d.run_with_config(Duration::from_secs(interval),&config)}
+        }
+        Command::DirectSelect{root,state,storage,command}=>{
+            use cloudsync::allow_roots::{Outcome,Selection};
+            use cloudsync::direct_remote_selection::{DirectFolderQuery,DirectRemoteSelectionSession,serve_pipe};
+            let cfg=storage.as_deref().map(cloudsync::remote_store::Config::read).transpose()?;
+            let mut session=DirectRemoteSelectionSession::open(&root,&state,cfg.as_ref())?;
+            match command{
+                DirectSelectCommand::Serve=>serve_pipe(session,std::io::stdin().lock(),std::io::stdout().lock()),
+                DirectSelectCommand::List{search,page_size,all_pages}=>{
+                    let binding=session.binding().clone();
+                    let parent_cursor=session.root_node().cursor.clone();
+                    if !all_pages{
+                        let page=session.load(&binding,DirectFolderQuery{parent_cursor,continuation:String::new(),search,page_size})?;
+                        println!("{}",serde_json::to_string(&page)?);
+                    }else{
+                        let mut continuation=String::new();
+                        let mut entries=Vec::new();
+                        let mut pages_fetched=0usize;
+                        loop{
+                            let page=session.load(&binding,DirectFolderQuery{parent_cursor:parent_cursor.clone(),continuation,search:search.clone(),page_size})?;
+                            pages_fetched+=1;
+                            entries.extend(page.entries);
+                            if page.continuation.is_empty(){break;}
+                            continuation=page.continuation;
+                        }
+                        println!("{}",serde_json::json!({"binding":binding,"search":search,"pages_fetched":pages_fetched,"total_entries":entries.len(),"entries":entries}));
+                    }
+                    Ok(())
+                }
+                DirectSelectCommand::Apply{expected_revision,all,only,default_include,include,exclude}=>{
+                    let selection=if all{Selection::All}else if !only.is_empty(){Selection::Only(only.into_iter().collect())}else{
+                        let mut prefix=std::collections::BTreeMap::new();
+                        for p in include{prefix.insert(p,true);}
+                        for p in exclude{ensure!(!prefix.contains_key(&p),"duplicate path in include and exclude");prefix.insert(p,false);}
+                        Selection::Overrides{default_include:default_include.unwrap_or(true),prefix:prefix.into_iter().collect()}
+                    };
+                    let binding=session.binding().clone();
+                    let preview=session.preview(&binding,expected_revision,selection.clone())?;
+                    let outcome=session.commit(&binding,expected_revision,selection)?;
+                    let (res,rev)=match outcome{
+                        Outcome::Committed(r)=>("committed",r),
+                        Outcome::Unchanged(r)=>("unchanged",r),
+                        Outcome::Cancelled=>anyhow::bail!("unexpected cancel"),
+                    };
+                    println!("{}",serde_json::json!({"result":res,"revision":rev,"preview":preview}));
+                    Ok(())
+                }
+            }
         }
         Command::Wps{root,state,storage,desktop_startup_stop_pipe_handle:_,once,interval,pause_hydration,seed_only_ephemeral,seed_only_metadata_only,seed_only_file,seed_only_remote_id,seed_only_remote_version,seed_only_scope_digest,seed_only_storage_authority,seed_only_provider_signed_storage}=>{
             use cloudsync::wps::startup::{self,Stage};

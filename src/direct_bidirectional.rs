@@ -1,0 +1,1904 @@
+//! Opt-in general Direct bidirectional synchronization across standard modern
+//! storage backends (Local, S3, WebDAV, SFTP).
+//!
+//! Guarantees:
+//! - Default `OneWay`, `--sync-additions`, and `--sync-local-updates` remain untouched.
+//! - Dedicated mode marker `direct_reverse_required_v1 = 'bidirectional-v1'`.
+//! - Never trusts size+mtime or unverified weak ETags alone: every file observation
+//!   and download uses content-verified BLAKE3 digests plus conditional `If-Match`
+//!   (where strong ETags exist) and pre/post metadata checks.
+//! - Durable SQLite crash/disconnect intent journal (`direct_bidirectional_journal_v1`)
+//!   with automatic idempotent recovery at the start of every pass.
+//! - Local updates/deletes stage in `.cloudsync-work` with `sync_all()` + readback
+//!   and archive prior versions under `.cloudsync-work/bidirectional-archive/`.
+//! - Two-way concurrent conflicts never lose data (`preserved_both` by default, or
+//!   side-by-side convergence with `--conflict-copy`).
+//! - 1-to-1 verified renames use publish-before-remove (exercising SFTP OpenSSH
+//!   `copy-data` server-side copy when available).
+
+use super::*;
+use crate::allow_roots::Scope;
+use crate::ordinary_file::Identity;
+use crate::ordinary_reconcile::{self, DeletePolicy, Plan, Seen, Side};
+use crate::remote_store::DirectRemoteObservation;
+use rusqlite::{params, Connection, TransactionBehavior};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+const MAX_BIDIR_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB bounded stream
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BidirectionalOptions {
+    pub delete_local: bool,
+    pub delete_remote: bool,
+    pub conflict_copy: bool,
+}
+
+#[derive(Clone, Debug)]
+struct BaselineRow {
+    kind: String,
+    size: u64,
+    digest: String,
+    strong_etag: Option<String>,
+    local_file_id: Option<String>,
+}
+
+impl BaselineRow {
+    fn identity(&self) -> Identity {
+        Identity {
+            size: self.size,
+            digest: self.digest.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LocalObserved {
+    identity: Identity,
+    file_id: Option<String>,
+}
+
+struct ScannedSide<T> {
+    files: BTreeMap<String, T>,
+    dirs: BTreeSet<String>,
+    traverse_dirs: BTreeSet<String>,
+    guarded: BTreeSet<String>,
+}
+
+impl<T> Default for ScannedSide<T> {
+    fn default() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            dirs: BTreeSet::new(),
+            traverse_dirs: BTreeSet::new(),
+            guarded: BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct JournalRow {
+    op_id: String,
+    path: String,
+    action: String,
+    base_size: Option<u64>,
+    base_digest: Option<String>,
+    target_size: Option<u64>,
+    target_digest: Option<String>,
+    aux_path: Option<String>,
+}
+
+fn covers(parent: &str, path: &str) -> bool {
+    parent.is_empty()
+        || parent == path
+        || path
+            .strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_guarded(prefixes: &BTreeSet<String>, path: &str) -> bool {
+    prefixes.iter().any(|g| covers(g, path))
+}
+
+fn ensure_bidir_schema(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS direct_bidirectional_baseline_v1(
+            path TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            digest TEXT NOT NULL,
+            strong_etag TEXT,
+            local_file_id TEXT
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS direct_bidirectional_protected_v1(
+            path TEXT PRIMARY KEY,
+            reason TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS direct_bidirectional_journal_v1(
+            op_id TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            action TEXT NOT NULL,
+            base_size INTEGER,
+            base_digest TEXT,
+            target_size INTEGER,
+            target_digest TEXT,
+            aux_path TEXT,
+            state TEXT NOT NULL
+        ) WITHOUT ROWID;",
+    )?;
+    Ok(())
+}
+
+fn inspect_local_file_exact(path: &Path) -> Result<Option<LocalObserved>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(!meta.file_type().is_symlink(), "symbolic link rejected: {}", path.display());
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            meta.file_attributes() & 0x400 == 0,
+            "reparse point rejected: {}",
+            path.display()
+        );
+    }
+    if meta.is_dir() {
+        return Ok(None);
+    }
+    ensure!(meta.is_file(), "non-regular local entry: {}", path.display());
+    let len = meta.len();
+    ensure!(len <= MAX_BIDIR_FILE_BYTES, "local file exceeds bidirectional limit");
+    let mut f = File::open(path)?;
+    #[cfg(windows)]
+    let file_id = crate::remote_store::direct_local_file_id(&f).ok();
+    #[cfg(not(windows))]
+    let file_id = None;
+    let identity = crate::ordinary_file::copy_checked(&mut f, &mut std::io::sink(), len)?;
+    ensure!(
+        identity.size == len && f.metadata()?.len() == len,
+        "local file changed while hashing: {}",
+        path.display()
+    );
+    Ok(Some(LocalObserved { identity, file_id }))
+}
+
+fn conflict_copy_sibling(path: &str, remote_digest: &str) -> Result<String> {
+    let short = &remote_digest[..remote_digest.len().min(8)];
+    let (dir, leaf) = match path.rsplit_once('/') {
+        Some((d, l)) => (Some(d), l),
+        None => (None, path),
+    };
+    let new_leaf = match leaf.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+            format!("{stem}.conflict-remote-{short}.{ext}")
+        }
+        _ => format!("{leaf}.conflict-remote-{short}"),
+    };
+    let candidate = match dir {
+        Some(d) => format!("{d}/{new_leaf}"),
+        None => new_leaf,
+    };
+    ensure!(model::valid_path(&candidate), "invalid conflict copy path");
+    Ok(candidate)
+}
+
+impl Direct {
+    fn archive_dir_local(&self) -> PathBuf {
+        self.w.work.join("bidirectional-archive")
+    }
+
+    fn record_journal_begin(
+        &self,
+        path: &str,
+        action: &str,
+        base: Option<&Identity>,
+        target: Option<&Identity>,
+        aux_path: Option<&str>,
+    ) -> Result<String> {
+        let op_id = model::new_id();
+        let tx = rusqlite::Transaction::new_unchecked(&self.db.db, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO direct_bidirectional_journal_v1(
+                op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path,state
+            ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'PENDING')",
+            params![
+                op_id,
+                path,
+                action,
+                base.map(|b| b.size as i64),
+                base.map(|b| b.digest.as_str()),
+                target.map(|t| t.size as i64),
+                target.map(|t| t.digest.as_str()),
+                aux_path,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(op_id)
+    }
+
+    fn commit_file_baseline(
+        &self,
+        path: &str,
+        identity: &Identity,
+        strong_etag: Option<&str>,
+        local_file_id: Option<&str>,
+        stamp: &Stat,
+        op_id: Option<&str>,
+    ) -> Result<()> {
+        let shard = model::prefix(path) as i64;
+        let entry = Entry {
+            kind: "file".into(),
+            size: identity.size,
+            hash: identity.digest.clone(),
+            ..Entry::default()
+        };
+        let tx = rusqlite::Transaction::new_unchecked(&self.db.db, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO direct_files(path,shard,entry,stamp) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(path) DO UPDATE SET shard=excluded.shard,entry=excluded.entry,stamp=excluded.stamp",
+            params![
+                path,
+                shard,
+                serde_json::to_string(&entry.wire())?,
+                serde_json::to_string(stamp)?
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO direct_bidirectional_baseline_v1(path,kind,size,digest,strong_etag,local_file_id)
+             VALUES(?1,'file',?2,?3,?4,?5)
+             ON CONFLICT(path) DO UPDATE SET kind='file',size=excluded.size,digest=excluded.digest,
+                strong_etag=excluded.strong_etag,local_file_id=excluded.local_file_id",
+            params![
+                path,
+                identity.size as i64,
+                identity.digest,
+                strong_etag,
+                local_file_id
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM direct_bidirectional_protected_v1 WHERE path=?1",
+            [path],
+        )?;
+        tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)", [shard])?;
+        tx.execute("DELETE FROM client_pending WHERE path=?1", [path])?;
+        if let Some(id) = op_id {
+            tx.execute(
+                "UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn commit_dir_baseline(&self, path: &str) -> Result<()> {
+        let shard = model::prefix(path) as i64;
+        let entry = Entry::directory();
+        let stamp = Stat {
+            file: false,
+            size: 0,
+            modified: None,
+        };
+        let tx = rusqlite::Transaction::new_unchecked(&self.db.db, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO direct_files(path,shard,entry,stamp) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(path) DO UPDATE SET shard=excluded.shard,entry=excluded.entry,stamp=excluded.stamp",
+            params![
+                path,
+                shard,
+                serde_json::to_string(&entry.wire())?,
+                serde_json::to_string(&stamp)?
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO direct_bidirectional_baseline_v1(path,kind,size,digest,strong_etag,local_file_id)
+             VALUES(?1,'dir',0,'',NULL,NULL)
+             ON CONFLICT(path) DO UPDATE SET kind='dir',size=0,digest='',strong_etag=NULL,local_file_id=NULL",
+            [path],
+        )?;
+        tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)", [shard])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn remove_baseline_row(&self, path: &str, op_id: Option<&str>) -> Result<()> {
+        let shard = model::prefix(path) as i64;
+        let tx = rusqlite::Transaction::new_unchecked(&self.db.db, TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM direct_files WHERE path=?1", [path])?;
+        tx.execute("DELETE FROM direct_delete_identity WHERE path=?1", [path])?;
+        tx.execute(
+            "DELETE FROM direct_bidirectional_baseline_v1 WHERE path=?1",
+            [path],
+        )?;
+        tx.execute(
+            "DELETE FROM direct_bidirectional_protected_v1 WHERE path=?1",
+            [path],
+        )?;
+        tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)", [shard])?;
+        tx.execute("DELETE FROM client_pending WHERE path=?1", [path])?;
+        if let Some(id) = op_id {
+            tx.execute(
+                "UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn mark_journal_state(&self, op_id: &str, state: &str) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.db.db, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE direct_bidirectional_journal_v1 SET state=?2 WHERE op_id=?1",
+            params![op_id, state],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn recover_bidirectional_journal(&self) -> Result<(usize, BTreeSet<String>)> {
+        let mut q = self.db.db.prepare(
+            "SELECT op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path
+             FROM direct_bidirectional_journal_v1 WHERE state='PENDING' ORDER BY op_id",
+        )?;
+        let pending = q
+            .query_map([], |r| {
+                Ok(JournalRow {
+                    op_id: r.get(0)?,
+                    path: r.get(1)?,
+                    action: r.get(2)?,
+                    base_size: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                    base_digest: r.get(4)?,
+                    target_size: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                    target_digest: r.get(6)?,
+                    aux_path: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(q);
+
+        let mut recovered = 0usize;
+        let mut held_conflicts = BTreeSet::new();
+        let archive_dir = self.archive_dir_local();
+        for row in pending {
+            let base_id = row
+                .base_size
+                .zip(row.base_digest.clone())
+                .map(|(size, digest)| Identity { size, digest });
+            let target_id = row
+                .target_size
+                .zip(row.target_digest.clone())
+                .map(|(size, digest)| Identity { size, digest });
+            let local_path = self.w.path(&row.path)?;
+            let remote_key = Self::remote_path(&row.path);
+            let local_obs = inspect_local_file_exact(&local_path)?;
+            let remote_obs = self
+                .store
+                .observe_direct_verified(&remote_key, MAX_BIDIR_FILE_BYTES)?;
+            let stage_path = self.w.work.join(format!("bidir-stage-{}", row.op_id));
+            let prev_path = archive_dir.join(format!("previous-{}", row.op_id));
+
+            let outcome = match row.action.as_str() {
+                "CONFLICT_COPY_PULL" => {
+                    let desired = target_id.context("journal target identity missing")?;
+                    if local_obs.as_ref().is_some_and(|l| l.identity == desired) {
+                        if stage_path.exists() {
+                            let _ = fs::remove_file(&stage_path);
+                        }
+                        self.mark_journal_state(&row.op_id, "SETTLED")?;
+                        "SETTLED"
+                    } else if local_obs.is_none()
+                        && inspect_local_file_exact(&stage_path)?
+                            .as_ref()
+                            .is_some_and(|s| s.identity == desired)
+                    {
+                        fs::rename(&stage_path, &local_path)?;
+                        self.mark_journal_state(&row.op_id, "SETTLED")?;
+                        "SETTLED"
+                    } else {
+                        if stage_path.exists() {
+                            let _ = fs::remove_file(&stage_path);
+                        }
+                        self.mark_journal_state(&row.op_id, "ROLLED_BACK")?;
+                        "ROLLED_BACK"
+                    }
+                }
+                "PULL_CREATE" | "PULL_UPDATE" | "RENAME_TO_LOCAL" => {
+                    let desired = target_id.context("journal target identity missing")?;
+                    if local_obs.as_ref().is_some_and(|l| l.identity == desired)
+                        && remote_obs.as_ref().is_some_and(|r| r.identity == desired)
+                    {
+                        if stage_path.exists() {
+                            let _ = fs::remove_file(&stage_path);
+                        }
+                        let r = remote_obs.as_ref().unwrap();
+                        let stamp = Stat {
+                            file: true,
+                            size: desired.size,
+                            modified: r.modified.clone(),
+                        };
+                        self.commit_file_baseline(
+                            &row.path,
+                            &desired,
+                            r.strong_etag.as_deref(),
+                            local_obs.as_ref().and_then(|l| l.file_id.as_deref()),
+                            &stamp,
+                            Some(&row.op_id),
+                        )?;
+                        "SETTLED"
+                    } else if local_obs.is_none()
+                        && base_id.is_some()
+                        && inspect_local_file_exact(&prev_path)?
+                            .as_ref()
+                            .is_some_and(|p| Some(&p.identity) == base_id.as_ref())
+                    {
+                        // Interrupted right between moving old target to previous-<op_id> and moving stage to target!
+                        if inspect_local_file_exact(&stage_path)?
+                            .as_ref()
+                            .is_some_and(|s| s.identity == desired)
+                            && remote_obs.as_ref().is_some_and(|r| r.identity == desired)
+                        {
+                            fs::rename(&stage_path, &local_path)?;
+                            let after = inspect_local_file_exact(&local_path)?
+                                .context("recovered local file missing after rename")?;
+                            ensure!(after.identity == desired, "recovered local file drifted");
+                            let r = remote_obs.as_ref().unwrap();
+                            let stamp = Stat {
+                                file: true,
+                                size: desired.size,
+                                modified: r.modified.clone(),
+                            };
+                            self.commit_file_baseline(
+                                &row.path,
+                                &desired,
+                                r.strong_etag.as_deref(),
+                                after.file_id.as_deref(),
+                                &stamp,
+                                Some(&row.op_id),
+                            )?;
+                            "SETTLED"
+                        } else {
+                            if stage_path.exists() {
+                                fs::create_dir_all(&archive_dir)?;
+                                let _ = fs::rename(
+                                    &stage_path,
+                                    archive_dir.join(format!("retained-{}", row.op_id)),
+                                );
+                            }
+                            fs::rename(&prev_path, &local_path)?;
+                            self.mark_journal_state(&row.op_id, "ROLLED_BACK")?;
+                            "ROLLED_BACK"
+                        }
+                    } else if local_obs.as_ref().map(|l| &l.identity) == base_id.as_ref() {
+                        if stage_path.exists() {
+                            fs::create_dir_all(&archive_dir)?;
+                            let _ = fs::rename(
+                                &stage_path,
+                                archive_dir.join(format!("retained-{}", row.op_id)),
+                            );
+                        }
+                        self.mark_journal_state(&row.op_id, "ROLLED_BACK")?;
+                        "ROLLED_BACK"
+                    } else {
+                        held_conflicts.insert(row.path.clone());
+                        self.mark_journal_state(&row.op_id, "CONFLICT_HELD")?;
+                        "CONFLICT_HELD"
+                    }
+                }
+                "PUSH_CREATE" | "PUSH_UPDATE" | "RENAME_TO_REMOTE" => {
+                    let desired = target_id.context("journal push target missing")?;
+                    if remote_obs.as_ref().is_some_and(|r| r.identity == desired)
+                        && local_obs.as_ref().is_some_and(|l| l.identity == desired)
+                    {
+                        let r = remote_obs.as_ref().unwrap();
+                        let stamp = Stat {
+                            file: true,
+                            size: desired.size,
+                            modified: r.modified.clone(),
+                        };
+                        self.commit_file_baseline(
+                            &row.path,
+                            &desired,
+                            r.strong_etag.as_deref(),
+                            local_obs.as_ref().and_then(|l| l.file_id.as_deref()),
+                            &stamp,
+                            Some(&row.op_id),
+                        )?;
+                        "SETTLED"
+                    } else if remote_obs.as_ref().map(|r| &r.identity) == base_id.as_ref() {
+                        self.mark_journal_state(&row.op_id, "ROLLED_BACK")?;
+                        "ROLLED_BACK"
+                    } else {
+                        held_conflicts.insert(row.path.clone());
+                        self.mark_journal_state(&row.op_id, "CONFLICT_HELD")?;
+                        "CONFLICT_HELD"
+                    }
+                }
+                "DELETE_LOCAL" => {
+                    if local_obs.is_none() && remote_obs.is_none() {
+                        self.remove_baseline_row(&row.path, Some(&row.op_id))?;
+                        "SETTLED"
+                    } else if local_obs.as_ref().map(|l| &l.identity) == base_id.as_ref() {
+                        self.mark_journal_state(&row.op_id, "ROLLED_BACK")?;
+                        "ROLLED_BACK"
+                    } else {
+                        held_conflicts.insert(row.path.clone());
+                        self.mark_journal_state(&row.op_id, "CONFLICT_HELD")?;
+                        "CONFLICT_HELD"
+                    }
+                }
+                "DELETE_REMOTE" => {
+                    if remote_obs.is_none() && local_obs.is_none() {
+                        self.remove_baseline_row(&row.path, Some(&row.op_id))?;
+                        "SETTLED"
+                    } else if remote_obs.as_ref().map(|r| &r.identity) == base_id.as_ref() {
+                        self.mark_journal_state(&row.op_id, "ROLLED_BACK")?;
+                        "ROLLED_BACK"
+                    } else {
+                        held_conflicts.insert(row.path.clone());
+                        self.mark_journal_state(&row.op_id, "CONFLICT_HELD")?;
+                        "CONFLICT_HELD"
+                    }
+                }
+                _ => {
+                    let _ = row.aux_path;
+                    held_conflicts.insert(row.path.clone());
+                    self.mark_journal_state(&row.op_id, "CONFLICT_HELD")?;
+                    "CONFLICT_HELD"
+                }
+            };
+            recovered += 1;
+            println!(
+                "SYNC BIDIRECTIONAL RECOVERY {}",
+                serde_json::json!({
+                    "op_id": row.op_id,
+                    "path": row.path,
+                    "action": row.action,
+                    "outcome": outcome
+                })
+            );
+        }
+        Ok((recovered, held_conflicts))
+    }
+
+    fn scan_local_bidirectional(&self, rules: &Rules) -> Result<ScannedSide<LocalObserved>> {
+        fn walk(
+            dir: &Path,
+            prefix: &str,
+            rules: &Rules,
+            out: &mut ScannedSide<LocalObserved>,
+        ) -> Result<()> {
+            let iter = fs::read_dir(dir)?;
+            for item in iter {
+                let item = item?;
+                let name = item
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("non-Unicode local filename"))?;
+                if name.eq_ignore_ascii_case(model::WORK)
+                    || name.to_ascii_lowercase().starts_with(".cloudsync-upload-")
+                {
+                    continue;
+                }
+                let logical = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                ensure!(model::valid_path(&logical), "invalid local path: {logical}");
+                let scope = rules.scope(&logical);
+                if scope == Scope::Exclude {
+                    out.guarded.insert(logical);
+                    continue;
+                }
+                let full = item.path();
+                let meta = fs::symlink_metadata(&full)?;
+                ensure!(
+                    !meta.file_type().is_symlink(),
+                    "symbolic link in workspace: {logical}"
+                );
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    ensure!(
+                        meta.file_attributes() & 0x400 == 0,
+                        "reparse point in workspace: {logical}"
+                    );
+                }
+                if meta.is_dir() {
+                    if scope == Scope::Include {
+                        out.dirs.insert(logical.clone());
+                    } else {
+                        out.traverse_dirs.insert(logical.clone());
+                    }
+                    walk(&full, &logical, rules, out)?;
+                } else if meta.is_file() {
+                    if scope == Scope::Include {
+                        if let Some(obs) = inspect_local_file_exact(&full)? {
+                            out.files.insert(logical, obs);
+                        }
+                    } else {
+                        out.guarded.insert(logical);
+                    }
+                } else {
+                    anyhow::bail!("unsupported local entry: {logical}");
+                }
+            }
+            Ok(())
+        }
+        let mut out = ScannedSide::default();
+        walk(&self.w.root, "", rules, &mut out)?;
+        Ok(out)
+    }
+
+    fn scan_remote_bidirectional(
+        &self,
+        rules: &Rules,
+    ) -> Result<ScannedSide<DirectRemoteObservation>> {
+        let mut out = ScannedSide::default();
+        let mut todo = vec!["files".to_owned()];
+        let mut seen_folded = BTreeSet::new();
+        while let Some(dir) = todo.pop() {
+            for (child, is_dir) in self.store.direct_list_children(&dir)? {
+                let p = child
+                    .strip_prefix("files/")
+                    .context("remote listing outside Direct files namespace")?;
+                if p.split('/')
+                    .any(|seg| seg.to_ascii_lowercase().starts_with(".cloudsync-upload-"))
+                {
+                    continue;
+                }
+                ensure!(model::valid_path(p), "invalid remote Direct path: {p}");
+                ensure!(
+                    seen_folded.insert(p.to_lowercase()),
+                    "ambiguous case-colliding remote path: {p}"
+                );
+                ensure!(
+                    seen_folded.len() <= 200_000,
+                    "Direct bidirectional remote discovery limit exceeded"
+                );
+                let scope = rules.scope(p);
+                if scope == Scope::Exclude {
+                    out.guarded.insert(p.to_owned());
+                    continue;
+                }
+                if is_dir {
+                    if scope == Scope::Include {
+                        out.dirs.insert(p.to_owned());
+                    } else {
+                        out.traverse_dirs.insert(p.to_owned());
+                    }
+                    todo.push(child);
+                } else if scope == Scope::Include {
+                    if let Some(obs) = self
+                        .store
+                        .observe_direct_verified(&child, MAX_BIDIR_FILE_BYTES)?
+                    {
+                        out.files.insert(p.to_owned(), obs);
+                    }
+                } else {
+                    out.guarded.insert(p.to_owned());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn ensure_local_ancestors_for_pull(
+        &self,
+        path: &str,
+        rules: &Rules,
+        remote_dirs: &BTreeSet<String>,
+        remote_traverse: &BTreeSet<String>,
+    ) -> Result<()> {
+        let mut prefix = String::new();
+        for seg in path.split('/').take(path.matches('/').count()) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            let dir_path = self.w.path(&prefix)?;
+            match fs::symlink_metadata(&dir_path) {
+                Ok(m) => {
+                    ensure!(
+                        m.is_dir() && !m.file_type().is_symlink(),
+                        "local parent occupied by non-directory: {prefix}"
+                    );
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        ensure!(
+                            m.file_attributes() & 0x400 == 0,
+                            "local parent is a reparse point: {prefix}"
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let sc = rules.scope(&prefix);
+                    ensure!(
+                        (sc == Scope::Include && remote_dirs.contains(&prefix))
+                            || (sc == Scope::TraverseOnly && remote_traverse.contains(&prefix)),
+                        "unqualified structural local parent: {prefix}"
+                    );
+                    fs::create_dir(&dir_path)?;
+                    if sc == Scope::Include {
+                        self.commit_dir_baseline(&prefix)?;
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn pull_remote_to_local(
+        &self,
+        path: &str,
+        remote_obs: &DirectRemoteObservation,
+        expected_local: Option<&Identity>,
+        rules: &Rules,
+        remote_dirs: &BTreeSet<String>,
+        remote_traverse: &BTreeSet<String>,
+        action_override: Option<(&str, &str)>,
+    ) -> Result<bool> {
+        self.ensure_local_ancestors_for_pull(path, rules, remote_dirs, remote_traverse)?;
+        let (action, aux) = match action_override {
+            Some((act, a)) => (act, Some(a)),
+            None => (
+                if expected_local.is_some() {
+                    "PULL_UPDATE"
+                } else {
+                    "PULL_CREATE"
+                },
+                None,
+            ),
+        };
+        let op_id = self.record_journal_begin(
+            path,
+            action,
+            expected_local,
+            Some(&remote_obs.identity),
+            aux,
+        )?;
+        let stage_path = self.w.work.join(format!("bidir-stage-{op_id}"));
+        let remote_source_path = match action_override {
+            Some(("CONFLICT_COPY_PULL", src)) => src,
+            _ => path,
+        };
+        let remote_key = Self::remote_path(remote_source_path);
+
+        #[cfg(windows)]
+        let mut stage_file = crate::managed_local_security::open_move_locked(&stage_path, true)?;
+        #[cfg(not(windows))]
+        let mut stage_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&stage_path)?;
+
+        let downloaded = (|| -> Result<DirectRemoteObservation> {
+            let obs = self
+                .store
+                .read_direct_verified(&remote_key, remote_obs, &mut stage_file)?;
+            stage_file.sync_all()?;
+            stage_file.seek(SeekFrom::Start(0))?;
+            let readback = crate::ordinary_file::copy_checked(
+                &mut stage_file,
+                &mut std::io::sink(),
+                remote_obs.identity.size,
+            )?;
+            ensure!(
+                readback == remote_obs.identity,
+                "local staged download readback mismatch: {path}"
+            );
+            self.w.verify()?;
+            Ok(obs)
+        })();
+        let obs = match downloaded {
+            Ok(v) => v,
+            Err(e) => {
+                #[cfg(windows)]
+                let _ = crate::managed_local_security::delete_locked(&stage_file);
+                #[cfg(not(windows))]
+                {
+                    drop(stage_file);
+                    let _ = fs::remove_file(&stage_path);
+                }
+                self.mark_journal_state(&op_id, "ROLLED_BACK")?;
+                return Err(e);
+            }
+        };
+
+        let target_path = self.w.path(path)?;
+        let current_local = inspect_local_file_exact(&target_path)?;
+        if current_local.as_ref().map(|l| &l.identity) != expected_local {
+            // Concurrent local edit occurred while staging download: preserve both!
+            drop(stage_file);
+            fs::create_dir_all(self.archive_dir_local())?;
+            let _ = fs::rename(
+                &stage_path,
+                self.archive_dir_local().join(format!("retained-{op_id}")),
+            );
+            self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
+            return Ok(false);
+        }
+
+        if expected_local.is_some() {
+            let archive_dir = self.archive_dir_local();
+            fs::create_dir_all(&archive_dir)?;
+            let prev_path = archive_dir.join(format!("previous-{op_id}"));
+            #[cfg(windows)]
+            {
+                let old_locked =
+                    crate::managed_local_security::open_move_locked(&target_path, false)?;
+                crate::managed_local_security::rename_locked(&old_locked, &prev_path)?;
+                crate::managed_local_security::rename_locked(&stage_file, &target_path)?;
+            }
+            #[cfg(not(windows))]
+            {
+                drop(stage_file);
+                fs::rename(&target_path, &prev_path)?;
+                fs::rename(&stage_path, &target_path)?;
+            }
+        } else {
+            #[cfg(windows)]
+            crate::managed_local_security::rename_locked(&stage_file, &target_path)?;
+            #[cfg(not(windows))]
+            {
+                drop(stage_file);
+                fs::rename(&stage_path, &target_path)?;
+            }
+        }
+        drop(stage_file);
+        let final_local = inspect_local_file_exact(&target_path)?
+            .context("published local file missing after atomic rename")?;
+        ensure!(
+            final_local.identity == obs.identity,
+            "published local file content drifted before baseline commit: {path}"
+        );
+        let stamp = Stat {
+            file: true,
+            size: obs.identity.size,
+            modified: obs.modified,
+        };
+        if action == "CONFLICT_COPY_PULL" {
+            self.mark_journal_state(&op_id, "SETTLED")?;
+        } else {
+            self.commit_file_baseline(
+                path,
+                &obs.identity,
+                obs.strong_etag.as_deref(),
+                final_local.file_id.as_deref(),
+                &stamp,
+                Some(&op_id),
+            )?;
+        }
+        Ok(true)
+    }
+
+    fn push_local_to_remote(
+        &self,
+        path: &str,
+        local_obs: &LocalObserved,
+        expected_remote: Option<&Identity>,
+        sftp_copy_source: Option<&str>,
+        action_override: Option<(&str, &str)>,
+    ) -> Result<(bool, bool)> {
+        let entry = Entry {
+            kind: "file".into(),
+            size: local_obs.identity.size,
+            hash: local_obs.identity.digest.clone(),
+            ..Entry::default()
+        };
+        let snapshot = self.verified_source(path, &entry)?;
+        let (action, aux) = match action_override {
+            Some((act, a)) => (act, Some(a)),
+            None => (
+                if expected_remote.is_some() {
+                    "PUSH_UPDATE"
+                } else {
+                    "PUSH_CREATE"
+                },
+                None,
+            ),
+        };
+        let op_id = self.record_journal_begin(
+            path,
+            action,
+            expected_remote,
+            Some(&local_obs.identity),
+            aux,
+        )?;
+        let remote_key = Self::remote_path(path);
+        let live_remote = self
+            .store
+            .observe_direct_verified(&remote_key, MAX_BIDIR_FILE_BYTES)?;
+        if live_remote.as_ref().map(|r| &r.identity) != expected_remote {
+            self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
+            return Ok((false, false));
+        }
+
+        let mut used_sftp_copy = false;
+        if expected_remote.is_none() {
+            if let Some(src_logical) = sftp_copy_source {
+                let src_key = Self::remote_path(src_logical);
+                if self.store.sftp_server_side_copy_verified(
+                    &src_key,
+                    &remote_key,
+                    &local_obs.identity,
+                )? {
+                    used_sftp_copy = true;
+                }
+            }
+        }
+
+        if !used_sftp_copy {
+            let old_entry = match expected_remote {
+                Some(old) => Entry {
+                    kind: "file".into(),
+                    size: old.size,
+                    hash: old.digest.clone(),
+                    ..Entry::default()
+                },
+                None => Entry::default(),
+            };
+            if let Store::Local(ref remote_root) = self.store {
+                if expected_remote.is_some() {
+                    let existing_remote = remote_root.join(&remote_key);
+                    let archive_dir = remote_root.join(".cloudsync-direct/bidirectional-archive");
+                    fs::create_dir_all(&archive_dir)?;
+                    let archive_file = archive_dir.join(format!("previous-{op_id}"));
+                    fs::copy(&existing_remote, &archive_file)?;
+                }
+            }
+            if self.store.is_webdav() {
+                ensure!(
+                    self.store.direct_webdav_supported(),
+                    "Direct WebDAV MOVE scope unavailable"
+                );
+                let (attempt, published) = self.store.direct_webdav_publish(
+                    &remote_key,
+                    snapshot.path(),
+                    &local_obs.identity,
+                    true,
+                    |w| direct_webdav_move::begin(&self.db.db, path, &old_entry, &entry, w),
+                )?;
+                self.store.verify_direct_webdav_published(&published)?;
+                let tx = self.db.db.unchecked_transaction()?;
+                attempt.verify_before_commit(&tx)?;
+                attempt.retire(&tx)?;
+                tx.commit()?;
+            } else {
+                let _lease =
+                    self.publish_owned_file(&remote_key, snapshot.path(), &old_entry, &entry)?;
+            }
+        }
+
+        let confirmed = self
+            .store
+            .observe_direct_verified(&remote_key, MAX_BIDIR_FILE_BYTES)?
+            .context("uploaded remote file missing on post-publish verification")?;
+        ensure!(
+            confirmed.identity == local_obs.identity,
+            "uploaded remote file digest mismatch on post-publish verification: {path}"
+        );
+        let stamp = Stat {
+            file: true,
+            size: confirmed.identity.size,
+            modified: confirmed.modified,
+        };
+        self.commit_file_baseline(
+            path,
+            &confirmed.identity,
+            confirmed.strong_etag.as_deref(),
+            local_obs.file_id.as_deref(),
+            &stamp,
+            Some(&op_id),
+        )?;
+        Ok((true, used_sftp_copy))
+    }
+
+    fn delete_local_bidirectional(&self, path: &str, expected: &Identity) -> Result<bool> {
+        let op_id = self.record_journal_begin(path, "DELETE_LOCAL", Some(expected), None, None)?;
+        let target_path = self.w.path(path)?;
+        let current = inspect_local_file_exact(&target_path)?;
+        if current.as_ref().map(|c| &c.identity) != Some(expected) {
+            self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
+            return Ok(false);
+        }
+        let archive_dir = self.archive_dir_local();
+        fs::create_dir_all(&archive_dir)?;
+        let archive_path = archive_dir.join(format!("deleted-{op_id}"));
+        #[cfg(windows)]
+        {
+            let handle = crate::managed_local_security::open_move_locked(&target_path, false)?;
+            crate::managed_local_security::rename_locked(&handle, &archive_path)?;
+        }
+        #[cfg(not(windows))]
+        fs::rename(&target_path, &archive_path)?;
+        self.remove_baseline_row(path, Some(&op_id))?;
+        Ok(true)
+    }
+
+    fn delete_remote_bidirectional(&self, path: &str, expected: &Identity) -> Result<bool> {
+        let op_id = self.record_journal_begin(path, "DELETE_REMOTE", Some(expected), None, None)?;
+        let remote_key = Self::remote_path(path);
+        let current = self
+            .store
+            .observe_direct_verified(&remote_key, MAX_BIDIR_FILE_BYTES)?;
+        if current.as_ref().map(|c| &c.identity) != Some(expected) {
+            self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
+            return Ok(false);
+        }
+        self.store
+            .delete_direct_bidirectional_file(&remote_key, expected, &op_id)?;
+        self.remove_baseline_row(path, Some(&op_id))?;
+        Ok(true)
+    }
+
+    pub(super) fn sync_bidirectional_pass(
+        &mut self,
+        rules: &Rules,
+        changed: bool,
+        timing: bool,
+    ) -> Result<(usize, usize, usize, usize)> {
+        ensure!(
+            self.mode == DirectMode::Bidirectional,
+            "Direct bidirectional pass called in incompatible mode"
+        );
+        let opts = self.bidir_opts.unwrap_or_default();
+        ensure_bidir_schema(&self.db.db)?;
+
+        let (recovered_ops, mut conflict_paths) = self.recover_bidirectional_journal()?;
+
+        let local_scan = self.scan_local_bidirectional(rules)?;
+        let remote_scan = self.scan_remote_bidirectional(rules)?;
+
+        // Load baseline rows
+        let mut base_files = BTreeMap::<String, BaselineRow>::new();
+        let mut base_dirs = BTreeSet::<String>::new();
+        {
+            let mut q = self.db.db.prepare(
+                "SELECT path,kind,size,digest,strong_etag,local_file_id
+                 FROM direct_bidirectional_baseline_v1 ORDER BY path",
+            )?;
+            for row in q.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    BaselineRow {
+                        kind: r.get(1)?,
+                        size: r.get::<_, i64>(2)? as u64,
+                        digest: r.get(3)?,
+                        strong_etag: r.get(4)?,
+                        local_file_id: r.get(5)?,
+                    },
+                ))
+            })? {
+                let (p, b) = row?;
+                if b.kind == "dir" {
+                    base_dirs.insert(p);
+                } else {
+                    base_files.insert(p, b);
+                }
+            }
+        }
+
+        // Selection transition protection: never turn rule changes into deletions
+        if changed {
+            for p in base_files.keys().chain(base_dirs.iter()) {
+                let both_present = if base_dirs.contains(p) {
+                    local_scan.dirs.contains(p) && remote_scan.dirs.contains(p)
+                } else {
+                    local_scan.files.contains_key(p) && remote_scan.files.contains_key(p)
+                };
+                if rules.excludes(p) || !both_present {
+                    self.db.db.execute(
+                        "INSERT OR IGNORE INTO direct_bidirectional_protected_v1 VALUES(?1,'selection-transition')",
+                        [p],
+                    )?;
+                }
+            }
+            clientdb::finish_rules_scan(&self.db)?;
+        }
+        // Clear protection once an included item is observed present on both sides
+        {
+            let mut q = self
+                .db
+                .db
+                .prepare("SELECT path FROM direct_bidirectional_protected_v1")?;
+            let protected_now = q
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(q);
+            for p in protected_now {
+                if !rules.excludes(&p)
+                    && ((local_scan.files.contains_key(&p) && remote_scan.files.contains_key(&p))
+                        || (local_scan.dirs.contains(&p) && remote_scan.dirs.contains(&p)))
+                {
+                    self.db.db.execute(
+                        "DELETE FROM direct_bidirectional_protected_v1 WHERE path=?1",
+                        [&p],
+                    )?;
+                }
+            }
+        }
+
+        let protected_set: BTreeSet<String> = self
+            .db
+            .db
+            .prepare("SELECT path FROM direct_bidirectional_protected_v1")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+
+        let mut deferred_prefixes: BTreeSet<String> = local_scan
+            .guarded
+            .union(&remote_scan.guarded)
+            .chain(protected_set.iter())
+            .cloned()
+            .collect();
+
+        // Detect Windows case-only path collisions across sides before mutating
+        {
+            let mut case_map = BTreeMap::<String, String>::new();
+            for p in local_scan
+                .files
+                .keys()
+                .chain(local_scan.dirs.iter())
+                .chain(remote_scan.files.keys())
+                .chain(remote_scan.dirs.iter())
+                .chain(base_files.keys())
+                .chain(base_dirs.iter())
+            {
+                let folded = p.to_lowercase();
+                if let Some(prev) = case_map.get(&folded) {
+                    if prev != p {
+                        conflict_paths.insert(prev.clone());
+                        conflict_paths.insert(p.clone());
+                    }
+                } else {
+                    case_map.insert(folded, p.clone());
+                }
+            }
+        }
+
+        // File-vs-Directory collisions
+        for d in local_scan.dirs.iter() {
+            if remote_scan.files.contains_key(d) {
+                conflict_paths.insert(d.clone());
+                println!(
+                    "SYNC CONFLICT {}",
+                    serde_json::json!({"path": d, "kind": "dir_vs_file", "resolution": "preserved_both"})
+                );
+            }
+        }
+        for d in remote_scan.dirs.iter() {
+            if local_scan.files.contains_key(d) {
+                conflict_paths.insert(d.clone());
+                println!(
+                    "SYNC CONFLICT {}",
+                    serde_json::json!({"path": d, "kind": "file_vs_dir", "resolution": "preserved_both"})
+                );
+            }
+        }
+
+        let mut applied = 0usize;
+        let mut sftp_server_copies = 0usize;
+
+        // Create new included directories (parent-first)
+        let mut all_dirs: Vec<String> = local_scan
+            .dirs
+            .union(&remote_scan.dirs)
+            .chain(base_dirs.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        all_dirs.sort_by_key(|p| p.matches('/').count());
+
+        for dir in &all_dirs {
+            if rules.excludes(dir)
+                || is_guarded(&deferred_prefixes, dir)
+                || is_guarded(&conflict_paths, dir)
+            {
+                continue;
+            }
+            let in_l = local_scan.dirs.contains(dir);
+            let in_r = remote_scan.dirs.contains(dir);
+            if !base_dirs.contains(dir) {
+                if in_l && !in_r {
+                    self.store.mkdir(&Self::remote_path(dir))?;
+                    self.commit_dir_baseline(dir)?;
+                    applied += 1;
+                } else if !in_l && in_r {
+                    self.ensure_local_ancestors_for_pull(
+                        &format!("{dir}/placeholder"),
+                        rules,
+                        &remote_scan.dirs,
+                        &remote_scan.traverse_dirs,
+                    )?;
+                    self.commit_dir_baseline(dir)?;
+                    applied += 1;
+                } else if in_l && in_r {
+                    self.commit_dir_baseline(dir)?;
+                }
+            } else if in_l && in_r {
+                self.commit_dir_baseline(dir)?;
+            }
+        }
+
+        // Verified 1-to-1 Rename detection before general file reconciliation
+        let mut handled_files = BTreeSet::<String>::new();
+
+        // 1) Local rename (old_p missing locally, unchanged on remote; unique new_p locally, absent on remote)
+        let local_new_candidates: Vec<(String, Identity)> = local_scan
+            .files
+            .iter()
+            .filter(|(p, _)| {
+                !base_files.contains_key(*p)
+                    && !remote_scan.files.contains_key(*p)
+                    && !rules.excludes(p)
+                    && !is_guarded(&deferred_prefixes, p)
+                    && !is_guarded(&conflict_paths, p)
+            })
+            .map(|(p, obs)| (p.clone(), obs.identity.clone()))
+            .collect();
+
+        let mut claimed_new_local = BTreeSet::<String>::new();
+        for (old_p, base) in &base_files {
+            if rules.excludes(old_p)
+                || is_guarded(&deferred_prefixes, old_p)
+                || is_guarded(&conflict_paths, old_p)
+            {
+                continue;
+            }
+            if !local_scan.files.contains_key(old_p)
+                && remote_scan
+                    .files
+                    .get(old_p)
+                    .is_some_and(|r| r.identity == base.identity())
+            {
+                if let Some(new_p) =
+                    ordinary_reconcile::unique_new_path(&base.identity(), &local_new_candidates)
+                {
+                    if claimed_new_local.insert(new_p.to_owned()) {
+                        let local_new_obs = &local_scan.files[new_p];
+                        let (ok, sftp_copied) = self.push_local_to_remote(
+                            new_p,
+                            local_new_obs,
+                            None,
+                            Some(old_p),
+                            Some(("RENAME_TO_REMOTE", old_p)),
+                        )?;
+                        if sftp_copied {
+                            sftp_server_copies += 1;
+                        }
+                        if ok {
+                            applied += 1;
+                            handled_files.insert(new_p.to_owned());
+                            if opts.delete_remote {
+                                if self.delete_remote_bidirectional(old_p, &base.identity())? {
+                                    applied += 1;
+                                    handled_files.insert(old_p.clone());
+                                }
+                            } else {
+                                handled_files.insert(old_p.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Remote rename (old_p missing remotely, unchanged locally; unique new_p remotely, absent locally)
+        let remote_new_candidates: Vec<(String, Identity)> = remote_scan
+            .files
+            .iter()
+            .filter(|(p, _)| {
+                !base_files.contains_key(*p)
+                    && !local_scan.files.contains_key(*p)
+                    && !handled_files.contains(*p)
+                    && !rules.excludes(p)
+                    && !is_guarded(&deferred_prefixes, p)
+                    && !is_guarded(&conflict_paths, p)
+            })
+            .map(|(p, obs)| (p.clone(), obs.identity.clone()))
+            .collect();
+
+        let mut claimed_new_remote = BTreeSet::<String>::new();
+        for (old_p, base) in &base_files {
+            if handled_files.contains(old_p)
+                || rules.excludes(old_p)
+                || is_guarded(&deferred_prefixes, old_p)
+                || is_guarded(&conflict_paths, old_p)
+            {
+                continue;
+            }
+            if !remote_scan.files.contains_key(old_p)
+                && local_scan
+                    .files
+                    .get(old_p)
+                    .is_some_and(|l| l.identity == base.identity())
+            {
+                if let Some(new_p) =
+                    ordinary_reconcile::unique_new_path(&base.identity(), &remote_new_candidates)
+                {
+                    if claimed_new_remote.insert(new_p.to_owned()) {
+                        let remote_new_obs = &remote_scan.files[new_p];
+                        if self.pull_remote_to_local(
+                            new_p,
+                            remote_new_obs,
+                            None,
+                            rules,
+                            &remote_scan.dirs,
+                            &remote_scan.traverse_dirs,
+                            Some(("RENAME_TO_LOCAL", old_p)),
+                        )? {
+                            applied += 1;
+                            handled_files.insert(new_p.to_owned());
+                            if opts.delete_local {
+                                if self.delete_local_bidirectional(old_p, &base.identity())? {
+                                    applied += 1;
+                                    handled_files.insert(old_p.clone());
+                                }
+                            } else {
+                                handled_files.insert(old_p.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // General Three-Way File Reconciliation (new files first, then updates/deletes)
+        let mut all_files: Vec<String> = local_scan
+            .files
+            .keys()
+            .chain(remote_scan.files.keys())
+            .chain(base_files.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        all_files.sort_by_key(|p| (base_files.contains_key(p), p.clone()));
+
+        let delete_policy = DeletePolicy {
+            local: opts.delete_local,
+            remote: opts.delete_remote,
+        };
+
+        // Pre-index existing remote identities for SFTP server-side copy deduplication
+        let mut remote_by_digest = BTreeMap::<(u64, String), String>::new();
+        for (rp, robs) in &remote_scan.files {
+            remote_by_digest
+                .entry((robs.identity.size, robs.identity.digest.clone()))
+                .or_insert_with(|| rp.clone());
+        }
+
+        for p in all_files {
+            if handled_files.contains(&p)
+                || rules.excludes(&p)
+                || is_guarded(&deferred_prefixes, &p)
+                || is_guarded(&conflict_paths, &p)
+            {
+                continue;
+            }
+            let base = base_files.get(&p).map(|b| b.identity());
+            let left = match local_scan.files.get(&p) {
+                Some(l) => Seen::File(l.identity.clone()),
+                None => Seen::Missing,
+            };
+            let right = match remote_scan.files.get(&p) {
+                Some(r) => Seen::File(r.identity.clone()),
+                None => Seen::Missing,
+            };
+            match ordinary_reconcile::plan(base.as_ref(), &left, &right, &delete_policy) {
+                Plan::Adopt(Some(id)) => {
+                    let r = remote_scan.files.get(&p);
+                    let l = local_scan.files.get(&p);
+                    let needs_commit = base_files
+                        .get(&p)
+                        .is_none_or(|b| b.identity() != id || b.strong_etag != r.and_then(|x| x.strong_etag.clone()));
+                    if needs_commit {
+                        let stamp = Stat {
+                            file: true,
+                            size: id.size,
+                            modified: r.and_then(|x| x.modified.clone()),
+                        };
+                        self.commit_file_baseline(
+                            &p,
+                            &id,
+                            r.and_then(|x| x.strong_etag.as_deref()),
+                            l.and_then(|x| x.file_id.as_deref()),
+                            &stamp,
+                            None,
+                        )?;
+                    }
+                }
+                Plan::Adopt(None) => {
+                    if base_files.contains_key(&p) {
+                        self.remove_baseline_row(&p, None)?;
+                    }
+                }
+                Plan::Copy {
+                    from: Side::Remote,
+                    expected,
+                    ..
+                } => {
+                    let r = &remote_scan.files[&p];
+                    if self.pull_remote_to_local(
+                        &p,
+                        r,
+                        expected.as_ref(),
+                        rules,
+                        &remote_scan.dirs,
+                        &remote_scan.traverse_dirs,
+                        None,
+                    )? {
+                        applied += 1;
+                    } else {
+                        conflict_paths.insert(p.clone());
+                        println!(
+                            "SYNC CONFLICT {}",
+                            serde_json::json!({"path": p, "kind": "concurrent_local_drift", "resolution": "preserved_both"})
+                        );
+                    }
+                }
+                Plan::Copy {
+                    from: Side::Local,
+                    expected,
+                    ..
+                } => {
+                    let l = &local_scan.files[&p];
+                    let sftp_donor = if expected.is_none() {
+                        remote_by_digest
+                            .get(&(l.identity.size, l.identity.digest.clone()))
+                            .map(String::as_str)
+                    } else {
+                        None
+                    };
+                    let (ok, sftp_copied) =
+                        self.push_local_to_remote(&p, l, expected.as_ref(), sftp_donor, None)?;
+                    if sftp_copied {
+                        sftp_server_copies += 1;
+                    }
+                    if ok {
+                        applied += 1;
+                        remote_by_digest
+                            .entry((l.identity.size, l.identity.digest.clone()))
+                            .or_insert_with(|| p.clone());
+                    } else {
+                        conflict_paths.insert(p.clone());
+                        println!(
+                            "SYNC CONFLICT {}",
+                            serde_json::json!({"path": p, "kind": "concurrent_remote_drift", "resolution": "preserved_both"})
+                        );
+                    }
+                }
+                Plan::Delete {
+                    side: Side::Local,
+                    expected,
+                } => {
+                    if self.delete_local_bidirectional(&p, &expected)? {
+                        applied += 1;
+                    } else {
+                        conflict_paths.insert(p.clone());
+                        println!(
+                            "SYNC CONFLICT {}",
+                            serde_json::json!({"path": p, "kind": "delete_vs_local_edit", "resolution": "preserved_both"})
+                        );
+                    }
+                }
+                Plan::Delete {
+                    side: Side::Remote,
+                    expected,
+                } => {
+                    if self.delete_remote_bidirectional(&p, &expected)? {
+                        applied += 1;
+                    } else {
+                        conflict_paths.insert(p.clone());
+                        println!(
+                            "SYNC CONFLICT {}",
+                            serde_json::json!({"path": p, "kind": "delete_vs_remote_edit", "resolution": "preserved_both"})
+                        );
+                    }
+                }
+                Plan::Conflict => {
+                    if opts.conflict_copy {
+                        if let (Some(l), Some(r)) =
+                            (local_scan.files.get(&p), remote_scan.files.get(&p))
+                        {
+                            let copy_rel = conflict_copy_sibling(&p, &r.identity.digest)?;
+                            if !local_scan.files.contains_key(&copy_rel)
+                                && !remote_scan.files.contains_key(&copy_rel)
+                                && !rules.excludes(&copy_rel)
+                            {
+                                // 1. Materialize remote version into conflict_copy locally & remotely
+                                if self.pull_remote_to_local(
+                                    &copy_rel,
+                                    r,
+                                    None,
+                                    rules,
+                                    &remote_scan.dirs,
+                                    &remote_scan.traverse_dirs,
+                                    Some(("CONFLICT_COPY_PULL", &p)),
+                                )? {
+                                    let copy_local =
+                                        inspect_local_file_exact(&self.w.path(&copy_rel)?)?
+                                            .context("local conflict copy missing")?;
+                                    let (pushed_copy, copied_sftp) = self.push_local_to_remote(
+                                        &copy_rel,
+                                        &copy_local,
+                                        None,
+                                        Some(&p),
+                                        None,
+                                    )?;
+                                    if copied_sftp {
+                                        sftp_server_copies += 1;
+                                    }
+                                    // 2. Converge primary path `p` to local version `l`
+                                    let (pushed_main, _) = self.push_local_to_remote(
+                                        &p,
+                                        l,
+                                        Some(&r.identity),
+                                        None,
+                                        None,
+                                    )?;
+                                    if pushed_copy && pushed_main {
+                                        applied += 2;
+                                        println!(
+                                            "SYNC CONFLICT {}",
+                                            serde_json::json!({
+                                                "path": p,
+                                                "kind": "two_way_edit",
+                                                "resolution": "conflict_copy",
+                                                "conflict_copy": copy_rel
+                                            })
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    conflict_paths.insert(p.clone());
+                    println!(
+                        "SYNC CONFLICT {}",
+                        serde_json::json!({"path": p, "kind": "two_way_conflict", "resolution": "preserved_both"})
+                    );
+                }
+                Plan::Deferred => {
+                    deferred_prefixes.insert(p);
+                }
+            }
+        }
+
+        // Deepest-first non-recursive empty directory cleanup for tracked baseline directories
+        all_dirs.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
+        for dir in all_dirs {
+            if !base_dirs.contains(&dir)
+                || rules.excludes(&dir)
+                || is_guarded(&deferred_prefixes, &dir)
+                || is_guarded(&conflict_paths, &dir)
+                || deferred_prefixes
+                    .iter()
+                    .chain(conflict_paths.iter())
+                    .any(|c| covers(&dir, c))
+            {
+                continue;
+            }
+            let local_dir_path = self.w.path(&dir)?;
+            let remote_dir_key = Self::remote_path(&dir);
+            let l_exists = local_dir_path.is_dir();
+            let r_exists = self
+                .store
+                .stat_dir_or_file(&remote_dir_key)?
+                .is_some_and(|s| !s.file);
+
+            if !l_exists && !r_exists {
+                self.remove_baseline_row(&dir, None)?;
+            } else if !l_exists && r_exists && opts.delete_remote {
+                if self.store.direct_nonrecursive_remove_supported()
+                    && self.store.direct_list_children(&remote_dir_key)?.is_empty()
+                {
+                    self.store.direct_remove_empty_dir(&remote_dir_key)?;
+                    self.remove_baseline_row(&dir, None)?;
+                    applied += 1;
+                }
+            } else if l_exists && !r_exists && opts.delete_local {
+                match fs::remove_dir(&local_dir_path) {
+                    Ok(()) => {
+                        self.remove_baseline_row(&dir, None)?;
+                        applied += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                        conflict_paths.insert(dir);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        self.remove_baseline_row(&dir, None)?;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+
+        self.publish_indexes("post-shards", timing)?;
+        Ok((
+            applied,
+            conflict_paths.len(),
+            recovered_ops,
+            sftp_server_copies,
+        ))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn local_cfg(peer: &Path) -> Config {
+        let mut options = BTreeMap::new();
+        options.insert("root".into(), peer.to_string_lossy().into_owned());
+        Config {
+            backend: "local".into(),
+            options,
+            credentials: BTreeMap::new(),
+        }
+    }
+
+    fn open_bidir(
+        root: &Path,
+        state: &Path,
+        cfg: &Config,
+        init: bool,
+        opts: BidirectionalOptions,
+    ) -> Result<Direct> {
+        let pre = Direct::preflight_index(root, state, init)?;
+        Direct::open_bidirectional(root, state, cfg, init, opts, pre)
+    }
+
+    #[test]
+    fn bidirectional_two_way_create_update_same_stat_and_rename() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&state)?;
+        fs::create_dir_all(&peer)?;
+        let cfg = local_cfg(&peer);
+        let opts = BidirectionalOptions {
+            delete_local: true,
+            delete_remote: true,
+            conflict_copy: false,
+        };
+
+        fs::create_dir_all(root.join("alpha"))?;
+        fs::write(root.join("alpha/local.txt"), b"hello-local")?;
+        let mut d = open_bidir(&root, &state, &cfg, true, opts)?;
+        d.sync(true)?;
+        assert_eq!(fs::read(peer.join("files/alpha/local.txt"))?, b"hello-local");
+
+        // Remote creates beta/remote.txt; Local does in-place same-size + same-mtime edit on alpha/local.txt
+        fs::create_dir_all(peer.join("files/beta"))?;
+        fs::write(peer.join("files/beta/remote.txt"), b"hello-remote")?;
+        let local_file = root.join("alpha/local.txt");
+        let old_mtime = fs::metadata(&local_file)?.modified()?;
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().write(true).open(&local_file)?;
+            f.write_all(b"HELLO-local")?;
+            f.sync_all()?;
+            f.set_modified(old_mtime)?;
+        }
+        d.sync(true)?;
+        assert_eq!(fs::read(root.join("beta/remote.txt"))?, b"hello-remote");
+        assert_eq!(fs::read(peer.join("files/alpha/local.txt"))?, b"HELLO-local");
+
+        // 1-to-1 rename in both directions: local renames alpha/local.txt -> alpha/renamed_l.txt,
+        // remote renames beta/remote.txt -> beta/renamed_r.txt
+        fs::rename(root.join("alpha/local.txt"), root.join("alpha/renamed_l.txt"))?;
+        fs::rename(
+            peer.join("files/beta/remote.txt"),
+            peer.join("files/beta/renamed_r.txt"),
+        )?;
+        d.sync(true)?;
+        assert!(!peer.join("files/alpha/local.txt").exists());
+        assert_eq!(fs::read(peer.join("files/alpha/renamed_l.txt"))?, b"HELLO-local");
+        assert!(!root.join("beta/remote.txt").exists());
+        assert_eq!(fs::read(root.join("beta/renamed_r.txt"))?, b"hello-remote");
+        Ok(())
+    }
+
+    #[test]
+    fn bidirectional_conflict_preserved_both_and_conflict_copy_convergence() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&state)?;
+        fs::create_dir_all(&peer)?;
+        let cfg = local_cfg(&peer);
+
+        fs::write(root.join("doc.txt"), b"v0")?;
+        {
+            let mut d = open_bidir(&root, &state, &cfg, true, BidirectionalOptions::default())?;
+            d.sync(true)?;
+        }
+
+        // Concurrent edits on both sides
+        fs::write(root.join("doc.txt"), b"local-v1")?;
+        fs::write(peer.join("files/doc.txt"), b"remote-v1")?;
+        {
+            let mut d = open_bidir(&root, &state, &cfg, false, BidirectionalOptions::default())?;
+            d.sync(true)?;
+        }
+        // Default mode preserves both without overwriting either side
+        assert_eq!(fs::read(root.join("doc.txt"))?, b"local-v1");
+        assert_eq!(fs::read(peer.join("files/doc.txt"))?, b"remote-v1");
+
+        // Now opt into conflict_copy: remote version preserved alongside, primary converges
+        {
+            let mut d = open_bidir(
+                &root,
+                &state,
+                &cfg,
+                false,
+                BidirectionalOptions {
+                    delete_local: false,
+                    delete_remote: false,
+                    conflict_copy: true,
+                },
+            )?;
+            d.sync(true)?;
+        }
+        assert_eq!(fs::read(root.join("doc.txt"))?, b"local-v1");
+        assert_eq!(fs::read(peer.join("files/doc.txt"))?, b"local-v1");
+        let remote_short = &model::digest(b"remote-v1")[..8];
+        let copy_name = format!("doc.conflict-remote-{remote_short}.txt");
+        assert_eq!(fs::read(root.join(&copy_name))?, b"remote-v1");
+        assert_eq!(fs::read(peer.join("files").join(&copy_name))?, b"remote-v1");
+        Ok(())
+    }
+
+    #[test]
+    fn bidirectional_journal_recovery_settles_and_rolls_back_interrupted_update() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&state)?;
+        fs::create_dir_all(&peer)?;
+        let cfg = local_cfg(&peer);
+
+        fs::write(root.join("item.txt"), b"old-bytes")?;
+        {
+            let mut d = open_bidir(&root, &state, &cfg, true, BidirectionalOptions::default())?;
+            d.sync(true)?;
+        }
+
+        // Case 1: Simulate crash right after moving local item.txt -> previous-op1, with verified stage ready
+        fs::write(peer.join("files/item.txt"), b"new-remote-bytes")?;
+        let old_id = Identity {
+            size: 9,
+            digest: model::digest(b"old-bytes"),
+        };
+        let new_id = Identity {
+            size: 16,
+            digest: model::digest(b"new-remote-bytes"),
+        };
+        {
+            let d = open_bidir(&root, &state, &cfg, false, BidirectionalOptions::default())?;
+            ensure_bidir_schema(&d.db.db)?;
+            let op_id = "op_settle_1";
+            d.db.db.execute(
+                "INSERT INTO direct_bidirectional_journal_v1(op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path,state)
+                 VALUES(?1,'item.txt','PULL_UPDATE',?2,?3,?4,?5,NULL,'PENDING')",
+                params![op_id, old_id.size as i64, old_id.digest, new_id.size as i64, new_id.digest],
+            )?;
+            let archive = d.archive_dir_local();
+            fs::create_dir_all(&archive)?;
+            fs::rename(root.join("item.txt"), archive.join(format!("previous-{op_id}")))?;
+            fs::write(d.w.work.join(format!("bidir-stage-{op_id}")), b"new-remote-bytes")?;
+        }
+        {
+            let mut d = open_bidir(&root, &state, &cfg, false, BidirectionalOptions::default())?;
+            d.sync(true)?;
+            let state_str: String = d.db.db.query_row(
+                "SELECT state FROM direct_bidirectional_journal_v1 WHERE op_id='op_settle_1'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(state_str, "SETTLED");
+        }
+        assert_eq!(fs::read(root.join("item.txt"))?, b"new-remote-bytes");
+
+        // Case 2: Simulate crash where stage was corrupted/missing after old file moved to previous-op2 -> must ROLL_BACK!
+        fs::write(peer.join("files/item.txt"), b"unverified-v3")?;
+        let v3_id = Identity {
+            size: 13,
+            digest: model::digest(b"unverified-v3"),
+        };
+        {
+            let d = open_bidir(&root, &state, &cfg, false, BidirectionalOptions::default())?;
+            let op_id = "op_rollback_2";
+            d.db.db.execute(
+                "INSERT INTO direct_bidirectional_journal_v1(op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path,state)
+                 VALUES(?1,'item.txt','PULL_UPDATE',?2,?3,?4,?5,NULL,'PENDING')",
+                params![op_id, new_id.size as i64, new_id.digest, v3_id.size as i64, v3_id.digest],
+            )?;
+            let archive = d.archive_dir_local();
+            fs::rename(root.join("item.txt"), archive.join(format!("previous-{op_id}")))?;
+            // Write corrupted stage bytes so stage verification fails -> rolls back previous-op2 cleanly, then syncs v3 cleanly!
+            fs::write(d.w.work.join(format!("bidir-stage-{op_id}")), b"corrupt!!")?;
+        }
+        {
+            let mut d = open_bidir(&root, &state, &cfg, false, BidirectionalOptions::default())?;
+            d.sync(true)?;
+            let state_str: String = d.db.db.query_row(
+                "SELECT state FROM direct_bidirectional_journal_v1 WHERE op_id='op_rollback_2'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(state_str, "ROLLED_BACK");
+        }
+        assert_eq!(fs::read(root.join("item.txt"))?, b"unverified-v3");
+        Ok(())
+    }
+
+    #[test]
+    fn bidirectional_rejects_ftp_and_legacy_mode_mismatch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&state)?;
+        fs::create_dir_all(&peer)?;
+
+        for legacy in ["ftp", "ftps"] {
+            let cfg = Config {
+                backend: legacy.into(),
+                options: BTreeMap::from([("endpoint".into(), "127.0.0.1:21".into())]),
+                credentials: BTreeMap::new(),
+            };
+            let pre = Direct::preflight_index(&root, &state, true)?;
+            let err = match Direct::open_bidirectional(
+                &root,
+                &state,
+                &cfg,
+                true,
+                BidirectionalOptions::default(),
+                pre,
+            ) {
+                Ok(_) => panic!("expected {legacy} rejection"),
+                Err(e) => e,
+            };
+            assert!(err.to_string().contains("FTP/FTPS are not supported"), "{err}");
+        }
+
+        let cfg = local_cfg(&peer);
+        {
+            let mut d = open_bidir(&root, &state, &cfg, true, BidirectionalOptions::default())?;
+            d.sync(true)?;
+        }
+        // Legacy OneWay open on a bidirectional index must be held!
+        let err = match Direct::open(&root, &state, &cfg, false, false, false) {
+            Ok(_) => panic!("expected legacy mode gate hold"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("Direct reverse state requires explicit qualified recovery"),
+            "{err}"
+        );
+        Ok(())
+    }
+}
