@@ -1651,7 +1651,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     ContentControl pageHost{nullptr};
     std::vector<UIElement> pages;
     Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr};
-    HANDLE child=nullptr,pipe=nullptr,advisoryPipe=nullptr,job=nullptr,sftpIdentityHoldChild=nullptr,webdavMoveHoldChild=nullptr,wpsDiagnosticChild=nullptr;bool wpsUnstructuredNotice=false;
+    HANDLE child=nullptr,pipe=nullptr,advisoryPipe=nullptr,job=nullptr,sftpIdentityHoldChild=nullptr,webdavMoveHoldChild=nullptr,wpsDiagnosticChild=nullptr;DWORD currentChildPid=0;bool wpsUnstructuredNotice=false;
     HWND trayWindow=nullptr;
     HICON trayIcon=nullptr;
     com_ptr<ITaskbarList3> taskbarList;
@@ -1667,6 +1667,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     std::optional<bool> nativeAdvisoryV2Capability;
     bool currentChildUsesAdvisoryV2=false,drainingAgentPipes=false,transferRenderDirty=false;
     uint64_t uiTransferRenderCount=0,uiTransferEventCount=0,uiTaskbarCallCount=0,uiAdvisoryV2FrameCount=0;
+    TBPFLAG taskbarProgressFlag=TBPF_NOPROGRESS;
+    uint64_t taskbarProgressDone=0,taskbarProgressTotal=0;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
     bool testTaskbarIntermediateApplied=false,testTaskbarUnknownApplied=false,testTaskbarCleared=false,testTransferStartZero=false;
     uint64_t testTransferMaxDone=0,testTransferIncreases=0;
@@ -1832,43 +1834,122 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             !detaching&&!quitting&&!restart&&panelStatusTitle!=L"Disconnecting",measured)&&
             !exitObserved&&WaitForSingleObject(child,0)==WAIT_TIMEOUT;
     }
+    static char const* taskbar_flag_name(TBPFLAG flag) noexcept{
+        switch(flag){
+            case TBPF_INDETERMINATE:return "INDETERMINATE";
+            case TBPF_NORMAL:return "NORMAL";
+            case TBPF_ERROR:return "ERROR";
+            case TBPF_PAUSED:return "PAUSED";
+            default:return "NOPROGRESS";
+        }
+    }
+    static char const* f1_status_key(std::wstring const& title) noexcept{
+        if(title==L"Synchronization complete")return "synced";
+        if(title==L"Synchronization complete with conflict copies")return "synced-conflict";
+        if(title==L"Synchronization complete with retained folders")return "synced-retained";
+        if(title==L"Syncing files")return "syncing";
+        if(title==L"Connecting")return "connecting";
+        if(title==L"Pausing synchronization")return "pausing";
+        if(title==L"Syncing is paused")return "paused";
+        if(title==L"Syncing is interrupted")return "interrupted";
+        if(title==L"Synchronization needs attention"||title==L"CloudSync needs attention"||title==L"Attention required")return "needs-attention";
+        if(title==L"Files are available locally")return "detached-local";
+        if(title==L"Not connected")return "offline";
+        return "other";
+    }
+    void emit_f1_metrics_trace(char const* stage,std::optional<DWORD> pidOverride=std::nullopt,std::optional<DWORD> exitCode=std::nullopt) noexcept{
+        if(GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_TRACE",nullptr,0)==0)return;
+        try{
+            const auto tsMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            const auto summary=current_transfer_progress();
+            const bool syncBarVis=settingsTransferBar&&settingsTransferBar.Visibility()==Visibility::Visible;
+            const bool panelBarVis=panelTransferBar&&panelTransferBar.Visibility()==Visibility::Visible;
+            const DWORD pid=pidOverride.value_or(currentChildPid);
+            const std::string exitText=exitCode?std::to_string(*exitCode):std::string("running");
+            trace(std::string("f1-metrics(")+stage+"): events="+std::to_string(uiTransferEventCount)+
+                " renders="+std::to_string(uiTransferRenderCount)+
+                " taskbar="+std::to_string(uiTaskbarCallCount)+
+                " v2_frames="+std::to_string(uiAdvisoryV2FrameCount)+
+                " ts_ms="+std::to_string(tsMs)+
+                " child_pid="+std::to_string(pid)+
+                " exit_code="+exitText+
+                " status_state="+std::to_string(panelStatusState)+
+                " status_key="+f1_status_key(panelStatusTitle)+
+                " sync_bar_visible="+(syncBarVis?"1":"0")+
+                " panel_bar_visible="+(panelBarVis?"1":"0")+
+                " transfer_done="+std::to_string(summary.done)+
+                " transfer_total="+std::to_string(summary.total)+
+                " transfer_reused="+std::to_string(summary.reuseKnown?summary.reused:0)+
+                " taskbar_flag="+taskbar_flag_name(taskbarProgressFlag)+
+                " taskbar_done="+std::to_string(taskbarProgressDone)+
+                " taskbar_total="+std::to_string(taskbarProgressTotal)+
+                " taskbar_overlay="+std::to_string(overlayIconState));
+        }catch(...){}
+    }
     void apply_taskbar_progress(){
         if(!settings)return;
         try{
             auto summary=current_transfer_progress();
             const bool nativeActivity=native_activity_visible(summary.active);
+            const auto prevFlag=taskbarProgressFlag;
+            const auto prevDone=taskbarProgressDone;
+            const auto prevTotal=taskbarProgressTotal;
             if(!settingsVisible||(!summary.active&&!nativeActivity)){
+                if(settingsVisible&&!taskbarList)ensure_taskbar_list();
                 if(taskbarList){
                     ++uiTaskbarCallCount;
                     auto hr=taskbarList->SetProgressState(hwnd(settings),TBPF_NOPROGRESS);
+                    if(SUCCEEDED(hr)){
+                        taskbarProgressFlag=TBPF_NOPROGRESS;taskbarProgressDone=0;taskbarProgressTotal=0;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
-                    if(SUCCEEDED(hr))testTaskbarCleared=true;
+                        testTaskbarCleared=true;
 #endif
+                        if(prevFlag!=TBPF_NOPROGRESS||prevDone!=0||prevTotal!=0)
+                            emit_f1_metrics_trace("taskbar-update");
+                    }
                 }
                 return;
             }
             ensure_taskbar_list();
             if(nativeActivity){
                 ++uiTaskbarCallCount;
-                taskbarList->SetProgressState(hwnd(settings),TBPF_INDETERMINATE);return;
+                auto hr=taskbarList->SetProgressState(hwnd(settings),TBPF_INDETERMINATE);
+                if(SUCCEEDED(hr)){
+                    taskbarProgressFlag=TBPF_INDETERMINATE;taskbarProgressDone=0;taskbarProgressTotal=0;
+                    if(prevFlag!=TBPF_INDETERMINATE||prevDone!=0||prevTotal!=0)
+                        emit_f1_metrics_trace("taskbar-update");
+                }
+                return;
             }
             if(!summary.known){
                 auto progressState=paused||state_stops_transfer(panelStatusState)?TBPF_NOPROGRESS:TBPF_INDETERMINATE;
                 ++uiTaskbarCallCount;
                 auto hr=taskbarList->SetProgressState(hwnd(settings),progressState);
+                if(SUCCEEDED(hr)){
+                    taskbarProgressFlag=progressState;taskbarProgressDone=0;taskbarProgressTotal=0;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
-                if(progressState==TBPF_INDETERMINATE&&SUCCEEDED(hr))testTaskbarUnknownApplied=true;
+                    if(progressState==TBPF_INDETERMINATE)testTaskbarUnknownApplied=true;
 #endif
+                    if(prevFlag!=progressState||prevDone!=0||prevTotal!=0)
+                        emit_f1_metrics_trace("taskbar-update");
+                }
                 return;
             }
+            auto desiredFlag=panelStatusState==state_permanent_error?TBPF_ERROR:paused||state_stops_transfer(panelStatusState)?TBPF_PAUSED:TBPF_NORMAL;
             ++uiTaskbarCallCount;
-            auto stateResult=taskbarList->SetProgressState(hwnd(settings),panelStatusState==state_permanent_error?TBPF_ERROR:paused||state_stops_transfer(panelStatusState)?TBPF_PAUSED:TBPF_NORMAL);
+            auto stateResult=taskbarList->SetProgressState(hwnd(settings),desiredFlag);
             auto valueResult=taskbarList->SetProgressValue(hwnd(settings),summary.done,summary.total);
+            if(SUCCEEDED(stateResult)&&SUCCEEDED(valueResult)){
+                taskbarProgressFlag=desiredFlag;taskbarProgressDone=summary.done;taskbarProgressTotal=summary.total;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
-            if(summary.done>0&&summary.done<summary.total&&SUCCEEDED(stateResult)&&SUCCEEDED(valueResult)){
-                testTaskbarIntermediateApplied=true;testTaskbarCleared=false;
-            }
+                if(summary.done>0&&summary.done<summary.total){
+                    testTaskbarIntermediateApplied=true;testTaskbarCleared=false;
+                }
 #endif
+                if(prevFlag!=desiredFlag||prevDone!=summary.done||prevTotal!=summary.total)
+                    emit_f1_metrics_trace("taskbar-update");
+            }
         }catch(...){}
     }
     void render_transfer_surface(ProgressBar const& bar,TextBlock const& detailBlock,bool& nativeLabelFlag,ElementTheme theme){
@@ -1918,21 +1999,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void render_panel_transfer(){render_transfer_surface(panelTransferBar,panelTransferDetail,panelNativeActivityLabel,panel_theme());}
     void render_settings_transfer(){render_transfer_surface(settingsTransferBar,settingsTransferDetail,settingsNativeActivityLabel,settings_theme());}
-    void render_current_transfers(){++uiTransferRenderCount;apply_taskbar_progress();render_panel_transfer();render_settings_transfer();}
+    void render_current_transfers(){++uiTransferRenderCount;render_panel_transfer();render_settings_transfer();apply_taskbar_progress();}
     void request_transfer_render(){if(drainingAgentPipes){transferRenderDirty=true;return;}render_current_transfers();}
+    void flush_transfer_render(){if(transferRenderDirty){transferRenderDirty=false;render_current_transfers();}}
     void clear_current_transfers(){
         activeTransfers.clear();transferOverflow=false;nativeSyncActivity.clear();request_transfer_render();
     }
     void close_advisory_pipe() noexcept{
         if(advisoryPipe){CloseHandle(advisoryPipe);advisoryPipe=nullptr;}
         advisoryPending.clear();advisoryGeneration={};
-    }
-    void emit_f1_metrics_trace(char const* stage) noexcept{
-        if(GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_TRACE",nullptr,0)==0)return;
-        trace(std::string("f1-metrics(")+stage+"): events="+std::to_string(uiTransferEventCount)+
-            " renders="+std::to_string(uiTransferRenderCount)+
-            " taskbar="+std::to_string(uiTaskbarCallCount)+
-            " v2_frames="+std::to_string(uiAdvisoryV2FrameCount));
     }
     static bool parse_advisory_v2_pass_line(std::string_view line,transfer_advisory_v2_fixture::Generation& genOut,std::uint64_t& passOut)noexcept{
         constexpr std::string_view prefix="ADVISORY V2 PASS ";
@@ -2064,7 +2139,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void release_taskbar_state(){
         try{if(taskbarList&&settings){taskbarList->SetProgressState(hwnd(settings),TBPF_NOPROGRESS);taskbarList->SetOverlayIcon(hwnd(settings),nullptr,nullptr);}}catch(...){}
         for(auto& icon:overlayIcons){if(icon){DestroyIcon(icon);icon=nullptr;}}
-        overlayIconState=-1;taskbarList=nullptr;
+        overlayIconState=-1;taskbarProgressFlag=TBPF_NOPROGRESS;taskbarProgressDone=0;taskbarProgressTotal=0;taskbarList=nullptr;
     }
     void tray_update(int icon,hstring const& title){
         if(!trayAdded)return;
@@ -2582,7 +2657,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }else ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&si,&pi);
         SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));CloseHandle(writer);
         if(!ok){CloseHandle(pipe);pipe=nullptr;throw std::runtime_error("cannot start synchronization agent");}
-        nativeSyncActivity.clear();pending.reset();child=pi.hProcess;sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
+        nativeSyncActivity.clear();pending.reset();child=pi.hProcess;currentChildPid=pi.dwProcessId;sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
         if(job)AssignProcessToJobObject(job,child);
     }
     // Future explicit one-shot test UI admission seam only. Not connected to
@@ -3373,7 +3448,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         connect.IsEnabled(false);disconnect.IsEnabled(true);accountLabel.Text(hstring(activeRoot.filename().wstring().empty()?activeRoot.wstring():activeRoot.filename().wstring()));
         events.clear();pendingConflictCopyNotice=false;pendingSyncErrorState=state_error;render_recent();syncSummaryKnown=false;render_sync_summary();clear_current_transfers();pending.reset();paused=false;wasError=false;
         pauseTransition=persisted_pause_requested()?PauseTransition::Pausing:PauseTransition::Idle;
-        settings_message(L"",0);update_status(L"Connecting",pauseTransition==PauseTransition::Pausing?L"The saved pause remains in effect until resumed or its duration ends.":L"Checking local and remote files.",true,1);add_log(L"Synchronization agent started.");
+        settings_message(L"",0);update_status(L"Connecting",pauseTransition==PauseTransition::Pausing?L"The saved pause remains in effect until resumed or its duration ends.":L"Checking local and remote files.",true,1);flush_transfer_render();emit_f1_metrics_trace("agent-spawn");add_log(L"Synchronization agent started.");
     }
     void hold_automatic_connection(){
         save_setting(L"ManualDisconnectV1",L"1");
@@ -4095,6 +4170,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     child&&!quitting&&!restart&&pauseTransition==PauseTransition::Idle,
                     child&&connectedWorkspaceMode==0&&!exitObserved&&WaitForSingleObject(child,0)==WAIT_TIMEOUT);
                 update_status(L"Syncing files",L"Applying local and remote changes.",true,1);
+                flush_transfer_render();
+                emit_f1_metrics_trace("sync-start");
                 if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_started();
             }
             return;
@@ -4104,9 +4181,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!child||protectedMissingPassChild!=child||connectedWorkspaceMode!=1)protectedMissing.reset();
             clear_protected_missing_pass();
             clear_current_transfers();
-            emit_f1_metrics_trace("sync-ok");
             if(pauseTransition!=PauseTransition::Idle&&!persisted_pause_requested()){pauseTransition=PauseTransition::Idle;paused=false;}
-            if(paused||pauseTransition==PauseTransition::Pausing||detaching||panelStatusTitle==L"Disconnecting"){wasError=false;return;}
+            if(paused||pauseTransition==PauseTransition::Pausing||detaching||panelStatusTitle==L"Disconnecting"){wasError=false;flush_transfer_render();emit_f1_metrics_trace("sync-ok-suppressed");return;}
             directFirstUseFailure.clear();
             if(child&&!capacityConnectionConfirmed){capacityConnectionConfirmed=true;nextCapacityPoll=0;}
             bool conflictCopy=pendingConflictCopyNotice;pendingConflictCopyNotice=false;
@@ -4129,6 +4205,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             nativeCfFirstUseStage=native_cf_first_use_notice::Stage::None;
             if(conflictCopy||retainedDirectoryNotice)update_status(completionTitle,hstring(completionNotice),false,state_conflict);
             else update_status(completionTitle,hstring(completionNotice.empty()?ui::tr(L"The selected sync scope is up to date."):completionNotice),false);
+            flush_transfer_render();
+            emit_f1_metrics_trace("sync-ok");
             if(child&&!activeConfig.empty()&&!cloudMediaAutoAttempted){
                 cloudMediaAutoAttempted=true;
                 try{start_cloud_media_server();}
@@ -4156,8 +4234,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             // Retain its pause acknowledgement while showing detach progress.
             if(detaching&&!detachOnly){paused=line=="SYNC PAUSED";pauseTransition=PauseTransition::Idle;return;}
         }
-        if(line=="SYNC PAUSED"){if(quitting||restart||detaching||panelStatusTitle==L"Disconnecting")return;paused=true;pauseTransition=PauseTransition::Idle;emit_f1_metrics_trace("sync-paused");update_status(L"Syncing is paused",hstring(paused_hydration_detail()),false,4);if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_paused();return;}
-        if(line=="SYNC RESUMED"){if(quitting||restart||detaching||panelStatusTitle==L"Disconnecting")return;paused=false;pauseTransition=PauseTransition::Idle;update_status(L"Syncing files",L"Checking for changes.",true,1);if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_resumed();return;}
+        if(line=="SYNC PAUSED"){if(quitting||restart||detaching||panelStatusTitle==L"Disconnecting")return;paused=true;pauseTransition=PauseTransition::Idle;clear_current_transfers();update_status(L"Syncing is paused",hstring(paused_hydration_detail()),false,4);flush_transfer_render();emit_f1_metrics_trace("sync-paused");if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_paused();return;}
+        if(line=="SYNC RESUMED"){if(quitting||restart||detaching||panelStatusTitle==L"Disconnecting")return;paused=false;pauseTransition=PauseTransition::Idle;clear_current_transfers();update_status(L"Syncing files",L"Checking for changes.",true,1);flush_transfer_render();emit_f1_metrics_trace("sync-resumed");if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_resumed();return;}
         const bool moveHold=child&&connectedWorkspaceMode==1&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"&&webdav_move_notice::watch_match(pendingMoveReason,line);
         if(moveHold){
             // The exact fixed agent error is safe to retain; never echo an arbitrary reason field.
@@ -4196,7 +4274,6 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             clear_protected_missing_pass();
             clear_current_transfers();
-            emit_f1_metrics_trace("sync-error");
             const bool s3Notice=child&&connectedWorkspaceMode==1&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"&&s3_publication_notice::watch_match(pendingS3Reason,line);
             auto errorState=pendingSyncErrorState;pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false; bool identityRejected=child&&connectedWorkspaceMode==1&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"&&(line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SSH host key verification failed"||line=="SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: SFTP reconnect host identity changed; explicit revalidation is required"); if(identityRejected){sftpIdentityHoldChild=child;errorState=state_permanent_error;}
             const auto identityCopy=sftp_identity_notice::watch_copy(sftp_identity_notice::watch_kind(line,identityRejected));
@@ -4214,12 +4291,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto detail=std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);
                 if((!wasError||panelStatusTitle!=title)&&notifyError.IsOn())balloon(title,detail,NIIF_WARNING);
                 wasError=true;update_status(hstring(title),hstring(detail),false,state_error);
+                flush_transfer_render();
+                emit_f1_metrics_trace("sync-error");
                 if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_retry(detail);
                 return;
             }
             if((!wasError||panelStatusState!=errorState)&&notifyError.IsOn())
                 balloon(L"CloudSync needs attention",identityRejected?identityMessage:s3Notice?s3Message:needsAttention?L"Open Activity in Settings for error details before retrying synchronization.":L"Synchronization will retry. Open activity in settings for details.",NIIF_WARNING);
             wasError=true;update_status(needsAttention?L"Synchronization needs attention":L"Syncing is interrupted",identityRejected?identityMessage:s3Notice?s3Message:needsAttention?L"Review the error details in Activity before retrying.":L"CloudSync will retry automatically.",false,errorState);
+            flush_transfer_render();
+            emit_f1_metrics_trace("sync-error");
             if(child&&setupWizard&&setupWizard->waiting_for_reconnect()){if(identityRejected)setupWizard->first_sync_identity_hold();else if(s3Notice)setupWizard->first_sync_protective_hold(s3Message);else setupWizard->first_sync_retry(wpsStartup.retrying?startup_detail():std::wstring{});}
         }
     }
@@ -4357,9 +4438,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!GetExitCodeProcess(child,&code)||(drain!=AgentDrainDecision::Drained&&(detaching||detachOnly||detachSucceeded)))code=1;
             if((detaching||detachOnly)&&!detachSucceeded)code=1;
             const bool guardedWizardExit=firstWizardRetryHoldChild==child;
-            emit_f1_metrics_trace("agent-exit");
+            const DWORD exitedPid=currentChildPid;
             nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;
-            wpsStartupStop.reset();CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;pending.reset();sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
+            wpsStartupStop.reset();CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;currentChildPid=0;pending.reset();sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
             clear_protected_missing_pass();
             directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
             firstWizardRetryHoldChild=nullptr;
@@ -4378,6 +4459,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             if(completedDetach){add_log(L"Files restored locally. CloudSync disconnected.");update_status(L"Files are available locally",L"Files On-Demand is disconnected.",false,3);}
             else update_status(code?L"CloudSync needs attention":L"Not connected",hstring(code?(exitDetail.empty()?ui::tr(L"Review the activity log in settings."):exitDetail):ui::tr(L"Connect to start synchronizing this workspace.")),false,code?(directMoveStartupHold?state_permanent_error:state_error):state_offline);
+            flush_transfer_render();
+            emit_f1_metrics_trace("agent-exit",exitedPid,code);
             add_log(L"Agent exited with code "+std::to_wstring(code));
             refresh_workspace_retire_action();
             clear_connected_setup_success();

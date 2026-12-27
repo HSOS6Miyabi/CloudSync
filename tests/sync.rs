@@ -1405,3 +1405,241 @@ fn ordinary_native_f1_cloud_files_upload_hydration_and_explorer_transfer_progres
         std::panic::resume_unwind(result.unwrap_err());
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn ordinary_native_f1_watch_409_error_then_recovery_clears_interrupted_and_converges_cleanly(){
+    use std::io::{BufRead,Read};
+    use std::os::windows::io::{FromRawHandle,RawHandle};
+    use std::process::Stdio;
+    use std::sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}};
+    use std::time::{Duration,Instant};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle,SetHandleInformation,HANDLE,HANDLE_FLAG_INHERIT},
+        System::Pipes::CreatePipe,
+    };
+
+    let scratch=tempfile::tempdir().unwrap();
+    let srv_root=scratch.path().join("server");
+    let srv_state=scratch.path().join("server-state");
+    let cli_root=scratch.path().join("client");
+    let cli_state=scratch.path().join("client-state");
+    let home=scratch.path().join("home");
+    for d in [&srv_root,&cli_root,&cli_state,&home]{fs::create_dir_all(d).unwrap();}
+
+    let server=Server::open(&srv_root,&srv_state,TOKEN.into()).unwrap();
+    let hosted_srv=server.clone();
+    let put_chunks=Arc::new(AtomicUsize::new(0));
+    let commits=Arc::new(AtomicUsize::new(0));
+    let fail_commit_409=Arc::new(AtomicBool::new(true));
+    let (put_c,commit_c,fail_c)=(put_chunks.clone(),commits.clone(),fail_commit_409.clone());
+
+    let (url_tx,url_rx)=mpsc::channel();
+    let (stop_tx,stop_rx)=tokio::sync::oneshot::channel::<()>();
+    let srv_thread=std::thread::spawn(move||{
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async move{
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            url_tx.send(format!("http://{}",listener.local_addr().unwrap())).unwrap();
+            let router=hosted_srv.router().layer(axum::middleware::from_fn(move|req:axum::extract::Request,next:axum::middleware::Next|{
+                let (put_c,commit_c,fail_c)=(put_c.clone(),commit_c.clone(),fail_c.clone());
+                async move{
+                    let is_put=req.method()==axum::http::Method::PUT&&req.uri().path()=="/v1/upload/chunk";
+                    let is_commit=req.method()==axum::http::Method::POST&&req.uri().path()=="/v1/commit";
+                    if is_commit{
+                        commit_c.fetch_add(1,Ordering::SeqCst);
+                        if fail_c.load(Ordering::SeqCst){
+                            return axum::response::Response::builder()
+                                .status(axum::http::StatusCode::CONFLICT)
+                                .body(axum::body::Body::from("stale revision"))
+                                .unwrap();
+                        }
+                    }
+                    let resp=next.run(req).await;
+                    if is_put&&resp.status().is_success(){
+                        put_c.fetch_add(1,Ordering::SeqCst);
+                    }
+                    resp
+                }
+            }));
+            axum::serve(listener,router).with_graceful_shutdown(async{let _=stop_rx.await;}).await.unwrap();
+        });
+    });
+    let url=url_rx.recv().unwrap();
+
+    let mut payload=vec![0u8;3*MAX_CHUNK+513];
+    let mut seed=0xa076_1d64_78bd_642fu64;
+    for b in &mut payload{
+        seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;
+        *b=seed as u8;
+    }
+    let expected_manifest=manifest(&payload[..]).unwrap();
+    let expected_chunks=expected_manifest.chunks.len();
+    assert!(expected_chunks>=4,"expected multi-chunk manifest, got {expected_chunks}");
+    put(&cli_root,"recover-409.bin",&payload);
+
+    let mut read_pipe:HANDLE=std::ptr::null_mut();
+    let mut write_pipe:HANDLE=std::ptr::null_mut();
+    assert!(unsafe{CreatePipe(&mut read_pipe,&mut write_pipe,std::ptr::null(),65536)}!=0,"CreatePipe failed");
+    assert!(unsafe{SetHandleInformation(read_pipe,HANDLE_FLAG_INHERIT,0)}!=0);
+    assert!(unsafe{SetHandleInformation(write_pipe,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)}!=0);
+
+    let gen_hex="112233445566778899aabbccddeeff01";
+    let system=std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"));
+    let bin=system.join("System32");
+    let mut cmd=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+    cmd.arg("client")
+        .arg("--root").arg(&cli_root)
+        .arg("--state").arg(&cli_state)
+        .arg("--server").arg(&url)
+        .args(["--interval","60","--notify","poll","--parallelism","2"])
+        .arg("--desktop-advisory-v2-pipe-handle").arg((write_pipe as usize).to_string())
+        .arg("--desktop-advisory-v2-generation").arg(gen_hex)
+        .env_clear()
+        .current_dir(&home)
+        .env("HOME",&home).env("USERPROFILE",&home).env("LOCALAPPDATA",&home).env("APPDATA",&home)
+        .env("TMP",&home).env("TEMP",&home).env("NO_PROXY","127.0.0.1")
+        .env("CLOUDSYNC_TOKEN",TOKEN).env("CLOUDSYNC_DESKTOP_PROFILE","default").env("CLOUDSYNC_USN_ACCESS","off")
+        .env("SystemRoot",&system).env("WINDIR",&system)
+        .env("PATH",std::env::join_paths([bin,system]).unwrap())
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child=cmd.spawn().expect("spawn CSAP V2 watch client");
+    unsafe{CloseHandle(write_pipe);}
+    let spawned_pid=child.id();
+    assert!(spawned_pid>0,"expected valid OS child PID");
+
+    struct KillOnDrop(Option<std::process::Child>);
+    impl Drop for KillOnDrop{
+        fn drop(&mut self){
+            if let Some(mut c)=self.0.take(){let _=c.kill();let _=c.wait();}
+        }
+    }
+    let stdout=child.stdout.take().unwrap();
+    let stderr=child.stderr.take().unwrap();
+    let mut guard=KillOnDrop(Some(child));
+    let (line_tx,line_rx)=mpsc::channel();
+    let err_tx=line_tx.clone();
+    let reader=std::thread::spawn(move||{
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok){
+            if line_tx.send(line).is_err(){break;}
+        }
+    });
+    let err_reader=std::thread::spawn(move||{
+        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok){
+            if err_tx.send(line).is_err(){break;}
+        }
+    });
+    let mut pipe_file=unsafe{fs::File::from_raw_handle(read_pipe as RawHandle)};
+    let pipe_reader=std::thread::spawn(move||{
+        let mut wire=Vec::new();
+        pipe_file.read_to_end(&mut wire).unwrap();
+        wire
+    });
+
+    // Pass 1: commit returns HTTP 409 Conflict -> expect SYNC ERROR and zero false SYNC OK.
+    let mut saw_pass1_anchor=false;
+    let err_deadline=Instant::now()+Duration::from_secs(20);
+    loop{
+        let rem=err_deadline.saturating_duration_since(Instant::now());
+        let line=line_rx.recv_timeout(rem).expect("timed out waiting for Pass 1 SYNC ERROR on 409");
+        if line==format!("ADVISORY V2 PASS {gen_hex} 1"){saw_pass1_anchor=true;continue;}
+        assert_ne!(line,"SYNC OK","409 commit conflict must never report SYNC OK");
+        if line.starts_with("SYNC ERROR"){
+            assert!(line.contains("409"),"expected 409 diagnostic in SYNC ERROR, got: {line}");
+            break;
+        }
+    }
+    assert!(saw_pass1_anchor,"expected ADVISORY V2 PASS 1 anchor before SYNC ERROR");
+    assert_eq!(put_chunks.load(Ordering::SeqCst),expected_chunks,"all chunks should be staged before commit 409");
+    assert_eq!(commits.load(Ordering::SeqCst),1);
+
+    // Pass 2: clear 409 fault and trigger immediate sync.request -> expect staged chunk reuse + SYNC OK.
+    fail_commit_409.store(false,Ordering::SeqCst);
+    fs::write(cli_state.join("sync.request"),b"1\n").unwrap();
+    let mut saw_pass2_anchor=false;
+    let ok_deadline=Instant::now()+Duration::from_secs(20);
+    loop{
+        let rem=ok_deadline.saturating_duration_since(Instant::now());
+        let line=line_rx.recv_timeout(rem).expect("timed out waiting for Pass 2 recovery SYNC OK");
+        if line==format!("ADVISORY V2 PASS {gen_hex} 2"){saw_pass2_anchor=true;continue;}
+        assert!(!line.starts_with("SYNC ERROR"),"recovery pass unexpectedly emitted SYNC ERROR: {line}");
+        if line=="SYNC OK"{break;}
+    }
+    assert!(saw_pass2_anchor,"expected ADVISORY V2 PASS 2 anchor on recovery");
+    assert_eq!(put_chunks.load(Ordering::SeqCst),expected_chunks,"recovery pass must reuse staged chunks with zero duplicate PUTs");
+    assert_eq!(get(&server.w.root,"recover-409.bin"),payload);
+
+    // Pass 3: warm no-op sync.request -> expect zero chunk/commit calls and clean SYNC OK.
+    let commits_before_warm=commits.load(Ordering::SeqCst);
+    fs::write(cli_state.join("sync.request"),b"2\n").unwrap();
+    let mut saw_pass3_anchor=false;
+    let warm_deadline=Instant::now()+Duration::from_secs(15);
+    loop{
+        let rem=warm_deadline.saturating_duration_since(Instant::now());
+        let line=line_rx.recv_timeout(rem).expect("timed out waiting for Pass 3 warm SYNC OK");
+        if line==format!("ADVISORY V2 PASS {gen_hex} 3"){saw_pass3_anchor=true;continue;}
+        assert!(!line.starts_with("SYNC ERROR"),"warm pass unexpectedly emitted SYNC ERROR: {line}");
+        if line=="SYNC OK"{break;}
+    }
+    assert!(saw_pass3_anchor,"expected ADVISORY V2 PASS 3 anchor on warm pass");
+    assert_eq!(put_chunks.load(Ordering::SeqCst),expected_chunks,"warm pass must make zero chunk uploads");
+    assert_eq!(commits.load(Ordering::SeqCst),commits_before_warm,"warm pass must make zero commit requests");
+
+    // Request graceful stop and correlate same OS child PID with real exit code 0.
+    fs::write(cli_state.join("stop.request"),b"1\n").unwrap();
+    let mut child=guard.0.take().unwrap();
+    assert_eq!(child.id(),spawned_pid);
+    let stop_deadline=Instant::now()+Duration::from_secs(10);
+    let mut real_exit_code=None;
+    while Instant::now()<stop_deadline{
+        if let Some(st)=child.try_wait().unwrap(){
+            real_exit_code=st.code();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if real_exit_code.is_none(){let _=child.kill();let _=child.wait();}
+    let _=reader.join();
+    let _=err_reader.join();
+    let wire=pipe_reader.join().unwrap();
+    let _=stop_tx.send(());
+    srv_thread.join().unwrap();
+    assert_eq!(real_exit_code,Some(0),"expected watch client PID {spawned_pid} to exit with code 0");
+
+    // Decode all CSAP V2 binary frames and verify Pass 1 ended in Error (4), Pass 2 ended in Complete (3) with full reuse, Pass 3 emitted 0 transfer frames.
+    let mut offset=0usize;
+    let mut pass1_kinds=Vec::new();
+    let mut pass2_kinds=Vec::new();
+    let mut pass2_complete_counts=None;
+    let mut pass3_frames=0usize;
+    while offset<wire.len(){
+        assert!(wire.len()>=offset+52,"truncated CSAP V2 header at {offset}");
+        assert_eq!(&wire[offset..offset+4],b"CSAP");
+        assert_eq!(wire[offset+4],2);
+        let kind=wire[offset+5];
+        let plen=u32::from_le_bytes(wire[offset+8..offset+12].try_into().unwrap()) as usize;
+        let pass=u64::from_le_bytes(wire[offset+28..offset+36].try_into().unwrap());
+        let pstart=offset+52;
+        assert!(wire.len()>=pstart+plen,"truncated CSAP V2 payload at {offset}");
+        match pass{
+            0=>assert_eq!(kind,0,"pass 0 must only be Hello"),
+            1=>pass1_kinds.push(kind),
+            2=>{
+                pass2_kinds.push(kind);
+                if kind==3{
+                    let ready=u64::from_le_bytes(wire[pstart..pstart+8].try_into().unwrap());
+                    let transferred=u64::from_le_bytes(wire[pstart+8..pstart+16].try_into().unwrap());
+                    let total=u64::from_le_bytes(wire[pstart+16..pstart+24].try_into().unwrap());
+                    pass2_complete_counts=Some((ready,transferred,total));
+                }
+            }
+            3=>pass3_frames+=1,
+            other=>panic!("unexpected CSAP V2 pass {other}"),
+        }
+        offset=pstart+plen;
+    }
+    assert!(pass1_kinds.contains(&1)&&pass1_kinds.contains(&4)&&!pass1_kinds.contains(&3),"Pass 1 CSAP V2 frames must contain Start(1) and Error(4) without Complete(3), got {pass1_kinds:?}");
+    assert!(pass2_kinds.contains(&1)&&pass2_kinds.contains(&3)&&!pass2_kinds.contains(&4),"Pass 2 CSAP V2 frames must contain Start(1) and Complete(3) without Error(4), got {pass2_kinds:?}");
+    assert_eq!(pass2_complete_counts,Some((payload.len() as u64,0,payload.len() as u64)),"Pass 2 Complete frame must report ready==total and transferred==0 (100% staged reuse)");
+    assert_eq!(pass3_frames,0,"Pass 3 warm no-op must emit zero CSAP V2 transfer frames");
+}
