@@ -8,6 +8,8 @@ use std::{fs::{self,File},io::{Read,Write},path::Path,time::Duration};
 #[path="direct_index_preflight.rs"] mod direct_index_preflight;
 #[path="direct_webdav_move.rs"] mod direct_webdav_move;
 #[path="direct_s3_publication.rs"] mod direct_s3_publication;
+#[cfg(test)]
+#[path="direct_shard_parallel_model.rs"] mod direct_shard_parallel_model;
 pub use direct_index_preflight::DirectIndexPreflight;
 const OWNER:&str=".cloudsync-direct/owner.json";
 const PAGE:i64=256;
