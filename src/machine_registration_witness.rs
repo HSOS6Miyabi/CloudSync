@@ -90,6 +90,13 @@ impl MachineWitness{
             &&root_identity(&directory_handle(&self.root)?)?==self.id,"machine root identity changed");
         Ok(())
     }
+    // Root-only match of this real held admission/witness. Never qualifies an
+    // item, a processor policy, a Shell property, or a registration by itself.
+    pub(super) fn matches_active_root(&self,requested:&Path)->bool{
+        self.marker_handle.as_ref().is_some_and(|f|security::private_file_locked(f).is_ok())
+            &&requested.canonicalize().is_ok_and(|p|p==self.root)
+            &&self.verify_root().is_ok()
+    }
     pub(super) fn arm(base:&Path,sid:&str,root:&Path,root_already_registered:bool,fresh_admit:impl FnOnce(&Path,&File)->Result<()>)->Result<Self>{
         let mut witness=Self::scope(base,sid,root)?;
         witness.verify_root()?;
@@ -182,6 +189,20 @@ mod tests{
         let invalid=owner.join("not-a-marker.pending");
         assert!(security::create_machine_pending_child(&invalid).is_err());
         assert!(!invalid.exists());
+    }
+    #[test]
+    fn machine_joint_root_match_refuses_unarmed_and_different_root(){
+        let t=tempfile::tempdir().unwrap();let base=t.path().join("machine");
+        let root=t.path().join("root");let other=t.path().join("other");
+        for p in [&base,&root,&other]{fs::create_dir(p).unwrap();}
+        File::create(base.join("admission.lock")).unwrap();
+        let sid="S-1-5-21-1-2-3-4";
+        let unarmed=MachineWitness::scope(&base,sid,&root).unwrap();
+        assert!(!unarmed.matches_active_root(&root));
+        assert!(!unarmed.matches_active_root(&other));
+        drop(unarmed);
+        // Do not simulate a connected provider or assert positive Shell proof
+        // from an unregistered synthetic directory.
     }
     #[test]
     fn machine_marker_unknown_survives_and_terminal_proof_is_required(){
