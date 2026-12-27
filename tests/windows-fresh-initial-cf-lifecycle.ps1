@@ -22,6 +22,17 @@ function Invoke-OwnedMachineCloudFilesGate(
     $remoteFile=Join-Path $remote 'online.bin';$localFile=Join-Path $local 'keep.bin';$leaf=Join-Path $local 'online.bin'
     [IO.File]::WriteAllBytes($remoteFile,[Security.Cryptography.RandomNumberGenerator]::GetBytes(131385))
     [IO.File]::WriteAllBytes($localFile,[Security.Cryptography.RandomNumberGenerator]::GetBytes(16385))
+    # Shared-workspace is intentionally read-only. The ordinary, already
+    # resident local file matches its remote counterpart by size+hash. Native
+    # reconcile marks that file in sync without attempting an upload. Keep
+    # the distinct online.bin as a genuinely cold remote-only placeholder.
+    $remoteResident=$null;$remoteResidentPin=$null;$remoteResidentOriginal=$null;$residentOriginal=$null
+    if($FreshBasic){
+        $remoteResident=Join-Path $remote 'keep.bin'
+        [IO.File]::Copy($localFile,$remoteResident,$false)
+        $remoteResidentPin=File-Pin $remoteResident
+        Assert-SnapshotEqual (File-Pin $localFile) $remoteResidentPin 'matching fixture bytes before client'
+    }
     $remotePin=File-Pin $remoteFile;$localPin=File-Pin $localFile
     $token=[guid]::NewGuid().ToString('N')
     # Native read-only metadata with OPEN_REPARSE_POINT, never hydrate a leaf
@@ -58,6 +69,27 @@ public static class CsInstalledCfFixtureNative {
    try{var p=Process.GetProcessById((int)pi.dwProcessId);var h=p.Handle;return p;}
    finally{CloseHandle(pi.hThread);CloseHandle(pi.hProcess);}
  }
+ public static string ReadFullyResidentHash(string path,string expectedPhysical,long expectedLength){
+   // Check the exact CF physical item and actual resident data before a
+   // read. Hold the opened data file without share-delete/write; no remote
+   // cold-file read, no product policy changes, no synthetic data result.
+   var before=ReadCore(path,true,false);
+   if(before.PhysicalId!=expectedPhysical||before.CfState==0xffffffff||(before.CfState&1)==0||before.OnDiskBytes<expectedLength)
+     throw new InvalidOperationException("Fully resident CF identity not proved");
+   using(var h=CreateFileW(path,0x80000080u,1,IntPtr.Zero,3,0,IntPtr.Zero)){
+     Need(!h.IsInvalid);
+     byte[] id=new byte[24];Need(GetFileInformationByHandleEx(h,18,id,24));
+     if(Convert.ToHexString(id)!=expectedPhysical)throw new InvalidOperationException("Resident data handle changed");
+     using(var stream=new FileStream(h,FileAccess.Read)){
+       if(stream.Length!=expectedLength)throw new InvalidOperationException("Resident data length changed");
+       using(var sha=System.Security.Cryptography.SHA256.Create()){
+         string digest=Convert.ToHexString(sha.ComputeHash(stream));
+         if(stream.Position!=expectedLength)throw new InvalidOperationException("Resident read length differs");
+         return digest;
+       }
+     }
+   }
+ }
  public static Meta Read(string path,bool leaf){return ReadCore(path,leaf,!leaf);}
   public static Meta ReadOrdinaryDirectory(string path){
     var m=ReadCore(path,false,false);
@@ -85,6 +117,15 @@ public static class CsInstalledCfFixtureNative {
  }
 }
 "@
+    }
+    function Read-OwnResidentPin {
+        if(!$FreshBasic){return File-Pin $localFile}
+        $rootNow=[CsInstalledCfFixtureNative]::Read($local,$false)
+        if(!$rootNow.RootRegistered -or $rootNow.PhysicalId-cne$rootBefore.PhysicalId){throw 'Qualified resident parent root changed'}
+        $hash=[CsInstalledCfFixtureNative]::ReadFullyResidentHash($localFile,$residentOriginal.PhysicalId,$localPin.bytes)
+        $after=[CsInstalledCfFixtureNative]::Read($localFile,$true)
+        if($after.PhysicalId-cne$residentOriginal.PhysicalId -or $after.CfState-eq0xffffffff -or ($after.CfState-band 1)-eq0 -or $after.OnDiskBytes-lt$localPin.bytes){throw 'Resident proof changed after same-handle read'}
+        return [ordered]@{bytes=$localPin.bytes;sha256=$hash}
     }
     function Write-OwnJson([string]$name,$value){
         $p=Join-Path $EvidenceDirectory $name
@@ -244,6 +285,13 @@ public static class CsInstalledCfFixtureNative {
                 }))
             }finally{$identity.Dispose()}
         }
+        if($FreshBasic){
+            $remoteResidentOriginal=[CsInstalledCfFixtureNative]::Read($remoteResident,$true)
+            $residentOriginal=[CsInstalledCfFixtureNative]::Read($localFile,$true)
+            foreach($m in $remoteResidentOriginal,$residentOriginal){
+                if([string]::IsNullOrEmpty($m.PhysicalId) -or $m.CfState-ne0 -or ($m.Attributes-band 0x441400)-ne0){throw 'Resident initial ordinary files not proved'}
+            }
+        }
         $server=Start-OwnServer $port 'initial';Wait-OwnServer $server $port
         $made=Run-FixtureCli @('client','--root',$local,'--state',$index,'--server',$url,'--cloud-files','--once') 'real-installed-cloud-client'
         if($made.Code -ne 0){throw 'Installed client did not create fixture'}
@@ -252,7 +300,14 @@ public static class CsInstalledCfFixtureNative {
         # Keep a separate pre-existing resident local file and the exact
         # remote source identity. The online-only leaf itself is deliberately
         # cold here; do not read it while the one-shot provider is offline.
-        $residentBefore=File-Pin $localFile
+        if($FreshBasic){
+            $residentMeta=[CsInstalledCfFixtureNative]::Read($localFile,$true)
+            if($residentMeta.PhysicalId-cne$residentOriginal.PhysicalId -or $residentMeta.CfState-eq0xffffffff -or ($residentMeta.CfState-band 1)-eq0 -or $residentMeta.OnDiskBytes-lt$localPin.bytes){throw 'Actual same fully resident CF item not proved'}
+            $remoteResidentNow=[CsInstalledCfFixtureNative]::Read($remoteResident,$true)
+            if($remoteResidentNow.PhysicalId-cne$remoteResidentOriginal.PhysicalId -or $remoteResidentNow.CfState-ne0 -or ($remoteResidentNow.Attributes-band 0x441400)-ne0){throw 'Resident backend item changed'}
+            Assert-SnapshotEqual $remoteResidentPin (File-Pin $remoteResident) 'read-only matched backend bytes'
+        }
+        $residentBefore=Read-OwnResidentPin
         Assert-SnapshotEqual $localPin $residentBefore 'resident file before detach'
         $remoteBefore=[CsInstalledCfFixtureNative]::Read($remoteFile,$true)
         if([string]::IsNullOrEmpty($remoteBefore.PhysicalId) -or $remoteBefore.CfState -ne 0 -or ($remoteBefore.Attributes-band 0x441400)-ne0){throw 'Ordinary backend source not proved'}
@@ -263,7 +318,7 @@ public static class CsInstalledCfFixtureNative {
         $j=$census.Out.Trim()|ConvertFrom-Json
         function Assert-OwnOriginalBytes([string]$Phase){
             Assert-SnapshotEqual $remotePin (File-Pin $remoteFile) "$Phase peer bytes"
-            Assert-SnapshotEqual $localPin (File-Pin $localFile) "$Phase local bytes"
+            Assert-SnapshotEqual $localPin (Read-OwnResidentPin) "$Phase local bytes"
             Assert-SnapshotEqual $indexPin (File-Pin $sentinel) "$Phase index bytes"
         }
         [void](Write-OwnJson 'registered-root-proof.json' ([ordered]@{fixture=$fixture;root=$rootBefore;leaf=$leafBefore;remote=$remotePin;local=$localPin;index=$indexPin;census=$j}))
@@ -292,6 +347,19 @@ public static class CsInstalledCfFixtureNative {
         Assert-SnapshotEqual $residentBefore $residentAfter 'resident file after detach'
         $remoteAfter=[CsInstalledCfFixtureNative]::Read($remoteFile,$true)
         if($remoteAfter.PhysicalId-cne$remoteBefore.PhysicalId -or $remoteAfter.CfState-ne0 -or ($remoteAfter.Attributes-band 0x441400)-ne0){throw 'Backend source identity or state changed'}
+        if($FreshBasic){
+            $residentFinal=[CsInstalledCfFixtureNative]::Read($localFile,$true)
+            $remoteResidentFinal=[CsInstalledCfFixtureNative]::Read($remoteResident,$true)
+            if($residentFinal.PhysicalId-cne$residentOriginal.PhysicalId -or $residentFinal.CfState-ne0 -or ($residentFinal.Attributes-band 0x441400)-ne0){throw 'Resident local item not restored as same ordinary file'}
+            if($remoteResidentFinal.PhysicalId-cne$remoteResidentOriginal.PhysicalId -or $remoteResidentFinal.CfState-ne0 -or ($remoteResidentFinal.Attributes-band 0x441400)-ne0){throw 'Resident backend physical item changed at detach'}
+            Assert-SnapshotEqual $remoteResidentPin (File-Pin $remoteResident) 'resident backend independent readback'
+            [void](Write-OwnJson 'matched-resident-readonly-lifecycle.json' ([ordered]@{
+                residentOriginal=$residentOriginal;residentBeforeDetach=$residentMeta;residentAfterDetach=$residentFinal
+                localBefore=$localPin;localAfter=$residentAfter
+                peerOriginal=$remoteResidentOriginal;peerFinal=$remoteResidentFinal;peerBytes=(File-Pin $remoteResident)
+                proof='same pre-existing resident file marked by ordinary CF client, restored ordinary after detach; read-only backend object unchanged; no upload asserted'
+            }))
+        }
         $remoteReadBack=File-Pin $remoteFile
         Assert-SnapshotEqual $remotePin $remoteReadBack 'independent backend same-object readback after detach'
         [void](Write-OwnJson 'retained-resident-and-hydrated-proof.json' ([ordered]@{
@@ -310,6 +378,7 @@ public static class CsInstalledCfFixtureNative {
           [pscustomobject]@{Path=$remoteFile;Pin=(File-Pin $remoteFile)},
           [pscustomobject]@{Path=$localFile;Pin=(File-Pin $localFile)},
           [pscustomobject]@{Path=$sentinel;Pin=(File-Pin $sentinel)}
+          if($FreshBasic){[pscustomobject]@{Path=$remoteResident;Pin=(File-Pin $remoteResident)}}
         )}
     } finally {
         # No forced process stop, no unregistration or deletion on failure.
