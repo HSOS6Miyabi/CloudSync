@@ -1,3 +1,4 @@
+#include "paired_cli_system_environment.h"
 #include <windows.h>
 #include <sddl.h>
 #include "../native/workspace_retirement_idle.h"
@@ -732,7 +733,6 @@ std::optional<int> read_checked_profile_mode(){
 }
 #include "managed_local_setup_dialog.h"
 #include "managed_local_manual.h"
-#include "paired_cli_system_environment.h"
 #include "direct_selection_ui.h"
 #include "manual_exclusions_editor.h"
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
