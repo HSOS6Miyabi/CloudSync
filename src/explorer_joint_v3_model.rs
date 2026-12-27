@@ -561,6 +561,8 @@ mod tests {
         assert_eq!(actual(dir, DirectoryPrior::Unknown), DirectoryPrefix::Hold);
         assert_eq!(actual(dir, DirectoryPrior::Fresh([0; 32])), DirectoryPrefix::Hold);
         assert_eq!(project_directory_prefix(r, v, Some(dir), None, DirectoryPrior::Fresh([10; 32])), DirectoryPrefix::Hold);
+        assert_eq!(project_directory_prefix(r, v, Some(dir), Some(DirectoryObservation { commit_receipt: [37; 32], ..dir }),
+            DirectoryPrior::Fresh([10; 32])), DirectoryPrefix::Hold);
         assert_eq!(actual(DirectoryObservation { kind: ItemKind::File, ..dir }, DirectoryPrior::Fresh([10; 32])), DirectoryPrefix::Hold);
         assert_eq!(actual(DirectoryObservation { state: CommitState::Staged, ..dir }, DirectoryPrior::Fresh([10; 32])), DirectoryPrefix::Hold);
         assert_eq!(actual(DirectoryObservation { registration: [90; 16], ..dir }, DirectoryPrior::Fresh([10; 32])), DirectoryPrefix::Hold);
@@ -581,6 +583,8 @@ mod tests {
             DirectoryPrefix::V3(expected));
         let mut old_with_split = OLD.to_vec();
         old_with_split.push(SPLIT_RESOURCE);
+        assert_eq!(project_directory_prefix(r, next, Some(successor), Some(successor),
+            DirectoryPrior::Acked { directory: dir, ack: [0; 32], resources: &OLD }), DirectoryPrefix::Hold);
         assert_eq!(project_directory_prefix(r, next, Some(successor), Some(successor), acked(dir, &old_with_split)),
             DirectoryPrefix::Hold);
         assert_eq!(project_directory_prefix(r, next, Some(successor), Some(successor),
