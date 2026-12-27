@@ -166,6 +166,61 @@ fn inspect_local_file_exact(path: &Path) -> Result<Option<LocalObserved>> {
     Ok(Some(LocalObserved { identity, file_id }))
 }
 
+// Hold the observed physical generation and its verified bytes across the
+// same-handle no-replace archive rename, rather than reopen an observed name.
+#[cfg(windows)]
+fn archive_verified_local_delete(
+    w: &Workspace, relative: &str, archive: &Path, observed: &LocalObserved,
+) -> Result<bool> {
+    let Some(physical) = observed.file_id.as_deref() else { return Ok(false) };
+    let Some((path, _source_parents)) =
+        crate::remote_store::direct_local_path_lease(&w.root, relative)? else { return Ok(false) };
+    let parent = archive.parent().context("missing local archive parent")?;
+    ensure!(parent == w.work.join("bidirectional-archive"), "invalid local archive scope");
+    let _work_parent = crate::model::ordinary_directory_lease(&w.work)?;
+    w.verify()?; // both source ancestors and stored workspace parent held
+    fs::create_dir_all(parent)?;
+    let _archive_parent = crate::model::ordinary_directory_lease(parent)?;
+    w.verify()?;
+    let mut file = crate::managed_local_security::open_move_locked(&path, false)?;
+    if crate::remote_store::direct_local_file_id(&file)? != physical
+        || file.metadata()?.len() != observed.identity.size {
+        return Ok(false);
+    }
+    let actual = crate::ordinary_file::copy_checked(
+        &mut file, &mut std::io::sink(), observed.identity.size,
+    )?;
+    if actual != observed.identity || crate::remote_store::direct_local_file_id(&file)? != physical {
+        return Ok(false);
+    }
+    w.verify()?;
+    crate::managed_local_security::rename_locked(&file, archive)?;
+    Ok(true)
+}
+
+enum RemoteDeleteRecovery { Settled, RolledBack, ConflictHeld, HoldPending }
+fn classify_remote_delete_recovery(
+    conditional_http: bool, local_absent: bool, remote: Option<&Identity>, base: Option<&Identity>,
+) -> RemoteDeleteRecovery {
+    // The pending row has no durable dispatch success receipt or version
+    // proof. A missing name (or same bytes at a recreated name) does not
+    // establish that the version-bound DELETE completed or never applied.
+    if conditional_http{return RemoteDeleteRecovery::HoldPending}
+    if local_absent&&remote.is_none(){RemoteDeleteRecovery::Settled}
+    else if remote==base{RemoteDeleteRecovery::RolledBack}
+    else{RemoteDeleteRecovery::ConflictHeld}
+}
+
+enum SftpDeleteRecovery { Settled, RolledBack, HoldPending }
+fn classify_sftp_delete_recovery(
+    local_absent: bool, remote: Option<&Identity>, archive: Option<&Identity>, base: Option<&Identity>,
+) -> SftpDeleteRecovery {
+    let Some(base)=base else{return SftpDeleteRecovery::HoldPending};
+    if local_absent&&remote.is_none()&&archive==Some(base){SftpDeleteRecovery::Settled}
+    else if remote==Some(base)&&archive.is_none(){SftpDeleteRecovery::RolledBack}
+    else{SftpDeleteRecovery::HoldPending}
+}
+
 fn conflict_copy_sibling(path: &str, remote_digest: &str) -> Result<String> {
     let short = &remote_digest[..remote_digest.len().min(8)];
     let (dir, leaf) = match path.rsplit_once('/') {
@@ -306,10 +361,14 @@ impl Direct {
         tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)", [shard])?;
         tx.execute("DELETE FROM client_pending WHERE path=?1", [path])?;
         if let Some(id) = op_id {
+            if webdav_attempt.is_some() {
+                ensure!(tx.execute("UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1 AND path=?2 AND state='PENDING'", params![id,path])? == 1, "WebDAV bidirectional journal no longer matches pending operation");
+            } else {
             tx.execute(
                 "UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1",
                 [id],
             )?;
+            }
         }
         if let Some(attempt) = webdav_attempt {
             attempt.retire(&tx)?;
@@ -605,16 +664,37 @@ impl Direct {
                     }
                 }
                 "DELETE_REMOTE" => {
-                    if remote_obs.is_none() && local_obs.is_none() {
-                        self.remove_baseline_row(&row.path, Some(&row.op_id))?;
-                        "SETTLED"
-                    } else if remote_obs.as_ref().map(|r| &r.identity) == base_id.as_ref() {
-                        self.mark_journal_state(&row.op_id, "ROLLED_BACK")?;
-                        "ROLLED_BACK"
-                    } else {
-                        held_conflicts.insert(row.path.clone());
-                        self.mark_journal_state(&row.op_id, "CONFLICT_HELD")?;
-                        "CONFLICT_HELD"
+                    let disposition=if self.store.is_sftp(){
+                        let quarantine=self.store.sftp_delete_quarantine_observation(&remote_key,&row.op_id)?;
+                        match classify_sftp_delete_recovery(local_obs.is_none(),remote_obs.as_ref().map(|r|&r.identity),quarantine.as_ref(),base_id.as_ref()){
+                            SftpDeleteRecovery::Settled=>RemoteDeleteRecovery::Settled,
+                            SftpDeleteRecovery::RolledBack=>RemoteDeleteRecovery::RolledBack,
+                            SftpDeleteRecovery::HoldPending=>RemoteDeleteRecovery::HoldPending,
+                        }
+                    }else{
+                        classify_remote_delete_recovery(self.store.is_s3()||self.store.is_webdav(),
+                            local_obs.is_none(),remote_obs.as_ref().map(|r|&r.identity),base_id.as_ref())
+                    };
+                    match disposition{
+                        RemoteDeleteRecovery::Settled=>{
+                            self.remove_baseline_row(&row.path,Some(&row.op_id))?;
+                            "SETTLED"
+                        }
+                        RemoteDeleteRecovery::RolledBack=>{
+                            self.mark_journal_state(&row.op_id,"ROLLED_BACK")?;
+                            "ROLLED_BACK"
+                        }
+                        RemoteDeleteRecovery::ConflictHeld=>{
+                            held_conflicts.insert(row.path.clone());
+                            self.mark_journal_state(&row.op_id,"CONFLICT_HELD")?;
+                            "CONFLICT_HELD"
+                        }
+                        RemoteDeleteRecovery::HoldPending=>{
+                            // Both unknown HTTP dispatch and unproved SFTP
+                            // quarantine remain guarded across every pass.
+                            held_conflicts.insert(row.path.clone());
+                            "HOLD_PENDING"
+                        }
                     }
                 }
                 _ => {
@@ -624,7 +704,7 @@ impl Direct {
                     "CONFLICT_HELD"
                 }
             };
-            recovered += 1;
+            if outcome != "HOLD_PENDING" { recovered += 1; }
             println!(
                 "SYNC BIDIRECTIONAL RECOVERY {}",
                 serde_json::json!({
@@ -1087,10 +1167,15 @@ impl Direct {
             return Ok((false, false));
         }
 
+        if self.store.is_webdav() && expected_remote.is_some() {
+            self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
+            anyhow::bail!("Direct WebDAV bidirectional replacement requires provider-qualified atomic destination replacement; both versions preserved");
+        }
         self.ensure_remote_ancestors(&remote_key, false)?;
 
         let mut used_sftp_copy = false;
         let mut webdav_attempt = None;
+        let mut webdav_published = None;
         if expected_remote.is_none() {
             if let Some(src_logical) = sftp_copy_source {
                 let src_key = Self::remote_path(src_logical);
@@ -1128,30 +1213,13 @@ impl Direct {
                     self.store.direct_webdav_supported(),
                     "Direct WebDAV MOVE scope unavailable"
                 );
-                let prior_entry_json: Option<String> = self
-                    .db
-                    .db
-                    .query_row(
-                        "SELECT entry FROM main.direct_files WHERE path=?1",
-                        [path],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let actual_old_entry: Entry = prior_entry_json
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()?
-                    .unwrap_or_default();
-                self.db.db.execute(
-                    "INSERT OR IGNORE INTO main.client_pending(path) VALUES(?1)",
-                    [path],
-                )?;
                 let publish_res = self.store.direct_webdav_publish(
                     &remote_key,
                     snapshot.path(),
                     &local_obs.identity,
-                    expected_remote.is_some(),
-                    |w| direct_webdav_move::begin(&self.db.db, path, &actual_old_entry, &entry, w),
+                    false,
+                    |w| direct_webdav_move::begin_bidirectional(
+                        &self.db.db, path, &op_id, action, aux, expected_remote, &entry, w),
                 );
                 let (attempt, published) = match publish_res {
                     Ok(v) => v,
@@ -1169,6 +1237,7 @@ impl Direct {
                     return Err(e);
                 }
                 webdav_attempt = Some(attempt);
+                webdav_published = Some(published);
             } else {
                 let _lease =
                     self.publish_owned_file(&remote_key, snapshot.path(), &old_entry, &entry)?;
@@ -1188,6 +1257,9 @@ impl Direct {
             size: confirmed.identity.size,
             modified: confirmed.modified,
         };
+        if let Some(published) = webdav_published.as_ref() {
+            self.store.verify_direct_webdav_published(published)?;
+        }
         self.commit_file_baseline(
             path,
             &confirmed.identity,
@@ -1200,21 +1272,31 @@ impl Direct {
         Ok((true, used_sftp_copy))
     }
 
-    fn delete_local_bidirectional(&self, path: &str, expected: &Identity) -> Result<bool> {
+    fn delete_local_bidirectional(
+        &self, path: &str, expected: &Identity, observed: &LocalObserved,
+    ) -> Result<bool> {
         let op_id = self.record_journal_begin(path, "DELETE_LOCAL", Some(expected), None, None)?;
+        if &observed.identity != expected {
+            self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
+            return Ok(false);
+        }
+        #[cfg(not(windows))]
         let target_path = self.w.path(path)?;
-        let current = inspect_local_file_exact(&target_path)?;
-        if current.as_ref().map(|c| &c.identity) != Some(expected) {
+        #[cfg(not(windows))]
+        if inspect_local_file_exact(&target_path)?.as_ref().map(|c| &c.identity) != Some(expected) {
             self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
             return Ok(false);
         }
         let archive_dir = self.archive_dir_local();
+        #[cfg(not(windows))]
         fs::create_dir_all(&archive_dir)?;
         let archive_path = archive_dir.join(format!("deleted-{op_id}"));
         #[cfg(windows)]
         {
-            let handle = crate::managed_local_security::open_move_locked(&target_path, false)?;
-            crate::managed_local_security::rename_locked(&handle, &archive_path)?;
+            if !archive_verified_local_delete(&self.w, path, &archive_path, observed)? {
+                self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
+                return Ok(false);
+            }
         }
         #[cfg(not(windows))]
         fs::rename(&target_path, &archive_path)?;
@@ -1552,7 +1634,7 @@ impl Direct {
                                 applied += 1;
                                 handled_files.insert(new_p.to_owned());
                                 if opts.delete_local {
-                                    if self.delete_local_bidirectional(old_p, &base.identity())? {
+                                    if self.delete_local_bidirectional(old_p, &base.identity(), &local_scan.files[old_p])? {
                                         applied += 1;
                                         handled_files.insert(old_p.clone());
                                     }
@@ -1719,7 +1801,7 @@ impl Direct {
                     side: Side::Local,
                     expected,
                 } => {
-                    if self.delete_local_bidirectional(&p, &expected)? {
+                    if self.delete_local_bidirectional(&p, &expected, &local_scan.files[&p])? {
                         applied += 1;
                     } else {
                         conflict_paths.insert(p.clone());
@@ -1898,6 +1980,121 @@ mod tests {
     ) -> Result<Direct> {
         let pre = Direct::preflight_index(root, state, init)?;
         Direct::open_bidirectional(root, state, cfg, init, opts, pre)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bidirectional_local_delete_rejects_replaced_or_changed_observed_file() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        fs::create_dir(&root)?;
+        let w = Workspace::open(&root, &state)?;
+        let archive = w.work.join("bidirectional-archive");
+        let file = root.join("item");
+        let prior = root.join("prior");
+        let neighboring = root.join("neighbor");
+        let retired = archive.join("retired");
+        fs::write(&file, b"oldA")?;
+        fs::write(&neighboring, b"untouched")?;
+        let observed = inspect_local_file_exact(&file)?.unwrap();
+        ensure!(observed.file_id.is_some(), "physical identity fixture unavailable");
+
+        // Even equal bytes at the same pathname do not prove the observed file.
+        fs::rename(&file, &prior)?;
+        fs::write(&file, b"oldA")?;
+        ensure!(inspect_local_file_exact(&file)?.unwrap().file_id != observed.file_id,
+            "replacement fixture did not change generation");
+        assert!(!archive_verified_local_delete(&w, "item", &retired, &observed)?);
+        assert_eq!(fs::read(&file)?, b"oldA");
+        assert_eq!(fs::read(&prior)?, b"oldA");
+        assert!(!retired.exists());
+
+        let replacement = inspect_local_file_exact(&file)?.unwrap();
+        fs::write(&file, b"newA")?;
+        assert_eq!(inspect_local_file_exact(&file)?.unwrap().file_id, replacement.file_id);
+        assert!(!archive_verified_local_delete(&w, "item", &retired, &replacement)?);
+        assert_eq!(fs::read(&file)?, b"newA");
+        assert!(!retired.exists());
+
+        let valid = inspect_local_file_exact(&file)?.unwrap();
+        fs::write(&retired, b"occupied")?;
+        assert!(archive_verified_local_delete(&w, "item", &retired, &valid).is_err());
+        assert_eq!(fs::read(&retired)?, b"occupied");
+        assert_eq!(fs::read(&file)?, b"newA");
+        let valid_archive = archive.join("qualified");
+        assert!(archive_verified_local_delete(&w, "item", &valid_archive, &valid)?);
+        assert!(!file.exists());
+        let final_archive = inspect_local_file_exact(&valid_archive)?.unwrap();
+        assert_eq!(final_archive.file_id, valid.file_id);
+        assert_eq!(final_archive.identity, valid.identity);
+        assert_eq!(fs::read(&prior)?, b"oldA");
+        assert_eq!(fs::read(&neighboring)?, b"untouched");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bidirectional_local_delete_marks_stale_generation_conflict_without_baseline_loss() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        for directory in [&root, &state, &peer] { fs::create_dir(directory)?; }
+        let item = root.join("item");
+        let previous = tmp.path().join("previous");
+        fs::write(&item, b"prior")?;
+        let cfg = local_cfg(&peer);
+        let mut d = open_bidir(&root, &state, &cfg, true, BidirectionalOptions::default())?;
+        d.sync(true)?;
+        let observed = inspect_local_file_exact(&item)?.unwrap();
+        fs::remove_file(peer.join("files/item"))?;
+        fs::rename(&item, &previous)?;
+        fs::write(&item, b"prior")?;
+        assert!(!d.delete_local_bidirectional("item", &observed.identity, &observed)?);
+        let baseline: u64 = d.db.db.query_row(
+            "SELECT COUNT(*) FROM direct_bidirectional_baseline_v1 WHERE path='item'", [], |r| r.get(0))?;
+        let journal: u64 = d.db.db.query_row(
+            "SELECT COUNT(*) FROM direct_bidirectional_journal_v1 WHERE path='item' AND action='DELETE_LOCAL' AND state='CONFLICT_HELD'", [], |r| r.get(0))?;
+        assert_eq!(baseline, 1);
+        assert_eq!(journal, 1);
+        assert_eq!(fs::read(&item)?, b"prior");
+        assert_eq!(fs::read(&previous)?, b"prior");
+        assert!(!peer.join("files/item").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_remote_delete_recovery_never_settles_without_durable_receipt(){
+        let a=Identity{size:3,digest:model::digest(b"old")};
+        let b=Identity{size:3,digest:model::digest(b"new")};
+        for remote in [None,Some(&a),Some(&b)]{
+            for local_absent in [true,false]{
+                assert!(matches!(classify_remote_delete_recovery(true,local_absent,remote,Some(&a)),RemoteDeleteRecovery::HoldPending));
+            }
+        }
+        // Do not change the existing nonconditional Local behavior.
+        assert!(matches!(classify_remote_delete_recovery(false,true,None,Some(&a)),RemoteDeleteRecovery::Settled));
+        assert!(matches!(classify_remote_delete_recovery(false,true,Some(&a),Some(&a)),RemoteDeleteRecovery::RolledBack));
+        assert!(matches!(classify_remote_delete_recovery(false,true,Some(&b),Some(&a)),RemoteDeleteRecovery::ConflictHeld));
+    }
+
+    #[test]
+    fn sftp_delete_recovery_requires_verified_archive_or_intact_predecessor(){
+        let a=Identity{size:3,digest:model::digest(b"old")};
+        let b=Identity{size:3,digest:model::digest(b"new")};
+        assert!(matches!(classify_sftp_delete_recovery(true,None,Some(&a),Some(&a)),SftpDeleteRecovery::Settled));
+        assert!(matches!(classify_sftp_delete_recovery(true,Some(&a),None,Some(&a)),SftpDeleteRecovery::RolledBack));
+        for (local,remote,archive,base) in [
+            (true,None,None,Some(&a)),
+            (true,None,Some(&b),Some(&a)),
+            (true,Some(&b),Some(&a),Some(&a)),
+            (false,None,Some(&a),Some(&a)),
+            (true,Some(&a),Some(&a),Some(&a)),
+            (true,None,None,None),
+        ]{
+            assert!(matches!(classify_sftp_delete_recovery(local,remote,archive,base),SftpDeleteRecovery::HoldPending));
+        }
     }
 
     #[test]

@@ -186,6 +186,21 @@ impl Multipart{
         Ok(Self{part,concurrency:self.concurrency.min((1024*1024*1024/part).max(1))})
     }
 }
+// Bind the S3 mutation to the freshly verified strong object validator.
+// The per-request transport does not redirect/retry a potentially applied
+// mutation; existing ordinary storage authentication stays with the Operator.
+async fn conditional_direct_s3_delete(op:&Operator,p:&str,etag:&str)->Result<()>{
+    checked_relative(p)?;
+    ensure!(p.starts_with("files/")&&op.info().scheme()=="s3"&&op.info().capability().delete_with_if_match
+        &&remote_full_read::strong_etag(etag),"Direct S3 conditional file version unavailable; preserve remote object");
+    let http=reqwest013::Client::builder()
+        .redirect(reqwest013::redirect::Policy::none()).retry(reqwest013::retry::never())
+        .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(60)).http1_only().build()?;
+    let transport=opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(http));
+    let isolated=op.clone().with_context(opendal::OperationContext::new().with_http_transport(transport));
+    isolated.delete_with(p).if_match(etag).await
+        .context("Direct conditional S3 deletion refused or outcome unknown; retain pending operation")
+}
 #[derive(Clone)]
 pub enum Store{
     Local(PathBuf),
@@ -473,7 +488,7 @@ impl std::fmt::Display for SftpHostIdentityError{
     }
 }
 impl std::error::Error for SftpHostIdentityError{}
-pub struct Sftp{session:ssh2::Sftp,root:String,canonical_root:PathBuf,host_binding:String,mapping:Option<sftp_path_mapping::LexicalMapping>,#[cfg(windows)] native:Option<Mutex<crate::sftp_native::NativeSftp>>,#[cfg(windows)] native_binding:Option<(String,crate::sftp_native::Caps)>}
+pub struct Sftp{session:ssh2::Sftp,root:String,canonical_root:PathBuf,host_binding:String,mapping:Option<sftp_path_mapping::LexicalMapping>,no_replace_rename:std::sync::OnceLock<bool>,#[cfg(windows)] native:Option<Mutex<crate::sftp_native::NativeSftp>>,#[cfg(windows)] native_binding:Option<(String,crate::sftp_native::Caps)>}
 impl Sftp{
     fn require_reconnect_host_key(key:&[u8],expected:Option<&str>)->Result<()>{
         if let Some(expected)=expected{
@@ -565,7 +580,7 @@ impl Sftp{
             }
         }else{(None,None)};
         #[cfg(not(windows))]if direct&&report{println!("SYNC SFTP CAPABILITIES {}",serde_json::json!({"native_session":false,"copy_data":false,"fsync":false,"statvfs":false,"posix_rename":false}));}
-        Ok(Self{session:sftp,root,canonical_root,host_binding,mapping,#[cfg(windows)]native,#[cfg(windows)]native_binding})
+        Ok(Self{session:sftp,root,canonical_root,host_binding,mapping,no_replace_rename:std::sync::OnceLock::new(),#[cfg(windows)]native,#[cfg(windows)]native_binding})
     }
     fn path(&self,p:&str)->PathBuf{
         // Construct the remote path without applying Windows path separators.
@@ -1538,6 +1553,73 @@ impl Sftp {
         ensure!(&actual==expected&&self.direct_observe_legacy(p,expected.size)?.as_ref()==Some(expected),"incomplete owned candidate retained");
         Ok(())
     }
+    // The ordinary v3 rename path has no CAS. Verify its no-replace behavior
+    // on this exact authenticated connection before moving any data file.
+    // Probe objects are unique, exclusive-create, inside owned Direct metadata.
+    fn qualify_direct_no_replace(&self)->Result<()>{
+        let nonce=crate::model::new_id();
+        ensure!(self.direct_path(".cloudsync-direct",false)?.is_some(),"SFTP Direct metadata scope unavailable");
+        let dir=format!(".cloudsync-direct/rename-probe-{nonce}");
+        self.session.mkdir(&self.path(&dir),0o700)?;
+        ensure!(self.direct_path(&dir,false)?.is_some(),"SFTP rename probe directory not qualified");
+        let a=format!("{dir}/source");let b=format!("{dir}/occupied");let c=format!("{dir}/moved");
+        let first=format!("CloudSync synthetic rename probe source {nonce}");
+        let second=format!("CloudSync synthetic rename probe occupied {nonce}");
+        let identity=|data:&str|crate::ordinary_file::Identity{size:data.len() as u64,digest:crate::model::digest(data.as_bytes())};
+        let ia=identity(&first);let ib=identity(&second);
+        for (name,data) in [(&a,first.as_bytes()),(&b,second.as_bytes())]{
+            ensure!(self.direct_path(name,true)?.is_none(),"SFTP rename probe name occupied");
+            let mut file=self.session.open_mode(&self.path(name),ssh2::OpenFlags::CREATE|ssh2::OpenFlags::EXCLUSIVE|ssh2::OpenFlags::WRITE,0o600,ssh2::OpenType::File)?;
+            file.write_all(data)?;file.flush()?;file.close()?;
+        }
+        let matches=|name:&str,id:&crate::ordinary_file::Identity|->Result<bool>{Ok(self.direct_observe_legacy(name,id.size)?.as_ref()==Some(id))};
+        ensure!(matches(&a,&ia)?&&matches(&b,&ib)?,"SFTP rename probe bytes not verified");
+        let rejected=self.session.rename(&self.path(&a),&self.path(&b),Some(ssh2::RenameFlags::empty())).is_err();
+        ensure!(rejected&&matches(&a,&ia)?&&matches(&b,&ib)?,"SFTP server did not prove no-replace rename");
+        ensure!(self.direct_path(&c,true)?.is_none(),"SFTP rename probe third name occupied");
+        self.session.rename(&self.path(&a),&self.path(&c),Some(ssh2::RenameFlags::empty()))?;
+        ensure!(self.direct_path(&a,true)?.is_none()&&matches(&c,&ia)?&&matches(&b,&ib)?,"SFTP no-replace rename did not move exact probe");
+        // Only the exact, verified synthetic probe names in this unique
+        // metadata directory are disposable. No recursive or ambiguous cleanup.
+        for (name,id) in [(&b,&ib),(&c,&ia)]{
+            ensure!(matches(name,id)?,"SFTP rename probe changed; retain evidence");
+            self.session.unlink(&self.path(name))?;
+            ensure!(self.direct_path(name,true)?.is_none(),"SFTP rename probe cleanup unconfirmed");
+        }
+        self.session.rmdir(&self.path(&dir))?;
+        ensure!(self.direct_path(&dir,true)?.is_none(),"SFTP rename probe directory cleanup unconfirmed");
+        Ok(())
+    }
+    fn direct_quarantine(&self,p:&str,archive:&str,expected:&crate::ordinary_file::Identity)->Result<()>{
+        let supported=*self.no_replace_rename.get_or_init(||self.qualify_direct_no_replace().is_ok());
+        ensure!(supported,"SFTP server no-replace quarantine unavailable; preserve remote file");
+        let old= self.direct_observe_legacy(p,expected.size)?;
+        ensure!(old.as_ref()==Some(expected),"SFTP predecessor changed; preserve remote file");
+        ensure!(self.direct_path(archive,true)?.is_none(),"SFTP quarantine already occupied; retain both names");
+        let source=self.direct_path(p,false)?.context("SFTP quarantine source missing")?;
+        let dest=self.path(archive);
+        ensure!(source.parent()==dest.parent(),"SFTP quarantine must be a sibling");
+        // Only rename. Never unlink an observed data pathname, never replace
+        // either destination, never retry a request with uncertain outcome.
+        self.session.rename(&source,&dest,Some(ssh2::RenameFlags::empty()))
+            .context("SFTP quarantine outcome unknown; retain pending operation and both names")?;
+        const LIMIT:u64=4*1024*1024*1024;
+        let moved=self.direct_observe_legacy(archive,LIMIT)?.context("SFTP moved archive missing; retain pending operation")?;
+        if &moved==expected&&self.direct_path(p,true)?.is_none(){return Ok(())}
+        // A concurrent successor may now occupy the source. Preserve it and
+        // the quarantine. If absent, attempt exactly one no-clobber restoration
+        // of the actual bytes we moved, not the earlier observed version.
+        if &moved!=expected&&self.direct_path(p,true)?.is_none(){
+            let from=self.direct_path(archive,false)?.context("SFTP quarantine no longer present")?;
+            let to=self.path(p);
+            self.session.rename(&from,&to,Some(ssh2::RenameFlags::empty()))
+                .context("SFTP quarantine restoration unresolved; retain both names")?;
+            ensure!(self.direct_path(archive,true)?.is_none()
+                &&self.direct_observe_legacy(p,LIMIT)?.as_ref()==Some(&moved),
+                "SFTP quarantine restoration not verified; retain pending operation");
+        }
+        bail!("SFTP concurrent change during quarantine; preserve both versions and pending operation")
+    }
     fn direct_create_legacy(&self,stage:&str,target:&str,expected:&crate::ordinary_file::Identity)->Result<()>{
         ensure!(self.direct_observe_legacy(stage,expected.size)?.as_ref()==Some(expected),"unverified staged candidate");
         if let Some(found)=self.direct_observe_legacy(target,expected.size)?{ensure!(&found==expected,"new SFTP target already occupied");return Ok(())}
@@ -1549,7 +1631,34 @@ impl Sftp {
     }
 }
 
+fn sftp_delete_quarantine_path(p:&str,op_id:&str)->Result<String>{
+    checked_relative(p)?;
+    ensure!(p.starts_with("files/")&&!p.split('/').any(|v|v.to_ascii_lowercase().starts_with(".cloudsync-upload-"))
+        &&op_id.len()==32&&op_id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()),"invalid SFTP quarantine scope");
+    let (parent,_)=p.rsplit_once('/').context("SFTP quarantine parent missing")?;
+    let archive=format!("{parent}/.cloudsync-upload-{op_id}-quarantine");
+    checked_relative(&archive)?;ensure!(p!=archive,"SFTP quarantine aliases source");Ok(archive)
+}
+
+
+#[cfg(test)]
+#[test]
+fn direct_sftp_quarantine_path_is_operation_bound_reserved_sibling(){
+    let op="0123456789abcdef0123456789abcdef";
+    assert_eq!(sftp_delete_quarantine_path("files/folder/file.bin",op).unwrap(),
+        "files/folder/.cloudsync-upload-0123456789abcdef0123456789abcdef-quarantine");
+    assert!(sftp_delete_quarantine_path(".cloudsync-direct/owner.json",op).is_err());
+    assert!(sftp_delete_quarantine_path("files/../other",op).is_err());
+    assert!(sftp_delete_quarantine_path("files/folder/.cloudsync-upload-other",op).is_err());
+    assert!(sftp_delete_quarantine_path("files/file.bin","../../other").is_err());
+}
 impl Store{
+    // Reopen recovery must prove the exact operation-owned sibling archive;
+    // merely observing source absence does not qualify a successful deletion.
+    pub(crate) fn sftp_delete_quarantine_observation(&self,p:&str,op_id:&str)->Result<Option<crate::ordinary_file::Identity>>{
+        let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
+        s.direct_observe_legacy(&sftp_delete_quarantine_path(p,op_id)?,4*1024*1024*1024)
+    }
     pub(crate) fn is_sftp(&self)->bool{matches!(self,Self::Sftp(_))}
     pub(crate) fn sftp_owned_observe(&self,p:&str,limit:u64)->Result<Option<crate::ordinary_file::Identity>>{
         let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
@@ -1749,33 +1858,34 @@ impl Store{
                 }
             }
             Self::Sftp(s)=>{
-                let current=self.sftp_owned_observe(p,expected.size)?.context("SFTP file missing before delete")?;
-                ensure!(&current==expected,"SFTP content changed before delete; preserving remote version");
-                self.mkdir(".cloudsync-direct/bidirectional-archive")?;
-                let archive=format!(".cloudsync-direct/bidirectional-archive/deleted-{op_id}");
-                if self.stat(&archive)?.is_none(){
-                    if !self.sftp_server_side_copy_verified(p,&archive,expected)?{
-                        let mut tmp=tempfile::NamedTempFile::new()?;
-                        let copied=self.copy_full_checked(p,expected.size,&mut tmp)?;
-                        ensure!(&copied==expected,"SFTP content changed while archiving before delete");
-                        tmp.flush()?;
-                        self.sftp_owned_stage(&archive,tmp.path().parent().context("temp parent")?,tmp.path(),expected)?;
-                    }
-                }
-                ensure!(self.sftp_owned_observe(&archive,expected.size)?.as_ref()==Some(expected),"SFTP delete archive verification failed");
-                ensure!(self.sftp_owned_observe(p,expected.size)?.as_ref()==Some(expected),"SFTP target changed during delete archive");
-                s.session.unlink(&s.path(p))?;
-                ensure!(self.stat(p)?.is_none(),"SFTP file still present after unlink");
-                Ok(())
+                let archive=sftp_delete_quarantine_path(p,op_id)?;
+                s.direct_quarantine(p,&archive,expected)
             }
-            Self::Remote{op,runtime,..}=>{
-                let scheme=op.info().scheme();
+            Self::Remote{op,runtime,webdav_empty,..}=>{
+                let info=op.info();
+                let scheme=info.scheme();
+                let caps=info.capability();
                 ensure!(matches!(scheme,"s3"|"webdav"),"Direct bidirectional delete unsupported for scheme {scheme}");
+                ensure!(caps.read_with_if_match,"Direct conditional read unsupported; preserve remote object");
+                if scheme=="s3"{
+                    ensure!(caps.delete_with_if_match,"Direct S3 conditional deletion unsupported; preserve remote object");
+                }else{
+                    ensure!(webdav_empty.is_some(),"Direct authenticated WebDAV conditional deletion unavailable; preserve remote object");
+                }
                 runtime.block_on(async{
                     let obs=remote_full_read::copy_observed(op,p,expected.size,&mut std::io::sink()).await
                         .with_context(||format!("verify remote object before delete: {p}"))?;
                     ensure!(obs.digest==expected.digest,"remote content changed before delete; preserving remote object: {p}");
-                    op.delete(p).await?;
+                    let tag=obs.strong_etag.as_deref().context("Direct remote strong version unavailable; preserve remote object")?;
+                    // A future version must not inherit this operation's
+                    // authorization. Never retry with a newly observed tag
+                    // or fall back to an unconditional deletion.
+                    if scheme=="s3"{
+                        conditional_direct_s3_delete(op,p,tag).await?;
+                    }else{
+                        webdav_empty.as_ref().context("Direct WebDAV session unavailable")?
+                            .conditional_direct_delete(p,tag).await?;
+                    }
                     Ok::<_,anyhow::Error>(())
                 })?;
                 ensure!(self.stat(p)?.is_none(),"remote object still present after delete: {p}");
@@ -2260,7 +2370,7 @@ fn standard_s3_conditional_delete_preserves_replaced_object_and_exact_match_remo
   let i=op.info();let cap=i.capability();
   assert_eq!(i.scheme(),"s3");assert!(cap.stat&&cap.read_with_if_match&&cap.write_with_if_match&&cap.write_with_if_not_exists&&cap.delete_with_if_match,"native conditional delete capability unavailable");
  }
- let object="conditional-delete/object";let neighbor="conditional-delete/neighbor";
+ let object="files/conditional-delete/object";let neighbor="files/conditional-delete/neighbor";
  let initial=b"owned initial bytes";let replaced=b"owned replacement bytes";let nearby=b"owned unrelated neighbor";
  fn observed(rt:&tokio::runtime::Runtime,op:&Operator,path:&str,expected:&[u8])->String{
   let m=rt.block_on(op.stat(path)).unwrap();assert!(m.is_file());assert_eq!(m.content_length(),expected.len() as u64);
@@ -2288,17 +2398,17 @@ fn standard_s3_conditional_delete_preserves_replaced_object_and_exact_match_remo
  // the previously observed ETag. Stale deleter must never remove that object.
  rt.block_on(async{b.write_with(object,replaced.to_vec()).if_match(&stale).await}).unwrap();
  let current=observed(&rt,&b,object,replaced);assert_ne!(stale,current);
- let fail=rt.block_on(async{a.delete_with(object).if_match(&stale).await});
- assert!(fail.is_err_and(|e|e.kind()==ErrorKind::ConditionNotMatch),"standard S3 stale conditional delete did not reject");
+ let fail=rt.block_on(conditional_direct_s3_delete(&a,object,&stale));
+ assert!(fail.is_err_and(|e|e.downcast_ref::<opendal::Error>().is_some_and(|e|e.kind()==ErrorKind::ConditionNotMatch)),"standard S3 stale conditional delete did not reject");
  assert_eq!(observed(&rt,&a,object,replaced),current);
  assert_eq!(observed(&rt,&b,neighbor,nearby),neighbor_etag);
  // Correct exact observed condition now deletes only this explicit own object.
- rt.block_on(async{a.delete_with(object).if_match(&current).await}).unwrap();
+ rt.block_on(conditional_direct_s3_delete(&a,object,&current)).unwrap();
  assert!(rt.block_on(b.stat(object)).is_err_and(|e|e.kind()==ErrorKind::NotFound));
  assert_eq!(observed(&rt,&b,neighbor,nearby),neighbor_etag);
  // A rejected condition must stay distinguishable on an absent object too.
  // Do not rely on any unconditional idempotent delete as a successful witness.
- assert!(rt.block_on(async{a.delete_with(object).if_match(&current).await}).is_err_and(|e|e.kind()==ErrorKind::ConditionNotMatch));
+ assert!(rt.block_on(conditional_direct_s3_delete(&a,object,&current)).is_err_and(|e|e.downcast_ref::<opendal::Error>().is_some_and(|e|e.kind()==ErrorKind::ConditionNotMatch)));
  assert!(rt.block_on(b.stat(object)).is_err_and(|e|e.kind()==ErrorKind::NotFound));
  assert_eq!(observed(&rt,&b,neighbor,nearby),neighbor_etag);
  // Keep the independent neighbor in the disposable server for owner evidence;
