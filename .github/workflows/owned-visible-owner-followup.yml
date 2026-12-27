@@ -1,0 +1,142 @@
+name: Owned restored visible owner and subsequent standard update (x64)
+# Isolated diagnostic only. Never publish or replace business acceptance.
+on:
+  push:
+    branches: [review/hosted-visible-owner-ce76bee-r1]
+permissions:
+  contents: read
+concurrency:
+  group: owned-visible-owner-followup-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  visible-owner:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-visible-owner-ce76bee-r1' && github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require exact owned diagnostic source and hosted x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Genuine disposable hosted Windows x64 required' }
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-visible-owner-ce76bee-r1' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Exact dedicated review event required' }
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          $parent = 'ce76beed3215868328a430ce1c36cb00cb6a153e'
+          $parents = (git rev-list --parents -n 1 HEAD).Trim().Split(' ')
+          if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $parent) { throw 'Exact reviewed diagnostic parent required' }
+          $delta = @(git diff --name-status $parent HEAD)
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -cne "A`t.github/workflows/owned-visible-owner-followup.yml") { throw 'Only dedicated workflow addition allowed' }
+          $test = (git rev-parse HEAD:tests/storage.rs).Trim()
+          if ($LASTEXITCODE -ne 0 -or $test -cne '37bef7828574faa3deaec972879604e5e549ead7') { throw 'Diagnostic fixture bytes differ' }
+          $admission = (git rev-parse HEAD:tests/hosted-storage-quota-fixture.ps1).Trim()
+          if ($LASTEXITCODE -ne 0 -or $admission -cne 'ec3178daa084bddcdff5fd5039352d904103df82') { throw 'Existing owned fixture admission differs' }
+          $sourcePins = [ordered]@{
+            'src/index.rs' = 'd19ce38043d8907416850264d85a8d427c049186'
+            'src/model.rs' = '34dd31d640b52876e5373127708d45fb3bd1e15e'
+            'src/server.rs' = 'f87d9b2f71684b58cd7803f3812c771e56d6d5ce'
+          }
+          foreach ($entry in $sourcePins.GetEnumerator()) {
+            $blob = (git rev-parse "HEAD:$($entry.Key)").Trim()
+            if ($LASTEXITCODE -ne 0 -or $blob -cne $entry.Value) { throw 'Reviewed product source differs' }
+          }
+          if (@(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Tracked source not clean' }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: Run sole exact visible owner and standard update unit fixture, fixed result only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Genuine disposable hosted Windows x64 required' }
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-visible-owner-ce76bee-r1' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Exact dedicated review event required' }
+          function Assert-Source {
+            if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or $LASTEXITCODE -ne 0 -or @(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Reviewed tracked source changed' }
+          }
+          Assert-Source
+          $selector = 'server::ordinary_server_fresh_restore_visible_owner_then_standard_update'
+          $failed = $false
+          $started = $false
+          $code = $null
+          $counts = [ordered]@{running=0; selected=0; passed=0; failed=0; phase_count=0; phase=''; owner_count=0}
+          $oldTemp = $env:TEMP; $oldTmp = $env:TMP; $oldUsn = $env:CLOUDSYNC_USN_ACCESS
+          try {
+            if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -or ![IO.Path]::IsPathFullyQualified($env:RUNNER_TEMP)) { throw 'Hosted TEMP unavailable' }
+            $base = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
+            function Assert-OrdinaryAncestors([string]$Path) {
+              for ($current=[IO.DirectoryInfo]::new($Path); $null -ne $current; $current=$current.Parent) {
+                $item=Get-Item -LiteralPath $current.FullName -Force
+                if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Hosted TEMP ancestry not ordinary' }
+              }
+            }
+            Assert-OrdinaryAncestors $base
+            if ([IO.Path]::GetPathRoot($base) -cne 'D:\') { throw 'Hosted D: TEMP required' }
+            $volume=Get-Volume -DriveLetter D
+            if ($volume.FileSystem -ne 'NTFS' -or $volume.DriveType -ne 'Fixed') { throw 'Hosted fixed NTFS required' }
+            $parent=Join-Path $base ('cs-fresh-restore-visible-owner-'+[guid]::NewGuid().ToString('N'))
+            if (Test-Path -LiteralPath $parent) { throw 'Fixture parent already exists' }
+            New-Item -ItemType Directory -Path $parent -ErrorAction Stop | Out-Null
+            $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+            $acl=[Security.AccessControl.DirectorySecurity]::new()
+            $acl.SetOwner($sid); $acl.SetAccessRuleProtection($true,$false)
+            foreach ($id in @($sid,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'),[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))) {
+              $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+            }
+            Set-Acl -LiteralPath $parent -AclObject $acl
+            $actual=Get-Acl -LiteralPath $parent
+            if (!$actual.AreAccessRulesProtected -or $actual.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or $actual.Access.Count -ne 3) { throw 'Private fixture ACL not established' }
+            $actualIds=@($actual.Access|ForEach-Object {$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value})
+            if (@($actualIds|Sort-Object -Unique).Count -ne 3 -or $sid.Value -notin $actualIds -or 'S-1-5-18' -notin $actualIds -or 'S-1-5-32-544' -notin $actualIds) { throw 'Private fixture ACL identities mismatch' }
+            if (@($actual.Access|Where-Object {$_.AccessControlType -ne 'Allow' -or $_.IsInherited -or $_.FileSystemRights -ne 'FullControl' -or $_.InheritanceFlags -ne ([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit) -or $_.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None}).Count) { throw 'Private fixture ACL rights mismatch' }
+            Assert-OrdinaryAncestors $parent
+            if (@(Get-ChildItem -LiteralPath $parent -Force).Count) { throw 'Fixture parent not empty' }
+            $env:TEMP=$parent; $env:TMP=$parent; $env:CLOUDSYNC_USN_ACCESS='off'
+            if ([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) -cne $parent) { throw 'Private fixture TEMP not selected' }
+            Assert-Source
+            $PSNativeCommandUseErrorActionPreference=$false
+            $started=$true
+            & cargo test --locked --lib $selector -- --exact --test-threads=1 2>&1 | ForEach-Object {
+              $line=$_.ToString()
+              if ($line -ceq 'running 1 test') { $counts.running++ }
+              if ($line -ceq "test $selector ... ok" -or $line -ceq "test $selector ... FAILED") { $counts.selected++ }
+              if ($line -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;') { $counts.passed++ }
+              if ($line -cmatch '^test result: FAILED\. 0 passed; 1 failed; 0 ignored;') { $counts.failed++ }
+              # Only exact, pre-reviewed static test contexts are classified; no
+              # formatted exception, source path, SID or arbitrary output leaves.
+              $phase = switch -CaseSensitive ($line) {
+                'Error: pre-restore ordinary visible qualification' {'pre_restore'}
+                'Error: fresh restored ordinary visible qualification' {'fresh_restored'}
+                'Error: post-restore ordinary update qualification' {'post_restore'}
+                'Error: visible restored group or DACL differs' {'fresh_group_dacl'}
+                'Error: post-restore standard replacement identity or ACL differs' {'post_identity_acl'}
+              }
+              if ($phase) { $counts.phase_count++; $counts.phase=$phase }
+              if ($line -ceq '    visible ordinary owner is not current user') { $counts.owner_count++ }
+            }
+            $code=$LASTEXITCODE
+          } catch { $failed=$true }
+          finally { $env:TEMP=$oldTemp; $env:TMP=$oldTmp; $env:CLOUDSYNC_USN_ACCESS=$oldUsn }
+          Assert-Source
+          if (!$failed -and $started -and $code -eq 0 -and $counts.running -eq 1 -and $counts.selected -eq 1 -and $counts.passed -eq 1 -and $counts.failed -eq 0) {
+            Write-Output 'OWNED_FRESH_RESTORE_VISIBLE_OWNER_PASS'
+            exit 0
+          }
+          if (!$failed -and $started -and $code -ne 0 -and $counts.running -eq 1 -and $counts.selected -eq 1 -and $counts.passed -eq 0 -and $counts.failed -eq 1) {
+            $phase=if ($counts.phase_count -eq 1 -and $counts.phase -cmatch '^(pre_restore|fresh_restored|post_restore|fresh_group_dacl|post_identity_acl)$') {$counts.phase} else {'unclassified'}
+            $owner=if ($counts.owner_count -eq 1 -and $phase -cmatch '^(pre_restore|fresh_restored|post_restore)$') {'current_user_mismatch'} else {'unclassified'}
+            Write-Output "OWNED_FRESH_RESTORE_VISIBLE_OWNER_RED phase=$phase owner=$owner"
+          } else {
+            Write-Output 'OWNED_FRESH_RESTORE_VISIBLE_OWNER_UNQUALIFIED'
+          }
+          throw 'Required exact owned fresh restore visible owner fixture failed or unqualified; no retry'
+          # The genuine disposable hosted runner owns the fixture lifecycle.
