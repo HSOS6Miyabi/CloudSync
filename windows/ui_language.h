@@ -617,6 +617,8 @@ inline std::wstring const& lookup(std::wstring const& english){
     {L"Enter the existing remote folder",L"请输入现有远程文件夹"},
     {L"SFTP root must be absolute",L"SFTP 远程文件夹必须使用绝对路径"},
     {L"Enter the SFTP server address and optional port only",L"SFTP 端点只填写服务器地址和可选端口"},
+    {L"Enter the FTP or FTPS server address and optional port only",L"FTP 或 FTPS 端点只填写服务器地址和可选端口"},
+    {L"FTP or FTPS remote folder must be absolute",L"FTP 或 FTPS 远程文件夹必须使用绝对路径"},
     {L"Configure both SFTP and SSH mapping roots or leave both empty",L"请同时配置 SFTP 和 SSH 映射根目录，或同时留空"},
     {L"SFTP mapping roots must be explicit path options",L"SFTP 映射根目录必须是明确的路径配置项"},
     {L"SFTP mapping requires an explicit selected remote root",L"SFTP 映射需要明确选择的远程根目录"},

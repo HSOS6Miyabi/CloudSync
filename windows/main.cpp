@@ -1604,7 +1604,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     uint64_t cloudServerStartedAt=0,cloudServerStopAt=0;
     int settingsStatusKind=0; std::wstring settingsOperationMessage,wpsPassMessage;
     bool storageEditorOpen=false,storageTestBusy=false;
-    ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};bool historyOpen=false,nativeCloudPreference=true;
+    ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};TextBlock directDeleteNote{nullptr};bool historyOpen=false,nativeCloudPreference=true;
     ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr},automaticUpdates{nullptr};
     ComboBox transport{nullptr},pauseHydrationPicker{nullptr};
     StackPanel pauseHydrationRow{nullptr};Button pauseHydrationSave{nullptr};TextBlock pauseHydrationHint{nullptr},panelHydrationState{nullptr};
@@ -4872,7 +4872,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // No active host recycle descriptor exists. Never infer from provider/config/Core5.
         providerRecycleContent.Content(provider_recycle_readonly_row(scope,ActiveEvidence{}));
     }
+    void refresh_direct_delete_control(){
+        if(!storageMode||!storageConfig||!deleteRemote||!directDeleteNote)return;
+        if(mode()!=1){deleteRemote.IsEnabled(false);return;}
+        auto backend=storage_backend_for_direct_deletion(std::wstring(storageConfig.Text()));
+        bool available=direct_deletion_ui::can_request(backend);
+        deleteRemote.IsEnabled(available);
+        // Do not change IsOn or the saved legacy preference. The normal
+        // launch path remains responsible for preserving its HOLD semantics.
+        directDeleteNote.Text(available?ui::htr(direct_deletion_ui::settings):hstring(direct_deletion_ui::unavailable(backend,deleteRemote.IsOn(),ui::chinese())));
+    }
     void refresh_storage_summary(){
+        refresh_direct_delete_control();
         providerRecycleStorage=provider_recycle::Storage::unknown;
         if(!storageSummary)return;
         try{
@@ -7979,7 +7990,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto storage=StackPanel();storage.Spacing(10);
         storageSummary=text(L"No storage configured",15,true);storage.Children().Append(storageSummary);
         storageConfig=TextBox();storageConfig.Header(box_value(ui::htr(L"Configuration file")));storageConfig.IsReadOnly(true);storageConfig.Text(hstring(load_setting(L"StorageConfig")));storage.Children().Append(storageConfig);
-        storageConfig.TextChanged([this](auto&&,auto&&){providerRecycleStorage=provider_recycle::Storage::unknown;refresh_provider_recycle_capability();});
+        storageConfig.TextChanged([this](auto&&,auto&&){providerRecycleStorage=provider_recycle::Storage::unknown;refresh_provider_recycle_capability();refresh_direct_delete_control();});
         refresh_storage_summary();
         auto storageActions=StackPanel();storageActions.Spacing(8);
         configureStorage=button(L"Configure storage…");configureStorage.HorizontalAlignment(HorizontalAlignment::Stretch);
@@ -7995,7 +8006,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         initializeDirect=toggle(L"Initialize an empty direct-storage destination",load_setting(L"DirectInitialize",L"0")==L"1");storage.Children().Append(initializeDirect);
         checkMtime=toggle(L"Check remote modification times",load_setting(L"DirectMtime",L"0")==L"1");storage.Children().Append(checkMtime);
         deleteRemote=toggle(L"Propagate local file deletions",load_setting(L"DirectDelete",L"0")==L"1");storage.Children().Append(deleteRemote);
-        auto directDeleteNote=subdued(direct_deletion_ui::settings);directDeleteNote.TextWrapping(TextWrapping::Wrap);storage.Children().Append(directDeleteNote);
+        directDeleteNote=subdued(direct_deletion_ui::settings);directDeleteNote.TextWrapping(TextWrapping::Wrap);storage.Children().Append(directDeleteNote);
+        deleteRemote.Toggled([this](auto&&,auto&&){refresh_direct_delete_control();});
         repositoryLabel=TextBox();repositoryLabel.Header(box_value(ui::htr(L"Repository workspace label")));repositoryLabel.Text(hstring(load_setting(L"RepositoryLabel",profileId)));storage.Children().Append(repositoryLabel);
         repositoryPassword=PasswordBox();repositoryPassword.Header(box_value(ui::htr(L"Restic repository password")));auto pass=load_secret(L"RepositoryPassword");repositoryPassword.Password(hstring(pass));if(!pass.empty())remember.IsOn(true);SecureZeroMemory(pass.data(),pass.size()*sizeof(wchar_t));storage.Children().Append(repositoryPassword);
         remoteCheck=TextBox();remoteCheck.Header(box_value(ui::htr(L"Remote snapshot check interval (seconds, 0 = disable automatic checks)")));remoteCheck.Text(hstring(load_setting(L"RemoteCheck",L"60")));storage.Children().Append(remoteCheck);
@@ -8029,11 +8041,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         providerRecycleContent=ContentControl();providerRecycleContent.HorizontalContentAlignment(HorizontalAlignment::Stretch);
         Automation::AutomationProperties::SetAutomationId(providerRecycleContent,L"ProviderRecycleCapabilityReadOnly");
         auto providerRecycleCard=setting_card(ui::chinese()?L"回收与恢复能力":L"Recycle and restore capability",L"",providerRecycleContent);
-        auto visibility=[this,initRepo,historyButton,directRememberNote,directHistoryNote,directDeleteNote,remoteCheckNote]{
+        auto visibility=[this,initRepo,historyButton,directRememberNote,directHistoryNote,remoteCheckNote]{
             auto m=mode();auto native=m==0?Visibility::Visible:Visibility::Collapsed;auto direct=m==1?Visibility::Visible:Visibility::Collapsed;auto restic=m==2?Visibility::Visible:Visibility::Collapsed;auto wpsVisible=m==3?Visibility::Visible:Visibility::Collapsed;
             server.Visibility(native);token.Visibility(native);storageCard.Visibility((m==1||m==2)?Visibility::Visible:Visibility::Collapsed);wpsCard.Visibility(wpsVisible);if(cloudPreview.card)cloudPreview.card.Visibility(wpsVisible);remember.Visibility((m==1||m==3)?Visibility::Collapsed:Visibility::Visible);
             interval.Visibility(m==3?Visibility::Collapsed:Visibility::Visible);directRememberNote.Visibility(direct);directHistoryNote.Visibility(direct);
-            initializeDirect.Visibility(direct);checkMtime.Visibility(direct);deleteRemote.Visibility(direct);directDeleteNote.Visibility(direct);
+            initializeDirect.Visibility(direct);checkMtime.Visibility(direct);deleteRemote.Visibility(direct);directDeleteNote.Visibility(direct);refresh_direct_delete_control();
             repositoryLabel.Visibility(restic);repositoryPassword.Visibility(restic);remoteCheck.Visibility(restic);remoteCheckNote.Visibility(restic);initRepo.Visibility(restic);historyButton.Visibility(restic);
             auto wpsCloud=m==3&&wps_config_cloud_files();
             cloud.IsEnabled(m==0);cloud.IsOn(m==2||(m==0&&nativeCloudPreference)||wpsCloud);update_mode_cards();refresh_wps_card();update_mount_controls();update_cloud_preview_controls();refresh_provider_recycle_capability();

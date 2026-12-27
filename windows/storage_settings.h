@@ -1,6 +1,7 @@
 // Storage configuration editor for the native WinUI desktop.
 #include "storage_ordinary_reference_contract.h"
 #include "storage_sftp_literal_validation.h"
+#include "storage_ftp_literal_validation.h"
 using StorageJson=Windows::Data::Json::JsonObject;
 using StorageValue=Windows::Data::Json::JsonValue;
 using StorageMap=std::map<std::wstring,std::wstring>;
@@ -19,6 +20,11 @@ StorageJson read_storage_json(fs::path const& path){
     if(!stream&&!stream.eof())throw std::runtime_error("Cannot read storage configuration");
     if(data.starts_with("\xef\xbb\xbf"))data.erase(0,3);
     return StorageJson::Parse(to_hstring(data));
+}
+// Read only the backend label for Direct deletion control availability.
+inline std::wstring storage_backend_for_direct_deletion(std::wstring const& path){
+    if(path.empty())return {};
+    try{return std::wstring(read_storage_json(fs::path(path)).GetNamedString(L"backend"));}catch(...){return {};}
 }
 StorageMap storage_map(StorageJson const& json,wchar_t const* key){
     StorageMap out;
@@ -463,7 +469,19 @@ struct StorageEditor{
             if(!entered(L"private_key")&&!entered(L"password"))throw std::runtime_error("Enter the SSH password or choose a private key");
             if(entered(L"private_key")&&entered(L"password"))throw std::runtime_error("Choose password or private-key authentication");
         }
-        if(selected>=4){require(L"user","Enter the FTP username");require(L"password","Enter the FTP password or environment variable");}
+        if(selected>=4){
+            require(L"user","Enter the FTP username");require(L"password","Enter the FTP password or environment variable");
+            // Like SFTP, only validate newly entered/changed literal shapes.
+            // Existing opaque environment references are not materialized.
+            auto changedLiteral=[&](std::wstring const& key){
+                if(credentials.contains(key)||!options.contains(key))return false;
+                return !same||!originalOptions.contains(key)||originalOptions.at(key)!=options.at(key);
+            };
+            if(changedLiteral(L"endpoint")&&!storage_ftp_literal::endpoint_shape(options.at(L"endpoint"),selected==5))
+                throw std::runtime_error("Enter the FTP or FTPS server address and optional port only");
+            if(changedLiteral(L"root")&&!storage_ftp_literal::root(options.at(L"root")))
+                throw std::runtime_error("FTP or FTPS remote folder must be absolute");
+        }
         if(selected==5)if(auto it=options.find(L"tls_ca_file");it!=options.end())validate_ftps_ca_file(it->second);
         StorageJson result;result.Insert(L"backend",StorageValue::CreateStringValue(keys[selected]));
         result.Insert(L"options",storage_object(options));result.Insert(L"credentials",storage_object(credentials));

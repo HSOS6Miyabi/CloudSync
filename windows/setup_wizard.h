@@ -872,7 +872,7 @@ public:
         storage_config_=path;
         if(mode_==Mode::Wps&&(different||!wpsDeletionEdited_))read_wps_deletion();
         invalidate_direct_choice_if_binding_changed();test_passed_=false;test_message_.clear();error_.clear();status_.clear();status_kind_=0;
-        if(step_==Step::Configure||step_==Step::Review||(mode_==Mode::Wps&&step_==Step::Safety))render();
+        if(step_==Step::Configure||step_==Step::Review||((mode_==Mode::Wps||mode_==Mode::Direct)&&step_==Step::Safety))render();
     }
     void external_error(std::wstring const& message){
         if(!active_)return;
@@ -1009,7 +1009,7 @@ private:
         if(automatic_state_)state_folder_=default_index_directory(local_folder_);
         if(rememberToggle_)remember_token_=rememberToggle_.IsOn();
         if(mode_==Mode::Wps&&conflictLatestBtn_)conflict_keep_both_=!(conflictLatestBtn_.IsChecked()&&conflictLatestBtn_.IsChecked().Value());
-        if(mode_==Mode::Direct&&deleteToggle_)delete_propagation_=deleteToggle_.IsOn();
+        if(mode_==Mode::Direct&&deleteToggle_&&direct_deletion_ui::can_request(storage_backend_for_direct_deletion(storage_config_)))delete_propagation_=deleteToggle_.IsOn();
         if((mode_==Mode::Server||mode_==Mode::Wps)&&onDemandToggle_)on_demand_=onDemandToggle_.IsOn()&&on_demand_available();
         if(mode_==Mode::Restic)on_demand_=true;
         if(mountToggle_)mount_after_=mountToggle_.IsOn();invalidate_direct_choice_if_binding_changed();
@@ -1426,7 +1426,7 @@ private:
         auto effectiveDelete=mode_==Mode::Server?true:(mode_==Mode::Restic?false:delete_propagation_);
         deleteToggle_=make_toggle(mode_==Mode::Direct?L"Propagate local file deletions":L"Propagate deletions",effectiveDelete);
         Automation::AutomationProperties::SetAutomationId(deleteToggle_,hstring(L"WizardDeletePropagation"));
-        deleteToggle_.IsEnabled(mode_==Mode::Direct||(mode_==Mode::Wps&&wpsDeletion_&&!wpsDeletion_->unsupported));
+        deleteToggle_.IsEnabled((mode_==Mode::Direct&&direct_deletion_ui::can_request(storage_backend_for_direct_deletion(storage_config_)))||(mode_==Mode::Wps&&wpsDeletion_&&!wpsDeletion_->unsupported));
         // Initial IsOn was set by make_toggle before subscribing.
         deleteToggle_.Toggled([this,rendered=render_generation_](auto const& sender,auto&&){
             if(!active_||testing_||connecting_||connected_||rendered!=render_generation_||!deleteToggle_||sender!=deleteToggle_)return;
@@ -1435,7 +1435,7 @@ private:
                 delete_propagation_=deleteToggle_.IsOn();
                 wpsDeletionEdited_=wpsDeletion_->edited_after_toggle(delete_propagation_);
                 update_safety_notes();
-            }else if(mode_==Mode::Direct){delete_propagation_=deleteToggle_.IsOn();update_safety_notes();}
+            }else if(mode_==Mode::Direct&&direct_deletion_ui::can_request(storage_backend_for_direct_deletion(storage_config_))){delete_propagation_=deleteToggle_.IsOn();update_safety_notes();}
         });
         body_.Children().Append(deleteToggle_);
         if(mode_==Mode::Wps&&wpsDeletion_&&wpsDeletion_->explicit_off_available(wpsDeletionEdited_,delete_propagation_)){
@@ -1480,7 +1480,9 @@ private:
             bool effective=mode_==Mode::Server?true:(mode_==Mode::Restic?false:delete_propagation_);
             bool unknown=mode_==Mode::Wps&&(!wpsDeletion_||wpsDeletion_->unsupported);
             bool preserveMixed=mode_==Mode::Wps&&wpsDeletion_&&!wpsDeletion_->unsupported&&!wpsDeletionEdited_&&wpsDeletion_->asymmetrical();
-            auto deletionText=unknown?ui::tr(wps_ui::legacy_deletion_hold):preserveMixed?wps_ui::legacy_deletion_preserved_detail(*wpsDeletion_):ui::tr(deletion_effect(mode_,effective));
+            auto backend=mode_==Mode::Direct?storage_backend_for_direct_deletion(storage_config_):std::wstring{};
+            bool unavailableDirect=mode_==Mode::Direct&&!direct_deletion_ui::can_request(backend);
+            auto deletionText=unavailableDirect?std::wstring(direct_deletion_ui::unavailable(backend,delete_propagation_,ui::chinese())):unknown?ui::tr(wps_ui::legacy_deletion_hold):preserveMixed?wps_ui::legacy_deletion_preserved_detail(*wpsDeletion_):ui::tr(deletion_effect(mode_,effective));
             if(mode_==Mode::Wps)deletionText+=L"\n"+cloudsync::wps_deletion_display::new_configuration_default_note(ui::chinese())+L"\n"+cloudsync::wps_deletion_display::recovery_limits(ui::chinese());
             deleteNote_.Text(hstring(deletionText));
             bool risky=unknown||preserveMixed||mode_==Mode::Server||((mode_==Mode::Direct||mode_==Mode::Wps)&&effective);
@@ -1529,7 +1531,11 @@ private:
         bool effectiveDelete=mode_==Mode::Server?true:(mode_==Mode::Restic?false:delete_propagation_);
         bool deletionUnknown=mode_==Mode::Wps&&(!wpsDeletion_||wpsDeletion_->unsupported);
         bool preserveMixed=mode_==Mode::Wps&&wpsDeletion_&&!wpsDeletion_->unsupported&&!wpsDeletionEdited_&&wpsDeletion_->asymmetrical();
-        if(deletionUnknown)add_review_row(rows,L"Deletions",ui::tr(wps_ui::legacy_deletion_hold));
+        auto directBackend=mode_==Mode::Direct?storage_backend_for_direct_deletion(storage_config_):std::wstring{};
+        bool unavailableDirect=mode_==Mode::Direct&&!direct_deletion_ui::can_request(directBackend);
+        auto directUnavailableText=std::wstring(direct_deletion_ui::unavailable(directBackend,delete_propagation_,ui::chinese()));
+        if(unavailableDirect)add_review_row(rows,L"Deletions",directUnavailableText);
+        else if(deletionUnknown)add_review_row(rows,L"Deletions",ui::tr(wps_ui::legacy_deletion_hold));
         else if(preserveMixed)add_review_row(rows,L"Deletions",wps_ui::legacy_deletion_preserved_detail(*wpsDeletion_));
         else add_review_row(rows,L"Deletions",ui::tr(deletion_effect(mode_,effectiveDelete)));
         add_review_row(rows,L"Files On-Demand",ui::tr(on_demand_effect(mode_,on_demand_available(),mode_==Mode::Restic?true:on_demand_)));
@@ -1540,7 +1546,7 @@ private:
         auto protectedMessage=mode_==Mode::Wps
             ?(ui::chinese()?L"两个方向的删除传播均已关闭。":L"Deletion propagation is off in both directions.")
             :L"Deletion protection is on: deleting a file on one side keeps its counterpart on the other side.";
-        auto warning=text(deletionUnknown?wps_ui::legacy_deletion_hold:preserveMixed?wps_ui::legacy_deletion_preserved:risky?L"Deletion warning: deletions propagate as shown above. Keep a backup before the first sync.":protectedMessage,13);
+        auto warning=text(hstring(unavailableDirect?directUnavailableText:std::wstring(deletionUnknown?wps_ui::legacy_deletion_hold:preserveMixed?wps_ui::legacy_deletion_preserved:risky?L"Deletion warning: deletions propagate as shown above. Keep a backup before the first sync.":protectedMessage)),13);
         warning.Foreground(risky?warning_brush(theme_):success_brush(theme_));body_.Children().Append(warning);
         auto testRow=StackPanel();testRow.Orientation(Orientation::Vertical);testRow.Spacing(8);
         testBtn_=action_button(L"Test access",L"WizardTestAccess");testBtn_.IsEnabled(!testing_&&!connecting_);
