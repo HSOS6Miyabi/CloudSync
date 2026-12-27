@@ -332,6 +332,38 @@ mod schema_tests{
         Ok(db)
     }
     #[test]
+    fn local_recovery_readonly_other_gates_preserve_incompatible_state()->Result<()>{
+        for (marker,expected) in [
+            (None,None),
+            (Some("direct_recycle_required_v1"),Some("Direct recycle state")),
+            (Some("direct_webdav_move_required_v1"),Some("Direct WebDAV MOVE outcome unresolved")),
+            (Some("direct_s3_publication_required_v1"),Some("Direct S3 publication outcome unresolved")),
+        ] {
+            let db=fixture()?;
+            db.execute("INSERT INTO main.meta VALUES('direct_local_update_pending_v1','synthetic-receipt')",[])?;
+            db.execute("INSERT INTO main.meta VALUES('direct_reverse_required_v1','local-updates-v1')",[])?;
+            if let Some(m)=marker{db.execute("INSERT INTO main.meta VALUES(?1,'synthetic-held')",[m])?;}
+            let rows=||->Result<Vec<(String,String)>>{
+                let mut q=db.prepare("SELECT key,value FROM main.meta ORDER BY key")?;
+                let values=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(values)
+            };
+            let before=rows()?;
+            let schema:i64=db.query_row("PRAGMA main.schema_version",[],|r|r.get(0))?;
+            db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+            qualify_recovery_schema(&db)?;
+            direct_mode_gate(&db,DirectMode::LocalRecovery)?;
+            let result=direct_local_recovery_other_gates(&db);
+            match expected{
+                Some(message)=>assert!(result.unwrap_err().to_string().contains(message)),
+                None=>result?,
+            }
+            assert_eq!(rows()?,before);
+            assert_eq!(db.query_row("PRAGMA main.schema_version",[],|r|r.get::<_,i64>(0))?,schema);
+        }
+        Ok(())
+    }
+    #[test]
     fn local_recovery_readonly_binding_refuses_missing_or_changed_fingerprints()->Result<()>{
         let db=fixture()?;
         let config=Config{backend:"local".into(),options:[("root".into(),"synthetic-peer".into())].into_iter().collect(),credentials:Default::default()};

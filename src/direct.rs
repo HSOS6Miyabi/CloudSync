@@ -38,6 +38,15 @@ fn direct_recycle_ordinary_gate(c:&Connection)->Result<()>{
 // both modes, even if empty.
 // Old default creates neither object and continues unchanged.
 fn direct_reverse_legacy_gate(c:&Connection)->Result<()>{direct_mode_gate(c,DirectMode::OneWay)}
+// Recovery must honor the same incompatible-state fences before writable
+// index bootstrap, not only before remote ownership is checked.
+#[cfg(windows)]
+fn direct_local_recovery_other_gates(c:&Connection)->Result<()>{
+    direct_recycle_ordinary_gate(c)?;
+    direct_webdav_move::gate(c)?;
+    direct_s3_publication::gate(c)?;
+    Ok(())
+}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum DirectMode{OneWay,Additions,LocalUpdates,LocalRecovery}
 impl DirectMode{
@@ -237,6 +246,7 @@ impl Direct{
             proof.create_scalar_function("cloudsync_leaf",1,flags,|ctx|Ok(i64::from(crate::range_tree::leaf(&ctx.get::<String>(0)?))))?;
             direct_local_updates::qualify_recovery_schema(&proof)?;
             direct_mode_gate(&proof,mode)?;
+            direct_local_recovery_other_gates(&proof)?;
             direct_local_updates::qualify_recovery_binding(&proof,config)?;
             ensure!(proof.query_row("SELECT EXISTS(SELECT 1 FROM main.meta WHERE key='direct_reverse_required_v1' AND value='local-updates-v1')",[],|r|r.get::<_,bool>(0))?,"Direct Local recovery binding missing");
         }
