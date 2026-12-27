@@ -339,6 +339,14 @@ bool cloud_placeholder_or_plain_dir_tag(FILE_ATTRIBUTE_TAG_INFO const& tag){
     if(!(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return true;
     return (tag.ReparseTag&0xFFFF0000u)==0x90000000u;
 }
+// SetAsync replaces the full vector. Its mandatory scope item must be first;
+// an ID2/processor-only vector is never a qualified complete V2 state.
+constexpr bool joint_has_scope_entry(uint8_t prop_id,uint16_t icon_id){
+    return prop_id==1&&(icon_id==202||icon_id==231);
+}
+static_assert(joint_has_scope_entry(1,202)&&joint_has_scope_entry(1,231));
+static_assert(!joint_has_scope_entry(1,232)&&!joint_has_scope_entry(2,232)&&!joint_has_scope_entry(3,241));
+
 bool map_joint_property_entry(uint8_t prop_id,uint16_t icon_id,std::wstring const& module,StorageProviderItemProperty& out){
     const wchar_t* label=nullptr;
     if(prop_id==1&&icon_id==202)label=L"Included in sync scope / \u5DF2\u7EB3\u5165\u540C\u6B65\u8303\u56F4";
@@ -619,6 +627,7 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
     bool attempted=false;
     try{
         if(!root||!path||(is_directory!=0&&is_directory!=1)||count==0||count>6||!prop_ids||!icon_ids)return E_INVALIDARG;
+        if(!joint_has_scope_entry(prop_ids[0],icon_ids[0]))return E_INVALIDARG;
         ScopeApartment apartment;
         ScopeIcons icons;
         if(!joint_schema_icons(icons))return S_FALSE;

@@ -946,6 +946,13 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
             assert_eq!(raw_publish(&root_b, &root_b.join("vault/other.bin"), &gen_a1, (rv_b, rf_b), (iv_b, f_b), false, &[(1, 202)]), 1);
             assert_eq!(raw_publish(&root_b, &root_b.join("vault/other.bin"), &gen_b, (rv_a, rf_a), (iv_b, f_b), false, &[(1, 202)]), 1);
             assert!(cloud::shell_read_item_properties(&root_b.join("vault/other.bin")).unwrap().custom_states.is_empty());
+            // Incomplete full-vector shapes are rejected before registration
+            // lookup or any Shell mutation, even on this existing unregistered
+            // negative fixture. The valid ID1-only shape below is unchanged.
+            for invalid in [&[(3, 241)][..], &[(2, 232), (3, 241)][..], &[(1, 232)][..]] {
+                assert_eq!(raw_publish(&unreg_root, &unreg_root.join("plain.bin"), &gen_a1,
+                    (rv_u, rf_u), (iv_u, f_u), false, invalid) as u32, 0x80070057);
+            }
             // Different Root 3: unregistered directory
             let rejected = raw_publish(&unreg_root, &unreg_root.join("plain.bin"), &gen_a1, (rv_u, rf_u), (iv_u, f_u), false, &[(1, 202)]);
             // WinRT can reject a missing registration before qualification.
