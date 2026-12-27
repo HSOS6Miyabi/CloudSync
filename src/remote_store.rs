@@ -1013,6 +1013,43 @@ impl Sftp{
         Ok(())
     }
 }
+// Hash exactly the admitted bytes handed to native STOR; do not reopen
+// the local path to guess which version was sent. Require a real EOF.
+struct FtpUploadReader<R>{inner:R,expected:u64,remaining:u64,hash:blake3::Hasher,eof:bool}
+impl<R:Read> FtpUploadReader<R>{
+    fn new(inner:R,size:u64)->Self{Self{inner,expected:size,remaining:size,hash:blake3::Hasher::new(),eof:false}}
+    fn finish(self,sent:u64)->Result<crate::ordinary_file::Identity>{
+        ensure!(self.remaining==0&&self.eof&&sent==self.expected,"FTP upload source length not confirmed");
+        Ok(crate::ordinary_file::Identity{size:self.expected,digest:self.hash.finalize().to_hex().to_string()})
+    }
+}
+impl<R:Read> Read for FtpUploadReader<R>{
+    fn read(&mut self,buf:&mut [u8])->std::io::Result<usize>{
+        use std::io::{Error,ErrorKind};
+        if buf.is_empty(){return Ok(0)}
+        if self.remaining==0{
+            if !self.eof{
+                let mut extra=[0u8;1];
+                if self.inner.read(&mut extra)?!=0{return Err(Error::new(ErrorKind::InvalidData,"FTP upload source exceeds admitted size"))}
+                self.eof=true;
+            }
+            return Ok(0)
+        }
+        let take=self.remaining.min(buf.len() as u64) as usize;
+        let n=self.inner.read(&mut buf[..take])?;
+        if n==0{return Err(Error::new(ErrorKind::UnexpectedEof,"FTP upload source shorter than admitted size"))}
+        self.remaining-=n as u64;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+}
+fn publish_verified_ftp_stage(expected:&crate::ordinary_file::Identity,observed:Result<crate::ordinary_file::Identity>,publish:impl FnOnce()->Result<()>)->Result<()>{
+    let observed=observed.context("FTP stage readback failed; preserve stage and prior target")?;
+    ensure!(&observed==expected,"FTP stage content differs; preserve stage and prior target");
+    // Ordinary FTP has no version-bound rename CAS. This verifies the stage
+    // before publication, without claiming protection against later writers.
+    publish()
+}
 pub struct Ftp{port:u16,host:String,root:String,user:String,password:String,tls:bool,ca:Vec<suppaftp::native_tls::Certificate>,trust:Option<(String,bool)>,connection:Mutex<Option<suppaftp::NativeTlsFtpStream>>}
 impl Ftp{
     fn endpoint_parts(endpoint:&str,scheme:&str)->Result<(String,u16)>{
@@ -1197,20 +1234,20 @@ impl Ftp{
     /// drops the possibly desynchronized control connection and retries once
     /// with a fresh session (STOR truncates the staging object, so a retry
     /// is safe before it is renamed into place).
-    fn upload(&self,path:&str,source:&Path)->Result<()>{
+    fn upload(&self,path:&str,source:&Path)->Result<crate::ordinary_file::Identity>{
         let size=fs::metadata(source)?.len();
         let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
         for attempt in 0..2{
-            let result=(||->Result<()>{
+            let result=(||->Result<crate::ordinary_file::Identity>{
                 if guard.is_none(){*guard=Some(self.connect()?);}
                 let c=guard.as_mut().unwrap();
-                let mut file=File::open(source)?;
-                let sent=c.put_file(path,&mut file)?;
-                ensure!(sent==size,"FTP upload {path} wrote {sent} of {size} bytes");
-                Ok(())
+                let file=File::open(source)?;
+                let mut reader=FtpUploadReader::new(file,size);
+                let sent=c.put_file(path,&mut reader)?;
+                reader.finish(sent)
             })();
             match result{
-                Ok(())=>return Ok(()),
+                Ok(identity)=>return Ok(identity),
                 Err(e)=>{
                     *guard=None;
                     if attempt==1{return Err(e).with_context(||format!("upload FTP object {path}"));}
@@ -1703,8 +1740,9 @@ impl Store{
                 result
             }
             Self::Ftp(ftp)=>{
-                ftp.upload(&name,source)?;
-                ftp.rename(&name,p)
+                let expected=ftp.upload(&name,source)?;
+                let observed=ftp.copy_full_checked(&name,expected.size,&mut std::io::sink());
+                publish_verified_ftp_stage(&expected,observed,||ftp.rename(&name,p))
             }
             Self::Remote{op,runtime,multipart,webdav_empty,..}=>{
                 let cap=op.info().capability();
@@ -1842,6 +1880,45 @@ mod multipart_tests{
             attempts+=1;assert_eq!(timeout,Duration::from_millis(7500));clock.set(total);Err(Error::new(ErrorKind::TimedOut,"synthetic deadline"))
         }).unwrap_err();
         assert_eq!(attempts,1);assert_eq!(error.kind(),ErrorKind::TimedOut);
+    }
+    #[test]
+    fn ftp_upload_reader_binds_exact_stream_length_and_digest(){
+        use super::FtpUploadReader;
+        use std::io::{self,Read};
+        for bytes in [&b""[..],&b"ordinary synthetic stage"[..]]{
+            let mut r=FtpUploadReader::new(bytes,bytes.len() as u64);
+            let mut copied=Vec::new();
+            let sent=io::copy(&mut r,&mut copied).unwrap();
+            let got=r.finish(sent).unwrap();
+            assert_eq!(copied,bytes);
+            assert_eq!(got.size,bytes.len() as u64);
+            assert_eq!(got.digest,blake3::hash(bytes).to_hex().to_string());
+        }
+        let mut short=FtpUploadReader::new(&b"abc"[..],4);
+        assert_eq!(io::copy(&mut short,&mut io::sink()).unwrap_err().kind(),io::ErrorKind::UnexpectedEof);
+        let mut long=FtpUploadReader::new(&b"abc"[..],2);
+        let mut sent=Vec::new();
+        assert_eq!(io::copy(&mut long,&mut sent).unwrap_err().kind(),io::ErrorKind::InvalidData);
+        assert_eq!(sent,b"ab");
+        let mut unconfirmed=FtpUploadReader::new(&b"x"[..],1);
+        unconfirmed.read_exact(&mut [0u8;1]).unwrap();
+        assert!(unconfirmed.finish(1).is_err());
+    }
+    #[test]
+    fn ftp_stage_mismatch_never_admits_rename(){
+        use super::publish_verified_ftp_stage;
+        use std::{cell::Cell,io};
+        let expected=crate::ordinary_file::copy_checked(&mut &b"old/new stage"[..],&mut io::sink(),13).unwrap();
+        let renamed=Cell::new(0);
+        let changed=crate::ordinary_file::copy_checked(&mut &b"bad/new stage"[..],&mut io::sink(),13).unwrap();
+        assert_eq!(changed.size,expected.size);
+        assert!(publish_verified_ftp_stage(&expected,Ok(changed),||{renamed.set(renamed.get()+1);Ok(())}).is_err());
+        let short=crate::ordinary_file::copy_checked(&mut &b"short"[..],&mut io::sink(),expected.size).unwrap();
+        assert!(publish_verified_ftp_stage(&expected,Ok(short),||{renamed.set(renamed.get()+1);Ok(())}).is_err());
+        assert!(publish_verified_ftp_stage(&expected,Err(anyhow::anyhow!("synthetic readback loss")),||{renamed.set(renamed.get()+1);Ok(())}).is_err());
+        assert_eq!(renamed.get(),0);
+        publish_verified_ftp_stage(&expected,Ok(expected.clone()),||{renamed.set(renamed.get()+1);Ok(())}).unwrap();
+        assert_eq!(renamed.get(),1);
     }
     #[test]
     fn sftp_tcp_dual_stack_fallback_interleaves_and_stops_after_connection(){
