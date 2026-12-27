@@ -618,7 +618,19 @@ impl Index{
                 PendingRecord::Restore(r)=>(r.restore_pending_v1.pending,Some(r.restore_pending_v1.request)),
                 PendingRecord::Ordinary(p)=>(p,None),
             };
-            if let Err(err)=w.apply(&p.apply){
+            let applied={
+                #[cfg(windows)]
+                if let Some(q)=restore.as_ref(){
+                    if p.apply.old.kind=="file"&&p.apply.new.kind=="file"&&!p.apply.old.same(&p.apply.new){
+                        Self::restore_binding_at_finish(&self.db,&p,Some(q))?
+                            .context("fresh restore journal not bound")
+                            .and_then(|_|w.apply_fresh_server_restore(&p.apply))
+                    }else{w.apply(&p.apply)}
+                }else{w.apply(&p.apply)}
+                #[cfg(not(windows))]
+                w.apply(&p.apply)
+            };
+            if let Err(err)=applied{
                 let path=w.path(&p.apply.path)?;
                 let backup=w.work.join(&p.apply.backup);
                 let mut current=w.inspect(&p.apply.path,None,true)?;
@@ -635,6 +647,15 @@ impl Index{
                 // could expose its only complete staged bytes to expiry.
                 // Preserve this exact upload pending record on the pre-apply
                 // failure; do not turn an unchanged old file into success.
+                if restore.is_some()&&!backup.exists()&&p.apply.old.kind=="file"&&p.apply.new.kind=="file"
+                    &&current.same(&p.apply.old)&&!p.apply.old.file_key.is_empty()&&current.file_key==p.apply.old.file_key{
+                    if let Some(q)=restore.as_ref(){
+                        if Self::restore_binding_at_finish(&self.db,&p,Some(q)).ok().flatten().is_some()
+                            &&p.apply.stage.strip_prefix("restore-").is_some_and(|id|id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())){
+                            return Err(err.context("tagged restore recovery retained unchanged prior file and pending stage"));
+                        }
+                    }
+                }
                 if restore.is_none()&&p.apply.old.kind=="file"&&p.apply.new.kind=="file"&&current.same(&p.apply.old)
                     &&!p.apply.old.file_key.is_empty()&&current.file_key==p.apply.old.file_key{
                     if let Some(m)=&p.mutation{
@@ -1646,6 +1667,63 @@ mod typed_restore_binding_memory_tests {
         let ordinary_legacy=snapshot(&i)?;
         ensure!(i.receipt(m)?==Some(legacy),"legacy ordinary receipt changed");
         ensure!(snapshot(&i)?==ordinary_legacy,"ordinary compatibility check changed receipt");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tagged_restore_pre_apply_failure_retains_pending_and_prior_without_receipt()->Result<()>{
+        use crate::managed_local_security as security;
+        let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+        let root=t.path().join("files");let state=t.path().join("state");std::fs::create_dir(&root)?;
+        let current=b"owned pre-apply failure visible";
+        let restored=b"owned pre-apply failure target";
+        security::fixture_create_owned_index_live_import(&t,current)?;
+        let live=root.join("file");
+        let current_id=security::identity(&live,false)?;
+        let current_acl=security::acl_fingerprint(&live)?;
+        let w=Workspace::open(&root,&state)?;
+        let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+        let inspected=w.inspect("file",None,true)?;
+        {let tx=db.db.transaction()?;update(&tx,"file",inspected)?;tx.commit()?;}
+        let old=db.entry("file")?;
+        let seq=db.seq()?;
+        let new_entry=manifest(&restored[..])?.entry();
+        let q=RestoreQuery{
+            id:"a".repeat(32),
+            operation:digest(b"owned tagged pre-apply failure op"),
+            epoch:db.epoch()?,
+            basis:old.revision,
+            path:Some("file".into()),
+        };
+        let m=Mutation{id:q.operation.clone(),path:"file".into(),epoch:q.epoch.clone(),basis:q.basis,entry:new_entry.clone()};
+        let p=Pending{
+            apply:Apply{
+                path:"file".into(),
+                old,
+                new:new_entry,
+                stage:format!("restore-{}","b".repeat(32)),
+                backup:format!("retired-{}","c".repeat(32)),
+            },
+            mutation:Some(m),
+        };
+        let backup=w.work.join(&p.apply.backup);
+        db.prepare_restore(&p,&q)?;
+        drop(db);drop(w);
+
+        let w=Workspace::open(&root,&state)?;
+        let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+        let err=db.recover(&w).expect_err("pre-apply tagged restore failure must not return Ok without receipt");
+        assert!(format!("{err:#}").contains("tagged restore recovery retained unchanged prior file and pending stage"),"unexpected error: {err:#}");
+        assert!(db.restore_receipt(&q)?.is_none(),"must not emit restore receipt on pre-apply failure");
+        let saved=db.pending()?.context("durable tagged restore pending must survive pre-apply failure")?;
+        assert_eq!(serde_json::to_vec(&saved)?,serde_json::to_vec(&p)?);
+        assert_eq!(db.seq()?,seq);
+        assert_eq!(security::identity(&live,false)?,current_id);
+        assert_eq!(security::acl_fingerprint(&live)?,current_acl);
+        assert_eq!(std::fs::read(&live)?,current);
+        assert!(!backup.exists());
+        drop(db);drop(w);t.disable_cleanup(false);
         Ok(())
     }
 }
