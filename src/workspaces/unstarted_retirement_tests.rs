@@ -252,3 +252,25 @@ fn unstarted_actual_cf_unavailable_preserves_active_binding_and_plain_bytes() ->
     }
     Ok(())
 }
+
+#[test]
+fn missing_root_removal_preserves_data_and_rejects_replacements() -> Result<()> {
+    for cloud in [false,true] {
+        let f=fixture("wps",cloud,cloud)?;
+        let retire=|| f.registry.retire_missing_checked("fixture",&f.root,&f.state,||Ok(()));
+        assert!(retire().is_err());
+        let moved=f.root.with_file_name("saved");
+        fs::rename(&f.root,&moved)?;
+        assert!(f.registry.retire_missing_checked("fixture",&f.root.with_file_name("wrong"),&f.state,||Ok(())).is_err());
+        assert!(f.registry.retire_missing_checked("fixture",&f.root,&f.state,||anyhow::bail!("busy")).is_err());
+        fs::create_dir(&f.root)?;
+        assert!(retire().is_err());
+        fs::remove_dir(&f.root)?;
+        assert_eq!(f.registry.retirement_status("fixture")?,"active");
+        assert_eq!(retire()?,cloud);
+        assert_eq!(f.registry.retirement_status("fixture")?,if cloud{"retired_pending"}else{"retired"});
+        assert!(!f.root.exists());
+        assert_eq!(fs::read(moved.join("resident.txt"))?,b"user data");
+    }
+    Ok(())
+}

@@ -409,6 +409,56 @@ impl Registry{
         Ok(locks.held)
     }
     #[cfg(windows)]
+    pub fn retire_missing_root(&self,profile:&str,root:&Path,state:&Path)->Result<bool>{
+        self.retire_missing_checked(profile,root,state,crate::cloud::check_workspace_retire_idle)
+    }
+
+    #[cfg(windows)]
+    fn retire_missing_checked(&self,profile:&str,root:&Path,state:&Path,idle:impl Fn()->Result<()>)->Result<bool>{
+        use std::os::windows::fs::MetadataExt;
+        let _primary=self.profile_lock(profile,false,true)?;
+        let _aux=self.profile_lock(profile,true,true)?;
+        let _lock=self.retirement_registry_lock()?;
+        let mut record=self.list_unlocked()?.into_iter().find(|r|r.profile==profile)
+            .context("workspace registration not found")?;
+        ensure!(!record.retired,"workspace already retired");
+        // Only change the local registry tombstone. Never open a sync client,
+        // recreate a missing path, move files or unregister by pathname.
+        let verify=|input:&Path,saved:&Path,expected:&str|->Result<bool>{
+            ensure!(input.is_absolute()&&input.file_name().is_some(),"invalid workspace path");
+            let mut parent=input;
+            let mut tail=Vec::new();
+            loop{
+                match fs::symlink_metadata(parent){
+                    Ok(m)=>{
+                        ensure!(m.is_dir()&&m.file_attributes()&0x400==0,"workspace directory changed");
+                        break;
+                    }
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                        tail.push(parent.file_name().context("workspace volume unavailable")?);
+                        parent=parent.parent().context("workspace volume unavailable")?;
+                    }
+                    Err(e)=>return Err(e.into()),
+                }
+            }
+            let mut resolved=parent.canonicalize()?;
+            for part in tail.iter().rev(){resolved.push(part);}
+            ensure!(resolved==saved,"workspace or index binding changed");
+            if tail.is_empty(){ensure!(identity(saved)?==expected,"workspace directory replaced");}
+            Ok(!tail.is_empty())
+        };
+        for _ in 0..2{
+            idle()?;
+            ensure!(verify(root,&record.root,&record.root_id)?,"sync folder exists; use normal removal");
+            verify(state,&record.state,&record.state_id)?;
+        }
+        record.retired=true;
+        record.cleanup_pending=record.cloud;
+        self.save(&record)?;
+        Ok(record.cleanup_pending)
+    }
+
+    #[cfg(windows)]
     pub fn retire_preserve(&self,profile:&str,root:&Path,state:&Path)->Result<()>{
         self.retire_with(profile,root,state,|record|{
             // Conservative compatibility guard for older same-install agents.

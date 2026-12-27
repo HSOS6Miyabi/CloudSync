@@ -2375,8 +2375,21 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     wchar_t const* fresh_recovery_wait_message()const noexcept{
         return ui::chinese()?L"正在核对旧注册与新工作区，请先完成或取消独立设置。":L"Reviewing the retained registration and new workspace; finish or cancel independent setup first.";
     }
-    winrt::fire_and_forget offer_fresh_workspace_recovery(){
-        if(quitting||freshRecoveryBusy||!stale_wps_registered_configuration())co_return;
+    static bool missing_workspace_folder(std::wstring const& path){
+        if(path.empty()||!fs::path(path).is_absolute())return false;
+        if(GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES)return false;
+        auto code=GetLastError();
+        return code==ERROR_FILE_NOT_FOUND||code==ERROR_PATH_NOT_FOUND;
+    }
+    bool workspace_layout_missing(){
+        return missing_workspace_folder(load_setting(L"Root"))||missing_workspace_folder(load_setting(L"State"));
+    }
+    winrt::fire_and_forget offer_fresh_workspace_recovery(bool rebuild=false){
+        auto eligible=[this,rebuild]{return rebuild?workspace_layout_missing():stale_wps_registered_configuration();};
+        if(quitting||freshRecoveryBusy||!eligible())co_return;
+        if(rebuild&&workspaceRetirementUncertain){
+            settings_message(ui::chinese()?L"请先复核移除状态，再重建工作区。":L"Recheck removal status before rebuilding.",2);co_return;
+        }
         if(fresh_recovery_conflict()){
             auto message=ui::chinese()?L"请等待当前操作结束，然后在工作区页面开始独立的新工作区设置。原注册目录仍保留。":L"Wait for the current operation to finish, then start independent setup from Workspaces. The previous registration remains reserved.";
             settings_message(message,2);if(wizardActive&&setupWizard)setupWizard->external_error(message);co_return;
@@ -2389,10 +2402,35 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         dialog.Title(box_value(hstring(ui::chinese()?L"原 WPS 工作区仍有注册记录":L"Previous WPS workspace registration remains")));
         auto panel=StackPanel();panel.Spacing(8);
         panel.Children().Append(text(hstring(ui::chinese()?L"原存储配置不可用，可能仍有在线占位文件。不能确认原工作区已断开，也不会清空注册、下载或移动原文件。您可以选择下方独立的新名称与两个空目录，直接开始新工作区设置；旧工作区仍保留。":L"The prior storage configuration is unavailable; online-only placeholders may remain. The former registration cannot be confirmed detached and will not be cleared, downloaded or moved. Choose a new name and two independent empty folders to start a new workspace; the previous one stays reserved.")));
+        if(rebuild){
+            dialog.Title(box_value(hstring(ui::chinese()?L"重建工作区":L"Rebuild workspace")));
+            panel.Children().Clear();
+            panel.Children().Append(text(hstring(ui::chinese()?L"本地目录或索引已丢失。请使用新名称和两个独立空目录。可在所选父目录下创建新目录。旧配置和已有文件将保留。请在向导中核对原云端位置后再连接，未上传的文件无法从云端恢复。":L"Local files or the index are missing. Use a new name and two separate empty folders. Existing files and settings stay intact. Confirm the original remote location in setup. Unsynced files cannot be restored from the cloud.")));
+        }
         TextBox name;name.Header(box_value(hstring(ui::chinese()?L"新工作区名称":L"New workspace name")));name.PlaceholderText(L"wps-new");Automation::AutomationProperties::SetAutomationId(name,L"FreshWorkspaceName");panel.Children().Append(name);
         TextBox newRoot;newRoot.Header(box_value(hstring(ui::chinese()?L"新本地空文件夹":L"New empty local folder")));Automation::AutomationProperties::SetAutomationId(newRoot,L"FreshWorkspaceRoot");panel.Children().Append(newRoot);
         auto browseRoot=button(hstring(ui::chinese()?L"选择本地文件夹":L"Choose local folder"));browseRoot.Click([this,newRoot](auto&&,auto&&){safe([this,newRoot]{browse(newRoot);});});panel.Children().Append(browseRoot);
         TextBox newIndex;newIndex.Header(box_value(hstring(ui::chinese()?L"独立的新空索引文件夹":L"Independent new empty index folder")));Automation::AutomationProperties::SetAutomationId(newIndex,L"FreshWorkspaceIndex");panel.Children().Append(newIndex);
+        if(rebuild){
+            auto create=button(hstring(ui::chinese()?L"选择父目录并创建同步目录和索引":L"Create sync and index folders under…"));
+            create.Click([this,name,newRoot,newIndex](auto&&,auto&&){safe([this,name,newRoot,newIndex]{
+                TextBox selection;browse(selection);
+                fs::path parent(std::wstring(selection.Text()));
+                if(parent.empty())return;
+                GUID guid{};check_hresult(CoCreateGuid(&guid));wchar_t buf[39]{};
+                if(!StringFromGUID2(guid,buf,39))throw std::runtime_error("Cannot generate workspace name");
+                auto label=std::wstring(L"cloudsync-")+std::wstring(buf+1,8);
+                for(auto& c:label)if(c>=L'A'&&c<=L'F')c+=L'a'-L'A';
+                auto base=parent/label;
+                auto files=base/L"Files",index=base/L"Index";
+                check_workspace_disjoint_for_profile(files.wstring(),index.wstring(),label,true);
+                if(!fs::create_directory(base)||!fs::create_directory(files)||!fs::create_directory(index))
+                    throw std::runtime_error("Cannot create empty workspace folders");
+                if(name.Text().empty())name.Text(hstring(label));
+                newRoot.Text(hstring(files.wstring()));newIndex.Text(hstring(index.wstring()));
+            });});
+            panel.Children().Append(create);
+        }
         auto browseIndex=button(hstring(ui::chinese()?L"选择索引文件夹":L"Choose index folder"));browseIndex.Click([this,newIndex](auto&&,auto&&){safe([this,newIndex]{browse(newIndex);});});panel.Children().Append(browseIndex);
         auto error=raw_text(L"");error.TextWrapping(TextWrapping::Wrap);error.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(error,L"FreshWorkspaceRecoveryMessage");Automation::AutomationProperties::SetLiveSetting(error,Automation::Peers::AutomationLiveSetting::Assertive);
         struct Choice{std::wstring id,root,index;};auto selected=std::make_shared<Choice>();
@@ -2413,7 +2451,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         recoveryContent.Children().Append(error);Grid::SetRow(scroll,1);recoveryContent.Children().Append(scroll);dialog.Content(recoveryContent);
             auto result=co_await dialog.ShowAsync();
             if(result!=ContentDialogResult::Primary&&result!=ContentDialogResult::Secondary)co_return;
-            if(fresh_recovery_conflict()||profileId!=recoveryProfile||!stale_wps_registered_configuration())throw std::runtime_error("Fresh workspace state changed");
+            if(fresh_recovery_conflict()||profileId!=recoveryProfile||!eligible())throw std::runtime_error("Fresh workspace state changed");
             if(result==ContentDialogResult::Secondary){open_workspace_chooser_process();co_return;}
             if(selected->id.empty())co_return;
             bool qualified=false;std::wstring rootPath,indexPath;
@@ -2425,7 +2463,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
             }catch(...){}
             co_await ui;
-            if(!qualified||fresh_recovery_conflict()||profileId!=recoveryProfile||!stale_wps_registered_configuration()||!settingsVisible)throw std::runtime_error("Fresh workspace state changed");
+            if(!qualified||fresh_recovery_conflict()||profileId!=recoveryProfile||!eligible()||!settingsVisible)throw std::runtime_error("Fresh workspace state changed");
             auto exe=executable_dir()/L"CloudSyncDesktop.exe";auto args=L"--profile "+quote(selected->id)+L" --fresh-workspace-root "+quote(rootPath)+L" --fresh-workspace-index "+quote(indexPath);
             if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",exe.c_str(),args.c_str(),nullptr,SW_SHOWNORMAL))<=32)throw std::runtime_error("Cannot open fresh workspace setup");
             auto message=ui::chinese()?L"已打开独立的新工作区设置。原工作区未改变，请在新窗口继续。":L"Independent workspace setup opened. The previous workspace is unchanged; continue in the new window.";
@@ -3611,11 +3649,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 savedRoot==load_setting(L"Root")&&savedIndex==load_setting(L"State")&&savedRegistration==registered_root()&&
                 storedConfig==load_setting(L"StorageConfig");
         };
+        const bool missingRoot=missing_workspace_folder(savedRoot);
         if(child||cloudServer){
             if(!child){settings_message(ui::chinese()?L"请等待媒体服务停止，再移除工作区。":L"Wait for the media service to stop before removing this workspace.",2);co_return;}
             step=Step::stop;dialog.Title(box_value(hstring(ui::chinese()?L"先停止当前同步？":L"Stop the current synchronization first?")));
             dialog.Content(text(hstring(ui::chinese()?L"这只停止同步，不下载或删除文件。停止完成后可再次选择移除工作区。":L"This only stops syncing; it does not download or delete files. Choose Remove workspace again when the connection stops.")));
             dialog.PrimaryButtonText(hstring(ui::chinese()?L"停止连接":L"Stop connection"));
+        }else if(missingRoot){
+            dialog.Title(box_value(hstring(ui::chinese()?L"仅移除同步任务？":L"Remove sync task only?")));
+            dialog.Content(text(hstring(ui::chinese()?L"原同步目录已不存在。仅停用这项任务，不创建目录、不删除索引或云端文件。按需同步注册如仍存在，将保留为待处理。":L"The original folder is missing. Disable this task without creating folders or deleting the index or cloud files. Any on-demand registration stays pending.")));
+            dialog.PrimaryButtonText(hstring(ui::chinese()?L"仅移除任务":L"Remove task only"));
         }else if(!savedRegistration.empty()){
             step=Step::keep;dialog.Title(box_value(hstring(ui::chinese()?L"保留本地文件并断开？":L"Keep local files and disconnect?")));
             dialog.Content(text(hstring(ui::chinese()?L"当前工作区仍登记为文件按需。只有选择保留文件才会下载在线文件；目前尚无法安全执行仅移除本地的操作。如不希望下载，请取消，当前连接已停止，远端文件不删除。":L"This workspace is still registered for Files On-Demand. Only choosing Keep files downloads online-only files; local-only removal is not yet safely available here. Cancel if you do not want to download; the connection is stopped and remote files are not deleted.")));
@@ -3642,7 +3685,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!bindingUnchanged())co_return;
         if(step==Step::stop){safe([this]{stop_agent(false);});co_return;}
         if(step==Step::keep){safe([this]{start_detach();});co_return;}
-        if(child||cloudServer||(!cloudPartial&&!registered_root().empty())||mountBusy||mountStatusBusy||storageTestBusy||storageEditorOpen||directSelectionBusy||manualExclusionEditorBusy){settings_message(ui::chinese()?L"工作区状态已变化，请等待停止并复核。":L"Workspace state changed. Wait for it to stop and review again.",2);co_return;}
+        if(child||cloudServer||(!missingRoot&&!cloudPartial&&!registered_root().empty())||mountBusy||mountStatusBusy||storageTestBusy||storageEditorOpen||directSelectionBusy||manualExclusionEditorBusy){settings_message(ui::chinese()?L"工作区状态已变化，请等待停止并复核。":L"Workspace state changed. Wait for it to stop and review again.",2);co_return;}
         if(savedRoot.empty()||savedIndex.empty()){settings_message(ui::chinese()?L"无法确认已保存的工作区目录和索引。":L"Cannot confirm saved workspace and index folders.",2);co_return;}
         std::wstring recoveryParent,recoveryCredential;
         if(recover){
@@ -3651,7 +3694,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto confirmation=recovery_result_dialog((ui::chinese()?L"已核实的文件将移至此父目录内新建的专用恢复目录（不释放磁盘空间）：\n":L"Verified files will be moved into a new dedicated recovery folder below this parent (no disk space freed):\n")+recoveryParent);
             confirmation.PrimaryButtonText(hstring(ui::chinese()?L"确认移出同步目录":L"Confirm move out of sync folder"));confirmation.CloseButtonText(ui::htr(L"Cancel"));
             try{if(co_await confirmation.ShowAsync()!=ContentDialogResult::Primary)co_return;}catch(...){co_return;}
-            if(id!=profileId||selected_workspace_id()!=id||child||cloudServer||quitting||workspaceRetireBusy||(!cloudPartial&&!registered_root().empty())||storedConfig!=load_setting(L"StorageConfig")||savedRoot!=load_setting(L"Root")||savedIndex!=load_setting(L"State")||!(cloudPartial?(workspaceCloudRecoveryAvailable&&registered_wps_recovery_ready(storedConfig)):ordinary_wps_recovery_ready(storedConfig)))co_return;
+            if(id!=profileId||selected_workspace_id()!=id||child||cloudServer||quitting||workspaceRetireBusy||(!missingRoot&&!cloudPartial&&!registered_root().empty())||storedConfig!=load_setting(L"StorageConfig")||savedRoot!=load_setting(L"Root")||savedIndex!=load_setting(L"State")||!(cloudPartial?(workspaceCloudRecoveryAvailable&&registered_wps_recovery_ready(storedConfig)):ordinary_wps_recovery_ready(storedConfig)))co_return;
             try{auto c=read_storage_json(fs::path(storedConfig));auto refer=storage_map(c,L"credentials");if(c.GetNamedString(L"backend")!=L"wps"||refer.size()!=1||!refer.contains(L"cookie")||!managed_storage_secret(refer.at(L"cookie")))co_return;recoveryCredential=refer.at(L"cookie");}catch(...){co_return;}
         }
         auto canStartRemoval=[&]{
@@ -3723,6 +3766,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         if(result.HasKey(L"proposed_recovery_directory")){auto proposed=result.GetNamedValue(L"proposed_recovery_directory");if(proposed.ValueType()!=Windows::Data::Json::JsonValueType::String||directory.ValueType()!=Windows::Data::Json::JsonValueType::Null)throw std::runtime_error("Invalid proposed recovery path");auto path=std::wstring(proposed.GetString());if(path.empty()||path.size()>32767||!fs::path(path).is_absolute()||!setup_ui::path_within(path,recoveryParent)||setup_ui::normalized_path_key(path)==setup_ui::normalized_path_key(recoveryParent))throw std::runtime_error("Invalid proposed recovery directory");recoveryMessage+=(ui::chinese()?L"\n拟定目录（未确认存在）：":L"\nProposed folder (existence unverified): ")+path;}
                         pendingConfirmed=cloudPartial;confirmed=true;
                     }
+                }else if(!recover&&missingRoot){
+                    auto response=retirement_command(L"workspace-retire --missing-root"+arguments,true,{},retirementGuard.handle,true);
+                    terminal=response.terminal;
+                    auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));
+                    auto status=result.GetNamedString(L"status");
+                    pendingConfirmed=status==L"retired_pending";
+                    confirmed=terminal&&result.Size()==5&&result.GetNamedNumber(L"schema")==1&&std::wstring(result.GetNamedString(L"profile"))==id&&
+                        (pendingConfirmed||status==L"retired")&&result.GetNamedBoolean(L"root_missing")&&!result.GetNamedBoolean(L"remote_mutations")&&
+                        query_workspace_retirement(id)==(pendingConfirmed?WorkspaceRetireStatus::retired_pending:WorkspaceRetireStatus::retired);
                 }else if(!recover){
                     auto response=retirement_command(L"workspace-retire"+arguments,true,{},retirementGuard.handle,true);terminal=response.terminal;ordinaryFailure=response.failure;auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));
                 confirmed=response.terminal&&result.Size()==5&&result.GetNamedNumber(L"schema")==1&&std::wstring(result.GetNamedString(L"profile"))==id&&result.GetNamedString(L"status")==L"retired"&&result.GetNamedBoolean(L"local_files_preserved")&&!result.GetNamedBoolean(L"remote_mutations")&&query_workspace_retirement(id)==WorkspaceRetireStatus::retired;}
@@ -7890,6 +7942,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         ToolTipService::SetToolTip(quitInstance,box_value(ui::htr(L"Quit stops syncing without downloading any online-only files. Reconnect to access those files again.")));
         quitInstance.Click([this](auto&&,auto&&){safe([this]{if(!quitting&&!wizardActive)quit();});});workspaceActions.Children().Append(quitInstance);refresh_quit_instance();
         workspaceRetireButton=button(hstring(ui::chinese()?L"移除工作区":L"Remove workspace"));Automation::AutomationProperties::SetAutomationId(workspaceRetireButton,L"RemoveCurrentWorkspace");workspaceRetireButton.Visibility(Visibility::Collapsed);workspaceRetireButton.Click([this](auto&&,auto&&){confirm_workspace_retire();});workspaceActions.Children().Append(workspaceRetireButton);refresh_workspace_retire_action();
+        auto rebuildButton=button(hstring(ui::chinese()?L"重建工作区":L"Rebuild workspace"));
+        Automation::AutomationProperties::SetAutomationId(rebuildButton,L"RebuildMissingWorkspace");
+        rebuildButton.Click([this](auto&&,auto&&){safe([this]{
+            if(!workspace_layout_missing()){settings_message(ui::chinese()?L"目录和索引均存在，未执行重建。":L"Both folders exist. Nothing was rebuilt.",1);return;}
+            offer_fresh_workspace_recovery(true);
+        });});workspaceActions.Children().Append(rebuildButton);
         auto workspaceActionCard=setting_card(L"Current connection",L"These actions affect only the current workspace.",workspaceActions);profiles.Children().InsertAt(3,workspaceActionCard);
         detailsHost.Children().Append(setting_card(L"Connection details",L"Choose a synchronization mode and enter only its required credentials.",connection));
         auto storage=StackPanel();storage.Spacing(10);

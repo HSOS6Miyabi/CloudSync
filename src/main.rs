@@ -59,7 +59,7 @@ enum Command{
     WorkspaceRetirementStatus{#[arg(long)]profile:String},
     /// Retire a detached, idle workspace, retaining local files and its original index.
     #[cfg(windows)]
-    WorkspaceRetire{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf},
+    WorkspaceRetire{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]missing_root:bool},
     /// Retire ordinary WPS, move only positively verified files to a new local recovery folder.
     #[cfg(windows)]
     WorkspaceRemoveLocal{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]recovery_parent:PathBuf},
@@ -355,8 +355,14 @@ fn run()->Result<()>{
         println!("{}",serde_json::json!({"schema":1,"profile":profile,"status":status}));return Ok(())
     }
     #[cfg(windows)]
-    if let Command::WorkspaceRetire{profile,root,state}=&a.command{
+    if let Command::WorkspaceRetire{profile,root,state,missing_root}=&a.command{
         ensure!(a.desktop_profile.as_ref().is_none_or(|current|current==profile),"workspace profile binding changed");
+        if *missing_root{
+            let pending=cloudsync::workspaces::Registry::user()?.retire_missing_root(profile,root,state)?;
+            let status=if pending{"retired_pending"}else{"retired"};
+            println!("{}",serde_json::json!({"schema":1,"profile":profile,"status":status,"root_missing":true,"remote_mutations":false}));
+            return Ok(())
+        }
         if let Err(error)=cloudsync::workspaces::Registry::user()?.retire_preserve(profile,root,state){
             if cloudsync::cloud::retirement_cf_unavailable(&error){
                 eprintln!("CLOUDSYNC_WORKSPACE_RETIRE_FAILURE_V1 code=cf_registration_unavailable hresult=0x80070001");
