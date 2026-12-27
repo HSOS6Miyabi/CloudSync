@@ -182,6 +182,7 @@ try{
     foreach($type in $v.Types){Set-Value "$classes\$type\shell\CloudSync.$($v.Name)" 'ExplorerCommandHandler' $id String}
   }
   Set-Value "$classes\CLSID\$thumb" '' 'CloudSync Cloud Thumbnail Provider' String
+  Set-Value "$classes\CLSID\$thumb" 'DisableProcessIsolation' 1 DWord
   Set-Value "$classes\CLSID\$thumb\InprocServer32" '' (Join-Path $dir 'CloudSyncThumbnail.dll') String
   Set-Value "$classes\CLSID\$thumb\InprocServer32" 'ThreadingModel' 'Apartment' String
   # Register the machine class only. Never overwrite per-user thumbnail

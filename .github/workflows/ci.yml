@@ -848,6 +848,9 @@ jobs:
           name: cloudsync-core-windows-latest
           path: target/${{ matrix.target }}/release/cloudsync.exe
           if-no-files-found: error
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Build offline Windows installer
         shell: pwsh
         env:
@@ -855,7 +858,18 @@ jobs:
           CLOUDSYNC_SIGNING_PASSWORD: ${{ inputs.sign_release && secrets.CLOUDSYNC_SIGNING_PASSWORD || '' }}
         run: |
           $sign = '${{ inputs.sign_release }}' -eq 'true'
-          ./windows/installer/build.ps1 -Architecture ${{ matrix.arch }} -AgentPath target/${{ matrix.target }}/release/cloudsync.exe -RequireSigning:$sign
+          ./windows/installer/Restore-WpsRuntime.ps1 -Architecture ${{ matrix.arch }}
+          $repoRoot = (Resolve-Path -LiteralPath '.').Path
+          $pkgLog = Join-Path $env:RUNNER_TEMP 'ci-installer-${{ matrix.arch }}.log'
+          $pwshExe = (Get-Command pwsh -ErrorAction Stop).Source
+          $buildArgs = @('-NoProfile','-NonInteractive','-File',"$repoRoot\windows\installer\build.ps1",'-Architecture','${{ matrix.arch }}','-AgentPath','target/${{ matrix.target }}/release/cloudsync.exe')
+          if ($sign) { $buildArgs += '-RequireSigning' }
+          $proc = Start-Process -FilePath $pwshExe -ArgumentList $buildArgs -WorkingDirectory $repoRoot -NoNewWindow -Wait -PassThru -RedirectStandardOutput $pkgLog
+          if (Test-Path -LiteralPath $pkgLog) { Get-Content -LiteralPath $pkgLog | Select-Object -Last 25 | Write-Host }
+          if ($proc.ExitCode -ne 0) { throw "Installer build failed with exit code $($proc.ExitCode)" }
+          $setupExe = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'dist\installer') -Filter 'CloudSync-Setup-*-${{ matrix.arch }}.exe' -File)
+          if ($setupExe.Count -ne 1) { throw 'Expected exact single Setup executable in dist/installer' }
+          [void](& "$repoRoot\tests\verify-machine-package-inputs.ps1" -Stage (Join-Path $repoRoot 'windows\build\installer-stage') -Log $pkgLog -InstallerSource (Join-Path $repoRoot 'windows\installer') -Setup $setupExe[0].FullName)
       - name: Stage portable executables and app-local runtime
         shell: pwsh
         run: |

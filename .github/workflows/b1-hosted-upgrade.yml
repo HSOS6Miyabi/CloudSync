@@ -62,9 +62,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Restore exact WPS helper lockfile dependencies in isolated build input
+      - name: Restore exact WPS helper lockfile dependencies in isolated build input and verify ONNX PE architecture
         shell: pwsh
         run: |
+          Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           . ./windows/installer/normal-machine-package-stage-guard.ps1
           $helper = (Resolve-Path -LiteralPath tools/wps-email-login).Path
@@ -73,16 +74,30 @@ jobs:
           foreach ($name in 'package.json','package-lock.json') {
             Copy-NormalPackageFile (Join-Path $helper $name) (Join-Path $restore $name)
           }
-          $lock = Get-Content -LiteralPath (Join-Path $helper 'package-lock.json') -Raw | ConvertFrom-Json -AsHashtable
+          $lockPath = Join-Path $restore 'package-lock.json'
+          $origBytes = [IO.File]::ReadAllBytes($lockPath)
+          $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json -AsHashtable
           $names = @($lock.packages.Keys | Where-Object { $_ })
-          if ($lock.lockfileVersion -ne 3 -or $names.Count -ne 18 -or @($names | Where-Object { $_ -cnotmatch '^node_modules/[a-z0-9][a-z0-9-]*$' }).Count -ne 0) { throw 'Unexpected approved runtime lock topology' }
-          foreach ($key in $names) {
-            if ($lock.packages[$key].resolved -cnotmatch '^https://mirrors\.tencent\.com/npm/' -or $lock.packages[$key].integrity -cnotmatch '^sha512-[A-Za-z0-9+/]+={0,2}$') { throw 'Unpinned runtime package' }
+          if ($lock.lockfileVersion -ne 3 -or $names.Count -ne 18 -or @($names | Where-Object { $_ -cnotmatch '^node_modules/[a-z0-9][a-z0-9-]*$' }).Count -ne 0) {
+            throw 'Unexpected approved runtime lock topology'
           }
+          foreach ($key in $names) {
+            if ($lock.packages[$key].resolved -cnotmatch '^https://mirrors\.tencent\.com/npm/' -or $lock.packages[$key].integrity -cnotmatch '^sha512-[A-Za-z0-9+/]+={0,2}$') {
+              throw 'Unpinned runtime package'
+            }
+          }
+          $PSNativeCommandUseErrorActionPreference = $false
           Push-Location $restore
           try {
-            npm ci --omit=dev --no-audit --no-fund
-            if ($LASTEXITCODE -ne 0) { throw 'Locked WPS runtime restore failed' }
+            npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+            $npmExit = $LASTEXITCODE
+            if ($npmExit -ne 0) {
+              $mirrored = [Text.UTF8Encoding]::new($false, $true).GetString($origBytes).Replace('https://mirrors.tencent.com/npm/', 'https://registry.npmjs.org/')
+              [IO.File]::WriteAllBytes($lockPath, [Text.UTF8Encoding]::new($false).GetBytes($mirrored))
+              npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+              $npmExit = $LASTEXITCODE
+            }
+            if ($npmExit -ne 0) { throw "Locked WPS runtime restore failed ($npmExit)" }
           } finally { Pop-Location }
           foreach ($key in $names) {
             $leaf = $key.Substring('node_modules/'.Length)
@@ -90,28 +105,97 @@ jobs:
             if ($leaf -ceq 'playwright-core') { continue }
             Copy-NormalPackageTree $source (Join-Path $modules $leaf)
           }
-      - name: Build normal offline installer and record the staged agent
+          $expectedMachine = if ($env:ARCH -eq 'arm64') { 0xaa64 } else { 0x8664 }
+          foreach ($dll in 'onnxruntime_binding.node','onnxruntime.dll') {
+            $native = Join-Path $modules "onnxruntime-node/bin/napi-v6/win32/$env:ARCH/$dll"
+            if (!(Test-Path -LiteralPath $native -PathType Leaf)) { throw "Missing $env:ARCH ONNX binary: $native" }
+            $s = [IO.File]::OpenRead($native)
+            try {
+              $pe = [Reflection.PortableExecutable.PEReader]::new($s)
+              try {
+                if (!$pe.PEHeaders.IsDll -or [int]$pe.PEHeaders.CoffHeader.Machine -ne $expectedMachine) {
+                  throw "Unexpected PE machine in $native"
+                }
+              } finally { $pe.Dispose() }
+            } finally { $s.Dispose() }
+          }
+      - name: Build normal offline installer, verify compiler inputs and record digests
         shell: pwsh
         run: |
-          ./windows/installer/build.ps1 -Architecture $env:ARCH -AgentPath "target/$env:TARGET/release/cloudsync.exe"
-          $agent = Get-FileHash -LiteralPath windows/build/installer-stage/cloudsync.exe
-          $revision = git rev-parse HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'Source revision missing' }
-          @{agent=$agent.Hash;source=$revision} | ConvertTo-Json | Set-Content dist/installer/build.json
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $repoRoot = (Resolve-Path -LiteralPath '.').Path
+          $role = '${{ matrix.role }}'
+          $ver = if ($role -ceq 'baseline') { '0.0.99' } else { '0.1.0' }
+          $packageLog = Join-Path $env:RUNNER_TEMP "b1-package-$role-$env:ARCH.log"
+          $pwshExe = (Get-Command pwsh -ErrorAction Stop).Source
+          $buildArgs = @('-NoProfile','-NonInteractive','-File',"$repoRoot\windows\installer\build.ps1",'-Architecture',$env:ARCH,'-AgentPath',"target/$env:TARGET/release/cloudsync.exe")
+          $proc = Start-Process -FilePath $pwshExe -ArgumentList $buildArgs -WorkingDirectory $repoRoot -NoNewWindow -Wait -PassThru -RedirectStandardOutput $packageLog
+          if (Test-Path -LiteralPath $packageLog) {
+            Get-Content -LiteralPath $packageLog | Select-Object -Last 25 | Write-Host
+          }
+          if ($proc.ExitCode -ne 0) {
+            throw "build.ps1 failed with exit code $($proc.ExitCode)"
+          }
+          $stagePath = Join-Path $repoRoot 'windows\build\installer-stage'
+          $installerSourcePath = Join-Path $repoRoot 'windows\installer'
+          $setupPath = Join-Path $repoRoot "dist\installer\CloudSync-Setup-$ver-$env:ARCH.exe"
+          $verifyJson = & "$repoRoot\tests\verify-machine-package-inputs.ps1" -Stage $stagePath -Log $packageLog -InstallerSource $installerSourcePath -Setup $setupPath
+          [IO.File]::WriteAllText((Join-Path $repoRoot 'dist\installer\package-inputs.json'), ($verifyJson -join [Environment]::NewLine), [Text.UTF8Encoding]::new($false))
+          Copy-Item -LiteralPath $packageLog -Destination (Join-Path $repoRoot 'dist\installer\package-build.log') -Force
+
+          $manifests = @(Get-ChildItem -Path (Join-Path $repoRoot 'dist\installer\shell-generation-proof-*') -Filter 'shell-generation-*.manifest' -File)
+          if ($manifests.Count -ne 1 -or $manifests[0].Name -cnotmatch '^shell-generation-([a-f0-9]{64})\.manifest$') {
+            throw 'Expected exact single shell-generation manifest in dist/installer'
+          }
+          $genSha = $Matches[1]
+          if ((Get-FileHash -LiteralPath $manifests[0].FullName -Algorithm SHA256).Hash -ine $genSha) {
+            throw 'Shell generation manifest content SHA256 mismatch'
+          }
+          Copy-Item -LiteralPath $manifests[0].FullName -Destination (Join-Path $repoRoot 'dist\installer\shell-generation.manifest') -Force
+
+          $revision = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or !$revision) { throw 'Source revision missing' }
+          $stagedBinaries = [ordered]@{}
+          foreach ($bin in 'CloudSyncDesktop.exe','cloudsync.exe','cloudsync-mount-helper.exe','nwafu-captcha.exe','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll') {
+            $item = Get-Item -LiteralPath (Join-Path $stagePath $bin) -ErrorAction Stop
+            $stagedBinaries[$bin] = [ordered]@{
+              sha256 = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+              bytes = $item.Length
+              fileVersion = $item.VersionInfo.FileVersion
+            }
+          }
+          $setupItem = Get-Item -LiteralPath $setupPath -ErrorAction Stop
+          $receipt = [ordered]@{
+            role = $role
+            architecture = $env:ARCH
+            version = $ver
+            source = $revision
+            setupName = $setupItem.Name
+            setupSha256 = (Get-FileHash -LiteralPath $setupItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            setupBytes = $setupItem.Length
+            agent = $stagedBinaries['cloudsync.exe'].sha256
+            shellGeneration = $genSha
+            stagedBinaries = $stagedBinaries
+          }
+          [IO.File]::WriteAllText((Join-Path $repoRoot 'dist\installer\build.json'), ($receipt | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
       - uses: actions/upload-artifact@v4
         with:
           name: b1-${{ matrix.role }}
-          retention-days: 1
+          retention-days: 7
           if-no-files-found: error
           path: |
             dist/installer/CloudSync-Setup-*.exe
             dist/installer/CloudSync-Setup-*.exe.sha256
+            dist/installer/shell-generation.manifest
             dist/installer/build.json
+            dist/installer/package-inputs.json
+            dist/installer/package-build.log
 
   upgrade:
     needs: package
     runs-on: ${{ inputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -124,43 +208,191 @@ jobs:
         with:
           pattern: b1-*
           path: dist/pair
-      - name: Check admission and version rejection fixtures
+      - name: Check admission, stage-guard and signer-preservation self-tests
         shell: pwsh
-        run: ./tests/windows-machine-installer-smoke.ps1 -SelfTest
-      - name: Install baseline, upgrade, reinstall, check lock refusals and uninstall
+        run: |
+          ./tests/windows-machine-installer-smoke.ps1 -SelfTest
+          $stageFixture = Join-Path $env:RUNNER_TEMP ('cs-stage-gate-' + [guid]::NewGuid().ToString('N'))
+          try {
+            ./tests/windows-normal-package-stage-gate.ps1 -FixtureRoot $stageFixture
+          } finally {
+            if (Test-Path -LiteralPath $stageFixture) { Remove-Item -LiteralPath $stageFixture -Recurse -Force -ErrorAction SilentlyContinue }
+          }
+          ./tests/windows-package-signer-preservation.ps1
+      - name: Silent lifecycle matrix (pre-install gates, 0.0.99 install, upgrade, reinstall, CF root & lock refusals, uninstall)
         shell: pwsh
         env:
           LANGUAGE_NAME: ${{ matrix.language }}
+          ARCH: ${{ inputs.architecture }}
         run: |
-          function Read-Package([string]$role,[string]$revision) {
-            $dir = "dist/pair/b1-$role"
-            $files = @(Get-ChildItem -LiteralPath $dir -File)
-            $setup = @($files | Where-Object Extension -eq '.exe')
-            if ($files.Count -ne 3 -or $setup.Count -ne 1) { throw 'Expected one installer, digest and receipt' }
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          function Read-Package([string]$role, [string]$revision) {
+            $dir = (Resolve-Path -LiteralPath "dist/pair/b1-$role").Path
+            $setup = @(Get-ChildItem -LiteralPath $dir -Filter 'CloudSync-Setup-*.exe' -File)
+            if ($setup.Count -ne 1) { throw "Expected exact single installer in $dir" }
             $exe = $setup[0]
             $digest = (Get-Content -LiteralPath ($exe.FullName + '.sha256') -Raw).TrimEnd([char]13,[char]10)
             if ($digest -cnotmatch '^([a-f0-9]{64})  ([^\r\n]+)$' -or $Matches[2] -cne $exe.Name) { throw 'Malformed installer digest' }
             $sha = $Matches[1]
             if ((Get-FileHash -LiteralPath $exe.FullName).Hash -ine $sha) { throw 'Installer digest mismatch' }
-            $proof = Get-Content -LiteralPath "$dir/build.json" -Raw | ConvertFrom-Json
-            if ($proof.source -cne $revision -or $proof.agent -notmatch '^[a-f0-9]{64}$') { throw 'Unexpected build receipt' }
-            return @{path=$exe.FullName;sha=$sha;agent=$proof.agent;source=$proof.source}
+            $proof = Get-Content -LiteralPath (Join-Path $dir 'build.json') -Raw | ConvertFrom-Json
+            if ($proof.source -cne $revision -or $proof.agent -notmatch '^[a-fA-F0-9]{64}$') { throw 'Unexpected build receipt' }
+            $manifestPath = Join-Path $dir 'shell-generation.manifest'
+            if ((Get-FileHash -LiteralPath $manifestPath).Hash -ine $proof.shellGeneration) { throw 'Manifest digest mismatch' }
+            return @{
+              path = $exe.FullName
+              name = $exe.Name
+              sha = $sha
+              agent = $proof.agent
+              source = $proof.source
+              generation = $proof.shellGeneration
+              manifest = $manifestPath
+              receipt = $proof
+            }
           }
           $old = Read-Package baseline '764304e97f65ed60e2390bfc3ee9c19542c2f9c7'
           $new = Read-Package candidate $env:GITHUB_SHA
-          if ($old.agent -ieq $new.agent -or $old.source -eq $new.source) { throw 'Two distinct builds required' }
+          if ($old.agent -ieq $new.agent -or $old.source -eq $new.source -or $old.generation -ieq $new.generation) {
+            throw 'Two distinct builds and shell generations required'
+          }
+
+          # Ensure Cloud Files minifilter is attached to C: on fresh hosted runner VMs
+          $PSNativeCommandUseErrorActionPreference = $false
+          sc.exe start cldflt | Out-Null
+          fltmc.exe attach cldflt C: 2>&1 | Out-Null
+
+          $preGatesDir = Join-Path $env:RUNNER_TEMP 'b1-pre-gates'
+          New-Item -ItemType Directory -Path $preGatesDir -Force | Out-Null
+
+          # Silent Negative Gate 1: Missing /NORESTART must refuse without mutating machine
+          $noRestartLog = Join-Path $preGatesDir "refused-missing-norestart-$env:LANGUAGE_NAME.log"
+          $pNoRestart = Start-Process -FilePath $new.path -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES',"/LANG=$env:LANGUAGE_NAME","/LOG=$noRestartLog") -Wait -PassThru
+          if ($pNoRestart.ExitCode -eq 0 -or $pNoRestart.ExitCode -eq 3010) {
+            throw 'Silent setup without /NORESTART unexpectedly succeeded'
+          }
+          if ((Get-Content -LiteralPath $noRestartLog -Raw) -notmatch 'Silent CloudSync maintenance requires /NORESTART') {
+            throw 'Missing /NORESTART refusal log marker'
+          }
+
+          # Silent Negative Gate 2: Custom /DIR=... override must refuse with protected_path
+          $customDir = 'C:\CloudSyncProtectedPathNegativeTest'
+          $customDirLog = Join-Path $preGatesDir "refused-custom-dir-$env:LANGUAGE_NAME.log"
+          $pCustomDir = Start-Process -FilePath $new.path -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LANG=$env:LANGUAGE_NAME","/DIR=$customDir","/LOG=$customDirLog") -Wait -PassThru
+          if ($pCustomDir.ExitCode -eq 0 -or $pCustomDir.ExitCode -eq 3010) {
+            throw 'Silent setup with custom /DIR override unexpectedly succeeded'
+          }
+          if ((Test-Path -LiteralPath $customDir) -or (Test-Path -LiteralPath 'C:\Program Files\CloudSync')) {
+            throw 'Custom /DIR negative gate left directory artifacts'
+          }
+          if ((Get-Content -LiteralPath $customDirLog -Raw) -notmatch 'CS_SETUP blocked stage=protected_path') {
+            throw 'Missing protected_path refusal log marker'
+          }
+
+          # Full silent disposable machine lifecycle + Cloud Files active-root refusal & detach preservation
           $evidence = Join-Path $env:RUNNER_TEMP 'b1-upgrade'
-          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $new.path -SetupSHA256 $new.sha -UpgradeFrom $old.path -UpgradeFromSHA256 $old.sha -Language $env:LANGUAGE_NAME -EvidenceDirectory $evidence
+          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $new.path -SetupSHA256 $new.sha -UpgradeFrom $old.path -UpgradeFromSHA256 $old.sha -Language $env:LANGUAGE_NAME -EvidenceDirectory $evidence -CloudFilesLifecycle
+
+          Copy-Item -Path (Join-Path $preGatesDir '*') -Destination $evidence -Force
           foreach ($stage in 'baseline','installed','reinstalled') {
             $snapshot = Get-Content -LiteralPath "$evidence/machine-$stage.json" -Raw | ConvertFrom-Json
             $build = if ($stage -eq 'baseline') { $old } else { $new }
             if ($snapshot.files.'cloudsync.exe'.sha256 -ine $build.agent) { throw "Installed agent mismatch at $stage" }
-            Write-Output "B1 $stage source=$($build.source) setup=$($build.sha) agent=$($build.agent) version=$($snapshot.displayVersion) language=$($snapshot.setupLanguage)"
+            Write-Output "B1 SILENT $stage source=$($build.source) setup=$($build.sha) agent=$($build.agent) generation=$($snapshot.generation) version=$($snapshot.displayVersion) language=$($snapshot.setupLanguage)"
           }
+          $silentSummary = [ordered]@{
+            schema = 1
+            mode = 'silent_unattended'
+            architecture = $env:ARCH
+            language = $env:LANGUAGE_NAME
+            baseline = $old.receipt
+            candidate = $new.receipt
+            negativePreGates = [ordered]@{
+              missingNoRestartExitCode = $pNoRestart.ExitCode
+              customDirOverrideExitCode = $pCustomDir.ExitCode
+            }
+            cloudFilesLifecycleVerified = $true
+            cleanPostUninstallVerified = $true
+          }
+          [IO.File]::WriteAllText((Join-Path $evidence "b1-silent-summary-$env:ARCH-$env:LANGUAGE_NAME.json"), ($silentSummary | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: upgrade-evidence-${{ inputs.architecture }}-${{ matrix.language }}
-          path: ${{ runner.temp }}/b1-upgrade/*.json
+          name: upgrade-silent-evidence-${{ inputs.architecture }}-${{ matrix.language }}
+          path: |
+            ${{ runner.temp }}/b1-upgrade/*.json
+            ${{ runner.temp }}/b1-upgrade/*.log
+            ${{ runner.temp }}/b1-upgrade/*.stdout
+            ${{ runner.temp }}/b1-upgrade/*.stderr
+          retention-days: 7
+          if-no-files-found: warn
+
+  upgrade-visible-ui:
+    needs: package
+    runs-on: ${{ inputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [english, chinesesimplified]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: b1-*
+          path: dist/pair
+      - name: Interactive visible UI, UAC, loaded Explorer Shell/Thumbnail DLL upgrade & post-restart reload, GUI & zero-console matrix
+        shell: pwsh
+        env:
+          LANGUAGE_NAME: ${{ matrix.language }}
+          ARCH: ${{ inputs.architecture }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          function Read-Package([string]$role, [string]$revision) {
+            $dir = (Resolve-Path -LiteralPath "dist/pair/b1-$role").Path
+            $setup = @(Get-ChildItem -LiteralPath $dir -Filter 'CloudSync-Setup-*.exe' -File)
+            if ($setup.Count -ne 1) { throw "Expected exact single installer in $dir" }
+            $exe = $setup[0]
+            $digest = (Get-Content -LiteralPath ($exe.FullName + '.sha256') -Raw).TrimEnd([char]13,[char]10)
+            if ($digest -cnotmatch '^([a-f0-9]{64})  ([^\r\n]+)$' -or $Matches[2] -cne $exe.Name) { throw 'Malformed installer digest' }
+            $sha = $Matches[1]
+            if ((Get-FileHash -LiteralPath $exe.FullName).Hash -ine $sha) { throw 'Installer digest mismatch' }
+            $proof = Get-Content -LiteralPath (Join-Path $dir 'build.json') -Raw | ConvertFrom-Json
+            if ($proof.source -cne $revision) { throw 'Unexpected build receipt revision' }
+            $manifestPath = (Resolve-Path -LiteralPath (Join-Path $dir 'shell-generation.manifest')).Path
+            if ((Get-FileHash -LiteralPath $manifestPath).Hash -ine $proof.shellGeneration) { throw 'Manifest digest mismatch' }
+            return @{
+              path = $exe.FullName
+              sha = $sha
+              generation = $proof.shellGeneration
+              manifest = $manifestPath
+              receipt = $proof
+            }
+          }
+          $old = Read-Package baseline '764304e97f65ed60e2390bfc3ee9c19542c2f9c7'
+          $new = Read-Package candidate $env:GITHUB_SHA
+          $evidence = Join-Path $env:RUNNER_TEMP 'b1-interactive'
+          ./tests/windows-machine-b1-interactive-acceptance.ps1 `
+            -RunDisposableMachine `
+            -ExpectedComputerName $env:COMPUTERNAME `
+            -BaselineSetup $old.path `
+            -BaselineSetupSHA256 $old.sha `
+            -BaselineManifest $old.manifest `
+            -BaselineGeneration $old.generation `
+            -CandidateSetup $new.path `
+            -CandidateSetupSHA256 $new.sha `
+            -CandidateManifest $new.manifest `
+            -CandidateGeneration $new.generation `
+            -Language $env:LANGUAGE_NAME `
+            -EvidenceDirectory $evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upgrade-visible-ui-evidence-${{ inputs.architecture }}-${{ matrix.language }}
+          path: |
+            ${{ runner.temp }}/b1-interactive/**
           retention-days: 7
           if-no-files-found: warn
