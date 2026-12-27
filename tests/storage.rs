@@ -492,6 +492,35 @@ async fn history_restore_stage_quota_failure_preserves_live_history_and_retry_id
     let s=Server::open_with_policy(&root,&state,TOKEN.into(),policy.clone()).unwrap();
     let app=s.router();
     let success=request(&app,Method::POST,"/v1/history/restore",restore_request.clone()).await;
+    // This owned synthetic fixture already retains the response. Classify only
+    // exact constant messages; never log a raw body, path, ID or credential.
+    // A missing/unrecognized body cannot change the existing failing assertion.
+    if success.0!=StatusCode::OK {
+        let detail=if success.1.len()>4096{"body_oversize"}else{
+            match success.1.as_slice(){
+                b"managed directory must be owned by current user"=>"owner_current_user",
+                b"unsupported owner or ACL"=> "owner_or_acl",
+                b"local ACL unavailable"|b"managed ACL not protected"|b"unsupported directory ACL"|
+                b"cannot inspect directory ACL"|b"unexpected directory ACL entry"|b"invalid directory ACL SID"|
+                b"managed directory ACL grants another principal"|b"managed directory has no owner permission"=> "private_acl",
+                b"ordinary restore ACL cannot be preserved"|b"ordinary restore ACL changed"=> "restore_acl",
+                b"staging storage quota exceeded"=> "staging_quota",
+                b"workspace storage quota exceeded"=> "workspace_quota",
+                b"stale revision"=> "stale_revision",
+                b"remote history changed"=> "epoch_changed",
+                b"local server change not yet indexed"|b"destination changed"=> "destination_changed",
+                b"restore source content changed"|b"history rollback identity changed"|
+                b"history source identity was not journaled"|b"history stage identity unavailable"|
+                b"history copy is not independent"|b"published history is not independent"|
+                b"retired version already exists"|b"cannot establish original version for history"=> "history_identity",
+                b"pending operation"|b"restore journal changed before commit"|
+                b"expected restore journal is missing or unbound"|b"restore operation identifier reused"=> "restore_journal",
+                b""=> "body_empty",
+                _=> "unrecognized",
+            }
+        };
+        eprintln!("OWNED_QUOTA_RESTORE_RETRY_FAILURE status={} detail={detail}",success.0.as_u16());
+    }
     assert_eq!(success.0,StatusCode::OK);
     let accepted:Entry=serde_json::from_slice(&success.1).unwrap();
     assert_eq!(accepted.hash,digest(prior));
