@@ -942,6 +942,20 @@ fn managed_scoped_preview_fixture_excluded_media_never_enters_publication(){
 }
 
 #[test]
+fn managed_scoped_preview_admitted_png_diagnostic_same_lock(){
+ let r=fixture_root(true);worker(&r,"init-a");let wa=r.join("workspace-a");
+ fs::create_dir(wa.join("Included")).unwrap();let mut raw=Vec::new();
+ image::RgbImage::from_pixel(16,8,image::Rgb([19,53,97])).write_to(&mut std::io::Cursor::new(&mut raw),image::ImageFormat::Png).unwrap();
+ write_owned(wa.join("Included/photo.png"),&raw).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+ let pass=worker(&r,"scoped-previews-a");assert_eq!(pass["preview_calls"],serde_json::json!(["Included/photo.png"]));
+ assert_eq!(pass["fixture_active_revision"],1);assert_eq!(pass["fixture_same_sync_lock"],true);
+ // Fixed phase/category names and bounded OS codes, never raw error text or keys.
+ println!("MANAGED_SCOPED_PREVIEW_DIAGNOSTIC={}",pass["preview_failure_diagnostics"]);
+ assert_eq!(pass["report"]["previews"]["published"],1,"preview counts={}",pass["report"]["previews"]);
+ assert_eq!(pass["report"]["previews"]["deferred"],0);assert_eq!(pass["preview_failure_diagnostics"],serde_json::json!([]));
+}
+
+#[test]
 fn managed_sync_cold_preview_wire_result_and_readiness(){
  use base64::Engine;
  let r=fixture_root(true);worker(&r,"init-a");worker(&r,"attach-b");

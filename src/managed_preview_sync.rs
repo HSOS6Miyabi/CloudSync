@@ -10,7 +10,35 @@ use crate::preview_pack::CurrentPreview;
 use std::collections::BTreeMap;
 
 #[cfg(test)]
-thread_local!{static FIXTURE_SCOPE_PREVIEW:std::cell::RefCell<Option<(crate::managed_scope_gate::ManagedScopeGate,Vec<String>)>>=const{std::cell::RefCell::new(None)};}
+thread_local!{static FIXTURE_SCOPE_PREVIEW:std::cell::RefCell<Option<(crate::managed_scope_gate::ManagedScopeGate,Vec<String>,&'static str,Vec<serde_json::Value>)>>=const{std::cell::RefCell::new(None)};}
+#[cfg(test)]
+pub(super) fn fixture_scope_preview_phase(phase:&'static str){FIXTURE_SCOPE_PREVIEW.with(|slot|{if let Some((_,_,current,_))=slot.borrow_mut().as_mut(){*current=phase;}});}
+#[cfg(test)]
+fn fixture_scope_preview_failure(err:&anyhow::Error){
+    FIXTURE_SCOPE_PREVIEW.with(|slot|{if let Some((_,_,phase,failures))=slot.borrow_mut().as_mut(){
+        assert!(failures.len()<16,"scoped preview diagnostic limit");
+        let mut categories=Vec::new();let mut os_codes=Vec::new();
+        for cause in err.chain().take(8){
+            if let Some(io)=cause.downcast_ref::<std::io::Error>(){if let Some(code)=io.raw_os_error(){os_codes.push(code);}}
+            let category=match cause.to_string().as_str(){
+                "managed publication item unavailable"=>"publication_item_unavailable",
+                "managed publication item scope mismatch"=>"publication_item_scope_mismatch",
+                "managed publication grant unavailable"=>"publication_grant_unavailable",
+                "managed publication grant/key/head mismatch"=>"publication_grant_key_head_mismatch",
+                "preview source identity/residency changed"=>"source_identity_residency_changed",
+                "preview ancestor changed"=>"source_ancestor_changed",
+                "preview source not fully local"=>"source_not_local",
+                "managed directory must be owned by current user"=>"private_directory_owner_mismatch",
+                "managed file must be owned by current user"=>"private_file_owner_mismatch",
+                "invalid or oversized encoded preview"=>"invalid_preview_image",
+                "preview publication superseded"=>"publication_superseded",
+                "preview source timestamp changed"=>"source_timestamp_changed",
+                _=>"unclassified",
+            };categories.push(category);
+        }
+        failures.push(serde_json::json!({"phase":*phase,"categories":categories,"os_codes":os_codes}));
+    }});
+}
 const EDGE: u32 = 256;
 const POLICY: &str = "CloudSync/managed-local/resident-only/preview-v1";
 
@@ -606,11 +634,11 @@ impl ManagedSession {
         struct Reset;
         impl Drop for Reset{fn drop(&mut self){FIXTURE_SCOPE_PREVIEW.with(|slot|{slot.borrow_mut().take();});}}
         ensure!(FIXTURE_SCOPE_PREVIEW.with(|slot|slot.borrow().is_none()),"scoped preview fixture already armed");
-        FIXTURE_SCOPE_PREVIEW.with(|slot|{slot.replace(Some((witness,Vec::new())));});
+        FIXTURE_SCOPE_PREVIEW.with(|slot|{slot.replace(Some((witness,Vec::new(),"armed",Vec::new())));});
         let _reset=Reset;
         let result=self.preview_after_sync(report,Some(verify_admission))?;
-        let calls=FIXTURE_SCOPE_PREVIEW.with(|slot|slot.borrow().as_ref().map(|(_,paths)|paths.clone())).context("scoped preview fixture missing observation")?;
-        Ok(serde_json::json!({"report":result,"preview_calls":calls}))
+        let (calls,failures)=FIXTURE_SCOPE_PREVIEW.with(|slot|slot.borrow().as_ref().map(|(_,paths,_,failures)|(paths.clone(),failures.clone()))).context("scoped preview fixture missing observation")?;
+        Ok(serde_json::json!({"report":result,"preview_calls":calls,"preview_failure_diagnostics":failures}))
     }
     fn preview_after_sync(&self,report:super::managed_sync::SyncReport,#[cfg(test)] verify_admission:Option<&dyn Fn(&str)->Result<bool>>)->Result<serde_json::Value>{
         let mut result = serde_json::to_value(&report)?;
@@ -641,7 +669,11 @@ impl ManagedSession {
                 match self.preview_item(&f.path, true) {
                     Ok(Outcome::Published) => published += 1,
                     Ok(Outcome::Hit(_)) => hits += 1,
-                    Err(_) => deferred += 1,
+                    Err(err) => {
+                        #[cfg(test)] fixture_scope_preview_failure(&err);
+                        #[cfg(not(test))] let _=err;
+                        deferred += 1;
+                    },
                 }
                 #[cfg(test)]
                 if let Some(verify)=verify_admission{ensure!(verify(&f.path)?,"scoped preview item admission changed");}
@@ -696,7 +728,7 @@ impl ManagedSession {
     }
     fn preview_item(&self, path: &str, publish: bool) -> Result<Outcome> {
         #[cfg(test)]
-        FIXTURE_SCOPE_PREVIEW.with(|slot|{if let Some((gate,paths))=slot.borrow_mut().as_mut(){assert!(publish&&gate.file(path,false).unwrap(),"scoped fixture attempted excluded preview_item");paths.push(path.to_owned());}});
+        FIXTURE_SCOPE_PREVIEW.with(|slot|{if let Some((gate,paths,phase,_))=slot.borrow_mut().as_mut(){assert!(publish&&gate.file(path,false).unwrap(),"scoped fixture attempted excluded preview_item");paths.push(path.to_owned());*phase="admission";}});
         self.ensure_preview_gate_active()?;
         let native = media(path).context("unsupported preview type")?;
         ensure!(
@@ -709,6 +741,7 @@ impl ManagedSession {
             !native || self.preview_worker.is_some(),
             "resident worker owner unavailable"
         );
+        #[cfg(test)] fixture_scope_preview_phase("session_boundary");
         let boundary = self.preview_session_boundary()?;
         let facts = boundary.checked_facts()?;
         let p = &self.profile;
@@ -718,6 +751,7 @@ impl ManagedSession {
             &p.public.repo_id,
             &self.authority,
         )?;
+        #[cfg(test)] fixture_scope_preview_phase("catalog_metadata");
         let item = repo
             .current_preview_catalog_metadata(&self.keys.catalog, facts.catalog_generation, path)?
             .context("explicit preview directory metadata unavailable")?;
@@ -759,6 +793,7 @@ impl ManagedSession {
             path,
             lease.as_ref().map(|l| l.shared_reference()),
         )?;
+        #[cfg(test)] fixture_scope_preview_phase("stamp_read");
         let stamp = repo.preview_stamp(&self.keys.catalog, &context)?;
         let mut observed = None;
         let modified = match &stamp {
@@ -784,6 +819,7 @@ impl ManagedSession {
                 // render_verified independently hashes every byte before use.
                 let mut file = p.workspace.clone();
                 file.extend(path.split('/'));
+                #[cfg(test)] fixture_scope_preview_phase("source_metadata");
                 let mut lease = security::open_preview_metadata_read(&p.workspace, &file)?;
                 let meta = lease.file().metadata()?;
                 ensure!(meta.len() == item.size(), "preview size mismatch");
@@ -881,6 +917,7 @@ impl ManagedSession {
             active_policy_digest: owner.policy.clone(),
             native_local_reference: local,
         });
+        #[cfg(test)] fixture_scope_preview_phase("authorized_publication");
         let result = if native {
             #[cfg(all(windows, feature = "resident-preview-worker"))]
             {
@@ -904,6 +941,7 @@ impl ManagedSession {
                 PREVIEW_METADATA_LOCAL_READ_LIMIT,
             )?
         };
+        #[cfg(test)] fixture_scope_preview_phase("post_publication");
         boundary.checked_facts()?;
         ensure!(
             result.still_current && repo.latest_pack()? == result.manifest.generation,
@@ -929,6 +967,7 @@ impl ManagedSession {
                     "resident authorization retired before stamp"
                 );
             }
+            #[cfg(test)] fixture_scope_preview_phase("stamp_publish");
             repo.publish_preview_stamp(
                 &self.keys.catalog,
                 &context,
