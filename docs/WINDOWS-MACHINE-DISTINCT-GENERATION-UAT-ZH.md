@@ -21,3 +21,15 @@
 8. **确认卸载。** 只有已确认根、占位叶、owner witness、数据均安全结束时，用户再次明确批准，正常 uninstaller `/NORESTART`；`-Phase AfterUninstall` 只读核 marker / COM / verbs 均 absent，独立核应用核心、链接、ProgramData 清理及 synthetic fixture 原字节保留。加载旧代文件若需自然重启才能删除，报告 pending restart/仍存在；不能以旧目录残留作任意强制删除。不自动重启。仅在用户另行进行正常重启后复核 owned generation 残留；任何未知文件原样保留。
 
 该 witness 仅源级 AST 合格，未在当前 WVM 或任何机器执行；它不覆盖真实 root/leaf、UAC、签名、真实新 thumbnail 输出、隐藏控制台完整观察或新账号。正式签名发行需使用两个同真实 publisher/带受信任签名和时间戳的不同代正常包，并完成同一实际序列，不能以 unsigned Debug 试用或同代重装替代。
+
+## 跨版本与实际界面补充检查
+
+- 分别使用 x64、ARM64 原生 PowerShell 7.4 和对应架构包。跨版本每阶段都给上述 witness 加上同一组 `-OldVersion <旧版> -NewVersion <新版>`，使用实际递增的数字 AppVersion，核对 HKLM64 卸载项 DisplayVersion。上表两份 0.1.0 只适用于不同代测试，省略版本参数时 versionChecked 为 false。卸载后还要求卸载项消失。
+- 两种 DLL 分别以 `-Provider CloudSyncShell.dll` 和 `-Provider CloudSyncThumbnail.dll` 执行，所选 DLL 的两版 SHA 必须不同。通过实际右键菜单或缩略图触发加载。每种 DLL 分别保存 OldLoaded 与 NewWithOldActor 的 PID、birth 和 SHA，逐项比对。上述第 7 步取消后、确认卸载前，在单独获准的测试机正常重启后，记录系统启动时间，重新触发真实操作，传入新 actor 身份运行 `-Phase NewLoaded`。要求只加载新版同名模块，此阶段允许旧目录已清理。脚本自身不证明已重启、操作成功或前后采样之间一直驻留。
+- 普通用户从交互桌面启动已核实的安装器，传入 `/LANG=chinesesimplified /NORESTART`，正常完成 UAC。分别在中文安装窗口、安装结束后从公共快捷方式正常启动的 Desktop、中文卸载窗口打开时执行以下只读采样。卸载沿用安装语言。每次替换为对应阶段 ChineseSetup、Desktop、ChineseUninstall。由测试人员核对进程树，使用实际窗口所属进程的独立可信映像 SHA，Inno 临时子进程不能用外层 Setup SHA 代替。缺少可信对照、窗口变化或无法读取时保留 HOLD。
+
+```powershell
+./tests/windows-machine-ui-witness.ps1 -AttendedDisposableMachine -ExpectedComputerName <测试机名> -Phase ChineseSetup -ActorPid <窗口进程PID> -ActorBirthFileTime <UTC文件时间> -ExpectedImageSha256 <窗口进程映像SHA256>
+```
+
+窗口采样仅确认主窗口响应、安装和卸载标题匹配语言文件。另存人工界面截图、清单与 UAC 记录、全程观察辅助控制台有无闪现的结果。手动启动 Desktop 不证明安装器自动启动。上述新增步骤均待实际验收。
