@@ -10,10 +10,22 @@ param(
  [Parameter(Mandatory,ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SetupSHA256,
  [Parameter(Mandatory,ParameterSetName='Machine')][string]$EvidenceDirectory,
  [Parameter(ParameterSetName='Machine')][switch]$RequireSigning,
+ [Parameter(ParameterSetName='Machine')][ValidateSet('english','chinesesimplified')][string]$Language='english',
+ [Parameter(ParameterSetName='Machine')][string]$UpgradeFrom,
+ [Parameter(ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$UpgradeFromSHA256,
  [Parameter(ParameterSetName='Machine')][switch]$CloudFilesLifecycle
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+function Get-UpgradeVersions([string]$OldName,[string]$NewName,[string]$Architecture){
+ $pattern='^CloudSync-Setup-([0-9]+\.[0-9]+\.[0-9]+)-(x64|arm64)\.exe$'
+ if($OldName -cnotmatch $pattern -or $Matches[2] -cne $Architecture){throw 'Wrong baseline installer name or architecture'}
+ $old=$Matches[1]
+ if($NewName -cnotmatch $pattern -or $Matches[2] -cne $Architecture){throw 'Wrong candidate installer name or architecture'}
+ $new=$Matches[1]
+ if([version]$new -le [version]$old){throw 'Expected an increasing installer version'}
+ return @{old=$old;new=$new}
+}
 function Assert-EntryGate([bool]$Explicit,[string]$Expected,[string]$Actual,[bool]$Admin,[bool]$Existing,[bool]$Busy) {
  if(!$Explicit -or !$Expected -or $Expected -cne $Actual -or !$Admin -or $Existing -or $Busy){throw 'Disposable machine gate refused; no mutation'}
 }
@@ -290,6 +302,11 @@ if($SelfTest){
  NeedReject{Assert-CensusState ($hold.Replace('"known_processes_idle":true','"known_processes_idle":false')) 1 1 'hold' 1 1 $true}
  NeedReject{Assert-CensusState ($hold.Replace('"shell_registrations":1','"shell_registrations":"1"')) 1 1 'hold' 1 1 $true}
  NeedReject{Assert-CensusState ($hold.Replace('"status":"hold"','"status":"hold","status":"hold"')) 1 1 'hold' 1 1 $true}
+ $pair=Get-UpgradeVersions 'CloudSync-Setup-0.0.99-x64.exe' 'CloudSync-Setup-0.1.0-x64.exe' 'x64'
+ if($pair.old -cne '0.0.99' -or $pair.new -cne '0.1.0'){throw 'Upgrade versions changed'};$passed++
+ foreach($invalid in '0.0.99-x64','0.0.98-x64','0.1.0-arm64','0.1-x64'){
+  NeedReject{Get-UpgradeVersions 'CloudSync-Setup-0.0.99-x64.exe' "CloudSync-Setup-$invalid.exe" 'x64'}
+ }
  Write-Output "PASS $passed synthetic admission/snapshot/census/source-order checks; no registry or setup operations";exit 0
 }
 # Deliberately refuse ordinary development machines. A separately reviewed clean
@@ -328,7 +345,7 @@ function Snapshot {
  $files=[ordered]@{};foreach($leaf in 'cloudsync.exe','CloudSyncDesktop.exe','unins000.exe','unins000.dat','register-shell-machine.ps1','Initialize-MachineRegistration.ps1'){$files[$leaf]=File-Pin (Join-Path $install $leaf)}
  $com=[ordered]@{};foreach($id in $ids){$com[$id]=Key-Value "Software\Classes\CLSID\$id\InprocServer32" ''}
  $verbValues=[ordered]@{};foreach($v in $verbs.Keys){foreach($t in $verbs[$v]){$key="Software\Classes\$t\shell\CloudSync.$v";$verbValues[$key]=Key-Value $key 'ExplorerCommandHandler'}}
- return [ordered]@{marker=(Key-Present $machine $markerKey);installDirectory=(Key-Value $markerKey 'InstallDirectory');generation=$generation;pending=(Key-Value $markerKey 'PendingGeneration');removal=(Key-Value $markerKey 'RemovalGeneration');uninstallEntry=(Key-Present $machine $uninstallKey);installTreePresent=(Test-Path -LiteralPath $install);machineStorePresent=(Test-Path -LiteralPath $data);currentUserSettingsPresent=(Key-Present $user 'Software\CloudSync');files=$files;com=$com;verbs=$verbValues;shortcut=(File-Pin $shortcut);desktopShortcut=(File-Pin $desktopShortcut);admissionLock=(File-Pin (Join-Path $data 'MachineRegistrationV1\admission.lock'));generationManifest=$(if($generation){File-Pin (Join-Path $install "shell-generations\$generation\shell-generation.manifest")})}
+ return [ordered]@{displayVersion=(Key-Value $uninstallKey 'DisplayVersion');setupLanguage=(Key-Value $uninstallKey 'Inno Setup: Language');marker=(Key-Present $machine $markerKey);installDirectory=(Key-Value $markerKey 'InstallDirectory');generation=$generation;pending=(Key-Value $markerKey 'PendingGeneration');removal=(Key-Value $markerKey 'RemovalGeneration');uninstallEntry=(Key-Present $machine $uninstallKey);installTreePresent=(Test-Path -LiteralPath $install);machineStorePresent=(Test-Path -LiteralPath $data);currentUserSettingsPresent=(Key-Present $user 'Software\CloudSync');files=$files;com=$com;verbs=$verbValues;shortcut=(File-Pin $shortcut);desktopShortcut=(File-Pin $desktopShortcut);admissionLock=(File-Pin (Join-Path $data 'MachineRegistrationV1\admission.lock'));generationManifest=$(if($generation){File-Pin (Join-Path $install "shell-generations\$generation\shell-generation.manifest")})}
 }
 function Invoke-OwnedSetup([string]$File,[string[]]$Arguments,[string]$Stage){
  if(Known-Processes){throw 'Existing app process; no launch'}
@@ -350,6 +367,22 @@ function Save-Evidence([string]$Name,$Value){
  $f=[IO.File]::Open((Join-Path $EvidenceDirectory $Name),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
  try{$bytes=[Text.UTF8Encoding]::new($false).GetBytes(($Value|ConvertTo-Json -Depth 12));$f.Write($bytes)}finally{$f.Dispose()}
 }
+function Assert-MaintenanceDenied([string]$stage,$expectedState){
+ if((Get-FileHash -LiteralPath $setupItem.FullName).Hash -ine $SetupSHA256){throw 'Setup changed before admission test'}
+ $upgradeLock=[IO.File]::Open((Join-Path $data 'MachineRegistrationV1\admission.lock'),[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite)
+ try{
+  $upgradeLock.Lock(0,1)
+  $log=Join-Path $EvidenceDirectory "$stage-busy.log"
+  $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) "$stage-locked"
+  if($code -eq 0 -or $code -eq 3010){throw 'Admission-denied maintenance unexpectedly proceeded'}
+  $denialLog=Get-Content -LiteralPath $log -Raw -ErrorAction Stop
+  $busyMessage=if($Language -eq 'chinesesimplified'){'CloudSync 正在使用，或计算机级准入锁尚未就绪'}else{'CloudSync is in use or its machine admission lock is not ready'}
+  if(!$denialLog.Contains($busyMessage)){throw 'Maintenance failure not attributable to admission denial'}
+  Save-Evidence "$stage-denial-terminal.json" ([ordered]@{exit=$code;log=File-Pin $log;reason='machine admission denial'})
+ }finally{$upgradeLock.Dispose()}
+ Assert-SnapshotEqual $expectedState (Snapshot) "$stage admission denial"
+ Save-Evidence "machine-after-$stage-denial.json" (Snapshot)
+}
 try{
  $admin=([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
  $existing=(Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $userData) -or (Test-Path -LiteralPath $shortcut) -or (Test-Path -LiteralPath $desktopShortcut) -or (Key-Present $machine 'Software\CloudSync') -or (Key-Present $user 'Software\CloudSync') -or (Key-Present $machine $uninstallKey) -or (Key-Present $user $uninstallKey)
@@ -359,10 +392,33 @@ try{
  if($setupItem.Name -notmatch '^CloudSync-Setup-[\w.-]+-(x64|arm64)\.exe$' -or (Get-FileHash -LiteralPath $setupItem.FullName).Hash -ne $SetupSHA256){throw 'Artifact mismatch'}
  $publisher=$null
  if($RequireSigning){$sig=Get-AuthenticodeSignature -LiteralPath $setupItem.FullName;if($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate){throw 'Invalid setup signature'};$publisher=$sig.SignerCertificate.Thumbprint}
+ if([bool]$UpgradeFrom -ne [bool]$UpgradeFromSHA256){throw 'Both baseline installer and digest required'}
+ if($UpgradeFrom){
+  $baseline=Assert-Ordinary $UpgradeFrom $false
+  $versions=Get-UpgradeVersions $baseline.Name $setupItem.Name ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant())
+  if($UpgradeFromSHA256 -ieq $SetupSHA256 -or (Get-FileHash -LiteralPath $baseline.FullName).Hash -ine $UpgradeFromSHA256){throw 'Baseline artifact mismatch'}
+  if($RequireSigning){
+   $sig=Get-AuthenticodeSignature -LiteralPath $baseline.FullName
+   if($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.Thumbprint -ne $publisher){throw 'Baseline publisher/timestamp mismatch'}
+  }
+ }
  if(![IO.Path]::IsPathFullyQualified($EvidenceDirectory) -or (Test-Path -LiteralPath $EvidenceDirectory)){throw 'Fresh absolute evidence required'}
  [void](Assert-Ordinary (Split-Path -Parent $EvidenceDirectory) $true);[void](New-Item -ItemType Directory -Path $EvidenceDirectory -ErrorAction Stop)
  $before=Snapshot;Save-Evidence 'machine-before.json' $before
- $setupArgs=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/RESTARTEXITCODE=3010','/LANG=english')
+ $setupArgs=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/RESTARTEXITCODE=3010',"/LANG=$Language")
+ if($UpgradeFrom){
+  $baselineLog=Join-Path $EvidenceDirectory 'baseline.log'
+  $code=Invoke-OwnedSetup $baseline.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$baselineLog")) 'baseline'
+  if($code -ne 0){throw "Baseline install exit $code; no retry/restart"}
+  $prior=Snapshot
+  Save-Evidence 'machine-baseline.json' $prior
+  if($prior.displayVersion -cne $versions.old -or $prior.setupLanguage -cne $Language -or !$prior.marker -or $prior.installDirectory -ine $install -or !$prior.admissionLock -or $prior.pending -or $prior.removal -or !$prior.shortcut -or !$prior.desktopShortcut -or $prior.currentUserSettingsPresent -or !$prior.generationManifest -or $prior.generationManifest.sha256 -ine $prior.generation){throw 'Baseline version, language or ownership mismatch'}
+  $stdout=& (Join-Path $install 'cloudsync.exe') machine-uninstall-census
+  Assert-Census ($stdout -join [Environment]::NewLine) $LASTEXITCODE
+  Assert-SnapshotEqual $prior (Snapshot) 'baseline census'
+  Assert-MaintenanceDenied 'upgrade' $prior
+  if((Get-FileHash -LiteralPath $setupItem.FullName).Hash -ine $SetupSHA256){throw 'Candidate changed during baseline installation'}
+ }
  $log=Join-Path $EvidenceDirectory 'install.log'
  $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'install'
  if($code -ne 0){
@@ -386,6 +442,10 @@ try{
   throw "Install exit $code; no retry/restart"
  }
  $installed=Snapshot;Save-Evidence 'machine-installed.json' $installed
+ if($UpgradeFrom){
+  if($installed.displayVersion -cne $versions.new -or $installed.setupLanguage -cne $Language -or $installed.files['cloudsync.exe'].sha256 -ieq $prior.files['cloudsync.exe'].sha256){throw 'Upgrade version, language or agent replacement mismatch'}
+  Write-Output "CS_UPGRADE old=$($versions.old) new=$($versions.new) language=$Language agent_changed=true"
+ }
  if(!$installed.marker -or $installed.installDirectory -ine $install -or !$installed.generation -or $installed.pending -or $installed.removal -or !$installed.uninstallEntry -or !$installed.shortcut -or !$installed.desktopShortcut -or !$installed.admissionLock -or $installed.currentUserSettingsPresent){throw 'Machine ownership contract not satisfied'}
  if(!$installed.generationManifest -or $installed.generationManifest.sha256 -ine $installed.generation){throw 'Generation marker/manifest mismatch'}
  foreach($id in $ids){$leaf=if($id.EndsWith('50}')){'CloudSyncThumbnail.dll'}else{'CloudSyncShell.dll'};$expected=Join-Path $install "shell-generations\$($installed.generation)\$leaf";if($installed.com[$id] -ine $expected -or !(File-Pin $expected)){throw 'COM generation mismatch'}}
@@ -402,24 +462,13 @@ try{
  # a held real admission lock and not terminate processes or change machine
  # state; a later same-artifact reinstallation is not a distinct-generation
  # Explorer-loaded upgrade and is reported separately.
- $upgradeLock=[IO.File]::Open((Join-Path $data 'MachineRegistrationV1\admission.lock'),[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite)
- try{
-  $upgradeLock.Lock(0,1)
-  $log=Join-Path $EvidenceDirectory 'reinstall-busy.log'
-  $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'reinstall-locked'
-  if($code -eq 0 -or $code -eq 3010){throw 'Admission-denied reinstall unexpectedly proceeded'}
-  $denialLog=Get-Content -LiteralPath $log -Raw -ErrorAction Stop
-  if($denialLog -notmatch 'CloudSync is in use or its machine admission lock is not ready'){throw 'Reinstall failure not attributable to admission denial'}
-  Save-Evidence 'reinstall-denial-terminal.json' ([ordered]@{exit=$code;log=File-Pin $log;reason='machine admission denial'})
- }finally{$upgradeLock.Dispose()}
- Assert-SnapshotEqual $installed (Snapshot) 'reinstall admission denial'
- Save-Evidence 'machine-after-reinstall-denial.json' (Snapshot)
+ Assert-MaintenanceDenied 'reinstall' $installed
  $log=Join-Path $EvidenceDirectory 'reinstall.log'
  if((Get-FileHash -LiteralPath $setupItem.FullName).Hash -ine $SetupSHA256){throw 'Original setup changed'}
  $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'same-generation-reinstall'
  if($code -ne 0){throw "Reinstall exit $code; preserve evidence, no restart"}
  $reinstalled=Snapshot;Save-Evidence 'machine-reinstalled.json' $reinstalled
- foreach($key in 'marker','installDirectory','generation','pending','removal','uninstallEntry','installTreePresent','machineStorePresent','currentUserSettingsPresent','com','verbs','shortcut','desktopShortcut','admissionLock','generationManifest'){
+ foreach($key in 'displayVersion','setupLanguage','marker','installDirectory','generation','pending','removal','uninstallEntry','installTreePresent','machineStorePresent','currentUserSettingsPresent','com','verbs','shortcut','desktopShortcut','admissionLock','generationManifest'){
   Assert-SnapshotEqual $installed[$key] $reinstalled[$key] "reinstall stable $key"
  }
  foreach($name in 'cloudsync.exe','CloudSyncDesktop.exe','register-shell-machine.ps1','Initialize-MachineRegistration.ps1'){

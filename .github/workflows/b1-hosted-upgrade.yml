@@ -1,0 +1,131 @@
+name: B1 hosted bilingual machine upgrade
+
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        type: choice
+        options: [x64, arm64]
+        default: x64
+        required: true
+      confirm_disposable_install:
+        type: boolean
+        description: Install and remove unsigned trial packages on disposable GitHub Windows runners
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: inputs.confirm_disposable_install
+    runs-on: ${{ inputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [baseline, candidate]
+    env:
+      ARCH: ${{ inputs.architecture }}
+      TARGET: ${{ inputs.architecture == 'arm64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.role == 'baseline' && '764304e97f65ed60e2390bfc3ee9c19542c2f9c7' || github.sha }}
+          persist-credentials: false
+      - name: Assign the historical checkout a trial version before compiling
+        if: matrix.role == 'baseline'
+        shell: pwsh
+        run: |
+          # Both original source revisions declare 0.1.0. Change only the baseline
+          # workspace package and lock record on its ephemeral build machine.
+          foreach ($file in 'Cargo.toml','Cargo.lock') {
+            $source = Get-Content -LiteralPath $file -Raw
+            $pattern = [regex]'(?m)^name = "cloudsync"\r?\nversion = "0\.1\.0"(?=\r?$)'
+            if ($pattern.Matches($source).Count -ne 1) { throw 'Unexpected pinned baseline package' }
+            $source = $pattern.Replace($source, "name = ""cloudsync""`nversion = ""0.0.99""")
+            Set-Content -LiteralPath $file -Value $source -Encoding utf8NoBOM -NoNewline
+          }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+      - run: cmake -S windows -B windows/build -A ${{ inputs.architecture == 'arm64' && 'ARM64' || 'x64' }}
+      - run: cmake --build windows/build --config Release --parallel
+      - run: cargo build --locked --release --target ${{ env.TARGET }} --features cloudsync/webdav-http3
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+      - name: Build normal offline installer and record the staged agent
+        shell: pwsh
+        run: |
+          ./windows/installer/build.ps1 -Architecture $env:ARCH -AgentPath "target/$env:TARGET/release/cloudsync.exe"
+          $agent = Get-FileHash -LiteralPath windows/build/installer-stage/cloudsync.exe
+          $revision = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Source revision missing' }
+          @{agent=$agent.Hash;source=$revision} | ConvertTo-Json | Set-Content dist/installer/build.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b1-${{ matrix.role }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            dist/installer/CloudSync-Setup-*.exe
+            dist/installer/CloudSync-Setup-*.exe.sha256
+            dist/installer/build.json
+
+  upgrade:
+    needs: package
+    runs-on: ${{ inputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [english, chinesesimplified]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: b1-*
+          path: dist/pair
+      - name: Check admission and version rejection fixtures
+        shell: pwsh
+        run: ./tests/windows-machine-installer-smoke.ps1 -SelfTest
+      - name: Install baseline, upgrade, reinstall, check lock refusals and uninstall
+        shell: pwsh
+        env:
+          LANGUAGE_NAME: ${{ matrix.language }}
+        run: |
+          function Read-Package([string]$role,[string]$revision) {
+            $dir = "dist/pair/b1-$role"
+            $files = @(Get-ChildItem -LiteralPath $dir -File)
+            $setup = @($files | Where-Object Extension -eq '.exe')
+            if ($files.Count -ne 3 -or $setup.Count -ne 1) { throw 'Expected one installer, digest and receipt' }
+            $exe = $setup[0]
+            $digest = (Get-Content -LiteralPath ($exe.FullName + '.sha256') -Raw).TrimEnd([char]13,[char]10)
+            if ($digest -cnotmatch '^([a-f0-9]{64})  ([^\r\n]+)$' -or $Matches[2] -cne $exe.Name) { throw 'Malformed installer digest' }
+            $sha = $Matches[1]
+            if ((Get-FileHash -LiteralPath $exe.FullName).Hash -ine $sha) { throw 'Installer digest mismatch' }
+            $proof = Get-Content -LiteralPath "$dir/build.json" -Raw | ConvertFrom-Json
+            if ($proof.source -cne $revision -or $proof.agent -notmatch '^[a-f0-9]{64}$') { throw 'Unexpected build receipt' }
+            return @{path=$exe.FullName;sha=$sha;agent=$proof.agent;source=$proof.source}
+          }
+          $old = Read-Package baseline '764304e97f65ed60e2390bfc3ee9c19542c2f9c7'
+          $new = Read-Package candidate $env:GITHUB_SHA
+          if ($old.agent -ieq $new.agent -or $old.source -eq $new.source) { throw 'Two distinct builds required' }
+          $evidence = Join-Path $env:RUNNER_TEMP 'b1-upgrade'
+          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $new.path -SetupSHA256 $new.sha -UpgradeFrom $old.path -UpgradeFromSHA256 $old.sha -Language $env:LANGUAGE_NAME -EvidenceDirectory $evidence
+          foreach ($stage in 'baseline','installed','reinstalled') {
+            $snapshot = Get-Content -LiteralPath "$evidence/machine-$stage.json" -Raw | ConvertFrom-Json
+            $build = if ($stage -eq 'baseline') { $old } else { $new }
+            if ($snapshot.files.'cloudsync.exe'.sha256 -ine $build.agent) { throw "Installed agent mismatch at $stage" }
+            Write-Output "B1 $stage source=$($build.source) setup=$($build.sha) agent=$($build.agent) version=$($snapshot.displayVersion) language=$($snapshot.setupLanguage)"
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upgrade-evidence-${{ inputs.architecture }}-${{ matrix.language }}
+          path: ${{ runner.temp }}/b1-upgrade/*.json
+          retention-days: 7
+          if-no-files-found: warn
