@@ -719,6 +719,19 @@ int32_t cs_disconnect(void* ptr,int32_t terminal){
     delete c;
     return S_OK;
 }
+// Fresh registration admission only. Separate the held-handle metadata
+// result from the raw CF query so INVALID_FUNCTION from an earlier Win32
+// operation can never qualify an ordinary directory for registration.
+int32_t cs_fresh_root_query(HANDLE held,int32_t* query){
+    if(!held||held==INVALID_HANDLE_VALUE||!query)return E_INVALIDARG;
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if(!GetFileInformationByHandleEx(held,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
+    constexpr DWORD special=FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_RECALL_ON_OPEN|FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    if(!(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(tag.FileAttributes&special)||tag.ReparseTag||CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag)!=CF_PLACEHOLDER_STATE_NO_STATES)return S_FALSE;
+    std::vector<uint8_t> data(8192);DWORD used=0;
+    *query=CfGetSyncRootInfoByHandle(held,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
+    return S_OK;
+}
 // Return S_OK only for an explicit CF absence result. An unavailable CF query
 // (including ERROR_INVALID_FUNCTION) does not prove absence: the registry
 // and volume attachment state can change independently of this query.
