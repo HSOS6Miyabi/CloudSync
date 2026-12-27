@@ -129,6 +129,36 @@ fn read_native_preview_metadata(reader:impl std::io::Read)->Result<NativeIndexed
 
 #[derive(Clone,Debug)]
 enum JointDiagKind{Conflict(String),Failure(String)}
+#[derive(Clone,Debug)]
+struct JointDiagnosticRecord{kind:JointDiagKind,source:String}
+#[cfg(any(windows,test))]
+fn joint_indexed_source(indexed:&Entry,observed:&Entry,physical:(u64,u64),raw:&[u8])->Option<String>{
+    if indexed.kind!="file"||!indexed.valid()||!observed.valid()||indexed.object_id.is_empty()||
+        indexed.object_id!=observed.object_id||indexed.revision!=observed.revision||!indexed.same(observed)||
+        indexed.file_key!=format!("{:x}:{:x}",physical.0,physical.1)||physical.0==0||physical.1==0||
+        raw.is_empty()||raw.len()>4096{return None}
+    Some(digest(&serde_json::to_vec(&(physical,raw,indexed)).ok()?))
+}
+#[cfg(test)]
+mod joint_indexed_source_tests{
+    use super::*;
+    #[test]
+    fn joint_source_requires_exact_committed_native_identity(){
+        let current=Entry{kind:"file".into(),hash:"a".repeat(64),size:1,revision:7,
+            object_id:"actual-object".into(),file_key:"4:5".into(),..Entry::default()};
+        let raw=b"bound placeholder identity";
+        let tag=joint_indexed_source(&current,&current,(4,5),raw).unwrap();
+        assert_ne!(tag,joint_indexed_source(&current,&current,(4,5),b"changed raw identity").unwrap());
+        assert!(joint_indexed_source(&current,&Entry{revision:8,..current.clone()},(4,5),raw).is_none());
+        assert!(joint_indexed_source(&current,&Entry{object_id:"same bytes new object".into(),..current.clone()},(4,5),raw).is_none());
+        assert!(joint_indexed_source(&current,&current,(4,6),raw).is_none());
+        let no_key=Entry{file_key:String::new(),..current.clone()};
+        assert!(joint_indexed_source(&no_key,&current,(4,5),raw).is_none());
+        let unknown=Entry{object_id:String::new(),..current.clone()};
+        assert!(joint_indexed_source(&unknown,&unknown,(4,5),raw).is_none());
+        assert!(joint_indexed_source(&current,&current,(4,5),b"").is_none());
+    }
+}
 
 struct CloudFolderProgress{
     done:std::sync::atomic::AtomicU64,
@@ -235,21 +265,25 @@ impl CloudTransferBatch{
     }
 }
 
-fn is_permanent_sync_error(err:&anyhow::Error)->bool{
+fn permanent_sync_error_kind(err:&anyhow::Error)->Option<&'static str>{
     for cause in err.chain(){
         if let Some(ioe)=cause.downcast_ref::<std::io::Error>(){
-            if ioe.kind()==std::io::ErrorKind::PermissionDenied{return true;}
+            if ioe.kind()==std::io::ErrorKind::PermissionDenied{return Some("permission-denied");}
         }
         if let Some(re)=cause.downcast_ref::<reqwest::Error>(){
             if let Some(st)=re.status(){
-                if matches!(st,reqwest::StatusCode::FORBIDDEN|reqwest::StatusCode::UNPROCESSABLE_ENTITY|reqwest::StatusCode::PAYLOAD_TOO_LARGE){
-                    return true;
+                match st{
+                    reqwest::StatusCode::FORBIDDEN=>return Some("forbidden"),
+                    reqwest::StatusCode::UNPROCESSABLE_ENTITY=>return Some("unprocessable-entity"),
+                    reqwest::StatusCode::PAYLOAD_TOO_LARGE=>return Some("payload-too-large"),
+                    _=>{}
                 }
             }
         }
     }
-    false
+    None
 }
+fn is_permanent_sync_error(err:&anyhow::Error)->bool{permanent_sync_error_kind(err).is_some()}
 
 pub struct Client{
     pub w:Workspace,
@@ -265,7 +299,7 @@ pub struct Client{
     pause_hydration:crate::pause_hydration::Policy,
     advisory:Option<client_native_progress::Session>,
     cloud_progress:std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<CloudTransferBatch>>>>,
-    joint_diagnostics:std::sync::Mutex<HashMap<String,JointDiagKind>>,
+    joint_diagnostics:std::sync::Mutex<HashMap<String,JointDiagnosticRecord>>,
     #[cfg(windows)]
     joint:Option<crate::cloud::JointWorkspacePublisher>,
 }
@@ -680,9 +714,9 @@ impl Client{
                         self.push(&state,&dest,&p,&e,&remote,None,None)?;
                         self.activity(&dest,"conflict",e.size);
                         if self.cloud.is_some(){
-                            if let Ok(mut map)=self.joint_diagnostics.lock(){
-                                map.insert(p.clone(),JointDiagKind::Conflict(dest.clone()));
-                            }
+                            // The conflict destination is confirmed, but only
+                            // publish a badge for the exact current source item.
+                            self.record_joint_diagnostic(&p,JointDiagKind::Conflict(dest.clone()),self.joint_source_tag(&p));
                             if let Ok(fp)=self.w.path(&p){
                                 if fp.exists(){
                                     crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::Conflict);
@@ -775,7 +809,7 @@ impl Client{
     }
     fn reconcile(&mut self,s:&mut ClientState,p:&str,l:Entry,advisory_pass:Option<&client_native_progress::PassGuard>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<()>{
         let b=s.base.get(p).cloned().unwrap_or_default();let r=s.remote.get(p).cloned().unwrap_or_default();
-        let mut action="";let mut progress=None;
+        let mut action="";let mut progress=None;let mut joint_saved_conflict=None;
         let result=if l.same(&r){
             if let Some(c)=&self.cloud{if r.kind=="file"{c.mark(&self.w.root,p,&r)?;}}
             r
@@ -798,11 +832,7 @@ impl Client{
                 if !prior.same(&l){self.push(s,&cp,p,&l,&prior,None,interrupt)?;}
                 self.activity(&cp,"conflict",l.size);
                 eprintln!("Preserved concurrent version: {cp}");
-                if self.cloud.is_some(){
-                    if let Ok(mut map)=self.joint_diagnostics.lock(){
-                        map.insert(p.to_string(),JointDiagKind::Conflict(cp.clone()));
-                    }
-                }
+                if self.cloud.is_some(){joint_saved_conflict=Some(cp.clone());}
             }
             action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l,None,interrupt)?;
             if self.cloud.is_some()&&l.kind=="file"{
@@ -816,6 +846,11 @@ impl Client{
             r
         };
         self.finish_reconcile(s,p,&l,&b,result,action)?;
+        // A concurrent copy was preserved and the final item reconciled. Bind
+        // the diagnostic only to that post-reconcile exact current source.
+        if let Some(cp)=joint_saved_conflict{
+            self.record_joint_diagnostic(p,JointDiagKind::Conflict(cp),self.joint_source_tag(p));
+        }
         if let Some(attempt)=progress.as_ref(){
             let verified=s.base.get(p).zip(s.observed.get(p)).is_some_and(|(base,actual)|base.same(actual));
             attempt.finish(verified);
@@ -827,36 +862,48 @@ impl Client{
         Ok(())
     }
     #[cfg(windows)]
+    fn joint_source_tag(&self,rel:&str)->Option<String>{
+        if self.joint.is_none()||!valid_path(rel){return None}
+        let path=self.w.path(rel).ok()?;
+        let lease=self.cloud.as_ref()?.joint_root_lease(&self.w.root)?;
+        let observed=lease.native_placeholder(&path,rel)?;
+        let indexed=crate::clientdb::entry(&self.db.db,0,rel).ok()?;
+        // No filesystem fallback. Content identity, object identity and actual
+        // local file key must bind the current committed observation.
+        let source=joint_indexed_source(&indexed,&observed.entry,observed.physical,&observed.identity)?;
+        lease.current_identity()?;
+        Some(source)
+    }
+    #[cfg(not(windows))]
+    fn joint_source_tag(&self,_:&str)->Option<String>{None}
+    fn record_joint_diagnostic(&self,rel:&str,kind:JointDiagKind,source:Option<String>){
+        // An unobserved/replaced item does not inherit a previous error.
+        let Some(source)=source else{return};
+        if self.joint_source_tag(rel).as_ref()!=Some(&source){return}
+        if let Ok(mut map)=self.joint_diagnostics.lock(){
+            map.insert(rel.to_string(),JointDiagnosticRecord{kind,source});
+        }
+    }
+    #[cfg(windows)]
     fn publish_joint_workspace_items(&mut self,epoch:&str){
-        let Some(joint)=self.joint.as_mut() else{return};
-        let owner_epoch=if epoch.is_empty(){self.id.as_str()}else{epoch};
-        let diag_snapshot=self.joint_diagnostics.lock().map(|m|m.clone()).unwrap_or_default();
-        let mut it=walkdir::WalkDir::new(&self.w.root).min_depth(1).into_iter();
-        while let Some(Ok(entry))=it.next(){
-            if entry.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){
-                if entry.file_type().is_dir(){it.skip_current_dir();}
-                continue;
-            }
-            let path=entry.path();
-            let Ok(rel_os)=path.strip_prefix(&self.w.root) else{continue};
-            let Some(rel_raw)=rel_os.to_str() else{continue};
-            let rel=rel_raw.replace('\\',"/");
-            if !valid_path(&rel){continue;}
-            let Ok(meta)=fs::symlink_metadata(path) else{continue};
-            if meta.file_type().is_symlink(){continue;}
-            let excluded=self.exclusions.excludes(&rel)
-                ||crate::cloud::placeholder_is_excluded(path).ok().flatten()==Some(true);
-            let badge=match diag_snapshot.get(&rel){
-                Some(JointDiagKind::Failure(c))=>crate::cloud::JointBadgeEvidence::Failure(c.clone()),
-                Some(JointDiagKind::Conflict(c))=>crate::cloud::JointBadgeEvidence::Conflict(c.clone()),
-                None=>crate::cloud::JointBadgeEvidence::KnownAbsent,
+        if self.joint.is_none()||epoch.is_empty(){return}
+        let Ok(diag_snapshot)=self.joint_diagnostics.lock().map(|m|m.clone()) else{return};
+        // No missing diagnostic -> KnownAbsent conversion. Only explicit
+        // positively bound terminal facts can reach the joint publisher.
+        for (rel,record) in diag_snapshot{
+            let Some(source_tag)=self.joint_source_tag(&rel) else{continue};
+            if source_tag!=record.source{continue}
+            let Ok(path)=self.w.path(&rel) else{continue};
+            let Some(cloud)=self.cloud.as_ref() else{return};
+            let Some(lease)=cloud.joint_root_lease(&self.w.root) else{return};
+            let Some(item)=lease.native_placeholder(&path,&rel) else{continue};
+            if item.excluded!=self.exclusions.excludes(&rel){continue}
+            let badge=match &record.kind{
+                JointDiagKind::Failure(c)=>crate::cloud::JointBadgeEvidence::Failure(c.clone()),
+                JointDiagKind::Conflict(c)=>crate::cloud::JointBadgeEvidence::Conflict(c.clone()),
             };
-            let db_entry=crate::clientdb::entry(&self.db.db,0,&rel).ok().filter(|e|e.exists());
-            let source_tag=match db_entry{
-                Some(e)=>format!("{}:{}:{}",e.kind,e.size,e.hash),
-                None=>format!("fs:{}:{}",if meta.is_dir(){"dir"}else{"file"},meta.len()),
-            };
-            let _=joint.publish_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,excluded,&badge);
+            let Some(joint)=self.joint.as_mut() else{return};
+            let _=joint.publish_item(&self.w.root,&self.w.state,epoch,&rel,&source_tag,item.excluded,&badge);
         }
     }
     fn activity(&self,p:&str,action:&str,size:u64){
@@ -1009,6 +1056,7 @@ impl Client{
                         advisory_pass=session.open_pass(&mut std::io::stdout().lock());
                     }
                 }
+                let joint_before=self.joint_source_tag(&p);
                 let outcome=match side{
                     Some(side)=>self.reconcile_forced(&mut state,&p,local,side,advisory_pass.as_ref(),interrupt),
                     None=>self.reconcile(&mut state,&p,local,advisory_pass.as_ref(),interrupt),
@@ -1016,8 +1064,8 @@ impl Client{
                 if let Err(e)=outcome{
                     if is_watch_interrupted(&e){interrupted=true;break;}
                     if self.cloud.is_some()&&is_permanent_sync_error(&e){
-                        if let Ok(mut map)=self.joint_diagnostics.lock(){
-                            map.insert(p.clone(),JointDiagKind::Failure(format!("{e}")));
+                        if let Some(kind)=permanent_sync_error_kind(&e){
+                            self.record_joint_diagnostic(&p,JointDiagKind::Failure(kind.into()),joint_before);
                         }
                         if let Ok(fp)=self.w.path(&p){
                             if fp.exists(){
