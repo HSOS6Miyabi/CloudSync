@@ -41,6 +41,7 @@ extern "C"{
     fn cs_shell_joint_generation(root:*const u16,generation:*mut u8)->i32;
     fn cs_shell_publish_joint_vector(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,
         volume:u64,file:u64,is_directory:i32,prop_ids:*const u8,icon_ids:*const u16,count:u32)->i32;
+    fn cs_shell_publish_joint_reinclude(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,volume:u64,file:u64,prop_ids:*const u8,icon_ids:*const u16,count:u32,current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
     fn cs_machine_witness_context(base:*mut u16,base_cap:u32,sid:*mut u16,sid_cap:u32)->i32;
     fn cs_machine_removal_census_context(expected_generation:*const u16,base:*mut u16,base_cap:u32)->i32;
     fn cs_machine_owner_dir_qualified(path:*const u16,sid:*const u16)->i32;
@@ -253,7 +254,7 @@ fn joint_generation(root:&Path)->Result<Option<[u8;16]>>{
 /// previous custom ID1 was positively observed in this exact registration.
 pub(crate) struct NativeReincludeCandidate{
     root:std::path::PathBuf,path:std::path::PathBuf,relative:String,generation:[u8;16],
-    root_id:(u64,u64),physical:(u64,u64),prior:Vec<CustomStateEntry>,
+    root_id:(u64,u64),physical:(u64,u64),prior:Vec<CustomStateEntry>,next_rules:Vec<u8>,
 }
 pub(crate) struct NativeReincludeGuard<'a>{
     prior:&'a NativeReincludeCandidate,state:std::path::PathBuf,raw:Vec<u8>,
@@ -281,7 +282,7 @@ impl NativeReincludeCandidate{
         let prior=shell_read_item_properties(path).ok()?.custom_states;
         if prior.first().is_none_or(|v|v.id!=1||!v.icon_reference.ends_with(",-231"))||
             joint_generation(root).ok()??!=generation||split_file_identity(root)!=Some(root_id)||split_file_identity(path)!=Some(physical){return None}
-        Some(Self{root:root.to_owned(),path:path.to_owned(),relative:relative.into(),generation,root_id,physical,prior})
+        Some(Self{root:root.to_owned(),path:path.to_owned(),relative:relative.into(),generation,root_id,physical,prior,next_rules:serde_json::to_vec(next).ok()?})
     }
     pub(crate) fn hold(&self,state:&Path)->Option<NativeReincludeGuard<'_>>{
         use std::os::windows::fs::OpenOptionsExt;
@@ -309,7 +310,7 @@ impl NativeReincludeGuard<'_>{
     pub(crate) fn current_included(&self)->bool{
         let p=self.prior;
         if joint_generation(&p.root).ok().flatten()!=Some(p.generation)||split_file_identity(&p.root)!=Some(p.root_id)||
-            split_file_identity(&p.path)!=Some(p.physical)||crate::exclusions::Rules::read(&self.state).ok().is_none_or(|r|r.excludes(&p.relative)){return false}
+            split_file_identity(&p.path)!=Some(p.physical)||crate::exclusions::Rules::read(&self.state).ok().is_none_or(|r|r.excludes(&p.relative)||serde_json::to_vec(&r).ok().as_ref()!=Some(&p.next_rules)){return false}
         for(name,file,physical,directory) in &self.names{
             if *directory&&name!=&p.root&&crate::managed_local_security::ordinary(name,true).is_err(){return false}
             if held_reinclude_id(file,*directory)!=Some(*physical)||split_file_identity(name)!=Some(*physical){return false}
@@ -345,6 +346,19 @@ fn publish_in_generation(root:&Path,path:&Path,generation:&[u8;16],root_volume:u
     Ok(())
 }
 
+fn publish_reinclude_in_generation(root:&Path,path:&Path,generation:&[u8;16],root_volume:u64,root_file:u64,volume:u64,file:u64,resources:&[(u8,u16)],guard:&NativeReincludeGuard<'_>)->Result<()>{
+    extern "C" fn current(ctx:*mut c_void)->i32{
+        if ctx.is_null(){return 0}
+        let guard=unsafe{&*(ctx as *const NativeReincludeGuard<'_>)};
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(||i32::from(guard.current_included()))).unwrap_or(0)
+    }
+    ensure!(!resources.is_empty()&&resources.len()<=6,"joint custom property count out of bounds");
+    let props:Vec<_>=resources.iter().map(|(p,_)|*p).collect();
+    let icons:Vec<_>=resources.iter().map(|(_,i)|*i).collect();
+    let code=hr(unsafe{cs_shell_publish_joint_reinclude(wide(root).as_ptr(),wide(path).as_ptr(),generation.as_ptr(),root_volume,root_file,volume,file,props.as_ptr(),icons.as_ptr(),resources.len() as u32,current,guard as *const _ as *mut c_void)})?;
+    ensure!(code==0,"joint reinclude qualification declined");
+    Ok(())
+}
 /// Result of one Files-On-Demand pin/availability reconciliation pass.
 #[derive(Clone,Debug,Default)]
 pub struct PinReconcileStats{

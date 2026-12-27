@@ -362,7 +362,7 @@ impl JointWorkspacePublisher {
         self.publish_with_scope(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,false,badge_evidence,Some(guard),
             |target,(rv,rf),(iv,file),is_dir,resources|{
                 ensure!(!is_dir&&guard.matches_target(root,target,generation,(iv,file))&&guard.prior_readback_current(),"actual reinclude witness changed before publish");
-                super::publish_in_generation(root,target,&generation,rv,rf,iv,file,false,resources)?;
+                super::publish_reinclude_in_generation(root,target,&generation,rv,rf,iv,file,resources,guard)?;
                 ensure!(guard.matches_target(root,target,generation,(iv,file)),"actual reinclude witness changed after publish");
                 Ok(super::shell_read_item_properties(target)?.custom_states)
             })
