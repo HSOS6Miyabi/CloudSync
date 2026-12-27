@@ -190,7 +190,18 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
     check_cold();
     // Read through the reconnected provider before detach can hydrate for us.
     assert_eq!(fs::read(&original).unwrap(), bytes);
-    assert!(cloud::placeholder_on_disk_bytes(&original).unwrap().unwrap() > 0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let on_disk = cloud::placeholder_on_disk_bytes(&original).unwrap().unwrap();
+        if on_disk >= bytes.len() as u64 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hydrated Restic placeholder has not reached disk: {on_disk}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
     fs::write(&detach, b"1\n").unwrap();
     child.wait_for("DETACH START", timeout);
     child.wait_for("DETACH OK", timeout);

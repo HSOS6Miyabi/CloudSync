@@ -635,67 +635,83 @@ fn hosted_retirement_cf_volume_lifecycle() -> Result<()> {
         && std::env::var("RUNNER_ENVIRONMENT").as_deref()==Ok("github-hosted")
         && std::env::var("CS_RETIRE_CF_FIXTURE").as_deref()==Ok("1"),
         "requires hosted retirement fixture");
+    use crate::managed_local_security as security;
+    let volume=|id:&str|id.split_once(':').map(|(v,_)|v.to_owned()).context("missing hosted fixture volume");
+    let qualify_volume=|ordinary_base:&Path,registration_base:&Path,tag:&str|->Result<String>{
+        for p in [registration_base,ordinary_base]{
+            security::local_ntfs(p)?;
+            for ancestor in p.ancestors().filter(|a|a.has_root()){security::ordinary(ancestor,true)?;}
+        }
+        let reg_base_id=file_id(registration_base)?;
+        let ord_base_id=file_id(ordinary_base)?;
+        let vol=volume(&reg_base_id)?;
+        ensure!(vol==volume(&ord_base_id)?,"retirement and registration fixture volumes differ");
+        let mut ordinary=tempfile::Builder::new().prefix("cs-retire-proof-").tempdir_in(ordinary_base)?;
+        ordinary.disable_cleanup(true);
+        let proof=ordinary.path().join("ordinary");
+        security::create_private(&proof)?;
+        let mut fixture=tempfile::Builder::new().prefix("cs-retire-cf-").tempdir_in(registration_base)?;
+        fixture.disable_cleanup(true);
+        let root=fixture.path().join("root");
+        security::create_private(&root)?;
+        let ordinary_parent_id=file_id(ordinary.path())?;
+        let fixture_parent_id=file_id(fixture.path())?;
+        let proof_id=file_id(&proof)?;
+        let root_id=file_id(&root)?;
+        for id in [&ordinary_parent_id,&fixture_parent_id,&proof_id,&root_id]{
+            ensure!(volume(id)?==vol,"fresh hosted fixture volume changed");
+        }
+        ensure!(root_id!=proof_id,"distinct fixture roots required");
+        let verify_scope=||->Result<()>{
+            ensure!(file_id(registration_base)?==reg_base_id&&file_id(ordinary_base)?==ord_base_id&&
+                file_id(ordinary.path())?==ordinary_parent_id&&file_id(fixture.path())?==fixture_parent_id&&
+                file_id(&proof)?==proof_id&&file_id(&root)?==root_id,"hosted fixture identity changed");
+            Ok(())
+        };
+        verify_scope()?;
+        for (p,label) in [(&proof,"ordinary"),(&root,"separate-registration-root")]{
+            match ensure_retirement_unregistered_root(p) {
+                Ok(())=>println!("Retirement CF initial {tag}/{label}: absent"),
+                Err(e) if retirement_cf_unavailable(&e)=>println!("Retirement CF initial {tag}/{label}: unavailable 0x80070001"),
+                Err(e)=>return Err(e),
+            }
+        }
+        let mut provider=Provider::start(&root,"http://127.0.0.1:1".into(),"fixture".into())?;
+        verify_scope()?;
+        ensure!(owned_root(&root)?,"missing hosted CF registration");
+        ensure!(ensure_retirement_unregistered_root(&root).is_err(),"registered root accepted as absent");
+        provider.disconnect()?;
+        drop(provider);
+        verify_scope()?;
+        ensure!(owned_root(&root)?,"hosted CF ownership changed before detach");
+        unregister(&root)?;
+        verify_scope()?;
+        strict_machine_absence(&root)?;
+        strict_machine_absence(&proof).context("ordinary retirement CF proof unavailable after detach")?;
+        security::private_dir(&proof)?;
+        security::private_dir(&root)?;
+        ensure_plain_tree(ordinary.path())?;
+        ensure_plain_tree(fixture.path())?;
+        ordinary.disable_cleanup(false);
+        fixture.disable_cleanup(false);
+        Ok(vol)
+    };
     let local=std::fs::canonicalize(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)?;
     let profile=std::fs::canonicalize(std::env::var_os("USERPROFILE").context("USERPROFILE")?)?;
     ensure!(local.starts_with(&profile)&&!path_has_appdata_component(&profile),
         "expected profile-local AppData and a separate sync root");
-    use crate::managed_local_security as security;
-    for p in [&profile,&local]{
-        security::local_ntfs(p)?;
-        for ancestor in p.ancestors().filter(|a|a.has_root()){security::ordinary(ancestor,true)?;}
-    }
-    let profile_id=file_id(&profile)?;
-    let local_id=file_id(&local)?;
-    let volume=|id:&str|id.split_once(':').map(|(v,_)|v.to_owned()).context("missing hosted fixture volume");
-    ensure!(volume(&profile_id)?==volume(&local_id)?,"retirement and registration fixture volumes differ");
-    let mut ordinary=tempfile::Builder::new().prefix("cs-retire-proof-").tempdir_in(&local)?;
-    ordinary.disable_cleanup(true);
-    let proof=ordinary.path().join("ordinary");
-    security::create_private(&proof)?;
-    let mut fixture=tempfile::Builder::new().prefix("cs-retire-cf-").tempdir_in(&profile)?;
-    fixture.disable_cleanup(true);
-    let root=fixture.path().join("root");
-    security::create_private(&root)?;
-    let ordinary_parent_id=file_id(ordinary.path())?;
-    let fixture_parent_id=file_id(fixture.path())?;
-    let proof_id=file_id(&proof)?;
-    let root_id=file_id(&root)?;
-    for id in [&ordinary_parent_id,&fixture_parent_id,&proof_id,&root_id]{
-        ensure!(volume(id)?==volume(&profile_id)?,"fresh hosted fixture volume changed");
-    }
-    ensure!(root_id!=proof_id,"distinct fixture roots required");
-    let verify_scope=||->Result<()>{
-        ensure!(file_id(&profile)?==profile_id&&file_id(&local)?==local_id&&
-            file_id(ordinary.path())?==ordinary_parent_id&&file_id(fixture.path())?==fixture_parent_id&&
-            file_id(&proof)?==proof_id&&file_id(&root)?==root_id,"hosted fixture identity changed");
-        Ok(())
-    };
-    verify_scope()?;
-    for (p,label) in [(&proof,"ordinary"),(&root,"separate-registration-root")]{
-        match ensure_retirement_unregistered_root(p) {
-            Ok(())=>println!("Retirement CF initial {label}: absent"),
-            Err(e) if retirement_cf_unavailable(&e)=>println!("Retirement CF initial {label}: unavailable 0x80070001"),
-            Err(e)=>return Err(e),
+    let mut qualified=vec![qualify_volume(&local,&profile,"profile")?];
+    for env_key in ["RUNNER_TEMP","GITHUB_WORKSPACE"]{
+        if let Some(raw)=std::env::var_os(env_key){
+            let candidate=std::fs::canonicalize(raw)?;
+            if !path_has_appdata_component(&candidate){
+                let cand_vol=volume(&file_id(&candidate)?)?;
+                if !qualified.contains(&cand_vol){
+                    qualified.push(qualify_volume(&candidate,&candidate,env_key)?);
+                }
+            }
         }
     }
-    let mut provider=Provider::start(&root,"http://127.0.0.1:1".into(),"fixture".into())?;
-    verify_scope()?;
-    ensure!(owned_root(&root)?,"missing hosted CF registration");
-    ensure!(ensure_retirement_unregistered_root(&root).is_err(),"registered root accepted as absent");
-    provider.disconnect()?;
-    drop(provider);
-    verify_scope()?;
-    ensure!(owned_root(&root)?,"hosted CF ownership changed before detach");
-    unregister(&root)?;
-    verify_scope()?;
-    strict_machine_absence(&root)?;
-    strict_machine_absence(&proof).context("ordinary retirement CF proof unavailable after detach")?;
-    security::private_dir(&proof)?;
-    security::private_dir(&root)?;
-    ensure_plain_tree(ordinary.path())?;
-    ensure_plain_tree(fixture.path())?;
-    ordinary.disable_cleanup(false);
-    fixture.disable_cleanup(false);
     println!("RETIREMENT_CF_VOLUME_VERIFIED");
     Ok(())
 }
