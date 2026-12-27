@@ -207,6 +207,13 @@ public static class CsInstalledCfFixtureNative {
         Assert-OwnedCfObservedItem $after $residentOriginal.PhysicalId $localPin.bytes $localPin.bytes 'resident after same-handle read'
         return [ordered]@{bytes=$localPin.bytes;sha256=$hash}
     }
+    function Make-OwnPreservedFile([string]$Path){
+        $m=[CsInstalledCfFixtureNative]::Read($Path,$true)
+        if([string]::IsNullOrEmpty($m.PhysicalId) -or $m.Tag-ne0 -or $m.CfState-ne0 -or ($m.Attributes-band0x441400)-ne0){throw 'Preserved file not independently ordinary'}
+        $pin=File-Pin $Path
+        if(!$pin){throw 'Preserved file missing'}
+        return [pscustomobject]@{Path=$Path;PhysicalId=$m.PhysicalId;Pin=$pin}
+    }
     function Write-OwnJson([string]$name,$value){
         $p=Join-Path $EvidenceDirectory $name
         $f=[IO.File]::Open($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
@@ -614,11 +621,11 @@ public static class CsInstalledCfFixtureNative {
         [void](Write-OwnJson 'detached-root-leaf-proof.json' ([ordered]@{fixture=$fixture;root=$rootDone;leaf=$leafDone;localBytes=File-Pin $leaf;remote=File-Pin $remoteFile;sentinel=File-Pin $sentinel;formal='ACTUAL_INSTALLED_CF_LIFECYCLE_PASS_BEFORE_FINAL_UNINSTALL'}))
         if($FreshBasic){Write-Host 'PASS initial actual installed CF root/leaf and bytes-restored detach; desktop UI not exercised'}else{Write-Host "PASS actual installed CF root/leaf, witness-only refusal, bytes-restored detach; retained $fixture"}
         return [pscustomobject]@{Fixture=$fixture;Root=$local;Leaf=$leaf;RootPhysicalId=$rootDone.PhysicalId;LeafPhysicalId=$leafDone.PhysicalId;PreservedFiles=@(
-          [pscustomobject]@{Path=$leaf;Pin=(File-Pin $leaf)},
-          [pscustomobject]@{Path=$remoteFile;Pin=(File-Pin $remoteFile)},
-          [pscustomobject]@{Path=$localFile;Pin=(File-Pin $localFile)},
-          [pscustomobject]@{Path=$sentinel;Pin=(File-Pin $sentinel)}
-          if($FreshBasic){[pscustomobject]@{Path=$remoteResident;Pin=(File-Pin $remoteResident)}}
+          (Make-OwnPreservedFile $leaf),
+          (Make-OwnPreservedFile $remoteFile),
+          (Make-OwnPreservedFile $localFile),
+          (Make-OwnPreservedFile $sentinel)
+          if($FreshBasic){Make-OwnPreservedFile $remoteResident}
         )}
     } finally {
         # No forced process stop, no unregistration or deletion on failure.

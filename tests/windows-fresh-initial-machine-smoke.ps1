@@ -344,6 +344,37 @@ function File-Pin([string]$Path){
  if(!(Test-Path -LiteralPath $Path)){return $null};$i=Assert-Ordinary $Path $false
  return [ordered]@{bytes=$i.Length;sha256=(Get-FileHash -LiteralPath $i.FullName -Algorithm SHA256).Hash}
 }
+function Assert-OwnCfPreservationReceipt($Proof,[bool]$Fresh,[string]$Phase){
+ if(!$Proof){throw 'Missing real CF data-preservation receipt'}
+ $fixture=(Assert-Ordinary $Proof.Fixture $true).FullName
+ $root=Join-Path $fixture 'local';$leaf=Join-Path $root 'online.bin'
+ if($Proof.Root-ine$root -or $Proof.Leaf-ine$leaf -or $Proof.RootPhysicalId-cnotmatch '^[A-F0-9]{48}$' -or $Proof.LeafPhysicalId-cnotmatch '^[A-F0-9]{48}$'){
+    throw 'Wrong preserved fixture root, leaf or physical identity'
+ }
+ $rootNow=[CsInstalledCfFixtureNative]::Read($root,$false)
+ $leafNow=[CsInstalledCfFixtureNative]::Read($leaf,$true)
+ if(!$rootNow.RootDefinitelyAbsent -or $rootNow.PhysicalId-cne$Proof.RootPhysicalId -or $leafNow.PhysicalId-cne$Proof.LeafPhysicalId -or
+    $rootNow.Tag-ne0 -or $leafNow.Tag-ne0 -or $rootNow.CfState-ne0 -or $leafNow.CfState-ne0 -or ($rootNow.Attributes-band0x441400)-ne0 -or ($leafNow.Attributes-band0x441400)-ne0){throw "Detached root/leaf strict absence and physical identity changed: $Phase"}
+ # These are the exact synthetic file names, not an arbitrary array length.
+ # Legacy non-fresh fixture retains its original four. FreshBasic additionally
+ # protects the identical independent backend resident source.
+ $expected=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+ foreach($path in $leaf,(Join-Path $fixture 'peer\online.bin'),(Join-Path $root 'keep.bin'),(Join-Path $fixture 'index\fixture-keep.bin')){[void]$expected.Add($path)}
+ if($Fresh){[void]$expected.Add((Join-Path $fixture 'peer\keep.bin'))}
+ if(@($Proof.PreservedFiles).Count-ne$expected.Count){throw 'Preserved-file receipt does not contain exact named set'}
+ foreach($r in $Proof.PreservedFiles){
+    if(!$r -or ![IO.Path]::IsPathFullyQualified($r.Path) -or $r.Path-ine[IO.Path]::GetFullPath($r.Path) -or !$expected.Remove($r.Path) -or
+       $r.PhysicalId-cnotmatch '^[A-F0-9]{48}$' -or !$r.Pin -or $r.Pin.sha256-cnotmatch '^[A-F0-9]{64}$' -or $r.Pin.bytes-lt0){
+        throw 'Unexpected, duplicate or malformed preserved-file receipt'
+    }
+    $meta=[CsInstalledCfFixtureNative]::Read($r.Path,$true)
+    if($meta.PhysicalId-cne$r.PhysicalId -or $meta.CfState-ne0 -or $meta.Tag-ne0 -or ($meta.Attributes-band0x441400)-ne0){throw "Preserved file physical/ordinary proof changed: $Phase"}
+    Assert-SnapshotEqual $r.Pin (File-Pin $r.Path) "fixture bytes unchanged: $Phase"
+    $afterRead=[CsInstalledCfFixtureNative]::Read($r.Path,$true)
+    if($afterRead.PhysicalId-cne$r.PhysicalId -or $afterRead.CfState-ne0 -or $afterRead.Tag-ne0 -or ($afterRead.Attributes-band0x441400)-ne0){throw "Preserved file changed during byte read: $Phase"}
+ }
+ if($expected.Count){throw 'One or more expected preserved files not verified'}
+}
 function Snapshot {
  $generation=Key-Value $markerKey 'ShellGeneration'
  if($generation -and $generation -cnotmatch '^[0-9a-f]{64}$'){throw 'Unexpected generation marker'}
@@ -506,6 +537,8 @@ try{
     Assert-SnapshotEqual $protectedBefore $protectedAfter 'actual registered-root refusal'
   } -FreshBasic:$FreshInstalledBasic
   $installed=Snapshot;Save-Evidence 'machine-after-cf-detach.json' $installed
+  Assert-OwnCfPreservationReceipt $cfProof ([bool]$FreshInstalledBasic) 'before normal uninstall'
+  Save-Evidence 'machine-before-uninstall-cf-data-proof.json' $cfProof
  }
  # Real admission lock; not a simulated CF root. Product must refuse removal
  # without mutating fixed app files, marker, COM and shortcuts.
@@ -525,11 +558,11 @@ try{
  $after=Snapshot;Save-Evidence 'machine-after.json' $after
  Assert-SnapshotEqual $before $after 'ordinary uninstall post-state'
  if($CloudFilesLifecycle){
-  if(!$cfProof -or @($cfProof.PreservedFiles).Count -ne 4){throw 'Missing real CF data-preservation receipt'}
+  Assert-OwnCfPreservationReceipt $cfProof ([bool]$FreshInstalledBasic) 'after normal uninstall'
   $rootFinal=[CsInstalledCfFixtureNative]::Read($cfProof.Root,$false)
   $leafFinal=[CsInstalledCfFixtureNative]::Read($cfProof.Leaf,$true)
   if(!$rootFinal.RootDefinitelyAbsent -or $rootFinal.PhysicalId -cne $cfProof.RootPhysicalId -or $leafFinal.PhysicalId -cne $cfProof.LeafPhysicalId -or $rootFinal.CfState -ne 0 -or $leafFinal.CfState -ne 0 -or ($rootFinal.Attributes -band 0x441400) -ne 0 -or ($leafFinal.Attributes -band 0x441400) -ne 0){throw 'Final uninstall altered own detached root/leaf or identity'}
-  foreach($r in $cfProof.PreservedFiles){Assert-SnapshotEqual $r.Pin (File-Pin $r.Path) 'post-uninstall fixture bytes'}
+  # The exact named receipt helper above verifies every file physical identity and bytes.
   Save-Evidence 'machine-final-cf-data-preserved.json' ([ordered]@{root=$rootFinal;leaf=$leafFinal;preservedFiles=$cfProof.PreservedFiles;fixture=$cfProof.Fixture;noDeletion=$true})
  }
  if($FreshInstalledBasic){Write-Output 'PASS initial installed CLI CF lifecycle: normal first install, own local loopback root and online-only leaf, restored bytes/IDs, normal detach and uninstall; desktop UI startup not exercised.'}
