@@ -669,11 +669,16 @@ impl Direct {
                 "PUSH_CREATE" | "PUSH_UPDATE" | "RENAME_TO_REMOTE" => {
                     let desired = target_id.context("journal push target missing")?;
                     #[cfg(windows)]
-                    if row.action=="PUSH_UPDATE" && matches!(self.store,Store::Local(_)) {
-                        let archive=self.store.local_peer_replacement_archive(&row.op_id)?;
-                        let converged=remote_obs.as_ref().is_some_and(|r|r.identity==desired)
-                            && local_obs.as_ref().is_some_and(|l|l.identity==desired);
-                        if (archive.is_some() && !converged) || (converged && archive.as_ref()!=base_id.as_ref()) {
+                    if matches!(self.store,Store::Local(_)) {
+                        let archive=if row.action=="PUSH_UPDATE" {
+                            self.store.local_peer_replacement_archive(&row.op_id)?
+                        }else{None};
+                        // Pending journal has no durable physical-generation
+                        // publication receipt. Equal desired bytes at a reopened
+                        // pathname are not proof it is our published generation.
+                        let may_have_published=remote_obs.as_ref().is_some_and(|r|r.identity==desired)
+                            || archive.is_some();
+                        if may_have_published {
                             held_conflicts.insert(row.path.clone());
                             println!("SYNC BIDIRECTIONAL RECOVERY {}",serde_json::json!({"op_id":row.op_id,"path":row.path,"outcome":"HOLD_PENDING"}));
                             continue;
@@ -2190,6 +2195,40 @@ mod tests {
         let (op,status):(String,String)=d.db.db.query_row("SELECT op_id,state FROM direct_bidirectional_journal_v1 WHERE path='item' AND action='PULL_UPDATE'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         assert_eq!(status,"CONFLICT_HELD");
         assert_eq!(fs::read(d.w.work.join(format!("bidir-stage-{op}")))?,b"remote-new");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bidirectional_local_peer_restart_does_not_adopt_same_bytes_new_generation()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path().join("root");let state=temp.path().join("state");let peer=temp.path().join("peer");
+        for directory in [&root,&state,&peer]{fs::create_dir(directory)?;}
+        fs::write(root.join("item"),b"prior")?;
+        fs::write(root.join("untouched"),b"old-untouched")?;
+        let cfg=local_cfg(&peer);
+        let mut d=open_bidir(&root,&state,&cfg,true,BidirectionalOptions::default())?;
+        d.sync(true)?;
+        let prior=d.store.observe_direct_verified("files/item",64)?.context("missing prior")?;
+        let untouched=d.store.observe_direct_verified("files/untouched",64)?.context("missing untouched")?;
+        fs::write(root.join("item"),b"new-version")?;
+        let desired=inspect_local_file_exact(&root.join("item"))?.context("missing desired")?.identity;
+        let op=d.record_journal_begin("item","PUSH_UPDATE",Some(&prior.identity),Some(&desired),None)?;
+        let rollback=d.record_journal_begin("untouched","PUSH_UPDATE",Some(&untouched.identity),Some(&desired),None)?;
+        let lease=d.store.direct_publish_local_peer_replacement("files/item",&root.join("item"),&desired,&prior,&op)?.context("publication missing")?;
+        drop(lease); // actual publication completed, but baseline transaction did not.
+        let published=peer.join("files/item");let original_generation=temp.path().join("published");
+        fs::rename(&published,&original_generation)?;fs::write(&published,b"new-version")?;
+        drop(d);
+        let d=open_bidir(&root,&state,&cfg,false,BidirectionalOptions::default())?;
+        let (_,held)=d.recover_bidirectional_journal()?;
+        assert!(held.contains("item"));
+        let state_of=|id:&str|->Result<String>{Ok(d.db.db.query_row("SELECT state FROM direct_bidirectional_journal_v1 WHERE op_id=?1",[id],|r|r.get(0))?)};
+        assert_eq!(state_of(&op)?,"PENDING");assert_eq!(state_of(&rollback)?,"ROLLED_BACK");
+        let baseline:String=d.db.db.query_row("SELECT digest FROM direct_bidirectional_baseline_v1 WHERE path='item'",[],|r|r.get(0))?;
+        assert_eq!(baseline,prior.identity.digest);
+        assert_eq!(fs::read(&published)?,b"new-version");assert_eq!(fs::read(&original_generation)?,b"new-version");
+        assert_eq!(d.store.local_peer_replacement_archive(&op)?.context("missing retained peer archive")?,prior.identity);
         Ok(())
     }
 

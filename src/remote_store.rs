@@ -416,9 +416,16 @@ fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crat
     let readback=crate::ordinary_file::copy_checked(&mut stage,&mut std::io::sink(),desired.size)?;
     ensure!(&readback==desired&&direct_local_file_id(&stage)?==physical,"Local peer publication stage changed");
     let mut old=crate::managed_local_security::open_move_locked(&dest,false)?;
-    if direct_local_file_id(&old)?!=prior_physical||old.metadata()?.len()!=prior.identity.size{return Ok(None)}
+    if direct_local_file_id(&old)?!=prior_physical||old.metadata()?.len()!=prior.identity.size{
+        // This exact candidate is still exclusively held and was never published.
+        crate::managed_local_security::delete_locked(&stage)?;
+        return Ok(None)
+    }
     let actual_old=crate::ordinary_file::copy_checked(&mut old,&mut std::io::sink(),prior.identity.size)?;
-    if actual_old!=prior.identity||direct_local_file_id(&old)?!=prior_physical{return Ok(None)}
+    if actual_old!=prior.identity||direct_local_file_id(&old)?!=prior_physical{
+        crate::managed_local_security::delete_locked(&stage)?;
+        return Ok(None)
+    }
     // Both no-replace moves use exclusively held files. If interrupted,
     // candidate and predecessor remain recoverable; never overwrite a recreated target.
     crate::managed_local_security::rename_locked(&old,&archive)?;
