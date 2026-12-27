@@ -868,15 +868,23 @@ impl Sftp{
     // 15 seconds. A single address receives the unchanged full timeout.
     fn connect_tcp_with_budget<T>(
         addresses:&[std::net::SocketAddr],budget:Duration,
+        elapsed:impl FnMut()->Duration,
+        dial:impl FnMut(&std::net::SocketAddr,Duration)->std::io::Result<T>,
+    )->std::io::Result<T>{
+        Self::connect_tcp_with_budget_for(addresses,budget,elapsed,dial,"SFTP")
+    }
+    fn connect_tcp_with_budget_for<T>(
+        addresses:&[std::net::SocketAddr],budget:Duration,
         mut elapsed:impl FnMut()->Duration,
         mut dial:impl FnMut(&std::net::SocketAddr,Duration)->std::io::Result<T>,
+        protocol:&str,
     )->std::io::Result<T>{
         use std::io::{Error,ErrorKind};
-        if addresses.is_empty(){return Err(Error::new(ErrorKind::NotFound,"SFTP host not found"));}
+        if addresses.is_empty(){return Err(Error::new(ErrorKind::NotFound,format!("{protocol} host not found")));}
         let mut last_error=None;
         for (index,address) in addresses.iter().enumerate(){
             let remaining=budget.saturating_sub(elapsed());
-            if remaining.is_zero(){return Err(Error::new(ErrorKind::TimedOut,"SFTP TCP connection budget exhausted"));}
+            if remaining.is_zero(){return Err(Error::new(ErrorKind::TimedOut,format!("{protocol} TCP connection budget exhausted")));}
             let attempts_left=u32::try_from(addresses.len()-index).unwrap_or(u32::MAX);
             let timeout=(remaining/attempts_left).max(Duration::from_nanos(1));
             match dial(address,timeout){
@@ -884,7 +892,7 @@ impl Sftp{
                 Err(error)=>last_error=Some(error),
             }
         }
-        Err(last_error.unwrap_or_else(||Error::new(ErrorKind::TimedOut,"SFTP TCP connection budget exhausted")))
+        Err(last_error.unwrap_or_else(||Error::new(ErrorKind::TimedOut,format!("{protocol} TCP connection budget exhausted"))))
     }
     fn connect_verified_session(opts:&HashMap<String,String>,expected_host:Option<&str>)->Result<(ssh2::Session,std::net::TcpStream)>{
         let endpoint=reqwest::Url::parse(required(opts,"endpoint")?)?;
@@ -1005,13 +1013,38 @@ impl Sftp{
         Ok(())
     }
 }
-pub struct Ftp{endpoint:String,host:String,root:String,user:String,password:String,tls:bool,ca:Vec<suppaftp::native_tls::Certificate>,trust:Option<(String,bool)>,connection:Mutex<Option<suppaftp::NativeTlsFtpStream>>}
+pub struct Ftp{port:u16,host:String,root:String,user:String,password:String,tls:bool,ca:Vec<suppaftp::native_tls::Certificate>,trust:Option<(String,bool)>,connection:Mutex<Option<suppaftp::NativeTlsFtpStream>>}
 impl Ftp{
+    fn endpoint_parts(endpoint:&str,scheme:&str)->Result<(String,u16)>{
+        let u=reqwest::Url::parse(endpoint)?;
+        ensure!(matches!(scheme,"ftp"|"ftps")&&u.scheme()==scheme&&u.username().is_empty()&&u.password().is_none()&&u.query().is_none()&&u.fragment().is_none()&&matches!(u.path(),""|"/"),"invalid FTP endpoint");
+        let host=u.host_str().filter(|h|!h.is_empty()).context("FTP host required")?;
+        // URL host_str serializes IPv6 with brackets. Resolve a tuple, not a
+        // second formatted address, and retain the configured identity (bare
+        // IP literal or original DNS name) for native TLS verification.
+        let host=if let Some(literal)=host.strip_prefix('[').and_then(|h|h.strip_suffix(']')){
+            ensure!(literal.parse::<std::net::Ipv6Addr>().is_ok(),"invalid FTP IPv6 host");
+            literal
+        }else{host};
+        let port=u.port().unwrap_or(21);
+        ensure!(port!=0,"invalid FTP port");
+        Ok((host.to_owned(),port))
+    }
+    fn connect_tcp_with_budget<T>(
+        addresses:impl IntoIterator<Item=std::net::SocketAddr>,budget:Duration,
+        elapsed:impl FnMut()->Duration,
+        dial:impl FnMut(&std::net::SocketAddr,Duration)->std::io::Result<T>,
+    )->std::io::Result<T>{
+        let addresses=Sftp::ordered_tcp_addresses(addresses);
+        Sftp::connect_tcp_with_budget_for(&addresses,budget,elapsed,dial,"FTP")
+    }
+    fn passive_mode(peer:std::net::SocketAddr)->suppaftp::Mode{
+        // RFC 2428 EPSV supplies only a port and uses the control peer's
+        // address. IPv4 retains its existing PASV/NAT compatibility.
+        if peer.is_ipv6(){suppaftp::Mode::ExtendedPassive}else{suppaftp::Mode::Passive}
+    }
     fn new(opts:&HashMap<String,String>,scheme:&str)->Result<Self>{
-        let u=reqwest::Url::parse(required(opts,"endpoint")?)?;
-        ensure!(u.scheme()==scheme&&u.username().is_empty()&&u.password().is_none()&&u.query().is_none()&&u.fragment().is_none()&&matches!(u.path(),""|"/"),"invalid FTP endpoint");
-        let host=u.host_str().context("FTP host required")?.to_owned();
-        let endpoint=format!("{}:{}",if host.contains(':'){format!("[{host}]")}else{host.clone()},u.port().unwrap_or(21));
+        let (host,port)=Self::endpoint_parts(required(opts,"endpoint")?,scheme)?;
         let root=opts.get("root").cloned().unwrap_or_else(||"/".into());
         ensure!(root.starts_with('/')&&!root.chars().any(char::is_control),"FTP root must be absolute");
         let trust=if scheme=="ftps"{
@@ -1028,13 +1061,17 @@ impl Ftp{
         }else{ensure!(!opts.contains_key("tls_ca_file"),"tls_ca_file is only valid for FTPS");None};
         let ca=trust.as_ref().map(|t|t.certificates().iter().map(|der|suppaftp::native_tls::Certificate::from_der(der).context("invalid FTPS CA DER")).collect::<Result<Vec<_>>>()).transpose()?.unwrap_or_default();
         let trust=trust.map(|t|(t.identity(),t.has_explicit_roots()));
-        Ok(Self{endpoint,host,root,user:required(opts,"user")?.into(),password:required(opts,"password")?.into(),tls:scheme=="ftps",ca,trust,connection:Mutex::new(None)})
+        Ok(Self{port,host,root,user:required(opts,"user")?.into(),password:required(opts,"password")?.into(),tls:scheme=="ftps",ca,trust,connection:Mutex::new(None)})
     }
     fn connect(&self)->Result<suppaftp::NativeTlsFtpStream>{
         use suppaftp::{NativeTlsFtpStream,NativeTlsConnector,native_tls::TlsConnector};
         use std::net::ToSocketAddrs;
-        let addr=self.endpoint.to_socket_addrs()?.next().context("FTP host not found")?;
-        let tcp=std::net::TcpStream::connect_timeout(&addr,Duration::from_secs(15))?;
+        let addresses=(self.host.as_str(),self.port).to_socket_addrs()?;
+        let start=std::time::Instant::now();
+        let tcp=Self::connect_tcp_with_budget(addresses,Duration::from_secs(15),||start.elapsed(),std::net::TcpStream::connect_timeout)?;
+        let mode=Self::passive_mode(tcp.peer_addr()?);
+        // Greeting, TLS validation and login happen once, after TCP selection.
+        // Failure at those stages never tries a different resolved address.
         tcp.set_read_timeout(Some(Duration::from_secs(120)))?;
         tcp.set_write_timeout(Some(Duration::from_secs(120)))?;
         let mut c=NativeTlsFtpStream::connect_with_stream(tcp)?;
@@ -1053,6 +1090,7 @@ impl Ftp{
             c=c.into_secure(NativeTlsConnector::from(builder.build()?),&self.host)?;
         }
         c.login(&self.user,&self.password)?;c.cwd(&self.root)?;
+        c.set_mode(mode);
         c.transfer_type(suppaftp::types::FileType::Binary)?;
         c.set_passive_nat_workaround(true);
         Ok(c.passive_stream_builder(|addr|{
@@ -1744,6 +1782,67 @@ pub use storage_lock::StorageLock;
 
 #[cfg(test)]
 mod multipart_tests{
+    #[test]
+    fn ftp_endpoint_literal_port_and_passive_mode_are_canonical(){
+        use super::Ftp;
+        use std::net::SocketAddr;
+        for (scheme,url,host,port) in [
+            ("ftp","ftp://[::1]:2121","::1",2121),
+            ("ftps","ftps://[2001:db8::1]/","2001:db8::1",21),
+            ("ftps","ftps://[::1]:2121","::1",2121),
+            ("ftp","ftp://127.0.0.1:21","127.0.0.1",21),
+            ("ftps","ftps://example.invalid:2121/","example.invalid",2121),
+            ("ftp","ftp://example.invalid","example.invalid",21),
+        ]{
+            assert_eq!(Ftp::endpoint_parts(url,scheme).unwrap(),(host.to_owned(),port));
+        }
+        for url in ["ftp://[::1","ftp://[invalid]","ftp://example.invalid:0","ftp://example.invalid:65536",
+            "ftp://user:pass@example.invalid","ftp://example.invalid/path","ftp://example.invalid?q=1",
+            "ftp://example.invalid#fragment","https://example.invalid"]{
+            assert!(Ftp::endpoint_parts(url,"ftp").is_err(),"unexpected valid endpoint {url}");
+        }
+        assert!(Ftp::endpoint_parts("ftp://example.invalid","ftps").is_err());
+        assert!(Ftp::endpoint_parts("ftps:///","ftps").is_err());
+        assert!(matches!(Ftp::passive_mode("[::1]:2121".parse::<SocketAddr>().unwrap()),suppaftp::Mode::ExtendedPassive));
+        assert!(matches!(Ftp::passive_mode("127.0.0.1:2121".parse::<SocketAddr>().unwrap()),suppaftp::Mode::Passive));
+    }
+    #[test]
+    fn ftp_tcp_fallback_is_pre_session_and_uses_shared_deadline(){
+        use super::Ftp;
+        use std::{cell::Cell,io::{Error,ErrorKind},net::SocketAddr,time::Duration};
+        let v6a="[::1]:2121".parse::<SocketAddr>().unwrap();
+        let v6b="[::2]:2121".parse::<SocketAddr>().unwrap();
+        let v4="127.0.0.1:2121".parse::<SocketAddr>().unwrap();
+        let total=Duration::from_secs(15);
+        let clock=Cell::new(Duration::ZERO);
+        let mut attempts=Vec::new();
+        let result=Ftp::connect_tcp_with_budget([v6a,v6b,v4,v6a],total,||clock.get(),|address,timeout|{
+            attempts.push((*address,timeout));
+            if *address==v6a{clock.set(clock.get()+timeout);Err(Error::new(ErrorKind::TimedOut,"synthetic unavailable family"))}else{Ok(*address)}
+        }).unwrap();
+        assert_eq!(result,v4);
+        assert_eq!(attempts,[(v6a,Duration::from_secs(5)),(v4,Duration::from_secs(5))]);
+        // A successful TCP choice has exhausted its sole retry boundary; no
+        // greeting/TLS/login step is inside the injected connection helper.
+        let mut attempts=0;
+        let error=Ftp::connect_tcp_with_budget::<()>([v6a,v4],total,||Duration::ZERO,|_,timeout|{
+            assert_eq!(timeout,Duration::from_millis(7500)); attempts+=1;Err(Error::new(ErrorKind::ConnectionRefused,"synthetic refusal"))
+        }).unwrap_err();
+        assert_eq!(attempts,2);assert_eq!(error.kind(),ErrorKind::ConnectionRefused);
+        let clock=Cell::new(Duration::ZERO);
+        let error=Ftp::connect_tcp_with_budget::<()>([v4],total,||clock.get(),|_,timeout|{
+            assert_eq!(timeout,total);clock.set(total);Err(Error::new(ErrorKind::TimedOut,"synthetic timeout"))
+        }).unwrap_err();
+        assert_eq!(error.kind(),ErrorKind::TimedOut);
+        let error=Ftp::connect_tcp_with_budget::<()>([],total,||Duration::ZERO,|_,_|panic!("empty address list" )).unwrap_err();
+        assert_eq!(error.kind(),ErrorKind::NotFound);
+        let clock=Cell::new(Duration::ZERO);
+        let mut attempts=0;
+        let error=Ftp::connect_tcp_with_budget::<()>([v4,v6a],total,||clock.get(),|_,timeout|{
+            attempts+=1;assert_eq!(timeout,Duration::from_millis(7500));clock.set(total);Err(Error::new(ErrorKind::TimedOut,"synthetic deadline"))
+        }).unwrap_err();
+        assert_eq!(attempts,1);assert_eq!(error.kind(),ErrorKind::TimedOut);
+    }
     #[test]
     fn sftp_tcp_dual_stack_fallback_interleaves_and_stops_after_connection(){
         use std::{cell::Cell,io::{Error,ErrorKind},net::SocketAddr,time::Duration};
