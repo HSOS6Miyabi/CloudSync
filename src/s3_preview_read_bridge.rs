@@ -363,7 +363,8 @@ mod tests{
   use crate::immutable_pack::{Manifest,PackBuilder,Placement,Format,GroupMode,RecordCodec,prepare_scoped};
   use crate::repository_key_codec::{KeySuite,PublicParameters,pack_binding};
   use std::collections::BTreeMap;
-  ensure!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()==Ok("off"),"own fixture");
+  // This fixture uses synthetic pack bytes and an injected HTTP transport,
+  // not a workspace or the USN journal; no environment mode is required.
   for n in ["AWS_PROFILE","AWS_SHARED_CREDENTIALS_FILE","AWS_CONFIG_FILE","AWS_SESSION_TOKEN","AWS_WEB_IDENTITY_TOKEN_FILE","AWS_ROLE_ARN","AWS_CONTAINER_CREDENTIALS_RELATIVE_URI","AWS_CONTAINER_CREDENTIALS_FULL_URI","AWS_ACCESS_KEY_ID","AWS_SECRET_ACCESS_KEY"]{
    ensure!(std::env::var_os(n).is_none(),"ambient fixture credential setting");
   }
@@ -409,7 +410,7 @@ mod tests{
   ensure!(matches!(conflict?,S3PreviewPendingOutcome::Conflict)&&written.is_none()&&requests==1,"conflict must not issue pending receipt");
   let (ambiguous,_,written,requests)=make_pending(2)?;
   ensure!(ambiguous.is_err()&&written.is_none()&&requests==1,"ambiguous write must not issue pending receipt or retry the synthetic transport");
-  for variant in 0..=7{
+  for variant in 0..=9{
    let (written,previous,observed,requests)=make_pending(0)?;
    ensure!(requests==1,"conditional write dispatch count");
    let S3PreviewPendingOutcome::Written(pending)=written? else{anyhow::bail!("conditional write missing pending token")};
@@ -423,6 +424,7 @@ mod tests{
    if variant==1{current.remote_epoch=opaque(b"wrong epoch")}
    if variant==2{current.head.as_mut().unwrap().sealed_digest=opaque(b"wrong head digest")}
    if variant==3{current.head.as_mut().unwrap().generation=2}
+   if variant==9{current.owner_incarnation=opaque(b"wrong owner incarnation")}
    let head=current.head.as_ref().unwrap();
    let view=RemotePreviewReadView{owner_incarnation:current.owner_incarnation.clone(),remote_epoch:current.remote_epoch.clone(),
     binding_id:binding_id.clone(),directory_id:directory_id.clone(),logical_id:logical.clone(),generation:head.generation,
@@ -430,19 +432,28 @@ mod tests{
    let grant=S3PreviewReadGrant{view:view.clone(),pack_etag:"\"pack-etag\"".into(),
     canonical_base:reqwest013::Url::parse("http://127.0.0.1:9/cs-preview-synthetic/dedicated-preview/")?};
    let active=Arc::new(AtomicBool::new(true));let calls=Arc::new(AtomicUsize::new(0));
-   let owner=Arc::new(ReceiptReader{op:op.clone(),previous:previous.clone(),current:current.clone(),grant:grant.clone(),expected:manifest.clone(),
-    active:active.clone(),pack_and_pins_observed:variant!=4,calls:calls.clone()});
-   let bridge=S3PreviewReadBridge::open(op,rt.clone(),owner)?;
    let seen=Arc::new(Mutex::new(Vec::new()));
    let fake=Fake{expected:Expected::new(&current,&grant,Object::Head)?,body:observed,mode:match variant{5=>6,6=>8,7=>2,_=>0},
     seen:seen.clone(),active:active.clone()};
+   // Existing owners that implement only the read grant must continue to
+   // deny receipt issuance by default, without dispatching a request.
+   if variant==8{
+    let owner=Arc::new(Owner{op:op.clone(),scope:current.clone(),grant:grant.clone(),active:active.clone()});
+    let bridge=S3PreviewReadBridge::open(op,rt.clone(),owner)?;
+    ensure!(bridge.confirm_pending_head_with(pending,&codec,||bridge.read_through(&view,Object::Head,fake)).is_err()
+     &&seen.lock().unwrap().is_empty(),"default receipt authorization dispatched");
+    continue;
+   }
+   let owner=Arc::new(ReceiptReader{op:op.clone(),previous:previous.clone(),current:current.clone(),grant:grant.clone(),expected:manifest.clone(),
+    active:active.clone(),pack_and_pins_observed:variant!=4,calls:calls.clone()});
+   let bridge=S3PreviewReadBridge::open(op,rt.clone(),owner)?;
    let result=bridge.confirm_pending_head_with(pending,&codec,||bridge.read_through(&view,Object::Head,fake));
    if variant==0{
     let receipt=result?;ensure!(receipt.previous_generation()==0&&receipt.current_head()==head&&calls.load(Ordering::SeqCst)==2&&seen.lock().unwrap().len()==1,
      "receipt requires independent owner checks before and after strict head read");
    }else{
     ensure!(result.is_err(),"wrong generation/epoch/digest/pins/revoked/altered readback issued receipt");
-    ensure!(seen.lock().unwrap().len()==if variant<=4{0}else{1},"invalid receipt request reached transport or retried");
+    ensure!(seen.lock().unwrap().len()==if variant<=4||variant==9{0}else{1},"invalid receipt request reached transport or retried");
    }
   }
   Ok(())
