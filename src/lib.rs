@@ -27,6 +27,8 @@ pub(crate) mod explorer_processor_policy_vector;
 pub(crate) mod explorer_joint_policy_owner;
 #[cfg(test)]
 mod explorer_joint_v3_model;
+#[cfg(test)]
+mod explorer_joint_registration_version_model;
 pub mod logical_object;
 pub mod streaming_object;
 pub mod large_file_chunk;
