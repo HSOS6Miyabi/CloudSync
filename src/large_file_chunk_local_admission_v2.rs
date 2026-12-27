@@ -518,6 +518,13 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
         storage_lease.verify()?;
         objects_lease.verify()?;
         decode_root.verify()?;
+        // The independent Local decoder may outlive the original source grant.
+        // Never issue a candidate receipt after source retirement.
+        let (final_manifest, final_sealed) = prepared.manifest_snapshot()?;
+        ensure!(
+            final_manifest == manifest && final_sealed == sealed,
+            "V2 Local final prepared scope changed"
+        );
         Ok(LocalCandidateV2 {
             context: expected.clone(),
             storage_id: storage,
