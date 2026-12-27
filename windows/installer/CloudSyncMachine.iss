@@ -110,6 +110,8 @@ english.BusyAdmission=CloudSync is in use or its machine admission lock is not r
 chinesesimplified.BusyAdmission=CloudSync 正在使用，或计算机级准入锁尚未就绪。请正常退出后重试。
 english.GenerationPreflight=Machine generation preflight failed. Close CloudSync normally or resolve conflicting runtime files.
 chinesesimplified.GenerationPreflight=安装代际预检失败。请正常退出 CloudSync 或处理冲突的运行时文件。
+english.RootCrtTransition=This installer contains a different app-local Visual C++ runtime from the existing installation. Setup has not overwritten it. Closing CloudSync and retrying alone will not resolve this mismatch. Use a matching installer or request a supported runtime transition.
+chinesesimplified.RootCrtTransition=此安装包的应用专用 Visual C++ 运行库与现有安装不同。安装程序未覆盖该运行库；仅退出 CloudSync 后重试无法解决此差异。请使用匹配的安装包，或申请受支持的运行库过渡方案。
 english.BeginMaintenance=Could not safely enter machine maintenance.
 chinesesimplified.BeginMaintenance=无法安全进入计算机级维护状态。
 english.RuntimeInstalling=Installing Windows App Runtime 1.8...
@@ -479,7 +481,9 @@ begin
   begin
     ReleaseAdmission();
     LogSetupBlocked('generation_preflight');
-    Result := CustomMessage('GenerationPreflight');
+    if (SetupFailureHelper = 'generation_verify') and (SetupFailureChildExit = 23) then
+      Result := CustomMessage('RootCrtTransition')
+    else Result := CustomMessage('GenerationPreflight');
     exit;
   end;
   { Runtime failure must not enter machine maintenance before product files

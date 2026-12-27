@@ -16,11 +16,11 @@ if(@(Get-ChildItem -LiteralPath $Scope -Force).Count-ne0){throw 'Fresh empty syn
 $validator=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\windows\installer\Validate-ShellGeneration.ps1'))
 Assert-OrdinaryDir ([IO.Path]::GetDirectoryName($validator))
 $vi=Get-Item -LiteralPath $validator -Force
-if($vi-isnot[IO.FileInfo] -or ($vi.Attributes-band[IO.FileAttributes]::ReparsePoint) -or $vi.Length-ne6380){throw 'Exact validator source required'}
+if($vi-isnot[IO.FileInfo] -or ($vi.Attributes-band[IO.FileAttributes]::ReparsePoint) -or $vi.Length-ne8251){throw 'Exact validator source required'}
 $source=[IO.File]::ReadAllBytes($validator)
 $pin=[Security.Cryptography.SHA256]::Create()
 try{$hex=[BitConverter]::ToString($pin.ComputeHash($source)).Replace('-','')}finally{$pin.Dispose()}
-if($hex-cne'2BA0A33B98F514D897112472EC9F9B1FCD68645CE9B3F947042B58EC6F9A8BA9'){throw 'Exact validator source pin differs'}
+if($hex-cne'274FDD1F406FEFCCBB12D0B60CFFA61AA01FCE1603B9A884F2266CF77314DB38'){throw 'Exact validator source pin differs'}
 $tokens=$null;$errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseInput([Text.UTF8Encoding]::new($false,$true).GetString($source),[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'Validator source parse failed'}

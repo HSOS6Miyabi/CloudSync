@@ -3,6 +3,7 @@ param([Parameter(Mandatory=$true)][string]$InstallDirectory,
       [Parameter(Mandatory=$true)][string]$ManifestPath,
       [switch]$Preflight,[ValidateSet("x64","arm64")][string]$Architecture)
 $ErrorActionPreference='Stop'
+$rootCrtMismatch=$false
 $phase='install_path'
 try {
 $base=[IO.Path]::GetFullPath($InstallDirectory).TrimEnd('\')
@@ -32,6 +33,27 @@ function Assert-File([string]$Path,[long]$Bytes,[string]$Hash,[bool]$MayBeAbsent
   $i=Get-OrdinaryEntry $Path $MayBeAbsent
   if($null -eq $i){return}
   if($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $i.Length -ne $Bytes -or (Get-GenerationFileSha256 $Path) -ne $Hash){throw 'Generation member differs; refusing overwrite or registration'}
+}
+# Preflight only: distinguish a positively read ordinary but different
+# app-local CRT from missing/unknown/locked/redirected files. Keep the old
+# failure for any observation uncertainty; never overwrite a runtime.
+function Test-RootCrtPreflightMismatch([string]$Path,[long]$Bytes,[string]$Hash){
+  $i=Get-OrdinaryEntry $Path $true
+  if($null -eq $i){return $false}
+  if($i -isnot [IO.FileInfo] -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $i.Length -gt 134217728){throw 'Root CRT observation unavailable'}
+  $length=$i.Length;$lastWrite=$i.LastWriteTimeUtc
+  $stream=[IO.File]::OpenRead($Path)
+  try {
+    if($stream.Length -ne $length){throw 'Root CRT observation changed'}
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { $actual=[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
+    finally { $sha.Dispose() }
+    $after=Get-OrdinaryEntry $Path $false
+    if($stream.Position -ne $length -or $stream.Length -ne $length -or $after -isnot [IO.FileInfo] -or
+       ($after.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $after.Length -ne $length -or
+       $after.LastWriteTimeUtc -ne $lastWrite){throw 'Root CRT observation changed'}
+    return ($length -ne $Bytes -or $actual -ne $Hash)
+  } finally { $stream.Dispose() }
 }
 $phase='manifest_item'
 $mi=Get-Item -LiteralPath $ManifestPath -Force
@@ -77,7 +99,16 @@ for($i=2;$i -lt $lines.Count-1;$i++){
   # existing different runtime in this upgrade path; a separately qualified
   # runtime transition is required. Identical locked root CRTs can be skipped.
   $phase='root_crt_member'
-  if($relative.StartsWith('crt/')){Assert-File (Join-Path $base $name) ([long]$length) $hash $Preflight.IsPresent}
+  if($relative.StartsWith('crt/')){
+    $rootCrt=Join-Path $base $name
+    if($Preflight.IsPresent -and (Test-RootCrtPreflightMismatch $rootCrt ([long]$length) $hash)){
+      # Preserve HOLD, but let all other manifest/census checks finish before
+      # assigning the specific diagnostic. Any other uncertainty stays generic.
+      $rootCrtMismatch=$true
+    }else{
+      Assert-File $rootCrt ([long]$length) $hash $Preflight.IsPresent
+    }
+  }
 }
 $phase='required_members'
 foreach($name in $fixed+@('vcruntime140.dll')){if(-not $seen.ContainsKey($name)){throw 'Required generation member absent'}}
@@ -95,6 +126,11 @@ if($null -ne $dir){
     }
     $phase='directory_count'
     if(-not $Preflight -and $members.Count -ne $seen.Count){throw 'Incomplete generation directory'}
+}
+if($rootCrtMismatch){
+  # Reserved exact setup diagnostic code, never an admission success.
+  try{[Console]::WriteLine('CS_GENERATION_VERIFY_FAILURE phase=root_crt_member')}catch{}
+  exit 23
 }
 } catch {
   # Emit only one static phase on the existing failing preflight path.
