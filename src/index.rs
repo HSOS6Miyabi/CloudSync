@@ -811,14 +811,19 @@ impl Index{
         self.save_reconciled_with_joint_directory(p,e,actual,None)
     }
     pub(crate) fn joint_directory_receipt(&self,p:&str,epoch:&str)->Result<Option<JointDirectoryReceipt>>{
-        let raw:Option<String>=self.db.prepare_cached("SELECT receipt FROM client_joint_directory_receipts WHERE path=?1")?
-            .query_row([p],|r|r.get(0)).optional()?;
-        let Some(raw)=raw else{return Ok(None)};
+        // One SQLite snapshot of all four identities: a revoked receipt cannot
+        // be paired with rows fetched from later independent statements.
+        let row:Option<(String,String,String,String,String)>=self.db.prepare_cached(
+            "SELECT r.receipt,b.entry,s.entry,o.entry,m.value
+             FROM client_joint_directory_receipts r
+             JOIN client_entries b ON b.scope=0 AND b.path=r.path
+             JOIN client_entries s ON s.scope=1 AND s.path=r.path
+             JOIN client_entries o ON o.scope=2 AND o.path=r.path
+             JOIN meta m ON m.key='remote_epoch'
+             WHERE r.path=?1")?.query_row([p],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+        let Some((raw,base,remote,observed,current_epoch))=row else{return Ok(None)};
         let proof:JointDirectoryReceipt=serde_json::from_str(&raw)?;
-        let base=crate::clientdb::entry(&self.db,0,p)?;
-        let observed=crate::clientdb::entry(&self.db,2,p)?;
-        let remote=crate::clientdb::entry(&self.db,1,p)?;
-        let current_epoch=meta(&self.db,"remote_epoch")?.unwrap_or_default();
+        let (base,remote,observed):(Entry,Entry,Entry)=(serde_json::from_str(&base)?,serde_json::from_str(&remote)?,serde_json::from_str(&observed)?);
         Ok((current_epoch==epoch&&remote.same(&base)&&remote.object_id==base.object_id&&remote.revision==base.revision&&proof.matches(p,epoch,&base,&observed)).then_some(proof))
     }
     pub(crate) fn save_reconciled_with_joint_directory(&self,p:&str,e:&Entry,actual:Option<&Entry>,proof:Option<&JointDirectoryReceipt>)->Result<()>{
