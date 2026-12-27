@@ -1480,8 +1480,8 @@ impl Direct {
         }
         let original_tag=observed.strong_etag.as_deref();
         if self.store.is_s3() && (original_tag.is_none()||current_obs.strong_etag.as_deref()!=original_tag
-            ||!self.store.supports_direct_s3_conditional_delete()
-            ||!self.store.supports_direct_s3_conditional_publish(None,expected.size)){
+            ||!self.store.supports_direct_s3_conditional_publish(None,expected.size)
+            ||!self.store.supports_direct_s3_conditional_delete()){
             self.mark_journal_state(&op_id,"CONFLICT_HELD")?;
             println!("SYNC CONFLICT {}",serde_json::json!({"path":path,"kind":"s3_conditional_delete_unqualified","resolution":"preserved_both"}));
             return Ok(false);
