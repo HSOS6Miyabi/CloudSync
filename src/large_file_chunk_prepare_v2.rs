@@ -784,13 +784,46 @@ mod tests {
                 sha256: Some(format!("{:x}", Sha256::digest(&original))),
             };
             let sidecar = p.record().sidecar.as_ref().map(|_| WireRecipeV2::Plain);
+            // Standard simplejson does not support SHA256. Preserve the
+            // exact prior incompatible combination as a pre-stage rejection,
+            // then exercise actual supported standard formats independently.
+            let census = fs::read_dir(&target)?.count();
+            assert!(prepare_verified_chunks(
+                &grant,
+                &p,
+                &mk,
+                &c,
+                1,
+                rclone(hashes.clone()),
+                sidecar.clone(),
+                limits(),
+                &source,
+                &target,
+                QUOTA
+            )
+            .is_err());
+            assert_eq!(fs::read_dir(&target)?.count(), census);
+            let recipe = if mode == StreamMode::Raw {
+                rclone(WireHashes {
+                    sha256: None,
+                    ..hashes
+                })
+            } else {
+                WireRecipeV2::OpenListFolder {
+                    part_bytes: 1024,
+                    prefix: "[openlist_chunk]".into(),
+                    suffix: ".jpg".into(),
+                    large_only: false,
+                    hashes,
+                }
+            };
             let mut staged = prepare_verified_chunks(
                 &grant,
                 &p,
                 &mk,
                 &c,
                 1,
-                rclone(hashes),
+                recipe,
                 sidecar,
                 limits(),
                 &source,
