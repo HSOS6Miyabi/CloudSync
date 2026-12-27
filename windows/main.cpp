@@ -1603,6 +1603,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     uint64_t cloudServerStartedAt=0,cloudServerStopAt=0;
     std::optional<cloud_media_stop::StateLease> cloudServerStateLease;
     bool cloudServerStopPublished=false,cloudServerStopNoReplay=false,cloudServerStopWarned=false;
+#ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
+    struct MediaStopGuiFixture {
+        fs::path a,b;manual_exclusions_ui::Handle witness;uint64_t started=0;
+        bool valid=false,lateReadySeen=false;
+    };
+    std::optional<MediaStopGuiFixture> mediaStopGuiFixture;
+#endif
     int settingsStatusKind=0; std::wstring settingsOperationMessage;
     bool storageEditorOpen=false,storageTestBusy=false;
     ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};bool historyOpen=false,nativeCloudPreference=true;
@@ -3747,6 +3754,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void finish_quit(){
         // The job must stay alive until the owned media server reaches a real terminal.
         if(cloudServer){request_cloud_media_stop();return;}
+#ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
+        if(mediaStopGuiFixture)report_media_stop_gui_terminal();
+#endif
         if(timer)timer.Stop();
         if(setupWizard)setupWizard->abandon();wizardActive=false;
         if(wpsLoginOpen||wpsLoginWindow||wpsLoginView)close_wps_login();
@@ -4309,6 +4319,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void poll(){
         if(settingsVisible)refresh_direct_selection_controls();
         poll_cloud_server();
+#ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
+        if(mediaStopGuiFixture&&!child&&!cloudServer&&!quitting){
+            // The real state machine cancelled quit on an uncertain terminal.
+            // Record a failed fixture and close only after the observed child is gone.
+            mediaStopGuiFixture->valid=false;quitting=true;finish_quit();return;
+        }
+#endif
         if(!child&&!cloudServer){
             if(quitting){finish_quit();return;}
             if(restart){resume_after_media_stop();}
@@ -4993,6 +5010,80 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         add_log(L"Starting the local WPS cloud media server.");
         update_cloud_preview_controls();
     }
+#ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
+    static bool media_stop_gui_requested(){
+        wchar_t value[64]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_MEDIA_STOP",value,64);
+        return n&&n<64&&std::wstring_view(value,n)==L"owned-late-ready-v1";
+    }
+    static bool media_fixture_exact_bytes(fs::path const& path,std::string_view expected){
+        try{std::ifstream in(path,std::ios::binary);if(!in)return false;
+            std::string bytes((std::istreambuf_iterator<char>(in)),{});return bytes==expected;}
+        catch(...){return false;}
+    }
+    void report_media_stop_gui_terminal(){
+        auto& f=*mediaStopGuiFixture;DWORD code=1;
+        const bool terminal=f.witness&&WaitForSingleObject(f.witness.value,0)==WAIT_OBJECT_0&&GetExitCodeProcess(f.witness.value,&code)&&code==0;
+        const auto elapsed=GetTickCount64()-f.started;
+        const bool ok=f.valid&&terminal&&elapsed>=4500&&f.lateReadySeen&&!child&&!cloudServer&&!cloudServerReady&&cloudServerEndpoint.empty()&&
+            manual_exclusions_ui::missing(f.a/L"cloud-media.stop.request")&&manual_exclusions_ui::missing(f.a/L"cloud-media.endpoint.json")&&
+            media_fixture_exact_bytes(f.b/L"cloud-media.stop.request","leave-b")&&media_fixture_exact_bytes(f.b/L"cloud-media.endpoint.json","leave-endpoint-b");
+        isolated_first_use::report(ok?"PASS: actual GUI cooperative media quit; closed old marker; late ready ignored; child natural 0 after delay; neighbor retained":"HOLD: actual GUI media stop fixture terminal incomplete");
+        if(terminal)trace("MEDIA STOP GUI FIXTURE child natural 0 elapsed_ms="+std::to_string(elapsed));
+        mediaStopGuiFixture.reset();
+    }
+    void first_use_media_stop_gui_fixture(){
+        try{
+            if(!profileId.starts_with(L"dot-first-use-test-review-only-")||child||cloudServer||mediaStopGuiFixture)
+                throw std::runtime_error("isolated fixture precondition");
+            auto parent=fs::temp_directory_path()/(L"media-stop-fixture-"+lower_copy(storage_id()));
+            if(!fs::create_directory(parent))throw std::runtime_error("fixture directory collision");
+            auto a=parent/L"media-state-a",b=parent/L"media-state-b";
+            if(!fs::create_directory(a)||!fs::create_directory(b))throw std::runtime_error("fixture state collision");
+            auto write=[](fs::path const& path,std::string_view bytes){
+                std::ofstream out(path,std::ios::binary|std::ios::trunc);out.write(bytes.data(),static_cast<std::streamsize>(bytes.size()));out.close();
+                if(!out)throw std::runtime_error("synthetic witness write failed");
+            };
+            write(b/L"cloud-media.stop.request","leave-b");write(b/L"cloud-media.endpoint.json","leave-endpoint-b");
+            cloudServerStateLease.emplace(a);
+            if(!cloudServerStateLease->marker_absent())throw std::runtime_error("fresh fixture marker collision");
+            auto helper=executable_dir()/L"CloudSyncMediaStopFixtureChild.exe";auto attributes=GetFileAttributesW(helper.c_str());
+            if(attributes==INVALID_FILE_ATTRIBUTES||(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
+                throw std::runtime_error("matching non-product fixture companion missing");
+            mediaStopGuiFixture.emplace();auto& f=*mediaStopGuiFixture;f.a=a;f.b=b;f.started=GetTickCount64();
+            SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE writer=nullptr;
+            if(!CreatePipe(&cloudServerPipe,&writer,&sa,0))throw std::runtime_error("fixture pipe");
+            SetHandleInformation(cloudServerPipe,HANDLE_FLAG_INHERIT,0);
+            STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;
+            PROCESS_INFORMATION pi{};auto cmd=quote(helper.wstring())+L" "+quote(a.wstring());
+            BOOL ok=CreateProcessW(helper.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,parent.c_str(),&si,&pi);
+            CloseHandle(writer);
+            if(!ok){CloseHandle(cloudServerPipe);cloudServerPipe=nullptr;throw std::runtime_error("fixture helper start");}
+            cloudServer=pi.hProcess;CloseHandle(pi.hThread);BOOL inJob=FALSE;
+            if(job){if(!IsProcessInJob(cloudServer,job,&inJob)||!inJob)inJob=AssignProcessToJobObject(job,cloudServer);}
+            HANDLE observe=nullptr;
+            const bool duplicated=DuplicateHandle(GetCurrentProcess(),cloudServer,GetCurrentProcess(),&observe,
+                SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,0)!=FALSE;
+            if(duplicated)f.witness.value=observe;
+            // Deliberately model changed active state without starting a new connection:
+            // the production marker/endpoint must still bind to the saved state-a lease.
+            activeState=b;cloudServerReady=false;cloudServerStopping=false;
+            cloudServerStopPublished=cloudServerStopNoReplay=cloudServerStopWarned=false;cloudServerStopAt=0;
+            f.valid=inJob&&duplicated;
+            quit();
+            f.valid=f.valid&&quitting&&cloudServer&&cloudServerStopping&&cloudServerStopPublished&&settingsVisible&&
+                media_fixture_exact_bytes(b/L"cloud-media.stop.request","leave-b");
+            trace(f.valid?"MEDIA STOP GUI FIXTURE quit is pending":"MEDIA STOP GUI FIXTURE quit pending could not be verified");
+        }catch(...){
+            if(mediaStopGuiFixture)mediaStopGuiFixture->valid=false;
+            if(!cloudServer){
+                if(cloudServerPipe){CloseHandle(cloudServerPipe);cloudServerPipe=nullptr;}
+                cloudServerStateLease.reset();mediaStopGuiFixture.reset();
+                isolated_first_use::report("HOLD: GUI media stop fixture setup failed before helper");
+            }
+            quit(); // Only the same ordinary cooperative quit; never force a helper.
+        }
+    }
+#endif
     void request_cloud_media_stop(bool explicitRetry=false){
         if(!cloudServer){cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPolicy.clear();cloudServerPort=0;return;}
         if(cloudServerStopping){
@@ -5025,7 +5116,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             while((nl=cloudServerPending.find('\n'))!=std::string::npos){
                 auto line=cloudServerPending.substr(0,nl);cloudServerPending.erase(0,nl+1);if(!line.empty()&&line.back()=='\r')line.pop_back();if(line.empty())continue;
                 // Buffered startup output must not republish an endpoint after stop begins.
-                if(cloudServerStopping)continue;
+                if(cloudServerStopping){
+#ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
+                    if(mediaStopGuiFixture&&line=="CloudSync listening on 127.0.0.1:54321")mediaStopGuiFixture->lateReadySeen=true;
+#endif
+                    continue;
+                }
                 auto reportedPolicy=wps_reported_thumbnail_policy(line);
                 if(!reportedPolicy.empty()){cloudServerPolicy=std::move(reportedPolicy);apply_cloud_preview_result();continue;}
                 if(!cloudServerReady){
@@ -10266,6 +10362,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(ordinaryLocalFixture){show_settings(0);first_use_ordinary_local_fixture_test();return;}
         if(ordinaryPreviewTest){show_settings(0);first_use_ordinary_preview_test();return;}
         if(webdavCaStorageTest){show_settings(0);first_use_webdav_ca_storage_test();return;}
+#ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
+        if(firstUseTest&&media_stop_gui_requested()){show_settings(0);first_use_media_stop_gui_fixture();return;}
+#endif
         if(firstUseTest||firstUseFailure||firstUseResume||firstUseWps||firstUseWpsDiagnostic||firstUsePause||firstUseWebdav||firstUseFtps||firstUseSftp){show_settings(0);first_use_local_test(firstUseFailure,firstUseResume,firstUseWps,firstUseWpsDiagnostic,firstUsePause,firstUseWebdav,firstUseRetained,firstUseCapability,firstUseFtps,firstUseSftp,firstUseDirectSelection);return;}
         if(pauseRestartRequested){fs::path local,index,remote;if(!pause_restart_fixture(local,index,remote)){first_use_pause_restart_test();return;}}
 #endif

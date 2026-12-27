@@ -192,7 +192,12 @@ set(CLOUDSYNC_TEST_DISPOSABLE_SID "" CACHE STRING "Verified disposable Windows t
 if(NOT CLOUDSYNC_TEST_DISPOSABLE_SID STREQUAL "" AND NOT CLOUDSYNC_TEST_DISPOSABLE_SID MATCHES "^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$")
     message(FATAL_ERROR "Invalid disposable first-use test principal SID")
 endif()
+# Strictly developer-only, synthetic child for real GUI cooperative-stop observation.
+add_executable(CloudSyncMediaStopFixtureChild EXCLUDE_FROM_ALL cloud_media_stop_fixture_child.cpp)
+target_compile_features(CloudSyncMediaStopFixtureChild PRIVATE cxx_std_20)
+set_target_properties(CloudSyncMediaStopFixtureChild PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/developer-first-use/$<CONFIG>")
 add_executable(CloudSyncDesktopFirstUseTest WIN32 EXCLUDE_FROM_ALL main.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
+add_dependencies(CloudSyncDesktopFirstUseTest CloudSyncMediaStopFixtureChild)
 set_target_properties(CloudSyncDesktopFirstUseTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/developer-first-use/$<CONFIG>")
 get_target_property(FIRST_USE_DEFS CloudSyncDesktop COMPILE_DEFINITIONS)
 get_target_property(FIRST_USE_OPTIONS CloudSyncDesktop COMPILE_OPTIONS)
