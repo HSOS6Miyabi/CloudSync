@@ -23,7 +23,10 @@ use std::{
 
 /// A successful actual immutable read proves only one original wire object's
 /// complete bytes. It is not decoded logical integrity or publication.
-pub(crate) struct VerifiedWireV2 {
+pub(crate) struct VerifiedWireV2<'a> {
+    store: &'a dyn StreamingObjectStore,
+    context: ManifestContextV2,
+    failed: bool,
     role: WireRoleV2,
     size: u64,
     digest: String,
@@ -32,7 +35,7 @@ pub(crate) struct VerifiedWireV2 {
     id: String,
     file: File,
 }
-impl VerifiedWireV2 {
+impl VerifiedWireV2<'_> {
     pub(crate) fn role(&self) -> WireRoleV2 {
         self.role
     }
@@ -43,22 +46,44 @@ impl VerifiedWireV2 {
         &self.digest
     }
 }
-impl Read for VerifiedWireV2 {
+impl VerifiedWireV2<'_> {
+    fn check_read(&self) -> Result<()> {
+        self.root.verify()?;
+        permit(self.store, &self.context)?;
+        security::private_file_locked(&self.file)?;
+        ensure!(
+            security::locked_id(&self.file)? == self.id && self.file.metadata()?.len() == self.size,
+            "verified wire stage changed"
+        );
+        security::locked_path_matches(&self.file, &self.path)
+    }
+}
+impl Read for VerifiedWireV2<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        // Only this opaque Read implementation is exposed; no path or write
-        // handle leaves the private adapter, even on success.
-        let check = (|| -> Result<()> {
-            self.root.verify()?;
-            security::private_file_locked(&self.file)?;
-            ensure!(
-                security::locked_id(&self.file)? == self.id
-                    && self.file.metadata()?.len() == self.size,
-                "verified wire stage changed"
-            );
-            security::locked_path_matches(&self.file, &self.path)
+        if self.failed {
+            return Err(io::Error::other("verified wire reader retired"));
+        }
+        // Do not copy any bytes into the caller until the actual read and
+        // current grant/physical checks both succeed. Persistent revocation or
+        // identity failure permanently retires this result, even after regrant.
+        let result = (|| -> Result<usize> {
+            self.check_read()?;
+            let mut private = [0u8; 64 * 1024];
+            let take = out.len().min(private.len());
+            let n = self.file.read(&mut private[..take])?;
+            self.check_read()?;
+            out[..n].copy_from_slice(&private[..n]);
+            Ok(n)
         })();
-        check.map_err(|_| io::Error::other("verified wire stage unavailable"))?;
-        self.file.read(out)
+        match result {
+            Ok(n) => Ok(n),
+            Err(_) => {
+                self.failed = true;
+                Err(io::Error::other(
+                    "verified wire reader unavailable or revoked",
+                ))
+            }
+        }
     }
 }
 /// Sticky bounded forwarding writer. The provider must stream through Write,
@@ -182,7 +207,7 @@ fn opaque_ref(id: &str, size: u64) -> ObjectRef {
         size,
     }
 }
-fn permit(store: &impl StreamingObjectStore, ctx: &ManifestContextV2) -> Result<()> {
+fn permit(store: &dyn StreamingObjectStore, ctx: &ManifestContextV2) -> Result<()> {
     ensure!(
         store.permits(&ctx.binding, &ctx.logical_path),
         "split immutable scope denied or revoked"
@@ -195,15 +220,15 @@ fn permit(store: &impl StreamingObjectStore, ctx: &ManifestContextV2) -> Result<
 /// Failures return no handle; an incomplete owned private file may remain.
 /// Successful result exposes Read only, not a path or writable handle. No
 /// production logical decoder/catalog publication or cleanup authority.
-pub(crate) fn read_verified_wire(
-    store: &impl StreamingObjectStore,
+pub(crate) fn read_verified_wire<'a>(
+    store: &'a impl StreamingObjectStore,
     codec: &ChunkManifestCodecV2,
     sealed: &[u8],
     expected: &ManifestContextV2,
     role: WireRoleV2,
     limits: ManifestLimitsV2,
     private_stage_root: &Path,
-) -> Result<VerifiedWireV2> {
+) -> Result<VerifiedWireV2<'a>> {
     permit(store, expected)?;
     let manifest = codec.open(sealed, expected, limits)?;
     let group = manifest
@@ -272,6 +297,9 @@ pub(crate) fn read_verified_wire(
     file.seek(SeekFrom::Start(0))?;
     permit(store, expected)?;
     Ok(VerifiedWireV2 {
+        store,
+        context: expected.clone(),
+        failed: false,
         role,
         size: group.original.size,
         digest: group.original.id.clone(),
@@ -660,6 +688,36 @@ mod tests {
             assert_eq!(stage, bytes);
         }
         // A partial or even full failed private stage is never verified.
+        Ok(())
+    }
+    #[test]
+    fn verified_wire_v2_retires_read_handle_after_current_grant_revocation() -> Result<()> {
+        let bytes = vec![11u8; 145];
+        let (m, objects) = fixture(&bytes, rclone_recipe(false))?;
+        let key = codec(&m.context)?;
+        let store = FixtureStore::new(&m.context, &objects, Fault::None)?;
+        let sealed = key.seal(&m, &m.context, limits())?;
+        let owned = tempfile::tempdir()?;
+        let path = owned.path().join("private-revocation");
+        security::create_private(&path)?;
+        let private = path.canonicalize()?;
+        let mut wire = read_verified_wire(
+            &store,
+            &key,
+            &sealed,
+            &m.context,
+            WireRoleV2::Data,
+            limits(),
+            &private,
+        )?;
+        let mut out = [0x5au8; 16];
+        store.granted.set(false);
+        assert!(wire.read(&mut out).is_err());
+        assert_eq!(out, [0x5a; 16]);
+        store.granted.set(true);
+        assert!(wire.read(&mut out).is_err());
+        assert_eq!(out, [0x5a; 16]);
+        drop(wire);
         Ok(())
     }
 }
