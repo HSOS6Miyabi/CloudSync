@@ -1804,7 +1804,11 @@ fn two_device_role_driver() -> Result<()> {
                 })?;
 
                 if preview_only && file_reports.is_empty() {
+                    reset_preview_access_telemetry();
                     let summary = session_cold.inspect_preview_pack_summary()?;
+                    let graph_telemetry = preview_access_telemetry();
+                    ensure!(graph_telemetry.original_open_attempts == 0 && graph_telemetry.original_bytes_read == 0,
+                        "physical snapshot pack inspection touched original content");
                     ensure!(summary["repository_id"].as_str() == Some(manifest_a.repository_id.as_str())
                         && summary["catalog_generation"].as_u64() == Some(manifest_a.catalog_generation)
                         && summary["pack_generation"].as_u64() == Some(manifest_a.pack_generation),
