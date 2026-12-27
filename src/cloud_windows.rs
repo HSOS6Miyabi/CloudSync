@@ -37,6 +37,7 @@ extern "C"{
     fn cs_machine_shell_registration_count(count:*mut u32)->i32;
     fn cs_machine_uninstall_idle()->i32;
     fn cs_sync_root_definitely_absent(p:*const u16)->i32;
+    fn cs_fresh_root_query(held:*mut c_void,query:*mut i32)->i32;
     fn cs_shell_selection_scope_qualified(root:*const u16)->i32;
     fn cs_shell_publish_selection_scope(root:*const u16,path:*const u16,root_volume:u64,root_file:u64,volume:u64,file:u64,
         identity:*const u8,len:u32,exclude:i32,current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
@@ -719,11 +720,38 @@ fn strict_machine_absence(root:&Path)->Result<()>{
     ensure_retirement_unregistered_root(root)?;
     ensure_plain_tree(root)
 }
+// A cold CF volume may report INVALID_FUNCTION before first registration.
+// This classification is only for a non-destructive connection attempt on a
+// separately qualified, held ordinary directory. It is not retirement absence.
+fn fresh_root_query_admits(raw:i32)->bool{
+    // HRESULT_FROM_WIN32: INVALID_FUNCTION, NOT_A_CLOUD_FILE, CLOUD_FILE_NOT_UNDER_SYNC_ROOT.
+    matches!(raw as u32,0x80070001|0x80070178|0x80070186)
+}
+fn admit_fresh_machine_root(root:&Path,held:&std::fs::File)->Result<()>{
+    use std::os::windows::io::AsRawHandle;
+    let mut raw=0;
+    ensure!(hr(unsafe{cs_fresh_root_query(held.as_raw_handle() as *mut c_void,&mut raw)})
+        .context("CF provider stage: held fresh-root metadata")?==0,"Fresh CF root is not an ordinary directory");
+    ensure!(fresh_root_query_admits(raw),"Fresh CF root query not admitted HRESULT 0x{:08X}",raw as u32);
+    ensure!(!explorer_registered(root).context("CF provider stage: fresh-root Shell query")?,"Existing Explorer registration");
+    ensure_plain_tree(root)?;
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn fresh_machine_root_admission_is_not_retirement_absence(){
+    for raw in [0x80070001u32,0x80070178,0x80070186]{assert!(fresh_root_query_admits(raw as i32));}
+    for raw in [0u32,1,0x80070005,0x80070057,0x8007016a,0x80070176]{assert!(!fresh_root_query_admits(raw as i32));}
+    let e=retirement_cf_result(0x80070001u32 as i32).context("CF provider stage: retirement").unwrap_err();
+    assert!(retirement_cf_unavailable(&e));
+    assert_eq!(e.root_cause().to_string(),"Cloud Filter HRESULT 0x80070001");
+}
 fn arm_machine_witness(root:&Path)->Result<Option<MachineWitness>>{
-    let Some((base,sid))=machine_context()?else{return Ok(None)};
-    let owned=owned_root(root)?;
-    if !owned{strict_machine_absence(root)?;}
-    Ok(Some(MachineWitness::arm(&base,&sid,root,owned)?))
+    let Some((base,sid))=machine_context().context("CF provider stage: machine witness context")?else{return Ok(None)};
+    let owned=owned_root(root).context("CF provider stage: initial owned-root query")?;
+    if !owned{crate::managed_local_security::ordinary(root,true)?;}
+    Ok(Some(MachineWitness::arm(&base,&sid,root,owned,admit_fresh_machine_root)
+        .context("CF provider stage: arm machine witness")?))
 }
 fn begin_machine_terminal(root:&Path,registration_present:bool)->Result<Option<MachineWitness>>{
     let Some((base,sid))=machine_context()?else{return Ok(None)};
@@ -735,12 +763,12 @@ impl Provider{
         Self::start_with_pause_hydration(root,endpoint,token,false)
     }
     pub fn start_with_pause_hydration(root:&Path,endpoint:String,token:String,reject_initial:bool)->Result<Self>{
-        validate_cloud_volume(root)?;
-        expose_placeholders()?;
+        validate_cloud_volume(root).context("CF provider stage: native volume")?;
+        expose_placeholders().context("CF provider stage: native expose placeholders")?;
         let mut net=Box::new(Network{endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
         let mut ptr=std::ptr::null_mut();
         let machine_witness=arm_machine_witness(root)?;
-        hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),i32::from(reject_initial),0,&mut ptr)})?;
+        hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),i32::from(reject_initial),0,&mut ptr)}).context("CF provider stage: native connect")?;
         Ok(Self{ptr,_net:Some(net),_machine_witness:machine_witness})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
