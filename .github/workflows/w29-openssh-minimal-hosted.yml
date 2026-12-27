@@ -24,6 +24,7 @@ jobs:
       PRODUCT_BASE: 3f875580b24517e80aa08430da67b93fe9a6351a
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
+      RUSTFLAGS: --cfg reqwest_unstable
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,6 +57,7 @@ jobs:
           }
           if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)).AvailableFreeSpace-lt20GB){throw 'HOLD: build disk reserve insufficient'}
           if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:RUNNER_TEMP)).AvailableFreeSpace-lt(1GB+64MB)){throw 'HOLD: fixture disk reserve insufficient'}
+          if($env:RUSTFLAGS-cne'--cfg reqwest_unstable'-or(Test-Path Env:CARGO_ENCODED_RUSTFLAGS)-or(Test-Path Env:RUSTC_WRAPPER)-or(Test-Path Env:RUSTC_WORKSPACE_WRAPPER)){throw 'unexpected Rust flags or wrapper'}
           rustc -vV
           if($LASTEXITCODE-ne0){throw 'existing Rust unavailable'}
           cargo --version
@@ -72,13 +74,14 @@ jobs:
           [IO.Directory]::CreateDirectory($r)|Out-Null
           $env:CARGO_TARGET_DIR=Join-Path $src 'target'
           if(Test-Path -LiteralPath $env:CARGO_TARGET_DIR){throw 'unexpected preexisting target; no cache reuse'}
+          if($env:RUSTFLAGS-cne'--cfg reqwest_unstable'-or(Test-Path Env:CARGO_ENCODED_RUSTFLAGS)-or(Test-Path Env:RUSTC_WRAPPER)-or(Test-Path Env:RUSTC_WORKSPACE_WRAPPER)){throw 'unexpected Rust flags or wrapper'}
           $argv=@('test','--locked','--release','--target','x86_64-pc-windows-msvc','--features','cloudsync/webdav-http3','--test','w29_openssh_minimal_hosted','--no-run','--message-format=json')
           function Save([string]$p,$v){$f=[IO.File]::Open($p,[IO.FileMode]::CreateNew);try{$b=[Text.UTF8Encoding]::new($false).GetBytes(($v|ConvertTo-Json -Depth 10));$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}}
           $json=Join-Path $r 'cargo.jsonl';$stderr=Join-Path $r 'cargo.stderr'
           $start=[DateTime]::UtcNow
           & cargo @argv 1> $json 2> $stderr
           $exit=$LASTEXITCODE
-          Save (Join-Path $r 'cargo-terminal.json') @{source=$env:REVIEWED_SOURCE;tree=$tree;argv=$argv;natural_exit=$exit;elapsed_seconds=([DateTime]::UtcNow-$start).TotalSeconds;stdout_sha=(Get-FileHash -LiteralPath $json).Hash;stderr_sha=(Get-FileHash -LiteralPath $stderr).Hash}
+          Save (Join-Path $r 'cargo-terminal.json') @{source=$env:REVIEWED_SOURCE;tree=$tree;argv=$argv;rustflags=$env:RUSTFLAGS;natural_exit=$exit;elapsed_seconds=([DateTime]::UtcNow-$start).TotalSeconds;stdout_sha=(Get-FileHash -LiteralPath $json).Hash;stderr_sha=(Get-FileHash -LiteralPath $stderr).Hash}
           if($exit-ne0){throw 'targeted compile RED; no retry'}
           $rows=@(Get-Content -LiteralPath $json|ForEach-Object{$_|ConvertFrom-Json}|Where-Object{$_.reason-ceq'compiler-artifact'-and$_.executable})
           function Receipt([string]$target,[bool]$test,[string]$file){
@@ -106,7 +109,7 @@ jobs:
           Receipt 'cloudsync' $false $cli
           Receipt 'w29_openssh_minimal_hosted' $true $test
           if(@(git status --porcelain --untracked-files=normal).Count-ne0-or$LASTEXITCODE-ne0){throw 'source changed during build'}
-          Save $build @{source=$env:REVIEWED_SOURCE;tree=$tree;product_base=$env:PRODUCT_BASE;targeted_test_compile=$true;shipping_transport=$true;normal_natural_exit=0;test_natural_exit=0;normal_artifact_receipt_sha=(Get-FileHash -LiteralPath $cli).Hash;test_artifact_receipt_sha=(Get-FileHash -LiteralPath $test).Hash;cargo_terminal_sha=(Get-FileHash -LiteralPath (Join-Path $r 'cargo-terminal.json')).Hash}
+          Save $build @{source=$env:REVIEWED_SOURCE;tree=$tree;product_base=$env:PRODUCT_BASE;targeted_test_compile=$true;shipping_feature_profile=$true;normal_natural_exit=0;test_natural_exit=0;normal_artifact_receipt_sha=(Get-FileHash -LiteralPath $cli).Hash;test_artifact_receipt_sha=(Get-FileHash -LiteralPath $test).Hash;cargo_terminal_sha=(Get-FileHash -LiteralPath (Join-Path $r 'cargo-terminal.json')).Hash}
       - name: Run one exact owned loopback selector
         run: |
           $ErrorActionPreference='Stop'

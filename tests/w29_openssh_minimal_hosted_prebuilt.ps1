@@ -67,12 +67,12 @@ function Artifact([string]$receipt,[string]$hash,[string]$target,[bool]$test){
 function BuildPin{
  if((Pin $BuildReceipt).sha -cne $BuildReceiptSHA){throw 'build receipt SHA differs'}
  $b=Get-Content -LiteralPath $BuildReceipt -Raw|ConvertFrom-Json
-  if($b.source-cne$ExpectedSource-or$b.tree-cne$ExpectedTree-or$b.product_base-cne$ExpectedProductBase-or$b.targeted_test_compile-ne$true-or$b.shipping_transport-ne$true-or$b.normal_natural_exit-ne0-or$b.test_natural_exit-ne0-or$b.normal_artifact_receipt_sha-cne$CliReceiptSHA-or$b.test_artifact_receipt_sha-cne$TestReceiptSHA){throw 'actual build gate not qualified'}
+  if($b.source-cne$ExpectedSource-or$b.tree-cne$ExpectedTree-or$b.product_base-cne$ExpectedProductBase-or$b.targeted_test_compile-ne$true-or$b.shipping_feature_profile-ne$true-or$b.normal_natural_exit-ne0-or$b.test_natural_exit-ne0-or$b.normal_artifact_receipt_sha-cne$CliReceiptSHA-or$b.test_artifact_receipt_sha-cne$TestReceiptSHA){throw 'actual build gate not qualified'}
  $rawPath=Join-Path ([IO.Path]::GetDirectoryName($BuildReceipt)) 'cargo-terminal.json'
  if((Pin $rawPath).sha-cne$b.cargo_terminal_sha){throw 'actual cargo terminal receipt differs'}
  $raw=Get-Content -LiteralPath $rawPath -Raw|ConvertFrom-Json
  $argv=@('test','--locked','--release','--target','x86_64-pc-windows-msvc','--features','cloudsync/webdav-http3','--test','w29_openssh_minimal_hosted','--no-run','--message-format=json')
- if($raw.source-cne$ExpectedSource-or$raw.tree-cne$ExpectedTree-or$raw.natural_exit-ne0-or($raw.argv-join [char]0)-cne($argv-join [char]0)-or$raw.stdout_sha-cnotmatch'^[A-F0-9]{64}$'-or$raw.stderr_sha-cnotmatch'^[A-F0-9]{64}$'){throw 'actual targeted compile receipt differs'}
+ if($raw.source-cne$ExpectedSource-or$raw.tree-cne$ExpectedTree-or$raw.natural_exit-ne0-or$raw.rustflags-cne'--cfg reqwest_unstable'-or($raw.argv-join [char]0)-cne($argv-join [char]0)-or$raw.stdout_sha-cnotmatch'^[A-F0-9]{64}$'-or$raw.stderr_sha-cnotmatch'^[A-F0-9]{64}$'){throw 'actual targeted compile receipt differs'}
  foreach($pair in @(@('cargo.jsonl',$raw.stdout_sha),@('cargo.stderr',$raw.stderr_sha))){if((Pin (Join-Path ([IO.Path]::GetDirectoryName($BuildReceipt)) $pair[0])).sha-cne$pair[1]){throw 'raw cargo capture differs'}}
 }
 function NativePin{
