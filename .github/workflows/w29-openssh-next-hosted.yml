@@ -1,0 +1,153 @@
+name: W29 isolated mapped copy and reconnect scopes
+
+on:
+  push:
+    branches:
+      - 'review/w29-openssh-next-standard-866b-r1'
+
+permissions:
+  contents: read
+
+jobs:
+  owned-standard-minimal:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.event_name == 'push' && github.ref == 'refs/heads/review/w29-openssh-next-standard-866b-r1' && github.run_attempt == 1 && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha
+    runs-on: windows-2025
+    timeout-minutes: 70
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      REVIEWED_SOURCE: ${{ github.sha }}
+      PRODUCT_BASE: 866b7845060768a745186a45ffa0fc6cdf95eb26
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      RUSTFLAGS: --cfg reqwest_unstable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 6
+          persist-credentials: false
+      - name: Qualify exact source and existing host before build
+        run: |
+          $ErrorActionPreference='Stop'
+          Set-StrictMode -Version Latest
+          if($env:REVIEWED_SOURCE-cnotmatch'^[a-f0-9]{40}$'-or$env:GITHUB_SHA-cne$env:REVIEWED_SOURCE){throw 'exact reviewed source mismatch'}
+          $head=(git rev-parse HEAD).Trim()
+          if($LASTEXITCODE-ne0-or$head-cne$env:REVIEWED_SOURCE){throw 'checkout mismatch'}
+          $event=Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw|ConvertFrom-Json
+          if($env:GITHUB_EVENT_NAME-cne'push'-or$event.created-ne$true-or$event.deleted-ne$false-or$event.forced-ne$false-or$event.before-cne'0000000000000000000000000000000000000000'-or$event.after-cne$head-or$event.ref-cne$env:GITHUB_REF){throw 'HOLD: exact branch creation event required'}
+          if((git rev-parse 'HEAD~1').Trim()-cne'52d14b34ac270b1f79dafab83fdb29c0142c7aa5'-or$LASTEXITCODE-ne0){throw 'reviewed producer parent mismatch'}
+          git merge-base --is-ancestor $env:PRODUCT_BASE $head
+          if($LASTEXITCODE-ne0){throw 'product base ancestry'}
+          $paths=@(git diff --name-only $env:PRODUCT_BASE $head)
+          $want=@('tests/w29_openssh_next_hosted.rs','tests/w29_openssh_next_hosted_prebuilt.ps1','.github/workflows/w29-openssh-next-hosted.yml')
+          if($LASTEXITCODE-ne0-or$paths.Count-ne3-or@($want|Where-Object{$_-cnotin$paths}).Count-ne0){throw 'test-only closure differs'}
+          if(@(git status --porcelain --untracked-files=normal).Count-ne0-or$LASTEXITCODE-ne0){throw 'checkout not clean'}
+          if((git rev-parse 'HEAD:tests/w29_openssh_next_hosted.rs').Trim()-cne'25a2a550a649e39b3ff892a04b0837693cb55a93'-or$LASTEXITCODE-ne0){throw 'exact fixture blob differs'}
+          if($env:RUNNER_ENVIRONMENT-cne'github-hosted'-or$env:RUNNER_OS-cne'Windows'-or$env:RUNNER_ARCH-cne'X64'-or$env:SystemRoot-cne'C:\Windows'){throw 'HOLD: host not qualified'}
+          $id=[Security.Principal.WindowsIdentity]::GetCurrent()
+          if(!([Security.Principal.WindowsPrincipal]::new($id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))-or$env:USERNAME-cnotmatch'^[a-zA-Z0-9_-]+$'-or$id.Name-ine($env:COMPUTERNAME+'\'+$env:USERNAME)){throw 'HOLD: existing local admin not qualified'}
+          foreach($n in @('sshd.exe','sftp-server.exe','ssh-keygen.exe')){
+            $p=Join-Path $env:SystemRoot ('System32\OpenSSH\'+$n)
+            $f=Get-Item -LiteralPath $p -Force
+            if($f-isnot[IO.FileInfo]-or$f.FullName-cne$p-or($f.Attributes-band[IO.FileAttributes]::ReparsePoint)){throw 'HOLD: native ordinary tool unavailable'}
+            for($d=$f.Directory;$null-ne$d;$d=$d.Parent){if($d.Attributes-band[IO.FileAttributes]::ReparsePoint){throw 'HOLD: native path not ordinary'}}
+            $sig=Get-AuthenticodeSignature -LiteralPath $p
+            if($sig.Status-ne'Valid'-or$sig.SignerCertificate.Subject-notmatch'(^|,\s*)O=Microsoft Corporation(,|$)'){throw 'HOLD: existing native signature not qualified'}
+          }
+          if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)).AvailableFreeSpace-lt20GB){throw 'HOLD: build disk reserve insufficient'}
+          if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:RUNNER_TEMP)).AvailableFreeSpace-lt(1GB+64MB)){throw 'HOLD: fixture disk reserve insufficient'}
+          if($env:RUSTFLAGS-cne'--cfg reqwest_unstable'-or(Test-Path Env:CARGO_ENCODED_RUSTFLAGS)-or(Test-Path Env:RUSTC_WRAPPER)-or(Test-Path Env:RUSTC_WORKSPACE_WRAPPER)){throw 'unexpected Rust flags or wrapper'}
+          rustc -vV
+          if($LASTEXITCODE-ne0){throw 'existing Rust unavailable'}
+          cargo --version
+          if($LASTEXITCODE-ne0){throw 'existing Cargo unavailable'}
+      - name: One targeted normal Release and integration compile
+        run: |
+          $ErrorActionPreference='Stop'
+          Set-StrictMode -Version Latest
+          $src=(Get-Item -LiteralPath $env:GITHUB_WORKSPACE).FullName
+          $tree=(git rev-parse 'HEAD^{tree}').Trim()
+          if($LASTEXITCODE-ne0-or(git rev-parse HEAD).Trim()-cne$env:REVIEWED_SOURCE){throw 'source changed'}
+          $r=Join-Path $env:RUNNER_TEMP ("w29-openssh-next-build-"+$env:GITHUB_RUN_ID+"-"+$env:GITHUB_RUN_ATTEMPT)
+          if(Test-Path -LiteralPath $r){throw 'prior build receipt exists; no repeat'}
+          [IO.Directory]::CreateDirectory($r)|Out-Null
+          $env:CARGO_TARGET_DIR=Join-Path $src 'target'
+          if(Test-Path -LiteralPath $env:CARGO_TARGET_DIR){throw 'unexpected preexisting target; no cache reuse'}
+          if($env:RUSTFLAGS-cne'--cfg reqwest_unstable'-or(Test-Path Env:CARGO_ENCODED_RUSTFLAGS)-or(Test-Path Env:RUSTC_WRAPPER)-or(Test-Path Env:RUSTC_WORKSPACE_WRAPPER)){throw 'unexpected Rust flags or wrapper'}
+          $argv=@('test','--locked','--release','--target','x86_64-pc-windows-msvc','--features','cloudsync/webdav-http3','--test','w29_openssh_next_hosted','--no-run','--message-format=json')
+          function Save([string]$p,$v){$f=[IO.File]::Open($p,[IO.FileMode]::CreateNew);try{$b=[Text.UTF8Encoding]::new($false).GetBytes(($v|ConvertTo-Json -Depth 10));$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}}
+          $json=Join-Path $r 'cargo.jsonl';$stderr=Join-Path $r 'cargo.stderr'
+          $start=[DateTime]::UtcNow
+          & cargo @argv 1> $json 2> $stderr
+          $exit=$LASTEXITCODE
+          Save (Join-Path $r 'cargo-terminal.json') @{source=$env:REVIEWED_SOURCE;tree=$tree;argv=$argv;rustflags=$env:RUSTFLAGS;natural_exit=$exit;elapsed_seconds=([DateTime]::UtcNow-$start).TotalSeconds;stdout_sha=(Get-FileHash -LiteralPath $json).Hash;stderr_sha=(Get-FileHash -LiteralPath $stderr).Hash}
+          if($exit-ne0){throw 'targeted compile RED; no retry'}
+          $rows=@(Get-Content -LiteralPath $json|ForEach-Object{$_|ConvertFrom-Json}|Where-Object{$_.reason-ceq'compiler-artifact'-and$_.executable})
+          function Receipt([string]$target,[bool]$test,[string]$file){
+            $expectedPackage='path+file:///'+$src.Replace('\','/')+'#cloudsync@0.1.0'
+            $expectedSrc=Join-Path $src $(if($test){'tests\w29_openssh_next_hosted.rs'}else{'src\main.rs'})
+            $found=@($rows|Where-Object{$_.target.name-ceq$target-and$_.package_id-ceq$expectedPackage-and$_.target.src_path-ceq$expectedSrc-and$_.manifest_path-ceq(Join-Path $src 'Cargo.toml')-and$_.profile.test-eq$test-and@($_.target.kind)-ccontains$(if($test){'test'}else{'bin'})})
+            if($found.Count-ne1){throw "HOLD: exact compiler artifact missing or ambiguous: $target"}
+            $a=$found[0]
+            if($a.fresh-ne$false-or[string]$a.profile.opt_level-cne'3'-or$a.profile.debug_assertions-ne$false-or@($a.features).Count-ne1-or$a.features[0]-cne'webdav-http3'){throw 'HOLD: artifact not actual normal Release feature/profile'}
+            $p=(Get-Item -LiteralPath $a.executable -Force)
+            if($p-isnot[IO.FileInfo]-or$p.Attributes-band[IO.FileAttributes]::ReparsePoint-or!$p.FullName.StartsWith((Join-Path $src 'target\x86_64-pc-windows-msvc\release')+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'artifact path not qualified'}
+            $h=[IO.File]::Open($p.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+            try{
+              $reader=[IO.BinaryReader]::new($h,[Text.Encoding]::UTF8,$true)
+              if($reader.ReadUInt16()-ne0x5A4D){throw 'MZ absent'}
+              $h.Position=0x3c;$offset=$reader.ReadUInt32()
+              if($offset-lt64-or$offset-gt($h.Length-6)){throw 'PE offset invalid'}
+              $h.Position=$offset
+              if($reader.ReadUInt32()-ne0x4550-or$reader.ReadUInt16()-ne0x8664){throw 'x64 PE absent'}
+              $h.Position=0;$sha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($h))
+              Save $file @{source=$env:REVIEWED_SOURCE;tree=$tree;product_base=$env:PRODUCT_BASE;target=$target;profile_test=$test;opt_level='3';debug_assertions=$false;fresh=$false;natural_exit=0;features=@($a.features);target_src_path=$a.target.src_path;manifest_path=$a.manifest_path;package_id=$a.package_id;kind=@($a.target.kind);path=$p.FullName;sha256=$sha;bytes=$h.Length;architecture='x64'}
+            }finally{$h.Dispose()}
+          }
+          $cli=Join-Path $r 'cli.json';$test=Join-Path $r 'test.json';$build=Join-Path $r 'build.json'
+          Receipt 'cloudsync' $false $cli
+          Receipt 'w29_openssh_next_hosted' $true $test
+          if(@(git status --porcelain --untracked-files=normal).Count-ne0-or$LASTEXITCODE-ne0){throw 'source changed during build'}
+          Save $build @{source=$env:REVIEWED_SOURCE;tree=$tree;product_base=$env:PRODUCT_BASE;targeted_test_compile=$true;shipping_feature_profile=$true;normal_natural_exit=0;test_natural_exit=0;normal_artifact_receipt_sha=(Get-FileHash -LiteralPath $cli).Hash;test_artifact_receipt_sha=(Get-FileHash -LiteralPath $test).Hash;cargo_terminal_sha=(Get-FileHash -LiteralPath (Join-Path $r 'cargo-terminal.json')).Hash}
+      - name: Four distinct owned standard scopes once
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          Set-StrictMode -Version Latest
+          $src=(Get-Item -LiteralPath $env:GITHUB_WORKSPACE).FullName
+          $tree=(git rev-parse 'HEAD^{tree}').Trim()
+          if($LASTEXITCODE-ne0){throw 'tree unavailable'}
+          $r=Join-Path $env:RUNNER_TEMP ("w29-openssh-next-build-"+$env:GITHUB_RUN_ID+"-"+$env:GITHUB_RUN_ATTEMPT)
+          $cli=Join-Path $r 'cli.json';$test=Join-Path $r 'test.json';$build=Join-Path $r 'build.json'
+          $summary=@()
+          foreach($scope in @('Mapped','Copy','Reconnect','Rotated')){
+            $e=Join-Path $env:RUNNER_TEMP ("w29-openssh-next-evidence-"+$env:GITHUB_RUN_ID+"-"+$env:GITHUB_RUN_ATTEMPT+"-"+$scope)
+            if(Test-Path -LiteralPath $e){throw 'prior scope evidence; no retry'}
+            [IO.Directory]::CreateDirectory($e)|Out-Null
+            & pwsh -NoProfile -File (Join-Path $src 'tests\w29_openssh_next_hosted_prebuilt.ps1') -SourceWorktree $src -ExpectedSource $env:REVIEWED_SOURCE -ExpectedTree $tree -ExpectedProductBase $env:PRODUCT_BASE -CliReceipt $cli -CliReceiptSHA (Get-FileHash -LiteralPath $cli).Hash -TestReceipt $test -TestReceiptSHA (Get-FileHash -LiteralPath $test).Hash -BuildReceipt $build -BuildReceiptSHA (Get-FileHash -LiteralPath $build).Hash -RootGo OWNED_OPENSSH_NEXT_SCOPE_ONCE_AFTER_ROOT_GO -Phase Run -Scope $scope -EvidenceDirectory $e
+            $code=$LASTEXITCODE;$terminal=Join-Path $e 'terminal.json'
+            if(!(Test-Path -LiteralPath $terminal)){$summary+=@{scope=$scope;wrapperExit=$code;terminalAbsent=$true;pass=$false};break}
+            $t=Get-Content -LiteralPath $terminal -Raw|ConvertFrom-Json
+            if($t.scope-cne$scope){throw 'terminal scope mismatch'}
+            $summary+=@{scope=$scope;wrapperExit=$code;terminalSHA=(Get-FileHash -LiteralPath $terminal).Hash;pass=($code-eq0-and$t.pass-eq$true);continuationSafe=$t.continuationSafe}
+            if(!$t.continuationSafe){break}
+          }
+          $out=Join-Path $r 'scope-summary.json'
+          $f=[IO.File]::Open($out,[IO.FileMode]::CreateNew)
+          try{$bytes=[Text.UTF8Encoding]::new($false).GetBytes((@{source=$env:REVIEWED_SOURCE;tree=$tree;scopes=$summary;pass=($summary.Count-eq4-and@($summary|Where-Object{!$_.pass}).Count-eq0);noRetry=$true}|ConvertTo-Json -Depth 6));$f.Write($bytes);$f.Flush($true)}finally{$f.Dispose()}
+          if($summary.Count-ne4-or@($summary|Where-Object{!$_.pass}).Count){throw 'one or more distinct scopes RED/HOLD; no retry'}
+      - name: Upload only fixed receipt summaries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owned-standard-openssh-next-receipts
+          path: |
+            ${{ runner.temp }}/w29-openssh-next-build-${{ github.run_id }}-${{ github.run_attempt }}/cargo-terminal.json
+            ${{ runner.temp }}/w29-openssh-next-build-${{ github.run_id }}-${{ github.run_attempt }}/cli.json
+            ${{ runner.temp }}/w29-openssh-next-build-${{ github.run_id }}-${{ github.run_attempt }}/test.json
+            ${{ runner.temp }}/w29-openssh-next-build-${{ github.run_id }}-${{ github.run_attempt }}/build.json
+            ${{ runner.temp }}/w29-openssh-next-build-${{ github.run_id }}-${{ github.run_attempt }}/scope-summary.json
+            ${{ runner.temp }}/w29-openssh-next-evidence-${{ github.run_id }}-${{ github.run_attempt }}-*/*.json
+          if-no-files-found: warn
+          retention-days: 7
