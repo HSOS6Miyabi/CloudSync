@@ -538,3 +538,113 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
         return S_OK;
     }catch(...){if(attempted)return HRESULT_FROM_WIN32(ERROR_RETRY);return static_cast<int32_t>(winrt::to_hresult());}
 }
+
+
+// Native no-timestamp creation, preserving cs_create's existing semantics.
+// The separate attempted flag is authoritative for whether the ordinary
+// create was dispatched; no caller may retry a possibly attempted create.
+#include <string_view>
+namespace {
+constexpr bool valid_joint_native_leaf(std::wstring_view leaf) noexcept {
+    if(leaf.empty()||leaf.size()>255||leaf==L"."||leaf==L".."||leaf.back()==L'.'||leaf.back()==L' ')return false;
+    for(wchar_t c:leaf)if(c<32||c==L'\\'||c==L'/'||c==L':'||c==L'*'||c==L'?'||c==L'"'||c==L'<'||c==L'>'||c==L'|')return false;
+    return true;
+}
+static_assert(valid_joint_native_leaf(L"file.txt")&&!valid_joint_native_leaf(L"..")&&!valid_joint_native_leaf(L"a/b")&&!valid_joint_native_leaf(L"C:x"));
+}
+extern "C" int32_t cs_create(const wchar_t*,const wchar_t*,int64_t,const uint8_t*,uint32_t);
+extern "C" int32_t cs_create_joint_genesis(const wchar_t* root,const wchar_t* dir,const wchar_t* name,
+    int64_t size,const uint8_t* id,uint32_t len,uint64_t root_volume,uint64_t root_file,
+    uint64_t expected_parent_file,int32_t(*current)(void*),void* context,uint64_t* out_item_volume,uint64_t* out_item_file,int32_t* genesis,int32_t* attempted){
+    if(!out_item_volume||!out_item_file||!genesis||!attempted)return E_INVALIDARG;
+    *out_item_volume=0;*out_item_file=0;*genesis=0;*attempted=0;
+    if(!root||!*root||!dir||!*dir||!name||!id||!len||len>4096||size<0||!root_file||!expected_parent_file||
+       !current||!valid_joint_native_leaf(std::wstring_view(name)))return E_INVALIDARG;
+    bool dispatched=false;int32_t result=E_UNEXPECTED;
+    try{
+        if(current(context)!=1||cs_shell_joint_schema_qualified(root)!=S_OK)return E_ACCESSDENIED;
+        const std::filesystem::path rp(root),dp(dir),target=dp/name;
+        if(!rp.is_absolute()||!dp.is_absolute())return E_ACCESSDENIED;
+        const auto relative=target.lexically_relative(rp);
+        if(relative.empty()||relative.is_absolute())return E_ACCESSDENIED;
+        size_t depth=0;
+        for(auto const& part:relative){
+            if(!valid_joint_native_leaf(part.wstring())||++depth>32)return E_ACCESSDENIED;
+        }
+        if(!depth)return E_ACCESSDENIED;
+        Handle rh{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        if(rh.h==INVALID_HANDLE_VALUE||!identity(rh.h,root_volume,root_file)||!root_witness(rh.h,root_file))return E_ACCESSDENIED;
+        struct Ancestor{std::unique_ptr<Handle> handle;uint64_t file;std::wstring leaf;};
+        std::vector<Ancestor> ancestors;
+        const auto root_final=final_name(rh.h);auto parent_final=root_final;
+        std::filesystem::path cursor=rp;size_t i=0;uint64_t parent_file=root_file;
+        for(auto const& part:relative){
+            if(++i==depth)break;
+            cursor/=part;
+            auto held=std::unique_ptr<Handle>(new Handle{INVALID_HANDLE_VALUE});
+            held->h=CreateFileW(cursor.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+            BY_HANDLE_FILE_INFORMATION f{};
+            if(held->h==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(held->h,&f)||
+               !(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||
+               f.dwVolumeSerialNumber!=root_volume||!root_witness(held->h,root_file))return E_ACCESSDENIED;
+            const auto actual=std::filesystem::path(final_name(held->h));
+            if(!same_path(actual.parent_path().wstring(),parent_final)||!same_path(actual.filename().wstring(),part.wstring()))return E_ACCESSDENIED;
+            parent_file=(uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow;
+            ancestors.push_back(Ancestor{std::move(held),parent_file,part.wstring()});parent_final=actual.wstring();
+        }
+        if(parent_file!=expected_parent_file)return E_ACCESSDENIED;
+        auto verify_parents=[&]{
+            if(current(context)!=1||!identity(rh.h,root_volume,root_file)||!root_witness(rh.h,root_file)||
+               !same_path(final_name(rh.h),root_final))return false;
+            auto last=root_final;
+            for(auto const& ancestor:ancestors){
+                FILE_ATTRIBUTE_TAG_INFO tag{};
+                if(!GetFileInformationByHandleEx(ancestor.handle->h,FileAttributeTagInfo,&tag,sizeof tag)||
+                   !(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||
+                   !identity(ancestor.handle->h,root_volume,ancestor.file)||!root_witness(ancestor.handle->h,root_file))return false;
+                const auto actual=std::filesystem::path(final_name(ancestor.handle->h));
+                if(!same_path(actual.parent_path().wstring(),last)||!same_path(actual.filename().wstring(),ancestor.leaf))return false;
+                last=actual.wstring();
+            }
+            // Re-open the exact caller parent, without following a reparse leaf,
+            // and compare its current physical object with the retained chain.
+            Handle current_parent{CreateFileW(dir,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+            return current_parent.h!=INVALID_HANDLE_VALUE&&identity(current_parent.h,root_volume,expected_parent_file)&&
+                root_witness(current_parent.h,root_file)&&same_path(final_name(current_parent.h),last)&&same_path(last,parent_final);
+        };
+        if(!verify_parents())return E_ACCESSDENIED;
+        Handle absent{CreateFileW(target.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        if(absent.h!=INVALID_HANDLE_VALUE)return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+        const DWORD missing=GetLastError();
+        if(missing!=ERROR_FILE_NOT_FOUND)return HRESULT_FROM_WIN32(missing);
+        if(!verify_parents())return E_ACCESSDENIED;
+        // This is the existing one-placeholder create with MARK_IN_SYNC only;
+        // no SUPERSEDE flag, no fallback to conversion, no automatic retry.
+        dispatched=true;*attempted=1;result=cs_create(dir,name,size,id,len);
+        if(result!=S_OK)return result;
+        Handle ih{CreateFileW(target.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        BY_HANDLE_FILE_INFORMATION f{};
+        if(ih.h==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(ih.h,&f)||
+           (f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||f.nNumberOfLinks!=1||f.dwVolumeSerialNumber!=root_volume)return result;
+        const auto file=(uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow;
+        const auto actual=std::filesystem::path(final_name(ih.h));
+        const bool same_item=file!=0&&same_path(actual.parent_path().wstring(),parent_final)&&same_path(actual.filename().wstring(),name)&&
+            identity(ih.h,root_volume,file)&&root_witness(ih.h,root_file)&&item_witness(ih.h,root_file,file,id,len,false);
+        const bool parents=verify_parents();
+        const bool qualified=parents&&same_item&&cs_shell_joint_schema_qualified(root)==S_OK&&verify_parents()&&
+            item_witness(ih.h,root_file,file,id,len,false)&&current(context)==1;
+        if(result==S_OK&&parents&&same_item&&qualified){
+            *out_item_volume=root_volume;*out_item_file=file;*genesis=1;
+        }
+        return result;
+    }catch(...){
+        // A completed create remains completed; no evidence of new ownership.
+        // An exception with unknown dispatch result must not be retried here.
+        return dispatched?(result==S_OK?S_OK:E_UNEXPECTED):static_cast<int32_t>(winrt::to_hresult());
+    }
+}
