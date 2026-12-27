@@ -4765,6 +4765,15 @@ fn owned_loopback_batch_offline_restart_and_changed_version_delete_preservation(
     let mut sync = open_fixed_owned_deletion_fixture(&h);
     sync_ok(&h, &mut sync);
 
+    // Every object and metadata field in the owned mock, not just path/bytes.
+    let remote_nodes = || -> BTreeMap<i64, (Value, Vec<u8>)> {
+        state_lock(&h.server.state).nodes.iter().map(|(&id, node)|
+            (id, (node.listing_json(), node.content.clone()))).collect()
+    };
+    let initial_roots = remote_nodes();
+    assert_eq!(initial_roots.len(), 2);
+    assert!(initial_roots.contains_key(&ROOT_ID) && initial_roots.contains_key(&OTHER_ROOT_ID));
+
     // 1. Batch multi-file + nested folder + 512 KiB payload upload & byte-exact verification.
     let mut expected: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for idx in 0..20usize {
@@ -4780,6 +4789,7 @@ fn owned_loopback_batch_offline_restart_and_changed_version_delete_preservation(
 
     sync_ok(&h, &mut sync);
     assert_eq!(local_files(&h.root), expected);
+    assert_eq!(h.server.remote_tree(ROOT_ID, "Root"), expected, "all 21 uploaded files must match remote bytes");
     let batch_folder = h.server.child(ROOT_ID, "batch").expect("remote batch dir");
     let medium_node = h.server.child(batch_folder.id, "medium-512k.bin").expect("remote medium file");
     assert_eq!(medium_node.content, medium_bytes);
@@ -4790,8 +4800,26 @@ fn owned_loopback_batch_offline_restart_and_changed_version_delete_preservation(
     let node_01 = h.server.child(odd_folder.id, "small-01.bin").unwrap();
     let node_02 = h.server.child(even_folder.id, "small-02.bin").unwrap();
     let node_03 = h.server.child(odd_folder.id, "small-03.bin").unwrap();
+    let directory_ids = [ROOT_ID, OTHER_ROOT_ID, batch_folder.id, even_folder.id, odd_folder.id];
+    assert_eq!(directory_ids.into_iter().collect::<BTreeSet<_>>().len(), directory_ids.len());
+    let mut expected_ids = BTreeMap::new();
+    for idx in 0..20usize {
+        let (folder, parent) = if idx % 2 == 0 { ("even", even_folder.id) } else { ("odd", odd_folder.id) };
+        let name = format!("small-{idx:02}.bin");
+        let node = h.server.child(parent, &name).expect("uploaded remote child");
+        let path = format!("Root/batch/{folder}/{name}");
+        assert!(!node.is_folder);
+        assert_eq!(&node.content, &expected[&path]);
+        assert!(expected_ids.insert(path, node.id).is_none());
+    }
+    expected_ids.insert("Root/batch/medium-512k.bin".to_owned(), medium_node.id);
+    let original_ids: BTreeSet<_> = expected_ids.values().copied().collect();
+    assert_eq!(original_ids.len(), 21);
+    assert!(directory_ids.iter().all(|id| !original_ids.contains(id)));
+    assert_eq!(remote_nodes().len(), directory_ids.len() + original_ids.len());
 
-    // 2. Simulate program exit (`drop(sync)`), then offline bilateral modifications:
+    // 2. Drop/reopen WpsSync in this same test process and apply offline
+    // bilateral modifications. This is not an actual process restart.
     drop(sync);
     let deletes_before = h.server.delete_requests().len();
 
@@ -4807,6 +4835,9 @@ fn owned_loopback_batch_offline_restart_and_changed_version_delete_preservation(
         h.root.join("Root/batch/odd/small-01-renamed.bin"),
     ).unwrap();
     expected.insert("Root/batch/odd/small-01-renamed.bin".into(), moved_01);
+    let renamed_id = expected_ids.remove("Root/batch/odd/small-01.bin").unwrap();
+    assert_eq!(renamed_id, node_01.id);
+    expected_ids.insert("Root/batch/odd/small-01-renamed.bin".into(), renamed_id);
 
     // (c) Local offline deletion of small-02.bin WHILE remote small-02.bin advanced to fver+1:
     //     Remote version change MUST prevent remote deletion, restore newer remote bytes,
@@ -4821,6 +4852,7 @@ fn owned_loopback_batch_offline_restart_and_changed_version_delete_preservation(
     // (d) Remote offline deletion of small-03.bin WHILE local small-03.bin was modified:
     //     Local unuploaded modification MUST prevent local deletion and upload modified bytes!
     h.server.fixture_delete(node_03.id);
+    assert_eq!(expected_ids.remove("Root/batch/odd/small-03.bin"), Some(node_03.id));
     let local_newer_03 = b"local offline edit must survive remote deletion and re-upload\n".to_vec();
     h.write_local("Root/batch/odd/small-03.bin", &local_newer_03);
     expected.insert("Root/batch/odd/small-03.bin".into(), local_newer_03.clone());
@@ -4830,10 +4862,11 @@ fn owned_loopback_batch_offline_restart_and_changed_version_delete_preservation(
     h.write_local("Root/batch/offline-local-new.bin", &local_new);
     expected.insert("Root/batch/offline-local-new.bin".into(), local_new);
     let remote_new = b"created offline remotely\n".to_vec();
-    h.server.fixture_add_file(batch_folder.id, "offline-remote-new.bin", &remote_new);
+    let remote_new_id = h.server.fixture_add_file(batch_folder.id, "offline-remote-new.bin", &remote_new);
+    expected_ids.insert("Root/batch/offline-remote-new.bin".into(), remote_new_id);
     expected.insert("Root/batch/offline-remote-new.bin".into(), remote_new);
 
-    // 3. Restart WpsSync and reconcile in one pass + verify second pass idempotence.
+    // 3. Reopen WpsSync in the same process and reconcile; verify second pass.
     let mut restarted = open_fixed_owned_deletion_fixture(&h);
     sync_ok(&h, &mut restarted);
     let mut actual = local_files(&h.root);
@@ -4859,8 +4892,70 @@ fn owned_loopback_batch_offline_restart_and_changed_version_delete_preservation(
     assert_eq!(renamed_remote_01.id, node_01.id, "offline rename must preserve remote file ID");
     assert_eq!(h.server.child(odd_folder.id, "small-03.bin").unwrap().content, local_newer_03);
 
-    let commits_after_recovery = h.server.commits().len();
+    assert!(h.server.child(odd_folder.id, "small-01.bin").is_none());
+    assert!(h.server.node(node_03.id).is_none(), "deleted old object must not be revived");
+    assert!(h.server.child(ROOT_ID, ".cloudsync-retained").is_none(), "retained history must never echo to provider");
+    assert_eq!(h.server.remote_tree(ROOT_ID, "Root"), expected, "entire remote tree after reconcile");
+    assert_eq!(h.server.child(ROOT_ID, "batch").unwrap().id, batch_folder.id);
+    assert_eq!(h.server.child(batch_folder.id, "even").unwrap().id, even_folder.id);
+    assert_eq!(h.server.child(batch_folder.id, "odd").unwrap().id, odd_folder.id);
+    for (path, &id) in &expected_ids {
+        let (parent_path, name) = path.rsplit_once('/').unwrap();
+        let parent = match parent_path {
+            "Root/batch" => batch_folder.id,
+            "Root/batch/even" => even_folder.id,
+            "Root/batch/odd" => odd_folder.id,
+            _ => panic!("unexpected synthetic path"),
+        };
+        let node = h.server.child(parent, name).expect("expected remote identity");
+        assert_eq!(node.id, id, "identity changed for {path}");
+        assert_eq!(&node.content, &expected[path]);
+        assert!(!node.is_folder);
+        if id == node_02.id { assert_eq!(node.fver, new_fver_02); }
+    }
+    let replacement_03_id = h.server.child(odd_folder.id, "small-03.bin").unwrap().id;
+    let local_new_id = h.server.child(batch_folder.id, "offline-local-new.bin").unwrap().id;
+    assert_ne!(replacement_03_id, local_new_id);
+    assert!(!original_ids.contains(&replacement_03_id) && !original_ids.contains(&local_new_id));
+    assert_ne!(replacement_03_id, remote_new_id);
+    assert_ne!(local_new_id, remote_new_id);
+    expected_ids.insert("Root/batch/odd/small-03.bin".into(), replacement_03_id);
+    expected_ids.insert("Root/batch/offline-local-new.bin".into(), local_new_id);
+    assert_eq!(expected_ids.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>());
+    let exact_ids: BTreeSet<_> = expected_ids.values().copied().chain(directory_ids).collect();
+    assert_eq!(exact_ids.len(), expected.len() + directory_ids.len());
+    let remote_after_recovery = remote_nodes();
+    assert_eq!(remote_after_recovery.keys().copied().collect::<BTreeSet<_>>(), exact_ids);
+    assert_eq!(remote_after_recovery[&OTHER_ROOT_ID], initial_roots[&OTHER_ROOT_ID]);
+
+    // Read only the owned synthetic repository's logical SQLite state (not
+    // raw database/WAL bytes). No trigger, write, or external path.
+    let logical_index = || -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+        let db = rusqlite::Connection::open_with_flags(h.state.join("wps-sync.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        ["SELECT path,data FROM wps_base ORDER BY path",
+         "SELECT key,value FROM wps_meta ORDER BY key",
+         "SELECT id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size,confirmed_id,confirmed_ver FROM wps_upload_revision ORDER BY id"]
+            .iter().map(|sql| {
+                let mut query = db.prepare(sql).unwrap();
+                let columns = query.column_count();
+                let rows = query.query_map([], |row| (0..columns).map(|i| row.get(i)).collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()).unwrap();
+                rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+            }).collect()
+    };
+    let local_after_recovery = local_files(&h.root);
+    let index_after_recovery = logical_index();
+    let mutation_log = h.server.mutations();
+    let request_logs = (h.server.commits().len(), h.server.folder_requests(), h.server.delete_requests(),
+        h.server.move_requests(), h.server.rename_requests(), h.server.create_updates(), h.server.commit_bodies());
     sync_ok(&h, &mut restarted);
-    assert_eq!(h.server.commits().len(), commits_after_recovery, "steady-state pass after restart must be idempotent");
+    assert_eq!(local_files(&h.root), local_after_recovery);
+    assert_eq!(h.server.remote_tree(ROOT_ID, "Root"), expected);
+    assert_eq!(remote_nodes(), remote_after_recovery);
+    assert_eq!(logical_index(), index_after_recovery);
+    assert_eq!(h.server.mutations(), mutation_log);
+    assert_eq!((h.server.commits().len(), h.server.folder_requests(), h.server.delete_requests(),
+        h.server.move_requests(), h.server.rename_requests(), h.server.create_updates(), h.server.commit_bodies()), request_logs,
+        "steady-state object-reopen pass must not issue a mutation request");
     assert!(h.server.protocol_errors().is_empty());
 }
