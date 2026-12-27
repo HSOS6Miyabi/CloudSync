@@ -361,15 +361,15 @@ bool review_interrupted_removal(std::wstring const& id){
     if(removed!=ERROR_SUCCESS&&removed!=ERROR_FILE_NOT_FOUND)return false;
     return guarded_pending_value(id)&&RegDeleteValueW(key,L"WorkspaceRetirementPendingV1")==ERROR_SUCCESS&&RegFlushKey(key)==ERROR_SUCCESS;
 }
-struct RetirementCommandResult{std::string output;bool terminal=false;};
+struct RetirementCommandResult{std::string output;bool terminal=false;char const* stage="not_started";char const* bad_reason="none";char const* exit_class="not_observed";};
 // Local-only metadata process, no provider environment or credentials. A
 // read-only deadline is UNKNOWN; mutation retains the child to natural exit.
 RetirementCommandResult retirement_command(std::wstring const& arguments,bool mutation,std::wstring const& recoveryCredential={},HANDLE lifetimeGuard=nullptr) noexcept {
     struct Guard{HANDLE value=nullptr;~Guard(){if(value)CloseHandle(value);}};
     RetirementCommandResult result;
     try{
-        auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe)){result.terminal=true;return result;}
-        wchar_t windows[32768]{},local[32768]{};auto n=GetSystemWindowsDirectoryW(windows,32768);auto ln=GetEnvironmentVariableW(L"LOCALAPPDATA",local,32768);
+        result.stage="exe_check";auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe)){result.terminal=true;return result;}
+        result.stage="environment";wchar_t windows[32768]{},local[32768]{};auto n=GetSystemWindowsDirectoryW(windows,32768);auto ln=GetEnvironmentVariableW(L"LOCALAPPDATA",local,32768);
         if(!n||n>=32768||!ln||ln>=32768||!fs::path(local).is_absolute()){result.terminal=true;return result;}
         std::wstring system(windows,n);std::vector<wchar_t> env;
         struct WipeEnv{std::vector<wchar_t>& v;~WipeEnv(){if(!v.empty())SecureZeroMemory(v.data(),v.size()*sizeof(wchar_t));}} wipeEnv{env};
@@ -387,36 +387,36 @@ RetirementCommandResult retirement_command(std::wstring const& arguments,bool mu
             env.insert(env.end(),name.begin(),name.end());env.push_back(L'=');env.insert(env.end(),value.begin(),value.end());env.push_back(0);
         }
         for(auto const& item:std::vector<std::wstring>{L"LOCALAPPDATA="+std::wstring(local,ln),L"Path="+system+L"\\System32",L"SystemRoot="+system,L"WINDIR="+system}){env.insert(env.end(),item.begin(),item.end());env.push_back(0);}env.push_back(0);
-        SECURITY_ATTRIBUTES security{sizeof(security),nullptr,TRUE};Guard reader,writer,process,thread;
+        result.stage="pipe_setup";SECURITY_ATTRIBUTES security{sizeof(security),nullptr,TRUE};Guard reader,writer,process,thread;
         if(!CreatePipe(&reader.value,&writer.value,&security,0)||!SetHandleInformation(reader.value,HANDLE_FLAG_INHERIT,0)){result.terminal=true;return result;}
         STARTUPINFOEXW startup{};startup.StartupInfo.cb=sizeof(startup);startup.StartupInfo.dwFlags=STARTF_USESTDHANDLES;startup.StartupInfo.hStdOutput=writer.value;startup.StartupInfo.hStdError=writer.value;
-        SIZE_T need=0;InitializeProcThreadAttributeList(nullptr,1,0,&need);if(!need){result.terminal=true;return result;}
+        result.stage="attribute_list_size";SIZE_T need=0;InitializeProcThreadAttributeList(nullptr,1,0,&need);if(!need){result.terminal=true;return result;}
         std::vector<unsigned char> buffer(need);startup.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
-        if(!InitializeProcThreadAttributeList(startup.lpAttributeList,1,0,&need)){result.terminal=true;return result;}
+        result.stage="attribute_list_init";if(!InitializeProcThreadAttributeList(startup.lpAttributeList,1,0,&need)){result.terminal=true;return result;}
         struct Attributes{LPPROC_THREAD_ATTRIBUTE_LIST value;~Attributes(){DeleteProcThreadAttributeList(value);}} attributes{startup.lpAttributeList};
         // The event fences readback even before the child executes its first instruction.
-        Guard childGuard;
+        result.stage="guard_duplicate";Guard childGuard;
         if(mutation&&(!lifetimeGuard||!DuplicateHandle(GetCurrentProcess(),lifetimeGuard,GetCurrentProcess(),&childGuard.value,0,TRUE,DUPLICATE_SAME_ACCESS))){result.terminal=true;return result;}
-        HANDLE inherited[]={writer.value,childGuard.value};
+        result.stage="handle_list";HANDLE inherited[]={writer.value,childGuard.value};
         if(!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,mutation?sizeof(inherited):sizeof(HANDLE),nullptr,nullptr)){result.terminal=true;return result;}
-        PROCESS_INFORMATION info{};auto command=quote(exe.wstring())+L" "+arguments;result.output.reserve(4096);
+        result.stage="create_process";PROCESS_INFORMATION info{};auto command=quote(exe.wstring())+L" "+arguments;result.output.reserve(4096);
         if(!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,env.data(),exe.parent_path().c_str(),&startup.StartupInfo,&info)){result.terminal=true;return result;}
-        SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));process.value=info.hProcess;thread.value=info.hThread;CloseHandle(writer.value);writer.value=nullptr;auto deadline=GetTickCount64()+(!recoveryCredential.empty()?300000:(mutation?20000:3500));bool bad=false,pipeFailed=false;
+        result.stage="child_started";SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));process.value=info.hProcess;thread.value=info.hThread;CloseHandle(writer.value);writer.value=nullptr;auto deadline=GetTickCount64()+(!recoveryCredential.empty()?300000:(mutation?20000:3500));bool bad=false,pipeFailed=false;
         for(;;){
-            if(GetTickCount64()>=deadline){bad=true;if(!mutation)return {};}
+            if(GetTickCount64()>=deadline){if(!bad)result.bad_reason="deadline";bad=true;if(!mutation)return {};}
             DWORD available=0;if(!pipeFailed&&PeekNamedPipe(reader.value,nullptr,0,nullptr,&available,nullptr)&&available){
-                char bytes[512];DWORD count=0;if(!ReadFile(reader.value,bytes,std::min<DWORD>(available,sizeof bytes),&count,nullptr)){bad=true;pipeFailed=true;CloseHandle(reader.value);reader.value=nullptr;}
-                else if(result.output.size()+count>4096){bad=true;if(!mutation)return {};}
+                char bytes[512];DWORD count=0;if(!ReadFile(reader.value,bytes,std::min<DWORD>(available,sizeof bytes),&count,nullptr)){if(!bad)result.bad_reason="read_failed";bad=true;pipeFailed=true;CloseHandle(reader.value);reader.value=nullptr;}
+                else if(result.output.size()+count>4096){if(!bad)result.bad_reason="oversize";bad=true;if(!mutation)return {};}
                 else if(!bad)result.output.append(bytes,count);
                 if(!pipeFailed)continue;
             }
             auto wait=WaitForSingleObject(process.value,20);if(wait==WAIT_OBJECT_0){
                 if(!pipeFailed&&PeekNamedPipe(reader.value,nullptr,0,nullptr,&available,nullptr)&&available)continue;
-                result.terminal=true;DWORD code=1;if(bad||!GetExitCodeProcess(process.value,&code)||code)result.output.clear();return result;
+                result.stage="child_terminal";result.terminal=true;DWORD code=1;if(bad){result.exit_class="not_queried_bad";result.output.clear();}else if(!GetExitCodeProcess(process.value,&code)){result.exit_class="exit_query_failed";result.output.clear();}else if(code){result.exit_class="nonzero";result.output.clear();}else{result.exit_class=result.output.empty()?"zero_empty":"zero_nonempty";}return result;
             }
-            if(wait==WAIT_FAILED){result.output.clear();return result;}
+            if(wait==WAIT_FAILED){result.stage="wait_failed";result.output.clear();return result;}
         }
-    }catch(...){result.output.clear();return result;}
+    }catch(...){result.exit_class="exception";result.output.clear();return result;}
 }
 bool query_workspace_capability(wchar_t const* name) noexcept{
     try{auto response=retirement_command(L"transport-capabilities",false);if(!response.terminal||response.output.empty())return false;
@@ -3348,6 +3348,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         co_await winrt::resume_background();
         auto ipcQuiesce=desktop_ipc::quiesce_for_retirement();auto preRetireStatus=WorkspaceRetireStatus::unknown;
         bool ordinaryCommandReturned=false,responseNonempty=false,responseParsed=false,responseQualified=false,postReadbackObserved=false,caught=false;
+        char const* commandStage="not_called";char const* commandBad="none";char const* commandExit="not_observed";
         WorkspaceRetireStatus postReadbackStatus=WorkspaceRetireStatus::unknown;
         try{
             preRetireStatus=query_workspace_retirement(id);
@@ -3373,7 +3374,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     }
                 }else if(!recover){
                     auto response=retirement_command(L"workspace-retire"+arguments,true,{},retirementGuard.handle);terminal=response.terminal;
-                    ordinaryCommandReturned=true;responseNonempty=!response.output.empty();
+                    ordinaryCommandReturned=true;responseNonempty=!response.output.empty();commandStage=response.stage;commandBad=response.bad_reason;commandExit=response.exit_class;
                     auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));responseParsed=true;
                     responseQualified=response.terminal&&result.Size()==5&&result.GetNamedNumber(L"schema")==1&&std::wstring(result.GetNamedString(L"profile"))==id&&result.GetNamedString(L"status")==L"retired"&&result.GetNamedBoolean(L"local_files_preserved")&&!result.GetNamedBoolean(L"remote_mutations");
                     if(responseQualified){postReadbackStatus=query_workspace_retirement(id);postReadbackObserved=true;confirmed=postReadbackStatus==WorkspaceRetireStatus::retired;}}
@@ -3385,7 +3386,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto ipc=ipcQuiesce==desktop_ipc::retirement_quiesce_result::ready?"ready":ipcQuiesce==desktop_ipc::retirement_quiesce_result::busy?"busy":"uncertain";
             trace(std::string("smoke: retirement outcome ipc=")+ipc+" pre_status="+retireStatusLabel(preRetireStatus)+
                 " command_returned="+bit(ordinaryCommandReturned)+" terminal="+bit(terminal)+" output_nonempty="+bit(responseNonempty)+
-                " parsed="+bit(responseParsed)+" qualified="+bit(responseQualified)+" post_status="+
+                " parsed="+bit(responseParsed)+" qualified="+bit(responseQualified)+" command_stage="+commandStage+" command_bad="+commandBad+" command_exit="+commandExit+" post_status="+
                 (postReadbackObserved?retireStatusLabel(postReadbackStatus):"not_observed")+" confirmed="+bit(confirmed)+" caught="+bit(caught));
         }catch(...){}
         if(ipcQuiesce==desktop_ipc::retirement_quiesce_result::busy&&preRetireStatus==WorkspaceRetireStatus::active&&guarded_pending_value(id)){
