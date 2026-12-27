@@ -222,7 +222,7 @@ try{
     Assert-RegAcl $marker
     if($marker.SubKeyCount-ne0){throw 'Unexpected marker child'}
     $valueNames=@($marker.GetValueNames())
-    foreach($key in $valueNames){if($key -notin @('InstallDirectory','ShellGeneration','PendingGeneration','RemovalGeneration')){throw 'Unknown machine marker value'};if($marker.GetValueKind($key)-ne[Microsoft.Win32.RegistryValueKind]::String){throw 'Machine marker value type mismatch'}}
+    foreach($key in $valueNames){if($key -cnotin @('InstallDirectory','ShellGeneration','PendingGeneration','RemovalGeneration')){throw 'Unknown machine marker value'};if($marker.GetValueKind($key)-ne[Microsoft.Win32.RegistryValueKind]::String){throw 'Machine marker value type mismatch'}}
     $hasActive=$valueNames -ccontains 'InstallDirectory';$hasCurrent=$valueNames -ccontains 'ShellGeneration';$hasPending=$valueNames -ccontains 'PendingGeneration';$hasRemoval=$valueNames -ccontains 'RemovalGeneration'
     $active=if($hasActive){$marker.GetValue('InstallDirectory',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}else{$null}
     $current=if($hasCurrent){$marker.GetValue('ShellGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}else{$null}
@@ -230,7 +230,10 @@ try{
     $removal=if($hasRemoval){$marker.GetValue('RemovalGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}else{$null}
     if(-not $hasCurrent -or $current -cnotmatch '^[0-9a-f]{64}$' -or ($hasPending -and $pending -cnotmatch '^[0-9a-f]{64}$') -or ($hasRemoval -and $removal -cnotmatch '^[0-9a-f]{64}$')){throw 'Machine generation marker invalid'}
     if($hasActive -and $active -cne $install){throw 'Machine marker path mismatch'}
-    if($hasPending -and $hasRemoval){throw 'Conflicting machine upgrade and removal markers'}
+    # A finalizer handoff can stop on either side of deleting RemovalGeneration.
+    # Only setup for the recorded target may resume, before any files are copied.
+    $resumeFinalizer=$Mode -in @('Probe','BeginUpgrade') -and $hasPending -and -not $hasActive -and $pending -ceq $Generation -and ($hasRemoval -or -not (Test-Path -LiteralPath $install))
+    if($hasPending -and $hasRemoval -and -not $resumeFinalizer){throw 'Conflicting machine upgrade and removal markers'}
     if($Mode -eq 'FinishRemove'){
       if($hasActive -or $hasPending -or -not $hasRemoval -or $removal -cne $Generation -or $current -cne $Generation){throw 'Machine removal state mismatch'}
       if($existing.ValueCount-ne0 -or $existing.SubKeyCount-ne1 -or $existing.GetSubKeyNames()[0] -cne 'MachineInstallV1'){throw 'Unexpected machine registry parent content'}
@@ -245,20 +248,25 @@ try{
       $reg.DeleteSubKey('Software\CloudSync',$true)
       Write-Output 'MACHINE_REGISTRATION_REMOVED';return
     }
-    if($Mode -in @('Probe','BeginUpgrade','RetireFinalizerResidue') -and $hasRemoval){
-      if($hasActive -or $hasPending -or $removal -cne $current){throw 'Machine removal already in progress; refusing ordinary setup'}
+    if($Mode -in @('Probe','BeginUpgrade','RetireFinalizerResidue') -and ($hasRemoval -or $resumeFinalizer)){
+      if($hasActive -or ($hasRemoval -and $removal -cne $current)){throw 'Machine removal already in progress; refusing ordinary setup'}
       if($existing.ValueCount-ne0 -or $existing.SubKeyCount-ne1 -or $existing.GetSubKeyNames()[0] -cne 'MachineInstallV1'){throw 'Unexpected machine registry parent content'}
       Assert-NoCompletedUninstallResidue $reg
       if($Mode -eq 'Probe'){
-        $null=Get-FinalizerRegistrationTreeState $true 'ANY'
+        $treeState=Get-FinalizerRegistrationTreeState $true 'ANY'
+        if($resumeFinalizer -and $treeState -cne 'LOCK_ONLY'){throw 'Interrupted finalizer upgrade requires admission lock'}
         Write-Output 'MACHINE_FINALIZER_RESIDUE';return
       }
       if($Mode -eq 'BeginUpgrade'){
         $treeState=Get-FinalizerRegistrationTreeState $true 'HELD'
         if($treeState -cne 'LOCK_ONLY'){throw 'Finalizer residue upgrade requires held admission lock'}
         $marker.SetValue('PendingGeneration',$Generation,[Microsoft.Win32.RegistryValueKind]::String)
+        $marker.Flush()
+        if($marker.GetValue('PendingGeneration') -cne $Generation){throw 'Finalizer target readback failed'}
         $marker.DeleteValue('RemovalGeneration',$false)
-        $marker.Flush();Write-Output 'MACHINE_MAINTENANCE_HOLD';return
+        $marker.Flush()
+        if($marker.GetValueNames() -contains 'RemovalGeneration' -or $marker.GetValue('PendingGeneration') -cne $Generation){throw 'Finalizer transition readback failed'}
+        Write-Output 'MACHINE_MAINTENANCE_HOLD';return
       }
       $treeState=Get-FinalizerRegistrationTreeState $false 'NONE'
       if($treeState -ceq 'EMPTY_BASE'){[IO.Directory]::Delete($base,$false)}
@@ -285,7 +293,10 @@ try{
     $null=Assert-Ordinary $base $true;Assert-FileAcl $base 0x1200ad
     $i=Assert-Ordinary $lock $false;if($i.Length-ne0){throw 'Admission lock not empty'};Assert-FileAcl $lock 0x12019f
     $old=Join-Path (Join-Path $install 'shell-generations') $current
-    if(-not ($Mode -eq 'Complete' -and $hasPending -and -not $hasActive -and $pending -ceq $Generation -and -not (Test-Path -LiteralPath $old))){
+    $pendingMissingPrior=$Mode -in @('Probe','BeginUpgrade','Complete') -and $hasPending -and -not $hasActive -and $pending -ceq $Generation -and -not (Test-Path -LiteralPath $old)
+    if($pendingMissingPrior){
+      if(Test-Path -LiteralPath $install){$null=Assert-Ordinary $install $true}
+    }else{
       $null=Assert-Ordinary $old $true
       $manifest=Get-Item -LiteralPath (Join-Path $old 'shell-generation.manifest') -Force
       if($manifest.PSIsContainer -or ($manifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-MachineRegistrationFileSha256 $manifest.FullName)-ne$current){throw 'Owned machine generation manifest missing or changed'}

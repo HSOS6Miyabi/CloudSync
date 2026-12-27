@@ -164,6 +164,41 @@ fn committed_stage_presence(w:&Workspace,p:&Path)->std::io::Result<bool>{
     Ok(state)
 }
 
+// Unknown or oversized historical descriptions are retained. Bound matches
+// the normal upload request body limit, not a new API restriction.
+const UPLOAD_DESCRIPTION_LIMIT:u64=64*1024*1024;
+fn expired_upload_description(raw:&[u8],id:&str)->Result<()>{
+    ensure!((raw.len() as u64)<=UPLOAD_DESCRIPTION_LIMIT,"upload description exceeds bound");
+    let u:Upload=serde_json::from_slice(raw)?;
+    ensure!(valid_hash(id)&&u.mutation.id==id&&valid_path(&u.mutation.path)&&u.mutation.entry.valid()
+        &&u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"upload description identity differs");
+    Ok(())
+}
+fn qualify_expired_upload_description(w:&Workspace,path:&Path,id:&str,seconds:u64)->Result<()>{
+    use std::io::Read;
+    let expected=format!("upload-{id}.json");
+    ensure!(path.parent()==Some(w.work.as_path())&&path.file_name().and_then(|n|n.to_str())==Some(expected.as_str()),"upload description path differs");
+    ensure!(committed_stage_presence(w,path)?,"upload description unavailable");
+    let mut options=OpenOptions::new();options.read(true);
+    #[cfg(windows)]{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT};
+        options.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NOFOLLOW);}
+    let mut file=options.open(path)?;
+    let before=file.metadata()?;
+    ensure!(before.is_file()&&!before.file_type().is_symlink()&&before.len()<=UPLOAD_DESCRIPTION_LIMIT,"upload description is not bounded and ordinary");
+    #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(before.file_attributes()&0x400==0,"upload description reparse");}
+    let modified=before.modified()?;
+    ensure!(std::time::SystemTime::now().duration_since(modified).is_ok_and(|d|d.as_secs()>=seconds),"upload description not expired");
+    let mut raw=Vec::new();(&mut file).take(UPLOAD_DESCRIPTION_LIMIT+1).read_to_end(&mut raw)?;
+    let after=file.metadata()?;
+    ensure!(after.len()==before.len()&&after.modified()?==modified&&raw.len() as u64==before.len(),"upload description changed while read");
+    expired_upload_description(&raw,id)?;
+    w.verify()?;
+    Ok(())
+}
 fn expired_upload_cleanup(
     present:std::io::Result<bool>,
     expired:impl FnOnce()->bool,
@@ -176,6 +211,23 @@ fn expired_upload_cleanup(
         Err(_)=>false,
     };
     cleared&&remove_info().is_ok()
+}
+#[cfg(test)]
+#[test]
+fn expired_upload_description_rejects_unqualified_metadata(){
+    let manifest=manifest(&b"synthetic upload bytes"[..]).unwrap();
+    let id=digest(b"synthetic upload id");
+    let u=Upload{mutation:Mutation{id:id.clone(),path:"test.bin".into(),epoch:"synthetic old history".into(),basis:0,entry:manifest.entry()},manifest};
+    let good=serde_json::to_vec(&u).unwrap();
+    assert!(expired_upload_description(&good,&id).is_ok());
+    assert!(expired_upload_description(b"malformed",&id).is_err());
+    assert!(expired_upload_description(&good,&digest(b"different id")).is_err());
+    let mut different=u.clone();different.mutation.entry.hash=digest(b"other file");
+    assert!(expired_upload_description(&serde_json::to_vec(&different).unwrap(),&id).is_err());
+    let mut different=u.clone();different.manifest.chunks[0].offset=1;
+    assert!(expired_upload_description(&serde_json::to_vec(&different).unwrap(),&id).is_err());
+    let mut different=u;different.mutation.path="../outside".into();
+    assert!(expired_upload_description(&serde_json::to_vec(&different).unwrap(),&id).is_err());
 }
 #[cfg(test)]
 #[test]
@@ -692,8 +744,8 @@ impl Server{
         let info=self.upload_info(id)?;let data=self.upload_path(id)?;
         // Name absence must be qualified without following links. An existing
         // unsupported stage object is not an absent upload, regardless of age.
-        if matches!(committed_stage_presence(&self.w,&info),Ok(true))
-            &&crate::storage::old_enough(&info,seconds)&&expired_upload_cleanup(
+        if qualify_expired_upload_description(&self.w,&info,id,seconds).is_ok()
+            &&expired_upload_cleanup(
             committed_stage_presence(&self.w,&data),||crate::storage::old_enough(&data,seconds),
             ||fs::remove_file(&data),||fs::remove_file(&info)){
             self.upload_manifests.lock().unwrap().remove(id);
@@ -1858,6 +1910,30 @@ fn ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_e
 // An expired description cannot establish absence through a link or an
 // unsupported namespace object. Ordinary present/missing cleanup stays the
 // same. This is not an atomic unlink or durable physical-identity proof.
+#[cfg(test)]
+#[test]
+fn expired_upload_cleanup_retains_malformed_or_foreign_ordinary_description()->Result<()>{
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let t=tempfile::tempdir()?;
+    let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+    let server=Server::open(&root,&state,"owned-description-fixture".into())?;
+    let manifest=manifest(&b"owned unpublished bytes"[..])?;
+    let epoch=server.db.lock().unwrap().epoch()?;
+    for (name,malformed) in [("malformed",true),("foreign",false)]{
+        let id=digest(name.as_bytes());
+        let stage=server.upload_path(&id)?;let info=server.upload_info(&id)?;
+        let raw=if malformed{b"{broken ordinary description".to_vec()}else{
+            serde_json::to_vec(&Upload{mutation:Mutation{id:digest(b"other operation"),path:"file.bin".into(),epoch:epoch.clone(),basis:0,entry:manifest.entry()},manifest:manifest.clone()})?
+        };
+        fs::write(&info,&raw)?;fs::write(&stage,b"owned unpublished bytes")?;
+        server.cleanup_expired_upload(&id,0)?;
+        assert_eq!(fs::read(&info)?,raw);assert_eq!(fs::read(&stage)?,b"owned unpublished bytes");
+        assert!(server.db.lock().unwrap().pending()?.is_none());
+    }
+    drop(server);
+    Ok(())
+}
 #[cfg(test)]
 #[test]
 fn expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry()->Result<()>{

@@ -13,6 +13,9 @@ import com.cloudsync.wps.model.WpsFile;
 import com.cloudsync.wps.model.WpsHistory;
 import com.cloudsync.wps.model.WpsLoginInfo;
 import com.cloudsync.wps.model.WpsRapidUpload;
+import com.cloudsync.wps.model.WpsRecycleEntry;
+import com.cloudsync.wps.model.WpsRecycleScan;
+import com.cloudsync.wps.model.WpsRecycleTarget;
 import com.cloudsync.wps.model.WpsSpace;
 
 import java.io.ByteArrayOutputStream;
@@ -419,13 +422,23 @@ public final class Wps365Client {
         return sendJson(method, url, query, body, Map.of());
     }
 
+    private Map<String, Object> requestJsonStrict(String method, String url, Map<String, String> query, Object body) {
+        return sendJson(method, url, query, body, Map.of(), false, true, "commitOutcomeUnverified");
+    }
+
     private Map<String, Object> sendJson(String method, String url, Map<String, String> query, Object body,
                                          Map<String, String> extraHeaders) {
-        return sendJson(method,url,query,body,extraHeaders,false);
+        return sendJson(method,url,query,body,extraHeaders,false,false,"commitOutcomeUnverified");
     }
 
     private Map<String, Object> sendJson(String method, String url, Map<String, String> query, Object body,
                                          Map<String, String> extraHeaders,boolean commitOnce) {
+        return sendJson(method, url, query, body, extraHeaders, commitOnce, false, "commitOutcomeUnverified");
+    }
+
+    private Map<String, Object> sendJson(String method, String url, Map<String, String> query, Object body,
+                                         Map<String, String> extraHeaders,boolean commitOnce,
+                                         boolean strictJson, String unverifiedCode) {
         if(commitOnce&&(!"POST".equals(method)||body==null))throw new IllegalArgumentException("Commit requires a POST JSON body");
         if(commitOnce&&Thread.currentThread().isInterrupted())throw new Wps365Exception("Interrupted before WPS commit");
         ensureFresh();
@@ -464,15 +477,29 @@ public final class Wps365Client {
                         .header("Referer", REFERER)
                         .method(method,publisher);
             }
-            HttpResponse<byte[]> response = commitOnce?sendCommitOnce(rb.build()):sendRaw(rb.build());
+            HttpResponse<byte[]> response = commitOnce?sendCommitOnce(rb.build(),unverifiedCode):sendRaw(rb.build());
             int status = response.statusCode();
+            if (strictJson) {
+                long declaredLen;
+                try {
+                    declaredLen = parseSingleContentLength(response.headers());
+                } catch (WpsIntegrityException badLength) {
+                    if (commitOnce) throw outcomeUnverified(status, unverifiedCode);
+                    throw new WpsApiException(status, "invalidResponse", badLength.getMessage());
+                }
+                if (declaredLen >= 0 && declaredLen != response.body().length) {
+                    if (commitOnce) throw outcomeUnverified(status, unverifiedCode);
+                    throw new WpsApiException(status, "invalidResponse",
+                            "WPS control response truncated: expected " + declaredLen + " bytes, got " + response.body().length);
+                }
+            }
             String text = new String(response.body(), StandardCharsets.UTF_8);
             Map<String, Object> payload = null;
             try {
-                Object parsed = Json.parse(text);
+                Object parsed = strictJson ? Json.parseStrict(text) : Json.parse(text);
                 if (parsed instanceof Map<?, ?>) payload = Json.map(parsed);
             } catch (RuntimeException ignored) {
-                // treated as non-JSON below
+                // treated as non-JSON / duplicate-key failure below
             }
             String result = payload == null ? "" : Json.string(payload, "result");
             String msg = payload == null ? "" : Json.string(payload, "msg", "message");
@@ -489,7 +516,7 @@ public final class Wps365Client {
                     "serviceUnavailable", "tryLate").contains(errorResult);
             if(commitOnce){
                 if(transientError||error.isAuthError()||status>=500||(status>=300&&status<400)||successStatus)
-                    throw commitUnverified(status);
+                    throw outcomeUnverified(status,unverifiedCode);
                 throw error; // retain non-retryable reported error without automatic replay
             }
             if (!authRetried && error.isAuthError()) {
@@ -517,15 +544,20 @@ public final class Wps365Client {
     }
 
     private static WpsApiException commitUnverified(int status){
-        return new WpsApiException(status,"commitOutcomeUnverified",
-                "WPS commit result is unverified; observe the remote object before any further mutation. The SDK did not request a second commit.");
+        return outcomeUnverified(status, "commitOutcomeUnverified");
     }
 
-    private HttpResponse<byte[]> sendCommitOnce(HttpRequest request){
-        if(Thread.currentThread().isInterrupted())throw new Wps365Exception("Interrupted before WPS commit");
+    private static WpsApiException outcomeUnverified(int status, String code) {
+        String op = "recycleRecoverOutcomeUnverified".equals(code) ? "recycle recover" : "commit";
+        return new WpsApiException(status, code,
+                "WPS " + op + " result is unverified; observe the remote object before any further mutation. The SDK did not issue a second request.");
+    }
+
+    private HttpResponse<byte[]> sendCommitOnce(HttpRequest request, String unverifiedCode){
+        if(Thread.currentThread().isInterrupted())throw new Wps365Exception("Interrupted before WPS single-shot mutation");
         try{return commitHttp.send(request,WpsControlResponse.handler());}
-        catch(InterruptedException e){Thread.currentThread().interrupt();throw commitUnverified(0);}
-        catch(IOException e){throw commitUnverified(0);}
+        catch(InterruptedException e){Thread.currentThread().interrupt();throw outcomeUnverified(0,unverifiedCode);}
+        catch(IOException e){throw outcomeUnverified(0,unverifiedCode);}
     }
 
     private static String abbreviate(String text) {
@@ -800,27 +832,63 @@ public final class Wps365Client {
         return body;
     }
 
+    private static Long strictIntegral(Object raw) {
+        if (raw instanceof Long l) return l;
+        if (raw instanceof Integer i) return i.longValue();
+        if (raw instanceof Short s) return s.longValue();
+        if (raw instanceof Byte b) return b.longValue();
+        if (raw instanceof String s) {
+            String trimmed = s.trim();
+            if (trimmed.isEmpty()) return null;
+            try {
+                return Long.parseLong(trimmed);
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
     private static void checkBatchFailures(Map<String, Object> v, String operation, String ids) {
         for (String key : new String[]{"failed", "failures", "failed_files", "failed_list"}) {
-            List<Object> items = Json.list(v, key);
+            if (!v.containsKey(key) || v.get(key) == null) continue;
+            Object rawField = v.get(key);
+            if (!(rawField instanceof List<?> items)) {
+                throw new WpsApiException(200, "batchPartialFailure",
+                        "WPS " + operation + " reported malformed " + key + " field for " + ids);
+            }
             if (!items.isEmpty()) {
                 throw new WpsApiException(200, "batchPartialFailure",
                         "WPS " + operation + " reported failed items for " + ids + ": " + Json.stringify(items));
             }
         }
-        if (v.containsKey("failed_count") && Json.longValue(v, "failed_count") > 0) {
-            throw new WpsApiException(200, "batchPartialFailure",
-                    "WPS " + operation + " reported " + Json.longValue(v, "failed_count") + " failed item(s) for " + ids);
+        if (v.containsKey("failed_count") && v.get("failed_count") != null) {
+            Long failedCount = strictIntegral(v.get("failed_count"));
+            if (failedCount == null || failedCount != 0L) {
+                throw new WpsApiException(200, "batchPartialFailure",
+                        "WPS " + operation + " reported invalid or non-zero failed_count for " + ids + ": " + v.get("failed_count"));
+            }
         }
+        if (!v.containsKey("fileinfo") || v.get("fileinfo") == null) return;
         Object entries = v.get("fileinfo");
         List<Object> items = new ArrayList<>();
         if (entries instanceof List<?>) items.addAll(Json.list(entries));
         else if (entries instanceof Map<?, ?>) items.add(entries);
+        else {
+            throw new WpsApiException(200, "batchPartialFailure",
+                    "WPS " + operation + " reported malformed fileinfo for " + ids);
+        }
         for (Object o : items) {
             Map<String, Object> item = Json.map(o);
-            if (item == null) continue;
-            if (item.get("success") instanceof Boolean b && !b) {
-                throw new WpsApiException(200, "batchPartialFailure", "WPS " + operation + " reported per-item failure: " + Json.stringify(item));
+            if (item == null) {
+                throw new WpsApiException(200, "batchPartialFailure",
+                        "WPS " + operation + " reported non-object fileinfo entry for " + ids);
+            }
+            if (item.containsKey("success") && item.get("success") != null) {
+                if (!(item.get("success") instanceof Boolean b) || !b) {
+                    throw new WpsApiException(200, "batchPartialFailure",
+                            "WPS " + operation + " reported per-item failure: " + Json.stringify(item));
+                }
             }
             // Generic success and the matching operation-specific status may
             // coexist. A first successful alias must not hide a later failure.
@@ -838,6 +906,7 @@ public final class Wps365Client {
                     case "moved" -> "move".equals(operation);
                     case "copied" -> "copy".equals(operation);
                     case "deleted" -> "delete".equals(operation);
+                    case "recovered", "restored" -> "recover".equals(operation);
                     default -> false;
                 };
                 if (!okStatus) {
@@ -845,9 +914,12 @@ public final class Wps365Client {
                             "WPS " + operation + " reported per-item status " + status + ": " + Json.stringify(item));
                 }
             }
-            if (item.containsKey("code") && Json.longValue(item, "code") != 0) {
-                throw new WpsApiException(200, "batchPartialFailure",
-                        "WPS " + operation + " reported per-item code " + Json.longValue(item, "code") + ": " + Json.stringify(item));
+            if (item.containsKey("code") && item.get("code") != null) {
+                Long code = strictIntegral(item.get("code"));
+                if (code == null || code != 0L) {
+                    throw new WpsApiException(200, "batchPartialFailure",
+                            "WPS " + operation + " reported per-item code " + item.get("code") + ": " + Json.stringify(item));
+                }
             }
         }
     }
@@ -921,9 +993,22 @@ public final class Wps365Client {
         }
     }
 
+    private static boolean isHistoryRefreshableStatus(int status) {
+        return switch (status) {
+            case 401, 403, 408, 429, 500, 502, 503, 504 -> true;
+            default -> false;
+        };
+    }
+
     private byte[] downloadWithRetries(java.util.function.Supplier<String> urlSupplier) {
+        return downloadWithRetries(urlSupplier, -1L, false);
+    }
+
+    private byte[] downloadWithRetries(java.util.function.Supplier<String> urlSupplier,
+                                       long expectedSize, boolean historyMode) {
         Wps365Exception last = null;
         for (int attempt = 0; attempt < 3; attempt++) {
+            boolean fatal = false;
             try {
                 String url = urlSupplier.get();
                 if (url == null || url.isBlank()) {
@@ -939,11 +1024,25 @@ public final class Wps365Client {
                 if (response.statusCode() != 200) {
                     last = new WpsApiException(response.statusCode(), "downloadFailed",
                             "WPS object storage returned HTTP " + response.statusCode());
+                    if (historyMode && !isHistoryRefreshableStatus(response.statusCode())) {
+                        fatal = true;
+                    }
                 } else {
-                    long expected = parseSingleContentLength(response.headers());
-                    if (expected >= 0 && expected != response.body().length) {
-                        last = new WpsIntegrityException("WPS download was truncated: expected " + expected
+                    long declared = parseSingleContentLength(response.headers());
+                    if (expectedSize >= 0 && declared >= 0 && declared != expectedSize) {
+                        last = new WpsIntegrityException((historyMode ? "WPS history size mismatch: expected " : "WPS download size mismatch: expected ")
+                                + expectedSize + ", got " + declared);
+                        fatal = true;
+                    } else if (declared >= 0 && declared != response.body().length) {
+                        last = new WpsIntegrityException("WPS download was truncated: expected " + declared
                                 + " bytes, got " + response.body().length);
+                    } else if (expectedSize >= 0 && response.body().length < expectedSize) {
+                        last = new WpsIntegrityException((historyMode ? "WPS history size mismatch: expected " : "WPS download was truncated: expected ")
+                                + expectedSize + ", got " + response.body().length);
+                    } else if (expectedSize >= 0 && response.body().length > expectedSize) {
+                        last = new WpsIntegrityException((historyMode ? "WPS history size mismatch: expected " : "WPS download size mismatch: expected ")
+                                + expectedSize + ", got " + response.body().length);
+                        fatal = true;
                     } else {
                         return response.body();
                     }
@@ -957,6 +1056,7 @@ public final class Wps365Client {
                     throw e;
                 }
             }
+            if (fatal) break;
             if (attempt < 2) sleepQuietly(250L * (attempt + 1));
         }
         throw last != null ? last : new Wps365Exception("WPS download failed");
@@ -976,7 +1076,7 @@ public final class Wps365Client {
         WpsFile expected=parseFile(info);
         WpsResponseContracts.admitUpdate(groupId,expected.parentId(),expected.name(),expected);
         WpsResponseContracts.verifyUpdate(info,expected);
-        byte[] data=downloadFile(groupId,fileId);
+        byte[] data=downloadWithRetries(() -> getDownloadUrl(groupId, fileId), expected.size(), false);
         verifyDownloadedBytes(expected,data);
         WpsResponseContracts.verifyUpdate(getMetadataObject(fileId),expected);
         return data;
@@ -1047,12 +1147,359 @@ public final class Wps365Client {
         query.put("offset", Integer.toString(offset));
         query.put("count", Integer.toString(count));
         query.put("withgroup", "true");
-        Map<String, Object> page = requestJson("GET", config.driveBase() + "/api/v5/recycles", query, null);
-        if (!"ok".equals(page.get("result")) || !(page.get("recycles") instanceof List<?> entries)
+        Map<String, Object> page = requestJsonStrict("GET", config.driveBase() + "/api/v5/recycles", query, null);
+        validateTopLevelControlEnvelope(page, "recycleList");
+        if (page.containsKey("expire") && page.get("expire") != null) {
+            Long expire = strictIntegral(page.get("expire"));
+            if (expire == null || expire < 0) {
+                throw new WpsApiException(200, "invalidResponse", "Invalid WPS recycle expire metadata: " + page.get("expire"));
+            }
+        }
+        if (!(page.get("recycles") instanceof List<?> entries)
+                || entries.size() > count
                 || entries.stream().anyMatch(entry -> !(entry instanceof Map<?, ?>))) {
             throw new WpsApiException(200, "invalidResponse", "Invalid WPS recycle listing");
         }
-        return page;
+        return Json.deepUnmodifiableMap(page);
+    }
+
+    /**
+     * Paginate {@code GET /api/v5/recycles} to terminal exhaustion
+     * ({@code entries.size() < pageSize}), retaining every raw page and entry,
+     * classifying expired entries, and flagging cross-page duplicate identities.
+     *
+     * <p>Note: {@code observedAtUnixSecs} may be {@code null} when callers only
+     * want explicit server flags ({@code expired}/{@code remainingDays}) checked;
+     * supply a non-negative Unix timestamp in seconds to evaluate
+     * {@code expire_time} and {@code deletedAt + expire} windows deterministically.
+     */
+    public WpsRecycleScan scanRecycles(Long corpId, int pageSize, int maxPages, Long observedAtUnixSecs) {
+        if (corpId != null && corpId <= 0) throw new IllegalArgumentException("Company id must be positive");
+        if (pageSize <= 0 || pageSize > 1000) throw new IllegalArgumentException("pageSize must be in 1..1000");
+        if (maxPages <= 0 || maxPages > 10_000) throw new IllegalArgumentException("maxPages must be in 1..10000");
+        if (observedAtUnixSecs != null && observedAtUnixSecs < 0) {
+            throw new IllegalArgumentException("observedAtUnixSecs must be >= 0");
+        }
+        List<Map<String, Object>> pages = new ArrayList<>();
+        List<WpsRecycleEntry> rawParsed = new ArrayList<>();
+        Long observedExpire = null;
+        int offset = 0;
+        boolean terminal = false;
+
+        for (int pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+            Map<String, Object> page = listRecyclesPage(corpId, offset, pageSize);
+            pages.add(page);
+            if (page.containsKey("expire") && page.get("expire") != null) {
+                Long pageExpire = strictIntegral(page.get("expire"));
+                if (observedExpire != null && !observedExpire.equals(pageExpire)) {
+                    throw new WpsApiException(200, "invalidResponse",
+                            "Inconsistent WPS recycle expire value across pages: " + observedExpire + " vs " + pageExpire);
+                }
+                observedExpire = pageExpire;
+            }
+            List<Object> items = Json.list(page, "recycles");
+            Boolean hasMore = parseOptionalBooleanField(page, "has_more", "hasMore");
+            Long nextOffset = parseOptionalSignedField(page, "next_offset", "nextOffset");
+            if (Boolean.TRUE.equals(hasMore) && items.size() < pageSize) {
+                throw new WpsApiException(200, "invalidResponse",
+                        "Ambiguous non-terminal short WPS recycle page at offset " + offset);
+            }
+            if (nextOffset != null && nextOffset >= 0) {
+                if (nextOffset <= offset || items.size() < pageSize) {
+                    throw new WpsApiException(200, "invalidResponse",
+                            "Stalled or contradictory WPS recycle next_offset " + nextOffset + " at offset " + offset);
+                }
+            }
+            for (int i = 0; i < items.size(); i++) {
+                Map<String, Object> rawEntry = Json.map(items.get(i));
+                rawParsed.add(parseRecycleEntry(pageIdx, i, rawEntry, observedExpire, observedAtUnixSecs));
+            }
+            if (items.size() < pageSize && !Boolean.TRUE.equals(hasMore) && (nextOffset == null || nextOffset < 0)) {
+                terminal = true;
+                break;
+            }
+            if (offset > Integer.MAX_VALUE - pageSize) {
+                throw new WpsApiException(200, "invalidResponse", "WPS recycle pagination offset overflow");
+            }
+            offset = nextOffset != null && nextOffset > offset ? Math.toIntExact(nextOffset) : offset + pageSize;
+        }
+        if (!terminal) {
+            throw new WpsApiException(200, "recycleScanIncomplete",
+                    "WPS recycle listing exceeded maxPages (" + maxPages + ") without reaching a terminal page");
+        }
+
+        Map<String, Integer> objectCounts = new LinkedHashMap<>();
+        Map<String, Integer> recordCounts = new LinkedHashMap<>();
+        for (WpsRecycleEntry entry : rawParsed) {
+            if (entry.hasObjectIdentity()) {
+                String key = entry.groupId() + ":" + entry.fileId();
+                objectCounts.put(key, objectCounts.getOrDefault(key, 0) + 1);
+            }
+            if (entry.recordId() != null && !entry.recordId().isEmpty()) {
+                recordCounts.put(entry.recordId(), recordCounts.getOrDefault(entry.recordId(), 0) + 1);
+            }
+        }
+        List<WpsRecycleEntry> allEntries = new ArrayList<>(rawParsed.size());
+        List<WpsRecycleEntry> activeEntries = new ArrayList<>();
+        List<WpsRecycleEntry> expiredEntries = new ArrayList<>();
+        List<WpsRecycleEntry> duplicateEntries = new ArrayList<>();
+        for (WpsRecycleEntry entry : rawParsed) {
+            boolean dupObject = entry.hasObjectIdentity()
+                    && objectCounts.getOrDefault(entry.groupId() + ":" + entry.fileId(), 0) > 1;
+            boolean dupRecord = entry.recordId() != null && !entry.recordId().isEmpty()
+                    && recordCounts.getOrDefault(entry.recordId(), 0) > 1;
+            WpsRecycleEntry finalized = entry.withDuplicate(dupObject || dupRecord);
+            allEntries.add(finalized);
+            if (finalized.expired()) expiredEntries.add(finalized);
+            if (finalized.duplicate()) duplicateEntries.add(finalized);
+            if (!finalized.expired() && !finalized.duplicate() && finalized.hasObjectIdentity()) {
+                activeEntries.add(finalized);
+            }
+        }
+        return new WpsRecycleScan(corpId, pageSize, observedExpire, true,
+                pages, allEntries, activeEntries, expiredEntries, duplicateEntries);
+    }
+
+    /**
+     * Submit at most one non-replaying original-object restore request to
+     * {@code POST /api/v3/recycles/batch/recover} for a pre-qualified recycle entry.
+     *
+     * <p>Returns the full unmodifiable raw JSON response object. Because the native
+     * WPS endpoint carries no server-side version/hash/parent CAS guard, an HTTP 200
+     * {@code result:"ok"} acknowledgement is NOT proof that the expected original
+     * revision now occupies the target path; callers must independently read back
+     * live metadata and parent directory state afterwards.
+     */
+    public Map<String, Object> recoverRecycleEntryOnce(WpsRecycleEntry entry) {
+        if (entry == null) throw new IllegalArgumentException("entry is required");
+        if (entry.expired()) {
+            throw new WpsApiException(410, "recycleTargetExpired", "Cannot recover an expired WPS recycle entry");
+        }
+        if (entry.duplicate()) {
+            throw new WpsApiException(409, "recycleTargetAmbiguous", "Cannot recover an ambiguous duplicate WPS recycle entry");
+        }
+        if (!entry.hasObjectIdentity()) {
+            throw new IllegalArgumentException("Recycle entry lacks positive groupId and fileId");
+        }
+        return recoverRecycleEntriesOnce(new long[]{entry.groupId()}, new long[]{entry.fileId()});
+    }
+
+    /**
+     * Submit at most one non-replaying restore request to
+     * {@code POST /api/v3/recycles/batch/recover} with parallel 64-bit integer
+     * {@code fileids} and {@code groupids} arrays (matching native {@code qingbangong.dll}
+     * {@code batchRecoverRecycleFile}). Never retries on transport errors, 5xx, 429,
+     * auth refresh, or {@code fileTaskDuplicated}.
+     */
+    public Map<String, Object> recoverRecycleEntriesOnce(long[] groupIds, long[] fileIds) {
+        if (groupIds == null || fileIds == null || groupIds.length == 0 || groupIds.length != fileIds.length) {
+            throw new IllegalArgumentException("groupIds and fileIds must be non-empty arrays of equal length");
+        }
+        List<Object> fids = new ArrayList<>(fileIds.length);
+        List<Object> gids = new ArrayList<>(groupIds.length);
+        Set<String> seenPairs = new LinkedHashSet<>();
+        Set<Long> allowedFileIds = new LinkedHashSet<>();
+        for (int i = 0; i < fileIds.length; i++) {
+            long gid = groupIds[i];
+            long fid = fileIds[i];
+            if (gid <= 0 || fid <= 0) {
+                throw new IllegalArgumentException("groupIds and fileIds must all be positive");
+            }
+            if (!seenPairs.add(gid + ":" + fid)) {
+                throw new IllegalArgumentException("duplicate (groupId, fileId) pair in recycle recovery request: " + gid + "/" + fid);
+            }
+            gids.add(gid);
+            fids.add(fid);
+            allowedFileIds.add(fid);
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("fileids", fids);
+        body.put("groupids", gids);
+        Map<String, Object> v = sendJson("POST",
+                config.driveBase() + "/api/v3/recycles/batch/recover",
+                Map.of(), body, Map.of(), true, true, "recycleRecoverOutcomeUnverified");
+        validateTopLevelControlEnvelope(v, "recover");
+        checkBatchFailures(v, "recover", Arrays.toString(fileIds));
+        validateBatchRecoveredItems(v, allowedFileIds, fileIds.length);
+        return Json.deepUnmodifiableMap(v);
+    }
+
+    private static void validateTopLevelControlEnvelope(Map<String, Object> v, String operation) {
+        if (!"ok".equals(v.get("result"))) {
+            throw new WpsApiException(200, "invalidResponse", "WPS " + operation + " missing exact result=\"ok\"");
+        }
+        if (v.containsKey("success") && v.get("success") != null) {
+            if (!(v.get("success") instanceof Boolean b) || !b) {
+                throw new WpsApiException(200, "batchPartialFailure", "WPS " + operation + " reported top-level success=false");
+            }
+        }
+        if (v.containsKey("code") && v.get("code") != null) {
+            Long code = strictIntegral(v.get("code"));
+            if (code == null || code != 0L) {
+                throw new WpsApiException(200, "batchPartialFailure", "WPS " + operation + " reported top-level code=" + v.get("code"));
+            }
+        }
+        checkBatchFailures(v, operation, operation);
+    }
+
+    private static void validateBatchRecoveredItems(Map<String, Object> v, Set<Long> requestedFileIds, int maxCount) {
+        if (!v.containsKey("fileinfo") || v.get("fileinfo") == null) return;
+        Object raw = v.get("fileinfo");
+        List<Object> items = raw instanceof List<?> ? Json.list(raw) : List.of(raw);
+        if (items.size() > maxCount) {
+            throw new WpsApiException(200, "recycleRecoverOutcomeUnverified",
+                    "WPS recover returned more fileinfo entries than requested");
+        }
+        for (Object o : items) {
+            Map<String, Object> item = Json.map(o);
+            for (String idKey : new String[]{"id", "fileid", "fileId", "file_id"}) {
+                if (item.containsKey(idKey) && item.get(idKey) != null) {
+                    Long itemId = strictIntegral(item.get(idKey));
+                    if (itemId == null || !requestedFileIds.contains(itemId)) {
+                        throw new WpsApiException(200, "recycleRecoverOutcomeUnverified",
+                                "WPS recover returned unexpected item id in fileinfo: " + Json.stringify(item));
+                    }
+                }
+            }
+        }
+    }
+
+    private static long recycleExpireWindowSeconds(long rawExpire) {
+        if (rawExpire <= 0) return 0L;
+        if (rawExpire <= 3650L) return rawExpire * 86_400L;
+        return rawExpire;
+    }
+
+    private static Boolean parseOptionalBooleanField(Map<String, Object> obj, String... keys) {
+        Boolean resolved = null;
+        for (String key : keys) {
+            if (!obj.containsKey(key) || obj.get(key) == null) continue;
+            Object val = obj.get(key);
+            if (!(val instanceof Boolean b)) {
+                throw new WpsApiException(200, "invalidResponse", "Malformed boolean field " + key + ": " + val);
+            }
+            if (resolved != null && !resolved.equals(b)) {
+                throw new WpsApiException(200, "invalidResponse", "Contradictory boolean aliases for " + key);
+            }
+            resolved = b;
+        }
+        return resolved;
+    }
+
+    private static Long parseOptionalSignedField(Map<String, Object> obj, String... keys) {
+        Long resolved = null;
+        for (String key : keys) {
+            if (!obj.containsKey(key) || obj.get(key) == null) continue;
+            Long val = strictIntegral(obj.get(key));
+            if (val == null) {
+                throw new WpsApiException(200, "invalidResponse", "Malformed integer field " + key + ": " + obj.get(key));
+            }
+            if (resolved != null && !resolved.equals(val)) {
+                throw new WpsApiException(200, "invalidResponse", "Contradictory integer aliases for " + key);
+            }
+            resolved = val;
+        }
+        return resolved;
+    }
+
+    private static String parseOptionalStringField(Map<String, Object> obj, String... keys) {
+        String resolved = null;
+        for (String key : keys) {
+            if (!obj.containsKey(key) || obj.get(key) == null) continue;
+            Object raw = obj.get(key);
+            String val;
+            if (raw instanceof String s) val = s;
+            else if (raw instanceof Long || raw instanceof Integer || raw instanceof Short || raw instanceof Byte) val = raw.toString();
+            else throw new WpsApiException(200, "invalidResponse", "Malformed string field " + key + ": " + raw);
+            if (resolved != null && !resolved.equals(val)) {
+                throw new WpsApiException(200, "invalidResponse", "Contradictory string aliases for " + key);
+            }
+            resolved = val;
+        }
+        return resolved;
+    }
+
+    private static WpsRecycleEntry parseRecycleEntry(int pageIdx, int entryIdx, Map<String, Object> raw,
+                                                     Long pageExpire, Long observedAtUnixSecs) {
+        if (raw == null) {
+            throw new WpsApiException(200, "invalidResponse", "Invalid non-object WPS recycle entry");
+        }
+        Long explicitFileId = parseOptionalSignedField(raw, "fileid", "fileId", "FileId", "file_id");
+        String explicitRecordId = parseOptionalStringField(raw, "recycle_id", "recycleId");
+        Long genericId = null;
+        String genericRecordId = null;
+        if (raw.containsKey("id") && raw.get("id") != null) {
+            Long parsedId = strictIntegral(raw.get("id"));
+            if (explicitFileId != null) {
+                genericRecordId = parseOptionalStringField(raw, "id");
+            } else if (parsedId != null) {
+                genericId = parsedId;
+            } else {
+                throw new WpsApiException(200, "invalidResponse", "Malformed recycle entry id: " + raw.get("id"));
+            }
+        }
+        Long fileId = explicitFileId != null ? explicitFileId : genericId;
+        if (fileId != null && fileId <= 0) {
+            throw new WpsApiException(200, "invalidResponse", "WPS recycle entry fileId must be positive: " + fileId);
+        }
+        String recordId = explicitRecordId != null ? explicitRecordId : genericRecordId;
+        if (explicitRecordId != null && genericRecordId != null && !explicitRecordId.equals(genericRecordId)) {
+            throw new WpsApiException(200, "invalidResponse", "Contradictory recycle entry record id aliases");
+        }
+
+        Long groupId = parseOptionalSignedField(raw, "groupid", "groupId", "GroupId", "group_id");
+        if (groupId != null && groupId <= 0) {
+            throw new WpsApiException(200, "invalidResponse", "WPS recycle entry groupId must be positive: " + groupId);
+        }
+        Long parentId = parseOptionalSignedField(raw, "parentid", "parentId", "ParentId", "parent_id");
+        if (parentId != null && parentId < 0) {
+            throw new WpsApiException(200, "invalidResponse", "WPS recycle entry parentId must be >= 0: " + parentId);
+        }
+        String name = parseOptionalStringField(raw, "fname", "name", "Name");
+        String ftype = parseOptionalStringField(raw, "ftype", "type", "Type");
+        Long version = parseOptionalSignedField(raw, "fver", "version", "Version", "cloudVersion");
+        if (version != null && version < 0) {
+            throw new WpsApiException(200, "invalidResponse", "WPS recycle entry version must be >= 0: " + version);
+        }
+        Long size = parseOptionalSignedField(raw, "fsize", "size", "Size");
+        if (size != null && size < 0) {
+            throw new WpsApiException(200, "invalidResponse", "WPS recycle entry size must be >= 0: " + size);
+        }
+        String sha1 = parseOptionalStringField(raw, "fsha", "sha1", "HexSha1", "hex_sha1");
+        Long ctime = parseOptionalSignedField(raw, "ctime", "CTime");
+        Long mtime = parseOptionalSignedField(raw, "mtime", "MTime");
+        Long dtime = parseOptionalSignedField(raw, "dtime", "delete_time", "deleted_time", "deleted_at", "deleteTime");
+        Long deletedAt = dtime != null ? dtime : mtime;
+        Long remainingDays = parseOptionalSignedField(raw, "remaining_days", "remainingDays", "left_days");
+        Long expireTime = parseOptionalSignedField(raw, "expire_time", "expireTime", "expire_at", "expired_at");
+        if (expireTime != null && expireTime < 0) {
+            throw new WpsApiException(200, "invalidResponse", "WPS recycle entry expireTime must be >= 0: " + expireTime);
+        }
+        Boolean deleted = parseOptionalBooleanField(raw, "deleted", "Deleted");
+        Boolean explicitExpired = parseOptionalBooleanField(raw, "expired", "is_expired", "isExpired");
+
+        boolean isExpired = false;
+        if (Boolean.TRUE.equals(explicitExpired)) {
+            isExpired = true;
+        } else if (remainingDays != null && remainingDays <= 0) {
+            isExpired = true;
+        } else if (expireTime != null && expireTime > 0 && observedAtUnixSecs != null && observedAtUnixSecs >= expireTime) {
+            isExpired = true;
+        } else if (pageExpire != null) {
+            if (pageExpire == 0L) {
+                isExpired = true;
+            } else if (observedAtUnixSecs != null && deletedAt != null && deletedAt > 0 && expireTime == null && remainingDays == null && explicitExpired == null) {
+                long deadline = deletedAt + recycleExpireWindowSeconds(pageExpire);
+                if (observedAtUnixSecs >= deadline) {
+                    isExpired = true;
+                }
+            }
+        }
+
+        return new WpsRecycleEntry(
+                pageIdx, entryIdx, recordId, groupId, fileId, parentId,
+                name, ftype, version, size, sha1, ctime, mtime, deletedAt,
+                remainingDays, expireTime, deleted, isExpired, false, raw);
     }
 
     // -------------------------------------------------------------- history
@@ -1107,7 +1554,7 @@ public final class Wps365Client {
         if (entry == null) {
             throw new WpsApiException(404, "historyNotFound", "WPS historical revision " + historyId + " was not found");
         }
-        byte[] data = downloadWithRetries(() -> resolveHistoryDownloadUrl(groupId, fileId, historyId));
+        byte[] data = downloadWithRetries(() -> resolveHistoryDownloadUrl(groupId, fileId, historyId), entry.size(), true);
         if (entry.size() >= 0 && data.length != entry.size()) {
             throw new WpsIntegrityException("WPS history size mismatch: expected " + entry.size() + ", got " + data.length);
         }

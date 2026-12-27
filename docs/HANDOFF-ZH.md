@@ -22,6 +22,7 @@
 - WPS 离线恢复冲突、同名替换及单次漏报保护 3 项回环测试通过。使用 `tests/wps-restore-conflict.ps1` 复验。跨工作树共用 Cargo 输出目录曾导致旧库和新测试混用，复验脚本使用新目录并检查本轮实际编译记录。
 - Native 普通传输的成功、无变化重跑、提交前拒绝和新目录双向进度已有回环测试。Windows 新下载暂存文件、局部修改、两端并发冲突及两项中断重试共 5 项通过。Managed Local 同内容不同文件身份的两种竞态已在受保护的 NTFS 临时目录通过。
 - Direct 的 `--sync-local-updates --once` 仅支持 Windows Local。方向、冲突与移除、发布期间竞争和数据库提交失败 4 项验证通过。该模式不传播删除。S3 和 WebDAV 的新增同步不代表已有文件可双向更新。
+- 全局安装与卸载中断恢复（B3）：`Initialize-MachineRegistration.ps1` 与 `register-shell-machine.ps1` 覆盖 `PREPARED`、`CLOSED_INTENT`（COM 与空 witness 清理前后）、Finalizer 残留全层级（Suffix 0 `LOCK_ONLY` 含待移除/双标记/待升级/半途文件提取崩溃、Suffix 1 `EMPTY_BASE`、Suffix 2 `EMPTY_PARENT`、Suffix 3 `ABSENT` + `MachineInstallV1`、Suffix 4 空 `Software\CloudSync` 父键）、持锁子进程异常终止（断电/强杀模拟）、`0.1.0` 同版维护修复及 `0.0.99 -> 0.1.0` 跨版接管与再次卸载。`tests/windows-machine-installer-smoke.ps1 -SelfTest` 91 项合成与 AST 自检通过；`review/hosted-b3-recovery-*` 首次推送触发 6 作业双代跨机核验与一次性 Windows x64 虚拟机 16 场景恢复矩阵（运行 `52092780305` 全部退出 0 并导出完整前后快照制品）。
 
 ### 取得代码与本地 Debug 构建
 

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use wps365_sdk::{Config, WpsClient};
+use wps365_sdk::{Config, WpsClient, WpsRecycleTarget};
 
 fn temp_work_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -21,7 +21,7 @@ fn temp_work_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+fn read_http_request_full(stream: &mut std::net::TcpStream) -> (String, String, String) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -52,11 +52,20 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&buf)
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_owned()
+    if let Some(end) = header_end {
+        let head = String::from_utf8_lossy(&buf[..end - 4]).into_owned();
+        let req_line = head.lines().next().unwrap_or("").to_owned();
+        let body_end = (end + content_len).min(buf.len());
+        let body = String::from_utf8_lossy(&buf[end..body_end]).into_owned();
+        (req_line, head, body)
+    } else {
+        let text = String::from_utf8_lossy(&buf);
+        (text.lines().next().unwrap_or("").to_owned(), text.into_owned(), String::new())
+    }
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    read_http_request_full(stream).0
 }
 
 struct TestServer {
@@ -84,6 +93,41 @@ impl TestServer {
                         let _ = stream.set_nonblocking(false);
                         let req_line = read_http_request(&mut stream);
                         let resp = handler(&req_line, &base_srv);
+                        let _ = stream.write_all(&resp);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn spawn_with_body<F>(handler: F) -> Self
+    where
+        F: Fn(&str, &str, &str, &str) -> Vec<u8> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let base_srv = base.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let (req_line, head, body) = read_http_request_full(&mut stream);
+                        let resp = handler(&req_line, &head, &body, &base_srv);
                         let _ = stream.write_all(&resp);
                         let _ = stream.flush();
                     }
@@ -511,4 +555,221 @@ fn recycle_page_preserves_metadata_and_rejects_ambiguous_empty_results() {
     assert!(client.list_recycles_page(Some(0), 0, 20).is_err());
     assert!(client.list_recycles_page(None, 0, 0).is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn recycle_scan_pagination_expiry_duplicates_raw_retention_and_target_qualification() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let now = 1_700_000_000i64;
+    let sha_ok = "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d";
+    let srv = TestServer::spawn(move |line, _| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        match line.split_whitespace().take(2).collect::<Vec<_>>().as_slice() {
+            ["GET", "/api/v5/recycles?corpid=42&offset=0&count=2&withgroup=true"] => http_json(
+                r#"{"result":"ok","expire":30,"audit_tag":"page-0","recycles":[
+                    {"fileid":201,"groupid":100,"parentid":300,"fname":"report.txt","ftype":"file","fver":3,"fsize":5,"fsha":"aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d","ctime":1699990000,"mtime":1699999900,"deleted":true,"operator":{"id":9,"name":"alice"},"group_name":"Team A"},
+                    {"fileid":202,"groupid":100,"parentid":300,"fname":"expired-by-window.txt","ftype":"file","fver":1,"fsize":5,"fsha":"aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d","mtime":1697000000,"deleted":true}
+                ]}"#,
+            ),
+            ["GET", "/api/v5/recycles?corpid=42&offset=2&count=2&withgroup=true"] => http_json(
+                r#"{"result":"ok","expire":30,"audit_tag":"page-1","recycles":[
+                    {"id":"rec-dup-a","fileid":203,"groupid":100,"parentid":300,"fname":"dup.txt","ftype":"file","fver":2,"fsize":5,"fsha":"aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d","mtime":1699999800,"deleted":true},
+                    {"fileid":204,"groupid":100,"parentid":300,"fname":"expired-by-remaining.txt","ftype":"file","fver":1,"fsize":5,"fsha":"aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d","remainingDays":0,"mtime":1699999950,"deleted":true}
+                ]}"#,
+            ),
+            ["GET", "/api/v5/recycles?corpid=42&offset=4&count=2&withgroup=true"] => http_json(
+                r#"{"result":"ok","expire":30,"audit_tag":"page-2","recycles":[
+                    {"id":"rec-dup-b","fileid":203,"groupid":100,"parentid":300,"fname":"dup.txt","ftype":"file","fver":4,"fsize":5,"fsha":"aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d","mtime":1699999850,"deleted":true}
+                ]}"#,
+            ),
+            _ => http_json(r#"{"result":"unexpected"}"#),
+        }
+    });
+
+    let client = make_client(&srv.base);
+    let scan = client.scan_recycles(Some(42), 2, 10, Some(now)).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(scan.terminal);
+    assert_eq!(scan.expire, Some(30));
+    assert_eq!(scan.pages.len(), 3);
+    assert_eq!(scan.pages[0]["audit_tag"], "page-0");
+    assert_eq!(scan.entries.len(), 5);
+    assert_eq!(scan.active_entries.len(), 1);
+    assert_eq!(scan.expired_entries.len(), 2);
+    assert_eq!(scan.duplicate_entries.len(), 2);
+    assert_eq!(scan.active_entries[0].file_id, Some(201));
+    assert_eq!(scan.active_entries[0].raw["operator"]["name"], "alice");
+    assert_eq!(scan.active_entries[0].raw["group_name"], "Team A");
+    assert_eq!(scan.same_path_candidate_count(100, 300, "report.txt"), 1);
+
+    let qualified = scan
+        .find_unique_recoverable(
+            &WpsRecycleTarget::new(100, 201, 300, "report.txt", "file", 3, 5, Some(sha_ok.to_uppercase())).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(qualified.file_id, Some(201));
+
+    // Missing, expired, duplicate, and mismatched attributes must all fail closed.
+    assert!(scan
+        .find_unique_recoverable(&WpsRecycleTarget::new(100, 999, 300, "report.txt", "file", 3, 5, Some(sha_ok.into())).unwrap())
+        .is_err());
+    assert!(scan
+        .find_unique_recoverable(&WpsRecycleTarget::new(100, 202, 300, "expired-by-window.txt", "file", 1, 5, Some(sha_ok.into())).unwrap())
+        .is_err());
+    assert!(scan
+        .find_unique_recoverable(&WpsRecycleTarget::new(100, 204, 300, "expired-by-remaining.txt", "file", 1, 5, Some(sha_ok.into())).unwrap())
+        .is_err());
+    assert!(scan
+        .find_unique_recoverable(&WpsRecycleTarget::new(100, 203, 300, "dup.txt", "file", 2, 5, Some(sha_ok.into())).unwrap())
+        .is_err());
+    assert!(scan
+        .find_unique_recoverable(&WpsRecycleTarget::new(100, 201, 300, "report.txt", "file", 99, 5, Some(sha_ok.into())).unwrap())
+        .is_err());
+    assert!(scan
+        .find_unique_recoverable(&WpsRecycleTarget::new(100, 201, 300, "report.txt", "file", 3, 5, Some("0000000000000000000000000000000000000000".into())).unwrap())
+        .is_err());
+    // max_pages exhaustion before terminal page must fail closed.
+    assert!(client.scan_recycles(Some(42), 2, 2, Some(now)).is_err());
+}
+
+#[test]
+fn recycle_listing_rejects_duplicate_keys_oversized_pages_and_bad_envelopes() {
+    let bad_pages = [
+        r#"{"result":"error","result":"ok","recycles":[]}"#,
+        r#"{"result":"ok","recycles":[{"fileid":1,"fileid":2}]}"#,
+        r#"{"result":"ok","expire":-1,"recycles":[]}"#,
+        r#"{"result":"ok","expire":"thirty","recycles":[]}"#,
+        r#"{"result":"ok","recycles":[{},{},{}]}"#,
+        r#"{"result":"ok","failed":[1],"recycles":[]}"#,
+        r#"{"result":"ok","has_more":true,"recycles":[]}"#,
+        r#"{"result":"ok","recycles":[{"fileid":10,"fileId":11,"groupid":1}]}"#,
+    ];
+    for payload in bad_pages {
+        let body = payload.to_owned();
+        let srv = TestServer::spawn(move |_, _| http_json(&body));
+        let client = make_client(&srv.base);
+        assert!(
+            client.scan_recycles(None, 2, 4, Some(1_700_000_000)).is_err(),
+            "malformed recycle payload should fail closed: {payload}"
+        );
+    }
+}
+
+#[test]
+fn recycle_recover_once_verifies_native_payload_retains_raw_and_never_replays() {
+    let sha_ok = "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d";
+    let post_calls = Arc::new(AtomicUsize::new(0));
+    let post_seen = Arc::clone(&post_calls);
+    let captured_body = Arc::new(std::sync::Mutex::new(String::new()));
+    let captured_body_srv = Arc::clone(&captured_body);
+
+    let srv = TestServer::spawn_with_body(move |req_line, head, body, _| {
+        match req_line.split_whitespace().take(2).collect::<Vec<_>>().as_slice() {
+            ["GET", "/api/v5/recycles?offset=0&count=10&withgroup=true"] => http_json(
+                r#"{"result":"ok","expire":2592000,"recycles":[
+                    {"fileid":"9007199254740991","groupid":"1000000000001","parentid":0,"fname":"exact.bin","ftype":"file","fver":7,"fsize":5,"fsha":"aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d","mtime":1699999900,"deleted":true}
+                ]}"#,
+            ),
+            ["POST", "/api/v3/recycles/batch/recover"] => {
+                post_seen.fetch_add(1, Ordering::SeqCst);
+                assert!(head.to_ascii_lowercase().contains("origin: https://365.kdocs.cn"));
+                *captured_body_srv.lock().unwrap() = body.to_owned();
+                http_json(
+                    r#"{"result":"ok","recover_trace":"trace-001","fileinfo":[{"id":9007199254740991,"status":"recovered"}]}"#,
+                )
+            }
+            _ => http_json(r#"{"result":"unexpected"}"#),
+        }
+    });
+
+    let client = make_client(&srv.base);
+    let scan = client.scan_recycles(None, 10, 5, Some(1_700_000_000)).unwrap();
+    let entry = scan
+        .find_unique_recoverable(
+            &WpsRecycleTarget::new(
+                1_000_000_000_001,
+                9_007_199_254_740_991,
+                0,
+                "exact.bin",
+                "file",
+                7,
+                5,
+                Some(sha_ok.into()),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let raw_ack = client.recover_recycle_entry_once(entry).unwrap();
+    assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(raw_ack["recover_trace"], "trace-001");
+    let sent_json: serde_json::Value = serde_json::from_str(&captured_body.lock().unwrap()).unwrap();
+    assert_eq!(sent_json, serde_json::json!({"fileids":[9_007_199_254_740_991i64],"groupids":[1_000_000_000_001i64]}));
+
+    // Expired or duplicate entries and duplicate batch pairs must fail locally with 0 network calls.
+    let mut expired_clone = entry.clone();
+    expired_clone.expired = true;
+    assert!(client.recover_recycle_entry_once(&expired_clone).is_err());
+    let mut dup_clone = entry.clone();
+    dup_clone.duplicate = true;
+    assert!(client.recover_recycle_entry_once(&dup_clone).is_err());
+    assert!(client.recover_recycle_entries_once(&[(100, 200), (100, 200)]).is_err());
+    assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+
+    // Non-replay & partial-failure rejection: each failure mode must issue at most 1 POST.
+    let failure_responses: Vec<Vec<u8>> = vec![
+        format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            r#"{"result":"fileTaskDuplicated","msg":"task running"}"#.len(),
+            r#"{"result":"fileTaskDuplicated","msg":"task running"}"#
+        )
+        .into_bytes(),
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_vec(),
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 60\r\nConnection: close\r\n\r\n{\"result\":\"ok\"".to_vec(),
+        http_json(r#"{"result":"fileTaskDuplicated","result":"ok"}"#),
+        http_json(r#"{"result":"ok","failed":[200]}"#),
+        http_json(r#"{"result":"ok","failed":{}}"#),
+        http_json(r#"{"result":"ok","failed_count":1}"#),
+        http_json(r#"{"result":"ok","failed_count":-1}"#),
+        http_json(r#"{"result":"ok","fileinfo":[{"id":200,"status":"failed"}]}"#),
+        http_json(r#"{"result":"ok","fileinfo":[{"id":200,"status":{}}]}"#),
+        http_json(r#"{"result":"ok","fileinfo":[{"id":999,"status":"recovered"}]}"#),
+    ];
+    for raw_resp in failure_responses {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let srv_fail = TestServer::spawn(move |_, _| {
+            attempts_srv.fetch_add(1, Ordering::SeqCst);
+            raw_resp.clone()
+        });
+        let c = make_client(&srv_fail.base);
+        assert!(c.recover_recycle_entries_once(&[(100, 200)]).is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "recover_recycle_entries_once must never replay");
+    }
+}
+
+#[test]
+fn batch_mutation_accepts_null_or_empty_status_and_rejects_malformed_types() {
+    let payload_ref = Arc::new(std::sync::Mutex::new(
+        r#"{"result":"ok","fileinfo":[{"id":200,"result":null,"status":"","state":"deleted"}]}"#.to_owned(),
+    ));
+    let payload_srv = Arc::clone(&payload_ref);
+    let srv = TestServer::spawn(move |_, _| http_json(&payload_srv.lock().unwrap()));
+    let client = make_client(&srv.base);
+
+    client.delete_node(100, 200).unwrap();
+
+    for bad in [
+        r#"{"result":"ok","failed":{}}"#,
+        r#"{"result":"ok","failed_count":-1}"#,
+        r#"{"result":"ok","failed_count":"bad"}"#,
+        r#"{"result":"ok","fileinfo":123}"#,
+        r#"{"result":"ok","fileinfo":[null]}"#,
+        r#"{"result":"ok","fileinfo":[{"id":200,"status":{}}]}"#,
+        r#"{"result":"ok","fileinfo":[{"id":200,"success":"no"}]}"#,
+        r#"{"result":"ok","fileinfo":[{"id":200,"code":"bad"}]}"#,
+    ] {
+        *payload_ref.lock().unwrap() = bad.to_owned();
+        assert!(client.delete_node(100, 200).is_err(), "malformed batch ack should fail: {bad}");
+    }
 }

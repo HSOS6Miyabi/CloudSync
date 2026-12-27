@@ -164,15 +164,18 @@ function Assert-MachineAdmissionAclReadSource([string]$Source){
  if([regex]::Matches($body,'\bcatch\b').Count-ne0 -or [regex]::Matches($body,'GetAccessControl\(').Count-ne2){throw 'Machine admission ACL reader fallback/shape changed'}
 }
 # A source-only guard, not a claim that interrupted registry mutations were
-# recovered. A dual-marker interruption currently remains a safe explicit HOLD.
+# recovered. Only a qualified setup retry may enter the residue branch.
 function Assert-FinalizerResidueConflictSource([string]$Source){
  $tokens=$null;$errors=$null
  $ast=[Management.Automation.Language.Parser]::ParseInput($Source,[ref]$tokens,[ref]$errors)
  if(@($errors).Count){throw 'Machine removal transition syntax invalid'}
  $ifs=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.IfStatementAst]},$true))
- $conflict=@($ifs|Where-Object {$_.Clauses.Count-eq1 -and $_.Clauses[0].Item1.Extent.Text-ceq'$hasPending -and $hasRemoval'})
- $residue=@($ifs|Where-Object {$_.Clauses.Count-eq1 -and $_.Clauses[0].Item1.Extent.Text-ceq'$Mode -in @(''Probe'',''BeginUpgrade'',''RetireFinalizerResidue'') -and $hasRemoval'})
+ $conflict=@($ifs|Where-Object {$_.Clauses.Count-eq1 -and $_.Clauses[0].Item1.Extent.Text-ceq'$hasPending -and $hasRemoval -and -not $resumeFinalizer'})
+ $residue=@($ifs|Where-Object {$_.Clauses.Count-eq1 -and $_.Clauses[0].Item1.Extent.Text-ceq'$Mode -in @(''Probe'',''BeginUpgrade'',''RetireFinalizerResidue'') -and ($hasRemoval -or $resumeFinalizer)'})
  if($conflict.Count-ne1 -or $residue.Count-ne1){throw 'Missing exact dual-marker or residue condition'}
+ $retry=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$resumeFinalizer'},$true))
+ if($retry.Count-ne1 -or $retry[0].Right.Extent.Text -cne '$Mode -in @(''Probe'',''BeginUpgrade'') -and $hasPending -and -not $hasActive -and $pending -ceq $Generation -and ($hasRemoval -or -not (Test-Path -LiteralPath $install))' -or
+    $retry[0].Extent.EndOffset-ge$conflict[0].Extent.StartOffset -or ![object]::ReferenceEquals($retry[0].Parent,$conflict[0].Parent)){throw 'Finalizer retry requires inactive matching setup target'}
  $reject=$conflict[0];$branch=$residue[0];$rejectStatements=@($reject.Clauses[0].Item2.Statements)
  if($reject.ElseClause -or $rejectStatements.Count-ne1 -or $rejectStatements[0]-isnot[Management.Automation.Language.ThrowStatementAst] -or
     ![object]::ReferenceEquals($reject.Parent,$branch.Parent) -or $reject.Extent.EndOffset-ge$branch.Extent.StartOffset){throw 'Dual-marker refusal must precede residue dispatch in same statement block'}
@@ -187,7 +190,7 @@ function Assert-FinalizerResidueConflictSource([string]$Source){
  $lock=$code.IndexOf('if($treeState -cne ''LOCK_ONLY''){throw ',[StringComparison]::Ordinal)
  $mutate=$code.IndexOf('$marker.SetValue(''PendingGeneration''',[StringComparison]::Ordinal)
  $clear=$code.IndexOf('$marker.DeleteValue(''RemovalGeneration''',[StringComparison]::Ordinal)
- if($held-lt0 -or $lock-le$held -or $mutate-le$lock -or $clear-le$lock){throw 'Residue transition must require exact held lock before either marker mutation'}
+ if($held-lt0 -or $lock-le$held -or $mutate-le$lock -or $clear-le$mutate){throw 'Residue transition must require exact held lock before either marker mutation'}
 }
 function Assert-RemovalRecoveryOrder([string]$Iss){
  $body=[regex]::Match($Iss,'(?s)function PrepareConfirmedMachineRemoval\(\): Boolean;\s*(.*?)\s*function InitializeUninstall\(\): Boolean;')
@@ -212,6 +215,16 @@ function Assert-RemovalRecoveryOrder([string]$Iss){
 }
 if($SelfTest){
  $passed=0
+ # Capture and readback must run before the recovery receipt can exist.
+ $common=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows-machine-b3-admission.ps1'))
+ $recover=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows-machine-b3-recovery-acceptance.ps1'))
+ $reader=$recover.IndexOf('function Read-MemberEvidence {',[StringComparison]::Ordinal)
+ $pin=$recover.IndexOf('$memberEvidence=Read-MemberEvidence',[StringComparison]::Ordinal)
+ $entry=$recover.IndexOf("Assert-CleanMachine 'b3-entry'",[StringComparison]::Ordinal)
+ if($common.Contains('Read-MemberEvidence') -or $reader -lt 0 -or $pin -le $reader -or $entry -le $pin){
+   throw 'Evidence must be read only in recovery, after reader definition and before fixture creation'
+ }
+ $passed++
  function NeedReject([scriptblock]$Action){try{&$Action}catch{$script:passed++;return};throw 'Expected rejection'}
  $iss=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../windows/installer/CloudSyncMachine.iss'))
  Assert-RuntimeBeforeMaintenance $iss;$passed++
@@ -228,8 +241,48 @@ if($SelfTest){
  NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('[int]$r.FileSystemRights-ne$rights','[int]$r.FileSystemRights-lt$rights'))}
  NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('$a=$item.GetAccessControl($sections)','$a=Get-Acl -LiteralPath $Path'))}
  Assert-FinalizerResidueConflictSource $admission;$passed++
- NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('if($hasPending -and $hasRemoval){throw ''Conflicting machine upgrade and removal markers''}',''))}
- NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('$hasPending -and $hasRemoval','$hasPending -or $hasRemoval'))}
+ function Assert-PendingMissingPriorSource([string]$Source){
+  $tokens=$null;$errors=$null
+  $ast=[Management.Automation.Language.Parser]::ParseInput($Source,[ref]$tokens,[ref]$errors)
+  if(@($errors).Count){throw 'Machine registration syntax invalid'}
+  $assigns=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$pendingMissingPrior'},$true))
+  if($assigns.Count-ne1 -or $assigns[0].Right.Extent.Text -cne '$Mode -in @(''Probe'',''BeginUpgrade'',''Complete'') -and $hasPending -and -not $hasActive -and $pending -ceq $Generation -and -not (Test-Path -LiteralPath $old)'){
+    throw 'Pending missing-prior guard must cover Probe, BeginUpgrade, and Complete'
+  }
+  $ifs=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.IfStatementAst] -and $node.Clauses.Count-eq1 -and $node.Clauses[0].Item1.Extent.Text -ceq '$pendingMissingPrior'},$true))
+  if($ifs.Count-ne1 -or !$ifs[0].ElseClause -or $ifs[0].Clauses[0].Item2.Extent.Text -notmatch 'Assert-Ordinary \$install \$true'){
+    throw 'Pending missing-prior branch must verify ordinary install directory and preserve else manifest check'
+  }
+ }
+ Assert-PendingMissingPriorSource $admission;$passed++
+ NeedReject{Assert-PendingMissingPriorSource ($admission.Replace('@(''Probe'',''BeginUpgrade'',''Complete'')','@(''Complete'')'))}
+ NeedReject{Assert-PendingMissingPriorSource ($admission.Replace('Assert-Ordinary $install $true','Test-Path -LiteralPath $install'))}
+ function Assert-NoParamLocalCaseCollision([string]$Source){
+  $tokens=$null;$errors=$null
+  $ast=[Management.Automation.Language.Parser]::ParseInput($Source,[ref]$tokens,[ref]$errors)
+  if(@($errors).Count){throw 'Recovery script syntax invalid'}
+  $funcs=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst]},$true))
+  if($funcs.Count-lt5){throw 'Expected recovery helper functions'}
+  foreach($fn in $funcs){
+   $paramNames=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+   $params=@()
+   if($fn.Parameters){$params+=@($fn.Parameters)}
+   if($fn.Body.ParamBlock -and $fn.Body.ParamBlock.Parameters){$params+=@($fn.Body.ParamBlock.Parameters)}
+   foreach($p in $params){[void]$paramNames.Add($p.Name.VariablePath.UserPath)}
+   $assigns=@($fn.Body.FindAll({param($node)$node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left -is [Management.Automation.Language.VariableExpressionAst]},$false))
+   foreach($a in $assigns){
+    $lhs=$a.Left.VariablePath.UserPath
+    if($paramNames.Contains($lhs) -and $params.Where({$_.Name.VariablePath.UserPath -ceq $lhs}).Count -eq 0){
+     throw "Case-insensitive parameter/local collision in $($fn.Name): $lhs"
+    }
+   }
+  }
+ }
+ Assert-NoParamLocalCaseCollision $recover;$passed++
+ NeedReject{Assert-NoParamLocalCaseCollision 'function f1([bool]$Active){$active=$null};function f2{};function f3{};function f4{};function f5{}'}
+ NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('$hasPending -and -not $hasActive -and $pending -ceq $Generation -and ($hasRemoval','$hasPending -and ($hasRemoval'))}
+ NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('if($hasPending -and $hasRemoval -and -not $resumeFinalizer){throw ''Conflicting machine upgrade and removal markers''}',''))}
+ NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('$hasPending -and $hasRemoval -and -not $resumeFinalizer','$hasPending -or $hasRemoval'))}
  NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('Assert-NoCompletedUninstallResidue $reg',''))}
  NeedReject{Assert-FinalizerResidueConflictSource ($admission.Replace('Get-FinalizerRegistrationTreeState $true ''HELD''','Get-FinalizerRegistrationTreeState $true ''ANY'''))}
  Assert-RemovalRecoveryOrder $iss;$passed++
@@ -307,6 +360,33 @@ if($SelfTest){
  foreach($invalid in '0.0.99-x64','0.0.98-x64','0.1.0-arm64','0.1-x64'){
   NeedReject{Get-UpgradeVersions 'CloudSync-Setup-0.0.99-x64.exe' "CloudSync-Setup-$invalid.exe" 'x64'}
  }
+ function Assert-ScriptAstHygiene([string]$ScriptText,[string]$Label){
+  $kw=@('if','else','elseif','foreach','for','while','do','until','switch','try','catch','finally','trap','return','throw','break','continue','exit','function','filter','param','begin','process','end')
+  $tok=$null;$err=$null
+  $ast=[System.Management.Automation.Language.Parser]::ParseInput($ScriptText,[ref]$tok,[ref]$err)
+  if($err -and $err.Count -gt 0){throw "AST parse error in $Label"}
+  foreach($cmd in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.CommandAst]},$true)){
+   $cn=$cmd.GetCommandName()
+   if($null -ne $cn -and ($kw -contains $cn.ToLowerInvariant())){throw "Keyword parsed as command in ${Label}:$($cmd.Extent.StartLineNumber) ($cn)"}
+  }
+  foreach($fd in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst]},$true)){
+   $pm=@{}
+   $pa=@();if($fd.Parameters){$pa+=$fd.Parameters};if($fd.Body -and $fd.Body.ParamBlock -and $fd.Body.ParamBlock.Parameters){$pa+=$fd.Body.ParamBlock.Parameters}
+   foreach($p in $pa){$pn=$p.Name.VariablePath.UserPath;$pm[$pn.ToLowerInvariant()]=$pn}
+   foreach($as in $fd.Body.FindAll({param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst]},$true)){
+    if($as.Left -is [System.Management.Automation.Language.VariableExpressionAst]){
+     $vn=$as.Left.VariablePath.UserPath;$lk=$vn.ToLowerInvariant()
+     if($pm.ContainsKey($lk) -and $pm[$lk] -cne $vn){throw "Case-insensitive param/local collision in ${Label}:$($fd.Name) ($($pm[$lk]) vs $vn)"}
+    }
+   }
+  }
+ }
+ foreach($rel in @('../windows/installer/Initialize-MachineRegistration.ps1','../windows/installer/register-shell-machine.ps1','../windows/installer/Validate-ShellGeneration.ps1','../windows/installer/New-ShellGenerationManifest.ps1','windows-machine-b3-admission.ps1','windows-machine-b3-companion.ps1','windows-machine-b3-recovery-acceptance.ps1','windows-machine-installer-smoke.ps1')){
+  $p=Join-Path $PSScriptRoot $rel
+  if(Test-Path -LiteralPath $p){Assert-ScriptAstHygiene (Get-Content -LiteralPath $p -Raw -ErrorAction Stop) $rel;$passed++}
+ }
+ NeedReject{Assert-ScriptAstHygiene 'Join-Path $a (if($b){"x"}else{"y"})' 'synthetic-kw-cmd'}
+ NeedReject{Assert-ScriptAstHygiene 'function F([bool]$Active){$active="C:\Program Files\CloudSync"}' 'synthetic-case-collision'}
  Write-Output "PASS $passed synthetic admission/snapshot/census/source-order checks; no registry or setup operations";exit 0
 }
 # Deliberately refuse ordinary development machines. A separately reviewed clean

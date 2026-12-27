@@ -15,8 +15,16 @@ public final class Json {
     private Json() {}
 
     public static Object parse(String text) {
+        return parse(text, false);
+    }
+
+    public static Object parseStrict(String text) {
+        return parse(text, true);
+    }
+
+    private static Object parse(String text, boolean rejectDuplicateKeys) {
         if (text == null) throw new IllegalArgumentException("JSON input is null");
-        Parser p = new Parser(text);
+        Parser p = new Parser(text, rejectDuplicateKeys);
         Object v = p.value();
         p.skipWs();
         if (p.pos != text.length()) throw p.error("trailing characters after JSON value");
@@ -24,9 +32,42 @@ public final class Json {
     }
 
     public static Map<String, Object> parseObject(String text) {
-        Object v = parse(text);
+        Object v = parse(text, false);
         if (!(v instanceof Map<?, ?> m)) throw new IllegalArgumentException("JSON value is not an object");
         return map(m);
+    }
+
+    public static Map<String, Object> parseObjectStrict(String text) {
+        Object v = parse(text, true);
+        if (!(v instanceof Map<?, ?> m)) throw new IllegalArgumentException("JSON value is not an object");
+        return map(m);
+    }
+
+    public static Object deepUnmodifiableCopy(Object value) {
+        if (value == null || value instanceof String || value instanceof Number || value instanceof Boolean) {
+            return value;
+        }
+        if (value instanceof Map<?, ?> m) {
+            Map<String, Object> copy = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> e : m.entrySet()) {
+                copy.put(String.valueOf(e.getKey()), deepUnmodifiableCopy(e.getValue()));
+            }
+            return java.util.Collections.unmodifiableMap(copy);
+        }
+        if (value instanceof List<?> l) {
+            List<Object> copy = new ArrayList<>(l.size());
+            for (Object item : l) {
+                copy.add(deepUnmodifiableCopy(item));
+            }
+            return java.util.Collections.unmodifiableList(copy);
+        }
+        return value;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> deepUnmodifiableMap(Map<String, Object> map) {
+        if (map == null) return Map.of();
+        return (Map<String, Object>) deepUnmodifiableCopy(map);
     }
 
     public static String stringify(Object value) {
@@ -186,10 +227,12 @@ public final class Json {
 
     private static final class Parser {
         final String s;
+        final boolean rejectDuplicateKeys;
         int pos;
 
-        Parser(String s) {
+        Parser(String s, boolean rejectDuplicateKeys) {
             this.s = s;
+            this.rejectDuplicateKeys = rejectDuplicateKeys;
         }
 
         IllegalArgumentException error(String message) {
@@ -240,6 +283,9 @@ public final class Json {
                 skipWs();
                 if (pos >= s.length() || s.charAt(pos) != ':') throw error("expected ':'");
                 pos++;
+                if (rejectDuplicateKeys && out.containsKey(key)) {
+                    throw error("duplicate object key: " + key);
+                }
                 out.put(key, value());
                 skipWs();
                 if (pos >= s.length()) throw error("unterminated object");

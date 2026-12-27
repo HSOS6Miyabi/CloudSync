@@ -1,0 +1,459 @@
+name: Dedicated B3 independent installer qualification and recovery (x64)
+
+on:
+  push:
+    branches:
+      - 'review/hosted-b3-recovery-*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-normal-unsigned:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && startsWith(github.ref, 'refs/heads/review/hosted-b3-recovery-') && github.event_name == 'push' && github.run_attempt == 1 && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.event.before == '0000000000000000000000000000000000000000' && github.event.after == github.sha
+    runs-on: windows-latest
+    timeout-minutes: 75
+    outputs:
+      generation: ${{ steps.package.outputs.generation }}
+      agent_sha256: ${{ steps.package.outputs.agent_sha256 }}
+      setup_name: ${{ steps.package.outputs.setup_name }}
+      setup_sha256: ${{ steps.package.outputs.setup_sha256 }}
+      setup_bytes: ${{ steps.package.outputs.setup_bytes }}
+      baseline_generation: ${{ steps.baseline.outputs.generation }}
+      baseline_agent_sha256: ${{ steps.baseline.outputs.agent_sha256 }}
+      baseline_setup_name: ${{ steps.baseline.outputs.setup_name }}
+      baseline_setup_sha256: ${{ steps.baseline.outputs.setup_sha256 }}
+      baseline_setup_bytes: ${{ steps.baseline.outputs.setup_bytes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Run synthetic installer self-tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./tests/windows-machine-installer-smoke.ps1 -SelfTest
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build normal shipping GUI and agent (0.1.0 candidate)
+        shell: pwsh
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S windows -B windows/build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build windows/build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc --features cloudsync/webdav-http3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p wps365-sdk --bin nwafu-captcha
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          . ./windows/installer/Assert-TransportCapabilities.ps1
+          Assert-ShippingTransportAgent (Resolve-Path -LiteralPath target/x86_64-pc-windows-msvc/release/cloudsync.exe).Path
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Restore exact WPS helper lockfile dependencies in isolated build input
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./windows/installer/normal-machine-package-stage-guard.ps1
+          $helper = (Resolve-Path -LiteralPath tools/wps-email-login).Path
+          $modules = (Assert-NormalPackageOrdinary (Join-Path $helper 'node_modules') $true).FullName
+          $restore = (New-NormalPackageDirectory (Join-Path $env:RUNNER_TEMP 'wps-runtime-locked-restore')).FullName
+          foreach ($name in 'package.json','package-lock.json') {
+            Copy-NormalPackageFile (Join-Path $helper $name) (Join-Path $restore $name)
+          }
+          $lock = Get-Content -LiteralPath (Join-Path $helper 'package-lock.json') -Raw | ConvertFrom-Json -AsHashtable
+          $names = @($lock.packages.Keys | Where-Object { $_ })
+          if ($lock.lockfileVersion -ne 3 -or $names.Count -ne 18 -or @($names | Where-Object { $_ -cnotmatch '^node_modules/[a-z0-9][a-z0-9-]*$' }).Count -ne 0) { throw 'Unexpected approved runtime lock topology' }
+          foreach ($key in $names) {
+            if ($lock.packages[$key].resolved -cnotmatch '^https://mirrors\.tencent\.com/npm/' -or $lock.packages[$key].integrity -cnotmatch '^sha512-[A-Za-z0-9+/]+={0,2}$') { throw 'Unpinned runtime package' }
+          }
+          Push-Location $restore
+          try {
+            npm ci --omit=dev --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw 'Locked WPS runtime restore failed' }
+          } finally { Pop-Location }
+          foreach ($key in $names) {
+            $leaf = $key.Substring('node_modules/'.Length)
+            $source = Join-Path $restore $key
+            if ($leaf -ceq 'playwright-core') { continue }
+            Copy-NormalPackageTree $source (Join-Path $modules $leaf)
+          }
+      - name: Build and verify official normal unsigned 0.1.0 package
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgLog = Join-Path $env:RUNNER_TEMP 'b3-package-candidate-0.1.0.log'
+          $outLines = & pwsh -NoProfile -File ./windows/installer/build.ps1 -Architecture x64 -AgentPath target/x86_64-pc-windows-msvc/release/cloudsync.exe
+          if ($LASTEXITCODE -ne 0) { throw "Normal 0.1.0 packaging failed ($LASTEXITCODE)" }
+          [IO.File]::WriteAllLines($pkgLog, [string[]]$outLines, [Text.UTF8Encoding]::new($false))
+          $setup = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')[0]
+          $side = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.sha256')[0]
+          $record = (Get-Content -LiteralPath $side.FullName -Raw).TrimEnd("`r", "`n")
+          if (!($record -cmatch '^([0-9a-f]{64})  ([^\r\n]+)$')) { throw 'Invalid digest sidecar' }
+          $sha = $Matches[1]
+          $manifest = @(Get-ChildItem -LiteralPath dist/installer -File -Recurse -Filter 'shell-generation-*.manifest')
+          if ($manifest.Count -ne 1 -or $setup.Name -cne 'CloudSync-Setup-0.1.0-x64.exe') { throw 'Unexpected 0.1.0 build output' }
+          $compilerInputsDir = Join-Path $env:RUNNER_TEMP 'b3-compiler-inputs'
+          [void](New-Item -ItemType Directory -Path $compilerInputsDir -ErrorAction Stop)
+          $verifiedJson = ./tests/verify-machine-package-inputs.ps1 -Stage (Resolve-Path -LiteralPath windows/build/installer-stage).Path -Log $pkgLog -InstallerSource (Resolve-Path -LiteralPath windows/installer).Path -Setup $setup.FullName
+          [IO.File]::WriteAllText((Join-Path $compilerInputsDir 'compiler-inputs-0.1.0.json'), ($verifiedJson -join "`n"), [Text.UTF8Encoding]::new($false))
+          $genHash = (Get-FileHash -LiteralPath $manifest[0].FullName).Hash.ToLowerInvariant()
+          $agentHash = (Get-FileHash -LiteralPath target/x86_64-pc-windows-msvc/release/cloudsync.exe).Hash.ToLowerInvariant()
+          "generation=$genHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "agent_sha256=$agentHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "setup_name=$($setup.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "setup_sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "setup_bytes=$($setup.Length)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: Build and verify distinct prior-generation 0.0.99 baseline package
+        id: baseline
+        shell: pwsh
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+          CANDIDATE_GEN: ${{ steps.package.outputs.generation }}
+          CANDIDATE_AGENT: ${{ steps.package.outputs.agent_sha256 }}
+          CANDIDATE_SETUP: ${{ steps.package.outputs.setup_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Start-Sleep -Seconds 2
+          $baseRoot = Join-Path $env:RUNNER_TEMP 'b3-baseline-0.0.99-src'
+          git clone --quiet $env:GITHUB_WORKSPACE $baseRoot
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline local clone failed' }
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'windows\.winapp') -Destination (Join-Path $baseRoot 'windows\.winapp') -Recurse -ErrorAction Stop
+          $restoreModules = Join-Path $env:RUNNER_TEMP 'wps-runtime-locked-restore\node_modules'
+          $destModules = Join-Path $baseRoot 'tools\wps-email-login\node_modules'
+          foreach ($dir in Get-ChildItem -LiteralPath $restoreModules -Directory) {
+            if ($dir.Name -ceq 'playwright-core') { continue }
+            Copy-Item -LiteralPath $dir.FullName -Destination (Join-Path $destModules $dir.Name) -Recurse -ErrorAction Stop
+          }
+          foreach ($file in 'Cargo.toml','Cargo.lock') {
+            $p = Join-Path $baseRoot $file
+            $src = Get-Content -LiteralPath $p -Raw
+            $pat = [regex]'(?m)^name = "cloudsync"\r?\nversion = "0\.1\.0"(?=\r?$)'
+            if ($pat.Matches($src).Count -ne 1) { throw "Unexpected pinned package in $file" }
+            $src = $pat.Replace($src, "name = ""cloudsync""`nversion = ""0.0.99""")
+            [IO.File]::WriteAllText($p, $src, [Text.UTF8Encoding]::new($false))
+          }
+          $runtimeExe = (Resolve-Path -LiteralPath windows/build/installer-stage/WindowsAppRuntimeInstall-x64.exe).Path
+          $sharedCargoTarget = (Resolve-Path -LiteralPath target).Path
+          Push-Location $baseRoot
+          try {
+            cmake -S windows -B windows/build -A x64
+            if ($LASTEXITCODE -ne 0) { throw 'Baseline cmake configure failed' }
+            cmake --build windows/build --config Release --parallel
+            if ($LASTEXITCODE -ne 0) { throw 'Baseline cmake build failed' }
+            $env:CARGO_TARGET_DIR = $sharedCargoTarget
+            cargo build --locked --release --target x86_64-pc-windows-msvc --features cloudsync/webdav-http3
+            if ($LASTEXITCODE -ne 0) { throw 'Baseline cargo build failed' }
+            $agentExe = Join-Path $sharedCargoTarget 'x86_64-pc-windows-msvc\release\cloudsync.exe'
+            . ./windows/installer/Assert-TransportCapabilities.ps1
+            Assert-ShippingTransportAgent $agentExe
+            $pkgLog = Join-Path $env:RUNNER_TEMP 'b3-package-baseline-0.0.99.log'
+            $outLines = & pwsh -NoProfile -File ./windows/installer/build.ps1 -Architecture x64 -AgentPath $agentExe -RuntimeInstaller $runtimeExe
+            if ($LASTEXITCODE -ne 0) { throw "Baseline 0.0.99 packaging failed ($LASTEXITCODE)" }
+            [IO.File]::WriteAllLines($pkgLog, [string[]]$outLines, [Text.UTF8Encoding]::new($false))
+            $setup = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')[0]
+            $side = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.sha256')[0]
+            $record = (Get-Content -LiteralPath $side.FullName -Raw).TrimEnd("`r", "`n")
+            if (!($record -cmatch '^([0-9a-f]{64})  ([^\r\n]+)$')) { throw 'Invalid baseline digest sidecar' }
+            $sha = $Matches[1]
+            $manifest = @(Get-ChildItem -LiteralPath dist/installer -File -Recurse -Filter 'shell-generation-*.manifest')
+            if ($manifest.Count -ne 1 -or $setup.Name -cne 'CloudSync-Setup-0.0.99-x64.exe') { throw 'Unexpected 0.0.99 build output' }
+            $verifiedJson = ./tests/verify-machine-package-inputs.ps1 -Stage (Resolve-Path -LiteralPath windows/build/installer-stage).Path -Log $pkgLog -InstallerSource (Resolve-Path -LiteralPath windows/installer).Path -Setup $setup.FullName
+            [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'b3-compiler-inputs\compiler-inputs-0.0.99.json'), ($verifiedJson -join "`n"), [Text.UTF8Encoding]::new($false))
+            $genHash = (Get-FileHash -LiteralPath $manifest[0].FullName).Hash.ToLowerInvariant()
+            $agentHash = (Get-FileHash -LiteralPath $agentExe).Hash.ToLowerInvariant()
+            if ($genHash -ceq $env:CANDIDATE_GEN -or $agentHash -ceq $env:CANDIDATE_AGENT -or $sha -ceq $env:CANDIDATE_SETUP) {
+              throw 'Baseline 0.0.99 must differ in shell generation, agent digest, and setup digest from 0.1.0'
+            }
+            $destOut = Join-Path $env:GITHUB_WORKSPACE 'dist\baseline-installer'
+            [void](New-Item -ItemType Directory -Path $destOut -ErrorAction Stop)
+            Copy-Item -LiteralPath $setup.FullName -Destination (Join-Path $destOut $setup.Name) -ErrorAction Stop
+            Copy-Item -LiteralPath $side.FullName -Destination (Join-Path $destOut $side.Name) -ErrorAction Stop
+            "generation=$genHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "agent_sha256=$agentHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "setup_name=$($setup.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "setup_sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "setup_bytes=$($setup.Length)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } finally { Pop-Location }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b3-unsigned-installer-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/installer/CloudSync-Setup-*.exe
+            dist/installer/CloudSync-Setup-*.exe.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b3-unsigned-baseline-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/baseline-installer/CloudSync-Setup-*.exe
+            dist/baseline-installer/CloudSync-Setup-*.exe.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b3-compiler-inputs-${{ github.run_id }}
+          path: ${{ runner.temp }}/b3-compiler-inputs/*.json
+          if-no-files-found: error
+          retention-days: 7
+
+  capture-candidate:
+    needs: [build-normal-unsigned]
+    if: github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 15
+    outputs:
+      capture_sha256: ${{ steps.proof.outputs.capture_sha256 }}
+    env:
+      SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.setup_name }}
+      SETUP_SHA: ${{ needs.build-normal-unsigned.outputs.setup_sha256 }}
+      SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.setup_bytes }}
+      GENERATION: ${{ needs.build-normal-unsigned.outputs.generation }}
+      AGENT_SHA: ${{ needs.build-normal-unsigned.outputs.agent_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: b3-unsigned-installer-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/installer
+      - id: proof
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $argsMap=@{
+            RunDisposableMachine=$true
+            ExpectedComputerName=$env:COMPUTERNAME
+            ExpectedCheckoutSha=$env:GITHUB_SHA
+            ExpectedRunId=$env:GITHUB_RUN_ID
+            Setup=Join-Path $env:GITHUB_WORKSPACE "dist\installer\$env:SETUP_NAME"
+            SetupSHA256=$env:SETUP_SHA
+            SetupBytes=$env:SETUP_BYTES
+            EvidenceRoot=Join-Path $env:RUNNER_TEMP ("b3-recovery-evidence-"+$env:GITHUB_RUN_ID+"-"+[guid]::NewGuid().ToString('N'))
+            Generation=$env:GENERATION
+            AgentSHA256=$env:AGENT_SHA
+            PackageRole='candidate'
+          }
+          ./tests/windows-machine-b3-companion.ps1 @argsMap
+
+  capture-baseline:
+    needs: [build-normal-unsigned]
+    if: github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 15
+    outputs:
+      capture_sha256: ${{ steps.proof.outputs.capture_sha256 }}
+    env:
+      SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.baseline_setup_name }}
+      SETUP_SHA: ${{ needs.build-normal-unsigned.outputs.baseline_setup_sha256 }}
+      SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.baseline_setup_bytes }}
+      GENERATION: ${{ needs.build-normal-unsigned.outputs.baseline_generation }}
+      AGENT_SHA: ${{ needs.build-normal-unsigned.outputs.baseline_agent_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: b3-unsigned-baseline-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/baseline-installer
+      - id: proof
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $argsMap=@{
+            RunDisposableMachine=$true
+            ExpectedComputerName=$env:COMPUTERNAME
+            ExpectedCheckoutSha=$env:GITHUB_SHA
+            ExpectedRunId=$env:GITHUB_RUN_ID
+            Setup=Join-Path $env:GITHUB_WORKSPACE "dist\baseline-installer\$env:SETUP_NAME"
+            SetupSHA256=$env:SETUP_SHA
+            SetupBytes=$env:SETUP_BYTES
+            EvidenceRoot=Join-Path $env:RUNNER_TEMP ("b3-recovery-evidence-"+$env:GITHUB_RUN_ID+"-"+[guid]::NewGuid().ToString('N'))
+            Generation=$env:GENERATION
+            AgentSHA256=$env:AGENT_SHA
+            PackageRole='baseline'
+          }
+          ./tests/windows-machine-b3-companion.ps1 @argsMap
+
+  readback-candidate:
+    needs: [build-normal-unsigned, capture-candidate]
+    if: github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 15
+    outputs:
+      pin_sha256: ${{ steps.proof.outputs.pin_sha256 }}
+      pin_bytes: ${{ steps.proof.outputs.pin_bytes }}
+    env:
+      SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.setup_name }}
+      SETUP_SHA: ${{ needs.build-normal-unsigned.outputs.setup_sha256 }}
+      SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.setup_bytes }}
+      GENERATION: ${{ needs.build-normal-unsigned.outputs.generation }}
+      AGENT_SHA: ${{ needs.build-normal-unsigned.outputs.agent_sha256 }}
+      CAPTURE_SHA256: ${{ needs.capture-candidate.outputs.capture_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: b3-unsigned-installer-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/installer
+      - id: proof
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $argsMap=@{
+            RunDisposableMachine=$true
+            ExpectedComputerName=$env:COMPUTERNAME
+            ExpectedCheckoutSha=$env:GITHUB_SHA
+            ExpectedRunId=$env:GITHUB_RUN_ID
+            Setup=Join-Path $env:GITHUB_WORKSPACE "dist\installer\$env:SETUP_NAME"
+            SetupSHA256=$env:SETUP_SHA
+            SetupBytes=$env:SETUP_BYTES
+            EvidenceRoot=Join-Path $env:RUNNER_TEMP ("b3-recovery-evidence-"+$env:GITHUB_RUN_ID+"-"+[guid]::NewGuid().ToString('N'))
+            Generation=$env:GENERATION
+            AgentSHA256=$env:AGENT_SHA
+            PackageRole='candidate'
+          }
+          ./tests/windows-machine-b3-companion.ps1 @argsMap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b3-member-evidence-${{ github.run_id }}
+          path: |
+            dist/b3-installed-member-pins.json
+            dist/b3-installed-member-readback.json
+          if-no-files-found: error
+          retention-days: 7
+
+  readback-baseline:
+    needs: [build-normal-unsigned, capture-baseline]
+    if: github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 15
+    outputs:
+      pin_sha256: ${{ steps.proof.outputs.pin_sha256 }}
+      pin_bytes: ${{ steps.proof.outputs.pin_bytes }}
+    env:
+      SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.baseline_setup_name }}
+      SETUP_SHA: ${{ needs.build-normal-unsigned.outputs.baseline_setup_sha256 }}
+      SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.baseline_setup_bytes }}
+      GENERATION: ${{ needs.build-normal-unsigned.outputs.baseline_generation }}
+      AGENT_SHA: ${{ needs.build-normal-unsigned.outputs.baseline_agent_sha256 }}
+      CAPTURE_SHA256: ${{ needs.capture-baseline.outputs.capture_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: b3-unsigned-baseline-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/baseline-installer
+      - id: proof
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $argsMap=@{
+            RunDisposableMachine=$true
+            ExpectedComputerName=$env:COMPUTERNAME
+            ExpectedCheckoutSha=$env:GITHUB_SHA
+            ExpectedRunId=$env:GITHUB_RUN_ID
+            Setup=Join-Path $env:GITHUB_WORKSPACE "dist\baseline-installer\$env:SETUP_NAME"
+            SetupSHA256=$env:SETUP_SHA
+            SetupBytes=$env:SETUP_BYTES
+            EvidenceRoot=Join-Path $env:RUNNER_TEMP ("b3-recovery-evidence-"+$env:GITHUB_RUN_ID+"-"+[guid]::NewGuid().ToString('N'))
+            Generation=$env:GENERATION
+            AgentSHA256=$env:AGENT_SHA
+            PackageRole='baseline'
+          }
+          ./tests/windows-machine-b3-companion.ps1 @argsMap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b3-baseline-member-evidence-${{ github.run_id }}
+          path: |
+            dist/b3-baseline-member-pins.json
+            dist/b3-baseline-member-readback.json
+          if-no-files-found: error
+          retention-days: 7
+
+  recovery:
+    needs: [build-normal-unsigned, readback-candidate, readback-baseline]
+    if: github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.setup_name }}
+      SETUP_SHA: ${{ needs.build-normal-unsigned.outputs.setup_sha256 }}
+      SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.setup_bytes }}
+      PIN_SHA: ${{ needs.readback-candidate.outputs.pin_sha256 }}
+      PIN_BYTES: ${{ needs.readback-candidate.outputs.pin_bytes }}
+      BASE_SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.baseline_setup_name }}
+      BASE_SETUP_SHA: ${{ needs.build-normal-unsigned.outputs.baseline_setup_sha256 }}
+      BASE_SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.baseline_setup_bytes }}
+      BASE_PIN_SHA: ${{ needs.readback-baseline.outputs.pin_sha256 }}
+      BASE_PIN_BYTES: ${{ needs.readback-baseline.outputs.pin_bytes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: b3-unsigned-installer-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/installer
+      - uses: actions/download-artifact@v4
+        with:
+          name: b3-unsigned-baseline-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/baseline-installer
+      - uses: actions/download-artifact@v4
+        with:
+          name: b3-member-evidence-${{ github.run_id }}
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: b3-baseline-member-evidence-${{ github.run_id }}
+          path: dist
+      - id: proof
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $argsMap=@{
+            RunDisposableMachine=$true
+            ExpectedComputerName=$env:COMPUTERNAME
+            ExpectedCheckoutSha=$env:GITHUB_SHA
+            ExpectedRunId=$env:GITHUB_RUN_ID
+            Setup=Join-Path $env:GITHUB_WORKSPACE "dist\installer\$env:SETUP_NAME"
+            SetupSHA256=$env:SETUP_SHA
+            SetupBytes=$env:SETUP_BYTES
+            InstalledMemberEvidence=Join-Path $env:GITHUB_WORKSPACE 'dist\b3-installed-member-pins.json'
+            InstalledMemberEvidenceSHA256=$env:PIN_SHA
+            InstalledMemberEvidenceBytes=$env:PIN_BYTES
+            BaselineSetup=Join-Path $env:GITHUB_WORKSPACE "dist\baseline-installer\$env:BASE_SETUP_NAME"
+            BaselineSetupSHA256=$env:BASE_SETUP_SHA
+            BaselineSetupBytes=$env:BASE_SETUP_BYTES
+            BaselineMemberEvidence=Join-Path $env:GITHUB_WORKSPACE 'dist\b3-baseline-member-pins.json'
+            BaselineMemberEvidenceSHA256=$env:BASE_PIN_SHA
+            BaselineMemberEvidenceBytes=$env:BASE_PIN_BYTES
+            EvidenceRoot=Join-Path $env:RUNNER_TEMP ("b3-recovery-evidence-"+$env:GITHUB_RUN_ID+"-"+[guid]::NewGuid().ToString('N'))
+          }
+          ./tests/windows-machine-b3-recovery-acceptance.ps1 @argsMap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b3-recovery-snapshots-${{ github.run_id }}
+          path: dist/b3-recovery-snapshots/*.json
+          if-no-files-found: error
+          retention-days: 14
