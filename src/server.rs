@@ -693,7 +693,24 @@ impl Server{
         }
         Ok(())
     }
+    // A competing commit can complete after validate_mutation releases db.
+    // Only a confirmed changed history/revision at the same indexed path may
+    // replace the original basis-read error. An unknown reread is not stale.
+    fn upload_basis_error(&self,m:&Mutation,original:anyhow::Error)->anyhow::Error{
+        let db=self.db.lock().unwrap();
+        match db.epoch(){
+            Ok(epoch) if epoch!=m.epoch=>anyhow::anyhow!("remote history changed"),
+            Ok(_)=>match db.entry(&m.path){
+                Ok(current) if current.revision!=m.basis=>anyhow::anyhow!("stale revision"),
+                _=>original,
+            },
+            Err(_)=>original,
+        }
+    }
     fn prepare_upload(&self,u:Upload)->Result<Missing>{
+        self.prepare_upload_with_basis_hook(u,||Ok(()))
+    }
+    fn prepare_upload_with_basis_hook(&self,u:Upload,before_basis:impl FnOnce()->Result<()>)->Result<Missing>{
         let _upload=self.upload_lock(&u.mutation.id)?.write().unwrap();
         ensure!(u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"invalid manifest");
         let db=self.db.lock().unwrap();
@@ -725,7 +742,16 @@ impl Server{
         stage.verify(&self.w)?;stage.file.set_len(u.manifest.size)?;drop(reservation);
         let f=&mut stage.file;
         let mut reused=HashMap::new();
-        let mut basis=if old.kind=="file"{let file=self.w.path(&u.mutation.path)?;let m=self.manifest(&u.mutation.path,&old.hash)?;if m.hash==old.hash{for c in m.chunks{reused.insert(c.hash.clone(),c);}Some(File::open(file)?)}else{None}}else{None};
+        let mut basis=if old.kind=="file"{
+            before_basis()?;
+            let file=self.w.path(&u.mutation.path)?;
+            let m=self.manifest(&u.mutation.path,&old.hash)
+                .map_err(|e|self.upload_basis_error(&u.mutation,e))?;
+            if m.hash==old.hash{
+                for c in m.chunks{reused.insert(c.hash.clone(),c);}
+                Some(File::open(file).map_err(|e|self.upload_basis_error(&u.mutation,e.into()))?)
+            }else{None}
+        }else{None};
         let mut missing=vec![];
         for (i,c) in u.manifest.chunks.iter().enumerate(){
             if read_chunk(f,c).is_ok(){continue;}
@@ -2322,5 +2348,76 @@ fn recovered_native_publish_receipt_retains_unqualified_candidate_and_original()
         }
         drop(server);t.disable_cleanup(false);
     }
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change()->Result<()>{
+    #[cfg(windows)]
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+    let live=root.join("file.bin");let neighbor=root.join("neighbor.bin");
+    fs::write(&neighbor,b"neighbor retained")?;
+    let server=Server::open(&root,&state,"owned-basis-race-fixture".into())?;
+    let make_upload=|label:&[u8],payload:&[u8]|->Result<Upload>{
+        let manifest=manifest(payload)?;
+        let db=server.db.lock().unwrap();
+        Ok(Upload{mutation:Mutation{id:digest(label),path:"file.bin".into(),epoch:db.epoch()?,basis:db.entry("file.bin")?.revision,entry:manifest.entry()},manifest})
+    };
+    let fill=|u:&Upload,payload:&[u8]|->Result<()>{
+        let missing=server.prepare_upload(u.clone())?;
+        assert!(missing.committed.is_none());
+        for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&u.mutation.id,i,&payload[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
+        Ok(())
+    };
+    let initial=b"owned initial exact bytes";
+    let seed=make_upload(b"basis race seed",initial)?;
+    fill(&seed,initial)?;
+    server.commit_mutation(seed.mutation.clone())?;
+    let winner_bytes=b"owned winning replacement";
+    let winner=make_upload(b"basis race winner",winner_bytes)?;
+    fill(&winner,winner_bytes)?;
+    let loser=make_upload(b"basis race loser",b"owned losing candidate")?;
+    assert_eq!(winner.mutation.basis,loser.mutation.basis);
+    let (epoch,seq)={let db=server.db.lock().unwrap();(db.epoch()?,db.seq()?)};
+    let stage=server.upload_path(&loser.mutation.id)?;let info=server.upload_info(&loser.mutation.id)?;
+    let mut witness=None;
+    let err=server.prepare_upload_with_basis_hook(loser.clone(),||{
+        witness=Some((file_key(&stage,&fs::symlink_metadata(&stage)?),fs::read(&stage)?,fs::read(&info)?));
+        server.commit_mutation(winner.mutation.clone())?;
+        Ok(())
+    }).err().context("stale basis unexpectedly prepared")?;
+    assert_eq!(err.to_string(),"stale revision");
+    let (stage_id,stage_bytes,info_bytes)=witness.context("race hook not reached")?;
+    assert!(!stage_id.is_empty());
+    assert_eq!(file_key(&stage,&fs::symlink_metadata(&stage)?),stage_id);
+    assert_eq!(fs::read(&stage)?,stage_bytes);assert_eq!(fs::read(&info)?,info_bytes);
+    assert_eq!(fs::read(&live)?,winner_bytes);
+    {
+        let db=server.db.lock().unwrap();
+        assert_eq!(db.epoch()?,epoch);assert_eq!(db.seq()?,seq+1);
+        assert!(db.pending()?.is_none()&&db.receipt(&loser.mutation)?.is_none());
+        assert!(db.receipt(&winner.mutation)?.is_some());
+    }
+    // A same-revision ordinary open error must remain the original I/O
+    // error, not an invented competing-client conflict. No external root.
+    let same=make_upload(b"basis same revision",b"owned same revision candidate")?;
+    let current={let db=server.db.lock().unwrap();db.entry("file.bin")?};
+    server.manifest("file.bin",&current.hash)?;
+    let saved=root.join("owned-saved-fixture.bin");
+    let err=server.prepare_upload_with_basis_hook(same.clone(),||{fs::rename(&live,&saved)?;Ok(())})
+        .err().context("missing basis unexpectedly prepared")?;
+    assert_eq!(err.downcast_ref::<std::io::Error>().map(|e|e.kind()),Some(std::io::ErrorKind::NotFound));
+    fs::rename(&saved,&live)?;
+    let db=server.db.lock().unwrap();
+    assert_eq!(db.epoch()?,epoch);assert_eq!(db.seq()?,seq+1);
+    assert_eq!(db.entry("file.bin")?,current);
+    assert!(db.pending()?.is_none()&&db.receipt(&same.mutation)?.is_none());
+    assert_eq!(fs::read(&live)?,winner_bytes);assert_eq!(fs::read(&neighbor)?,b"neighbor retained");
+    drop(db);
+    let mut prior_history=same.mutation.clone();prior_history.epoch="different-owned-fixture-epoch".into();
+    assert_eq!(server.upload_basis_error(&prior_history,anyhow::anyhow!("original fixture error")).to_string(),"remote history changed");
+    drop(server);t.disable_cleanup(false);
     Ok(())
 }
