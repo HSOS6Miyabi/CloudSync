@@ -102,6 +102,7 @@ pub struct Provider;
 impl Provider{
     pub fn start(_: &Path,_:String,_:String)->Result<Self>{anyhow::bail!("Cloud Filter requires Windows")}
     pub fn start_with_pause_hydration(_: &Path,_:String,_:String,_:bool)->Result<Self>{anyhow::bail!("Cloud Filter requires Windows")}
+    pub fn start_with_options(_: &Path,_:String,_:String,_:bool,_:bool)->Result<Self>{anyhow::bail!("Cloud Filter requires Windows")}
     pub fn set_pause_hydration_reject(&self,_:bool)->Result<()>{anyhow::bail!("Cloud Filter requires Windows")}
     pub fn install(&self,_:&Path,_:&str,_:&Entry,_:&Entry)->Result<bool>{Ok(false)}
     pub fn mark(&self,_:&Path,_:&str,_:&Entry)->Result<()>{Ok(())}
@@ -151,3 +152,5 @@ impl PinReconcileStats{
 }
 #[cfg(not(windows))]
 pub fn reconcile_pin_states(_:&Path)->Result<PinReconcileStats>{Ok(PinReconcileStats::default())}
+#[cfg(not(windows))]
+pub fn shell_notification_stats(_:bool)->Result<(u64,u64)>{Ok((0,0))}

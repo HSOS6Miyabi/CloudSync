@@ -65,7 +65,147 @@ fn read_native_preview_metadata(reader:impl std::io::Read)->Result<NativeIndexed
     Ok(serde_json::from_str(text)?)
 }
 
-pub struct Client{pub w:Workspace,pub db:Index,http:Http,endpoint:String,token:String,id:String,cloud:Option<Provider>,parallelism:usize,idle:Option<(String,u64,u64,u64)>,exclusions:crate::exclusions::Rules,pause_hydration:crate::pause_hydration::Policy}
+#[derive(Clone,Debug)]
+enum JointDiagKind{Conflict(String),Failure(String)}
+
+struct CloudFolderProgress{
+    done:std::sync::atomic::AtomicU64,
+    total:u64,
+    remaining_files:std::sync::atomic::AtomicUsize,
+    active:std::sync::atomic::AtomicBool,
+}
+struct CloudFileProgress{
+    done:std::sync::atomic::AtomicU64,
+    total:u64,
+    ancestors:Vec<PathBuf>,
+    active:std::sync::atomic::AtomicBool,
+}
+struct CloudTransferBatch{
+    files:HashMap<PathBuf,CloudFileProgress>,
+    folders:HashMap<PathBuf,CloudFolderProgress>,
+}
+impl CloudTransferBatch{
+    fn plan(root:&Path,planned:&[(PathBuf,u64)])->Option<std::sync::Arc<Self>>{
+        let mut files=HashMap::new();
+        let mut folder_totals:HashMap<PathBuf,(u64,usize)>=HashMap::new();
+        for (fp,size) in planned{
+            if *size==0||files.contains_key(fp){continue;}
+            let mut ancestors=Vec::new();
+            let mut cur=fp.parent();
+            while let Some(dir)=cur{
+                if !dir.starts_with(root){break;}
+                ancestors.push(dir.to_path_buf());
+                let entry=folder_totals.entry(dir.to_path_buf()).or_insert((0,0));
+                entry.0=entry.0.saturating_add(*size);
+                entry.1=entry.1.saturating_add(1);
+                if dir==root{break;}
+                cur=dir.parent();
+            }
+            files.insert(fp.clone(),CloudFileProgress{
+                done:std::sync::atomic::AtomicU64::new(0),
+                total:*size,
+                ancestors,
+                active:std::sync::atomic::AtomicBool::new(false),
+            });
+        }
+        if files.is_empty(){return None;}
+        let folders=folder_totals.into_iter().map(|(k,(tot,cnt))|(k,CloudFolderProgress{
+            done:std::sync::atomic::AtomicU64::new(0),
+            total:tot,
+            remaining_files:std::sync::atomic::AtomicUsize::new(cnt),
+            active:std::sync::atomic::AtomicBool::new(false),
+        })).collect();
+        Some(std::sync::Arc::new(Self{files,folders}))
+    }
+    fn begin_file(&self,fp:&Path,reused:u64){
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(f)=self.files.get(fp) else{return};
+        if f.total==0{return;}
+        let bounded=reused.min(f.total);
+        let prev=f.done.swap(bounded,SeqCst);
+        let delta=bounded.saturating_sub(prev);
+        f.active.store(true,SeqCst);
+        let _=crate::cloud::shell_transfer_progress(fp,bounded,f.total,true);
+        for dir in &f.ancestors{
+            if let Some(fd)=self.folders.get(dir){
+                let fdone=if delta>0{fd.done.fetch_add(delta,SeqCst).saturating_add(delta)}else{fd.done.load(SeqCst)};
+                fd.active.store(true,SeqCst);
+                let _=crate::cloud::shell_transfer_progress(dir,fdone.min(fd.total),fd.total,true);
+            }
+        }
+    }
+    fn advance_file(&self,fp:&Path,chunk_bytes:u64){
+        use std::sync::atomic::Ordering::SeqCst;
+        if chunk_bytes==0{return;}
+        let Some(f)=self.files.get(fp) else{return};
+        let fdone=f.done.fetch_add(chunk_bytes,SeqCst).saturating_add(chunk_bytes).min(f.total);
+        let _=crate::cloud::shell_transfer_progress(fp,fdone,f.total,true);
+        for dir in &f.ancestors{
+            if let Some(fd)=self.folders.get(dir){
+                let ddone=fd.done.fetch_add(chunk_bytes,SeqCst).saturating_add(chunk_bytes).min(fd.total);
+                let _=crate::cloud::shell_transfer_progress(dir,ddone,fd.total,true);
+            }
+        }
+    }
+    fn finish_file(&self,fp:&Path){
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(f)=self.files.get(fp) else{return};
+        if f.active.swap(false,SeqCst){
+            let _=crate::cloud::shell_transfer_progress(fp,f.total,f.total,false);
+            for dir in &f.ancestors{
+                if let Some(fd)=self.folders.get(dir){
+                    let prev=fd.remaining_files.fetch_update(SeqCst,SeqCst,|x|Some(x.saturating_sub(1))).unwrap_or(1);
+                    if prev<=1&&fd.active.swap(false,SeqCst){
+                        let _=crate::cloud::shell_transfer_progress(dir,fd.total,fd.total,false);
+                    }
+                }
+            }
+        }
+    }
+    fn clear_all(&self){
+        use std::sync::atomic::Ordering::SeqCst;
+        for (fp,f) in &self.files{
+            if f.active.swap(false,SeqCst){let _=crate::cloud::shell_transfer_progress(fp,f.total,f.total,false);}
+        }
+        for (dp,fd) in &self.folders{
+            if fd.active.swap(false,SeqCst){let _=crate::cloud::shell_transfer_progress(dp,fd.total,fd.total,false);}
+        }
+    }
+}
+
+fn is_permanent_sync_error(err:&anyhow::Error)->bool{
+    for cause in err.chain(){
+        if let Some(ioe)=cause.downcast_ref::<std::io::Error>(){
+            if ioe.kind()==std::io::ErrorKind::PermissionDenied{return true;}
+        }
+        if let Some(re)=cause.downcast_ref::<reqwest::Error>(){
+            if let Some(st)=re.status(){
+                if matches!(st,reqwest::StatusCode::FORBIDDEN|reqwest::StatusCode::UNPROCESSABLE_ENTITY|reqwest::StatusCode::PAYLOAD_TOO_LARGE){
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub struct Client{
+    pub w:Workspace,
+    pub db:Index,
+    http:Http,
+    endpoint:String,
+    token:String,
+    id:String,
+    cloud:Option<Provider>,
+    parallelism:usize,
+    idle:Option<(String,u64,u64,u64)>,
+    exclusions:crate::exclusions::Rules,
+    pause_hydration:crate::pause_hydration::Policy,
+    cloud_progress:std::sync::Mutex<Option<std::sync::Arc<CloudTransferBatch>>>,
+    joint_diagnostics:std::sync::Mutex<HashMap<String,JointDiagKind>>,
+    #[cfg(windows)]
+    joint:Option<crate::cloud::JointWorkspacePublisher>,
+}
 impl Client{
     pub fn open(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool)->Result<Self>{
         Self::open_with_pause_hydration(root,state,endpoint,token,cloud,crate::pause_hydration::Policy::Allow)
@@ -79,10 +219,28 @@ impl Client{
         let old:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='endpoint'",[],|r|r.get(0)).optional_value()?;
         if let Some(v)=old{ensure!(v==endpoint,"state belongs to another server");}else{db.db.execute("INSERT INTO meta VALUES ('endpoint',?1)",[&endpoint])?;}
         let id=db.epoch()?;
-        let provider=if cloud{let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;Some(Provider::start_with_pause_hydration(&w.root,endpoint.clone(),token.clone(),initial)?)}else{None};
+        #[cfg(windows)]
+        let want_joint=cloud&&crate::cloud::load_verified_explorer_processor_policy(&w.state).ok().flatten().is_some();
+        #[cfg(not(windows))]
+        let want_joint=false;
+        let provider=if cloud{
+            let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
+            Some(Provider::start_with_options(&w.root,endpoint.clone(),token.clone(),initial,want_joint)?)
+        }else{None};
+        #[cfg(windows)]
+        let joint=if want_joint{
+            crate::cloud::JointWorkspacePublisher::open_fresh_if_configured(&w.root,&w.state).ok().flatten()
+        }else{None};
         db.recover(&w)?;
         let http=Http::builder().pool_max_idle_per_host(32).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Self{w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,idle:None,exclusions:crate::exclusions::Rules::default(),pause_hydration})
+        Ok(Self{
+            w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,
+            idle:None,exclusions:crate::exclusions::Rules::default(),pause_hydration,
+            cloud_progress:std::sync::Mutex::new(None),
+            joint_diagnostics:std::sync::Mutex::new(HashMap::new()),
+            #[cfg(windows)]
+            joint,
+        })
     }
     pub fn set_parallelism(&mut self,n:usize)->Result<()>{ensure!((1..=transfer::MAX_PARALLELISM).contains(&n),"parallelism must be 1 to 32");self.parallelism=n;Ok(())}
     fn req(&self,method:reqwest::Method,route:&str)->reqwest::blocking::RequestBuilder{self.http.request(method,format!("{}{route}",self.endpoint)).bearer_auth(&self.token)}
@@ -285,6 +443,14 @@ impl Client{
     fn push(&self,s:&ClientState,p:&str,source:&str,e:&Entry,r:&Entry,progress:Option<&client_native_progress::Attempt<'_>>)->Result<Entry>{
         ensure!(!self.exclusions.excludes(p)&&!self.exclusions.excludes(source),"excluded path");
         let m=self.db.operation(&s.epoch,p,r.revision,e)?;
+        let cloud_batch=if p==source&&self.cloud.is_some()&&e.kind=="file"&&e.size>0{
+            self.cloud_progress.lock().ok().and_then(|g|g.clone())
+        }else{None};
+        struct FileProgressGuard{batch:Option<std::sync::Arc<CloudTransferBatch>>,path:PathBuf}
+        impl Drop for FileProgressGuard{
+            fn drop(&mut self){if let Some(b)=&self.batch{b.finish_file(&self.path);}}
+        }
+        let mut _file_guard=None;
         if e.kind=="file"{
             let progress=if p==source&&self.cloud.is_none(){progress}else{None};let source=self.w.path(source)?;
             let mf=match crate::catalog::manifest_for(&self.db.db,&e.hash)?{Some(m)=>m,None=>manifest(File::open(&source)?)?};
@@ -292,6 +458,11 @@ impl Client{
             crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;
             let missing:Missing=self.post("/v1/upload",&Upload{mutation:m.clone(),manifest:mf.clone()})?;
             if let Some(v)=missing.committed{return Ok(v);}
+            if let Some(b)=&cloud_batch{
+                let missing_bytes:u64=missing.missing.iter().filter_map(|&idx|mf.chunks.get(idx)).map(|c|c.len as u64).sum();
+                b.begin_file(&source,e.size.saturating_sub(missing_bytes));
+                _file_guard=Some(FileProgressGuard{batch:Some(b.clone()),path:source.clone()});
+            }
             let ledger=client_native_progress::begin(progress,&mf,&missing.missing);
             let http=&self.http;let url=format!("{}/v1/upload/chunk",self.endpoint);let token=&self.token;
             transfer::parallel(missing.missing.len(),self.parallelism,|n|{
@@ -301,7 +472,10 @@ impl Client{
                 let compressed=zstd::bulk::compress(&b,1)?;
                 let req=http.put(&url).bearer_auth(token).query(&[("id",m.id.clone()),("index",i.to_string())]);
                 let res=if compressed.len()+64<b.len(){req.header("x-cloudsync-encoding","zstd").body(compressed)}else{req.body(b)};
-                res.send()?.error_for_status()?;client_native_progress::acknowledge(progress,&ledger,i);Ok(())
+                res.send()?.error_for_status()?;
+                client_native_progress::acknowledge(progress,&ledger,i);
+                if let Some(cb)=&cloud_batch{cb.advance_file(&source,c.len as u64);}
+                Ok(())
             })?;
         }
         let out:Entry=self.post("/v1/commit",&m)?;ensure!(out.same(e),"commit mismatch");Ok(out)
@@ -329,13 +503,30 @@ impl Client{
         }
         out.set_len(e.size)?;drop(local);
         #[cfg(not(windows))] drop(out);
+        let target_path=self.w.path(p).ok();
+        let cloud_batch=if self.cloud.is_some()&&e.size>0&&target_path.as_ref().is_some_and(|tp|tp.exists()){
+            self.cloud_progress.lock().ok().and_then(|g|g.clone())
+        }else{None};
+        struct DownloadProgressGuard{batch:Option<std::sync::Arc<CloudTransferBatch>>,path:PathBuf}
+        impl Drop for DownloadProgressGuard{
+            fn drop(&mut self){if let Some(b)=&self.batch{b.finish_file(&self.path);}}
+        }
+        let mut _dl_guard=None;
+        if let (Some(cb),Some(tp))=(&cloud_batch,&target_path){
+            let missing_bytes:u64=missing.iter().filter_map(|&idx|mf.chunks.get(idx)).map(|c|c.len as u64).sum();
+            cb.begin_file(tp,e.size.saturating_sub(missing_bytes));
+            _dl_guard=Some(DownloadProgressGuard{batch:Some(cb.clone()),path:tp.clone()});
+        }
         let ledger=client_native_progress::begin(progress,&mf,&missing);let stage_path=self.w.work.join(&stage);
         let http=&self.http;let url=format!("{}/v1/chunk",self.endpoint);let token=&self.token;
         transfer::parallel(missing.len(),self.parallelism,|n|{
             let c=&mf.chunks[missing[n]];
             let response=http.get(&url).bearer_auth(token).header("x-cloudsync-accept-encoding","zstd").query(&[("path",p.to_string()),("hash",e.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
             let b=bounded_chunk(response,c)?;
-            write_chunk(&mut OpenOptions::new().write(true).open(&stage_path)?,c,&b)?;client_native_progress::acknowledge(progress,&ledger,missing[n]);Ok(())
+            write_chunk(&mut OpenOptions::new().write(true).open(&stage_path)?,c,&b)?;
+            client_native_progress::acknowledge(progress,&ledger,missing[n]);
+            if let (Some(cb),Some(tp))=(&cloud_batch,&target_path){cb.advance_file(tp,c.len as u64);}
+            Ok(())
         })?;
         // Retain the no-delete handle across parallel chunk writes.
         #[cfg(windows)] {out.sync_all()?;drop(out);}
@@ -406,7 +597,21 @@ impl Client{
                 else{
                     let remote=d::entry(&self.db.db,1,&dest)?;
                     ensure!(!remote.exists()||remote.same(&e),"conflict destination occupied: {dest}");
-                    if !remote.same(&e){self.push(&state,&dest,&p,&e,&remote,None)?;self.activity(&dest,"conflict",e.size);}
+                    if !remote.same(&e){
+                        self.push(&state,&dest,&p,&e,&remote,None)?;
+                        self.activity(&dest,"conflict",e.size);
+                        if self.cloud.is_some(){
+                            if let Ok(mut map)=self.joint_diagnostics.lock(){
+                                map.insert(p.clone(),JointDiagKind::Conflict(dest.clone()));
+                            }
+                            if let Ok(fp)=self.w.path(&p){
+                                if fp.exists(){
+                                    crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::Conflict);
+                                    crate::cloud::notify_sync_result(&fp);
+                                }
+                            }
+                        }
+                    }
                 }
                 after=p;
             }
@@ -487,8 +692,22 @@ impl Client{
                 if !prior.same(&l){self.push(s,&cp,p,&l,&prior,None)?;}
                 self.activity(&cp,"conflict",l.size);
                 eprintln!("Preserved concurrent version: {cp}");
+                if self.cloud.is_some(){
+                    if let Ok(mut map)=self.joint_diagnostics.lock(){
+                        map.insert(p.to_string(),JointDiagKind::Conflict(cp.clone()));
+                    }
+                }
             }
-            action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l,None)?;r
+            action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l,None)?;
+            if self.cloud.is_some()&&l.kind=="file"{
+                if let Ok(fp)=self.w.path(p){
+                    if fp.exists(){
+                        crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::Conflict);
+                        crate::cloud::notify_sync_result(&fp);
+                    }
+                }
+            }
+            r
         };
         self.finish_reconcile(s,p,&l,&b,result,action)?;
         if let Some(attempt)=progress.as_ref(){
@@ -496,6 +715,39 @@ impl Client{
             attempt.finish(verified)
         }
         Ok(())
+    }
+    #[cfg(windows)]
+    fn publish_joint_workspace_items(&mut self,epoch:&str){
+        let Some(joint)=self.joint.as_mut() else{return};
+        let owner_epoch=if epoch.is_empty(){self.id.as_str()}else{epoch};
+        let diag_snapshot=self.joint_diagnostics.lock().map(|m|m.clone()).unwrap_or_default();
+        let mut it=walkdir::WalkDir::new(&self.w.root).min_depth(1).into_iter();
+        while let Some(Ok(entry))=it.next(){
+            if entry.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){
+                if entry.file_type().is_dir(){it.skip_current_dir();}
+                continue;
+            }
+            let path=entry.path();
+            let Ok(rel_os)=path.strip_prefix(&self.w.root) else{continue};
+            let Some(rel_raw)=rel_os.to_str() else{continue};
+            let rel=rel_raw.replace('\\',"/");
+            if !valid_path(&rel){continue;}
+            let Ok(meta)=fs::symlink_metadata(path) else{continue};
+            if meta.file_type().is_symlink(){continue;}
+            let excluded=self.exclusions.excludes(&rel)
+                ||crate::cloud::placeholder_is_excluded(path).ok().flatten()==Some(true);
+            let badge=match diag_snapshot.get(&rel){
+                Some(JointDiagKind::Failure(c))=>crate::cloud::JointBadgeEvidence::Failure(c.clone()),
+                Some(JointDiagKind::Conflict(c))=>crate::cloud::JointBadgeEvidence::Conflict(c.clone()),
+                None=>crate::cloud::JointBadgeEvidence::KnownAbsent,
+            };
+            let db_entry=crate::clientdb::entry(&self.db.db,0,&rel).ok().filter(|e|e.exists());
+            let source_tag=match db_entry{
+                Some(e)=>format!("{}:{}:{}",e.kind,e.size,e.hash),
+                None=>format!("fs:{}:{}",if meta.is_dir(){"dir"}else{"file"},meta.len()),
+            };
+            let _=joint.publish_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,excluded,&badge);
+        }
     }
     fn activity(&self,p:&str,action:&str,size:u64){
         let a=Activity{path:p.into(),action:action.into(),size,time:unix_seconds()};
@@ -597,10 +849,43 @@ impl Client{
             self.preserve_tree_indexed(&epoch,&root)?;after=root;
         }
         d::adopt_matching(&self.db,self.cloud.is_some())?;
+        struct BatchProgressReset<'a>{slot:&'a std::sync::Mutex<Option<std::sync::Arc<CloudTransferBatch>>>}
+        impl Drop for BatchProgressReset<'_>{
+            fn drop(&mut self){
+                if let Ok(mut g)=self.slot.lock(){
+                    if let Some(b)=g.take(){b.clear_all();}
+                }
+            }
+        }
+        let _batch_reset=BatchProgressReset{slot:&self.cloud_progress};
         let mut errors=Vec::new();let mut started=false;
         loop{
             let work=d::work(&self.db)?;
             if work.is_empty(){break;}
+            if self.cloud.is_some(){
+                let mut planned=Vec::new();
+                for (p,side) in &work{
+                    if let Ok((st,loc))=d::path_state(&self.db,&epoch,seq,p){
+                        let b=st.base.get(p).cloned().unwrap_or_default();
+                        let r=st.remote.get(p).cloned().unwrap_or_default();
+                        if !loc.same(&r){
+                            let size=match side{
+                                Some(crate::reconcile::Side::Local)=>if loc.kind=="file"{loc.size}else{0},
+                                Some(crate::reconcile::Side::Remote)=>if r.kind=="file"&&loc.kind=="file"&&self.w.path(p).ok().is_some_and(|fp|fp.exists()&&!crate::cloud::is_placeholder(&fp)){r.size}else{0},
+                                None=>if r.same(&b)&&loc.kind=="file"{loc.size}
+                                      else if loc.same(&b)&&r.kind=="file"&&loc.kind=="file"&&self.w.path(p).ok().is_some_and(|fp|fp.exists()&&!crate::cloud::is_placeholder(&fp)){r.size}
+                                      else if r.kind=="file"&&loc.kind=="file"{loc.size.max(r.size)}
+                                      else{0},
+                            };
+                            if size>0{if let Ok(fp)=self.w.path(p){planned.push((fp,size));}}
+                        }
+                    }
+                }
+                if let Ok(mut slot)=self.cloud_progress.lock(){
+                    if let Some(old)=slot.take(){old.clear_all();}
+                    *slot=CloudTransferBatch::plan(&self.w.root,&planned);
+                }
+            }
             for(p,side)in work{
                 let (mut state,local)=d::path_state(&self.db,&epoch,seq,&p)?;
                 if !started{println!("SYNC START");started=true;}
@@ -609,6 +894,17 @@ impl Client{
                     None=>self.reconcile(&mut state,&p,local),
                 };
                 if let Err(e)=outcome{
+                    if self.cloud.is_some()&&is_permanent_sync_error(&e){
+                        if let Ok(mut map)=self.joint_diagnostics.lock(){
+                            map.insert(p.clone(),JointDiagKind::Failure(format!("{e}")));
+                        }
+                        if let Ok(fp)=self.w.path(&p){
+                            if fp.exists(){
+                                crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::PermanentError);
+                                crate::cloud::notify_sync_result(&fp);
+                            }
+                        }
+                    }
                     if let Some(o)=observer{o.invalidate();}errors.push((p.clone(),e));
                 }
                 else{d::finish_remark(&self.db,&p)?;}
@@ -617,7 +913,10 @@ impl Client{
             }
             if errors.len()>=32{break;}
         }
+        drop(_batch_reset);
         d::settle(&self.db)?;
+        #[cfg(windows)]
+        self.publish_joint_workspace_items(&epoch);
         if !errors.is_empty(){return Err(anyhow::Error::new(SyncFailures{failures:errors}));}
         ensure!(d::protected_count(&self.db)?==0,"Synchronization deferred: a directory change affects excluded files or folders");
         if let Some(c)=&self.cloud{c.release_requests(&self.w,&self.db,&self.exclusions)?;}

@@ -6,6 +6,9 @@ use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path,sync::Arc, time::{Du
 use reqwest::blocking::Client;
 #[path="cloud_selection_scope.rs"]
 mod selection_scope;
+#[path="cloud_joint_publisher.rs"]
+mod joint_publisher;
+pub use joint_publisher::*;
 #[path="machine_registration_witness.rs"]
 mod machine_witness;
 use machine_witness::MachineWitness;
@@ -31,6 +34,12 @@ extern "C"{
     fn cs_shell_read_sync_flags(p:*const u16,value:*mut u32)->i32;
     fn cs_shell_read_transfer_progress(p:*const u16,completed:*mut u64,total:*mut u64,active:*mut i32)->i32;
     fn cs_shell_registered(p:*const u16)->i32;
+    fn cs_shell_notification_stats(item_updates:*mut u64,dir_refreshes:*mut u64,reset:i32)->i32;
+    fn cs_shell_query_sync_root(root:*const u16,out:*mut u8,cap:u32,written:*mut u32)->i32;
+    fn cs_shell_read_item_properties(p:*const u16,out:*mut u8,cap:u32,written:*mut u32)->i32;
+    fn cs_shell_joint_schema_qualified(root:*const u16)->i32;
+    fn cs_shell_publish_joint_vector(root:*const u16,path:*const u16,root_volume:u64,root_file:u64,
+        volume:u64,file:u64,is_directory:i32,prop_ids:*const u8,icon_ids:*const u16,count:u32)->i32;
     fn cs_machine_witness_context(base:*mut u16,base_cap:u32,sid:*mut u16,sid_cap:u32)->i32;
     fn cs_machine_removal_census_context(expected_generation:*const u16,base:*mut u16,base_cap:u32)->i32;
     fn cs_machine_owner_dir_qualified(path:*const u16,sid:*const u16)->i32;
@@ -168,6 +177,79 @@ pub fn shell_read_transfer_progress(p:&Path)->Result<Option<(u64,u64)>>{
     let (mut completed,mut total,mut active)=(0,0,0);
     hr(unsafe{cs_shell_read_transfer_progress(wide(p).as_ptr(),&mut completed,&mut total,&mut active)})?;
     Ok((active!=0).then_some((completed,total)))
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+pub struct SyncRootQueryReport{
+    pub expected_id:String,
+    pub registry_present:bool,
+    pub registry_hr:u32,
+    pub cf_owned:bool,
+    pub cf_owned_hr:u32,
+    pub cf_definitely_absent:bool,
+    pub by_id_found:bool,
+    pub by_id_hr:u32,
+    pub by_id_id:String,
+    pub by_id_path:String,
+    pub by_id_display_name:String,
+    pub by_id_icon_resource:String,
+    pub by_id_version:String,
+    pub by_id_property_ids:Vec<i32>,
+    pub by_folder_found:bool,
+    pub by_folder_hr:u32,
+    pub by_folder_id:String,
+    pub by_folder_path:String,
+    pub by_folder_property_ids:Vec<i32>,
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+pub struct CustomStateEntry{
+    pub id:i32,
+    pub id_raw:String,
+    pub value:String,
+    pub icon_reference:String,
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+pub struct ShellItemProperties{
+    pub placeholder_status:Option<u32>,
+    pub provider_state:Option<u32>,
+    pub sync_transfer_status:Option<u32>,
+    pub transfer_progress:Option<[u64;2]>,
+    pub custom_provider_fqid:String,
+    pub custom_states:Vec<CustomStateEntry>,
+}
+pub fn shell_notification_stats(reset:bool)->Result<(u64,u64)>{
+    let (mut items,mut dirs)=(0u64,0u64);
+    hr(unsafe{cs_shell_notification_stats(&mut items,&mut dirs,i32::from(reset))})?;
+    Ok((items,dirs))
+}
+pub fn shell_query_sync_root(root:&Path)->Result<SyncRootQueryReport>{
+    let w=wide(root);
+    let mut buf=vec![0u8;65536];
+    let mut written=0u32;
+    hr(unsafe{cs_shell_query_sync_root(w.as_ptr(),buf.as_mut_ptr(),buf.len() as u32,&mut written)})?;
+    buf.truncate(written as usize);
+    Ok(serde_json::from_slice(&buf)?)
+}
+pub fn shell_read_item_properties(p:&Path)->Result<ShellItemProperties>{
+    let w=wide(p);
+    let mut buf=vec![0u8;65536];
+    let mut written=0u32;
+    hr(unsafe{cs_shell_read_item_properties(w.as_ptr(),buf.as_mut_ptr(),buf.len() as u32,&mut written)})?;
+    buf.truncate(written as usize);
+    Ok(serde_json::from_slice(&buf)?)
+}
+pub fn shell_joint_schema_qualified(root:&Path)->Result<bool>{
+    Ok(hr(unsafe{cs_shell_joint_schema_qualified(wide(root).as_ptr())})?==0)
+}
+pub fn shell_publish_joint_vector(root:&Path,path:&Path,root_volume:u64,root_file:u64,volume:u64,file:u64,is_directory:bool,resources:&[(u8,u16)])->Result<()>{
+    ensure!(!resources.is_empty()&&resources.len()<=6,"joint custom property count out of bounds");
+    let prop_ids:Vec<u8>=resources.iter().map(|(p,_)|*p).collect();
+    let icon_ids:Vec<u16>=resources.iter().map(|(_,i)|*i).collect();
+    let code=hr(unsafe{cs_shell_publish_joint_vector(
+        wide(root).as_ptr(),wide(path).as_ptr(),root_volume,root_file,volume,file,i32::from(is_directory),
+        prop_ids.as_ptr(),icon_ids.as_ptr(),resources.len() as u32
+    )})?;
+    ensure!(code==0,"joint custom property vector qualification declined (S_FALSE)");
+    Ok(())
 }
 
 /// Result of one Files-On-Demand pin/availability reconciliation pass.
@@ -479,7 +561,7 @@ pub fn placeholder_at(p:&Path,name:&str)->Result<Option<Entry>>{
     }
     Ok(None)
 }
-struct Network{endpoint:String,token:String,http:Client}
+struct Network{root:std::path::PathBuf,endpoint:String,token:String,http:Client}
 // Traversal-only paths are structural ancestors, not candidates for the
 // file-availability actions. Keep the legacy Include/Exclude behavior.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -644,12 +726,16 @@ impl Provider{
         Self::start_with_pause_hydration(root,endpoint,token,false)
     }
     pub fn start_with_pause_hydration(root:&Path,endpoint:String,token:String,reject_initial:bool)->Result<Self>{
+        Self::start_with_options(root,endpoint,token,reject_initial,false)
+    }
+    pub fn start_with_options(root:&Path,endpoint:String,token:String,reject_initial:bool,joint_schema:bool)->Result<Self>{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
-        let mut net=Box::new(Network{endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
+        let mut net=Box::new(Network{root:root.to_path_buf(),endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
         let mut ptr=std::ptr::null_mut();
         let machine_witness=arm_machine_witness(root)?;
-        hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),i32::from(reject_initial),0,&mut ptr)})?;
+        let cap=if joint_schema{2}else{0};
+        hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),i32::from(reject_initial),cap,&mut ptr)})?;
         Ok(Self{ptr,_net:Some(net),_machine_witness:machine_witness})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
@@ -685,8 +771,18 @@ impl Provider{
                 .with_context(||format!("apply file availability policy to {name}"));
             // A browser or editor may still hold an ordinary temporary file.
             // Its exclusion is enforced independently of the optional icon.
-            if exclude&&identity.is_empty(){if let Err(e)=result{eprintln!("Excluded local item: {e:#}");}return Ok(());}
-            result.map(|_|())
+            if exclude&&identity.is_empty(){
+                match result{
+                    Ok(_)=>{
+                        shell_feedback_status(path,crate::cloud::ShellFeedbackState::Legacy(crate::cloud::ShellSyncState::Excluded));
+                        return Ok(());
+                    }
+                    Err(e)=>{eprintln!("Excluded local item: {e:#}");return Ok(());}
+                }
+            }
+            result?;
+            shell_feedback_status(path,if exclude{crate::cloud::ShellFeedbackState::Legacy(crate::cloud::ShellSyncState::Excluded)}else{crate::cloud::ShellFeedbackState::Included});
+            Ok(())
         };
         let walk=|root:&Path,min_depth:usize|->Result<()>{
             let mut it=walkdir::WalkDir::new(root).min_depth(min_depth).into_iter();
@@ -921,6 +1017,17 @@ pub fn detach(root:&Path,endpoint:Option<String>,token:Option<String>)->Result<(
     ensure_plain_tree(&root)?;
     unregister(&root)
 }
+fn ancestor_dirs_to_root(target:&Path,root:&Path)->Vec<std::path::PathBuf>{
+    let mut out=Vec::new();
+    let mut cur=target.parent();
+    while let Some(dir)=cur{
+        if !dir.starts_with(root){break;}
+        out.push(dir.to_path_buf());
+        if dir==root{break;}
+        cur=dir.parent();
+    }
+    out
+}
 extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32)->i32{
     let r=std::panic::catch_unwind(||->Result<()>{
         ensure!(!ctx.is_null()&&!id.is_null()&&!data.is_null()&&n<=4096&&offset>=0&&len<=4*1024*1024,"invalid Cloud Filter request");
@@ -928,7 +1035,25 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
         let id=parse(unsafe{std::slice::from_raw_parts(id,n as usize)})?;
         let out=unsafe{std::slice::from_raw_parts_mut(data,len as usize)};
         let start=offset as u64;let end=start.checked_add(len as u64).ok_or_else(||anyhow::anyhow!("range overflow"))?;
-        ensure!(end<=id.entry.size,"range out of bounds");
+        let total=id.entry.size;
+        ensure!(end<=total,"range out of bounds");
+        let target=net.root.join(&id.path);
+        let ancestors=ancestor_dirs_to_root(&target,&net.root);
+        struct HydrationProgressClear<'a>{target:&'a Path,ancestors:&'a [std::path::PathBuf],total:u64,armed:bool}
+        impl Drop for HydrationProgressClear<'_>{
+            fn drop(&mut self){
+                if self.armed&&self.total>0{
+                    let _=shell_transfer_progress(self.target,self.total,self.total,false);
+                    for dir in self.ancestors{let _=shell_transfer_progress(dir,self.total,self.total,false);}
+                }
+            }
+        }
+        let mut clear_guard=HydrationProgressClear{target:&target,ancestors:&ancestors,total,armed:total>0&&start==0};
+        if total>0&&start==0{
+            let _=shell_transfer_progress(&target,0,total,true);
+            for dir in &ancestors{let _=shell_transfer_progress(dir,0,total,true);}
+            clear_guard.armed=true;
+        }
         let m:Manifest=net.http.get(format!("{}/v1/manifest",net.endpoint)).bearer_auth(&net.token).query(&[("path",&id.path),("hash",&id.entry.hash),("object_id",&id.entry.object_id)]).send()?.error_for_status()?.json()?;
         ensure!(m.valid()&&m.entry().same(&id.entry),"version unavailable");
         for c in m.chunks.iter().skip_while(|c|c.offset+c.len as u64<=start).take_while(|c|c.offset<end){
@@ -936,7 +1061,19 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
             let bytes=crate::client::bounded_chunk(response,c)?;
             let a=start.max(c.offset);let z=end.min(c.offset+c.len as u64);
             out[(a-start) as usize..(z-start) as usize].copy_from_slice(&bytes[(a-c.offset) as usize..(z-c.offset) as usize]);
-        }Ok(())
+            if total>0{
+                clear_guard.armed=true;
+                if z<total{
+                    let _=shell_transfer_progress(&target,z,total,true);
+                    for dir in &ancestors{let _=shell_transfer_progress(dir,z,total,true);}
+                }
+            }
+        }
+        if total>0&&end<total{
+            // Keep active across multi-call >4 MiB fetch slices until final range or error.
+            clear_guard.armed=false;
+        }
+        Ok(())
     });
     match r{Ok(Ok(()))=>0,_=>1}
 }
