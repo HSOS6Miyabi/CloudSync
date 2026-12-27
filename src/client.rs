@@ -115,6 +115,19 @@ fn sync_failures_preserve_typed_causes_and_legacy_display(){
     assert!(causes.next().is_none());
 }
 
+#[cfg(test)]
+#[test]
+fn native_connection_preflight_keeps_existing_error_contract(){
+    let token="synthetic-test-token";
+    assert_eq!(Client::validate_connection_options("http://127.0.0.1:1","tiny").unwrap_err().to_string(),"token must contain at least 16 characters");
+    for endpoint in ["ftp://example.invalid","https://user@example.invalid","https://example.invalid/?q=x","https://example.invalid/#fragment"] {
+        assert_eq!(Client::validate_connection_options(endpoint,token).unwrap_err().to_string(),"invalid endpoint");
+    }
+    assert!(Client::validate_connection_options("not a URL",token).is_err());
+    assert!(Client::validate_connection_options("https://example.invalid/base/",token).is_ok());
+    assert!(Client::validate_connection_options("http://127.0.0.1:1",token).is_ok());
+}
+
 // One path (max 4096 bytes) and three bounded Entry metadata rows, not content.
 // Keep a hard independent read cap even if a server advertises a shorter body.
 const NATIVE_PREVIEW_METADATA_MAX:u64=64*1024;
@@ -273,10 +286,18 @@ impl Client{
     pub fn open(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool)->Result<Self>{
         Self::open_with_pause_hydration(root,state,endpoint,token,cloud,crate::pause_hydration::Policy::Allow)
     }
-    pub fn open_with_pause_hydration(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+    /// Read-only validation shared by the desktop CLI and the actual client.
+    /// Reject malformed startup values before publishing a workspace record.
+    /// This does not contact the endpoint or register a Cloud Files root.
+    #[doc(hidden)]
+    pub fn validate_connection_options(endpoint:&str,token:&str)->Result<()>{
         ensure!(token.len()>=16,"token must contain at least 16 characters");
-        let u=reqwest::Url::parse(&endpoint)?;
+        let u=reqwest::Url::parse(endpoint)?;
         ensure!(matches!(u.scheme(),"http"|"https")&&u.host().is_some()&&u.username().is_empty()&&u.password().is_none()&&u.query().is_none()&&u.fragment().is_none(),"invalid endpoint");
+        Ok(())
+    }
+    pub fn open_with_pause_hydration(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+        Self::validate_connection_options(&endpoint,&token)?;
         let endpoint=endpoint.trim_end_matches('/').to_string();
         let w=Workspace::open(root,state)?;let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
         let old:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='endpoint'",[],|r|r.get(0)).optional_value()?;
