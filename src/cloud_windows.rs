@@ -242,6 +242,28 @@ pub fn shell_read_item_properties(p:&Path)->Result<ShellItemProperties>{
 pub fn shell_joint_schema_qualified(root:&Path)->Result<bool>{
     Ok(hr(unsafe{cs_shell_joint_schema_qualified(wide(root).as_ptr())})?==0)
 }
+/// Synchronous checked FFI used only with a live typed item, durable attempt,
+/// and current owner callback. No borrowed Rust state survives this call.
+pub(crate) fn shell_publish_joint_checked_file(root:&Path,path:&Path,r:(u64,u64),item:&JointNativePlaceholder,
+    resources:&[(u8,u16)],current:&dyn Fn()->bool)->Result<()>{
+    extern "C"{fn cs_shell_publish_joint_vector_checked(root:*const u16,path:*const u16,root_volume:u64,root_file:u64,
+        volume:u64,file:u64,expected:*const u8,expected_len:u32,expected_excluded:i32,resolved_prior:i32,
+        prop_ids:*const u8,icon_ids:*const u16,count:u32,current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;}
+    extern "C" fn verify(context:*mut c_void)->i32{
+        if context.is_null(){return 0}
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+            let callback=unsafe{&*context.cast::<&dyn Fn()->bool>()};i32::from(callback())
+        })).unwrap_or(0)
+    }
+    ensure!(!resources.is_empty()&&resources.len()<=6&&current(),"current checked full vector required");
+    let prop_ids:Vec<u8>=resources.iter().map(|(p,_)|*p).collect();
+    let icons:Vec<u16>=resources.iter().map(|(_,i)|*i).collect();
+    let context=(&current as *const &dyn Fn()->bool).cast_mut().cast::<c_void>();
+    let code=hr(unsafe{cs_shell_publish_joint_vector_checked(wide(root).as_ptr(),wide(path).as_ptr(),r.0,r.1,
+        item.physical.0,item.physical.1,item.identity.as_ptr(),item.identity.len() as u32,i32::from(item.excluded),0,
+        prop_ids.as_ptr(),icons.as_ptr(),resources.len() as u32,verify,context)})?;
+    ensure!(code==0&&current(),"checked full vector qualification declined or current state changed");Ok(())
+}
 pub fn shell_publish_joint_vector(root:&Path,path:&Path,root_volume:u64,root_file:u64,volume:u64,file:u64,is_directory:bool,resources:&[(u8,u16)])->Result<()>{
     ensure!(!resources.is_empty()&&resources.len()<=6,"joint custom property count out of bounds");
     let prop_ids:Vec<u8>=resources.iter().map(|(p,_)|*p).collect();

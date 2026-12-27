@@ -983,8 +983,17 @@ impl Client{
                 JointDiagKind::Failure(c)=>crate::cloud::JointBadgeEvidence::Failure(c.clone()),
                 JointDiagKind::Conflict(c)=>crate::cloud::JointBadgeEvidence::Conflict(c.clone()),
             };
+            let current_root=lease.current_identity();
+            let db=&self.db;
+            let current=||{
+                if current_root.is_none()||lease.current_identity()!=current_root{return false}
+                let Some(now)=lease.native_placeholder(&path,&rel) else{return false};
+                if now.physical!=item.physical||now.identity!=item.identity||now.excluded!=item.excluded{return false}
+                let Ok(indexed)=crate::clientdb::entry(&db.db,0,&rel) else{return false};
+                joint_indexed_source(&indexed,&now.entry,now.physical,&now.identity).as_ref()==Some(&source_tag)
+            };
             let Some(joint)=self.joint.as_mut() else{return};
-            let _=joint.publish_item(&self.w.root,&self.w.state,epoch,&rel,&source_tag,item.excluded,&badge);
+            let _=joint.publish_checked_item(&self.w.root,&self.w.state,epoch,&rel,&source_tag,&item,&badge,&current);
         }
     }
     fn activity(&self,p:&str,action:&str,size:u64){

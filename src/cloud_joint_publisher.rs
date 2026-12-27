@@ -230,11 +230,12 @@ struct NativeReadbackProof<'a> {
     expected_lease: [u8; 32],
     expected_receipt: [u8; 32],
     verified_ok: bool,
+    source_current: &'a dyn Fn() -> bool,
 }
 
 impl JointPublicationProof for NativeReadbackProof<'_> {
     fn verified(&self, owner_lease: [u8; 32], job: Job, receipt: [u8; 32]) -> bool {
-        self.verified_ok
+        self.verified_ok && (self.source_current)()
             && owner_lease == self.expected_lease
             && receipt == self.expected_receipt
             && receipt != [0; 32]
@@ -327,14 +328,39 @@ impl JointWorkspacePublisher {
         excluded: bool,
         badge_evidence: &JointBadgeEvidence,
     ) -> Result<bool> {
-        self.publish_with(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
-            excluded, badge_evidence, |target, (rv, rf), (iv, file), is_dir, resources| {
+        self.publish_with_evidence(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
+            excluded, badge_evidence, false, &||true, |target, (rv, rf), (iv, file), is_dir, resources, _| {
                 super::shell_publish_joint_vector(root, target, rv, rf, iv, file, is_dir, resources)?;
                 Ok(super::shell_read_item_properties(target)?.custom_states)
             })
     }
 
+    /// Production item publication retains exact raw identity and checks the
+    /// current indexed source for the duration of the native call and ACK.
+    pub(crate) fn publish_checked_item(
+        &mut self, root: &Path, state_dir: &Path, owner_epoch_label: &str, rel_path: &str,
+        source_identity_tag: &str, item: &super::JointNativePlaceholder,
+        badge_evidence: &JointBadgeEvidence, source_current: &dyn Fn()->bool,
+    )->Result<bool>{
+        self.publish_with_evidence(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,item.excluded,
+            badge_evidence,false,source_current,|target,r,physical,is_dir,resources,current|{
+                ensure!(!is_dir&&physical==item.physical&&source_current(),"typed checked file changed");
+                super::shell_publish_joint_checked_file(root,target,r,item,resources,current)?;
+                Ok(super::shell_read_item_properties(target)?.custom_states)
+            })
+    }
+    #[cfg(test)]
     fn publish_with(
+        &mut self, root:&Path,state_dir:&Path,owner_epoch_label:&str,rel_path:&str,source_identity_tag:&str,
+        excluded:bool,badge_evidence:&JointBadgeEvidence,
+        publish:impl FnOnce(&Path,(u64,u64),(u64,u64),bool,&[(u8,u16)])->Result<Vec<super::CustomStateEntry>>,
+    )->Result<bool>{
+        // Existing fake-readback restart tests exercise fixture vector journal
+        // transitions, not production genesis or absence authority.
+        self.publish_with_evidence(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,excluded,
+            badge_evidence,true,&||true,|target,r,p,d,v,_|publish(target,r,p,d,v))
+    }
+    fn publish_with_evidence(
         &mut self,
         root: &Path,
         state_dir: &Path,
@@ -343,10 +369,11 @@ impl JointWorkspacePublisher {
         source_identity_tag: &str,
         excluded: bool,
         badge_evidence: &JointBadgeEvidence,
-        publish: impl FnOnce(&Path, (u64, u64), (u64, u64), bool, &[(u8, u16)])
+        fixture_synthetic: bool, source_current: &dyn Fn()->bool,
+        publish: impl FnOnce(&Path, (u64, u64), (u64, u64), bool, &[(u8, u16)], &dyn Fn()->bool)
             -> Result<Vec<super::CustomStateEntry>>,
     ) -> Result<bool> {
-        if !crate::model::valid_path(rel_path)
+        if !source_current() || !crate::model::valid_path(rel_path)
             || super::file_id(root)? != self.grant.root_id
             || super::file_id(state_dir)? != self.grant.state_id
             || state_dir.canonicalize()?.join(EXPLORER_JOINT_QUEUE_DB) != self.db_path
@@ -398,7 +425,7 @@ impl JointWorkspacePublisher {
                 None => TrackedItemMeta {
                     scope_epoch: 1, last_excluded: excluded, catalog_generation: 1,
                     last_source_digest: source_digest,
-                    witness: Some(nonzero_hash("fresh-witness", &[&self.lease, &item_digest])),
+                    witness: fixture_synthetic.then(||nonzero_hash("fresh-witness", &[&self.lease, &item_digest])),
                 },
             };
             self.tracked.insert(track_key.clone(), meta);
@@ -423,6 +450,7 @@ impl JointWorkspacePublisher {
                 PositiveBadge::Conflict { cause: nonzero_hash("conflict-cause", &[rel_path.as_bytes(), cause.as_bytes()]) }
             }
             JointBadgeEvidence::KnownAbsent => {
+                if !fixture_synthetic{return Ok(false)}
                 PositiveBadge::KnownAbsent { proof: nonzero_hash("absent-proof", &[rel_path.as_bytes(), &phys_digest]) }
             }
         };
@@ -486,13 +514,17 @@ impl JointWorkspacePublisher {
         let Decision::Ready(job) = decision else {
             return Ok(false);
         };
-        if !joint::begin_attempt(&mut self.queue, &owner, policy_state, job)? {
-            return Ok(false);
-        }
-        let Some(resources) = job.vector.resources() else {
-            return Ok(false);
-        };
-        let states = publish(&target, (root_vol, root_fid), (item_vol, item_fid), is_dir, &resources)?;
+        let Some(resources) = job.vector.resources() else {return Ok(false)};
+        let live=||source_current()&&super::file_id(&target).ok().and_then(|s|split_hex_identity(&s))==Some((item_vol,item_fid))&&
+            load_verified_explorer_processor_policy(state_dir).ok().flatten().is_some_and(|now|{
+                now.policy_digest==cfg.policy_digest&&now.control_generation==cfg.control_generation&&now.key_ready==cfg.key_ready
+            });
+        if !live(){return Ok(false)}
+        let Some(states)=joint::run_guarded_attempt(&mut self.queue,&owner,policy_state,job,|guard|{
+            let current=||guard.current()&&live();
+            if !current(){anyhow::bail!("joint current state changed before dispatch")}
+            publish(&target,(root_vol,root_fid),(item_vol,item_fid),is_dir,&resources,&current)
+        })? else{return Ok(false)};
         // A changed policy or a path replacement during SetAsync/readback
         // must leave the durable attempt uncertain, even if the icons match.
         let matches_readback = states.len() == resources.len()
@@ -522,6 +554,7 @@ impl JointWorkspacePublisher {
             expected_lease: self.lease,
             expected_receipt: receipt,
             verified_ok: matches_readback,
+            source_current: &live,
         };
         let acked = joint::acknowledge(&mut self.queue, &owner, policy_state, job, receipt, &proof)?;
         Ok(acked)
