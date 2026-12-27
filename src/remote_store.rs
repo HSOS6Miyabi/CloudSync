@@ -2007,6 +2007,36 @@ impl Store{
     }
 }
 
+#[cfg(test)]
+#[test]
+fn generic_webdav_direct_delete_refuses_before_any_request(){
+    let runtime=Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let listener=runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr=listener.local_addr().unwrap();
+    let seen=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let captured=seen.clone();
+    let (stop,done)=tokio::sync::oneshot::channel();
+    let server=runtime.spawn(async move{
+        let router=axum::Router::new().fallback(move||{let captured=captured.clone();async move{
+            captured.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        }});
+        axum::serve(listener,router).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+    });
+    let guard=runtime.enter();
+    let op=Operator::from_iter::<opendal::services::Webdav>([
+        ("endpoint",format!("http://{addr}/owned")),
+        ("root","/fixture".to_owned()),
+    ].into_iter().map(|(k,v)|(k.to_owned(),v))).unwrap();
+    drop(guard);
+    let store=Store::Remote{op,runtime:runtime.clone(),multipart:None,webdav_empty:None,webdav_trust:None};
+    let expected=crate::ordinary_file::Identity{size:5,digest:crate::model::digest(b"owned")};
+    let error=store.delete_direct_bidirectional_file("files/item",&expected,"0123456789abcdef0123456789abcdef").unwrap_err();
+    assert!(error.to_string().contains("provider-qualified strong version semantics"));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst),0);
+    stop.send(()).unwrap();runtime.block_on(server).unwrap();
+}
+
 // Native FTP metadata uses the same authenticated per-profile control session
 // as STOR/RETR/DELE. MLSD establishes typed, complete entries; a 550 response
 // is never proof of absence without a successfully verified parent listing.
