@@ -1,0 +1,258 @@
+name: Dedicated unsigned normal installer lifecycle phase diagnostic (x64)
+
+# Exact isolated review branch only; not a replacement for existing CI gates.
+# Same-artifact install/reinstall/refusal/uninstall only: no distinct generation,
+# interactive Explorer upgrade, runtime failure injection, signing or publishing.
+on:
+  push:
+    branches:
+      - review/hosted-normal-installer-lifecycle-e24c43d-r1
+
+permissions:
+  contents: read
+
+jobs:
+  build-normal-unsigned:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-normal-installer-lifecycle-e24c43d-r1' && github.event_name == 'push' && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      setup_name: ${{ steps.package.outputs.setup_name }}
+      setup_sha256: ${{ steps.package.outputs.setup_sha256 }}
+      setup_bytes: ${{ steps.package.outputs.setup_bytes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Require exact review source and hosted x64 scope
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Fresh hosted Windows x64 required' }
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-normal-installer-lifecycle-e24c43d-r1' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_RUN_ATTEMPT -cne '1') { throw 'Review event/ref mismatch' }
+          $event = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
+          if ($event.created -isnot [bool] -or !$event.created -or $event.deleted -isnot [bool] -or $event.deleted -or $event.forced -isnot [bool] -or $event.forced -or $event.ref -cne $env:GITHUB_REF -or $event.after -cne $env:GITHUB_SHA -or $event.before -cne ('0' * 40)) { throw 'Exact first-created push required' }
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Checkout source mismatch' }
+          $expectedParent = 'e24c43ddc4d3f7761cefcf0abbded3fd17a48f8a'
+          $parents = (git rev-list --parents -n 1 HEAD).Trim().Split(' ')
+          if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $expectedParent) { throw 'Exact reviewed parent required' }
+          $delta = @(git diff --name-status $expectedParent HEAD)
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -cne "A`t.github/workflows/hosted-normal-installer-lifecycle.yml") { throw 'Only new review workflow delta allowed' }
+          $pins=[ordered]@{'tests/windows-machine-installer-smoke.ps1'='b03a69b0ee8ca55051d2a28a146331e1f5476560';'windows/installer/register-shell-machine.ps1'='930eddebec4661678feb66dc918dbf9e4cb055c6';'windows/installer/Initialize-MachineRegistration.ps1'='0073e8d9588757fd681a731d47979a8fb88b175f';'windows/installer/build.ps1'='d1b47bf104c0f17af7806b46c2c971a8dad9bf5c';'windows/installer/CloudSyncMachine.iss'='5edca6a57a7daf6e5afc4718c984774b62164e91';'windows/installer/Validate-ShellGeneration.ps1'='2fff63267c81899a3c06b54cbe95fe1900807fb1';'tests/windows-generation-stream-hash.ps1'='46f48fa3dbca65f879fbe4b68b164803692418df';'tests/windows-machine-stream-hash.ps1'='e7f074d55ac5022fb3acac35904d0e745fe7bcc8'}
+          foreach($p in $pins.Keys){$actual=(git rev-parse "HEAD:$p").Trim();if($LASTEXITCODE-ne0 -or $actual-cne$pins[$p]){throw 'Exact reviewed normal source bytes differ'}}
+          if (@(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Tracked source not clean' }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build normal shipping GUI and agent (not a fixture)
+        shell: pwsh
+        env:
+          RUSTFLAGS: --cfg reqwest_unstable
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S windows -B windows/build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build windows/build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc --features cloudsync/webdav-http3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p wps365-sdk --bin nwafu-captcha
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          . ./windows/installer/Assert-TransportCapabilities.ps1
+          Assert-ShippingTransportAgent (Resolve-Path -LiteralPath target/x86_64-pc-windows-msvc/release/cloudsync.exe).Path
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Restore exact WPS helper lockfile dependencies in isolated build input
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./windows/installer/normal-machine-package-stage-guard.ps1
+          $helper = (Resolve-Path -LiteralPath tools/wps-email-login).Path
+          $modules = (Assert-NormalPackageOrdinary (Join-Path $helper 'node_modules') $true).FullName
+          # Git contains only the tracked playwright-core tree, not all lock dependencies.
+          # npm ci deletes its own node_modules, so run only against fresh copies outside checkout.
+          $restore = (New-NormalPackageDirectory (Join-Path $env:RUNNER_TEMP 'wps-runtime-locked-restore')).FullName
+          foreach ($name in 'package.json','package-lock.json') {
+            Copy-NormalPackageFile (Join-Path $helper $name) (Join-Path $restore $name)
+          }
+          $lock = Get-Content -LiteralPath (Join-Path $helper 'package-lock.json') -Raw | ConvertFrom-Json -AsHashtable
+          $names = @($lock.packages.Keys | Where-Object { $_ })
+          if ($lock.lockfileVersion -ne 3 -or $names.Count -ne 18 -or @($names | Where-Object { $_ -cnotmatch '^node_modules/[a-z0-9][a-z0-9-]*$' }).Count -ne 0) { throw 'Unexpected approved runtime lock topology' }
+          foreach ($key in $names) {
+            if ($lock.packages[$key].resolved -cnotmatch '^https://mirrors\.tencent\.com/npm/' -or $lock.packages[$key].integrity -cnotmatch '^sha512-[A-Za-z0-9+/]+={0,2}$') { throw 'Unpinned runtime package' }
+          }
+          $oldEntries = @(Get-ChildItem -LiteralPath $modules -Force)
+          if ($oldEntries.Count -ne 1 -or $oldEntries[0].Name -cne 'playwright-core') { throw 'Unexpected existing runtime entries' }
+          [void](Assert-NormalPackageOrdinary $oldEntries[0].FullName $true)
+          Push-Location $restore
+          try {
+            npm ci --omit=dev --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw 'Locked WPS runtime restore failed' }
+          } finally { Pop-Location }
+          foreach ($name in 'package.json','package-lock.json') {
+            if ((Get-FileHash -LiteralPath (Join-Path $helper $name)).Hash -cne (Get-FileHash -LiteralPath (Join-Path $restore $name)).Hash) { throw 'WPS source manifest modified during restore' }
+          }
+          foreach ($key in $names) {
+            $leaf = $key.Substring('node_modules/'.Length)
+            $source = Join-Path $restore $key
+            $manifest = (Assert-NormalPackageOrdinary (Join-Path $source 'package.json') $false).FullName
+            $installed = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json -AsHashtable
+            if ($installed.version -cne $lock.packages[$key].version) { throw 'Restored runtime package version mismatch' }
+            if ($leaf -ceq 'playwright-core') {
+              $vendor = Get-Content -LiteralPath (Join-Path $modules 'playwright-core/package.json') -Raw | ConvertFrom-Json -AsHashtable
+              if ($vendor.version -cne $installed.version) { throw 'Vendored playwright version mismatch' }
+              continue # Preserve the source-tracked vendor bytes exactly.
+            }
+            Copy-NormalPackageTree $source (Join-Path $modules $leaf)
+          }
+          # The official package guard still verifies every lock entry and native x64 ONNX DLLs.
+          if (@(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Tracked source changed during runtime restore' }
+      - name: Build official normal unsigned package and bind one setup
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:CLOUDSYNC_SIGNING_PFX_BASE64 -or $env:CLOUDSYNC_SIGNING_PASSWORD) { throw 'Unexpected signing inputs; unsigned smoke only' }
+          if ((Test-Path -LiteralPath windows/build/installer-stage) -or (Test-Path -LiteralPath dist/installer)) { throw 'Fresh stage/output required' }
+          ./windows/installer/build.ps1 -Architecture x64 -AgentPath target/x86_64-pc-windows-msvc/release/cloudsync.exe
+          if (!$?) { throw 'Normal packaging failed' }
+          $setups = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')
+          $sidecars = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.sha256')
+          if ($setups.Count -ne 1 -or $sidecars.Count -ne 1) { throw 'Expected one setup and one digest' }
+          $setup = $setups[0]
+          $side = $sidecars[0]
+          if ($setup.Name -cnotmatch '^CloudSync-Setup-[0-9]+\.[0-9]+\.[0-9]+-x64\.exe$' -or $side.Name -cne ($setup.Name + '.sha256')) { throw 'Wrong setup name' }
+          if (($setup.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($side.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Linked artifact refused' }
+          $record = (Get-Content -LiteralPath $side.FullName -Raw).TrimEnd("`r", "`n")
+          if (!($record -cmatch '^([0-9a-f]{64})  ([^\r\n]+)$') -or $Matches[2] -cne $setup.Name) { throw 'Invalid digest sidecar' }
+          $sha = $Matches[1]
+          if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha) { throw 'Setup digest mismatch' }
+          if ((Get-AuthenticodeSignature -LiteralPath $setup.FullName).Status -ne 'NotSigned') { throw 'Expected ordinary unsigned package' }
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or $LASTEXITCODE -ne 0 -or @(git status --porcelain --untracked-files=no).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Source changed during package build' }
+          "setup_name=$($setup.Name)" >> $env:GITHUB_OUTPUT
+          "setup_sha256=$sha" >> $env:GITHUB_OUTPUT
+          "setup_bytes=$($setup.Length)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: owned-normal-unsigned-installer-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/installer/${{ steps.package.outputs.setup_name }}
+            dist/installer/${{ steps.package.outputs.setup_name }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  normal-machine-smoke:
+    if: github.repository == 'HSOS6Miyabi/CloudSync' && github.ref == 'refs/heads/review/hosted-normal-installer-lifecycle-e24c43d-r1' && github.event_name == 'push' && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.run_attempt == 1
+    needs: build-normal-unsigned
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Qualify exact clean hosted runner before download
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'Fresh hosted Windows x64 required' }
+          if ($env:GITHUB_REPOSITORY -cne 'HSOS6Miyabi/CloudSync' -or $env:GITHUB_REF -cne 'refs/heads/review/hosted-normal-installer-lifecycle-e24c43d-r1' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_RUN_ATTEMPT -cne '1') { throw 'Review event/ref mismatch' }
+          $event = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
+          if ($event.created -isnot [bool] -or !$event.created -or $event.deleted -isnot [bool] -or $event.deleted -or $event.forced -isnot [bool] -or $event.forced -or $event.ref -cne $env:GITHUB_REF -or $event.after -cne $env:GITHUB_SHA -or $event.before -cne ('0' * 40)) { throw 'Exact first-created push required' }
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Checkout source mismatch' }
+          $expectedParent = 'e24c43ddc4d3f7761cefcf0abbded3fd17a48f8a'
+          $parents = (git rev-list --parents -n 1 HEAD).Trim().Split(' ')
+          if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $expectedParent) { throw 'Exact reviewed parent required' }
+          $delta = @(git diff --name-status $expectedParent HEAD)
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 1 -or $delta[0] -cne "A`t.github/workflows/hosted-normal-installer-lifecycle.yml") { throw 'Only new review workflow delta allowed' }
+          $pins=[ordered]@{'tests/windows-machine-installer-smoke.ps1'='b03a69b0ee8ca55051d2a28a146331e1f5476560';'windows/installer/register-shell-machine.ps1'='930eddebec4661678feb66dc918dbf9e4cb055c6';'windows/installer/Initialize-MachineRegistration.ps1'='0073e8d9588757fd681a731d47979a8fb88b175f';'windows/installer/build.ps1'='d1b47bf104c0f17af7806b46c2c971a8dad9bf5c';'windows/installer/CloudSyncMachine.iss'='5edca6a57a7daf6e5afc4718c984774b62164e91';'windows/installer/Validate-ShellGeneration.ps1'='2fff63267c81899a3c06b54cbe95fe1900807fb1';'tests/windows-generation-stream-hash.ps1'='46f48fa3dbca65f879fbe4b68b164803692418df';'tests/windows-machine-stream-hash.ps1'='e7f074d55ac5022fb3acac35904d0e745fe7bcc8'}
+          foreach($p in $pins.Keys){$actual=(git rev-parse "HEAD:$p").Trim();if($LASTEXITCODE-ne0 -or $actual-cne$pins[$p]){throw 'Exact reviewed normal source bytes differ'}}
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Enabled administrator token required; no elevation or bypass' }
+          if (Test-Path -LiteralPath dist/installer) { throw 'Fresh artifact destination required' }
+      - uses: actions/download-artifact@v4
+        with:
+          name: owned-normal-unsigned-installer-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/installer
+      - name: Pure admission, stage and signer metadata checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -File tests/windows-machine-installer-smoke.ps1 -SelfTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tests/windows-normal-package-stage-gate.ps1 -FixtureRoot (Join-Path $env:RUNNER_TEMP 'machine-package-stage-fixture')
+          ./tests/windows-package-signer-preservation.ps1
+      - name: Bind exact artifact and run existing normal machine acceptance
+        shell: pwsh
+        env:
+          EXPECTED_SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.setup_name }}
+          EXPECTED_SETUP_SHA256: ${{ needs.build-normal-unsigned.outputs.setup_sha256 }}
+          EXPECTED_SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.setup_bytes }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $entries = @(Get-ChildItem -LiteralPath dist/installer -Force)
+          if ($entries.Count -ne 2 -or @($entries | Where-Object { $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }).Count -ne 0) { throw 'Expected exact ordinary setup/sidecar pair' }
+          $setups = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')
+          $sidecars = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.sha256')
+          if ($setups.Count -ne 1 -or $sidecars.Count -ne 1) { throw 'Expected one setup and one digest' }
+          $setup = $setups[0]
+          if ($env:EXPECTED_SETUP_NAME -cnotmatch '^CloudSync-Setup-[0-9]+\.[0-9]+\.[0-9]+-x64\.exe$' -or $setup.Name -cne $env:EXPECTED_SETUP_NAME -or $sidecars[0].Name -cne ($setup.Name + '.sha256')) { throw 'Wrong bound artifact name' }
+          if ($env:EXPECTED_SETUP_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or $env:EXPECTED_SETUP_BYTES -cnotmatch '^[1-9][0-9]*$' -or $setup.Length -ne [long]$env:EXPECTED_SETUP_BYTES) { throw 'Invalid build binding' }
+          $record = (Get-Content -LiteralPath $sidecars[0].FullName -Raw).TrimEnd("`r", "`n")
+          if (!($record -cmatch '^([0-9a-f]{64})  ([^\r\n]+)$') -or $Matches[2] -cne $setup.Name -or $Matches[1] -cne $env:EXPECTED_SETUP_SHA256) { throw 'Bound digest sidecar mismatch' }
+          $sha = $Matches[1]
+          if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha -or (Get-AuthenticodeSignature -LiteralPath $setup.FullName).Status -ne 'NotSigned') { throw 'Unsigned setup identity mismatch' }
+          $evidence = Join-Path $env:RUNNER_TEMP 'installer-smoke-evidence'
+          # Retain raw logs only on the disposable host. Publish fixed result
+          # categories, not shell text, paths, ACL contents or snapshots.
+          $passed=0;$failed=$false;$markers=0;$marker='';$badMarker=$false;$generationMarkers=0;$generationMarker='';$badGenerationMarker=$false;$lifecycleMarkers=0;$lifecycleMarker='';$badLifecycleMarker=$false
+          try {
+            & ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupSHA256 $sha -EvidenceDirectory $evidence *>&1|ForEach-Object {
+              $line=$_.ToString()
+              if($line-ceq'PASS machine smoke only: fixed global install, same-generation reinstall, real census, admission refusals unchanged, normal removal. NOT full release acceptance.'){$passed++}
+              if($line.StartsWith('CS_MACHINE_LIFECYCLE_FAILURE')){
+                $lifecycleMarkers++
+                if($line-cmatch '^CS_MACHINE_LIFECYCLE_FAILURE phase=(machine_entry_gate|setup_artifact_identity|setup_signing_gate|evidence_scope|before_install_snapshot|initial_install_invoke|initial_install_exit|installed_snapshot|installed_ownership_contract|installed_generation_manifest|installed_com_generation|installed_signer|installed_census|installed_census_snapshot|reinstall_lock_open|reinstall_lock_acquire|reinstall_denial_invoke|reinstall_denial_exit|reinstall_denial_attribution|reinstall_denial_evidence|reinstall_denial_snapshot|reinstall_artifact_recheck|reinstall_invoke|reinstall_exit|reinstalled_snapshot|reinstalled_state_equality|reinstalled_member_equality|reinstalled_census|reinstalled_census_snapshot|optional_cf_gate|uninstall_lock_open|uninstall_denial_invoke|uninstall_denial_exit|uninstall_denial_attribution|uninstall_denial_evidence|uninstall_denial_snapshot|uninstall_invoke|uninstall_exit|uninstall_final_snapshot|uninstall_final_equality)$'){$lifecycleMarker=$Matches[1]}else{$badLifecycleMarker=$true}
+              }
+              if($line.StartsWith('CS_GENERATION_PREFLIGHT_DIAGNOSTIC')){
+                $generationMarkers++
+                if($line-cmatch '^CS_GENERATION_PREFLIGHT_DIAGNOSTIC phase=(install_path|manifest_item|manifest_identity|manifest_decode|manifest_framing|manifest_architecture|ancestor_directories|app_directory|generation_parent|generation_directory|row_fields|member_name|member_path|fixed_payload|member_size|generation_member|root_crt_member|required_members|installed_manifest|directory_records|directory_member|directory_count|unknown)$'){$generationMarker=$Matches[1]}else{$badGenerationMarker=$true}
+              }
+              if($line.StartsWith('CS_SETUP_FAILURE')){
+                $markers++
+                if($line-cmatch '^CS_SETUP_FAILURE exit=[0-9]{1,10} stage=(protected_path|owner_probe_before|existing_admission|generation_preflight|runtime_start|runtime_exit|owner_probe_after|begin_maintenance|unknown) helper=(none|admission|shell_configure|generation_verify|runtime) child_exit=-?[0-9]{1,10}$'){$marker=$line}else{$badMarker=$true}
+              }
+            }
+          }catch{$failed=$true}
+          $public=Join-Path $env:RUNNER_TEMP 'installer-smoke-fixed-evidence'
+          if(Test-Path -LiteralPath $public){throw 'Fresh fixed evidence directory required'}
+          [void](New-Item -ItemType Directory -Path $public)
+          $success=!$failed-and$passed-eq1-and$markers-eq0-and$generationMarkers-eq0-and$lifecycleMarkers-eq0
+          $failure=if($failed-and$passed-eq0-and$markers-eq1-and!$badMarker-and$marker){$marker}else{'unknown'}
+          $generationPhase='not_applicable'
+          if($failure-cmatch '^CS_SETUP_FAILURE exit=[0-9]{1,10} stage=generation_preflight helper=generation_verify child_exit=-?[1-9][0-9]{0,9}$'){
+            $generationPhase=if($generationMarkers-eq1-and!$badGenerationMarker-and$generationMarker){$generationMarker}else{'unknown'}
+          }elseif($generationMarkers-ne0){$generationPhase='unknown'}
+          $lifecyclePhase=if($success){'none'}elseif($failed-and$passed-eq0-and$lifecycleMarkers-eq1-and!$badLifecycleMarker-and$lifecycleMarker){$lifecycleMarker}else{'unknown'}
+          $receipt=[ordered]@{status=if($success){'PASS_MACHINE_SMOKE_ONLY'}else{'RED_MACHINE_SMOKE_ONLY'};setup_failure=if($success){'none'}else{$failure};generation_phase=$generationPhase;lifecycle_phase=$lifecyclePhase}
+          $f=[IO.File]::Open((Join-Path $public 'machine-smoke-fixed.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+          try{$data=[Text.Encoding]::UTF8.GetBytes(($receipt|ConvertTo-Json -Compress));$f.Write($data,0,$data.Length);$f.Flush($true)}finally{$f.Dispose()}
+          if($success){Write-Output 'PASS_MACHINE_SMOKE_ONLY';exit 0}
+          if($failure-ne'unknown'){Write-Output $failure}
+          if($generationPhase-cne'not_applicable'){Write-Output ("CS_GENERATION_PREFLIGHT_DIAGNOSTIC phase={0}" -f $generationPhase)}
+          if($lifecyclePhase-cne'unknown'){Write-Output ("CS_MACHINE_LIFECYCLE_FAILURE phase={0}" -f $lifecyclePhase)}
+          Write-Output 'RED_MACHINE_SMOKE_ONLY'
+          throw 'Machine installer acceptance failed or evidence unqualified; no retry'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: owned-normal-machine-smoke-evidence-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/installer-smoke-fixed-evidence/machine-smoke-fixed.json
+          if-no-files-found: warn
+          retention-days: 7
