@@ -2261,6 +2261,95 @@ fn ordinary_server_fresh_restore_private_history_owner_and_receipt()->Result<()>
 }
 #[cfg(all(test,windows))]
 #[test]
+fn ordinary_server_fresh_restore_visible_owner_then_standard_update()->Result<()>{
+    use crate::managed_local_security as security;
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let visible=|p:&std::path::Path,expected:&[u8]|->Result<(String,Vec<u16>)>{
+        let mut file=OpenOptions::new().read(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+        let id=security::locked_id(&file)?;
+        let acl=security::fixture_server_group_dacl(&file)?;
+        ensure!(security::fixture_server_owner_matches_user(&file)==Some(true),"visible ordinary owner is not current user");
+        let mut bytes=Vec::new();file.read_to_end(&mut bytes)?;
+        ensure!(bytes.as_slice()==expected&&security::locked_id(&file)?==id&&security::fixture_server_group_dacl(&file)?==acl,"visible ordinary content or ACL changed");
+        drop(file);ensure!(security::identity(p,false)?==id,"visible ordinary path identity changed");
+        Ok((id,acl))
+    };
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
+    let root=t.path().join("files");let state=t.path().join("state");fs::create_dir(&root)?;
+    let prior=b"owned restore source bytes";let current=b"owned pre-restore visible bytes";
+    security::fixture_create_owned_server_import(&t,prior)?;
+    let live=root.join("item.bin");let neighbor=root.join("neighbor.bin");fs::write(&neighbor,b"owned neighbor")?;
+    let server=Server::open(&root,&state,"owned-fresh-restore-history-fixture".into())?;
+    let (initial,epoch)={let db=server.db.lock().unwrap();(db.entry("item.bin")?,db.epoch()?)};
+    let data=manifest(&current[..])?;
+    let m=Mutation{id:digest(b"owned restore seed replacement"),path:"item.bin".into(),epoch:epoch.clone(),basis:initial.revision,entry:data.entry()};
+    let u=Upload{mutation:m.clone(),manifest:data};
+    let missing=server.prepare_upload(u.clone())?;
+    for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&current[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
+    server.commit_mutation(m)?;
+    let (head,seq,original)={
+        let db=server.db.lock().unwrap();let versions=crate::storage::list(&db,Some("item.bin"),None,16)?;
+        ensure!(versions.len()==1&&versions[0].entry.hash==digest(prior),"restore fixture original archive unavailable");
+        (db.entry("item.bin")?,db.seq()?,versions.into_iter().next().context("missing original archive")?)
+    };
+    let original_path=server.w.work.join(format!("retired-{}",original.id));
+    let original_id=security::identity(&original_path,false)?;
+    let original_acl=security::acl_fingerprint(&original_path)?;
+    let (current_id,current_acl)=visible(&live,current).context("pre-restore ordinary visible qualification")?;
+    ensure!(fs::read(&live)?==current&&fs::read(&original_path)?==prior,"restore fixture bytes differ");
+    let q=RestoreQuery{id:original.id.clone(),operation:digest(b"owned fresh restore operation"),epoch,basis:head.revision,path:Some("item.bin".into())};
+    let target=server.restore_target(&q)?;
+    let restored=server.restore_version(q.clone(),target.clone())?;
+    let (restored_id,restored_acl)=visible(&live,prior).context("fresh restored ordinary visible qualification")?;
+    ensure!(restored_acl==current_acl,"visible restored group or DACL differs");
+    ensure!(restored.hash==digest(prior)&&fs::read(&live)?==prior&&restored_id!=original_id&&restored_id!=current_id,"fresh restored content or identity differs");
+    let archive={
+        let db=server.db.lock().unwrap();let versions=crate::storage::list(&db,Some("item.bin"),None,16)?;
+        ensure!(db.seq()?==seq+1&&db.pending()?.is_none()&&db.restore_receipt(&q)?==Some((target.clone(),restored.clone()))&&versions.len()==2,"fresh restore receipt differs");
+        let previous=versions.into_iter().find(|v|v.id!=original.id&&v.entry.hash==digest(current)).context("missing new private history")?;
+        server.w.work.join(format!("retired-{}",previous.id))
+    };
+    let mut archived=security::private_archive_locked(&archive)?;
+    let archive_id=security::locked_id(&archived)?;
+    let archive_acl=security::acl_fingerprint_handle(&archived)?;
+    let mut bytes=Vec::new();archived.read_to_end(&mut bytes)?;
+    ensure!(security::fixture_server_owner_matches_user(&archived)==Some(true)&&archive_id!=current_id&&archive_id!=original_id&&archive_id!=restored_id&&bytes.as_slice()==current,"new restore history owner, identity, or bytes differ");
+    drop(archived);
+    let replay=server.restore_version(q.clone(),server.restore_target(&q)?)?;
+    ensure!(replay==restored&&security::identity(&live,false)?==restored_id&&security::identity(&archive,false)?==archive_id&&security::acl_fingerprint(&archive)?==archive_acl&&security::identity(&original_path,false)?==original_id&&security::acl_fingerprint(&original_path)?==original_acl&&fs::read(&original_path)?==prior&&fs::read(&neighbor)?==b"owned neighbor","restore replay changed owned history or neighboring content");
+    {
+        let db=server.db.lock().unwrap();
+        ensure!(db.seq()?==seq+1&&db.pending()?.is_none()&&crate::storage::list(&db,Some("item.bin"),None,16)?.len()==2,"restore replay changed journal/history");
+    }
+    let after=b"owned subsequent standard replacement";
+    let data=manifest(&after[..])?;
+    let m=Mutation{id:digest(b"owned post-restore standard update"),path:"item.bin".into(),epoch:q.epoch.clone(),basis:restored.revision,entry:data.entry()};
+    let u=Upload{mutation:m.clone(),manifest:data};
+    let missing=server.prepare_upload(u.clone())?;
+    for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&after[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
+    let accepted=server.commit_mutation(m.clone())?;
+    let (after_id,after_acl)=visible(&live,after).context("post-restore ordinary update qualification")?;
+    ensure!(after_id!=restored_id&&after_id!=archive_id&&after_id!=original_id&&after_id!=current_id&&after_acl==current_acl,"post-restore standard replacement identity or ACL differs");
+    let third={
+        let db=server.db.lock().unwrap();
+        let versions=crate::storage::list(&db,Some("item.bin"),None,16)?;
+        ensure!(db.seq()?==seq+2&&db.pending()?.is_none()&&accepted.hash==digest(after)&&db.entry("item.bin")?.hash==digest(after)&&db.receipt(&m)?==Some(accepted.clone())&&versions.len()==3,"post-restore standard replacement receipt/history differs");
+        let k=versions.into_iter().find(|v|v.entry.hash==digest(prior)&&v.id!=original.id).context("missing post-restore history")?;
+        server.w.work.join(format!("retired-{}",k.id))
+    };
+    let mut archived_third=security::private_archive_locked(&third)?;
+    let third_id=security::locked_id(&archived_third)?;
+    let mut bytes=Vec::new();archived_third.read_to_end(&mut bytes)?;
+    ensure!(security::fixture_server_owner_matches_user(&archived_third)==Some(true)&&third_id!=restored_id&&third_id!=archive_id&&third_id!=original_id&&third_id!=current_id&&third_id!=after_id&&bytes.as_slice()==prior,"post-restore history owner, identity, or bytes differ");
+    drop(archived_third);
+    ensure!(security::identity(&archive,false)?==archive_id&&security::acl_fingerprint(&archive)?==archive_acl&&fs::read(&archive)?==current&&security::identity(&original_path,false)?==original_id&&security::acl_fingerprint(&original_path)?==original_acl&&fs::read(&original_path)?==prior&&fs::read(&neighbor)?==b"owned neighbor","post-restore update changed earlier history or neighbor");
+    drop(server);t.disable_cleanup(false);Ok(())
+}
+#[cfg(all(test,windows))]
+#[test]
 fn ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage()->Result<()>{
     use crate::managed_local_security as secure;
     assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
