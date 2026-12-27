@@ -320,6 +320,7 @@ pub(crate) struct DirectPublishedLease {
     #[cfg(windows)] file:File,
     #[cfg(windows)] _parents:Vec<File>,
     #[cfg(windows)] physical:String,
+    #[cfg(windows)] _retained_predecessor:Option<File>,
     #[cfg(windows)] expected:crate::ordinary_file::Identity,
 }
 impl DirectPublishedLease {
@@ -379,7 +380,52 @@ fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordi
     crate::managed_local_security::rename_locked(&stage,&dest)?;
     ensure!(direct_local_file_id(&stage)?==physical,"Direct published stage identity changed");
     crate::model::sync_dir(parent)?;
-    Ok(DirectPublishedLease{file:stage,_parents:parents,physical,expected:expected.clone()})
+    Ok(DirectPublishedLease{file:stage,_parents:parents,physical,expected:expected.clone(),_retained_predecessor:None})
+}
+// Bidir Local replacement moves the verified predecessor itself to history;
+// it never copies an old name then overwrites a potentially newer pathname.
+#[cfg(windows)]
+fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crate::ordinary_file::Identity,
+    prior:&DirectRemoteObservation,op_id:&str)->Result<Option<DirectPublishedLease>>{
+    checked_relative(p)?;
+    ensure!(p.starts_with("files/")&&op_id.len()==32&&op_id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
+        "invalid Local peer replacement scope");
+    let Some(prior_physical)=prior.local_file_id.as_deref() else{return Ok(None)};
+    let Some((dest,mut parents))=direct_local_path_lease(root,p)? else{return Ok(None)};
+    let (_,metadata_parents)=direct_local_path_lease(root,".cloudsync-direct/owner.json")?
+        .context("missing Local peer metadata parent")?;
+    parents.extend(metadata_parents);
+    let archive_dir=root.join(".cloudsync-direct/bidirectional-archive");
+    match fs::create_dir(&archive_dir){
+        Ok(())=>{},
+        Err(error) if error.kind()==std::io::ErrorKind::AlreadyExists=>{},
+        Err(error)=>return Err(error.into()),
+    }
+    let archive_rel=format!(".cloudsync-direct/bidirectional-archive/previous-{op_id}");
+    let (archive,archive_parents)=direct_local_path_lease(root,&archive_rel)?.context("missing Local peer archive parent")?;
+    parents.extend(archive_parents);
+    ensure!(fs::symlink_metadata(&archive).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+        "Local peer archive occupied or unknown; preserve it");
+    let parent=dest.parent().context("missing Local peer target parent")?;
+    let candidate=parent.join(format!(".cloudsync-upload-{op_id}-candidate"));
+    let mut stage=crate::managed_local_security::open_move_locked(&candidate,true)?;
+    let physical=direct_local_file_id(&stage)?;
+    let actual=crate::ordinary_file::copy_checked(&mut File::open(source)?,&mut stage,desired.size)?;
+    ensure!(&actual==desired,"Local peer staged source changed");
+    stage.sync_all()?;stage.seek(SeekFrom::Start(0))?;
+    let readback=crate::ordinary_file::copy_checked(&mut stage,&mut std::io::sink(),desired.size)?;
+    ensure!(&readback==desired&&direct_local_file_id(&stage)?==physical,"Local peer publication stage changed");
+    let mut old=crate::managed_local_security::open_move_locked(&dest,false)?;
+    if direct_local_file_id(&old)?!=prior_physical||old.metadata()?.len()!=prior.identity.size{return Ok(None)}
+    let actual_old=crate::ordinary_file::copy_checked(&mut old,&mut std::io::sink(),prior.identity.size)?;
+    if actual_old!=prior.identity||direct_local_file_id(&old)?!=prior_physical{return Ok(None)}
+    // Both no-replace moves use exclusively held files. If interrupted,
+    // candidate and predecessor remain recoverable; never overwrite a recreated target.
+    crate::managed_local_security::rename_locked(&old,&archive)?;
+    crate::managed_local_security::rename_locked(&stage,&dest)?;
+    crate::model::sync_dir(parent)?;
+    crate::model::sync_dir(&archive_dir)?;
+    Ok(Some(DirectPublishedLease{file:stage,_parents:parents,physical,expected:desired.clone(),_retained_predecessor:Some(old)}))
 }
 impl Store {
     /// Qualified, native no-clobber publication for a new Local entry only.
@@ -396,6 +442,19 @@ impl Store {
         let _=(p,source,expected);
         Ok(None)
     }
+    #[cfg(windows)]
+    pub(crate) fn direct_publish_local_peer_replacement(&self,p:&str,source:&Path,desired:&crate::ordinary_file::Identity,
+        prior:&DirectRemoteObservation,op_id:&str)->Result<Option<DirectPublishedLease>>{
+        let Self::Local(root)=self else{bail!("Local peer replacement requires Local backend")};
+        direct_local_publish_replacement(root,p,source,desired,prior,op_id)
+    }
+    #[cfg(windows)]
+    pub(crate) fn local_peer_replacement_archive(&self,op_id:&str)->Result<Option<crate::ordinary_file::Identity>>{
+        let Self::Local(_)=self else{bail!("Local peer archive requires Local backend")};
+        ensure!(op_id.len()==32&&op_id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
+            "invalid Local peer history operation");
+        Ok(self.observe_direct_verified(&format!(".cloudsync-direct/bidirectional-archive/previous-{op_id}"),4*1024*1024*1024)?.map(|v|v.identity))
+    }
     pub(crate) fn direct_prepare_delete(&self,p:&str,expected:&crate::ordinary_file::Identity,
         physical:Option<&str>)->Result<Option<DirectDeleteLease>>{
         #[cfg(windows)]
@@ -409,6 +468,36 @@ impl Store {
         // SFTP v3 check/unlink and FTP/WebDAV ordinary delete are not atomic.
         bail!("Direct identity-bound delete unavailable for this backend; preserve object and pending baseline")
     }
+}
+#[cfg(all(test,windows))]
+#[test]
+fn bidirectional_local_peer_held_replace_rejects_new_generation_and_retains_archive()->Result<()>{
+    let temp=tempfile::tempdir()?;
+    let root=temp.path().join("peer");fs::create_dir(&root)?;
+    fs::create_dir(root.join("files"))?;fs::create_dir(root.join(".cloudsync-direct"))?;
+    let root=root.canonicalize()?;let store=Store::Local(root.clone());
+    let item=root.join("files/item");let old_elsewhere=temp.path().join("old");
+    let src=temp.path().join("source");fs::write(&item,b"predecessor")?;fs::write(&src,b"new-version")?;
+    let desired=crate::ordinary_file::Identity{size:11,digest:crate::model::digest(b"new-version")};
+    let prior=store.observe_direct_verified("files/item",64)?.context("missing predecessor")?;
+    fs::rename(&item,&old_elsewhere)?;fs::write(&item,b"predecessor")?;
+    let op1="0123456789abcdef0123456789abcdef";
+    assert!(store.direct_publish_local_peer_replacement("files/item",&src,&desired,&prior,op1)?.is_none());
+    assert_eq!(fs::read(&item)?,b"predecessor");
+    assert_eq!(fs::read(&old_elsewhere)?,b"predecessor");
+    assert!(!root.join(format!(".cloudsync-direct/bidirectional-archive/previous-{op1}")).exists());
+    let prior=store.observe_direct_verified("files/item",64)?.context("missing current")?;
+    let op2="1123456789abcdef0123456789abcdef";
+    let archive=root.join(format!(".cloudsync-direct/bidirectional-archive/previous-{op2}"));
+    let lease=store.direct_publish_local_peer_replacement("files/item",&src,&desired,&prior,op2)?.context("verified replacement refused")?;
+    assert_eq!(lease.baseline_stamp(&desired)?.size,desired.size);
+    assert!(fs::rename(&item,temp.path().join("blocked-target")).is_err());
+    assert!(fs::rename(&archive,temp.path().join("blocked-archive")).is_err());
+    drop(lease);
+    assert_eq!(fs::read(&item)?,b"new-version");
+    assert_eq!(fs::read(&archive)?,b"predecessor");
+    assert_eq!(store.local_peer_replacement_archive(op2)?.context("archive missing")?,prior.identity);
+    Ok(())
 }
 #[cfg(all(test,windows))]
 #[test]

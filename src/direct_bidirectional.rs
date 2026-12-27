@@ -668,6 +668,17 @@ impl Direct {
                 }
                 "PUSH_CREATE" | "PUSH_UPDATE" | "RENAME_TO_REMOTE" => {
                     let desired = target_id.context("journal push target missing")?;
+                    #[cfg(windows)]
+                    if row.action=="PUSH_UPDATE" && matches!(self.store,Store::Local(_)) {
+                        let archive=self.store.local_peer_replacement_archive(&row.op_id)?;
+                        let converged=remote_obs.as_ref().is_some_and(|r|r.identity==desired)
+                            && local_obs.as_ref().is_some_and(|l|l.identity==desired);
+                        if (archive.is_some() && !converged) || (converged && archive.as_ref()!=base_id.as_ref()) {
+                            held_conflicts.insert(row.path.clone());
+                            println!("SYNC BIDIRECTIONAL RECOVERY {}",serde_json::json!({"op_id":row.op_id,"path":row.path,"outcome":"HOLD_PENDING"}));
+                            continue;
+                        }
+                    }
                     if remote_obs.as_ref().is_some_and(|r| r.identity == desired)
                         && local_obs.as_ref().is_some_and(|l| l.identity == desired)
                     {
@@ -1208,10 +1219,11 @@ impl Direct {
         &self,
         path: &str,
         local_obs: &LocalObserved,
-        expected_remote: Option<&Identity>,
+        observed_remote: Option<&DirectRemoteObservation>,
         sftp_copy_source: Option<&str>,
         action_override: Option<(&str, &str)>,
     ) -> Result<(bool, bool)> {
+        let expected_remote=observed_remote.map(|o|&o.identity);
         let entry = Entry {
             kind: "file".into(),
             size: local_obs.identity.size,
@@ -1256,6 +1268,26 @@ impl Direct {
             return Ok((false, false));
         }
         self.ensure_remote_ancestors(&remote_key, false)?;
+
+        #[cfg(windows)]
+        if matches!(self.store,Store::Local(_)) {
+            // Preserve the original scan generation, not a refreshed identity
+            // after another program may have replaced the peer pathname.
+            let publication=if let Some(prior)=observed_remote{
+                self.store.direct_publish_local_peer_replacement(&remote_key,snapshot.path(),&local_obs.identity,prior,&op_id)?
+            }else{
+                self.store.direct_publish_local_new(&remote_key,snapshot.path(),&local_obs.identity)?
+            };
+            let Some(lease)=publication else{
+                self.mark_journal_state(&op_id,"CONFLICT_HELD")?;
+                return Ok((false,false));
+            };
+            let stamp=lease.baseline_stamp(&local_obs.identity)?;
+            self.commit_file_baseline(path,&local_obs.identity,None,local_obs.file_id.as_deref(),&stamp,Some(&op_id),None)?;
+            // Peer file, archive and all parents stay held through commit.
+            drop(lease);
+            return Ok((true,false));
+        }
 
         let mut used_sftp_copy = false;
         let mut webdav_attempt = None;
@@ -1874,8 +1906,10 @@ impl Direct {
                     } else {
                         None
                     };
+                    let previous=remote_scan.files.get(&p);
+                    ensure!(previous.map(|o|&o.identity)==expected.as_ref(),"push plan remote observation mismatch");
                     let (ok, sftp_copied) =
-                        self.push_local_to_remote(&p, l, expected.as_ref(), sftp_donor, None)?;
+                        self.push_local_to_remote(&p, l, previous, sftp_donor, None)?;
                     if sftp_copied {
                         sftp_server_copies += 1;
                     }
@@ -1958,7 +1992,7 @@ impl Direct {
                                     let (pushed_main, _) = self.push_local_to_remote(
                                         &p,
                                         l,
-                                        Some(&r.identity),
+                                        Some(r),
                                         None,
                                         None,
                                     )?;
