@@ -1015,12 +1015,18 @@ mod tests {
                 dedicated_local:true,replacement:false,actual_standard_logical_absence:matches!(fs::symlink_metadata(self.root.join(&self.marker)),Err(e)if e.kind()==std::io::ErrorKind::NotFound)})
         }
     }
-    fn fresh_writer_fixture(deny_post_at:Option<u8>)->Result<()> {
+    fn fresh_writer_fixture(deny_post_at:Option<u8>,official:bool)->Result<()> {
         use crate::large_file_chunk_external_root_v2::writer::{FreshLocalPublicationV2 as C,FreshLocalOutcomeV2 as O,publish_fresh_raw_v2};
+        use crate::large_file_chunk_local::writer_official_oracle::{Tool,verify_new_writer_group};
+        let tool=if official{Some(Tool::open()?)}else{None};
         let owned=tempfile::tempdir()?;
-        let (source,target)=roots(owned.path())?;
-        let root=private(&owned.path().join("standard-root"))?;
-        let journal=private(&owned.path().join("private-journal"))?;
+        let fixture_root=owned.path().to_owned();
+        // Only the explicit official oracle keeps its fresh fixture for raw
+        // evidence inspection. Ordinary unit cases retain previous cleanup.
+        let _cleanup=if official{let _=owned.keep();None}else{Some(owned)};
+        let (source,target)=roots(&fixture_root)?;
+        let root=private(&fixture_root.join("standard-root"))?;
+        let journal=private(&fixture_root.join("private-journal"))?;
         let c=context();let mk=codec(&c)?;let grant=Grant::new(&c);
         let l=ManifestLimitsV2::current();let input:Vec<u8>=(0..131089usize).map(|n|((n*17+n/251)%251)as u8).collect();
         let original=streaming_object::prepare_stream(c.binding.clone(),&c.logical_path,Cursor::new(&input),
@@ -1032,11 +1038,20 @@ mod tests {
         let (m,_)=prepared.manifest_snapshot()?;
         let observer=FreshObserver{root:root.clone(),marker:m.groups[0].original.wire_name.clone(),catalog:c.expected_catalog_generation,deny_post_at,post_checks:Cell::new(0),allow:Cell::new(true)};
         let cfg=C::Explicit{profile_token:[8;32],root:root.clone(),root_id:security::identity(&root,true)?,journal:journal.clone(),journal_id:security::identity(&journal,true)?,max_bytes:QUOTA,reserve_bytes:0};
+        if let Some(tool)=tool.as_ref(){
+            // Only one new standard group for this oracle. No earlier
+            // collision/late-revoke/pure reader fixture is repeated.
+            let result=publish_fresh_raw_v2(&cfg,&mut prepared,&mk,&c,l,&observer)?;
+            let O::CommittedRaw{marker_id,wire_digest,wire_bytes}=result else{anyhow::bail!("new writer outcome HOLD")};
+            assert_eq!(wire_digest,m.base.logical_digest);assert_eq!(wire_bytes,input.len() as u64);
+            let runtime=private(&fixture_root.join("official-runtime"))?;
+            return verify_new_writer_group(tool,&root,&journal,&runtime,&m,&marker_id,&input);
+        }
         assert!(publish_fresh_raw_v2(&C::default(),&mut prepared,&mk,&c,l,&observer).is_err());
         assert_eq!(fs::read_dir(&root)?.count(),0);assert_eq!(fs::read_dir(&journal)?.count(),0);
         // Existing logical marker is not a fresh target. It remains exact.
-        let occupied=private(&owned.path().join("occupied-root"))?;
-        let held_journal=private(&owned.path().join("occupied-journal"))?;
+        let occupied=private(&fixture_root.join("occupied-root"))?;
+        let held_journal=private(&fixture_root.join("occupied-journal"))?;
         let sentinel_old=occupied.join(&observer.marker);fs::write(&sentinel_old,b"owned occupied fixture")?;
         let sentinel_id=security::identity(&sentinel_old,false)?;
         let occupied_observer=FreshObserver{root:occupied.clone(),marker:observer.marker.clone(),catalog:c.expected_catalog_generation,deny_post_at:None,post_checks:Cell::new(0),allow:Cell::new(true)};
@@ -1065,7 +1080,10 @@ mod tests {
         assert_eq!(security::identity(&sentinel,false)?,marker_id);assert_eq!(fs::read(&sentinel)?,metadata);assert_eq!(fs::read(journal.join("attempt-v2.json"))?,attempt);assert_eq!(security::identity(&sentinel_old,false)?,sentinel_id);assert_eq!(fs::read(&sentinel_old)?,b"owned occupied fixture");Ok(())
     }
     #[test]
-    fn fresh_standard_local_raw_writes_once_and_independent_readback()->Result<()> {fresh_writer_fixture(None)}
+    fn fresh_standard_local_raw_writes_once_and_independent_readback()->Result<()> {fresh_writer_fixture(None,false)}
     #[test]
-    fn fresh_standard_local_post_attempt_hold_never_replays()->Result<()> {fresh_writer_fixture(Some(1))?;fresh_writer_fixture(Some(3))}
+    fn fresh_standard_local_post_attempt_hold_never_replays()->Result<()> {fresh_writer_fixture(Some(1),false)?;fresh_writer_fixture(Some(3),false)}
+    #[test]
+    #[ignore="explicit root-authorized pinned official local-only standard reader against new writer"]
+    fn fresh_standard_local_official_rclone_reads_new_writer_group()->Result<()> {fresh_writer_fixture(None,true)}
 }

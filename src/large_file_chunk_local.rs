@@ -12,6 +12,10 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
+#[cfg(test)]
+#[path="large_file_chunk_writer_official_oracle.rs"]
+pub(crate) mod writer_official_oracle;
+
 const LEASED_MEMBERS_MAX: usize = 128;
 const STAGE_PREFIX: &str = ".cloudsync-chunk-projection-";
 #[derive(Clone, Copy, Debug)]
