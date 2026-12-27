@@ -28,6 +28,7 @@ fn bytes(label:&str,n:usize)->Vec<u8>{format!("synthetic sync actual {label}\r\n
  "interrupt-inherited-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_interrupt_inherited_update("ordinary.txt").unwrap();serde_json::json!({"interrupted":true})},
  "recover-a-only"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_recover_pending_only().unwrap();serde_json::json!({"recovered":true})},
  "recover-b-only"=>{let s=ManagedSession::open(&b).unwrap();s.fixture_recover_pending_only().unwrap();serde_json::json!({"recovered":true})},
+ "held-ack-race-before-b"|"held-ack-race-after-b"=>{let s=ManagedSession::open(&b).unwrap();s.fixture_recover_held_ack_race(mode=="held-ack-race-before-b").unwrap()},
  "delete-empty"=>{let s=ManagedSession::open(&a).unwrap();let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();s.execute(Action::Delete{path:"empty".into(),expected:g}).unwrap()},
  "rename-folder"=>{let s=ManagedSession::open(&a).unwrap();let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();s.execute(Action::Rename{from:"folder".into(),to:"moved".into(),expected:g}).unwrap()},
  "list-a"=>run(&a,Action::List).unwrap(),_=>panic!("invalid mode")};
@@ -293,4 +294,77 @@ fn managed_sync_noop_100_small_files_reports_actual_operation_counts(){
  assert!(counts["catalog_read_attempts"].as_u64().unwrap()>0);
  for name in ["local_observations","full_digest_attempts","local_id_attempts","baseline_queries","baseline_save_attempts","directory_save_attempts"]{assert!(counts[name].as_u64().is_some());}
  println!("MANAGED_SYNC_COUNTS={counts}");
+}
+
+
+// These two cases require a separately qualified, fresh private NTFS TEMP.
+// Neither the test nor its worker can widen the TEMP ACL or use a real profile.
+#[test]
+fn managed_sync_held_ack_same_bytes_different_file_id_race(){
+ let temp=std::env::temp_dir().canonicalize().unwrap();managed_local_security::private_dir(&temp).unwrap();
+ for before in [true,false]{
+  let r=root();worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");
+  fs::create_dir(a.parent().unwrap()).unwrap();let old=bytes("ack race old archive",8195);let new=bytes("ack race new same-content generation",8201);
+  fs::write(&a,&old).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+  worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],1);assert_eq!(fs::read(&b).unwrap(),old);
+  let old_id=managed_local_security::identity(&b,false).unwrap();let acl=managed_local_security::acl_fingerprint(&b).unwrap();
+  let index=r.join("workspace-b/.cloudsync-managed-state/index.sqlite");
+  let inspect=||{
+   let db=rusqlite::Connection::open(&index).unwrap();
+   let base:(String,i64,Option<String>)=db.query_row("SELECT digest,size,local_id FROM baseline WHERE path='course/file.txt'",[],|x|Ok((x.get(0)?,x.get(1)?,x.get(2)?))).unwrap();
+   let rows:Vec<String>=db.prepare("SELECT body FROM pending ORDER BY k").unwrap().query_map([],|x|x.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+   (base,rows)
+  };
+  let original=inspect();assert_eq!(original.0.2.as_deref(),Some(old_id.as_str()));assert!(original.1.is_empty());
+  fs::write(&a,&new).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+  let generation=worker(&r,"list-a")["profile"]["generation"].clone();
+  let objects=own_inventory(&r.join("repo/logical"));
+  let pending=worker(&r,"unknown-new-published-b");assert_eq!(pending["local_updates"],0);
+  let held=inspect();assert_eq!(held.0,original.0);assert_eq!(held.1.len(),1);
+  let row:serde_json::Value=serde_json::from_str(&held.1[0]).unwrap();
+  assert_eq!(row["path"],"course/file.txt");assert_eq!(row["acl"]["original_id"],old_id);assert_eq!(row["acl"]["fingerprint"],acl);
+  let stage_id=row["acl"]["stage_id"].as_str().unwrap();assert_ne!(stage_id,old_id);
+  let operation=row["op"].as_str().unwrap();let stage=b.parent().unwrap().join(format!(".cloudsync-managed-stage-{operation}.tmp"));
+  let quarantine=b.parent().unwrap().join(format!(".cloudsync-managed-quarantine-{operation}.tmp"));
+  assert_eq!(fs::symlink_metadata(&stage).unwrap_err().kind(),std::io::ErrorKind::NotFound);
+  assert_eq!(managed_local_security::identity(&b,false).unwrap(),stage_id);
+  assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);assert_eq!(fs::read(&b).unwrap(),new);
+  assert_eq!(managed_local_security::identity(&quarantine,false).unwrap(),old_id);
+  assert_eq!(managed_local_security::acl_fingerprint(&quarantine).unwrap(),acl);assert_eq!(fs::read(&quarantine).unwrap(),old);
+  let history=r.join("workspace-b/.cloudsync-managed-state/history");let archives:Vec<_>=fs::read_dir(&history).unwrap().map(|e|e.unwrap().path()).collect();
+  assert_eq!(archives.len(),1);assert_eq!(fs::read(&archives[0]).unwrap(),old);
+  let history_id=managed_local_security::identity(&archives[0],false).unwrap();assert_ne!(history_id,old_id);assert_ne!(history_id,stage_id);
+  let history_before=own_inventory(&history);
+  let receipt=worker(&r,if before{"held-ack-race-before-b"}else{"held-ack-race-after-b"});
+  assert_eq!(receipt["before"],before);assert_eq!(receipt["expected_id"],stage_id);
+  let candidate_id=receipt["candidate_id"].as_str().unwrap();assert_ne!(candidate_id,stage_id);assert_ne!(candidate_id,old_id);assert_ne!(candidate_id,history_id);
+  let retained=r.join("ack-race-retained.bin");let candidate=r.join("ack-race-candidate.bin");
+  let absent=|p:&Path|assert_eq!(fs::symlink_metadata(p).unwrap_err().kind(),std::io::ErrorKind::NotFound);
+  assert_eq!(own_inventory(&history),history_before);assert_eq!(managed_local_security::identity(&archives[0],false).unwrap(),history_id);
+  assert_eq!(fs::read(&archives[0]).unwrap(),old);assert_eq!(fs::read(&b).unwrap(),new);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);
+  absent(&stage);
+  if before{
+   assert_eq!(inspect(),held,"different-generation acknowledgement altered baseline/pending");
+   assert_eq!(managed_local_security::identity(&b,false).unwrap(),candidate_id);
+   assert_eq!(managed_local_security::identity(&retained,false).unwrap(),stage_id);
+   assert_eq!(managed_local_security::acl_fingerprint(&retained).unwrap(),acl);assert_eq!(fs::read(&retained).unwrap(),new);
+   assert_eq!(managed_local_security::identity(&quarantine,false).unwrap(),old_id);
+   assert_eq!(managed_local_security::acl_fingerprint(&quarantine).unwrap(),acl);assert_eq!(fs::read(&quarantine).unwrap(),old);
+   absent(&candidate);
+  }else{
+   let final_state=inspect();assert!(final_state.1.is_empty());assert_eq!(final_state.0,(blake3::hash(&new).to_hex().to_string(),new.len() as i64,Some(stage_id.to_owned())));
+   assert_eq!(managed_local_security::identity(&b,false).unwrap(),stage_id);
+   absent(&retained);absent(&quarantine);
+   assert_eq!(managed_local_security::identity(&candidate,false).unwrap(),candidate_id);assert_eq!(fs::read(&candidate).unwrap(),new);assert_eq!(managed_local_security::acl_fingerprint(&candidate).unwrap(),acl);
+   let again=worker(&r,"sync-b");
+   for field in ["uploaded","downloaded","local_updates"]{assert_eq!(again[field],0);}
+   for field in ["conflicts","deferred"]{assert!(again[field].as_array().unwrap().is_empty());}
+   assert_eq!(inspect(),final_state);assert_eq!(managed_local_security::identity(&b,false).unwrap(),stage_id);
+   assert_eq!(own_inventory(&history),history_before);assert_eq!(managed_local_security::identity(&archives[0],false).unwrap(),history_id);
+  }
+  assert_eq!(worker(&r,"list-a")["profile"]["generation"],generation);
+  assert_eq!(own_inventory(&r.join("repo/logical")),objects);
+  println!("MANAGED_HELD_ACK_RACE_CASE={before} owned_root={}",r.display());
+ }
+ println!("MANAGED_HELD_ACK_RACE_PASS cases=2 different_generation_rejected=1 sharing_violation=1 no_real_provider=true");
 }
