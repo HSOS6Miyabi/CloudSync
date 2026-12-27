@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import posixpath
+import re
 import shutil
 import stat
 import sys
@@ -138,6 +139,7 @@ class ControlledSFTPServer(SFTPServer):
         canonical_prefix: str,
         strip_leading_drive_slash: bool,
         telemetry: Telemetry,
+        quarantine_mode: str = "none",
     ) -> None:
         super().__init__(chan, chroot=str(storage_root))
         self._storage_root_path = storage_root.resolve()
@@ -148,6 +150,7 @@ class ControlledSFTPServer(SFTPServer):
         self._canonical_prefix = "/" + canonical_prefix.strip("/") if canonical_prefix.strip("/") else "/"
         self._strip_leading_drive_slash = strip_leading_drive_slash
         self._telemetry = telemetry
+        self._quarantine_mode = quarantine_mode
 
     def _decode_norm(self, path: bytes) -> str:
         s = path.decode("utf-8", errors="surrogateescape").replace("\\", "/")
@@ -336,6 +339,40 @@ class ControlledSFTPServer(SFTPServer):
             namemax=255,
         )
 
+    def rename(self, oldpath: bytes, newpath: bytes) -> None:
+        if self._quarantine_mode == "none":
+            return super().rename(oldpath, newpath)
+        old = self._decode_norm(oldpath)
+        new = self._decode_norm(newpath)
+        quarantine = bool(re.fullmatch(r'/direct/files/.cloudsync-upload-[0-9a-f]{32}-quarantine', new))
+        probe = bool(re.fullmatch(r'/direct/.cloudsync-direct/rename-probe-[0-9a-f]{32}/(?:occupied|moved)', new))
+        if not quarantine and not probe:
+            return super().rename(oldpath, newpath)
+        injected = False
+        if quarantine and self._quarantine_mode == "collision":
+            # Deliberately occupy only this operation-owned synthetic sibling.
+            # Still call the real standard AsyncSSH rename implementation,
+            # never simulate the return status or replace an existing file.
+            target = self._to_host_path(self.map_path(newpath)).resolve()
+            assert target.parent == (self._storage_root_path / 'direct' / 'files').resolve()
+            if not target.exists():
+                with target.open('xb') as stream:
+                    stream.write(b'owned quarantine collision sentinel')
+                injected = True
+        record = dict(old=old, new=new, quarantine=quarantine, probe=probe,
+                      collision_injected=injected, result="unknown")
+        try:
+            result = super().rename(oldpath, newpath)
+            assert not inspect.isawaitable(result), "unexpected async rename implementation"
+            record["result"] = "success"
+            return result
+        except Exception:
+            record["result"] = "rejected"
+            raise
+        finally:
+            self._telemetry.data.setdefault("standard_rename_events", []).append(record)
+            self._telemetry.flush()
+
     def posix_rename(self, oldpath: bytes, newpath: bytes) -> None:
         self._telemetry.bump("posix_rename_calls")
         old_local = self._to_host_path(self.map_path(oldpath))
@@ -353,6 +390,9 @@ class ControlledSFTPServer(SFTPServer):
 
     def remove(self, path: bytes) -> None:
         self._telemetry.bump("unlink_calls")
+        if self._quarantine_mode != "none":
+            self._telemetry.data.setdefault("ordinary_unlink_paths", []).append(self._decode_norm(path))
+            self._telemetry.flush()
         return super().remove(path)
 
     def rmdir(self, path: bytes) -> None:
@@ -410,6 +450,7 @@ async def main_async(args: argparse.Namespace) -> None:
             canonical_prefix=args.canonical_prefix,
             strip_leading_drive_slash=args.strip_leading_drive_slash,
             telemetry=telemetry,
+            quarantine_mode=args.quarantine_mode,
         )
 
     server_kwargs: dict[str, Any] = {
@@ -489,6 +530,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--visible-prefix", default="/")
     p.add_argument("--canonical-prefix", default="/")
     p.add_argument("--strip-leading-drive-slash", action="store_true")
+    p.add_argument("--quarantine-mode", choices=("none", "observe", "collision"), default="none")
     return p.parse_args()
 
 
