@@ -229,6 +229,19 @@ impl Direct {
         stamp: &Stat,
         op_id: Option<&str>,
     ) -> Result<()> {
+        self.commit_file_baseline_with_move(path,identity,strong_etag,local_file_id,stamp,op_id,None)
+    }
+
+    fn commit_file_baseline_with_move(
+        &self,
+        path: &str,
+        identity: &Identity,
+        strong_etag: Option<&str>,
+        local_file_id: Option<&str>,
+        stamp: &Stat,
+        op_id: Option<&str>,
+        webdav_attempt: Option<&direct_webdav_move::Attempt>,
+    ) -> Result<()> {
         let shard = model::prefix(path) as i64;
         let entry = Entry {
             kind: "file".into(),
@@ -237,6 +250,7 @@ impl Direct {
             ..Entry::default()
         };
         let tx = rusqlite::Transaction::new_unchecked(&self.db.db, TransactionBehavior::Immediate)?;
+        if let Some(attempt)=webdav_attempt { attempt.verify_before_commit(&tx)?; }
         tx.execute(
             "INSERT INTO direct_files(path,shard,entry,stamp) VALUES(?1,?2,?3,?4)
              ON CONFLICT(path) DO UPDATE SET shard=excluded.shard,entry=excluded.entry,stamp=excluded.stamp",
@@ -267,10 +281,19 @@ impl Direct {
         tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)", [shard])?;
         tx.execute("DELETE FROM client_pending WHERE path=?1", [path])?;
         if let Some(id) = op_id {
-            tx.execute(
-                "UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1",
-                [id],
-            )?;
+            if webdav_attempt.is_some() {
+                ensure!(tx.execute("UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1 AND path=?2 AND state='PENDING'",params![id,path])?==1,
+                    "Direct WebDAV bidirectional pending journal changed");
+            }else{
+                tx.execute(
+                    "UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1",
+                    [id],
+                )?;
+            }
+        }
+        if let Some(attempt)=webdav_attempt {
+            tx.execute("DELETE FROM direct_delete_identity WHERE path=?1",[path])?;
+            attempt.retire(&tx)?;
         }
         tx.commit()?;
         Ok(())
@@ -923,6 +946,15 @@ impl Direct {
             return Ok((false, false));
         }
 
+        // Standard WebDAV MOVE's tagged destination ETag is not a qualified
+        // atomic overwrite on generic servers. Keep both changes; no unsafe
+        // stage MOVE or baseline advancement.
+        if self.store.is_webdav() && expected_remote.is_some() {
+            self.mark_journal_state(&op_id,"CONFLICT_HELD")?;
+            bail!("Direct WebDAV bidirectional replacement requires a provider-qualified atomic destination condition; preserve local and remote versions");
+        }
+        let mut webdav_attempt=None;
+        let mut webdav_published=None;
         let mut used_sftp_copy = false;
         if expected_remote.is_none() {
             if let Some(src_logical) = sftp_copy_source {
@@ -965,14 +997,12 @@ impl Direct {
                     &remote_key,
                     snapshot.path(),
                     &local_obs.identity,
-                    true,
-                    |w| direct_webdav_move::begin(&self.db.db, path, &old_entry, &entry, w),
+                    false, // standard Overwrite:F, never replace an existing target
+                    |w| direct_webdav_move::begin_bidirectional(&self.db.db,path,&op_id,action,aux,expected_remote,&entry,w),
                 )?;
                 self.store.verify_direct_webdav_published(&published)?;
-                let tx = self.db.db.unchecked_transaction()?;
-                attempt.verify_before_commit(&tx)?;
-                attempt.retire(&tx)?;
-                tx.commit()?;
+                webdav_attempt=Some(attempt);
+                webdav_published=Some(published);
             } else {
                 let _lease =
                     self.publish_owned_file(&remote_key, snapshot.path(), &old_entry, &entry)?;
@@ -992,13 +1022,15 @@ impl Direct {
             size: confirmed.identity.size,
             modified: confirmed.modified,
         };
-        self.commit_file_baseline(
+        if let Some(published)=webdav_published.as_ref(){self.store.verify_direct_webdav_published(published)?;}
+        self.commit_file_baseline_with_move(
             path,
             &confirmed.identity,
             confirmed.strong_etag.as_deref(),
             local_obs.file_id.as_deref(),
             &stamp,
             Some(&op_id),
+            webdav_attempt.as_ref(),
         )?;
         Ok((true, used_sftp_copy))
     }
