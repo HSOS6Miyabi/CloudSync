@@ -71,6 +71,8 @@ pub(crate) trait JointOwner{
  fn current(&self)->Option<JointItem>{None}
  // Re-run the authenticated repository reader under the current grant; no cached snapshot is authority.
  fn current_policy(&self)->Option<VerifiedPolicyGlyphState>{None}
+ // Only the exact live same-owner scope transition may remove ID1 exclusion.
+ fn current_reinclude(&self,_next:FullVector,_prior:FullVector)->bool{false}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub(crate) struct FullVector{pub item:JointItem,pub policy:VerifiedPolicyGlyphState}
@@ -195,7 +197,7 @@ impl JointQueue{
     let digest=|index:usize|->Result<Digest>{let bytes:Vec<u8>=key.get(index)?;bytes.try_into().map_err(|_|anyhow::anyhow!("joint DB key length"))};
     let k=ItemKey{root:digest(0)?,item:digest(1)?,physical:digest(2)?};
     let r=row(&c,k)?.ok_or_else(||anyhow::anyhow!("joint DB row absent"))?;
-    ensure!(r.generation>0&&r.ack.is_none_or(|ack|r.desired.monotonic(ack)&&positive(r.desired,ack))
+    ensure!(r.generation>0&&r.ack.is_none_or(|ack|r.desired.monotonic(ack)&&(positive(r.desired,ack)||reinclude_shape(r.desired,ack)))
       &&!(r.attempt&&r.ack==Some(r.desired)),"joint DB row state invalid; retain");
    }
   }
@@ -246,6 +248,13 @@ fn positive(next:FullVector,old:FullVector)->bool{
  // qualification, so also refuse an excluded -> re-included clear here.
  &&(!old.item.excluded||next.item.excluded)
 }
+fn reinclude_shape(next:FullVector,old:FullVector)->bool{
+ old.item.excluded&&!next.item.excluded&&next.item.scope_epoch>old.item.scope_epoch&&
+ next.same_identity(old)&&next.monotonic(old)&&next.item.badge==old.item.badge&&next.policy.mask==old.policy.mask
+}
+fn authorized_reinclude(next:FullVector,old:FullVector,owner:&impl JointOwner)->bool{
+ reinclude_shape(next,old)&&owner.current_reinclude(next,old)
+}
 /// Store only complete current authenticated positive vectors. Unknown, stale,
 /// unsupported clear and uncertain attempts leave durable prior bytes untouched.
 pub(crate) fn observe(q:&mut JointQueue,owner:&impl JointOwner,p:Option<VerifiedPolicyGlyphState>)->Result<Decision>{
@@ -265,7 +274,13 @@ pub(crate) fn observe(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Verified
  };
  if old.attempt{return Ok(Decision::AttemptUncertain)}
  if !v.monotonic(old.desired){return Ok(Decision::UnknownRetained)}
- if !positive(v,old.desired)||old.ack.is_some_and(|a|!positive(v,a)){return Ok(Decision::ClearHeld)}
+ let reinclude=if !positive(v,old.desired)||old.ack.is_some_and(|a|!positive(v,a)){
+  // An actual prior ACK is necessary; a desired-only row is not a visible
+  // excluded property. A qualified pending desired can be held, never replayed.
+  let Some(ack)=old.ack else{return Ok(Decision::ClearHeld)};
+  if (old.desired!=ack&&old.desired!=v)||!authorized_reinclude(v,ack,owner){return Ok(Decision::ClearHeld)}
+  Some(ack)
+ }else{None};
  if v==old.desired{
   return Ok(if old.ack==Some(v){Decision::NoChange}else{Decision::Ready(Job{vector:v,generation:old.generation})})
  }
@@ -274,6 +289,7 @@ pub(crate) fn observe(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Verified
  ensure!(t.execute("UPDATE explorer_joint_policy_item_v1 SET desired=?4,generation=?5 WHERE root=?1 AND item=?2 AND witness=?3 AND generation=?6 AND attempt=0",
   params![v.item.key.root.as_slice(),v.item.key.item.as_slice(),v.item.key.physical.as_slice(),serde_json::to_vec(&v)?,next,old.generation])?==1,"joint CAS");
  if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(v.policy))!=Some(v){return Ok(Decision::UnknownRetained)}
+ if reinclude.is_some_and(|prior|!authorized_reinclude(v,prior,owner)){return Ok(Decision::ClearHeld)}
  t.commit()?;Ok(Decision::Ready(Job{vector:v,generation:next}))
 }
 /// Persist the exact pending full-vector attempt *before* any eventual native
@@ -283,11 +299,14 @@ pub(crate) fn begin_attempt(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Ve
  if current(owner,lease,p)!=Some(wanted.vector){return Ok(false)}
  let k=wanted.vector.item.key;let t=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
  let Some(r)=row(&t,k)?else{return Ok(false)};
- if r.attempt||r.generation!=wanted.generation||r.desired!=wanted.vector||r.ack==Some(wanted.vector)||r.ack.is_some_and(|a|!positive(wanted.vector,a)){return Ok(false)}
+ if r.attempt||r.generation!=wanted.generation||r.desired!=wanted.vector||r.ack==Some(wanted.vector){return Ok(false)}
+ let reinclude=r.ack.filter(|a|!positive(wanted.vector,*a));
+ if reinclude.is_some_and(|prior|!authorized_reinclude(wanted.vector,prior,owner)){return Ok(false)}
  if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
  let n=t.execute("UPDATE explorer_joint_policy_item_v1 SET attempt=1 WHERE root=?1 AND item=?2 AND witness=?3 AND generation=?4 AND attempt=0",
   params![k.root.as_slice(),k.item.as_slice(),k.physical.as_slice(),wanted.generation])?;
  if n!=1||(!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
+ if reinclude.is_some_and(|prior|!authorized_reinclude(wanted.vector,prior,owner)){return Ok(false)}
  t.commit()?;Ok(true)
 }
 /// The publisher rechecks the exact job, item and policy before accepting
@@ -359,6 +378,37 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
   let excluded=FullVector{item:JointItem{scope_epoch:2,excluded:true,..healthy.item},policy:p};
   let fewer=FullVector{policy:VerifiedPolicyGlyphState{mask:7,..p},..healthy};
   assert!(positive(excluded,healthy));assert!(!positive(healthy,excluded));assert!(!positive(fewer,healthy));
+ }
+ #[test]fn qualified_reinclude_requires_prior_ack_and_live_same_scope_only()->Result<()>{
+  struct ScopeOwner<'a>{base:&'a Owner,live:Cell<bool>,next:FullVector,prior:FullVector}
+  impl JointOwner for ScopeOwner<'_>{
+   fn current(&self)->Option<JointItem>{self.base.current()}
+   fn current_policy(&self)->Option<VerifiedPolicyGlyphState>{self.base.current_policy()}
+   fn lease_id(&self)->Option<Digest>{self.base.lease_id()}
+   fn owns_database(&self,path:&Path,file:&File)->bool{self.base.owns_database(path,file)}
+   fn current_reinclude(&self,next:FullVector,prior:FullVector)->bool{self.live.get()&&next==self.next&&prior==self.prior}
+  }
+  let t=tempfile::tempdir()?;let(i,p)=fixture();
+  let prior=FullVector{item:JointItem{excluded:true,..i},policy:p};
+  let next=FullVector{item:JointItem{excluded:false,scope_epoch:2,..prior.item},policy:p};
+  let owner=Owner(Cell::new(Some(prior.item)),Cell::new(Some(p)),t.path().join("joint.db"),Cell::new(true));
+  let mut q=JointQueue::initialize_fresh(&owner.2,&owner)?;
+  let Decision::Ready(old)=observe(&mut q,&owner,Some(p))?else{panic!("excluded ready")};
+  assert!(begin_attempt(&mut q,&owner,Some(p),old)?);assert!(acknowledge(&mut q,&owner,Some(p),old,[15;32],&Proof(true))?);
+  owner.0.set(Some(next.item));
+  assert_eq!(observe(&mut q,&owner,Some(p))?,Decision::ClearHeld,"bare scope epoch is not sufficient");
+  let grant=ScopeOwner{base:&owner,live:Cell::new(true),next,prior};
+  let changed_badge=FullVector{item:JointItem{badge:PositiveBadge::KnownAbsent{proof:[22;32]},..next.item},..next};
+  assert!(!reinclude_shape(changed_badge,prior),"reinclude cannot clear ID2");
+  let changed_policy=FullVector{policy:VerifiedPolicyGlyphState{mask:0,control_generation:2,..p},..next};
+  assert!(!reinclude_shape(changed_policy,prior),"reinclude cannot clear processor glyphs");
+  let Decision::Ready(job)=observe(&mut q,&grant,Some(p))?else{panic!("qualified reinclude ready")};
+  grant.live.set(false);assert!(!begin_attempt(&mut q,&grant,Some(p),job)?);
+  grant.live.set(true);assert!(begin_attempt(&mut q,&grant,Some(p),job)?);
+  assert!(acknowledge(&mut q,&grant,Some(p),job,[16;32],&Proof(true))?);
+  let row=row(&q.c,i.key)?.unwrap();assert_eq!(row.ack,Some(next));assert!(!row.attempt);
+  assert_eq!(next.resources().unwrap()[0],(1,202));assert_eq!(next.resources().unwrap()[1],(2,233));
+  Ok(())
  }
  #[test]fn unknown_fresh_and_uncertain_attempt_never_clear_or_replay()->Result<()>{
   let d=tempfile::tempdir()?;let(i,p)=fixture();

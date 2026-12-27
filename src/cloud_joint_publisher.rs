@@ -8,7 +8,7 @@ use std::{
 use crate::{
     allow_roots::Binding,
     explorer_joint_policy_owner::{
-        self as joint, Decision, ItemKey, Job, JointItem, JointOwner, JointPublicationProof,
+        self as joint, Decision, FullVector, ItemKey, Job, JointItem, JointOwner, JointPublicationProof,
         JointQueue, PositiveBadge,
     },
     explorer_processor_policy_vector::VerifiedPolicyGlyphState,
@@ -198,6 +198,7 @@ struct ScopedJointOwner<'a> {
     db_path: PathBuf,
     item: Option<JointItem>,
     policy: Option<VerifiedPolicyGlyphState>,
+    reinclude: Option<&'a super::NativeReincludeGuard<'a>>,
 }
 
 impl JointOwner for ScopedJointOwner<'_> {
@@ -220,6 +221,10 @@ impl JointOwner for ScopedJointOwner<'_> {
     fn current_policy(&self) -> Option<VerifiedPolicyGlyphState> {
         self.policy
     }
+    fn current_reinclude(&self, next: FullVector, prior: FullVector) -> bool {
+        self.item == Some(next.item) && self.policy == Some(next.policy) &&
+            self.reinclude.is_some_and(|g|prior.resources().is_some_and(|r|g.prior_matches(&r)))
+    }
 }
 
 struct NativeReadbackProof<'a> {
@@ -231,11 +236,12 @@ struct NativeReadbackProof<'a> {
     expected_lease: [u8; 32],
     expected_receipt: [u8; 32],
     verified_ok: bool,
+    reinclude: Option<&'a super::NativeReincludeGuard<'a>>,
 }
 
 impl JointPublicationProof for NativeReadbackProof<'_> {
     fn verified(&self, owner_lease: [u8; 32], job: Job, receipt: [u8; 32]) -> bool {
-        self.verified_ok
+        self.verified_ok && self.reinclude.is_none_or(|g|g.current_included())
             && owner_lease == self.expected_lease
             && receipt == self.expected_receipt
             && receipt != [0; 32]
@@ -300,7 +306,7 @@ impl JointWorkspacePublisher {
             lease,
             db_path: db_path.clone(),
             item: None,
-            policy: None,
+            policy: None, reinclude: None,
         };
         let queue = if grant.expected.is_some() {
             JointQueue::reopen_existing(&db_path, &bootstrap)?
@@ -337,15 +343,38 @@ impl JointWorkspacePublisher {
         if super::joint_generation(root)? != Some(generation) {
             return Ok(false);
         }
-        self.publish_with(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
-            excluded, badge_evidence, |target, (rv, rf), (iv, file), is_dir, resources| {
+        self.publish_with_scope(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
+            excluded, badge_evidence, None, |target, (rv, rf), (iv, file), is_dir, resources| {
                 super::publish_in_generation(root, target, &generation, rv, rf, iv, file, is_dir, resources)?;
                 ensure!(super::joint_generation(root)? == Some(generation), "registration changed during publication");
                 Ok(super::shell_read_item_properties(target)?.custom_states)
             })
     }
 
+    /// Only Client's actual old→new rule/pin transition may clear ID1, with
+    /// the current same-generation physical FileId held throughout native write.
+    pub(crate) fn publish_reincluded_item(
+        &mut self, root:&Path,state_dir:&Path,owner_epoch_label:&str,rel_path:&str,source_identity_tag:&str,
+        badge_evidence:&JointBadgeEvidence,guard:&super::NativeReincludeGuard<'_>,
+    )->Result<bool>{
+        let generation=self.grant.generation;
+        if super::joint_generation(root)?!=Some(generation){return Ok(false)}
+        self.publish_with_scope(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,false,badge_evidence,Some(guard),
+            |target,(rv,rf),(iv,file),is_dir,resources|{
+                ensure!(!is_dir&&guard.matches_target(root,target,generation,(iv,file))&&guard.prior_readback_current(),"actual reinclude witness changed before publish");
+                super::publish_in_generation(root,target,&generation,rv,rf,iv,file,false,resources)?;
+                ensure!(guard.matches_target(root,target,generation,(iv,file)),"actual reinclude witness changed after publish");
+                Ok(super::shell_read_item_properties(target)?.custom_states)
+            })
+    }
+    #[cfg(test)]
     fn publish_with(
+        &mut self,root:&Path,state_dir:&Path,owner_epoch_label:&str,rel_path:&str,source_identity_tag:&str,excluded:bool,
+        badge_evidence:&JointBadgeEvidence,publish:impl FnOnce(&Path,(u64,u64),(u64,u64),bool,&[(u8,u16)])->Result<Vec<super::CustomStateEntry>>,
+    )->Result<bool>{
+        self.publish_with_scope(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,excluded,badge_evidence,None,publish)
+    }
+    fn publish_with_scope(
         &mut self,
         root: &Path,
         state_dir: &Path,
@@ -354,6 +383,7 @@ impl JointWorkspacePublisher {
         source_identity_tag: &str,
         excluded: bool,
         badge_evidence: &JointBadgeEvidence,
+        reinclude: Option<&super::NativeReincludeGuard<'_>>,
         publish: impl FnOnce(&Path, (u64, u64), (u64, u64), bool, &[(u8, u16)])
             -> Result<Vec<super::CustomStateEntry>>,
     ) -> Result<bool> {
@@ -394,7 +424,7 @@ impl JointWorkspacePublisher {
         if !self.tracked.contains_key(&track_key) {
             let owner = ScopedJointOwner {
                 grant: &self.grant, lease: self.lease, db_path: self.db_path.clone(),
-                item: None, policy: None,
+                item: None, policy: None, reinclude: None,
             };
             let previous = self.queue.prior(&owner, ItemKey {
                 root: root_digest, item: item_digest, physical: phys_digest,
@@ -490,7 +520,7 @@ impl JointWorkspacePublisher {
             lease: self.lease,
             db_path: self.db_path.clone(),
             item: Some(joint_item),
-            policy: policy_state,
+            policy: policy_state, reinclude,
         };
 
         let decision = joint::observe(&mut self.queue, &owner, policy_state)?;
@@ -532,7 +562,7 @@ impl JointWorkspacePublisher {
             config: &cfg,
             expected_lease: self.lease,
             expected_receipt: receipt,
-            verified_ok: matches_readback,
+            verified_ok: matches_readback, reinclude,
         };
         let acked = joint::acknowledge(&mut self.queue, &owner, policy_state, job, receipt, &proof)?;
         Ok(acked)

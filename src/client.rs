@@ -856,7 +856,25 @@ impl Client{
         Ok(())
     }
     #[cfg(windows)]
-    fn publish_joint_workspace_items(&mut self,epoch:&str){
+    fn capture_joint_reinclude(&self,previous:&crate::exclusions::Rules)->std::collections::BTreeMap<String,crate::cloud::NativeReincludeCandidate>{
+        let mut candidates=std::collections::BTreeMap::new();
+        if self.joint.is_none(){return candidates}
+        let mut entries=walkdir::WalkDir::new(&self.w.root).min_depth(1).into_iter();
+        while let Some(Ok(entry))=entries.next(){
+            if entry.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){if entry.file_type().is_dir(){entries.skip_current_dir();}continue}
+            if !entry.file_type().is_file(){continue}
+            let path=entry.path();let Ok(relative)=path.strip_prefix(&self.w.root)else{continue};let Some(relative)=relative.to_str()else{continue};
+            let relative=relative.replace('\u{005c}',"/");
+            if !previous.excludes(&relative)||self.exclusions.excludes(&relative){continue}
+            if let Some(w)=crate::cloud::NativeReincludeCandidate::capture(&self.w.root,path,&relative,previous,&self.exclusions){
+                candidates.insert(w.relative().to_owned(),w);
+                if candidates.len()>=8192{break}
+            }
+        }
+        candidates
+    }
+    #[cfg(windows)]
+    fn publish_joint_workspace_items(&mut self,epoch:&str,reinclude:&std::collections::BTreeMap<String,crate::cloud::NativeReincludeCandidate>){
         let Some(joint)=self.joint.as_mut() else{return};
         let owner_epoch=if epoch.is_empty(){self.id.as_str()}else{epoch};
         let diag_snapshot=self.joint_diagnostics.lock().map(|m|m.clone()).unwrap_or_default();
@@ -885,6 +903,14 @@ impl Client{
                 Some(e)=>format!("{}:{}:{}",e.kind,e.size,e.hash),
                 None=>format!("fs:{}:{}",if meta.is_dir(){"dir"}else{"file"},meta.len()),
             };
+            if !excluded{
+                if let Some(candidate)=reinclude.get(&rel){
+                    if let Some(guard)=candidate.hold(&self.w.state){
+                        let _=joint.publish_reincluded_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,&badge,&guard);
+                        continue
+                    }
+                }
+            }
             let _=joint.publish_item(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,excluded,&badge);
         }
     }
@@ -951,6 +977,7 @@ impl Client{
     }
     fn sync_scan_with_interrupt(&mut self,mode:Scan,observer:Option<&Observer>,resume:bool,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<bool>{
         use crate::clientdb as d;
+        #[cfg(windows)] let previous_rules=self.exclusions.clone();
         self.exclusions=crate::exclusions::Rules::read(&self.w.state)?;
         let scope_changed=d::configure_rules(&self.db,&self.exclusions)?;
         let mode=if scope_changed{Scan::Full(true)}else{mode};
@@ -971,6 +998,8 @@ impl Client{
         let mode=if recovered{Scan::Full(true)}else{mode};
         let (mode,cursor)=crate::journal::plan_client(&self.w,&self.db,mode,resume&&!recovered)?;
         let scrub=matches!(mode,Scan::Full(true));
+        #[cfg(windows)]
+        let reinclude=if scope_changed{self.capture_joint_reinclude(&previous_rules)}else{Default::default()};
         if let Some(c)=&self.cloud{if let Err(e)=c.service_policy(&self.w,&mode,&self.exclusions,&self.db){if let Some(o)=observer{o.invalidate();}return Err(e);}}
         if let Err(e)=d::observe_filtered(&self.w,&self.db,mode,&self.exclusions){
             if let Some(o)=observer{o.invalidate();}return Err(e);
@@ -1072,7 +1101,7 @@ impl Client{
             return Ok(false);
         }
         #[cfg(windows)]
-        self.publish_joint_workspace_items(&epoch);
+        self.publish_joint_workspace_items(&epoch,&reinclude);
         if !errors.is_empty(){return Err(anyhow::Error::new(SyncFailures{failures:errors}));}
         ensure!(d::protected_count(&self.db)?==0,"Synchronization deferred: a directory change affects excluded files or folders");
         if let Some(c)=&self.cloud{c.release_requests(&self.w,&self.db,&self.exclusions)?;}

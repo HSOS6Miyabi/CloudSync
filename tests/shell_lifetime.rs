@@ -500,6 +500,12 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     fs::write(client_state.join("exclusions.txt"), "").unwrap();
     client.sync_once(true).unwrap();
     assert_eq!(cloud::shell_read_sync_flags(&client_root.join("excluded.txt")).unwrap().unwrap_or(0) & 0x100, 0);
+    if has_desktop_icons {
+        let included_props=cloud::shell_read_item_properties(&client_root.join("excluded.txt")).unwrap();
+        assert!(included_props.custom_states.iter().any(|s|s.id==1&&s.icon_reference.ends_with(",-202")),
+            "actual custom exclusion glyph must clear on real rule removal; native stock flag alone is insufficient");
+        assert!(!included_props.custom_states.iter().any(|s|s.id==1&&s.icon_reference.ends_with(",-231")));
+    }
 
     // 4. Real concurrent conflict via second client (hydrate base locally first so CFAPI does not hydrate newer server bytes on write)
     assert_eq!(fs::read(client_root.join("conflict.txt")).unwrap(), b"base-version");

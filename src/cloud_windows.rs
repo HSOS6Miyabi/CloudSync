@@ -248,6 +248,87 @@ fn joint_generation(root:&Path)->Result<Option<[u8;16]>>{
     let code=hr(unsafe{cs_shell_joint_generation(wide(root).as_ptr(),generation.as_mut_ptr())})?;
     Ok((code==0 && generation!=[0;16]).then_some(generation))
 }
+/// Snapshot taken before the actual Native policy operation. A rule change
+/// alone cannot authorize a clear; this item was physically excluded and its
+/// previous custom ID1 was positively observed in this exact registration.
+pub(crate) struct NativeReincludeCandidate{
+    root:std::path::PathBuf,path:std::path::PathBuf,relative:String,generation:[u8;16],
+    root_id:(u64,u64),physical:(u64,u64),prior:Vec<CustomStateEntry>,
+}
+pub(crate) struct NativeReincludeGuard<'a>{
+    prior:&'a NativeReincludeCandidate,state:std::path::PathBuf,raw:Vec<u8>,
+    names:Vec<(std::path::PathBuf,std::fs::File,(u64,u64),bool)>,
+}
+fn held_reinclude_id(file:&std::fs::File,directory:bool)->Option<(u64,u64)>{
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
+    let mut f:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut f)}==0||
+        ((f.dwFileAttributes&0x10)!=0)!=directory||(!directory&&f.nNumberOfLinks!=1){return None}
+    let id=((f.nFileIndexHigh as u64)<<32)|f.nFileIndexLow as u64;
+    (f.dwVolumeSerialNumber!=0&&id!=0).then_some((f.dwVolumeSerialNumber as u64,id))
+}
+impl NativeReincludeCandidate{
+    pub(crate) fn relative(&self)->&str{&self.relative}
+    pub(crate) fn capture(root:&Path,path:&Path,relative:&str,previous:&crate::exclusions::Rules,next:&crate::exclusions::Rules)->Option<Self>{
+        if !valid_path(relative)||!previous.excludes(relative)||next.excludes(relative)||root.join(relative)!=path{return None}
+        let generation=joint_generation(root).ok()??;let root_id=split_file_identity(root)?;let physical=split_file_identity(path)?;
+        let meta=std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file()||meta.file_type().is_symlink()||physical.0!=root_id.0{return None}
+        let d=details(path).ok()??;
+        if d.pin!=PIN_EXCLUDED{return None}
+        if d.identity!=EXCLUDED_ID{let id=parse(&d.identity).ok()?;if id.path!=relative{return None}}
+        let prior=shell_read_item_properties(path).ok()?.custom_states;
+        if prior.first().is_none_or(|v|v.id!=1||!v.icon_reference.ends_with(",-231"))||
+            joint_generation(root).ok()??!=generation||split_file_identity(root)!=Some(root_id)||split_file_identity(path)!=Some(physical){return None}
+        Some(Self{root:root.to_owned(),path:path.to_owned(),relative:relative.into(),generation,root_id,physical,prior})
+    }
+    pub(crate) fn hold(&self,state:&Path)->Option<NativeReincludeGuard<'_>>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES,FILE_READ_DATA,FILE_LIST_DIRECTORY,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL};
+        let d=details(&self.path).ok()??;let id=parse(&d.identity).ok()?;
+        if id.path!=self.relative||d.pin==PIN_EXCLUDED||d.state!=1{return None}
+        let mut paths:Vec<_>=self.path.parent()?.ancestors().take_while(|p|p.starts_with(&self.root)).collect();
+        if paths.last().copied()!=Some(self.root.as_path())||paths.len()>32{return None}paths.reverse();
+        let mut names=Vec::new();
+        for p in paths.into_iter().chain(Some(self.path.as_path())){
+            let directory=p!=self.path;
+            if directory&&p!=self.root{crate::managed_local_security::ordinary(p,true).ok()?;}
+            let physical=split_file_identity(p)?;
+            let access=FILE_READ_ATTRIBUTES|if directory{FILE_LIST_DIRECTORY}else{FILE_READ_DATA};
+            let file=std::fs::OpenOptions::new().access_mode(access).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT|if directory{0}else{FILE_FLAG_OPEN_NO_RECALL}).open(p).ok()?;
+            if physical.0!=self.root_id.0||held_reinclude_id(&file,directory)!=Some(physical)||split_file_identity(p)!=Some(physical){return None}
+            names.push((p.to_owned(),file,physical,directory));
+        }
+        let guard=NativeReincludeGuard{prior:self,state:state.to_owned(),raw:d.identity,names};
+        (guard.current_included()&&guard.prior_readback_current()).then_some(guard)
+    }
+}
+impl NativeReincludeGuard<'_>{
+    pub(crate) fn current_included(&self)->bool{
+        let p=self.prior;
+        if joint_generation(&p.root).ok().flatten()!=Some(p.generation)||split_file_identity(&p.root)!=Some(p.root_id)||
+            split_file_identity(&p.path)!=Some(p.physical)||crate::exclusions::Rules::read(&self.state).ok().is_none_or(|r|r.excludes(&p.relative)){return false}
+        for(name,file,physical,directory) in &self.names{
+            if *directory&&name!=&p.root&&crate::managed_local_security::ordinary(name,true).is_err(){return false}
+            if held_reinclude_id(file,*directory)!=Some(*physical)||split_file_identity(name)!=Some(*physical){return false}
+        }
+        details(&p.path).ok().flatten().is_some_and(|d|d.identity==self.raw&&d.pin!=PIN_EXCLUDED&&d.state==1&&
+            parse(&d.identity).ok().is_some_and(|id|id.path==p.relative))&&
+            joint_generation(&p.root).ok().flatten()==Some(p.generation)
+    }
+    pub(crate) fn prior_readback_current(&self)->bool{
+        shell_read_item_properties(&self.prior.path).ok().is_some_and(|p|p.custom_states==self.prior.prior)
+    }
+    pub(crate) fn prior_matches(&self,resources:&[(u8,u16)])->bool{
+        self.current_included()&&self.prior_readback_current()&&resources.len()==self.prior.prior.len()&&
+            resources.iter().zip(&self.prior.prior).all(|((id,icon),p)|p.id==i32::from(*id)&&p.icon_reference.ends_with(&format!(",-{icon}")))
+    }
+    pub(crate) fn matches_target(&self,root:&Path,path:&Path,generation:[u8;16],physical:(u64,u64))->bool{
+        self.prior.root==root&&self.prior.path==path&&self.prior.generation==generation&&self.prior.physical==physical&&self.current_included()
+    }
+}
 pub fn shell_publish_joint_vector(root:&Path,path:&Path,root_volume:u64,root_file:u64,volume:u64,file:u64,is_directory:bool,resources:&[(u8,u16)])->Result<()>{
     let generation=joint_generation(root)?.context("missing joint registration")?;
     publish_in_generation(root,path,&generation,root_volume,root_file,volume,file,is_directory,resources)
