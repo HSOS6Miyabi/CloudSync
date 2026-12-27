@@ -7352,7 +7352,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void build_settings(){
         workspaceConnectReady=false;
-        trace("settings: create window");settings=Window();settings.Title(hstring(workspace_caption()+ui::tr(L" Settings")));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);
+        trace("settings: create window");settings=Window();settings.Title(hstring((smoke?std::wstring(ui::chinese()?L"【自动测试，请勿操作】":L"[Automated test - no action needed] "):std::wstring{})+workspace_caption()+ui::tr(L" Settings")));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);
         try{wpsPolling=std::to_wstring(parse_interval(load_setting(L"WpsInterval",L"60"),10,3600,L""));}catch(...){wpsPolling=L"60";}
         auto layout=Grid();row_def(layout,GridUnitType::Auto);row_def(layout,GridUnitType::Star);row_def(layout,GridUnitType::Auto);col_def(layout,GridUnitType::Pixel,222);col_def(layout,GridUnitType::Star);
         // A stale WPS recovery action must not sit inside either scroll viewport.
