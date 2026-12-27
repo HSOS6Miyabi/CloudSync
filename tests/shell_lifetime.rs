@@ -588,6 +588,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         assert_eq!(fs::read(server_root.join("forbidden.txt")).unwrap(),b"rejected-by-server-403");
         let recovered=cloud::shell_read_item_properties(&client_root.join("forbidden.txt")).unwrap();
         assert!(!recovered.custom_states.iter().any(|s|s.id==2),"exact committed retry must remove red ID2");
+        assert!(cloud::shell_read_sync_flags(&client_root.join("forbidden.txt")).unwrap().is_some_and(|f|f&0x10==0),"exact committed retry must remove stock permanent-error bit");
         a.capture("error-recovered",&["forbidden.txt"],false).unwrap();
     }
 

@@ -251,7 +251,8 @@ struct NativeReadbackProof<'a> {
 
 impl JointPublicationProof for NativeReadbackProof<'_> {
     fn verified(&self, owner_lease: [u8; 32], job: Job, receipt: [u8; 32]) -> bool {
-        self.verified_ok && self.reinclude.is_none_or(|g|g.current_included())
+        self.verified_ok && self.reinclude.is_none_or(|g|g.current_included()
+            &&(g.failure_cause().is_none()||super::shell_read_sync_flags(self.target).ok().flatten().is_some_and(|f|f&0x10==0)))
             && owner_lease == self.expected_lease
             && receipt == self.expected_receipt
             && receipt != [0; 32]
@@ -385,7 +386,9 @@ impl JointWorkspacePublisher {
         self.publish_with_scope(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,false,badge_evidence,Some(guard),
             |target,(rv,rf),(iv,file),is_dir,resources|{
                 ensure!(!is_dir&&guard.matches_target(root,target,generation,(iv,file))&&guard.prior_readback_current(),"actual reinclude witness changed before publish");
-                super::publish_reinclude_in_generation(root,target,&generation,rv,rf,iv,file,resources,guard)?;
+                if guard.failure_cause().is_some(){
+                    super::publish_resolved_failure_in_generation(root,target,&generation,rv,rf,iv,file,resources,guard)?;
+                }else{super::publish_reinclude_in_generation(root,target,&generation,rv,rf,iv,file,resources,guard)?;}
                 ensure!(guard.matches_target(root,target,generation,(iv,file)),"actual reinclude witness changed after publish");
                 Ok(super::shell_read_item_properties(target)?.custom_states)
             })

@@ -42,6 +42,7 @@ extern "C"{
     fn cs_shell_publish_joint_vector(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,
         volume:u64,file:u64,is_directory:i32,prop_ids:*const u8,icon_ids:*const u16,count:u32)->i32;
     fn cs_shell_publish_joint_reinclude(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,volume:u64,file:u64,prop_ids:*const u8,icon_ids:*const u16,count:u32,current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
+    fn cs_shell_publish_joint_resolved_failure(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,volume:u64,file:u64,prop_ids:*const u8,icon_ids:*const u16,count:u32,current:extern "C" fn(*mut c_void)->i32,readback:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
     fn cs_machine_witness_context(base:*mut u16,base_cap:u32,sid:*mut u16,sid_cap:u32)->i32;
     fn cs_machine_removal_census_context(expected_generation:*const u16,base:*mut u16,base_cap:u32)->i32;
     fn cs_machine_owner_dir_qualified(path:*const u16,sid:*const u16)->i32;
@@ -399,6 +400,30 @@ fn publish_reinclude_in_generation(root:&Path,path:&Path,generation:&[u8;16],roo
     let icons:Vec<_>=resources.iter().map(|(_,i)|*i).collect();
     let code=hr(unsafe{cs_shell_publish_joint_reinclude(wide(root).as_ptr(),wide(path).as_ptr(),generation.as_ptr(),root_volume,root_file,volume,file,props.as_ptr(),icons.as_ptr(),resources.len() as u32,current,guard as *const _ as *mut c_void)})?;
     ensure!(code==0,"joint reinclude qualification declined");
+    Ok(())
+}
+fn publish_resolved_failure_in_generation(root:&Path,path:&Path,generation:&[u8;16],root_volume:u64,root_file:u64,volume:u64,file:u64,resources:&[(u8,u16)],guard:&NativeReincludeGuard<'_>)->Result<()>{
+    struct Context<'a>{guard:&'a NativeReincludeGuard<'a>,path:&'a Path,resources:&'a[(u8,u16)]}
+    extern "C" fn current(ctx:*mut c_void)->i32{
+        if ctx.is_null(){return 0}
+        let c=unsafe{&*(ctx as *const Context<'_>)};
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(||i32::from(c.guard.failure_resolution().is_some()))).unwrap_or(0)
+    }
+    extern "C" fn readback(ctx:*mut c_void)->i32{
+        if ctx.is_null(){return 0}
+        let c=unsafe{&*(ctx as *const Context<'_>)};
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+            i32::from(c.guard.failure_resolution().is_some()&&shell_read_item_properties(c.path).ok().is_some_and(|p|
+                p.custom_states.len()==c.resources.len()&&p.custom_states.iter().zip(c.resources).all(|(s,(id,icon))|
+                    s.id==i32::from(*id)&&s.id!=2&&s.icon_reference.ends_with(&format!(",-{icon}")))))
+        })).unwrap_or(0)
+    }
+    ensure!(guard.failure_resolution().is_some()&&!resources.is_empty()&&resources.len()<=6&&resources.iter().all(|(id,_)|*id!=2),"exact failure resolution required");
+    let props:Vec<_>=resources.iter().map(|(p,_)|*p).collect();
+    let icons:Vec<_>=resources.iter().map(|(_,i)|*i).collect();
+    let context=Context{guard,path,resources};
+    let code=hr(unsafe{cs_shell_publish_joint_resolved_failure(wide(root).as_ptr(),wide(path).as_ptr(),generation.as_ptr(),root_volume,root_file,volume,file,props.as_ptr(),icons.as_ptr(),resources.len() as u32,current,readback,&context as *const _ as *mut c_void)})?;
+    ensure!(code==0&&readback(&context as *const _ as *mut c_void)==1&&shell_read_sync_flags(path)?.is_some_and(|f|f&0x10==0),"resolved failure stock/custom readback declined");
     Ok(())
 }
 /// Result of one Files-On-Demand pin/availability reconciliation pass.
