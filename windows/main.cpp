@@ -141,6 +141,31 @@ void trace(std::string const& stage) noexcept{
         if(n&&n<32768){std::ofstream out(fs::path(p),std::ios::app);out<<stage<<"\n";out.flush();}
     }catch(...){}
 }
+// Opt-in evidence from the ordinary product path. Fixed reason codes and PIDs
+// only; never copy profile names, paths, URLs, credentials or arguments.
+enum class StartupGateTrace { WpsRecovery, FirstWizard, PendingWps, ManualDisconnect, AutomaticConnect, NoConfiguredWorkspace };
+void trace_startup_gate(StartupGateTrace gate) noexcept{
+    try{
+        if(GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_TRACE",nullptr,0)==0)return;
+        char const* reason=nullptr;
+        switch(gate){
+            case StartupGateTrace::WpsRecovery:reason="wps-recovery-required";break;
+            case StartupGateTrace::FirstWizard:reason="first-wizard-open";break;
+            case StartupGateTrace::PendingWps:reason="unfinished-wps-hold";break;
+            case StartupGateTrace::ManualDisconnect:reason="manual-disconnect-hold";break;
+            case StartupGateTrace::AutomaticConnect:reason="automatic-connect-requested";break;
+            case StartupGateTrace::NoConfiguredWorkspace:reason="no-configured-workspace";break;
+        }
+        if(reason)trace(std::string("DESKTOP STARTUP GATE V1 pid=")+std::to_string(GetCurrentProcessId())+" reason="+reason);
+    }catch(...){}
+}
+void trace_sync_agent_started(HANDLE process) noexcept{
+    try{
+        if(GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_TRACE",nullptr,0)==0)return;
+        const DWORD pid=process?GetProcessId(process):0;
+        trace(std::string("DESKTOP SYNC AGENT START V1 pid=")+std::to_string(GetCurrentProcessId())+" child_pid="+std::to_string(pid));
+    }catch(...){}
+}
 std::wstring baseSettings=L"Software\\CloudSync\\Desktop";
 std::wstring startupKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 fs::path smokeDirectory;
@@ -3317,6 +3342,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto capacityScope=capture_capacity_connection(selectedMode,activeRoot.wstring(),config);
         wpsStartupStop.reset();
         spawn_agent(exe,cmd,secret,std::move(password),selectedMode==0?L"":config,startupChild.value,useAdvisoryV2?advWriter.value:nullptr);
+        trace_sync_agent_started(child); // Only a successfully spawned real synchronization agent, not probes or detach.
         if(advWriter.value){CloseHandle(advWriter.value);advWriter.value=nullptr;}
         if(useAdvisoryV2&&advReader.value&&nativeAdvisoryV2.arm(reinterpret_cast<std::uintptr_t>(child),advGen)){
             advisoryPipe=advReader.value;advReader.value=nullptr;
@@ -10213,10 +10239,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(stale_wps_registered_configuration()){
             // Show the fixed, keyboard-accessible recovery banner. User chooses once;
             // no startup ContentDialog race or automatic action.
+            trace_startup_gate(StartupGateTrace::WpsRecovery);
             show_settings(1);
             return;
         }
         if(wizard_should_auto_open()){
+            trace_startup_gate(StartupGateTrace::FirstWizard);
             trace("wizard: first run");open_setup_wizard();
             if(!smokeRetiredName.empty())smoke_test();
             return;
@@ -10229,12 +10257,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(shellOpenRequested){show_settings(0);trace("shell: settings requested");return;}
         // An explicitly skipped or still unfinished setup must never silently
         // connect merely because the first attempt persisted its form fields.
-        if(load_setting(L"SetupWizardCompleted").empty()&&!load_setting(L"SetupWizardPendingWps").empty()){show_settings(1);return;}
-        if(load_setting(L"ManualDisconnectV1")==L"1"){if(!workspaceBackgroundRequested)show_settings(0);if(!historySelection.empty())show_history(historySelection);return;}
+        if(load_setting(L"SetupWizardCompleted").empty()&&!load_setting(L"SetupWizardPendingWps").empty()){trace_startup_gate(StartupGateTrace::PendingWps);show_settings(1);return;}
+        if(load_setting(L"ManualDisconnectV1")==L"1"){trace_startup_gate(StartupGateTrace::ManualDisconnect);if(!workspaceBackgroundRequested)show_settings(0);if(!historySelection.empty())show_history(historySelection);return;}
         bool wpsAuto=false;
         if(mode()==3){std::error_code ec;wpsAuto=fs::is_regular_file(fs::path(std::wstring(storageConfig.Text())),ec)&&!ec;}
-        if(!root.Text().empty()&&((mode()==0&&!server.Text().empty()&&token.Password().size()>=16)||(mode()==1&&!storageConfig.Text().empty())||(mode()==2&&!storageConfig.Text().empty()&&!repositoryPassword.Password().empty())||(mode()==3&&wpsAuto)))safe([this]{launch();},true);
-        else show_settings(1);
+        if(!root.Text().empty()&&((mode()==0&&!server.Text().empty()&&token.Password().size()>=16)||(mode()==1&&!storageConfig.Text().empty())||(mode()==2&&!storageConfig.Text().empty()&&!repositoryPassword.Password().empty())||(mode()==3&&wpsAuto))){trace_startup_gate(StartupGateTrace::AutomaticConnect);safe([this]{launch();},true);}
+        else{trace_startup_gate(StartupGateTrace::NoConfiguredWorkspace);show_settings(1);}
         if(child&&std::wstring(GetCommandLineW()).find(L"--background")==std::wstring::npos)show_panel();
         if(!trayAdded&&!settingsVisible)show_settings();
         if(!historySelection.empty())show_history(historySelection);
