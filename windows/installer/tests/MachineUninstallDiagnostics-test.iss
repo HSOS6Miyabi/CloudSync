@@ -19,7 +19,7 @@ begin
   if not Value then RaiseException('CS_CENSUS_PARSER_TEST_FAILED ' + LabelText);
 end;
 function InitializeSetup(): Boolean;
-var N, S: Integer; Idle, Clear, Parsed: Boolean; MessageText: String;
+var N, S: Integer; Idle, Clear, Parsed: Boolean; MessageText, Phase: String;
 begin
   Result := False; { Never install anything, even when all assertions pass. }
   Need(ParseMachineCensus('{"known_processes_idle":true,"pending_owner_directories":0,"schema":1,"shell_registrations":0,"status":"clear"}', N, S, Idle, Clear), 'clear parse');
@@ -57,5 +57,12 @@ begin
   Need(not Parsed and not MachineCensusProcessSucceeded(True,0,Parsed,Clear),'zero with malformed duplicate never authorize');
   Parsed := ParseMachineCensus('',N,S,Idle,Clear);
   Need(not Parsed and not MachineCensusProcessSucceeded(True,0,Parsed,Clear),'zero with empty output never authorize');
+  Need(ParseMachineRemovalPhase('MACHINE_REMOVE_PHASE_ACTIVE', Phase) and (Phase = 'ACTIVE'), 'phase active');
+  Need(ParseMachineRemovalPhase('MACHINE_REMOVE_PHASE_PREPARED', Phase) and (Phase = 'PREPARED'), 'phase prepared');
+  Need(ParseMachineRemovalPhase('MACHINE_REMOVE_PHASE_CLOSED_INTENT', Phase) and (Phase = 'CLOSED_INTENT'), 'phase closed intent');
+  Need(not ParseMachineRemovalPhase('', Phase) and (Phase = ''), 'phase empty reject');
+  Need(not ParseMachineRemovalPhase('MACHINE_REMOVE_PHASE_HOLD', Phase) and (Phase = ''), 'phase hold reject');
+  Need(not ParseMachineRemovalPhase('MACHINE_REMOVE_PHASE_ACTIVE ', Phase) and (Phase = ''), 'phase trailing space reject');
+  Need(not ParseMachineRemovalPhase('machine_remove_phase_active', Phase) and (Phase = ''), 'phase lowercase reject');
   Log('CS_CENSUS_PARSER_TEST_PASS');
 end;

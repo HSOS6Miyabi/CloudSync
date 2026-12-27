@@ -48,7 +48,7 @@ enum Command{
     PrepareUninstall,
     /// Report only machine witness/Shell/process census; never detach another user.
     #[cfg(windows)]
-    MachineUninstallCensus,
+    MachineUninstallCensus{#[arg(long)]closed_removal_generation:Option<String>},
     /// Validate a desktop directory pair before saving settings or clearing markers.
     #[cfg(windows)]
     WorkspaceCheckReconnect{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf},
@@ -260,7 +260,7 @@ fn run()->Result<()>{
     cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
     #[cfg(windows)]
-    let _machine_runtime=if matches!(&a.command,Command::MachineUninstallCensus){None}
+    let _machine_runtime=if matches!(&a.command,Command::MachineUninstallCensus{..}){None}
         else{cloudsync::cloud::machine_runtime_admission()?};
     // A pre-signalled paired desktop stop exits before profile admission,
     // configuration reads or provider activity; ordinary callers cannot opt in.
@@ -365,8 +365,11 @@ fn run()->Result<()>{
         else{None}
     }else{None};
     #[cfg(windows)]
-    if matches!(&a.command,Command::MachineUninstallCensus){
-        let result=cloudsync::cloud::machine_uninstall_census()?;
+    if let Command::MachineUninstallCensus{closed_removal_generation}=&a.command{
+        let result=match closed_removal_generation.as_deref(){
+            Some(gen)=>cloudsync::cloud::machine_uninstall_census_closed_removal(gen)?,
+            None=>cloudsync::cloud::machine_uninstall_census()?,
+        };
         println!("{}",result);
         ensure!(result.get("status").and_then(serde_json::Value::as_str)==Some("clear"),"machine removal is blocked; all owning users must disconnect first");
         return Ok(())
@@ -401,7 +404,7 @@ fn run()->Result<()>{
         #[cfg(windows)]
         Command::DirectSelection{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
-        Command::MachineUninstallCensus=>unreachable!("handled before ordinary workspace initialization"),
+        Command::MachineUninstallCensus{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
         Command::WorkspaceCheckReconnect{..}|Command::WorkspaceRetirementStatus{..}|Command::WorkspaceRetire{..}|Command::WorkspaceRemoveLocal{..}|Command::WorkspaceFinishRetiredKeepLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]

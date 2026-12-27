@@ -1,4 +1,4 @@
-﻿#ifndef AppVersion
+#ifndef AppVersion
 #define AppVersion "0.1.0"
 #endif
 #ifndef StageDir
@@ -393,7 +393,7 @@ begin
     '" -InstallDirectory "' + ExpandConstant('{app}') + '" -ShellGeneration "{#ShellGeneration}" -Architecture "{#AppArch}"';
   if Preflight then Args := Args + ' -Preflight';
   if MachineExisting then Args := Args + ' -Existing';
-  if Removing then Args := Args + ' -Remove';
+  if Removing or IsUninstaller then Args := Args + ' -Remove';
   if IsUninstaller then begin
     if Removing then Result := RunUninstallHelper(Args, 'com-remove') else
       Result := RunUninstallHelper(Args, 'com-probe');
@@ -410,7 +410,7 @@ begin
       Script := ExpandConstant('{app}\Initialize-MachineRegistration.ps1');
   end else begin
     Script := ExpandConstant('{tmp}\Initialize-MachineRegistration.ps1');
-    if (Mode = 'Probe') and not FileExists(Script) then ExtractTemporaryFile('Initialize-MachineRegistration.ps1');
+    if not FileExists(Script) then ExtractTemporaryFile('Initialize-MachineRegistration.ps1');
   end;
   Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '" -InstallDirectory "' + ExpandConstant('{app}') + '" -Generation "{#ShellGeneration}" -Mode ' + Mode;
   if IsUninstaller then Result := RunUninstallHelper(Args, 'admission-' + Mode) else
@@ -456,7 +456,7 @@ begin
     Result := CustomMessage('ProtectedPath');
     exit;
   end;
-  MachineExisting := RegKeyExists(HKLM64, 'Software\CloudSync\MachineInstallV1');
+  MachineExisting := RegKeyExists(HKLM64, 'Software\CloudSync\MachineInstallV1') and FileExists(ExpandConstant('{commonappdata}\CloudSync\MachineRegistrationV1\admission.lock'));
   if not ConfigureMachineAdmission('Probe') then
   begin
     LogSetupBlocked('owner_probe_before');
@@ -507,7 +507,7 @@ begin
   { Requalify ownership after the external prerequisite, without releasing
     the existing lock. Do not convert a fresh install into an upgrade. }
   ResetSetupFailure();
-  if (RegKeyExists(HKLM64, 'Software\CloudSync\MachineInstallV1') <> MachineExisting) or
+  if ((RegKeyExists(HKLM64, 'Software\CloudSync\MachineInstallV1') and FileExists(ExpandConstant('{commonappdata}\CloudSync\MachineRegistrationV1\admission.lock'))) <> MachineExisting) or
      (MachineExisting and not AdmissionLocked) or not ConfigureMachineAdmission('Probe') then
   begin
     ReleaseAdmission();
@@ -517,6 +517,14 @@ begin
   end;
   ResetSetupFailure();
   if MachineExisting and not ConfigureMachineAdmission('BeginUpgrade') then
+  begin
+    ReleaseAdmission();
+    LogSetupBlocked('begin_maintenance');
+    Result := CustomMessage('BeginMaintenance');
+    exit;
+  end;
+  ResetSetupFailure();
+  if not MachineExisting and RegKeyExists(HKLM64, 'Software\CloudSync') and not ConfigureMachineAdmission('RetireFinalizerResidue') then
   begin
     ReleaseAdmission();
     LogSetupBlocked('begin_maintenance');
@@ -558,14 +566,37 @@ begin
   if not Idle then Result := Result + #13#10 + CustomMessage('CensusBusy');
 end;
 
-function RunMachineUninstallCensus(var Reason: String): Boolean;
+function ProbeMachineRemovalPhase(Stage: String; var Phase: String): Boolean;
+var Script, Args: String; ExitCode: Integer; Output: TExecOutput; Started: Boolean;
+begin
+  Result := False; Phase := ''; Started := False; ExitCode := -1;
+  Script := ExpandConstant('{app}\Initialize-MachineRegistration.ps1');
+  Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '" -InstallDirectory "' + ExpandConstant('{app}') + '" -Generation "{#ShellGeneration}" -Mode ProbeRemove';
+  try
+    Started := ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output);
+  except
+    Log('CS_UNINSTALL helper_capture_exception stage=' + Stage); exit;
+  end;
+  if not Started then begin Log('CS_UNINSTALL helper_start_failed stage=' + Stage); exit; end;
+  Log('CS_UNINSTALL helper_exit stage=' + Stage + ' code=' + IntToStr(ExitCode));
+  if Output.Error then begin Log('CS_UNINSTALL helper_capture_unavailable stage=' + Stage); exit; end;
+  if (ExitCode <> 0) or (GetArrayLength(Output.StdOut) <> 1) then exit;
+  Result := ParseMachineRemovalPhase(Output.StdOut[0], Phase);
+  if Result then Log('CS_UNINSTALL removal_phase stage=' + Stage + ' phase=' + Phase)
+  else Log('CS_UNINSTALL removal_phase_unknown stage=' + Stage);
+end;
+
+function RunMachineUninstallCensus(ClosedIntent: Boolean; var Reason: String): Boolean;
 var ExitCode, OwnerCount, ShellCount: Integer; Output: TExecOutput;
-  Started, Parsed, Idle, Clear: Boolean;
+  Started, Parsed, Idle, Clear: Boolean; CensusArgs: String;
 begin
   Result := False; Started := False; ExitCode := -1;
   Reason := CustomMessage('CensusUnknown');
+  if ClosedIntent then CensusArgs := 'machine-uninstall-census --closed-removal-generation {#ShellGeneration}'
+  else CensusArgs := 'machine-uninstall-census';
   try
-    Started := ExecAndCaptureOutput(ExpandConstant('{app}\cloudsync.exe'), 'machine-uninstall-census',
+    Started := ExecAndCaptureOutput(ExpandConstant('{app}\cloudsync.exe'), CensusArgs,
       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output);
   except
     Log('CS_UNINSTALL census_capture_exception'); exit;
@@ -589,7 +620,7 @@ begin
   if not UninstallSilent then MsgBox(Reason, mbError, MB_OK);
 end;
 function PrepareConfirmedMachineRemoval(): Boolean;
-var Prior, Reason: String;
+var Prior, Reason, PhaseBefore, Phase: String;
 begin
   Result := False;
   if MachineRemovalStarted then exit; { Never replay a mutation phase. }
@@ -610,16 +641,16 @@ begin
      (Prior <> '{#ShellGeneration}') then begin
     MachineRemovalBlocked('generation', CustomMessage('GenerationUnknown')); exit;
   end;
-  if not ConfigureMachineAdmission('Probe') then begin
+  if not ProbeMachineRemovalPhase('owner-probe-before-lock', PhaseBefore) then begin
     MachineRemovalBlocked('owner-probe-before-lock', CustomMessage('OwnerProbe')); exit;
   end;
   if not AcquireAdmission() then begin
     MachineRemovalBlocked('exclusive-admission', CustomMessage('ExclusiveAdmission')); exit;
   end;
-  if not ConfigureMachineAdmission('Probe') then begin
+  if not ProbeMachineRemovalPhase('owner-probe-after-lock', Phase) or (Phase <> PhaseBefore) then begin
     MachineRemovalBlocked('owner-probe-after-lock', CustomMessage('OwnerProbeLocked')); exit;
   end;
-  if not RunMachineUninstallCensus(Reason) then begin
+  if not RunMachineUninstallCensus(Phase = 'CLOSED_INTENT', Reason) then begin
     MachineRemovalBlocked('census', Reason); exit;
   end;
   if not ConfigureMachineShell(True, False) then begin
@@ -629,8 +660,23 @@ begin
      (CompareText(GetSHA256OfFile(ExpandConstant('{tmp}\machine-registration-finalize.ps1')), '{#MachineProvisionHash}') <> 0) then begin
     MachineRemovalBlocked('finalizer-copy', CustomMessage('FinalizerCopy')); exit;
   end;
-  if not ConfigureMachineAdmission('BeginRemove') then begin
+  if Phase = 'ACTIVE' then begin
+    if not ConfigureMachineAdmission('PrepareRemove') then begin
+      MachineRemovalBlocked('prepare-remove', CustomMessage('BeginRemoveFailed')); exit;
+    end;
+    Phase := 'PREPARED';
+  end;
+  if Phase = 'PREPARED' then begin
+    if not ConfigureMachineAdmission('BeginRemove') then begin
+      MachineRemovalBlocked('begin-remove', CustomMessage('BeginRemoveFailed')); exit;
+    end;
+    Phase := 'CLOSED_INTENT';
+  end;
+  if Phase <> 'CLOSED_INTENT' then begin
     MachineRemovalBlocked('begin-remove', CustomMessage('BeginRemoveFailed')); exit;
+  end;
+  if not ConfigureMachineAdmission('CleanEmptyOwners') then begin
+    MachineRemovalBlocked('clean-empty-owners', CustomMessage('BeginRemoveFailed')); exit;
   end;
   if not ConfigureMachineShell(False, True) then begin
     MachineRemovalBlocked('com-remove', CustomMessage('COMRemoveFailed')); exit;

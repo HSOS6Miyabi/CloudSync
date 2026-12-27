@@ -32,6 +32,7 @@ extern "C"{
     fn cs_shell_read_transfer_progress(p:*const u16,completed:*mut u64,total:*mut u64,active:*mut i32)->i32;
     fn cs_shell_registered(p:*const u16)->i32;
     fn cs_machine_witness_context(base:*mut u16,base_cap:u32,sid:*mut u16,sid_cap:u32)->i32;
+    fn cs_machine_removal_census_context(expected_generation:*const u16,base:*mut u16,base_cap:u32)->i32;
     fn cs_machine_owner_dir_qualified(path:*const u16,sid:*const u16)->i32;
     fn cs_machine_shell_registration_count(count:*mut u32)->i32;
     fn cs_machine_uninstall_idle()->i32;
@@ -498,13 +499,23 @@ fn machine_context()->Result<Option<(std::path::PathBuf,String)>>{
     ensure!(n>0&&m>0,"invalid machine registration context");
     Ok(Some((std::path::PathBuf::from(std::ffi::OsString::from_wide(&base[..n])),String::from_utf16(&sid[..m])?)))
 }
-/// Read-only machine census. Installer must already hold the exact installed
-/// admission.lock exclusively through the entire uninstall. This command
-/// alone does not acquire or attest that external lifetime fence.
-pub fn machine_uninstall_census()->Result<serde_json::Value>{
-    let Some((base,_))=machine_context()?else{anyhow::bail!("machine installation unavailable")};
+fn valid_machine_generation(generation:&str)->bool{
+    generation.len()==64&&generation.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+}
+fn machine_removal_census_context(expected_generation:&str)->Result<std::path::PathBuf>{
+    use std::os::windows::ffi::OsStringExt;
+    ensure!(valid_machine_generation(expected_generation),"invalid machine removal generation");
+    let expected:Vec<u16>=expected_generation.encode_utf16().chain(Some(0)).collect();
+    let mut base=vec![0u16;32768];
+    let result=hr(unsafe{cs_machine_removal_census_context(expected.as_ptr(),base.as_mut_ptr(),base.len() as u32)})?;
+    ensure!(result==0,"unqualified closed-intent machine removal census context");
+    let n=base.iter().position(|c|*c==0).context("invalid machine base")?;
+    ensure!(n>0,"invalid machine base");
+    Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(&base[..n])))
+}
+fn machine_uninstall_census_at(base:&Path)->Result<serde_json::Value>{
     let mut pending_owner_directories=0u32;let mut count=0usize;
-    for entry in std::fs::read_dir(&base)?{
+    for entry in std::fs::read_dir(base)?{
         let entry=entry?;count+=1;ensure!(count<=4096,"machine witness census exceeds bound");
         let name=entry.file_name();
         if name=="admission.lock"{continue}
@@ -522,6 +533,20 @@ pub fn machine_uninstall_census()->Result<serde_json::Value>{
     let clear=pending_owner_directories==0&&shell==0&&idle;
     Ok(serde_json::json!({"schema":1,"status":if clear{"clear"}else{"hold"},
         "pending_owner_directories":pending_owner_directories,"shell_registrations":shell,"known_processes_idle":idle}))
+}
+/// Read-only machine census. Installer must already hold the exact installed
+/// admission.lock exclusively through the entire uninstall. This command
+/// alone does not acquire or attest that external lifetime fence.
+pub fn machine_uninstall_census()->Result<serde_json::Value>{
+    let Some((base,_))=machine_context()?else{anyhow::bail!("machine installation unavailable")};
+    machine_uninstall_census_at(&base)
+}
+/// Narrow read-only maintenance census for an explicitly persisted CLOSED_INTENT
+/// removal of the exact same generation while the uninstaller holds the
+/// exclusive admission lock.
+pub fn machine_uninstall_census_closed_removal(expected_generation:&str)->Result<serde_json::Value>{
+    let base=machine_removal_census_context(expected_generation)?;
+    machine_uninstall_census_at(&base)
 }
 /// Machine binaries hold a shared admission lease across all normal CLI
 /// execution. The uninstall census is the only exempt read-only command.
@@ -1361,5 +1386,21 @@ mod pin_reconcile_tests{
         assert_eq!(pin_action(PIN_PINNED,1,100,100,Some(PIN_UNPINNED)),PinAction::None,"explicit pin wins over an unpinned parent");
         assert_eq!(pin_action(PIN_UNPINNED,1,100,0,Some(PIN_PINNED)),PinAction::None,"explicit unpin wins over a pinned parent");
         assert_eq!(pin_action(PIN_UNSPECIFIED,1,100,100,Some(PIN_EXCLUDED)),PinAction::SkipExcluded);
+    }
+
+    #[test]
+    fn closed_removal_generation_validation_rejects_malformed_inputs(){
+        let valid="a".repeat(64);
+        assert!(valid_machine_generation(&valid));
+        assert!(valid_machine_generation(&"0123456789abcdef".repeat(4)));
+        assert!(!valid_machine_generation(""));
+        assert!(!valid_machine_generation(&"a".repeat(63)));
+        assert!(!valid_machine_generation(&"a".repeat(65)));
+        assert!(!valid_machine_generation(&"A".repeat(64)));
+        assert!(!valid_machine_generation(&format!("{}g","a".repeat(63))));
+        assert!(machine_uninstall_census_closed_removal("").is_err());
+        assert!(machine_uninstall_census_closed_removal(&"A".repeat(64)).is_err());
+        // Portable/non-ProgramFiles test binary must also be rejected for valid hex.
+        assert!(machine_uninstall_census_closed_removal(&valid).is_err());
     }
 }

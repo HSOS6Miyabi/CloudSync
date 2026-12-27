@@ -82,3 +82,16 @@ function MachineCensusProcessSucceeded(Started: Boolean; ExitCode: Integer;
 begin
   Result := Started and (ExitCode = 0) and Parsed and Clear;
 end;
+
+function ParseMachineRemovalPhase(Line: String; var Phase: String): Boolean;
+begin
+  Result := False;
+  Phase := '';
+  if Line = 'MACHINE_REMOVE_PHASE_ACTIVE' then begin
+    Phase := 'ACTIVE'; Result := True;
+  end else if Line = 'MACHINE_REMOVE_PHASE_PREPARED' then begin
+    Phase := 'PREPARED'; Result := True;
+  end else if Line = 'MACHINE_REMOVE_PHASE_CLOSED_INTENT' then begin
+    Phase := 'CLOSED_INTENT'; Result := True;
+  end;
+end;

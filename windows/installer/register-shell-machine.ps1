@@ -74,13 +74,41 @@ foreach($path in $shortcutPaths){
   try{$link=$shell.CreateShortcut($path);try{if(-not [string]::Equals($link.TargetPath,(Join-Path $base 'CloudSyncDesktop.exe'),[StringComparison]::OrdinalIgnoreCase) -or $link.Arguments){throw 'Unknown common CloudSync shortcut target'};$ownedShortcuts+= $path}finally{[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($link)}}finally{[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)}
 }
 $allowedGenerations=@($ShellGeneration)
+$finalizerResidue=$false
 if($Existing -or $Remove){
     $marker=$machine.OpenSubKey('Software\CloudSync\MachineInstallV1',$false)
     if(-not $marker){throw 'Existing machine marker missing'}
     try{
-        $prior=$marker.GetValue('ShellGeneration');$pending=$marker.GetValue('PendingGeneration')
-        if($prior -cnotmatch '^[0-9a-f]{64}$' -or ($pending -and $pending -cne $ShellGeneration)){throw 'Unknown machine generation marker'}
-        $allowedGenerations=@($prior,$ShellGeneration)
+        $names=@($marker.GetValueNames())
+        $hasActive=$names -ccontains 'InstallDirectory'
+        $hasCurrent=$names -ccontains 'ShellGeneration'
+        $hasPending=$names -ccontains 'PendingGeneration'
+        $hasRemoval=$names -ccontains 'RemovalGeneration'
+        $prior=if($hasCurrent){$marker.GetValue('ShellGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}else{$null}
+        $pending=if($hasPending){$marker.GetValue('PendingGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}else{$null}
+        $removal=if($hasRemoval){$marker.GetValue('RemovalGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}else{$null}
+        if(-not $hasCurrent -or $prior -cnotmatch '^[0-9a-f]{64}$' -or ($hasPending -and $pending -cne $ShellGeneration)){throw 'Unknown machine generation marker'}
+        if($hasRemoval -and $removal -cnotmatch '^[0-9a-f]{64}$'){throw 'Unknown machine removal generation marker'}
+        if(-not $Remove){
+            if($hasRemoval){
+                $unins=$machine.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Uninstall\{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}_is1',$false)
+                if($unins){$unins.Dispose()}
+                if($Preflight -and -not $hasActive -and -not $hasPending -and $removal -ceq $prior -and -not (Test-Path -LiteralPath $base) -and -not $ownedShortcuts.Count -and -not $unins){
+                    $finalizerResidue=$true
+                }else{
+                    throw 'Machine removal intent is active; refusing shell setup or upgrade'
+                }
+            }
+        }else{
+            if($prior -cne $ShellGeneration -or $hasPending){throw 'Machine shell removal requires matching generation without pending upgrade'}
+            if($hasRemoval -and $removal -cne $ShellGeneration){throw 'Foreign machine removal generation'}
+            if($Preflight){
+                if(-not $hasActive -and -not $hasRemoval){throw 'Legacy inactive machine state cannot authorize shell removal preflight'}
+            }else{
+                if($hasActive -or -not $hasRemoval -or $removal -cne $ShellGeneration){throw 'Machine shell removal requires committed CLOSED_INTENT state'}
+            }
+        }
+        $allowedGenerations=if($finalizerResidue){@($ShellGeneration)}else{@($prior,$ShellGeneration)}
     }finally{$marker.Dispose()}
 }
 function Get-Value([string]$Key,[string]$Name){
@@ -89,7 +117,7 @@ function Get-Value([string]$Key,[string]$Name){
 }
 function Assert-Shape([string]$Key,[string[]]$Values,[string[]]$Children){
   $k=$machine.OpenSubKey($Key,$false);if(-not $k){return}
-  try{if($Preflight -and -not $Existing){throw "Machine COM/verb key already exists; clean install refuses unknown previous ownership"};foreach($v in $k.GetValueNames()){if($Values -notcontains $v){throw 'Unknown machine COM/verb value'}};foreach($c in $k.GetSubKeyNames()){if($Children -notcontains $c){throw 'Unknown machine COM/verb child'}}}finally{$k.Dispose()}
+  try{if($Preflight -and (-not $Existing -or $finalizerResidue)){throw "Machine COM/verb key already exists; clean install refuses unknown previous ownership"};foreach($v in $k.GetValueNames()){if($Values -notcontains $v){throw 'Unknown machine COM/verb value'}};foreach($c in $k.GetSubKeyNames()){if($Children -notcontains $c){throw 'Unknown machine COM/verb child'}}}finally{$k.Dispose()}
 }
 # Installer Windows PowerShell may not resolve Get-FileHash. Use the same
 # literal read-only file stream and SHA256 bytes, never retry or import a module.

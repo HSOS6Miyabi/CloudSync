@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$InstallDirectory,[Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{64}$')][string]$Generation,[ValidateSet('Probe','BeginUpgrade','Complete','BeginRemove','FinishRemove')][string]$Mode='Probe')
+param([Parameter(Mandatory=$true)][string]$InstallDirectory,[Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{64}$')][string]$Generation,[ValidateSet('Probe','BeginUpgrade','RetireFinalizerResidue','Complete','ProbeRemove','PrepareRemove','BeginRemove','CleanEmptyOwners','FinishRemove')][string]$Mode='Probe')
 $ErrorActionPreference='Stop'
 $admin=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 $system=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
@@ -59,18 +59,34 @@ function Assert-FileAcl([string]$Path,[int]$UserMask){
   if([int]$r.FileSystemRights-ne$rights){throw 'Machine registration ACL rights mismatch'}
  }
 }
-function Remove-QualifiedEmptyMachineOwners {
- # Caller has already retained the exact installer exclusive admission byte lock and
- # completed native census. This is machine witness metadata, never a user profile.
- $entries=@(Get-ChildItem -LiteralPath $base -Force)
- $owners=@($entries|Where-Object {$_.Name -cne 'admission.lock'})
- if($owners.Count -gt 1024){throw 'Too many machine witness owners; preserve store'}
- if(-not $owners.Count){return 0}
- foreach($item in $owners){
-  if(-not $item.PSIsContainer -or ($item.Attributes-band[IO.FileAttributes]::ReparsePoint) -or $item.Name-cnotmatch '^S-1-[0-9]+(?:-[0-9]+){1,15}$'){throw 'Unqualified machine witness directory; preserve store'}
-  try{$sid=[Security.Principal.SecurityIdentifier]::new($item.Name)}catch{throw 'Invalid machine witness owner SID; preserve store'}
-  if($sid.Value-cne$item.Name -or @($admin.Value,$system.Value)-contains$sid.Value){throw 'Unqualified machine witness owner; preserve store'}
+function Set-FileAcl([IO.FileInfo]$Item,[Security.AccessControl.FileSecurity]$Acl){
+ if($PSVersionTable.PSEdition -eq 'Desktop'){
+  $Item.SetAccessControl($Acl)
+ }elseif($PSVersionTable.PSEdition -eq 'Core'){
+  [IO.FileSystemAclExtensions]::SetAccessControl($Item,$Acl)
+ }else{throw 'Unsupported PowerShell edition for machine registration ACL write'}
+}
+function Protect-OwnedMachineShortcuts {
+ $targetExe=Join-Path $install 'CloudSyncDesktop.exe'
+ $null=Assert-Ordinary $targetExe $false
+ foreach($sp in @((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)) 'CloudSync.lnk'),(Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonDesktopDirectory)) 'CloudSync.lnk'))){
+  try{$si=Get-Item -LiteralPath $sp -Force -ErrorAction Stop}catch [System.Management.Automation.ItemNotFoundException]{continue}
+  if($si.PSIsContainer -or ($si.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $si -isnot [IO.FileInfo]){throw 'Unexpected common CloudSync shortcut type'}
+  $ws=New-Object -ComObject WScript.Shell
+  try{$lnk=$ws.CreateShortcut($sp);try{if(-not [string]::Equals($lnk.TargetPath,$targetExe,[StringComparison]::OrdinalIgnoreCase) -or $lnk.Arguments){throw 'Unknown common CloudSync shortcut target'}}finally{[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($lnk)}}finally{[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($ws)}
+  $curSec=if($PSVersionTable.PSEdition -eq 'Desktop'){$si.GetAccessControl([Security.AccessControl.AccessControlSections]::Owner)}else{[IO.FileSystemAclExtensions]::GetAccessControl($si,[Security.AccessControl.AccessControlSections]::Owner)}
+  $newSec=[Security.AccessControl.FileSecurity]::new()
+  if(@($admin.Value,$system.Value) -notcontains $curSec.GetOwner([Security.Principal.SecurityIdentifier]).Value){$newSec.SetOwner($admin)}
+  $newSec.SetAccessRuleProtection($true,$false)
+  foreach($entry in @(@($system,0x1f01ff),@($admin,0x1f01ff),@($users,0x1200a9))){
+   $newSec.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($entry[0],[Security.AccessControl.FileSystemRights]$entry[1],[Security.AccessControl.InheritanceFlags]::None,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
+  }
+  Set-FileAcl $si $newSec
+  Assert-FileAcl $sp 0x1200a9
  }
+}
+function Ensure-MachineWitnessNative {
+ if('CSMachineEmptyWitness' -as [type]){return}
  Add-Type -TypeDefinition @"
 using System;
 using System.IO;
@@ -98,9 +114,32 @@ public static class CSMachineEmptyWitness {
  static byte[] ACL(SafeFileHandle h,SecurityIdentifier expected){IntPtr owner,group,dacl,sacl,sd;uint rc=GetSecurityInfo(h,1,5,out owner,out group,out dacl,out sacl,out sd);if(rc!=0||sd==IntPtr.Zero)throw Hold();try{uint n=GetSecurityDescriptorLength(sd);if(n<20||n>65536)throw Hold();var raw=new byte[(int)n];Marshal.Copy(sd,raw,0,(int)n);var r=new RawSecurityDescriptor(raw,0);if(r.Owner==null||!r.Owner.Equals(expected)||(r.ControlFlags&ControlFlags.DiscretionaryAclProtected)==0||r.DiscretionaryAcl==null||r.DiscretionaryAcl.Count!=3)throw Hold();bool own=false,sys=false,adm=false;foreach(GenericAce ga in r.DiscretionaryAcl){var a=ga as CommonAce;if(a==null||a.IsCallback||a.AceQualifier!=AceQualifier.AccessAllowed||a.AceFlags!=(AceFlags.ObjectInherit|AceFlags.ContainerInherit)||a.AccessMask!=0x1f01ff)throw Hold();var v=a.SecurityIdentifier.Value;if(a.SecurityIdentifier.Equals(expected)){if(own)throw Hold();own=true;}else if(v=="S-1-5-18"){if(sys)throw Hold();sys=true;}else if(v=="S-1-5-32-544"){if(adm)throw Hold();adm=true;}else throw Hold();}if(!own||!sys||!adm)throw Hold();return raw;}finally{LocalFree(sd);}}
  static void Empty(string p){using(var e=Directory.EnumerateFileSystemEntries(p).GetEnumerator()){if(e.MoveNext())throw Hold();}}
  public static void RequireExclusive(string p){using(var h=Open(p,0xc0000000u,0x200000u)){Physical(h,p,false);var a=Identity(h);var o=new Overlapped();if(LockFileEx(h,1,0,1,0,ref o)){UnlockFileEx(h,0,1,0,ref o);throw Hold();}if(Marshal.GetLastWin32Error()!=33)throw Hold();Same(a,Identity(h));}}
+ public static void RequireUnlocked(string p){using(var h=Open(p,0xc0000000u,0x200000u)){Physical(h,p,false);var a=Identity(h);var o=new Overlapped();if(!LockFileEx(h,3,0,1,0,ref o))throw Hold();UnlockFileEx(h,0,1,0,ref o);Same(a,Identity(h));}}
  public static string QualifyOrDelete(string p,string sid,bool remove,string expectedId){var expected=new SecurityIdentifier(sid);if(!String.Equals(Path.GetFileName(p),expected.Value,StringComparison.Ordinal)||sid=="S-1-5-18"||sid=="S-1-5-32-544")throw Hold();using(var h=Open(p,0x00030081u,0x02200000u)){Physical(h,p,true);var id=Identity(h);string idText=Convert.ToBase64String(id);if(remove&&!String.Equals(idText,expectedId,StringComparison.Ordinal))throw Hold();var acl=ACL(h,expected);Empty(p);Physical(h,p,true);Same(id,Identity(h));Same(acl,ACL(h,expected));if(remove){byte yes=1;if(!SetFileInformationByHandle(h,4,ref yes,1))throw Hold();}return idText;}}
 }
 "@
+}
+function Assert-ExclusiveAdmissionLock {
+ Ensure-MachineWitnessNative
+ [CSMachineEmptyWitness]::RequireExclusive($lock)
+}
+function Assert-UnlockedAdmissionLock {
+ Ensure-MachineWitnessNative
+ [CSMachineEmptyWitness]::RequireUnlocked($lock)
+}
+function Remove-QualifiedEmptyMachineOwners {
+ # Caller has already retained the exact installer exclusive admission byte lock and
+ # completed native census. This is machine witness metadata, never a user profile.
+ $entries=@(Get-ChildItem -LiteralPath $base -Force)
+ $owners=@($entries|Where-Object {$_.Name -cne 'admission.lock'})
+ if($owners.Count -gt 1024){throw 'Too many machine witness owners; preserve store'}
+ if(-not $owners.Count){return 0}
+ foreach($item in $owners){
+  if(-not $item.PSIsContainer -or ($item.Attributes-band[IO.FileAttributes]::ReparsePoint) -or $item.Name-cnotmatch '^S-1-[0-9]+(?:-[0-9]+){1,15}$'){throw 'Unqualified machine witness directory; preserve store'}
+  try{$sid=[Security.Principal.SecurityIdentifier]::new($item.Name)}catch{throw 'Invalid machine witness owner SID; preserve store'}
+  if($sid.Value-cne$item.Name -or @($admin.Value,$system.Value)-contains$sid.Value){throw 'Unqualified machine witness owner; preserve store'}
+ }
+ Ensure-MachineWitnessNative
  [CSMachineEmptyWitness]::RequireExclusive($lock)
  $ids=@{};foreach($item in $owners){$id=[CSMachineEmptyWitness]::QualifyOrDelete($item.FullName,$item.Name,$false,$null);if($ids.Values -ccontains $id){throw 'Duplicate physical witness identity; preserve store'};$ids.Add($item.Name,$id)}
  $removed=0
@@ -131,6 +170,29 @@ function Assert-RegAcl($key){
   if([int]$r.RegistryRights-ne$rights){throw 'Machine marker ACL rights mismatch'}
  }
 }
+function Assert-NoCompletedUninstallResidue([Microsoft.Win32.RegistryKey]$Hive){
+ Assert-Absent $install
+ foreach($sp in @((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)) 'CloudSync.lnk'),(Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonDesktopDirectory)) 'CloudSync.lnk'))){Assert-Absent $sp}
+ $rk=@('Software\Microsoft\Windows\CurrentVersion\Uninstall\{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}_is1')
+ foreach($s in @('41','42','43','44','45','46','47','50')){$rk+=('Software\Classes\CLSID\{c41ee697-c171-4b53-bc66-d48830897a'+$s+'}')}
+ $vmap=@{Exclude=@('*','Directory');Include=@('*','Directory');History=@('*');Mount=@('*','Directory');Unmount=@('Drive','Directory');Open=@('*','Directory','Drive');Pin=@('Directory','Drive')}
+ foreach($vn in $vmap.Keys){foreach($vt in $vmap[$vn]){$rk+="Software\Classes\$vt\shell\CloudSync.$vn"}}
+ foreach($sub in $rk){$k=$Hive.OpenSubKey($sub,$false);if($k){$k.Dispose();throw 'Machine uninstall or COM registration still present'}}
+}
+function Get-FinalizerRegistrationTreeState([bool]$AllowLock,[string]$LockRequirement){
+ try{$pi=Get-Item -LiteralPath $parent -Force -ErrorAction Stop}catch [System.Management.Automation.ItemNotFoundException]{return 'ABSENT'}
+ $null=Assert-Ordinary $parent $true;Assert-FileAcl $parent 0x1200a9
+ $pItems=@(Get-ChildItem -LiteralPath $parent -Force)
+ if(-not $pItems.Count){return 'EMPTY_PARENT'}
+ if($pItems.Count-ne1 -or $pItems[0].Name-cne'MachineRegistrationV1'){throw 'Unexpected machine store parent entries'}
+ $null=Assert-Ordinary $base $true;Assert-FileAcl $base 0x1200ad
+ $bItems=@(Get-ChildItem -LiteralPath $base -Force)
+ if(-not $bItems.Count){return 'EMPTY_BASE'}
+ if(-not $AllowLock -or $bItems.Count-ne1 -or $bItems[0].Name-cne'admission.lock'){throw 'Machine owner markers or unknown store entries remain'}
+ $li=Assert-Ordinary $lock $false;if($li.Length-ne0){throw 'Admission lock not empty'};Assert-FileAcl $lock 0x12019f
+ if($LockRequirement -ceq 'HELD'){Assert-ExclusiveAdmissionLock}elseif($LockRequirement -ceq 'UNLOCKED'){Assert-UnlockedAdmissionLock}
+ return 'LOCK_ONLY'
+}
 $null=Assert-Ordinary $data $true
 $reg=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
 try{
@@ -138,33 +200,44 @@ try{
  if($existing){
   try{
    Assert-RegAcl $existing
-   $marker=$reg.OpenSubKey('Software\CloudSync\MachineInstallV1',($Mode -ne 'Probe'))
-   if(-not $marker){throw 'Incomplete machine registration marker; refusing unknown reuse'}
+   $marker=$reg.OpenSubKey('Software\CloudSync\MachineInstallV1',($Mode -notin @('Probe','ProbeRemove')))
+   if(-not $marker){
+    if($existing.ValueCount-ne0 -or $existing.SubKeyCount-ne0){throw 'Incomplete machine registration marker; refusing unknown reuse'}
+    Assert-Absent $parent
+    if($Mode -eq 'FinishRemove'){
+     $existing.Dispose();$existing=$null
+     $reg.DeleteSubKey('Software\CloudSync',$true)
+     Write-Output 'MACHINE_REGISTRATION_REMOVED';return
+    }
+    if($Mode -in @('Probe','RetireFinalizerResidue')){
+     Assert-NoCompletedUninstallResidue $reg
+     if($Mode -eq 'Probe'){Write-Output 'MACHINE_FINALIZER_RESIDUE';return}
+     $existing.Dispose();$existing=$null
+     $reg.DeleteSubKey('Software\CloudSync',$true)
+     Write-Output 'MACHINE_FINALIZER_RETIRED';return
+    }
+    throw 'Incomplete machine registration marker; refusing unknown reuse'
+   }
    try{
     Assert-RegAcl $marker
     if($marker.SubKeyCount-ne0){throw 'Unexpected marker child'}
-    foreach($key in $marker.GetValueNames()){if($key -notin @('InstallDirectory','ShellGeneration','PendingGeneration')){throw 'Unknown machine marker value'};if($marker.GetValueKind($key)-ne[Microsoft.Win32.RegistryValueKind]::String){throw 'Machine marker value type mismatch'}}
-    $active=$marker.GetValue('InstallDirectory');$current=$marker.GetValue('ShellGeneration');$pending=$marker.GetValue('PendingGeneration')
-    if($current -cnotmatch '^[0-9a-f]{64}$' -or ($pending -and $pending -cnotmatch '^[0-9a-f]{64}$')){throw 'Machine generation marker invalid'}
-    if($active -and $active -cne $install){throw 'Machine marker path mismatch'}
-    if($pending -and $pending -cne $Generation){throw 'Different pending machine upgrade; refusing overwrite'}
-    if(-not $active -and -not $pending -and $current -cne $Generation){throw 'Unqualified partial machine setup'}
-    $null=Assert-Ordinary $parent $true;Assert-FileAcl $parent 0x1200a9
-    $null=Assert-Ordinary $base $true;Assert-FileAcl $base 0x1200ad
-    $i=Assert-Ordinary $lock $false;if($i.Length-ne0){throw 'Admission lock not empty'};Assert-FileAcl $lock 0x12019f
+    $valueNames=@($marker.GetValueNames())
+    foreach($key in $valueNames){if($key -notin @('InstallDirectory','ShellGeneration','PendingGeneration','RemovalGeneration')){throw 'Unknown machine marker value'};if($marker.GetValueKind($key)-ne[Microsoft.Win32.RegistryValueKind]::String){throw 'Machine marker value type mismatch'}}
+    $hasActive=$valueNames -ccontains 'InstallDirectory';$hasCurrent=$valueNames -ccontains 'ShellGeneration';$hasPending=$valueNames -ccontains 'PendingGeneration';$hasRemoval=$valueNames -ccontains 'RemovalGeneration'
+    $active=if($hasActive){$marker.GetValue('InstallDirectory',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}else{$null}
+    $current=if($hasCurrent){$marker.GetValue('ShellGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}else{$null}
+    $pending=if($hasPending){$marker.GetValue('PendingGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}else{$null}
+    $removal=if($hasRemoval){$marker.GetValue('RemovalGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}else{$null}
+    if(-not $hasCurrent -or $current -cnotmatch '^[0-9a-f]{64}$' -or ($hasPending -and $pending -cnotmatch '^[0-9a-f]{64}$') -or ($hasRemoval -and $removal -cnotmatch '^[0-9a-f]{64}$')){throw 'Machine generation marker invalid'}
+    if($hasActive -and $active -cne $install){throw 'Machine marker path mismatch'}
+    if($hasPending -and $hasRemoval){throw 'Conflicting machine upgrade and removal markers'}
     if($Mode -eq 'FinishRemove'){
-      if($active -or $pending -or $current -cne $Generation){throw 'Machine removal state mismatch'}
+      if($hasActive -or $hasPending -or -not $hasRemoval -or $removal -cne $Generation -or $current -cne $Generation){throw 'Machine removal state mismatch'}
       if($existing.ValueCount-ne0 -or $existing.SubKeyCount-ne1 -or $existing.GetSubKeyNames()[0] -cne 'MachineInstallV1'){throw 'Unexpected machine registry parent content'}
-      $contents=@(Get-ChildItem -LiteralPath $base -Force)
-      if($contents.Count-ne1 -or $contents[0].Name-cne'admission.lock' -or $contents[0].PSIsContainer -or ($contents[0].Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Machine owner markers or unknown store entries remain'}
-      $parentContents=@(Get-ChildItem -LiteralPath $parent -Force)
-      if($parentContents.Count-ne1 -or $parentContents[0].Name-cne'MachineRegistrationV1' -or -not $parentContents[0].PSIsContainer -or ($parentContents[0].Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Unexpected machine store parent entries'}
-      # Installer has already completed binary removal and released its
-      # exclusive lock. InstallDirectory is absent, so new machine admission
-      # remains closed. Remove exact owned empty machine state only.
-      [IO.File]::Delete($lock)
-      [IO.Directory]::Delete($base,$false)
-      [IO.Directory]::Delete($parent,$false)
+      $treeState=Get-FinalizerRegistrationTreeState $true 'UNLOCKED'
+      if($treeState -ceq 'LOCK_ONLY'){[IO.File]::Delete($lock)}
+      if($treeState -cin @('LOCK_ONLY','EMPTY_BASE')){[IO.Directory]::Delete($base,$false)}
+      if($treeState -cin @('LOCK_ONLY','EMPTY_BASE','EMPTY_PARENT')){[IO.Directory]::Delete($parent,$false)}
       $marker.Dispose();$marker=$null
       $regWritable=$reg.OpenSubKey('Software\CloudSync',$true)
       try{$regWritable.DeleteSubKey('MachineInstallV1',$true);if($regWritable.ValueCount-ne0 -or $regWritable.SubKeyCount-ne0){throw 'Machine registry parent no longer empty'}}finally{$regWritable.Dispose()}
@@ -172,27 +245,90 @@ try{
       $reg.DeleteSubKey('Software\CloudSync',$true)
       Write-Output 'MACHINE_REGISTRATION_REMOVED';return
     }
+    if($Mode -in @('Probe','BeginUpgrade','RetireFinalizerResidue') -and $hasRemoval){
+      if($hasActive -or $hasPending -or $removal -cne $current){throw 'Machine removal already in progress; refusing ordinary setup'}
+      if($existing.ValueCount-ne0 -or $existing.SubKeyCount-ne1 -or $existing.GetSubKeyNames()[0] -cne 'MachineInstallV1'){throw 'Unexpected machine registry parent content'}
+      Assert-NoCompletedUninstallResidue $reg
+      if($Mode -eq 'Probe'){
+        $null=Get-FinalizerRegistrationTreeState $true 'ANY'
+        Write-Output 'MACHINE_FINALIZER_RESIDUE';return
+      }
+      if($Mode -eq 'BeginUpgrade'){
+        $treeState=Get-FinalizerRegistrationTreeState $true 'HELD'
+        if($treeState -cne 'LOCK_ONLY'){throw 'Finalizer residue upgrade requires held admission lock'}
+        $marker.SetValue('PendingGeneration',$Generation,[Microsoft.Win32.RegistryValueKind]::String)
+        $marker.DeleteValue('RemovalGeneration',$false)
+        $marker.Flush();Write-Output 'MACHINE_MAINTENANCE_HOLD';return
+      }
+      $treeState=Get-FinalizerRegistrationTreeState $false 'NONE'
+      if($treeState -ceq 'EMPTY_BASE'){[IO.Directory]::Delete($base,$false)}
+      if($treeState -cin @('EMPTY_BASE','EMPTY_PARENT')){[IO.Directory]::Delete($parent,$false)}
+      $marker.Dispose();$marker=$null
+      $regWritable=$reg.OpenSubKey('Software\CloudSync',$true)
+      try{$regWritable.DeleteSubKey('MachineInstallV1',$true);if($regWritable.ValueCount-ne0 -or $regWritable.SubKeyCount-ne0){throw 'Machine registry parent no longer empty'}}finally{$regWritable.Dispose()}
+      $existing.Dispose();$existing=$null
+      $reg.DeleteSubKey('Software\CloudSync',$true)
+      Write-Output 'MACHINE_FINALIZER_RETIRED';return
+    }
+    if($Mode -eq 'RetireFinalizerResidue'){throw 'RetireFinalizerResidue requires completed removal residue'}
+    if($Mode -in @('Probe','BeginUpgrade','Complete')){
+      if($hasRemoval){throw 'Machine removal already in progress; refusing ordinary setup'}
+      if($hasPending -and $pending -cne $Generation){throw 'Different pending machine upgrade; refusing overwrite'}
+      if(-not $hasActive -and -not $hasPending -and $current -cne $Generation){throw 'Unqualified partial machine setup'}
+    }else{
+      if($hasPending){throw 'Machine upgrade in progress; refusing removal'}
+      if($current -cne $Generation){throw 'Machine generation mismatch for removal'}
+      if($hasRemoval -and $removal -cne $Generation){throw 'Different machine removal generation; refusing overwrite'}
+      if($existing.ValueCount-ne0 -or $existing.SubKeyCount-ne1 -or $existing.GetSubKeyNames()[0] -cne 'MachineInstallV1'){throw 'Unexpected machine registry parent content'}
+    }
+    $null=Assert-Ordinary $parent $true;Assert-FileAcl $parent 0x1200a9
+    $null=Assert-Ordinary $base $true;Assert-FileAcl $base 0x1200ad
+    $i=Assert-Ordinary $lock $false;if($i.Length-ne0){throw 'Admission lock not empty'};Assert-FileAcl $lock 0x12019f
     $old=Join-Path (Join-Path $install 'shell-generations') $current
-    $null=Assert-Ordinary $old $true
-    $manifest=Get-Item -LiteralPath (Join-Path $old 'shell-generation.manifest') -Force
-    if($manifest.PSIsContainer -or ($manifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-MachineRegistrationFileSha256 $manifest.FullName)-ne$current){throw 'Owned machine generation manifest missing or changed'}
+    if(-not ($Mode -eq 'Complete' -and $hasPending -and -not $hasActive -and $pending -ceq $Generation -and -not (Test-Path -LiteralPath $old))){
+      $null=Assert-Ordinary $old $true
+      $manifest=Get-Item -LiteralPath (Join-Path $old 'shell-generation.manifest') -Force
+      if($manifest.PSIsContainer -or ($manifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-MachineRegistrationFileSha256 $manifest.FullName)-ne$current){throw 'Owned machine generation manifest missing or changed'}
+    }
     if($Mode -eq 'Probe'){Write-Output 'MACHINE_EXISTING_OWNED';return}
-    # BeginUpgrade/BeginRemove require caller-retained exclusive admission lock.
+    if($Mode -eq 'ProbeRemove'){
+      if($hasActive -and -not $hasRemoval){Write-Output 'MACHINE_REMOVE_PHASE_ACTIVE';return}
+      if($hasActive -and $hasRemoval -and $removal -ceq $Generation){Write-Output 'MACHINE_REMOVE_PHASE_PREPARED';return}
+      if(-not $hasActive -and $hasRemoval -and $removal -ceq $Generation){Write-Output 'MACHINE_REMOVE_PHASE_CLOSED_INTENT';return}
+      throw 'Unqualified machine removal state; preserve install'
+    }
+    # BeginUpgrade/PrepareRemove/BeginRemove/CleanEmptyOwners require caller-retained exclusive admission lock.
     if($Mode -eq 'BeginUpgrade'){
       $marker.SetValue('PendingGeneration',$Generation,[Microsoft.Win32.RegistryValueKind]::String)
       if($active){$marker.DeleteValue('InstallDirectory',$false)}
       $marker.Flush();Write-Output 'MACHINE_MAINTENANCE_HOLD';return
     }
-    if($Mode -eq 'BeginRemove'){
-      if(-not $active -or $pending -or $current -cne $Generation){throw 'Machine removal requires complete current generation'}
-      $removed=Remove-QualifiedEmptyMachineOwners
-      Write-Output ('MACHINE_EMPTY_OWNER_DIRS_REMOVED '+$removed)
-      $marker.DeleteValue('InstallDirectory',$false);$marker.Flush();Write-Output 'MACHINE_REMOVAL_HOLD';return
+    if($Mode -eq 'PrepareRemove'){
+      if(-not $hasActive -or $hasPending -or $hasRemoval -or $current -cne $Generation){throw 'Machine removal prepare requires active current generation'}
+      Assert-ExclusiveAdmissionLock
+      $marker.SetValue('RemovalGeneration',$Generation,[Microsoft.Win32.RegistryValueKind]::String);$marker.Flush()
+      if($marker.GetValue('RemovalGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -cne $Generation -or $marker.GetValueKind('RemovalGeneration') -ne [Microsoft.Win32.RegistryValueKind]::String -or $marker.GetValue('InstallDirectory',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -cne $install){throw 'Machine removal prepare readback failed'}
+      Write-Output 'MACHINE_REMOVE_PREPARED';return
     }
-    if($active -or ($pending -and $pending -cne $Generation)){throw 'Upgrade marker not in maintenance'}
+    if($Mode -eq 'BeginRemove'){
+      if(-not $hasActive -or $hasPending -or -not $hasRemoval -or $removal -cne $Generation -or $current -cne $Generation){throw 'Machine removal commit requires prepared current generation'}
+      Assert-ExclusiveAdmissionLock
+      $marker.DeleteValue('InstallDirectory',$false);$marker.Flush()
+      $afterNames=@($marker.GetValueNames())
+      if(($afterNames -ccontains 'InstallDirectory') -or ($afterNames -cnotcontains 'RemovalGeneration') -or $marker.GetValue('RemovalGeneration',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -cne $Generation -or $marker.GetValueKind('RemovalGeneration') -ne [Microsoft.Win32.RegistryValueKind]::String){throw 'Machine removal commit readback failed'}
+      Write-Output 'MACHINE_REMOVE_CLOSED_INTENT';return
+    }
+    if($Mode -eq 'CleanEmptyOwners'){
+      if($hasActive -or $hasPending -or -not $hasRemoval -or $removal -cne $Generation -or $current -cne $Generation){throw 'Machine empty witness cleanup requires closed removal intent'}
+      Assert-ExclusiveAdmissionLock
+      $removed=Remove-QualifiedEmptyMachineOwners
+      Write-Output ('MACHINE_EMPTY_OWNER_DIRS_REMOVED '+$removed);return
+    }
+    if($hasActive -or ($hasPending -and $pending -cne $Generation)){throw 'Upgrade marker not in maintenance'}
     $new=Join-Path (Join-Path $install 'shell-generations') $Generation
     $newManifest=Get-Item -LiteralPath (Join-Path $new 'shell-generation.manifest') -Force
     if($newManifest.PSIsContainer -or ($newManifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-MachineRegistrationFileSha256 $newManifest.FullName)-ne$Generation){throw 'Target generation manifest mismatch'}
+    Protect-OwnedMachineShortcuts
     $marker.SetValue('ShellGeneration',$Generation,[Microsoft.Win32.RegistryValueKind]::String)
     $marker.DeleteValue('PendingGeneration',$false)
     $marker.SetValue('InstallDirectory',$install,[Microsoft.Win32.RegistryValueKind]::String)
@@ -201,9 +337,11 @@ try{
   }finally{if($existing){$existing.Dispose()}}
  }
  Assert-Absent $parent
+ if($Mode -eq 'FinishRemove'){Write-Output 'MACHINE_REGISTRATION_REMOVED';return}
  if($Mode -eq 'Probe'){Write-Output 'MACHINE_FRESH';return}
  if($Mode -ne 'Complete'){throw 'No existing complete machine install'}
  $null=Assert-Ordinary $install $true
+ Protect-OwnedMachineShortcuts
  # Create directly with protected ACL, never create then broaden an inherited DACL.
  $null=[IO.Directory]::CreateDirectory($parent,(New-FileAcl $true 0x1200a9))
  $null=Assert-Ordinary $parent $true;Assert-FileAcl $parent 0x1200a9

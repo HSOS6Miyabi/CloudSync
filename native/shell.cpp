@@ -410,6 +410,108 @@ extern "C" int32_t cs_machine_witness_context(wchar_t* baseOut,uint32_t baseCap,
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
+static bool valid_machine_generation(const wchar_t* text){
+    if(!text)return false;
+    for(size_t i=0;i<64;++i){
+        wchar_t c=text[i];
+        if(!((c>=L'0'&&c<=L'9')||(c>=L'a'&&c<=L'f')))return false;
+    }
+    return text[64]==0;
+}
+// Narrow read-only maintenance census context for an explicitly persisted
+// CLOSED_INTENT uninstall of the exact same generation while the uninstaller
+// holds admission.lock exclusively. Never relaxes normal app/shell admission.
+extern "C" int32_t cs_machine_removal_census_context(const wchar_t* expectedGeneration,wchar_t* baseOut,uint32_t baseCap){
+    try{
+        if(!valid_machine_generation(expectedGeneration)||!baseOut||baseCap<2||baseCap>32768)return E_INVALIDARG;
+        baseOut[0]=0;
+        PWSTR programFiles=nullptr;check_hresult(SHGetKnownFolderPath(FOLDERID_ProgramFiles,KF_FLAG_DEFAULT,nullptr,&programFiles));
+        struct FreeProgramFiles{PWSTR p;~FreeProgramFiles(){if(p)CoTaskMemFree(p);}} freeProgramFiles{programFiles};
+        if(!programFiles||!*programFiles)return E_FAIL;
+        auto fixed=std::filesystem::path(programFiles)/L"CloudSync";
+        wchar_t module[32768]{};auto n=GetModuleFileNameW(nullptr,module,32768);
+        if(!n||n>=32768)return E_FAIL;
+        auto exe=std::filesystem::path(std::wstring(module,n));
+        auto attributes=GetFileAttributesW(fixed.c_str());
+        if(attributes==INVALID_FILE_ATTRIBUTES||!(attributes&FILE_ATTRIBUTE_DIRECTORY)||(attributes&FILE_ATTRIBUTE_REPARSE_POINT))return E_ACCESSDENIED;
+        std::error_code ec;
+        if(!std::filesystem::equivalent(exe.parent_path(),fixed,ec)||ec)return E_ACCESSDENIED;
+        const wchar_t parentKeyPath[]=L"Software\\CloudSync";
+        const wchar_t markerKeyPath[]=L"Software\\CloudSync\\MachineInstallV1";
+        struct RegKey{HKEY h{};~RegKey(){if(h)RegCloseKey(h);}} parentKey,marker;
+        auto rc=RegOpenKeyExW(HKEY_LOCAL_MACHINE,parentKeyPath,0,KEY_READ|KEY_WOW64_64KEY,&parentKey.h);
+        if(rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(rc);
+        qualify_machine_acl(parentKey.h,KEY_READ,KEY_READ,SE_REGISTRY_KEY,KEY_ALL_ACCESS);
+        DWORD parentSubKeys=0,parentValues=0;
+        rc=RegQueryInfoKeyW(parentKey.h,nullptr,nullptr,nullptr,&parentSubKeys,nullptr,nullptr,&parentValues,nullptr,nullptr,nullptr,nullptr);
+        if(rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(rc);
+        if(parentSubKeys!=1||parentValues!=0)return E_ACCESSDENIED;
+        rc=RegOpenKeyExW(HKEY_LOCAL_MACHINE,markerKeyPath,0,KEY_READ|KEY_WOW64_64KEY,&marker.h);
+        if(rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(rc);
+        qualify_machine_acl(marker.h,KEY_READ,KEY_READ,SE_REGISTRY_KEY,KEY_ALL_ACCESS);
+        DWORD subKeys=0,values=0;
+        rc=RegQueryInfoKeyW(marker.h,nullptr,nullptr,nullptr,&subKeys,nullptr,nullptr,&values,nullptr,nullptr,nullptr,nullptr);
+        if(rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(rc);
+        // Exact CLOSED_INTENT: only ShellGeneration and RemovalGeneration, zero subkeys,
+        // no InstallDirectory, no PendingGeneration, no unknown values.
+        if(subKeys!=0||values!=2)return E_ACCESSDENIED;
+        bool sawShell=false,sawRemoval=false;
+        const std::wstring expected(expectedGeneration,64);
+        for(DWORD i=0;i<values;++i){
+            wchar_t name[128]{};DWORD nameLen=128;DWORD type=0;
+            wchar_t data[128]{};DWORD dataBytes=sizeof(data);
+            rc=RegEnumValueW(marker.h,i,name,&nameLen,nullptr,&type,reinterpret_cast<LPBYTE>(data),&dataBytes);
+            if(rc!=ERROR_SUCCESS||type!=REG_SZ||dataBytes<sizeof(wchar_t)||dataBytes%sizeof(wchar_t))return E_ACCESSDENIED;
+            DWORD chars=dataBytes/sizeof(wchar_t);
+            if(chars!=65||data[64]!=0)return E_ACCESSDENIED;
+            std::wstring valName(name,nameLen);
+            std::wstring valData(data,64);
+            if(valData!=expected)return E_ACCESSDENIED;
+            if(valName==L"ShellGeneration"){if(sawShell)return E_ACCESSDENIED;sawShell=true;}
+            else if(valName==L"RemovalGeneration"){if(sawRemoval)return E_ACCESSDENIED;sawRemoval=true;}
+            else return E_ACCESSDENIED;
+        }
+        if(!sawShell||!sawRemoval)return E_ACCESSDENIED;
+        auto genDir=fixed/L"shell-generations"/expected;
+        auto genAttr=GetFileAttributesW(genDir.c_str());
+        if(genAttr==INVALID_FILE_ATTRIBUTES||!(genAttr&FILE_ATTRIBUTE_DIRECTORY)||(genAttr&FILE_ATTRIBUTE_REPARSE_POINT))return E_ACCESSDENIED;
+        auto manifestPath=genDir/L"shell-generation.manifest";
+        Handle manifestHandle{CreateFileW(manifestPath.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        if(manifestHandle.h==INVALID_HANDLE_VALUE)return E_ACCESSDENIED;
+        BY_HANDLE_FILE_INFORMATION manifestInfo{};
+        if(!GetFileInformationByHandle(manifestHandle.h,&manifestInfo)||(manifestInfo.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||
+            manifestInfo.nFileSizeHigh||manifestInfo.nFileSizeLow==0||manifestInfo.nFileSizeLow>65536)return E_ACCESSDENIED;
+        PWSTR folder=nullptr;check_hresult(SHGetKnownFolderPath(FOLDERID_ProgramData,KF_FLAG_DEFAULT,nullptr,&folder));
+        struct FreeFolder{PWSTR p;~FreeFolder(){if(p)CoTaskMemFree(p);}} freeFolder{folder};
+        if(!folder||!*folder)return E_FAIL;
+        auto parent=std::filesystem::path(folder)/L"CloudSync";
+        auto base=parent/L"MachineRegistrationV1";
+        qualify_machine_directory(parent,false);qualify_machine_directory(base,true);
+        auto lock=base/L"admission.lock";
+        Handle h{CreateFileW(lock.c_str(),FILE_GENERIC_READ|FILE_GENERIC_WRITE,
+            FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        if(h.h==INVALID_HANDLE_VALUE)throw_last_error();
+        BY_HANDLE_FILE_INFORMATION info{};
+        if(!GetFileInformationByHandle(h.h,&info)||(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||
+            info.nNumberOfLinks!=1||info.nFileSizeHigh||info.nFileSizeLow)throw_hresult(E_ACCESSDENIED);
+        qualify_machine_acl(h.h,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_GENERIC_READ|FILE_GENERIC_WRITE);
+        // Require the uninstaller to hold the exclusive admission byte lock.
+        OVERLAPPED ov{};
+        if(LockFileEx(h.h,LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&ov)){
+            UnlockFileEx(h.h,0,1,0,&ov);
+            return E_ACCESSDENIED;
+        }
+        auto lockErr=GetLastError();
+        if(lockErr!=ERROR_LOCK_VIOLATION)return HRESULT_FROM_WIN32(lockErr);
+        BY_HANDLE_FILE_INFORMATION infoAfter{};
+        if(!GetFileInformationByHandle(h.h,&infoAfter)||infoAfter.dwVolumeSerialNumber!=info.dwVolumeSerialNumber||
+            infoAfter.nFileIndexHigh!=info.nFileIndexHigh||infoAfter.nFileIndexLow!=info.nFileIndexLow)return E_ACCESSDENIED;
+        auto b=base.wstring();
+        if(b.empty()||b.size()>=baseCap)return E_INVALIDARG;
+        memcpy(baseOut,b.c_str(),(b.size()+1)*sizeof(wchar_t));
+        return S_OK;
+    }catch(...){return winrt::to_hresult();}
+}
 extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t completed,uint64_t total,int active){
     try{
         if(!path||!*path||completed>total)return E_INVALIDARG;

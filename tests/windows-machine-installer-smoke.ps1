@@ -84,12 +84,13 @@ function Assert-RuntimeBeforeMaintenance([string]$Iss){
   "if not Exec(ExpandConstant('{tmp}\WindowsAppRuntimeInstall-{#AppArch}.exe'), '--quiet', ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then begin ReleaseAdmission(); Result := CustomMessage('RuntimeStartFailed'); exit; end;",
   "if (ExitCode <> 0) and (ExitCode <> 3010) then begin ReleaseAdmission(); Result := FmtMessage(CustomMessage('RuntimeFailed'), [IntToStr(ExitCode)]); exit; end;",
   'if ExitCode = 3010 then NeedsRestart := True;',
-  "if (RegKeyExists(HKLM64, 'Software\CloudSync\MachineInstallV1') <> MachineExisting) or (MachineExisting and not AdmissionLocked) or not ConfigureMachineAdmission('Probe') then begin ReleaseAdmission(); Result := CustomMessage('OwnerAdmission'); exit; end;",
-  "if MachineExisting and not ConfigureMachineAdmission('BeginUpgrade') then begin ReleaseAdmission(); Result := CustomMessage('BeginMaintenance'); exit; end;"
+  "if ((RegKeyExists(HKLM64, 'Software\CloudSync\MachineInstallV1') and FileExists(ExpandConstant('{commonappdata}\CloudSync\MachineRegistrationV1\admission.lock'))) <> MachineExisting) or (MachineExisting and not AdmissionLocked) or not ConfigureMachineAdmission('Probe') then begin ReleaseAdmission(); Result := CustomMessage('OwnerAdmission'); exit; end;",
+  "if MachineExisting and not ConfigureMachineAdmission('BeginUpgrade') then begin ReleaseAdmission(); Result := CustomMessage('BeginMaintenance'); exit; end;",
+  "if not MachineExisting and RegKeyExists(HKLM64, 'Software\CloudSync') and not ConfigureMachineAdmission('RetireFinalizerResidue') then begin ReleaseAdmission(); Result := CustomMessage('BeginMaintenance'); exit; end;"
  )
  $pos=-1
  foreach($fragment in $ordered){$next=$code.IndexOf($fragment,[StringComparison]::Ordinal);if($next -le $pos){throw "Missing or reordered prerequisite gate: $fragment"};$pos=$next}
- if([regex]::Matches($code,"ConfigureMachineAdmission\('BeginUpgrade'\)").Count -ne 1 -or [regex]::Matches($code,"WindowsAppRuntimeInstall-\{#AppArch\}\.exe'\), '--quiet'").Count -ne 1){throw 'Runtime/maintenance call count changed'}
+ if([regex]::Matches($code,"ConfigureMachineAdmission\('BeginUpgrade'\)").Count -ne 1 -or [regex]::Matches($code,"ConfigureMachineAdmission\('RetireFinalizerResidue'\)").Count -ne 1 -or [regex]::Matches($code,"WindowsAppRuntimeInstall-\{#AppArch\}\.exe'\), '--quiet'").Count -ne 1){throw 'Runtime/maintenance call count changed'}
 }
 # Pure source fence: ensure the cmdlet-independent reader still applies the
 # old protected-path checks, never changes ACLs, and does not retry errors.
@@ -150,6 +151,27 @@ function Assert-MachineAdmissionAclReadSource([string]$Source){
  $at=-1;foreach($part in $need){$next=$body.IndexOf($part,[StringComparison]::Ordinal);if($next-le$at){throw 'Machine admission ACL source guard/order changed'};$at=$next}
  if([regex]::Matches($body,'\bcatch\b').Count-ne0 -or [regex]::Matches($body,'GetAccessControl\(').Count-ne2){throw 'Machine admission ACL reader fallback/shape changed'}
 }
+function Assert-RemovalRecoveryOrder([string]$Iss){
+ $body=[regex]::Match($Iss,'(?s)function PrepareConfirmedMachineRemoval\(\): Boolean;\s*(.*?)\s*function InitializeUninstall\(\): Boolean;')
+ if(!$body.Success){throw 'Cannot identify exact PrepareConfirmedMachineRemoval body'}
+ $code=[regex]::Replace($body.Groups[1].Value,'(?s)\{\s+.*?\}','')
+ $code=[regex]::Replace($code,'\s+',' ')
+ $ordered=@(
+  "if not ProbeMachineRemovalPhase('owner-probe-before-lock', PhaseBefore) then",
+  "if not AcquireAdmission() then",
+  "if not ProbeMachineRemovalPhase('owner-probe-after-lock', Phase) or (Phase <> PhaseBefore) then",
+  "if not RunMachineUninstallCensus(Phase = 'CLOSED_INTENT', Reason) then",
+  "if not ConfigureMachineShell(True, False) then",
+  "if Phase = 'ACTIVE' then begin if not ConfigureMachineAdmission('PrepareRemove') then",
+  "if Phase = 'PREPARED' then begin if not ConfigureMachineAdmission('BeginRemove') then",
+  "if Phase <> 'CLOSED_INTENT' then",
+  "if not ConfigureMachineAdmission('CleanEmptyOwners') then",
+  "if not ConfigureMachineShell(False, True) then"
+ )
+ $pos=-1
+ foreach($fragment in $ordered){$next=$code.IndexOf($fragment,[StringComparison]::Ordinal);if($next -le $pos){throw "Missing or reordered removal recovery gate: $fragment"};$pos=$next}
+ if([regex]::Matches($code,"ConfigureMachineAdmission\('PrepareRemove'\)").Count -ne 1 -or [regex]::Matches($code,"ConfigureMachineAdmission\('BeginRemove'\)").Count -ne 1 -or [regex]::Matches($code,"ConfigureMachineAdmission\('CleanEmptyOwners'\)").Count -ne 1 -or [regex]::Matches($code,"ConfigureMachineShell\(False, True\)").Count -ne 1){throw 'Removal recovery call count changed'}
+}
 if($SelfTest){
  $passed=0
  function NeedReject([scriptblock]$Action){try{&$Action}catch{$script:passed++;return};throw 'Expected rejection'}
@@ -167,6 +189,23 @@ if($SelfTest){
  NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('GetAccessRules($true,$true','GetAccessRules($true,$false'))}
  NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('[int]$r.FileSystemRights-ne$rights','[int]$r.FileSystemRights-lt$rights'))}
  NeedReject{Assert-MachineAdmissionAclReadSource ($admission.Replace('$a=$item.GetAccessControl($sections)','$a=Get-Acl -LiteralPath $Path'))}
+ Assert-RemovalRecoveryOrder $iss;$passed++
+ $prepBlock=[regex]::Match($iss,"(?ms)^  if Phase = 'ACTIVE' then begin.*?^  end;").Value
+ $beginBlock=[regex]::Match($iss,"(?ms)^  if Phase = 'PREPARED' then begin.*?^  end;").Value
+ $cleanBlock=[regex]::Match($iss,"(?ms)^  if not ConfigureMachineAdmission\('CleanEmptyOwners'\) then begin.*?^  end;").Value
+ $comRemBlock=[regex]::Match($iss,"(?ms)^  if not ConfigureMachineShell\(False, True\) then begin.*?^  end;").Value
+ if(!$prepBlock -or !$beginBlock -or !$cleanBlock -or !$comRemBlock){throw 'Cannot identify removal recovery mutation anchors'}
+ $swapped=$iss.Replace($prepBlock+"`r`n"+$beginBlock,$beginBlock+"`r`n"+$prepBlock).Replace($prepBlock+"`n"+$beginBlock,$beginBlock+"`n"+$prepBlock)
+ if($swapped -ceq $iss){throw 'Swap mutation did not modify source'}
+ NeedReject{Assert-RemovalRecoveryOrder $swapped}
+ NeedReject{Assert-RemovalRecoveryOrder ($iss.Replace($cleanBlock,'').Replace($beginBlock,$cleanBlock+"`n"+$beginBlock))}
+ NeedReject{Assert-RemovalRecoveryOrder ($iss.Replace($comRemBlock,'').Replace($beginBlock,$comRemBlock+"`n"+$beginBlock))}
+ NeedReject{Assert-RemovalRecoveryOrder ($iss.Replace("or (Phase <> PhaseBefore) then","then"))}
+ foreach($scriptRel in @('../windows/installer/Initialize-MachineRegistration.ps1','../windows/installer/register-shell-machine.ps1')){
+  $tokens=$null;$parseErrors=$null
+  [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $scriptRel),[ref]$tokens,[ref]$parseErrors)
+  if($parseErrors.Count -gt 0){throw "PowerShell syntax error in $scriptRel"};$passed++
+ }
  $marker='2026-12-26 12:34:56.789   CS_SETUP blocked stage=generation_preflight helper=generation_verify child_exit=1'
  $d=Get-SetupFailureDiagnostic @($marker)
  if($d.stage -cne 'generation_preflight' -or $d.helper -cne 'generation_verify' -or $d.child_exit -ne 1){throw 'Fixed setup stage parser positive'};$passed++
@@ -187,6 +226,9 @@ if($SelfTest){
  NeedReject{Assert-RuntimeBeforeMaintenance ([regex]::Replace($iss,"(?s)(Result := CustomMessage\('RuntimeStartFailed'\);)\s*exit;",'$1',1))}
  NeedReject{Assert-RuntimeBeforeMaintenance ([regex]::Replace($iss,"(?s)(Result := FmtMessage\(CustomMessage\('RuntimeFailed'\), \[IntToStr\(ExitCode\)\]\);)\s*exit;",'$1',1))}
  NeedReject{Assert-RuntimeBeforeMaintenance ($iss.Replace("(MachineExisting and not AdmissionLocked) or not ConfigureMachineAdmission('Probe') then","(MachineExisting and not AdmissionLocked) then"))}
+ $retire=[regex]::Match($iss,"(?s)  if not MachineExisting and RegKeyExists\(HKLM64, 'Software\\CloudSync'\) and not ConfigureMachineAdmission\('RetireFinalizerResidue'\) then.*?  end;").Value
+ if(!$retire){throw 'Cannot identify finalizer retire mutation anchor'}
+ NeedReject{Assert-RuntimeBeforeMaintenance ($iss.Replace($retire,'').Replace("  WizardForm.StatusLabel.Caption := CustomMessage('RuntimeInstalling');", $retire+"`n  WizardForm.StatusLabel.Caption := CustomMessage('RuntimeInstalling');"))}
  Assert-EntryGate $true 'fixture' 'fixture' $true $false $false;$passed++
  NeedReject{Assert-EntryGate $false 'fixture' 'fixture' $true $false $false}
  NeedReject{Assert-EntryGate $true 'fixture' 'other' $true $false $false}
@@ -255,7 +297,7 @@ function Snapshot {
  $files=[ordered]@{};foreach($leaf in 'cloudsync.exe','CloudSyncDesktop.exe','unins000.exe','unins000.dat','register-shell-machine.ps1','Initialize-MachineRegistration.ps1'){$files[$leaf]=File-Pin (Join-Path $install $leaf)}
  $com=[ordered]@{};foreach($id in $ids){$com[$id]=Key-Value "Software\Classes\CLSID\$id\InprocServer32" ''}
  $verbValues=[ordered]@{};foreach($v in $verbs.Keys){foreach($t in $verbs[$v]){$key="Software\Classes\$t\shell\CloudSync.$v";$verbValues[$key]=Key-Value $key 'ExplorerCommandHandler'}}
- return [ordered]@{marker=(Key-Present $machine $markerKey);installDirectory=(Key-Value $markerKey 'InstallDirectory');generation=$generation;pending=(Key-Value $markerKey 'PendingGeneration');uninstallEntry=(Key-Present $machine $uninstallKey);installTreePresent=(Test-Path -LiteralPath $install);machineStorePresent=(Test-Path -LiteralPath $data);currentUserSettingsPresent=(Key-Present $user 'Software\CloudSync');files=$files;com=$com;verbs=$verbValues;shortcut=(File-Pin $shortcut);desktopShortcut=(File-Pin $desktopShortcut);admissionLock=(File-Pin (Join-Path $data 'MachineRegistrationV1\admission.lock'));generationManifest=$(if($generation){File-Pin (Join-Path $install "shell-generations\$generation\shell-generation.manifest")})}
+ return [ordered]@{marker=(Key-Present $machine $markerKey);installDirectory=(Key-Value $markerKey 'InstallDirectory');generation=$generation;pending=(Key-Value $markerKey 'PendingGeneration');removal=(Key-Value $markerKey 'RemovalGeneration');uninstallEntry=(Key-Present $machine $uninstallKey);installTreePresent=(Test-Path -LiteralPath $install);machineStorePresent=(Test-Path -LiteralPath $data);currentUserSettingsPresent=(Key-Present $user 'Software\CloudSync');files=$files;com=$com;verbs=$verbValues;shortcut=(File-Pin $shortcut);desktopShortcut=(File-Pin $desktopShortcut);admissionLock=(File-Pin (Join-Path $data 'MachineRegistrationV1\admission.lock'));generationManifest=$(if($generation){File-Pin (Join-Path $install "shell-generations\$generation\shell-generation.manifest")})}
 }
 function Invoke-OwnedSetup([string]$File,[string[]]$Arguments,[string]$Stage){
  if(Known-Processes){throw 'Existing app process; no launch'}
@@ -313,7 +355,7 @@ try{
   throw "Install exit $code; no retry/restart"
  }
  $installed=Snapshot;Save-Evidence 'machine-installed.json' $installed
- if(!$installed.marker -or $installed.installDirectory -ine $install -or !$installed.generation -or $installed.pending -or !$installed.uninstallEntry -or !$installed.shortcut -or !$installed.desktopShortcut -or !$installed.admissionLock -or $installed.currentUserSettingsPresent){throw 'Machine ownership contract not satisfied'}
+ if(!$installed.marker -or $installed.installDirectory -ine $install -or !$installed.generation -or $installed.pending -or $installed.removal -or !$installed.uninstallEntry -or !$installed.shortcut -or !$installed.desktopShortcut -or !$installed.admissionLock -or $installed.currentUserSettingsPresent){throw 'Machine ownership contract not satisfied'}
  if(!$installed.generationManifest -or $installed.generationManifest.sha256 -ine $installed.generation){throw 'Generation marker/manifest mismatch'}
  foreach($id in $ids){$leaf=if($id.EndsWith('50}')){'CloudSyncThumbnail.dll'}else{'CloudSyncShell.dll'};$expected=Join-Path $install "shell-generations\$($installed.generation)\$leaf";if($installed.com[$id] -ine $expected -or !(File-Pin $expected)){throw 'COM generation mismatch'}}
  if($publisher){
@@ -346,7 +388,7 @@ try{
  $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'same-generation-reinstall'
  if($code -ne 0){throw "Reinstall exit $code; preserve evidence, no restart"}
  $reinstalled=Snapshot;Save-Evidence 'machine-reinstalled.json' $reinstalled
- foreach($key in 'marker','installDirectory','generation','pending','uninstallEntry','installTreePresent','machineStorePresent','currentUserSettingsPresent','com','verbs','shortcut','desktopShortcut','admissionLock','generationManifest'){
+ foreach($key in 'marker','installDirectory','generation','pending','removal','uninstallEntry','installTreePresent','machineStorePresent','currentUserSettingsPresent','com','verbs','shortcut','desktopShortcut','admissionLock','generationManifest'){
   Assert-SnapshotEqual $installed[$key] $reinstalled[$key] "reinstall stable $key"
  }
  foreach($name in 'cloudsync.exe','CloudSyncDesktop.exe','register-shell-machine.ps1','Initialize-MachineRegistration.ps1'){
