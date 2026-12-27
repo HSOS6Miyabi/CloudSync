@@ -72,6 +72,14 @@ function GetOwnedRoot($job,$window){
  }catch{$p.Dispose();throw}
 }
 function VisibleElements($root,$type){$cond=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$type);return @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond)|Where-Object{!$_.Current.IsOffscreen -and $_.Current.IsEnabled})}
+function ObserveUi($job,$window,$owned){
+ if(!$job.ValidateWindow([IntPtr]$window.Hwnd,[uint32]$owned.Process.Id,$owned.Process.Handle)){throw 'Owned window changed before observation'}
+ $types=@([System.Windows.Automation.ControlType]::Text,[System.Windows.Automation.ControlType]::Button,[System.Windows.Automation.ControlType]::Pane)
+ $rows=@();foreach($type in $types){$cond=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$type);$found=$owned.Root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond)
+  foreach($el in $found){if($rows.Count-ge64){break};try{if($el.Current.ProcessId-ne$owned.Process.Id){continue};$name=[string]$el.Current.Name;if($name.Length-gt240){$name=$name.Substring(0,240)};$invoke=$null;$rows+=@([ordered]@{control=$type.ProgrammaticName;name=$name;enabled=$el.Current.IsEnabled;offscreen=$el.Current.IsOffscreen;invokeAvailable=$el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)})}catch{}}
+ }
+ return $rows
+}
 function InvokeExact($job,$window,$owned,$button){
  if(!$job.ValidateWindow([IntPtr]$window.Hwnd,[uint32]$owned.Process.Id,$owned.Process.Handle) -or $owned.Process.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$owned.Birth -or $button.Current.ProcessId-ne$owned.Process.Id -or $button.Current.IsOffscreen -or !$button.Current.IsEnabled){throw 'UI action scope changed'}
  # Re-find the exact active button beneath the same owned UIA root immediately.
@@ -93,18 +101,24 @@ function RunVisible([string]$Exe,[string]$Tag,[ValidateSet('install','cancel-uni
  $log=Join-Path $EvidenceDirectory "$Tag.log";$args=@("/LANG=$Language",'/NORESTART','/RESTARTEXITCODE=3010',"/LOG=$log")
  if($Mode-eq'install'){$args+=@('/TASKS=desktopicon')}
  $cmd='"'+$Exe+'" '+(($args|ForEach-Object{if($_.Contains('"') -or $_.EndsWith('\')){throw 'Invalid setup argument'};'"'+$_+'"'})-join' ')
- $job=[B1VisibleOwnedJob]::new();$wizard=$null;$observations=[Collections.Generic.List[object]]::new();$clock=[Diagnostics.Stopwatch]::StartNew();$stage=0;$nextCount=0;$finish=$false;$lastClick=0.0
+ $job=[B1VisibleOwnedJob]::new();$wizard=$null;$observations=[Collections.Generic.List[object]]::new();$clock=[Diagnostics.Stopwatch]::StartNew();$stage=0;$nextCount=0;$finish=$false;$lastClick=0.0;$jobSeen=[Collections.Generic.HashSet[string]]::new();$uiSeen=[Collections.Generic.HashSet[string]]::new();$jobSampleCount=0;$uiSampleCount=0;$lastJobSample=-5.0;$lastUiSample=-5.0
  try{
   [void]$job.Start($Exe,$cmd,(Split-Path $Exe -Parent),$false)
   while($clock.Elapsed.TotalSeconds-lt240){
    if(![B1VisibleOwnedJob]::DefaultInputDesktop()){throw 'HOLD: non-Default input desktop, no action'}
-   $jobWindows=@($job.Windows());if(@($jobWindows|Where-Object{$_.Class-eq'#32770' -and $_.Title-notmatch 'CloudSync'}).Count){throw 'HOLD: unknown actual owned dialog; no input'};$windows=@($jobWindows|Where-Object{$_.Class-in @('TWizardForm','#32770','TUninstallProgressForm') -and $_.Title-match 'CloudSync'})
+   $jobWindows=@($job.Windows());$jobView=[ordered]@{pids=@($job.Pids());windows=@($jobWindows|Select-Object Hwnd,Pid,Class,Title);rootExited=$job.RootExited()};$jobKey=$jobView|ConvertTo-Json -Depth 4 -Compress
+   if($jobSampleCount-lt64 -and ($jobSeen.Add($jobKey) -or $clock.Elapsed.TotalSeconds-$lastJobSample-ge5)){$jobSampleCount++;$lastJobSample=$clock.Elapsed.TotalSeconds;$jobView.elapsedSeconds=$lastJobSample;Save "$Tag-job-observation-$jobSampleCount.json" $jobView}
+   if(@($jobWindows|Where-Object{$_.Class-eq'#32770' -and $_.Title-notmatch 'CloudSync'}).Count){throw 'HOLD: unknown actual owned dialog; no input'};$windows=@($jobWindows|Where-Object{$_.Class-in @('TWizardForm','#32770','TUninstallProgressForm') -and $_.Title-match 'CloudSync'})
    if($windows.Count-gt1){throw 'HOLD: ambiguous owned setup dialogs'}
    if($windows.Count-eq0){if($job.RootExited() -and $job.Pids().Count-eq0){break};Start-Sleep -Milliseconds 300;continue}
    $window=$windows[0];$owned=GetOwnedRoot $job $window
    try{
     $buttons=@(VisibleElements $owned.Root ([System.Windows.Automation.ControlType]::Button));$texts=@(VisibleElements $owned.Root ([System.Windows.Automation.ControlType]::Text)|ForEach-Object{$_.Current.Name})
     $names=@($buttons|ForEach-Object{$_.Current.Name});$joined=$texts-join' '
+    # Actual raw semantic shape from exact own normal window, even if no action
+    # qualifies. Never use observations to widen the allowlisted action gate.
+    $ui=[ordered]@{pid=$owned.Process.Id;birth=$owned.Birth;hwnd=$window.Hwnd;class=$window.Class;title=$window.Title;stage=$stage;buttons=$names;text=$texts;controls=@(ObserveUi $job $window $owned)};$uiKey=$ui|ConvertTo-Json -Depth 5 -Compress
+    if($uiSampleCount-lt64 -and ($uiSeen.Add($uiKey) -or $clock.Elapsed.TotalSeconds-$lastUiSample-ge5)){$uiSampleCount++;$lastUiSample=$clock.Elapsed.TotalSeconds;$ui.elapsedSeconds=$lastUiSample;Save "$Tag-ui-observation-$uiSampleCount.json" $ui}
     $action=$null;$button=$null
     if($Mode-eq'install'){
      if($window.Class-cne'TWizardForm' -or $window.Title-cnotmatch $(if($Language-eq'english'){'^Setup - CloudSync(?:\s|$)'}else{'^安装 - CloudSync(?:\s|$)'})){throw 'HOLD: unexpected modal or non-localized title during install; no action'}
@@ -138,6 +152,11 @@ function RunVisible([string]$Exe,[string]$Tag,[ValidateSet('install','cancel-uni
   $exit=WaitTree $job $wizard $Tag
   if($Mode-ne'cancel-uninstall' -and ($exit.root-ne0 -or $exit.wizard-ne0)){throw 'Actual setup requested restart or failed; no restart/force'}
   return $exit
+ }catch{
+  # Preserve distinguishing observations even when no action/terminal qualified.
+  # No prior receipt overwritten, no retry and no process termination.
+  try{Save "$Tag-hold.json" ([ordered]@{status='HOLD';rootPid=$job.RootPid;rootExited=$job.RootExited();remainingJobPids=@($job.Pids());actions=$observations.Count;jobObservations=$jobSampleCount;uiObservations=$uiSampleCount;naturalTerminalProven=$false;noForce=$true})}catch{}
+  throw
  }finally{if($wizard){$wizard.Dispose()};$job.Dispose()}
 }
 function TryExplorer([string]$Folder,[string]$Label){
