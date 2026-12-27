@@ -1,0 +1,237 @@
+ //! Additive V2 large-file splitting *configuration/planning* contract.
+ //! Not a persisted V1 policy, enabled backend, storage layout receipt or write
+ //! grant. Ordinary managed sync does not read this model. The actual committed
+ //! layout, not the requested setting, determines whether a split glyph exists.
+ use anyhow::{ensure,Context,Result};
+ use serde::{Serialize,Deserialize};
+ use std::collections::BTreeSet;
+ use crate::{allow_roots::Binding,large_file_chunk::{self,Limits},model::valid_path,
+   processor_policy::{self,Effective,Kind,Preview}};
+
+ const SCHEMA:u32=2;
+ const RULE_COUNT_MAX:usize=4096;
+ const RULE_BYTES_MAX:usize=1024*1024;
+ const MAX_PARTS:u64=65_536;
+ // A standard Rclone metadata-shaped small object may need a single-member
+ // wrapper. Keep the configured part >= the maximum small detection extent.
+ const MIN_PART_BYTES:u64=1024;
+
+ #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
+ #[serde(rename_all="snake_case")]
+ pub enum SplitFormatV2{RcloneSimpleJson,OpenListFolder}
+
+ #[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
+ #[serde(tag="mode",rename_all="snake_case",deny_unknown_fields)]
+ pub enum SplitSettingV2{
+   #[default]
+   Off,
+   Configured{format:SplitFormatV2,threshold_bytes:u64,part_bytes:u64},
+ }
+ impl SplitSettingV2{
+   // Independent of provider capabilities: validate only the requested format.
+   fn checked(self)->Result<Self>{
+      if let Self::Configured{threshold_bytes,part_bytes,..}=self{
+         ensure!(part_bytes>=MIN_PART_BYTES&&threshold_bytes>=part_bytes&&threshold_bytes<=i64::MAX as u64,"invalid split threshold/part size");
+      }
+      Ok(self)
+   }
+   fn valid_limits(self,limits:Limits)->Result<()>{
+      if let Self::Configured{threshold_bytes,part_bytes,..}=self{
+         ensure!(part_bytes<=limits.max_part_bytes&&threshold_bytes<=limits.max_object_bytes&&limits.max_parts>0&&u64::from(limits.max_parts)<=MAX_PARTS,"split setting exceeds selected codec limits");
+      }
+      Ok(())
+   }
+   /// A planned operation on the complete **post-transform wire object**.
+   /// For a configured Rclone small object, the caller must supply its exact
+   /// complete bytes to disambiguate metadata-shaped data. No read or format
+   /// guess is permitted. The caller has not yet selected/verified a provider.
+   /// Never call this on an already packed physical container.
+   pub fn decide(self,wire_bytes:u64,exact_small_wire:Option<&[u8]>,limits:Limits)->Result<SplitDecisionV2>{
+      let setting=self.checked()?;
+      let Self::Configured{format,threshold_bytes,part_bytes}=setting else{
+         // Off introduces no new limit or behavior into the V1 pipeline.
+         return Ok(SplitDecisionV2::PassThrough)
+      };
+      setting.valid_limits(limits)?;
+      if let Some(data)=exact_small_wire{
+         ensure!(wire_bytes<=large_file_chunk::RCLONE_META_READ_MAX as u64&&data.len() as u64==wire_bytes,"small wire observation extent mismatch");
+      }
+      if wire_bytes<=threshold_bytes{
+         if format==SplitFormatV2::RcloneSimpleJson&&wire_bytes<=large_file_chunk::RCLONE_META_READ_MAX as u64{
+            let data=exact_small_wire.context("exact small Rclone wire observation required")?;
+            if large_file_chunk::rclone_small_needs_wrapper(data){
+               return Ok(SplitDecisionV2::OnePartWrapper{format,wire_bytes,part_bytes});
+            }
+         }
+         // Existing small-file packing is a separate policy and route. This
+         // proposal does not choose whether a pass-through file is packed.
+         return Ok(SplitDecisionV2::PassThrough)
+      }
+      ensure!(wire_bytes<=limits.max_object_bytes&&wire_bytes<=i64::MAX as u64,"post-transform wire exceeds split object limit");
+      let data_parts=1+(wire_bytes-1)/part_bytes;
+      ensure!(data_parts>=2&&data_parts<=u64::from(limits.max_parts)&&data_parts<=MAX_PARTS,"split data part count limit");
+      Ok(SplitDecisionV2::ProposedSplit{format,wire_bytes,part_bytes,data_parts:data_parts as u32})
+   }
+   /// Preview routing is based on configured preprocessors, not whether this
+   /// particular small object happened to pass through. No vendor thumbnail
+   /// fallback when split is configured. Shared key availability is separate
+   /// from content/name encryption; this does not alter the original V1 fields.
+   pub fn preview_route(self,v1:Effective,key_ready:bool)->Result<Preview>{
+      self.checked()?;
+      Ok(match self{
+         Self::Off=>processor_policy::preview(v1,key_ready),
+         _ if key_ready=>Preview::EncryptedSelfHosted,
+         _=>Preview::UnavailableMissingKey,
+      })
+   }
+ }
+ #[derive(Clone,Copy,Debug,Serialize,PartialEq,Eq)]
+ #[serde(tag="decision",rename_all="snake_case")]
+ pub enum SplitDecisionV2{
+    PassThrough,
+    OnePartWrapper{format:SplitFormatV2,wire_bytes:u64,part_bytes:u64},
+    ProposedSplit{format:SplitFormatV2,wire_bytes:u64,part_bytes:u64,data_parts:u32},
+ }
+ #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+ #[serde(deny_unknown_fields)]
+ pub struct SplitRuleV2{pub kind:Kind,pub path:String,pub setting:SplitSettingV2}
+ /// A separate schema and local revision; never silently imported into V1.
+ /// Absence of a rule is inherited; an explicit Off overrides ancestors.
+ #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+ #[serde(try_from="SplitPolicyWireV2")]
+ pub struct LargeFileSplitPolicyV2{
+   schema:u32,
+   binding:Binding,
+   revision:u64,
+   default:SplitSettingV2,
+   rules:Vec<SplitRuleV2>,
+ }
+ #[derive(Deserialize)]
+ #[serde(deny_unknown_fields)]
+ struct SplitPolicyWireV2{
+   schema:u32,
+   binding:Binding,
+   revision:u64,
+   #[serde(default)]default:SplitSettingV2,
+   rules:Vec<SplitRuleV2>,
+ }
+ impl TryFrom<SplitPolicyWireV2> for LargeFileSplitPolicyV2{
+   type Error=anyhow::Error;
+   fn try_from(w:SplitPolicyWireV2)->Result<Self>{
+      Self{schema:w.schema,binding:w.binding,revision:w.revision,default:w.default,rules:w.rules}.checked()
+   }
+ }
+ fn normalize(path:&str)->Result<String>{
+    ensure!(valid_path(path),"invalid split rule path");
+    let path=path.to_lowercase();
+    ensure!(valid_path(&path),"invalid normalized split rule path");
+    Ok(path)
+ }
+ fn below(root:&str,path:&str)->bool{
+    root==path||path.strip_prefix(root).is_some_and(|s|s.starts_with('/'))
+ }
+ impl LargeFileSplitPolicyV2{
+   pub fn off(binding:Binding)->Self{Self{schema:SCHEMA,binding,revision:0,default:SplitSettingV2::Off,rules:vec![]}}
+   pub fn new(binding:Binding,revision:u64,default:SplitSettingV2,rules:Vec<SplitRuleV2>)->Result<Self>{
+      Self{schema:SCHEMA,binding,revision,default,rules}.checked()
+   }
+   pub fn revision(&self)->u64{self.revision}
+   fn checked(mut self)->Result<Self>{
+      ensure!(self.schema==SCHEMA&&self.rules.len()<=RULE_COUNT_MAX,"unsupported split policy schema/bound");
+      self.default.checked()?;
+      let mut folded=BTreeSet::new();let mut bytes=0usize;let mut folded_bytes=0usize;
+      for rule in &mut self.rules{
+         bytes=bytes.checked_add(rule.path.len()).context("split rule length overflow")?;
+         ensure!(bytes<=RULE_BYTES_MAX,"split policy rule byte bound");
+         rule.path=normalize(&rule.path)?;
+         folded_bytes=folded_bytes.checked_add(rule.path.len()).context("normalized split rule length overflow")?;
+         ensure!(folded_bytes<=RULE_BYTES_MAX,"normalized split policy rule byte bound");
+         rule.setting.checked()?;
+         ensure!(folded.insert(rule.path.clone()),"duplicate or conflicting split policy path");
+      }
+      self.rules.sort_by_key(|r|(r.path.len(),r.path.clone(),r.kind));Ok(self)
+   }
+   /// Configuration projection only. Do not use this as a current item grant,
+   /// storage publication/selection decision, or proof of persisted settings.
+   pub fn resolve(&self,binding:&Binding,path:&str)->Result<SplitSettingV2>{
+      ensure!(self.binding==*binding,"split policy binding mismatch");
+      let path=normalize(path)?;
+      let mut result=self.default;
+      for rule in &self.rules{
+         if match rule.kind{Kind::Directory=>below(&rule.path,&path),Kind::File=>rule.path==path}{
+            result=rule.setting;
+         }
+      }
+      Ok(result)
+   }
+ }
+
+ #[cfg(test)]
+ mod tests{
+   use super::*;
+   use crate::processor_policy::{Compression,NameMode,Patch};
+   fn binding()->Binding{Binding::new("managed-local","fixture","fixture-root").unwrap()}
+   fn limits()->Limits{Limits{max_object_bytes:16*1024,max_part_bytes:4096,max_parts:16,max_name_bytes:255}}
+   fn config(format:SplitFormatV2)->SplitSettingV2{SplitSettingV2::Configured{format,threshold_bytes:4096,part_bytes:2048}}
+   #[test]
+   fn additive_split_schema_defaults_off_and_keeps_v1_serde_contract()->Result<()>{
+      let b=binding();let v1=Effective{content_crypt:true,name:NameMode::Plain,compress:Compression::Zstd,pack:false,self_preview:false};
+      let before=serde_json::to_value(v1)?;
+      assert_eq!(before,serde_json::json!({"content_crypt":true,"name":"Plain","compress":"Zstd","pack":false,"self_preview":false}));
+      let v2=LargeFileSplitPolicyV2::off(b.clone());
+      assert_eq!(v2.resolve(&b,"docs/a.txt")?,SplitSettingV2::Off);
+      assert_eq!(serde_json::from_value::<LargeFileSplitPolicyV2>(serde_json::to_value(&v2)?)?,v2);
+      let explicit=serde_json::json!({"schema":2,"binding":b.clone(),"revision":0,"rules":[]});
+      assert_eq!(serde_json::from_value::<LargeFileSplitPolicyV2>(explicit)?.resolve(&b,"docs/a.txt")?,SplitSettingV2::Off);
+      assert!(serde_json::from_value::<LargeFileSplitPolicyV2>(before.clone()).is_err());
+      let mut extra=before.clone();extra["large_file_split"]=serde_json::json!({"mode":"off"});
+      assert!(serde_json::from_value::<Effective>(extra).is_err());
+      assert!(serde_json::from_value::<Patch>(serde_json::json!({"large_file_split":true})).is_err());
+      assert_eq!(v1.name,NameMode::Plain);assert!(v1.content_crypt);
+      assert_eq!(config(SplitFormatV2::RcloneSimpleJson).preview_route(v1,true)?,Preview::EncryptedSelfHosted);
+      assert_eq!(config(SplitFormatV2::OpenListFolder).preview_route(Effective::default(),false)?,Preview::UnavailableMissingKey);
+      assert_eq!(SplitSettingV2::Off.preview_route(Effective::default(),false)?,Preview::Provider);
+      assert_eq!(serde_json::to_value(v1)?,before);
+      Ok(())
+   }
+   #[test]
+   fn split_policy_rules_and_post_transform_extent_are_distinct_from_commit()->Result<()>{
+      let b=binding();let cfg=config(SplitFormatV2::RcloneSimpleJson);
+      let v2=LargeFileSplitPolicyV2::new(b.clone(),7,SplitSettingV2::Off,vec![
+        SplitRuleV2{kind:Kind::Directory,path:"资料".into(),setting:cfg},
+        SplitRuleV2{kind:Kind::File,path:"资料/plain.txt".into(),setting:SplitSettingV2::Off},
+        SplitRuleV2{kind:Kind::Directory,path:"资料/Archive".into(),setting:config(SplitFormatV2::OpenListFolder)}
+      ])?;
+      assert_eq!(v2.resolve(&b,"资料/plain.txt")?,SplitSettingV2::Off);
+      assert_eq!(v2.resolve(&b,"资料/child/file.txt")?,cfg);
+      assert_eq!(v2.resolve(&b,"资料-other/file.txt")?,SplitSettingV2::Off);
+      assert_eq!(v2.resolve(&b,"资料/archive/child.txt")?,config(SplitFormatV2::OpenListFolder));
+      assert!(v2.resolve(&Binding::new("managed-local","other","fixture-root").unwrap(),"资料/file.txt").is_err());
+      // Threshold applies to stored bytes after transformations.
+      assert_eq!(cfg.decide(4096,None,limits())?,SplitDecisionV2::PassThrough);
+      assert_eq!(cfg.decide(4097,None,limits())?,SplitDecisionV2::ProposedSplit{format:SplitFormatV2::RcloneSimpleJson,wire_bytes:4097,part_bytes:2048,data_parts:3});
+      assert_eq!(SplitSettingV2::Off.decide(u64::MAX,None,limits())?,SplitDecisionV2::PassThrough);
+      let data=br#"{"ver":1,"size":30,"nchunks":2}"#;
+      assert_eq!(cfg.decide(data.len() as u64,Some(data),limits())?,SplitDecisionV2::OnePartWrapper{format:SplitFormatV2::RcloneSimpleJson,wire_bytes:data.len() as u64,part_bytes:2048});
+      assert!(cfg.decide(data.len() as u64,None,limits()).is_err());
+      assert!(cfg.decide(100,Some(data),limits()).is_err());
+      assert_eq!(config(SplitFormatV2::OpenListFolder).decide(0,None,limits())?,SplitDecisionV2::PassThrough);
+      let invalid=SplitSettingV2::Configured{format:SplitFormatV2::RcloneSimpleJson,threshold_bytes:1024,part_bytes:2048};
+      assert!(invalid.decide(4097,None,limits()).is_err());
+      assert!(cfg.decide(16*1024+1,None,limits()).is_err());
+      let mut small_limit=limits();small_limit.max_parts=2;
+      assert!(cfg.decide(4097,None,small_limit).is_err());
+      Ok(())
+   }
+   #[test]
+   fn split_policy_limits_normalized_unicode_rule_bytes(){
+      // U+0130 lowercases to "i" + U+0307 (3 UTF-8 bytes rather than 2).
+      // Each component and whole path remain individually within bounds.
+      let prefix=vec!["İ".repeat(100);20].join("/");
+      let rules=(0..200).map(|i|SplitRuleV2{kind:Kind::Directory,path:format!("{prefix}/{i}"),setting:SplitSettingV2::Off}).collect::<Vec<_>>();
+      assert!(rules.iter().all(|r|valid_path(&r.path)&&valid_path(&r.path.to_lowercase())));
+      assert!(rules.iter().map(|r|r.path.len()).sum::<usize>()<RULE_BYTES_MAX);
+      assert!(rules.iter().map(|r|r.path.to_lowercase().len()).sum::<usize>()>RULE_BYTES_MAX);
+      assert!(LargeFileSplitPolicyV2::new(binding(),0,SplitSettingV2::Off,rules).is_err());
+   }
+ }
