@@ -118,6 +118,8 @@ def run_case(mode):
                 assert final[target]==before[target] and final[other]==before[other]
                 assert (target,"DELETE_REMOTE","PENDING",op) in final_journal
                 assert (files/target).read_bytes()==old and archive.read_bytes()==sentinel
+                assert (files/other).read_bytes()==neighbor and (local/other).read_bytes()==neighbor
+                assert outside_sentinel.read_bytes()==b"owned outside namespace guard"
                 mt=json.loads(metrics.read_text())
                 assert len([r for r in mt.get("standard_rename_events",[]) if r["quarantine"]])==1
                 assert "/direct/files/"+target not in mt.get("ordinary_unlink_paths",[])
