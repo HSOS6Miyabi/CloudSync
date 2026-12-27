@@ -2,7 +2,7 @@
 use crate::{cloud::{self,ResticCloud},exclusions::Rules,index::Index,model::{self,Workspace},observer::{Observer,Scan},remote_store::{Config,Store},restic::{self,FileVersion,Reference,Session,SharedSession},snapshot_policy::{Pending,Policy}};
 use anyhow::{ensure,Context,Result};
 use rusqlite::{params,OptionalExtension};
-use std::{fs,path::{Path,PathBuf},sync::{Arc,Mutex},time::{Duration,Instant}};
+use std::{fs,path::Path,sync::{Arc,Mutex},time::{Duration,Instant}};
 
 pub struct Mounted{
     w:Workspace,db:Index,config:Config,password:String,label:String,store:Store,
@@ -711,8 +711,19 @@ mod tests{
         let p=root.join("file.bin");
         assert!(cloud::restic_placeholder(&p).unwrap().is_some());
         assert_eq!(cloud::placeholder_on_disk_bytes(&p).unwrap(),Some(0));
+        let wait_on_disk=|target:&Path,min_bytes:u64|{
+            // Buffered reads can return from the system cache before hydrated clusters
+            // commit to NTFS OnDiskDataSize; wait boundedly without pinning the file.
+            let deadline=Instant::now()+Duration::from_secs(15);
+            loop{
+                let on_disk=cloud::placeholder_on_disk_bytes(target).unwrap().unwrap();
+                if on_disk>=min_bytes{break;}
+                assert!(Instant::now()<deadline,"hydrated Restic placeholder has not reached disk: {on_disk}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
         assert_eq!(fs::read(&p).unwrap(),bytes);
-        assert!(cloud::placeholder_on_disk_bytes(&p).unwrap().unwrap()>0);
+        wait_on_disk(&p,bytes.len() as u64);
         eprintln!("Restic read verified {} hydrated bytes",bytes.len());
         assert!(std::process::Command::new("attrib.exe").args(["-P","+U"]).arg(&p).status().unwrap().success());
         mounted.policy(Scan::Full(false)).unwrap();
@@ -739,6 +750,7 @@ mod tests{
         assert!(!refresh_pending(&mounted.db.db).unwrap());
         eprintln!("Hydrate before detach");
         assert_eq!(fs::read(&p).unwrap(),bytes);
+        wait_on_disk(&p,bytes.len() as u64);
         eprintln!("Detach repository workspace");
         mounted.detach().unwrap();
         assert!(mounted.head().unwrap().is_none());

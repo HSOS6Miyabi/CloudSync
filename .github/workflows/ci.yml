@@ -43,6 +43,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Qualify Cloud Filter absence on hosted core retirement volumes
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CS_RETIRE_CF_FIXTURE: '1'
+        run: |
+          $case='cloud::windows::hosted_retirement_cf_volume_lifecycle'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $output=@(cargo test --lib -- $case --ignored --exact --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
+          $code=$LASTEXITCODE
+          $output | Write-Output
+          if ($code -ne 0 -or @($output -cmatch '^running 1 test$').Count -ne 1 -or
+              @($output -cmatch 'RETIREMENT_CF_VOLUME_VERIFIED$').Count -ne 1 -or
+              @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
+            throw 'Missing explicit ordinary-directory absence after the owned registration lifecycle'
+          }
       # The preview fixtures and Windows-only fixture guards require explicit own-scope USN-off. Run them separately
       # below; they remain required coverage, including when the other tests fail.
       - name: Core tests except separately gated owned fixtures
@@ -425,6 +441,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: aarch64-pc-windows-msvc-tests
+      - name: Qualify Cloud Filter absence on hosted ARM64 core retirement volumes
+        shell: pwsh
+        env:
+          CS_RETIRE_CF_FIXTURE: '1'
+        run: |
+          $case='cloud::windows::hosted_retirement_cf_volume_lifecycle'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $output=@(cargo test --target aarch64-pc-windows-msvc --lib -- $case --ignored --exact --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
+          $code=$LASTEXITCODE
+          $output | Write-Output
+          if ($code -ne 0 -or @($output -cmatch '^running 1 test$').Count -ne 1 -or
+              @($output -cmatch 'RETIREMENT_CF_VOLUME_VERIFIED$').Count -ne 1 -or
+              @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
+            throw 'Missing explicit ordinary-directory absence after the owned registration lifecycle'
+          }
       # The preview fixtures and Windows-only fixture guards require explicit own-scope USN-off. Run them separately
       # below; they remain required coverage, including when the other tests fail.
       - name: Core tests except separately gated owned fixtures
