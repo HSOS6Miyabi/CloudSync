@@ -259,15 +259,17 @@ struct NativeReadbackProof<'a> {
 
 impl JointPublicationProof for NativeReadbackProof<'_> {
     fn verified(&self, owner_lease: [u8; 32], job: Job, receipt: [u8; 32]) -> bool {
-        self.verified_ok && self.reinclude.is_none_or(|g|g.current_included()
-            &&(!g.is_directory()||job.vector.resources().is_some_and(|expected|super::shell_read_item_properties(self.target).ok().is_some_and(|p|
+        self.verified_ok && self.reinclude.is_none_or(|g|{
+            // All typed guarded transitions require the exact actual new
+            // vector at each durable proof check, including ID1 file reinclude.
+            // A cached post-SetAsync readback is not a current ACK receipt.
+            let failure=g.failure_cause().is_some();
+            g.current_included()
+                && job.vector.resources().is_some_and(|expected|super::shell_read_item_properties(self.target).ok().is_some_and(|p|
                     p.custom_states.len()==expected.len()&&p.custom_states.iter().zip(expected).all(|(s,(id,icon))|
-                        s.id==i32::from(id)&&s.icon_reference.ends_with(&format!(",-{icon}"))))))
-            &&(g.failure_cause().is_none()||(
-                super::shell_read_sync_flags(self.target).ok().flatten().is_some_and(|f|f&0x10==0)
-                &&job.vector.resources().is_some_and(|expected|super::shell_read_item_properties(self.target).ok().is_some_and(|p|
-                    p.custom_states.len()==expected.len()&&p.custom_states.iter().zip(expected).all(|(s,(id,icon))|
-                        s.id==i32::from(id)&&s.id!=2&&s.icon_reference.ends_with(&format!(",-{icon}"))))))))
+                        s.id==i32::from(id)&&(!failure||s.id!=2)&&s.icon_reference.ends_with(&format!(",-{icon}")))))
+                && (!failure||super::shell_read_sync_flags(self.target).ok().flatten().is_some_and(|f|f&0x10==0))
+        })
             && owner_lease == self.expected_lease
             && receipt == self.expected_receipt
             && receipt != [0; 32]
