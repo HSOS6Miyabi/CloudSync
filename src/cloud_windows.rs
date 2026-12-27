@@ -172,7 +172,7 @@ pub fn shell_transfer_progress(p:&Path,completed:u64,total:u64,active:bool)->Res
 #[derive(Clone,Debug,Serialize,PartialEq,Eq)]
 pub struct NativeHydrationProgressSample{
     pub domain:&'static str,pub completed:u64,pub total:u64,pub active:bool,
-    pub result:i32,pub phases:Option<[i32;7]>,
+    pub result:i32,pub phases:Option<[i32;7]>,pub prior_flags:Option<u32>,pub attempted_flags:Option<u32>,
 }
 static HYDRATION_PROGRESS_DIAGNOSTIC:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
 static HYDRATION_PROGRESS_SAMPLES:std::sync::Mutex<Vec<NativeHydrationProgressSample>>=std::sync::Mutex::new(Vec::new());
@@ -189,14 +189,14 @@ pub fn native_hydration_progress_samples()->Vec<NativeHydrationProgressSample>{
 fn hydration_kernel_progress(completed:u64,total:u64){
     if hydration_progress_diagnostic(){
         let result=unsafe{cs_report_hydration_progress_result(completed,total)};
-        record_hydration_progress(NativeHydrationProgressSample{domain:"kernel",completed,total,active:completed<total,result,phases:None});
+        record_hydration_progress(NativeHydrationProgressSample{domain:"kernel",completed,total,active:completed<total,result,phases:None,prior_flags:None,attempted_flags:None});
     }else{unsafe{cs_report_hydration_progress(completed,total);}}
 }
 fn hydration_shell_progress(p:&Path,completed:u64,total:u64,active:bool,parent:bool){
     if hydration_progress_diagnostic(){
-        let mut phases=[i32::MIN;7];
-        let result=unsafe{cs_shell_transfer_progress_traced(wide(p).as_ptr(),completed,total,i32::from(active),phases.as_mut_ptr(),7)};
-        record_hydration_progress(NativeHydrationProgressSample{domain:if parent{"shell-parent"}else{"shell-file"},completed,total,active,result,phases:Some(phases)});
+        let mut trace=[i32::MIN;9];
+        let result=unsafe{cs_shell_transfer_progress_traced(wide(p).as_ptr(),completed,total,i32::from(active),trace.as_mut_ptr(),9)};
+        record_hydration_progress(NativeHydrationProgressSample{domain:if parent{"shell-parent"}else{"shell-file"},completed,total,active,result,phases:Some(trace[..7].try_into().expect("fixed trace phase count")),prior_flags:(trace[1]>=0).then_some(trace[7] as u32),attempted_flags:(trace[2]>=0).then_some(trace[8] as u32)});
     }else{let _=shell_transfer_progress(p,completed,total,active);}
 }
 pub fn shell_sync_status(p:&Path,state:crate::cloud::ShellSyncState){
