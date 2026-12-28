@@ -1450,7 +1450,11 @@ mod tests {
         assert_eq!(out.source_size,next_bytes.len() as u64);
         assert_eq!(out.source_digest,blake3::hash(&next_bytes).to_hex().to_string());
         let readback=session_b.sync_once()?;
-        assert_eq!(readback.downloaded,1);assert!(readback.conflicts.is_empty()&&readback.deferred.is_empty());
+        // Peer already has a verified prior baseline: this is an existing-file
+        // remote replacement, not the absent-file download metric.
+        assert_eq!(readback.downloaded,0,"peer update unexpectedly counted as a new file: {readback:?}");
+        assert_eq!(readback.local_updates,1,"peer existing-file replacement report: {readback:?}");
+        assert!(readback.conflicts.is_empty()&&readback.deferred.is_empty(),"peer replacement not clean: {readback:?}");
         assert_eq!(fs::read(ws_b.join("Docs/Public/vip.txt"))?,next_bytes);
         assert_eq!(fs::read(ws_b.join("Docs/secret.txt"))?,p_secret);
         assert_eq!(fs::read(ws_b.join("Docs/Public/open.txt"))?,p_open);
