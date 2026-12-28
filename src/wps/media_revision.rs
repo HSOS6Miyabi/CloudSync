@@ -44,6 +44,39 @@ pub(super) fn observed_vendor_thumbnail<T>(
     Ok(Some(image))
 }
 
+// The SDK deliberately validates headers/dimensions, not decoded pixels.
+// Before the host returns successful PNG/JPEG bytes to Explorer, verify a
+// complete bounded decode. Preserve the other SDK formats and public API.
+pub(super) fn validate_vendor_thumbnail_pixels(thumb:&wps365_sdk::CloudThumbnail)->anyhow::Result<()>{
+    use anyhow::{ensure,Context};
+    use image::{ImageFormat,ImageReader,Limits};
+    let format=match thumb.content_type(){
+        "image/png"=>ImageFormat::Png,
+        "image/jpeg"=>ImageFormat::Jpeg,
+        _=>return Ok(()), // legacy GIF/WebP support is not expanded here
+    };
+    // Match the SDK's configurable input maximum and 2x requested-edge
+    // allowance. Check before creating the decoder or allocating pixels.
+    let edge=thumb.max_edge;
+    ensure!((wps365_sdk::cloud_media::MIN_CLOUD_THUMBNAIL_MAX_EDGE..=wps365_sdk::cloud_media::MAX_CLOUD_THUMBNAIL_MAX_EDGE).contains(&edge),"vendor thumbnail edge");
+    let side=edge.saturating_mul(2);
+    ensure!(!thumb.bytes.is_empty()&&thumb.bytes.len()<=16*1024*1024,"vendor thumbnail input extent");
+    ensure!(thumb.width>0&&thumb.height>0&&thumb.width<=side&&thumb.height<=side&&u64::from(thumb.width)*u64::from(thumb.height)<=8_000_000,"vendor thumbnail dimensions");
+    ensure!(image::guess_format(&thumb.bytes).ok()==Some(format),"vendor thumbnail format");
+    let limits=||{
+        let mut l=Limits::default();l.max_image_width=Some(side);l.max_image_height=Some(side);
+        l.max_alloc=Some(64*1024*1024);l
+    };
+    let mut header=ImageReader::with_format(std::io::Cursor::new(&thumb.bytes),format);
+    header.limits(limits());
+    ensure!(header.into_dimensions().context("vendor thumbnail decoder header")?==(thumb.width,thumb.height),"vendor thumbnail decoder dimensions differ");
+    let mut reader=ImageReader::with_format(std::io::Cursor::new(&thumb.bytes),format);
+    reader.limits(limits());
+    let decoded=reader.decode().context("vendor thumbnail pixel decode")?;
+    ensure!((decoded.width(),decoded.height())==(thumb.width,thumb.height),"vendor thumbnail decoded dimensions differ");
+    Ok(()) // retain the exact original encoded bytes, no re-encoding
+}
+
 use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
 use tokio::sync::{Semaphore,OwnedSemaphorePermit};
 /// Keep the same small concurrency ceiling as the ordinary local preview
@@ -147,6 +180,30 @@ mod tests {
         },||{calls.borrow_mut().push("thumbnail");Ok(123)});
         assert!(outcome.is_err());
         assert_eq!(calls.into_inner(),vec!["metadata","thumbnail","metadata"]);
+        Ok(())
+    }
+    #[test]
+    fn vendor_png_jpeg_requires_complete_bounded_pixel_decode()->anyhow::Result<()>{
+        use anyhow::Context;
+        use wps365_sdk::cloud_media::validate_thumbnail_bytes;
+        for format in [image::ImageFormat::Png,image::ImageFormat::Jpeg]{
+            let mut out=std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(16,12).write_to(&mut out,format)?;
+            let bytes=out.into_inner();
+            let make=|body:Vec<u8>|->anyhow::Result<wps365_sdk::CloudThumbnail>{
+                let info=validate_thumbnail_bytes(&body,64)?;
+                Ok(wps365_sdk::CloudThumbnail{file_id:1,format:info.format,width:info.width,height:info.height,max_edge:64,bytes:body})
+            };
+            let mut thumb=make(bytes.clone())?;
+            validate_vendor_thumbnail_pixels(&thumb)?;
+            assert_eq!(thumb.bytes,bytes);
+            thumb.width+=1;
+            assert!(validate_vendor_thumbnail_pixels(&thumb).is_err());
+            thumb.width=u32::MAX;
+            assert!(validate_vendor_thumbnail_pixels(&thumb).is_err());
+            let header_only=(1..bytes.len()).find_map(|n|make(bytes[..n].to_vec()).ok()).context("SDK size-only header fixture")?;
+            assert!(validate_vendor_thumbnail_pixels(&header_only).is_err());
+        }
         Ok(())
     }
     #[tokio::test]

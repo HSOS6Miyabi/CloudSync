@@ -1403,6 +1403,121 @@ mod joint_queue_workspace_tests {
         Ok(())
     }
 
+    // Independent visual-only acceptance. Deliberately not called by the
+    // ordinary product fixture, and never a substitute for its strict PKEY test.
+    #[test]
+    #[ignore = "requires independently authorized fresh private V3 Explorer Details capture"]
+    fn owned_v3_projected_details_visual() -> Result<()> {
+        use crate::{cloud, explorer_joint_v3_publisher::{create_private_dir,JointV3RootOwner,
+            JointV3ConfiguredPolicy,read_joint_v3_custom_states_strict,observe_joint_v3_registration,owned_root_joint_v3}};
+        use std::io::{BufRead,Read,Write};
+        use std::time::Duration;
+        ensure!(std::env::var("CLOUDSYNC_PLUS_VISUAL_ACTUAL").as_deref()==Ok("EXACT_OWNED_V3_DETAILS"));
+        let (dir,lease)=owned_plus_product_fixture()?;
+        let base=dir.path().canonicalize()?;
+        const PAYLOAD:&[u8]=b"owned product visual projection fixture";
+        let root=base.join("v3-visual-root");
+        let state=base.join("v3-visual-state");
+        create_private_dir(&root)?;create_private_dir(&state)?;
+        let root_id=cloud::file_id(&root)?;
+        let mut owner=JointV3RootOwner::register_fresh_root(&state,&root)?;
+        let generation=owner.registration_generation_hex();
+        let mut files=Vec::new();
+        let capture=(||->Result<()>{
+            owner.connect_cf()?;
+            owner.verify_live_owner()?;
+            let q=cloud::shell_query_sync_root(&root)?;
+            let verify_v3_registration=|owner:&JointV3RootOwner,sample:&cloud::SyncRootQueryReport|->Result<()>{
+                // Generic shell diagnostic calls legacy/V2 cs_root_owned. A
+                // genuine V3 identity must fail that decoder with S_FALSE;
+                // it is not absence or evidence for V3. The explicit V3
+                // observation verifies both WinRT views/definitions/contexts
+                // and the held CF binding twice, plus current owner authority.
+                owner.verify_live_owner()?;
+                let observed=observe_joint_v3_registration(&root)?.context("current V3 live registration")?;
+                let observed_hex=observed.generation.iter().map(|b|format!("{b:02x}")).collect::<String>();
+                let same_generation=observed_hex==generation;
+                let same_root=format!("{:x}:{:x}",observed.root_volume,observed.root_file)==root_id;
+                let actual_v3_owned=owned_root_joint_v3(&root,Some(&observed.generation),observed.root_volume,observed.root_file)?;
+                println!("PLUS_VISUAL_V3_QUERY legacy_cf_hr={} legacy_cf_owned={} cf_absent={} registry={} registry_hr={} by_id_hr={} by_folder_hr={} exact_v3_owned={} same_generation={} same_root={}",
+                    sample.cf_owned_hr,sample.cf_owned,sample.cf_definitely_absent,sample.registry_present,sample.registry_hr,sample.by_id_hr,sample.by_folder_hr,actual_v3_owned,same_generation,same_root);
+                ensure!(!sample.cf_owned&&sample.cf_owned_hr==1&&!sample.cf_definitely_absent);
+                ensure!(sample.registry_present&&sample.registry_hr==0&&sample.by_id_found&&sample.by_id_hr==0&&sample.by_folder_found&&sample.by_folder_hr==0&&
+                    !sample.by_id_id.is_empty()&&sample.by_id_id==sample.expected_id&&sample.by_id_id==sample.by_folder_id&&
+                    sample.by_id_property_ids==[1,2,3,4,5,6,7]&&sample.by_folder_property_ids==sample.by_id_property_ids);
+                ensure!(same_generation&&same_root&&actual_v3_owned);
+                Ok(())
+            };
+            verify_v3_registration(&owner,&q)?;
+            for (name,policy,expected) in [
+                ("01-plain.bin",JointV3ConfiguredPolicy::included_plain(),vec![]),
+                ("02-processor.bin",JointV3ConfiguredPolicy{crypt_configured:true,..Default::default()},vec![(3u8,241u16)]),
+                ("03-excluded.bin",JointV3ConfiguredPolicy{included:false,..Default::default()},vec![(1,231)]),
+            ] {
+                let file=root.join(name);
+                fs::write(&file,PAYLOAD)?;
+                let id=cloud::file_id(&file)?;
+                files.push((file.clone(),id.clone(),expected.clone()));
+                let receipt=owner.publish_configured_policy_only(&file,&policy,None)?;
+                ensure!(receipt.published_resources==expected&&!receipt.id5_published&&!receipt.id7_published);
+            }
+            let verify=||->Result<()>{
+                lease.verify()?;
+                ensure!(cloud::file_id(&root)?==root_id);
+                owner.verify_live_owner()?;
+                let now=cloud::shell_query_sync_root(&root)?;
+                verify_v3_registration(&owner,&now)?;
+                ensure!(now.by_id_id==q.by_id_id&&now.by_folder_id==q.by_folder_id);
+                for (file,id,expected) in &files{
+                    let observed=read_joint_v3_custom_states_strict(&root,file)?;
+                    let public=cloud::shell_read_item_properties(file)?;
+                    ensure!(matches_joint_readback(&observed,expected)&&public.custom_provider_fqid==q.by_id_id&&public.custom_states==observed&&cloud::file_id(file)?==*id);
+                }
+                Ok(())
+            };
+            verify()?;
+            let ready=serde_json::json!({
+                "stage":"ready","generation":generation,"root":root,"root_id":root_id,
+                "fqid":q.by_id_id,"files":files.iter().map(|(path,id,expected)|serde_json::json!({"path":path,"file_id":id,"projected":expected})).collect::<Vec<_>>(),
+                "policy_only":true,"native_registered_ids":[1,2,3,4,5,6,7]
+            });
+            println!("PLUS_VISUAL_JSON:{ready}");
+            std::io::stdout().flush()?;
+            let (tx,rx)=std::sync::mpsc::sync_channel(1);
+            // Detached reader may wait for EOF; no retry or forced termination.
+            // Only the bounded message can authorize acceptance, never publication.
+            std::thread::spawn(move||{
+                let mut line=Vec::new();
+                let result=std::io::stdin().lock().take(128).read_until(b'\n',&mut line)
+                    .map(|_|line);
+                let _=tx.send(result);
+            });
+            let line=rx.recv_timeout(Duration::from_secs(90))??;
+            let text=std::str::from_utf8(&line)?;
+            ensure!(text==format!("capture-complete:{generation}\n"),"visual capture not confirmed");
+            // Controller must have restored/closed only its owned view and
+            // released its no-delete leases before sending the exact token.
+            verify()?;
+            Ok(())
+        })();
+        // Even failed capture is not fixture success. Normal own-root retirement
+        // remains mandatory; no alternate root, forced unregister or retry.
+        ensure!(cloud::file_id(&root)?==root_id);
+        let retired=owner.retire_and_unregister()?;
+        ensure!(retired.registry_absent&&retired.winrt_by_id_absent&&retired.winrt_by_folder_absent&&retired.cf_definitely_absent&&retired.plain_tree_verified);
+        ensure!(cloud::file_id(&root)?==root_id);
+        for (file,id,_) in &files{ensure!(cloud::file_id(file)?==*id&&fs::read(file)?==PAYLOAD);}
+        lease.verify()?;
+        let complete=capture.is_ok();
+        println!("PLUS_VISUAL_JSON:{}",serde_json::json!({"stage":"retired","generation":generation,
+            "registry_absent":retired.registry_absent,"by_id_absent":retired.winrt_by_id_absent,
+            "by_folder_absent":retired.winrt_by_folder_absent,"cf_absent":retired.cf_definitely_absent,
+            "plain_tree":retired.plain_tree_verified,"content_unchanged":true,"capture_confirmed":complete}));
+        capture?;
+        ensure!(files.len()==3);
+        Ok(())
+    }
+
     #[test]
     fn malformed_joint_id_or_wrong_value_never_acknowledges_even_stable_readback() -> Result<()> {
         let root = tempfile::tempdir()?;

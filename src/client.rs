@@ -16,6 +16,44 @@ impl std::fmt::Display for WatchInterrupted{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("watch pass interrupted")}
 }
 impl std::error::Error for WatchInterrupted{}
+fn check_watch_interrupt(interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<()>{
+    if interrupt.is_some_and(|f|f()){return Err(WatchInterrupted.into())}
+    Ok(())
+}
+// A local reuse pass can be expensive even when no network chunk is missing.
+// Stop before the next admitted chunk, preserving the stage for normal
+// digest validation on resume. An already running read/write finishes naturally.
+fn visit_download_chunks_until<T>(chunks:&[T],interrupt:Option<&(dyn Fn()->bool+Sync)>,mut visit:impl FnMut(usize,&T)->Result<()>)->Result<()>{
+    for (i,chunk) in chunks.iter().enumerate(){
+        check_watch_interrupt(interrupt)?;
+        visit(i,chunk)?;
+    }
+    check_watch_interrupt(interrupt)
+}
+#[cfg(test)]
+#[test]
+fn native_download_reuse_observes_stop_before_next_chunk_and_phase()->Result<()>{
+    use std::sync::atomic::{AtomicBool,Ordering};
+    let stopped=AtomicBool::new(false);let stop=||stopped.load(Ordering::Acquire);
+    let chunks=[11,22,33];let mut visited=Vec::new();
+    let result=visit_download_chunks_until(&chunks,Some(&stop),|i,c|{
+        visited.push((i,*c));stopped.store(true,Ordering::Release);Ok(())
+    });
+    assert!(result.as_ref().is_err_and(is_watch_interrupted));
+    assert_eq!(visited,vec![(0,11)]);
+    let mut next_phase=false;
+    let result=visit_download_chunks_until(&chunks,Some(&stop),|_,_|panic!("stopped pass visited a chunk"))
+        .map(|_|next_phase=true);
+    assert!(result.as_ref().is_err_and(is_watch_interrupted)&&!next_phase);
+    stopped.store(false,Ordering::Release);
+    let result=visit_download_chunks_until(&chunks[..1],Some(&stop),|_,_|{
+        stopped.store(true,Ordering::Release);Ok(())
+    });
+    assert!(result.as_ref().is_err_and(is_watch_interrupted),"last chunk stop must block next phase");
+    let mut resumed=Vec::new();visit_download_chunks_until(&chunks,None,|i,c|{resumed.push((i,*c));Ok(())})?;
+    assert_eq!(resumed,vec![(0,11),(1,22),(2,33)]);
+    Ok(())
+}
 fn is_watch_interrupted(error:&anyhow::Error)->bool{
     error.downcast_ref::<WatchInterrupted>().is_some()
 }
@@ -737,6 +775,7 @@ impl Client{
     }
     fn push(&self,s:&ClientState,p:&str,source:&str,e:&Entry,r:&Entry,progress:Option<&client_native_progress::Attempt<'_>>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<Entry>{
         ensure!(!self.exclusions.excludes(p)&&!self.exclusions.excludes(source),"excluded path");
+        check_watch_interrupt(interrupt)?;
         let m=self.db.operation(&s.epoch,p,r.revision,e)?;
         let cloud_batch=if p==source&&self.cloud.is_some()&&e.kind=="file"&&e.size>0{
             self.cloud_progress.lock().ok().and_then(|g|g.clone())
@@ -748,11 +787,16 @@ impl Client{
         let mut _file_guard=None;
         if e.kind=="file"{
             let progress=if p==source{progress}else{None};let source=self.w.path(source)?;
+            check_watch_interrupt(interrupt)?;
             let mf=match crate::catalog::manifest_for(&self.db.db,&e.hash)?{Some(m)=>m,None=>manifest(File::open(&source)?)?};
             ensure!(mf.entry().same(e),"local file changed");
             crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;
+            check_watch_interrupt(interrupt)?;
             let missing:Missing=self.post("/v1/upload",&Upload{mutation:m.clone(),manifest:mf.clone()})?;
+            // A server-qualified already committed result must still be
+            // reconciled if STOP arrived during the admitted prepare RPC.
             if let Some(v)=missing.committed{ensure!(v.same(e),"commit mismatch");return Ok(v);}
+            check_watch_interrupt(interrupt)?;
             transfer::validate_missing_plan(mf.chunks.len(),&missing.missing)?;
             if let Some(b)=&cloud_batch{
                 let missing_bytes:u64=missing.missing.iter().filter_map(|&idx|mf.chunks.get(idx)).map(|c|c.len as u64).sum();
@@ -774,33 +818,39 @@ impl Client{
                 Ok(())
             })?;
             if !completed{return Err(WatchInterrupted.into());}
-            if interrupt.is_some_and(|f|f()){return Err(WatchInterrupted.into());}
         }
+        // Admission only; never turn a known successful commit into an error
+        // when STOP arrives during the admitted RPC.
+        check_watch_interrupt(interrupt)?;
         let out:Entry=self.post("/v1/commit",&m)?;ensure!(out.same(e),"commit mismatch");Ok(out)
     }
     fn download(&self,p:&str,e:&Entry,l:&Entry,progress:Option<&client_native_progress::Attempt<'_>>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<String>{
+        check_watch_interrupt(interrupt)?;
         let mf=self.manifest(p,e)?;
+        check_watch_interrupt(interrupt)?;
         let stage=format!("download-{}",digest(format!("{p}\0{}",e.hash).as_bytes()));
         #[cfg(windows)]
         let mut out=crate::managed_local_security::open_native_download_stage(&self.w,&self.w.work.join(&stage))?;
         #[cfg(not(windows))]
         let mut out=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.w.work.join(&stage))?;
         let mut reuse=HashMap::new();
+        check_watch_interrupt(interrupt)?;
         let mut local=if l.kind=="file"{
             let path=self.w.path(p)?;
             let m=match crate::catalog::manifest_for(&self.db.db,&l.hash)?{Some(m)=>m,None=>manifest(File::open(&path)?)?};
             if m.hash==l.hash{for c in m.chunks{reuse.insert(c.hash.clone(),c);}Some(File::open(path)?)}else{None}
         }else{None};
         let mut missing=Vec::new();
-        for (i,c) in mf.chunks.iter().enumerate(){
-            if read_chunk(&mut out,c).is_ok(){continue;}
-            if let (Some(f),Some(src))=(&mut local,reuse.get(&c.hash)){if let Ok(b)=read_chunk(f,src){write_chunk(&mut out,c,&b)?;continue;}}
+        visit_download_chunks_until(&mf.chunks,interrupt,|i,c|{
+            if read_chunk(&mut out,c).is_ok(){return Ok(())}
+            if let (Some(f),Some(src))=(&mut local,reuse.get(&c.hash)){if let Ok(b)=read_chunk(f,src){write_chunk(&mut out,c,&b)?;return Ok(())}}
             let sources=crate::catalog::candidates(&self.db.db,c)?;
-            if let Some(data)=crate::catalog::reuse(&self.w,c,sources){write_chunk(&mut out,c,&data)?;continue;}
-            missing.push(i);
-        }
+            if let Some(data)=crate::catalog::reuse(&self.w,c,sources){write_chunk(&mut out,c,&data)?;return Ok(())}
+            missing.push(i);Ok(())
+        })?;
         out.set_len(e.size)?;drop(local);
         #[cfg(not(windows))] drop(out);
+        check_watch_interrupt(interrupt)?;
         let target_path=self.w.path(p).ok();
         let cloud_batch=if self.cloud.is_some()&&e.size>0&&target_path.as_ref().is_some_and(|tp|tp.exists()){
             self.cloud_progress.lock().ok().and_then(|g|g.clone())
@@ -831,7 +881,8 @@ impl Client{
         #[cfg(not(windows))]
         OpenOptions::new().write(true).open(&stage_path)?.sync_all()?;
         if !completed||interrupt.is_some_and(|f|f()){return Err(WatchInterrupted.into());}
-        verify_manifest(&self.w.work.join(&stage),&mf)?;crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;sync_dir(&self.w.work)?;Ok(stage)
+        verify_manifest(&self.w.work.join(&stage),&mf)?;crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;sync_dir(&self.w.work)?;
+        check_watch_interrupt(interrupt)?;Ok(stage)
     }
     fn pull(&mut self,p:&str,e:&Entry,l:&Entry,progress:Option<&client_native_progress::Attempt<'_>>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<()>{
         ensure!(!self.exclusions.excludes(p),"excluded path");
@@ -849,6 +900,7 @@ impl Client{
             if c.install(&self.w.root,p,l,e)?{return Ok(());}
         }
         let stage=if e.kind=="file"{self.download(p,e,l,progress,interrupt)?}else{String::new()};
+        check_watch_interrupt(interrupt)?;
         let op=Pending{apply:Apply{path:p.into(),old:l.clone(),new:e.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:None};
         self.db.prepare(&op)?;
         #[cfg(windows)]
@@ -1466,7 +1518,7 @@ impl Client{
             let mode=observer.as_ref().map(|o|o.take(force||first)).unwrap_or(Scan::Full(force||first));
             let resume=!force;
             first=false;if force{last=std::time::Instant::now();}
-            let should_interrupt=||stop.exists()||detach.exists()||pause_active(&pause).unwrap_or(false);
+            let should_interrupt=||stop.exists()||detach.exists()||watch_pause_requires_interrupt(&pause);
             match self.sync_scan_with_interrupt(mode,observer.as_ref(),resume,Some(&should_interrupt)){
                 Ok(true)=>{println!("SYNC OK");}
                 Ok(false)=>{first=true;continue;}
@@ -1528,6 +1580,30 @@ fn consume_request(path:&Path)->Result<bool>{
             Err(e)=>return Err(e.into()),
         }
     }
+}
+
+// A mid-pass read error is not proof that the operator has resumed. Stop
+// admitting new work; the outer hydration controller will re-observe and
+// retain/report the existing error without acknowledging a successful pause.
+fn watch_pause_requires_interrupt(path:&Path)->bool{
+    !matches!(pause_active(path),Ok(false))
+}
+#[cfg(test)]
+#[test]
+fn native_watch_pause_marker_error_interrupts_admitted_pass()->Result<()>{
+    let owner=tempfile::tempdir()?;let marker=owner.path().join("pause.request");
+    assert!(!watch_pause_requires_interrupt(&marker));
+    fs::write(&marker,b"1\n")?;
+    assert!(!watch_pause_requires_interrupt(&marker)); // expired, read-only
+    fs::write(&marker,b"0\n")?;
+    assert!(watch_pause_requires_interrupt(&marker));
+    fs::write(&marker,[0xff,0x00])?;
+    assert!(pause_active(&marker).is_err());
+    assert!(watch_pause_requires_interrupt(&marker));
+    assert_eq!(fs::read(&marker)?,[0xff,0x00]);
+    fs::remove_file(&marker)?; // explicit owned synthetic resume
+    assert!(!watch_pause_requires_interrupt(&marker));
+    Ok(())
 }
 
 pub fn pause_active(path:&Path)->Result<bool>{

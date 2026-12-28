@@ -13,11 +13,19 @@ fn master()->Result<zeroize::Zeroizing<String>>{let m=zeroize::Zeroizing::new(st
 fn disjoint(a:&Path,b:&Path)->bool{!a.starts_with(b)&&!b.starts_with(a)}
 pub(super) fn resident(meta:&fs::Metadata)->bool {meta.is_file()&&meta.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0}
 pub(super) fn open_resident_source(path:&Path)->Result<File>{
+    open_resident_source_with_share(path,0)
+}
+pub(super) fn open_resident_source_for_layout(path:&Path)->Result<File>{
+    // A retained read-only layout proof permits another reader of this same
+    // resident file, but still denies every byte writer and rename/delete.
+    open_resident_source_with_share(path,windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+}
+fn open_resident_source_with_share(path:&Path,share:u32)->Result<File>{
     // Exact held ordinary source, no-recall and no-reparse even if attributes
     // drift between the initial observation and the open.
     ensure!(resident(&fs::symlink_metadata(path)?),"packed source is not resident");
     let before=security::identity(path,false)?;
-    let f=fs::OpenOptions::new().read(true).share_mode(0).custom_flags(0x00200000|0x00100000).open(path)?;
+    let f=fs::OpenOptions::new().read(true).share_mode(share).custom_flags(0x00200000|0x00100000).open(path)?;
     security::private_file_locked(&f)?;security::locked_path_matches(&f,path)?;
     ensure!(resident(&f.metadata()?)&&security::locked_id(&f)?==before,"packed source identity changed");Ok(f)
 }

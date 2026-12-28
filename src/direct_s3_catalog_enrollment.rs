@@ -240,7 +240,7 @@ fn cold_header(f:&File)->Result<()>{
         "enrollment header role/version mismatch");
     Ok(())
 }
-fn inspect_held(root:&DirectoryFence,state:&DirectoryFence,layout:&LockLayout,intent:&IntentProof,path:&Path,destination:String,expected_id:Option<&str>)->Result<EnrollmentStatus>{
+fn open_held_draft(root:&DirectoryFence,state:&DirectoryFence,layout:&LockLayout,intent:&IntentProof,path:&Path,destination:String,expected_id:Option<&str>)->Result<(File,Draft)>{
     layout.verify(root,state,true,true)?;intent.verify(&state.path.join(INTENT))?;
     let m=fs::symlink_metadata(path)?;resident(&m)?;ensure!(m.is_file()&&m.len()>=100&&m.len()<=MAX_DB,"unknown enrollment database extent");
     // Hold read/no-write/no-delete while inspecting. No SQLite recovery or
@@ -256,7 +256,63 @@ fn inspect_held(root:&DirectoryFence,state:&DirectoryFence,layout:&LockLayout,in
     inspect_db(&db,&want)?;drop(db);layout.verify(root,state,true,true)?;intent.verify(&state.path.join(INTENT))?;
     ensure!(qualify_db(&f,path)?==id&&f.metadata()?.len()==m.len(),"enrollment readback changed");
     cold_header(&f)?;
+    Ok((f,want))
+}
+fn inspect_held(root:&DirectoryFence,state:&DirectoryFence,layout:&LockLayout,intent:&IntentProof,path:&Path,destination:String,expected_id:Option<&str>)->Result<EnrollmentStatus>{
+    let (_held,want)=open_held_draft(root,state,layout,intent,path,destination,expected_id)?;
     status(&want)
+}
+fn held_database_digest(file:&File)->Result<(u64,String)>{
+    let extent=file.metadata()?.len();
+    ensure!((100..=MAX_DB).contains(&extent),"enrollment database extent");
+    let mut input=file.try_clone()?;input.seek(SeekFrom::Start(0))?;
+    let mut raw=Vec::new();input.take(MAX_DB+1).read_to_end(&mut raw)?;
+    ensure!(raw.len() as u64==extent&&file.metadata()?.len()==extent,"enrollment database changed");
+    Ok((extent,digest(&raw)))
+}
+// Held local draft observation only. No Serialize/Deserialize/Clone, backend
+// connection, provider grant, qualification ticket or write authority.
+// Read/no-write/no-delete handles exclude ordinary read/write Workspace
+// owners but do not exclude another observer. A real issuer needs its own
+// exclusive durable admission; this witness cannot authorize that step.
+pub(crate) struct LocalDraftRequalification{
+    root:DirectoryFence,state:DirectoryFence,layout:LockLayout,intent:IntentProof,
+    database:File,draft:Draft,storage:PathBuf,scope_digest:String,
+    database_extent:u64,database_digest:String,
+}
+impl LocalDraftRequalification{
+    pub(crate) fn verify(&self)->Result<()>{
+        self.layout.verify(&self.root,&self.state,true,true)?;
+        self.intent.verify(&self.state.path.join(INTENT))?;
+        let path=self.state.path.join(LEAF);
+        ensure!(qualify_db(&self.database,&path)?==self.draft.database_id,"requalification database identity");
+        cold_header(&self.database)?;
+        ensure!(held_database_digest(&self.database)?==(self.database_extent,self.database_digest.clone()),"requalification database bytes changed");
+        ensure!(read_config(&self.storage,&self.root.path,&self.state.path)?==self.draft.destination_digest,"requalification storage destination changed");
+        ensure!(digest(&raw_record(&self.draft)?)==self.scope_digest,"requalification scope changed");
+        self.layout.verify(&self.root,&self.state,true,true)?;
+        self.intent.verify(&self.state.path.join(INTENT))?;
+        ensure!(qualify_db(&self.database,&path)?==self.draft.database_id,"requalification database identity changed");
+        Ok(())
+    }
+}
+// Explicit reviewed local requalification only. The digest is the previously
+// observed local scope, not credentials or remote authorization. Never
+// create lock files, intent, DB, sidecars or ordinary Store/Index.
+pub(crate) fn requalify_existing_local_draft(root:&Path,state:&Path,storage:&Path,reviewed_scope:&str,explicit:bool)->Result<LocalDraftRequalification>{
+    ensure!(explicit&&reviewed_scope.len()==64&&reviewed_scope.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),
+        "explicit reviewed local draft scope required");
+    let root=DirectoryFence::open(root)?;let state=DirectoryFence::open(state)?;scope(&root,&state)?;
+    let storage=std::path::absolute(storage)?;
+    let destination=read_config(&storage,&root.path,&state.path)?;
+    let layout=LockLayout::inspect(&root,&state)?;
+    let intent=IntentProof::inspect(&root,&state,&layout,&destination)?;
+    let (database,draft)=open_held_draft(&root,&state,&layout,&intent,&state.path.join(LEAF),destination,None)?;
+    let scope_digest=digest(&raw_record(&draft)?);
+    ensure!(scope_digest==reviewed_scope,"reviewed local draft scope stale");
+    let (database_extent,database_digest)=held_database_digest(&database)?;
+    let witness=LocalDraftRequalification{root,state,layout,intent,database,draft,storage,scope_digest,database_extent,database_digest};
+    witness.verify()?;Ok(witness)
 }
 fn inspect_db(db:&Connection,want:&Draft)->Result<()>{
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
@@ -335,6 +391,46 @@ fn run_inner(root:&Path,state:&Path,storage:&Path,execute:bool,inspect:bool,afte
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn direct_s3_existing_draft_requalification_holds_exact_local_scope()->Result<()>{
+        let tmp=tempfile::tempdir()?;let outer=tmp.path().canonicalize()?;
+        let root=outer.join("root");let state=outer.join("state");let cfg=outer.join("storage.json");
+        fs::create_dir(&root)?;security::create_private(&state)?;
+        let config=br#"{"backend":"s3","options":{"bucket":"owned-fixture","root":"/local-draft/","endpoint":"https://unreachable.invalid"},"credentials":{}}"#;
+        fs::write(&cfg,config)?;
+        let status=run(&root,&state,&cfg,true,false)?;
+        let db=state.join(LEAF);let intent=state.join(INTENT);let lock=state.join("instance.lock");
+        let work_lock=root.join(model::WORK).join("instance.lock");
+        let saved=(fs::read(&db)?,fs::read(&intent)?,security::identity(&db,false)?,security::identity(&intent,false)?,security::identity(&lock,false)?,security::identity(&work_lock,false)?);
+        assert!(requalify_existing_local_draft(&root,&state,&cfg,&status.scope_digest,false).is_err());
+        assert!(requalify_existing_local_draft(&root,&state,&cfg,&"0".repeat(64),true).is_err());
+        let witness=requalify_existing_local_draft(&root,&state,&cfg,&status.scope_digest,true)?;
+        assert_eq!(witness.scope_digest,status.scope_digest);
+        assert_eq!(witness.database_digest,digest(&saved.0));assert_eq!(witness.database_extent,saved.0.len() as u64);
+        witness.verify()?;
+        for p in [&db,&intent,&lock,&work_lock]{
+            assert!(OpenOptions::new().write(true).open(p).is_err(),"held object admitted a writer");
+            assert!(fs::rename(p,outer.join("unexpected-rename")).is_err(),"held object renamed");
+        }
+        fs::write(&cfg,br#"{"backend":"s3","options":{"bucket":"different-fixture","root":"/local-draft/","endpoint":"https://unreachable.invalid"},"credentials":{}}"#)?;
+        assert!(witness.verify().is_err(),"changed destination admitted");
+        fs::write(&cfg,config)?;witness.verify()?;drop(witness);
+        // A stopped observer must reject an actual shared-domain owner and
+        // retain all existing files. No ordinary Store/Index is opened.
+        let active=model::Workspace::open(&root,&state)?;
+        assert!(requalify_existing_local_draft(&root,&state,&cfg,&status.scope_digest,true).is_err());
+        drop(active);
+        let retained=outer.join("retained-state-lock");fs::rename(&lock,&retained)?;
+        drop(OpenOptions::new().write(true).create_new(true).open(&lock)?);
+        assert_ne!(security::identity(&lock,false)?,saved.4);
+        assert!(requalify_existing_local_draft(&root,&state,&cfg,&status.scope_digest,true).is_err());
+        fs::rename(&lock,outer.join("retained-substitute-lock"))?;fs::rename(&retained,&lock)?;
+        let witness=requalify_existing_local_draft(&root,&state,&cfg,&status.scope_digest,true)?;
+        witness.verify()?;drop(witness);
+        assert_eq!(saved,(fs::read(&db)?,fs::read(&intent)?,security::identity(&db,false)?,security::identity(&intent,false)?,security::identity(&lock,false)?,security::identity(&work_lock,false)?));
+        assert_eq!(fs::read_dir(&state)?.count(),3);assert_eq!(fs::read_dir(root.join(model::WORK))?.count(),1);
+        Ok(())
+    }
     #[test]
     fn direct_s3_catalog_enrollment_product_cli_local_draft_only()->Result<()>{
         let tmp=tempfile::tempdir()?;let outer=tmp.path().canonicalize()?;

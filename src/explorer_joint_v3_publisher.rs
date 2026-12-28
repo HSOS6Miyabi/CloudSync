@@ -810,6 +810,17 @@ struct StoredItemRow {
     ack_digest: Option<String>,
 }
 
+struct PreparedProjection {
+    held: File,
+    pending: Option<projection_intent::Pending>,
+    parent: projection_parent::ParentFence,
+}
+struct ProjectionNext<'a> {
+    generation:u64, catalog:&'a str, baseline:&'a str,
+    predecessor_catalog:Option<&'a str>, predecessor_baseline:Option<&'a str>,
+    packed:bool,
+}
+
 struct ItemPublishSpec<'a> {
     target: &'a Path,
     relative_path: String,
@@ -1369,6 +1380,26 @@ impl JointV3RootOwner {
         }))
     }
 
+    fn read_acknowledged_item(
+        &self, target: &Path, rel: &str, volume: u64, item_file: u64,
+        old: &StoredItemRow,
+    ) -> Result<(Vec<CustomStateEntry>, String, bool)> {
+        ensure!(old.state == "Acknowledged" && old.relative_path == rel,
+            "prior projection path or acknowledgement state changed");
+        let expected = old.ack_digest.as_deref().context("prior item missing ACK")?;
+        ensure!(valid_digest_hex(expected), "prior ACK digest invalid");
+        self.verify_live_owner()?;
+        let entries = match raw_read_joint_v3_custom_states(
+            &self.sync_root, target, &self.registration_generation, self.root_volume,
+            self.root_file, volume, item_file, false,
+        )? {
+            StrictReadback::Exact(v) => v,
+            _ => bail!("prior acknowledged Joint V3 custom states missing or drifted on item"),
+        };
+        let (digest, prior_is_projected) = verify_prior_v3_presentation(&entries, &old.vector, expected)?;
+        Ok((entries, digest, prior_is_projected))
+    }
+
     fn execute_item_publication(
         &mut self,
         spec: ItemPublishSpec<'_>,
@@ -1442,26 +1473,10 @@ impl JointV3RootOwner {
                 );
             }
 
-            // Verify live PKEY on the item still matches the durable prior ACK before mutating!
-            let live_prior_entries = match raw_read_joint_v3_custom_states(
-                &self.sync_root,
-                spec.target,
-                &self.registration_generation,
-                self.root_volume,
-                self.root_file,
-                spec.item_volume,
-                spec.item_file,
-                false,
-            )? {
-                StrictReadback::Exact(v) => v,
-                _ => bail!("prior acknowledged Joint V3 custom states missing or drifted on item"),
-            };
-            // The durable vector remains semantic. The old full presentation
-            // or the new projected presentation must match the complete exact
-            // actual readback and the already-stored ACK digest, never a
-            // synthesized receipt. Only a verified legacy plus needs a write.
-            let (live_prior_digest,prior_is_projected)=
-                verify_prior_v3_presentation(&live_prior_entries,&old.vector,old_ack)?;
+            // Shared exact native readback; the durable vector stays semantic.
+            let (live_prior_entries, live_prior_digest, prior_is_projected) = self.read_acknowledged_item(
+                spec.target, &spec.relative_path, spec.item_volume, spec.item_file, old)?;
+            ensure!(&live_prior_digest == old_ack, "prior ACK changed");
 
             // Idempotent no-op if the exact vector and digests are already live and acknowledged!
             if prior_is_projected && old.vector == spec.resources
@@ -1884,114 +1899,140 @@ impl JointV3RootOwner {
         Ok((total, hasher.finalize().to_hex().to_string()))
     }
 
-    fn sync_display_file_in_place(
-        &self,
-        workspace: &Path,
-        rel_path: &str,
-        expected_source_id: &str,
-        expected_bytes: u64,
-        expected_digest: &str,
-    ) -> Result<PathBuf> {
-        use std::io::Write;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-
-        ensure!(
-            !rel_path.is_empty() && crate::model::valid_path(rel_path),
-            "invalid relative path for Joint V3 display projection"
-        );
-        ensure!(
-            workspace.is_absolute() && workspace.canonicalize()? == workspace,
-            "Joint V3 workspace must be canonical"
-        );
-        ensure!(
-            !workspace.starts_with(&self.sync_root) && !self.sync_root.starts_with(workspace),
-            "Joint V3 workspace and sync_root must be disjoint directories"
-        );
-
+    // Guarded projection mutation uses a durable old/new intent for existing
+    // files or a durable absence/new intent before any new path creation.
+    // Do not ship before independent actual tests of both paths.
+    fn prepare_display_file_guarded(
+        &self, workspace: &Path, rel_path: &str, expected_source_id: &str,
+        expected_bytes: u64, expected_digest: &str, next: ProjectionNext<'_>, recheck: &dyn Fn() -> Result<()>,
+    ) -> Result<PreparedProjection> {
+        self.verify_live_owner()?; recheck()?;
+        projection_intent::check_idle(&self.db,&self.state_dir)?;
+        ensure!(crate::model::valid_path(rel_path) && !rel_path.is_empty()
+            && workspace.is_absolute() && workspace.canonicalize()? == workspace
+            && !workspace.starts_with(&self.sync_root) && !self.sync_root.starts_with(workspace),
+            "unsafe projection source scope");
         let rel_native = rel_path.replace('/', "\\");
-        let source_path = workspace.join(&rel_native);
-        let mut src_file = security::open_regular_read(&source_path)?;
-        ensure!(
-            security::locked_id(&src_file)? == expected_source_id
-                && src_file.metadata()?.len() == expected_bytes,
-            "resident source identity or size changed before Joint V3 projection"
-        );
-
-        // Create plain non-reparse intermediate subdirectories under sync_root if needed.
-        let mut cur_dir = self.sync_root.clone();
-        let parts: Vec<&str> = rel_path.split('/').collect();
-        for seg in &parts[..parts.len().saturating_sub(1)] {
-            cur_dir.push(seg);
-            if !cur_dir.exists() {
-                fs::create_dir(&cur_dir)?;
-            }
-            let dm = fs::symlink_metadata(&cur_dir)?;
-            ensure!(
-                dm.is_dir()
-                    && !dm.file_type().is_symlink()
-                    && dm.file_attributes() & RESIDENT_FORBIDDEN_ATTRS == 0,
-                "unsafe intermediate directory under Joint V3 sync_root"
-            );
-        }
-
-        let display_target = self.sync_root.join(&rel_native);
-        if display_target.exists() {
-            let existing_meta = security::ordinary(&display_target, false)?;
-            ensure!(
-                existing_meta.file_attributes() & RESIDENT_FORBIDDEN_ATTRS == 0,
-                "unsafe existing projected file under Joint V3 sync_root"
-            );
-            if existing_meta.len() == expected_bytes {
-                if let Ok((len, dig)) = Self::hash_file_streaming(&display_target) {
-                    if len == expected_bytes && dig == expected_digest {
-                        return Ok(display_target.canonicalize()?);
-                    }
+        let source = workspace.join(&rel_native);
+        let meta = security::ordinary(&source, false)?;
+        ensure!(meta.file_attributes() & RESIDENT_FORBIDDEN_ATTRS == 0, "nonresident source");
+        let mut src = fs::OpenOptions::new().read(true).share_mode(1)
+            .custom_flags(0x00200000 | 0x00100000).open(&source)?;
+        verify_guarded_projection_bytes(&mut src, expected_source_id, expected_bytes,
+            expected_digest, expected_digest)?;
+        security::locked_path_matches(&src,&source)?;
+        recheck()?;
+        let target = self.sync_root.join(&rel_native);
+        match fs::symlink_metadata(&target) {
+            Ok(_) => {
+                let (canonical, actual_rel, item_id, vol, item_file) = self.resolve_same_root_file(&target)?;
+                ensure!(actual_rel == rel_path, "projection relative path changed");
+                let old = self.read_stored_item(&item_id)?.context("occupied projection has no durable ACK")?;
+                let mut held = fs::OpenOptions::new().read(true).share_mode(1)
+                    .custom_flags(0x00200000 | 0x00100000).open(&canonical)?;
+                Self::verify_held_sync_root_file(&self.sync_root,&held,&canonical,&item_id)?;
+                self.read_acknowledged_item(&canonical,rel_path,vol,item_file,&old)?;
+                let parent=canonical.parent().context("projection parent")?;
+                let parent_lease=projection_parent::ParentFence::existing(self,parent)?;
+                if old.source_digest==expected_digest {
+                    verify_guarded_projection_bytes(&mut held,&item_id,expected_bytes,&old.source_digest,expected_digest)?;
+                    recheck()?;
+                    Self::verify_held_sync_root_file(&self.sync_root,&held,&canonical,&item_id)?;
+                    return Ok(PreparedProjection{held,pending:None,parent:parent_lease});
                 }
+                // Changed data requires a genuinely newer layout, exact prior
+                // predecessor (for marker4), and immutable old/new backups.
+                ensure!(next.generation>old.catalog_generation && valid_digest_hex(next.catalog)
+                    && valid_digest_hex(next.baseline) && next.catalog!=old.catalog_digest
+                    && (!next.packed||old.layout_tag=="packed_marker2")
+                    &&next.predecessor_catalog==Some(old.catalog_digest.as_str())
+                    &&next.predecessor_baseline==Some(old.baseline_digest.as_str()),
+                    "projection successor not exact; no content mutation");
+                let old_bytes=held.metadata()?.len();
+                verify_guarded_projection_bytes(&mut held,&item_id,old_bytes,&old.source_digest,&old.source_digest)?;
+                parent_lease.verify()?;
+                drop(held);
+                // Deny other byte writers and deletes, permit read-only native
+                // observation if its sharing is compatible with this writer.
+                let mut target_writer=fs::OpenOptions::new().read(true).write(true).share_mode(1)
+                    .custom_flags(0x00200000|0x00100000).open(&canonical)?;
+                parent_lease.verify_item_handle(&canonical,&target_writer,&item_id)?;
+                verify_guarded_projection_bytes(&mut target_writer,&item_id,old_bytes,&old.source_digest,&old.source_digest)?;
+                // The old read handle was released to acquire this writer.
+                // Re-observe prior PKEY on the same held FileID. If native
+                // cannot read while the writer is retained, HOLD.
+                self.read_acknowledged_item(&canonical,rel_path,vol,item_file,&old)?;
+                let dummy=projection_intent::Payload{id:String::new(),bytes:0,digest:String::new()};
+                let plan=projection_intent::Plan {
+                    token:hex_bytes(&fresh_token_16()?),root_id:self.root_physical_id.clone(),
+                    registration:self.registration_generation_hex(),owner_epoch:self.owner_epoch_hex(),
+                    item_id:item_id.clone(),relative:rel_path.to_owned(),source_id:expected_source_id.to_owned(),
+                    old_ack:old.ack_digest.clone().context("projection prior ACK")?,fresh:false,missing_parents:vec![],
+                    prior_generation:old.catalog_generation,next_generation:next.generation,
+                    prior_catalog:old.catalog_digest.clone(),next_catalog:next.catalog.to_owned(),
+                    prior_baseline:old.baseline_digest.clone(),next_baseline:next.baseline.to_owned(),
+                    old:dummy.clone(),new:dummy,
+                };
+                let fence=||{self.verify_live_owner()?;parent_lease.verify()?;recheck()};
+                let pending=projection_intent::arm(&self.db,&self.state_dir,plan,&mut target_writer,&mut src,
+                    &old.source_digest,expected_bytes,expected_digest,&fence)?;
+                let pending=pending.write_once_checked(&self.db,&mut target_writer,&fence,&||{
+                    self.read_acknowledged_item(&canonical,rel_path,vol,item_file,&old)?;
+                    Ok(())
+                })?;
+                parent_lease.verify_item_handle(&canonical,&target_writer,&item_id)?;drop(target_writer);
+                let mut held=fs::OpenOptions::new().read(true).share_mode(1)
+                    .custom_flags(0x00200000|0x00100000).open(&canonical)?;
+                Self::verify_held_sync_root_file(&self.sync_root,&held,&canonical,&item_id)?;
+                verify_guarded_projection_bytes(&mut held,&item_id,expected_bytes,expected_digest,expected_digest)?;
+                fence()?;
+                Ok(PreparedProjection{held,pending:Some(pending),parent:parent_lease})
             }
-        }
-
-        // Stream-copy in place so existing display_target preserves its physical FileID across generations.
-        let mut dst_file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&display_target)?;
-        let dst_meta = dst_file.metadata()?;
-        ensure!(
-            dst_meta.is_file() && dst_meta.file_attributes() & RESIDENT_FORBIDDEN_ATTRS == 0,
-            "projected display file under Joint V3 sync_root has forbidden attributes"
-        );
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut copied = 0u64;
-        loop {
-            let n = src_file.read(&mut buf)?;
-            if n == 0 {
-                break;
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // An absent name must also have no durable prior publication.
+                let n:i64=self.db.query_row("SELECT count(*) FROM joint_v3_item_publications WHERE root_physical_id=?1 AND registration_generation=?2 AND relative_path=?3",
+                    params![self.root_physical_id,self.registration_generation_hex(),rel_path],|r|r.get(0))?;
+                ensure!(n==0,"fresh projection name has prior publication; HOLD");
+                let parent=target.parent().context("projection parent")?;
+                let mut parent_lease=projection_parent::ParentFence::plan(self,parent)?;
+                let dummy=projection_intent::Payload{id:String::new(),bytes:0,digest:String::new()};
+                let plan=projection_intent::Plan{token:hex_bytes(&fresh_token_16()?),root_id:self.root_physical_id.clone(),
+                    registration:self.registration_generation_hex(),owner_epoch:self.owner_epoch_hex(),
+                    item_id:String::new(),relative:rel_path.to_owned(),source_id:expected_source_id.to_owned(),
+                    old_ack:String::new(),fresh:true,missing_parents:parent_lease.missing_relative()?,
+                    prior_generation:0,next_generation:next.generation,prior_catalog:String::new(),next_catalog:next.catalog.to_owned(),
+                    prior_baseline:String::new(),next_baseline:next.baseline.to_owned(),old:dummy.clone(),new:dummy};
+                let pending=projection_intent::arm_fresh(&self.db,&self.state_dir,plan,&mut src,expected_bytes,expected_digest,
+                    &||{self.verify_live_owner()?;parent_lease.verify()?;recheck()})?;
+                parent_lease.create_missing(&self.db,&pending,&||{self.verify_live_owner()?;recheck()})?;
+                parent_lease.verify()?;self.verify_live_owner()?;recheck()?;
+                let mut dst=fs::OpenOptions::new().read(true).write(true).share_mode(0)
+                    .create_new(true).custom_flags(0x00200000|0x00100000).open(&target)?;
+                let id=security::locked_id(&dst)?;parent_lease.verify_item_handle(&target,&dst,&id)?;
+                let pending=pending.write_fresh_once(&self.db,&mut dst,&||{self.verify_live_owner()?;parent_lease.verify()?;recheck()})?;
+                parent_lease.verify_item_handle(&target,&dst,&id)?;
+                drop(dst);
+                let canonical=target.canonicalize()?;
+                let mut held=fs::OpenOptions::new().read(true).share_mode(1)
+                    .custom_flags(0x00200000|0x00100000).open(&canonical)?;
+                Self::verify_held_sync_root_file(&self.sync_root,&held,&canonical,&id)?;
+                verify_guarded_projection_bytes(&mut held,&id,expected_bytes,expected_digest,expected_digest)?;
+                parent_lease.verify()?;recheck()?;
+                Ok(PreparedProjection{held,pending:Some(pending),parent:parent_lease})
             }
-            hasher.update(&buf[..n]);
-            dst_file.write_all(&buf[..n])?;
-            copied = copied
-                .checked_add(n as u64)
-                .ok_or_else(|| anyhow::anyhow!("projected byte count overflow"))?;
+            Err(e) => Err(e.into()),
         }
-        dst_file.sync_all()?;
-        drop(dst_file);
-        drop(src_file);
+    }
 
-        let src_digest_actual = hasher.finalize().to_hex().to_string();
-        ensure!(
-            copied == expected_bytes && src_digest_actual == expected_digest,
-            "resident source digest changed during Joint V3 projection"
-        );
-        let (proj_bytes, proj_digest) = Self::hash_file_streaming(&display_target)?;
-        ensure!(
-            proj_bytes == expected_bytes && proj_digest == expected_digest,
-            "projected Joint V3 display file digest verification failed"
-        );
-        Ok(display_target.canonicalize()?)
+    fn finish_prepared_projection(&self,mut prepared:PreparedProjection,receipt:&JointV3PublicationReceipt,
+        recheck:&dyn Fn()->Result<()>)->Result<JointV3PublicationReceipt>{
+        prepared.parent.verify()?;
+        if let Some(pending)=prepared.pending.take(){
+            let old=self.read_stored_item(&receipt.item_physical_id)?.context("projection committed ACK missing")?;
+            pending.require_ack_row(&old,receipt)?;
+            pending.finish(&self.db,&mut prepared.held,receipt,&||{self.verify_live_owner()?;prepared.parent.verify()?;recheck()})?;
+        }
+        Ok(receipt.clone())
     }
 
     /// Publishes base scope + configured encryption/compression/preview properties
@@ -2006,6 +2047,7 @@ impl JointV3RootOwner {
         policy: &JointV3ConfiguredPolicy,
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<JointV3PublicationReceipt> {
+        projection_intent::check_idle(&self.db,&self.state_dir)?;
         let (canonical_target, rel, item_id, vol, file) = self.resolve_same_root_file(target)?;
         let held = fs::OpenOptions::new()
             .read(true)
@@ -2227,13 +2269,14 @@ impl JointV3RootOwner {
         if let Some(c) = cancel {
             ensure!(!c(), "Joint V3 packed publication cancelled before start");
         }
-        let (rel, src_id, src_bytes, src_digest) =
-            with_current_manual_packed_layout(packed_state, path, master, |proof, recheck| {
-                Self::validate_packed_proof_precheck(workspace, proof, recheck, policy, cancel)
-            })?;
-        self.sync_display_file_in_place(workspace, &rel, &src_id, src_bytes, &src_digest)?;
         with_current_manual_packed_layout(packed_state, path, master, |proof, recheck| {
-            self.publish_packed_proof(workspace, proof, recheck, policy, cancel)
+            let (rel, src_id, src_bytes, src_digest) =
+                Self::validate_packed_proof_precheck(workspace, proof, recheck, policy, cancel)?;
+            let prepared = self.prepare_display_file_guarded(workspace, &rel, &src_id, src_bytes, &src_digest,
+                ProjectionNext{generation:proof.catalog_generation(),catalog:proof.catalog_seal_digest(),
+                    baseline:proof.baseline_seal_digest(),predecessor_catalog:proof.previous_catalog_seal_digest(),predecessor_baseline:proof.previous_baseline_seal_digest(),packed:true},recheck)?;
+            let receipt=self.publish_packed_proof(workspace, proof, recheck, policy, cancel)?;
+            self.finish_prepared_projection(prepared,&receipt,recheck)
         })
     }
 
@@ -2249,13 +2292,14 @@ impl JointV3RootOwner {
         if let Some(c) = cancel {
             ensure!(!c(), "Joint V3 packed publication cancelled before start");
         }
-        let (rel, src_id, src_bytes, src_digest) =
-            with_current_folder_packed_layout(packed_state, path, master, |proof, recheck| {
-                Self::validate_packed_proof_precheck(workspace, proof, recheck, policy, cancel)
-            })?;
-        self.sync_display_file_in_place(workspace, &rel, &src_id, src_bytes, &src_digest)?;
         with_current_folder_packed_layout(packed_state, path, master, |proof, recheck| {
-            self.publish_packed_proof(workspace, proof, recheck, policy, cancel)
+            let (rel, src_id, src_bytes, src_digest) =
+                Self::validate_packed_proof_precheck(workspace, proof, recheck, policy, cancel)?;
+            let prepared = self.prepare_display_file_guarded(workspace, &rel, &src_id, src_bytes, &src_digest,
+                ProjectionNext{generation:proof.catalog_generation(),catalog:proof.catalog_seal_digest(),
+                    baseline:proof.baseline_seal_digest(),predecessor_catalog:proof.previous_catalog_seal_digest(),predecessor_baseline:proof.previous_baseline_seal_digest(),packed:true},recheck)?;
+            let receipt=self.publish_packed_proof(workspace, proof, recheck, policy, cancel)?;
+            self.finish_prepared_projection(prepared,&receipt,recheck)
         })
     }
 
@@ -2271,13 +2315,14 @@ impl JointV3RootOwner {
         if let Some(c) = cancel {
             ensure!(!c(), "Joint V3 packed publication cancelled before start");
         }
-        let (rel, src_id, src_bytes, src_digest) =
-            with_current_replaced_packed_layout(packed_state, path, master, |proof, recheck| {
-                Self::validate_packed_proof_precheck(workspace, proof, recheck, policy, cancel)
-            })?;
-        self.sync_display_file_in_place(workspace, &rel, &src_id, src_bytes, &src_digest)?;
         with_current_replaced_packed_layout(packed_state, path, master, |proof, recheck| {
-            self.publish_packed_proof(workspace, proof, recheck, policy, cancel)
+            let (rel, src_id, src_bytes, src_digest) =
+                Self::validate_packed_proof_precheck(workspace, proof, recheck, policy, cancel)?;
+            let prepared = self.prepare_display_file_guarded(workspace, &rel, &src_id, src_bytes, &src_digest,
+                ProjectionNext{generation:proof.catalog_generation(),catalog:proof.catalog_seal_digest(),
+                    baseline:proof.baseline_seal_digest(),predecessor_catalog:proof.previous_catalog_seal_digest(),predecessor_baseline:proof.previous_baseline_seal_digest(),packed:true},recheck)?;
+            let receipt=self.publish_packed_proof(workspace, proof, recheck, policy, cancel)?;
+            self.finish_prepared_projection(prepared,&receipt,recheck)
         })
     }
 
@@ -2546,33 +2591,16 @@ impl JointV3RootOwner {
         let material = built_crypt
             .as_ref()
             .map(|(crypt, pw, salt)| ContentKeyMaterial::new(1, crypt, pw, *salt));
-        let (rel, src_id, src_bytes, src_digest, _) =
-            with_current_streaming_v4_layout_at_generation(
-                v4_state,
-                selected_path,
-                expected_generation,
-                master,
-                material.as_ref(),
-                |proof, recheck| {
-                    Self::validate_v4_proof_precheck(
-                        workspace,
-                        proof,
-                        recheck,
-                        require_split,
-                        policy,
-                        cancel,
-                    )
-                },
-            )?;
-        self.sync_display_file_in_place(workspace, &rel, &src_id, src_bytes, &src_digest)?;
         with_current_streaming_v4_layout_at_generation(
-            v4_state,
-            selected_path,
-            expected_generation,
-            master,
-            material.as_ref(),
+            v4_state, selected_path, expected_generation, master, material.as_ref(),
             |proof, recheck| {
-                self.publish_v4_proof(workspace, proof, recheck, require_split, policy, cancel)
+                let (rel, src_id, src_bytes, src_digest, _) =
+                    Self::validate_v4_proof_precheck(workspace,proof,recheck,require_split,policy,cancel)?;
+                let prepared = self.prepare_display_file_guarded(workspace,&rel,&src_id,src_bytes,&src_digest,
+                    ProjectionNext{generation:proof.generation(),catalog:proof.catalog_seal_digest(),baseline:proof.baseline_digest(),
+                        predecessor_catalog:proof.previous_catalog_seal_digest(),predecessor_baseline:proof.previous_baseline_digest(),packed:false},recheck)?;
+                let receipt=self.publish_v4_proof(workspace,proof,recheck,require_split,policy,cancel)?;
+                self.finish_prepared_projection(prepared,&receipt,recheck)
             },
         )
     }
@@ -2597,6 +2625,7 @@ impl JointV3RootOwner {
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<JointV3PublicationReceipt> {
         self.verify_live_owner()?;
+        projection_intent::check_idle(&self.db,&self.state_dir)?;
         with_current_streaming_v4_layout_at_generation(
             v4_state, selected_path, expected_generation, master, material,
             |proof, recheck| {
@@ -2645,7 +2674,14 @@ impl JointV3RootOwner {
     /// SyncRoot (`StorageProviderSyncRootManager::Unregister` + `CfUnregisterSyncRoot`),
     /// and verifies all 4 surfaces (Registry, WinRT ById, WinRT ByFolder, CF) are
     /// absent and the directory tree is plain NTFS.
+    pub(crate) fn projection_retirement_ready(&self) -> Result<()> {
+        self.verify_live_owner()?;
+        projection_intent::check_idle(&self.db,&self.state_dir)?;
+        Ok(())
+    }
+
     pub fn retire_and_unregister(mut self) -> Result<JointV3RetirementReceipt> {
+        self.projection_retirement_ready()?;
         self.disconnect_cf()?;
         self.verify_live_owner()?;
 
@@ -3018,3 +3054,10 @@ mod joint_v3_connection_lifetime_tests {
         assert!(JointV3RootOwner::claim_in_process_root(confirmed_root).is_ok());
     }
 }
+
+#[allow(dead_code)]
+#[path = "explorer_joint_v3_projection_intent.rs"]
+mod projection_intent;
+
+#[path = "explorer_joint_v3_projection_parent.rs"]
+mod projection_parent;

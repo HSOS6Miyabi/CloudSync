@@ -374,7 +374,12 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
                     if !current(){return Ok(None)}
                     let thumbnail=media_revision::observed_vendor_thumbnail(&worker_mapping,
                         ||{job.admit()?;worker.client.metadata(file_id)},
-                        ||worker.fetch_thumbnail(file_id,max_edge,||job.admit()));
+                        ||{
+                            let thumb=worker.fetch_thumbnail(file_id,max_edge,||job.admit())?;
+                            job.admit()?;
+                            media_revision::validate_vendor_thumbnail_pixels(&thumb)?;
+                            Ok(thumb)
+                        });
                     job.admit()?;
                     if !current(){return Ok(None)}
                     thumbnail
