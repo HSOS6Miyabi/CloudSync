@@ -34,6 +34,10 @@ enum Command{
         #[arg(long)]state:PathBuf,
         #[arg(long,required=true)]inspect:bool,
     },
+    /// Inspect one unresolved ordinary WPS local replacement while stopped; no recovery or provider operations.
+    #[cfg(windows)]
+    WpsLocalReplaceInspect{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,
+        #[arg(long,required=true)]inspect:bool,#[arg(long,default_value_t=1073741824u64)]max_bytes:u64},
     /// Report implemented disconnected local folder-selection editors without accessing any profile.
     SelectionCapabilities,
     /// Report implemented pause hydration policy without accessing a profile.
@@ -641,6 +645,14 @@ fn run()->Result<()>{
         return Ok(());
     }
     #[cfg(windows)]
+    if let Command::WpsLocalReplaceInspect{root,state,inspect,max_bytes}=&a.command{
+        ensure!(*inspect&&a.desktop_profile.is_none()&&a.token.is_none(),
+            "WPS local replacement inspect requires explicit isolated stopped workspace");
+        let out=cloudsync::wps::sync::inspect_local_replace_pending(root,state,*inspect,*max_bytes)?;
+        println!("{}",serde_json::to_string(&out)?);
+        return Ok(());
+    }
+    #[cfg(windows)]
     let _machine_runtime=if matches!(&a.command,Command::MachineUninstallCensus{..}){None}
         else{cloudsync::cloud::machine_runtime_admission()?};
     // Reject invalid Native startup before even obtaining a desktop profile
@@ -1019,6 +1031,8 @@ fn run()->Result<()>{
         Command::ProcessorPolicyCapabilities=>unreachable!("reported before backend initialization"),
         #[cfg(windows)]
         Command::WpsPathPolicyInspect{..}=>unreachable!("handled before machine/profile initialization"),
+        #[cfg(windows)]
+        Command::WpsLocalReplaceInspect{..}=>unreachable!("handled before machine/profile initialization"),
         Command::SelectionCapabilities=>unreachable!("reported before backend initialization"),
         Command::PauseHydrationCapabilities=>unreachable!("reported before backend initialization"),
         Command::WpsStartupStopCapabilities=>unreachable!("reported before backend initialization"),
@@ -1743,4 +1757,12 @@ fn managed_streaming_v4_watch_control_cli_explicit_request_and_start(){
     assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected-controlled","--path","a.bin","--control","control","--generation-limit","3","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::WatchSelectedControlled{generation_limit:3,execute:true,..},..}));
  }).expect("V4 watch control CLI fixture spawn").join().expect("V4 watch control CLI fixture assertions");
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn wps_local_replace_inspect_cli_requires_explicit_inspect(){
+    assert!(Args::try_parse_from(["cloudsync","wps-local-replace-inspect","--root","root","--state","state"]).is_err());
+    let parsed=Args::try_parse_from(["cloudsync","wps-local-replace-inspect","--root","root","--state","state","--inspect"]).unwrap();
+    assert!(matches!(parsed.command,Command::WpsLocalReplaceInspect{inspect:true,max_bytes:1073741824,..}));
 }

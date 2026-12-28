@@ -1639,6 +1639,12 @@ pub struct FreshWpsPathPolicyInspectionV1 {
 /// deny-write/delete across the read-only proof; any failure is sanitized
 /// before crossing the CLI boundary. There is no workspace/registry/index
 /// initialization and no alternate login or account endpoint.
+/// Read-only ordinary local WPS replacement journal inspection. No account,
+/// configuration, network, automatic recovery or writable profile opening.
+#[cfg(windows)]
+pub fn inspect_local_replace_pending(root:&Path,state:&Path,inspect:bool,max_bytes:u64)->Result<serde_json::Value>{
+    local_replace::inspect_pending(root,state,inspect,max_bytes)
+}
 #[cfg(windows)]
 pub fn inspect_fresh_wps_path_policy(storage:&Path,state:&Path,inspect:bool)->Result<FreshWpsPathPolicyInspectionV1>{
     ensure!(inspect,"explicit fresh WPS read-only inspect required");

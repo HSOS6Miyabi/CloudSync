@@ -285,6 +285,12 @@ pub(super) fn publish(w:&Workspace,db:&mut Connection,baseline:&BTreeMap<String,
     })();
     result.map_err(retained_error)
 }
+// Read-only pending recovery inspection. Only cold exact stopped state, never
+// opens a provider or writable database. This is not permission to clear an
+// intent, resume synchronization, move, delete or overwrite any file.
+#[path="local_replace_recovery.rs"]
+mod recovery;
+pub(super) use recovery::inspect_pending;
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -416,6 +422,54 @@ mod tests{
         assert_eq!(fs::read(&old)?,OLD);assert_eq!(fs::read(f.w.root.join("a.bin"))?,NEW);
         assert_eq!(f.read_pending()?.phase,"published");
         assert!(super::super::super::local_replace_guard::require_sync_clear(&f.db).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn wps_existing_replacement_cold_pending_inspection_preserves_late_and_published_states()->Result<()>{
+        // A new dedicated inspection fixture intentionally creates retained
+        // state using the real product writer, then stops/reopens read-only.
+        let mut late=Fixture::open()?;
+        let err=late.publish(|path|{
+            let mut f=security::open_move_locked(path,true)?;
+            f.write_all(LATE)?;f.sync_all()?;Ok(())
+        }).err().context("late target must remain held")?;
+        assert!(err.downcast_ref::<crate::wps::startup::Fault>().is_some());
+        let pending=late.read_pending()?;let names=Names::new(&late.w,&pending.path,&pending.op)?;
+        let root=late.w.root.clone();let state=late.w.state.clone();
+        drop(late.db);drop(late.w);
+        let db=state.join("wps-sync.db");fs::rename(state.join("replace-test.sqlite"),&db)?;
+        let raw=fs::read(&db)?;
+        let result=inspect_pending(&root,&state,true,1024)?;
+        assert_eq!(result["phase"],"publish_armed");
+        assert_eq!(result["active"]["status"],"unknown_identity_retained");
+        assert_eq!(result["download_stage"]["status"],"recorded_download");
+        assert_eq!(result["original_quarantine"]["status"],"recorded_original");
+        assert_eq!(result["already_published_candidate"],false);
+        assert_eq!(result["settlement_enabled"],false);
+        assert_eq!(fs::read(&db)?,raw);assert_eq!(fs::read(&names.active)?,LATE);
+        assert_eq!(fs::read(&names.old)?,OLD);assert_eq!(fs::read(&names.stage)?,NEW);
+        for leaf in ["wps-sync.db-wal","wps-sync.db-shm","wps-sync.db-journal"]{assert!(absent(&state.join(leaf)))}
+        let side=state.join("wps-sync.db-wal");fs::write(&side,b"retained synthetic WAL")?;
+        assert!(inspect_pending(&root,&state,true,1024).is_err());
+        assert_eq!(fs::read(&side)?,b"retained synthetic WAL");assert_eq!(fs::read(&db)?,raw);
+
+        let mut published=Fixture::open()?;
+        let p=published.publish(|_|Ok(()))?;let old=p.names.old.clone();drop(p);
+        let root=published.w.root.clone();let state=published.w.state.clone();
+        drop(published.db);drop(published.w);
+        let db=state.join("wps-sync.db");fs::rename(state.join("replace-test.sqlite"),&db)?;
+        let raw=fs::read(&db)?;
+        let result=inspect_pending(&root,&state,true,1024)?;
+        assert_eq!(result["phase"],"published");assert_eq!(result["already_published_candidate"],true);
+        assert_eq!(result["settlement_enabled"],false);
+        assert_eq!(result["active"]["status"],"recorded_download");
+        assert_eq!(result["original_quarantine"]["status"],"recorded_original");
+        assert_eq!(result["download_stage"]["status"],"absent");
+        let limited=inspect_pending(&root,&state,true,1)?;
+        assert_eq!(limited["already_published_candidate"],false);
+        assert_eq!(limited["active"]["status"],"read_budget_exceeded");
+        assert_eq!(fs::read(&db)?,raw);assert_eq!(fs::read(root.join("a.bin"))?,NEW);assert_eq!(fs::read(old)?,OLD);
         Ok(())
     }
 }
