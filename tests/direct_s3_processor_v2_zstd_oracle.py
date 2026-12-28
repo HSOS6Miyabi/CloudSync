@@ -83,7 +83,7 @@ def verify_actual_zstd_pair(wire, sidecar, plaintext, *, wire_name, metadata_nam
         frame = wire[stored_offset:stored_offset+compressed]
         if not frame.startswith(b"\x28\xb5\x2f\xfd"):
             raise ValueError("actual Zstd frame signature")
-        decoder = zstd.ZstdDecompressor(option={zstd.DParameter.window_log_max: 23})
+        decoder = zstd.ZstdDecompressor(options={zstd.DecompressionParameter.window_log_max: 23})
         out = decoder.decompress(frame, max_length=decoded+1)
         if (not decoder.eof or decoder.unused_data or len(out) != decoded
                 or out != plaintext[logical_offset:logical_offset+decoded]):

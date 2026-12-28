@@ -62,7 +62,7 @@ def hx(value, n=64):
 
 
 oracle_zstd = load_exact("_owned_v2_zstd_oracle", "direct_s3_processor_v2_zstd_oracle.py",
-                       "F2E14FFDE9840348D9A99104CA42EDF7A421DCFF58CB1D3640E85C91ED10C9DF")
+                       "BF4EB5E1EC1A82AEFDDE56E19908BAB22F239928337D07935C5BD8F4220AEDE0")
 
 def new_bytes(path,data):
     with path.open("xb") as stream:
