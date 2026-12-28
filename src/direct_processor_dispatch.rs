@@ -378,3 +378,7 @@ pub(in crate::direct) fn publish_split_v2_after_armed<'a,'w,'g,'s>(armed:ArmedV2
     let proof=CurrentV2PublicationProof{transport:CurrentV2Transport::Split{session,receipt,source,cold:held_cold},retained,receipt_raw};
     proof.verify_gate(&gate)?;Ok((gate,proof))
 }
+
+#[path="direct_processor_cold_source_v2.rs"]
+mod cold_source_v2;
+pub(crate) use cold_source_v2::{ColdV2HeldSelection,ColdV2HeldSource,ColdV2HeldGroup,ColdV2SourceDigests};

@@ -1,0 +1,123 @@
+//! Actual raw-only V2 current Split digest readback, as P6 private child.
+//! The parent independently qualifies exact owner/current head and conditional
+//! envelope GET. This helper opens the actual sealed manifest and verifies
+//! every declared primary member/commit marker, streams only conditional GETs
+//! into bounded digest state, and compares the actual held source. No output
+//! file, PUT/delete, replay, fallback, or caller-provided authority.
+use super::*;
+use crate::direct::direct_processor_catalog::catalog_v2::cold::{LocalV2ColdGroup,LocalV2ReceiptView};
+use crate::direct::direct_processor_dispatch::{ColdV2HeldSource,ColdV2SourceDigests};
+use crate::large_file_chunk::{self as chunks,Limits as ChunkLimits,Member as ChunkMember,RcloneFormat,WireHashes};
+use crate::large_file_chunk_policy::{SplitFormatV2,SplitSettingV2};
+use crate::large_file_streaming_chunk::{ExternalChunkFormat,LargeSplitConfig};
+use md5::{Digest as _,Md5};
+use sha1::Sha1;
+
+const MAX_RAW_V2_SOURCE:u64=1024*1024*1024;
+const MAX_MARKER_V2:u64=64*1024;
+
+/// Data-only result for the parent all-group current-head verifier. The private
+/// constructor below is not exported as a standalone authorization capability.
+pub(super) struct RawSplitV2Readback{
+    pub(super) digests:ColdV2SourceDigests,pub(super) member_keys:Vec<String>,
+    pub(super) data_parts:usize,pub(super) range_receipts:usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_raw_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtime>,binding:&Binding,
+    env:&RemoteSplitGenerationEnvelope,group:&LocalV2ColdGroup,source:&ColdV2HeldSource,codec:&LargeChunkManifestCodecV4,
+    receipt:&CommittedSplitV4Receipt)->Result<RawSplitV2Readback>{
+    source.verify()?;let binding_id=pack_binding(binding)?;
+    ensure!(group.layout_kind()=="split"&&group.sources().len()==1&&group.logical_scope()==source.relative(),"v2 cold Split exact group/source scope");
+    let candidate=&group.sources()[0];
+    ensure!(candidate.relative()==source.relative()&&candidate.logical_id()==source.logical_id()&&candidate.physical_id()==source.physical_id()
+        &&candidate.size()==source.size()&&candidate.hash()==source.hash()&&(1..=MAX_RAW_V2_SOURCE).contains(&source.size()),"v2 cold Split held candidate mismatch");
+    let LocalV2ReceiptView::Split(expected_receipt)=group.typed_receipt()? else{bail!("v2 cold Split typed receipt role")};
+    ensure!(&expected_receipt==receipt,"v2 cold Split exact SQL receipt mismatch");
+    let name=source.relative().rsplit('/').next().context("v2 Split leaf")?;
+    let Some(SplitSettingV2::Configured{format:SplitFormatV2::RcloneSimpleJson,threshold_bytes,part_bytes})=group.split_setting() else{bail!("v2 cold raw Rclone split setting required")};
+    let limits=LargeScaleLimits::standard_large();
+    let config=LargeSplitConfig{format:ExternalChunkFormat::rclone_default(None),threshold_bytes,part_bytes};config.validate(limits)?;
+    ensure!((4*1024*1024..=64*1024*1024).contains(&part_bytes)&&source.size()>threshold_bytes&&source.size()>part_bytes,
+        "v2 cold primary raw Split threshold/part mismatch");
+    let expected_parts=1+(source.size()-1)/part_bytes;
+    let expected_count:usize=expected_parts.try_into()?;
+    ensure!((2..=256).contains(&expected_count)&&env.schema==1&&env.domain=="data-split-v4"&&env.repo_id==group.repository_id()
+        &&env.binding_id==binding_id&&env.generation==1&&valid_hex64(&env.proposal_id)&&env.proposal_id==receipt.proposal_id
+        &&env.logical_name==name&&env.logical_bytes==source.size()&&env.logical_blake3==source.hash()
+        &&env.wire_bytes==source.size()&&env.outcome==(WireSplitOutcome::Split{data_parts:expected_parts as u32})
+        &&receipt.generation==1&&receipt.logical_name==name&&receipt.logical_bytes==source.size()&&receipt.logical_blake3==source.hash()
+        &&receipt.wire_bytes==source.size()&&receipt.data_parts_count==expected_count&&!receipt.sidecar_present&&receipt.outcome==env.outcome,
+        "v2 cold actual raw Split envelope/receipt geometry mismatch");
+    let m=codec.open(&env.sealed_manifest_v4,limits)?;
+    let data=&m.data_group;
+    ensure!(&m.binding==binding&&m.repo_id==env.repo_id&&m.proposal_id==env.proposal_id&&m.logical_name==name
+        &&m.logical_bytes==source.size()&&m.logical_blake3==source.hash()&&m.logical_sha256==receipt.logical_sha256&&m.logical_md5==receipt.logical_md5
+        &&m.transform==CombinedTransformSpec::raw()&&m.actual_compress_mode.is_none()&&m.split_mode==LargeSplitMode::Explicit(config)
+        &&m.sidecar_group.is_none()&&data.wire_name==name&&data.wire_bytes==source.size()&&data.wire_blake3==source.hash()
+        &&data.wire_sha256==m.logical_sha256&&data.wire_md5==m.logical_md5&&data.outcome==env.outcome,
+        "v2 cold authenticated raw Split manifest mismatch");
+    // Actual raw Split has exactly N primary chunks and one rclone metadata
+    // commit marker. Sidecar/one-part/pass-through does not satisfy this proof.
+    ensure!(env.members.len()==expected_count+1&&data.members.len()==env.members.len(),"v2 cold Split exact member census");
+    let cl=ChunkLimits{max_object_bytes:limits.max_wire_bytes,max_part_bytes:limits.max_part_bytes,max_parts:limits.max_data_parts,max_name_bytes:limits.max_name_bytes};
+    let shape=chunks::plan_rclone(name,source.size(),part_bytes,&RcloneFormat::default(),true,false,None,
+        WireHashes{md5:Some(data.wire_md5.clone()),..Default::default()},cl)?;
+    ensure!(shape.parts().len()==expected_count&&shape.markers().len()==1&&shape.total()==source.size(),"v2 cold exact rclone primary plan");
+    let mut keys=BTreeSet::new();let mut paths=BTreeSet::new();let mut parts=Vec::new();let mut marker=None;
+    let mut members=Vec::new();
+    for (i,(remote,sealed)) in env.members.iter().zip(&data.members).enumerate(){
+        ensure!(remote.role==sealed.role&&remote.index==sealed.index&&remote.offset_in_wire==sealed.offset_in_wire
+            &&remote.relative_path==sealed.relative_path&&remote.bytes==sealed.bytes&&remote.blake3==sealed.blake3&&remote.sha256==sealed.sha256
+            &&remote.bytes>0&&valid_hex64(&remote.blake3)&&valid_hex64(&remote.sha256)&&s3_preview_strong_etag(&remote.etag)
+            &&remote.s3_key==format!("data-split/{}/{}/proposals/{}/members/{i:06}-{}",binding_id,env.repo_id,env.proposal_id,remote.blake3)
+            &&keys.insert(remote.s3_key.clone())&&paths.insert(remote.relative_path.to_lowercase()),"v2 cold Split actual/authenticated member mismatch");
+        members.push(ChunkMember{path:remote.relative_path.clone(),size:remote.bytes,is_file:true});
+        match remote.role{
+            PhysicalMemberRole::DataChunk=>{ensure!(remote.bytes<=part_bytes&&remote.index.is_some(),"v2 cold primary chunk extent/index");parts.push(remote.clone());},
+            PhysicalMemberRole::CommitMarker=>{ensure!(remote.index.is_none()&&remote.offset_in_wire==source.size()&&remote.bytes<=MAX_MARKER_V2
+                &&marker.replace(remote).is_none(),"v2 cold Split commit marker role");},
+            _=>bail!("v2 cold raw Split nonprimary/sidecar member")
+        }
+    }
+    parts.sort_by_key(|p|(p.offset_in_wire,p.index));
+    ensure!(parts.len()==expected_count,"v2 cold primary chunk count");
+    for (i,(part,expected)) in parts.iter().zip(shape.parts()).enumerate(){
+        ensure!(part.index==Some(i as u32)&&part.relative_path==expected.path&&part.offset_in_wire==expected.offset&&part.bytes==expected.size,
+            "v2 cold primary chunk exact index/path/offset/extent");
+    }
+    let marker=marker.context("v2 cold Split commit marker absent")?;let expected_marker=&shape.markers()[0];
+    ensure!(marker.relative_path==expected_marker.path&&marker.bytes==expected_marker.bytes.len() as u64,"v2 cold Split marker plan mismatch");
+    let raw_marker=s3_conditional_get_full_once(op,runtime,&marker.s3_key,&marker.etag,MAX_MARKER_V2,Some(marker.bytes),Some(&marker.blake3))
+        .map_err(|e|anyhow::anyhow!("v2 cold Split actual commit marker GET: {e}"))?;
+    ensure!(raw_marker==expected_marker.bytes&&sha256_hex(&raw_marker)==marker.sha256,"v2 cold Split actual marker bytes/hash mismatch");
+    let decoded=chunks::read_rclone(name,part_bytes,&RcloneFormat::default(),&raw_marker,&members,cl)?;
+    ensure!(decoded.total()==source.size()&&decoded.parts()==shape.parts()&&decoded.markers()==shape.markers()&&decoded.hashes()==shape.hashes(),
+        "v2 cold actual rclone metadata/part census mismatch");
+    source.verify()?;let local=source.digests()?;
+    let range_receipts=Arc::new(Mutex::new(Vec::new()));
+    let mut remote=S3SplitRangeStreamReader{op:op.clone(),runtime:runtime.clone(),parts:parts.clone(),part_idx:0,offset_in_part:0,
+        part_b3:blake3::Hasher::new(),part_sha256:Sha256::new(),current_buf:Vec::new(),buf_pos:0,receipts:range_receipts.clone()};
+    let(mut b3,mut sha256,mut md5,mut sha1)=(blake3::Hasher::new(),Sha256::new(),Md5::new(),Sha1::new());
+    let mut left=source.size();let mut buf=[0u8;64*1024];
+    while left>0{let n=left.min(buf.len() as u64) as usize;remote.read_exact(&mut buf[..n])?;
+        b3.update(&buf[..n]);sha256.update(&buf[..n]);md5.update(&buf[..n]);sha1.update(&buf[..n]);left-=n as u64;}
+    ensure!(remote.read(&mut buf[..1])?==0&&remote.part_idx==parts.len(),"v2 cold primary stream EOF/member census");
+    let digests=ColdV2SourceDigests{bytes:source.size(),blake3:b3.finalize().to_hex().to_string(),sha256:format!("{:x}",sha256.finalize()),
+        md5:format!("{:x}",md5.finalize()),sha1:format!("{:x}",sha1.finalize())};
+    ensure!(digests==local&&digests.blake3==data.wire_blake3&&digests.sha256==data.wire_sha256&&digests.md5==data.wire_md5&&digests.sha1==data.wire_sha1,
+        "v2 cold conditional primary stream digest/source mismatch");
+    // Existing reader enforces strong conditional 206 and whole-part hashes;
+    // additionally pin the full ordered range receipt geometry/ETag/extent.
+    let receipts=range_receipts.lock().map_err(|_|anyhow::anyhow!("v2 cold range receipt lock"))?;
+    let mut ri=0usize;
+    for part in &parts{let mut offset=0u64;while offset<part.bytes{
+        let n=(part.bytes-offset).min(SPLIT_STREAM_RANGE_CHUNK_BYTES);let end=offset+n-1;
+        let r=receipts.get(ri).context("v2 cold exact range receipt absent")?;
+        ensure!(r.http_status==206&&r.etag==part.etag&&r.range_header==format!("bytes={offset}-{end}")&&r.content_range_header==format!("bytes {offset}-{end}/{}",part.bytes)
+            &&r.bytes_len==n&&valid_hex64(&r.blake3_digest),"v2 cold conditional range receipt geometry mismatch");offset+=n;ri+=1;
+    }}
+    ensure!(ri==receipts.len(),"v2 cold unexpected extra primary range receipt");
+    drop(receipts);source.verify()?;
+    Ok(RawSplitV2Readback{digests,member_keys:keys.into_iter().collect(),data_parts:parts.len(),range_receipts:ri})
+}

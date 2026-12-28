@@ -3406,3 +3406,12 @@ impl Read for S3SplitRangeStreamReader {
         Ok(take)
     }
 }
+
+#[cfg(windows)]
+#[path="direct_s3_split_readonly_digest_v2.rs"]
+mod split_readonly_digest_v2;
+#[cfg(windows)]
+#[path="direct_s3_p6_readonly_v2.rs"]
+mod p6_readonly_v2;
+#[cfg(windows)]
+pub(crate) use p6_readonly_v2::{verify_v2_current_group_on_store,recheck_v2_current_group_on_store,CurrentV2ReadOnlyGroupProof,CurrentV2ReadOnlySourceProof};

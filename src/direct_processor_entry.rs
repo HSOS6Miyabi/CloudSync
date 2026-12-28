@@ -233,3 +233,23 @@ fn run_fresh_v2(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog
         "physical_journal_ack_verified":true,"legacy_raw_fallback":false,"ordinary_automatic":false,"prepublication_reopen_verified":false,"restart_supported":false}));
     Ok(())
 }
+
+
+/// Explicit existing physical-v2 read-only verification. No V1 adoption,
+/// local output, provider mutation or automatic write replay. The actual
+/// issuer must reconstruct and hold the complete local chain before the
+/// selected source leases and restricted concrete P6 verifier are invoked.
+pub fn inspect_physical_v2(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,physical_state:&Path,scope_digest:&str,inspect:bool)->Result<()> {
+    use crate::direct_s3_catalog_enrollment::ReadonlyS3ProcessorGrant;
+    use super::direct_processor_dispatch::ColdV2HeldSelection;
+    ensure!(inspect&&scope_digest.len()==64&&scope_digest.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"explicit reviewed v2 readonly scope required");
+    // The existing synthetic fixture master is process-local, never argv or
+    // output. Local physical/SQL checks and all exact source holds precede any
+    // remote Store construction inside the actual restricted pass verifier.
+    let secret=master()?;
+    let grant=ReadonlyS3ProcessorGrant::open(root,state,storage,journal_state,catalog_state,physical_state,scope_digest,true)?;
+    let held=ColdV2HeldSelection::open(&grant)?;
+    let receipt=grant.verify_current_pass(&held,&secret)?;
+    held.verify()?;grant.verify_local()?;
+    println!("PROCESSOR INSPECT {}",serde_json::to_string(&receipt)?);Ok(())
+}

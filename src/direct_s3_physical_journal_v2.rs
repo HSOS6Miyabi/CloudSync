@@ -6,6 +6,9 @@ use super::*;
 
 #[path="direct_s3_physical_session_v2.rs"]
 mod session_v2;
+#[path="direct_s3_physical_cold_v2.rs"]
+mod cold_v2;
+pub(crate) use cold_v2::{ReadonlyS3ProcessorGrant,ReadonlySessionWitness};
 pub(crate) use session_v2::{SessionPlannedWitness,SessionCreatedWitness,DispatchArmedWitness,PublicationVerifiedWitness,HostAckWitness};
 
 const PHYSICAL_LEAF_V2:&str="ordinary-processor-physical-v2.intent";

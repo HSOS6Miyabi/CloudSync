@@ -31,6 +31,14 @@ enum Command{
         #[arg(long,conflicts_with="inspect",required_unless_present="inspect")]execute:bool,
         #[arg(long,conflicts_with="execute",required_unless_present="execute")]inspect:bool,
     },
+    /// Inspect one explicitly reviewed existing physical-v2 processor scope, read-only.
+    /// Verifies actual currently observed Pack/Split content and retained local chain without output or replay.
+    #[cfg(windows)]
+    DirectS3ProcessorV2Inspect{
+        #[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,
+        #[arg(long)]journal_state:PathBuf,#[arg(long)]catalog_state:PathBuf,#[arg(long)]physical_state:PathBuf,
+        #[arg(long)]scope_digest:String,#[arg(long,required=true)]inspect:bool,
+    },
     /// Report the transport protocols implemented by this binary, with no connections or profile access.
     TransportCapabilities,
     /// Report the additive processor-rule capability without opening a profile.
@@ -700,6 +708,11 @@ fn run()->Result<()>{
     cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
     #[cfg(windows)]
+    if let Command::DirectS3ProcessorV2Inspect{root,state,storage,journal_state,catalog_state,physical_state,scope_digest,inspect}=&a.command{
+        ensure!(*inspect&&a.desktop_profile.is_none()&&a.token.is_none(),"physical-v2 readonly inspection requires isolated explicit inspect CLI");
+        return cloudsync::direct::inspect_processor_physical_v2(root,state,storage,journal_state,catalog_state,physical_state,scope_digest,*inspect);
+    }
+    #[cfg(windows)]
     if let Command::DirectS3CatalogEnroll{root,state,storage,execute,inspect}=&a.command{
         ensure!(a.desktop_profile.is_none()&&a.token.is_none()&&(*execute!=*inspect),
             "Direct S3 catalog enrollment requires isolated CLI and explicit execute or inspect");
@@ -1146,6 +1159,8 @@ fn run()->Result<()>{
         Command::ProcessorPolicyCapabilities=>unreachable!("reported before backend initialization"),
         #[cfg(windows)]
         Command::DirectS3CatalogEnroll{..}=>unreachable!("handled before machine/profile initialization"),
+        #[cfg(windows)]
+        Command::DirectS3ProcessorV2Inspect{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
         Command::WpsPathPolicyInspect{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
