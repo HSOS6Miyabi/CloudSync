@@ -21,6 +21,16 @@ enum Command{
         #[arg(long)]path:String,#[arg(long)]nonce:Option<String>,#[arg(long)]receipt_digest:Option<String>,
         #[arg(long)]execute:bool,
     },
+    /// Explicit local-only S3 processor catalog draft enrollment; not a sync or provider qualification.
+    ///
+    /// This draft reserves only the selected state. After locks are released another ordinary state can use the same root.
+    /// A future qualified activation must independently recheck root ownership and remote namespace.
+    #[cfg(windows)]
+    DirectS3CatalogEnroll{
+        #[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,
+        #[arg(long,conflicts_with="inspect",required_unless_present="inspect")]execute:bool,
+        #[arg(long,conflicts_with="execute",required_unless_present="execute")]inspect:bool,
+    },
     /// Report the transport protocols implemented by this binary, with no connections or profile access.
     TransportCapabilities,
     /// Report the additive processor-rule capability without opening a profile.
@@ -684,6 +694,13 @@ mod saved_card_test_guard_tests{
 fn run()->Result<()>{
     cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
+    #[cfg(windows)]
+    if let Command::DirectS3CatalogEnroll{root,state,storage,execute,inspect}=&a.command{
+        ensure!(a.desktop_profile.is_none()&&a.token.is_none()&&(*execute!=*inspect),
+            "Direct S3 catalog enrollment requires isolated CLI and explicit execute or inspect");
+        let out=cloudsync::direct_s3_catalog_enrollment::run(root,state,storage,*execute,*inspect)?;
+        println!("{}",serde_json::to_string(&out)?);return Ok(());
+    }
     // Explicit isolated read-only probe; never obtain a machine runtime or
     // desktop profile lease, initialize state or select ordinary backend.
     #[cfg(windows)]
@@ -1105,6 +1122,8 @@ fn run()->Result<()>{
     match a.command{
         Command::TransportCapabilities=>unreachable!("reported before backend initialization"),
         Command::ProcessorPolicyCapabilities=>unreachable!("reported before backend initialization"),
+        #[cfg(windows)]
+        Command::DirectS3CatalogEnroll{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
         Command::WpsPathPolicyInspect{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
@@ -1929,4 +1948,19 @@ fn p4_marker4_ordinary_and_chain_cli_requires_explicit_execute_and_digests(){
     assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-generation","--path","a.bin","--output","latest.bin","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::ReadGeneration{generation:None,execute:true,..},..}));
  }).expect("P4 V4 ordinary CLI fixture spawn").join().expect("P4 V4 ordinary CLI fixture assertions");
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn direct_s3_catalog_enrollment_cli_requires_explicit_execute_or_inspect(){
+    std::thread::Builder::new().stack_size(32*1024*1024).spawn(||{
+        let base=["cloudsync","direct-s3-catalog-enroll","--root","fixture-root","--state","fixture-state","--storage","fixture-storage"];
+        assert!(Args::try_parse_from(base).is_err());
+        let mut a=base.to_vec();a.push("--execute");
+        assert!(matches!(Args::try_parse_from(a).unwrap().command,Command::DirectS3CatalogEnroll{execute:true,inspect:false,..}));
+        let mut a=base.to_vec();a.push("--inspect");
+        assert!(matches!(Args::try_parse_from(a).unwrap().command,Command::DirectS3CatalogEnroll{execute:false,inspect:true,..}));
+        let mut a=base.to_vec();a.extend(["--execute","--inspect"]);
+        assert!(Args::try_parse_from(a).is_err());
+    }).expect("start Direct S3 enrollment CLI parser fixture").join().expect("Direct S3 enrollment CLI parser fixture panicked");
 }

@@ -191,6 +191,50 @@ impl Workspace {
     pub fn open(root: &Path, state: &Path) -> Result<Self> {
         Self::open_mode(root, state, false)
     }
+    // New explicit processor draft only: share the ordinary Workspace lock
+    // names/order, but do not adopt pre-existing directories or lock files.
+    // On failure retain any created owner markers; no retry or migration.
+    #[cfg(windows)]
+    pub(crate) fn open_fresh_processor_draft(root:&Path,state:&Path)->Result<Self>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL,FILE_SHARE_READ,FILE_SHARE_WRITE};
+        ensure!(root.canonicalize()?==root&&state.canonicalize()?==state&&root!=state
+            &&!root.starts_with(state)&&!state.starts_with(root),"processor draft requires separate canonical paths");
+        let root_lease=ordinary_directory_lease(root)?;
+        let state_lease=ordinary_directory_lease(state)?;
+        crate::managed_local_security::private_dir(state)?;
+        ensure!(fs::read_dir(state)?.next().is_none(),"processor draft state no longer empty");
+        let work=root.join(WORK);
+        fs::create_dir(&work).context("processor draft work directory occupied; retained")?;
+        let work_lease=ordinary_directory_lease(&work)?;
+        let new_lock=|path:&Path|->Result<File>{
+            let f=fs::OpenOptions::new().read(true).write(true).create_new(true)
+                .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(path)?;
+            ensure!(ordinary_handle_identity(&f,false)?==crate::managed_local_security::identity(path,false)?
+                &&f.metadata()?.len()==0,"processor draft lock identity changed");
+            fs2::FileExt::try_lock_exclusive(&f).context("processor draft workspace already in use")?;
+            Ok(f)
+        };
+        let locks=(new_lock(&work.join("instance.lock"))?,new_lock(&state.join("instance.lock"))?);
+        let identity=file_key(root,&ordinary_directory(root)?);
+        let work_identity=file_key(&work,&ordinary_directory(&work)?);
+        ensure!(ordinary_handle_identity(&root_lease,true)?==crate::managed_local_security::identity(root,true)?
+            &&ordinary_handle_identity(&state_lease,true)?==crate::managed_local_security::identity(state,true)?
+            &&ordinary_handle_identity(&work_lease,true)?==crate::managed_local_security::identity(&work,true)?
+            &&!identity.is_empty()&&!work_identity.is_empty(),"processor draft workspace changed");
+        Ok(Self{root:root.to_owned(),state:state.to_owned(),work,identity,work_identity,
+            internal_state_identity:None,_locks:Some(std::sync::Arc::new(locks))})
+    }
+    #[cfg(windows)]
+    pub(crate) fn processor_draft_lock_names(&self)->Result<(File,File)>{
+        self.verify()?;
+        let locks=self._locks.as_ref().context("processor draft exclusive locks absent")?;
+        let a=wps_session_lock_name_lease(&self.work.join("instance.lock"),&locks.0)?;
+        let b=wps_session_lock_name_lease(&self.state.join("instance.lock"),&locks.1)?;
+        ensure!(a.metadata()?.len()==0&&b.metadata()?.len()==0,"processor draft lock extent changed");
+        Ok((a,b))
+    }
     /// Open a second, read-mostly view over a workspace whose exclusive locks
     /// are owned by another process.
     ///

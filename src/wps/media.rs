@@ -147,6 +147,7 @@ pub struct WpsMediaService {
     options: CloudMediaOptions,
     policy: ThumbnailPolicy,
     baseline_db: PathBuf,
+    vendor_thumbnail_workers:Arc<tokio::sync::Semaphore>,
 }
 
 impl WpsMediaService {
@@ -170,7 +171,8 @@ impl WpsMediaService {
         } else {
             policy
         };
-        Ok(Self { client, options, policy, baseline_db: state.join("wps-sync.db") })
+        Ok(Self { client, options, policy, baseline_db: state.join("wps-sync.db"),
+            vendor_thumbnail_workers:Arc::new(tokio::sync::Semaphore::new(media_revision::VENDOR_THUMBNAIL_WORKERS)) })
     }
 
     /// Configured source preference. `local` never calls WPS.
@@ -229,9 +231,9 @@ impl WpsMediaService {
 
     /// Perform a blocking cloud thumbnail fetch. Called inside
     /// `spawn_blocking` by the HTTP handler.
-    fn fetch_thumbnail(&self, file_id: i64, max_edge: u32) -> Result<wps365_sdk::CloudThumbnail> {
+    fn fetch_thumbnail(&self, file_id: i64, max_edge: u32, admit:impl FnMut()->Result<()>) -> Result<wps365_sdk::CloudThumbnail> {
         let media = CloudMedia::with_options(&self.client, self.options.clone())?;
-        media.thumbnail(file_id, max_edge)
+        media.thumbnail_with_request_admission(file_id,max_edge,admit)
     }
 
     fn fetch_properties(&self, group_id: i64, file_id: i64) -> Result<CloudFileProperties> {
@@ -306,13 +308,17 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
         if q.modified!=version.modified||hash!=&before.hash{return stale();}
         let request=crate::desktop_preview::Request{profile:owner.profile().profile,path:version.path.clone(),
           version:crate::desktop_preview::Version{modified:version.modified.clone(),size:version.size,hash:hash.clone()},max_edge};
+        // Busy is unavailable, never a vendor/local fallback for this owner.
+        // Preserve admission through both phases, including any blocking work
+        // that naturally completes after the caller's HTTP future is dropped.
+        let Some(job)=server.try_managed_thumbnail_job() else{return StatusCode::NOT_FOUND.into_response()};
         let reader=owner.clone();let w=server.w.clone();
-        let proof=match tokio::task::spawn_blocking(move||reader.read(&w,&request)).await{
+        let proof=match job.run(move||reader.read(&w,&request)).await{
             Ok(Ok(proof))=>proof,_=>return StatusCode::NOT_FOUND.into_response()
         };
         if !version_is_current(&server,&version,&before).await{return stale();}
         let w=server.w.clone();
-        let preview=match tokio::task::spawn_blocking(move||owner.finish(&w,proof)).await{
+        let preview=match job.run(move||owner.finish(&w,proof)).await{
             Ok(Ok(preview))=>preview,_=>return StatusCode::NOT_FOUND.into_response()
         };
         // Expensive validation and final owner observation were done in finish.
@@ -354,18 +360,31 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
             ThumbnailSource::Cloud => {
                 let (Some(service), Some(mapping)) = (service.as_ref(), mapping.as_ref()) else { continue };
                 if !version_and_identity_are_current(&server,&version,&before).await{return stale();}
+                let Some((wait,job))=media_revision::try_vendor_job(&service.vendor_thumbnail_workers) else{
+                    // No waiting queue and no cloud request on saturation.
+                    continue;
+                };
                 let worker=service.clone();
                 let worker_mapping=(*mapping).clone();
                 let file_id=mapping.file_id;
                 let workspace=server.w.clone();let relative=version.path.clone();let expected_entry=before.clone();
-                let outcome=tokio::task::spawn_blocking(move || -> Result<Option<wps365_sdk::CloudThumbnail>>{
+                let task=tokio::task::spawn_blocking(move || -> Result<Option<wps365_sdk::CloudThumbnail>>{
                     let current=||worker.thumbnail_mapping_is_current(&workspace,&relative,&expected_entry,&worker_mapping);
+                    job.admit()?;
                     if !current(){return Ok(None)}
                     let thumbnail=media_revision::observed_vendor_thumbnail(&worker_mapping,
-                        ||worker.client.metadata(file_id),||worker.fetch_thumbnail(file_id,max_edge));
+                        ||{job.admit()?;worker.client.metadata(file_id)},
+                        ||worker.fetch_thumbnail(file_id,max_edge,||job.admit()));
+                    job.admit()?;
                     if !current(){return Ok(None)}
                     thumbnail
-                }).await;
+                });
+                let outcome=tokio::time::timeout(media_revision::VENDOR_THUMBNAIL_RESPONSE_BUDGET,task).await;
+                // Dropping the wait guard cannot release the worker permit.
+                // A detached running worker observes cancellation at its next
+                // admission boundary and cannot begin another logical step.
+                drop(wait);
+                let Ok(outcome)=outcome else{continue};
                 match outcome {
                     Ok(Ok(None))=>return stale(),
                     Ok(Ok(Some(thumb))) => {

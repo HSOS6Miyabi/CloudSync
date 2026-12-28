@@ -26,6 +26,20 @@ fn ordinary(m:&Metadata,directory:bool)->Result<()> {
     }
     Ok(())
 }
+// This new, explicitly reserved draft naming family is never an ordinary
+// Direct index. A mixed directory (including an existing direct.db) must not
+// be opened or bootstrapped by the legacy route. Do not touch these leaves.
+fn no_processor_draft_state(state:&Path)->Result<()>{
+    for name in ["direct-s3-catalog-enrollment-v1.intent",
+        "direct-s3-catalog-enrollment-v1.sqlite",
+        "direct-s3-catalog-enrollment-v1.sqlite-wal",
+        "direct-s3-catalog-enrollment-v1.sqlite-shm",
+        "direct-s3-catalog-enrollment-v1.sqlite-journal"]{
+        ensure!(metadata_if_present(&state.join(name))?.is_none(),
+            "Direct S3 processor draft state is not an ordinary Direct index; all retained");
+    }
+    Ok(())
+}
 fn sidecars(state:&Path)->Result<Vec<&'static str>> {
     let mut found=Vec::new();
     for name in SIDECARS {
@@ -274,6 +288,7 @@ impl DirectIndexPreflight {
             ordinary(&m,true)?;let canonical=state.canonicalize()?;let id=model::file_key(&canonical,&m);
             ensure!(!id.is_empty(),"cannot determine Direct state identity");Some((canonical,id))
         }else{None};
+        no_processor_draft_state(&state)?;
         let path=state.join(DB);
         let mut files=Vec::new();let mut fresh_neighbors=None;
         let seen=match metadata_if_present(&path)? {
@@ -315,8 +330,8 @@ impl DirectIndexPreflight {
     // ordinary Direct mode through this gate and never initialize a database
     // merely to inspect it. After a positive fresh observation the future
     // caller must still qualify workspace/remote owner and lock/recheck.
-    #[cfg(all(test,windows))]
-    fn inspect_processor_fresh(root:&Path,state:&Path,explicit_opt_in:bool)->Result<Self>{
+    #[cfg(windows)]
+    pub(crate) fn inspect_processor_fresh(root:&Path,state:&Path,explicit_opt_in:bool)->Result<Self>{
         ensure!(explicit_opt_in,"explicit Direct S3 processor enrollment required");
         let mut checked=Self::inspect(root,state,true,false)?;
         if checked.is_fresh(){
@@ -349,14 +364,22 @@ impl DirectIndexPreflight {
         anyhow::bail!("Direct S3 processor enrollment existing ordinary index not eligible; original retained")
     }
     pub fn is_fresh(&self)->bool{self.files.is_empty()}
+    #[cfg(windows)]
+    pub(crate) fn verify_processor_fresh_locked(self,w:&Workspace)->Result<()>{
+        ensure!(self.is_fresh()&&self.fresh_neighbors.as_ref().is_some_and(|n|n.is_empty()),
+            "processor draft preflight was not dedicated fresh state");
+        self.verify_locked(w)
+    }
     pub(super) fn verify_locked(mut self,w:&Workspace)->Result<()> {
         w.verify()?;
         ensure!(w.root==self.root&&root_identity(&w.root)?==self.root_id,"workspace root identity changed during preflight");
         ensure!(self.state.canonicalize()?==w.state,"Direct index location changed during preflight");
         if let Some((path,id))=&self.state_before{let m=fs::symlink_metadata(&w.state)?;ordinary(&m,true)?;ensure!(path==&w.state&&model::file_key(&w.state,&m)==*id,"Direct index directory identity changed during preflight");}
+        no_processor_draft_state(&w.state)?;
         ensure!(sidecars(&w.state)?==self.sidecars,"Direct recovery files changed during preflight");
         if self.files.is_empty(){ensure!(metadata_if_present(&w.state.join(DB))?.is_none(),"Direct index appeared during preflight; retry or preserve");let actual=crate::model::verify_direct_fresh_state(&w.root,&w.state,false,true)?;ensure!(self.fresh_neighbors.as_ref()==Some(&actual),"Direct external neighbors changed during preflight; original retained");}
         else {for f in &mut self.files{f.verify(&w.state)?;}}
+        no_processor_draft_state(&w.state)?;
         ensure!(sidecars(&w.state)?==self.sidecars,"Direct recovery files changed during preflight");Ok(())
     }
 }

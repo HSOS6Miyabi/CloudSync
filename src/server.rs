@@ -37,6 +37,69 @@ fn copy_restore_stage_file(w:&Workspace,target:&Path,source:&mut impl std::io::R
     copy_restore_stage(source,&mut file,e)?;file.sync_all()?;Ok(())
 }
 
+// Managed owners already serialize authenticated read/finish work. One admitted
+// HTTP request per attachment avoids a queue of detached blocking jobs.
+pub(crate) struct ManagedThumbnailJob{
+    permit:Arc<tokio::sync::OwnedSemaphorePermit>,
+}
+impl ManagedThumbnailJob{
+    fn try_new(pool:&Arc<tokio::sync::Semaphore>)->Option<Self>{
+        Some(Self{permit:Arc::new(pool.clone().try_acquire_owned().ok()?)})
+    }
+    pub(crate) async fn run<T:Send+'static>(&self,work:impl FnOnce()->T+Send+'static)->Result<T,tokio::task::JoinError>{
+        let permit=self.permit.clone();
+        tokio::task::spawn_blocking(move||{let _permit=permit;work()}).await
+    }
+}
+#[cfg(test)]
+#[tokio::test]
+async fn managed_thumbnail_admission_holds_cancelled_read_and_finish_until_natural_end()->Result<()>{
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    let pool=Arc::new(tokio::sync::Semaphore::new(1));
+    let job=ManagedThumbnailJob::try_new(&pool).context("first managed admission")?;
+    let finishes=Arc::new(AtomicUsize::new(0));
+    let calls=finishes.clone();
+    let (started_tx,started)=tokio::sync::oneshot::channel();
+    let (release_tx,release)=std::sync::mpsc::channel();
+    let task=tokio::spawn(async move{
+        job.run(move||{
+            started_tx.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }).await.unwrap();
+        job.run(move||calls.fetch_add(1,Ordering::SeqCst)).await.unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(5),started).await??;
+    assert!(ManagedThumbnailJob::try_new(&pool).is_none());
+    task.abort();assert!(task.await.unwrap_err().is_cancelled());
+    assert!(ManagedThumbnailJob::try_new(&pool).is_none());
+    assert_eq!(finishes.load(Ordering::SeqCst),0);
+    release_tx.send(())?;
+    let permit=tokio::time::timeout(Duration::from_secs(5),pool.clone().acquire_owned()).await??;
+    drop(permit);
+    let recovered=ManagedThumbnailJob::try_new(&pool).context("natural completion freed admission")?;
+    let (entered_tx,entered)=tokio::sync::oneshot::channel();
+    let (finish_tx,finish)=std::sync::mpsc::channel();
+    let task=tokio::spawn(async move{
+        assert_eq!(recovered.run(||17).await.unwrap(),17);
+        recovered.run(move||{
+            entered_tx.send(()).unwrap();
+            finish.recv_timeout(Duration::from_secs(5)).unwrap();
+        }).await.unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(5),entered).await??;
+    assert!(ManagedThumbnailJob::try_new(&pool).is_none());
+    task.abort();assert!(task.await.unwrap_err().is_cancelled());
+    assert!(ManagedThumbnailJob::try_new(&pool).is_none());
+    finish_tx.send(())?;
+    let permit=tokio::time::timeout(Duration::from_secs(5),pool.clone().acquire_owned()).await??;
+    drop(permit);
+    let normal=ManagedThumbnailJob::try_new(&pool).context("natural finish freed admission")?;
+    assert_eq!(normal.run(||23).await?,23);
+    drop(normal);assert_eq!(pool.available_permits(),1);
+    assert_eq!(finishes.load(Ordering::SeqCst),0);
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Server{
     pub w:Workspace,
@@ -50,6 +113,7 @@ pub struct Server{
     // Explicit already-authorized Managed owner only; never inferred from a
     // request path or installed worker. Legacy construction remains None.
     managed_preview:Option<Arc<dyn crate::local_managed_repository::ManagedThumbnailHttpSource>>,
+    managed_thumbnail_budget:Option<Arc<tokio::sync::Semaphore>>,
     pub db:Arc<Mutex<Index>>,
     token:Arc<String>,
     pub notice:watch::Sender<u64>,
@@ -495,7 +559,7 @@ impl Server{
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,shared_workspace,document_indexer:None,wps_media:None,managed_preview:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),history_list_plan,staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
+        Ok(Self{w,shared_workspace,document_indexer:None,wps_media:None,managed_preview:None,managed_thumbnail_budget:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),history_list_plan,staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
     pub fn refresh_paths(&self,paths:std::collections::BTreeMap<String,bool>)->Result<()>{
@@ -532,7 +596,11 @@ impl Server{
         ensure!(!self.shared_workspace,"Managed preview owner unavailable");
         check_thumbnail_source_attachment(self.managed_preview.is_some(),self.wps_media.is_some(),true)?;
         owner.check_workspace(&self.w)?;
-        self.managed_preview=Some(owner);Ok(self)
+        self.managed_preview=Some(owner);
+        self.managed_thumbnail_budget=Some(Arc::new(tokio::sync::Semaphore::new(1)));Ok(self)
+    }
+    pub(crate) fn try_managed_thumbnail_job(&self)->Option<ManagedThumbnailJob>{
+        ManagedThumbnailJob::try_new(self.managed_thumbnail_budget.as_ref()?)
     }
     pub(crate) fn managed_preview_source(&self)->Option<Arc<dyn crate::local_managed_repository::ManagedThumbnailHttpSource>>{
         self.managed_preview.clone()

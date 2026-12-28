@@ -416,6 +416,24 @@
   }
   // Exact private Direct preflight snapshot children, never an original DB.
   // Preserve the old exclusive read/write/DELETE no-follow CREATE_NEW rights.
+  // This one dedicated local enrollment DB is CREATE_NEW only. Keep a
+  // no-delete handle while SQLite opens the same private ordinary leaf.
+  // Durable reserved intent blocks ordinary Direct even when DB creation or
+  // settlement is interrupted. Never adopt or replace an existing marker.
+  pub(crate) fn create_direct_s3_enrollment_intent(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_WRITE_THROUGH};
+   if p.file_name().and_then(|s|s.to_str())!=Some("direct-s3-catalog-enrollment-v1.intent"){
+    return Err(std::io::Error::other("Direct S3 enrollment intent refused"));
+   }
+   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
+  }
+  pub(crate) fn create_direct_s3_enrollment_child(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_SHARE_WRITE};
+   if p.file_name().and_then(|s|s.to_str())!=Some("direct-s3-catalog-enrollment-v1.sqlite"){
+    return Err(std::io::Error::other("Direct S3 enrollment leaf refused"));
+   }
+   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT)
+  }
   pub(crate) fn create_direct_index_snapshot_child(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE};
    let invalid=||std::io::Error::other("Direct snapshot child qualification failed");

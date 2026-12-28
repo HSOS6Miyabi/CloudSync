@@ -44,6 +44,34 @@ pub(super) fn observed_vendor_thumbnail<T>(
     Ok(Some(image))
 }
 
+use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+use tokio::sync::{Semaphore,OwnedSemaphorePermit};
+/// Keep the same small concurrency ceiling as the ordinary local preview
+/// worker budget; this is an admission bound, not a measured throughput optimum.
+pub(super) const VENDOR_THUMBNAIL_WORKERS:usize=2;
+/// The native thumbnail caller has a 4s receive timeout. Stop awaiting the
+/// vendor branch before that boundary; the prior local fallback remains available.
+pub(super) const VENDOR_THUMBNAIL_RESPONSE_BUDGET:std::time::Duration=std::time::Duration::from_secs(3);
+pub(super) struct VendorWait{cancelled:Arc<AtomicBool>}
+impl Drop for VendorWait{
+    fn drop(&mut self){self.cancelled.store(true,Ordering::Release);}
+}
+pub(super) struct VendorJob{
+    _permit:OwnedSemaphorePermit,cancelled:Arc<AtomicBool>,
+}
+impl VendorJob{
+    // Admission of one step, immediately before starting it. A step admitted
+    // just before cancellation may still complete; no later step is admitted.
+    pub(super) fn admit(&self)->anyhow::Result<()>{
+        anyhow::ensure!(!self.cancelled.load(Ordering::Acquire),"vendor thumbnail request cancelled");Ok(())
+    }
+}
+pub(super) fn try_vendor_job(pool:&Arc<Semaphore>)->Option<(VendorWait,VendorJob)>{
+    let permit=pool.clone().try_acquire_owned().ok()?;
+    let cancelled=Arc::new(AtomicBool::new(false));
+    Some((VendorWait{cancelled:cancelled.clone()},VendorJob{_permit:permit,cancelled}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +147,32 @@ mod tests {
         },||{calls.borrow_mut().push("thumbnail");Ok(123)});
         assert!(outcome.is_err());
         assert_eq!(calls.into_inner(),vec!["metadata","thumbnail","metadata"]);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn vendor_thumbnail_budget_cancellation_retains_permit_and_denies_next_step()->anyhow::Result<()>{
+        use anyhow::Context;
+        let pool=Arc::new(Semaphore::new(VENDOR_THUMBNAIL_WORKERS));
+        let (wait,job)=try_vendor_job(&pool).context("first admission")?;
+        let (_wait2,job2)=try_vendor_job(&pool).context("second admission")?;
+        assert!(try_vendor_job(&pool).is_none());
+        let (started_tx,started)=tokio::sync::oneshot::channel();
+        let (release_tx,release)=std::sync::mpsc::channel();
+        let worker=tokio::task::spawn_blocking(move||->anyhow::Result<()>{
+            job.admit()?;started_tx.send(()).map_err(|_|anyhow::anyhow!("test receiver gone"))?;
+            release.recv_timeout(std::time::Duration::from_secs(5))?;
+            assert!(job.admit().is_err(),"cancelled request admitted a later step");
+            Ok(())
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5),started).await??;
+        drop(wait); // same Drop path for HTTP cancellation and response timeout
+        assert!(try_vendor_job(&pool).is_none(),"running cancelled worker released its permit");
+        release_tx.send(())?;
+        tokio::time::timeout(std::time::Duration::from_secs(5),worker).await???;
+        let (_wait3,job3)=try_vendor_job(&pool).context("natural completion did not release permit")?;
+        job3.admit()?;assert!(try_vendor_job(&pool).is_none());
+        drop(job2);drop(job3);
+        assert_eq!(pool.available_permits(),VENDOR_THUMBNAIL_WORKERS);
         Ok(())
     }
 }

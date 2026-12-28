@@ -438,9 +438,21 @@ impl<'a> CloudMedia<'a> {
     /// No file content endpoint is called: only the v5 thumbnail metadata RPC
     /// and the signed thumbnail image URL are requested.
     pub fn thumbnail(&self, file_id: i64, max_edge: u32) -> Result<CloudThumbnail> {
+        self.thumbnail_with_request_admission(file_id,max_edge,||Ok(()))
+    }
+
+    /// Explicit per-step admission for a caller that owns a cancellation
+    /// boundary. Legacy thumbnail callers and default timeouts are unchanged.
+    /// Admission is checked before the URL RPC and before the signed-image GET;
+    /// it does not interrupt a previously admitted SDK operation/session refresh.
+    pub fn thumbnail_with_request_admission(
+        &self,file_id:i64,max_edge:u32,mut admit:impl FnMut()->Result<()>,
+    )->Result<CloudThumbnail> {
         validate_max_edge(max_edge)?;
+        admit()?;
         let raw_url = self.thumbnail_url(file_id, max_edge)?;
         let url = reqwest::Url::parse(&raw_url).context("parse WPS signed thumbnail URL")?;
+        admit()?;
         let response = self
             .http
             .get(url)
