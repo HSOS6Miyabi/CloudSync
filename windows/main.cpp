@@ -188,7 +188,7 @@ std::wstring baseSettings=L"Software\\CloudSync\\Desktop";
 std::wstring startupKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 fs::path smokeDirectory;
 std::wstring smokeRetiredName;
-bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeAccountFieldsOnly=false;
+bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeWpsAttentionOnly=false,smokeAccountFieldsOnly=false;
 std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
@@ -9051,27 +9051,125 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         using namespace Microsoft::UI::Xaml::Automation;
         auto lifetime=get_strong();winrt::apartment_context ui;
         bool passed=false;
+        // Test-only fixed diagnostics: no provider detail, exception text, path,
+        // credential, or user data leaves this isolated fixture.
+        std::string_view failureCase="setup",failurePhase="setup",failureCheck="admission";
+        unsigned attentionCase=0;
+        // Diagnostic-only synthetic fixture observation. No pointer values,
+        // displayed text, paths or user data. Control bits: present=1, loaded=2,
+        // visible=4, finite sizes=8, positive width=16, positive height=32,
+        // diagnostic getter failure=64. Dimensions are capped integer DIPs.
+        struct ReadinessObservation{
+            std::string_view obsCase="setup",obsPhase="setup";
+            bool recorded=false,waitSignaled=false,waitFailed=false,transformsFinite=false,usedLiveTreeAlternate=false;
+            unsigned scheduleCalls=0,queued=0,executed=0,layoutEvents=0,loadedEvents=0;
+            unsigned samples=0,validSamples=0,drifts=0,signalAttempts=0,signalSuccess=0;
+            unsigned elapsedMs=0,identityMask=0,hostBits=0;
+            std::array<unsigned,4> controlBits{},terminalControlBits{},liveTreeBits{},visualDepth{};
+            std::array<int,8> dimensions{-1,-1,-1,-1,-1,-1,-1,-1},terminalDimensions{-1,-1,-1,-1,-1,-1,-1,-1};
+        } readinessObservation;
+        std::vector<ReadinessObservation> passedObservations;
+        bool ownedWindowCaptured=false;
+        int capturedWindowWidth=0,capturedWindowHeight=0;
+        unsigned capturedDistinctColors=0;
+        auto appendObservationJson=[](std::string& out,ReadinessObservation const& q,bool includeStage){
+            out+='{';
+            if(includeStage){
+                out+="\"case\":\"";out+=q.obsCase;out+="\",\"phase\":\"";out+=q.obsPhase;out+="\",";
+            }
+            auto add=[&](char const* name,unsigned value){out+='\"';out+=name;out+="\":";out+=std::to_string(value);out+=',';};
+            add("schedule_calls",q.scheduleCalls);add("queued",q.queued);add("executed",q.executed);
+            add("layout_events",q.layoutEvents);add("loaded_events",q.loadedEvents);
+            add("samples",q.samples);add("valid_samples",q.validSamples);add("drifts",q.drifts);
+            add("signal_attempts",q.signalAttempts);add("signal_success",q.signalSuccess);
+            add("wait_signaled",q.waitSignaled);add("wait_failed",q.waitFailed);add("elapsed_ms",q.elapsedMs);
+            add("identity_mask",q.identityMask);add("transforms_finite",q.transformsFinite);
+            add("used_live_tree_alternate",q.usedLiveTreeAlternate);add("host_bits",q.hostBits);
+            out+="\"control_bits\":[";
+            for(unsigned i=0;i<q.controlBits.size();++i){if(i)out+=',';out+=std::to_string(q.controlBits[i]);}
+            out+="],\"dimensions\":[";
+            for(unsigned i=0;i<q.dimensions.size();++i){if(i)out+=',';out+=std::to_string(q.dimensions[i]);}
+            out+="],\"terminal_control_bits\":[";
+            for(unsigned i=0;i<q.terminalControlBits.size();++i){if(i)out+=',';out+=std::to_string(q.terminalControlBits[i]);}
+            out+="],\"terminal_dimensions\":[";
+            for(unsigned i=0;i<q.terminalDimensions.size();++i){if(i)out+=',';out+=std::to_string(q.terminalDimensions[i]);}
+            out+="],\"live_tree_bits\":[";
+            for(unsigned i=0;i<q.liveTreeBits.size();++i){if(i)out+=',';out+=std::to_string(q.liveTreeBits[i]);}
+            out+="],\"visual_depth\":[";
+            for(unsigned i=0;i<q.visualDepth.size();++i){if(i)out+=',';out+=std::to_string(q.visualDepth[i]);}
+            out+="]}";
+        };
+        auto captureOwnedAttentionBmp=[&](const wchar_t* filename){
+            HWND h=hwnd(settings);
+            if(!is_our_window(h)||!IsWindowVisible(h)||IsIconic(h))
+                throw std::runtime_error("attention fixture window unavailable");
+            SetWindowPos(h,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
+            BringWindowToTop(h);SetForegroundWindow(h);DwmFlush();
+            RECT bounds{};
+            if(!is_our_window(h)||!IsWindowVisible(h)||IsIconic(h)||!GetWindowRect(h,&bounds))
+                throw std::runtime_error("attention fixture bounds unavailable");
+            int width=bounds.right-bounds.left,height=bounds.bottom-bounds.top;
+            if(width<200||height<150||width>8192||height>8192)
+                throw std::runtime_error("invalid attention fixture window size");
+            BITMAPINFO info{};
+            auto& format=info.bmiHeader;
+            format.biSize=sizeof(format);format.biWidth=width;format.biHeight=-height;
+            format.biPlanes=1;format.biBitCount=32;format.biCompression=BI_RGB;
+            format.biSizeImage=static_cast<DWORD>(width*height*4);
+            std::vector<uint8_t> pixels(format.biSizeImage);
+            void* data=nullptr;
+            HDC dc=CreateCompatibleDC(nullptr);
+            HBITMAP bitmap=dc?CreateDIBSection(dc,&info,DIB_RGB_COLORS,&data,nullptr,0):nullptr;
+            HGDIOBJ previous=bitmap?SelectObject(dc,bitmap):nullptr;
+            bool selected=previous&&previous!=HGDI_ERROR;
+            bool ok=selected&&data&&PrintWindow(h,dc,PW_RENDERFULLCONTENT)&&GdiFlush();
+            if(ok)CopyMemory(pixels.data(),data,pixels.size());
+            if(selected)SelectObject(dc,previous);
+            if(bitmap)DeleteObject(bitmap);
+            if(dc)DeleteDC(dc);
+            if(!ok)throw std::runtime_error("attention fixture capture failed");
+            std::set<uint32_t> colors;
+            for(size_t i=0;i<pixels.size()&&colors.size()<64;i+=4*13)
+                colors.insert((uint32_t(pixels[i])<<16)|(uint32_t(pixels[i+1])<<8)|pixels[i+2]);
+            if(colors.size()<16)throw std::runtime_error("blank attention fixture window");
+            BITMAPFILEHEADER header{};header.bfType=0x4d42;
+            header.bfOffBits=sizeof(header)+sizeof(format);header.bfSize=header.bfOffBits+format.biSizeImage;
+            std::ofstream out(smokeDirectory/filename,std::ios::binary);
+            out.write(reinterpret_cast<char const*>(&header),sizeof(header));
+            out.write(reinterpret_cast<char const*>(&format),sizeof(format));
+            out.write(reinterpret_cast<char const*>(pixels.data()),format.biSizeImage);
+            out.close();
+            if(!out)throw std::runtime_error("cannot save attention fixture bitmap");
+            ownedWindowCaptured=true;
+            capturedWindowWidth=width;capturedWindowHeight=height;
+            capturedDistinctColors=static_cast<unsigned>(colors.size());
+        };
         try{
-            if(!smoke||!smokeRetryNoticeOnly||smokeDirectory.empty()||!profileId.starts_with(L"smoke-")||
+            if(!smoke||(!smokeRetryNoticeOnly&&!smokeWpsAttentionOnly)||smokeDirectory.empty()||!profileId.starts_with(L"smoke-")||
                !smokeRetiredName.empty()||smokeCleanup||child||
                !load_setting(L"Root").empty()||!load_setting(L"State").empty()||
                !load_setting(L"SetupWizardCompleted").empty())
                 throw std::runtime_error("retry notice smoke isolation missing");
+            failureCheck="create-fixture-directories";
             smokeRetainDirectory=true;
-            auto rootPath=smokeDirectory/L"retry-notice-root",statePath=smokeDirectory/L"retry-notice-index";
+            auto rootPath=smokeDirectory/(smokeWpsAttentionOnly?L"wps-attention-root":L"retry-notice-root"),statePath=smokeDirectory/(smokeWpsAttentionOnly?L"wps-attention-index":L"retry-notice-index");
             if(!fs::create_directory(rootPath)||!fs::create_directory(statePath))
                 throw std::runtime_error("retry notice fixture directories occupied");
+            failureCheck="create-owned-grid";
             auto owner=settings.Content().as<Grid>();auto fixture=Grid();
             fixture.Width(420);fixture.MaxWidth(420);fixture.MaxHeight(540);
             owner.Children().Append(fixture);
             struct RemoveFixture{Grid owner,fixture;~RemoveFixture(){uint32_t i{};if(owner.Children().IndexOf(fixture,i))owner.Children().RemoveAt(i);}} removeFixture{owner,fixture};
+            failureCheck="build-wizard";
             setup_ui::Host localHost;localHost.theme=[&]{return owner.ActualTheme();};
             localHost.connect=[](setup_ui::Final const&,std::wstring&){return setup_ui::ConnectResult::Starting;};
             localHost.stop_connecting=[]{};
             auto wizard=std::make_shared<setup_ui::WizardUi>(std::move(localHost));wizard->build(fixture);
             setup_ui::Initial initial;initial.configured=true;initial.server_url=L"http://127.0.0.1:1";
             initial.token=L"0123456789abcdef";initial.root=rootPath.wstring();initial.state=statePath.wstring(); // fixed synthetic value, never sent
+            failureCheck="open-and-advance-wizard";
             wizard->open(initial);for(int i=0;i<5;++i)wizard->next();
+            failureCheck="connecting-review-admission";
             if(!wizard->waiting_for_reconnect()||wizard->step()!=setup_ui::Step::Review||child)
                 throw std::runtime_error("retry notice fixture did not reach isolated connecting Review");
             auto countId=[](auto&& self,DependencyObject const& node,std::wstring_view id)->int{
@@ -9086,21 +9184,307 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 for(int i=0;i<VisualTreeHelper::GetChildrenCount(node);++i)if(auto found=self(self,VisualTreeHelper::GetChild(node,i),id))return found;
                 return nullptr;
             };
+            auto requireNotice=[](bool ok){
+                if(!ok)throw std::runtime_error("retry notice fixed predicate failed");
+            };
             auto verifyNotice=[&]{
+                failureCheck="notice-layout-update";
                 fixture.UpdateLayout();auto error=wizard->error_block();auto cancel=wizard->cancel_button();
+                failureCheck="body-scroll-present";
                 auto body=findId(findId,fixture,L"WizardBodyScroll").try_as<ScrollViewer>();
-                if(!body||!error||!cancel||countId(countId,fixture,L"WizardError")!=1||
-                   error.Visibility()!=Visibility::Visible||error.Text().empty()||!cancel.IsEnabled()||
-                   !Peers::FrameworkElementAutomationPeer::CreatePeerForElement(error))
-                    throw std::runtime_error("retry notice or Cancel peer unavailable");
+                requireNotice(static_cast<bool>(body));
+                failureCheck="error-block-present";requireNotice(static_cast<bool>(error));
+                failureCheck="cancel-button-present";requireNotice(static_cast<bool>(cancel));
+                failureCheck="unique-error-block";requireNotice(countId(countId,fixture,L"WizardError")==1);
+                failureCheck="error-visible";requireNotice(error.Visibility()==Visibility::Visible);
+                failureCheck="error-nonempty";requireNotice(!error.Text().empty());
+                failureCheck="cancel-enabled";requireNotice(cancel.IsEnabled());
+                failureCheck="error-accessible-peer";requireNotice(static_cast<bool>(Peers::FrameworkElementAutomationPeer::CreatePeerForElement(error)));
+                failureCheck="cancel-accessible-peer";requireNotice(static_cast<bool>(Peers::FrameworkElementAutomationPeer::CreatePeerForElement(cancel)));
+                failureCheck="body-accessible-peer";requireNotice(static_cast<bool>(Peers::FrameworkElementAutomationPeer::CreatePeerForElement(body)));
+                failureCheck="notice-position-transform";
                 auto ep=error.TransformToVisual(fixture).TransformPoint({0,0});
                 auto bp=body.TransformToVisual(fixture).TransformPoint({0,0});
                 auto cp=cancel.TransformToVisual(fixture).TransformPoint({0,0});
-                if(error.ActualHeight()<=0||cancel.ActualHeight()<=0||ep.Y+1<bp.Y+body.ActualHeight()||
-                   ep.Y>=cp.Y||cp.Y+cancel.ActualHeight()>fixture.ActualHeight()+1)
-                    throw std::runtime_error("retry notice geometry or Cancel unavailable");
+                failureCheck="error-positive-height";requireNotice(!(error.ActualHeight()<=0));
+                failureCheck="cancel-positive-height";requireNotice(!(cancel.ActualHeight()<=0));
+                failureCheck="notice-below-body";requireNotice(!(ep.Y+1<bp.Y+body.ActualHeight()));
+                failureCheck="notice-above-cancel";requireNotice(!(ep.Y>=cp.Y));
+                failureCheck="cancel-inside-fixture";requireNotice(!(cp.Y+cancel.ActualHeight()>fixture.ActualHeight()+1));
             };
-            co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
+            // Only the attention fixture waits for actual newly rendered
+            // controls to load/measure. No product operation is retried.
+            auto awaitOwnedAttentionLayout=[&](bool noticeExpected,bool identicalRepeat=false)->Windows::Foundation::IAsyncAction{
+                readinessObservation={};readinessObservation.obsCase=failureCase;readinessObservation.obsPhase=failurePhase;
+                failureCheck="readiness-bind-controls";
+                auto body=findId(findId,fixture,L"WizardBodyScroll").try_as<ScrollViewer>();
+                auto error=wizard->error_block();auto cancel=wizard->cancel_button();
+                requireNotice(body&&cancel&&(!noticeExpected||error));
+                using Metrics=std::array<double,14>;
+                auto snapshotControls=[fixture,body,error,cancel](std::array<unsigned,4>& controlBits,std::array<int,8>& dimensions) noexcept{
+                    auto observe=[&](auto const& control,unsigned i) noexcept{
+                        unsigned bits=0;int width=-1,height=-1;
+                        try{
+                            if(control){
+                                bits|=1;if(control.IsLoaded())bits|=2;
+                                if(control.Visibility()==Visibility::Visible)bits|=4;
+                                const double w=control.ActualWidth(),h=control.ActualHeight();
+                                if(std::isfinite(w)&&std::isfinite(h))bits|=8;
+                                if(std::isfinite(w)&&w>0)bits|=16;
+                                if(std::isfinite(h)&&h>0)bits|=32;
+                                if(std::isfinite(w)&&w>=0&&w<=100000)width=static_cast<int>(w);
+                                if(std::isfinite(h)&&h>=0&&h<=100000)height=static_cast<int>(h);
+                            }
+                        }catch(...){bits|=64;}
+                        controlBits[i]=bits;dimensions[i*2]=width;dimensions[i*2+1]=height;
+                    };
+                    observe(fixture,0);observe(body,1);observe(cancel,2);observe(error,3);
+                };
+                // The independent topology run observed current live, visible
+                // tree membership even when IsLoaded was false on fixture/error.
+                // Only identical-note observations can use this exact alternate
+                // live-tree proof; initial and changed-note samples remain strict.
+                auto expectedWizardRoot=wizard->root();
+                auto snapshotTopology=[this,owner,fixture,body,cancel,error,wizard,expectedWizardRoot,ownedWindow=settings](ReadinessObservation& q) noexcept{
+                try{
+                    q.hostBits=0;q.liveTreeBits.fill(0);q.visualDepth.fill(0);
+                    auto hostRoot=owner.XamlRoot();auto wizardRoot=wizard->root();uint32_t index{};if(settings!=ownedWindow||wizardRoot!=expectedWizardRoot){q.hostBits|=256;return;}
+                    if(settings.Content().try_as<Grid>()==owner)q.hostBits|=1;
+                    if(hostRoot){q.hostBits|=2;if(hostRoot.Content().try_as<Grid>()==owner)q.hostBits|=4;if(hostRoot.IsHostVisible())q.hostBits|=8;}
+                    if(owner.Children().IndexOf(fixture,index))q.hostBits|=16;
+                    if(wizardRoot&&fixture.Children().IndexOf(wizardRoot,index))q.hostBits|=32;
+                    if(VisualTreeHelper::GetParent(fixture)==owner)q.hostBits|=64;
+                    if(fixture.Parent()==owner)q.hostBits|=128;
+                    // Per-element bits: present, visual parent, logical parent,
+                    // reaches fixture/owner/wizard via bounded visual chain,
+                    // XamlRoot nonnull/same host, host visible, finite transform
+                    // to owner, diagnostic exception. No raw identities.
+                    auto inspect=[&](FrameworkElement const& element,unsigned i) noexcept{
+                        unsigned bits=0,depth=0;
+                        try{
+                            if(element){
+                                bits|=1;
+                                if(VisualTreeHelper::GetParent(element))bits|=2;
+                                if(element.Parent())bits|=4;
+                                DependencyObject node=element;
+                                for(unsigned n=0;node&&n<64;++n){
+                                    if(node==fixture)bits|=8;
+                                    if(node==owner)bits|=16;
+                                    if(wizardRoot&&node==wizardRoot)bits|=32;
+                                    ++depth;node=VisualTreeHelper::GetParent(node);
+                                }
+                                auto r=element.XamlRoot();if(r){bits|=64;if(hostRoot&&r==hostRoot)bits|=128;if(r.IsHostVisible())bits|=256;}
+                                auto point=element.TransformToVisual(owner).TransformPoint({0,0});
+                                if(std::isfinite(point.X)&&std::isfinite(point.Y))bits|=512;
+                            }
+                        }catch(...){bits|=1024;}
+                        q.liveTreeBits[i]=bits;q.visualDepth[i]=depth;
+                    };
+                    inspect(fixture,0);inspect(body,1);inspect(cancel,2);inspect(error,3);
+                }catch(...){q.hostBits|=256;}
+                };
+                constexpr auto hasExactLiveOwnedTree=[](unsigned host,std::array<unsigned,4> const& bits,std::array<unsigned,4> const& depth,std::array<unsigned,4> const& controls) constexpr{
+                    if(host!=255||bits[0]!=991||bits[1]!=1023||bits[2]!=1023||bits[3]!=1023)return false;
+                    // All four current elements must be individually visible,
+                    // finite and positive-sized without getter failures. Only
+                    // the fixture/error IsLoaded bit may be absent (61 vs 63).
+                    if((controls[0]!=61&&controls[0]!=63)||controls[1]!=63||controls[2]!=63||
+                       (controls[3]!=61&&controls[3]!=63))return false;
+                    for(unsigned n:depth)if(n==0||n>=64)return false;
+                    return true;
+                };
+                static_assert(hasExactLiveOwnedTree(255,{991,1023,1023,1023},{7,11,15,18},{61,63,63,61}));
+                static_assert(!hasExactLiveOwnedTree(247,{991,1023,1023,1023},{7,11,15,18},{61,63,63,61})); // hidden host
+                static_assert(!hasExactLiveOwnedTree(255,{991,1023,1023,895},{7,11,15,18},{61,63,63,61})); // wrong XamlRoot
+                static_assert(!hasExactLiveOwnedTree(255,{991,1023,1023,1015},{7,11,15,18},{61,63,63,61})); // not in fixture
+                static_assert(!hasExactLiveOwnedTree(255,{991,1023,1023,511},{7,11,15,18},{61,63,63,61}));  // no finite transform
+                static_assert(!hasExactLiveOwnedTree(255,{991,1023,1023,1023},{7,11,15,64},{61,63,63,61})); // unbounded chain
+                static_assert(!hasExactLiveOwnedTree(255,{991,1023,1023,1023},{7,11,15,18},{61,59,63,61})); // collapsed body
+                static_assert(!hasExactLiveOwnedTree(255,{991,1023,1023,1023},{7,11,15,18},{57,63,63,61})); // collapsed fixture
+                static_assert(!hasExactLiveOwnedTree(255,{991,1023,1023,1023},{7,11,15,18},{61,63,63,57})); // collapsed error
+                static_assert(!hasExactLiveOwnedTree(255,{991,1023,1023,1023},{7,11,15,18},{61,61,63,61})); // body IsLoaded=false rejected
+                static_assert(!hasExactLiveOwnedTree(255,{991,1023,1023,1023},{7,11,15,18},{61,63,61,61})); // cancel IsLoaded=false rejected
+                auto sample=[fixture,body,error,cancel,noticeExpected,identicalRepeat,snapshotControls,snapshotTopology,hasExactLiveOwnedTree,findId,wizard](ReadinessObservation& observation)->std::optional<Metrics>{
+                    ++observation.samples;observation.transformsFinite=false;
+                    snapshotControls(observation.controlBits,observation.dimensions);
+                    if(!body.IsLoaded()||!cancel.IsLoaded())return std::nullopt;
+                    if(!fixture.IsLoaded()||(noticeExpected&&!error.IsLoaded())){
+                        if(!identicalRepeat||!noticeExpected)return std::nullopt;
+                        if(body!=findId(findId,fixture,L"WizardBodyScroll").try_as<ScrollViewer>()||
+                           cancel!=wizard->cancel_button()||error!=wizard->error_block())return std::nullopt;
+                        snapshotTopology(observation);
+                        if(!hasExactLiveOwnedTree(observation.hostBits,observation.liveTreeBits,observation.visualDepth,observation.controlBits))return std::nullopt;
+                        observation.usedLiveTreeAlternate=true;
+                    }
+                    auto bp=body.TransformToVisual(fixture).TransformPoint({0,0});
+                    auto cp=cancel.TransformToVisual(fixture).TransformPoint({0,0});
+                    Metrics m{fixture.ActualWidth(),fixture.ActualHeight(),
+                              bp.X,bp.Y,body.ActualWidth(),body.ActualHeight(),
+                              cp.X,cp.Y,cancel.ActualWidth(),cancel.ActualHeight(),0,0,0,0};
+                    if(noticeExpected){
+                        auto ep=error.TransformToVisual(fixture).TransformPoint({0,0});
+                        m[10]=ep.X;m[11]=ep.Y;m[12]=error.ActualWidth();m[13]=error.ActualHeight();
+                    }
+                    for(double n:m)if(!std::isfinite(n))return std::nullopt;observation.transformsFinite=true;
+                    if(m[0]<=0||m[1]<=0||m[4]<=0||m[5]<=0||m[8]<=0||m[9]<=0||
+                       (noticeExpected&&(m[12]<=0||m[13]<=0)))return std::nullopt;
+                    ++observation.validSamples;return m;
+                };
+                struct Readiness{
+                    winrt::handle signal{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+                    bool queued=false,done=false;
+                    unsigned idleFollowup=1;
+                    ReadinessObservation observation;
+                    void notify() noexcept{
+                        ++observation.signalAttempts;if(SetEvent(signal.get()))++observation.signalSuccess;
+                    }
+                    std::string_view failure{};
+                    std::optional<Metrics> measured;
+                    std::function<void()> schedule;
+                };
+                failureCheck="readiness-signal";
+                auto state=std::make_shared<Readiness>();state->observation.recorded=true;
+                state->observation.obsCase=failureCase;state->observation.obsPhase=failurePhase;
+                requireNotice(static_cast<bool>(state->signal));
+                auto queue=fixture.DispatcherQueue();
+                requireNotice(static_cast<bool>(queue));
+                std::weak_ptr<Readiness> weak=state;
+                state->schedule=[weak,queue,sample,identicalRepeat]{
+                    auto s=weak.lock();if(!s)return;++s->observation.scheduleCalls;if(s->done||s->queued)return;
+                    s->queued=true;
+                    try{
+                        if(queue.TryEnqueue(Microsoft::UI::Dispatching::DispatcherQueuePriority::Low,[weak,sample,identicalRepeat]{
+                            auto current=weak.lock();if(!current||current->done)return;
+                            current->queued=false;++current->observation.executed;
+                            try{
+                                auto measured=sample(current->observation);
+                                if(identicalRepeat){
+                                    // An unchanged attention notice is intentionally a product no-op.
+                                    // Verify two distinct dispatcher turns without depending on a new
+                                    // Loaded/LayoutUpdated event; permit only one idle follow-up when
+                                    // the initial geometry is not yet readable. Event handling stays
+                                    // armed and the original two-second bound still applies.
+                                    if(current->measured){
+                                        if(!measured||*measured!=*current->measured)
+                                            {current->failure="readiness-geometry-drift";++current->observation.drifts;}
+                                        current->done=true;current->notify();
+                                    }else if(measured){
+                                        current->measured=measured;
+                                        current->schedule();
+                                    }else if(current->idleFollowup){
+                                        --current->idleFollowup;
+                                        current->schedule();
+                                    }
+                                }else if(measured){
+                                    current->measured=measured;current->done=true;
+                                    current->notify();
+                                }
+                            }catch(...){
+                                current->failure="readiness-layout-exception";current->done=true;
+                                current->notify();
+                            }
+                        })){++s->observation.queued;return;}
+                    }catch(...){}
+                    s->queued=false;s->failure="readiness-dispatcher";s->done=true;
+                    s->notify();
+                };
+                auto onLayout=[weak](auto&&,auto&&){if(auto s=weak.lock()){++s->observation.layoutEvents;s->schedule();}};auto onLoaded=[weak](auto&&,auto&&){if(auto s=weak.lock()){++s->observation.loadedEvents;s->schedule();}};
+                failureCheck="readiness-subscribe";
+                auto layout=fixture.LayoutUpdated(winrt::auto_revoke,onLayout);
+                auto fixtureLoaded=fixture.Loaded(winrt::auto_revoke,onLoaded);
+                auto bodyLoaded=body.Loaded(winrt::auto_revoke,onLoaded);
+                auto cancelLoaded=cancel.Loaded(winrt::auto_revoke,onLoaded);
+                std::optional<decltype(error.Loaded(winrt::auto_revoke,onLoaded))> errorLoaded;
+                if(noticeExpected)errorLoaded.emplace(error.Loaded(winrt::auto_revoke,onLoaded));
+                // A loaded/layout event schedules, never polls. The one
+                // initial low-priority callback also covers already-loaded
+                // controls (the identical-notice case).
+                failureCheck="readiness-first-layout";
+                fixture.UpdateLayout();state->schedule();
+                bool signaled=false,waitFailed=false;const auto waitStart=GetTickCount64();
+                try{signaled=co_await winrt::resume_on_signal(state->signal.get(),std::chrono::seconds(2));}
+                catch(...){waitFailed=true;}
+                co_await ui;state->done=true;
+                state->observation.waitSignaled=signaled;state->observation.waitFailed=waitFailed;snapshotControls(state->observation.terminalControlBits,state->observation.terminalDimensions);
+                snapshotTopology(state->observation);
+                state->observation.elapsedMs=static_cast<unsigned>(std::min<ULONGLONG>(GetTickCount64()-waitStart,60000));
+                try{
+                    if(body==findId(findId,fixture,L"WizardBodyScroll").try_as<ScrollViewer>())state->observation.identityMask|=1;
+                    if(cancel==wizard->cancel_button())state->observation.identityMask|=2;
+                    if(!noticeExpected||error==wizard->error_block())state->observation.identityMask|=4;
+                }catch(...){state->observation.identityMask|=8;}
+                readinessObservation=state->observation;
+                failureCheck="readiness-wait";
+                requireNotice(!waitFailed);
+                if(!state->failure.empty()){failureCheck=state->failure;requireNotice(false);}
+                failureCheck="readiness-timeout";
+                requireNotice(signaled&&state->measured.has_value());
+                failureCheck="readiness-control-drift";
+                requireNotice(body==findId(findId,fixture,L"WizardBodyScroll").try_as<ScrollViewer>()&&
+                              cancel==wizard->cancel_button()&&(!noticeExpected||error==wizard->error_block()));
+                failureCheck="readiness-geometry-drift";
+                auto again=sample(state->observation);if(!again.has_value()||*again!=*state->measured)++state->observation.drifts;readinessObservation=state->observation;
+                requireNotice(again.has_value()&&*again==*state->measured);
+                passedObservations.push_back(state->observation);
+                // Only then do the existing semantic/peer/layout assertions
+                // run; positive size is not a substitute for any assertion.
+            };
+            if(smokeWpsAttentionOnly)co_await awaitOwnedAttentionLayout(false);
+            else{
+                failureCheck="initial-layout-yield";
+                co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
+            }
+            if(smokeWpsAttentionOnly){
+                // Four fixed text observations (two categories × two
+                // languages) in the same real UI fixture. Do not run any
+                // older retry-notice scenarios, network or sync child.
+                for(auto attention:{wps_watch_ui::Attention::Reconcile,wps_watch_ui::Attention::SignIn}){
+                    auto copy=wps_watch_ui::attention_copy(attention);
+                    for(auto text:{copy.detail.zh,copy.detail.en}){
+                        // Fixed category/language names, not the displayed text.
+                        constexpr std::string_view cases[]={"reconcile-zh","reconcile-en","sign-in-zh","sign-in-en"};
+                        failureCase=cases[attentionCase++];failurePhase="first";
+                        failureCheck="apply-attention";
+                        auto note=std::wstring(text);
+                        wizard->first_sync_attention(note);co_await awaitOwnedAttentionLayout(true);verifyNotice();
+                        auto notice=wizard->error_block();auto cancel=wizard->cancel_button();
+                        failureCheck="model-notice-exact";requireNotice(wizard->error()==note);
+                        failureCheck="visible-notice-exact";requireNotice(std::wstring(notice.Text())==note);
+                        failureCheck="nonpermanent-attention";requireNotice(!wizard->first_sync_protective_held());
+                        failureCheck="connecting-remains-active";requireNotice(wizard->waiting_for_reconnect());
+                        failureCheck="cancel-remains-enabled";requireNotice(cancel.IsEnabled());
+                        failureCheck="no-agent-child";requireNotice(!child);
+                        failurePhase="identical";failureCheck="reapply-identical-attention";
+                        wizard->first_sync_attention(note);co_await awaitOwnedAttentionLayout(true,true);verifyNotice();
+                        failureCheck="identical-error-peer";requireNotice(wizard->error_block()==notice);
+                        failureCheck="identical-cancel-peer";requireNotice(wizard->cancel_button()==cancel);
+                        if(failureCase=="reconcile-zh"||failureCase=="sign-in-zh"){
+                            failureCheck="capture-owned-window";
+                            captureOwnedAttentionBmp(failureCase=="reconcile-zh"?L"wps-attention-reconcile-zh.bmp":L"wps-attention-sign-in-zh.bmp");
+                        }
+                        if(failureCase=="reconcile-zh"){
+                            wchar_t readyName[128]{},continueName[128]{};
+                            auto readyLen=GetEnvironmentVariableW(L"CLOUDSYNC_WPS_ATTENTION_READY_EVENT",readyName,128);
+                            auto contLen=GetEnvironmentVariableW(L"CLOUDSYNC_WPS_ATTENTION_CONTINUE_EVENT",continueName,128);
+                            constexpr std::wstring_view prefix=L"Local\\CloudSync-WpsAttention-";
+                            if(readyLen&&readyLen<128&&contLen&&contLen<128&&
+                               std::wstring_view(readyName,readyLen).starts_with(prefix)&&
+                               std::wstring_view(continueName,contLen).starts_with(prefix)){
+                                winrt::handle readyEv{OpenEventW(EVENT_MODIFY_STATE,FALSE,readyName)};
+                                winrt::handle contEv{OpenEventW(SYNCHRONIZE,FALSE,continueName)};
+                                if(readyEv&&contEv){
+                                    SetEvent(readyEv.get());
+                                    // Yield UI thread so out-of-process Windows UIA can inspect the live tree cleanly.
+                                    (void)co_await winrt::resume_on_signal(contEv.get(),std::chrono::seconds(10));
+                                    co_await ui;
+                                    failureCheck="post-uia-error-peer";requireNotice(wizard->error_block()==notice);
+                                    failureCheck="post-uia-cancel-peer";requireNotice(wizard->cancel_button()==cancel);
+                                }
+                            }
+                        }
+                    }
+                }
+            }else{
             wizard->first_sync_retry();verifyNotice();
             auto prior=wizard->error_block();auto text=prior.Text();
             wizard->first_sync_started(true);verifyNotice();
@@ -9110,29 +9494,70 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             wizard->first_sync_resume_requested();fixture.UpdateLayout();
             if(wizard->error_block().Visibility()!=Visibility::Collapsed)throw std::runtime_error("explicit resume kept the obsolete notice");
             wizard->first_sync_retry();verifyNotice();wizard->first_sync_started(true);verifyNotice();
+            }
+            failureCase="completion";failurePhase="completion";failureCheck="mark-connected";
             wizard->mark_connected();fixture.UpdateLayout();
-            if(countId(countId,fixture,L"WizardError")!=0||wizard->step()!=setup_ui::Step::Result||child)
-                throw std::runtime_error("success did not clear retry notice or launched an agent");
+            failureCheck="completion-cleared-error";requireNotice(countId(countId,fixture,L"WizardError")==0);
+            failureCheck="completion-result-step";requireNotice(wizard->step()==setup_ui::Step::Result);
+            failureCheck="completion-no-agent";requireNotice(!child);
             // A real WinUI visual-tree/layout/peer observation, not a live
-            // provider first-use result and not a screenshot/pixel witness.
+            // provider first-use result.
             passed=true;
         }catch(...){trace("retry notice smoke: fixed failure");}
         // Fixed own smoke-directory leaf, CreateNew only. Retain evidence
         // even on failure; caller must independently bind the fresh fixture.
         if(!smokeDirectory.empty()&&profileId.starts_with(L"smoke-")){
             smokeRetainDirectory=true;
-            auto path=smokeDirectory/L"retry-notice-result.json";
+            auto path=smokeDirectory/(smokeWpsAttentionOnly?L"wps-attention-result.json":L"retry-notice-result.json");
             auto file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
             if(file!=INVALID_HANDLE_VALUE){
                 std::string_view data=passed?
                     R"({"scope":"owned_retry_notice_ui_fixture","passed":true,"real_winui_layout_peer":true,"actual_sync_agent":false,"provider_tested":false,"pixel_tested":false})":
                     R"({"scope":"owned_retry_notice_ui_fixture","passed":false,"actual_sync_agent":null,"provider_tested":false,"pixel_tested":false})";
+                std::string attentionPayload;
+                if(smokeWpsAttentionOnly){
+                    if(passed){
+                        attentionPayload=R"({"scope":"owned_wps_typed_attention_ui_fixture","passed":true,"categories":2,"language_copies":4,"real_winui_layout_peer":true,"nonpermanent_attention":true,"synthetic_completion_cleared":true,"actual_sync_agent":false,"provider_tested":false,"owned_window_captured":)";
+                        attentionPayload+=ownedWindowCaptured?"true":"false";
+                        attentionPayload+=",\"window_width\":"+std::to_string(capturedWindowWidth)+",\"window_height\":"+std::to_string(capturedWindowHeight)+",\"distinct_colors\":"+std::to_string(capturedDistinctColors)+",\"observations\":[";
+                        for(size_t i=0;i<passedObservations.size();++i){
+                            if(i)attentionPayload+=',';
+                            appendObservationJson(attentionPayload,passedObservations[i],true);
+                        }
+                        attentionPayload+="]}";
+                        data=attentionPayload;
+                    }else{
+                        attentionPayload=R"({"scope":"owned_wps_typed_attention_ui_fixture","passed":false,"failure_case":")";
+                        attentionPayload+=failureCase;attentionPayload+=R"(","failure_phase":")";
+                        attentionPayload+=failurePhase;attentionPayload+=R"(","failure_check":")";
+                        attentionPayload+=failureCheck;
+                        attentionPayload+=R"(","actual_sync_agent":null,"provider_tested":false,"owned_window_captured":)";
+                        attentionPayload+=ownedWindowCaptured?"true":"false";
+                        if(failureCheck.starts_with("readiness-")&&readinessObservation.recorded){
+                            attentionPayload+=",\"readiness_observation\":";
+                            appendObservationJson(attentionPayload,readinessObservation,false);
+                        }
+                        if(!passedObservations.empty()){
+                            attentionPayload+=",\"completed_observations\":[";
+                            for(size_t i=0;i<passedObservations.size();++i){
+                                if(i)attentionPayload+=',';
+                                appendObservationJson(attentionPayload,passedObservations[i],true);
+                            }
+                            attentionPayload+=']';
+                        }
+                        attentionPayload+='}';
+                        data=attentionPayload;
+                    }
+                }
                 DWORD written{};auto saved=WriteFile(file,data.data(),static_cast<DWORD>(data.size()),&written,nullptr)&&written==data.size()&&FlushFileBuffers(file);
                 CloseHandle(file);passed=passed&&saved;
             }else passed=false;
         }else passed=false;
-        smokePassed=passed;trace(passed?"retry notice smoke: PASS":"retry notice smoke: HOLD/RED");
+        smokePassed=passed;
+        if(smokeWpsAttentionOnly)trace(passed?"WPS attention smoke: PASS":"WPS attention smoke: HOLD/RED");
+        else trace(passed?"retry notice smoke: PASS":"retry notice smoke: HOLD/RED");
         // Dedicated window only: no normal tray/agent/timer teardown path.
+        try{if(HWND h=hwnd(settings);is_our_window(h))SetWindowPos(h,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}catch(...){}
         try{settings.Close();}catch(...){smokePassed=false;}
         Application::Current().Exit();
     }
@@ -10547,6 +10972,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         throw std::runtime_error("guarded first sync retry start cleared or recreated the error before success");
                     layoutWizard->first_sync_retry();verifyNotice();
                     if(layoutWizard->error_block()!=previous)throw std::runtime_error("automatic retry recreated the retained error peer");
+                    // WPS typed attention is presentation-only: no retry
+                    // promise, no unrelated Activity path, and actual success
+                    // may still complete a nonpermanent attention notice.
+                    for(auto attention:{wps_watch_ui::Attention::Reconcile,wps_watch_ui::Attention::SignIn}){
+                        auto copy=wps_watch_ui::attention_copy(attention);
+                        auto note=std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);
+                        layoutWizard->first_sync_attention(note);verifyNotice();
+                        if(layoutWizard->error()!=note||layoutWizard->first_sync_protective_held()||!layoutWizard->waiting_for_reconnect())
+                            throw std::runtime_error("typed WPS attention promised retry or incorrectly changed connection authority");
+                    }
                     layoutWizard->mark_connected();fixture.UpdateLayout();
                     if(countId(countId,fixture,L"WizardError")!=0||layoutWizard->step()!=setup_ui::Step::Result)
                         throw std::runtime_error("wizard fixed error did not clear on completion");
@@ -11287,12 +11722,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             settings.Content(Grid());settings.Closed([](auto&&,auto&&){Application::Current().Exit();});
             settings.Activate();smoke_account_fields_only();return;
         }
-        if(smokeRetryNoticeOnly){
+        if(smokeRetryNoticeOnly||smokeWpsAttentionOnly){
             // No settings/panel/tray/periodic update or companion CLI startup.
             // Build only a real test-owned WinUI window and the actual WizardUi.
             smoke=!smokeDirectory.empty();
             if(!smoke||!profileId.starts_with(L"smoke-"))throw std::runtime_error("retry notice smoke admission missing");
-            settings=Window();settings.Title(L"CloudSync retry notice fixture");fit_settings(settings,620,650);
+            settings=Window();settings.Title(smokeWpsAttentionOnly?L"CloudSync WPS typed attention fixture":L"CloudSync retry notice fixture");fit_settings(settings,620,650);
             settings.Content(Grid());settings.Closed([](auto&&,auto&&){Application::Current().Exit();});
             settings.Activate();smoke_retry_notice_only();return;
         }
@@ -11525,14 +11960,15 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             }catch(...){return 1;}
         }
         smokeRetryNoticeOnly=has(L"--smoke-wizard-retry-notice");
+        smokeWpsAttentionOnly=has(L"--smoke-wps-attention-only");
         smokeAccountFieldsOnly=has(L"--smoke-account-fields");
-        smoke=has(L"--smoke-test")||smokeRetryNoticeOnly||smokeAccountFieldsOnly;
+        smoke=has(L"--smoke-test")||smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly;
         if(smoke){
             if(args.size()!=1)return 64;
             isolation.initialize();
             wchar_t census[16]{};
             auto length=GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16);
-            if(smokeRetryNoticeOnly||smokeAccountFieldsOnly){
+            if(smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly){
                 if(length||smokeDirectory.empty()||!profileId.starts_with(L"smoke-"))return 64;
                 // No profile loading, retirement query, global presence mutex,
                 // shell forwarding, ordinary agent, tray or network setup.
