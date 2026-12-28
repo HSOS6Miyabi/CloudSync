@@ -44,7 +44,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -92,6 +92,21 @@ fn write_json_atomic_once<T: Serialize>(path: &Path, value: &T) -> Result<String
     Ok(digest)
 }
 
+fn write_json_atomic_replace<T: Serialize>(path: &Path, value: &T) -> Result<String> {
+    let parent = path
+        .parent()
+        .context("atomic json replace requires parent directory")?;
+    fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let digest = hash_bytes(&bytes);
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| anyhow::anyhow!("atomic json persist {}: {}", path.display(), e.error))?;
+    Ok(digest)
+}
+
 fn read_json_bounded<T: for<'de> Deserialize<'de>>(path: &Path, max_bytes: u64) -> Result<(T, String)> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
@@ -132,10 +147,27 @@ fn build_no_retry_http_client() -> Result<reqwest013::Client> {
         .no_proxy()
         .redirect(reqwest013::redirect::Policy::none())
         .retry(reqwest013::retry::never())
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
         .http1_only()
         .build()?)
+}
+
+fn shared_no_retry_http_client() -> Result<reqwest013::Client> {
+    static CLIENT: OnceLock<reqwest013::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let built = build_no_retry_http_client()?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
+fn buffer_into_vec(buf: Buffer) -> Vec<u8> {
+    let bytes = buf.to_bytes();
+    drop(buf);
+    Vec::from(bytes)
 }
 
 fn verify_dedicated_s3_request_target(
@@ -277,6 +309,17 @@ pub(crate) fn s3_conditional_put_once(
     body: &[u8],
     condition: &Condition,
 ) -> Result<ConditionalPutOutcome> {
+    s3_conditional_put_owned_once(op, runtime, relative_key, body.to_vec(), None, condition)
+}
+
+fn s3_conditional_put_owned_once(
+    op: &Operator,
+    runtime: &tokio::runtime::Runtime,
+    relative_key: &str,
+    payload: Vec<u8>,
+    precomputed_digest: Option<String>,
+    condition: &Condition,
+) -> Result<ConditionalPutOutcome> {
     let info = op.info();
     let cap = info.capability();
     ensure!(
@@ -288,16 +331,18 @@ pub(crate) fn s3_conditional_put_once(
             },
         "S3 native conditional write capability unavailable"
     );
+    let expected_len = payload.len() as u64;
+    let expected_digest = precomputed_digest.unwrap_or_else(|| hash_bytes(&payload));
     let attempts = Arc::new(AtomicUsize::new(0));
     let sent = Arc::new(AtomicUsize::new(0));
     let observed = Arc::new(Mutex::new(None));
     let gate = OneShotConditionalPutGate {
-        inner: ReqwestTransport::new(build_no_retry_http_client()?),
+        inner: ReqwestTransport::new(shared_no_retry_http_client()?),
         op_meta: op.clone(),
         relative_key: relative_key.to_owned(),
         condition: condition.clone(),
-        expected_len: body.len() as u64,
-        expected_digest: hash_bytes(body),
+        expected_len,
+        expected_digest,
         attempts: attempts.clone(),
         sent: sent.clone(),
         observed: observed.clone(),
@@ -305,7 +350,6 @@ pub(crate) fn s3_conditional_put_once(
     let isolated = op
         .clone()
         .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
-    let payload = body.to_vec();
     let res = runtime.block_on(async {
         match condition {
             Condition::IfNoneMatchStar => isolated.write_with(relative_key, payload).if_not_exists(true).await,
@@ -382,10 +426,12 @@ struct OneShotConditionalGetGate<T: HttpTransport> {
     relative_key: String,
     if_match: String,
     shape: ExpectedGetShape,
+    verify_only: bool,
     owner_fence: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     attempts: Arc<AtomicUsize>,
     sent: Arc<AtomicUsize>,
     observed_status: Arc<AtomicUsize>,
+    observed_digest: Arc<Mutex<Option<String>>>,
 }
 
 impl<T: HttpTransport> HttpTransport for OneShotConditionalGetGate<T> {
@@ -447,7 +493,7 @@ impl<T: HttpTransport> HttpTransport for OneShotConditionalGetGate<T> {
         {
             return Err(transport_err("S3 conditional GET response ETag mismatch or weak ETag"));
         }
-        let (cap_len, exact_len, want_digest) = match &self.shape {
+        let (cap_len, exact_len, want_digest, parsed_cl) = match &self.shape {
             ExpectedGetShape::Full {
                 max_len,
                 expected_len,
@@ -456,15 +502,18 @@ impl<T: HttpTransport> HttpTransport for OneShotConditionalGetGate<T> {
                 if status != 200 || unique_header(rh, header::CONTENT_RANGE)?.is_some() {
                     return Err(transport_err("S3 conditional full GET status/Content-Range invalid"));
                 }
-                if let Some(cl) = unique_header(rh, header::CONTENT_LENGTH)? {
+                let parsed_cl = if let Some(cl) = unique_header(rh, header::CONTENT_LENGTH)? {
                     let parsed = cl
                         .parse::<u64>()
                         .map_err(|_| transport_err("invalid Content-Length"))?;
                     if parsed > *max_len || expected_len.is_some_and(|w| parsed != w) {
                         return Err(transport_err("S3 conditional full GET Content-Length mismatch"));
                     }
-                }
-                (*max_len, *expected_len, expected_digest.as_deref())
+                    Some(parsed)
+                } else {
+                    None
+                };
+                (*max_len, *expected_len, expected_digest.as_deref(), parsed_cl)
             }
             ExpectedGetShape::Range206 {
                 content_range_header,
@@ -483,7 +532,12 @@ impl<T: HttpTransport> HttpTransport for OneShotConditionalGetGate<T> {
                         return Err(transport_err("S3 conditional range GET Content-Length mismatch"));
                     }
                 }
-                (*expected_len, Some(*expected_len), expected_digest.as_deref())
+                (
+                    *expected_len,
+                    Some(*expected_len),
+                    expected_digest.as_deref(),
+                    Some(*expected_len),
+                )
             }
         };
 
@@ -495,7 +549,13 @@ impl<T: HttpTransport> HttpTransport for OneShotConditionalGetGate<T> {
                 futures_util::future::ready(v.as_ref().map_or(true, |b| !b.is_empty()))
             }))
         });
-        let mut out = Vec::new();
+        let initial_cap = if self.verify_only {
+            0
+        } else {
+            exact_len.or(parsed_cl).unwrap_or(0).min(cap_len) as usize
+        };
+        let mut out = Vec::with_capacity(initial_cap);
+        let mut total_read = 0u64;
         let mut hasher = blake3::Hasher::new();
         loop {
             let chunk_buf = body
@@ -505,20 +565,21 @@ impl<T: HttpTransport> HttpTransport for OneShotConditionalGetGate<T> {
             if chunk_buf.is_empty() {
                 break;
             }
-            if out
-                .len()
-                .checked_add(chunk_buf.len())
-                .is_none_or(|n| n as u64 > cap_len)
-            {
+            total_read = total_read
+                .checked_add(chunk_buf.len() as u64)
+                .ok_or_else(|| transport_err("S3 conditional GET body exceeded declared bound"))?;
+            if total_read > cap_len {
                 return Err(transport_err("S3 conditional GET body exceeded declared bound"));
             }
             for slice in chunk_buf {
                 hasher.update(&slice);
-                out.extend_from_slice(&slice);
+                if !self.verify_only {
+                    out.extend_from_slice(&slice);
+                }
             }
         }
         if let Some(want_len) = exact_len {
-            if out.len() as u64 != want_len {
+            if total_read != want_len {
                 return Err(transport_err("S3 conditional GET body truncated before expected length"));
             }
         }
@@ -528,8 +589,17 @@ impl<T: HttpTransport> HttpTransport for OneShotConditionalGetGate<T> {
                 return Err(transport_err("S3 conditional GET body BLAKE3 digest mismatch"));
             }
         }
+        *self.observed_digest.lock().unwrap() = Some(got_digest);
         if let Some(fence) = &self.owner_fence {
             fence().map_err(|_| transport_err("S3 Data owner changed after body verification"))?;
+        }
+        if self.verify_only {
+            let mut parts = parts;
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, header::HeaderValue::from_static("0"));
+            let stream = futures_util::stream::empty();
+            return Ok(http::Response::from_parts(parts, HttpBody::new(stream, Some(0))));
         }
         let len = out.len() as u64;
         let stream = futures_util::stream::iter(vec![Ok(Buffer::from(out))]);
@@ -551,11 +621,12 @@ pub(crate) fn s3_conditional_get_full_once(
             "strong quoted ETag required for conditional GET".into(),
         ));
     }
-    let client = build_no_retry_http_client()
+    let client = shared_no_retry_http_client()
         .map_err(|e| ConditionalReadError::IntegrityOrTransport(e.to_string()))?;
     let attempts = Arc::new(AtomicUsize::new(0));
     let sent = Arc::new(AtomicUsize::new(0));
     let observed_status = Arc::new(AtomicUsize::new(0));
+    let observed_digest = Arc::new(Mutex::new(None));
     let gate = OneShotConditionalGetGate {
         inner: ReqwestTransport::new(client),
         op_meta: op.clone(),
@@ -566,10 +637,12 @@ pub(crate) fn s3_conditional_get_full_once(
             expected_len,
             expected_digest: expected_digest.map(str::to_owned),
         },
+        verify_only: false,
         owner_fence: None,
         attempts: attempts.clone(),
         sent: sent.clone(),
         observed_status: observed_status.clone(),
+        observed_digest: observed_digest.clone(),
     };
     let isolated = op
         .clone()
@@ -582,7 +655,7 @@ pub(crate) fn s3_conditional_get_full_once(
                     "unexpected GET dispatch count".into(),
                 ));
             }
-            let bytes = buf.to_vec();
+            let bytes = buffer_into_vec(buf);
             if let Some(w) = expected_len {
                 if bytes.len() as u64 != w {
                     return Err(ConditionalReadError::IntegrityOrTransport(
@@ -591,13 +664,85 @@ pub(crate) fn s3_conditional_get_full_once(
                 }
             }
             if let Some(d) = expected_digest {
-                if hash_bytes(&bytes) != d {
+                let got = observed_digest
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| hash_bytes(&bytes));
+                if got != d {
                     return Err(ConditionalReadError::IntegrityOrTransport(
                         "conditional full GET digest mismatch".into(),
                     ));
                 }
             }
             Ok(bytes)
+        }
+        Err(e)
+            if e.kind() == ErrorKind::ConditionNotMatch
+                || observed_status.load(Ordering::SeqCst) == 412 =>
+        {
+            Err(ConditionalReadError::PreconditionFailed412)
+        }
+        Err(e) => Err(ConditionalReadError::IntegrityOrTransport(e.to_string())),
+    }
+}
+
+/// Stream-verify an S3 object's exact byte length and BLAKE3 digest in O(1) memory
+/// without retaining the full payload buffer.
+fn s3_conditional_verify_full_once(
+    op: &Operator,
+    runtime: &tokio::runtime::Runtime,
+    relative_key: &str,
+    if_match: &str,
+    max_len: u64,
+    expected_len: u64,
+    expected_digest: &str,
+) -> std::result::Result<(), ConditionalReadError> {
+    if !s3_preview_strong_etag(if_match) {
+        return Err(ConditionalReadError::IntegrityOrTransport(
+            "strong quoted ETag required for conditional GET verify".into(),
+        ));
+    }
+    let client = shared_no_retry_http_client()
+        .map_err(|e| ConditionalReadError::IntegrityOrTransport(e.to_string()))?;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::new(AtomicUsize::new(0));
+    let observed_status = Arc::new(AtomicUsize::new(0));
+    let observed_digest = Arc::new(Mutex::new(None));
+    let gate = OneShotConditionalGetGate {
+        inner: ReqwestTransport::new(client),
+        op_meta: op.clone(),
+        relative_key: relative_key.to_owned(),
+        if_match: if_match.to_owned(),
+        shape: ExpectedGetShape::Full {
+            max_len,
+            expected_len: Some(expected_len),
+            expected_digest: Some(expected_digest.to_owned()),
+        },
+        verify_only: true,
+        owner_fence: None,
+        attempts: attempts.clone(),
+        sent: sent.clone(),
+        observed_status: observed_status.clone(),
+        observed_digest: observed_digest.clone(),
+    };
+    let isolated = op
+        .clone()
+        .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
+    let res = runtime.block_on(async { isolated.read_with(relative_key).if_match(if_match).await });
+    match res {
+        Ok(_) => {
+            if attempts.load(Ordering::SeqCst) != 1 || sent.load(Ordering::SeqCst) != 1 {
+                return Err(ConditionalReadError::IntegrityOrTransport(
+                    "unexpected GET verify dispatch count".into(),
+                ));
+            }
+            if observed_digest.lock().unwrap().as_deref() != Some(expected_digest) {
+                return Err(ConditionalReadError::IntegrityOrTransport(
+                    "conditional full GET verify digest mismatch".into(),
+                ));
+            }
+            Ok(())
         }
         Err(e)
             if e.kind() == ErrorKind::ConditionNotMatch
@@ -638,11 +783,12 @@ pub(crate) fn s3_conditional_get_range_206_once(
     }
     let range_header = format!("bytes={}-{}", offset, end_excl - 1);
     let content_range_header = format!("bytes {}-{}/{}", offset, end_excl - 1, total_object_len);
-    let client = build_no_retry_http_client()
+    let client = shared_no_retry_http_client()
         .map_err(|e| ConditionalReadError::IntegrityOrTransport(e.to_string()))?;
     let attempts = Arc::new(AtomicUsize::new(0));
     let sent = Arc::new(AtomicUsize::new(0));
     let observed_status = Arc::new(AtomicUsize::new(0));
+    let observed_digest = Arc::new(Mutex::new(None));
     let gate = OneShotConditionalGetGate {
         inner: ReqwestTransport::new(client),
         op_meta: op.clone(),
@@ -654,10 +800,12 @@ pub(crate) fn s3_conditional_get_range_206_once(
             expected_len: len,
             expected_digest: expected_digest.map(str::to_owned),
         },
+        verify_only: false,
         owner_fence,
         attempts: attempts.clone(),
         sent: sent.clone(),
         observed_status: observed_status.clone(),
+        observed_digest: observed_digest.clone(),
     };
     let isolated = op
         .clone()
@@ -679,13 +827,17 @@ pub(crate) fn s3_conditional_get_range_206_once(
                     "S3 range GET did not complete with single 206 Partial Content response".into(),
                 ));
             }
-            let bytes = buf.to_vec();
+            let bytes = buffer_into_vec(buf);
             if bytes.len() as u64 != len {
                 return Err(ConditionalReadError::IntegrityOrTransport(
                     "S3 range GET returned wrong byte count".into(),
                 ));
             }
-            let digest = hash_bytes(&bytes);
+            let digest = observed_digest
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| hash_bytes(&bytes));
             if let Some(want) = expected_digest {
                 if digest != want {
                     return Err(ConditionalReadError::IntegrityOrTransport(
@@ -1328,6 +1480,41 @@ impl DirectS3DataPackSession {
         })
     }
 
+    /// Open a Data Pack session after the caller has already completed live S3
+    /// conditional CAS/206 qualification for this `Store` in the current session.
+    pub(crate) fn open_prequalified(
+        store: Store,
+        binding: Binding,
+        repo_id: &str,
+        owner_incarnation: &str,
+        remote_epoch: &str,
+        state_dir: &Path,
+    ) -> Result<Self> {
+        ensure!(
+            valid_hex64(repo_id) && valid_hex64(owner_incarnation) && valid_hex64(remote_epoch),
+            "invalid Data pack repository/owner/epoch digest identifiers"
+        );
+        let Store::Remote { op, .. } = &store else {
+            bail!("Direct Pack requires an S3 Store");
+        };
+        ensure!(
+            op.info().scheme() == "s3" && op.info().root().len() > 1,
+            "Direct Pack requires a dedicated non-root S3 prefix"
+        );
+        let binding_id = pack_binding(&binding)?;
+        fs::create_dir_all(state_dir)?;
+        Ok(Self {
+            store,
+            binding,
+            binding_id,
+            repo_id: repo_id.to_owned(),
+            owner_incarnation: owner_incarnation.to_owned(),
+            remote_epoch: remote_epoch.to_owned(),
+            state_dir: state_dir.to_path_buf(),
+            head_race_barrier: None,
+        })
+    }
+
     pub fn with_head_race_barrier(mut self, barrier: Arc<Barrier>) -> Self {
         self.head_race_barrier = Some(barrier);
         self
@@ -1485,14 +1672,14 @@ impl DirectS3DataPackSession {
                 && s3_preview_strong_etag(&etag),
             "remote object {key} size/ETag mismatch"
         );
-        let _ = s3_conditional_get_full_once(
+        s3_conditional_verify_full_once(
             op,
             runtime,
             key,
             &etag,
             max_len,
-            Some(expected_len),
-            Some(expected_digest),
+            expected_len,
+            expected_digest,
         )
         .map_err(|e| anyhow::anyhow!("remote object {key} verification failed: {e}"))?;
         Ok(Some(etag))
@@ -1669,10 +1856,7 @@ impl DirectS3DataPackSession {
                 .map(|e| e.identity.logical_id.clone())
                 .collect(),
         };
-        if self.latest_baseline_path().exists() {
-            fs::remove_file(self.latest_baseline_path())?;
-        }
-        write_json_atomic_once(&self.latest_baseline_path(), &record)?;
+        write_json_atomic_replace(&self.latest_baseline_path(), &record)?;
         self.clear_active_journal_after_verified_baseline()?;
         Ok(record)
     }
@@ -1885,22 +2069,23 @@ impl DirectS3DataPackSession {
                 "staged pack file corrupted before upload"
             );
             let p_key = scope_now.pack_key(&st.info().id)?;
-            let etag = match s3_conditional_put_once(
+            let etag = match s3_conditional_put_owned_once(
                 op,
                 runtime,
                 &p_key,
-                &pack_bytes,
+                pack_bytes,
+                Some(st.info().id.clone()),
                 &Condition::IfNoneMatchStar,
             )? {
                 ConditionalPutOutcome::Committed { etag, .. } => {
-                    let _ = s3_conditional_get_full_once(
+                    s3_conditional_verify_full_once(
                         op,
                         runtime,
                         &p_key,
                         &etag,
                         S3_PREVIEW_PACK_MAX,
-                        Some(st.info().len),
-                        Some(&st.info().id),
+                        st.info().len,
+                        &st.info().id,
                     )
                     .map_err(|e| anyhow::anyhow!("immutable pack readback failed: {e}"))?;
                     etag
@@ -1939,22 +2124,23 @@ impl DirectS3DataPackSession {
             etag: "\"provisional\"".into(),
         };
         let hist_key = scope_now.historical_key(&provisional_seal)?;
-        let manifest_etag = match s3_conditional_put_once(
+        let manifest_etag = match s3_conditional_put_owned_once(
             op,
             runtime,
             &hist_key,
-            &sealed_manifest,
+            sealed_manifest.clone(),
+            Some(sealed_manifest_digest.clone()),
             &Condition::IfNoneMatchStar,
         )? {
             ConditionalPutOutcome::Committed { etag, .. } => {
-                let _ = s3_conditional_get_full_once(
+                s3_conditional_verify_full_once(
                     op,
                     runtime,
                     &hist_key,
                     &etag,
                     S3_PREVIEW_MANIFEST_MAX,
-                    Some(sealed_manifest.len() as u64),
-                    Some(&sealed_manifest_digest),
+                    sealed_manifest.len() as u64,
+                    &sealed_manifest_digest,
                 )
                 .map_err(|e| anyhow::anyhow!("immutable generation manifest readback failed: {e}"))?;
                 etag
@@ -2038,11 +2224,12 @@ impl DirectS3DataPackSession {
             barrier.wait();
         }
 
-        let head_etag = match s3_conditional_put_once(
+        let head_etag = match s3_conditional_put_owned_once(
             op,
             runtime,
             head_plan.key(),
-            &head_wire_bytes,
+            head_wire_bytes.clone(),
+            Some(head_wire_digest.clone()),
             head_plan.condition(),
         )? {
             ConditionalPutOutcome::PreconditionFailed { status } => {
@@ -2063,14 +2250,14 @@ impl DirectS3DataPackSession {
             });
         }
 
-        let _ = s3_conditional_get_full_once(
+        s3_conditional_verify_full_once(
             op,
             runtime,
             head_plan.key(),
             &head_etag,
             HEAD_POINTER_MAX_BYTES,
-            Some(head_wire_bytes.len() as u64),
-            Some(&head_wire_digest),
+            head_wire_bytes.len() as u64,
+            &head_wire_digest,
         )
         .map_err(|e| anyhow::anyhow!("committed head readback failed: {e}"))?;
 
@@ -2097,9 +2284,17 @@ impl DirectS3DataPackSession {
             });
         }
 
+        // Reuse the already-verified head, manifest wire bytes, and parsed manifest
+        // across all entries in this batch (avoiding O(N) redundant head STAT/GET
+        // and manifest GET/decrypt round-trips while keeping exact 206 range proof).
+        let verified_scope = self.build_scope(Some(confirmed_head.clone()))?;
         for e in &qualified_entries {
-            let cold = self.cold_read_historical_record(
+            let cold = self.cold_read_with_verified_manifest(
+                &verified_scope,
+                &confirmed_head,
                 &confirmed_head.manifest,
+                &sealed_manifest,
+                &manifest,
                 &all_pack_etags,
                 &e.identity.logical_id,
                 codec,
@@ -2123,10 +2318,7 @@ impl DirectS3DataPackSession {
                 .map(|e| e.identity.logical_id.clone())
                 .collect(),
         };
-        if self.latest_baseline_path().exists() {
-            fs::remove_file(self.latest_baseline_path())?;
-        }
-        let baseline_digest = write_json_atomic_once(&self.latest_baseline_path(), &baseline)?;
+        let baseline_digest = write_json_atomic_replace(&self.latest_baseline_path(), &baseline)?;
         self.clear_active_journal_after_verified_baseline()?;
 
         Ok(PackPublishOutcome::Committed(
@@ -2217,6 +2409,32 @@ impl DirectS3DataPackSession {
         )
         .map_err(|e| anyhow::anyhow!("cold manifest conditional read failed: {e}"))?;
         let manifest = s3_data_pack_scope::verify_manifest(&scope, target_seal, &m_wire, codec)?;
+        self.cold_read_with_verified_manifest(
+            &scope,
+            current_head,
+            target_seal,
+            &m_wire,
+            &manifest,
+            pack_etags,
+            logical_id,
+            codec,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cold_read_with_verified_manifest(
+        &self,
+        scope: &Scope,
+        current_head: &Head,
+        target_seal: &HistoricalSeal,
+        m_wire: &[u8],
+        manifest: &Manifest,
+        pack_etags: &BTreeMap<String, String>,
+        logical_id: &str,
+        codec: &impl RecordCodec,
+    ) -> Result<ColdRecordReadReceipt> {
+        ensure!(valid_hex64(logical_id), "invalid logical_id");
+        let (op, _) = self.s3_parts()?;
         let entry = manifest
             .entries
             .get(&format!("data:{logical_id}"))
@@ -2241,12 +2459,12 @@ impl DirectS3DataPackSession {
             pack_etag,
         };
         let owner = Arc::new(AuthenticatedPackSessionOwner {
-            scope: Mutex::new(scope),
+            scope: Mutex::new(scope.clone()),
             authorized_next_digest: Mutex::new(None),
             authorized_selected: Mutex::new(Some(selected.clone())),
         });
         let range_plan =
-            s3_data_pack_scope::authorize_range(op, owner.as_ref(), &selected, &m_wire, codec)?;
+            s3_data_pack_scope::authorize_range(op, owner.as_ref(), &selected, m_wire, codec)?;
         let (stored_slice, wire_receipt) =
             execute_authorized_data_pack_range(&self.store, owner, &range_plan)?;
         let plaintext =
@@ -2437,6 +2655,33 @@ impl DirectS3SplitV4Session {
         })
     }
 
+    /// Open a Split V4 session after live S3 conditional CAS/206 qualification
+    /// has already been verified for this `Store` in the current session.
+    pub(crate) fn open_prequalified(
+        store: Store,
+        binding: Binding,
+        repo_id: &str,
+        state_dir: &Path,
+    ) -> Result<Self> {
+        ensure!(valid_hex64(repo_id), "invalid Split V4 repo_id");
+        let Store::Remote { op, .. } = &store else {
+            bail!("Direct Split V4 requires an S3 Store");
+        };
+        ensure!(
+            op.info().scheme() == "s3" && op.info().root().len() > 1,
+            "Direct Split V4 requires a dedicated non-root S3 prefix"
+        );
+        let binding_id = pack_binding(&binding)?;
+        fs::create_dir_all(state_dir)?;
+        Ok(Self {
+            store,
+            binding,
+            binding_id,
+            repo_id: repo_id.to_owned(),
+            state_dir: state_dir.to_path_buf(),
+        })
+    }
+
     fn s3_parts(&self) -> Result<(&Operator, &Arc<tokio::runtime::Runtime>)> {
         let Store::Remote { op, runtime, .. } = &self.store else {
             bail!("S3 Remote Store required");
@@ -2577,10 +2822,7 @@ impl DirectS3SplitV4Session {
         else {
             bail!("cannot settle Split V4 baseline in state {st:?}");
         };
-        if self.latest_baseline_path().exists() {
-            fs::remove_file(self.latest_baseline_path())?;
-        }
-        write_json_atomic_once(
+        write_json_atomic_replace(
             &self.latest_baseline_path(),
             &serde_json::json!({
                 "schema": 1,
@@ -2710,22 +2952,23 @@ impl DirectS3SplitV4Session {
                 "staged split member '{}' digest drift",
                 pm.relative_path
             );
-            let etag = match s3_conditional_put_once(
+            let etag = match s3_conditional_put_owned_once(
                 op,
                 runtime,
                 &pm.s3_key,
-                &bytes,
+                bytes,
+                Some(pm.blake3.clone()),
                 &Condition::IfNoneMatchStar,
             )? {
                 ConditionalPutOutcome::Committed { etag, .. } => {
-                    let _ = s3_conditional_get_full_once(
+                    s3_conditional_verify_full_once(
                         op,
                         runtime,
                         &pm.s3_key,
                         &etag,
                         SPLIT_PART_MAX_BYTES,
-                        Some(pm.bytes),
-                        Some(&pm.blake3),
+                        pm.bytes,
+                        &pm.blake3,
                     )
                     .map_err(|e| anyhow::anyhow!("split member readback failed: {e}"))?;
                     etag
@@ -2753,14 +2996,16 @@ impl DirectS3SplitV4Session {
             members: planned_members.clone(),
         };
         let env_bytes = serde_json::to_vec(&envelope)?;
+        let env_len = env_bytes.len() as u64;
         let env_digest = hash_bytes(&env_bytes);
 
-        fs::remove_file(self.active_intent_path())?;
-        write_json_atomic_once(
+        // Atomic replace avoids a crash window where deleting active-split-intent.json
+        // before recreating it would lose the durable hold on restart.
+        write_json_atomic_replace(
             &self.active_intent_path(),
             &SplitJournalIntent {
                 envelope_digest: env_digest.clone(),
-                envelope_bytes: env_bytes.len() as u64,
+                envelope_bytes: env_len,
                 members: planned_members.clone(),
                 ..preliminary_intent
             },
@@ -2776,22 +3021,23 @@ impl DirectS3SplitV4Session {
         write_json_atomic_once(&self.active_parts_receipt_path(), &planned_members)?;
 
         let env_key = self.envelope_key(next_gen, &env_digest);
-        let env_etag = match s3_conditional_put_once(
+        let env_etag = match s3_conditional_put_owned_once(
             op,
             runtime,
             &env_key,
-            &env_bytes,
+            env_bytes,
+            Some(env_digest.clone()),
             &Condition::IfNoneMatchStar,
         )? {
             ConditionalPutOutcome::Committed { etag, .. } => {
-                let _ = s3_conditional_get_full_once(
+                s3_conditional_verify_full_once(
                     op,
                     runtime,
                     &env_key,
                     &etag,
                     SPLIT_ENVELOPE_MAX_BYTES,
-                    Some(env_bytes.len() as u64),
-                    Some(&env_digest),
+                    env_len,
+                    &env_digest,
                 )
                 .map_err(|e| anyhow::anyhow!("split generation envelope readback failed: {e}"))?;
                 etag
@@ -2812,7 +3058,7 @@ impl DirectS3SplitV4Session {
         let env_seal = HistoricalSeal {
             generation: next_gen,
             digest: env_digest,
-            bytes: env_bytes.len() as u64,
+            bytes: env_len,
             etag: env_etag,
         };
         let head_wire = RemoteSplitHeadWire {
@@ -2825,12 +3071,20 @@ impl DirectS3SplitV4Session {
             predecessor_head_etag: prior.as_ref().map(|(tag, _)| tag.clone()),
         };
         let head_bytes = serde_json::to_vec(&head_wire)?;
+        let head_len = head_bytes.len() as u64;
         let head_digest = hash_bytes(&head_bytes);
         let cond = match &prior {
             None => Condition::IfNoneMatchStar,
             Some((tag, _)) => Condition::IfMatch(tag.clone()),
         };
-        let head_etag = match s3_conditional_put_once(op, runtime, &self.head_key(), &head_bytes, &cond)? {
+        let head_etag = match s3_conditional_put_owned_once(
+            op,
+            runtime,
+            &self.head_key(),
+            head_bytes,
+            Some(head_digest.clone()),
+            &cond,
+        )? {
             ConditionalPutOutcome::PreconditionFailed { status } => {
                 return Ok(SplitPublishOutcome::ConflictHold {
                     proposal_id: export_receipt.proposal_id,
@@ -2849,14 +3103,14 @@ impl DirectS3SplitV4Session {
             });
         }
 
-        let _ = s3_conditional_get_full_once(
+        s3_conditional_verify_full_once(
             op,
             runtime,
             &self.head_key(),
             &head_etag,
             HEAD_POINTER_MAX_BYTES,
-            Some(head_bytes.len() as u64),
-            Some(&head_digest),
+            head_len,
+            &head_digest,
         )
         .map_err(|e| anyhow::anyhow!("split head readback failed: {e}"))?;
 
