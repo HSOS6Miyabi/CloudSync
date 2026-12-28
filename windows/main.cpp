@@ -9860,15 +9860,56 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 bool menuHasWizard=false;
                 for(auto const& item:settingsMenu.Items())if(auto menuItem=item.try_as<MenuFlyoutItem>())if(std::wstring(menuItem.Text())==ui::tr(L"Setup wizard"))menuHasWizard=true;
                 if(!menuHasWizard)throw std::runtime_error("Help & settings menu has no Setup wizard command");
+                // Account fields live under the current workspace expander, not the
+                // Sync page checked above. Select the exact current owned workspace
+                // before waiting for the account page and its realized controls.
+                show_settings(1);
+                if(!workspaceList||!workspaceDetailsExpander||pages.size()<=1)throw std::runtime_error("SMOKE_ACCOUNT_CONTROLS_MISSING");
+                int currentIndex=-1;
+                for(uint32_t i=0;i<workspaceList.Items().Size();++i){
+                    auto item=workspaceList.Items().GetAt(i).try_as<ListBoxItem>();
+                    if(item&&item.Tag()&&std::wstring(unbox_value<hstring>(item.Tag()))==profileId){
+                        if(currentIndex>=0)throw std::runtime_error("SMOKE_ACCOUNT_CURRENT_DUPLICATE");
+                        currentIndex=static_cast<int>(i);
+                    }
+                }
+                if(currentIndex<0)throw std::runtime_error("SMOKE_ACCOUNT_CURRENT_MISSING");
+                workspaceList.SelectedIndex(currentIndex);
+                auto accountReady=[&]{
+                    auto scroll=pageHost.Content().try_as<ScrollViewer>();
+                    return workspaceDetailsExpander&&navigation.SelectedIndex()==1&&selected_workspace_id()==profileId&&scroll&&scroll.Content().try_as<FrameworkElement>()==pages[1].try_as<FrameworkElement>()&&
+                        findById(findById,settings.Content().as<DependencyObject>(),L"WorkspaceConnectionDetails").try_as<Expander>()==workspaceDetailsExpander&&
+                        workspaceDetailsExpander.Visibility()==Visibility::Visible;
+                };
+                for(int i=0;i<40&&!accountReady();++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
+                if(!accountReady())throw std::runtime_error("SMOKE_ACCOUNT_DETAILS_NOT_LIVE");
+                workspaceDetailsExpander.IsExpanded(true);
+                auto liveFolder=[&](TextBox const& field,wchar_t const* id){
+                    return accountReady()&&workspaceDetailsExpander.IsExpanded()&&field&&field.ActualWidth()>0&&
+                        findById(findById,settings.Content().as<DependencyObject>(),id).try_as<TextBox>()==field;
+                };
+                for(int i=0;i<40&&(!liveFolder(root,L"SettingsLocalFolder")||!liveFolder(state,L"SettingsIndexFolder"));++i){
+                    co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
+                }
+                if(!liveFolder(root,L"SettingsLocalFolder"))throw std::runtime_error("SMOKE_ACCOUNT_LOCAL_NOT_LIVE");
+                if(!liveFolder(state,L"SettingsIndexFolder"))throw std::runtime_error("SMOKE_ACCOUNT_INDEX_NOT_LIVE");
                 // The two folder fields must expose distinct semantic Browse
                 // actions, without changing the visible button text or path value.
                 auto verifyFolderBrowse=[&](Grid const& row,TextBox const& field,wchar_t const* fieldId,wchar_t const* browseId,wchar_t const* browseName){
-                    if(!row||row.Children().Size()!=3||row.Children().GetAt(0).try_as<TextBox>()!=field||field.TextWrapping()!=TextWrapping::Wrap||
-                        AutomationProperties::GetAutomationId(field)!=hstring(fieldId))
-                        throw std::runtime_error("folder path field lost its exact semantic identity");
+                    auto tag=std::wstring_view(fieldId)==L"SettingsLocalFolder"?"ACCOUNT_LOCAL":
+                        std::wstring_view(fieldId)==L"SettingsIndexFolder"?"ACCOUNT_INDEX":
+                        std::wstring_view(fieldId)==L"WpsSetupLocalFolder"?"WPS_LOCAL":"WPS_INDEX";
+                    auto fail=[&](char const* check){throw std::runtime_error(std::string("SMOKE_FOLDER_")+tag+"_"+check);};
+                    if(!row)fail("PARENT");
+                    if(row.Children().Size()!=3)fail("ROW_SIZE");
+                    if(row.Children().GetAt(0).try_as<TextBox>()!=field)fail("ROW_FIELD");
+                    if(field.TextWrapping()!=TextWrapping::Wrap)fail("WRAP");
+                    if(AutomationProperties::GetAutomationId(field)!=hstring(fieldId))fail("FIELD_ID");
                     auto browse=row.Children().GetAt(1).try_as<Button>();
-                    if(!browse||buttonText(browse)!=ui::tr(L"Browse…")||AutomationProperties::GetAutomationId(browse)!=hstring(browseId)||
-                        AutomationProperties::GetName(browse)!=ui::htr(browseName))throw std::runtime_error("folder Browse action has incorrect semantic identity");
+                    if(!browse)fail("BROWSE_CONTROL");
+                    if(buttonText(browse)!=ui::tr(L"Browse…"))fail("BROWSE_LABEL");
+                    if(AutomationProperties::GetAutomationId(browse)!=hstring(browseId))fail("BROWSE_ID");
+                    if(AutomationProperties::GetName(browse)!=ui::htr(browseName))fail("BROWSE_NAME");
                 };
                 verifyFolderBrowse(root.Parent().try_as<Grid>(),root,L"SettingsLocalFolder",L"SettingsBrowseLocalFolder",L"Browse for the local sync folder");
                 verifyFolderBrowse(state.Parent().try_as<Grid>(),state,L"SettingsIndexFolder",L"SettingsBrowseIndexFolder",L"Browse for the index directory");
@@ -9883,6 +9924,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     auto row=folder_field(field,browseId,browseName).as<Grid>();verifyFolderBrowse(row,field,fieldId,browseId,browseName);
                     if(field.Text()!=before)throw std::runtime_error("folder semantic identity changed synthetic path data");
                 }
+                // Return to the original Sync page before the existing wizard checks.
+                workspaceDetailsExpander.IsExpanded(false);
+                show_settings(0);
+                wizardEntry=nullptr;
+                for(int i=0;i<40;++i){
+                    auto live=settings.Content().as<DependencyObject>();
+                    wizardEntry=findById(findById,live,L"SetupWizardButton").try_as<Button>();
+                    if(navigation.SelectedIndex()==0&&wizardEntry&&wizardEntry.ActualWidth()>0&&
+                        findById(findById,live,L"GetStartedButton").try_as<Button>())break;
+                    wizardEntry=nullptr;
+                    co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;
+                }
+                if(!wizardEntry)throw std::runtime_error("SMOKE_SYNC_ENTRY_AFTER_ACCOUNT");
                 // Layout-only regression on a separate wizard in the existing smoke
                 // window. The synthetic host cannot start an agent or write a profile.
                 {
