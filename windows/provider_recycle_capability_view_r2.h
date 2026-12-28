@@ -39,16 +39,16 @@ constexpr bool default_both_recycle_for_new(Scope requested,const ActiveEvidence
 }
 struct Copy {std::wstring_view zh,en;};
 constexpr Copy unqualified_local{L"尚未验证 Windows 回收站及原对象关联。",L"Windows Recycle Bin and original-object association are not yet verified."};
-constexpr Copy unqualified_remote{L"当前没有已验证的远端回收站或 CS 原对象回收实现。",L"No verified remote Trash or CloudSync original-object recycle implementation."};
+constexpr Copy unqualified_remote{L"当前没有已验证的远端回收站或 CloudSync 原对象回收实现。",L"No verified remote Trash or CloudSync original-object recycle implementation."};
 constexpr Copy unqualified_restore{L"尚未验证两端按原对象恢复。不能把重新上传当作恢复。",L"Original-object recovery on both sides is not verified. Upload is not a substitute for restore."};
-constexpr Copy local_ok{L"此工作区的 Windows 回收已验证。",L"Windows recycling is verified for this workspace."};
+constexpr Copy local_ok{L"此工作区的 Windows 回收站支持已验证。",L"Windows recycling is verified for this workspace."};
 constexpr Copy remote_ok{L"此工作区的远端原对象回收已验证。",L"Remote original-object recycling is verified for this workspace."};
 constexpr Copy restore_ok{L"此工作区已验证两端原对象恢复。",L"Original-object restore on both sides is verified for this workspace."};
-constexpr Copy wps_doc{L"WPS 文档说明云回收站；当前原对象回收与恢复尚未实际验证。",L"WPS documents a cloud Recycle Bin; original-object recycling and restore are not yet verified."};
-constexpr Copy core_native{L"Native 已具有内部原对象账本候选；实际工作区回收与恢复尚未资格化。",L"Native has internal original-object ledger work; workspace recycle and restore are not yet qualified."};
-constexpr Copy core_managed{L"受管理本地仓库是本地模式，当前无对端回收站；内部文件恢复不等于 Windows 回收站。",L"Managed Local is a local mode with no remote Trash; internal file-restore work is not Windows Recycle Bin proof."};
-constexpr Copy restic_history{L"Restic 快照/文件历史不是原对象回收站。",L"Restic snapshots and file history are not an original-object Recycle Bin."};
-constexpr Copy direct_general{L"此传输没有 CS 已验证的统一远端回收站。后续专用 CS 回收存储须独立验证，不借用普通目录。",L"This transport has no CloudSync-verified common remote Trash. Future dedicated CloudSync recycle storage must be qualified separately, not use an ordinary folder."};
+constexpr Copy wps_doc{L"WPS 文档说明提供云回收站；原对象回收与恢复尚未完成实际验证。",L"WPS documents a cloud Recycle Bin; original-object recycling and restore are not yet verified."};
+constexpr Copy core_native{L"原生模式已具备内部原对象恢复记录基础；实际工作区的回收与恢复尚未完成验证。",L"Native has internal original-object ledger work; workspace recycle and restore are not yet qualified."};
+constexpr Copy core_managed{L"受管理本地仓库为本地模式，没有远端回收站；内部文件恢复不同于 Windows 回收站。",L"Managed Local is a local mode with no remote Trash; internal file-restore work is not Windows Recycle Bin proof."};
+constexpr Copy restic_history{L"Restic 快照与文件历史不是原对象回收站。",L"Restic snapshots and file history are not an original-object Recycle Bin."};
+constexpr Copy direct_general{L"此存储传输方式没有经 CloudSync 验证的统一远端回收站。后续专用 CloudSync 回收存储须独立完成验证，不会借用普通目录。",L"This transport has no CloudSync-verified common remote Trash. Future dedicated CloudSync recycle storage must be qualified separately, not use an ordinary folder."};
 constexpr Copy direction_copy(Scope requested,Direction d,const ActiveEvidence& e){
     if(can_recycle(requested,d,e))return d==Direction::local?local_ok:remote_ok;
     if(d==Direction::local)return unqualified_local;

@@ -130,9 +130,11 @@ struct StorageEditor{
     ComboBox backend;
     ScrollViewer scroll;
     StackPanel form,contents;
+    InfoBar browseError;
     Grid categories;
     std::vector<Button> categoryButtons;
     std::vector<StoragePane> panes;
+    Style accentTabStyle{nullptr};
     static constexpr wchar_t const* categoryNames[]={L"Connection",L"Credentials",L"Transfer",L"Advanced"};
     static constexpr wchar_t const* categoryKeys[]={L"connection",L"credentials",L"transfer",L"advanced"};
     int activeCategory=0;
@@ -154,14 +156,18 @@ struct StorageEditor{
             categoryButtons[i].Visibility(visible?Visibility::Visible:Visibility::Collapsed);
             categories.ColumnDefinitions().GetAt(i).Width({visible?1.0:0.0,visible?GridUnitType::Star:GridUnitType::Pixel});
             auto tab=categoryButtons[i];
-            if(i==category){tab.Background(brush(0,103,192));tab.Foreground(brush(255,255,255));}
-            else{tab.ClearValue(Control::BackgroundProperty());tab.ClearValue(Control::ForegroundProperty());}
+            if(i==category){
+                if(accentTabStyle)tab.Style(accentTabStyle);
+            }else{
+                tab.ClearValue(FrameworkElement::StyleProperty());
+            }
             Automation::AutomationProperties::SetItemStatus(tab,i==category?ui::htr(L"Selected"):hstring{});
         }
         for(size_t i=0;i<panes.size();++i){
             auto& pane=panes[i];StackPanel panels[]={pane.page,pane.authentication,pane.transfers,pane.advancedPage};
             for(int j=0;j<4;++j)panels[j].Visibility(static_cast<int>(i)==selected&&j==category?Visibility::Visible:Visibility::Collapsed);
         }
+        if(browseError)browseError.IsOpen(false);
         scroll.ChangeView(nullptr,box_value(0.0).as<Windows::Foundation::IReference<double>>(),nullptr,true);
     }
     StorageMap originalOptions,originalCredentials;
@@ -196,37 +202,66 @@ struct StorageEditor{
     void credential(StoragePane& pane,StackPanel const& parent,StackPanel const& env,wchar_t const* key,wchar_t const* label){
         PasswordBox password;password.Header(box_value(ui::htr(label)));password.PlaceholderText(ui::htr(L"Enter value or use an environment variable"));
         Automation::AutomationProperties::SetName(password,ui::htr(label));parent.Children().Append(password);
-        TextBox name;name.Header(box_value(hstring(ui::tr(label)+ui::tr(L" environment variable"))));name.PlaceholderText(ui::htr(L"Optional variable name"));
+        auto envHeader=hstring(ui::tr(label)+ui::tr(L" environment variable"));
+        TextBox name;name.Header(box_value(envHeader));name.PlaceholderText(ui::htr(L"Optional variable name"));
+        Automation::AutomationProperties::SetName(name,envHeader);
         env.Children().Append(name);pane.credentials.push_back({key,L"",password,name});
     }
     TextBox browse_field(StoragePane& pane,StackPanel const& parent,wchar_t const* key,wchar_t const* label,HWND owner,bool directory,bool enabled=true){
         Grid row;ColumnDefinition mainColumn,buttonColumn;mainColumn.Width({1,GridUnitType::Star});buttonColumn.Width({1,GridUnitType::Auto});row.ColumnDefinitions().Append(mainColumn);row.ColumnDefinitions().Append(buttonColumn);row.ColumnSpacing(8);
         StackPanel input;auto box=field(pane,input,key,label).input;box.IsEnabled(enabled);row.Children().Append(input);
         auto select=button(L"Browse…");select.IsEnabled(enabled);Automation::AutomationProperties::SetName(select,hstring(ui::tr(L"Browse ")+ui::tr(label)));select.VerticalAlignment(VerticalAlignment::Bottom);Grid::SetColumn(select,1);
-        select.Click([box,owner,directory](auto&&,auto&&){
+        auto weakError=winrt::make_weak(browseError);
+        select.Click([box,owner,directory,weakError](auto&&,auto&&){
             try{
+                if(auto err=weakError.get())err.IsOpen(false);
                 auto picker=create_instance<IFileOpenDialog>(CLSID_FileOpenDialog);
                 DWORD options{};check_hresult(picker->GetOptions(&options));
                 check_hresult(picker->SetOptions(options|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|(directory?FOS_PICKFOLDERS:FOS_FILEMUSTEXIST)));
                 auto result=picker->Show(owner);if(result==HRESULT_FROM_WIN32(ERROR_CANCELLED))return;check_hresult(result);
                 com_ptr<IShellItem> item;check_hresult(picker->GetResult(item.put()));
                 PWSTR raw=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&raw));box.Text(hstring(raw));CoTaskMemFree(raw);
-            }catch(hresult_error const& e){MessageBoxW(owner,e.message().c_str(),L"CloudSync",MB_ICONERROR);}
+            }catch(hresult_error const& e){
+                if(auto err=weakError.get()){
+                    err.Message(e.message().empty()?hstring(ui::chinese()?L"无法打开文件选择器。":L"Could not open the file picker."):e.message());
+                    err.IsOpen(true);
+                }
+            }catch(...){
+                if(auto err=weakError.get()){
+                    err.Message(hstring(ui::chinese()?L"无法打开文件选择器。":L"Could not open the file picker."));
+                    err.IsOpen(true);
+                }
+            }
         });pane.fields.back().browse=select;row.Children().Append(select);parent.Children().Append(row);return box;
     }
     explicit StorageEditor(Window const& window,std::wstring const& source,TransportCapabilities capabilities={}):transportCapabilities(capabilities){
         auto owner=hwnd(window);auto root=window.Content().as<FrameworkElement>();
+        try{
+            if(auto app=Application::Current()){
+                if(auto found=app.Resources().TryLookup(box_value(L"AccentButtonStyle")))accentTabStyle=found.try_as<Style>();
+            }
+        }catch(...){}
         dialog.XamlRoot(root.XamlRoot());dialog.RequestedTheme(root.ActualTheme());dialog.Title(box_value(ui::htr(L"Configure storage")));
-        dialog.PrimaryButtonText(ui::htr(L"Save configuration"));dialog.CloseButtonText(ui::htr(L"Cancel"));dialog.DefaultButton(ContentDialogButton::Close);
-        form.Width(std::max(300.0,std::min(480.0,root.ActualWidth()-100.0)));form.Spacing(10);form.Padding({0,0,4,4});contents.Padding({0,4,12,8});
+        dialog.Resources().Insert(box_value(L"ContentDialogMaxWidth"),box_value(600.0));
+        dialog.PrimaryButtonText(ui::htr(L"Save configuration"));dialog.CloseButtonText(ui::htr(L"Cancel"));dialog.DefaultButton(ContentDialogButton::Primary);
+        form.HorizontalAlignment(HorizontalAlignment::Stretch);form.MinWidth(300.0);form.MaxWidth(std::max(320.0,std::min(520.0,root.ActualWidth()-100.0)));form.Spacing(10);form.Padding({0,0,4,4});contents.Padding({0,4,12,8});
         contents.Spacing(0);
+        browseError.Severity(InfoBarSeverity::Error);browseError.IsClosable(true);browseError.IsOpen(false);
         backend.Header(box_value(ui::htr(L"Storage backend")));backend.HorizontalAlignment(HorizontalAlignment::Stretch);
         Automation::AutomationProperties::SetName(backend,ui::htr(L"Storage backend"));
         for(auto name:names)backend.Items().Append(box_value(ui::htr(name)));
         form.Children().Append(backend);
         categories.ColumnSpacing(4);
-        for(int i=0;i<4;++i){ColumnDefinition column;column.Width({1,GridUnitType::Star});categories.ColumnDefinitions().Append(column);Button tab;tab.Content(box_value(ui::htr(categoryNames[i])));tab.HorizontalAlignment(HorizontalAlignment::Stretch);tab.Padding({4,6,4,6});tab.Click([this,i](auto&&,auto&&){select_category(i);});Grid::SetColumn(tab,i);categories.Children().Append(tab);categoryButtons.push_back(tab);}
+        for(int i=0;i<4;++i){
+            ColumnDefinition column;column.Width({1,GridUnitType::Star});categories.ColumnDefinitions().Append(column);
+            auto tabLabel=ui::htr(categoryNames[i]);
+            Button tab;tab.Content(box_value(tabLabel));tab.HorizontalAlignment(HorizontalAlignment::Stretch);tab.Padding({4,6,4,6});
+            Automation::AutomationProperties::SetName(tab,tabLabel);
+            ToolTipService::SetToolTip(tab,box_value(tabLabel));
+            tab.Click([this,i](auto&&,auto&&){select_category(i);});Grid::SetColumn(tab,i);categories.Children().Append(tab);categoryButtons.push_back(tab);
+        }
         form.Children().Append(categories);
+        form.Children().Append(browseError);
         panes.resize(std::size(keys));
         for(size_t i=0;i<panes.size();++i){
             auto& pane=panes[i];pane.page=StackPanel();pane.page.Spacing(12);
@@ -357,8 +392,9 @@ struct StorageEditor{
                     if(f.choice)f.choice.Visibility(Visibility::Collapsed);
                     if(f.check)f.check.Visibility(Visibility::Collapsed);
                     if(f.browse)f.browse.Visibility(Visibility::Collapsed);
-                    pane.page.Children().Append(subdued(hstring(L"Existing environment-referenced setting retained unchanged: "+f.key+
-                        L". Edit the configuration JSON directly to replace this reference; the value is not displayed.")));
+                    pane.page.Children().Append(raw_subdued(hstring(ui::chinese()
+                        ?(L"已原样保留现有的环境变量引用设置："+f.key+L"。如需替换此引用，请直接编辑配置 JSON 文件；此处不显示其值。")
+                        :(L"Existing environment-referenced setting retained unchanged: "+f.key+L". Edit the configuration JSON directly to replace this reference; the value is not displayed."))));
                     if(originalBackend==1&&!s3TuningReferenceNotice&&(f.key==L"multipart_part_mib"||f.key==L"multipart_concurrency")){
                         pane.page.Children().Append(subdued(L"For imported environment-referenced S3 multipart settings, this editor retains the reference name. Changing its resolved numeric value changes transfer tuning; replacing or removing the reference name may change the existing workspace index binding. No automatic rebind is performed."));
                         s3TuningReferenceNotice=true;

@@ -78,8 +78,7 @@ struct Notices {
     HWND host=nullptr;
     bool start(HWND window){
         if(attempted)return bool(manager);
-        attempted=true;
-        if(!sdk::AppNotificationManager::IsSupported())return false;
+        if(!sdk::AppNotificationManager::IsSupported()){attempted=true;return false;}
         GUID id{};
         winrt::check_hresult(CoCreateGuid(&id));
         static_assert(sizeof(token)==8);
@@ -90,7 +89,8 @@ struct Notices {
         auto current=sdk::AppNotificationManager::Default();
         handler=current.NotificationInvoked(forward_callback);
         try{current.Register();}
-        catch(...){current.NotificationInvoked(handler);token=0;throw;}
+        catch(...){current.NotificationInvoked(handler);token=0;key.clear();throw;}
+        attempted=true;
         manager=current;
         if(!SetPropW(window,owner_property,reinterpret_cast<HANDLE>(token))){stop();return false;}
         host=window;
@@ -101,7 +101,21 @@ struct Notices {
         token=0;
         if(!manager)return;
         try{manager.NotificationInvoked(handler);}catch(...){}
-        try{manager.RemoveByGroupAsync(key);}catch(...){}
+        try{
+            auto op=manager.RemoveByGroupAsync(key);
+            APTTYPE aptType{};
+            APTTYPEQUALIFIER aptQual{};
+            bool isSta=SUCCEEDED(CoGetApartmentType(&aptType,&aptQual))&&
+                (aptType==APTTYPE_STA||aptType==APTTYPE_MAINSTA);
+            if(!isSta){
+                (void)op.wait_for(std::chrono::milliseconds(250));
+            }else{
+                auto deadline=GetTickCount64()+150ULL;
+                while(op.Status()==winrt::Windows::Foundation::AsyncStatus::Started&&GetTickCount64()<deadline){
+                    Sleep(5);
+                }
+            }
+        }catch(...){}
         try{manager.Unregister();}catch(...){}
         manager=nullptr;
     }
