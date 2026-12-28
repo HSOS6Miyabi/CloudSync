@@ -1317,7 +1317,20 @@ mod joint_queue_workspace_tests {
                 ("excluded.bin",true,vec![(1,231)]),
             ]{
                 let file=root.join(name);fs::write(&file,PAYLOAD)?;
-                if excluded{provider.policy(&file,true,false)?;ensure!(cloud::placeholder_is_excluded(&file)?==Some(true));}
+                if excluded{
+                    // Match the existing V2 service_policy/native restart fixture.
+                    use std::os::windows::ffi::OsStrExt;
+                    unsafe extern "C" {
+                        fn cs_cache_policy(path:*const u16,id:*const u8,len:u32,action:i32)->i32;
+                    }
+                    let path:Vec<u16>=file.as_os_str().encode_wide().chain([0]).collect();
+                    let hr=unsafe{cs_cache_policy(path.as_ptr(),std::ptr::null(),0,1)};
+                    ensure!(hr>=0,"owned V2 exclusion: {hr:#x}");
+                    ensure!(cloud::placeholder_is_excluded(&file)?==Some(true));
+                    cloud::shell_sync_status(&file,cloud::ShellSyncState::Excluded);
+                    let flags=cloud::shell_read_sync_flags(&file)?.unwrap_or_default();
+                    ensure!(flags&0x104==0x100,"owned V2 exclusion flags={flags:#x}");
+                }
                 let id=cloud::file_id(&file)?;item_ids.push((file.clone(),id.clone()));
                 ensure!(publisher.publish_item(&root,&state,"epoch",name,"v1",excluded,&JointBadgeEvidence::KnownAbsent)?);
                 let observed=super::super::shell_read_joint_custom_states(&root,&file)?.context("V2 exact strict display")?;
