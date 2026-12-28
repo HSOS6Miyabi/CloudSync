@@ -349,6 +349,7 @@ struct StorageEditor{
                 if(!pane.ftpsCaReferenceNote)throw std::runtime_error("Could not display the existing FTPS CA reference. The original configuration was not changed.");
                 pane.ftpsCaReferenceNote.Visibility(Visibility::Visible);
             }
+            bool s3TuningReferenceNotice=false;
             for(auto& f:pane.fields){
                 if(storage_reference_contract::preserve(true,originalBackend==5&&f.key==L"tls_ca_file",originalCredentials.contains(f.key))){
                     // The CLI resolves this opaque reference; never read or materialize its value here.
@@ -358,6 +359,10 @@ struct StorageEditor{
                     if(f.browse)f.browse.Visibility(Visibility::Collapsed);
                     pane.page.Children().Append(subdued(hstring(L"Existing environment-referenced setting retained unchanged: "+f.key+
                         L". Edit the configuration JSON directly to replace this reference; the value is not displayed.")));
+                    if(originalBackend==1&&!s3TuningReferenceNotice&&(f.key==L"multipart_part_mib"||f.key==L"multipart_concurrency")){
+                        pane.page.Children().Append(subdued(L"For imported environment-referenced S3 multipart settings, this editor retains the reference name. Changing its resolved numeric value changes transfer tuning; replacing or removing the reference name may change the existing workspace index binding. No automatic rebind is performed."));
+                        s3TuningReferenceNotice=true;
+                    }
                     continue;
                 }
                 auto value=originalOptions.find(f.key);if(value!=originalOptions.end())f.set(value->second);
@@ -422,7 +427,7 @@ struct StorageEditor{
             require(L"bucket","Enter the S3 bucket name");
             if(entered(L"access_key_id")!=entered(L"secret_access_key"))throw std::runtime_error("Enter both S3 access keys or leave both empty");
             auto part=integer(L"multipart_part_mib",16,5,512,"Enter an S3 part size from 5 to 512 MiB using digits only"),parallel=integer(L"multipart_concurrency",4,1,16,"Enter S3 concurrent parts from 1 to 16 using digits only");
-            if(part&&parallel&&part*parallel>1024)throw std::runtime_error("Reduce the part size or concurrency to keep buffers within 1024 MiB");
+            if(part&&parallel&&part*parallel>1024)throw std::runtime_error("Reduce the part size or concurrency so their configured product is at most 1024 MiB");
         }
         if(selected>=2){
             require(L"endpoint","Enter the endpoint URL");
