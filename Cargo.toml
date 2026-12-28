@@ -17,6 +17,7 @@ owned-wps-recycle-fixture = []
 owned-wps-loopback-fixture = ["wps365-sdk/owned-wps-loopback-fixture"]
 
 [dependencies]
+xml-rs = "=0.8.29"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 anyhow = "1"
 aes256ctr_poly1305aes = "=0.2.1"

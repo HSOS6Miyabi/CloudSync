@@ -5,12 +5,13 @@
 //! * WPS 365: provider quota from the authenticated account endpoints
 //!   (`plussvr.wps.cn/spaces/v2/user/spaces/usage/companies/{id}` and the v1
 //!   company space fallback), using the same WPS cookie session.
-//! * Other remote backends: state "unknown" with explicit nulls (no synthetic
+//! * SFTP reports filesystem availability and WebDAV reports DAV quota.
+//! * Unsupported backends use explicit nulls (no synthetic
 //!   total from free+used). Workspace size is reported separately when --root
 //!   is supplied.
 
 use crate::remote_store::Config;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -177,6 +178,33 @@ pub fn report_storage(config_path: &Path, root: Option<&Path>) -> UsageReport {
             r
         }
         "wps" => report_wps(&config, r),
+        "sftp" | "webdav" => {
+            let sftp=backend=="sftp";
+            let response=if sftp {crate::remote_store::sftp_capacity(&config)} else {crate::remote_store::webdav_capacity(&config)};
+            match response {
+                Ok(Some((total,available))) if sftp && available<=total && total>0=>{
+                    r.state="ok".into();r.source="sftp-volume".into();
+                    r.total_bytes=Some(total);r.free_bytes=Some(available);
+                    r.detail="sftp-filesystem".into();
+                }
+                Ok(Some((used,free))) if !sftp && used.checked_add(free).is_some()=>{
+                    r.state="ok".into();r.source="provider-quota".into();
+                    r.total_bytes=Some(used+free);r.used_bytes=Some(used);r.free_bytes=Some(free);
+                    r.detail="webdav-quota".into();
+                }
+                Ok(None)=>{r.state="unsupported".into();r.detail="quota-unsupported".into();}
+                Ok(Some(_))=>{r.state="unknown".into();r.detail="quota-invalid".into();}
+                Err(e)=>{
+                    r.state="unknown".into();
+                    r.detail=if e.downcast_ref::<crate::remote_store::SftpHostIdentityError>().is_some(){"quota-identity".into()}
+                    else {match e.to_string().as_str(){
+                        code @ ("quota-config-invalid"|"quota-timeout"|"quota-invalid"|"quota-access-denied")=>code.to_string(),
+                        _=>"quota-connection-failed".into()
+                    }};
+                }
+            }
+            r
+        },
         other => {
             r.source = "none".into();
             r.state = "unknown".into();
@@ -192,11 +220,6 @@ fn json_u64(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
         if let Some(n) = v.as_u64() {
             return Some(n);
         }
-        if let Some(f) = v.as_f64() {
-            if f.is_finite() && f >= 0.0 {
-                return Some(f as u64);
-            }
-        }
         if let Some(s) = v.as_str() {
             if let Ok(n) = s.trim().parse::<u64>() {
                 return Some(n);
@@ -206,86 +229,80 @@ fn json_u64(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
     None
 }
 
-fn wps_cookie_client(config: &Config) -> Result<wps365_sdk::WpsClient> {
-    wps365_sdk::WpsClient::from_config(config, None).context("initialize WPS session")
+fn quota_status(status:u16)->&'static str {
+    match status {
+        401=>"wps-auth",403=>"quota-access-denied",408|504=>"quota-timeout",
+        429=>"quota-rate-limit",500..=599=>"quota-service",404=>"wps-no-quota",_=>"quota-invalid",
+    }
 }
 
-fn fetch_wps_quota(config: &Config) -> Result<(u64, u64, &'static str)> {
-    let client = wps_cookie_client(config)?;
-    let info = client.login_info().context("verify WPS sign-in")?;
-    if info.companyid == 0 {
-        bail!("WPS account has no company id; provider quota is unavailable for this account type");
-    }
-    let cookie = client.cookie_header();
-    let http = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .context("create WPS quota HTTP client")?;
-    let user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    let company = info.companyid;
-    let endpoints: [(String, &'static str); 2] = [
-        (format!("https://plussvr.wps.cn/spaces/v2/user/spaces/usage/companies/{company}"), "provider-quota"),
-        (format!("https://plussvr.wps.cn/spaces/v1/companies/{company}/space"), "provider-quota"),
-    ];
-    let mut errors = Vec::new();
-    for (url, source) in endpoints {
-        let response = http
-            .get(&url)
-            .header("Cookie", &cookie)
-            .header("Accept", "application/json")
-            .header("User-Agent", user_agent)
-            .send();
-        let response = match response {
-            Ok(r) => r,
-            Err(e) => {
-                errors.push(format!("{url}: {e}"));
-                continue;
-            }
+fn quota_fields(v:&serde_json::Value)->Option<(u64,u64)>{
+    // Keep total and usage together. Never combine company and user scopes.
+    [Some(v),v.get("data"),v.get("space"),v.pointer("/data/space"),v.get("result")]
+        .into_iter().flatten().find_map(|obj|{
+            let total=json_u64(obj,&["quota","total","total_quota","space_quota","capacity","total_space"])?;
+            let used=json_u64(obj,&["usage","used","used_quota","used_space","usage_bytes","used_size"])?;
+            (total>0).then_some((total,used))
+        })
+}
+
+fn fetch_wps_quota(config:&Config)->std::result::Result<(u64,u64,&'static str),&'static str>{
+    use std::io::Read;
+    let client=wps365_sdk::WpsClient::from_config(config,None).map_err(|_|"quota-config-invalid")?;
+    let info=client.login_info().map_err(|err|{
+        if let Some(api)=err.downcast_ref::<wps365_sdk::ApiError>(){
+            if matches!(api.result.as_str(),"TokenInvalid"|"InvalidWpssid"|"userNotLogin"|"SessionIDNotExist"|"TokenExpired"){"wps-auth"}
+            else {quota_status(api.status)}
+        }else if err.downcast_ref::<reqwest::Error>().is_some_and(|e|e.is_timeout()){"quota-timeout"}
+        else {"quota-network"}
+    })?;
+    let company=info.companyid;
+    if company==0{return Err("wps-no-company")}
+    let http=reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(10))
+        .build().map_err(|_|"quota-config-invalid")?;
+    let mut last="wps-no-quota";
+    for (path,scope) in [
+        (format!("/spaces/v2/user/spaces/usage/companies/{company}"),"wps-user-quota"),
+        (format!("/spaces/v1/companies/{company}/space"),"wps-company-quota")
+    ]{
+        let response=match http.get(format!("https://plussvr.wps.cn{path}"))
+            .header("Cookie",client.cookie_header()).header("Accept","application/json")
+            .header("User-Agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36").send(){
+            Ok(r)=>r,
+            Err(e)=>{last=if e.is_timeout(){"quota-timeout"}else{"quota-network"};continue;}
         };
-        let status = response.status();
-        let value: serde_json::Value = match response.json() {
-            Ok(v) => v,
-            Err(e) => {
-                errors.push(format!("{url}: HTTP {status}, non-JSON response ({e})"));
-                continue;
-            }
-        };
-        let result = value.get("result").and_then(|v| v.as_str()).unwrap_or_default();
-        if !status.is_success() || (!result.is_empty() && result != "ok") {
-            errors.push(format!("{url}: HTTP {status}, result={result:?}"));
+        if !response.status().is_success(){
+            let reason=quota_status(response.status().as_u16());
+            if matches!(reason,"wps-auth"|"quota-rate-limit"){return Err(reason)}
+            if reason!="wps-no-quota"{last=reason;}
             continue;
         }
-        let quota = json_u64(&value, &["quota", "total", "total_quota", "space_quota", "capacity"]);
-        let used = json_u64(&value, &["usage", "used", "used_quota", "used_space", "usage_bytes"]);
-        if let (Some(quota), Some(used)) = (quota, used) {
-            if quota > 0 {
-                return Ok((quota, used, source));
-            }
-            errors.push(format!("{url}: quota is zero or missing"));
-        } else {
-            errors.push(format!("{url}: response has no quota/usage fields (keys: {:?})", value.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())));
+        let mut body=Vec::new();
+        if response.take(1048577).read_to_end(&mut body).is_err()||body.len()>1048576{last="quota-invalid";continue;}
+        let Ok(value)=serde_json::from_slice::<serde_json::Value>(&body) else {last="quota-invalid";continue;};
+        match value.get("result").and_then(|r|r.as_str()){
+            None|Some("ok"|"")=>{},
+            Some("TokenInvalid"|"InvalidWpssid"|"userNotLogin"|"SessionIDNotExist"|"TokenExpired")=>return Err("wps-auth"),
+            Some("PermissionDenied"|"NoPermission"|"Forbidden"|"AccessDenied")=>{last="quota-access-denied";continue;}
+            _=>{last="quota-service";continue;}
         }
+        if let Some((total,used))=quota_fields(&value){return Ok((total,used,scope))}
     }
-    bail!("{}", errors.join("; "))
+    Err(last)
 }
 
-fn report_wps(config: &Config, mut r: UsageReport) -> UsageReport {
-    match fetch_wps_quota(config) {
-        Ok((quota, used, source)) => {
-            let free = quota.saturating_sub(used);
-            r.state = "ok".into();
-            r.source = source.into();
-            r.total_bytes = Some(quota);
-            r.used_bytes = Some(used);
-            r.free_bytes = Some(free);
-            r.percent_used = Some(((used as f64) * 10000.0 / (quota as f64)).round() / 100.0);
-            r.detail = "WPS 365 provider quota for the signed-in company account".into();
+fn report_wps(config:&Config,mut r:UsageReport)->UsageReport{
+    match fetch_wps_quota(config){
+        Ok((total,used,scope))=>{
+            r.state="ok".into();r.source="provider-quota".into();
+            r.total_bytes=Some(total);r.used_bytes=Some(used);r.free_bytes=Some(total.saturating_sub(used));
+            r.percent_used=Some((used as f64*10000.0/total as f64).round()/100.0);
+            r.detail=scope.into();
         }
-        Err(_) => {
-            r.state = "unknown".into();
-            r.source = "none".into();
-            r.detail = "WPS provider quota is unavailable".into();
-        }
+        Err(code)=>{r.state="unknown".into();r.source="none".into();r.detail=code.into();}
     }
     r
 }
@@ -331,6 +348,18 @@ mod tests {
         assert_eq!(r.state, "error");
         assert!(r.total_bytes.is_none());
         assert!(r.error.is_some());
+    }
+
+    #[test]
+    fn quota_scope_and_errors(){
+        use serde_json::json;
+        assert_eq!(quota_fields(&json!({"data":{"quota":"100","usage":150}})),Some((100,150)));
+        assert_eq!(quota_fields(&json!({"quota":100,"data":{"used":20}})),None);
+        assert_eq!(quota_fields(&json!({"quota":100,"usage":0.25})),None);
+        assert_eq!(quota_fields(&json!({"quota":0,"used":0})),None);
+        assert_eq!(quota_status(401),"wps-auth");
+        assert_eq!(quota_status(403),"quota-access-denied");
+        assert_eq!(quota_status(429),"quota-rate-limit");
     }
 
     #[test]

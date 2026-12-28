@@ -121,6 +121,14 @@ impl Config{
     }
 }
 
+/// Read-only RFC 4331 probe. Do not print transport diagnostics in storage-usage JSON.
+pub(crate) fn webdav_capacity(config:&Config)->Result<Option<(u64,u64)>>{
+    ensure!(config.backend=="webdav","quota-config-invalid");
+    let store=config.open().map_err(|_|anyhow::anyhow!("quota-config-invalid"))?;
+    let Store::Remote{runtime,webdav_empty:Some(control),..}=store else{bail!("quota-config-invalid")};
+    runtime.block_on(control.quota())
+}
+
 impl wps365_sdk::WpsConfig for Config {
     fn backend(&self)->&str{&self.backend}
     fn option(&self,key:&str)->Option<&str>{self.options.get(key).map(String::as_str)}
@@ -807,6 +815,27 @@ impl std::fmt::Display for SftpHostIdentityError{
     }
 }
 impl std::error::Error for SftpHostIdentityError{}
+/// Read the selected SFTP filesystem, never an account quota. Reject other
+/// backends before dispatch: opening a local store may create directories.
+pub(crate) fn sftp_capacity(config:&Config)->anyhow::Result<Option<(u64,u64)>>{
+    ensure!(config.backend=="sftp","SFTP capacity requires an SFTP configuration");
+    #[cfg(not(windows))]
+    {Ok(None)}
+    #[cfg(windows)]
+    {
+        // Reuse the verified host pair and canonical directory agreement.
+        // Suppress capability events so storage-usage emits only its JSON reply.
+        let Store::Sftp(s)=config.open_for_report(true,false,None)? else{
+            bail!("SFTP capacity requires a verified SFTP session")
+        };
+        let native=s.native.as_ref().context("native SFTP session unavailable")?;
+        let client=native.lock().map_err(|_|anyhow::anyhow!("native SFTP session unavailable"))?;
+        if !client.caps.statvfs{return Ok(None)}
+        let sample=client.capacity_root()?.context("SFTP filesystem capacity could not be verified")?;
+        Ok(Some(sample))
+    }
+}
+
 pub struct Sftp{session:ssh2::Sftp,root:String,canonical_root:PathBuf,host_binding:String,mapping:Option<sftp_path_mapping::LexicalMapping>,no_replace_rename:std::sync::OnceLock<bool>,#[cfg(windows)] native:Option<Mutex<crate::sftp_native::NativeSftp>>,#[cfg(windows)] native_binding:Option<(String,crate::sftp_native::Caps)>}
 impl Sftp{
     // URL serialization brackets IPv6 literals; OpenSSH known_hosts owns
@@ -957,8 +986,8 @@ impl Sftp{
             }){
                 Ok((client,binding))=>{
                     let caps=client.caps;
-                    let capacity=client.capacity_root().ok().flatten();
                     if report{
+                        let capacity=client.capacity_root().ok().flatten();
                         let mut info=serde_json::json!({"native_session":true,"copy_data":caps.copy_data,"fsync":caps.fsync,"statvfs":caps.statvfs,"posix_rename":caps.posix_rename});
                         if let Some((total,avail))=capacity{info["capacity_bytes"]=serde_json::json!(total);info["available_bytes"]=serde_json::json!(avail);}
                         if let (Some(m),Some(mr))=(mapping.as_ref(),mapped_root.as_ref()){

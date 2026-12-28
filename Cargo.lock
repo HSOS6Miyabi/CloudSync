@@ -619,6 +619,7 @@ dependencies = [
  "walkdir",
  "windows-sys 0.59.0",
  "wps365-sdk",
+ "xml-rs",
  "zeroize",
  "zstd",
 ]
