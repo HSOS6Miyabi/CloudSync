@@ -206,6 +206,24 @@ pub fn server_branches(db:&Index,q:&BranchRequest)->Result<BTreeMap<u16,String>>
     let t=db.db.unchecked_transaction()?;refresh(&t,SERVER)?;
     let out=leaves(&t,SERVER,&q.branches)?;t.commit()?;Ok(out)
 }
+// Shared companion never refreshes another owner's persistent range tables.
+// When the owner has not yet published its derived summary, return explicit
+// unavailability instead of synthesizing authority from stale groups.
+fn require_shared_range_ready(db:&Index)->Result<()>{
+    if db.db.query_row("SELECT count(*) FROM range_dirty WHERE scope=?1",[SERVER],|r|r.get::<_,i64>(0))?!=0{
+        return Err(crate::index::SharedIndexUnavailable.into())
+    }
+    Ok(())
+}
+pub(crate) fn server_summary_shared_readonly(db:&Index)->Result<TreeSummary>{
+    require_shared_range_ready(db)?;
+    let seq=db.seq()?;
+    Ok(TreeSummary{epoch:db.epoch()?,seq,checkpoint:db.history_checkpoint(seq)?,branches:groups(&db.db,SERVER)?})
+}
+pub(crate) fn server_branches_shared_readonly(db:&Index,q:&BranchRequest)->Result<BTreeMap<u16,String>>{
+    check_snapshot(db,&q.epoch,q.seq)?;require_shared_range_ready(db)?;
+    leaves(&db.db,SERVER,&q.branches)
+}
 pub fn server_entries(db:&Index,q:&LeafRequest)->Result<Entries>{
     check_snapshot(db,&q.epoch,q.seq)?;
     ensure!(q.leaves.len()<=MAX_LEAVES,"too many range leaves");

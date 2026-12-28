@@ -12,6 +12,7 @@
 //! * roots are pinned by numeric IDs so changing a display name cannot redirect
 //!   a destructive operation. Root containers are never renamed or deleted.
 
+pub(crate) mod media_observation;
 mod remote_delete;
 mod remote_original_receipt;
 mod remote_namespace;

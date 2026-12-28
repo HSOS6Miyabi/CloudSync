@@ -90,6 +90,14 @@ pub struct ClientState{pub epoch:String,pub seq:u64,pub base:Entries,pub remote:
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Activity{pub path:String,pub action:String,pub size:u64,pub time:u64}
 pub struct Index{pub db:Connection}
+#[derive(Debug)]
+pub(crate) struct SharedIndexUnavailable;
+impl std::fmt::Display for SharedIndexUnavailable{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str("SHARED_INDEX_UNAVAILABLE: workspace owner snapshot unavailable or recovery pending")
+    }
+}
+impl std::error::Error for SharedIndexUnavailable{}
 #[cfg(all(windows,test))]
 std::thread_local! {
     static TEST_ORDINARY_PUBLISH_PRECOMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -179,12 +187,19 @@ fn flush_groups(t:&Transaction)->Result<()>{
 }
 impl Index{
     pub fn open(path:&Path,root:&Path)->Result<Self>{
-        let db=Connection::open(path)?;db.set_prepared_statement_cache_capacity(128);
+        Self::initialize(Connection::open(path)?,root,false)
+    }
+    pub(crate) fn memory_observation(root:&Path)->Result<Self>{
+        Self::initialize(Connection::open_in_memory()?,root,true)
+    }
+    fn initialize(db:Connection,root:&Path,memory:bool)->Result<Self>{
+        db.set_prepared_statement_cache_capacity(128);
         // This is a read before any normal bootstrap DDL, not a database-file age or size guess.
         let initially_empty_schema:bool=db.query_row("SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_schema)",[],|r|r.get(0))?;
         crate::clientdb::register(&db)?;
         crate::range_tree::register(&db)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA cache_size=-32768; PRAGMA temp.cache_size=-8192; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
+        db.execute_batch(if memory{"PRAGMA temp_store=MEMORY;"}else{"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE;"})?;
+        db.execute_batch(" PRAGMA cache_size=-32768; PRAGMA temp.cache_size=-8192; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
         let name=root.to_string_lossy();
         let metadata=std::fs::metadata(root).context("read workspace root identity")?;
         ensure!(metadata.is_dir(),"workspace root is not a directory");
@@ -213,6 +228,77 @@ impl Index{
             CREATE INDEX IF NOT EXISTS entries_file_key ON entries(json_extract(entry,'$.file_key'));
             CREATE INDEX IF NOT EXISTS entries_folded_path ON entries(cloudsync_fold(path));")?;
         Ok(result)
+    }
+    /// Existing owner database only. Live WAL is read through SQLite, not
+    /// immutable mode (which would ignore a current owner's uncheckpointed data).
+    /// No CREATE, schema migration, bootstrap, recovery, observation or pruning.
+    pub(crate) fn open_shared_readonly(path:&Path,w:&Workspace)->Result<Self>{
+        (||->Result<Self>{
+            w.verify()?;let before=std::fs::symlink_metadata(path)?;
+            ensure!(before.is_file()&&!before.file_type().is_symlink(),"shared index is not an existing ordinary file");
+            #[cfg(windows)]{
+                use std::os::windows::fs::MetadataExt;
+                ensure!(before.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0,"shared index requires resident ordinary file");
+            }
+            let identity=file_key(path,&before);
+            ensure!(!identity.is_empty(),"shared index physical identity unavailable");
+            let db=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+            db.busy_timeout(std::time::Duration::from_secs(3))?;
+            db.set_prepared_statement_cache_capacity(128);
+            crate::clientdb::register(&db)?;crate::range_tree::register(&db)?;
+            db.execute_batch("PRAGMA query_only=ON;")?;
+            let out=Self{db};
+            {
+                let tx=out.db.unchecked_transaction()?;
+                out.require_shared_binding(w)?;
+                tx.rollback()?;
+            }
+            let after=std::fs::symlink_metadata(path)?;
+            ensure!(after.is_file()&&!after.file_type().is_symlink()&&file_key(path,&after)==identity,
+                "shared index physical identity changed on open");
+            Ok(out)
+        })().context(SharedIndexUnavailable)
+    }
+    fn require_shared_binding(&self,w:&Workspace)->Result<()>{
+        w.verify()?;
+        ensure!(self.db.query_row("PRAGMA query_only",[],|r|r.get::<_,i64>(0))?==1,"shared index query-only guard lost");
+        let identity=file_key(&w.root,&std::fs::metadata(&w.root)?);
+        ensure!(!identity.is_empty()&&meta(&self.db,"root")?.as_deref()==w.root.to_str()
+            &&meta(&self.db,"root_identity")?.as_deref()==Some(identity.as_str()),"shared index root binding changed");
+        let epoch=self.epoch()?;ensure!(!epoch.is_empty()&&self.history_checkpoint(self.seq()?)?.is_some_and(|h|valid_hash(&h)),
+            "shared index owner history unavailable");
+        Ok(())
+    }
+    pub(crate) fn with_shared_snapshot<T>(&self,w:&Workspace,read:impl FnOnce(&Self)->Result<T>)->Result<T>{
+        // A short SQLite read transaction pins all index queries in this
+        // callback to the same committed WAL snapshot. It does not lock or
+        // claim a cross-object filesystem snapshot.
+        let tx=self.db.unchecked_transaction().context(SharedIndexUnavailable)?;
+        (||->Result<()>{
+            self.require_shared_binding(w)?;
+            ensure!(self.db.query_row("SELECT count(*) FROM meta WHERE key IN ('pending','pending_move')",[],|r|r.get::<_,i64>(0))?==0,
+                "workspace owner recovery pending");
+            Ok(())
+        })().context(SharedIndexUnavailable)?;
+        let value=read(self);
+        tx.rollback().context(SharedIndexUnavailable)?;
+        value
+    }
+    pub(crate) fn shared_ranges_readonly(&self)->Result<Ranges>{
+        // Preserve ordinary range hashes without flushing dirty_groups or
+        // publishing derived tables on another owner's database.
+        let mut query=self.db.prepare("SELECT bucket,path,entry FROM entries ORDER BY bucket,path")?;
+        let mut rows=query.query([])?;let mut groups=BTreeMap::<u8,blake3::Hasher>::new();
+        while let Some(row)=rows.next()?{
+            let bucket:u8=row.get::<_,i64>(0)?.try_into()?;
+            let path:String=row.get(1)?;let raw:String=row.get(2)?;
+            let mut e=serde_json::from_str::<Entry>(&raw)?.wire();e.modified=0;
+            let h=groups.entry(bucket).or_insert_with(blake3::Hasher::new);
+            h.update(&(path.len() as u64).to_le_bytes());h.update(path.as_bytes());h.update(&serde_json::to_vec(&e)?);
+        }
+        let seq=self.seq()?;
+        Ok(Ranges{epoch:self.epoch()?,seq,groups:groups.into_iter().map(|(k,h)|(k,h.finalize().to_hex().to_string())).collect(),
+            checkpoint:self.history_checkpoint(seq)?})
     }
     pub fn epoch(&self)->Result<String>{meta(&self.db,"epoch")?.context("missing epoch")}
     pub fn seq(&self)->Result<u64>{number(&self.db,"seq")}
@@ -465,15 +551,37 @@ impl Index{
             "restore acknowledgement does not match its recorded mutation");
         Ok(Some((saved.mutation.path,entry)))
     }
-    pub fn prepare(&self,p:&Pending)->Result<()>{ensure!(meta(&self.db,"pending")?.is_none(),"pending operation");set(&self.db,"pending",&json(p)?)}
+    // Preserve the existing ordinary JSON shape. A compare-and-create
+    // insert (not a read-then-upsert) owns the one durable pending slot.
+    fn create_pending(db:&Connection,raw:&str)->Result<()>{
+        ensure!(db.execute("INSERT INTO meta(key,value) VALUES('pending',?1) ON CONFLICT(key) DO NOTHING",[raw])?==1,
+            "pending operation");Ok(())
+    }
+    fn verify_ordinary_pending(db:&Connection,p:&Pending)->Result<()>{
+        ensure!(valid_path(&p.apply.path)&&p.apply.old.valid()&&p.apply.new.valid(),
+            "ordinary pending apply state invalid; retain journal");
+        if let Some(m)=&p.mutation{
+            ensure!(valid_hash(&m.id)&&m.epoch==meta(db,"epoch")?.context("missing epoch")?
+                &&m.path==p.apply.path&&m.basis==p.apply.old.revision&&m.entry==p.apply.new,
+                "ordinary pending mutation binding inconsistent; retain journal");
+        }
+        Ok(())
+    }
+    pub fn prepare(&self,p:&Pending)->Result<()>{
+        let t=self.db.unchecked_transaction()?;
+        Self::verify_ordinary_pending(&t,p)?;
+        Self::create_pending(&t,&json(p)?)?;
+        t.commit()?;Ok(())
+    }
     pub(crate) fn prepare_restore(&self,p:&Pending,q:&RestoreQuery)->Result<()>{
-        q.validate(&self.epoch()?)?;q.verify_pending(p)?;
+        let t=self.db.unchecked_transaction()?;
+        q.validate(&meta(&t,"epoch")?.context("missing epoch")?)?;q.verify_pending(p)?;
         ensure!(self.restore_receipt(q)?.is_none(),"restore operation already completed");
-        ensure!(meta(&self.db,"pending")?.is_none(),"pending operation");
         // Nest rather than flatten: an older binary refuses this pending
         // format instead of replaying it as an unbound ordinary mutation.
-        set(&self.db,"pending",&json(&TaggedRestorePending{
-            restore_pending_v1:RestorePendingV1{request:q.clone(),pending:p.clone()}})?)
+        Self::create_pending(&t,&json(&TaggedRestorePending{
+            restore_pending_v1:RestorePendingV1{request:q.clone(),pending:p.clone()}})?)?;
+        t.commit()?;Ok(())
     }
     // Windows exact tagged server replacements use the current-owner private
     // history factory, both here and after revalidating the durable binding
@@ -487,53 +595,71 @@ impl Index{
         }
         w.apply(&p.apply)
     }
-    fn pending_record(db:&Connection)->Result<Option<PendingRecord>>{
-        let record=meta(db,"pending")?.map(|v|->Result<PendingRecord>{
-            let record:PendingRecord=serde_json::from_str(&v)
-                .context("unrecognized pending operation; preserve staged data")?;
-            if let PendingRecord::Restore(tag)=&record{
-                ensure!(json(tag)?==v,"unrecognized restore journal encoding; preserve staged data");
+    fn pending_record(db:&Connection)->Result<Option<(String,PendingRecord)>>{
+        let Some(raw)=meta(db,"pending")? else{return Ok(None)};
+        let record:PendingRecord=serde_json::from_str(&raw)
+            .context("unrecognized pending operation; preserve staged data")?;
+        match &record{
+            PendingRecord::Restore(tag)=>{
+                ensure!(json(tag)?==raw,"unrecognized restore journal encoding; preserve staged data");
+                let v=&tag.restore_pending_v1;
+                v.request.validate(&meta(db,"epoch")?.context("missing epoch")?)?;
+                v.request.verify_pending(&v.pending)?;
             }
-            Ok(record)
-        }).transpose()?;
-        if let Some(PendingRecord::Restore(v))=&record{
-            let v=&v.restore_pending_v1;
-            v.request.validate(&meta(db,"epoch")?.context("missing epoch")?)?;
-            v.request.verify_pending(&v.pending)?;
+            PendingRecord::Ordinary(p)=>Self::verify_ordinary_pending(db,p)?,
         }
-        Ok(record)
+        Ok(Some((raw,record)))
     }
     pub fn pending(&self)->Result<Option<Pending>>{
-        Ok(Self::pending_record(&self.db)?.map(|p|match p{
+        Ok(Self::pending_record(&self.db)?.map(|(_,p)|match p{
             PendingRecord::Restore(v)=>v.restore_pending_v1.pending,
             PendingRecord::Ordinary(p)=>p,
         }))
     }
-    fn restore_binding_at_finish(db:&Connection,p:&Pending,expected:Option<&RestoreQuery>)->Result<Option<String>>{
-        match Self::pending_record(db)?{
-            Some(PendingRecord::Restore(v))=>{
+    // Same transaction as receipt/index publication. Typed equality preserves
+    // compatible historic ordinary JSON encodings; exact original raw bytes
+    // are retained separately for the conditional delete of this record.
+    fn pending_binding_at_finish(db:&Connection,p:&Pending,expected:Option<&RestoreQuery>)->Result<(String,Option<String>)>{
+        let(raw,record)=Self::pending_record(db)?.context("pending journal missing before commit")?;
+        let tagged=match record{
+            PendingRecord::Restore(v)=>{
                 let v=v.restore_pending_v1;
                 let q=expected.context("ordinary commit cannot finish a tagged restore")?;
                 ensure!(*q==v.request&&json(&v.pending)?==json(p)?,"restore journal changed before commit");
                 let m=q.verify_pending(p)?;
-                Ok(Some(json(&TaggedRestoreReceipt{restore_receipt_v1:RestoreReceiptV1{
+                Some(json(&TaggedRestoreReceipt{restore_receipt_v1:RestoreReceiptV1{
                     request:v.request,mutation:m.clone(),
-                }})?))
+                }})?)
             }
-            _=>{ensure!(expected.is_none(),"expected restore journal is missing or unbound");Ok(None)}
-        }
+            PendingRecord::Ordinary(saved)=>{
+                ensure!(expected.is_none(),"expected restore journal is missing or unbound");
+                Self::verify_ordinary_pending(db,p)?;
+                ensure!(json(&saved)?==json(p)?,"ordinary pending journal changed before commit");
+                None
+            }
+        };
+        Ok((raw,tagged))
+    }
+    fn restore_binding_at_finish(db:&Connection,p:&Pending,expected:Option<&RestoreQuery>)->Result<Option<String>>{
+        Ok(Self::pending_binding_at_finish(db,p,expected)?.1)
+    }
+    fn delete_bound_pending(db:&Connection,raw:&str)->Result<()>{
+        ensure!(db.execute("DELETE FROM meta WHERE key='pending' AND value=?1",[raw])?==1,
+            "pending journal delete CAS refused");Ok(())
     }
     pub(crate) fn finish_restore(&mut self,p:&Pending,e:Entry,w:&Workspace,q:&RestoreQuery)->Result<Entry>{
-        self.finish_pending(p,e,w,Some(q))
+        self.finish_pending(p,e,w,Some(q),None)
     }
     pub fn finish(&mut self,p:&Pending,e:Entry,w:&Workspace)->Result<Entry>{
-        self.finish_pending(p,e,w,None)
+        self.finish_pending(p,e,w,None,None)
     }
-    fn finish_pending(&mut self,p:&Pending,e:Entry,w:&Workspace,q:Option<&RestoreQuery>)->Result<Entry>{
-        let t=self.db.transaction()?;
-        // Read the durable typed identity in the same SQLite transaction that
-        // will publish the receipt. A lost or downgraded tag is an error.
-        let tagged=Self::restore_binding_at_finish(&t,p,q)?;
+    fn finish_pending(&mut self,p:&Pending,e:Entry,w:&Workspace,q:Option<&RestoreQuery>,expected_raw:Option<&str>)->Result<Entry>{
+        let t=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Read the durable exact typed identity in the same SQLite transaction
+        // that publishes index/receipt changes. For recovery also preserve
+        // the literal raw record observed before filesystem replay.
+        let(raw,tagged)=Self::pending_binding_at_finish(&t,p,q)?;
+        ensure!(expected_raw.is_none_or(|v|v==raw),"pending recovery journal changed before commit");
         if let Some(q)=q{
             ensure!(e.same(&q.verify_pending(p)?.entry),"restored content differs before acknowledgement");
         }else if let Some(m)=&p.mutation{
@@ -561,7 +687,7 @@ impl Index{
             let body=match tagged{Some(v)=>v,None=>json(m)?};
             t.execute("INSERT INTO receipts VALUES (?1,?2,?3)",params![m.id,body,json(&e.wire())?])?;
         }
-        t.execute("DELETE FROM meta WHERE key='pending'",[])?;prune_changes(&t)?;
+        Self::delete_bound_pending(&t,&raw)?;prune_changes(&t)?;
         #[cfg(all(windows,test))]
         if _ordinary_publish_lease.is_some()&&TEST_ORDINARY_PUBLISH_PRECOMMIT.with(|armed|armed.replace(false)){
             use std::os::windows::fs::OpenOptionsExt;
@@ -612,18 +738,25 @@ impl Index{
         t.execute("DELETE FROM meta WHERE key='pending_move'",[])?;prune_changes(&t)?;t.commit()?;Ok(())
     }
     pub fn recover(&mut self,w:&Workspace)->Result<()>{
+        w.require_exclusive_owner()?;
         let pending=Self::pending_record(&self.db)?;
         crate::moves::recover(w,self)?;
-        if let Some(record)=pending{
+        if let Some((raw,record))=pending{
             let (p,restore)=match record{
                 PendingRecord::Restore(r)=>(r.restore_pending_v1.pending,Some(r.restore_pending_v1.request)),
                 PendingRecord::Ordinary(p)=>(p,None),
             };
+            // Exclude a competing database writer while replaying the exact
+            // captured filesystem journal. Workspace's normal owner lock is
+            // still required; the SQLite writer lease isn't a filesystem lock.
+            let t=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let(current_raw,_)=Self::pending_binding_at_finish(&t,&p,restore.as_ref())?;
+            ensure!(current_raw==raw,"pending recovery journal changed before replay");
             let applied={
                 #[cfg(windows)]
                 if let Some(q)=restore.as_ref(){
                     if p.apply.old.kind=="file"&&p.apply.new.kind=="file"&&!p.apply.old.same(&p.apply.new){
-                        Self::restore_binding_at_finish(&self.db,&p,Some(q))?
+                        Self::restore_binding_at_finish(&t,&p,Some(q))?
                             .context("fresh restore journal not bound")
                             .and_then(|_|w.apply_fresh_server_restore(&p.apply))
                     }else{w.apply(&p.apply)}
@@ -648,7 +781,7 @@ impl Index{
                 if restore.is_some()&&!backup.exists()&&p.apply.old.kind=="file"&&p.apply.new.kind=="file"
                     &&current.same(&p.apply.old)&&!p.apply.old.file_key.is_empty()&&current.file_key==p.apply.old.file_key{
                     if let Some(q)=restore.as_ref(){
-                        if Self::restore_binding_at_finish(&self.db,&p,Some(q)).ok().flatten().is_some()
+                        if Self::restore_binding_at_finish(&t,&p,Some(q)).ok().flatten().is_some()
                             &&p.apply.stage.strip_prefix("restore-").is_some_and(|id|id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())){
                             return Err(err.context("tagged restore recovery retained unchanged prior file and pending stage"));
                         }
@@ -664,7 +797,7 @@ impl Index{
                     &&!p.apply.old.file_key.is_empty()&&current.file_key==p.apply.old.file_key{
                     if let Some(m)=&p.mutation{
                         if valid_hash(&m.id)&&m.path==p.apply.path&&m.basis==p.apply.old.revision
-                            &&m.entry.same(&p.apply.new)&&self.epoch().is_ok_and(|epoch|epoch==m.epoch)
+                            &&m.entry.same(&p.apply.new)&&meta(&t,"epoch")?.is_some_and(|epoch|epoch==m.epoch)
                             &&(p.apply.stage==format!("upload-{}",m.id)||p.apply.stage==format!("publish-{}",m.id)){
                             return Err(err.context("ordinary upload recovery retained unchanged prior file and pending stage"));
                         }
@@ -675,7 +808,7 @@ impl Index{
                     &&!p.apply.old.file_key.is_empty()&&current.file_key==p.apply.old.file_key{
                     if let Some(m)=&p.mutation{
                         if valid_hash(&m.id)&&m.path==p.apply.path&&m.basis==p.apply.old.revision
-                            &&m.entry.same(&p.apply.new)&&self.epoch().is_ok_and(|epoch|epoch==m.epoch){
+                            &&m.entry.same(&p.apply.new)&&meta(&t,"epoch")?.is_some_and(|epoch|epoch==m.epoch){
                             return Err(err.context("ordinary tombstone recovery retained unchanged prior file and pending journal"));
                         }
                     }
@@ -695,13 +828,17 @@ impl Index{
                 }
                 // A competing writer owns the current path. Retain the stage and
                 // retired version, and index the observed state without a receipt.
-                let t=self.db.transaction()?;
-                let _=Self::restore_binding_at_finish(&t,&p,restore.as_ref())?;
+                let(current_raw,_)=Self::pending_binding_at_finish(&t,&p,restore.as_ref())?;
+                ensure!(current_raw==raw,"pending recovery journal changed before settlement");
                 if p.mutation.is_some(){update(&t,&p.apply.path,current)?;}
-                t.execute("DELETE FROM meta WHERE key='pending'",[])?;prune_changes(&t)?;t.commit()?;
+                Self::delete_bound_pending(&t,&raw)?;prune_changes(&t)?;t.commit()?;
                 return Ok(());
             }
-            self.finish_pending(&p,w.inspect(&p.apply.path,None,true)?,w,restore.as_ref())?;
+            // Successful apply releases the writer lease before the existing
+            // finish transaction, which independently rechecks exact raw
+            // identity and content before acknowledging; no blind clearing.
+            t.commit()?;
+            self.finish_pending(&p,w.inspect(&p.apply.path,None,true)?,w,restore.as_ref(),Some(&raw))?;
             // A restarted native independent publication has no durable
             // physical identity for its stage. In particular apply's
             // already-visible fast path need not inspect that pathname.
@@ -1797,6 +1934,72 @@ mod typed_restore_binding_memory_tests {
         assert_eq!(std::fs::read(&live)?,current);
         assert!(!w.work.join(&backup_name).exists());
         drop(db);drop(w);t.disable_cleanup(false);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ordinary_pending_identity_memory_tests{
+    use super::*;
+    fn fixture()->Result<(Index,Pending)>{
+        let db=Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            CREATE TABLE receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);")?;
+        set(&db,"epoch","owned-synthetic-epoch")?;set(&db,"seq","4")?;
+        let mut old=manifest(&b"prior synthetic bytes"[..])?.entry();old.revision=4;
+        let new=manifest(&b"new synthetic bytes"[..])?.entry();
+        let m=Mutation{id:digest(b"local fixture mutation"),path:"owned.bin".into(),
+            epoch:"owned-synthetic-epoch".into(),basis:old.revision,entry:new.clone()};
+        let p=Pending{apply:Apply{path:m.path.clone(),old,new,stage:format!("upload-{}",m.id),
+            backup:format!("retired-{}","a".repeat(32))},mutation:Some(m)};
+        Ok((Index{db},p))
+    }
+    fn snapshot(i:&Index)->Result<(Option<String>,Option<String>,i64)>{
+        Ok((meta(&i.db,"pending")?,meta(&i.db,"seq")?,
+            i.db.query_row("SELECT count(*) FROM receipts",[],|r|r.get(0))?))
+    }
+    #[test]
+    fn ordinary_pending_create_only_exact_typed_binding_and_raw_cas()->Result<()>{
+        let(i,p)=fixture()?;
+        assert!(Index::pending_binding_at_finish(&i.db,&p,None).is_err());
+        i.prepare(&p)?;let exact=snapshot(&i)?;
+        assert!(i.prepare(&p).is_err());assert_eq!(snapshot(&i)?,exact);
+        let mut wrong=p.clone();wrong.apply.backup=format!("retired-{}","b".repeat(32));
+        assert!(Index::pending_binding_at_finish(&i.db,&wrong,None).is_err());
+        assert_eq!(snapshot(&i)?,exact);
+        let(raw,tagged)=Index::pending_binding_at_finish(&i.db,&p,None)?;
+        assert!(tagged.is_none());assert_eq!(Some(raw.as_str()),exact.0.as_deref());
+        // Historically equivalent pretty ordinary JSON is still understood;
+        // however a stale literal raw record cannot clear it.
+        let pretty=serde_json::to_string_pretty(&p)?;
+        assert_ne!(pretty,raw);set(&i.db,"pending",&pretty)?;
+        let changed=snapshot(&i)?;
+        assert!(Index::delete_bound_pending(&i.db,&raw).is_err());assert_eq!(snapshot(&i)?,changed);
+        let(bound,tagged)=Index::pending_binding_at_finish(&i.db,&p,None)?;
+        assert_eq!(bound,pretty);assert!(tagged.is_none());
+        Index::delete_bound_pending(&i.db,&bound)?;
+        assert!(i.pending()?.is_none());assert_eq!(snapshot(&i)?.1,exact.1);assert_eq!(snapshot(&i)?.2,0);
+        Ok(())
+    }
+    #[test]
+    fn ordinary_pending_invalid_binding_refused_before_prepare_or_recovery()->Result<()>{
+        let(i,p)=fixture()?;let empty=snapshot(&i)?;
+        let mut wrong=p.clone();wrong.mutation.as_mut().unwrap().basis+=1;
+        assert!(i.prepare(&wrong).is_err());assert_eq!(snapshot(&i)?,empty);
+        // An invalid durable record remains in place; reading the journal
+        // for recovery rejects it before any filesystem path is used.
+        let malformed=json(&wrong)?;set(&i.db,"pending",&malformed)?;
+        let retained=snapshot(&i)?;
+        assert!(i.pending().is_err());assert!(Index::pending_binding_at_finish(&i.db,&p,None).is_err());
+        assert_eq!(snapshot(&i)?,retained);
+        // Client downloads without a Mutation retain their established
+        // representation and can still use exact ordinary settlement.
+        i.db.execute("DELETE FROM meta WHERE key='pending'",[])?;
+        let mut client=p.clone();client.mutation=None;
+        i.prepare(&client)?;
+        let(raw,tagged)=Index::pending_binding_at_finish(&i.db,&client,None)?;
+        assert!(tagged.is_none());assert_eq!(raw,json(&client)?);
+        Index::delete_bound_pending(&i.db,&raw)?;assert!(i.pending()?.is_none());
         Ok(())
     }
 }

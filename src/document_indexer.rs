@@ -193,8 +193,7 @@ async fn entry(server: &Server, v: &Version) -> Option<Entry> {
     let server = server.clone();
     let v = v.clone();
     tokio::task::spawn_blocking(move || {
-        let db = server.db.lock().ok()?;
-        let e = db.entry(&v.path).ok()?;
+        let e = server.read_index(|db|db.entry(&v.path)).ok()?;
         v.matches(&e).then_some(e)
     }).await.ok().flatten()
 }
@@ -207,7 +206,7 @@ async fn resolve(server: &Server, version: Version, hash: Option<String>) -> Opt
     if !version.valid() || hash.as_ref().is_some_and(|h| !valid_hash(h)) { return None; }
     let server = server.clone();
     tokio::task::spawn_blocking(move || {
-        let e = server.db.lock().ok()?.entry(&version.path).ok()?;
+        let e = server.read_index(|db|db.entry(&version.path)).ok()?;
         if e.kind != "file" || e.size != version.size ||
             !hash.as_ref().map_or_else(|| version.matches(&e), |h| h == &e.hash) {
             return None;
@@ -230,13 +229,14 @@ pub(crate) async fn search(State(server): State<Server>, Json(q): Json<Search>) 
     if !response.status.is_success() { return unavailable() }
     let Ok(mut hits) = serde_json::from_slice::<Hits>(&response.bytes) else { return unavailable() };
     let result = tokio::task::spawn_blocking(move || -> Result<Hits> {
-        let db = server.db.lock().map_err(|_| anyhow::anyhow!("index unavailable"))?;
+        server.read_index(|db|{
         hits.hits.retain(|h| h.version.valid() && valid_hash(&h.hash)
             && in_scope(&h.version.path, q.directory.as_deref(), q.recursive)
             && (q.extensions.is_empty() || q.extensions.iter().any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&h.extension)))
             && db.entry(&h.version.path).is_ok_and(|e| h.version.matches(&e) && e.hash == h.hash));
         hits.hits.truncate(q.limit);
         Ok(hits)
+        })
     }).await;
     match result { Ok(Ok(hits)) => Json(hits).into_response(), _ => unavailable() }
 }
@@ -290,8 +290,7 @@ pub(crate) struct ThumbnailVersionQuery { path: String }
 pub(crate) async fn thumbnail_version(State(server): State<Server>, Query(q): Query<ThumbnailVersionQuery>) -> Response {
     if !valid_path(&q.path) { return document_no_store(invalid()); }
     let result=tokio::task::spawn_blocking(move || -> Result<Entry> {
-        let db=server.db.lock().map_err(|_| anyhow::anyhow!("index unavailable"))?;
-        db.entry(&q.path)
+        server.read_index(|db|db.entry(&q.path))
     }).await;
     let response=match result {
         Ok(Ok(e)) if e.kind=="file" && valid_hash(&e.hash) => (
