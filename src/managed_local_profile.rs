@@ -87,6 +87,7 @@ impl Keys{
   fn history(&self,b:&Binding,id:&str,p:&str)->bool{self.scope(b,id,p)}
   fn catalog(&self,b:&Binding)->bool{b==&self.binding&&self.work_ok().is_ok()}
   fn all_packs(&self,b:&Binding)->bool{self.catalog(b)}
+  fn preview_root(&self,b:&Binding,repo_id:&str)->bool{!self.allow_init&&self.state.is_some()&&self.root(b,repo_id,&self.repo)&&self.catalog(b)&&self.all_packs(b)}
  }
  fn profile_authority(workspace:PathBuf,repo:PathBuf,p:&PublicProfile,state:Option<(PathBuf,String)>,allow_init:bool)->Result<ProfileAuthority>{
   let id=security::identity(&workspace,true)?;Ok(ProfileAuthority{workspace,workspace_id:id,repo,repo_id:p.repo_id.clone(),binding:p.binding.clone(),state,allow_init})

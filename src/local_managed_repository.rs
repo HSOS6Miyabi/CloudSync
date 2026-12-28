@@ -69,6 +69,8 @@ pub trait Authority{
  // Explicit new restore authority, never inferred from ordinary rights.
  fn restore_deleted_file(&self,_binding:&Binding,_repo_id:&str,_logical_id:&str,_path:&str,_deleted_generation:u64)->bool{false}
  fn directory(&self,_binding:&Binding,_directory_id:&str,_logical_path:&str)->bool{false}
+ // Explicit opt-in to authenticated virtual-root preview placement; not an object or directory grant.
+ fn preview_root(&self,_binding:&Binding,_repo_id:&str)->bool{false}
 }
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]#[serde(deny_unknown_fields)]
 struct Marker{format:u32,binding:Binding,repo_id:String}
@@ -470,80 +472,118 @@ impl<A:Authority> LocalManagedRepository<'_,A>{
     }
     /// Project exact item identity only from the already authenticated catalog.
     /// Missing old fields stay None; no caller can fill them through this API.
+    // Virtual root placement identities are not Catalog directory rows or paths.
+    // They are exclusively ordinary image pack identities, separate domains,
+    // authenticated against the same immutable repository and catalog binding.
+    fn preview_virtual_root_ids(&self)->Result<(String,String)>{
+        let binding=self.pack_binding()?;
+        let derive=|domain:&[u8]|{let mut h=blake3::Hasher::new();h.update(domain);h.update(binding.as_bytes());h.update(self.marker.repo_id.as_bytes());h.finalize().to_hex().to_string()};
+        Ok((derive(b"CloudSync/preview-placement/root/v1\0"),derive(b"CloudSync/preview-placement/outside-root/v1\0")))
+    }
+    fn preview_root_ids_available(catalog:&Catalog,root:&str,outside:&str)->bool{
+        let occupied=|id:&str|catalog.files.contains_key(id)||catalog.tombstones.contains_key(id)||catalog.dirs.contains_key(id)||catalog.deleted_dirs.contains_key(id);
+        root!=outside&&!occupied(root)&&!occupied(outside)
+    }
+    // Existing native worker schema requires actual typed directories; never
+    // substitute a virtual ID into its owner approval. Only ordinary PNG/JPEG.
+    fn virtual_root_image(path:&str)->bool{Path::new(path).extension().and_then(|s|s.to_str()).is_some_and(|e|["png","jpg","jpeg"].iter().any(|x|e.eq_ignore_ascii_case(x)))}
+    fn preview_placement_allowed(&self,catalog:&Catalog,id:&str,path:&str,directory_id:&str,parent_id:&str)->Result<bool>{
+        if id==directory_id||id==parent_id||directory_id==parent_id||!self.path_granted(id,path){return Ok(false)}
+        let actual_directory=|id:&str,path:&str|catalog.version==2&&catalog.directory_path(id)==Some(path)&&!catalog.directory_deleted(id)&&self.authority.directory(&self.marker.binding,id,path);
+        match PreviewDirectoryRelationship::of(path){
+            PreviewDirectoryRelationship::RootFile|PreviewDirectoryRelationship::Shallow{..}=>{
+                if !Self::virtual_root_image(path){return Ok(false)}
+                let (root,outside)=self.preview_virtual_root_ids()?;
+                if !Self::preview_root_ids_available(catalog,&root,&outside)||!self.authority.preview_root(&self.marker.binding,&self.marker.repo_id){return Ok(false)}
+                Ok(match PreviewDirectoryRelationship::of(path){
+                    PreviewDirectoryRelationship::RootFile=>directory_id==root&&parent_id==outside,
+                    PreviewDirectoryRelationship::Shallow{directory}=>parent_id==root&&actual_directory(directory_id,directory),
+                    PreviewDirectoryRelationship::Deep{..}=>false,
+                })
+            }
+            PreviewDirectoryRelationship::Deep{directory,parent}=>{
+                // No actual directory may alias the reserved virtual labels in
+                // a preview placement, even when legacy deep catalog rows exist.
+                let (root,outside)=self.preview_virtual_root_ids()?;
+                Ok(directory_id!=root&&directory_id!=outside&&parent_id!=root&&parent_id!=outside&&actual_directory(directory_id,directory)&&actual_directory(parent_id,parent))
+            }
+        }
+    }
+    fn project_preview_placement<'c>(&self,catalog:&'c Catalog,id:&str,path:&str,lookup:impl Fn(&str)->Option<&'c str>)->Result<Option<(String,String)>>{
+        let (directory_id,parent_id)=match PreviewDirectoryRelationship::of(path){
+            PreviewDirectoryRelationship::RootFile=>self.preview_virtual_root_ids()?,
+            PreviewDirectoryRelationship::Shallow{directory}=>{
+                if catalog.version!=2{return Ok(None)}
+                let Some(directory_id)=lookup(directory) else{return Ok(None)};
+                (directory_id.to_owned(),self.preview_virtual_root_ids()?.0)
+            }
+            PreviewDirectoryRelationship::Deep{directory,parent}=>{
+                if catalog.version!=2{return Ok(None)}
+                let (Some(directory_id),Some(parent_id))=(lookup(directory),lookup(parent))else{return Ok(None)};
+                (directory_id.to_owned(),parent_id.to_owned())
+            }
+        };
+        Ok(self.preview_placement_allowed(catalog,id,path,&directory_id,&parent_id)?.then_some((directory_id,parent_id)))
+    }
     pub(crate) fn current_preview_catalog_metadata(&self,key:&CatalogKey,expected:u64,path:&str)->Result<Option<AuthenticatedCatalogPreviewMetadata>> {
         ensure!(expected>0&&valid_path(path),"invalid catalog metadata observation");
         ensure!(self.catalog_latest(key)?==expected,"catalog metadata generation changed");
         let catalog=self.read_catalog(expected,key)?;
         let projection=(|| -> Result<Option<AuthenticatedCatalogPreviewMetadata>> {
-            if catalog.version!=2{return Ok(None)}
             let Some((id,file))=catalog.files.iter().find(|(_,x)|x.path==path) else{return Ok(None)};
-            let Some((dir,_))=path.rsplit_once('/') else{return Ok(None)};
-            let Some((parent,_))=dir.rsplit_once('/') else{return Ok(None)};
-            let Some((directory_id,_))=catalog.dirs.iter().find(|(_,x)|x.path==dir) else{return Ok(None)};
-            let Some((parent_id,_))=catalog.dirs.iter().find(|(_,x)|x.path==parent) else{return Ok(None)};
-            if id==directory_id||id==parent_id||directory_id==parent_id||
-                catalog.directory_deleted(directory_id)||catalog.directory_deleted(parent_id)||
-                !self.path_granted(id,path)||!self.authority.directory(&self.marker.binding,directory_id,dir)||
-                !self.authority.directory(&self.marker.binding,parent_id,parent){return Ok(None)}
+            let Some((directory_id,parent_id))=self.project_preview_placement(&catalog,id,path,|name|catalog.dirs.iter().find(|(_,d)|d.path==name).map(|(id,_)|id.as_str()))? else{return Ok(None)};
             Ok(Some(AuthenticatedCatalogPreviewMetadata{catalog_generation:expected,
                 repo_id:self.marker.repo_id.clone(),binding_id:self.pack_binding()?,logical_id:id.clone(),
                 content_version:file.anchor.proposal_id.clone(),relative_path:path.into(),
-                directory_id:directory_id.clone(),parent_id:parent_id.clone(),size:file.anchor.logical_size,
+                directory_id,parent_id,size:file.anchor.logical_size,
                 digest:file.anchor.logical_digest.clone(),source_modified_ns:None,renderer_policy:None}))
         })()?;
         self.catalog_guard(key)?;
         ensure!(self.catalog_latest(key)?==expected,"catalog metadata observation changed");
         if let Some(item)=&projection{
-            let (dir,_)=item.path().rsplit_once('/').context("catalog metadata directory")?;
-            let (parent,_)=dir.rsplit_once('/').context("catalog metadata parent")?;
-            ensure!(self.path_granted(item.logical_id(),path)&&
-                self.authority.directory(&self.marker.binding,item.directory_id(),dir)&&
-                self.authority.directory(&self.marker.binding,item.parent_id(),parent),"catalog metadata authority changed");
+            ensure!(self.preview_placement_allowed(&catalog,item.logical_id(),path,item.directory_id(),item.parent_id())?,"catalog metadata authority changed");
         }
         Ok(projection)
     }
-    /// Request-local bulk projection for read-only summary/snapshot callers.
-    /// Authenticate exactly one current catalog and keep its borrowed indexes
-    /// within this call. The visitor may accumulate scratch read-only results,
-    /// which must be discarded on error; it must not commit side effects.
-    /// The single-item publication/read authority path is deliberately unchanged.
+    /// Request-local bulk metadata projection; scratch results must be discarded
+    /// on error. Placement and per-item authority match the single path.
     pub(crate) fn for_each_current_preview_catalog_metadata(
         &self,key:&CatalogKey,expected:u64,mut selected:impl FnMut(&str)->bool,
         mut visit:impl FnMut(&AuthenticatedCatalogPreviewMetadata)->Result<()>,
     )->Result<()> {
         ensure!(expected>0 && self.catalog_latest(key)?==expected,"catalog metadata generation changed");
         let catalog=self.read_catalog(expected,key)?;
-        if catalog.version==2 {
-            let dirs:BTreeMap<&str,&str>=catalog.dirs.iter().map(|(id,d)|(d.path.as_str(),id.as_str())).collect();
-            let binding_id=self.pack_binding()?;
-            for (id,file) in &catalog.files {
-                let path=file.path.as_str();
-                if !selected(path){continue}
-                ensure!(valid_path(path),"invalid catalog metadata observation");
-                let Some((dir,_))=path.rsplit_once('/') else{continue};
-                let Some((parent,_))=dir.rsplit_once('/') else{continue};
-                let Some(&directory_id)=dirs.get(dir) else{continue};
-                let Some(&parent_id)=dirs.get(parent) else{continue};
-                if id.as_str()==directory_id||id.as_str()==parent_id||directory_id==parent_id||
-                    catalog.directory_deleted(directory_id)||catalog.directory_deleted(parent_id){continue}
-                let allowed=||self.path_granted(id,path)&&self.authority.directory(&self.marker.binding,directory_id,dir)
-                    &&self.authority.directory(&self.marker.binding,parent_id,parent);
-                self.catalog_guard(key)?;
-                if !allowed(){continue}
-                let item=AuthenticatedCatalogPreviewMetadata{catalog_generation:expected,
-                    repo_id:self.marker.repo_id.clone(),binding_id:binding_id.clone(),logical_id:id.clone(),
-                    content_version:file.anchor.proposal_id.clone(),relative_path:path.into(),directory_id:directory_id.into(),
-                    parent_id:parent_id.into(),size:file.anchor.logical_size,digest:file.anchor.logical_digest.clone(),
-                    source_modified_ns:None,renderer_policy:None};
-                visit(&item)?;
-                self.catalog_guard(key)?;
-                ensure!(allowed(),"catalog metadata authority changed");
-            }
+        let dirs:BTreeMap<&str,&str>=catalog.dirs.iter().map(|(id,d)|(d.path.as_str(),id.as_str())).collect();
+        let binding_id=self.pack_binding()?;
+        for (id,file) in &catalog.files {
+            let path=file.path.as_str();if !selected(path){continue}
+            ensure!(valid_path(path),"invalid catalog metadata observation");
+            self.catalog_guard(key)?;
+            let Some((directory_id,parent_id))=self.project_preview_placement(&catalog,id,path,|name|dirs.get(name).copied())? else{continue};
+            let item=AuthenticatedCatalogPreviewMetadata{catalog_generation:expected,
+                repo_id:self.marker.repo_id.clone(),binding_id:binding_id.clone(),logical_id:id.clone(),
+                content_version:file.anchor.proposal_id.clone(),relative_path:path.into(),
+                directory_id,parent_id,size:file.anchor.logical_size,digest:file.anchor.logical_digest.clone(),
+                source_modified_ns:None,renderer_policy:None};
+            visit(&item)?;
+            self.catalog_guard(key)?;
+            ensure!(self.preview_placement_allowed(&catalog,id,path,item.directory_id(),item.parent_id())?,"catalog metadata authority changed");
         }
         self.catalog_guard(key)?;
         ensure!(self.catalog_latest(key)?==expected,"catalog metadata observation changed");
         Ok(())
     }
+}
+// Relationship is typed before deriving opaque pack placement IDs. Root and
+// outside-root are virtual pack labels, never selectable/catalog directory rows.
+enum PreviewDirectoryRelationship<'p>{RootFile,Shallow{directory:&'p str},Deep{directory:&'p str,parent:&'p str}}
+impl<'p> PreviewDirectoryRelationship<'p>{
+ fn of(path:&'p str)->Self{match path.rsplit_once('/'){
+  None=>Self::RootFile,
+  Some((directory,_))=>match directory.rsplit_once('/'){
+   None=>Self::Shallow{directory},Some((parent,_))=>Self::Deep{directory,parent},
+  }
+ }}
 }
  impl<A:Authority> LocalManagedRepository<'_,A>{
   /// An explicit new profile creates an authenticated empty genesis. An already
@@ -1057,25 +1097,16 @@ impl<'r,'a,A:Authority,W:AuthenticatedManagedPreviewWitness> ManagedPreviewIndex
   let n=self.repo.catalog_latest(self.key)?;
   ensure!(n==w.catalog_generation,"managed preview catalog observation stale");
   let catalog=self.repo.read_catalog(n,self.key)?;
-  ensure!(catalog.version==2,"explicit directory catalog unavailable");
   let file=catalog.files.get(&c.logical_id).context("current preview item unavailable")?;
   ensure!(file.path==path&&file.anchor.proposal_id==c.content_version&&
    file.anchor.logical_size==c.source.size&&file.anchor.logical_digest.eq_ignore_ascii_case(&c.source.hash),
    "managed preview content or current path mismatch");
-  let (dir,_)=path.rsplit_once('/').context("explicit containing directory unavailable")?;
-  let (parent,_)=dir.rsplit_once('/').context("explicit parent directory unavailable")?;
-  ensure!(c.directory_id!=c.parent_id&&catalog.directory_path(&c.directory_id)==Some(dir)&&
-   catalog.directory_path(&c.parent_id)==Some(parent)&&
-   !catalog.directory_deleted(&c.directory_id)&&!catalog.directory_deleted(&c.parent_id),
-   "managed preview directory identity mismatch");
-  ensure!(self.repo.path_granted(&c.logical_id,path)&&
-   self.repo.authority.directory(&self.repo.marker.binding,&c.directory_id,dir)&&
-   self.repo.authority.directory(&self.repo.marker.binding,&c.parent_id,parent),
-   "managed preview item or directory authority unavailable");
+  ensure!(self.repo.preview_placement_allowed(&catalog,&c.logical_id,path,&c.directory_id,&c.parent_id)?,"managed preview item or directory authority unavailable");
   self.repo.catalog_guard(self.key)?;self.repo.pack_guard()?;
   ensure!(self.repo.catalog_latest(self.key)?==n&&
    self.witness.current_witness(&self.expected,path).as_ref()==Some(&w),
    "managed preview owner observation changed");
+  ensure!(self.repo.preview_placement_allowed(&catalog,&c.logical_id,path,&c.directory_id,&c.parent_id)?,"managed preview item or directory authority changed");
   Ok(w.current)
  }
  pub(crate) fn read_current_preview(&self,profile:&crate::desktop_preview::ProfileBinding,path:&str,
@@ -1328,6 +1359,47 @@ pub(crate) mod managed_preview_auth_adapter_tests{
    repo.commit_catalog(1,&changed,&key,||Ok(()))?;Ok(())
   }).is_err());
   assert_eq!(repo.catalog_latest(&key)?,2);
+  Ok(())
+ }
+ #[test]
+ fn current_preview_root_shallow_placement_requires_explicit_live_root_grant()->Result<()>{
+  struct RootAuthority{base:FixtureAuthority,root_enabled:Cell<bool>,denied:Cell<Option<&'static str>>}
+  impl Authority for RootAuthority{
+   fn root(&self,b:&Binding,id:&str,p:&Path)->bool{self.base.root(b,id,p)}
+   fn local_atomic(&self,p:&Path)->bool{self.base.local_atomic(p)}
+   fn create_repository_root(&self,p:&Path)->Result<()>{self.base.create_repository_root(p)}
+   fn object(&self,b:&Binding,id:&str,p:&str)->bool{self.denied.get()!=Some(p)&&self.base.object(b,id,p)}
+   fn directory(&self,b:&Binding,id:&str,p:&str)->bool{self.denied.get()!=Some(p)&&self.base.directory(b,id,p)}
+   fn catalog(&self,b:&Binding)->bool{self.base.catalog(b)}
+   fn all_packs(&self,b:&Binding)->bool{self.base.all_packs(b)}
+   fn preview_root(&self,b:&Binding,id:&str)->bool{self.root_enabled.get()&&self.base.root(b,id,&self.base.path)&&self.base.catalog(b)&&self.base.all_packs(b)}
+  }
+  let t=tempfile::tempdir()?;let root=t.path().canonicalize()?;security::local_ntfs(&root)?;
+  let path=root.join("repo");let repo_id=blake3::hash(b"synthetic root preview placement").to_hex().to_string();
+  let binding=Binding::new("managed-local",&repo_id,&repo_id).map_err(|_|anyhow::anyhow!("fixture binding"))?;
+  let authority=RootAuthority{base:FixtureAuthority{binding:binding.clone(),repo_id:repo_id.clone(),path:path.clone(),enabled:Cell::new(true)},root_enabled:Cell::new(false),denied:Cell::new(None)};
+  let repo=LocalManagedRepository::initialize(&path,binding.clone(),&repo_id,&authority)?;
+  let key=CatalogKey::new("synthetic virtual root preview metadata",&PublicParameters{scheme:1,salt:[61;32],key_version:1},&binding,&repo_id)?;
+  let mut catalog=Catalog{version:1,binding,repo_id,generation:1,files:BTreeMap::new(),tombstones:BTreeMap::new(),dirs:BTreeMap::new(),deleted_dirs:BTreeMap::new()};
+  let add=|catalog:&mut Catalog,logical:&str,relative:&str|{let id=logical.repeat(64);let proposal="c".repeat(64);catalog.files.insert(id.clone(),Live{path:relative.into(),anchor:Anchor{logical_id:id.clone(),proposal_id:proposal.clone(),storage_id:store_id(&id,&proposal),origin_path:relative.into(),logical_size:3,logical_digest:blake3::hash(b"abc").to_hex().to_string(),manifest_digest:"f".repeat(64)}});};
+  add(&mut catalog,"1","top.png");repo.commit_catalog(0,&catalog,&key,||Ok(()))?;
+  assert!(repo.current_preview_catalog_metadata(&key,1,"top.png")?.is_none());
+  authority.root_enabled.set(true);let top=repo.current_preview_catalog_metadata(&key,1,"top.png")?.context("root v1 metadata missing")?;
+  let (root_id,outside)=repo.preview_virtual_root_ids()?;assert_eq!(top.directory_id(),root_id);assert_eq!(top.parent_id(),outside);assert_ne!(root_id,outside);assert!(catalog.dirs.is_empty());
+  assert!(!repo.preview_placement_allowed(&catalog,top.logical_id(),"top.png",&outside,&root_id)?);assert!(!repo.preview_placement_allowed(&catalog,top.logical_id(),"top.png",&root_id,&"0".repeat(64))?);
+  let mut next=catalog.clone();next.version=2;next.generation=2;
+  for (id,p) in [("2","Photos/leaf.jpg"),("3","Missing/leaf.png"),("4","Photos/Sub/deep.png"),("5","top.pdf")]{add(&mut next,id,p)}
+  let photos="d".repeat(64);let sub="e".repeat(64);next.dirs.insert(photos.clone(),Directory{path:"Photos".into()});next.dirs.insert(sub.clone(),Directory{path:"Photos/Sub".into()});repo.commit_catalog(1,&next,&key,||Ok(()))?;
+  let top2=repo.current_preview_catalog_metadata(&key,2,"top.png")?.unwrap();assert_eq!(top2.directory_id(),root_id);assert_eq!(top2.parent_id(),outside);
+  let shallow=repo.current_preview_catalog_metadata(&key,2,"Photos/leaf.jpg")?.unwrap();assert_eq!(shallow.directory_id(),photos);assert_eq!(shallow.parent_id(),root_id);
+  let deep=repo.current_preview_catalog_metadata(&key,2,"Photos/Sub/deep.png")?.unwrap();assert_eq!(deep.directory_id(),sub);assert_eq!(deep.parent_id(),photos);
+  assert!(repo.current_preview_catalog_metadata(&key,2,"Missing/leaf.png")?.is_none());assert!(repo.current_preview_catalog_metadata(&key,2,"top.pdf")?.is_none());
+  let mut got=Vec::new();repo.for_each_current_preview_catalog_metadata(&key,2,|_|true,|m|{got.push(m.clone());Ok(())})?;assert_eq!(got,vec![top2,shallow,deep.clone()]);
+  authority.denied.set(Some("Photos"));assert!(repo.current_preview_catalog_metadata(&key,2,"Photos/leaf.jpg")?.is_none());authority.denied.set(None);
+  authority.root_enabled.set(false);assert!(repo.current_preview_catalog_metadata(&key,2,"top.png")?.is_none());assert!(repo.current_preview_catalog_metadata(&key,2,"Photos/leaf.jpg")?.is_none());assert_eq!(repo.current_preview_catalog_metadata(&key,2,"Photos/Sub/deep.png")?,Some(deep));
+  authority.root_enabled.set(true);let mut visits=0;assert!(repo.for_each_current_preview_catalog_metadata(&key,2,|p|p=="top.png",|_|{visits+=1;authority.root_enabled.set(false);Ok(())}).is_err());assert_eq!(visits,1);authority.root_enabled.set(true);
+  let mut collision=next.clone();collision.generation=3;collision.dirs.insert(root_id.clone(),Directory{path:"Collision".into()});collision.dirs.insert(outside.clone(),Directory{path:"Collision/Sub".into()});add(&mut collision,"6","Collision/Sub/leaf.png");repo.commit_catalog(2,&collision,&key,||Ok(()))?;
+  assert!(repo.current_preview_catalog_metadata(&key,3,"top.png")?.is_none());assert!(repo.current_preview_catalog_metadata(&key,3,"Photos/leaf.jpg")?.is_none());assert!(repo.current_preview_catalog_metadata(&key,3,"Photos/Sub/deep.png")?.is_some());assert!(repo.current_preview_catalog_metadata(&key,3,"Collision/Sub/leaf.png")?.is_none());
   Ok(())
  }
  struct FixtureWitness(RefCell<Option<ManagedPreviewWitness>>);
