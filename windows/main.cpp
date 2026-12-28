@@ -8674,6 +8674,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     // its existing fresh SmokeIsolation namespace. No actual sync agent,
     // provider, credentials, registration, screenshots or broad smoke cases.
     winrt::fire_and_forget smoke_retry_notice_only(){
+        using namespace Microsoft::UI::Xaml::Automation;
         auto lifetime=get_strong();winrt::apartment_context ui;
         bool passed=false;
         try{
