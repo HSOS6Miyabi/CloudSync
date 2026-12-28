@@ -4285,7 +4285,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 update_status(L"Syncing files",L"Applying local and remote changes.",true,1);
                 flush_transfer_render();
                 emit_f1_metrics_trace("sync-start");
-                if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_started();
+                if(child&&setupWizard&&setupWizard->waiting_for_reconnect())
+                    setupWizard->first_sync_started(firstWizardRetryHoldChild==child&&connectedWorkspaceMode==0&&activeCloud&&
+                        !quitting&&!restart&&!detaching);
             }
             return;
         }
@@ -9855,6 +9857,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     layoutWizard->first_sync_retry();verifyNotice();
                     auto previous=layoutWizard->error_block();layoutWizard->first_sync_retry();
                     if(layoutWizard->error_block()!=previous)throw std::runtime_error("identical first sync retry notice recreated the peer");
+                    auto previousError=previous.Text();
+                    layoutWizard->first_sync_started(true);verifyNotice();
+                    if(layoutWizard->error_block()!=previous||previous.Text()!=previousError)
+                        throw std::runtime_error("guarded first sync retry start cleared or recreated the error before success");
+                    layoutWizard->first_sync_retry();verifyNotice();
+                    if(layoutWizard->error_block()!=previous)throw std::runtime_error("automatic retry recreated the retained error peer");
                     layoutWizard->mark_connected();fixture.UpdateLayout();
                     if(countId(countId,fixture,L"WizardError")!=0||layoutWizard->step()!=setup_ui::Step::Result)
                         throw std::runtime_error("wizard fixed error did not clear on completion");

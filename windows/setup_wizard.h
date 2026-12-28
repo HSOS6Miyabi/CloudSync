@@ -820,8 +820,15 @@ public:
         if(!waiting_for_reconnect()||stopping_connection_||first_sync_identity_hold_)return;
         error_.clear();status_=ui::tr(L"Connecting and completing the first synchronization…");status_kind_=0;render();
     }
-    void first_sync_started(){
+    void first_sync_started(bool retain_retry_notice=false){
         if(!active_||!connecting_||stopping_connection_||first_sync_identity_hold_||error_.empty())return;
+        // A new automatic pass is not a successful first pass. For the exact
+        // guarded Native Files On-Demand child, keep the previous retry error
+        // beside Cancel until success or an explicit user transition.
+        if(retain_retry_notice){
+            first_sync_phase(ui::tr(L"Connecting and completing the first synchronization…"));
+            return;
+        }
         error_.clear();status_=ui::tr(L"Connecting and completing the first synchronization…");status_kind_=0;render();
     }
     void mount_now(){
