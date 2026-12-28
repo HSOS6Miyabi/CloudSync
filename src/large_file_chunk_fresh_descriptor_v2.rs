@@ -220,6 +220,7 @@ impl FreshLocalSplitDescriptorV2 {
         })
     }
 
+    pub(crate) fn request(&self) -> &ExternalRootRequestV2 { &self.request }
     pub(crate) fn requalify_before_first_write(
         &self, facts: FreshLocalSplitFactsV2<'_>, codec: &ChunkManifestCodecV2,
         sealed: &[u8], ctx: &ManifestContextV2, limits: ManifestLimitsV2,
