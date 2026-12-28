@@ -144,6 +144,90 @@ impl Keys{
    other=>ManagedSession::open(state)?.execute(other),
   }
  }
+ /// Explicit detached standard raw export profiles. Neither changes the
+ /// existing Managed profile schema nor activates a sync processor.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum FreshRawExportPartProfile { Legacy64KiB, Standard4MiB }
+ #[derive(Debug, Serialize, PartialEq, Eq)]
+ #[serde(tag="status", rename_all="snake_case")]
+ enum FreshRawExportResult {
+  CommittedRaw { marker_id:String, wire_digest:String, wire_bytes:u64 },
+  UncertainAfterAttempt,
+ }
+ /// Report from the separate manual detached export. The catalog and
+ /// automatic sync remain untouched; this is not a catalog/layout grant.
+ #[derive(Debug, Serialize, PartialEq, Eq)]
+ pub struct FreshRawExportReport {
+  #[serde(flatten)] result:FreshRawExportResult,
+  catalog_attached:bool,
+  automatic_sync:bool,
+ }
+ impl FreshRawExportReport {
+  pub fn committed(&self)->bool { matches!(&self.result,FreshRawExportResult::CommittedRaw{..}) }
+  fn from_outcome(outcome:crate::large_file_chunk_external_root_v2::writer::FreshLocalOutcomeV2)->Self {
+   use crate::large_file_chunk_external_root_v2::writer::FreshLocalOutcomeV2 as O;
+   let result=match outcome {
+    O::CommittedRaw{marker_id,wire_digest,wire_bytes}=>FreshRawExportResult::CommittedRaw{marker_id,wire_digest,wire_bytes},
+    O::UncertainAfterAttempt=>FreshRawExportResult::UncertainAfterAttempt,
+   };
+   Self{result,catalog_attached:false,automatic_sync:false}
+  }
+ }
+ fn canonical_fresh_export_dir(path:&Path)->Result<(PathBuf,crate::large_file_chunk_local::RootLease)>{
+  use std::path::Component;
+  ensure!(path.is_absolute()&&path.components().all(|c| !matches!(c,Component::CurDir|Component::ParentDir)),
+   "fresh export requires an absolute ordinary directory");
+  for ancestor in path.ancestors(){security::ordinary(ancestor,true)?;}
+  let id=security::identity(path,true)?;
+  let canonical=security::existing_dir(path)?;
+  let lease=crate::large_file_chunk_local::RootLease::open(&canonical)?;
+  for ancestor in path.ancestors(){security::ordinary(ancestor,true)?;}
+  ensure!(security::identity(&canonical,true)?==id&&security::identity(path,true)?==id,
+   "fresh export directory identity changed during canonicalization");
+  lease.verify()?;
+  Ok((canonical,lease))
+ }
+ /// Additive separate one-shot manual operation only. Existing private raw
+ /// profile, fresh direct ASCII leaf, current generation and empty dedicated
+ /// owned standard Local output/journal required. No replacement or replay.
+ pub fn run_fresh_raw_export(state:&Path,path:&str,expected:u64,root:&Path,journal:&Path,
+  profile:FreshRawExportPartProfile,max_operation_bytes:u64,execute:bool)->Result<FreshRawExportReport>{
+  ensure!(execute&&expected>0&&max_operation_bytes>0&&valid_path(path)&&!path.contains('/')&&path.is_ascii()&&!reserved_index(path),
+   "fresh raw export requires explicit execute, valid scope, generation and quota");
+  let (root,root_lease)=canonical_fresh_export_dir(root)?;
+  let (journal,journal_lease)=canonical_fresh_export_dir(journal)?;
+  use crate::large_file_chunk_external_root_v2::FreshLocalPartProfileV2 as P;
+  let part_profile=match profile {FreshRawExportPartProfile::Legacy64KiB=>P::Legacy64KiB,
+   FreshRawExportPartProfile::Standard4MiB=>P::Standard4MiB};
+  let master=secret()?;
+  let outcome=managed_fresh_local_export::run_owned(state,master,path,expected,&root,&journal,part_profile,max_operation_bytes)?;
+  // These external explicit root leases bridge source canonicalization and
+  // the real helper. A late failure must never invite replay of an attempt.
+  let outcome=if root_lease.verify().is_ok()&&journal_lease.verify().is_ok(){outcome}else{
+   crate::large_file_chunk_external_root_v2::writer::FreshLocalOutcomeV2::UncertainAfterAttempt
+  };
+  Ok(FreshRawExportReport::from_outcome(outcome))
+ }
+ #[cfg(test)]
+ #[test]
+ fn fresh_raw_export_report_and_explicit_gate_are_distinct_from_catalog(){
+  use crate::large_file_chunk_external_root_v2::writer::FreshLocalOutcomeV2 as O;
+  let committed=FreshRawExportReport::from_outcome(O::CommittedRaw{
+   marker_id:"fixture-marker".into(),wire_digest:"fixture-wire".into(),wire_bytes:131089});
+  assert!(committed.committed());
+  assert_eq!(serde_json::to_value(committed).unwrap(),serde_json::json!({
+   "status":"committed_raw","marker_id":"fixture-marker","wire_digest":"fixture-wire","wire_bytes":131089,
+   "catalog_attached":false,"automatic_sync":false}));
+  let uncertain=FreshRawExportReport::from_outcome(O::UncertainAfterAttempt);
+  assert!(!uncertain.committed());
+  assert_eq!(serde_json::to_value(uncertain).unwrap(),serde_json::json!({
+   "status":"uncertain_after_attempt","catalog_attached":false,"automatic_sync":false}));
+  let unprovided=Path::new("fixture-missing");
+  let err=run_fresh_raw_export(unprovided,"fresh.bin",1,unprovided,unprovided,
+   FreshRawExportPartProfile::Legacy64KiB,2097152,false).unwrap_err();
+  assert_eq!(err.to_string(),"fresh raw export requires explicit execute, valid scope, generation and quota");
+ }
+
  /// A desktop process can retain derived keys for its one authorized profile,
  /// avoiding re-running scrypt per file. Raw master input is dropped at open.
  pub struct ManagedSession{

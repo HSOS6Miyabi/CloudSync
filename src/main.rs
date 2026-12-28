@@ -143,6 +143,14 @@ enum DirectSelectCommand{
 #[derive(Clone,Copy,clap::ValueEnum)]
 enum ManagedCompression{Raw,Gzip,Zstd}
 #[cfg(windows)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,clap::ValueEnum)]
+enum ManagedFreshRawPartProfile{
+    #[value(name="legacy-64-kib")]
+    Legacy64KiB,
+    #[value(name="standard-4-mib")]
+    Standard4MiB,
+}
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum ManagedLocalCommand{
     /// Initialize an empty local workspace and a new private managed repository.
@@ -178,6 +186,23 @@ enum ManagedLocalCommand{
     NativePreviewDeploymentStatus,
     /// Publish a real local file from the workspace at an expected generation.
     Put{#[arg(long)]path:String,#[arg(long)]expected:u64},
+    /// Explicit manual detached standard Rclone raw split export. No catalog attachment, overwrite, replay or automatic sync.
+    FreshRawExport{
+        /// Fresh ASCII root-level source file in an authenticated Raw, non-encrypted Managed workspace.
+        #[arg(long)]path:String,
+        /// Exact current catalog generation; the source name must not already be live in the catalog.
+        #[arg(long)]expected:u64,
+        /// Existing empty, owned private ordinary NTFS destination directory.
+        #[arg(long)]root:PathBuf,
+        /// Separate existing empty owned private sibling journal; retain for uncertain outcomes.
+        #[arg(long)]journal:PathBuf,
+        /// Required fixed physical part profile: 64 KiB (up to 127 parts) or 4 MiB (up to 508 MiB total).
+        #[arg(long,value_enum)]part_profile:ManagedFreshRawPartProfile,
+        /// Combined operation staging quota in bytes, not the logical file limit.
+        #[arg(long)]max_operation_bytes:u64,
+        /// Explicit permission for this one fresh manual operation.
+        #[arg(long,required=true,action=clap::ArgAction::SetTrue)]execute:bool,
+    },
     /// Materialize a current file without overwriting a differing local file.
     Get{#[arg(long)]path:String},
     /// Create an explicit repository directory.
@@ -205,6 +230,7 @@ impl ManagedLocalCommand{
             Self::NativePreviewDeploymentStatus=>unreachable!("handled as read-only deployment status"),
             Self::SyncOnce{publish_previews}=>if *publish_previews{Action::SyncOnceWithPreviews}else{Action::SyncOnce},
             Self::Put{path,expected}=>Action::Put{path:path.clone(),expected:*expected},
+            Self::FreshRawExport{..}=>unreachable!("handled as separate explicit detached raw export"),
             Self::Get{path}=>Action::Get{path:path.clone()},
             Self::MakeDirectory{path,expected}=>Action::MakeDirectory{path:path.clone(),expected:*expected},
             Self::Rename{from,to,expected}=>Action::Rename{from:from.clone(),to:to.clone(),expected:*expected},
@@ -498,6 +524,18 @@ fn run()->Result<()>{
             ManagedLocalCommand::Preview{path}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.read_packed_preview_json(path)?,
             ManagedLocalCommand::PreviewCapabilities=>cloudsync::managed_local_profile::ManagedSession::open(state)?.packed_preview_capabilities()?,
             ManagedLocalCommand::NativePreviewDeploymentStatus=>cloudsync::managed_local_profile::ManagedSession::open(state)?.native_preview_deployment_status()?,
+            ManagedLocalCommand::FreshRawExport{path,expected,root,journal,part_profile,max_operation_bytes,execute}=>{
+                use cloudsync::managed_local_profile::FreshRawExportPartProfile as P;
+                let selected=match part_profile{
+                    ManagedFreshRawPartProfile::Legacy64KiB=>P::Legacy64KiB,
+                    ManagedFreshRawPartProfile::Standard4MiB=>P::Standard4MiB,
+                };
+                let report=cloudsync::managed_local_profile::run_fresh_raw_export(
+                    state,path,*expected,root,journal,selected,*max_operation_bytes,*execute)?;
+                println!("{}",serde_json::to_string(&report)?);
+                ensure!(report.committed(),"fresh raw export uncertain after attempt; retain journal and do not replay");
+                return Ok(());
+            },
             other=>cloudsync::managed_local_profile::run(state,other.action())?,
         };
         println!("{}",serde_json::to_string(&out)?);
@@ -981,4 +1019,24 @@ fn managed_workspace_proof_cli_is_additive_read_only_and_preserves_exact_input_b
     assert_eq!(managed_workspace_draft_read(raw.as_slice()).unwrap_err().to_string(),"invalid managed workspace draft JSON");
     let wrong=serde_json::to_vec(&serde_json::json!({"context":{"schema":1,"catalog":{"schema":1,"profile_scope":"private-value","generation":7},"local_inventory":"b".repeat(64)},"selection":{"mode":"all"}})).unwrap();
     assert_eq!(managed_workspace_draft_read(wrong.as_slice()).unwrap_err().to_string(),"invalid managed workspace observation context");
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_local_fresh_raw_export_cli_requires_explicit_execute_and_fixed_profile(){
+ let base=["cloudsync","managed-local","--state","fixture","fresh-raw-export","--path","fresh.bin",
+  "--expected","1","--root","D:\\fixture\\wire","--journal","D:\\fixture\\journal",
+  "--part-profile","legacy-64-kib","--max-operation-bytes","2097152"];
+ assert!(Args::try_parse_from(base).is_err());
+ let mut exact=base.to_vec();exact.push("--execute");
+ let args=Args::try_parse_from(exact.clone()).unwrap();
+ assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::FreshRawExport{
+  path,expected:1,part_profile:ManagedFreshRawPartProfile::Legacy64KiB,max_operation_bytes:2097152,execute:true,..},..}if path=="fresh.bin"));
+ exact[14]="standard-4-mib";
+ let args=Args::try_parse_from(exact.clone()).unwrap();
+ assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::FreshRawExport{
+  part_profile:ManagedFreshRawPartProfile::Standard4MiB,execute:true,..},..}));
+ exact[14]="16-mib";
+ assert!(Args::try_parse_from(exact).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","sync-once","--execute"]).is_err());
 }
