@@ -41,12 +41,11 @@ impl ReadBackend for Backend{
             let dirs=if t==FileType::Pack{(0..256).map(|i|format!("data/{i:02x}")).collect::<Vec<_>>()}else{vec![t.dirname().into()]};
             for dir in dirs{
                 let prefix=format!("{dir}/");
-                for path in self.store.list(&dir)?{
+                for (path,s) in self.store.list_with_stat(&dir)?{
                     let Some(name)=path.strip_prefix(&prefix)else{continue};
                     if name.contains('/'){continue}
                     let Ok(id)=name.parse::<Id>()else{continue};
                     if t==FileType::Pack&&object(t,&id)!=path{continue}
-                    let s=self.store.stat(&path)?.context("repository object disappeared")?;
                     ensure!(s.file,"repository object is not a file");
                     out.push((id,u32::try_from(s.size)?));
                 }

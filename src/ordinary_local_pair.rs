@@ -73,6 +73,8 @@ impl LocalPair{
      ensure!(actual.as_deref()==Some(binding.as_str()),"unknown state or state belongs to another physical pair");
   }
   let db=Connection::open(&index)?;
+  db.busy_timeout(std::time::Duration::from_secs(10))?;
+  db.set_prepared_statement_cache_capacity(64);
   db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
    CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS baseline(path TEXT PRIMARY KEY,digest TEXT NOT NULL,size INTEGER NOT NULL);
@@ -368,14 +370,38 @@ mod tree {
      let pending=self.baseline_paths("SELECT path FROM pending")?;
      let rev=i64::try_from(revision)?;
      let old_policy:Option<String>=self.db.query_row("SELECT value FROM meta WHERE key='tree_policy'",[],|r|r.get(0)).optional()?;
-     let changed=old_policy.is_some_and(|x|x!=rev.to_string());
+     let rev_str=rev.to_string();
+     let changed=old_policy.as_deref().is_some_and(|x|x!=rev_str);
+     let existing_protected=self.baseline_paths("SELECT path FROM ordinary_protected")?;
+     let mut protect_adds=Vec::<String>::new();
+     let mut protect_dels=Vec::<String>::new();
      for p in base_files.iter().chain(base_dirs.iter()){
+        let inc=scope(p)==Scope::Include;
+        if !inc{
+          if !existing_protected.contains(p){protect_adds.push(p.clone());}
+          continue;
+        }
+        if !changed&&!existing_protected.contains(p){continue;}
         let both_present= if base_dirs.contains(p){self.dir_state(Side::Local,p)==DirState::Directory&&self.dir_state(Side::Remote,p)==DirState::Directory}
           else{matches!(self.seen(Side::Local,p),Seen::File(_))&&matches!(self.seen(Side::Remote,p),Seen::File(_))};
-        if scope(p)!=Scope::Include||changed&&!both_present{self.db.execute("INSERT OR IGNORE INTO ordinary_protected VALUES(?1)",[p])?;}
-        else if both_present{self.db.execute("DELETE FROM ordinary_protected WHERE path=?1",[p])?;}
+        if changed&&!both_present{if !existing_protected.contains(p){protect_adds.push(p.clone());}}
+        else if both_present&&existing_protected.contains(p){protect_dels.push(p.clone());}
      }
-     self.db.execute("INSERT INTO meta VALUES('tree_policy',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[rev.to_string()])?;
+     {
+       let tx=self.db.unchecked_transaction()?;
+       if !protect_adds.is_empty(){
+         let mut ins=tx.prepare_cached("INSERT OR IGNORE INTO ordinary_protected VALUES(?1)")?;
+         for p in &protect_adds{ins.execute([p])?;}
+       }
+       if !protect_dels.is_empty(){
+         let mut del=tx.prepare_cached("DELETE FROM ordinary_protected WHERE path=?1")?;
+         for p in &protect_dels{del.execute([p])?;}
+       }
+       if old_policy.as_deref()!=Some(rev_str.as_str()){
+         tx.execute("INSERT INTO meta VALUES('tree_policy',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[rev.to_string()])?;
+       }
+       tx.commit()?;
+     }
      let protected=self.baseline_paths("SELECT path FROM ordinary_protected")?;
      let mut deferred_prefixes=left.guarded.union(&right.guarded).chain(protected.iter()).cloned().collect::<BTreeSet<_>>();
      let mut conflict_prefixes=BTreeSet::new();
@@ -412,7 +438,9 @@ mod tree {
            if any_hidden||changed_files||changed_dirs{conflict_prefixes.insert(dir.clone());}
            else if (side==Side::Local&&!deletes.local)||(side==Side::Remote&&!deletes.remote){
               deferred_prefixes.insert(dir.clone());
-              for p in base_files.iter().chain(base_dirs.iter()).filter(|p|covers(dir,p)){self.db.execute("INSERT OR IGNORE INTO ordinary_protected VALUES(?1)",[p])?;}
+              let tx=self.db.unchecked_transaction()?;
+              {let mut ins=tx.prepare_cached("INSERT OR IGNORE INTO ordinary_protected VALUES(?1)")?;for p in base_files.iter().chain(base_dirs.iter()).filter(|p|covers(dir,p)){ins.execute([p])?;}}
+              tx.commit()?;
            }
         }
      }
@@ -420,6 +448,7 @@ mod tree {
      dirs.sort_by_key(|p|p.matches('/').count());
      // New directory structures before the file phases. Never create through
      // an unknown or excluded parent, or replace a file with a directory.
+     let mut dirs_to_record=Vec::<String>::new();
      for dir in &dirs{
        if scope(dir)!=Scope::Include||guarded(&deferred_prefixes,dir)||guarded(&conflict_prefixes,dir){continue}
        let ls=self.dir_state(Side::Local,dir);let rs=self.dir_state(Side::Remote,dir);
@@ -432,9 +461,14 @@ mod tree {
               Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{conflict_prefixes.insert(dir.clone());continue},Err(e)=>return Err(e.into())}
          }
        }
-       if self.dir_state(Side::Local,dir)==DirState::Directory&&self.dir_state(Side::Remote,dir)==DirState::Directory{
-          self.db.execute("INSERT OR IGNORE INTO baseline_dirs VALUES(?1)",[dir])?;
+       if !base_dirs.contains(dir)&&self.dir_state(Side::Local,dir)==DirState::Directory&&self.dir_state(Side::Remote,dir)==DirState::Directory{
+          dirs_to_record.push(dir.clone());
        }
+     }
+     if !dirs_to_record.is_empty(){
+       let tx=self.db.unchecked_transaction()?;
+       {let mut ins=tx.prepare_cached("INSERT OR IGNORE INTO baseline_dirs VALUES(?1)")?;for dir in &dirs_to_record{ins.execute([dir])?;}}
+       tx.commit()?;
      }
      let mut files=left.files.union(&right.files).chain(base_files.iter()).chain(pending.iter()).cloned().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
      files.sort_by_key(|p|base_files.contains(p)); // new paths before missing old ones
@@ -451,6 +485,7 @@ mod tree {
      // Last, remove only actual empty known directories. The final remove_dir
      // is atomic wrt a concurrent unknown child insertion; never recursive.
      dirs.sort_by_key(|p|std::cmp::Reverse(p.matches('/').count()));
+     let mut dirs_to_delete=Vec::<String>::new();
      for dir in dirs{
        if scope(&dir)!=Scope::Include||guarded(&deferred_prefixes,&dir)||guarded(&conflict_prefixes,&dir)||
           deferred_prefixes.iter().chain(conflict_prefixes.iter()).any(|p|covers(&dir,p)){continue}
@@ -465,9 +500,14 @@ mod tree {
             Err(e)=>return Err(e.into())
          }
        }
-       if self.dir_state(Side::Local,&dir)==DirState::Missing&&self.dir_state(Side::Remote,&dir)==DirState::Missing{
-          self.db.execute("DELETE FROM baseline_dirs WHERE path=?1",[dir])?;
+       if base_dirs.contains(&dir)&&self.dir_state(Side::Local,&dir)==DirState::Missing&&self.dir_state(Side::Remote,&dir)==DirState::Missing{
+          dirs_to_delete.push(dir);
        }
+     }
+     if !dirs_to_delete.is_empty(){
+       let tx=self.db.unchecked_transaction()?;
+       {let mut del=tx.prepare_cached("DELETE FROM baseline_dirs WHERE path=?1")?;for dir in &dirs_to_delete{del.execute([dir])?;}}
+       tx.commit()?;
      }
      report.conflicts=conflict_prefixes.len();Ok(report)
    }

@@ -25,7 +25,7 @@ impl RemoteExecutor{
    #[cfg(windows)] crate::managed_local_security::private_dir(state)?;
    let state=state.canonicalize()?;ensure!(!state.starts_with(&root)&&!root.starts_with(&state),"state/workspace overlap");
    let path=state.join("remote-outbox.sqlite");if initialize{fs::OpenOptions::new().create_new(true).write(true).open(&path)?;fs::create_dir(state.join("objects"))?;}else{plain(&path,false)?;plain(&state.join("objects"),true)?;}
-   let db=Connection::open(path)?;db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;")?;
+   let db=Connection::open(path)?;db.busy_timeout(std::time::Duration::from_secs(10))?;db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;")?;
    let root_key=model::file_key(&root,&plain(&root,true)?);let state_key=model::file_key(&state,&plain(&state,true)?);ensure!(!root_key.is_empty()&&!state_key.is_empty(),"executor root identity unavailable");
    let binding=serde_json::to_string(&(root.to_str().context("invalid root")?,scope,owner,authority_id,&root_key,&state_key))?;
    if initialize{db.execute_batch("CREATE TABLE meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);CREATE TABLE op(id TEXT PRIMARY KEY,request TEXT NOT NULL,stage TEXT,condition TEXT,policy INTEGER NOT NULL,status TEXT NOT NULL);INSERT INTO meta VALUES('paused','0');")?;db.execute("INSERT INTO meta VALUES('binding',?1)",[&binding])?;}
