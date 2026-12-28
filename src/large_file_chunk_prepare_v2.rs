@@ -1120,7 +1120,7 @@ mod tests {
         let observer=FreshObserver{root:root.clone(),marker:m.groups[0].original.wire_name.clone(),catalog:c.expected_catalog_generation,deny_post_at:None,post_checks:Cell::new(0),allow:Cell::new(true)};
         let old=C::Explicit{profile_token:[8;32],root:root.clone(),root_id:security::identity(&root,true)?,journal:journal.clone(),journal_id:security::identity(&journal,true)?,max_bytes:160*1024*1024,reserve_bytes:128*1024*1024};
         ensure!(publish_fresh_raw_v2(&old,&mut prepared,&mk,&c,l,&observer).is_err()&&fs::read_dir(&root)?.next().is_none()&&fs::read_dir(&journal)?.next().is_none(),"64KiB profile admitted larger format");
-        let cfg=C::Experimental4MiB{profile_token:[8;32],root:root.clone(),root_id:security::identity(&root,true)?,journal:journal.clone(),journal_id:security::identity(&journal,true)?,max_bytes:160*1024*1024,reserve_bytes:128*1024*1024};
+        let cfg=C::Explicit4MiB{profile_token:[8;32],root:root.clone(),root_id:security::identity(&root,true)?,journal:journal.clone(),journal_id:security::identity(&journal,true)?,max_bytes:160*1024*1024,reserve_bytes:128*1024*1024};
         let start=std::time::Instant::now();let result=publish_fresh_raw_v2(&cfg,&mut prepared,&mk,&c,l,&observer)?;let writer_ms=start.elapsed().as_millis() as u64;
         let O::CommittedRaw{marker_id,wire_digest,wire_bytes}=result else{anyhow::bail!("large synthetic writer HOLD")};ensure!(wire_digest==blake3::Hash::from_bytes(expected).to_hex().as_str()&&wire_bytes==LARGE_SYNTHETIC_BYTES,"large exact writer outcome");
         let runtime=private(&fixture_root.join("official-runtime"))?;let official=verify_large_new_writer_group(&tool,&root,&journal,&runtime,&m,&marker_id)?;

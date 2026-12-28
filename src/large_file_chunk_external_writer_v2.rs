@@ -21,9 +21,9 @@ pub(crate) enum FreshLocalPublicationV2 {
         max_bytes: u64,
         reserve_bytes: u64,
     },
-    // No non-test route can select the larger currently unqualified format.
-    #[cfg(test)]
-    Experimental4MiB {
+    // Explicit fixed normal typed profile; still no production caller or
+    // default activation. Physical Local 4MiB shape was independently tested.
+    Explicit4MiB {
         profile_token: [u8; 32],
         root: PathBuf,
         root_id: String,
@@ -32,6 +32,15 @@ pub(crate) enum FreshLocalPublicationV2 {
         max_bytes: u64,
         reserve_bytes: u64,
     },
+}
+impl FreshLocalPublicationV2 {
+    pub(crate) fn part_profile(&self) -> Option<FreshLocalPartProfileV2> {
+        match self {
+            Self::Off => None,
+            Self::Explicit { .. } => Some(FreshLocalPartProfileV2::Legacy64KiB),
+            Self::Explicit4MiB { .. } => Some(FreshLocalPartProfileV2::Standard4MiB),
+        }
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FreshLocalOutcomeV2 {
@@ -274,7 +283,8 @@ pub(crate) fn publish_fresh_raw_v2(
     limits: ManifestLimitsV2,
     observer: &impl ExternalRootObserverV2,
 ) -> Result<FreshLocalOutcomeV2> {
-    let (profile_token, root, root_id, journal, journal_id, max_bytes, reserve_bytes, part_profile) =
+    let part_profile = config.part_profile().context("fresh standard route off")?;
+    let (profile_token, root, root_id, journal, journal_id, max_bytes, reserve_bytes) =
         match config {
             FreshLocalPublicationV2::Off => anyhow::bail!("fresh standard route off"),
             FreshLocalPublicationV2::Explicit {
@@ -293,10 +303,8 @@ pub(crate) fn publish_fresh_raw_v2(
                 journal_id,
                 max_bytes,
                 reserve_bytes,
-                EXACT_TESTED_PART_BYTES,
             ),
-            #[cfg(test)]
-            FreshLocalPublicationV2::Experimental4MiB {
+            FreshLocalPublicationV2::Explicit4MiB {
                 profile_token,
                 root,
                 root_id,
@@ -312,7 +320,6 @@ pub(crate) fn publish_fresh_raw_v2(
                 journal_id,
                 max_bytes,
                 reserve_bytes,
-                4 * 1024 * 1024,
             ),
         };
     let (manifest, sealed) = prepared.manifest_snapshot()?;
