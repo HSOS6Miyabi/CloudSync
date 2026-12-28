@@ -151,3 +151,38 @@ impl DavFile for DavStagedFile{
         }).await.map_err(|_|FsError::GeneralFailure)?})
     }
 }
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn put_options(truncate:bool,create_new:bool,size:u64)->DavOpenOptions{
+        DavOpenOptions{read:false,write:true,append:false,truncate,create:true,create_new,size:Some(size),checksum:None}
+    }
+    #[tokio::test]
+    async fn dav_put_detached_partial_and_rejected_complete_preserve_live_bytes()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root)?;let w=Workspace::open(&root,&state)?;
+        let live=root.join("partial.bin");let original=b"abcdefghi";fs::write(&live,original)?;
+        let old=w.inspect("partial.bin",None,true)?;let policy=Arc::new(crate::storage::Policy::default());
+        let gate=Arc::new(Mutex::new(()));
+        let stage=DavPutStage::new(w.clone(),policy.clone(),gate.clone(),"partial.bin",old.clone())?;
+        let mut file=stage.open(put_options(false,false,2)).await.map_err(|e|anyhow::anyhow!("stage open {e:?}"))?;
+        file.seek(SeekFrom::Start(3)).await.map_err(|e|anyhow::anyhow!("stage seek {e:?}"))?;
+        file.write_bytes(Bytes::from_static(b"XY")).await.map_err(|e|anyhow::anyhow!("stage write {e:?}"))?;
+        file.flush().await.map_err(|e|anyhow::anyhow!("stage flush {e:?}"))?;drop(file);
+        ensure!(fs::read(&live)?==original,"flush changed named live predecessor");
+        let mut ready=stage.finish_after_handler(StatusCode::NO_CONTENT)?;
+        ensure!(ready.manifest.size==9&&ready.manifest.hash==digest(b"abcXYfghi"),"range copy lost untouched bytes");
+        ready.stage.file.seek(SeekFrom::Start(0))?;let mut staged=Vec::new();ready.stage.file.read_to_end(&mut staged)?;
+        ensure!(staged==b"abcXYfghi"&&w.inspect("partial.bin",None,true)?.file_key==old.file_key
+            &&fs::read(&live)?==original,"stage publication occurred unexpectedly");
+        let stage=DavPutStage::new(w.clone(),policy.clone(),gate.clone(),"partial.bin",old.clone())?;
+        let mut file=stage.open(put_options(true,false,4)).await.map_err(|e|anyhow::anyhow!("stage open {e:?}"))?;
+        file.write_bytes(Bytes::from_static(b"xx")).await.map_err(|e|anyhow::anyhow!("stage write {e:?}"))?;
+        file.flush().await.map_err(|e|anyhow::anyhow!("stage flush {e:?}"))?;drop(file);
+        // Represents dav-server's final body-length rejection AFTER flush.
+        ensure!(stage.finish_after_handler(StatusCode::BAD_REQUEST).is_err(),"rejected handler became ready");
+        ensure!(fs::read(&live)?==original&&w.inspect("partial.bin",None,true)?.file_key==old.file_key,
+            "failed handler changed existing bytes or identity");
+        Ok(())
+    }
+}
