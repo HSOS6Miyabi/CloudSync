@@ -151,6 +151,59 @@ impl DavFile for DavStagedFile{
         }).await.map_err(|_|FsError::GeneralFailure)?})
     }
 }
+// The locked dav-server supports per-request config overlay. Keep the original
+// locksystem, prefix, authentication context and conditional evaluation; only
+// redirect this request's exact selected writable regular-file open.
+#[derive(Clone)]
+struct DavPutFs{ordinary:crate::davfs::WorkspaceFs,stage:Arc<DavPutScope>}
+impl dav_server::fs::DavFileSystem for DavPutFs{
+    fn open<'a>(&'a self,p:&'a DavPath,o:DavOpenOptions)->FsFuture<'a,Box<dyn DavFile>>{
+        if !o.write{return dav_server::fs::DavFileSystem::open(&self.ordinary,p,o);}
+        Box::pin(async move{
+            let relative=std::str::from_utf8(p.as_bytes()).map_err(|_|FsError::Forbidden)?.trim_matches('/');
+            if relative!=self.stage.name||!valid_path(relative){return Err(FsError::Forbidden);}
+            DavPutStage{scope:self.stage.clone()}.open(o).await
+        })
+    }
+    fn metadata<'a>(&'a self,p:&'a DavPath)->FsFuture<'a,Box<dyn DavMetaData>>{
+        dav_server::fs::DavFileSystem::metadata(&self.ordinary,p)
+    }
+    fn symlink_metadata<'a>(&'a self,p:&'a DavPath)->FsFuture<'a,Box<dyn DavMetaData>>{
+        dav_server::fs::DavFileSystem::symlink_metadata(&self.ordinary,p)
+    }
+    fn read_dir<'a>(&'a self,p:&'a DavPath,m:dav_server::fs::ReadDirMeta)->FsFuture<'a,dav_server::fs::FsStream<Box<dyn dav_server::fs::DavDirEntry>>>{
+        dav_server::fs::DavFileSystem::read_dir(&self.ordinary,p,m)
+    }
+    // All default filesystem mutation methods remain unimplemented: this
+    // request-scoped adapter is never a generic mutable DAV filesystem.
+}
+impl DavPutStage{
+    /// Complete only after the original handler's actual result. On a rejected
+    /// request return its exact original response. On success return sealed
+    /// bytes and the ORIGINAL status/headers, EXCEPT entity validators are
+    /// deliberately absent until actual durable publication + live metadata.
+    /// No caller may deliver the successful response from this seam alone.
+    pub(super) async fn run_original_handler(self,dav:&DavHandler,req:Request<Body>)->Result<DavPutHandled>{
+        ensure!(req.method()==axum::http::Method::PUT,"detached stage only accepts PUT");
+        let fs=DavPutFs{ordinary:crate::davfs::WorkspaceFs::new(self.scope.w.clone()),stage:self.scope.clone()};
+        let response=dav.handle_with(DavHandler::builder().filesystem(Box::new(fs)),req).await.map(Body::new);
+        if !matches!(response.status(),StatusCode::CREATED|StatusCode::NO_CONTENT){
+            return Ok(DavPutHandled::Rejected(response));
+        }
+        let stage=self.finish_after_handler(response.status())?;
+        let mut response=response;
+        response.headers_mut().remove(axum::http::header::ETAG);
+        response.headers_mut().remove(axum::http::header::LAST_MODIFIED);
+        Ok(DavPutHandled::Staged{stage,response:UnpublishedDavPutResponse(response)})
+    }
+}
+// A successful library handler response is not an HTTP success yet. Its
+// underlying response is private and this detached module never exposes it.
+// Future commit/receipt code must take this token and build live validators
+// from the exact post-commit file before returning the HTTP response.
+pub(super) enum DavPutHandled{Rejected(Response),Staged{stage:CompletedDavPutStage,response:UnpublishedDavPutResponse}}
+pub(super) struct UnpublishedDavPutResponse(Response);
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -183,6 +236,37 @@ mod tests{
         ensure!(stage.finish_after_handler(StatusCode::BAD_REQUEST).is_err(),"rejected handler became ready");
         ensure!(fs::read(&live)?==original&&w.inspect("partial.bin",None,true)?.file_key==old.file_key,
             "failed handler changed existing bytes or identity");
+        Ok(())
+    }
+    #[tokio::test]
+    async fn dav_put_original_handler_conditions_and_body_completion_stay_unpublished()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+        let w=Workspace::open(&root,&state)?;let live=root.join("partial.bin");fs::write(&live,b"abcdefghi")?;
+        let old=w.inspect("partial.bin",None,true)?;let policy=Arc::new(crate::storage::Policy::default());let gate=Arc::new(Mutex::new(()));
+        let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone())))
+            .locksystem(MemLs::new()).strip_prefix("/dav").hide_symlinks(true).build_handler();
+        let attempt=||DavPutStage::new(w.clone(),policy.clone(),gate.clone(),"partial.bin",old.clone());
+        let req=Request::builder().method("PUT").uri("/dav/partial.bin").header("if-none-match","*")
+            .header("content-length","2").body(Body::from("zz"))?;
+        match attempt()?.run_original_handler(&dav,req).await?{
+            DavPutHandled::Rejected(r)=>ensure!(r.status()==StatusCode::PRECONDITION_FAILED,"original conditional status changed"),
+            _=>anyhow::bail!("precondition unexpectedly staged"),
+        }
+        let req=Request::builder().method("PUT").uri("/dav/partial.bin").header("content-range","bytes 3-4/9")
+            .header("content-length","2").body(Body::from("XY"))?;
+        match attempt()?.run_original_handler(&dav,req).await?{
+            DavPutHandled::Staged{stage,response}=>{
+                ensure!(stage.manifest.size==9&&stage.manifest.hash==digest(b"abcXYfghi"),"actual handler partial bytes differ");
+                ensure!(response.0.status()==StatusCode::NO_CONTENT&&!response.0.headers().contains_key(axum::http::header::ETAG)
+                    &&!response.0.headers().contains_key(axum::http::header::LAST_MODIFIED),"unpublished response exposes private validator");
+            },_=>anyhow::bail!("original partial request refused"),
+        }
+        let req=Request::builder().method("PUT").uri("/dav/partial.bin").header("content-length","4").body(Body::from("xx"))?;
+        match attempt()?.run_original_handler(&dav,req).await?{
+            DavPutHandled::Rejected(r)=>ensure!(r.status()==StatusCode::BAD_REQUEST,"original incomplete body result changed"),
+            _=>anyhow::bail!("incomplete request staged despite final body check"),
+        }
+        ensure!(fs::read(&live)?==b"abcdefghi"&&w.inspect("partial.bin",None,true)?.file_key==old.file_key,"named live predecessor changed");
         Ok(())
     }
 }
