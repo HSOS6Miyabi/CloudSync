@@ -3412,6 +3412,93 @@ fn standard_s3_conditional_publication_preserves_predecessor_for_put_and_multipa
  assert_eq!(observed(&rt,&a,&archive,nearby),archive_tag);
  assert_eq!(observed(&rt,&b,neighbor,nearby),neighbor_etag);
 }
+// Separate provider qualification evidence: the *current* predecessor is a
+// multipart object, not the small object used by earlier stale-Complete probes.
+// No normal Store qualification flag or production operation is changed.
+// A separately reviewed runner must prove a new owned loopback server, actual
+// conditional Complete headers/status and exact artifact before this ignored test.
+#[cfg(test)]
+#[test]
+#[ignore = "requires fresh owned standard S3 multipart-predecessor conditional fixture"]
+fn standard_s3_multipart_current_predecessor_rejects_stale_complete_and_exactly_replaces() -> Result<()> {
+    let required = |n: &str| std::env::var(n).context("owned S3 fixture input required");
+    ensure!(required("CLOUDSYNC_OWNED_S3_MULTIPART_PREDECESSOR_GO")? == "OWNED_MULTIPART_PREDECESSOR_ONLY", "separate fixture GO required");
+    let endpoint = required("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_ENDPOINT")?;
+    let addr: std::net::SocketAddrV4 = endpoint.strip_prefix("http://").context("literal IPv4 loopback required")?.parse()?;
+    ensure!(*addr.ip() == std::net::Ipv4Addr::LOCALHOST && addr.port() != 0 && endpoint == format!("http://{addr}"), "literal owned loopback only");
+    let nonce = required("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_NONCE")?;
+    ensure!(nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "exact fresh fixture nonce required");
+    let bucket = format!("dot-s3-multipart-{nonce}");
+    let prefix = format!("/multipart-predecessor-{nonce}/");
+    for name in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy","AWS_PROFILE","AWS_DEFAULT_PROFILE","AWS_SHARED_CREDENTIALS_FILE","AWS_CONFIG_FILE","AWS_SESSION_TOKEN","AWS_SECURITY_TOKEN","AWS_WEB_IDENTITY_TOKEN_FILE","AWS_ROLE_ARN","AWS_CONTAINER_CREDENTIALS_RELATIVE_URI","AWS_CONTAINER_CREDENTIALS_FULL_URI","AWS_ACCESS_KEY_ID","AWS_SECRET_ACCESS_KEY"] {
+        ensure!(std::env::var_os(name).is_none(), "unexpected ambient fixture setting");
+    }
+    let access = required("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_ACCESS")?;
+    let secret = required("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_SECRET")?;
+    ensure!(!access.is_empty() && !secret.is_empty(), "isolated fixture credentials required");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let open = || -> Result<Operator> {
+        let http = reqwest013::Client::builder().no_proxy().redirect(reqwest013::redirect::Policy::none())
+            .retry(reqwest013::retry::never()).connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15)).http1_only().build()?;
+        let op = Operator::from_iter::<opendal::services::S3>([
+            ("endpoint", endpoint.clone()), ("bucket", bucket.clone()), ("root", prefix.clone()),
+            ("region", "us-east-1".into()), ("access_key_id", access.clone()), ("secret_access_key", secret.clone()),
+            ("disable_config_load", "true".into()), ("disable_ec2_metadata", "true".into()), ("enable_virtual_host_style", "false".into()),
+        ].into_iter().map(|(k,v)| (k.to_owned(),v)))?;
+        let transport = opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(http));
+        Ok(op.with_context(opendal::OperationContext::new().with_http_transport(transport)))
+    };
+    let enter = rt.enter(); let a = open()?; let b = open()?; drop(enter);
+    for op in [&a, &b] {
+        let info = op.info(); let cap = info.capability();
+        ensure!(info.scheme() == "s3" && cap.stat && cap.read_with_if_match && cap.write_with_if_match && cap.write_with_if_not_exists, "required standard conditional capabilities unavailable");
+    }
+    let object = "files/multipart-predecessor/object";
+    let neighbor = "files/multipart-predecessor/neighbor";
+    for op in [&a,&b] { for key in [object,neighbor] {
+        ensure!(rt.block_on(op.stat(key)).is_err_and(|e| e.kind()==ErrorKind::NotFound), "exact fresh fixture object absence not proved");
+    }}
+    let temp = tempfile::tempdir()?; let source = temp.path().join("probe");
+    let plan = Multipart { part: 5*1024*1024, concurrency: 2 };
+    let other_plan = Multipart { part: 6*1024*1024, concurrency: 1 };
+    let len = 11*1024*1024 + 17;
+    let first = vec![0x19u8;len]; let current = vec![0x37u8;len]; let next = vec![0x5au8;len];
+    let sentinel = b"owned unrelated neighbor";
+    let identity = |data:&[u8]| crate::ordinary_file::Identity { size:data.len() as u64, digest:crate::model::digest(data) };
+    let publish = |op:&Operator, key:&str, data:&[u8], tag:Option<&str>, parts:Multipart| -> Result<Option<String>> {
+        fs::write(&source,data)?;
+        rt.block_on(conditional_direct_s3_publish(op,key,&source,&identity(data),tag,parts,false))
+    };
+    let observe = |op:&Operator,key:&str,data:&[u8],tag:&str| -> Result<()> {
+        ensure!(remote_full_read::strong_etag(tag), "actual strong ETag required");
+        let want=identity(data);
+        let got=rt.block_on(s3_copy_conditional_observed(op,key,want.size,Some(tag),&mut std::io::sink()))?;
+        ensure!(got.digest==want.digest && got.strong_etag.as_deref()==Some(tag), "actual conditional full readback differs");
+        Ok(())
+    };
+    let neighbor_tag=publish(&b,neighbor,sentinel,None,plan)?.context("neighbor creation receipt missing")?;
+    let old_tag=publish(&a,object,&first,None,plan)?.context("first multipart creation receipt missing")?;
+    observe(&b,object,&first,&old_tag)?; observe(&a,neighbor,sentinel,&neighbor_tag)?;
+    // Independently establish a new, different-content *multipart* predecessor.
+    let current_tag=publish(&b,object,&current,Some(&old_tag),other_plan)?.context("multipart predecessor receipt missing")?;
+    ensure!(current_tag!=old_tag,"multipart predecessor validator not distinct");
+    observe(&a,object,&current,&current_tag)?;
+    // Current destination remains multipart. The stale old ETag must not adopt
+    // a later body or publish the new candidate; absence condition must hold too.
+    ensure!(publish(&a,object,&next,Some(&old_tag),plan)?.is_none(),"stale multipart Complete not refused");
+    observe(&b,object,&current,&current_tag)?; observe(&b,neighbor,sentinel,&neighbor_tag)?;
+    ensure!(publish(&a,object,&next,None,plan)?.is_none(),"occupied multipart Complete not refused");
+    observe(&b,object,&current,&current_tag)?; observe(&b,neighbor,sentinel,&neighbor_tag)?;
+    // Exact current multipart validator may replace with another complete body.
+    let next_tag=publish(&a,object,&next,Some(&current_tag),plan)?.context("exact multipart Complete receipt missing")?;
+    ensure!(next_tag!=current_tag && next_tag!=old_tag,"new multipart validator not distinct");
+    observe(&b,object,&next,&next_tag)?; observe(&a,neighbor,sentinel,&neighbor_tag)?;
+    // Leave two exact owned objects for external wire/physical readback; no
+    // delete, user path, production qualification cache, or fallback is invoked.
+    println!("S3_CURRENT_MULTIPART_PREDECESSOR_STALE_OCCUPIED_REFUSED_EXACT_READBACK bytes={len}");
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires fresh owned standard S3 service with known unsupported multipart stale conditions"]

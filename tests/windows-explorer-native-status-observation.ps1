@@ -237,7 +237,12 @@ public static class CloudSyncA3Native {
         IShellItem2 item;
         int hr = SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out item);
         dict["itemHr"] = string.Format("0x{0:X8}", unchecked((uint)hr));
-        if (hr < 0 || item == null) return dict;
+        if (hr != 0 || item == null) {
+            dict["CustomStatesStrictObservation"] = new Dictionary<string, object> {
+                {"status","ItemUnavailable"}, {"vectorQualified",false}, {"knownAbsence",false}
+            };
+            return dict;
+        }
 
         var kPlaceholder = new PROPERTYKEY("B2F9B9D6-FEC4-4DD5-94D7-8957488C807B", 2);
         var kUiStatus = new PROPERTYKEY("E77E90DF-6271-4F5B-834F-2DD1F245DDA4", 2);
@@ -253,7 +258,10 @@ public static class CloudSyncA3Native {
         dict["System.StorageProviderTransferProgress({E77E90DF-6271-4F5B-834F-2DD1F245DDA4}:4)"] = ReadUInt64VecProp(item, kProgress);
         dict["PKEY_SyncTransferStatus({FCEFF153-E839-4CF3-A9E7-EA22832094B8}:103)"] = ReadUIntProp(item, kSyncFlags);
         dict["System.StorageProviderDescendantSharingStatus({FCEFF153-E839-4CF3-A9E7-EA22832094B8}:118)"] = ReadUIntProp(item, kDescShare);
-        dict["System.StorageProviderCustomStates({FCEFF153-E839-4CF3-A9E7-EA22832094B8}:120)"] = ReadCustomStatesProp(item, kCustomStates);
+        var strictCustom = ReadCustomStatesProp(item, kCustomStates);
+        dict["CustomStatesStrictObservation"] = strictCustom;
+        // Compatibility-only legacy field. Empty here is never absence proof.
+        dict["System.StorageProviderCustomStates({FCEFF153-E839-4CF3-A9E7-EA22832094B8}:120)"] = strictCustom["legacyPairs"];
         return dict;
     }
 
@@ -300,57 +308,142 @@ public static class CloudSyncA3Native {
         } finally { PropVariantClear(pv); Marshal.FreeHGlobal(pv); }
     }
 
-    private static object ReadCustomStatesProp(IShellItem2 item, PROPERTYKEY key) {
+    // This observer distinguishes unavailable/invalid data from a successfully
+    // observed empty variant. Neither alone proves current item state absent.
+    // A qualified vector means structural readback only; the caller must also
+    // bind the exact owned file/root/registration and expected state vector.
+    private static Dictionary<string, object> ReadCustomStatesProp(IShellItem2 item, PROPERTYKEY key) {
+        var result = new Dictionary<string, object>();
+        result["status"] = "Unavailable";
+        result["vectorQualified"] = false;
+        result["knownAbsence"] = false;
+        result["pairs"] = new string[0];
+        result["legacyPairs"] = new string[0];
         IntPtr pv = Marshal.AllocHGlobal(32);
         for (int i = 0; i < 32; i++) Marshal.WriteByte(pv, i, 0);
         try {
-            if (item.GetProperty(ref key, pv) < 0) return new string[0];
+            int hr = item.GetProperty(ref key, pv);
+            result["propertyHr"] = HrHex(hr);
             ushort vt = (ushort)Marshal.ReadInt16(pv, 0);
-            if (vt != 0x1011 && vt != 0x0041) return new string[0];
+            result["propertyType"] = (int)vt;
+            if (hr != 0) { result["status"] = "GetPropertyUnavailable"; return result; }
+            if (vt == 0 || vt == 1) { result["status"] = "EmptyVariantObserved"; return result; }
+            if (vt != 0x1011 && vt != 0x0041) { result["status"] = "InvalidBlobType"; return result; }
             int len = Marshal.ReadInt32(pv, 8);
             IntPtr data = Marshal.ReadIntPtr(pv, 16);
-            if (len <= 0 || len > 1048576 || data == IntPtr.Zero) return new string[0];
+            result["blobBytes"] = len;
+            if (len <= 0 || len > 1048576 || data == IntPtr.Zero) { result["status"] = "InvalidBlobExtent"; return result; }
             Guid iidStore = new Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99");
             IntPtr pMem;
-            if (PSCreateMemoryPropertyStore(ref iidStore, out pMem) < 0 || pMem == IntPtr.Zero) return new string[0];
+            hr = PSCreateMemoryPropertyStore(ref iidStore, out pMem);
+            result["storeHr"] = HrHex(hr);
+            if (hr != 0 || pMem == IntPtr.Zero) {
+                if (pMem != IntPtr.Zero) Marshal.Release(pMem);
+                result["status"] = "StoreUnavailable"; return result;
+            }
             try {
                 var memObj = Marshal.GetObjectForIUnknown(pMem);
                 var persist = memObj as IPersistSerializedPropStorage;
                 var store = memObj as IPropertyStore;
-                if (persist == null || store == null || persist.SetPropertyStorage(data, (uint)len) < 0) return new string[0];
+                if (persist == null || store == null) { result["status"] = "StoreInterfaceUnavailable"; return result; }
+                hr = persist.SetPropertyStorage(data, (uint)len);
+                result["deserializeHr"] = HrHex(hr);
+                if (hr != 0) { result["status"] = "DeserializeUnavailable"; return result; }
+                var kFqid = new PROPERTYKEY("FCEFF153-E839-4CF3-A9E7-EA22832094B8", 119);
                 var kIds = new PROPERTYKEY("FCEFF153-E839-4CF3-A9E7-EA22832094B8", 121);
+                var kValues = new PROPERTYKEY("FCEFF153-E839-4CF3-A9E7-EA22832094B8", 122);
                 var kIcons = new PROPERTYKEY("FCEFF153-E839-4CF3-A9E7-EA22832094B8", 123);
-                string[] ids = ReadStrVecFromStore(store, kIds);
-                string[] icons = ReadStrVecFromStore(store, kIcons);
-                var result = new List<string>();
-                for (int i = 0; i < ids.Length; i++) {
-                    string ic = i < icons.Length ? icons[i] : "";
-                    result.Add(ids[i] + ":" + ic);
+                string fqid = ReadStringFromStore(store, kFqid, result, "fqid");
+                string[] ids = ReadStrVecFromStore(store, kIds, result, "ids");
+                string[] values = ReadStrVecFromStore(store, kValues, result, "values");
+                string[] icons = ReadStrVecFromStore(store, kIcons, result, "icons");
+                result["fqid"] = fqid;
+                result["ids"] = ids;
+                result["values"] = values;
+                result["icons"] = icons;
+                // Preserve the legacy best-effort diagnostics for existing
+                // matrix readers; never use them to qualify the strict shape.
+                if (ids != null) {
+                    var legacy = new List<string>();
+                    for (int i = 0; i < ids.Length; i++) legacy.Add(ids[i] + ":" + ((icons != null && i < icons.Length) ? icons[i] : ""));
+                    result["legacyPairs"] = legacy.ToArray();
                 }
-                return result.ToArray();
+                if (!CustomVectorShapeValid(fqid, ids, values, icons)) { result["status"] = "VectorUnavailableOrMalformed"; return result; }
+                var pairs = new List<string>();
+                for (int i = 0; i < ids.Length; i++) pairs.Add(ids[i] + ":" + icons[i]);
+                result["pairs"] = pairs.ToArray();
+                result["vectorQualified"] = true;
+                result["status"] = "PresentVector";
+                return result;
             } finally { Marshal.Release(pMem); }
         } finally { PropVariantClear(pv); Marshal.FreeHGlobal(pv); }
     }
 
-    private static string[] ReadStrVecFromStore(IPropertyStore store, PROPERTYKEY key) {
+    private static string HrHex(int hr) { return string.Format("0x{0:X8}", unchecked((uint)hr)); }
+    private static string ReadBoundedString(IntPtr s) {
+        if (s == IntPtr.Zero) return null;
+        for (int n = 0; n < 32768; n++) {
+            if (Marshal.ReadInt16(s, n * 2) == 0) return Marshal.PtrToStringUni(s, n);
+        }
+        return null;
+    }
+    private static string ReadStringFromStore(IPropertyStore store, PROPERTYKEY key, Dictionary<string, object> result, string field) {
         IntPtr pv = Marshal.AllocHGlobal(32);
         for (int i = 0; i < 32; i++) Marshal.WriteByte(pv, i, 0);
         try {
-            if (store.GetValue(ref key, pv) < 0) return new string[0];
+            int hr = store.GetValue(ref key, pv);
             ushort vt = (ushort)Marshal.ReadInt16(pv, 0);
-            if (vt != 0x101F) return new string[0];
+            result[field + "Hr"] = HrHex(hr);
+            result[field + "Type"] = (int)vt;
+            if (hr != 0 || vt != 31) return null;
+            return ReadBoundedString(Marshal.ReadIntPtr(pv, 8));
+        } finally { PropVariantClear(pv); Marshal.FreeHGlobal(pv); }
+    }
+    private static string[] ReadStrVecFromStore(IPropertyStore store, PROPERTYKEY key, Dictionary<string, object> result, string field) {
+        IntPtr pv = Marshal.AllocHGlobal(32);
+        for (int i = 0; i < 32; i++) Marshal.WriteByte(pv, i, 0);
+        try {
+            int hr = store.GetValue(ref key, pv);
+            ushort vt = (ushort)Marshal.ReadInt16(pv, 0);
+            result[field + "Hr"] = HrHex(hr);
+            result[field + "Type"] = (int)vt;
+            if (hr != 0 || vt != 0x101F) return null;
             int count = Marshal.ReadInt32(pv, 8);
             IntPtr ptr = Marshal.ReadIntPtr(pv, 16);
-            if (count <= 0 || count > 64 || ptr == IntPtr.Zero) return new string[0];
+            result[field + "Count"] = count;
+            if (count <= 0 || count > 64 || ptr == IntPtr.Zero) return null;
             var res = new string[count];
             for (int i = 0; i < count; i++) {
-                IntPtr s = Marshal.ReadIntPtr(ptr, i * IntPtr.Size);
-                res[i] = s != IntPtr.Zero ? Marshal.PtrToStringUni(s) : "";
+                res[i] = ReadBoundedString(Marshal.ReadIntPtr(ptr, i * IntPtr.Size));
+                if (res[i] == null) return null;
             }
             return res;
         } finally { PropVariantClear(pv); Marshal.FreeHGlobal(pv); }
     }
 
+    // Pure shape predicate, independent of Shell or registration. The expected
+    // registered resources are separately compared by the owned item's caller.
+    private static bool CustomVectorShapeValid(string fqid, string[] ids, string[] values, string[] icons) {
+        if (string.IsNullOrWhiteSpace(fqid) || ids == null || values == null || icons == null ||
+            ids.Length == 0 || ids.Length > 64 || ids.Length != values.Length || ids.Length != icons.Length) return false;
+        var seen = new HashSet<int>();
+        for (int i = 0; i < ids.Length; i++) {
+            int id;
+            if (!int.TryParse(ids[i], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out id) ||
+                id <= 0 || ids[i] != id.ToString(System.Globalization.CultureInfo.InvariantCulture) || !seen.Add(id) ||
+                values[i] == null || string.IsNullOrWhiteSpace(icons[i])) return false;
+        }
+        return true;
+    }
+    public static bool CustomVectorShapeSelfTest() {
+        return CustomVectorShapeValid("fixture", new string[]{"1","3"}, new string[]{"scope","crypt"}, new string[]{"iconA","iconB"}) &&
+            !CustomVectorShapeValid("fixture", new string[0], new string[0], new string[0]) &&
+            !CustomVectorShapeValid("fixture", new string[]{"1","3"}, new string[]{"scope"}, new string[]{"iconA","iconB"}) &&
+            !CustomVectorShapeValid("fixture", new string[]{"1","1"}, new string[]{"scope","crypt"}, new string[]{"iconA","iconB"}) &&
+            !CustomVectorShapeValid("fixture", new string[]{"01"}, new string[]{"scope"}, new string[]{"iconA"}) &&
+            !CustomVectorShapeValid("fixture", new string[]{"1"}, new string[]{"scope"}, new string[]{""}) &&
+            !CustomVectorShapeValid(null, new string[]{"1"}, new string[]{"scope"}, new string[]{"iconA"});
+    }
     private static long s_updateDirCount;
     private static long s_updateItemCount;
     private static uint s_notifyThreadId;
@@ -420,6 +513,26 @@ public static class CloudSyncA3Native {
     }
 }
 '@
+}
+if (-not [CloudSyncA3Native]::CustomVectorShapeSelfTest()) { throw 'Pure custom vector shape contract failed' }
+
+# For future exact five-glyph acceptance on an already-qualified owned root.
+# Caller independently brackets physical FileID and current registration;
+# this test-only comparison supplies no native publication/absence authority.
+function Assert-ObservedCustomStateVector(
+    [Collections.IDictionary]$Properties,[string]$ExpectedFqid,
+    [string[]]$ExpectedIds,[string[]]$ExpectedValues,[string[]]$ExpectedIcons
+) {
+    $actual = $Properties['CustomStatesStrictObservation']
+    if ($null -eq $actual -or $actual.status -cne 'PresentVector' -or $actual.vectorQualified -ne $true -or
+        $actual.knownAbsence -ne $false -or [string]::IsNullOrWhiteSpace($ExpectedFqid) -or $actual.fqid -cne $ExpectedFqid -or
+        $ExpectedIds.Count -eq 0 -or $ExpectedIds.Count -ne $ExpectedValues.Count -or $ExpectedIds.Count -ne $ExpectedIcons.Count -or
+        @($actual.ids).Count -ne $ExpectedIds.Count -or @($actual.values).Count -ne $ExpectedIds.Count -or
+        @($actual.icons).Count -ne $ExpectedIds.Count) { throw 'HOLD: custom state vector unavailable or wrong shape' }
+    for ($i=0; $i -lt $ExpectedIds.Count; $i++) {
+        if ($actual.ids[$i] -cne $ExpectedIds[$i] -or $actual.values[$i] -cne $ExpectedValues[$i] -or
+            $actual.icons[$i] -cne $ExpectedIcons[$i]) { throw 'HOLD: custom state vector differs from expected current item' }
+    }
 }
 
 function Classify-StatusPixels($Bitmap) {
@@ -612,44 +725,63 @@ function Save-ExplorerWindowAndCrop([IntPtr]$Hwnd,[System.Windows.Rect]$ScreenBo
     if (-not [CloudSyncA3Native]::GetWindowRect($Hwnd, [ref]$wr)) {
         throw 'Cannot query Explorer window bounds'
     }
-    $winW = [Math]::Max(320, $wr.Right - $wr.Left)
-    $winH = [Math]::Max(240, $wr.Bottom - $wr.Top)
+    $winW = $wr.Right - $wr.Left
+    $winH = $wr.Bottom - $wr.Top
+    if ($winW -lt 4 -or $winH -lt 4 -or $winW -gt 8192 -or $winH -gt 8192) { throw 'HOLD: actual Explorer window extent invalid' }
+    if ($ScreenBounds.IsEmpty -or $ScreenBounds.Width -lt 4 -or $ScreenBounds.Height -lt 4) { throw 'HOLD: actual target bounds invalid' }
+    foreach ($coordinate in $ScreenBounds.Left,$ScreenBounds.Top,$ScreenBounds.Right,$ScreenBounds.Bottom) {
+        if ([double]::IsNaN($coordinate) -or [double]::IsInfinity($coordinate)) { throw 'HOLD: nonfinite target bounds' }
+    }
+    # Require the precise target rectangle to be inside the actual window.
+    # Never synthesize a minimum crop at an unrelated window edge.
+    if ($ScreenBounds.Left -lt $wr.Left -or $ScreenBounds.Top -lt $wr.Top -or
+        $ScreenBounds.Right -gt $wr.Right -or $ScreenBounds.Bottom -gt $wr.Bottom) { throw 'HOLD: target bounds outside actual Explorer window' }
+    $relLeft = [int][Math]::Floor($ScreenBounds.Left) - $wr.Left
+    $relTop = [int][Math]::Floor($ScreenBounds.Top) - $wr.Top
+    $relRight = [int][Math]::Ceiling($ScreenBounds.Right) - $wr.Left
+    $relBottom = [int][Math]::Ceiling($ScreenBounds.Bottom) - $wr.Top
+    $cropRect = [Drawing.Rectangle]::new($relLeft,$relTop,$relRight-$relLeft,$relBottom-$relTop)
+    if ((Test-Path -LiteralPath $CropPngPath) -or ($FullPngPath -and (Test-Path -LiteralPath $FullPngPath))) { throw 'HOLD: prior Explorer capture exists' }
     $fullBmp = [Drawing.Bitmap]::new($winW, $winH, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
     try {
         $g = [Drawing.Graphics]::FromImage($fullBmp)
         $rendered = $false
+        $captureSource = 'PrintWindow'
         try {
             $hdc = $g.GetHdc()
             try { $rendered = [CloudSyncA3Native]::PrintWindow($Hwnd, $hdc, 2) }
             finally { $g.ReleaseHdc($hdc) }
             if (-not $rendered) {
                 if ($env:CLOUDSYNC_ALLOW_CONTROLLED_EXPLORER_TEST -eq '1') { throw 'Explorer PrintWindow failed on controlled desktop' }
+                if ([ExplorerInput]::GetForegroundWindow() -ne $Hwnd) { throw 'HOLD: Explorer screen fallback is not foreground' }
                 $g.CopyFromScreen($wr.Left, $wr.Top, 0, 0, [Drawing.Size]::new($winW, $winH))
+                if ([ExplorerInput]::GetForegroundWindow() -ne $Hwnd) { throw 'HOLD: Explorer screen fallback lost foreground' }
+                $captureSource = 'HostedForegroundWindow'
             }
         } finally { $g.Dispose() }
 
+        $afterRect = New-Object CloudSyncA3Native+RECT
+        if (-not [CloudSyncA3Native]::GetWindowRect($Hwnd,[ref]$afterRect) -or
+            $afterRect.Left -ne $wr.Left -or $afterRect.Top -ne $wr.Top -or
+            $afterRect.Right -ne $wr.Right -or $afterRect.Bottom -ne $wr.Bottom) { throw 'HOLD: Explorer window geometry changed during capture' }
         if ($FullPngPath) {
-            $fullBmp.Save($FullPngPath, [Drawing.Imaging.ImageFormat]::Png)
+            $outputStream = [IO.File]::Open($FullPngPath,'CreateNew','Write','None')
+            try { $fullBmp.Save($outputStream, [Drawing.Imaging.ImageFormat]::Png) }
+            finally { $outputStream.Dispose() }
         }
 
-        $relLeft = [int][Math]::Floor($ScreenBounds.Left) - $wr.Left
-        $relTop = [int][Math]::Floor($ScreenBounds.Top) - $wr.Top
-        $relRight = [int][Math]::Ceiling($ScreenBounds.Right) - $wr.Left
-        $relBottom = [int][Math]::Ceiling($ScreenBounds.Bottom) - $wr.Top
-
-        $clampedLeft = [Math]::Max(0, [Math]::Min($winW - 4, $relLeft))
-        $clampedTop = [Math]::Max(0, [Math]::Min($winH - 4, $relTop))
-        $clampedRight = [Math]::Max($clampedLeft + 4, [Math]::Min($winW, $relRight))
-        $clampedBottom = [Math]::Max($clampedTop + 4, [Math]::Min($winH, $relBottom))
-        $cropRect = [Drawing.Rectangle]::new($clampedLeft, $clampedTop, $clampedRight - $clampedLeft, $clampedBottom - $clampedTop)
 
         $cropBmp = $fullBmp.Clone($cropRect, $fullBmp.PixelFormat)
         try {
-            $cropBmp.Save($CropPngPath, [Drawing.Imaging.ImageFormat]::Png)
+            $outputStream = [IO.File]::Open($CropPngPath,'CreateNew','Write','None')
+            try { $cropBmp.Save($outputStream, [Drawing.Imaging.ImageFormat]::Png) }
+            finally { $outputStream.Dispose() }
             $pixelStats = Classify-StatusPixels $cropBmp
         } finally { $cropBmp.Dispose() }
 
         return [ordered]@{
+            captureSource = $captureSource
+            pixelClassificationIsHeuristic = $true
             windowWidth = $winW
             windowHeight = $winH
             fullFile = if ($FullPngPath) { [IO.Path]::GetFileName($FullPngPath) } else { $null }
@@ -706,47 +838,87 @@ function Capture-ExplorerFourViews($Window,[IntPtr]$Hwnd,[uint32]$ExpectedPid,[s
         }
         [void][ExplorerInput]::SetForegroundWindow($Hwnd)
 
+        if ([int]$Window.Document.CurrentViewMode -ne [int]$v.mode -or
+            ($v.iconSize -gt 0 -and [int]$Window.Document.IconSize -ne [int]$v.iconSize)) { throw 'HOLD: requested Explorer view or icon size not observed' }
         $root = [Windows.Automation.AutomationElement]::FromHandle($Hwnd)
+        if (!$root -or $root.Current.ProcessId -ne $ExpectedPid -or [long]$root.Current.NativeWindowHandle -ne [long]$Hwnd) { throw 'HOLD: Explorer matrix UIA identity changed' }
         $targetItem = $Window.Document.Folder.ParseName($TargetName)
+        if (!$targetItem -or $targetItem.Path -ine (Join-Path $Folder $TargetName)) { throw 'HOLD: Explorer matrix target path changed' }
         $displayNames = @([string]$targetItem.Name, $TargetName, [IO.Path]::GetFileNameWithoutExtension($TargetName)) | Select-Object -Unique
-        $row = $null
+        $matchingRows = @{}
         foreach ($dn in $displayNames) {
             $cond = New-Object System.Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty, $dn)
-            $matches = @($root.FindAll([Windows.Automation.TreeScope]::Descendants, $cond) | Where-Object {
+            $viewMatches = @($root.FindAll([Windows.Automation.TreeScope]::Descendants, $cond) | Where-Object {
+                !$_.Current.IsOffscreen -and $_.Current.ProcessId -eq $ExpectedPid -and
                 $_.Current.ControlType -in @([Windows.Automation.ControlType]::ListItem, [Windows.Automation.ControlType]::DataItem)
             })
-            if ($matches.Count -ge 1) { $row = $matches[0]; break }
+            foreach ($match in $viewMatches) {
+                $runtimeId = @($match.GetRuntimeId())
+                if ($runtimeId.Count -eq 0) { throw 'HOLD: Explorer row runtime identity unavailable' }
+                $matchingRows[($runtimeId -join ',')] = $match
+            }
         }
-        if (-not $row) { throw "Target item $TargetName UIA row not found in view $($v.label)" }
+        if ($matchingRows.Count -ne 1) { throw 'HOLD: Explorer matrix visible row missing or ambiguous' }
+        $row = @($matchingRows.Values)[0]
+        $rowKey = @($matchingRows.Keys)[0]
+        $rowName = [string]$row.Current.Name
+        if ($rowName -cnotin $displayNames -or (@($row.GetRuntimeId()) -join ',') -cne $rowKey) { throw 'HOLD: Explorer matrix row identity changed before capture' }
+        $targetPath = [string]$targetItem.Path
+        $targetDisplayName = [string]$targetItem.Name
 
         $rowRect = $row.Current.BoundingRectangle
         $statusCell = $null
         $uiaValue = ''
         $uiaName = ''
         $uiaAutomationId = ''
+        $statusCandidates = @{}
         foreach ($child in $row.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
-            try {
-                if ($child.Current.AutomationId -eq 'System.StorageProviderUIStatus') {
-                    $statusCell = $child
-                    $uiaAutomationId = [string]$child.Current.AutomationId
-                    $uiaName = [string]$child.Current.Name
-                    $vp = $null
-                    if ($child.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
-                        $uiaValue = [string]$vp.Current.Value
-                    }
-                    break
-                }
-            } catch {}
+            if ($child.Current.AutomationId -eq 'System.StorageProviderUIStatus' -and
+                !$child.Current.IsOffscreen -and $child.Current.ProcessId -eq $ExpectedPid) {
+                $statusRuntimeId = @($child.GetRuntimeId())
+                if ($statusRuntimeId.Count -eq 0) { throw 'HOLD: Explorer status cell runtime identity unavailable' }
+                $statusCandidates[($statusRuntimeId -join ',')] = $child
+            }
         }
-        $cropBounds = if ($statusCell -and -not $statusCell.Current.BoundingRectangle.IsEmpty -and $statusCell.Current.BoundingRectangle.Width -ge 8) {
-            $statusCell.Current.BoundingRectangle
-        } else {
-            $rowRect
+        if ($statusCandidates.Count -gt 1) { throw 'HOLD: Explorer matrix status cell ambiguous' }
+        $cropTarget = 'row'
+        $cropBounds = $rowRect
+        if ($statusCandidates.Count -eq 1) {
+            $statusCell = @($statusCandidates.Values)[0]
+            $statusKey = @($statusCandidates.Keys)[0]
+            $statusBounds = $statusCell.Current.BoundingRectangle
+            if ($statusBounds.IsEmpty -or $statusBounds.Width -lt 8 -or $statusBounds.Height -lt 4 -or
+                !$rowRect.Contains($statusBounds)) { throw 'HOLD: Explorer status cell bounds invalid' }
+            $uiaAutomationId = [string]$statusCell.Current.AutomationId
+            $uiaName = [string]$statusCell.Current.Name
+            $vp = $null
+            if ($statusCell.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+                $uiaValue = [string]$vp.Current.Value
+            }
+            $cropTarget = 'status-cell'
+            $cropBounds = $statusBounds
         }
 
         $fullPng = Join-Path $MatrixDir ("{0}-{1}-full.png" -f $StateName, $v.label)
         $cropPng = Join-Path $MatrixDir ("{0}-{1}-crop.png" -f $StateName, $v.label)
         $imgProof = Save-ExplorerWindowAndCrop $Hwnd $cropBounds $fullPng $cropPng
+        [uint32]$afterPid=0
+        if ([ExplorerInput]::GetAncestor([IntPtr]([long]$Window.HWND),2) -ne $Hwnd -or
+            $Window.Document.Folder.Self.Path -ine $Folder -or
+            ![ExplorerInput]::GetWindowThreadProcessId($Hwnd,[ref]$afterPid) -or $afterPid -ne $ExpectedPid -or
+            [int]$Window.Document.CurrentViewMode -ne [int]$v.mode -or
+            ($v.iconSize -gt 0 -and [int]$Window.Document.IconSize -ne [int]$v.iconSize) -or
+            $row.Current.IsOffscreen -or $row.Current.ProcessId -ne $ExpectedPid -or
+            $row.Current.BoundingRectangle -ne $rowRect -or
+            ([string]$row.Current.Name) -cne $rowName -or
+            (@($row.GetRuntimeId()) -join ',') -cne $rowKey) { throw 'HOLD: Explorer matrix target or view changed during capture' }
+        $afterTarget = $Window.Document.Folder.ParseName($TargetName)
+        if (!$afterTarget -or ([string]$afterTarget.Path) -cne $targetPath -or
+            ([string]$afterTarget.Name) -cne $targetDisplayName) { throw 'HOLD: Explorer matrix COM target changed during capture' }
+        if ($statusCell -and ($statusCell.Current.IsOffscreen -or $statusCell.Current.ProcessId -ne $ExpectedPid -or
+            $statusCell.Current.AutomationId -ne 'System.StorageProviderUIStatus' -or
+            (@($statusCell.GetRuntimeId()) -join ',') -cne $statusKey -or
+            $statusCell.Current.BoundingRectangle -ne $statusBounds)) { throw 'HOLD: Explorer matrix status cell changed during capture' }
 
         $viewRecords += [ordered]@{
             view = $v.label
@@ -760,6 +932,9 @@ function Capture-ExplorerFourViews($Window,[IntPtr]$Hwnd,[uint32]$ExpectedPid,[s
             cropScreenshot = $imgProof.cropFile
             cropSha256 = $imgProof.cropSha256
             cropRect = $imgProof.cropRect
+            cropTarget = $cropTarget
+            captureSource = $imgProof.captureSource
+            pixelClassificationIsHeuristic = $imgProof.pixelClassificationIsHeuristic
             pixels = $imgProof.pixels
             uia = [ordered]@{
                 rowName = [string]$row.Current.Name
