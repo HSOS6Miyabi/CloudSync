@@ -66,6 +66,9 @@ impl Owner{
         ensure!(security::identity(&self.workspace,true)?==self.workspace_id&&security::identity(&self.state,true)?==self.state_id,
             "V4 owner root changed");
         absent(&self.workspace.join(".cloudsync-managed-state"))?;
+        for legacy in ["ordinary-pair.sqlite","pair.lock","profile.json","managed-profile-public.json","repository.json"]{
+            absent(&self.workspace.join(legacy))?;
+        }
         if let Some((p,blob))=&self.profile{
             blob.check(&self.state_lease)?;
             ensure!(p.version==4&&p.public==self.public&&p.public_id==self.public_blob.id&&p.workspace==self.workspace&&
@@ -159,6 +162,9 @@ fn init_owned(state:&Path,workspace:&Path,repository:&Path,selected:&str,compres
     disjoint(&[&workspace,&state,&repository])?;check_path_budget(&state,&repository,&workspace,selected)?;
     let workspace_lease=RootLease::open(&workspace)?;let state_lease=RootLease::open(&state)?;
     exact_names(&state,&[])?;absent(&workspace.join(".cloudsync-managed-state"))?;
+    for legacy in ["ordinary-pair.sqlite","pair.lock","profile.json","managed-profile-public.json","repository.json"]{
+        absent(&workspace.join(legacy))?;
+    }
     let selected_file=workspace.join(selected);v4_resident_metadata(&security::ordinary(&selected_file,false)?)?;
     let repo_id=fresh_id()?;
     let binding=Binding::new("managed-local-v4",&repo_id,&repo_id).map_err(|_|anyhow::anyhow!("V4 binding"))?;
@@ -206,9 +212,22 @@ fn put_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:
     Ok(serde_json::json!({"mode":"managed_streaming_v4","status":if committed{"committed_baseline_observed"}else{"held_after_attempt"},
         "generation":if committed{Some(1)}else{None},"baseline_observed":committed,"automatic_sync":false,"explorer_badge_published":false}))
 }
+fn open_owner_read_retry(state:&Path,secret:&str)->Result<(Owner,CatalogKey,LargeChunkManifestCodecV4)>{
+    let start=std::time::Instant::now();
+    loop{
+        match open_owner(state,secret){
+            Ok(v)=>return Ok(v),
+            Err(e) if e.chain().any(|c|c.downcast_ref::<std::io::Error>().and_then(|io|io.raw_os_error()).is_some_and(|n|matches!(n,32|33)))
+                &&start.elapsed()<std::time::Duration::from_secs(30)=>{
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e)=>return Err(e),
+        }
+    }
+}
 pub(crate) fn read_first(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
     ensure!(execute&&path_allowed(path),"V4 explicit first read required");let secret=master()?;
-    let(owner,key,codec)=open_owner(state,&secret)?;let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    let(owner,key,codec)=open_owner_read_retry(state,&secret)?;let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(path==p.selected,"V4 path not selected");
     let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
     read_owned(&owner,&key,&codec,path,output,material.as_ref())
@@ -217,7 +236,7 @@ fn read_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(path==p.selected,"V4 path not selected");material_matches(p,material)?;
     let output=security::new_path(output)?;let parent=output.parent().context("V4 output parent")?;
-    disjoint(&[parent,&p.workspace,&p.state,&p.repository])?;
+    disjoint(&[parent,&p.workspace,&p.state,&p.repository])?;watch::ensure_cold_output_disjoint(owner,parent)?;
     let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,owner,&p.route,REVISION)?;
     store.cold_read_selected_first(key,p.route.clone(),REVISION,path,&p.logical_id,&p.state.join(JOURNAL),&output,
         &p.workspace_id,material,codec,||owner.current())?;
@@ -298,13 +317,30 @@ pub(crate) fn with_current_layout<T>(state:&Path,selected:&str,master:&str,conte
 pub(crate) fn with_current_layout_at_generation<T>(state:&Path,selected:&str,expected_generation:u64,master:&str,
     content_key:Option<&ContentKeyMaterial<'_>>,
     use_proof:impl FnOnce(&CurrentV4LayoutProof<'_>,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
-    ensure!(matches!(expected_generation,1|2),"V4 current proof expected generation unsupported");
+    use super::successor::chain::MAX_CHAIN_GENERATIONS;
+    ensure!((1..=MAX_CHAIN_GENERATIONS).contains(&expected_generation),"V4 current proof expected generation unsupported");
     if expected_generation==1{return with_current_layout(state,selected,master,content_key,use_proof)}
     let(owner,key,codec)=open_owner(state,master)?;let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;
-    ensure!(selected==p.selected&&path_allowed(selected),"V4 generation2 layout path not selected");material_matches(p,content_key)?;
+    ensure!(selected==p.selected&&path_allowed(selected),"V4 successor layout path not selected");material_matches(p,content_key)?;
     let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&owner,&p.route,REVISION)?;
-    store.with_current_second_layout(&key,&p.route,REVISION,selected,&p.logical_id,&p.workspace,&p.workspace_id,
-        &p.state.join(JOURNAL),&blob.digest,content_key,&codec,||owner.current(),use_proof)
+    if expected_generation==2{
+        return store.with_current_second_layout(&key,&p.route,REVISION,selected,&p.logical_id,&p.workspace,&p.workspace_id,
+            &p.state.join(JOURNAL),&blob.digest,content_key,&codec,||owner.current(),use_proof);
+    }
+    store.with_current_chain_layout(&key,&p.route,REVISION,selected,&p.logical_id,&p.workspace,&p.workspace_id,
+        &p.state.join(JOURNAL),&blob.digest,expected_generation,content_key,&codec,||owner.current(),use_proof)
+}
+pub(crate) fn with_current_latest_layout<T>(state:&Path,selected:&str,master:&str,
+    content_key:Option<&ContentKeyMaterial<'_>>,
+    use_proof:impl FnOnce(&CurrentV4LayoutProof<'_>,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+    let(owner,key,codec)=open_owner(state,master)?;let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(selected==p.selected&&path_allowed(selected),"V4 latest layout path not selected");material_matches(p,content_key)?;
+    let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&owner,&p.route,REVISION)?;
+    let head=store.inspect_committed_state(&key,&p.route,REVISION,selected,&p.logical_id,&p.workspace_id,
+        &p.state.join(JOURNAL),&p.state.join(SCRATCH),&blob.digest,content_key,&codec,||owner.current())?;
+    ensure!(head.generation>=1,"V4 no committed generation for current layout proof");
+    drop(store);drop(owner);drop(key);drop(codec);
+    with_current_layout_at_generation(state,selected,head.generation,master,content_key,use_proof)
 }
 
 // Explicit second selected revision only. No ordinary sync, background
@@ -335,7 +371,7 @@ fn sync_next_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4
 }
 pub(crate) fn read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
     ensure!(execute&&path_allowed(path),"V4 explicit second cold read required");
-    let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let secret=master()?;let(owner,key,codec)=open_owner_read_retry(state,&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;ensure!(p.selected==path,"V4 next read path not selected");
     let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
     read_next_owned(&owner,&key,&codec,path,output,material.as_ref())
@@ -345,7 +381,7 @@ fn read_next_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4
     let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;ensure!(p.selected==path,"V4 next read path not selected");
     material_matches(p,material)?;
     let output=security::new_path(output)?;let parent=output.parent().context("V4 next output parent")?;
-    disjoint(&[parent,&p.workspace,&p.state,&p.repository])?;
+    disjoint(&[parent,&p.workspace,&p.state,&p.repository])?;watch::ensure_cold_output_disjoint(owner,parent)?;
     let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,owner,&p.route,REVISION)?;
     store.read_second_selected(key,&p.route,REVISION,path,&p.logical_id,&p.workspace_id,&p.state.join(JOURNAL),&output,
         &blob.digest,material,codec,||owner.current())?;
@@ -650,7 +686,7 @@ fn sync_third_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV
 }
 pub(crate) fn read_third(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
     ensure!(execute&&path_allowed(path),"V4 explicit third cold read required");
-    let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let secret=master()?;let(owner,key,codec)=open_owner_read_retry(state,&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(p.selected==path,"V4 third read path not selected");
     let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
@@ -661,11 +697,61 @@ fn read_third_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV
     let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(p.selected==path,"V4 third read path not selected");material_matches(p,material)?;
     let output=security::new_path(output)?;let parent=output.parent().context("V4 third output parent")?;
-    disjoint(&[parent,&p.workspace,&p.state,&p.repository])?;
+    disjoint(&[parent,&p.workspace,&p.state,&p.repository])?;watch::ensure_cold_output_disjoint(owner,parent)?;
     let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,owner,&p.route,REVISION)?;
     store.read_third_selected(key,&p.route,REVISION,path,&p.logical_id,&p.workspace,&p.workspace_id,&p.state,&p.state.join(JOURNAL),
         &output,&blob.digest,material,codec,||owner.current())?;
     Ok(serde_json::json!({"mode":"managed_streaming_v4","status":"cold_read_verified","generation":3,
+        "automatic_sync":false,"explorer_badge_published":false}))
+}
+pub(crate) fn sync_generation(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{
+    use super::successor::chain::MAX_CHAIN_GENERATIONS;
+    ensure!(execute&&(1..=MAX_CHAIN_GENERATIONS).contains(&expected)&&path_allowed(path),"V4 explicit generation sync requires expected 1..=8 and execute");
+    let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(p.selected==path,"V4 generation sync path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    sync_generation_owned(&owner,&key,&codec,path,expected,material.as_ref(),0)
+}
+fn sync_generation_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,expected:u64,
+    material:Option<&ContentKeyMaterial<'_>>,fault:u8)->Result<serde_json::Value>{
+    use super::successor::chain::{ChainSyncOutcome,MAX_CHAIN_GENERATIONS};
+    if expected==1{return sync_next_owned(owner,key,codec,path,1,material,fault)}
+    let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!((2..=MAX_CHAIN_GENERATIONS).contains(&expected)&&p.selected==path,"V4 expected generation/selection differs");
+    material_matches(p,material)?;watch::ensure_uncontrolled_mutation(owner)?;
+    let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,owner,&p.route,REVISION)?;
+    let outcome=store.sync_chain_generation_selected(key,&p.route,REVISION,path,&p.logical_id,&p.workspace,&p.workspace_id,
+        &p.state.join(JOURNAL),&p.state.join(SCRATCH),&blob.digest,material,codec,expected,||owner.current(),fault)?;
+    let(status,generation,observed,hold)=match outcome{
+        ChainSyncOutcome::NoChange{generation}=>("no_change",Some(generation),true,false),
+        ChainSyncOutcome::Committed{generation}=>("committed_baseline_observed",Some(generation),true,false),
+        ChainSyncOutcome::GenerationLimitHold{generation}=>("generation_limit_hold",Some(generation),false,true),
+        ChainSyncOutcome::MemberLimitHold{generation,..}=>("member_limit_hold",Some(generation),false,true),
+        ChainSyncOutcome::UncertainAfterAttempt=>("held_after_attempt",None,false,true),
+    };
+    Ok(serde_json::json!({"mode":"managed_streaming_v4","status":status,"generation":generation,"baseline_observed":observed,
+        "terminal_hold":hold,"automatic_sync":false,"explorer_badge_published":false}))
+}
+pub(crate) fn read_generation(state:&Path,path:&str,generation:Option<u64>,output:&Path,execute:bool)->Result<serde_json::Value>{
+    ensure!(execute&&path_allowed(path),"V4 explicit generation cold read required");
+    let secret=master()?;let(owner,key,codec)=open_owner_read_retry(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(p.selected==path,"V4 generation read path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    read_generation_owned(&owner,&key,&codec,path,generation,output,material.as_ref())
+}
+fn read_generation_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,generation:Option<u64>,
+    output:&Path,material:Option<&ContentKeyMaterial<'_>>)->Result<serde_json::Value>{
+    let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(p.selected==path,"V4 generation read path not selected");material_matches(p,material)?;
+    let output=security::new_path(output)?;let parent=output.parent().context("V4 generation output parent")?;
+    disjoint(&[parent,&p.workspace,&p.state,&p.repository])?;watch::ensure_cold_output_disjoint(owner,parent)?;
+    let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,owner,&p.route,REVISION)?;
+    let(read_gen,latest_gen,bytes,digest)=store.read_any_committed_selected(key,&p.route,REVISION,path,&p.logical_id,&p.workspace,
+        &p.workspace_id,&p.state,&p.state.join(JOURNAL),generation,&output,&blob.digest,material,codec,||owner.current())?;
+    Ok(serde_json::json!({"mode":"managed_streaming_v4","status":"cold_read_verified","generation":read_gen,
+        "latest_generation":latest_gen,"logical_bytes":bytes,"logical_digest":digest,
         "automatic_sync":false,"explorer_badge_published":false}))
 }
 #[cfg(test)]

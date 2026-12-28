@@ -241,6 +241,50 @@ enum ManagedStreamingV4Command{
     /// Explicit one-run foreground watch with durable claim and safe-boundary controls.
     WatchSelectedControlled{#[arg(long)]path:String,#[arg(long)]control:PathBuf,#[arg(long,default_value_t=10)]interval_seconds:u64,
         #[arg(long,default_value_t=60)]max_polls:u32,#[arg(long,default_value_t=2)]generation_limit:u64,#[arg(long,required=true)]execute:bool},
+    /// Explicit multi-generation update of the same selected physical file up to the bounded 8-generation / 512-member retention ceiling.
+    SyncGeneration{#[arg(long)]path:String,#[arg(long)]expected:u64,#[arg(long,required=true)]execute:bool},
+    /// Verified cold read of any retained historical generation (1..=latest) or latest committed generation after authenticating the full contiguous chain.
+    ReadGeneration{#[arg(long)]path:String,#[arg(long)]generation:Option<u64>,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
+    /// Review explicit rearm evidence from terminal epoch 1 holding generation 1.
+    WatchControlRearmReview{#[arg(long)]control:PathBuf},
+    /// Deliberate rearm of terminal epoch 1 holding generation 1 into epoch 2 Ready.
+    WatchControlRearmFirst{#[arg(long)]control:PathBuf,#[arg(long)]terminal_event_digest:String,#[arg(long)]catalog_digest:String,
+        #[arg(long)]baseline_digest:String,#[arg(long,required=true)]execute:bool},
+    /// Review explicit rearm evidence from terminal epoch 1 holding generation 2 or 3.
+    WatchControlRearmLaterReview{#[arg(long)]control:PathBuf,#[arg(long)]generation:u64},
+    /// Deliberate rearm of terminal epoch 1 holding generation 2 or 3 into epoch 2 Ready.
+    WatchControlRearmLater{#[arg(long)]control:PathBuf,#[arg(long)]generation:u64,#[arg(long)]terminal_event_digest:String,
+        #[arg(long)]catalog_digest:String,#[arg(long)]baseline_digest:String,#[arg(long,required=true)]execute:bool},
+    /// Initialize a fresh private marker4 workspace directly into ordinary foreground/background lifecycle Ready state.
+    OrdinaryInit{#[arg(long)]workspace:PathBuf,#[arg(long)]repository:PathBuf,#[arg(long)]select:String,
+        #[arg(long,default_value="off",value_parser=["off","gzip","zstd"])]compression:String,
+        #[arg(long)]content_crypt:bool,#[arg(long,value_enum,default_value="standard-4-mib")]part_profile:ManagedSplitV3PartProfile,
+        #[arg(long,required=true)]execute:bool},
+    /// Enable ordinary foreground/background lifecycle control on an existing clean marker4 workspace.
+    OrdinaryEnable{#[arg(long,required=true)]execute:bool},
+    /// Run ordinary sync for the selected marker4 file in the foreground with durable claim, pause/resume/stop, and multi-generation support.
+    OrdinaryRun{#[arg(long,default_value_t=2)]interval_seconds:u64,#[arg(long,default_value_t=60)]max_polls:u32,
+        #[arg(long,default_value_t=8)]generation_limit:u64,#[arg(long,required=true)]execute:bool},
+    /// Start a detached background worker process for ordinary sync of the selected marker4 file.
+    OrdinaryStart{#[arg(long,default_value_t=2)]interval_seconds:u64,#[arg(long,default_value_t=0)]max_polls:u32,
+        #[arg(long,default_value_t=8)]generation_limit:u64,#[arg(long,required=true)]execute:bool},
+    #[command(hide=true)]
+    OrdinaryWorker{#[arg(long,default_value_t=2)]interval_seconds:u64,#[arg(long,default_value_t=0)]max_polls:u32,
+        #[arg(long,default_value_t=8)]generation_limit:u64,#[arg(long,required=true)]execute:bool},
+    /// Request pause, resume/wake, or stop on the active ordinary marker4 runner.
+    OrdinaryControl{#[arg(long,value_parser=["pause","resume","wake","stop"])]action:String,#[arg(long,required=true)]execute:bool},
+    /// Inspect authenticated ordinary marker4 runner liveness, control phase/epoch, and committed repository generation chain.
+    OrdinaryStatus,
+    /// Review abandoned non-terminal runner claim after process stop/disconnect before explicit crash reconciliation.
+    OrdinaryReconcileReview,
+    /// Reconcile an abandoned non-terminal runner claim to Stopped when no runner process holds the OS lease and committed repository history is clean.
+    OrdinaryReconcile{#[arg(long)]expected_epoch:u64,#[arg(long)]expected_sequence:u64,#[arg(long)]expected_generation:u64,
+        #[arg(long,required=true)]execute:bool},
+    /// Review terminal Stopped/Finished ordinary control state and retained generation history for explicit next-epoch rearm.
+    OrdinaryRearmReview,
+    /// Explicitly rearm a terminal Stopped/Finished ordinary marker4 workspace into a new Ready epoch without overwriting retained history.
+    OrdinaryRearm{#[arg(long)]expected_generation:u64,#[arg(long)]terminal_event_digest:String,#[arg(long)]catalog_digest:String,
+        #[arg(long)]baseline_digest:String,#[arg(long)]source_digest:String,#[arg(long,required=true)]execute:bool},
 }
 #[cfg(windows)]
 #[derive(Subcommand)]
@@ -815,6 +859,23 @@ fn run()->Result<()>{
             ManagedStreamingV4Command::WatchControlRequest{control,action,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_request(state,control,action,*execute)?,
             ManagedStreamingV4Command::WatchControlStatus{control}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_status(state,control)?,
             ManagedStreamingV4Command::WatchSelectedControlled{path,control,interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_controlled(state,path,control,*interval_seconds,*max_polls,*generation_limit,*execute)?,
+            ManagedStreamingV4Command::SyncGeneration{path,expected,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_sync_generation(state,path,*expected,*execute)?,
+            ManagedStreamingV4Command::ReadGeneration{path,generation,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_generation(state,path,*generation,output,*execute)?,
+            ManagedStreamingV4Command::WatchControlRearmReview{control}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_review(state,control)?,
+            ManagedStreamingV4Command::WatchControlRearmFirst{control,terminal_event_digest,catalog_digest,baseline_digest,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_first(state,control,terminal_event_digest,catalog_digest,baseline_digest,*execute)?,
+            ManagedStreamingV4Command::WatchControlRearmLaterReview{control,generation}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_later_review(state,control,*generation)?,
+            ManagedStreamingV4Command::WatchControlRearmLater{control,generation,terminal_event_digest,catalog_digest,baseline_digest,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_later(state,control,*generation,terminal_event_digest,catalog_digest,baseline_digest,*execute)?,
+            ManagedStreamingV4Command::OrdinaryInit{workspace,repository,select,compression,content_crypt,part_profile,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_init(state,workspace,repository,select,compression,*content_crypt,part_profile.bytes(),*execute)?,
+            ManagedStreamingV4Command::OrdinaryEnable{execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_enable(state,*execute)?,
+            ManagedStreamingV4Command::OrdinaryRun{interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_run(state,*interval_seconds,*max_polls,*generation_limit,*execute)?,
+            ManagedStreamingV4Command::OrdinaryStart{interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_start_background(state,*interval_seconds,*max_polls,*generation_limit,*execute)?,
+            ManagedStreamingV4Command::OrdinaryWorker{interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_worker(state,*interval_seconds,*max_polls,*generation_limit,*execute)?,
+            ManagedStreamingV4Command::OrdinaryControl{action,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_control(state,action,*execute)?,
+            ManagedStreamingV4Command::OrdinaryStatus=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_status(state)?,
+            ManagedStreamingV4Command::OrdinaryReconcileReview=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_reconcile_review(state)?,
+            ManagedStreamingV4Command::OrdinaryReconcile{expected_epoch,expected_sequence,expected_generation,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_reconcile(state,*expected_epoch,*expected_sequence,*expected_generation,*execute)?,
+            ManagedStreamingV4Command::OrdinaryRearmReview=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_rearm_review(state)?,
+            ManagedStreamingV4Command::OrdinaryRearm{expected_generation,terminal_event_digest,catalog_digest,baseline_digest,source_digest,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_rearm(state,*expected_generation,terminal_event_digest,catalog_digest,baseline_digest,source_digest,*execute)?,
         };
         println!("{}",serde_json::to_string(&out)?);
         ensure!(out["status"]!="held_after_attempt"&&out["terminal_hold"].as_bool()!=Some(true),
@@ -1837,4 +1898,35 @@ fn wps_local_replace_settle_cli_requires_execute_and_all_review_fields(){
         assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(),0);
         // Parser only, never invoke run(), open an index, or start an agent.
     }).unwrap().join().unwrap();
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn p4_marker4_ordinary_and_chain_cli_requires_explicit_execute_and_digests(){
+ std::thread::Builder::new().name("p4-v4-ordinary-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-init","--workspace","w","--repository","r","--select","a.bin"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-init","--workspace","w","--repository","r","--select","a.bin","--compression","zstd","--content-crypt","--part-profile","standard-8-mib","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryInit{content_crypt:true,part_profile,execute:true,..},..} if part_profile.bytes()==8*1024*1024));
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-start"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-start","--interval-seconds","1","--generation-limit","8","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryStart{interval_seconds:1,max_polls:0,generation_limit:8,execute:true},..}));
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-control","--action","pause"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-control","--action","invalid","--execute"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-control","--action","resume","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryControl{action,execute:true},..} if action=="resume"));
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-status"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryStatus,..}));
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-reconcile","--expected-epoch","1","--expected-sequence","2","--expected-generation","2"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-reconcile","--expected-epoch","1","--expected-sequence","2","--expected-generation","2","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryReconcile{expected_epoch:1,expected_sequence:2,expected_generation:2,execute:true},..}));
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-rearm","--expected-generation","4","--terminal-event-digest","t","--catalog-digest","c","--baseline-digest","b","--source-digest","s"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-rearm","--expected-generation","4","--terminal-event-digest","t","--catalog-digest","c","--baseline-digest","b","--source-digest","s","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryRearm{expected_generation:4,execute:true,..},..}));
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-generation","--path","a.bin","--expected","4","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::SyncGeneration{expected:4,execute:true,..},..}));
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-generation","--path","a.bin","--generation","2","--output","out.bin","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::ReadGeneration{generation:Some(2),execute:true,..},..}));
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-generation","--path","a.bin","--output","latest.bin","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::ReadGeneration{generation:None,execute:true,..},..}));
+ }).expect("P4 V4 ordinary CLI fixture spawn").join().expect("P4 V4 ordinary CLI fixture assertions");
 }

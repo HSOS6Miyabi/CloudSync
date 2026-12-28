@@ -1295,3 +1295,4 @@ extern "C" int32_t cs_shell_read_item_properties(const wchar_t* path,uint8_t* ou
         return write_json_buffer(json,out,cap,written);
     }catch(...){return winrt::to_hresult();}
 }
+#include "shell_joint_v3_production.inc"

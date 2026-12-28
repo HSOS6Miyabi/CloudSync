@@ -4,7 +4,7 @@
 //! core, whose tests use an isolated synthetic grant and actual P5 IO only.
 use super::*;
 use crate::{large_file_chunk_local::RootLease, managed_local_security as security,
-    managed_streaming_catalog_v4_model::{StreamingCatalogWireV4, StreamingRouteV4, FirstRowV4,storage_id,with_observed_first_candidate,with_cold_verified_read,with_current_manifest_proof},
+    managed_streaming_catalog_v4_model::{StreamingCatalogWireV4, StreamingRouteV4, FirstRowV4,storage_id,with_observed_first_candidate,with_cold_verified_read,with_current_manifest_proof,ManifestGroupRef,with_current_manifest_proofs_batch},
     large_file_streaming_chunk::{PreparedStreamingProposal,CombinedTransformSpec,ContentKeyMaterial,LargeChunkManifestCodecV4,
         LargeScaleLimits,LargeSplitMode,FaultInjection,ExportOutcome,export_large_streaming_prepared,v4_resident_metadata,LargeChunkManifestV4,WireSplitOutcome,ExternalChunkFormat}};
 use std::os::windows::fs::OpenOptionsExt;

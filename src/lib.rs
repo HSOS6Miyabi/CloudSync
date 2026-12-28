@@ -46,7 +46,8 @@ pub mod large_file_chunk_manifest_v2;
 #[cfg(windows)] pub mod large_file_chunk_local;
 #[cfg(windows)] pub mod large_file_streaming_chunk;
 #[cfg(windows)] pub(crate) mod managed_streaming_catalog_v4_model;
-#[cfg(all(test, windows))] mod managed_streaming_catalog_v4_explorer_bridge;
+#[cfg(windows)] pub(crate) mod managed_streaming_catalog_v4_explorer_bridge;
+#[cfg(windows)] pub mod explorer_joint_v3_publisher;
 pub mod local_managed_repository;
 #[cfg(windows)]
 mod managed_local_security;

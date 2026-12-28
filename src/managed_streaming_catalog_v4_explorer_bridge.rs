@@ -8,17 +8,17 @@ use crate::large_file_streaming_chunk::{
     LargeScaleLimits, PhysicalMemberRole, WireGroupDescriptorV4, WireSplitOutcome,
 };
 
-#[derive(Debug, PartialEq, Eq)]
-struct PrimarySplit {
-    parts: u32,
-    wire_bytes: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrimarySplit {
+    pub(crate) parts: u32,
+    pub(crate) wire_bytes: u64,
 }
 
-fn fresh_first_generation(generation:u64, previous_catalog:Option<&str>,previous_baseline:Option<&str>)->bool{
+pub(crate) fn fresh_first_generation(generation:u64, previous_catalog:Option<&str>,previous_baseline:Option<&str>)->bool{
     generation==1&&previous_catalog.is_none()&&previous_baseline.is_none()
 }
 
-fn primary_split(group: &WireGroupDescriptorV4) -> Result<Option<PrimarySplit>> {
+pub(crate) fn primary_split(group: &WireGroupDescriptorV4) -> Result<Option<PrimarySplit>> {
     // Sidecar splitting and one-part wrappers never establish ID7.
     let count = match group.outcome {
         WireSplitOutcome::Split { data_parts } => data_parts,
@@ -46,6 +46,7 @@ fn primary_split(group: &WireGroupDescriptorV4) -> Result<Option<PrimarySplit>> 
 // user policy, actual native held item and registration proofs, and matching
 // durable intent/ACK. A newly authorized empty V3-schema registration root is a
 // distinct operation; do not treat the existing populated workspace as fresh.
+#[allow(dead_code)]
 struct V4IssuerObservation<'proof, 'held> {
     proof: &'proof CurrentV4LayoutProof<'held>,
     primary: PrimarySplit,
@@ -54,6 +55,7 @@ struct V4IssuerObservation<'proof, 'held> {
 // Future owner implements this from actual held current root/item, explicit
 // policy and qualified seven-definition registration; no implementation here.
 // In particular a current V1/V2 root cannot satisfy a V3-schema publisher gate.
+#[allow(dead_code)]
 trait CurrentV4ExplorerOwner {
     fn verify_current_included_item_and_policy(
         &self, proof: &CurrentV4LayoutProof<'_>,
@@ -67,6 +69,7 @@ trait CurrentV4ExplorerOwner {
 // separate; this returns no badge, registration or ACK authority.
 // The observer callback is read-only: a native mutation would need its own
 // durable attempt and sticky uncertainty protocol, and must not run here.
+#[allow(dead_code)]
 fn with_v4_split_issuer_observation(
     proof: &CurrentV4LayoutProof<'_>,
     recheck_held: &dyn Fn() -> Result<()>,
@@ -144,5 +147,6 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 #[path = "managed_streaming_catalog_v4_explorer_registration_intent.rs"]
 mod registration_intent;

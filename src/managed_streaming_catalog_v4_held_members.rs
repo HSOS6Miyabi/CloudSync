@@ -169,6 +169,46 @@ pub(crate) fn with_current_manifest_proof<T>(path:&Path,route:&StreamingRouteV4,
     }
     held.verify()?;let out=use_proof(m,&||held.verify())?;held.verify()?;Ok(out)
 }
+pub(crate) struct ManifestGroupRef<'a>{
+    pub(crate) path:&'a Path,pub(crate) row:&'a FirstRowV4,pub(crate) transform:&'a CombinedTransformSpec,pub(crate) sealed:&'a [u8],
+}
+// Flat heap-backed multi-generation membership holder (O(1) stack frames across
+// 1..=8 generations while keeping every physical chunk handle locked together).
+pub(crate) fn with_current_manifest_proofs_batch<T>(route:&StreamingRouteV4,binding:&Binding,repo:&str,
+    groups:&[ManifestGroupRef<'_>],codec:&LargeChunkManifestCodecV4,
+    use_proofs:impl FnOnce(&[&LargeChunkManifestV4],&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+    use sha2::{Digest,Sha256};
+    let limits=LargeScaleLimits::standard_large();
+    let mut held_groups=Vec::with_capacity(groups.len());
+    let mut buf=vec![0;64*1024];
+    for item in groups{
+        let manifest=codec.open(item.sealed,limits)?;
+        ensure!(manifest.binding==*binding&&manifest.repo_id==repo&&manifest.proposal_id==item.row.proposal_id&&
+            manifest.logical_name==item.row.path&&manifest.logical_bytes==item.row.logical_bytes&&
+            manifest.logical_blake3==item.row.logical_digest&&manifest.transform==*item.transform&&
+            manifest.split_mode==LargeSplitMode::Explicit(route.explicit()?.clone())&&
+            blake3::hash(item.sealed).to_hex().as_str()==item.row.sealed_manifest_digest,
+            "V4 batch current manifest/catalog association");
+        let held=HeldP5Members::acquire_manifest(item.path,route,manifest,item.sealed,None,None)?;
+        let m=&held.manifest;
+        let expected=member_census(m.data_group.members.iter().chain(m.sidecar_group.iter().flat_map(|g|g.members.iter())).collect())?;
+        ensure!(evidence_digest("CS/V4 historical P5 member census v1",&expected)?==item.row.physical_census_digest,
+            "V4 batch current authenticated census differs");
+        held.verify()?;
+        for member in held.files.values(){
+            let mut f=&member.file;f.seek(SeekFrom::Start(0))?;
+            let mut left=member.record.bytes;let mut h=blake3::Hasher::new();let mut sha=Sha256::new();
+            while left>0{let n=left.min(buf.len() as u64) as usize;f.read_exact(&mut buf[..n])?;h.update(&buf[..n]);sha.update(&buf[..n]);left-=n as u64;}
+            ensure!(f.read(&mut [0])?==0&&h.finalize().to_hex().as_str()==member.record.blake3&&
+                format!("{:x}",sha.finalize())==member.record.sha256,"V4 batch held member full digest/EOF differs");
+        }
+        held.verify()?;
+        held_groups.push(held);
+    }
+    let manifests:Vec<&LargeChunkManifestV4>=held_groups.iter().map(|h|&h.manifest).collect();
+    let recheck=||->Result<()>{for h in &held_groups{h.verify()?;}Ok(())};
+    recheck()?;let out=use_proofs(&manifests,&recheck)?;recheck()?;Ok(out)
+}
 // A cold read never reconstructs historical ExportOutcome or its receipt.
 // It opens the actual sealed manifest and verifies current independent members
 // against the authenticated catalog row, then independently decodes to fresh output.

@@ -53,6 +53,8 @@ pub fn managed_packed_data_run_ordinary(state:&Path,execute:bool)->Result<serde_
  #[cfg(windows)]
  pub(crate) use streaming_catalog_v4_attachment::session::with_current_layout_at_generation as with_current_streaming_v4_layout_at_generation;
  #[cfg(windows)]
+ pub(crate) use streaming_catalog_v4_attachment::session::with_current_latest_layout as with_current_latest_streaming_v4_layout;
+ #[cfg(windows)]
  pub fn managed_streaming_v4_init(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{
     streaming_catalog_v4_attachment::session::init(state,workspace,repository,selected,compression,encrypt,part,execute)
  }
@@ -68,6 +70,10 @@ pub fn managed_packed_data_run_ordinary(state:&Path,execute:bool)->Result<serde_
  pub fn managed_streaming_v4_sync_third(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::sync_third(state,path,expected,execute)}
  #[cfg(windows)]
  pub fn managed_streaming_v4_read_third(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_third(state,path,output,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_sync_generation(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::sync_generation(state,path,expected,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_read_generation(state:&Path,path:&str,generation:Option<u64>,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_generation(state,path,generation,output,execute)}
    #[cfg(windows)]
  pub fn managed_streaming_v4_watch(state:&Path,path:&str,interval_seconds:u64,max_polls:u32,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_watch(state,path,interval_seconds,max_polls,execute)}
  #[cfg(windows)]
@@ -82,6 +88,36 @@ pub fn managed_packed_data_run_ordinary(state:&Path,execute:bool)->Result<serde_
  pub fn managed_streaming_v4_watch_control_status(state:&Path,control:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_status(state,control)}
  #[cfg(windows)]
  pub fn managed_streaming_v4_watch_controlled(state:&Path,path:&str,control:&Path,interval:u64,max_polls:u32,limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_watch_controlled(state,path,control,interval,max_polls,limit,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_watch_control_rearm_review(state:&Path,control:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_rearm_review(state,control)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_watch_control_rearm_first(state:&Path,control:&Path,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_rearm_first(state,control,terminal,catalog,baseline,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_watch_control_rearm_later_review(state:&Path,control:&Path,generation:u64)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_rearm_later_review(state,control,generation)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_watch_control_rearm_later(state:&Path,control:&Path,generation:u64,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_rearm_later(state,control,generation,terminal,catalog,baseline,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_ordinary_init(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_init(state,workspace,repository,selected,compression,encrypt,part,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_ordinary_enable(state:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_enable(state,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_ordinary_run(state:&Path,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_run(state,interval_seconds,max_polls,generation_limit,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_ordinary_start_background(state:&Path,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_start_background(state,interval_seconds,max_polls,generation_limit,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_ordinary_worker(state:&Path,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_worker(state,interval_seconds,max_polls,generation_limit,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_ordinary_control(state:&Path,action:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_control(state,action,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_ordinary_status(state:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_status(state)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_ordinary_reconcile_review(state:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_reconcile_review(state)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_ordinary_reconcile(state:&Path,expected_epoch:u64,expected_sequence:u64,expected_generation:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_reconcile(state,expected_epoch,expected_sequence,expected_generation,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_ordinary_rearm_review(state:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_rearm_review(state)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_ordinary_rearm(state:&Path,expected_generation:u64,terminal:&str,catalog:&str,baseline:&str,source_digest:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_rearm(state,expected_generation,terminal,catalog,baseline,source_digest,execute)}
  #[cfg(windows)]
  pub fn managed_split_v3_init(state:&Path,workspace:&Path,repository:&Path,selected:Vec<String>,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_init(state,workspace,repository,selected,execute)}
  #[cfg(windows)]

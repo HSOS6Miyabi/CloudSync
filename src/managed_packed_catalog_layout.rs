@@ -3,30 +3,30 @@
 //! resident original and independently verified packed record are mandatory.
 use super::*;
 use std::cell::RefCell;
-pub(crate) struct CurrentPackedLayoutProof<'a>{
+pub struct CurrentPackedLayoutProof<'a>{
     observation:&'a SelectedPackedCatalogObservation,source:&'a SourceWitness,
     workspace_id:&'a str,profile_digest:&'a str,binding:&'a str,siblings:usize,
 }
 impl CurrentPackedLayoutProof<'_>{
-    pub(crate) fn repository_id(&self)->&str{&self.observation.anchor.repo_id}
-    pub(crate) fn binding_id(&self)->&str{self.binding}
-    pub(crate) fn owner_incarnation(&self)->&str{&self.observation.owner_incarnation}
-    pub(crate) fn catalog_generation(&self)->u64{self.observation.catalog_generation}
-    pub(crate) fn catalog_seal_digest(&self)->&str{&self.observation.catalog_seal_digest}
-    pub(crate) fn baseline_seal_digest(&self)->&str{&self.observation.baseline_seal_digest}
-    pub(crate) fn profile_digest(&self)->&str{self.profile_digest}
-    pub(crate) fn workspace_file_id(&self)->&str{self.workspace_id}
-    pub(crate) fn source_file_id(&self)->&str{&self.source.physical_id}
-    pub(crate) fn source_digest(&self)->&str{&self.source.digest}
-    pub(crate) fn source_bytes(&self)->u64{self.source.bytes}
-    pub(crate) fn path(&self)->&str{&self.source.path}
-    pub(crate) fn logical_id(&self)->&str{&self.source.logical_id}
-    pub(crate) fn pack_id(&self)->&str{&self.observation.anchor.pack.id}
-    pub(crate) fn pack_manifest_generation(&self)->u64{self.observation.anchor.pack_manifest_generation}
-    pub(crate) fn sealed_manifest_digest(&self)->&str{&self.observation.anchor.sealed_manifest_digest}
-    pub(crate) fn stored_range(&self)->(u64,u64,&str){let e=&self.observation.anchor.entry;(e.offset,e.stored_len,&e.stored_digest)}
-    pub(crate) fn pack_members(&self)->usize{self.siblings}
-    pub(crate) fn actual_pack(&self)->bool{self.siblings>=2}
+    pub fn repository_id(&self)->&str{&self.observation.anchor.repo_id}
+    pub fn binding_id(&self)->&str{self.binding}
+    pub fn owner_incarnation(&self)->&str{&self.observation.owner_incarnation}
+    pub fn catalog_generation(&self)->u64{self.observation.catalog_generation}
+    pub fn catalog_seal_digest(&self)->&str{&self.observation.catalog_seal_digest}
+    pub fn baseline_seal_digest(&self)->&str{&self.observation.baseline_seal_digest}
+    pub fn profile_digest(&self)->&str{self.profile_digest}
+    pub fn workspace_file_id(&self)->&str{self.workspace_id}
+    pub fn source_file_id(&self)->&str{&self.source.physical_id}
+    pub fn source_digest(&self)->&str{&self.source.digest}
+    pub fn source_bytes(&self)->u64{self.source.bytes}
+    pub fn path(&self)->&str{&self.source.path}
+    pub fn logical_id(&self)->&str{&self.source.logical_id}
+    pub fn pack_id(&self)->&str{&self.observation.anchor.pack.id}
+    pub fn pack_manifest_generation(&self)->u64{self.observation.anchor.pack_manifest_generation}
+    pub fn sealed_manifest_digest(&self)->&str{&self.observation.anchor.sealed_manifest_digest}
+    pub fn stored_range(&self)->(u64,u64,&str){let e=&self.observation.anchor.entry;(e.offset,e.stored_len,&e.stored_digest)}
+    pub fn pack_members(&self)->usize{self.siblings}
+    pub fn actual_pack(&self)->bool{self.siblings>=2}
 }
 fn parent(path:&str)->&str{path.rsplit_once('/').map_or("",|(p,_)|p)}
 fn verify_members(a:&PackedDataAnchorSuccessor,m:&Manifest,anchors:&[PackedDataAnchorSuccessor])->Result<usize>{

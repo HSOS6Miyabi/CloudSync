@@ -1,17 +1,23 @@
-//! Explicit one-run marker4 watch control. Separate private sibling root and
-//! append-only sealed records. This is not a Windows service, scheduler,
-//! registered CF authority, or cancellation of an in-flight write. Stop/pause
-//! requests become observed only at the next safe poll boundary.
+//! Explicit marker4 watch control, bounded multi-epoch lifecycle, crash
+//! reconciliation, and deliberate rearm. Separate private sibling root and
+//! append-only sealed records. Stop/pause requests become observed only at the
+//! next safe poll boundary; abandoned non-terminal claims require explicit
+//! reconciliation after OS-level runner lease and clean repository verification.
 use super::*;
+use super::super::super::successor::chain::{MAX_CHAIN_GENERATIONS,MAX_CHAIN_HISTORY_MEMBERS};
 const DOMAIN:&str="catalog-v4-watch-control-v1";
 const ADMISSION_DOMAIN:&str="catalog-v4-watch-profile-admission-v1";
 const EVENT_DOMAIN:&str="catalog-v4-watch-control-event-v1";
 const INTENT_DOMAIN:&str="catalog-v4-watch-control-intent-v1";
 const LOCK:&[u8]=b"V4-watch-control-lock";
 const CAP:u64=64;
+const LEGACY_MAX_EPOCH:u64=2;
+pub(super) const MAX_ORDINARY_EPOCH:u64=8;
+const TOTAL_CAP:u64=CAP*MAX_ORDINARY_EPOCH+(MAX_ORDINARY_EPOCH-1);
+const MAX_FENCES:u64=MAX_ORDINARY_EPOCH*4;
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-struct ControlScope{schema:u32,id:String,root_id:String,lock_id:String,witness_dir_id:String,admission_file_id:String,admission_digest:String,profile_id:String,profile_digest:String,
+pub(super) struct ControlScope{schema:u32,pub(super) id:String,root_id:String,lock_id:String,witness_dir_id:String,admission_file_id:String,admission_digest:String,profile_id:String,profile_digest:String,
     public_id:String,state_id:String,workspace_id:String,repository_id:String,selected:String,logical_id:String}
 impl ControlScope{
     fn current(owner:&Owner,id:String,root_id:String,lock_id:String,witness_dir_id:String,admission:&Blob)->Result<Self>{
@@ -36,12 +42,66 @@ impl ProfileAdmission{
 }
 #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
-enum Kind{Claim,Pause,ObservePause,Wake,Stop,ObserveStop,Finish}
+pub(super) enum Kind{Claim,Pause,ObservePause,Wake,Stop,ObserveStop,Finish,Rearm,ReconcileStop}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Phase{Ready,Running,PauseRequested,Paused,StopRequested,Stopped,Finished}
+pub(super) enum Phase{Ready,Running,PauseRequested,Paused,StopRequested,Stopped,Finished}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
-struct ControlEvent{schema:u32,control:String,sequence:u64,previous_id:String,previous_digest:String,claim:Option<String>,kind:Kind}
+pub(super) struct ControlEvent{schema:u32,control:String,sequence:u64,previous_id:String,previous_digest:String,claim:Option<String>,kind:Kind,
+    #[serde(default,skip_serializing_if="Option::is_none")] rearm:Option<RearmEvidence>,
+    #[serde(default,skip_serializing_if="Option::is_none")] reconcile:Option<ReconcileEvidence>}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RearmEvidence{
+    pub(super) schema:u32,pub(super) previous_epoch:u64,pub(super) next_epoch:u64,
+    pub(super) terminal_event_id:String,pub(super) terminal_event_digest:String,
+    pub(super) terminal_witness_id:String,pub(super) terminal_witness_digest:String,
+    pub(super) profile_digest:String,pub(super) data_generation:u64,
+    pub(super) catalog_id:String,pub(super) catalog_digest:String,pub(super) baseline_digest:String,
+    pub(super) logical_id:String,pub(super) source_id:String,pub(super) source_bytes:u64,pub(super) source_digest:String,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub(super) source_changed_since_commit:Option<bool>,
+}
+impl RearmEvidence{
+    fn shape(&self,event:&ControlEvent,epoch:u64)->Result<()>{
+        let data_ok=if self.data_generation==0{
+            self.catalog_id=="genesis-empty"&&self.catalog_digest=="0".repeat(64)&&self.baseline_digest=="0".repeat(64)
+        }else{
+            (1..=MAX_CHAIN_GENERATIONS).contains(&self.data_generation)&&!self.catalog_id.is_empty()&&
+                opaque(&self.catalog_digest)&&opaque(&self.baseline_digest)
+        };
+        ensure!(self.schema==1&&self.previous_epoch==epoch&&self.next_epoch==epoch+1&&self.next_epoch<=MAX_ORDINARY_EPOCH&&
+            data_ok&&self.terminal_event_id==event.previous_id&&self.terminal_event_digest==event.previous_digest&&
+            opaque(&self.terminal_event_digest)&&opaque(&self.terminal_witness_digest)&&opaque(&self.profile_digest)&&
+            opaque(&self.logical_id)&&opaque(&self.source_digest)&&!self.terminal_witness_id.is_empty()&&!self.source_id.is_empty(),
+            "V4 rearm exact committed generation proof shape");Ok(())
+    }
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReconcileEvidence{
+    pub(super) schema:u32,pub(super) epoch:u64,pub(super) abandoned_phase:String,pub(super) abandoned_claim:String,
+    pub(super) prior_event_id:String,pub(super) prior_event_digest:String,
+    pub(super) prior_witness_id:String,pub(super) prior_witness_digest:String,
+    pub(super) profile_digest:String,pub(super) data_generation:u64,
+    pub(super) catalog_digest:Option<String>,pub(super) baseline_digest:Option<String>,pub(super) logical_id:String,
+}
+impl ReconcileEvidence{
+    fn shape(&self,event:&ControlEvent,epoch:u64,claim:Option<&str>)->Result<()>{
+        let data_ok=if self.data_generation==0{
+            self.catalog_digest.is_none()&&self.baseline_digest.is_none()
+        }else{
+            (1..=MAX_CHAIN_GENERATIONS).contains(&self.data_generation)&&
+                self.catalog_digest.as_deref().is_some_and(opaque)&&self.baseline_digest.as_deref().is_some_and(opaque)
+        };
+        ensure!(self.schema==1&&self.epoch==epoch&&(1..=MAX_ORDINARY_EPOCH).contains(&epoch)&&data_ok&&
+            matches!(self.abandoned_phase.as_str(),"running"|"pause_requested"|"paused"|"stop_requested")&&
+            claim==Some(self.abandoned_claim.as_str())&&opaque(&self.abandoned_claim)&&
+            self.prior_event_id==event.previous_id&&self.prior_event_digest==event.previous_digest&&
+            opaque(&self.prior_event_digest)&&opaque(&self.prior_witness_digest)&&!self.prior_witness_id.is_empty()&&
+            opaque(&self.profile_digest)&&opaque(&self.logical_id),
+            "V4 reconcile stop evidence shape");Ok(())
+    }
+}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct EventIntent{schema:u32,control:String,sequence:u64,kind:Kind,previous_id:String,previous_digest:String,event_digest:String,event_bytes:u64}
@@ -50,11 +110,31 @@ impl EventIntent{
         previous_id:event.previous_id.clone(),previous_digest:event.previous_digest.clone(),event_digest:hash(wire),event_bytes:wire.len() as u64}}
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct State{phase:Phase,sequence:u64,claim:Option<String>}
+pub(super) struct State{pub(super) phase:Phase,pub(super) sequence:u64,pub(super) claim:Option<String>,
+    pub(super) epoch:u64,pub(super) epoch_start:u64,pub(super) fences:std::collections::BTreeSet<String>}
 impl State{
-    fn initial()->Self{Self{phase:Phase::Ready,sequence:0,claim:None}}
+    fn initial()->Self{Self{phase:Phase::Ready,sequence:0,claim:None,epoch:1,epoch_start:0,fences:std::collections::BTreeSet::new()}}
     fn step(&self,event:&ControlEvent)->Result<Self>{
-        ensure!(event.schema==1&&self.sequence.checked_add(1)==Some(event.sequence)&&event.sequence<=CAP,"V4 watch control sequence");
+        ensure!(event.schema==1&&self.sequence.checked_add(1)==Some(event.sequence)&&event.sequence<=TOTAL_CAP,"V4 watch control sequence");
+        let mut fences=self.fences.clone();
+        if let Some(name)=fence_name(event.kind,self.epoch){ensure!(fences.insert(name),"V4 repeated sticky control fence");}
+        if event.kind==Kind::Rearm{
+            ensure!(event.reconcile.is_none(),"V4 rearm event carries reconcile evidence");
+            ensure!(matches!(self.phase,Phase::Stopped|Phase::Finished)&&self.claim.is_some()&&event.claim==self.claim&&
+                self.epoch<MAX_ORDINARY_EPOCH,"V4 control rearm requires observed terminal live claim");
+            event.rearm.as_ref().context("V4 control rearm evidence absent")?.shape(event,self.epoch)?;
+            return Ok(Self{phase:Phase::Ready,sequence:event.sequence,claim:None,epoch:self.epoch+1,epoch_start:event.sequence,fences})
+        }
+        if event.kind==Kind::ReconcileStop{
+            ensure!(event.rearm.is_none(),"V4 reconcile event carries rearm evidence");
+            ensure!(matches!(self.phase,Phase::Running|Phase::PauseRequested|Phase::Paused|Phase::StopRequested)&&
+                self.claim.is_some()&&event.claim==self.claim,"V4 reconcile stop requires abandoned non-terminal claim");
+            event.reconcile.as_ref().context("V4 reconcile evidence absent")?.shape(event,self.epoch,self.claim.as_deref())?;
+            ensure!(event.sequence-self.epoch_start<=CAP,"V4 watch control epoch event budget");
+            return Ok(Self{phase:Phase::Stopped,sequence:event.sequence,claim:self.claim.clone(),
+                epoch:self.epoch,epoch_start:self.epoch_start,fences})
+        }
+        ensure!(event.rearm.is_none()&&event.reconcile.is_none(),"V4 ordinary control event carries rearm/reconcile evidence");
         let next=match (self.phase,event.kind){
             (Phase::Ready,Kind::Claim)=>Phase::Running,
             (Phase::Running,Kind::Pause)=>Phase::PauseRequested,
@@ -72,30 +152,68 @@ impl State{
         // Reserve durable room for an explicit stop and its observation. No
         // pruning to regain room; terminal control roots are retained.
         let limit=match event.kind{Kind::Stop=>CAP-1,Kind::ObserveStop=>CAP,_=>CAP-2};
-        ensure!(event.sequence<=limit,"V4 watch control event budget; stop only");
-        Ok(Self{phase:next,sequence:event.sequence,claim})
+        ensure!(event.sequence-self.epoch_start<=limit,"V4 watch control event budget; stop only");
+        Ok(Self{phase:next,sequence:event.sequence,claim,epoch:self.epoch,epoch_start:self.epoch_start,fences})
     }
 }
 // A scheduler claim is in-process only. Never serialize or reconstruct it
 // from historical events to restart a crashed/previous watcher.
-pub(super) struct Claim{control:String,id:String}
+pub(super) struct Claim{pub(super) control:String,pub(super) id:String,pub(super) epoch:u64}
 #[derive(Debug,PartialEq,Eq)]
-enum AppendOutcome{DurablyRecorded(State),UncertainAfterAttempt}
-struct Control<'a>{owner:&'a Owner,key:&'a CatalogKey,root:PathBuf,lease:RootLease,witness_root:PathBuf,witness_lease:RootLease,lock:File,scope:ControlScope,marker:Blob,admission:Blob}
-struct Head{state:State,previous_id:String,previous_digest:String,held:Vec<Blob>,witnesses:Vec<Blob>}
+pub(super) enum AppendOutcome{DurablyRecorded(State),UncertainAfterAttempt}
+pub(super) struct Control<'a>{pub(super) owner:&'a Owner,pub(super) key:&'a CatalogKey,pub(super) root:PathBuf,lease:RootLease,witness_root:PathBuf,witness_lease:RootLease,lock:File,pub(super) scope:ControlScope,marker:Blob,admission:Blob}
+pub(super) struct Head{pub(super) state:State,pub(super) previous_id:String,pub(super) previous_digest:String,pub(super) previous_witness:Option<(String,String)>,held:Vec<Blob>,witnesses:Vec<Blob>}
 fn event_name(n:u64)->String{format!("event-{n:020}.sealed")}
 fn intent_name(n:u64)->String{format!("intent-{n:020}.sealed")}
 fn witness_name(n:u64)->String{format!("witness-{n:020}.sealed")}
-fn fence_name(kind:Kind)->Option<&'static str>{match kind{Kind::Claim=>Some("claim-fence.sealed"),Kind::Stop=>Some("stop-fence.sealed"),_=>None}}
-fn stopped(phase:Phase)->bool{matches!(phase,Phase::StopRequested|Phase::Stopped)}
+fn fence_name(kind:Kind,epoch:u64)->Option<String>{
+    match(kind,epoch){
+        (Kind::Claim,1)=>Some("claim-fence.sealed".into()),
+        (Kind::Stop,1)=>Some("stop-fence.sealed".into()),
+        (Kind::Claim,e) if (2..=MAX_ORDINARY_EPOCH).contains(&e)=>Some(format!("claim-fence-{e:020}.sealed")),
+        (Kind::Stop,e) if (2..=MAX_ORDINARY_EPOCH).contains(&e)=>Some(format!("stop-fence-{e:020}.sealed")),
+        (Kind::Rearm,e) if (1..MAX_ORDINARY_EPOCH).contains(&e)=>Some(format!("rearm-fence-{:020}.sealed",e+1)),
+        (Kind::ReconcileStop,e) if (1..=MAX_ORDINARY_EPOCH).contains(&e)=>Some(format!("reconcile-fence-{e:020}.sealed")),
+        _=>None,
+    }
+}
+fn is_valid_fence_name(name:&str)->bool{
+    if name=="claim-fence.sealed"||name=="stop-fence.sealed"{return true;}
+    for e in 1..=MAX_ORDINARY_EPOCH{
+        if name==format!("reconcile-fence-{e:020}.sealed"){return true;}
+        if e>=2&&(name==format!("claim-fence-{e:020}.sealed")||name==format!("stop-fence-{e:020}.sealed")||name==format!("rearm-fence-{e:020}.sealed")){
+            return true;
+        }
+    }
+    false
+}
 // One persistent admission namespace per physical marker4 state, not per
 // user-chosen path or mutable profile digest. Any occupied/incomplete root
 // reserves the selected profile until a future explicitly qualified release.
-fn fixed_path(owner:&Owner)->Result<PathBuf>{
+pub(super) fn fixed_path(owner:&Owner)->Result<PathBuf>{
     owner.current()?;let parent=owner.state.parent().context("V4 watch control state parent")?;
     ensure!(parent.canonicalize()?==parent,"V4 watch control canonical state parent");
     let name=hash(format!("CS/V4/watch-profile-control/v1/{}",owner.state_id).as_bytes());
     Ok(parent.join(format!(".cloudsync-v4-watch-{}",&name[..32])))
+}
+pub(super) fn runner_lock_path(owner:&Owner)->Result<PathBuf>{
+    owner.current()?;let parent=owner.state.parent().context("V4 watch runner state parent")?;
+    ensure!(parent.canonicalize()?==parent,"V4 watch runner canonical state parent");
+    let name=hash(format!("CS/V4/watch-profile-runner/v1/{}",owner.state_id).as_bytes());
+    Ok(parent.join(format!(".cloudsync-v4-runner-{}.lock",&name[..32])))
+}
+// A cold read creates an output file. It remains available while paused or
+// stopped, but cannot poison the exact private control/witness census.
+// An absent opt-in does not reserve otherwise unrelated legacy output paths.
+pub(super) fn ensure_cold_output_disjoint(owner:&Owner,parent:&Path)->Result<()>{
+    let fixed=fixed_path(owner)?;
+    let runner=runner_lock_path(owner)?;
+    let occupied=|p:&Path|->Result<bool>{match fs::symlink_metadata(p){Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}};
+    if occupied(&owner.state.join(WATCH_ADMISSION))?||occupied(&fixed)?||occupied(&runner)?{
+        ensure!(!parent.starts_with(&fixed)&&!fixed.starts_with(parent)&&!parent.starts_with(&runner)&&parent!=runner,
+            "V4 cold output overlaps fixed profile control admission");
+    }
+    Ok(())
 }
 pub(super) fn ensure_uncontrolled_mutation(owner:&Owner)->Result<()>{
     let path=fixed_path(owner)?;
@@ -104,7 +222,7 @@ pub(super) fn ensure_uncontrolled_mutation(owner:&Owner)->Result<()>{
 }
 pub(super) fn ensure_controlled_mutation(owner:&Owner,key:&CatalogKey,claim:&Claim)->Result<()>{
     let path=fixed_path(owner)?;let control=Control::open(owner,key,&path)?;let state=control.head()?.state;
-    ensure!(state.phase==Phase::Running&&claim.control==control.scope.id&&state.claim.as_deref()==Some(claim.id.as_str()),
+    ensure!(state.phase==Phase::Running&&claim.control==control.scope.id&&state.epoch==claim.epoch&&state.claim.as_deref()==Some(claim.id.as_str()),
         "V4 profile mutation requires exact live Running control claim");
     Ok(())
 }
@@ -117,7 +235,7 @@ fn target(owner:&Owner,path:&Path,new:bool)->Result<PathBuf>{
     disjoint(&[&path,&p.workspace,&p.state,&p.repository])?;
     v4_cold_output_budget(&path.join(event_name(CAP)))?;v4_cold_output_budget(&path.join("witnesses").join(witness_name(CAP)))?;Ok(path)
 }
-fn initialize(owner:&Owner,key:&CatalogKey,path:&Path)->Result<()>{
+pub(super) fn initialize(owner:&Owner,key:&CatalogKey,path:&Path)->Result<()>{
     let path=target(owner,path,true)?;let parent=RootLease::open(path.parent().context("control parent")?)?;
     ensure!(key.binding==owner.public.binding&&key.repo_id==owner.public.repo_id,"V4 watch control wrong key");
     owner.current()?;parent.verify()?;
@@ -144,7 +262,7 @@ fn initialize(owner:&Owner,key:&CatalogKey,path:&Path)->Result<()>{
     exact_names(&path,&["control.lock","control.sealed","witnesses"])?;owner.current()?;admission.check(&owner.state_lease)?;lease.verify()?;witness_lease.verify()?;parent.verify()?;Ok(())
 }
 impl<'a> Control<'a>{
-    fn open(owner:&'a Owner,key:&'a CatalogKey,path:&Path)->Result<Self>{
+    pub(super) fn open(owner:&'a Owner,key:&'a CatalogKey,path:&Path)->Result<Self>{
         let root=target(owner,path,false)?;let lease=RootLease::open(&root)?;
         ensure!(key.binding==owner.public.binding&&key.repo_id==owner.public.repo_id,"V4 watch control wrong key");
         let(admission,aw)=Blob::open(owner.state.join(WATCH_ADMISSION),&owner.state_lease,65536)?;
@@ -172,29 +290,29 @@ impl<'a> Control<'a>{
             self.scope==ControlScope::current(self.owner,self.scope.id.clone(),self.scope.root_id.clone(),self.scope.lock_id.clone(),self.scope.witness_dir_id.clone(),&self.admission)?,
             "V4 watch control held owner changed");Ok(())
     }
-    fn census(&self,count:u64,claimed:bool,stop:bool)->Result<()>{
-        ensure!(count<=CAP,"V4 watch control census bound");
+    fn census(&self,count:u64,fences:&std::collections::BTreeSet<String>)->Result<()>{
+        ensure!(count<=TOTAL_CAP&&fences.iter().all(|name|is_valid_fence_name(name.as_str())),"V4 watch control census bound");
         let mut names=vec!["control.lock".to_owned(),"control.sealed".to_owned(),"witnesses".to_owned()];
         names.extend((1..=count).map(event_name));names.extend((1..=count).map(intent_name));
-        if claimed{names.push("claim-fence.sealed".into());}if stop{names.push("stop-fence.sealed".into());}
+        names.extend(fences.iter().cloned());
         let refs:Vec<_>=names.iter().map(String::as_str).collect();exact_names(&self.root,&refs)?;
         let names:Vec<_>=(1..=count).map(witness_name).collect();
         let refs:Vec<_>=names.iter().map(String::as_str).collect();exact_names(&self.witness_root,&refs)
     }
-    fn head(&self)->Result<Head>{
+    pub(super) fn head(&self)->Result<Head>{
         self.guard()?;
         // Count bounded entries; no unknown/staging names or holes accepted.
-        let mut count=0u64;let mut claimed=false;let mut stop=false;
+        let mut count=0u64;let mut fences=std::collections::BTreeSet::new();
         for entry in fs::read_dir(&self.root)?{
-            let name=entry?.file_name();count+=1;ensure!(count<=CAP*2+5,"V4 watch control entry bound");
-            if name=="claim-fence.sealed"{claimed=true;}
-            if name=="stop-fence.sealed"{stop=true;}
+            let name=entry?.file_name().into_string().map_err(|_|anyhow::anyhow!("V4 control nonunicode census"))?;
+            count+=1;ensure!(count<=TOTAL_CAP*2+3+MAX_FENCES,"V4 watch control entry bound");
+            if is_valid_fence_name(&name){ensure!(fences.insert(name),"V4 duplicate control fence");}
         }
-        let fixed=3+u64::from(claimed)+u64::from(stop);
+        let fixed=3+fences.len() as u64;
         ensure!(count>=fixed&&(count-fixed)%2==0,"V4 watch control partial event or marker missing");
-        let count=(count-fixed)/2;self.census(count,claimed,stop)?;
+        let count=(count-fixed)/2;self.census(count,&fences)?;
         let mut state=State::initial();let mut previous_id=self.marker.id.clone();let mut previous_digest=self.marker.digest.clone();
-        let mut held=Vec::new();let mut witnesses=Vec::new();
+        let mut held=Vec::new();let mut witnesses=Vec::new();let mut previous_witness:Option<(String,String)>=None;
         for sequence in 1..=count{
             let(blob,wire)=Blob::open(self.root.join(event_name(sequence)),&self.lease,65536)?;
             let context=format!("{}/{}",self.scope.id,sequence);
@@ -203,9 +321,19 @@ impl<'a> Control<'a>{
             let expected=EventIntent::of(&event,&wire);
             let(witness,ww)=Blob::open(self.witness_root.join(witness_name(sequence)),&self.witness_lease,65536)?;
             ensure!(ww==intent_wire&&self.key.open::<EventIntent>(INTENT_DOMAIN,&context,&ww)?==expected,"V4 independent transition witness differs");
-            witnesses.push(witness);
+            if let Some(proof)=&event.rearm{
+                ensure!(previous_witness.as_ref().is_some_and(|(id,digest)|id==&proof.terminal_witness_id&&digest==&proof.terminal_witness_digest)&&
+                    proof.profile_digest==self.scope.profile_digest&&proof.logical_id==self.scope.logical_id,
+                    "V4 rearm retained terminal witness/profile mismatch");
+            }
+            if let Some(proof)=&event.reconcile{
+                ensure!(previous_witness.as_ref().is_some_and(|(id,digest)|id==&proof.prior_witness_id&&digest==&proof.prior_witness_digest)&&
+                    proof.profile_digest==self.scope.profile_digest&&proof.logical_id==self.scope.logical_id,
+                    "V4 reconcile retained witness/profile mismatch");
+            }
+            previous_witness=Some((witness.id.clone(),witness.digest.clone()));witnesses.push(witness);
             ensure!(self.key.open::<EventIntent>(INTENT_DOMAIN,&context,&intent_wire)?==expected,"V4 watch control immutable event intent differs");
-            if let Some(name)=fence_name(event.kind){
+            if let Some(name)=fence_name(event.kind,state.epoch){
                 let(fence,fence_wire)=Blob::open(self.root.join(name),&self.lease,65536)?;
                 ensure!(fence_wire==intent_wire&&self.key.open::<EventIntent>(INTENT_DOMAIN,&context,&fence_wire)?==expected,
                     "V4 watch control sticky claim/stop fence differs");
@@ -217,68 +345,256 @@ impl<'a> Control<'a>{
             state=state.step(&event)?;
             previous_id=blob.id.clone();previous_digest=blob.digest.clone();held.push(blob);
         }
-        ensure!(claimed==state.claim.is_some()&&stop==stopped(state.phase),"V4 watch control missing retained claim/stop event");
+        ensure!(fences==state.fences,"V4 watch control missing retained epoch claim/stop/rearm event");
         let mut ids=std::collections::BTreeSet::new();
         ensure!(ids.insert(self.scope.lock_id.as_str())&&ids.insert(self.marker.id.as_str())&&ids.insert(self.admission.id.as_str()),"V4 watch control aliased marker/lock/admission");
-        self.guard()?;self.census(count,claimed,stop)?;
+        self.guard()?;self.census(count,&fences)?;
         for blob in &held{blob.check(&self.lease)?;ensure!(ids.insert(blob.id.as_str()),"V4 watch control aliased event/fence/intent");}
         for blob in &witnesses{blob.check(&self.witness_lease)?;ensure!(ids.insert(blob.id.as_str()),"V4 watch control aliased independent witness");}
-        Ok(Head{state,previous_id,previous_digest,held,witnesses})
+        Ok(Head{state,previous_id,previous_digest,previous_witness,held,witnesses})
     }
-    fn append(&self,head:Head,kind:Kind,claim:Option<String>)->Result<AppendOutcome>{
+    fn append(&self,head:Head,kind:Kind,claim:Option<String>)->Result<AppendOutcome>{self.append_full(head,kind,claim,None,None)}
+    fn append_event(&self,head:Head,kind:Kind,claim:Option<String>,rearm:Option<RearmEvidence>)->Result<AppendOutcome>{
+        self.append_full(head,kind,claim,rearm,None)
+    }
+    pub(super) fn append_full(&self,head:Head,kind:Kind,claim:Option<String>,rearm:Option<RearmEvidence>,reconcile:Option<ReconcileEvidence>)->Result<AppendOutcome>{
         let event=ControlEvent{schema:1,control:self.scope.id.clone(),sequence:head.state.sequence+1,previous_id:head.previous_id.clone(),
-            previous_digest:head.previous_digest.clone(),claim,kind};
+            previous_digest:head.previous_digest.clone(),claim,kind,rearm,reconcile};
         let next=head.state.step(&event)?;
+        if let Some(proof)=&event.rearm{
+            ensure!(head.previous_witness.as_ref().is_some_and(|(id,digest)|id==&proof.terminal_witness_id&&digest==&proof.terminal_witness_digest)&&
+                proof.profile_digest==self.scope.profile_digest&&proof.logical_id==self.scope.logical_id,
+                "V4 rearm before-append retained terminal witness");
+        }
+        if let Some(proof)=&event.reconcile{
+            ensure!(head.previous_witness.as_ref().is_some_and(|(id,digest)|id==&proof.prior_witness_id&&digest==&proof.prior_witness_digest)&&
+                proof.profile_digest==self.scope.profile_digest&&proof.logical_id==self.scope.logical_id,
+                "V4 reconcile before-append retained witness");
+        }
         let context=format!("{}/{}",self.scope.id,event.sequence);
         let wire=self.key.seal(EVENT_DOMAIN,&context,&event)?;
         let issued=EventIntent::of(&event,&wire);let iw=self.key.seal(INTENT_DOMAIN,&context,&issued)?;
         ensure!(wire.len()<=65536&&iw.len()<=65536,"V4 watch control event extent");
-        self.guard()?;self.census(head.state.sequence,head.state.claim.is_some(),stopped(head.state.phase))?;
+        self.guard()?;self.census(head.state.sequence,&head.state.fences)?;
         for blob in &head.held{blob.check(&self.lease)?;}for blob in &head.witnesses{blob.check(&self.witness_lease)?;}
         let path=self.root.join(event_name(event.sequence));let intent_path=self.root.join(intent_name(event.sequence));
         let witness_path=self.witness_root.join(witness_name(event.sequence));absent(&path)?;absent(&intent_path)?;absent(&witness_path)?;
-        if let Some(name)=fence_name(kind){absent(&self.root.join(name))?;}
+        let fence_target=fence_name(kind,head.state.epoch);
+        if let Some(name)=&fence_target{absent(&self.root.join(name))?;}
         // From the FIRST fence/intent write onward no replay or cleanup.
         // A lone witness, event or missing sticky terminal fence holds.
         let result=(||->Result<()>{
             let mut witness=Blob::create(witness_path,&self.witness_lease,&iw)?;
             ensure!(witness.read(&self.witness_lease)?==iw,"V4 independent transition witness readback");
-            let fence=if let Some(name)=fence_name(kind){Some(Blob::create(self.root.join(name),&self.lease,&iw)?)}else{None};
+            let fence=if let Some(name)=&fence_target{Some(Blob::create(self.root.join(name),&self.lease,&iw)?)}else{None};
             let mut intent=Blob::create(intent_path,&self.lease,&iw)?;
             ensure!(intent.read(&self.lease)?==iw&&self.key.open::<EventIntent>(INTENT_DOMAIN,&context,&iw)?==issued,"V4 control intent readback");
             let mut blob=Blob::create(path,&self.lease,&wire)?;
             ensure!(blob.read(&self.lease)?==wire&&self.key.open::<ControlEvent>(EVENT_DOMAIN,&context,&wire)?==event,
                 "V4 watch control event readback");
-            self.guard()?;self.census(event.sequence,next.claim.is_some(),stopped(next.phase))?;
-            for prior in &head.held{prior.check(&self.lease)?;}for prior in &head.witnesses{prior.check(&self.witness_lease)?;}witness.check(&self.witness_lease)?;intent.check(&self.lease)?;if let Some(fence)=fence{fence.check(&self.lease)?;}blob.check(&self.lease)
+            self.guard()?;self.census(event.sequence,&next.fences)?;
+            for prior in &head.held{prior.check(&self.lease)?;}for prior in &head.witnesses{prior.check(&self.witness_lease)?;}
+            witness.check(&self.witness_lease)?;intent.check(&self.lease)?;if let Some(fence)=fence{fence.check(&self.lease)?;}blob.check(&self.lease)
         })();
         Ok(if result.is_ok(){AppendOutcome::DurablyRecorded(next)}else{AppendOutcome::UncertainAfterAttempt})
     }
-    fn claim(&self)->Result<(AppendOutcome,Option<Claim>)>{
-        let head=self.head()?;let id=fresh_id()?;
+    fn with_rearm_first_evidence<T>(&self,codec:&LargeChunkManifestCodecV4,material:Option<&ContentKeyMaterial<'_>>,
+        use_evidence:impl FnOnce(Head,RearmEvidence,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+        let head=self.head()?;
+        ensure!(head.state.epoch==1&&head.state.epoch<LEGACY_MAX_EPOCH&&matches!(head.state.phase,Phase::Stopped|Phase::Finished)&&head.state.claim.is_some(),
+            "V4 rearm requires first epoch exact observed terminal; no replay");
+        let(terminal_witness_id,terminal_witness_digest)=head.previous_witness.clone().context("V4 rearm retained terminal witness")?;
+        let(p,blob)=self.owner.profile.as_ref().context("V4 rearm authenticated profile")?;
+        material_matches(p,material)?;
+        let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,self.owner,&p.route,REVISION)?;
+        store.with_committed_context(self.key,&p.route,REVISION,&p.selected,&p.logical_id,&p.state.join(JOURNAL),&p.workspace_id,material,
+            ||self.guard(),|row,selected,baseline,group,manifest,baseline_digest,verify|{
+                with_current_manifest_proof(group,&p.route,&p.public.binding,&p.public.repo_id,row,&selected.transform,manifest,codec,
+                    |_,members|{
+                        let source=p.workspace.join(&p.selected);
+                        v4_resident_metadata(&security::ordinary(&source,false)?)?;
+                        ensure!(source.canonicalize()?==source,"V4 rearm original source canonical");
+                        let mut file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+                        let source_id=security::locked_id(&file)?;let bytes=file.metadata()?.len();
+                        let check=|f:&File|->Result<()>{self.guard()?;verify()?;members()?;
+                            security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
+                            v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
+                            ensure!(security::locked_id(f)?==source_id&&source_id==selected.source_id&&meta.len()==bytes,
+                                "V4 rearm original source identity/extent changed");Ok(())};
+                        check(&file)?;
+                        ensure!(bytes==row.logical_bytes,"V4 first rearm requires unchanged committed source");
+                        let mut h=blake3::Hasher::new();let mut buf=vec![0;64*1024];let mut left=bytes;
+                        while left>0{let n=left.min(buf.len() as u64) as usize;file.read_exact(&mut buf[..n])?;h.update(&buf[..n]);left-=n as u64;}
+                        ensure!(file.read(&mut [0])?==0,"V4 rearm original source EOF");
+                        let digest=h.finalize().to_hex().to_string();check(&file)?;
+                        ensure!(digest==row.logical_digest,"V4 first rearm requires exact committed source bytes");
+                        let evidence=RearmEvidence{schema:1,previous_epoch:1,next_epoch:2,terminal_event_id:head.previous_id.clone(),
+                            terminal_event_digest:head.previous_digest.clone(),terminal_witness_id,terminal_witness_digest,
+                            profile_digest:blob.digest.clone(),data_generation:1,catalog_id:baseline.catalog_file_id.clone(),
+                            catalog_digest:baseline.catalog_digest.clone(),baseline_digest:baseline_digest.to_owned(),logical_id:row.logical_id.clone(),
+                            source_id:source_id.clone(),source_bytes:bytes,source_digest:digest,source_changed_since_commit:None};
+                        let qualify=||check(&file);qualify()?;
+                        let result=use_evidence(head,evidence,&qualify)?;qualify()?;Ok(result)
+                    })
+            })
+    }
+    fn review_rearm_first(&self,codec:&LargeChunkManifestCodecV4,material:Option<&ContentKeyMaterial<'_>>)->Result<RearmEvidence>{
+        self.with_rearm_first_evidence(codec,material,|_,evidence,verify|{verify()?;Ok(evidence)})
+    }
+    fn rearm_first(&self,codec:&LargeChunkManifestCodecV4,material:Option<&ContentKeyMaterial<'_>>,terminal:&str,catalog:&str,baseline:&str)
+        ->Result<AppendOutcome>{
+        ensure!(opaque(terminal)&&opaque(catalog)&&opaque(baseline),"V4 rearm exact reviewed digests required");
+        let attempted=std::cell::Cell::new(false);
+        let result=self.with_rearm_first_evidence(codec,material,|head,evidence,verify|{
+            ensure!(evidence.terminal_event_digest==terminal&&evidence.catalog_digest==catalog&&evidence.baseline_digest==baseline,
+                "V4 rearm reviewed terminal/data predecessor differs");
+            verify()?;let claim=head.state.claim.clone();attempted.set(true);
+            self.append_event(head,Kind::Rearm,claim,Some(evidence))
+        });
+        match result{Ok(value)=>Ok(value),Err(_) if attempted.get()=>Ok(AppendOutcome::UncertainAfterAttempt),Err(e)=>Err(e)}
+    }
+    fn with_rearm_later_evidence<T>(&self,codec:&LargeChunkManifestCodecV4,material:Option<&ContentKeyMaterial<'_>>,generation:u64,
+        use_evidence:impl FnOnce(Head,RearmEvidence,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+        ensure!(matches!(generation,2|3),"V4 later rearm exact data generation2 or3 required");
+        let head=self.head()?;
+        ensure!(head.state.epoch==1&&head.state.epoch<LEGACY_MAX_EPOCH&&matches!(head.state.phase,Phase::Stopped|Phase::Finished)&&head.state.claim.is_some(),
+            "V4 later rearm requires first epoch exact observed terminal; no replay");
+        let(terminal_witness_id,terminal_witness_digest)=head.previous_witness.clone().context("V4 rearm retained terminal witness")?;
+        let(p,blob)=self.owner.profile.as_ref().context("V4 later rearm authenticated profile")?;material_matches(p,material)?;
+        let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,self.owner,&p.route,REVISION)?;
+        store.with_rearm_later_data(self.key,&p.route,REVISION,&p.selected,&p.logical_id,generation,&p.workspace_id,&p.state.join(JOURNAL),
+            &blob.digest,material,codec,||self.guard(),|data,verify|{
+                verify()?;ensure!(data.generation==generation&&data.logical_id==p.logical_id,"V4 later rearm exact current data proof");
+                let source=p.workspace.join(&p.selected);v4_resident_metadata(&security::ordinary(&source,false)?)?;
+                ensure!(source.canonicalize()?==source,"V4 later rearm original source canonical");
+                let mut file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+                let source_id=security::locked_id(&file)?;let bytes=file.metadata()?.len();
+                let check=|f:&File|->Result<()>{self.guard()?;verify()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
+                    v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
+                    ensure!(security::locked_id(f)?==source_id&&data.source_id==source_id&&meta.len()==bytes,
+                        "V4 later rearm original source identity/extent changed");Ok(())};
+                check(&file)?;ensure!(bytes==data.logical_bytes,"V4 later rearm requires unchanged committed source");
+                let mut h=blake3::Hasher::new();let mut buf=vec![0;64*1024];let mut left=bytes;
+                while left>0{let n=left.min(buf.len() as u64) as usize;file.read_exact(&mut buf[..n])?;h.update(&buf[..n]);left-=n as u64;}
+                ensure!(file.read(&mut [0])?==0,"V4 later rearm source exact EOF");
+                let digest=h.finalize().to_hex().to_string();check(&file)?;
+                ensure!(digest==data.logical_digest,"V4 later rearm committed source digest changed");
+                let evidence=RearmEvidence{schema:1,previous_epoch:1,next_epoch:2,terminal_event_id:head.previous_id.clone(),
+                    terminal_event_digest:head.previous_digest.clone(),terminal_witness_id,terminal_witness_digest,
+                    profile_digest:blob.digest.clone(),data_generation:generation,catalog_id:data.catalog_id.clone(),
+                    catalog_digest:data.catalog_digest.clone(),baseline_digest:data.baseline_digest.clone(),logical_id:data.logical_id.clone(),
+                    source_id:source_id.clone(),source_bytes:bytes,source_digest:digest,source_changed_since_commit:None};
+                let qualify=||check(&file);qualify()?;let result=use_evidence(head,evidence,&qualify)?;qualify()?;Ok(result)
+            })
+    }
+    fn review_rearm_later(&self,codec:&LargeChunkManifestCodecV4,material:Option<&ContentKeyMaterial<'_>>,generation:u64)->Result<RearmEvidence>{
+        self.with_rearm_later_evidence(codec,material,generation,|_,evidence,verify|{verify()?;Ok(evidence)})
+    }
+    fn rearm_later(&self,codec:&LargeChunkManifestCodecV4,material:Option<&ContentKeyMaterial<'_>>,generation:u64,
+        terminal:&str,catalog:&str,baseline:&str)->Result<AppendOutcome>{
+        ensure!(matches!(generation,2|3)&&opaque(terminal)&&opaque(catalog)&&opaque(baseline),"V4 later rearm exact reviewed seals required");
+        let attempted=std::cell::Cell::new(false);
+        let result=self.with_rearm_later_evidence(codec,material,generation,|head,evidence,verify|{
+            ensure!(evidence.data_generation==generation&&evidence.terminal_event_digest==terminal&&evidence.catalog_digest==catalog&&
+                evidence.baseline_digest==baseline,"V4 later rearm reviewed predecessor differs");
+            verify()?;let claim=head.state.claim.clone();attempted.set(true);
+            self.append_event(head,Kind::Rearm,claim,Some(evidence))
+        });
+        match result{Ok(value)=>Ok(value),Err(_) if attempted.get()=>Ok(AppendOutcome::UncertainAfterAttempt),Err(e)=>Err(e)}
+    }
+    pub(super) fn with_ordinary_rearm_evidence<T>(&self,codec:&LargeChunkManifestCodecV4,material:Option<&ContentKeyMaterial<'_>>,
+        use_evidence:impl FnOnce(Head,RearmEvidence,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+        let head=self.head()?;
+        ensure!(head.state.epoch<MAX_ORDINARY_EPOCH&&matches!(head.state.phase,Phase::Stopped|Phase::Finished)&&head.state.claim.is_some(),
+            "V4 ordinary rearm requires observed terminal epoch below max epoch ceiling; no replay");
+        let(terminal_witness_id,terminal_witness_digest)=head.previous_witness.clone().context("V4 ordinary rearm retained terminal witness")?;
+        let(p,blob)=self.owner.profile.as_ref().context("V4 ordinary rearm authenticated profile")?;material_matches(p,material)?;
+        let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,self.owner,&p.route,REVISION)?;
+        let inspected=store.inspect_committed_state(self.key,&p.route,REVISION,&p.selected,&p.logical_id,&p.workspace_id,
+            &p.state.join(JOURNAL),&p.state.join(SCRATCH),&blob.digest,material,codec,||self.guard())?;
+        if inspected.generation==0{
+            let source=p.workspace.join(&p.selected);v4_resident_metadata(&security::ordinary(&source,false)?)?;
+            ensure!(source.canonicalize()?==source,"V4 ordinary rearm genesis source canonical");
+            let mut file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+            let source_id=security::locked_id(&file)?;let bytes=file.metadata()?.len();
+            ensure!(bytes<=LargeScaleLimits::standard_large().max_logical_bytes,"V4 ordinary rearm source extent");
+            let check=|f:&File|->Result<()>{self.guard()?;store.guard()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
+                v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
+                ensure!(security::locked_id(f)?==source_id&&meta.len()==bytes,"V4 ordinary rearm source changed");Ok(())};
+            check(&file)?;
+            let mut h=blake3::Hasher::new();let mut buf=vec![0;64*1024];let mut left=bytes;
+            while left>0{let n=left.min(buf.len() as u64) as usize;file.read_exact(&mut buf[..n])?;h.update(&buf[..n]);left-=n as u64;}
+            ensure!(file.read(&mut [0])?==0,"V4 ordinary rearm source EOF");
+            let digest=h.finalize().to_hex().to_string();check(&file)?;
+            let prev_epoch=head.state.epoch;
+            let evidence=RearmEvidence{schema:1,previous_epoch:prev_epoch,next_epoch:prev_epoch+1,
+                terminal_event_id:head.previous_id.clone(),terminal_event_digest:head.previous_digest.clone(),
+                terminal_witness_id,terminal_witness_digest,profile_digest:blob.digest.clone(),data_generation:0,
+                catalog_id:"genesis-empty".into(),catalog_digest:"0".repeat(64),baseline_digest:"0".repeat(64),
+                logical_id:p.logical_id.clone(),source_id:source_id.clone(),source_bytes:bytes,source_digest:digest,
+                source_changed_since_commit:Some(true)};
+            let qualify=||check(&file);qualify()?;let out=use_evidence(head,evidence,&qualify)?;qualify()?;return Ok(out);
+        }
+        store.with_rearm_any_data(self.key,&p.route,REVISION,&p.selected,&p.logical_id,inspected.generation,&p.workspace_id,
+            &p.state.join(JOURNAL),&blob.digest,material,codec,||self.guard(),|data,retained_members,verify|{
+                verify()?;ensure!(data.generation==inspected.generation&&data.logical_id==p.logical_id,"V4 ordinary rearm data witness mismatch");
+                let source=p.workspace.join(&p.selected);v4_resident_metadata(&security::ordinary(&source,false)?)?;
+                ensure!(source.canonicalize()?==source,"V4 ordinary rearm original source canonical");
+                let mut file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+                let source_id=security::locked_id(&file)?;let bytes=file.metadata()?.len();
+                ensure!(bytes<=LargeScaleLimits::standard_large().max_logical_bytes,"V4 ordinary rearm source size bound");
+                let check=|f:&File|->Result<()>{self.guard()?;verify()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
+                    v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
+                    ensure!(security::locked_id(f)?==source_id&&data.source_id==source_id&&meta.len()==bytes,
+                        "V4 ordinary rearm original source identity/extent changed");Ok(())};
+                check(&file)?;
+                let mut h=blake3::Hasher::new();let mut buf=vec![0;64*1024];let mut left=bytes;
+                while left>0{let n=left.min(buf.len() as u64) as usize;file.read_exact(&mut buf[..n])?;h.update(&buf[..n]);left-=n as u64;}
+                ensure!(file.read(&mut [0])?==0,"V4 ordinary rearm source exact EOF");
+                let digest=h.finalize().to_hex().to_string();check(&file)?;
+                let changed=digest!=data.logical_digest||bytes!=data.logical_bytes;
+                if !changed{ensure!(bytes==data.logical_bytes&&digest==data.logical_digest,"V4 ordinary rearm unchanged extent mismatch");}
+                else{
+                    ensure!(data.generation<MAX_CHAIN_GENERATIONS,"V4 ordinary rearm changed source exceeds 8-generation retention limit");
+                    ensure!(retained_members.checked_add(128).is_some_and(|n|n<=MAX_CHAIN_HISTORY_MEMBERS),
+                        "V4 ordinary rearm changed source exceeds 512-member retention limit");
+                }
+                let prev_epoch=head.state.epoch;
+                let evidence=RearmEvidence{schema:1,previous_epoch:prev_epoch,next_epoch:prev_epoch+1,
+                    terminal_event_id:head.previous_id.clone(),terminal_event_digest:head.previous_digest.clone(),
+                    terminal_witness_id,terminal_witness_digest,profile_digest:blob.digest.clone(),data_generation:data.generation,
+                    catalog_id:data.catalog_id.clone(),catalog_digest:data.catalog_digest.clone(),baseline_digest:data.baseline_digest.clone(),
+                    logical_id:data.logical_id.clone(),source_id:source_id.clone(),source_bytes:bytes,source_digest:digest,
+                    source_changed_since_commit:Some(changed)};
+                let qualify=||check(&file);qualify()?;let out=use_evidence(head,evidence,&qualify)?;qualify()?;Ok(out)
+            })
+    }
+    pub(super) fn claim(&self)->Result<(AppendOutcome,Option<Claim>)>{
+        let head=self.head()?;let id=fresh_id()?;let epoch=head.state.epoch;
         let result=self.append(head,Kind::Claim,Some(id.clone()))?;
-        let token=matches!(&result,AppendOutcome::DurablyRecorded(_)).then(||Claim{control:self.scope.id.clone(),id});
+        let token=matches!(&result,AppendOutcome::DurablyRecorded(_)).then(||Claim{control:self.scope.id.clone(),id,epoch});
         Ok((result,token))
     }
-    fn request(&self,kind:Kind)->Result<AppendOutcome>{
+    pub(super) fn request(&self,kind:Kind)->Result<AppendOutcome>{
         ensure!(matches!(kind,Kind::Pause|Kind::Wake|Kind::Stop),"V4 watch control request kind");
         let head=self.head()?;let claim=head.state.claim.clone();self.append(head,kind,claim)
     }
-    fn observe(&self,claim:&Claim,kind:Kind)->Result<AppendOutcome>{
+    pub(super) fn observe(&self,claim:&Claim,kind:Kind)->Result<AppendOutcome>{
         ensure!(matches!(kind,Kind::ObservePause|Kind::ObserveStop|Kind::Finish),"V4 watch control observation kind");
         let head=self.head()?;
-        ensure!(claim.control==self.scope.id&&head.state.claim.as_deref()==Some(claim.id.as_str()),"V4 watch control scheduler claim drift");
+        ensure!(claim.control==self.scope.id&&head.state.epoch==claim.epoch&&head.state.claim.as_deref()==Some(claim.id.as_str()),
+            "V4 watch control scheduler claim drift");
         self.append(head,kind,Some(claim.id.clone()))
     }
 }
 
-fn phase_name(phase:Phase)->&'static str{match phase{Phase::Ready=>"ready",Phase::Running=>"running",Phase::PauseRequested=>"pause_requested",
+pub(super) fn phase_name(phase:Phase)->&'static str{match phase{Phase::Ready=>"ready",Phase::Running=>"running",Phase::PauseRequested=>"pause_requested",
     Phase::Paused=>"paused",Phase::StopRequested=>"stop_requested",Phase::Stopped=>"stopped",Phase::Finished=>"finished"}}
-fn busy(error:&anyhow::Error)->bool{
+pub(super) fn busy(error:&anyhow::Error)->bool{
     error.chain().any(|e|e.downcast_ref::<std::io::Error>().and_then(|e|e.raw_os_error()).is_some_and(|n|matches!(n,32|33)))
 }
-fn request_kind(action:&str)->Result<Kind>{match action{"pause"=>Ok(Kind::Pause),"wake"=>Ok(Kind::Wake),"stop"=>Ok(Kind::Stop),
-    _=>anyhow::bail!("V4 watch control action must be pause, wake or stop")}}
+pub(super) fn request_kind(action:&str)->Result<Kind>{match action{"pause"=>Ok(Kind::Pause),"wake"|"resume"=>Ok(Kind::Wake),"stop"=>Ok(Kind::Stop),
+    _=>anyhow::bail!("V4 watch control action must be pause, wake/resume or stop")}}
 pub(in super::super) fn cli_control_path(state:&Path)->Result<serde_json::Value>{
     let secret=master()?;let(owner,_,_)=open_owner(state,&secret)?;let path=fixed_path(&owner)?;
     let occupied=|p:&Path|->Result<bool>{match fs::symlink_metadata(p){Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}};
@@ -316,11 +632,59 @@ pub(in super::super) fn cli_control_request(state:&Path,path:&Path,action:&str,e
             "request_recorded":false,"scheduler_observed":false,"live_process_observed":false,"automatic_sync":false}),
     })
 }
+pub(in super::super) fn cli_control_rearm_review(state:&Path,path:&Path)->Result<serde_json::Value>{
+    let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 rearm authenticated profile")?;
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let control=Control::open(&owner,&key,path)?;let proof=control.review_rearm_first(&codec,material.as_ref())?;
+    Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"rearm_first_review_only","review":proof,
+        "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}))
+}
+pub(in super::super) fn cli_control_rearm_first(state:&Path,path:&Path,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{
+    ensure!(execute&&opaque(terminal)&&opaque(catalog)&&opaque(baseline),"V4 first rearm requires explicit reviewed digests and execute");
+    let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 rearm authenticated profile")?;
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let control=Control::open(&owner,&key,path)?;
+    let outcome=control.rearm_first(&codec,material.as_ref(),terminal,catalog,baseline)?;
+    Ok(match outcome{
+        AppendOutcome::DurablyRecorded(state)=>serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"rearm_ready",
+            "epoch":state.epoch,"phase":phase_name(state.phase),"sequence":state.sequence,"live_process_observed":false,
+            "automatic_sync":false,"automatic_restart":false}),
+        AppendOutcome::UncertainAfterAttempt=>serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"held_after_attempt",
+            "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}),
+    })
+}
+pub(in super::super) fn cli_control_rearm_later_review(state:&Path,path:&Path,generation:u64)->Result<serde_json::Value>{
+    ensure!(matches!(generation,2|3),"V4 later rearm review requires explicit generation2 or3");
+    let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 later rearm authenticated profile")?;
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let control=Control::open(&owner,&key,path)?;let proof=control.review_rearm_later(&codec,material.as_ref(),generation)?;
+    Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"rearm_later_review_only","review":proof,
+        "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}))
+}
+pub(in super::super) fn cli_control_rearm_later(state:&Path,path:&Path,generation:u64,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{
+    ensure!(execute&&matches!(generation,2|3)&&opaque(terminal)&&opaque(catalog)&&opaque(baseline),
+        "V4 later rearm requires explicit generation and reviewed digests and execute");
+    let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 later rearm authenticated profile")?;
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let control=Control::open(&owner,&key,path)?;
+    let outcome=control.rearm_later(&codec,material.as_ref(),generation,terminal,catalog,baseline)?;
+    Ok(match outcome{
+        AppendOutcome::DurablyRecorded(state)=>serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"rearm_ready",
+            "epoch":state.epoch,"phase":phase_name(state.phase),"sequence":state.sequence,"live_process_observed":false,
+            "automatic_sync":false,"automatic_restart":false}),
+        AppendOutcome::UncertainAfterAttempt=>serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"held_after_attempt",
+            "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}),
+    })
+}
 pub(in super::super) fn cli_control_status(state:&Path,path:&Path)->Result<serde_json::Value>{
     let secret=master()?;let(owner,key,_)=open_owner(state,&secret)?;let control=Control::open(&owner,&key,path)?;
     let current=control.head()?.state;
     Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"retained_control_observed","phase":phase_name(current.phase),
-        "sequence":current.sequence,"scheduler_observed":matches!(current.phase,Phase::Paused|Phase::Stopped|Phase::Finished),
+        "sequence":current.sequence,"epoch":current.epoch,"scheduler_observed":matches!(current.phase,Phase::Paused|Phase::Stopped|Phase::Finished),
         "live_process_observed":false,"automatic_sync":false}))
 }
 pub(in super::super) fn cli_watch_controlled(state:&Path,selected:&str,path:&Path,interval:u64,max_polls:u32,limit:u64,execute:bool)
@@ -365,7 +729,7 @@ fn watch_controlled_loop(initial:Owner,key:CatalogKey,codec:LargeChunkManifestCo
         if owner.profile.as_ref().is_none_or(|(p,_)|material_matches(p,material.as_ref()).is_err()){break ("profile_changed_or_unqualified_hold",true)}
         let control=match Control::open(&owner,&key,path){Ok(value)=>value,Err(_)=>break ("control_history_unknown_hold",true)};
         let current=match control.head(){Ok(value)=>value.state,Err(_)=>break ("control_history_unknown_hold",true)};
-        if token.control!=control.scope.id||current.claim.as_deref()!=Some(token.id.as_str()){
+        if token.control!=control.scope.id||current.epoch!=token.epoch||current.claim.as_deref()!=Some(token.id.as_str()){
             break ("control_claim_changed_hold",true)
         }
         phase=current.phase;
@@ -507,7 +871,7 @@ mod tests{
     #[test]
     fn managed_streaming_v4_watch_control_event_budget_and_no_terminal_resume()->Result<()>{
         let id="1".repeat(64);let claim=Some("2".repeat(64));
-        let event=|n,kind,claim|ControlEvent{schema:1,control:id.clone(),sequence:n,previous_id:String::new(),previous_digest:String::new(),claim,kind};
+        let event=|n,kind,claim|ControlEvent{schema:1,control:id.clone(),sequence:n,previous_id:String::new(),previous_digest:String::new(),claim,kind,rearm:None,reconcile:None};
         let mut state=State::initial().step(&event(1,Kind::Claim,claim.clone()))?;
         for n in 2..=CAP-2{state=state.step(&event(n,Kind::Wake,claim.clone()))?;}
         assert!(state.step(&event(CAP-1,Kind::Wake,claim.clone())).is_err());
@@ -578,4 +942,198 @@ mod tests{
         assert_eq!(read_next_owned(&owner,&key,&codec,"a.bin",&output,None)?["generation"],2);
         assert_eq!(fs::read(&output)?,bytes);root.verify()?;Ok(())
     }
+
+    #[test]
+    fn managed_streaming_v4_controlled_paused_rename_holds_and_cold_output_disjoint()->Result<()>{
+        fn snapshot(root:&Path)->Result<std::collections::BTreeMap<PathBuf,String>>{
+            fn walk(root:&Path,p:&Path,out:&mut std::collections::BTreeMap<PathBuf,String>)->Result<()>{
+                for entry in fs::read_dir(p)?{let entry=entry?;let path=entry.path();let kind=entry.file_type()?;
+                    ensure!(!kind.is_symlink(),"fixture ordinary retained repository");
+                    let rel=path.strip_prefix(root)?.to_owned();
+                    if kind.is_dir(){out.insert(rel,"directory".into());walk(root,&path,out)?;}
+                    else{ensure!(kind.is_file(),"fixture ordinary file");out.insert(rel,hash(&fs::read(&path)?));}
+                }Ok(())
+            }
+            let mut out=std::collections::BTreeMap::new();walk(root,root,&mut out)?;Ok(out)
+        }
+        let base=std::env::temp_dir().canonicalize()?;let owned=base.join(format!("v4wcr-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        security::create_private(&owned)?;let root=RootLease::open(&owned)?;
+        let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let out=owned.join("o");
+        for p in [&w,&s,&out]{security::create_private(p)?;}
+        let source=w.join("a.bin");let renamed=w.join("renamed.bin");let bytes=vec![0x47u8;4*1024*1024+13];
+        let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;
+        file.write_all(&bytes)?;file.sync_all()?;drop(file);
+        let original_id=security::identity(&source,false)?;let secret="synthetic-v4-paused-rename";
+        init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
+        let(owner,key,codec)=open_owner(&s,secret)?;let control_path=fixed_path(&owner)?;initialize(&owner,&key,&control_path)?;
+        let mut before=None;let mut waits=Vec::new();
+        let result=watch_controlled_loop(owner,key,codec,&s,"a.bin",&control_path,None,2,4,3,|tick|{
+            waits.push(tick);let(owner,key,_)=open_owner(&s,secret)?;let control=Control::open(&owner,&key,&control_path)?;
+            match tick{
+                1=>{
+                    exact_names(&r.join(DIRS[1]),&["generation-00000000000000000001"])?;
+                    before=Some(snapshot(&r)?);
+                    assert!(matches!(control.request(Kind::Pause)?,AppendOutcome::DurablyRecorded(State{phase:Phase::PauseRequested,..})));
+                }
+                2=>{
+                    assert_eq!(control.head()?.state.phase,Phase::Paused);
+                    fs::rename(&source,&renamed)?;assert!(absent(&source).is_ok());
+                    assert_eq!(security::identity(&renamed,false)?,original_id);assert_eq!(fs::read(&renamed)?,bytes);
+                    assert!(matches!(control.request(Kind::Wake)?,AppendOutcome::DurablyRecorded(State{phase:Phase::Running,..})));
+                }
+                _=>anyhow::bail!("unexpected rename fixture wait"),
+            }Ok(())
+        })?;
+        assert_eq!(waits,vec![1,2]);assert_eq!(result["status"],"selected_poll_hold");assert_eq!(result["terminal_hold"],true);
+        assert_eq!(result["control_phase"],"finished");assert_eq!(result["control_terminal_observed"],true);
+        assert_eq!(result["events"][0]["status"],"committed_first");assert_eq!(result["events"][1]["status"],"source_missing_hold");
+        assert_eq!(snapshot(&r)?,before.context("captured first generation")?);
+        assert_eq!(fs::read(&renamed)?,bytes);
+        let(owner,key,codec)=open_owner(&s,secret)?;
+        let overlap_parent=owned.join("bad-root-cold.bin");
+        assert!(read_owned(&owner,&key,&codec,"a.bin",&overlap_parent,None).is_err());assert!(absent(&overlap_parent).is_ok());
+        let overlap_control=control_path.join("inside-control.bin");
+        assert!(read_owned(&owner,&key,&codec,"a.bin",&overlap_control,None).is_err());assert!(absent(&overlap_control).is_ok());
+        let good=out.join("disjoint-cold.bin");
+        assert_eq!(read_owned(&owner,&key,&codec,"a.bin",&good,None)?["generation"],1);
+        assert_eq!(fs::read(&good)?,bytes);root.verify()?;Ok(())
+    }
+
+    #[test]
+    fn managed_streaming_v4_control_explicit_rearm_retains_old_epoch_and_actual_history()->Result<()>{
+        let base=std::env::temp_dir().canonicalize()?;let owned=base.join(format!("v4wre-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        security::create_private(&owned)?;let root=RootLease::open(&owned)?;
+        let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
+        for dir in [&w,&s,&o]{security::create_private(dir)?;}
+        let source=w.join("a.bin");let mut expected=vec![0x39u8;4*1024*1024+7];
+        let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;file.write_all(&expected)?;file.sync_all()?;drop(file);
+        let source_id=security::identity(&source,false)?;let secret="synthetic-v4-explicit-rearm";
+        init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
+        let(owner,key,codec)=open_owner(&s,secret)?;let path=fixed_path(&owner)?;initialize(&owner,&key,&path)?;
+        let control=Control::open(&owner,&key,&path)?;let(_,old_token)=control.claim()?;let old_token=old_token.context("fixture old claim")?;
+        drop(control);let first=poll_owned(&owner,&key,&codec,"a.bin",None,1,3,Some(&old_token))?;
+        assert_eq!(first.status,PollStatus::CommittedFirst);
+        let control=Control::open(&owner,&key,&path)?;
+        assert!(control.review_rearm_first(&codec,None).is_err());
+        control.request(Kind::Stop)?;assert!(control.review_rearm_first(&codec,None).is_err());
+        assert!(matches!(control.observe(&old_token,Kind::ObserveStop)?,AppendOutcome::DurablyRecorded(State{phase:Phase::Stopped,epoch:1,..})));
+        let review=control.review_rearm_first(&codec,None)?;
+        assert_eq!(review.previous_epoch,1);assert_eq!(review.next_epoch,2);assert_eq!(review.data_generation,1);
+        assert_eq!(review.source_id,source_id);assert_eq!(review.source_digest,hash(&expected));
+        assert!(control.rearm_first(&codec,None,&"a".repeat(64),&review.catalog_digest,&review.baseline_digest).is_err());
+        let head=control.head()?;assert_eq!(head.state.phase,Phase::Stopped);assert_eq!(head.state.sequence,3);drop(head);drop(control);
+        let snapshot=|dir:&Path|->Result<std::collections::BTreeMap<PathBuf,String>>{
+            let mut out=std::collections::BTreeMap::new();
+            for entry in fs::read_dir(dir)?{let entry=entry?;let path=entry.path();
+                if entry.file_type()?.is_file(){out.insert(path.clone(),hash(&fs::read(&path)?));}
+                else if entry.file_type()?.is_dir(){for child in fs::read_dir(&path)?{let child=child?;let q=child.path();
+                    if child.file_type()?.is_file(){out.insert(q.clone(),hash(&fs::read(&q)?));}}}
+            }Ok(out)
+        };
+        let old_records=snapshot(&path)?;let old_head=fs::read(gen(&r.join(DIRS[1]),1))?;
+        let old_base=fs::read(s.join(JOURNAL).join("baseline.v4"))?;
+        let unknown=s.join(JOURNAL).join("next");let parked=owned.join("fixture-unknown-next");
+        security::create_private(&unknown)?;
+        let control=Control::open(&owner,&key,&path)?;
+        assert!(control.rearm_first(&codec,None,&review.terminal_event_digest,&review.catalog_digest,&review.baseline_digest).is_err());
+        drop(control);assert_eq!(snapshot(&path)?,old_records);fs::rename(&unknown,&parked)?;
+        let control=Control::open(&owner,&key,&path)?;
+        assert!(matches!(control.rearm_first(&codec,None,&review.terminal_event_digest,&review.catalog_digest,&review.baseline_digest)?,
+            AppendOutcome::DurablyRecorded(State{phase:Phase::Ready,epoch:2,..})));
+        drop(control);
+        let new_records=snapshot(&path)?;for(p,h)in &old_records{assert_eq!(new_records.get(p),Some(h));}
+        assert_eq!(fs::read(gen(&r.join(DIRS[1]),1))?,old_head);assert_eq!(fs::read(s.join(JOURNAL).join("baseline.v4"))?,old_base);
+        assert!(absent(&gen(&r.join(DIRS[1]),2)).is_ok());
+        let event=path.join(event_name(4));let intent=path.join(intent_name(4));
+        let e=owned.join("fixture-rearm-event-away");let i=owned.join("fixture-rearm-intent-away");
+        fs::rename(&event,&e)?;fs::rename(&intent,&i)?;
+        assert!(Control::open(&owner,&key,&path).is_err());
+        fs::rename(&e,&event)?;fs::rename(&i,&intent)?;assert_eq!(snapshot(&path)?,new_records);
+        let control=Control::open(&owner,&key,&path)?;
+        assert_eq!(control.head()?.state.epoch,2);assert!(control.review_rearm_first(&codec,None).is_err());
+        let(_,token)=control.claim()?;let token=token.context("fixture second live claim")?;drop(control);
+        assert!(ensure_controlled_mutation(&owner,&key,&old_token).is_err());
+        let mut file=fs::OpenOptions::new().write(true).open(&source)?;file.write_all(&[0x58])?;file.sync_all()?;drop(file);expected[0]=0x58;
+        assert_eq!(security::identity(&source,false)?,source_id);
+        let second=poll_owned(&owner,&key,&codec,"a.bin",None,1,3,Some(&token))?;
+        assert_eq!(second.status,PollStatus::CommittedSecond);
+        let control=Control::open(&owner,&key,&path)?;control.request(Kind::Stop)?;
+        assert!(control.observe(&old_token,Kind::ObserveStop).is_err());
+        assert!(matches!(control.observe(&token,Kind::ObserveStop)?,AppendOutcome::DurablyRecorded(State{phase:Phase::Stopped,epoch:2,..})));
+        assert!(control.review_rearm_first(&codec,None).is_err());drop(control);
+        for(p,h)in &old_records{assert_eq!(hash(&fs::read(p)?),*h);}
+        assert!(sync_third_owned(&owner,&key,&codec,"a.bin",2,None,0).is_err());
+        fs::remove_file(&source)?;let output=o.join("latest.bin");
+        assert_eq!(read_next_owned(&owner,&key,&codec,"a.bin",&output,None)?["generation"],2);
+        assert_eq!(fs::read(&output)?,expected);root.verify()?;Ok(())
+    }
+
+    fn rearm_later_fixture(generation:u64)->Result<()>{
+        fn snapshot(root:&Path)->Result<std::collections::BTreeMap<PathBuf,String>>{
+            fn walk(p:&Path,out:&mut std::collections::BTreeMap<PathBuf,String>)->Result<()>{
+                for e in fs::read_dir(p)?{let e=e?;let p=e.path();let kind=e.file_type()?;
+                    ensure!(!kind.is_symlink(),"fixture ordinary data history");
+                    if kind.is_dir(){walk(&p,out)?;}else{ensure!(kind.is_file(),"fixture ordinary retained data");out.insert(p.clone(),hash(&fs::read(&p)?));}
+                }Ok(())
+            }
+            let mut out=std::collections::BTreeMap::new();walk(root,&mut out)?;Ok(out)
+        }
+        let base=std::env::temp_dir().canonicalize()?;let owned=base.join(format!("v4wrl-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        security::create_private(&owned)?;let root=RootLease::open(&owned)?;
+        let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
+        for dir in [&w,&s,&o]{security::create_private(dir)?;}
+        let source=w.join("a.bin");let mut bytes=vec![0x41u8;4*1024*1024+5];
+        let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;file.write_all(&bytes)?;file.sync_all()?;drop(file);
+        let id=security::identity(&source,false)?;let secret="synthetic-v4-explicit-later-rearm";
+        let change=|value:u8|->Result<()>{
+            let mut file=fs::OpenOptions::new().write(true).open(&source)?;file.write_all(&[value])?;file.sync_all()?;drop(file);
+            ensure!(security::identity(&source,false)?==id,"fixture original FileID changed");Ok(())
+        };
+        init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
+        let(owner,key,codec)=open_owner(&s,secret)?;let path=fixed_path(&owner)?;initialize(&owner,&key,&path)?;
+        let control=Control::open(&owner,&key,&path)?;let(_,old)=control.claim()?;let old=old.context("fixture first epoch claim")?;drop(control);
+        assert_eq!(poll_owned(&owner,&key,&codec,"a.bin",None,1,3,Some(&old))?.status,PollStatus::CommittedFirst);
+        change(0x52)?;bytes[0]=0x52;
+        assert_eq!(poll_owned(&owner,&key,&codec,"a.bin",None,2,3,Some(&old))?.status,PollStatus::CommittedSecond);
+        if generation==3{change(0x63)?;bytes[0]=0x63;
+            assert_eq!(poll_owned(&owner,&key,&codec,"a.bin",None,3,3,Some(&old))?.status,PollStatus::CommittedThird);}
+        let control=Control::open(&owner,&key,&path)?;control.request(Kind::Stop)?;
+        assert!(control.review_rearm_later(&codec,None,generation).is_err());
+        assert!(matches!(control.observe(&old,Kind::ObserveStop)?,AppendOutcome::DurablyRecorded(State{phase:Phase::Stopped,epoch:1,..})));
+        let review=control.review_rearm_later(&codec,None,generation)?;
+        assert_eq!(review.data_generation,generation);assert_eq!(review.source_id,id);assert_eq!(review.source_digest,hash(&bytes));
+        assert!(control.review_rearm_later(&codec,None,if generation==2{3}else{2}).is_err());
+        assert!(control.review_rearm_first(&codec,None).is_err());assert!(control.review_rearm_later(&codec,None,4).is_err());
+        change(0x77)?;assert!(control.review_rearm_later(&codec,None,generation).is_err());change(bytes[0])?;
+        assert_eq!(control.head()?.state.sequence,3);drop(control);
+        let old_records=snapshot(&path)?;let old_repo=snapshot(&r)?;
+        let control=Control::open(&owner,&key,&path)?;
+        assert!(control.rearm_later(&codec,None,generation,&review.terminal_event_digest,&"a".repeat(64),&review.baseline_digest).is_err());
+        assert!(matches!(control.rearm_later(&codec,None,generation,&review.terminal_event_digest,&review.catalog_digest,&review.baseline_digest)?,
+            AppendOutcome::DurablyRecorded(State{phase:Phase::Ready,epoch:2,..})));
+        drop(control);assert_eq!(snapshot(&r)?,old_repo);
+        let new_records=snapshot(&path)?;for(p,h)in &old_records{assert_eq!(new_records.get(p),Some(h));}
+        let control=Control::open(&owner,&key,&path)?;let(_,token)=control.claim()?;let token=token.context("fixture second epoch claim")?;drop(control);
+        assert!(ensure_controlled_mutation(&owner,&key,&old).is_err());
+        if generation==2{
+            change(0x74)?;bytes[0]=0x74;
+            assert_eq!(poll_owned(&owner,&key,&codec,"a.bin",None,1,3,Some(&token))?.status,PollStatus::CommittedThird);
+        }else{
+            assert_eq!(poll_owned(&owner,&key,&codec,"a.bin",None,1,3,Some(&token))?.status,PollStatus::NoChange);
+            change(0x85)?;
+            assert_eq!(poll_owned(&owner,&key,&codec,"a.bin",None,2,3,Some(&token))?.status,PollStatus::GenerationLimitHold);
+        }
+        assert!(absent(&gen(&r.join(DIRS[1]),4)).is_ok());
+        let control=Control::open(&owner,&key,&path)?;control.request(Kind::Stop)?;
+        assert!(control.observe(&old,Kind::ObserveStop).is_err());
+        assert!(matches!(control.observe(&token,Kind::ObserveStop)?,AppendOutcome::DurablyRecorded(State{phase:Phase::Stopped,epoch:2,..})));
+        assert!(control.review_rearm_later(&codec,None,3).is_err());drop(control);
+        let after_repo=snapshot(&r)?;for(p,h)in &old_repo{assert_eq!(after_repo.get(p),Some(h));}
+        for(p,h)in &old_records{assert_eq!(hash(&fs::read(p)?),*h);}
+        fs::remove_file(&source)?;let output=o.join("latest-third.bin");
+        assert_eq!(read_third_owned(&owner,&key,&codec,"a.bin",&output,None)?["generation"],3);
+        assert_eq!(fs::read(&output)?,bytes);root.verify()?;Ok(())
+    }
+    #[test] fn managed_streaming_v4_control_rearm_second_actual_third_and_retained_history()->Result<()>{rearm_later_fixture(2)}
+    #[test] fn managed_streaming_v4_control_rearm_third_actual_noop_and_limit()->Result<()>{rearm_later_fixture(3)}
 }

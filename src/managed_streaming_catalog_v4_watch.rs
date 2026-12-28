@@ -3,20 +3,36 @@
 //! deletion propagation, replay, rename/adoption, generation>3 or ID7 caller.
 use super::*;
 #[path="managed_streaming_catalog_v4_watch_control.rs"] mod control;
+#[path="managed_streaming_catalog_v4_ordinary.rs"] pub(crate) mod ordinary;
 use super::super::successor::SecondOutcome;
-use super::super::successor::chain::ThirdOutcome;
+use super::super::successor::chain::{ChainSyncOutcome,MAX_CHAIN_GENERATIONS,ThirdOutcome};
 const MAX_POLLS:u32=120;
 const DEFAULT_GENERATION:u64=2;
 const MAX_GENERATION:u64=3;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
 #[serde(rename_all="snake_case")]
 enum PollStatus{
-    CommittedFirst,CommittedSecond,CommittedThird,NoChange,
-    SourceMissingHold,SourceIdentityConflict,SourceUnqualifiedHold,GenerationLimitHold,
+    CommittedFirst,CommittedSecond,CommittedThird,
+    CommittedFourth,CommittedFifth,CommittedSixth,CommittedSeventh,CommittedEighth,
+    NoChange,
+    SourceMissingHold,SourceIdentityConflict,SourceUnqualifiedHold,GenerationLimitHold,MemberLimitHold,
     UnknownRetainedHold,ProfileChangedHold,
 }
 impl PollStatus{
-    fn terminal(self)->bool{!matches!(self,Self::CommittedFirst|Self::CommittedSecond|Self::CommittedThird|Self::NoChange)}
+    fn terminal(self)->bool{
+        !matches!(self,
+            Self::CommittedFirst|Self::CommittedSecond|Self::CommittedThird|
+            Self::CommittedFourth|Self::CommittedFifth|Self::CommittedSixth|
+            Self::CommittedSeventh|Self::CommittedEighth|Self::NoChange)
+    }
+}
+fn committed_poll_status(generation:u64)->Result<PollStatus>{
+    Ok(match generation{
+        1=>PollStatus::CommittedFirst,2=>PollStatus::CommittedSecond,3=>PollStatus::CommittedThird,
+        4=>PollStatus::CommittedFourth,5=>PollStatus::CommittedFifth,6=>PollStatus::CommittedSixth,
+        7=>PollStatus::CommittedSeventh,8=>PollStatus::CommittedEighth,
+        _=>anyhow::bail!("V4 unsupported committed poll generation"),
+    })
 }
 #[derive(Debug,Serialize)]
 struct WatchEvent{poll:u32,status:PollStatus,generation:Option<u64>}
@@ -141,6 +157,98 @@ fn poll_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,sele
     if check(&file).is_err(){return Ok(event(poll,PollStatus::UnknownRetainedHold,None))}
     Ok(result)
 }
+fn poll_ordinary_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,selected:&str,
+    material:Option<&ContentKeyMaterial<'_>>,poll:u32,limit:u64,admission:&control::Claim)->Result<WatchEvent>{
+    let(p,blob)=owner.profile.as_ref().context("V4 ordinary watch authenticated profile")?;
+    ensure!(path_allowed(selected)&&selected==p.selected&&(1..=MAX_CHAIN_GENERATIONS).contains(&limit),
+        "V4 ordinary watch selected path/generation bound");
+    material_matches(p,material)?;
+    control::ensure_controlled_mutation(owner,key,admission)?;
+    let store=match FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,owner,&p.route,REVISION){
+        Ok(s)=>s,
+        Err(_)=>return Ok(event(poll,PollStatus::UnknownRetainedHold,None)),
+    };
+    let head=match store.inspect_committed_state(key,&p.route,REVISION,selected,&p.logical_id,&p.workspace_id,
+        &p.state.join(JOURNAL),&p.state.join(SCRATCH),&blob.digest,material,codec,||owner.current()){
+        Ok(value)=>value,
+        Err(_)=>return Ok(event(poll,PollStatus::UnknownRetainedHold,None)),
+    };
+    let source=p.workspace.join(selected);
+    match fs::symlink_metadata(&source){
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(event(poll,PollStatus::SourceMissingHold,Some(head.generation))),
+        Err(_)=>return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation))),
+        Ok(_)=>{}
+    }
+    let opened=(||->Result<File>{
+        v4_resident_metadata(&security::ordinary(&source,false)?)?;
+        ensure!(source.canonicalize()?==source,"V4 ordinary canonical source");
+        let file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+        security::private_file_locked(&file)?;security::locked_path_matches(&file,&source)?;
+        v4_resident_metadata(&file.metadata()?)?;Ok(file)
+    })();
+    let mut file=match opened{Ok(f)=>f,Err(_)=>return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation)))};
+    let id=security::locked_id(&file)?;let bytes=file.metadata()?.len();
+    if head.source_id.as_deref().is_some_and(|old|old!=id){
+        return Ok(event(poll,PollStatus::SourceIdentityConflict,Some(head.generation)));
+    }
+    if bytes>LargeScaleLimits::standard_large().max_logical_bytes{
+        return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation)));
+    }
+    let check=|f:&File|->Result<()>{
+        owner.current()?;store.guard()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
+        v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
+        ensure!(security::locked_id(f)?==id&&meta.len()==bytes,"V4 ordinary held selected source changed");Ok(())
+    };
+    check(&file)?;
+    if head.generation>=limit{
+        if head.logical_bytes!=bytes{
+            return Ok(event(poll,PollStatus::GenerationLimitHold,Some(head.generation)));
+        }
+        let mut h=blake3::Hasher::new();let mut buf=vec![0;64*1024];let mut left=bytes;
+        while left>0{let n=left.min(buf.len() as u64) as usize;file.read_exact(&mut buf[..n])?;h.update(&buf[..n]);left-=n as u64;}
+        ensure!(file.read(&mut [0])?==0,"V4 ordinary source EOF");check(&file)?;
+        let digest=h.finalize().to_hex().to_string();
+        if head.logical_digest.as_deref()!=Some(digest.as_str()){
+            return Ok(event(poll,PollStatus::GenerationLimitHold,Some(head.generation)));
+        }
+        let exact=store.inspect_committed_state(key,&p.route,REVISION,selected,&p.logical_id,&p.workspace_id,
+            &p.state.join(JOURNAL),&p.state.join(SCRATCH),&blob.digest,material,codec,||check(&file))?;
+        ensure!(exact.generation==head.generation&&exact.source_id.as_deref()==Some(id.as_str())&&
+            exact.logical_bytes==bytes&&exact.logical_digest.as_deref()==Some(digest.as_str()),
+            "V4 ordinary terminal limit no-op proof differs");
+        return Ok(event(poll,PollStatus::NoChange,Some(head.generation)));
+    }
+    let result=match head.generation{
+        0=>{
+            match store.export_attach_selected_first(key,p.route.clone(),REVISION,&p.workspace,selected,&p.logical_id,
+                &p.state.join(JOURNAL),&p.state.join(SCRATCH),p.transform.clone(),material,codec,||check(&file),0)?{
+                FirstCommitV4::CommittedPhysicalHead=>event(poll,PollStatus::CommittedFirst,Some(1)),
+                _=>event(poll,PollStatus::UnknownRetainedHold,None),
+            }
+        }
+        1=>{
+            match store.sync_second_selected(key,&p.route,REVISION,&p.workspace,&p.workspace_id,selected,&p.logical_id,
+                &p.state.join(JOURNAL),&p.state.join(SCRATCH),&blob.digest,material,codec,||check(&file),0)?{
+                SecondOutcome::NoChange=>event(poll,PollStatus::NoChange,Some(1)),
+                SecondOutcome::CommittedGeneration2=>event(poll,PollStatus::CommittedSecond,Some(2)),
+                SecondOutcome::UncertainAfterAttempt=>event(poll,PollStatus::UnknownRetainedHold,None),
+            }
+        }
+        g if (2..MAX_CHAIN_GENERATIONS).contains(&g)=>{
+            match store.sync_chain_generation_selected(key,&p.route,REVISION,selected,&p.logical_id,&p.workspace,&p.workspace_id,
+                &p.state.join(JOURNAL),&p.state.join(SCRATCH),&blob.digest,material,codec,g,||check(&file),0)?{
+                ChainSyncOutcome::NoChange{generation}=>event(poll,PollStatus::NoChange,Some(generation)),
+                ChainSyncOutcome::Committed{generation}=>event(poll,committed_poll_status(generation)?,Some(generation)),
+                ChainSyncOutcome::GenerationLimitHold{generation}=>event(poll,PollStatus::GenerationLimitHold,Some(generation)),
+                ChainSyncOutcome::MemberLimitHold{generation,..}=>event(poll,PollStatus::MemberLimitHold,Some(generation)),
+                ChainSyncOutcome::UncertainAfterAttempt=>event(poll,PollStatus::UnknownRetainedHold,None),
+            }
+        }
+        _=>event(poll,PollStatus::UnknownRetainedHold,None),
+    };
+    if check(&file).is_err(){return Ok(event(poll,PollStatus::UnknownRetainedHold,None))}
+    Ok(result)
+}
 fn watch_owned(state:&Path,selected:&str,secret:&str,content:Option<&ContentSecret>,interval_seconds:u64,max_polls:u32,
     initial_pin:Option<ProfilePin>,between_polls:impl FnMut(u32)->Result<()>)->Result<serde_json::Value>{
     watch_owned_with_limit(state,selected,secret,content,interval_seconds,max_polls,DEFAULT_GENERATION,initial_pin,between_polls)
@@ -200,11 +308,22 @@ pub(crate) fn cli_watch_with_limit(state:&Path,selected:&str,interval_seconds:u6
         |_|{std::thread::sleep(std::time::Duration::from_secs(interval_seconds));Ok(())})
 }
 
+pub(super) fn ensure_cold_output_disjoint(owner:&Owner,parent:&Path)->Result<()>{control::ensure_cold_output_disjoint(owner,parent)}
 pub(super) fn ensure_uncontrolled_mutation(owner:&Owner)->Result<()>{control::ensure_uncontrolled_mutation(owner)}
 pub(crate) fn cli_control_path(state:&Path)->Result<serde_json::Value>{control::cli_control_path(state)}
 pub(crate) fn cli_control_init(state:&Path,path:&Path,execute:bool)->Result<serde_json::Value>{control::cli_control_init(state,path,execute)}
 pub(crate) fn cli_control_request(state:&Path,path:&Path,action:&str,execute:bool)->Result<serde_json::Value>{control::cli_control_request(state,path,action,execute)}
 pub(crate) fn cli_control_status(state:&Path,path:&Path)->Result<serde_json::Value>{control::cli_control_status(state,path)}
+pub(crate) fn cli_control_rearm_review(state:&Path,path:&Path)->Result<serde_json::Value>{control::cli_control_rearm_review(state,path)}
+pub(crate) fn cli_control_rearm_first(state:&Path,path:&Path,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{
+    control::cli_control_rearm_first(state,path,terminal,catalog,baseline,execute)
+}
+pub(crate) fn cli_control_rearm_later_review(state:&Path,path:&Path,generation:u64)->Result<serde_json::Value>{
+    control::cli_control_rearm_later_review(state,path,generation)
+}
+pub(crate) fn cli_control_rearm_later(state:&Path,path:&Path,generation:u64,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{
+    control::cli_control_rearm_later(state,path,generation,terminal,catalog,baseline,execute)
+}
 pub(crate) fn cli_watch_controlled(state:&Path,selected:&str,path:&Path,interval:u64,max_polls:u32,limit:u64,execute:bool)->Result<serde_json::Value>{
     control::cli_watch_controlled(state,selected,path,interval,max_polls,limit,execute)
 }

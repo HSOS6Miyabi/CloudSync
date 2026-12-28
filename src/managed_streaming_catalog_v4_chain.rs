@@ -6,6 +6,7 @@
 //! held source/member proof and owner lock are separately mandatory.
 use super::*;
 use std::collections::BTreeSet;
+#[path="managed_streaming_catalog_v4_chain_admission.rs"] pub(crate) mod admission;
 const CHAIN_CATALOG:&str="catalog-v4-streaming-chain-v1";
 const CHAIN_PENDING:&str="catalog-v4-chain-pending-v1";
 const CHAIN_INTENT:&str="catalog-v4-chain-intent-v1";
@@ -16,6 +17,8 @@ const CHAIN_BASELINE:&str="catalog-v4-chain-baseline-v1";
 const MAX_GENERATIONS:u64=8;
 const MAX_HELD_HISTORY_MEMBERS:usize=512;
 const MAX_GROUP_MEMBERS:usize=128;
+pub(in super::super) const MAX_CHAIN_GENERATIONS:u64=MAX_GENERATIONS;
+pub(in super::super) const MAX_CHAIN_HISTORY_MEMBERS:usize=MAX_HELD_HISTORY_MEMBERS;
 fn physical_id(s:&str)->bool{
     s.split_once(':').is_some_and(|(v,f)|v.len()==8&&f.len()==16&&
         v.bytes().chain(f.bytes()).all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))&&f.bytes().any(|b|b!=b'0'))
@@ -289,6 +292,55 @@ impl PreparedThirdSelection<'_>{
     pub(in super::super) fn source_digest(&self)->&str{&self.source_digest}
 }
 pub(in super::super) enum PreparedThirdOutcome<T>{NoChange,Prepared(T)}
+// Callback-scoped projection of an actual authenticated latest generation.
+// No constructor/caller from untrusted catalog shape. Only the owning held
+// history below supplies it; the rearm caller separately holds source bytes.
+pub(in super::super) struct RearmDataWitness{
+    pub(in super::super) generation:u64,pub(in super::super) catalog_id:String,pub(in super::super) catalog_digest:String,
+    pub(in super::super) baseline_digest:String,pub(in super::super) logical_id:String,pub(in super::super) source_id:String,
+    pub(in super::super) logical_bytes:u64,pub(in super::super) logical_digest:String,
+}
+impl RearmDataWitness{
+    fn of(anchor:&ChainAnchor)->Self{Self{generation:anchor.core.generation,catalog_id:anchor.core.catalog.file_id.clone(),
+        catalog_digest:anchor.core.catalog.digest.clone(),baseline_digest:anchor.baseline.digest.clone(),
+        logical_id:anchor.core.scope.logical_id.clone(),source_id:anchor.core.scope.source_file_id.clone(),
+        logical_bytes:anchor.core.row.logical_bytes,logical_digest:anchor.core.row.logical_digest.clone()}}
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(in super::super) enum ChainSyncOutcome{
+    NoChange{generation:u64},
+    Committed{generation:u64},
+    GenerationLimitHold{generation:u64},
+    MemberLimitHold{generation:u64,retained_members:usize},
+    UncertainAfterAttempt,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(in super::super) struct CommittedHeadInspection{
+    pub(in super::super) generation:u64,
+    pub(in super::super) retained_members:usize,
+    pub(in super::super) source_id:Option<String>,
+    pub(in super::super) logical_bytes:u64,
+    pub(in super::super) logical_digest:Option<String>,
+    pub(in super::super) catalog_digest:Option<String>,
+    pub(in super::super) baseline_digest:Option<String>,
+    pub(in super::super) actual_split:bool,
+    pub(in super::super) data_parts:u32,
+}
+struct LoadedChainLink{
+    generation:u64,
+    journal_path:PathBuf,
+    jlease:RootLease,
+    group:PathBuf,
+    group_lease:RootLease,
+    row:FirstRowV4,
+    p:Blob,pw:Vec<u8>,
+    m:Blob,mw:Vec<u8>,
+    b:Blob,bw:Vec<u8>,
+    i:Blob,iw:Vec<u8>,
+    a:Blob,aw:Vec<u8>,
+    c:Blob,cw:Vec<u8>,
+    members:usize,
+}
 impl<A:Authority> FirstStore<'_,A>{
     pub(in super::super) fn with_actual_chain_seed<T>(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
         workspace_id:&str,journal_root:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,
@@ -555,6 +607,652 @@ impl<A:Authority> FirstStore<'_,A>{
                 let result=use_history(checked.current()?,&group,&mw,&recheck)?;recheck()?;Ok(result)
             })
     }
+    pub(in super::super) fn with_rearm_later_data<T>(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
+        generation:u64,workspace_id:&str,journal_root:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,codec:&LargeChunkManifestCodecV4,
+        current:impl Fn()->Result<()>,use_data:impl FnOnce(&RearmDataWitness,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+        ensure!(matches!(generation,2|3),"V4 later rearm requires explicit committed generation2 or generation3; no fallback");
+        self.with_rearm_any_data(key,route,revision,logical_path,logical_id,generation,workspace_id,journal_root,profile_digest,content_key,codec,current,
+            |data,_,verify|use_data(data,verify))
+    }
+    pub(in super::super) fn with_rearm_any_data<T>(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
+        generation:u64,workspace_id:&str,journal_root:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,codec:&LargeChunkManifestCodecV4,
+        current:impl Fn()->Result<()>,use_data:impl FnOnce(&RearmDataWitness,usize,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+        ensure!((1..=MAX_GENERATIONS).contains(&generation),"V4 rearm generation out of supported 1..=8 range");
+        match generation{
+            1=>{
+                self.with_committed_context(key,route,revision,logical_path,logical_id,journal_root,workspace_id,content_key,&current,
+                    |row,selected,baseline,group,sealed,baseline_digest,verify|{
+                        with_current_manifest_proof(group,route,&self.binding,&self.repo_id,row,&selected.transform,sealed,codec,|manifest,members|{
+                            let count=manifest.data_group.members.len().checked_add(manifest.sidecar_group.as_ref().map_or(0,|g|g.members.len()))
+                                .context("V4 generation1 rearm member count")?;
+                            let data=RearmDataWitness{generation:1,catalog_id:baseline.catalog_file_id.clone(),
+                                catalog_digest:baseline.catalog_digest.clone(),baseline_digest:baseline_digest.to_owned(),
+                                logical_id:row.logical_id.clone(),source_id:selected.source_id.clone(),
+                                logical_bytes:row.logical_bytes,logical_digest:row.logical_digest.clone()};
+                            let qualify=||->Result<()>{verify()?;members()};
+                            qualify()?;let result=use_data(&data,count,&qualify)?;qualify()?;Ok(result)
+                        })
+                    })
+            }
+            2=>{
+                self.with_actual_chain_seed(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,codec,current,
+                    |history,verify|{
+                        let anchor=history.current()?;ensure!(anchor.core.generation==2,"V4 rearm exact second head");
+                        let data=RearmDataWitness::of(anchor);
+                        verify()?;let result=use_data(&data,history.retained_members(),verify)?;verify()?;Ok(result)
+                    })
+            }
+            3..=MAX_GENERATIONS=>{
+                self.with_committed_chain_up_to(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,codec,current,
+                    |history,_,_,verify|{
+                        ensure!(history.generation()?==generation,"V4 rearm exact committed chain head mismatch; no fallback");
+                        let anchor=history.current()?;let data=RearmDataWitness::of(anchor);
+                        verify()?;let result=use_data(&data,history.retained_members(),verify)?;verify()?;Ok(result)
+                    })
+            }
+            _=>anyhow::bail!("V4 unsupported rearm generation"),
+        }
+    }
+    fn with_committed_chain_up_to<T>(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
+        workspace_id:&str,journal_root:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,codec:&LargeChunkManifestCodecV4,
+        current:impl Fn()->Result<()>,
+        use_chain:impl FnOnce(&BoundedHistory,&[LoadedChainLink],&[&LargeChunkManifestV4],&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+        self.guard()?;current()?;
+        let inventory=admission::ChainInventory::collect(&self.path,journal_root)?;
+        let last=admission::ChainInventory::discover_last(&inventory.chain_dirs)?;
+        ensure!((3..=MAX_GENERATIONS).contains(&last),"V4 committed chain requires generation 3..=8");
+        let chain=journal_root.join("chain");let chain_lease=RootLease::open(&chain)?;
+        let expected_chain_names:Vec<String>=(3..=last).map(|g|format!("generation-{g:020}")).collect();
+        let expected_chain_refs:Vec<&str>=expected_chain_names.iter().map(String::as_str).collect();
+        exact_names(&chain,&expected_chain_refs)?;
+        let catdir=self.path.join(DIRS[1]);let propdir=self.path.join(DIRS[2]);
+        let mut links=Vec::with_capacity((last-2) as usize);
+        let mut census=ChainCensus{journal:vec!["chain".into()],logical:Vec::new(),catalog:Vec::new(),proposal:Vec::new()};
+        for g in 3..=last{
+            let journal_path=gen(&chain,g);let jlease=RootLease::open(&journal_path)?;
+            exact_names(&journal_path,&["selected.pending","p5","manifest.v4","baseline.v4"])?;
+            let g_str=g.to_string();
+            let(c,cw)=Blob::open(gen(&catdir,g),&self.catalog,META_CAP)?;
+            let catalog:ChainCatalog=key.open(CHAIN_CATALOG,&g_str,&cw)?;
+            ensure!(catalog.schema==4&&catalog.expected==g-1&&catalog.generation==g,"V4 chain catalog generation shape");
+            let row=catalog.observed.first_row_scope()?;ensure!(hash_shape(&row.storage_id),"V4 chain group name");
+            let group=self.path.join(DIRS[0]).join(&row.storage_id);let group_lease=RootLease::open(&group)?;
+            let(p,pw)=Blob::open(journal_path.join("selected.pending"),&jlease,META_CAP)?;
+            let(m,mw)=Blob::open(journal_path.join("manifest.v4"),&jlease,META_CAP)?;
+            let(b,bw)=Blob::open(journal_path.join("baseline.v4"),&jlease,META_CAP)?;
+            let intent_name=format!("chain-{g:020}.intent");let attempt_name=format!("chain-{g:020}.attempt");
+            let(i,iw)=Blob::open(propdir.join(&intent_name),&self.journal,META_CAP)?;
+            let(a,aw)=Blob::open(propdir.join(&attempt_name),&self.journal,META_CAP)?;
+            let manifest=codec.open(&mw,LargeScaleLimits::standard_large())?;
+            let members=manifest.data_group.members.len().checked_add(manifest.sidecar_group.as_ref().map_or(0,|sg|sg.members.len()))
+                .context("V4 chain actual member count")?;
+            census.logical.push(row.storage_id.clone());
+            census.catalog.push(format!("generation-{g:020}"));
+            census.proposal.push(intent_name);census.proposal.push(attempt_name);
+            links.push(LoadedChainLink{generation:g,journal_path,jlease,group,group_lease,row,p,pw,m,mw,b,bw,i,iw,a,aw,c,cw,members});
+        }
+        let extra=std::cell::RefCell::new(census);
+        self.with_actual_chain_seed_extended(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,
+            codec,current,&extra,|seed_history,verify_seed|{
+                let mut checked=BoundedHistory::seed(seed_history.anchors[0].clone(),seed_history.anchors[1].clone())?;
+                for link in &links{
+                    let prev=checked.current()?.clone();
+                    let held=[(&link.p,&link.jlease,link.pw.as_slice()),(&link.m,&link.jlease,link.mw.as_slice()),
+                        (&link.i,&self.journal,link.iw.as_slice()),(&link.a,&self.journal,link.aw.as_slice()),
+                        (&link.c,&self.catalog,link.cw.as_slice()),(&link.b,&link.jlease,link.bw.as_slice())];
+                    let verified=verify_metadata_link(key,&prev,link.generation,&held,&link.group,&link.group_lease,link.members)?;
+                    ensure!(verified.current.core.row==link.row,"V4 chain link row mismatch");
+                    checked.append(verified)?;
+                }
+                ensure!(checked.generation()?==last,"V4 chain final generation mismatch");
+                let refreshed=admission::ChainInventory::collect(&self.path,journal_root)?;
+                refreshed.qualify_exact(&checked)?;
+                let transform=&checked.current()?.core.scope.transform;
+                let group_refs:Vec<ManifestGroupRef<'_>>=links.iter().map(|link|ManifestGroupRef{
+                    path:&link.group,row:&link.row,transform,sealed:&link.mw
+                }).collect();
+                with_current_manifest_proofs_batch(route,&self.binding,&self.repo_id,&group_refs,codec,|manifests,members_held|{
+                    let recheck=||->Result<()>{
+                        verify_seed()?;members_held()?;chain_lease.verify()?;
+                        exact_names(&chain,&expected_chain_refs)?;
+                        for link in &links{
+                            link.jlease.verify()?;link.group_lease.verify()?;
+                            exact_names(&link.journal_path,&["selected.pending","p5","manifest.v4","baseline.v4"])?;
+                            link.p.check(&link.jlease)?;link.m.check(&link.jlease)?;link.b.check(&link.jlease)?;
+                            link.i.check(&self.journal)?;link.a.check(&self.journal)?;link.c.check(&self.catalog)?;
+                        }
+                        admission::ChainInventory::collect(&self.path,journal_root)?.qualify_exact(&checked)
+                    };
+                    recheck()?;
+                    let out=use_chain(&checked,&links,manifests,&recheck)?;
+                    recheck()?;
+                    Ok(out)
+                })
+            })
+    }
+    pub(in super::super) fn sync_chain_generation_selected(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,
+        logical_path:&str,logical_id:&str,workspace:&Path,workspace_id:&str,journal_root:&Path,scratch_root:&Path,profile_digest:&str,
+        content_key:Option<&ContentKeyMaterial<'_>>,codec:&LargeChunkManifestCodecV4,expected:u64,
+        current:impl Fn()->Result<()>,fault:u8)->Result<ChainSyncOutcome>{
+        ensure!((2..=MAX_GENERATIONS).contains(&expected)&&fault<=2&&(fault==0||cfg!(test)),"V4 chain sync explicit expected generation/fault");
+        if expected==2{
+            absent(&journal_root.join("chain")).context("V4 chain already started or committed past generation2; no fallback")?;
+            let precheck=self.with_actual_chain_seed(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,
+                content_key,codec,&current,|history,verify|{
+                    let inv=admission::ChainInventory::collect(&self.path,journal_root)?;
+                    let anchor=history.current()?;
+                    let source=workspace.join(logical_path);v4_resident_metadata(&security::ordinary(&source,false)?)?;
+                    ensure!(source.canonicalize()?==source,"V4 chain selected source canonical");
+                    let mut sf=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+                    security::private_file_locked(&sf)?;security::locked_path_matches(&sf,&source)?;
+                    let sid=security::locked_id(&sf)?;let sbytes=sf.metadata()?.len();v4_resident_metadata(&sf.metadata()?)?;
+                    ensure!(sbytes<=LargeScaleLimits::standard_large().max_logical_bytes,"V4 chain source bound");
+                    let mut h=blake3::Hasher::new();let mut buf=vec![0;64*1024];let mut left=sbytes;
+                    while left>0{let n=left.min(buf.len() as u64) as usize;sf.read_exact(&mut buf[..n])?;h.update(&buf[..n]);left-=n as u64;}
+                    ensure!(sf.read(&mut [0])?==0,"V4 chain source EOF");
+                    let sdigest=h.finalize().to_hex().to_string();verify()?;
+                    let obs=admission::classify_advance(history,&inv,2,&anchor.core.catalog.digest,&anchor.baseline.digest,&sid,sbytes,&sdigest)?;
+                    Ok((obs,history.retained_members()))
+                })?;
+            return match precheck.0{
+                admission::AdvanceObservation::NoChange=>Ok(ChainSyncOutcome::NoChange{generation:2}),
+                admission::AdvanceObservation::GenerationLimit=>Ok(ChainSyncOutcome::GenerationLimitHold{generation:2}),
+                admission::AdvanceObservation::MemberLimit=>Ok(ChainSyncOutcome::MemberLimitHold{generation:2,retained_members:precheck.1}),
+                admission::AdvanceObservation::Prepare{generation:3}=>{
+                    match self.sync_third_selected(key,route,revision,logical_path,logical_id,workspace,workspace_id,journal_root,scratch_root,
+                        profile_digest,content_key,codec,current,fault)?{
+                        ThirdOutcome::NoChange=>Ok(ChainSyncOutcome::NoChange{generation:2}),
+                        ThirdOutcome::CommittedGeneration3=>Ok(ChainSyncOutcome::Committed{generation:3}),
+                        ThirdOutcome::UncertainAfterAttempt=>Ok(ChainSyncOutcome::UncertainAfterAttempt),
+                    }
+                }
+                _=>anyhow::bail!("V4 unexpected advance observation from generation2"),
+            };
+        }
+        ensure!(workspace.canonicalize()?==workspace&&security::identity(workspace,true)?==workspace_id&&
+            scratch_root.canonicalize()?==scratch_root&&!workspace.starts_with(&self.path)&&!self.path.starts_with(workspace)&&
+            !workspace.starts_with(journal_root)&&!journal_root.starts_with(workspace)&&
+            !scratch_root.starts_with(&self.path)&&!self.path.starts_with(scratch_root)&&
+            !scratch_root.starts_with(workspace)&&!workspace.starts_with(scratch_root)&&
+            !scratch_root.starts_with(journal_root)&&!journal_root.starts_with(scratch_root),"V4 chain owner root overlap");
+        let ws=RootLease::open(workspace)?;let scratch=RootLease::open(scratch_root)?;
+        self.guard()?;current()?;
+        let inventory=admission::ChainInventory::collect(&self.path,journal_root)?;
+        let last=admission::ChainInventory::discover_last(&inventory.chain_dirs)?;
+        ensure!(last==expected,"V4 chain expected generation differs from committed chain head; no fallback");
+        let chain=journal_root.join("chain");let chain_lease=RootLease::open(&chain)?;
+        let catdir=self.path.join(DIRS[1]);let propdir=self.path.join(DIRS[2]);
+        let mut links=Vec::with_capacity((last-2) as usize);
+        let mut census=ChainCensus{journal:vec!["chain".into()],logical:Vec::new(),catalog:Vec::new(),proposal:Vec::new()};
+        for g in 3..=last{
+            let journal_path=gen(&chain,g);let jlease=RootLease::open(&journal_path)?;
+            exact_names(&journal_path,&["selected.pending","p5","manifest.v4","baseline.v4"])?;
+            let g_str=g.to_string();
+            let(c,cw)=Blob::open(gen(&catdir,g),&self.catalog,META_CAP)?;
+            let catalog:ChainCatalog=key.open(CHAIN_CATALOG,&g_str,&cw)?;
+            ensure!(catalog.schema==4&&catalog.expected==g-1&&catalog.generation==g,"V4 chain predecessor catalog shape");
+            let row=catalog.observed.first_row_scope()?;ensure!(hash_shape(&row.storage_id),"V4 chain predecessor group");
+            let group=self.path.join(DIRS[0]).join(&row.storage_id);let group_lease=RootLease::open(&group)?;
+            let(p,pw)=Blob::open(journal_path.join("selected.pending"),&jlease,META_CAP)?;
+            let(m,mw)=Blob::open(journal_path.join("manifest.v4"),&jlease,META_CAP)?;
+            let(b,bw)=Blob::open(journal_path.join("baseline.v4"),&jlease,META_CAP)?;
+            let intent_name=format!("chain-{g:020}.intent");let attempt_name=format!("chain-{g:020}.attempt");
+            let(i,iw)=Blob::open(propdir.join(&intent_name),&self.journal,META_CAP)?;
+            let(a,aw)=Blob::open(propdir.join(&attempt_name),&self.journal,META_CAP)?;
+            let manifest=codec.open(&mw,LargeScaleLimits::standard_large())?;
+            let members=manifest.data_group.members.len().checked_add(manifest.sidecar_group.as_ref().map_or(0,|sg|sg.members.len()))
+                .context("V4 chain predecessor member count")?;
+            census.logical.push(row.storage_id.clone());
+            census.catalog.push(format!("generation-{g:020}"));
+            census.proposal.push(intent_name);census.proposal.push(attempt_name);
+            links.push(LoadedChainLink{generation:g,journal_path,jlease,group,group_lease,row,p,pw,m,mw,b,bw,i,iw,a,aw,c,cw,members});
+        }
+        let extra=std::cell::RefCell::new(census);
+        let attempted=std::cell::Cell::new(false);
+        let result=self.with_actual_chain_seed_extended(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,
+            content_key,codec,current,&extra,|seed_history,verify_seed|{
+                let mut checked=BoundedHistory::seed(seed_history.anchors[0].clone(),seed_history.anchors[1].clone())?;
+                for link in &links{
+                    let prev=checked.current()?.clone();
+                    let held=[(&link.p,&link.jlease,link.pw.as_slice()),(&link.m,&link.jlease,link.mw.as_slice()),
+                        (&link.i,&self.journal,link.iw.as_slice()),(&link.a,&self.journal,link.aw.as_slice()),
+                        (&link.c,&self.catalog,link.cw.as_slice()),(&link.b,&link.jlease,link.bw.as_slice())];
+                    let verified=verify_metadata_link(key,&prev,link.generation,&held,&link.group,&link.group_lease,link.members)?;
+                    ensure!(verified.current.core.row==link.row,"V4 chain predecessor row differs");
+                    checked.append(verified)?;
+                }
+                ensure!(checked.generation()?==expected,"V4 chain predecessor head differs");
+                inventory.qualify_exact(&checked)?;
+                let transform=checked.current()?.core.scope.transform.clone();
+                let group_refs:Vec<ManifestGroupRef<'_>>=links.iter().map(|link|ManifestGroupRef{
+                    path:&link.group,row:&link.row,transform:&transform,sealed:&link.mw
+                }).collect();
+                with_current_manifest_proofs_batch(route,&self.binding,&self.repo_id,&group_refs,codec,|_,members_held|{
+                    let prior_verify=||->Result<()>{
+                        ws.verify()?;scratch.verify()?;verify_seed()?;members_held()?;chain_lease.verify()?;
+                        for link in &links{
+                            link.jlease.verify()?;link.group_lease.verify()?;
+                            exact_names(&link.journal_path,&["selected.pending","p5","manifest.v4","baseline.v4"])?;
+                            link.p.check(&link.jlease)?;link.m.check(&link.jlease)?;link.b.check(&link.jlease)?;
+                            link.i.check(&self.journal)?;link.a.check(&self.journal)?;link.c.check(&self.catalog)?;
+                        }
+                        Ok(())
+                    };
+                    prior_verify()?;
+                    let previous=checked.current()?;
+                    let source=workspace.join(logical_path);v4_resident_metadata(&security::ordinary(&source,false)?)?;
+                    ensure!(source.canonicalize()?==source,"V4 chain selected source canonical");
+                    let mut source_file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+                    let source_bytes=source_file.metadata()?.len();
+                    ensure!(source_bytes<=LargeScaleLimits::standard_large().max_logical_bytes,"V4 chain source bound");
+                    let check_source=|f:&File|->Result<()>{
+                        prior_verify()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
+                        v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
+                        ensure!(security::locked_id(f)?==previous.core.scope.source_file_id&&meta.len()==source_bytes&&
+                            security::identity(workspace,true)?==workspace_id,"V4 chain same original selected source required");
+                        Ok(())
+                    };
+                    check_source(&source_file)?;
+                    let mut h=blake3::Hasher::new();let mut buf=vec![0;64*1024];let mut left=source_bytes;
+                    while left>0{let n=left.min(buf.len() as u64) as usize;source_file.read_exact(&mut buf[..n])?;h.update(&buf[..n]);left-=n as u64;}
+                    ensure!(source_file.read(&mut [0])?==0,"V4 chain source EOF");
+                    let source_digest=h.finalize().to_hex().to_string();
+                    check_source(&source_file)?;
+                    let obs=admission::classify_advance(&checked,&inventory,expected,&previous.core.catalog.digest,&previous.baseline.digest,
+                        &previous.core.scope.source_file_id,source_bytes,&source_digest)?;
+                    let next=match obs{
+                        admission::AdvanceObservation::NoChange=>return Ok(ChainSyncOutcome::NoChange{generation:expected}),
+                        admission::AdvanceObservation::GenerationLimit=>return Ok(ChainSyncOutcome::GenerationLimitHold{generation:expected}),
+                        admission::AdvanceObservation::MemberLimit=>return Ok(ChainSyncOutcome::MemberLimitHold{generation:expected,retained_members:checked.retained_members()}),
+                        admission::AdvanceObservation::Prepare{generation}=>generation,
+                    };
+                    ensure!(next==expected+1&&(4..=MAX_GENERATIONS).contains(&next),"V4 chain next generation bound");
+                    let next_str=next.to_string();
+                    let gen_name=format!("generation-{next:020}");
+                    let stage_name=format!(".staging-chain-{next:020}");
+                    let intent_name=format!("chain-{next:020}.intent");
+                    let attempt_name=format!("chain-{next:020}.attempt");
+                    let journal=chain.join(&gen_name);
+                    let output=scratch_root.join(format!("chain-readback-{next:020}.bin"));
+                    v4_first_path_budget(workspace,&self.path,&journal,scratch_root,logical_path)?;
+                    v4_cold_output_budget(&output)?;
+                    absent(&output)?;
+                    let proposal=PreparedStreamingProposal::reserve()?;
+                    let storage=storage_id(logical_id,proposal.id());
+                    ensure!(!checked.proposals.contains(proposal.id())&&!checked.storages.contains(&storage),"V4 chain proposal collision");
+                    let group=self.path.join(DIRS[0]).join(&storage);
+                    for p in [&journal,&group,&catdir.join(&stage_name),&catdir.join(&gen_name),&propdir.join(&intent_name),&propdir.join(&attempt_name)]{absent(p)?;}
+                    let mut chain_expected:Vec<String>=(3..=expected).map(|g|format!("generation-{g:020}")).collect();
+                    let chain_refs:Vec<&str>=chain_expected.iter().map(String::as_str).collect();
+                    exact_names(&chain,&chain_refs)?;
+                    check_source(&source_file)?;
+                    attempted.set(true);
+                    security::create_private(&journal)?;let jlease=RootLease::open(&journal)?;
+                    chain_expected.push(gen_name.clone());
+                    let chain_refs_after:Vec<&str>=chain_expected.iter().map(String::as_str).collect();
+                    exact_names(&chain,&chain_refs_after)?;
+                    let scope=&previous.core.scope;
+                    let pending=ChainPending{schema:4,expected,generation:next,previous:previous.clone(),proposal_id:proposal.id().to_owned(),
+                        storage_id:storage.clone(),source_bytes,source_digest:source_digest.clone(),next_journal_id:security::identity(&journal,true)?};
+                    pending.check(previous)?;
+                    let pw=key.seal(CHAIN_PENDING,&next_str,&pending)?;ensure!(pw.len()<=META_CAP,"V4 chain pending bound");
+                    let mut p=Blob::create(journal.join("selected.pending"),&jlease,&pw)?;
+                    ensure!(p.read(&jlease)?==pw&&key.open::<ChainPending>(CHAIN_PENDING,&next_str,&pw)?==pending,"V4 chain pending readback");
+                    check_source(&source_file)?;exact_names(&journal,&["selected.pending"])?;
+                    security::create_private(&group)?;extra.borrow_mut().logical.push(storage.clone());
+                    let group_lease=RootLease::open(&group)?;
+                    let p5=journal.join("p5");security::create_private(&p5)?;let p5lease=RootLease::open(&p5)?;
+                    exact_names(&group,&[])?;exact_names(&p5,&[])?;exact_names(&journal,&["selected.pending","p5"])?;
+                    check_source(&source_file)?;
+                    let mut limits=LargeScaleLimits::standard_large();limits.max_data_parts=60;
+                    let split=LargeSplitMode::Explicit(route.explicit()?.clone());
+                    let outcome=export_large_streaming_prepared(&source,logical_path,&group,&p5,scope.transform.clone(),
+                        content_key,&split,limits,Some((&self.binding,&self.repo_id,codec)),FaultInjection::None,proposal)?;
+                    let ExportOutcome::Committed(receipt)=&outcome else{anyhow::bail!("V4 chain streaming outcome uncertain");};
+                    ensure!(receipt.proposal_id==pending.proposal_id&&receipt.logical_bytes==source_bytes&&receipt.logical_blake3==source_digest,
+                        "V4 chain streaming result differs from selected pending");
+                    let sealed=receipt.sealed_manifest_v4.as_deref().context("V4 chain sealed manifest absent")?;
+                    let manifest=codec.open(sealed,limits)?;
+                    let member_count=manifest.data_group.members.len().checked_add(manifest.sidecar_group.as_ref().map_or(0,|sg|sg.members.len()))
+                        .context("V4 chain member count overflow")?;
+                    ensure!((1..=MAX_GROUP_MEMBERS).contains(&member_count)&&
+                        checked.retained_members().checked_add(member_count).is_some_and(|n|n<=MAX_HELD_HISTORY_MEMBERS),
+                        "V4 chain aggregate member limit");
+                    let m=Blob::create(journal.join("manifest.v4"),&jlease,sealed)?;
+                    with_observed_first_candidate(&group,route,&self.binding,&self.repo_id,logical_path,logical_id,revision,source_bytes,&source_digest,
+                        &scope.transform,&outcome,codec,&output,content_key,|candidate,held|{
+                            let catalog=ChainCatalog{schema:4,expected,generation:next,previous:previous.clone(),pending:FileSeal::of(&p),observed:candidate.clone()};
+                            let row=catalog.check(previous,&pending,&FileSeal::of(&p))?;
+                            ensure!(row.sealed_manifest_digest==m.digest&&row.storage_id==storage&&
+                                !checked.manifest_digests.contains(&row.sealed_manifest_digest)&&
+                                !checked.census_digests.contains(&row.physical_census_digest)&&
+                                !checked.receipt_digests.contains(&row.terminal_receipt_digest)&&
+                                !checked.physical_ids.contains(&security::identity(&group,true)?)&&
+                                !checked.physical_ids.contains(&pending.next_journal_id)&&
+                                !checked.physical_ids.contains(&p.id)&&!checked.physical_ids.contains(&m.id),
+                                "V4 chain exact new candidate/history");
+                            let cw=key.seal(CHAIN_CATALOG,&next_str,&catalog)?;ensure!(cw.len()<=META_CAP,"V4 chain catalog bound");
+                            let fence=||->Result<()>{
+                                check_source(&source_file)?;held()?;jlease.verify()?;group_lease.verify()?;p5lease.verify()?;
+                                p.check(&jlease)?;m.check(&jlease)?;exact_names(&chain,&chain_refs_after)
+                            };
+                            fence()?;exact_names(&journal,&["selected.pending","p5","manifest.v4"])?;
+                            let mut c=Blob::create(catdir.join(&stage_name),&self.catalog,&cw)?;
+                            extra.borrow_mut().catalog.push(stage_name.clone());
+                            let intent=ChainIntent{schema:4,expected,generation:next,previous:previous.clone(),row:row.clone(),
+                                group_id:security::identity(&group,true)?,generation_journal_id:pending.next_journal_id.clone(),member_count,
+                                pending:FileSeal::of(&p),manifest:FileSeal::of(&m),catalog_stage:FileSeal::of(&c)};
+                            let iw=key.seal(CHAIN_INTENT,&next_str,&intent)?;ensure!(iw.len()<=META_CAP,"V4 chain intent bound");
+                            let mut i=Blob::create(propdir.join(&intent_name),&self.journal,&iw)?;
+                            extra.borrow_mut().proposal.push(intent_name.clone());
+                            ensure!(i.read(&self.journal)?==iw&&key.open::<ChainIntent>(CHAIN_INTENT,&next_str,&iw)?==intent,"V4 chain intent readback");
+                            fence()?;c.check(&self.catalog)?;i.check(&self.journal)?;
+                            let attempt=ChainAttempt{schema:4,expected,generation:next,proposal_id:pending.proposal_id.clone(),
+                                previous_catalog:previous.core.catalog.clone(),intent:FileSeal::of(&i)};
+                            let aw=key.seal(CHAIN_ATTEMPT,&next_str,&attempt)?;ensure!(aw.len()<=META_CAP,"V4 chain attempt bound");
+                            let mut a=Blob::create(propdir.join(&attempt_name),&self.journal,&aw)?;
+                            extra.borrow_mut().proposal.push(attempt_name.clone());
+                            ensure!(a.read(&self.journal)?==aw&&key.open::<ChainAttempt>(CHAIN_ATTEMPT,&next_str,&aw)?==attempt,"V4 chain attempt readback");
+                            fence()?;c.check(&self.catalog)?;i.check(&self.journal)?;a.check(&self.journal)?;
+                            ensure!(fault!=1,"V4 chain fixture interrupted before catalog publication");
+                            let dest=catdir.join(&gen_name);absent(&dest)?;security::rename_locked(&c.file,&dest)?;c.path=dest;
+                            {
+                                let mut cat_extra=extra.borrow_mut();
+                                cat_extra.catalog.retain(|n|n!=&stage_name);
+                                cat_extra.catalog.push(gen_name.clone());
+                            }
+                            ensure!(fault!=2,"V4 chain fixture lost result after generation publication");
+                            fence()?;ensure!(c.read(&self.catalog)?==cw&&key.open::<ChainCatalog>(CHAIN_CATALOG,&next_str,&cw)?==catalog,
+                                "V4 chain exact catalog readback");
+                            let core=AnchorCore{generation:next,scope:scope.clone(),row,group_id:intent.group_id.clone(),
+                                generation_journal_id:pending.next_journal_id.clone(),member_count,catalog:FileSeal::of(&c),
+                                pending:FileSeal::of(&p),manifest:FileSeal::of(&m),intent:FileSeal::of(&i),attempt:FileSeal::of(&a)};
+                            let baseline=ChainBaseline{schema:4,previous_catalog:previous.core.catalog.clone(),
+                                previous_baseline:previous.baseline.clone(),current:core,requires_current_requalification:true};
+                            let bw=key.seal(CHAIN_BASELINE,&next_str,&baseline)?;ensure!(bw.len()<=META_CAP,"V4 chain baseline bound");
+                            let mut b=Blob::create(journal.join("baseline.v4"),&jlease,&bw)?;
+                            ensure!(b.read(&jlease)?==bw,"V4 chain baseline readback");
+                            let held_meta=[(&p,&jlease,pw.as_slice()),(&m,&jlease,sealed),(&i,&self.journal,iw.as_slice()),
+                                (&a,&self.journal,aw.as_slice()),(&c,&self.catalog,cw.as_slice()),(&b,&jlease,bw.as_slice())];
+                            let link=verify_metadata_link(key,previous,next,&held_meta,&group,&group_lease,member_count)?;
+                            let mut final_history=BoundedHistory::seed(checked.anchors[0].clone(),checked.anchors[1].clone())?;
+                            for existing in checked.anchors.iter().skip(2){final_history.record(existing.clone())?;}
+                            final_history.append(link)?;
+                            ensure!(final_history.generation()?==next,"V4 chain exact committed history");
+                            admission::ChainInventory::collect(&self.path,journal_root)?.qualify_exact(&final_history)?;
+                            fence()?;exact_names(&journal,&["selected.pending","p5","manifest.v4","baseline.v4"])?;
+                            Ok(ChainSyncOutcome::Committed{generation:next})
+                        })
+                })
+            });
+        match result{
+            Ok(value)=>Ok(value),
+            Err(_) if attempted.get()=>Ok(ChainSyncOutcome::UncertainAfterAttempt),
+            Err(e)=>Err(e),
+        }
+    }
+    pub(in super::super) fn inspect_committed_state(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,
+        logical_path:&str,logical_id:&str,workspace_id:&str,journal_root:&Path,scratch_root:&Path,profile_digest:&str,
+        content_key:Option<&ContentKeyMaterial<'_>>,codec:&LargeChunkManifestCodecV4,
+        current:impl Fn()->Result<()>)->Result<CommittedHeadInspection>{
+        self.guard()?;current()?;
+        ensure!(key.binding==self.binding&&key.repo_id==self.repo_id&&opaque(profile_digest)&&
+            self.authority.object(&self.binding,logical_id,logical_path),"V4 inspect current selected owner denied");
+        let cat=self.path.join(DIRS[1]);let logical=self.path.join(DIRS[0]);let proposals=self.path.join(DIRS[2]);
+        if exact_names(&cat,&[]).is_ok(){
+            let journal_lease=RootLease::open(journal_root)?;let scratch_lease=RootLease::open(scratch_root)?;
+            exact_names(&logical,&[])?;exact_names(&proposals,&[])?;exact_names(journal_root,&[])?;exact_names(scratch_root,&[])?;
+            journal_lease.verify()?;scratch_lease.verify()?;self.guard()?;current()?;
+            return Ok(CommittedHeadInspection{generation:0,retained_members:0,source_id:None,logical_bytes:0,logical_digest:None,
+                catalog_digest:None,baseline_digest:None,actual_split:false,data_parts:0});
+        }
+        if !journal_root.join("chain").exists()&&!journal_root.join("next").exists()&&
+            exact_names(&cat,&["generation-00000000000000000001"]).is_ok(){
+            return self.with_committed_context(key,route,revision,logical_path,logical_id,journal_root,workspace_id,content_key,current,
+                |row,selected,baseline,group,sealed,baseline_digest,verify|{
+                    with_current_manifest_proof(group,route,&self.binding,&self.repo_id,row,&selected.transform,sealed,codec,|manifest,members|{
+                        verify()?;members()?;
+                        let count=manifest.data_group.members.len().checked_add(manifest.sidecar_group.as_ref().map_or(0,|g|g.members.len()))
+                            .context("V4 generation1 member count")?;
+                        let(data_parts,actual_split)=match manifest.data_group.outcome{
+                            WireSplitOutcome::Split{data_parts}=>(data_parts,data_parts>=2),
+                            WireSplitOutcome::PassThrough|WireSplitOutcome::OnePartWrapper=>(1,false),
+                        };
+                        Ok(CommittedHeadInspection{generation:1,retained_members:count,source_id:Some(selected.source_id.clone()),
+                            logical_bytes:row.logical_bytes,logical_digest:Some(row.logical_digest.clone()),
+                            catalog_digest:Some(baseline.catalog_digest.clone()),baseline_digest:Some(baseline_digest.to_owned()),
+                            actual_split,data_parts})
+                    })
+                });
+        }
+        if !journal_root.join("chain").exists()&&
+            exact_names(&cat,&["generation-00000000000000000001","generation-00000000000000000002"]).is_ok(){
+            return self.with_second_committed_context(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,
+                content_key,current,|ctx,verify|{
+                    with_current_manifest_proof(ctx.old_group,route,&self.binding,&self.repo_id,ctx.old,&ctx.prior.transform,ctx.old_manifest,codec,|m1,old_held|{
+                        verify()?;old_held()?;
+                        with_current_manifest_proof(ctx.group,route,&self.binding,&self.repo_id,ctx.row,&ctx.selected.transform,ctx.manifest,codec,|m2,new_held|{
+                            verify()?;old_held()?;new_held()?;
+                            let c1=m1.data_group.members.len()+m1.sidecar_group.as_ref().map_or(0,|g|g.members.len());
+                            let c2=m2.data_group.members.len()+m2.sidecar_group.as_ref().map_or(0,|g|g.members.len());
+                            let(data_parts,actual_split)=match m2.data_group.outcome{
+                                WireSplitOutcome::Split{data_parts}=>(data_parts,data_parts>=2),
+                                WireSplitOutcome::PassThrough|WireSplitOutcome::OnePartWrapper=>(1,false),
+                            };
+                            Ok(CommittedHeadInspection{generation:2,retained_members:c1+c2,source_id:Some(ctx.selected.source_id.clone()),
+                                logical_bytes:ctx.row.logical_bytes,logical_digest:Some(ctx.row.logical_digest.clone()),
+                                catalog_digest:Some(ctx.catalog_digest.to_owned()),baseline_digest:Some(ctx.baseline_digest.to_owned()),
+                                actual_split,data_parts})
+                        })
+                    })
+                });
+        }
+        self.with_committed_chain_up_to(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,
+            codec,current,|history,_,manifests,verify|{
+                verify()?;
+                let anchor=history.current()?;
+                let latest_manifest=manifests.last().context("V4 chain latest manifest")?;
+                let(data_parts,actual_split)=match latest_manifest.data_group.outcome{
+                    WireSplitOutcome::Split{data_parts}=>(data_parts,data_parts>=2),
+                    WireSplitOutcome::PassThrough|WireSplitOutcome::OnePartWrapper=>(1,false),
+                };
+                Ok(CommittedHeadInspection{generation:anchor.core.generation,retained_members:history.retained_members(),
+                    source_id:Some(anchor.core.scope.source_file_id.clone()),logical_bytes:anchor.core.row.logical_bytes,
+                    logical_digest:Some(anchor.core.row.logical_digest.clone()),
+                    catalog_digest:Some(anchor.core.catalog.digest.clone()),baseline_digest:Some(anchor.baseline.digest.clone()),
+                    actual_split,data_parts})
+            })
+    }
+    pub(in super::super) fn read_any_committed_selected(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,
+        logical_path:&str,logical_id:&str,workspace:&Path,workspace_id:&str,state:&Path,journal_root:&Path,
+        target_generation:Option<u64>,output:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,
+        codec:&LargeChunkManifestCodecV4,current:impl Fn()->Result<()>)->Result<(u64,u64,u64,String)>{
+        self.guard()?;current()?;v4_cold_output_budget(output)?;absent(output)?;
+        let parent=output.parent().context("V4 cold output parent")?;
+        ensure!(parent.canonicalize()?==parent&&workspace.canonicalize()?==workspace&&state.canonicalize()?==state&&
+            security::identity(workspace,true)?==workspace_id&&journal_root.parent()==Some(state)&&
+            !parent.starts_with(&self.path)&&!self.path.starts_with(parent)&&
+            !parent.starts_with(workspace)&&!workspace.starts_with(parent)&&
+            !parent.starts_with(state)&&!state.starts_with(parent),"V4 cold output scope");
+        let ws=RootLease::open(workspace)?;let state_lease=RootLease::open(state)?;let out_lease=RootLease::open(parent)?;
+        let guard_roots=||{current()?;ws.verify()?;state_lease.verify()?;out_lease.verify()};
+        if !journal_root.join("chain").exists()&&!journal_root.join("next").exists(){
+            let target=target_generation.unwrap_or(1);
+            ensure!(target==1,"V4 requested generation not committed (latest is 1)");
+            return self.with_committed_context(key,route,revision,logical_path,logical_id,journal_root,workspace_id,content_key,guard_roots,
+                |row,selection,_,group,sealed,_,verify|{
+                    with_cold_verified_read(group,route,&self.binding,&self.repo_id,row,&selection.transform,sealed,codec,output,content_key,
+                        |_,held|{verify()?;held()?;Ok((1,1,row.logical_bytes,row.logical_digest.clone()))})
+                });
+        }
+        if !journal_root.join("chain").exists(){
+            let target=target_generation.unwrap_or(2);
+            ensure!(matches!(target,1|2),"V4 requested generation not committed (latest is 2)");
+            return self.with_second_committed_context(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,
+                content_key,guard_roots,|ctx,verify|{
+                    with_current_manifest_proof(ctx.old_group,route,&self.binding,&self.repo_id,ctx.old,&ctx.prior.transform,ctx.old_manifest,codec,|_,old_held|{
+                        verify()?;old_held()?;
+                        with_current_manifest_proof(ctx.group,route,&self.binding,&self.repo_id,ctx.row,&ctx.selected.transform,ctx.manifest,codec,|_,new_held|{
+                            verify()?;old_held()?;new_held()?;
+                            let(g_path,g_row,g_tx,g_man)=if target==1{(ctx.old_group,ctx.old,&ctx.prior.transform,ctx.old_manifest)}
+                                else{(ctx.group,ctx.row,&ctx.selected.transform,ctx.manifest)};
+                            with_cold_verified_read(g_path,route,&self.binding,&self.repo_id,g_row,g_tx,g_man,codec,output,content_key,
+                                |_,read_held|{verify()?;old_held()?;new_held()?;read_held()?;
+                                    Ok((target,2,g_row.logical_bytes,g_row.logical_digest.clone()))})
+                        })
+                    })
+                });
+        }
+        let extra_peek=admission::ChainInventory::collect(&self.path,journal_root)?;
+        let last_hint=admission::ChainInventory::discover_last(&extra_peek.chain_dirs)?;
+        let target=target_generation.unwrap_or(last_hint);
+        ensure!((1..=last_hint).contains(&target),"V4 requested generation out of committed chain range");
+        // Authenticate the entire chain 1..=last before reading any historical or latest generation.
+        let catdir=self.path.join(DIRS[1]);let propdir=self.path.join(DIRS[2]);
+        let chain=journal_root.join("chain");let chain_lease=RootLease::open(&chain)?;
+        let expected_chain_names:Vec<String>=(3..=last_hint).map(|g|format!("generation-{g:020}")).collect();
+        let expected_chain_refs:Vec<&str>=expected_chain_names.iter().map(String::as_str).collect();
+        exact_names(&chain,&expected_chain_refs)?;
+        let mut links=Vec::with_capacity((last_hint-2) as usize);
+        let mut census=ChainCensus{journal:vec!["chain".into()],logical:Vec::new(),catalog:Vec::new(),proposal:Vec::new()};
+        for g in 3..=last_hint{
+            let journal_path=gen(&chain,g);let jlease=RootLease::open(&journal_path)?;
+            exact_names(&journal_path,&["selected.pending","p5","manifest.v4","baseline.v4"])?;
+            let g_str=g.to_string();
+            let(c,cw)=Blob::open(gen(&catdir,g),&self.catalog,META_CAP)?;
+            let catalog:ChainCatalog=key.open(CHAIN_CATALOG,&g_str,&cw)?;
+            ensure!(catalog.schema==4&&catalog.expected==g-1&&catalog.generation==g,"V4 chain cold read catalog shape");
+            let row=catalog.observed.first_row_scope()?;ensure!(hash_shape(&row.storage_id),"V4 chain cold read group");
+            let group=self.path.join(DIRS[0]).join(&row.storage_id);let group_lease=RootLease::open(&group)?;
+            let(p,pw)=Blob::open(journal_path.join("selected.pending"),&jlease,META_CAP)?;
+            let(m,mw)=Blob::open(journal_path.join("manifest.v4"),&jlease,META_CAP)?;
+            let(b,bw)=Blob::open(journal_path.join("baseline.v4"),&jlease,META_CAP)?;
+            let intent_name=format!("chain-{g:020}.intent");let attempt_name=format!("chain-{g:020}.attempt");
+            let(i,iw)=Blob::open(propdir.join(&intent_name),&self.journal,META_CAP)?;
+            let(a,aw)=Blob::open(propdir.join(&attempt_name),&self.journal,META_CAP)?;
+            let manifest=codec.open(&mw,LargeScaleLimits::standard_large())?;
+            let members=manifest.data_group.members.len().checked_add(manifest.sidecar_group.as_ref().map_or(0,|sg|sg.members.len()))
+                .context("V4 chain cold read member count")?;
+            census.logical.push(row.storage_id.clone());
+            census.catalog.push(format!("generation-{g:020}"));
+            census.proposal.push(intent_name);census.proposal.push(attempt_name);
+            links.push(LoadedChainLink{generation:g,journal_path,jlease,group,group_lease,row,p,pw,m,mw,b,bw,i,iw,a,aw,c,cw,members});
+        }
+        let extra=std::cell::RefCell::new(census);
+        self.with_second_history_context(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,
+            guard_roots,&extra,|ctx,verify_ctx|{
+                let scope=ChainScope{binding:self.binding.clone(),repo_id:self.repo_id.clone(),selection_revision:revision,
+                    logical_id:logical_id.to_owned(),logical_path:logical_path.to_owned(),source_file_id:ctx.selected.source_id.clone(),
+                    workspace_id:workspace_id.to_owned(),repository_id:self.root_id.clone(),marker_id:self.marker.id.clone(),
+                    writer_id:self.lock_id.clone(),logical_dir_id:self.dirs[0].clone(),catalog_dir_id:self.dirs[1].clone(),
+                    proposal_dir_id:self.dirs[2].clone(),journal_root_id:ctx.prior.journal_id.clone(),profile_digest:profile_digest.to_owned(),
+                    route:(*route).clone(),transform:ctx.selected.transform.clone(),content_key_tag:ctx.selected.content_key_tag.clone()};
+                scope.check()?;
+                let mut all_refs=vec![
+                    ManifestGroupRef{path:ctx.old_group,row:ctx.old,transform:&ctx.prior.transform,sealed:ctx.old_manifest},
+                    ManifestGroupRef{path:ctx.group,row:ctx.row,transform:&ctx.selected.transform,sealed:ctx.manifest},
+                ];
+                for link in &links{
+                    all_refs.push(ManifestGroupRef{path:&link.group,row:&link.row,transform:&scope.transform,sealed:&link.mw});
+                }
+                with_current_manifest_proofs_batch(route,&self.binding,&self.repo_id,&all_refs,codec,|manifests,all_held|{
+                    let first=actual_anchor(&scope,1,ctx.old,ctx.prior,ctx.old_group,manifests[0],&ctx.first_metadata)?;
+                    let second=actual_anchor(&scope,2,ctx.row,ctx.selected,ctx.group,manifests[1],&ctx.second_metadata)?;
+                    let mut checked=BoundedHistory::seed(first,second)?;
+                    for link in &links{
+                        let prev=checked.current()?.clone();
+                        let held=[(&link.p,&link.jlease,link.pw.as_slice()),(&link.m,&link.jlease,link.mw.as_slice()),
+                            (&link.i,&self.journal,link.iw.as_slice()),(&link.a,&self.journal,link.aw.as_slice()),
+                            (&link.c,&self.catalog,link.cw.as_slice()),(&link.b,&link.jlease,link.bw.as_slice())];
+                        let verified=verify_metadata_link(key,&prev,link.generation,&held,&link.group,&link.group_lease,link.members)?;
+                        ensure!(verified.current.core.row==link.row,"V4 chain cold read row differs");
+                        checked.append(verified)?;
+                    }
+                    let latest=checked.generation()?;
+                    ensure!(latest==last_hint&&(1..=latest).contains(&target),"V4 chain cold read generation mismatch");
+                    admission::ChainInventory::collect(&self.path,journal_root)?.qualify_exact(&checked)?;
+                    let recheck=||->Result<()>{
+                        verify_ctx()?;all_held()?;chain_lease.verify()?;
+                        exact_names(&chain,&expected_chain_refs)?;
+                        for link in &links{
+                            link.jlease.verify()?;link.group_lease.verify()?;
+                            exact_names(&link.journal_path,&["selected.pending","p5","manifest.v4","baseline.v4"])?;
+                            link.p.check(&link.jlease)?;link.m.check(&link.jlease)?;link.b.check(&link.jlease)?;
+                            link.i.check(&self.journal)?;link.a.check(&self.journal)?;link.c.check(&self.catalog)?;
+                        }
+                        Ok(())
+                    };
+                    recheck()?;
+                    let(g_path,g_row,g_tx,g_man)=match target{
+                        1=>(ctx.old_group,ctx.old,&ctx.prior.transform,ctx.old_manifest),
+                        2=>(ctx.group,ctx.row,&ctx.selected.transform,ctx.manifest),
+                        g=>{
+                            let link=&links[(g-3) as usize];
+                            (link.group.as_path(),&link.row,&scope.transform,link.mw.as_slice())
+                        }
+                    };
+                    with_cold_verified_read(g_path,route,&self.binding,&self.repo_id,g_row,g_tx,g_man,codec,output,content_key,
+                        |_,read_held|{
+                            recheck()?;read_held()?;
+                            Ok((target,latest,g_row.logical_bytes,g_row.logical_digest.clone()))
+                        })
+                })
+            })
+    }
+    pub(in super::super) fn with_current_chain_layout<T>(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,
+        logical_path:&str,logical_id:&str,workspace:&Path,workspace_id:&str,journal_root:&Path,profile_digest:&str,
+        expected_generation:u64,content_key:Option<&ContentKeyMaterial<'_>>,codec:&LargeChunkManifestCodecV4,
+        current:impl Fn()->Result<()>,
+        use_proof:impl FnOnce(&CurrentV4LayoutProof<'_>,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+        ensure!((3..=MAX_GENERATIONS).contains(&expected_generation)&&workspace.canonicalize()?==workspace&&
+            security::identity(workspace,true)?==workspace_id&&!workspace.starts_with(&self.path)&&
+            !self.path.starts_with(workspace)&&!workspace.starts_with(journal_root)&&!journal_root.starts_with(workspace),
+            "V4 chain current layout scope");
+        let workspace_lease=RootLease::open(workspace)?;
+        self.with_committed_chain_up_to(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,
+            codec,current,|history,_,manifests,verify|{
+                ensure!(history.generation()?==expected_generation,"V4 chain current proof expected generation mismatch; no fallback");
+                let anchor=history.current()?;
+                let prev=&history.anchors[(expected_generation-2) as usize];
+                let manifest=*manifests.last().context("V4 chain current manifest")?;
+                let source=workspace.join(logical_path);v4_resident_metadata(&security::ordinary(&source,false)?)?;
+                ensure!(source.canonicalize()?==source,"V4 chain current source canonical");
+                let mut file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+                let check_source=|f:&File|->Result<()>{
+                    workspace_lease.verify()?;verify()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
+                    v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
+                    ensure!(security::identity(workspace,true)?==workspace_id&&
+                        security::locked_id(f)?==anchor.core.scope.source_file_id&&
+                        meta.len()==anchor.core.row.logical_bytes,"V4 chain current source differs");
+                    Ok(())
+                };
+                check_source(&file)?;
+                let mut h=blake3::Hasher::new();let mut buf=vec![0;64*1024];let mut left=anchor.core.row.logical_bytes;
+                while left>0{let n=left.min(buf.len() as u64) as usize;file.read_exact(&mut buf[..n])?;h.update(&buf[..n]);left-=n as u64;}
+                ensure!(file.read(&mut [0])?==0&&h.finalize().to_hex().as_str()==anchor.core.row.logical_digest,
+                    "V4 chain current source digest/EOF differs");
+                check_source(&file)?;
+                // Primary Data split only; sidecar chunks never establish primary split proof.
+                let(data_parts,actual_split)=match manifest.data_group.outcome{
+                    WireSplitOutcome::Split{data_parts}=>{
+                        ensure!(data_parts>=2&&manifest.data_group.wire_bytes>0,"V4 chain primary split evidence differs");
+                        (data_parts,true)
+                    }
+                    WireSplitOutcome::PassThrough|WireSplitOutcome::OnePartWrapper=>(1,false),
+                };
+                let proof=CurrentV4LayoutProof{
+                    row:&anchor.core.row,manifest,source_file_id:&anchor.core.scope.source_file_id,
+                    workspace_file_id:workspace_id,repository_file_id:&self.root_id,profile_digest,
+                    baseline_digest:&anchor.baseline.digest,catalog_seal_digest:&anchor.core.catalog.digest,
+                    pending_digest:&anchor.core.pending.digest,data_parts,data_wire_bytes:manifest.data_group.wire_bytes,
+                    actual_split,catalog_generation:expected_generation,
+                    previous_catalog_seal_digest:Some(&prev.core.catalog.digest),
+                    previous_baseline_digest:Some(&prev.baseline.digest),
+                };
+                let qualify=||check_source(&file);
+                qualify()?;let out=use_proof(&proof,&qualify)?;qualify()?;Ok(out)
+            })
+    }
 }
 #[cfg(test)]
 mod tests{
@@ -681,5 +1379,63 @@ mod tests{
         assert_eq!(history.current()?.core.generation,3);assert_eq!(history.current()?.baseline,FileSeal::of(&b));
         assert!(history.append(verify_metadata_link(&key,&second,3,&held,&group,&group_lease,3)?).is_err());
         exact_names(&catdir,&["generation-00000000000000000003"])?;lease.verify()?;Ok(())
+    }
+
+    #[test]
+    fn streaming_v4_chain_contiguous_retention_and_no_fallback()->Result<()>{
+        use super::admission::{ChainInventory,AdvanceObservation,classify_advance};
+        let(template,route,binding,repo)=crate::managed_streaming_catalog_v4_model::fixture_first_wire_v4();
+        let row=template.first_row_scope()?;let scope=synthetic_scope(&row,&route,&binding,&repo);
+        let mut history=BoundedHistory::seed(anchor(&scope,&row,1,3),anchor(&scope,&row,2,3))?;
+        for generation in 3..=MAX_GENERATIONS{history.record(anchor(&scope,&row,generation,3))?;}
+        let inventory=ChainInventory::expected(&history)?;
+        let current=history.current()?;
+        let classify=|inv:&ChainInventory,expected,catalog:&str,base:&str,source:&str,bytes,digest:&str|
+            classify_advance(&history,inv,expected,catalog,base,source,bytes,digest);
+        assert_eq!(ChainInventory::discover_last(&inventory.chain_dirs)?,MAX_GENERATIONS);
+        assert_eq!(classify(&inventory,MAX_GENERATIONS,&current.core.catalog.digest,&current.baseline.digest,&scope.source_file_id,
+            current.core.row.logical_bytes,&current.core.row.logical_digest)?,AdvanceObservation::NoChange);
+        assert_eq!(classify(&inventory,MAX_GENERATIONS,&current.core.catalog.digest,&current.baseline.digest,&scope.source_file_id,
+            current.core.row.logical_bytes,&digest(991))?,AdvanceObservation::GenerationLimit);
+        assert!(classify(&inventory,MAX_GENERATIONS-1,&current.core.catalog.digest,&current.baseline.digest,&scope.source_file_id,
+            current.core.row.logical_bytes,&digest(992)).is_err());
+        assert!(classify(&inventory,MAX_GENERATIONS,&digest(993),&current.baseline.digest,&scope.source_file_id,
+            current.core.row.logical_bytes,&digest(994)).is_err());
+        assert!(classify(&inventory,MAX_GENERATIONS,&current.core.catalog.digest,&current.baseline.digest,&id(999),
+            current.core.row.logical_bytes,&digest(995)).is_err());
+        let mut gap=inventory.clone();gap.chain_dirs.remove(1);
+        assert!(ChainInventory::discover_last(&gap.chain_dirs).is_err());assert!(gap.qualify_exact(&history).is_err());
+        let mut incomplete=inventory.clone();incomplete.chain_members.last_mut().unwrap().1.retain(|n|n!="baseline.v4");
+        assert!(incomplete.qualify_exact(&history).is_err());
+        let mut attempted=inventory.clone();attempted.proposal_records.push("chain-00000000000000000009.attempt".into());
+        assert!(attempted.qualify_exact(&history).is_err());
+        let mut staged=inventory.clone();staged.catalog_generations.push(".staging-chain-00000000000000000009".into());
+        assert!(staged.qualify_exact(&history).is_err());
+        let mut duplicate=inventory.clone();duplicate.logical_groups.push(duplicate.logical_groups[0].clone());
+        assert!(duplicate.qualify_exact(&history).is_err());
+        assert_eq!(history.retained_generations(),MAX_GENERATIONS as usize);
+        Ok(())
+    }
+    #[test]
+    fn streaming_v4_chain_member_budget_stops_before_next_and_preserves_noop()->Result<()>{
+        use super::admission::{ChainInventory,AdvanceObservation,classify_advance};
+        let(template,route,binding,repo)=crate::managed_streaming_catalog_v4_model::fixture_first_wire_v4();
+        let row=template.first_row_scope()?;let scope=synthetic_scope(&row,&route,&binding,&repo);
+        let mut history=BoundedHistory::seed(anchor(&scope,&row,1,MAX_GROUP_MEMBERS),anchor(&scope,&row,2,MAX_GROUP_MEMBERS))?;
+        history.record(anchor(&scope,&row,3,MAX_GROUP_MEMBERS))?;
+        let inventory=ChainInventory::expected(&history)?;let current=history.current()?;
+        assert_eq!(classify_advance(&history,&inventory,3,&current.core.catalog.digest,&current.baseline.digest,&scope.source_file_id,
+            current.core.row.logical_bytes,&digest(987))?,AdvanceObservation::Prepare{generation:4});
+        history.record(anchor(&scope,&row,4,MAX_GROUP_MEMBERS))?;
+        let inventory=ChainInventory::expected(&history)?;let current=history.current()?;
+        assert_eq!(history.retained_members(),MAX_HELD_HISTORY_MEMBERS);
+        assert_eq!(classify_advance(&history,&inventory,4,&current.core.catalog.digest,&current.baseline.digest,&scope.source_file_id,
+            current.core.row.logical_bytes,&digest(986))?,AdvanceObservation::MemberLimit);
+        assert_eq!(classify_advance(&history,&inventory,4,&current.core.catalog.digest,&current.baseline.digest,&scope.source_file_id,
+            current.core.row.logical_bytes,&current.core.row.logical_digest)?,AdvanceObservation::NoChange);
+        let mut partial=inventory.clone();partial.chain_dirs.push("generation-00000000000000000005".into());
+        assert!(classify_advance(&history,&partial,4,&current.core.catalog.digest,&current.baseline.digest,&scope.source_file_id,
+            current.core.row.logical_bytes,&current.core.row.logical_digest).is_err());
+        Ok(())
     }
 }
