@@ -522,7 +522,12 @@ struct JointV3CallbackHolder {
 
 struct JointV3CfConnection {
     ptr: *mut c_void,
-    _holder: Box<JointV3CallbackHolder>,
+    holder: Option<Box<JointV3CallbackHolder>>,
+    // A duplicated handle retains the exact owner lock while CF may still
+    // retain the callback pointer, including after the owning Rust value drops.
+    owner_witness: Option<File>,
+    active_guard: Option<ActiveRootGuard>,
+    close_held: bool,
 }
 unsafe impl Send for JointV3CfConnection {}
 unsafe impl Sync for JointV3CfConnection {}
@@ -560,7 +565,8 @@ impl JointV3CfConnection {
         root_file: u64,
         reject_initial: bool,
         reader: Box<dyn Fn(&[u8], u64, usize) -> Result<Vec<u8>> + Send + Sync>,
-    ) -> Result<Self> {
+        owner_witness: File,
+    ) -> Result<(Self, Option<i32>)> {
         ensure!(
             hr_check(unsafe { cs_cloud_volume(wide(root).as_ptr()) })? == 0,
             "Joint V3 sync root requires local NTFS volume"
@@ -568,7 +574,7 @@ impl JointV3CfConnection {
         hr_check(unsafe { cs_expose_placeholders() })?;
         let mut holder = Box::new(JointV3CallbackHolder { reader });
         let mut ptr = std::ptr::null_mut();
-        let code = hr_check(unsafe {
+        let raw = unsafe {
             cs_connect_joint_v3(
                 wide(root).as_ptr(),
                 generation.as_ptr(),
@@ -579,32 +585,72 @@ impl JointV3CfConnection {
                 i32::from(reject_initial),
                 &mut ptr,
             )
-        })
-        .context("connect Joint V3 Cloud Filter sync root")?;
-        ensure!(code == 0 && !ptr.is_null(), "Joint V3 Cloud Filter connect declined");
-        Ok(Self {
-            ptr,
-            _holder: holder,
-        })
+        };
+        Self::from_native_result(ptr, raw, holder, Some(owner_witness))
     }
 
-    fn disconnect(&mut self, terminal: bool) -> Result<()> {
+    fn from_native_result(
+        ptr: *mut c_void,
+        raw: i32,
+        holder: Box<JointV3CallbackHolder>,
+        owner_witness: Option<File>,
+    ) -> Result<(Self, Option<i32>)> {
+        // The native V3 entry returns a non-null context on a post-connect
+        // qualification failure if it cannot confirm terminal disconnect.
+        // Even on HRESULT failure that context must retain its Rust callback.
+        if ptr.is_null() {
+            hr_check(raw).context("connect Joint V3 Cloud Filter sync root")?;
+            bail!("Joint V3 Cloud Filter connect declined");
+        }
+        let close_held = raw != 0;
+        Ok((Self {
+            ptr,
+            holder: Some(holder),
+            owner_witness,
+            active_guard: None,
+            close_held,
+        }, close_held.then_some(raw)))
+    }
+
+    fn disconnect_with(&mut self, close: impl FnOnce(*mut c_void, i32) -> i32) -> Result<()> {
         if self.ptr.is_null() {
             return Ok(());
         }
-        let code = hr_check(unsafe { cs_disconnect(self.ptr, i32::from(terminal)) })
-            .context("disconnect Joint V3 Cloud Filter sync root")?;
-        ensure!(code == 0, "Joint V3 Cloud Filter disconnect declined");
+        ensure!(!self.close_held, "Joint V3 disconnect outcome HOLD");
+        // Fail closed on an uncertain close: native terminal mode rejects
+        // new hydration callbacks while preserving its Context on failure.
+        let raw = close(self.ptr, 1);
+        if raw != 0 {
+            self.close_held = true;
+            hr_check(raw).context("disconnect Joint V3 Cloud Filter sync root")?;
+            bail!("Joint V3 Cloud Filter disconnect declined");
+        }
         self.ptr = std::ptr::null_mut();
         Ok(())
+    }
+
+    fn disconnect(&mut self) -> Result<()> {
+        self.disconnect_with(|ptr, terminal| unsafe { cs_disconnect(ptr, terminal) })
+    }
+
+    fn retain_on_uncertain_close(&mut self) {
+        // A failed native close may still retain callback references. Leak
+        // only the callback and duplicate owner witness until process exit;
+        // never retry or destroy an unconfirmed native Context.
+        if let Some(holder) = self.holder.take() { let _ = Box::leak(holder); }
+        if let Some(witness) = self.owner_witness.take() { let _ = Box::leak(Box::new(witness)); }
+        // The state directory is caller supplied. Its lock alone cannot
+        // exclude a different state_dir for the same physical root. Keep
+        // the existing process-wide claim until process termination too.
+        if let Some(guard) = self.active_guard.take() { let _ = Box::leak(Box::new(guard)); }
     }
 }
 
 impl Drop for JointV3CfConnection {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            let _ = unsafe { cs_disconnect(self.ptr, 1) };
-            self.ptr = std::ptr::null_mut();
+            if !self.close_held { let _ = self.disconnect(); }
+            if !self.ptr.is_null() { self.retain_on_uncertain_close(); }
         }
     }
 }
@@ -733,7 +779,7 @@ pub struct JointV3RootOwner {
     registration_generation: [u8; 16],
     owner_epoch: [u8; 16],
     cf_connection: Option<JointV3CfConnection>,
-    _active_guard: ActiveRootGuard,
+    _active_guard: Option<ActiveRootGuard>,
 }
 
 #[derive(Clone, Debug)]
@@ -1023,7 +1069,7 @@ impl JointV3RootOwner {
             registration_generation,
             owner_epoch,
             cf_connection: None,
-            _active_guard: active_guard,
+            _active_guard: Some(active_guard),
         };
         owner.verify_live_owner()?;
         Ok(owner)
@@ -1090,7 +1136,7 @@ impl JointV3RootOwner {
             registration_generation,
             owner_epoch,
             cf_connection: None,
-            _active_guard: active_guard,
+            _active_guard: Some(active_guard),
         };
         owner.verify_live_owner()?;
         Ok(owner)
@@ -1120,11 +1166,15 @@ impl JointV3RootOwner {
         hex_bytes(&self.owner_epoch)
     }
 
+    /// Includes an uncertain retained context; true does not imply healthy
+    /// ownership. verify_live_owner rejects a held connection.
     pub fn is_cf_connected(&self) -> bool {
         self.cf_connection.is_some()
     }
 
     pub fn verify_live_owner(&self) -> Result<()> {
+        ensure!(!self.cf_connection.as_ref().is_some_and(|c| c.close_held),
+            "Joint V3 Cloud Filter connection outcome HOLD");
         self.state_lease.verify()?;
         security::private_file_locked(&self.owner_lock)?;
         security::locked_path_matches(&self.owner_lock, &self.state_dir.join(OWNER_LOCK_FILE))?;
@@ -1197,23 +1247,43 @@ impl JointV3RootOwner {
             "Joint V3 Cloud Filter connection is already active"
         );
         self.verify_live_owner()?;
-        let conn = JointV3CfConnection::connect(
+        ensure!(self._active_guard.is_some(), "Joint V3 physical-root claim missing");
+        let witness = self.owner_lock.try_clone().context("retain Joint V3 owner witness")?;
+        let (mut conn, retained_error) = JointV3CfConnection::connect(
             &self.sync_root,
             &self.registration_generation,
             self.root_volume,
             self.root_file,
             reject_initial,
             reader,
+            witness,
         )?;
-        self.verify_live_owner()?;
+        // Move the original claim only once there is a native connection.
+        // A failed early connect with no retained Context left it on self.
+        conn.active_guard = self._active_guard.take();
         self.cf_connection = Some(conn);
+        if let Some(raw) = retained_error {
+            bail!("Joint V3 connect qualification/close HOLD HRESULT 0x{:08X}", raw as u32);
+        }
+        if let Err(error) = self.verify_live_owner() {
+            self.disconnect_cf().context("retain qualified owner failure on close HOLD")?;
+            return Err(error);
+        }
         Ok(())
     }
 
     pub fn disconnect_cf(&mut self) -> Result<()> {
-        if let Some(mut conn) = self.cf_connection.take() {
-            conn.disconnect(false)?;
+        // Do not take ownership until native close succeeds. An error must
+        // leave the connection and its callback holder alive in this owner.
+        if let Some(conn) = self.cf_connection.as_mut() {
+            ensure!(conn.active_guard.is_some() && self._active_guard.is_none(),
+                "Joint V3 physical-root claim ownership differs");
+            conn.disconnect()?;
+            // Return the claim to the still-live root owner only after
+            // confirmed close. On HOLD the retained connection owns it.
+            self._active_guard = conn.active_guard.take();
         }
+        drop(self.cf_connection.take());
         Ok(())
     }
 
@@ -2705,5 +2775,83 @@ mod unit_tests {
             vec![(1, 202), (3, 241), (4, 242), (6, 244), (7, 245)]
         );
         assert!(!split.contains(&ID5_PACK_RESOURCE));
+    }
+}
+
+// Pure injected outcome check: no real CF handle, filesystem or provider.
+#[cfg(test)]
+mod joint_v3_connection_lifetime_tests {
+    use super::*;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    struct DropWitness(Arc<AtomicUsize>);
+    impl Drop for DropWitness {
+        fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }
+    }
+    fn fake_holder(drops: &Arc<AtomicUsize>) -> Box<JointV3CallbackHolder> {
+        let witness = DropWitness(drops.clone());
+        Box::new(JointV3CallbackHolder { reader: Box::new(move |_, _, _| {
+            let _ = &witness;
+            Ok(Vec::new())
+        }) })
+    }
+    fn fake_connection(drops: &Arc<AtomicUsize>) -> JointV3CfConnection {
+        JointV3CfConnection::from_native_result(
+            std::ptr::NonNull::<u8>::dangling().as_ptr().cast(), 0,
+            fake_holder(drops), None,
+        ).unwrap().0
+    }
+
+    #[test]
+    fn joint_v3_disconnect_failure_retains_callback_and_denies_retry() {
+        let connect_failed = Arc::new(AtomicUsize::new(0));
+        let (mut retained, status) = JointV3CfConnection::from_native_result(
+            std::ptr::NonNull::<u8>::dangling().as_ptr().cast(), 0x80004005u32 as i32,
+            fake_holder(&connect_failed), None,
+        ).unwrap();
+        assert_eq!(status, Some(0x80004005u32 as i32));
+        assert!(retained.close_held && retained.holder.is_some());
+        let failed_root = "synthetic_v3_connect_lifetime_hold";
+        retained.active_guard = Some(JointV3RootOwner::claim_in_process_root(failed_root).unwrap());
+        assert!(retained.disconnect_with(|_, _| panic!("no failed-connect replay")).is_err());
+        drop(retained);
+        assert_eq!(connect_failed.load(Ordering::SeqCst), 0);
+        assert!(JointV3RootOwner::claim_in_process_root(failed_root).is_err());
+        let declined = Arc::new(AtomicUsize::new(0));
+        assert!(JointV3CfConnection::from_native_result(std::ptr::null_mut(),
+            0x80004005u32 as i32, fake_holder(&declined), None).is_err());
+        assert_eq!(declined.load(Ordering::SeqCst), 1);
+
+        let failed = Arc::new(AtomicUsize::new(0));
+        let calls = AtomicUsize::new(0);
+        let mut conn = fake_connection(&failed);
+        let close_failed_root = "synthetic_v3_disconnect_lifetime_hold";
+        conn.active_guard = Some(JointV3RootOwner::claim_in_process_root(close_failed_root).unwrap());
+        assert!(conn.disconnect_with(|_, terminal| {
+            assert_eq!(terminal, 1);
+            calls.fetch_add(1, Ordering::SeqCst);
+            0x80004005u32 as i32
+        }).is_err());
+        assert!(conn.close_held && !conn.ptr.is_null());
+        assert!(conn.holder.is_some());
+        assert!(conn.disconnect_with(|_, _| panic!("no close replay")).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(conn); // held path never calls real native CF, retains callback
+        assert_eq!(failed.load(Ordering::SeqCst), 0);
+        assert!(JointV3RootOwner::claim_in_process_root(close_failed_root).is_err());
+
+        let confirmed = Arc::new(AtomicUsize::new(0));
+        let mut conn = fake_connection(&confirmed);
+        let confirmed_root = "synthetic_v3_disconnect_confirmed";
+        conn.active_guard = Some(JointV3RootOwner::claim_in_process_root(confirmed_root).unwrap());
+        conn.disconnect_with(|_, terminal| { assert_eq!(terminal, 1); 0 }).unwrap();
+        assert!(conn.ptr.is_null());
+        // A live owner takes its claim back before dropping the connection.
+        let guard = conn.active_guard.take().unwrap();
+        drop(conn);
+        assert_eq!(confirmed.load(Ordering::SeqCst), 1);
+        assert!(JointV3RootOwner::claim_in_process_root(confirmed_root).is_err());
+        drop(guard);
+        assert!(JointV3RootOwner::claim_in_process_root(confirmed_root).is_ok());
     }
 }

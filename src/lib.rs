@@ -129,3 +129,6 @@ mod direct_s3_host_catalog_contract;
 
 #[cfg(all(test, windows))]
 mod direct_s3_host_catalog_sqlite;
+
+#[cfg(test)]
+mod explorer_joint_v3_retirement_model;

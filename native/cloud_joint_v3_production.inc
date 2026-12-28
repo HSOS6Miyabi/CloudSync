@@ -70,10 +70,15 @@ extern "C" int32_t cs_connect_joint_v3(const wchar_t* root,const uint8_t* expect
 
     own=cs_root_owned_joint_v3(root,expected_generation,expected_volume,expected_file);
     if(own!=S_OK){
-        context->hydration_admission.begin_close();
-        CfDisconnectSyncRoot(context->key);
-        std::unique_lock<std::mutex> lock(context->mutex);
-        context->drained.wait(lock,[&]{return context->active==0;});
+        // cs_disconnect owns Context destruction only after confirmed close
+        // and drain. If terminal close fails, return the retained context to
+        // Rust even with a failed HRESULT so its callback holder stays alive.
+        auto* retained=context.release();
+        auto close=cs_disconnect(retained,1);
+        if(close!=S_OK){
+            *out=retained;
+            return FAILED(close)?close:E_FAIL;
+        }
         return FAILED(own)?own:E_ACCESSDENIED;
     }
     *out=context.release();
