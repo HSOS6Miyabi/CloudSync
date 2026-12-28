@@ -15,7 +15,7 @@ static wire::Json status_json(std::uint64_t revision,bool all,bool committed){
 }
 static wire::Json counts(){return wire::Json::Parse(L"{\"included\":0,\"traverse_only\":0,\"excluded\":0}");}
 static wire::Json presence(){wire::Json j;j.Insert(L"local",counts());j.Insert(L"remote",counts());j.Insert(L"both",counts());return j;}
-int main(){winrt::init_apartment();Context context{3,std::wstring(64,L'a'),std::wstring(64,L'b')};
+int main(){winrt::init_apartment();{Context context{3,std::wstring(64,L'a'),std::wstring(64,L'b')};
     proof::ProofRequest issued;issued.operation=Operation::Preview;issued.context=context;issued.choices={{L"Included",L"included"}};issued.expectedRoots={L"included"};wire::Json selection;selection.Insert(L"mode",wire::Value::CreateStringValue(L"only"));wire::Array display;display.Append(wire::Value::CreateStringValue(L"Included"));selection.Insert(L"value",display);wire::Json draft;draft.Insert(L"context",wire::encode_context(context));draft.Insert(L"selection",selection);issued.stdinJson=winrt::to_string(draft.Stringify());issued.submittedSha256=*proof::sha256(issued.stdinJson);
     auto d=a::selected_draft(issued);assert(d&&a::draft_valid(*d));auto wrong=*d;wrong.selection.roots={L"other"};assert(!a::draft_valid(wrong));wrong=*d;wrong.raw+=" ";assert(!a::draft_valid(wrong));
     a::Request review{a::Operation::Review,*d,{}};wire::Json preview;preview.Insert(L"context",wire::encode_context(context));preview.Insert(L"selection",status_json(1,false,false).GetNamedObject(L"effective_selection"));preview.Insert(L"files",presence());preview.Insert(L"explicit_directories",presence());preview.Insert(L"selection_commit",wire::Value::CreateBooleanValue(false));preview.Insert(L"synced_or_deleted",wire::Value::CreateBooleanValue(false));
@@ -49,5 +49,5 @@ int main(){winrt::init_apartment();Context context{3,std::wstring(64,L'a'),std::
     auto held=parse(partial,1);assert(held&&held->status==a::BatchStatus::HeldAttemptOrDrift&&held->uncertain&&a::batch_post_generation(*held,4)&&a::batch_post_generation(*held,5)&&!a::batch_post_generation(*held,6));assert(!parse(partial,0));
     partial.Insert(L"uncertain_canonical_target",wire::Value::CreateNullValue());assert(!parse(partial,1));
     auto finalHold=wire::Json::Parse(response.Stringify());finalHold.Insert(L"status",wire::Value::CreateStringValue(L"held_after_final_observation"));finalHold.Insert(L"all_initial_fresh_verified",wire::Value::CreateBooleanValue(false));assert(parse(finalHold,1)&&!parse(finalHold,0));
-    winrt::uninit_apartment();return 0;
+    }winrt::uninit_apartment();return 0;
 }

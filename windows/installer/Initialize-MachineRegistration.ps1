@@ -60,6 +60,32 @@ function Assert-FileAcl([string]$Path,[int]$UserMask){
   if([int]$r.FileSystemRights-ne$rights){throw 'Machine registration ACL rights mismatch'}
  }
 }
+function Assert-ProgramFilesInstallAcl([string]$Path,[int]$UserRequiredMask,[bool]$IsDirectory){
+ $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+ $sections=[Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group -bor [Security.AccessControl.AccessControlSections]::Access
+ $a=if($PSVersionTable.PSEdition -eq 'Desktop'){$item.GetAccessControl($sections)}elseif($PSVersionTable.PSEdition -eq 'Core'){[IO.FileSystemAclExtensions]::GetAccessControl($item,$sections)}else{throw 'Unsupported PowerShell edition for ProgramFiles ACL read'}
+ $tiSid='S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+ $privOwners=@($admin.Value,$system.Value,$tiSid)
+ if($privOwners -notcontains $a.GetOwner([Security.Principal.SecurityIdentifier]).Value){throw 'ProgramFiles install ACL owner mismatch'}
+ $rules=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+ if($rules.Count -lt 3){throw 'ProgramFiles install ACL count too small'}
+ $hasSystem=$false;$hasAdmin=$false;$hasUsers=$false
+ $forbiddenWriteMask=0x500D0116 # GENERIC_WRITE|GENERIC_ALL|DELETE|WRITE_DAC|WRITE_OWNER|FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_DELETE_CHILD|FILE_WRITE_ATTRIBUTES
+ $allowedReadExecMask=-1609432919 # 0xA01200A9: GENERIC_READ|GENERIC_EXECUTE|SYNCHRONIZE|FILE_GENERIC_READ|FILE_GENERIC_EXECUTE
+ foreach($r in $rules){
+  if($r.AccessControlType -ne 'Allow'){throw 'ProgramFiles install ACL non-Allow ACE'}
+  $sid=$r.IdentityReference.Value;$mask=[int]$r.FileSystemRights;$inheritOnly=(($r.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0)
+  if($sid -eq $system.Value){if(-not $inheritOnly -and (($mask -band 0x1301bf) -eq 0x1301bf -or ($mask -band 0x10000000) -ne 0)){$hasSystem=$true}}
+  elseif($sid -eq $admin.Value){if(-not $inheritOnly -and (($mask -band 0x1301bf) -eq 0x1301bf -or ($mask -band 0x10000000) -ne 0)){$hasAdmin=$true}}
+  elseif($sid -eq $tiSid){}
+  elseif($sid -eq 'S-1-3-0'){if(-not $IsDirectory -or -not $inheritOnly){throw 'ProgramFiles CREATOR OWNER ACE must be directory InheritOnly'}}
+  elseif(@($users.Value,'S-1-15-2-1','S-1-15-2-2') -contains $sid){
+   if(($mask -band $forbiddenWriteMask) -ne 0 -or ($mask -band (-bnot $allowedReadExecMask)) -ne 0){throw 'ProgramFiles read-only principal holds mutation bit'}
+   if($sid -eq $users.Value -and -not $inheritOnly -and (($mask -band $UserRequiredMask) -eq $UserRequiredMask)){$hasUsers=$true}
+  }else{throw "Unexpected ProgramFiles ACL principal: $sid"}
+ }
+ if(-not ($hasSystem -and $hasAdmin -and $hasUsers)){throw 'ProgramFiles install ACL missing required effective SYSTEM/Administrators/Users rule'}
+}
 function Set-FileAcl([IO.FileInfo]$Item,[Security.AccessControl.FileSecurity]$Acl){
  if($PSVersionTable.PSEdition -eq 'Desktop'){
   $Item.SetAccessControl($Acl)
@@ -83,12 +109,17 @@ function Open-SelectionOrdinary([string]$Path,[int]$Mask){
  $f=[IO.File]::Open($Path,'Open','Read','Read')
  try{Ensure-MachineWitnessNative;[CSMachineEmptyWitness]::SelectionFile($f.SafeFileHandle,$Path);Assert-FileAcl $Path $Mask;return $f}catch{$f.Dispose();throw}
 }
+function Open-SelectionInstalledBinary([string]$Path,[int]$Mask){
+ $null=Assert-Ordinary $Path $false
+ $f=[IO.File]::Open($Path,'Open','Read','Read')
+ try{Ensure-MachineWitnessNative;[CSMachineEmptyWitness]::SelectionFile($f.SafeFileHandle,$Path);Assert-ProgramFilesInstallAcl $Path $Mask $false;return $f}catch{$f.Dispose();throw}
+}
 function Open-SelectionInstalledBinaries($Claims){
  $held=[Collections.Generic.List[IO.FileStream]]::new();$ok=$false
  try{
   $names=@{Desktop='CloudSyncDesktop.exe';Companion='cloudsync.exe';SettingsHost='CloudSyncSelectionSettings.exe';Bootstrap='Microsoft.WindowsAppRuntime.Bootstrap.dll'}
   foreach($k in 'Desktop','Companion','SettingsHost','Bootstrap'){
-   $f=Open-SelectionOrdinary (Join-Path $install $names[$k]) 0x1200a9;$held.Add($f)
+   $f=Open-SelectionInstalledBinary (Join-Path $install $names[$k]) 0x1200a9;$held.Add($f)
    Assert-SelectionSettingsBinary $f $Claims[$k+'Sha256'] ([long]$Claims[$k+'Bytes']) $Claims.Architecture ($k-ceq'Bootstrap')
   }
   $ok=$true;return $held.ToArray()
@@ -98,7 +129,7 @@ function Assert-SelectionInstallRoot{
  # No ACL rewrite of the legacy installation. A normal protected layout must
  # independently qualify before the new optional host receipt can be published.
  for($p=$install;$p;$p=[IO.Path]::GetDirectoryName($p)){$null=Assert-Ordinary $p $true}
- Assert-FileAcl $install 0x1200a9
+ Assert-ProgramFilesInstallAcl $install 0x1200a9 $true
 }
 function Get-SelectionReceiptFile([string]$Dir){
  $null=Assert-Ordinary $Dir $true;Assert-FileAcl $Dir 0x1200a9

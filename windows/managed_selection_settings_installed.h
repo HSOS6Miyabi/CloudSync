@@ -24,7 +24,7 @@ inline bool exact_pe(HANDLE file,p::Architecture expected,bool dll=false){
     return machine&&header.Machine==machine&&(header.Characteristics&IMAGE_FILE_EXECUTABLE_IMAGE)&&((header.Characteristics&IMAGE_FILE_DLL)!=0)==dll;
 }
 inline bool qualifies_binary(HANDLE file,p::Binary const& expected,p::Architecture architecture,bool dll=false){
-    BY_HANDLE_FILE_INFORMATION info{};return GetFileInformationByHandle(file,&info)&&info.nNumberOfLinks==1&&!(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))&&machine_install_admission::qualify_acl(file,FILE_GENERIC_READ|FILE_GENERIC_EXECUTE,FILE_GENERIC_READ|FILE_GENERIC_EXECUTE)&&exact_pe(file,architecture,dll)&&tr::held_sha256(file,expected.bytes)==std::optional<std::wstring>(expected.sha256);
+    BY_HANDLE_FILE_INFORMATION info{};return GetFileInformationByHandle(file,&info)&&info.nNumberOfLinks==1&&!(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))&&machine_install_admission::qualify_program_files_acl(file,FILE_GENERIC_READ|FILE_GENERIC_EXECUTE,false)&&exact_pe(file,architecture,dll)&&tr::held_sha256(file,expected.bytes)==std::optional<std::wstring>(expected.sha256);
 }
 class Verified;
 inline std::shared_ptr<Verified const> read(Role role);
@@ -39,11 +39,11 @@ class Verified{
     tr::PairEvidence pair()const{return {desktopPath_,companionPath_,receipt_.desktop.sha256,receipt_.companion.sha256,receipt_.desktop.bytes,receipt_.companion.bytes,true,true};}
     tr::DedicatedHostEvidence host()const{return {hostPath_,receipt_.settingsHost.sha256,receipt_.settingsHost.bytes};}
     bool recheck()const noexcept{try{
-        if(!machine_||machine_->installed_root()!=root_||!machine_install_admission::marker_matches(root_)||!machine_install_admission::qualify_directory(root_,false)||!machine_install_admission::qualify_directory(receiptPath_.parent_path(),false)||!tr::same_named_file(receiptPath_,receiptFile_.value)||!machine_install_admission::qualify_acl(receiptFile_.value,FILE_GENERIC_READ,FILE_GENERIC_READ))return false;
+        if(!machine_||machine_->installed_root()!=root_||!machine_install_admission::marker_matches(root_)||!machine_install_admission::qualify_program_files_directory(root_)||!machine_install_admission::qualify_directory(receiptPath_.parent_path(),false)||!tr::same_named_file(receiptPath_,receiptFile_.value)||!machine_install_admission::qualify_acl(receiptFile_.value,FILE_GENERIC_READ,FILE_GENERIC_READ))return false;
         if(!tr::same_named_file(desktopPath_,desktop_.value)||!tr::same_named_file(companionPath_,companion_.value)||!tr::same_named_file(hostPath_,host_.value)||!tr::same_named_file(bootstrapPath_,bootstrap_.value))return false;
         // These exact held images denied write/delete from initial full hash.
         // Recheck protected ACL and actual current named image role as well.
-        auto protectedExe=[](HANDLE h){return machine_install_admission::qualify_acl(h,FILE_GENERIC_READ|FILE_GENERIC_EXECUTE,FILE_GENERIC_READ|FILE_GENERIC_EXECUTE);};
+        auto protectedExe=[](HANDLE h){return machine_install_admission::qualify_program_files_acl(h,FILE_GENERIC_READ|FILE_GENERIC_EXECUTE,false);};
         if(!protectedExe(desktop_.value)||!protectedExe(companion_.value)||!protectedExe(host_.value)||!protectedExe(bootstrap_.value))return false;
         wchar_t module[32768]{};auto n=GetModuleFileNameW(nullptr,module,32768);if(!n||n>=32768)return false;return fs::path(std::wstring(module,n))==(role_==Role::DesktopParent?desktopPath_:hostPath_);
     }catch(...){return false;}}
@@ -51,7 +51,7 @@ class Verified{
 inline std::shared_ptr<Verified const> read(Role role){try{
     auto machine=std::make_shared<machine_install_admission::lease>();if(machine->acquire(machine_install_admission::role::desktop)!=machine_install_admission::outcome::admitted)return {};
     auto root=machine->installed_root(),dir=root/sr::directory,path=dir/sr::file;std::vector<tr::Handle> ancestors;
-    if(root.empty()||!tr::hold_ancestors(dir,ancestors)||!machine_install_admission::qualify_directory(root,false)||!machine_install_admission::qualify_directory(dir,false))return {};
+    if(root.empty()||!tr::hold_ancestors(dir,ancestors)||!machine_install_admission::qualify_program_files_directory(root)||!machine_install_admission::qualify_directory(dir,false))return {};
     auto receiptFile=tr::held_ordinary_file(path);if(!receiptFile||!machine_install_admission::qualify_acl(receiptFile->value,FILE_GENERIC_READ,FILE_GENERIC_READ))return {};
     BY_HANDLE_FILE_INFORMATION info{};LARGE_INTEGER size{};if(!GetFileInformationByHandle(receiptFile->value,&info)||info.nNumberOfLinks!=1||!GetFileSizeEx(receiptFile->value,&size)||size.QuadPart<=0||size.QuadPart>static_cast<LONGLONG>(sr::max_bytes))return {};
     std::string raw(static_cast<std::size_t>(size.QuadPart),'\0');DWORD n{};if(!ReadFile(receiptFile->value,raw.data(),static_cast<DWORD>(raw.size()),&n,nullptr)||n!=raw.size())return {};
