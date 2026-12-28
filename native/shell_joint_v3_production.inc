@@ -167,6 +167,32 @@ bool validate_joint_v3_vector_shape(const uint8_t* prop_ids,const uint16_t* icon
     return true;
 }
 
+bool validate_joint_v3_readback_vector_shape(const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,bool is_directory){
+    if(!prop_ids||!icon_ids||count==0||count>7)return false;
+    bool has_pack=false,has_split=false;
+    uint8_t prev=0;
+    for(uint32_t i=0;i<count;++i){
+        const uint8_t pid=prop_ids[i];
+        const uint16_t iid=icon_ids[i];
+        if(pid<=prev||pid<1||pid>7)return false;
+        prev=pid;
+        if(pid==1){
+            if(iid==231&&count>1)return false;
+            if(iid!=202&&iid!=231)return false;
+        }
+        if(pid==5){
+            if(is_directory||iid!=243)return false;
+            has_pack=true;
+        }
+        if(pid==7){
+            if(is_directory||iid!=245)return false;
+            has_split=true;
+        }
+    }
+    if(has_pack&&has_split)return false;
+    return true;
+}
+
 bool joint_v3_registration_exact(const wchar_t* root,HANDLE held,BY_HANDLE_FILE_INFORMATION const& physical,
     std::wstring const& initial_name,cs_registration::IdentityV3 const& expected){
     const uint64_t root_file=(uint64_t(physical.nFileIndexHigh)<<32)|physical.nFileIndexLow;
@@ -488,6 +514,10 @@ extern "C" int32_t cs_shell_publish_joint_v3_vector(
         for(uint32_t k=0;k<count;++k){
             StorageProviderItemProperty prop;
             if(!map_joint_v3_property_entry(prop_ids[k],icon_ids[k],icons.module,prop))return E_INVALIDARG;
+            // Display projection only: omit Included ID1 (resource 202) while
+            // retaining full logical scope validation, CF exclusion checks,
+            // registered ID1 definition, Excluded ID1 (231), ID2, and ID3..ID7.
+            if(cs_joint_readback::omit_from_v3_display_projection(prop_ids[k],icon_ids[k]))continue;
             properties.Append(prop);
         }
 
@@ -600,6 +630,20 @@ extern "C" int32_t cs_shell_read_joint_v3_custom_states(
         constexpr PROPERTYKEY ids_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},121};
         constexpr PROPERTYKEY vals_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},122};
         constexpr PROPERTYKEY icons_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},123};
+        auto nonempty=[](const wchar_t* p,size_t max_len,std::wstring& result){
+            if(!p)return false;
+            const auto n=wcsnlen_s(p,max_len+1);
+            if(!n||n>max_len)return false;
+            result.assign(p,n);return true;
+        };
+        const auto expected_root_id=root_id(root);
+        PropertyValue outer_fqid;
+        const auto outer_fqid_hr=item->GetProperty(fqid_key,&outer_fqid.value);
+        std::wstring outer_provider_fqid;
+        const bool outer_fqid_exact=outer_fqid_hr==S_OK&&outer_fqid.value.vt==VT_LPWSTR&&
+            nonempty(outer_fqid.value.pwszVal,4096,outer_provider_fqid)&&
+            same_provider(outer_provider_fqid,expected_root_id);
+
         PropertyValue blob;
         const auto hr=item->GetProperty(states_key,&blob.value);
         const BYTE* bytes=nullptr;ULONG length=0;
@@ -617,61 +661,73 @@ extern "C" int32_t cs_shell_read_joint_v3_custom_states(
         check_hresult(PSCreateMemoryPropertyStore(__uuidof(IPropertyStore),store.put_void()));
         auto persist=store.try_as<IPersistSerializedPropStorage>();
         if(!persist||persist->SetPropertyStorage(reinterpret_cast<PCUSERIALIZEDPROPSTORAGE>(bytes),length)!=S_OK)return S_FALSE;
+        DWORD prop_count=0;
+        if(store->GetCount(&prop_count)!=S_OK)return S_FALSE;
         PropertyValue fqid,ids,vals,icons;
         if(store->GetValue(fqid_key,&fqid.value)!=S_OK||store->GetValue(ids_key,&ids.value)!=S_OK||
            store->GetValue(vals_key,&vals.value)!=S_OK||store->GetValue(icons_key,&icons.value)!=S_OK)return S_FALSE;
 
-        auto nonempty=[](const wchar_t* p,size_t max_len,std::wstring& result){
-            if(!p)return false;
-            const auto n=wcsnlen_s(p,max_len+1);
-            if(!n||n>max_len)return false;
-            result.assign(p,n);return true;
-        };
         std::wstring provider_fqid;
-        if(fqid.value.vt!=VT_LPWSTR||!nonempty(fqid.value.pwszVal,4096,provider_fqid)||
-           !same_provider(provider_fqid,root_id(root)))return S_FALSE;
+        const bool inner_fqid_exact=fqid.value.vt==VT_LPWSTR&&
+            nonempty(fqid.value.pwszVal,4096,provider_fqid)&&
+            same_provider(provider_fqid,expected_root_id);
 
-        auto vector7=[&](PROPVARIANT const& v,size_t max_len,std::vector<std::wstring>& result){
-            if(v.vt==VT_LPWSTR){
-                std::wstring value;if(!nonempty(v.pwszVal,max_len,value))return false;
-                result.push_back(std::move(value));return true;
-            }
-            if(v.vt!=(VT_VECTOR|VT_LPWSTR)||!v.calpwstr.pElems||v.calpwstr.cElems==0||v.calpwstr.cElems>7)return false;
-            for(ULONG idx=0;idx<v.calpwstr.cElems;++idx){
-                std::wstring value;if(!nonempty(v.calpwstr.pElems[idx],max_len,value))return false;
-                result.push_back(std::move(value));
-            }
-            return true;
+        auto is_empty_pv=[](PROPVARIANT const& v){return v.vt==VT_EMPTY;};
+        auto is_readable_vec=[](PROPVARIANT const& v){
+            return v.vt==VT_LPWSTR||(v.vt==(VT_VECTOR|VT_LPWSTR)&&v.calpwstr.pElems&&v.calpwstr.cElems>0&&v.calpwstr.cElems<=7);
         };
-        std::vector<std::wstring> raw_ids,values,references;
-        if(!vector7(ids.value,1,raw_ids)||!vector7(vals.value,1024,values)||!vector7(icons.value,8192,references)||
-           raw_ids.empty()||raw_ids.size()>7||raw_ids.size()!=values.size()||raw_ids.size()!=references.size())
-            return S_FALSE;
+        const auto store_shape=classify_v3_inner_store(
+            outer_fqid_exact,inner_fqid_exact,prop_count,
+            is_empty_pv(ids.value),is_empty_pv(vals.value),is_empty_pv(icons.value),
+            is_readable_vec(ids.value),is_readable_vec(vals.value),is_readable_vec(icons.value));
+        if(store_shape==V3StoreShape::Malformed)return S_FALSE;
 
-        for(auto const& reference:references){
-            if(!same_icon_module(reference,icons_before.module))return S_FALSE;
-        }
+        std::string json;
+        if(store_shape==V3StoreShape::ConfirmedEmpty){
+            json="[]";
+        }else{
+            auto vector7=[&](PROPVARIANT const& v,size_t max_len,std::vector<std::wstring>& result){
+                if(v.vt==VT_LPWSTR){
+                    std::wstring value;if(!nonempty(v.pwszVal,max_len,value))return false;
+                    result.push_back(std::move(value));return true;
+                }
+                if(v.vt!=(VT_VECTOR|VT_LPWSTR)||!v.calpwstr.pElems||v.calpwstr.cElems==0||v.calpwstr.cElems>7)return false;
+                for(ULONG idx=0;idx<v.calpwstr.cElems;++idx){
+                    std::wstring value;if(!nonempty(v.calpwstr.pElems[idx],max_len,value))return false;
+                    result.push_back(std::move(value));
+                }
+                return true;
+            };
+            std::vector<std::wstring> raw_ids,values,references;
+            if(!vector7(ids.value,1,raw_ids)||!vector7(vals.value,1024,values)||!vector7(icons.value,8192,references)||
+               raw_ids.empty()||raw_ids.size()>7||raw_ids.size()!=values.size()||raw_ids.size()!=references.size())
+                return S_FALSE;
 
-        std::vector<uint8_t> parsed_props;
-        std::vector<uint16_t> parsed_icons;
-        std::string json="[";
-        int prior=0;
-        for(size_t k=0;k<raw_ids.size();++k){
-            const int id_num=canonical_joint_v3_id(raw_ids[k],prior);
-            if(!id_num)return S_FALSE;
-            prior=id_num;
-            uint16_t icon_num=0;
-            if(!expected_joint_v3_state_tuple(id_num,values[k],references[k],icons_before.module,icon_num))return S_FALSE;
-            parsed_props.push_back(static_cast<uint8_t>(id_num));
-            parsed_icons.push_back(icon_num);
-            if(k)json+=",";
-            json+="{\"id\":"+std::to_string(id_num)+",\"id_raw\":"+json_string(raw_ids[k])+
-                ",\"value\":"+json_string(values[k])+",\"icon_reference\":"+json_string(references[k])+"}";
+            for(auto const& reference:references){
+                if(!same_icon_module(reference,icons_before.module))return S_FALSE;
+            }
+
+            std::vector<uint8_t> parsed_props;
+            std::vector<uint16_t> parsed_icons;
+            json="[";
+            int prior=0;
+            for(size_t k=0;k<raw_ids.size();++k){
+                const int id_num=canonical_joint_v3_id(raw_ids[k],prior);
+                if(!id_num)return S_FALSE;
+                prior=id_num;
+                uint16_t icon_num=0;
+                if(!expected_joint_v3_state_tuple(id_num,values[k],references[k],icons_before.module,icon_num))return S_FALSE;
+                parsed_props.push_back(static_cast<uint8_t>(id_num));
+                parsed_icons.push_back(icon_num);
+                if(k)json+=",";
+                json+="{\"id\":"+std::to_string(id_num)+",\"id_raw\":"+json_string(raw_ids[k])+
+                    ",\"value\":"+json_string(values[k])+",\"icon_reference\":"+json_string(references[k])+"}";
+            }
+            json+="]";
+            if(!validate_joint_v3_readback_vector_shape(parsed_props.data(),parsed_icons.data(),
+                   static_cast<uint32_t>(parsed_props.size()),is_directory!=0))
+                return S_FALSE;
         }
-        json+="]";
-        if(!validate_joint_v3_vector_shape(parsed_props.data(),parsed_icons.data(),
-               static_cast<uint32_t>(parsed_props.size()),is_directory!=0))
-            return S_FALSE;
 
         ScopeIcons icons_after;
         FILE_ID_INFO module_id_after{};
