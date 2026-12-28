@@ -209,6 +209,15 @@ impl JointQueue{
   self.verify(owner)?;
   Ok(saved)
  }
+ /// Only recognize the exact current durable pending row. No insert, update,
+ /// replay or receipt reconstruction; the caller still needs independent proof.
+ pub(crate) fn pending_exact(&self,owner:&impl JointOwner,p:Option<VerifiedPolicyGlyphState>,job:Job)->Result<bool>{
+  self.verify(owner)?;
+  let matching=current(owner,self.lease,p)==Some(job.vector)&&row(&self.c,job.vector.item.key)?
+   .is_some_and(|r|r.attempt&&r.generation==job.generation&&r.desired==job.vector);
+  self.verify(owner)?;
+  Ok(matching&&current(owner,self.lease,p)==Some(job.vector))
+ }
  pub(crate) fn database_file(&self)->&File{&self.held}
  fn verify(&self,owner:&impl JointOwner)->Result<()>{
   ensure!(owner.lease_id()==Some(self.lease)&&owner.owns_database(&self.path,&self.held)

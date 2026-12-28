@@ -297,6 +297,8 @@ pub struct JointWorkspacePublisher {
     lease: [u8; 32],
     owner_scope: [u8; 32],
     tracked: HashMap<(u64, u64, String), TrackedItemMeta>,
+    // Volatile, bounded, single-use; never reconstructed from a durable attempt.
+    native_readback_recovery: HashMap<String, (Job, bool)>,
 }
 
 impl JointWorkspacePublisher {
@@ -352,6 +354,7 @@ impl JointWorkspacePublisher {
             lease,
             owner_scope,
             tracked: HashMap::new(),
+            native_readback_recovery: HashMap::new(),
         })
     }
 
@@ -376,6 +379,7 @@ impl JointWorkspacePublisher {
         expected_file_id:Option<&str>,
     )->Result<bool>{
         if !matches!(badge_evidence,JointBadgeEvidence::KnownAbsent)&&expected_file_id.is_none(){
+            self.native_readback_recovery.remove(rel_path);
             return Ok(false);
         }
         self.publish_item_bound(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,excluded,badge_evidence,expected_file_id)
@@ -387,20 +391,37 @@ impl JointWorkspacePublisher {
         expected_file_id:Option<&str>,
     )->Result<bool>{
         let generation = self.grant.generation;
-        if super::joint_generation(root)? != Some(generation) {
-            return Ok(false);
+        match super::joint_generation(root) {
+            Ok(Some(live)) if live == generation => {}
+            Ok(_) => { self.native_readback_recovery.clear(); return Ok(false); }
+            Err(err) => { self.native_readback_recovery.clear(); return Err(err); }
         }
-        self.publish_with_live_readback_for_id(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
-            excluded, badge_evidence, expected_file_id, |target, (rv, rf), (iv, file), is_dir, resources| {
+        let registration_drift = std::cell::Cell::new(false);
+        let check_generation = || -> Result<()> {
+            match super::joint_generation(root) {
+                Ok(Some(live)) if live == generation => Ok(()),
+                Ok(_) => { registration_drift.set(true); anyhow::bail!("joint registration changed"); }
+                Err(err) => { registration_drift.set(true); Err(err) }
+            }
+        };
+        let result = self.publish_with_native_terminal_for_id(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
+            excluded, badge_evidence, expected_file_id, |target, (rv, rf), (iv, file), is_dir, resources, terminal| {
                 super::publish_in_generation(root, target, &generation, rv, rf, iv, file, is_dir, resources)?;
-                ensure!(super::joint_generation(root)? == Some(generation), "registration changed during publication");
-                Ok(super::shell_read_item_properties(target)?.custom_states)
+                check_generation()?;
+                let readback = super::shell_read_item_properties(target).map(|p| p.custom_states);
+                // Retain only an actual successful native terminal with exact
+                // registration on both sides of the initial failed read.
+                check_generation()?;
+                terminal.set(true);
+                readback
             }, |target| {
-                ensure!(super::joint_generation(root)? == Some(generation), "registration changed before ACK readback");
-                let states = super::shell_read_item_properties(target)?.custom_states;
-                ensure!(super::joint_generation(root)? == Some(generation), "registration changed during ACK readback");
-                Ok(states)
-            })
+                check_generation()?;
+                let states = super::shell_read_item_properties(target).map(|p| p.custom_states);
+                check_generation()?;
+                states
+            });
+        if registration_drift.get() { self.native_readback_recovery.clear(); }
+        result
     }
 
     // Existing queue tests model a stable observer; production always uses
@@ -445,6 +466,7 @@ impl JointWorkspacePublisher {
             excluded,badge_evidence,None,publish,observe_again)
     }
 
+    #[cfg(test)]
     fn publish_with_live_readback_for_id(
         &mut self,
         root: &Path,
@@ -459,13 +481,39 @@ impl JointWorkspacePublisher {
             -> Result<Vec<super::CustomStateEntry>>,
         observe_again: impl Fn(&Path) -> Result<Vec<super::CustomStateEntry>>,
     ) -> Result<bool> {
-        if !crate::model::valid_path(rel_path)
-            || super::file_id(root)? != self.grant.root_id
-            || super::file_id(state_dir)? != self.grant.state_id
-            || state_dir.canonicalize()?.join(EXPLORER_JOINT_QUEUE_DB) != self.db_path
-        {
-            return Ok(false);
+        self.publish_with_native_terminal_for_id(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,
+            excluded,badge_evidence,expected_file_id,
+            |target,rv,iv,is_dir,resources,_| publish(target,rv,iv,is_dir,resources),observe_again)
+    }
+
+    fn publish_with_native_terminal_for_id(
+        &mut self,
+        root: &Path,
+        state_dir: &Path,
+        owner_epoch_label: &str,
+        rel_path: &str,
+        source_identity_tag: &str,
+        excluded: bool,
+        badge_evidence: &JointBadgeEvidence,
+        expected_file_id: Option<&str>,
+        publish: impl FnOnce(&Path, (u64, u64), (u64, u64), bool, &[(u8, u16)], &std::cell::Cell<bool>)
+            -> Result<Vec<super::CustomStateEntry>>,
+        observe_again: impl Fn(&Path) -> Result<Vec<super::CustomStateEntry>>,
+    ) -> Result<bool> {
+        // Consume before any qualification. A second read error or drift
+        // cannot indefinitely recycle this witness.
+        let recovery = self.native_readback_recovery.remove(rel_path);
+        let owner_current = || -> Result<bool> {
+            Ok(super::file_id(root)? == self.grant.root_id
+                && super::file_id(state_dir)? == self.grant.state_id
+                && state_dir.canonicalize()?.join(EXPLORER_JOINT_QUEUE_DB) == self.db_path)
+        };
+        match owner_current() {
+            Ok(true) => {}
+            Ok(false) => { self.native_readback_recovery.clear(); return Ok(false); }
+            Err(err) => { self.native_readback_recovery.clear(); return Err(err); }
         }
+        if !crate::model::valid_path(rel_path) { return Ok(false); }
         let Some(cfg) = load_verified_explorer_processor_policy(state_dir)? else {
             return Ok(false);
         };
@@ -601,17 +649,40 @@ impl JointWorkspacePublisher {
             policy: policy_state,
         };
 
-        let decision = joint::observe(&mut self.queue, &owner, policy_state)?;
-        let Decision::Ready(job) = decision else {
-            return Ok(false);
-        };
-        if !joint::begin_attempt(&mut self.queue, &owner, policy_state, job)? {
+        // Only the exact current original job can recover. The recovery call
+        // must not create a new row or write a newly named item.
+        if recovery.is_some_and(|(job, dir)| dir != is_dir
+            || job.vector.item != joint_item || Some(job.vector.policy) != policy_state) {
             return Ok(false);
         }
-        let Some(resources) = job.vector.resources() else {
-            return Ok(false);
+        let (job, states) = if let Some((job, _)) = recovery {
+            if !self.queue.pending_exact(&owner, policy_state, job)? {
+                return Ok(false);
+            }
+            // No begin_attempt or native publisher. Acknowledge rechecks
+            // the exact durable pending job and owner before any ACK.
+            (job, observe_again(&target)?)
+        } else {
+            let Decision::Ready(job) = joint::observe(&mut self.queue, &owner, policy_state)? else { return Ok(false); };
+            if !joint::begin_attempt(&mut self.queue, &owner, policy_state, job)? {
+                return Ok(false);
+            }
+            let Some(resources) = job.vector.resources() else { return Ok(false); };
+            let terminal = std::cell::Cell::new(false);
+            match publish(&target, (root_vol, root_fid), (item_vol, item_fid), is_dir, &resources, &terminal) {
+                Ok(states) => (job, states),
+                Err(err) => {
+                    if terminal.get() && self.native_readback_recovery.len() < 256
+                        && super::file_id(&target).ok().and_then(|s| split_hex_identity(&s)) == Some((item_vol,item_fid))
+                        && super::file_id(root).ok().as_deref() == Some(self.grant.root_id.as_str())
+                        && super::file_id(state_dir).ok().as_deref() == Some(self.grant.state_id.as_str()) {
+                        self.native_readback_recovery.insert(rel_path.to_owned(), (job, is_dir));
+                    }
+                    return Err(err);
+                }
+            }
         };
-        let states = publish(&target, (root_vol, root_fid), (item_vol, item_fid), is_dir, &resources)?;
+        let Some(resources) = job.vector.resources() else { return Ok(false); };
         // A changed policy or a path replacement during SetAsync/readback
         // must leave the durable attempt uncertain, even if the icons match.
         let matches_readback = matches_joint_readback(&states, &resources);
@@ -834,6 +905,76 @@ mod joint_queue_workspace_tests {
             "SELECT count(*) FROM explorer_joint_policy_item_v1 WHERE attempt=1 AND ack IS NULL AND receipt IS NULL",
             [], |r| r.get(0))?;
         assert_eq!(pending, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn same_process_native_terminal_allows_only_one_exact_readback_recovery() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        set_policy(state.path(), 1)?;
+        let mut publisher = JointWorkspacePublisher::open_owned_queue(root.path(), state.path())?;
+        let badge = JointBadgeEvidence::KnownAbsent;
+        let names = ["good", "wrong-value", "source-drift", "no-terminal", "replaced", "wrong-job", "second-error", "restart"];
+        for name in names {
+            fs::write(root.path().join(name), b"sample")?;
+            let id = super::super::file_id(&root.path().join(name))?;
+            let written = std::cell::Cell::new(0);
+            assert!(publisher.publish_with_native_terminal_for_id(root.path(), state.path(),
+                "epoch", name, "v1", false, &badge, Some(&id),
+                |_, _, _, _, _, terminal| {
+                    written.set(written.get()+1);
+                    terminal.set(name != "no-terminal");
+                    anyhow::bail!("synthetic initial read error")
+                }, |_| panic!("no initial ACK readback")).is_err());
+            assert_eq!(written.get(), 1);
+            assert_eq!(publisher.native_readback_recovery.contains_key(name), name!="no-terminal");
+        }
+        let old_path=root.path().join("replaced");
+        fs::rename(&old_path, root.path().join("retained"))?;
+        fs::write(&old_path, b"new object")?;
+        let (job, _)=publisher.native_readback_recovery.get_mut("wrong-job").unwrap();
+        job.generation+=1;
+        for name in names.into_iter().filter(|n|*n!="restart") {
+            let reads=std::cell::Cell::new(0);
+            let expected_id=super::super::file_id(&root.path().join(name))?;
+            let result=publisher.publish_with_native_terminal_for_id(root.path(), state.path(),
+                "epoch", name, if name=="source-drift" {"v2"} else {"v1"}, false, &badge, Some(&expected_id),
+                |_, _, _, _, _, _| panic!("replayed native publication"),
+                |_| {
+                    reads.set(reads.get()+1);
+                    if name=="second-error" { anyhow::bail!("synthetic recovery read error"); }
+                    let mut states=fake_readback(&[(1,202)]);
+                    if name=="wrong-value" { states[0].value.clear(); }
+                    Ok(states)
+                });
+            if name=="second-error" { assert!(result.is_err()); }
+            else { assert_eq!(result?, name=="good"); }
+            match name {
+                "good" => assert_eq!(reads.get(),4),
+                "wrong-value"|"second-error" => assert_eq!(reads.get(),1),
+                _ => assert_eq!(reads.get(),0),
+            }
+            assert!(!publisher.native_readback_recovery.contains_key(name));
+        }
+        assert!(!publisher.publish_with_native_terminal_for_id(root.path(),state.path(),
+            "epoch","second-error","v1",false,&badge,None,
+            |_,_,_,_,_,_| panic!("native retry"), |_| panic!("readback retry"))?);
+        // Reopened pending row has no volatile native success witness; never
+        // invent terminal success from a matching property value.
+        drop(publisher);
+        let mut publisher=JointWorkspacePublisher::open_owned_queue(root.path(),state.path())?;
+        assert!(!publisher.publish_with_native_terminal_for_id(root.path(),state.path(),
+            "epoch","restart","v1",false,&badge,None,
+            |_,_,_,_,_,_| panic!("replayed on restart"), |_| panic!("unqualified readback on restart"))?);
+        drop(publisher);
+        let db=rusqlite::Connection::open_with_flags(state.path().join(EXPLORER_JOINT_QUEUE_DB),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let count:i64=db.query_row("SELECT count(*) FROM explorer_joint_policy_item_v1 WHERE attempt=1 AND ack IS NULL AND receipt IS NULL",
+            [],|r|r.get(0))?;
+        let acked:i64=db.query_row("SELECT count(*) FROM explorer_joint_policy_item_v1 WHERE attempt=0 AND ack IS NOT NULL AND receipt IS NOT NULL",
+            [],|r|r.get(0))?;
+        assert_eq!((count,acked),(7,1));
         Ok(())
     }
 
