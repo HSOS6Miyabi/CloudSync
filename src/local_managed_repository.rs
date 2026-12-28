@@ -501,7 +501,12 @@ impl<A:Authority> LocalManagedRepository<'_,A>{
                     PreviewDirectoryRelationship::Deep{..}=>false,
                 })
             }
-            PreviewDirectoryRelationship::Deep{directory,parent}=>Ok(actual_directory(directory_id,directory)&&actual_directory(parent_id,parent)),
+            PreviewDirectoryRelationship::Deep{directory,parent}=>{
+                // No actual directory may alias the reserved virtual labels in
+                // a preview placement, even when legacy deep catalog rows exist.
+                let (root,outside)=self.preview_virtual_root_ids()?;
+                Ok(directory_id!=root&&directory_id!=outside&&parent_id!=root&&parent_id!=outside&&actual_directory(directory_id,directory)&&actual_directory(parent_id,parent))
+            }
         }
     }
     fn project_preview_placement<'c>(&self,catalog:&'c Catalog,id:&str,path:&str,lookup:impl Fn(&str)->Option<&'c str>)->Result<Option<(String,String)>>{
@@ -1393,8 +1398,8 @@ pub(crate) mod managed_preview_auth_adapter_tests{
   authority.denied.set(Some("Photos"));assert!(repo.current_preview_catalog_metadata(&key,2,"Photos/leaf.jpg")?.is_none());authority.denied.set(None);
   authority.root_enabled.set(false);assert!(repo.current_preview_catalog_metadata(&key,2,"top.png")?.is_none());assert!(repo.current_preview_catalog_metadata(&key,2,"Photos/leaf.jpg")?.is_none());assert_eq!(repo.current_preview_catalog_metadata(&key,2,"Photos/Sub/deep.png")?,Some(deep));
   authority.root_enabled.set(true);let mut visits=0;assert!(repo.for_each_current_preview_catalog_metadata(&key,2,|p|p=="top.png",|_|{visits+=1;authority.root_enabled.set(false);Ok(())}).is_err());assert_eq!(visits,1);authority.root_enabled.set(true);
-  let mut collision=next.clone();collision.generation=3;collision.dirs.insert(root_id.clone(),Directory{path:"Collision".into()});repo.commit_catalog(2,&collision,&key,||Ok(()))?;
-  assert!(repo.current_preview_catalog_metadata(&key,3,"top.png")?.is_none());assert!(repo.current_preview_catalog_metadata(&key,3,"Photos/leaf.jpg")?.is_none());assert!(repo.current_preview_catalog_metadata(&key,3,"Photos/Sub/deep.png")?.is_some());
+  let mut collision=next.clone();collision.generation=3;collision.dirs.insert(root_id.clone(),Directory{path:"Collision".into()});collision.dirs.insert(outside.clone(),Directory{path:"Collision/Sub".into()});add(&mut collision,"6","Collision/Sub/leaf.png");repo.commit_catalog(2,&collision,&key,||Ok(()))?;
+  assert!(repo.current_preview_catalog_metadata(&key,3,"top.png")?.is_none());assert!(repo.current_preview_catalog_metadata(&key,3,"Photos/leaf.jpg")?.is_none());assert!(repo.current_preview_catalog_metadata(&key,3,"Photos/Sub/deep.png")?.is_some());assert!(repo.current_preview_catalog_metadata(&key,3,"Collision/Sub/leaf.png")?.is_none());
   Ok(())
  }
  struct FixtureWitness(RefCell<Option<ManagedPreviewWitness>>);
