@@ -23,7 +23,43 @@ pub(crate) mod writer;
 pub(crate) mod fresh_descriptor;
 
 const EXACT_TESTED_PART_BYTES: u64 = 64 * 1024;
+const NORMAL_4MIB_PART_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MEMBERS: usize = 128;
+
+/// Fixed profiles only. The total member cap includes the metadata marker.
+/// The larger typed constructor is still private and has no shipping caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FreshLocalPartProfileV2 {
+    Legacy64KiB,
+    Standard4MiB,
+}
+impl FreshLocalPartProfileV2 {
+    pub(crate) fn part_bytes(self) -> u64 {
+        match self {
+            Self::Legacy64KiB => EXACT_TESTED_PART_BYTES,
+            Self::Standard4MiB => NORMAL_4MIB_PART_BYTES,
+        }
+    }
+    pub(crate) fn from_part_bytes(bytes: u64) -> Result<Self> {
+        match bytes {
+            EXACT_TESTED_PART_BYTES => Ok(Self::Legacy64KiB),
+            NORMAL_4MIB_PART_BYTES => Ok(Self::Standard4MiB),
+            _ => anyhow::bail!("external part profile not admitted"),
+        }
+    }
+    pub(crate) fn max_data_extent(self) -> u64 {
+        self.part_bytes() * (MAX_MEMBERS as u64 - 1)
+    }
+    pub(crate) fn qualify_extent(self, wire_bytes: u64, data_parts: usize) -> Result<()> {
+        ensure!(
+            wire_bytes > self.part_bytes() && wire_bytes <= self.max_data_extent()
+                && (2..MAX_MEMBERS).contains(&data_parts)
+                && 1 + (wire_bytes - 1) / self.part_bytes() == data_parts as u64,
+            "external part profile extent/member bound"
+        );
+        Ok(())
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExternalFreshBoundaryV2 {
     BeforePart,
@@ -76,10 +112,9 @@ impl ExternalRootRequestV2 {
         root: &Path,
         root_id: &str,
     ) -> Result<Self> {
-        Self::from_sealed_part_profile(codec,sealed,context,limits,profile_token,root,root_id,EXACT_TESTED_PART_BYTES)
+        Self::from_sealed_part_profile(codec,sealed,context,limits,profile_token,root,root_id,FreshLocalPartProfileV2::Legacy64KiB)
     }
-    fn from_sealed_part_profile(codec:&ChunkManifestCodecV2,sealed:&[u8],context:&ManifestContextV2,limits:ManifestLimitsV2,profile_token:[u8;32],root:&Path,root_id:&str,part_profile:u64)->Result<Self>{
-        ensure!(part_profile==EXACT_TESTED_PART_BYTES || (cfg!(test) && part_profile==4*1024*1024),"external part profile not admitted");
+    fn from_sealed_part_profile(codec:&ChunkManifestCodecV2,sealed:&[u8],context:&ManifestContextV2,limits:ManifestLimitsV2,profile_token:[u8;32],root:&Path,root_id:&str,part_profile:FreshLocalPartProfileV2)->Result<Self>{
         ensure!(
             profile_token != [0; 32] && root.is_absolute() && physical_id(root_id),
             "external root request identity"
@@ -107,8 +142,9 @@ impl ExternalRootRequestV2 {
         else {
             anyhow::bail!("external fresh route format is not qualified");
         };
+        part_profile.qualify_extent(g.original.size, g.parts.len())?;
         ensure!(
-            *part_bytes == part_profile
+            *part_bytes == part_profile.part_bytes()
                 && pattern == "*.rclone_chunk.###"
                 && *start_from == 1
                 && hashes.md5.is_some()
@@ -311,6 +347,39 @@ mod tests {
         repository_key_codec::PublicParameters,
     };
     use std::{cell::RefCell, io::Write};
+    #[test]
+    fn fresh_local_normal_typed_4mib_profile_extent_bounds_without_allocation() -> Result<()> {
+        use super::writer::FreshLocalPublicationV2 as C;
+        let legacy = C::Explicit {
+            profile_token: [1;32], root: PathBuf::from("fixture-root"),
+            root_id: "fixture-root".into(), journal: PathBuf::from("fixture-journal"),
+            journal_id: "fixture-journal".into(), max_bytes: 1, reserve_bytes: 0,
+        };
+        let normal = C::Explicit4MiB {
+            profile_token: [1;32], root: PathBuf::from("fixture-root"),
+            root_id: "fixture-root".into(), journal: PathBuf::from("fixture-journal"),
+            journal_id: "fixture-journal".into(), max_bytes: 1, reserve_bytes: 0,
+        };
+        assert_eq!(C::default().part_profile(), None);
+        assert_eq!(legacy.part_profile(), Some(FreshLocalPartProfileV2::Legacy64KiB));
+        assert_eq!(normal.part_profile(), Some(FreshLocalPartProfileV2::Standard4MiB));
+        let a = legacy.part_profile().unwrap();
+        let b = normal.part_profile().unwrap();
+        assert_eq!(a.part_bytes(), 65536);
+        assert_eq!(a.max_data_extent(), 8_323_072);
+        assert_eq!(b.part_bytes(), 4*1024*1024);
+        assert_eq!(b.max_data_extent(), 532_676_608);
+        b.qualify_extent(128*1024*1024 + 17, 33)?;
+        b.qualify_extent(b.max_data_extent(), 127)?;
+        assert!(b.qualify_extent(b.max_data_extent()+1, 128).is_err());
+        assert!(b.qualify_extent(b.max_data_extent()+1, 127).is_err());
+        assert!(b.qualify_extent(b.part_bytes(), 1).is_err());
+        assert!(b.qualify_extent(b.part_bytes()+1, 3).is_err());
+        assert!(a.qualify_extent(128*1024*1024 + 17, 33).is_err());
+        assert!(FreshLocalPartProfileV2::from_part_bytes(8*1024*1024).is_err());
+        Ok(())
+    }
+
     struct Observer(RefCell<Option<ExternalRootObservationV2>>);
     impl ExternalRootObserverV2 for Observer {
         fn observe(

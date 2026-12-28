@@ -3,7 +3,7 @@
 //! recovery authority or product caller. All caller-supplied current facts must
 //! later be obtained from an authenticated owner and independently requalified
 //! by the live writer at every boundary.
-use super::{ExternalRootRequestV2, EXACT_TESTED_PART_BYTES};
+use super::{ExternalRootRequestV2, FreshLocalPartProfileV2, EXACT_TESTED_PART_BYTES};
 use crate::{
     allow_roots::Binding,
     large_file_chunk::{Limits, WireHashes},
@@ -93,6 +93,7 @@ pub(crate) struct FreshLocalSplitDescriptorV2 {
     split_revision: u64,
     split_digest: String,
     split_setting: SplitSettingV2,
+    part_profile: FreshLocalPartProfileV2,
     preview: Preview,
     sealed_digest: String,
     logical_size: u64,
@@ -156,7 +157,7 @@ impl FreshLocalSplitDescriptorV2 {
         let setting = facts.split_policy.resolve(facts.binding, &ctx.logical_path)?;
         let SplitSettingV2::Configured { format: SplitFormatV2::RcloneSimpleJson, part_bytes, .. } = setting
         else { anyhow::bail!("fresh split descriptor setting off or unsupported format") };
-        ensure!(part_bytes == EXACT_TESTED_PART_BYTES, "fresh split descriptor unqualified part profile");
+        let part_profile = FreshLocalPartProfileV2::from_part_bytes(part_bytes)?;
         let decision = setting.decide(group.original.size, None, Limits {
             max_object_bytes: l.max_wire_object, max_part_bytes: l.max_part,
             max_parts: u32::try_from(l.max_members)?,
@@ -171,8 +172,8 @@ impl FreshLocalSplitDescriptorV2 {
                 && matches!(group.recipe, WireRecipeV2::RcloneSimpleJson { part_bytes: p, .. } if p == part_bytes),
             "fresh split descriptor policy/layout mismatch"
         );
-        let request = ExternalRootRequestV2::from_sealed(
-            codec, sealed, ctx, l, facts.configured_profile_token, facts.root, facts.root_id,
+        let request = ExternalRootRequestV2::from_sealed_part_profile(
+            codec, sealed, ctx, l, facts.configured_profile_token, facts.root, facts.root_id, part_profile,
         )?;
         // Exact writer shape: new dedicated root and distinct sibling journal.
         // This is an observed empty pre-attempt boundary, not a continuous CAS.
@@ -212,7 +213,7 @@ impl FreshLocalSplitDescriptorV2 {
             max_bytes: facts.max_bytes, reserve_bytes: facts.reserve_bytes,
             v1_revision: facts.trusted_v1_revision, v1_digest: facts.trusted_v1_digest.to_owned(),
             frozen_v1_recipe: recipe, split_revision: facts.trusted_split_revision,
-            split_digest: facts.trusted_split_digest.to_owned(), split_setting: setting, preview,
+            split_digest: facts.trusted_split_digest.to_owned(), split_setting: setting, part_profile, preview,
             sealed_digest: blake3::hash(sealed).to_hex().to_string(),
             logical_size: manifest.base.logical_size, logical_digest: manifest.base.logical_digest,
             data_parts,
@@ -254,7 +255,9 @@ mod tests {
     }
     fn digest(b: &[u8]) -> String { blake3::hash(b).to_hex().to_string() }
     impl Fixture {
-        fn new() -> Result<Self> {
+        fn new() -> Result<Self> { Self::with_profile(FreshLocalPartProfileV2::Legacy64KiB, 131089) }
+        fn with_profile(profile: FreshLocalPartProfileV2, extent: usize) -> Result<Self> {
+            let part_bytes = profile.part_bytes();
             let owner = tempfile::tempdir()?;
             let root = owner.path().join("wire");
             let journal = owner.path().join("journal");
@@ -273,9 +276,9 @@ mod tests {
             let v1_digest = ManagedWriteRecipe::policy_digest(&v1)?;
             let split = LargeFileSplitPolicyV2::new(ctx.binding.clone(), 7,
                 SplitSettingV2::Configured { format: SplitFormatV2::RcloneSimpleJson,
-                    threshold_bytes: EXACT_TESTED_PART_BYTES, part_bytes: EXACT_TESTED_PART_BYTES }, vec![])?;
+                    threshold_bytes: part_bytes, part_bytes }, vec![])?;
             let split_digest = split_policy_digest(&split)?;
-            let content = vec![7u8; 131089];
+            let content = vec![7u8; extent];
             let data = ObjectRef { wire_name: "item.bin".into(), id: digest(&content), size: content.len() as u64 };
             let base = Record {
                 version: 1, binding: ctx.binding.clone(), logical_path: ctx.logical_path.clone(),
@@ -286,7 +289,7 @@ mod tests {
             };
             let mut group = WireGroupV2 { role: WireRoleV2::Data, original: data,
                 recipe: WireRecipeV2::RcloneSimpleJson {
-                    part_bytes: EXACT_TESTED_PART_BYTES, pattern: "*.rclone_chunk.###".into(),
+                    part_bytes, pattern: "*.rclone_chunk.###".into(),
                     start_from: 1, txn: Some("abcd1234".into()), small_wrapper: false,
                     hashes: WireHashes { md5: Some(format!("{:x}", <md5::Md5 as md5::Digest>::digest(&content))),
                         sha1: None, sha256: None },
@@ -318,7 +321,7 @@ mod tests {
                 fresh_item_intent: true, dedicated_local: true,
                 root: &self.root, root_id: &self.root_id,
                 journal: &self.journal, journal_id: &self.journal_id,
-                max_bytes: 1024*1024, reserve_bytes: 0,
+                max_bytes: 8*1024*1024, reserve_bytes: 0,
                 v1_policy: &self.v1, trusted_v1_revision: 0, trusted_v1_digest: &self.v1_digest,
                 split_policy: &self.split, trusted_split_revision: 7, trusted_split_digest: &self.split_digest,
                 preview_key_ready: true }
@@ -343,6 +346,21 @@ mod tests {
         let mut missing = f.facts(); missing.preview_key_ready = false;
         assert_eq!(f.qualify(missing)?.preview, Preview::UnavailableMissingKey);
         assert!(d.requalify_before_first_write(missing, &f.codec, &f.sealed, &f.ctx, ManifestLimitsV2::current()).is_err());
+        assert!(fs::read_dir(&f.root)?.next().is_none() && fs::read_dir(&f.journal)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_local_split_descriptor_normal_4mib_exact_shape_and_legacy_rejection() -> Result<()> {
+        let f = Fixture::with_profile(FreshLocalPartProfileV2::Standard4MiB, 4*1024*1024+17)?;
+        let d = f.qualify(f.facts())?;
+        assert_eq!(d.part_profile, FreshLocalPartProfileV2::Standard4MiB);
+        assert_eq!(d.data_parts, 2);
+        assert_eq!(d.logical_size, 4*1024*1024+17);
+        assert!(ExternalRootRequestV2::from_sealed(&f.codec, &f.sealed, &f.ctx,
+            ManifestLimitsV2::current(), [5;32], &f.root, &f.root_id).is_err());
+        d.requalify_before_first_write(f.facts(), &f.codec, &f.sealed,
+            &f.ctx, ManifestLimitsV2::current())?;
         assert!(fs::read_dir(&f.root)?.next().is_none() && fs::read_dir(&f.journal)?.next().is_none());
         Ok(())
     }
