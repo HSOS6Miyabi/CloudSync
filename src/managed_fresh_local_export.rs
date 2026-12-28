@@ -56,7 +56,7 @@ fn operation_path(stage: &Path, proposal_id: &str) -> Result<PathBuf> {
     // 128-bit random prefix from the full proposal ID, used only to name a
     // new private directory. The full authenticated ID remains in ctx/seal,
     // intent and attempt; any prefix collision is a hard CREATE_NEW refusal.
-    Ok(stage.join(format!("fx-{}", &proposal_id[..32])))
+    Ok(stage.join(format!("operation-{}", &proposal_id[..32])))
 }
 fn projected_path_units(
     stage: &Path,
@@ -72,7 +72,7 @@ fn projected_path_units(
         .join(format!(".cloudsync-v2-group-{}", "a".repeat(32)));
     let member = group.join(format!(".cloudsync-v2-member-{}", "a".repeat(32)));
     let original = operation
-        .join("original")
+        .join("private")
         .join(format!(".tmp{}", "a".repeat(16)));
     // Fixed admitted rclone pattern, last possible part (127), exact 8-hex
     // transaction suffix. Journal and marker paths are independent roots.
@@ -91,6 +91,40 @@ fn projected_path_units(
     .map(|p| p.as_os_str().encode_wide().count())
     .max()
     .unwrap_or(0))
+}
+// Detached external standard logical leaf only. It is never the internal
+// managed catalog's opaque storage_id, nor an alias or attachment authority.
+#[derive(Debug)]
+struct DetachedExternalLeaf(String);
+impl DetachedExternalLeaf {
+    fn new(path: &str) -> Result<Self> {
+        ensure!(
+            valid_path(path) && !path.contains('/') && path.is_ascii() && !reserved_index(path),
+            "fresh detached external logical leaf"
+        );
+        Ok(Self(path.to_owned()))
+    }
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+    fn verify_manifest(
+        &self,
+        ctx: &ManifestContextV2,
+        manifest: &crate::large_file_chunk_manifest_v2::ChunkManifestV2,
+    ) -> Result<()> {
+        ensure!(
+            ctx.logical_path == self.0
+                && manifest.context == *ctx
+                && manifest.base.logical_path == self.0
+                && manifest.base.logical_name == self.0
+                && manifest.base.naming == PlainNaming::RcloneNoSuffix
+                && manifest.base.data.wire_name == self.0
+                && manifest.groups.len() == 1
+                && manifest.groups[0].original.wire_name == self.0,
+            "fresh detached external logical leaf differs from authenticated wire"
+        );
+        Ok(())
+    }
 }
 struct HeldSource {
     path: PathBuf,
@@ -172,6 +206,7 @@ struct FreshAuthority<'a> {
     session: &'a ManagedSession,
     ctx: ManifestContextV2,
     token: [u8; 32],
+    leaf: DetachedExternalLeaf,
     source: HeldSource,
     root: PathBuf,
     root_id: String,
@@ -210,6 +245,7 @@ impl<'a> FreshAuthority<'a> {
                 && !session.profile.public.content_crypt,
             "fresh raw export scope"
         );
+        let leaf = DetachedExternalLeaf::new(path)?;
         absent(&session.profile.workspace.join(INDEX))?;
         let actual_root = security::existing_dir(root)?;
         let actual_journal = security::existing_dir(journal)?;
@@ -318,6 +354,7 @@ impl<'a> FreshAuthority<'a> {
             session,
             ctx,
             token: profile_token(&session.profile)?,
+            leaf,
             source,
             root,
             root_id,
@@ -347,6 +384,10 @@ impl<'a> FreshAuthority<'a> {
             "fresh export profile changed"
         );
         self.session.authority.work_ok()?;
+        ensure!(
+            self.ctx.logical_path == self.leaf.as_str(),
+            "fresh detached logical scope changed"
+        );
         ensure!(
             self.session.authority.scope(
                 &self.ctx.binding,
@@ -515,9 +556,9 @@ impl ExternalRootObserverV2 for FreshAuthority<'_> {
                     .file_name()
                     .into_string()
                     .map_err(|_| anyhow::anyhow!("fresh export name"))?;
-                if name.eq_ignore_ascii_case(&self.ctx.logical_path) {
+                if name.eq_ignore_ascii_case(self.leaf.as_str()) {
                     ensure!(
-                        name == self.ctx.logical_path && entry.file_type()?.is_file(),
+                        name == self.leaf.as_str() && entry.file_type()?.is_file(),
                         "fresh export marker alias or type"
                     );
                     found = true;
@@ -615,7 +656,7 @@ fn export_after_open(
     let operation = operation_path(&stage_base, &authority.ctx.proposal_id)?;
     security::create_private(&operation)?;
     let operation_lease = RootLease::open(&operation)?;
-    let source_stage = operation.join("original");
+    let source_stage = operation.join("private");
     let chunk_stage = operation.join("components");
     security::create_private(&source_stage)?;
     security::create_private(&chunk_stage)?;
@@ -664,6 +705,7 @@ fn export_after_open(
         max_bytes,
     )?;
     let (manifest, sealed) = chunks.manifest_snapshot()?;
+    authority.leaf.verify_manifest(&authority.ctx, &manifest)?;
     ensure!(
         manifest.base.logical_size == original_len
             && manifest.base.logical_digest
@@ -884,6 +926,11 @@ mod tests {
         let b = format!("{}{}", "1".repeat(32), "3".repeat(32));
         assert_ne!(a, b);
         let first = operation_path(&stage, &a)?;
+        assert_eq!(
+            first.file_name().and_then(|n| n.to_str()),
+            Some(format!("operation-{}", &a[..32]).as_str())
+        );
+        assert_eq!(first.join("private").parent(), Some(first.as_path()));
         let collision = operation_path(&stage, &b)?;
         assert_eq!(first, collision);
         assert!(
