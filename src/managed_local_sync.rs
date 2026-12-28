@@ -73,6 +73,19 @@
    for table in ["baseline","dir_baseline"]{let mut q=db.prepare(&format!("PRAGMA table_info({table})"))?;let cols=q.query_map([],|row|row.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;drop(q);if !cols.iter().any(|x|x=="local_id"){db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN local_id TEXT;"))?;}}
    let value=Self{root,root_id,history_id,db,_lock:lock,scope_epoch:None};value.check_history_dirs()?;Ok(value)
   }
+  // Existing-only observation: no index initialization, schema migration or
+  // baseline/pending/outbox writes. SQLite may use existing WAL coordination.
+  fn open_observer(s:&ManagedSession)->Result<Option<Self>>{
+   s.authority.work_ok()?;let root=s.profile.workspace.join(INDEX_NAME);
+   match fs::symlink_metadata(&root){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),Ok(_)=>{}}
+   security::private_dir(&root)?;security::ensure_hidden(&root)?;let root_id=security::identity(&root,true)?;
+   let marker:IndexMarker=read_json(&root.join("index-marker.json"))?;ensure!(marker==IndexMarker{schema:1,repo_id:s.profile.public.repo_id.clone(),workspace_id:s.profile.workspace_id.clone()},"workspace index identity mismatch");
+   let history=root.join("history");security::private_dir(&history)?;let history_id=security::identity(&history,true)?;
+   let lock=security::existing_exclusive_lock(&root.join("sync.lock"))?;let file=root.join("index.sqlite");security::ordinary(&file,false)?;
+   let db=Connection::open_with_flags(&file,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;db.busy_timeout(std::time::Duration::from_secs(5))?;
+   let value=Self{root,root_id,history_id,db,_lock:lock,scope_epoch:None};value.check_history_dirs()?;
+   security::locked_path_matches(&value._lock,&value.root.join("sync.lock"))?;Ok(Some(value))
+  }
   fn base(&self,path:&str)->Result<Option<Identity>>{#[cfg(test)] note_count(|c|c.baseline_queries+=1);
    let r:Option<(String,i64)>=self.db.query_row("SELECT digest,size FROM baseline WHERE k=?1",[key(path)],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
    r.map(|(digest,size)|{ensure!(opaque(&digest)&&size>=0,"invalid managed index baseline");Ok(Identity{digest,size:u64::try_from(size)?})}).transpose()
@@ -86,6 +99,19 @@
    let tx=self.db.transaction()?;if let Some((id,v,local_id))=id{ensure!(valid_local_id(local_id),"invalid local identity");tx.execute("INSERT INTO baseline(k,path,logical_id,digest,size,local_id) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(k) DO UPDATE SET path=excluded.path,logical_id=excluded.logical_id,digest=excluded.digest,size=excluded.size,local_id=excluded.local_id",params![key(path),path,id,v.digest,i64::try_from(v.size)?,local_id])?;}
    else{tx.execute("DELETE FROM baseline WHERE k=?1",[key(path)])?;}
    tx.execute("DELETE FROM pending WHERE k=?1",[key(path)])?;tx.commit()?;Ok(())
+  }
+  // Selected fresh acknowledgment is insert-only. Upload baseline and its
+  // exact durable pending row advance in one SQLite transaction; no fallback
+  // to ordinary upsert/recovery or destructive clearing.
+  fn commit_selected_fresh_anchor(&self,path:&str,logical:&str,content:&Identity,local:&str,upload:Option<&Upload>,check:&dyn Fn(&IndexDb)->Result<()>)->Result<()>{
+    ensure!(valid_path(path)&&!reserved(path)&&opaque(logical)&&opaque(&content.digest)&&content.size<=DATA_LIMIT&&valid_local_id(local),"selected fresh baseline identity invalid");
+    if let Some(r)=upload{validate_upload(r)?;ensure!(r.path==path&&r.logical_id==logical&&r.local_id.as_deref()==Some(local)&&r.content.identity()==*content,"selected fresh outbox binding differs");}
+    check(self)?;let tx=rusqlite::Transaction::new_unchecked(&self.db,rusqlite::TransactionBehavior::Immediate)?;
+    let pending:i64=tx.query_row("SELECT COUNT(*) FROM pending",[],|r|r.get(0))?;let outbox:i64=tx.query_row("SELECT COUNT(*) FROM upload_outbox",[],|r|r.get(0))?;
+    ensure!(pending==0&&outbox==(if upload.is_some(){1}else{0}),"selected fresh acknowledgment unresolved state changed");
+    tx.execute("INSERT INTO baseline(k,path,logical_id,digest,size,local_id) VALUES(?1,?2,?3,?4,?5,?6)",params![key(path),path,logical,content.digest,i64::try_from(content.size)?,local])?;
+    if let Some(r)=upload{ensure!(tx.execute("DELETE FROM upload_outbox WHERE k=?1 AND body=?2 AND status='pending'",params![key(path),serde_json::to_string(r)?])?==1,"selected fresh upload row changed");}
+    check(self)?;tx.commit()?;Ok(())
   }
   fn save_pending(&self,r:&Pending)->Result<()>{ensure!(opaque(&r.op)&&opaque(&r.remote_id)&&valid_path(&r.path)&&!reserved(&r.path),"invalid managed pending operation");let body=serde_json::to_string(r)?;ensure!(body.len()<=16*1024,"pending metadata size");self.db.execute("INSERT INTO pending VALUES(?1,?2)",params![key(&r.path),body])?;Ok(())}
   fn update_pending(&self,old:&Pending,new:&Pending)->Result<()>{let n=self.db.execute("UPDATE pending SET body=?2 WHERE k=?1 AND body=?3",params![key(&old.path),serde_json::to_string(new)?,serde_json::to_string(old)?])?;ensure!(n==1,"pending changed");Ok(())}
@@ -266,21 +292,20 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let g=object.catalog_latest(&self.keys.catalog)?;object.read_catalog(g,&self.keys.catalog)
   }
   fn finish_sync(&self,db:&mut IndexDb,path:&str)->Result<bool>{
-   #[cfg(test)] {self.finish_sync_inner(db,path,None,None)}
-   #[cfg(not(test))] {self.finish_sync_inner(db,path)}
+   self.finish_sync_inner(db,path,None,None)
   }
-  fn finish_sync_inner(&self,db:&mut IndexDb,path:&str,#[cfg(test)] fence:Option<&dyn Fn(&IndexDb)->Result<()>>,#[cfg(test)] expected_local_id:Option<&str>)->Result<bool>{
-   #[cfg(test)] if let Some(check)=fence{check(db)?;}
+  fn finish_sync_inner(&self,db:&mut IndexDb,path:&str,fence:Option<&dyn Fn(&IndexDb)->Result<()>>,expected_local_id:Option<&str>)->Result<bool>{
+   if let Some(check)=fence{check(db)?;}
    let cat=self.sync_catalog()?;let remote=cat.file_by_path(path);let seen=read_seen(&self.authority,path);
    match(seen,remote){
      (Seen::File(a),Some(f))if a==remote_identity(&f)=>{
        let local_id=local_id_for(self,path,false)?;if read_seen(&self.authority,path)!=Seen::File(a.clone())||local_id_for(self,path,false)?!=local_id{return Ok(false)}
-       #[cfg(test)] if let Some(check)=fence{check(db)?;}
-       #[cfg(test)] if let Some(expected)=expected_local_id{ensure!(local_id==expected,"selected fresh baseline held file identity changed");}
+       if let Some(check)=fence{check(db)?;}
+       if let Some(expected)=expected_local_id{ensure!(local_id==expected,"selected fresh baseline held file identity changed");}
        db.save(path,Some((&f.id,&a,&local_id)))?;Ok(true)
      },
      (Seen::Missing,None)=>{
-       #[cfg(test)] if fence.is_some(){anyhow::bail!("selected fresh sync cannot clear a missing baseline")}
+       if fence.is_some(){anyhow::bail!("selected fresh sync cannot clear a missing baseline")}
        db.save(path,None)?;Ok(true)
      },_=>Ok(false)
    }
@@ -364,11 +389,11 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    replacement_rename(path,ReplacementRenamePhase::Publish,&next,&dest)?;
    let parents=self.ack_parent(&r,&dest)?;let history=self.lock_history(db,&r)?;self.complete_acl_pending(db,&r,parents,next,history,Some(original))
   }
-  fn try_upload(&self,r:&Upload,#[cfg(test)] fence:Option<&dyn Fn()->Result<()>>)->Result<Option<PutOutcome>>{
-   #[cfg(test)] if let Some(check)=fence{check()?;}
+  fn try_upload(&self,r:&Upload,fence:Option<&dyn Fn()->Result<()>>)->Result<Option<PutOutcome>>{
+   if let Some(check)=fence{check()?;}
    validate_upload(r)?;let recipe=self.legacy_write_recipe(&r.path,&r.logical_id)?;ensure!(r.recipe.as_ref().is_none_or(|v|v==&recipe),"frozen recipe not current; retain pending upload");let p=&self.profile;let content_key=self.keys.legacy_content_for_recipe(&p.public,&recipe)?;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let stage=stage_dir(&self.state)?;
    let content=ExpectedLogical{len:r.content.size,blake3:*blake3::Hash::from_hex(&r.content.digest)?.as_bytes()};
-   #[cfg(test)] if let Some(check)=fence{check()?;}
+   if let Some(check)=fence{check()?;}
    if let Some(result)=object.recover_catalog_candidate(r.expected,&r.logical_id,&r.path,&r.proposal,&content,&recipe,content_key,&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?{return Ok(Some(result))}
    // Old rows may reconcile an existing authenticated exact legacy candidate.
    // Without such a candidate no historical recipe is known; returning None
@@ -377,17 +402,214 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    if !pending_source_matches(r,upload_observation(&self.authority,&r.path),||upload_identity(self,&r.path))?{return Ok(None)}
    let source=workspace_target(&self.authority,&r.path,false)?;
    let prep=streaming_object::prepare_stream(p.public.binding.clone(),&r.path,security::open_regular_read(&source)?,content,recipe.requested,recipe.naming,recipe.content_crypt,content_key,recipe.key_version,recipe.policy_revision,limits(),stage.path())?;
-   #[cfg(test)] if let Some(check)=fence{check()?;}
+   if let Some(check)=fence{check()?;}
    Ok(Some(object.put_catalog(r.expected,&r.logical_id,&r.path,&r.proposal,&prep,content_key,&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?))
   }
   fn process_upload(&self,db:&mut IndexDb,r:&Upload,report:&mut SyncReport)->Result<()> {
-   #[cfg(test)] let result=self.try_upload(r,None)?;
-   #[cfg(not(test))] let result=self.try_upload(r)?;
+   let result=self.try_upload(r,None)?;
    match result{
     Some(PutOutcome::Committed{..})=>{if self.finish_sync(db,&r.path)?{db.clear_upload(r)?;report.uploaded+=1}else{let _=db.commit_upload_anchor(r)?;report.deferred.push(r.path.clone());}},
     Some(PutOutcome::ConflictRetained{proposal_id,..})=>{db.upload_status(r,"conflict")?;report.conflict_proposals.insert(r.path.clone(),proposal_id);report.conflicts.push(r.path.clone());},
     None=>{db.clear_upload(r)?;report.deferred.push(r.path.clone());}
    }Ok(())
+  }
+  // Existing proof payload and active history are distinct. The review never
+  // initializes an index; a no-index review is only an observation and the
+  // confirmed commit repeats it under the newly acquired actual sync lock.
+  fn active_review_observed(&self,raw:&[u8])->Result<(crate::managed_active_selection_contract::ReviewedScope,Option<crate::managed_active_selection_contract::ActiveSelectionRecord>)>{
+   use active_selection_store::{ActiveStore,active_namespace};
+   use crate::managed_active_selection_contract::ReviewedScope;
+   if let Some(index)=IndexDb::open_observer(self)?{
+    ensure!(!active_namespace(self)?.1,"managed active publication uncertain; inspect status before review");
+    let store=ActiveStore::open(self,&index)?;let reviewed=store.describe_review(raw)?;
+    ensure!(!active_namespace(self)?.1,"managed active publication uncertain; inspect status before review");Ok(reviewed)
+   }else{
+    ensure!(active_namespace(self)?==(false,false),"managed active history without index; review held");
+    let review=ReviewedScope::observe(self,raw,None)?;
+    ensure!(IndexDb::open_observer(self)?.is_none()&&active_namespace(self)?==(false,false),"managed index or active history changed; refresh review");Ok((review,None))
+   }
+  }
+  fn active_status_view(prior:Option<&crate::managed_active_selection_contract::ActiveSelectionRecord>,stages:bool)->serde_json::Value{
+   let selection=prior.map(|v|v.selection().clone()).or_else(||(!stages).then_some(crate::allow_roots::Selection::All));
+   serde_json::json!({"schema":1,"active_revision":prior.map_or(0,|v|v.revision()),"record_digest":prior.map(|v|v.digest()),"effective_selection":selection,"publication_uncertain":stages,"ordinary_sync_held":stages||prior.is_some_and(|v|!matches!(v.selection(),crate::allow_roots::Selection::All)),"selected_execution":"explicit_named_fresh_file_only","selection_commit":false,"synced_or_deleted":false})
+  }
+  fn active_output(value:serde_json::Value)->Result<serde_json::Value>{
+   // Same bounded byte budget as the read-only proof transport, including newline.
+   ensure!(serde_json::to_vec(&value)?.len()<=1024*1024-2,"managed active selection response exceeds bound");Ok(value)
+  }
+  /// Read current verified active revision. Never create a record or start sync.
+  pub fn active_selection_status(&self)->Result<serde_json::Value>{
+   use active_selection_store::{ActiveStore,active_namespace};
+   if let Some(index)=IndexDb::open_observer(self)?{
+    let before=active_namespace(self)?;let store=ActiveStore::open(self,&index)?;let prior=store.latest()?;
+    ensure!(active_namespace(self)?==before,"managed active namespace changed; refresh status");Self::active_output(Self::active_status_view(prior.as_ref(),before.1))
+   }else{
+    ensure!(active_namespace(self)?==(false,false)&&IndexDb::open_observer(self)?.is_none(),"managed active history or index changed; status held");Self::active_output(Self::active_status_view(None,false))
+   }
+  }
+  // The first explicit selected engine can transfer new files but cannot
+  // create/move directories. A review may still display unsupported folders;
+  // confirmation must not activate a scope with missing typed parents.
+  fn active_first_dirs_ready(&self,selection:&crate::allow_roots::Selection)->Result<()>{
+   use crate::managed_scope_gate::{ManagedScopeGate,DirectoryAdmission};
+   if matches!(selection,crate::allow_roots::Selection::All){return Ok(())}
+   let gate=ManagedScopeGate::checked(Some(selection.clone()))?;let cat=self.sync_catalog()?;let(_,dirs)=scan(self)?;let remote=remote_directory_paths(&cat);let explicit=cat.directories();
+   let mut keys=BTreeSet::new();keys.extend(dirs.keys().cloned());keys.extend(remote.keys().cloned());
+   for k in keys{let observed=dirs.get(&k).or_else(||remote.get(&k)).context("selected observed directory missing")?;
+    if gate.directory(observed,false)?==DirectoryAdmission::Excluded{continue}
+    ensure!(dirs.get(&k)==Some(observed)&&remote.get(&k)==Some(observed)&&explicit.iter().any(|d|d.path==*observed),"selected activation requires existing typed local/remote directories; review only");
+    local_id_for(self,observed,true)?;
+   }Ok(())
+  }
+  /// Exact user-visible reviewed proof. No activation or sync.
+  pub fn review_active_selection(&self,raw:&[u8])->Result<serde_json::Value>{
+   use crate::managed_active_selection_contract::{ActivationConfirmation,ActivationIntent};
+   let (review,prior)=self.active_review_observed(raw)?;let receipt=review.receipt();
+   // A review is not a write grant. Nevertheless reject impossible transitions
+   // such as restoring All when no selected revision exists.
+   review.successor(&ActivationConfirmation{expected_revision:receipt.active_revision,receipt:receipt.clone()},prior.as_ref())?;
+   Self::active_output(serde_json::json!({"schema":1,"active":Self::active_status_view(prior.as_ref(),false),"preview":review.preview(),"receipt":receipt,"restore_all":receipt.intent==ActivationIntent::RestoreAll,"initial_typed_dirs_ready":self.active_first_dirs_ready(&review.preview().selection).is_ok(),"selected_execution":"explicit_named_fresh_file_only","selection_commit":false,"synced_or_deleted":false}))
+  }
+  /// Explicit confirmation of precisely the reviewed raw draft and proof hash.
+  /// Publication is local only; restoring All never runs ordinary sync here.
+  pub fn confirm_active_selection(&self,raw:&[u8],expected_revision:u64,submitted_sha256:&str,review_sha256:&str,restore_all:bool)->Result<serde_json::Value>{
+   use active_selection_store::{ActiveStore,active_namespace};
+   use crate::managed_active_selection_contract::{ActivationConfirmation,ActivationIntent};
+   let (review,prior)=self.active_review_observed(raw)?;let receipt=review.receipt();
+   ensure!(receipt.active_revision==expected_revision&&receipt.submitted_sha256==submitted_sha256&&receipt.review_sha256==review_sha256&&(receipt.intent==ActivationIntent::RestoreAll)==restore_all,"managed active selection confirmation differs; re-review");
+   let confirmation=ActivationConfirmation{expected_revision,receipt:receipt.clone()};
+   let candidate=review.successor(&confirmation,prior.as_ref())?;
+   self.active_first_dirs_ready(candidate.selection())?;
+   // Bound the exact proposed output before any publication. On a lost/error
+   // response after publication, inspect latest status; never automatically retry.
+   let mut result=Self::active_status_view(Some(&candidate),false);result["selection_commit"]=serde_json::json!(true);result["synced_or_deleted"]=serde_json::json!(false);let result=Self::active_output(result)?;
+   let index=match IndexDb::open_observer(self)?{Some(db)=>db,None=>{
+     ensure!(expected_revision==0&&active_namespace(self)?==(false,false),"managed active index missing or state uncertain");IndexDb::open(self)?
+   }};
+   ensure!(!active_namespace(self)?.1,"managed active publication uncertain; inspect status");
+   let mut store=ActiveStore::open(self,&index)?;
+   self.active_first_dirs_ready(candidate.selection())?;
+   // Existing store re-observes actual exact prior/history, new preview and
+   // full current inventory under this same lock before no-replace publication.
+   let record=store.append(raw,&confirmation)?;ensure!(record==candidate,"managed active publication uncertain; inspect status");
+   ensure!(store.latest()?.as_ref()==Some(&record)&&!active_namespace(self)?.1,"managed active publication readback uncertain; inspect status");Ok(result)
+  }
+  /// Explicit first selected-only pass: exactly one fresh one-sided file.
+  /// Existing typed directories and unchanged anchored admitted peers only.
+  /// No activation, deletion, move, replacement, recovery or unrestricted fallback.
+  pub fn selected_sync_fresh_once(&self,path:&str,expected_revision:u64,expected_generation:u64)->Result<serde_json::Value>{
+   use active_selection_store::SelectedPassWitness;
+   use crate::managed_scope_gate::DirectoryAdmission;
+   ensure!(expected_revision>0&&valid_path(path)&&!reserved(path),"selected fresh target or revision invalid");
+   let (parent,_)=path.rsplit_once('/').context("selected fresh target requires existing typed parent")?;
+   let mut db=IndexDb::open(self)?;
+   let witness=SelectedPassWitness::begin(self,&mut db)?.context("no active selected revision; ordinary sync not invoked")?;
+   ensure!(witness.revision()==expected_revision,"selected revision changed; review required");
+   witness.verify_initial(self,&db)?;
+   let initial=self.sync_catalog()?;ensure!(initial.generation()==expected_generation,"selected catalog generation changed; review required");
+   let (files,dirs)=scan(self)?;let remote_files=initial.files();let remote_dirs=remote_directory_paths(&initial);let explicit=initial.directories();
+   ensure!(!remote_files.iter().any(|f|reserved(&f.path))&&!explicit.iter().any(|d|reserved(&d.path)),"selected reserved catalog path");
+   ensure!(witness.file(self,&db,path,false)?&&witness.directory(self,&db,parent,false)?==DirectoryAdmission::Admitted,"selected fresh target outside active scope");
+   // Never filter maps into Missing. Validate all admitted/transit directories
+   // and all selected peer files before creating an outbox or materializing.
+   let mut directory_keys=BTreeSet::new();directory_keys.extend(dirs.keys().cloned());directory_keys.extend(remote_dirs.keys().cloned());
+   let mut parents=BTreeMap::new();
+   for k in directory_keys{
+    let observed=dirs.get(&k).or_else(||remote_dirs.get(&k)).context("selected observed directory missing")?;
+    if witness.directory(self,&db,observed,false)?==DirectoryAdmission::Excluded{continue}
+    ensure!(dirs.get(&k)==Some(observed)&&remote_dirs.get(&k)==Some(observed),"selected directory creation, case change or move held");
+    let remote=explicit.iter().find(|d|d.path==*observed).context("selected explicit typed parent missing")?;
+    parents.insert(observed.clone(),(local_id_for(self,observed,true)?,remote.id.clone()));
+   }
+   ensure!(parents.contains_key(parent),"selected actual parent not observed");
+   let known=db.file_anchors()?;let mut paths=BTreeMap::new();
+   for (k,p) in &files{paths.insert(k.clone(),p.clone());}
+   for f in &remote_files{if let Some(p)=paths.get(&key(&f.path)){ensure!(p==&f.path,"selected file spelling differs");}else{paths.insert(key(&f.path),f.path.clone());}}
+   // Defense in depth: existing anchors are part of the full union even if
+   // omitted from both observed sides; a selected anchor is never Missing.
+   for a in &known{if let Some(p)=paths.get(&key(&a.path)){ensure!(p==&a.path,"selected anchor spelling differs");}else{paths.insert(key(&a.path),a.path.clone());}}
+   ensure!(paths.get(&key(path)).is_some_and(|p|p==path),"selected target missing or noncanonical");
+   let mut target_local=None;let mut target_remote=None;let mut unchanged_peers=Vec::new();let mut remaining_fresh=0usize;
+   for (k,p) in &paths{
+    if !witness.file(self,&db,p,false)?{continue}
+    let local=files.contains_key(k);let remote=initial.file_by_path(p);let anchor=known.iter().find(|a|a.path==*p);
+    if p==path{
+      ensure!(anchor.is_none()&&local!=remote.is_some(),"selected fresh target must be unanchored and one-sided");
+      if local{let Seen::File(content)=read_seen(&self.authority,p)else{anyhow::bail!("selected fresh source unavailable")};target_local=Some((local_id_for(self,p,false)?,content));}else{target_remote=remote;}
+    }else{
+      if anchor.is_none()&&local!=remote.is_some(){
+       let(p_parent,_)=p.rsplit_once('/').context("selected fresh peer requires typed parent")?;
+       ensure!(parents.contains_key(p_parent)&&witness.directory(self,&db,p_parent,false)?==DirectoryAdmission::Admitted,"selected fresh peer parent unsupported");
+       remaining_fresh=remaining_fresh.checked_add(1).context("selected fresh peer count overflow")?;continue;
+      }
+      let a=anchor.context("selected peer unanchored collision held")?;let r=remote.context("selected peer remote baseline missing")?;
+      let id=local_id_for(self,p,false)?;let expected=Identity{size:a.size,digest:a.digest.clone()};
+      ensure!(local&&a.local_id.as_deref()==Some(id.as_str())&&r.id==a.logical_id&&r.path==*p&&remote_identity(&r)==expected&&read_seen(&self.authority,p)==Seen::File(expected.clone()),"selected peer changed or unsupported reconciliation held");
+      unchanged_peers.push((p.clone(),id,r.id.clone(),expected));
+    }
+   }
+   ensure!(target_local.is_some()!=target_remote.is_some(),"selected fresh target qualification missing");
+   witness.verify_initial(self,&db)?;
+   let target=workspace_target(&self.authority,path,false)?;
+   let check_parents=|cat:&crate::local_managed_repository::Catalog|->Result<()>{
+      let current=cat.directories();for (p,(local,remote)) in &parents{ensure!(local_id_for(self,p,true)?==*local&&current.iter().any(|d|d.path==*p&&d.id==*remote),"selected typed directory identity changed");}Ok(())
+   };
+   let check_peers=|cat:&crate::local_managed_repository::Catalog,index:&IndexDb|->Result<()>{
+     for (p,id,logical,expected) in &unchanged_peers{
+       ensure!(witness.file(self,index,p,false)?,"selected peer admission changed");
+       let remote=cat.file_by_path(p).context("selected peer disappeared")?;
+       ensure!(remote.path==*p&&remote.id==*logical&&remote_identity(&remote)==*expected&&local_id_for(self,p,false)?==*id&&read_seen(&self.authority,p)==Seen::File(expected.clone()),"selected peer changed before mutation; hold");
+     }Ok(())
+   };
+   let mut uploaded=0;let mut downloaded=0;
+   if let Some((local_id,content))=target_local{
+     let next_generation=expected_generation.checked_add(1).context("selected generation overflow")?;
+     let id=random_id()?;let recipe=self.legacy_write_recipe(path,&id)?;
+     let candidate=Upload{path:path.to_owned(),logical_id:id.clone(),proposal:random_id()?,expected:expected_generation,content:content.clone().into(),local_id:Some(local_id.clone()),recipe:Some(recipe)};
+     let committed=std::cell::Cell::new(false);
+     let fence=|index:&IndexDb|->Result<()>{
+       ensure!(witness.file(self,index,path,false)?&&witness.directory(self,index,parent,false)?==DirectoryAdmission::Admitted,"selected upload admission changed");
+       let cat=self.sync_catalog()?;check_parents(&cat)?;check_peers(&cat,index)?;ensure!(local_id_for(self,path,false)?==local_id&&workspace_target(&self.authority,path,false)?==target,"selected source identity changed");
+       if committed.get(){let r=cat.file_by_path(path).context("selected committed target missing")?;ensure!(cat.generation()==next_generation&&r.id==id&&r.path==path&&remote_identity(&r)==content,"selected committed target changed; retain outbox");}
+       else{ensure!(cat.generation()==expected_generation&&cat.file_by_path(path).is_none(),"selected fresh remote target changed");}
+       Ok(())
+     };
+     fence(&db)?;db.save_upload(&candidate)?;
+     let outcome={let check=||fence(&db);self.try_upload(&candidate,Some(&check))?};
+     ensure!(matches!(outcome,Some(PutOutcome::Committed{..})),"selected upload not committed; retain outbox, no replay");
+     committed.set(true);fence(&db)?;
+     ensure!(read_seen(&self.authority,path)==Seen::File(content.clone())&&local_id_for(self,path,false)?==local_id,"selected upload published source changed; retain outbox");fence(&db)?;
+     db.commit_selected_fresh_anchor(path,&id,&content,&local_id,Some(&candidate),&fence)?;
+     fence(&db).context("selected upload baseline/outbox transaction may be complete; inspect, no replay")?;uploaded=1;
+   }else if let Some(admitted)=target_remote{
+     let published=std::cell::RefCell::new(None::<String>);
+     let fence=|index:&IndexDb|->Result<()>{
+       ensure!(witness.file(self,index,path,false)?&&witness.directory(self,index,parent,false)?==DirectoryAdmission::Admitted,"selected download admission changed");
+       let cat=self.sync_catalog()?;check_parents(&cat)?;check_peers(&cat,index)?;let r=cat.file_by_path(path).context("selected download item missing")?;
+       ensure!(cat.generation()==expected_generation&&r.id==admitted.id&&r.path==admitted.path&&remote_identity(&r)==remote_identity(&admitted)&&workspace_target(&self.authority,path,false)?==target,"selected download version or path changed");
+       if let Some(id)=published.borrow().as_deref(){ensure!(local_id_for(self,path,false)?==id,"selected download published identity changed");}
+       else{ensure!(fs::symlink_metadata(&target).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"selected download target occupied");}Ok(())
+     };
+     fence(&db)?;let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let stage=stage_dir(&self.state)?;
+     let decoded=object.read_current(&admitted.id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?;
+     ensure!(decoded.len()==admitted.size&&blake3::Hash::from_bytes(decoded.digest()).to_hex().as_str()==admitted.digest.as_str(),"selected download decoded version changed");
+     let mut held=None;{let check=||fence(&db);materialize_inner(&self.authority,path,&decoded,&stage,Some(&check),Some(&mut held))?;}
+     let held=held.context("selected download publication identity unknown; inspect, no replay")?;ensure!(local_id_for(self,path,false)?==held,"selected download published identity changed");
+     *published.borrow_mut()=Some(held.clone());fence(&db)?;
+     let expected=remote_identity(&admitted);ensure!(read_seen(&self.authority,path)==Seen::File(expected.clone())&&local_id_for(self,path,false)?==held,"selected download published identity/content changed; retain file, no replay");fence(&db)?;
+     db.commit_selected_fresh_anchor(path,&admitted.id,&expected,&held,None,&fence)?;
+     fence(&db).context("selected download baseline may be committed; inspect, no replay")?;downloaded=1;
+   }
+   witness.verify_current(self,&db)?;
+   Ok(serde_json::json!({"revision":expected_revision,"uploaded":uploaded,"downloaded":downloaded,"remaining_fresh_observed":remaining_fresh,"fresh_only":true,"unrestricted_sync":false,"preview_published":false}))
+  }
+  // Acquire again after the ordinary content pass, and hold through its
+  // separate preview pass. A future scope commit takes the same lock; an
+  // activation during the inter-pass gap is refused before any media read.
+  pub(super) fn ordinary_preview_fence(&self)->Result<impl Drop>{
+   struct PreviewFence{_index:IndexDb}
+   impl Drop for PreviewFence{fn drop(&mut self){}}
+   let index=IndexDb::open(self)?;active_selection_store::guard_ordinary(self,&index)?;Ok(PreviewFence{_index:index})
   }
   pub fn sync_once(&self)->Result<SyncReport>{
    #[cfg(test)] {self.sync_once_inner(None,false,None)}
@@ -433,6 +655,10 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
   fn sync_once_inner(&self,#[cfg(test)] gate:Option<&crate::managed_scope_gate::ManagedScopeGate>,#[cfg(test)] scope_dirs:bool,#[cfg(test)] preview:Option<(crate::allow_roots::Selection,&mut Option<serde_json::Value>)>)->Result<SyncReport>{
    let initial=self.sync_catalog()?;ensure!(!initial.files().iter().any(|f|reserved(&f.path))&&!initial.directories().iter().any(|d|reserved(&d.path)),"repository contains reserved workspace index name; rename it before automatic sync");
    let mut db=IndexDb::open(self)?;let mut report=SyncReport::default();let mut blocked=BTreeSet::new();
+   // An active selected revision may never fall through to an unrestricted
+   // sync or preview pass. The synthetic scoped fixture supplies its own gate.
+   #[cfg(test)] if gate.is_none(){active_selection_store::guard_ordinary(self,&db)?;}
+   #[cfg(not(test))] active_selection_store::guard_ordinary(self,&db)?;
    #[cfg(test)]
    let preview_revision=if let Some((selection,_))=preview.as_ref(){
       use crate::managed_active_selection_contract::ActivationConfirmation;
@@ -730,6 +956,95 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    ensure!(store.append(&submitted,&ActivationConfirmation{expected_revision:0,receipt}).err().is_some_and(|e|e.to_string()=="scoped directory fixture admitted remote directory lacks explicit proof"),"active preflight implied parent not held");
    ensure!(store.latest()?.is_none()&&!fs::read_dir(&self.state)?.any(|entry|entry.ok().is_some_and(|e|e.file_name().to_string_lossy().starts_with(ACTIVE_PREFIX))),"active preflight published record");
    Ok(serde_json::json!({"reviewed":true,"held":true,"published":false}))
+  }
+  #[cfg(test)]
+  pub(super) fn fixture_selected_ack_rollback(&self)->Result<serde_json::Value>{
+   ensure!(std::thread::current().name()==Some("managed_local_profile::managed_sync_tests::sync_worker"),"selected acknowledgment fixture worker mismatch");
+   let root=PathBuf::from(std::env::var_os("CS_OWN_SYNC_ROOT").context("fixture root missing")?).canonicalize()?;
+   ensure!(root.parent()==Some(std::env::temp_dir().canonicalize()?.as_path())&&root.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-"))&&self.state==root.join("state-a")&&self.profile.workspace==root.join("workspace-a")&&self.profile.repository==root.join("repo"),"selected acknowledgment fixture escaped scope");
+   let path="Included/local.txt";let db=IndexDb::open(self)?;let before=self.sync_catalog()?;ensure!(db.file_anchors()?.is_empty()&&db.uploads()?.is_empty()&&db.pendings()?.is_empty()&&before.file_by_path(path).is_none(),"selected acknowledgment fixture not fresh");
+   let Seen::File(content)=read_seen(&self.authority,path)else{anyhow::bail!("selected acknowledgment fixture source missing")};let local=local_id_for(self,path,false)?;let logical=random_id()?;let recipe=self.legacy_write_recipe(path,&logical)?;
+   let candidate=Upload{path:path.into(),logical_id:logical.clone(),proposal:random_id()?,expected:before.generation(),content:content.clone().into(),local_id:Some(local.clone()),recipe:Some(recipe)};db.save_upload(&candidate)?;
+   let checks=std::cell::Cell::new(0usize);let check=|_:&IndexDb|->Result<()>{let n=checks.get()+1;checks.set(n);ensure!(n==1,"fixture refusal immediately before SQLite commit");Ok(())};
+   let e=db.commit_selected_fresh_anchor(path,&logical,&content,&local,Some(&candidate),&check).expect_err("selected acknowledgment injection accepted");
+   ensure!(checks.get()==2&&e.to_string()=="fixture refusal immediately before SQLite commit"&&db.file_anchors()?.is_empty()&&db.pendings()?.is_empty(),"selected acknowledgment rollback baseline differs");
+   let after=db.uploads()?;ensure!(after.len()==1&&after[0].1=="pending"&&serde_json::to_vec(&after[0].0)?==serde_json::to_vec(&candidate)?,"selected acknowledgment rollback outbox differs");
+   ensure!(self.sync_catalog()?.generation()==before.generation()&&local_id_for(self,path,false)?==local,"selected acknowledgment rollback changed source or catalog");
+   Ok(serde_json::json!({"rolled_back":true,"outbox_retained":true,"baseline_absent":true,"no_remote_commit":true}))
+  }
+  #[cfg(test)]
+  pub(super) fn fixture_active_user_confirmation_roundtrip(&self)->Result<serde_json::Value>{
+   ensure!(std::thread::current().name()==Some("managed_local_profile::managed_sync_tests::sync_worker"),"active user confirm fixture worker mismatch");
+   let root=PathBuf::from(std::env::var_os("CS_OWN_SYNC_ROOT").context("fixture root missing")?).canonicalize()?;
+   ensure!(root.parent()==Some(std::env::temp_dir().canonicalize()?.as_path())&&root.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-"))&&self.state==root.join("state-a")&&self.profile.workspace==root.join("workspace-a")&&self.profile.repository==root.join("repo"),"active confirm fixture profile escaped scope");
+   let index=self.profile.workspace.join(INDEX_NAME);ensure!(!index.exists(),"active confirm fixture index already present");
+   let initial=self.active_selection_status()?;ensure!(initial["active_revision"]==0&&initial["ordinary_sync_held"]==false&&!index.exists(),"active default status created index");
+   let draft=|selection:crate::allow_roots::Selection|->Result<Vec<u8>>{let page=self.workspace_selection_tree_json("",None,0,128)?;let context=serde_json::from_value(page["context"].clone())?;Ok(serde_json::to_vec(&ManagedWorkspaceSelectionDraft{context,selection})?)};
+   let root_file=draft(crate::allow_roots::Selection::Only(vec!["root.txt".into()]))?;ensure!(self.review_active_selection(&root_file).is_err()&&self.confirm_active_selection(&root_file,0,&"0".repeat(64),&"0".repeat(64),false).is_err()&&!index.exists(),"root-level file incorrectly accepted as directory scope");
+   let raw=draft(crate::allow_roots::Selection::Only(vec!["Included".into()]))?;let review=self.review_active_selection(&raw)?;
+   ensure!(review["selection_commit"]==false&&review["initial_typed_dirs_ready"]==true&&!index.exists(),"active review created index or scope");
+   let submitted=review["receipt"]["submitted_sha256"].as_str().context("fixture review input hash")?;let proof=review["receipt"]["review_sha256"].as_str().context("fixture review hash")?;
+   ensure!(self.confirm_active_selection(&raw,0,submitted,&"0".repeat(64),false).is_err()&&self.confirm_active_selection(&raw,0,submitted,proof,true).is_err()&&!index.exists(),"invalid explicit confirmation initialized index");
+   let activated=self.confirm_active_selection(&raw,0,submitted,proof,false)?;ensure!(activated["selection_commit"]==true&&activated["synced_or_deleted"]==false&&activated["active_revision"]==1&&activated["ordinary_sync_held"]==true,"explicit active receipt differs");
+   ensure!(self.active_selection_status()?["record_digest"]==activated["record_digest"]&&self.confirm_active_selection(&raw,0,submitted,proof,false).is_err(),"active revision readback/replay differs");
+   ensure!(self.sync_once().is_err(),"ordinary pass ignored selected activation");
+   let generation=self.sync_catalog()?.generation();let first=self.selected_sync_fresh_once("Included/local.txt",1,generation)?;
+   ensure!(first["uploaded"]==1&&first["remaining_fresh_observed"]==1,"explicit selected first file differs");
+   let after=self.sync_catalog()?;ensure!(after.file_by_path("Included/second.txt").is_none()&&after.file_by_path("Excluded/local.txt").is_none(),"selected explicit route transferred unrequested file");
+   let restore=draft(crate::allow_roots::Selection::All)?;let reviewed=self.review_active_selection(&restore)?;
+   let submitted=reviewed["receipt"]["submitted_sha256"].as_str().context("fixture restore input hash")?;let proof=reviewed["receipt"]["review_sha256"].as_str().context("fixture restore hash")?;
+   ensure!(self.confirm_active_selection(&restore,1,submitted,proof,false).is_err()&&self.active_selection_status()?["active_revision"]==1,"restore without explicit intent accepted");
+   let restored=self.confirm_active_selection(&restore,1,submitted,proof,true)?;
+   ensure!(restored["active_revision"]==2&&restored["selection_commit"]==true&&restored["synced_or_deleted"]==false&&restored["ordinary_sync_held"]==false,"restore All receipt differs");
+   ensure!(self.active_selection_status()?["record_digest"]==restored["record_digest"]&&self.sync_catalog()?.generation()==after.generation(),"restore All changed catalog or readback");
+   let db=IndexDb::open(self)?;ensure!(db.file_anchors()?.len()==1&&db.uploads()?.is_empty()&&db.pendings()?.is_empty(),"active confirmation fixture index differs");active_selection_store::guard_ordinary(self,&db)?;
+   Ok(serde_json::json!({"review_without_index":true,"invalid_confirmation_held":true,"selected_uploaded":1,"restored_all":true,"active_revision":2,"restored_without_sync":true}))
+  }
+  #[cfg(test)]
+  pub(super) fn fixture_selected_explicit_missing_anchor_hold(&self)->Result<serde_json::Value>{
+   use active_selection_store::ActiveStore;
+   use crate::managed_active_selection_contract::ActivationConfirmation;
+   ensure!(std::thread::current().name()==Some("managed_local_profile::managed_sync_tests::sync_worker"),"selected missing-anchor fixture worker mismatch");
+   let root=PathBuf::from(std::env::var_os("CS_OWN_SYNC_ROOT").context("fixture root missing")?).canonicalize()?;
+   ensure!(root.parent()==Some(std::env::temp_dir().canonicalize()?.as_path())&&root.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-"))&&self.state==root.join("state-a")&&self.profile.workspace==root.join("workspace-a")&&self.profile.repository==root.join("repo"),"selected missing-anchor fixture escaped scope");
+   let db=IndexDb::open(self)?;let anchors=db.file_anchors()?;ensure!(anchors.len()==1&&anchors[0].path=="Included/old.txt","selected missing-anchor fixture baseline differs");
+   let page=self.workspace_selection_tree_json("",None,0,128)?;let context=serde_json::from_value(page["context"].clone())?;
+   let raw=serde_json::to_vec(&ManagedWorkspaceSelectionDraft{context,selection:crate::allow_roots::Selection::Only(vec!["Included".into()])})?;
+   {let mut store=ActiveStore::open(self,&db)?;let receipt=store.review(&raw)?;store.append(&raw,&ActivationConfirmation{expected_revision:0,receipt})?;}drop(db);
+   // Explicit fixture-only independent remote and local removals create a
+   // retained genuine stale baseline; never remove anything in selected sync.
+   let generation=self.sync_catalog()?.generation();self.execute(Action::Delete{path:"Included/old.txt".into(),expected:generation})?;
+   let stale=workspace_target(&self.authority,"Included/old.txt",false)?;ensure!(security::identity(&stale,false)?==anchors[0].local_id.as_deref().context("fixture local id")?,"fixture original file identity differs");fs::remove_file(&stale)?;
+   let before=self.sync_catalog()?;ensure!(before.file_by_path("Included/old.txt").is_none()&&before.file_by_path("Included/new.txt").is_none(),"fixture remote target not fresh");
+   let result=self.selected_sync_fresh_once("Included/new.txt",1,before.generation());ensure!(result.is_err(),"selected missing anchor did not hold");
+   let after=self.sync_catalog()?;let db=IndexDb::open(self)?;let retained=db.file_anchors()?;
+   ensure!(after.generation()==before.generation()&&after.file_by_path("Included/new.txt").is_none()&&retained.len()==1&&retained[0].path==anchors[0].path&&retained[0].logical_id==anchors[0].logical_id&&retained[0].local_id==anchors[0].local_id&&retained[0].digest==anchors[0].digest&&retained[0].size==anchors[0].size&&db.pendings()?.is_empty()&&db.uploads()?.is_empty(),"selected missing anchor or outbox changed");
+   drop(db);let page=self.workspace_selection_tree_json("",None,0,128)?;let context=serde_json::from_value(page["context"].clone())?;
+   let restore=serde_json::to_vec(&ManagedWorkspaceSelectionDraft{context,selection:crate::allow_roots::Selection::All})?;let reviewed=self.review_active_selection(&restore)?;
+   let submitted=reviewed["receipt"]["submitted_sha256"].as_str().context("fixture restore input hash")?;let proof=reviewed["receipt"]["review_sha256"].as_str().context("fixture restore review hash")?;
+   let restored=self.confirm_active_selection(&restore,1,submitted,proof,true)?;ensure!(restored["active_revision"]==2&&restored["ordinary_sync_held"]==false&&restored["synced_or_deleted"]==false,"restore after missing selected anchor held incorrectly");
+   ensure!(self.sync_catalog()?.generation()==after.generation(),"restoration changed catalog");let db=IndexDb::open(self)?;ensure!(db.file_anchors()?.len()==1&&db.file_anchors()?[0].logical_id==anchors[0].logical_id&&db.uploads()?.is_empty(),"restoration changed stale baseline");
+   Ok(serde_json::json!({"held":true,"baseline_retained":true,"target_published":false,"restored_after_missing_anchor":true}))
+  }
+  #[cfg(test)]
+  pub(super) fn fixture_selected_explicit_route(&self,path:&str)->Result<serde_json::Value>{
+   use active_selection_store::ActiveStore;
+   use crate::managed_active_selection_contract::ActivationConfirmation;
+   ensure!(std::thread::current().name()==Some("managed_local_profile::managed_sync_tests::sync_worker"),"selected explicit route fixture worker mismatch");
+   let root=PathBuf::from(std::env::var_os("CS_OWN_SYNC_ROOT").context("fixture root missing")?).canonicalize()?;
+   ensure!(root.parent()==Some(std::env::temp_dir().canonicalize()?.as_path())&&root.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-"))&&self.state==root.join("state-a")&&self.profile.workspace==root.join("workspace-a")&&self.profile.repository==root.join("repo"),"selected explicit fixture profile escaped scope");
+   let generation=self.sync_catalog()?.generation();
+   ensure!(self.selected_sync_fresh_once(path,1,generation).is_err(),"selected route without active record unexpectedly ran");
+   let db=IndexDb::open(self)?;let page=self.workspace_selection_tree_json("",None,0,128)?;
+   let context:ManagedWorkspaceContext=serde_json::from_value(page["context"].clone())?;
+   let raw=serde_json::to_vec(&ManagedWorkspaceSelectionDraft{context,selection:crate::allow_roots::Selection::Only(vec!["Included".into()])})?;
+   {let mut store=ActiveStore::open(self,&db)?;ensure!(store.latest()?.is_none(),"selected explicit fixture history occupied");let receipt=store.review(&raw)?;store.append(&raw,&ActivationConfirmation{expected_revision:0,receipt})?;}
+   drop(db);
+   ensure!(self.sync_once().err().is_some_and(|e|e.to_string().contains("unrestricted sync")),"selected ordinary guard did not hold");
+   ensure!(self.selected_sync_fresh_once(path,2,generation).is_err()&&self.selected_sync_fresh_once(path,1,generation.wrapping_add(1)).is_err()&&self.selected_sync_fresh_once("Excluded/local.txt",1,generation).is_err(),"selected stale or excluded route did not hold");
+   let result=self.selected_sync_fresh_once(path,1,generation)?;
+   let next=self.sync_catalog()?.generation();ensure!(self.selected_sync_fresh_once(path,1,next).is_err(),"selected existing item replayed");
+   Ok(result)
   }
   #[cfg(test)]
 

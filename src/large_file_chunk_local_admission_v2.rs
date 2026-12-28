@@ -1070,10 +1070,171 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn v3_selected_committed_layout_observation_is_actual_data_not_candidate() -> Result<()> {
+        use super::super::split_catalog_v3::{attachment::{FirstAttachV3, FirstLocalV3, selection::{SelectionObservationV3, SelectedSourceV3}}, SplitCatalogOptInV3};
+        let temp=tempfile::tempdir()?;
+        let (authority,params)=fixture(temp.path())?;
+        let repo=FirstLocalV3::initialize(&authority.root,authority.binding.clone(),&authority.repo_id,&authority,SplitCatalogOptInV3::FreshInternalRepository)?;
+        let ctx=context(&authority);
+        let key=CatalogKey::new("synthetic-v3-layout-catalog",&params,&ctx.binding,&ctx.repo_id)?;
+        let codec=ChunkManifestCodecV2::new("synthetic-v3-layout-manifest",&params,&ctx.binding,&ctx.repo_id)?;
+        let workspace=private(&temp.path().join("workspace"))?;
+        let state=private(&temp.path().join("v3-state"))?;
+        let file=workspace.join("fresh.bin");
+        let data=vec![31u8;4*1024*1024+17];
+        fs::write(&file,&data)?;
+        let identity=security::identity(&file,false)?;
+        let revision=Cell::new(1u64);
+        let mut selected=SelectedSourceV3::begin(&workspace,&state,&ctx,&key,||
+            Ok(SelectionObservationV3 {binding:ctx.binding.clone(),repo_id:ctx.repo_id.clone(),profile_scope:"a".repeat(64),selection_revision:revision.get(),
+                selection:crate::allow_roots::Selection::Only(vec!["fresh.bin".into()]),policy_revision:1,excluded:false}))?;
+        let (source,chunks,decode)=owned_paths(temp.path())?;
+        let limits=ManifestLimitsV2::current();
+        let mut prepared=selected.prepare(&codec,&source,&chunks,limits,64*1024*1024)?;
+        let candidate=repo.admit_first(&ctx,&mut prepared,&codec,&key,limits,None,&decode,64*1024*1024,128*1024*1024)?;
+        drop(prepared);
+        assert!(repo.observe_selected_committed_data_layout(&mut selected,&key,&codec,limits,&decode,128*1024*1024).is_err());
+        assert_eq!(repo.attach_selected_first(&mut selected,&candidate,&key,&codec,limits,&decode,128*1024*1024)?,
+            FirstAttachV3::Committed{proposal:ctx.proposal_id.clone(),generation:1});
+        let head=authority.root.join("catalog-generations").join("generation-00000000000000000001");
+        let before=(security::identity(&head,false)?,fs::read(&head)?);
+        let observed=repo.observe_selected_committed_data_layout(&mut selected,&key,&codec,limits,&decode,128*1024*1024)?;
+        assert_eq!(observed.layout.context,ctx);
+        assert_eq!(observed.layout.catalog_generation,1);
+        assert_eq!(observed.layout.catalog_seal_digest,blake3::hash(&before.1).to_hex().to_string());
+        assert_eq!(observed.layout.sealed_reference,candidate.sealed_reference);
+        assert_eq!(observed.layout.data_parts,2);
+        assert_eq!(observed.layout.physical_members,candidate.component_count);
+        assert!(observed.layout.physical_members>observed.layout.data_parts);
+        assert_eq!(observed.layout.logical_digest,blake3::hash(&data).to_hex().to_string());
+        assert_eq!(observed.layout.data_wire.id,observed.layout.logical_digest);
+        assert_eq!(observed.layout.data_wire.size,data.len() as u64);
+        assert_eq!(observed.source_id,identity);
+        assert_eq!(observed.workspace_id,security::identity(&workspace,true)?);
+        assert_eq!(observed.observation.selection_revision,1);
+        assert!(opaque(&observed.pending_digest));
+        revision.set(2);
+        assert!(repo.observe_selected_committed_data_layout(&mut selected,&key,&codec,limits,&decode,128*1024*1024).is_err());
+        revision.set(1);
+        assert!(repo.observe_selected_committed_data_layout(&mut selected,&key,&codec,limits,&decode,128*1024*1024).is_err());
+        drop(selected);
+        assert_eq!((security::identity(&head,false)?,fs::read(&head)?),before);
+        assert_eq!(fs::read(&file)?,data);
+        Ok(())
+    }
+
+    #[test]
     fn v3_selected_source_actual_fixed4mib_commit_and_revision_hold() -> Result<()> {
         v3_selected_source_fixture(false)?;
         v3_selected_source_fixture(true)
     }
+    #[test]
+    fn v3_explicit_profile_authenticated_selection_and_first_baseline() -> Result<()> {
+        use super::super::split_catalog_v3::{attachment::selection::session::{FirstSessionOutcomeV3, FirstV3Session}, SplitCatalogOptInV3};
+        let temp=tempfile::tempdir()?; let (authority,_)=fixture(temp.path())?;
+        let workspace=private(&temp.path().join("workspace"))?;let state=private(&temp.path().join("v3-profile"))?;
+        let data:Vec<u8>=(0..4*1024*1024+17).map(|i|(i%251) as u8).collect();
+        let file=workspace.join("fresh.bin");fs::write(&file,&data)?;
+        let excluded=workspace.join("excluded.bin");fs::write(&excluded,b"selected profile exclusion fixture")?;
+        let source_before=security::identity(&file,false)?;let excluded_before=(security::identity(&excluded,false)?,fs::read(&excluded)?);
+        let selection=crate::allow_roots::Selection::Only(vec!["fresh.bin".into()]);
+        let opt=SplitCatalogOptInV3::FreshInternalRepository;let master="synthetic-v3-real-profile-master";
+        assert!(FirstV3Session::initialize(&workspace,&state,&authority.root,authority.binding.clone(),&authority.repo_id,master,selection.clone(),&authority,SplitCatalogOptInV3::Off,true).is_err());
+        assert!(!authority.root.exists());assert!(fs::read_dir(&state)?.next().is_none());
+        let reserved=crate::allow_roots::Selection::Only(vec![format!(".cloudsync-managed-stage-{}.tmp","a".repeat(64))]);
+        assert!(FirstV3Session::initialize(&workspace,&state,&authority.root,authority.binding.clone(),&authority.repo_id,master,reserved,&authority,opt,true).is_err());
+        for unsupported in ["nested/fresh.bin","中文.bin"] { let invalid=crate::allow_roots::Selection::Only(vec![unsupported.into()]); assert!(FirstV3Session::initialize(&workspace,&state,&authority.root,authority.binding.clone(),&authority.repo_id,master,invalid,&authority,opt,true).is_err()); }
+        assert!(!authority.root.exists());assert!(fs::read_dir(&state)?.next().is_none());
+        let initialized=FirstV3Session::initialize(&workspace,&state,&authority.root,authority.binding.clone(),&authority.repo_id,master,selection,&authority,opt,true)?;
+        drop(initialized);
+        assert!(FirstV3Session::open(&state,"wrong-synthetic-master",&authority,opt).is_err());
+        assert!(LocalManagedRepository::open(&authority.root,authority.binding.clone(),&authority.repo_id,&authority).is_err());
+        let session=FirstV3Session::open(&state,master,&authority,opt)?;
+        assert!(session.sync_first("fresh.bin",false).is_err());assert!(session.sync_first("excluded.bin",true).is_err());
+        assert!(fs::read_dir(state.join("v3-sync-state"))?.next().is_none());assert!(fs::read_dir(state.join("stage"))?.next().is_none());
+        let outcome=session.sync_first("fresh.bin",true)?;
+        let FirstSessionOutcomeV3::CommittedBaselineObserved{logical_id,proposal,generation,baseline_digest,verified_layout}=outcome else{anyhow::bail!("exact V3 first profile baseline not observed")};
+        assert_eq!(generation,1);assert!(opaque(&logical_id)&&opaque(&proposal));
+        assert_eq!((verified_layout.data_parts,verified_layout.part_bytes,verified_layout.wire_bytes,verified_layout.logical_bytes),
+            (2,4*1024*1024,data.len() as u64,data.len() as u64));
+        assert!(verified_layout.physical_members>verified_layout.data_parts);
+        assert!(opaque(&verified_layout.catalog_seal_digest)&&opaque(&verified_layout.sealed_manifest_digest));drop(session);
+        let baseline=state.join("v3-baselines").join(format!("{logical_id}.baseline-v3"));
+        let baseline_before=(security::identity(&baseline,false)?,fs::read(&baseline)?);
+        assert_eq!(blake3::hash(&baseline_before.1).to_hex().as_str(),baseline_digest);
+        assert_eq!(fs::read_dir(state.join("v3-baselines"))?.count(),1);
+        assert_eq!(fs::read_dir(state.join("v3-sync-state"))?.count(),2);
+        assert_eq!(fs::read_dir(authority.root.join("catalog-generations"))?.count(),1);
+        let reopened=FirstV3Session::open(&state,master,&authority,opt)?;
+        // Second-generation sync is explicitly unsupported, not a duplicate.
+        assert!(reopened.sync_first("fresh.bin",true).is_err());
+        use super::super::split_catalog_v3::attachment::selection::session::cold::ColdReadV3;
+        let head=authority.root.join("catalog-generations").join("generation-00000000000000000001");
+        let head_before=(security::identity(&head,false)?,fs::read(&head)?);
+        let out_root=private(&temp.path().join("cold-output"))?;let output=out_root.join("fresh-copy.bin");
+        assert!(reopened.read_first("fresh.bin",&output,false).is_err());assert!(reopened.read_first("excluded.bin",&output,true).is_err());assert!(!output.exists());
+        // Own fixture only: retain rather than delete original source. The cold
+        // read authorizes current catalog bytes even when selected local leaf is absent.
+        let retained=workspace.join("retained-original.bin");assert!(!retained.exists());fs::rename(&file,&retained)?;assert!(!file.exists());
+        let cold=reopened.read_first("fresh.bin",&output,true)?;
+        let ColdReadV3::Verified{path:actual,bytes,digest,file_id,generation}=cold else{anyhow::bail!("V3 cold read not verified")};
+        assert_eq!(actual,output);assert_eq!(bytes,data.len() as u64);assert_eq!(digest,blake3::hash(&data).to_hex().to_string());assert_eq!(generation,1);
+        assert_eq!(security::identity(&output,false)?,file_id);assert_eq!(fs::read(&output)?,data);assert!(!file.exists());
+        assert!(reopened.read_first("fresh.bin",&output,true).is_err());assert_eq!(security::identity(&output,false)?,file_id);assert_eq!(fs::read(&output)?,data);
+        assert_eq!((security::identity(&head,false)?,fs::read(&head)?),head_before);
+        assert_eq!(fs::read_dir(authority.root.join("catalog-generations"))?.count(),1);assert_eq!(fs::read_dir(state.join("v3-sync-state"))?.count(),2);
+        fs::rename(&retained,&file)?;drop(reopened);
+        assert_eq!((security::identity(&baseline,false)?,fs::read(&baseline)?),baseline_before);
+        assert_eq!(security::identity(&file,false)?,source_before);assert_eq!(fs::read(&file)?,data);
+        assert_eq!((security::identity(&excluded,false)?,fs::read(&excluded)?),excluded_before);
+        Ok(())
+    }
+    #[test]
+    fn v3_explicit_8mib_profile_streams_first_source_and_cold_read() -> Result<()> {
+        use super::super::split_catalog_v3::{
+            attachment::selection::session::{cold::ColdReadV3, FirstSessionOutcomeV3, FirstV3Session},
+            SplitCatalogOptInV3,
+        };
+        let temp=tempfile::tempdir()?;
+        let (authority,_)=fixture(temp.path())?;
+        let workspace=private(&temp.path().join("workspace"))?;
+        let state=private(&temp.path().join("profile"))?;
+        let output_root=private(&temp.path().join("output"))?;
+        let source=workspace.join("fresh.bin");
+        let size=8*1024*1024+17u64;
+        let mut file=fs::OpenOptions::new().create_new(true).write(true).open(&source)?;
+        let mut remaining=size; let mut offset=0u64; let mut block=[0u8;64*1024];
+        let mut expected=blake3::Hasher::new();
+        while remaining>0 {
+            let n=remaining.min(block.len() as u64) as usize;
+            for (i,b) in block[..n].iter_mut().enumerate() {*b=((offset+i as u64)%251) as u8;}
+            file.write_all(&block[..n])?;expected.update(&block[..n]);offset+=n as u64;remaining-=n as u64;
+        }
+        file.sync_all()?;drop(file);
+        let expected=expected.finalize().to_hex().to_string();
+        let selection=crate::allow_roots::Selection::Only(vec!["fresh.bin".into()]);
+        let master="synthetic-v3-explicit-8mib-master";let opt=SplitCatalogOptInV3::FreshInternalRepository;
+        assert!(FirstV3Session::initialize_with_part(&workspace,&state,&authority.root,authority.binding.clone(),&authority.repo_id,master,selection.clone(),&authority,opt,true,16*1024*1024).is_err());
+        assert!(!authority.root.exists());assert!(fs::read_dir(&state)?.next().is_none());
+        let session=FirstV3Session::initialize_with_part(&workspace,&state,&authority.root,authority.binding.clone(),&authority.repo_id,master,selection,&authority,opt,true,8*1024*1024)?;
+        drop(session);
+        let session=FirstV3Session::open(&state,master,&authority,opt)?;
+        let FirstSessionOutcomeV3::CommittedBaselineObserved{generation:1,verified_layout,..}=session.sync_first("fresh.bin",true)?
+            else{anyhow::bail!("8MiB profile verified layout not observed")};
+        assert_eq!((verified_layout.data_parts,verified_layout.part_bytes,verified_layout.wire_bytes,verified_layout.logical_bytes),(2,8*1024*1024,size,size));
+        assert!(verified_layout.physical_members>verified_layout.data_parts);
+        drop(session);
+        let session=FirstV3Session::open(&state,master,&authority,opt)?;
+        let output=output_root.join("cold.bin");
+        let ColdReadV3::Verified{bytes,digest,generation,..}=session.read_first("fresh.bin",&output,true)? else {anyhow::bail!("8MiB profile cold read not verified")};
+        assert_eq!((bytes,digest,generation),(size,expected.clone(),1));
+        let mut read=File::open(&output)?;let mut count=0u64;let mut actual=blake3::Hasher::new();
+        loop {let n=read.read(&mut block)?;if n==0{break;}count+=n as u64;actual.update(&block[..n]);}
+        assert_eq!(count,size);assert_eq!(actual.finalize().to_hex().as_str(),expected);
+        assert!(session.sync_first("fresh.bin",true).is_err());assert_eq!(fs::read_dir(authority.root.join("catalog-generations"))?.count(),1);
+        Ok(())
+    }
+
     #[test]
     fn local_v2_admission_stale_authority_quota_and_occupied_member_hold() -> Result<()> {
         let temp = tempfile::tempdir()?;

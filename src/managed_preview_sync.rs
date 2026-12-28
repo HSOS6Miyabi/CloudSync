@@ -623,6 +623,12 @@ impl ManagedSession {
     }
     pub(super) fn sync_with_previews(&self) -> Result<serde_json::Value> {
         let report = self.sync_once()?;
+        // Content may already be committed. Scope/lock uncertainty refuses
+        // the preview phase without misreporting the completed content pass.
+        let _scope = match self.ordinary_preview_fence(){
+            Ok(lease)=>lease,
+            Err(_)=>{let mut result=serde_json::to_value(&report)?;result["previews"]=serde_json::json!({"published":0,"hits":0,"deferred":0,"scan_complete":false});return Ok(result)}
+        };
         #[cfg(test)] {self.preview_after_sync(report,None)}
         #[cfg(not(test))] {self.preview_after_sync(report)}
     }

@@ -12,9 +12,52 @@ use crate::{
     streaming_object::{self, StreamingObjectStore},
 };
 use md5::{Digest, Md5};
+#[path = "managed_split_catalog_v3_session.rs"]
+pub(in super::super::super) mod session;
 const PART: u64 = 4 * 1024 * 1024;
-const MAX_LOGICAL: u64 = PART * 127;
+const PART_8_MIB: u64 = 8 * 1024 * 1024;
+
+/// Selected profile's sealed numeric extent. Existing fixed4MiB stays default;
+/// explicit fixed8MiB uses the same wire recipe and manifest/storage limits.
+fn raw_part_supported(part: u64) -> bool {
+    matches!(part, PART | PART_8_MIB)
+}
+fn raw_split_extent(part: u64, size: u64) -> bool {
+    let limits = ManifestLimitsV2::current();
+    raw_part_supported(part)
+        && size > part
+        && size <= limits.max_logical
+        && size <= limits.max_wire_object
+        && part <= limits.max_part
+        && size.div_ceil(part) < limits.max_members as u64
+}
+#[cfg(test)]
+#[test]
+fn v3_explicit_raw_extent_profiles_keep_manifest_member_and_wire_bounds() {
+    assert!(raw_split_extent(PART, 508 * 1024 * 1024));
+    assert!(!raw_split_extent(PART, 508 * 1024 * 1024 + 1));
+    assert!(raw_split_extent(PART_8_MIB, 508 * 1024 * 1024 + 1));
+    assert!(raw_split_extent(PART_8_MIB, 1016 * 1024 * 1024));
+    assert!(!raw_split_extent(PART_8_MIB, 1016 * 1024 * 1024 + 1));
+    assert!(!raw_split_extent(PART_8_MIB, PART_8_MIB));
+    assert!(!raw_split_extent(0, u64::MAX));
+    assert!(!raw_split_extent(16 * 1024 * 1024, 1024 * 1024 * 1024));
+    assert!(!raw_split_extent(PART_8_MIB, u64::MAX));
+}
 const PENDING_DOMAIN: &str = "catalog-v3-selected-pending";
+
+/// Descriptive observation of a verified committed first Data layout and live
+/// selected source. Not a registration/queue/native publication authority.
+/// Reacquire actual selection, catalog and physical identities before use;
+/// this snapshot is not a durable baseline or a recoverable grant.
+#[derive(Debug, PartialEq, Eq)]
+pub(in super::super::super) struct SelectedCommittedDataLayoutV3 {
+    pub(in super::super::super) layout: VerifiedDataLayoutV3,
+    pub(in super::super::super) observation: SelectionObservationV3,
+    pub(in super::super::super) workspace_id: String,
+    pub(in super::super::super) source_id: String,
+    pub(in super::super::super) pending_digest: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +144,17 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
         key: &CatalogKey,
         observe: F,
     ) -> Result<Self> {
+        Self::begin_with_part(workspace, state, ctx, key, PART, observe)
+    }
+    fn begin_with_part(
+        workspace: &Path,
+        state: &Path,
+        ctx: &ManifestContextV2,
+        key: &CatalogKey,
+        part: u64,
+        observe: F,
+    ) -> Result<Self> {
+        ensure!(raw_part_supported(part), "unsupported V3 Raw part profile");
         ensure!(
             !workspace.starts_with(state)
                 && !state.starts_with(workspace)
@@ -133,8 +187,8 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
         let source_id = security::locked_id(&source)?;
         let size = source.metadata()?.len();
         ensure!(
-            size > PART && size <= MAX_LOGICAL,
-            "V3 first typed4MiB split extent"
+            raw_split_extent(part, size),
+            "V3 first typed Raw split extent"
         );
         let (logical_digest, md5) = source_digest(&mut source, size)?;
         let pending = PendingV3 {
@@ -148,7 +202,7 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
             logical_size: size,
             logical_digest,
             md5,
-            part_bytes: PART,
+            part_bytes: part,
         };
         workspace_lease.verify()?;
         state_lease.verify()?;
@@ -274,7 +328,7 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
             ctx,
             1,
             WireRecipeV2::RcloneSimpleJson {
-                part_bytes: PART,
+                part_bytes: self.pending.part_bytes,
                 pattern: "*.rclone_chunk.###".into(),
                 start_from: 1,
                 txn: Some(ctx.proposal_id[..8].to_owned()),
@@ -406,8 +460,8 @@ impl<A: Authority> FirstLocalV3<'_, A> {
         let group = &manifest.groups[0];
         ensure!(
             group.role == WireRoleV2::Data
-                && matches!(&group.recipe, WireRecipeV2::RcloneSimpleJson{part_bytes, pattern, start_from:1, txn:Some(txn), small_wrapper:false, hashes} if *part_bytes == PART && pattern == "*.rclone_chunk.###" && txn == &candidate.context.proposal_id[..8] && hashes.md5.as_ref() == Some(&source.pending.md5) && hashes.sha1.is_none() && hashes.sha256.is_none()),
-            "V3 selected actual fixed4MiB recipe differs"
+                && matches!(&group.recipe, WireRecipeV2::RcloneSimpleJson{part_bytes, pattern, start_from:1, txn:Some(txn), small_wrapper:false, hashes} if *part_bytes == source.pending.part_bytes && raw_split_extent(*part_bytes, source.pending.logical_size) && pattern == "*.rclone_chunk.###" && txn == &candidate.context.proposal_id[..8] && hashes.md5.as_ref() == Some(&source.pending.md5) && hashes.sha1.is_none() && hashes.sha256.is_none()),
+            "V3 selected actual fixed Raw recipe differs"
         );
         drop(object);
         source.exact_pending(key)?;
@@ -432,6 +486,38 @@ impl<A: Authority> FirstLocalV3<'_, A> {
     /// In-process selected recovery under the same current source/pass lock.
     /// A physical committed head is not a selected baseline acknowledgement:
     /// bind it to the exact retained pending digest and requalify the live fence.
+    /// Read-only actual current first commit, never candidate-only. The exact
+    /// source remains held through complete logical read and final fences.
+    pub(in super::super::super) fn observe_selected_committed_data_layout<
+        F: Fn() -> Result<SelectionObservationV3>,
+    >(
+        &self, source: &mut SelectedSourceV3<F>, key: &CatalogKey,
+        codec: &ChunkManifestCodecV2, limits: ManifestLimitsV2, decode_stage: &Path, quota: u64,
+    ) -> Result<SelectedCommittedDataLayoutV3> {
+        source.exact_pending(key)?;
+        self.guard(key)?;
+        let (_,layout)=self.with_committed_first_layout_bound(
+            &source.pending.context.proposal_id,key,codec,None,limits,decode_stage,quota,
+            Some((&source.pending.context.logical_id,&source.pending_file.digest)),
+            |reader| { std::io::copy(reader,&mut std::io::sink())?; Ok(()) },
+        )?;
+        source.exact_pending(key)?;
+        self.guard(key)?;
+        ensure!(layout.context==source.pending.context && layout.catalog_generation==1
+            && layout.logical_size==source.pending.logical_size
+            && layout.logical_digest==source.pending.logical_digest
+            && layout.data_wire.size==source.pending.logical_size
+            && layout.data_wire.id==source.pending.logical_digest
+            && layout.data_parts>=2, "V3 committed Data layout differs from current selected raw source");
+        Ok(SelectedCommittedDataLayoutV3 {
+            layout,
+            observation:source.pending.observation.clone(),
+            workspace_id:source.pending.workspace_id.clone(),
+            source_id:source.pending.source_id.clone(),
+            pending_digest:source.pending_file.digest.clone(),
+        })
+    }
+
     pub(in super::super::super) fn reconcile_selected_first<
         F: Fn() -> Result<SelectionObservationV3>,
     >(

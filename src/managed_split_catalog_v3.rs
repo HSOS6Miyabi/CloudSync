@@ -14,6 +14,22 @@ pub(super) mod attachment;
 const V3_DOMAIN: &str = "catalog-v3-split";
 const V3_ROWS_MAX: usize = 8192;
 
+/// Internal snapshot of actual verified data. Not a catalog/selection/CF grant.
+/// The prospective reader discards this; only the selected committed reader
+/// can return it after its independent intent, attempt and source fences.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct VerifiedDataLayoutV3 {
+    pub(super) context: ManifestContextV2,
+    pub(super) catalog_generation: u64,
+    pub(super) catalog_seal_digest: String,
+    pub(super) sealed_reference: ObjectRef,
+    pub(super) logical_size: u64,
+    pub(super) logical_digest: String,
+    pub(super) data_wire: ObjectRef,
+    pub(super) data_parts: usize,
+    pub(super) physical_members: usize,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SplitCatalogOptInV3 {
     #[default]
@@ -314,6 +330,7 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
             current,
             consume,
         )
+        .map(|(value, _)| value)
     }
     // Caller establishes exact prospective or active generation authority;
     // same actual decoder and sticky authority fence for both.
@@ -330,7 +347,35 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
         quota: u64,
         current: impl Fn() -> Result<()>,
         consume: impl FnOnce(&mut dyn Read) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<(T, VerifiedDataLayoutV3)> {
+        self.read_verified_v3_snapshot_gate(
+            snapshot_sealed,
+            expected_generation,
+            id,
+            key,
+            codec,
+            content_key,
+            limits,
+            private_stage,
+            quota,
+            current,
+            |reader, _| consume(reader),
+        )
+    }
+    fn read_verified_v3_snapshot_gate<T>(
+        &self,
+        snapshot_sealed: &[u8],
+        expected_generation: u64,
+        id: &str,
+        key: &CatalogKey,
+        codec: &ChunkManifestCodecV2,
+        content_key: Option<(u32, &RcloneCrypt)>,
+        limits: ManifestLimitsV2,
+        private_stage: &Path,
+        quota: u64,
+        current: impl Fn() -> Result<()>,
+        consume: impl FnOnce(&mut dyn Read, &dyn Fn() -> Result<()>) -> Result<T>,
+    ) -> Result<(T, VerifiedDataLayoutV3)> {
         current()?;
         let snapshot = CatalogV3::open(key, expected_generation, snapshot_sealed)?;
         let live = snapshot.split_row(id)?;
@@ -393,12 +438,42 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
             guard: catalog_read_guard,
             failed: false,
         };
-        let value = consume(&mut fenced)?;
+        let final_gate = || -> Result<()> {
+            object.check()?;
+            self.catalog_guard(key)?;
+            current()
+        };
+        let value = consume(&mut fenced, &final_gate)?;
         ensure!(!fenced.failed, "V3 candidate reader failed during consume");
         object.check()?;
         self.catalog_guard(key)?;
         current()?;
-        Ok(value)
+        // Canonical validated manifest groups are Data followed by optional
+        // Sidecar. The Data count, never the physical member count, is the
+        // actual split witness. The complete sealed digest binds all members.
+        let data = manifest
+            .groups
+            .first()
+            .context("V3 verified Data group absent")?;
+        ensure!(
+            data.role == crate::large_file_chunk_manifest_v2::WireRoleV2::Data
+                && data.parts.len() == layout.data_nonempty_parts,
+            "V3 verified Data group differs"
+        );
+        Ok((
+            value,
+            VerifiedDataLayoutV3 {
+                context: context.clone(),
+                catalog_generation: expected_generation,
+                catalog_seal_digest: blake3::hash(snapshot_sealed).to_hex().to_string(),
+                sealed_reference: sealed_reference.clone(),
+                logical_size: *logical_size,
+                logical_digest: logical_digest.clone(),
+                data_wire: data.original.clone(),
+                data_parts: layout.data_nonempty_parts,
+                physical_members: layout.physical_members,
+            },
+        ))
     }
 }
 

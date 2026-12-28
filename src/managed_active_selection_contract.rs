@@ -57,6 +57,7 @@ pub(crate) struct ActivationConfirmation{
 pub(crate) struct ReviewedScope{
  receipt:ReviewReceipt,
  selection:Selection,
+ preview:ManagedWorkspaceSelectionPreview,
 }
 impl ReviewedScope{
  pub(crate) fn observe(session:&ManagedSession,submitted:&[u8],prior:Option<&ActiveSelectionRecord>)->Result<Self>{
@@ -79,10 +80,11 @@ impl ReviewedScope{
     let active_revision=prior.map_or(0,|r|r.revision);let prior_digest=prior.map(|r|r.digest.clone());
     let review_bytes=serde_json::to_vec(&("CloudSync/managed-active-selection-review-v1",active_revision,&prior_digest,&preview))?;
     ensure!(review_bytes.len()<=ACTIVE_RECORD_LIMIT,"managed active review exceeds bound");
-    let receipt=ReviewReceipt{context:preview.context,active_revision,prior_digest,submitted_sha256:sha(submitted),review_sha256:sha(&review_bytes),intent};
-    Ok(Self{receipt,selection:canonical})
+    let receipt=ReviewReceipt{context:preview.context.clone(),active_revision,prior_digest,submitted_sha256:sha(submitted),review_sha256:sha(&review_bytes),intent};
+    Ok(Self{receipt,selection:canonical,preview})
  }
  pub(crate) fn receipt(&self)->&ReviewReceipt{&self.receipt}
+ pub(crate) fn preview(&self)->&ManagedWorkspaceSelectionPreview{&self.preview}
  // A candidate record is not active. A future independently reviewed
  // immutable no-replace CAS store must publish it under existing sync.lock
  // and verify exact durable history/identity before the engine can consume.
@@ -154,6 +156,7 @@ impl ActiveSelectionRecord{
  }
  pub(crate) fn profile_scope(&self)->&str{&self.reviewed.catalog.profile_scope}
  pub(crate) fn revision(&self)->u64{self.revision}
+ pub(crate) fn digest(&self)->&str{&self.digest}
  pub(crate) fn selection(&self)->&Selection{&self.selection}
 }
 #[cfg(test)]

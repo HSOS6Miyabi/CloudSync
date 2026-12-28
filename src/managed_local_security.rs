@@ -119,6 +119,9 @@
   pub fn ensure_hidden(p:&Path)->Result<()>{let m=ordinary(p,true)?;ensure!(m.file_attributes()&2!=0,"managed index is not hidden");Ok(())}
   pub fn mark_hidden(p:&Path)->Result<()>{ordinary(p,true)?;let w=wide(p);unsafe{let old=windows_sys::Win32::Storage::FileSystem::GetFileAttributesW(w.as_ptr());ensure!(old!=u32::MAX,"cannot inspect managed index attributes");ensure!(windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(w.as_ptr(),(old&!16)|2)!=0,"cannot hide managed index");}ensure_hidden(p)}
   pub fn exclusive_lock(p:&Path)->Result<File>{let f=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;let m=f.metadata()?;ensure!(m.is_file()&&m.file_attributes()&0x400==0,"unsafe managed sync lock");Ok(f)}
+  // Observe an already initialized managed index under its exact lock; never
+  // create/recreate a missing sync.lock from a read-only selection review.
+  pub(crate) fn existing_exclusive_lock(p:&Path)->Result<File>{ordinary(p,false)?;let before=identity(p,false)?;let f=fs::OpenOptions::new().read(true).write(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;ensure!(locked_id(&f)?==before,"managed existing sync lock identity changed");locked_path_matches(&f,p)?;Ok(f)}
   pub fn move_no_replace(from:&Path,to:&Path)->Result<()>{ordinary(from,false)?;ordinary(to.parent().context("archive parent")?,true)?;unsafe{if windows_sys::Win32::Storage::FileSystem::MoveFileExW(wide(from).as_ptr(),wide(to).as_ptr(),0)==0{return Err(std::io::Error::last_os_error().into())}}Ok(())}
 
   // The managed replacement path is current-user-owned and same-volume. The
