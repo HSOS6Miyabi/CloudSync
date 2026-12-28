@@ -264,6 +264,32 @@ struct TrackedItemMeta {
     last_source_digest: [u8; 32],
 }
 
+/// Match the exact V2 value emitted by native map_joint_property_entry and
+/// processor_glyph_map::specs; parsed ids alone accept malformed raw strings.
+fn joint_property_value(id: u8, icon: u16) -> Option<&'static str> {
+    match (id, icon) {
+        (1, 202) => Some("Included in sync scope / 已纳入同步范围"),
+        (1, 231) => Some("Excluded from sync / 已排除同步"),
+        (2, 232) => Some("Sync failed / 同步失败"),
+        (2, 233) => Some("Sync conflict / 同步冲突"),
+        (3, 241) => Some("Encryption enabled / 已启用加密"),
+        (4, 242) => Some("Compression enabled / 已启用压缩"),
+        (5, 243) => Some("Packing enabled / 已启用打包"),
+        (6, 244) => Some("Self-hosted preview enabled / 已启用自托管缩略图"),
+        _ => None,
+    }
+}
+
+fn matches_joint_readback(states: &[super::CustomStateEntry], resources: &[(u8, u16)]) -> bool {
+    states.len() == resources.len()
+        && states.iter().zip(resources).all(|(st, &(pid, iid))| {
+            st.id == i32::from(pid)
+                && st.id_raw == pid.to_string()
+                && joint_property_value(pid, iid) == Some(st.value.as_str())
+                && st.icon_reference.ends_with(&format!(",-{iid}"))
+        })
+}
+
 pub struct JointWorkspacePublisher {
     queue: JointQueue,
     grant: QueueGrant,
@@ -588,13 +614,7 @@ impl JointWorkspacePublisher {
         let states = publish(&target, (root_vol, root_fid), (item_vol, item_fid), is_dir, &resources)?;
         // A changed policy or a path replacement during SetAsync/readback
         // must leave the durable attempt uncertain, even if the icons match.
-        let matches_readback = states.len() == resources.len()
-            && states
-                .iter()
-                .zip(resources.iter())
-                .all(|(st, (pid, iid))| {
-                    st.id == i32::from(*pid) && st.icon_reference.ends_with(&format!(",-{iid}"))
-                });
+        let matches_readback = matches_joint_readback(&states, &resources);
         let states_bytes = serde_json::to_vec(&states)?;
         let receipt = nonzero_hash(
             "joint-ack-receipt",
@@ -694,7 +714,7 @@ mod joint_queue_workspace_tests {
 
     fn fake_readback(resources: &[(u8, u16)]) -> Vec<super::super::CustomStateEntry> {
         resources.iter().map(|&(id, icon)| super::super::CustomStateEntry {
-            id: id.into(), id_raw: id.to_string(), value: "test".into(),
+            id: id.into(), id_raw: id.to_string(), value: joint_property_value(id, icon).unwrap().into(),
             icon_reference: format!("fixture,-{icon}"),
         }).collect()
     }
@@ -814,6 +834,45 @@ mod joint_queue_workspace_tests {
             "SELECT count(*) FROM explorer_joint_policy_item_v1 WHERE attempt=1 AND ack IS NULL AND receipt IS NULL",
             [], |r| r.get(0))?;
         assert_eq!(pending, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_joint_id_or_wrong_value_never_acknowledges_even_stable_readback() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        set_policy(state.path(), 1)?;
+        let mut publisher = JointWorkspacePublisher::open_owned_queue(root.path(), state.path())?;
+        let all = [(1, 202), (2, 233), (3, 241), (4, 242), (5, 243), (6, 244)];
+        assert!(matches_joint_readback(&fake_readback(&all), &all));
+        assert!(matches_joint_readback(&fake_readback(&[(1, 231), (2, 232)]), &[(1, 231), (2, 232)]));
+        for (name, is_dir) in [("raw-id", false), ("wrong-value", true), ("healthy", false)] {
+            let path = root.path().join(name);
+            if is_dir { fs::create_dir(&path)?; } else { fs::write(&path, b"sample")?; }
+            let acked = publisher.publish_with(root.path(), state.path(), "epoch", name, "v1", false,
+                &JointBadgeEvidence::KnownAbsent, |_, _, _, observed_dir, icons| {
+                    assert_eq!(observed_dir, is_dir);
+                    let mut states = fake_readback(icons);
+                    match name {
+                        "raw-id" => states[0].id_raw = "1garbage".into(),
+                        "wrong-value" => states[0].value = joint_property_value(1, 231).unwrap().into(),
+                        _ => {}
+                    }
+                    Ok(states)
+                })?;
+            assert_eq!(acked, name == "healthy");
+            if name != "healthy" {
+                assert!(!publisher.publish_with(root.path(), state.path(), "epoch", name, "v1", false,
+                    &JointBadgeEvidence::KnownAbsent, |_, _, _, _, _| panic!("retried uncertain write"))?);
+            }
+        }
+        drop(publisher);
+        let db = rusqlite::Connection::open_with_flags(state.path().join(EXPLORER_JOINT_QUEUE_DB),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let pending: i64 = db.query_row(
+            "SELECT count(*) FROM explorer_joint_policy_item_v1 WHERE attempt=1 AND ack IS NULL AND receipt IS NULL",
+            [], |r| r.get(0))?;
+        assert_eq!(pending, 2);
         Ok(())
     }
 
