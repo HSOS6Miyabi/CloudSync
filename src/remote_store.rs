@@ -145,6 +145,21 @@ pub(crate) struct DirectWebdavPublished{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Multipart{part:usize,concurrency:usize}
+/// Additive diagnostic for the configured and size-adjusted S3 wire upload.
+/// Does not describe portable split chunks, change upload behavior, or reserve memory.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[non_exhaustive]
+pub struct S3MultipartWirePlan{
+    pub configured_part_bytes:u64,
+    pub configured_concurrency:usize,
+    pub effective_part_bytes:u64,
+    pub effective_concurrency:usize,
+    /// Zero for the single PUT route; otherwise the planned multipart part count.
+    pub multipart_part_count:u64,
+    /// Modeled payload-buffer allowance, not a measured process RSS or hard cap.
+    /// Excludes HTTP/TLS, allocator, metadata and other simultaneous uploads.
+    pub estimated_payload_buffer_bytes:u64,
+}
 // Small writes must read the same handle that supplied the threshold size.
 // Never reopen its path or allocate/read through an unbounded EOF scan.
 async fn read_small_publish_source(mut source:impl tokio::io::AsyncRead+Unpin,expected:u64)->Result<Vec<u8>>{
@@ -192,6 +207,31 @@ impl Multipart{
         let part=self.part.max(usize::try_from(required)?);
         ensure!(part<=1024*1024*1024,"S3 object is too large for the 1024 MiB multipart buffer limit");
         Ok(Self{part,concurrency:self.concurrency.min((1024*1024*1024/part).max(1))})
+    }
+    fn wire_plan(self,size:u64)->Result<S3MultipartWirePlan>{
+        // Preserve the existing adaptive calculation and route threshold exactly.
+        let effective=self.for_size(size)?;
+        let part=effective.part as u64;
+        let count=if size<=part{0}else{size.div_ceil(part)};
+        let estimated=if count==0{
+            // Single PUT retains the exact input allocation and a one-byte EOF check.
+            size.checked_add(1)
+        }else{
+            // OpenDAL 0.59.5 has both a WriteGenerator assembly QueueBuf and a
+            // MultipartWriter pending cache, in addition to concurrent part tasks.
+            // Add the reusable 1 MiB source scratch and an owned input copy which
+            // can coexist with pending work. This is a payload allowance only.
+            part.checked_mul(effective.concurrency as u64+2)
+                .and_then(|n|n.checked_add(2*1024*1024))
+        }.context("S3 wire plan payload estimate overflow")?;
+        Ok(S3MultipartWirePlan{
+            configured_part_bytes:self.part as u64,
+            configured_concurrency:self.concurrency,
+            effective_part_bytes:part,
+            effective_concurrency:effective.concurrency,
+            multipart_part_count:count,
+            estimated_payload_buffer_bytes:estimated,
+        })
     }
 }
 // Bind the S3 mutation to the freshly verified strong object validator.
@@ -2160,6 +2200,35 @@ mod multipart_tests{
         }
     }
     #[test]
+    fn s3_wire_plan_separates_config_adaptation_and_payload_allowance(){
+        const MIB:u64=1024*1024;
+        let mut options=HashMap::from([("multipart_part_mib".into(),"5".into()),("multipart_concurrency".into(),"8".into())]);
+        let configured=Multipart::from_options(&mut options).unwrap();
+        let single=configured.wire_plan(5*MIB).unwrap();
+        assert_eq!(single.multipart_part_count,0);
+        assert_eq!(single.estimated_payload_buffer_bytes,5*MIB+1);
+        let multi=configured.wire_plan(5*MIB+1).unwrap();
+        assert_eq!(multi.multipart_part_count,2);
+        assert_eq!(multi.configured_part_bytes,5*MIB);
+        assert_eq!(multi.effective_part_bytes,5*MIB);
+        assert_eq!(multi.effective_concurrency,8);
+        assert_eq!(multi.estimated_payload_buffer_bytes,52*MIB);
+        let mut max=HashMap::from([("multipart_part_mib".into(),"512".into()),("multipart_concurrency".into(),"2".into())]);
+        let max=Multipart::from_options(&mut max).unwrap();
+        let nominal=max.wire_plan(1024*MIB+1).unwrap();
+        assert_eq!(nominal.estimated_payload_buffer_bytes,2050*MIB);
+        let size=512*MIB*10000+1;
+        let adaptive=max.wire_plan(size).unwrap();
+        assert_eq!(adaptive.configured_part_bytes,512*MIB);
+        assert_eq!(adaptive.effective_part_bytes,513*MIB);
+        assert_eq!(adaptive.effective_concurrency,1);
+        assert!(adaptive.multipart_part_count<=10000);
+        assert_eq!(adaptive.estimated_payload_buffer_bytes,1541*MIB);
+        assert!(max.wire_plan(1024*MIB*10000+1).is_err());
+        assert_eq!(max.for_size(size).unwrap().part as u64,adaptive.effective_part_bytes);
+        assert!(Store::Local(std::path::PathBuf::new()).s3_multipart_wire_plan(size).unwrap().is_none());
+    }
+    #[test]
     fn tuning_preserves_storage_identity(){
         let mut config=Config{backend:"s3".into(),options:BTreeMap::from([("bucket".into(),"test".into())]),credentials:BTreeMap::new()};
         let identity=config.fingerprint().unwrap();
@@ -2591,6 +2660,14 @@ impl Store{
                 Some((m.part, m.concurrency))
             }
             _ => None,
+        }
+    }
+    /// Read-only additive diagnostic. Existing configured tuple and upload path
+    /// remain unchanged; this does not query or assert provider capabilities.
+    pub fn s3_multipart_wire_plan(&self,object_size:u64)->Result<Option<S3MultipartWirePlan>>{
+        match self{
+            Self::Remote{op,multipart:Some(m),..} if op.info().scheme()=="s3"=>Ok(Some(m.wire_plan(object_size)?)),
+            _=>Ok(None),
         }
     }
     pub(crate) fn observe_direct_verified(&self,p:&str,limit:u64)->Result<Option<DirectRemoteObservation>>{

@@ -67,6 +67,8 @@ struct SanitizedWireEvent {
     response_etag: Option<String>,
     content_range: Option<String>,
     body_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    response_error_code: Option<String>,
 }
 
 #[derive(Clone)]
@@ -91,7 +93,12 @@ struct InMemoryS3State {
     swap_on_delete: Option<(String, Vec<u8>, String)>,
     get_counter_for_target: usize,
     head_counter_for_target: usize,
+    strict_multipart_conditions: bool,
+    complete_fault: Option<(String, CompleteFault)>,
 }
+
+#[derive(Clone, Copy, Debug)]
+enum CompleteFault { EmbeddedError200, ConditionalConflict409 }
 
 fn compute_md5_etag(bytes: &[u8]) -> String {
     use md5::{Digest, Md5};
@@ -221,6 +228,7 @@ fn start_controlled_s3_server(
                         response_etag: resp_etag,
                         content_range: cr,
                         body_bytes: out_len,
+                        response_error_code: None,
                     });
                 };
 
@@ -346,6 +354,28 @@ fn start_controlled_s3_server(
                 // CompleteMultipartUpload: POST ?uploadId=ID
                 if method == Method::POST && qmap.contains_key("uploadId") {
                     let uid = &qmap["uploadId"];
+                    // Only the new exact fixture enables these conditions. A fault
+                    // persists for its one synthetic target, never mutating it.
+                    if guard.strict_multipart_conditions {
+                        if !guard.multiparts.get(uid).is_some_and(|(k,_)|k==&key) {
+                            record(&mut guard,StatusCode::NOT_FOUND,None,None,0);
+                            return Response::builder().status(StatusCode::NOT_FOUND).body(Body::empty()).unwrap();
+                        }
+                        let current=guard.objects.get(&key);
+                        let stale=if_match.as_ref().is_some_and(|tag|current.is_none_or(|obj|&obj.etag!=tag));
+                        let occupied=if_none_match.as_deref()==Some("*")&&current.is_some();
+                        let fault=guard.complete_fault.as_ref().and_then(|(target,kind)|(target==&key).then_some(*kind));
+                        let refuse=if stale||occupied{Some((StatusCode::PRECONDITION_FAILED,"PreconditionFailed"))}else{fault.map(|kind|match kind{
+                            CompleteFault::EmbeddedError200=>(StatusCode::OK,"InternalError"),
+                            CompleteFault::ConditionalConflict409=>(StatusCode::CONFLICT,"ConditionalRequestConflict"),
+                        })};
+                        if let Some((status,code))=refuse {
+                            let xml=format!("<Error><Code>{code}</Code><Message>owned synthetic Complete refusal</Message></Error>");
+                            record(&mut guard,status,None,None,xml.len());
+                            guard.events.last_mut().expect("recorded Complete").response_error_code=Some(code.into());
+                            return Response::builder().status(status).header(header::CONTENT_TYPE,"application/xml").body(Body::from(xml)).unwrap();
+                        }
+                    }
                     if let Some((k, parts)) = guard.multiparts.remove(uid) {
                         use md5::{Digest, Md5};
                         let mut combined = Vec::new();
@@ -394,7 +424,12 @@ fn start_controlled_s3_server(
 
                 // AbortMultipartUpload: DELETE ?uploadId=ID
                 if method == Method::DELETE && qmap.contains_key("uploadId") {
-                    guard.multiparts.remove(&qmap["uploadId"]);
+                    let uid=&qmap["uploadId"];
+                    if guard.strict_multipart_conditions && !guard.multiparts.get(uid).is_some_and(|(k,_)|k==&key) {
+                        record(&mut guard,StatusCode::NOT_FOUND,None,None,0);
+                        return Response::builder().status(StatusCode::NOT_FOUND).body(Body::empty()).unwrap();
+                    }
+                    guard.multiparts.remove(uid);
                     record(&mut guard, StatusCode::NO_CONTENT, None, None, 0);
                     return Response::builder()
                         .status(StatusCode::NO_CONTENT)
@@ -1029,5 +1064,169 @@ fn w29_s3_mid_read_object_replacement_preserves_both_originals_and_wire_206_412(
     }
 
     let _ = shutdown.send(());
+    Ok(())
+}
+
+// Distinct controlled fixture. No ordinary provider qualification or production
+// activation; actual scope is one private ignored integration test.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires separate fresh owned private process for exact S3 Complete fault scope"]
+fn w29_s3_exact_5mib_boundary_and_complete_error_preserves_bidir_pending() -> Result<()> {
+    use rusqlite::{Connection, OpenFlags, functions::FunctionFlags};
+    ensure!(std::env::var("CLOUDSYNC_OWNED_S3_COMPLETE_FAULT_GO").as_deref()==Ok("OWNED_S3_COMPLETE_FAULT_ONLY"),"separate fixture GO required");
+    let private=std::path::PathBuf::from(std::env::var_os("CLOUDSYNC_OWNED_S3_COMPLETE_FAULT_ROOT").context("private fixture root required")?);
+    ensure!(private.is_absolute()&&private.canonicalize()?==std::env::temp_dir().canonicalize()?&&private.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("s3-complete-fault-private-")),"owned fixture root mismatch");
+    for (name,leaf) in [("LOCALAPPDATA","localappdata"),("APPDATA","appdata"),("USERPROFILE","profile"),("HOME","profile")] {
+        let value=std::path::PathBuf::from(std::env::var_os(name).context("private process profile missing")?);
+        ensure!(value.canonicalize()?==private.join(leaf).canonicalize()?,"private process profile differs");
+    }
+    let home=std::path::PathBuf::from(format!("{}{}",std::env::var("HOMEDRIVE")?,std::env::var("HOMEPATH")?));
+    ensure!(home.canonicalize()?==private.join("profile").canonicalize()?,"private Windows home differs");
+    for name in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy","AWS_PROFILE","AWS_DEFAULT_PROFILE","AWS_SHARED_CREDENTIALS_FILE","AWS_CONFIG_FILE","AWS_SESSION_TOKEN","AWS_SECURITY_TOKEN","AWS_WEB_IDENTITY_TOKEN_FILE","AWS_ROLE_ARN","AWS_CONTAINER_CREDENTIALS_RELATIVE_URI","AWS_CONTAINER_CREDENTIALS_FULL_URI","AWS_ACCESS_KEY_ID","AWS_SECRET_ACCESS_KEY"] {
+        ensure!(std::env::var_os(name).is_none(),"unexpected ambient fixture setting");
+    }
+    ensure_synthetic_env();
+    let owned=tempfile::Builder::new().prefix("wire-fault-").tempdir_in(&private)?.keep();
+    let nonce=owned.file_name().and_then(|s|s.to_str()).context("fixture leaf")?;
+    ensure!(nonce.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'),"fixture leaf shape");
+    let bucket=format!("w29-s3-{}",nonce.to_ascii_lowercase());
+    let (endpoint,state,_rt,shutdown)=start_controlled_s3_server(&bucket)?;
+    state.lock().unwrap().strict_multipart_conditions=true;
+    let part=5*1024*1024usize;
+    let cfg=s3_test_config(&endpoint,&bucket,"/boundary",&[("multipart_part_mib","5"),("multipart_concurrency","1")]);
+    let store=cfg.open()?;
+    for (name,bytes,count) in [("exact.bin",part,0usize),("plus-one.bin",part+1,2usize)] {
+        let body=vec![0x41u8;bytes];let local=owned.join(name);fs::write(&local,&body)?;
+        let target=format!("files/{name}");store.publish(&target,&local)?;
+        ensure!(store.read_all(&target)?==body,"boundary exact body mismatch");
+        let g=state.lock().unwrap();let path=format!("/{bucket}/boundary/{target}");
+        let events:Vec<_>=g.events.iter().filter(|v|v.path==path).collect();
+        let plain:Vec<_>=events.iter().filter(|v|v.method=="PUT"&&!parse_query_map(&v.query).contains_key("uploadId")&&!parse_query_map(&v.query).contains_key("partNumber")).collect();
+        let parts:Vec<_>=events.iter().filter(|v|v.method=="PUT"&&parse_query_map(&v.query).contains_key("partNumber")).collect();
+        let start:Vec<_>=events.iter().filter(|v|v.method=="POST"&&parse_query_map(&v.query).contains_key("uploads")).collect();
+        let complete:Vec<_>=events.iter().filter(|v|v.method=="POST"&&parse_query_map(&v.query).contains_key("uploadId")).collect();
+        ensure!(parts.len()==count,"boundary wrong part count");
+        if count==0 {ensure!(plain.len()==1&&plain[0].body_bytes==part&&start.is_empty()&&complete.is_empty(),"exact boundary not one PUT");}
+        else {ensure!(plain.is_empty()&&start.len()==1&&complete.len()==1&&complete[0].status==200,"plus-one did not complete exactly once");
+            ensure!(parts[0].body_bytes==part&&parts[1].body_bytes==1&&parse_query_map(&parts[0].query).get("partNumber").map(String::as_str)==Some("1")&&parse_query_map(&parts[1].query).get("partNumber").map(String::as_str)==Some("2")&&parts.iter().all(|v|v.status==200),"plus-one actual wire part extent mismatch");
+            let uid=parse_query_map(&complete[0].query)["uploadId"].clone();
+            ensure!(parts.iter().all(|v|parse_query_map(&v.query).get("uploadId")==Some(&uid)),"plus-one upload identity mismatch");}
+    }
+    {
+        let g=state.lock().unwrap();let mut receipt=fs::OpenOptions::new().create_new(true).write(true).open(owned.join("boundary-wire.json"))?;
+        use std::io::Write;receipt.write_all(&serde_json::to_vec(&g.events)?)?;receipt.sync_all()?;
+    }
+    drop(store);
+    // Observe a fresh copy only after the Direct owner closes. Original DB/WAL
+    // census and contents are verified before/after, without SQL on the original.
+    type Baseline=(String,i64,String,Option<String>,Option<String>);
+    type Journal=(String,String,Option<i64>,Option<String>,Option<i64>,Option<String>,String);
+    fn snapshot(state_dir:&Path,copy:&Path)->Result<(Baseline,Vec<Journal>)> {
+        fs::create_dir(copy)?;
+        let names=["direct.db","direct.db-wal","direct.db-shm"];
+        let mut prior=BTreeMap::new();
+        for name in names {let src=state_dir.join(name);if src.try_exists()? {
+            ensure!(fs::symlink_metadata(&src)?.is_file()&&fs::metadata(&src)?.len()<=32*1024*1024,"own DB fixture extent");
+            let b=fs::read(&src)?;prior.insert(name,blake3::hash(&b));fs::write(copy.join(name),b)?;}}
+        let db=Connection::open_with_flags(copy.join("direct.db"),OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let flags=FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC|FunctionFlags::SQLITE_INNOCUOUS;
+        db.create_scalar_function("cloudsync_fold",1,flags,|ctx|Ok(ctx.get::<String>(0)?.to_lowercase()))?;
+        db.create_scalar_function("cloudsync_leaf",1,flags,|ctx|Ok(i64::from(cloudsync::range_tree::leaf(&ctx.get::<String>(0)?))))?;
+        db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+        let baseline:Baseline=db.query_row("SELECT kind,size,digest,strong_etag,local_file_id FROM direct_bidirectional_baseline_v1 WHERE path='guarded.bin'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        let mut q=db.prepare("SELECT op_id,action,base_size,base_digest,target_size,target_digest,state FROM direct_bidirectional_journal_v1 WHERE path='guarded.bin' ORDER BY op_id")?;
+        let journal=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?.collect::<rusqlite::Result<Vec<Journal>>>()?;
+        drop(q);drop(db);
+        for name in names {let src=state_dir.join(name);ensure!(src.try_exists()?==prior.contains_key(name),"original DB sidecar census changed by observer");if let Some(hash)=prior.get(name){ensure!(blake3::hash(&fs::read(src)?)==*hash,"original DB changed by observer");}}
+        Ok((baseline,journal))
+    }
+    for (label,fault,status,error_code) in [("embedded",CompleteFault::EmbeddedError200,200u16,"InternalError"),("conflict",CompleteFault::ConditionalConflict409,409u16,"ConditionalRequestConflict")] {
+        let case=owned.join(label);fs::create_dir(&case)?;
+        let root=case.join("root");let state_dir=case.join("state");fs::create_dir(&root)?;fs::create_dir(&state_dir)?;
+        let prefix=format!("/{label}");let cfg=s3_test_config(&endpoint,&bucket,&prefix,&[("multipart_part_mib","5"),("multipart_concurrency","1")]);
+        let opts=BidirectionalOptions{delete_local:false,delete_remote:false,conflict_copy:false};
+        let old=vec![0x31u8;part];let next=vec![0x72u8;part+1];
+        fs::write(root.join("guarded.bin"),&old)?;fs::write(root.join("neighbor.bin"),b"owned neighbor")?;
+        {let pre=Direct::preflight_index(&root,&state_dir,true)?;let mut d=Direct::open_bidirectional(&root,&state_dir,&cfg,true,opts,pre)?;d.sync(true)?;}
+        let store=cfg.open()?;ensure!(store.read_all("files/guarded.bin")?==old&&store.read_all("files/neighbor.bin")?==b"owned neighbor","initial actual Direct baseline bytes differ");
+        let (before,old_journal)=snapshot(&state_dir,&case.join("before-copy"))?;
+        ensure!(before.0=="file"&&before.1==part as i64&&before.2==blake3::hash(&old).to_hex().as_str()&&old_journal.iter().all(|j|j.6!="PENDING"),"initial actual DB witness differs");
+        let key=format!("{label}/files/guarded.bin");let neighbor_key=format!("{label}/files/neighbor.bin");
+        let (prior_tag,neighbor_tag)={let mut g=state.lock().unwrap();let prior=g.objects.get(&key).context("predecessor missing")?.etag.clone();let neighbor=g.objects.get(&neighbor_key).context("neighbor missing")?.etag.clone();g.events.clear();g.complete_fault=Some((key.clone(),fault));(prior,neighbor)};
+        fs::write(root.join("guarded.bin"),&next)?;
+        let result={let pre=Direct::preflight_index(&root,&state_dir,false)?;let mut d=Direct::open_bidirectional(&root,&state_dir,&cfg,false,opts,pre)?;d.sync(true)};
+        ensure!(result.is_err(),"Complete fault must not settle successfully");
+        let (after,journal)=snapshot(&state_dir,&case.join("after-copy"))?;
+        ensure!(after==before,"Complete error advanced Direct baseline");
+        ensure!(journal.len()==old_journal.len()+1&&old_journal.iter().all(|row|journal.contains(row)),"preexisting journal history changed");
+        let pending:Vec<_>=journal.iter().filter(|row|row.6=="PENDING").collect();
+        let next_digest=blake3::hash(&next).to_hex().to_string();
+        ensure!(pending.len()==1&&pending[0].1=="PUSH_UPDATE"&&pending[0].2==Some(part as i64)&&pending[0].3.as_deref()==Some(before.2.as_str())&&pending[0].4==Some((part+1) as i64)&&pending[0].5.as_deref()==Some(next_digest.as_str()),"exact pending journal intent lost");
+        ensure!(fs::read(root.join("guarded.bin"))?==next&&fs::read(root.join("neighbor.bin"))?==b"owned neighbor"&&store.read_all("files/guarded.bin")?==old&&store.read_all("files/neighbor.bin")?==b"owned neighbor","Complete error changed actual payloads");
+        {let mut g=state.lock().unwrap();let path=format!("/{bucket}/{key}");let events:Vec<_>=g.events.iter().filter(|v|v.path==path).collect();
+            let complete:Vec<_>=events.iter().filter(|v|v.method=="POST"&&parse_query_map(&v.query).contains_key("uploadId")).collect();
+            let init:Vec<_>=events.iter().filter(|v|v.method=="POST"&&parse_query_map(&v.query).contains_key("uploads")).collect();
+            let parts:Vec<_>=events.iter().filter(|v|v.method=="PUT"&&parse_query_map(&v.query).contains_key("partNumber")).collect();
+            let abort:Vec<_>=events.iter().filter(|v|v.method=="DELETE").collect();
+            ensure!(init.len()==1&&complete.len()==1&&complete[0].status==status&&complete[0].response_error_code.as_deref()==Some(error_code)&&complete[0].if_match.as_deref()==Some(prior_tag.as_str()),"Complete fault exact predecessor/attempt witness missing");
+            ensure!(parts.len()==2&&parts[0].body_bytes==part&&parts[1].body_bytes==1&&parse_query_map(&parts[0].query).get("partNumber").map(String::as_str)==Some("1")&&parse_query_map(&parts[1].query).get("partNumber").map(String::as_str)==Some("2")&&parts.iter().all(|v|v.status==200),"fault wire part extent differs");
+            let uid=parse_query_map(&complete[0].query)["uploadId"].clone();
+            ensure!(parts.iter().all(|v|parse_query_map(&v.query).get("uploadId")==Some(&uid))&&abort.len()<=1&&abort.iter().all(|v|parse_query_map(&v.query).get("uploadId")==Some(&uid)),"wrong upload identity or abort target");
+            ensure!(events.iter().all(|v|v.method!="PUT"||parse_query_map(&v.query).contains_key("partNumber")),"fallback plain PUT occurred");
+            let prior=g.objects.get(&key).context("predecessor lost")?;let neighbor=g.objects.get(&neighbor_key).context("neighbor lost")?;
+            ensure!(prior.etag==prior_tag&&prior.bytes==old&&neighbor.etag==neighbor_tag&&neighbor.bytes==b"owned neighbor","server object changed after refusal");
+            let mut receipt=fs::OpenOptions::new().create_new(true).write(true).open(case.join("sanitized-wire.json"))?;
+            use std::io::Write;receipt.write_all(&serde_json::to_vec(&g.events)?)?;receipt.sync_all()?;g.complete_fault=None;
+        }
+    }
+    let _=shutdown.send(());
+    println!("OWNED_S3_5MIB_BOUNDARY_COMPLETE_200_ERROR_409_PENDING_PRESERVED");
+    Ok(())
+}
+
+// This selector is diagnostic-only, independent from the mock server and
+// controlled Complete fault fixture. Building the local Operator is enough;
+// never invoke stat/write/read/list or start a server.
+#[test]
+fn w29_s3_public_wire_plan_offline_diagnostic() -> Result<()> {
+    const MIB:u64=1024*1024;
+    let mut cfg=Config{
+        backend:"s3".into(),
+        options:BTreeMap::from([
+            ("endpoint".into(),"http://127.0.0.1:1".into()),
+            ("bucket".into(),"owned-offline-plan".into()),
+            ("root".into(),"offline-plan/".into()),
+            ("region".into(),"us-east-1".into()),
+            ("enable_virtual_host_style".into(),"false".into()),
+            ("disable_config_load".into(),"true".into()),
+            ("disable_ec2_metadata".into(),"true".into()),
+            ("access_key_id".into(),"offline-plan-fixture-only".into()),
+            ("secret_access_key".into(),"offline-plan-fixture-only".into()),
+        ]),
+        credentials:BTreeMap::new(),
+    };
+    let baseline=cfg.open()?;
+    assert_eq!(baseline.s3_multipart_config(),Some((16*MIB as usize,4)));
+    let single=baseline.s3_multipart_wire_plan(16*MIB)?.context("default S3 plan missing")?;
+    assert_eq!(single.multipart_part_count,0);
+    assert_eq!(single.estimated_payload_buffer_bytes,16*MIB+1);
+    let multi=baseline.s3_multipart_wire_plan(16*MIB+1)?.context("multipart S3 plan missing")?;
+    assert_eq!(multi.multipart_part_count,2);
+    assert_eq!(multi.estimated_payload_buffer_bytes,98*MIB);
+    cfg.options.insert("multipart_part_mib".into(),"512".into());
+    cfg.options.insert("multipart_concurrency".into(),"2".into());
+    let store=cfg.open()?;
+    assert_eq!(store.s3_multipart_config(),Some((512*MIB as usize,2)));
+    let adaptive=store.s3_multipart_wire_plan(512*MIB*10000+1)?.context("adaptive S3 plan missing")?;
+    assert_eq!(adaptive.configured_part_bytes,512*MIB);
+    assert_eq!(adaptive.configured_concurrency,2);
+    assert_eq!(adaptive.effective_part_bytes,513*MIB);
+    assert_eq!(adaptive.effective_concurrency,1);
+    assert!(adaptive.multipart_part_count<=10000);
+    assert_eq!(adaptive.estimated_payload_buffer_bytes,1541*MIB);
+    assert!(store.s3_multipart_wire_plan(1024*MIB*10000+1).is_err());
+    assert!(cloudsync::remote_store::Store::Local(std::path::PathBuf::new()).s3_multipart_wire_plan(1)?.is_none());
+    println!("OWNED_OFFLINE_S3_WIRE_PLAN_DIAGNOSTIC_ONLY");
     Ok(())
 }

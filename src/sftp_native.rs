@@ -140,6 +140,11 @@ impl NativeReadWindow {
  }
  fn eof_offset(&self)->Option<u64>{(self.position==self.end).then_some(self.end)}
 }
+// SFTP has no qualified stable file ID or write CAS here. This is only an
+// independent current named-scope/type/extent observation after handle read.
+fn named_read_scope_matches(opened:&Path,current:&Path,named_file:bool,named_size:Option<u64>,expected_size:u64)->bool{
+    opened==current&&named_file&&named_size==Some(expected_size)
+}
 fn checked_statvfs_bytes(bsize:u64,frsize:u64,blocks:u64,bfree:u64,bavail:u64)->Option<(u64,u64)>{
     let unit=if frsize>0{frsize}else{bsize};
     if unit==0||bavail>bfree||bfree>blocks{return None}
@@ -189,6 +194,13 @@ impl NativeSftp{
  async fn existing(&self,p:&str)->Result<PathBuf>{
     let path=self.checked_parent(p).await?;let expected=self.canonical_child(p)?;let mut fs=self.s()?.fs();ensure!(fs.symlink_metadata(&path).await?.file_type().is_some_and(|t|t.is_file())&&same_sftp_canonical(&fs.canonicalize(&path).await?,&expected),"native SFTP file scope not established");Ok(path)
  }
+ async fn recheck_read_scope(&self,p:&str,opened:&Path,size:u64)->Result<bool>{
+    // Re-establish root and all ordinary parents/canonical file first. A
+    // second named lstat must still report an ordinary file and exact extent.
+    let current=self.existing(p).await?;
+    let metadata=self.s()?.fs().symlink_metadata(&current).await?;
+    Ok(named_read_scope_matches(opened,&current,metadata.file_type().is_some_and(|t|t.is_file()),metadata.len(),size))
+ }
  async fn matches_path(&self,p:&str,expected:&Exact)->Result<bool>{
     ensure!(expected.valid(),"invalid expected hash");let path=self.existing(p).await?;
     let mut f=self.s()?.open(&path).await?;if f.metadata().await?.len()!=Some(expected.size){f.close().await?;return Ok(false)}
@@ -199,7 +211,12 @@ impl NativeSftp{
        if !window.accept(b.len()){f.close().await?;return Ok(false)}hasher.update(&b);
     }
     f.seek(std::io::SeekFrom::Start(window.eof_offset().context("native SFTP read incomplete")?)).await?;
-    let end=f.read(1,BytesMut::new()).await?.is_none();let same=f.metadata().await?.len()==Some(expected.size);f.close().await?;Ok(end&&same&&hasher.finalize().to_hex().as_str()==expected.blake3)
+    let end=f.read(1,BytesMut::new()).await?.is_none();let same=f.metadata().await?.len()==Some(expected.size);
+    let verified=end&&same&&hasher.finalize().to_hex().as_str()==expected.blake3;
+    #[cfg(test)]
+    if verified{owned_read_scope_fixture::before_named_scope(p)?;}
+    let scope=if verified{self.recheck_read_scope(p,&path,expected.size).await}else{Ok(false)};
+    f.close().await?;scope
  }
  async fn preserve_old(&self,dest:&str,history:&str,old:&Exact)->Result<bool>{
     if self.matches_path(history,old).await.unwrap_or(false){return Ok(false)} // journal-owned prior history, verify before reuse
@@ -369,8 +386,9 @@ impl NativeSftp {
     }
     f.seek(std::io::SeekFrom::Start(window.eof_offset().context("native SFTP read incomplete")?)).await?;
     ensure!(f.read(1,BytesMut::new()).await?.is_none()&&f.metadata().await?.len()==Some(size),"native SFTP observation changed");
+    let scope=self.recheck_read_scope(p,&path,size).await;
     f.close().await?;
-    ensure!(self.existing(p).await?==path,"native SFTP observation path changed");
+    ensure!(scope?,"native SFTP observation path or named extent changed");
     Ok(Some(Exact{size,blake3:hasher.finalize().to_hex().to_string()}))
  }
  pub fn observe_exact(&self,p:&str,limit:u64)->Result<Option<Exact>>{
@@ -446,6 +464,9 @@ impl NativeSftp {
    })
  }
 }
+#[cfg(test)]
+#[path="sftp_owned_read_scope_fixture.rs"]
+mod owned_read_scope_fixture;
 #[cfg(test)]
 mod negotiation_tests{
     use super::*;
@@ -536,6 +557,17 @@ mod negotiation_tests{
         for (ordinary,native) in [("/documents/课题","/volume1/share/课题"),("/D:/scope","/E:/scope"),("/D:/Scope","/D:/scope"),("/volume1/share","volume1/share"),("/scope/../other","/other")]{
             assert!(require_paired_canonical_root(Path::new(ordinary),Path::new(native)).is_err());
         }
+    }
+    #[test]
+    fn native_named_read_scope_requires_current_ordinary_exact_extent(){
+        let opened=Path::new("/synthetic/selected.bin");
+        assert!(named_read_scope_matches(opened,opened,true,Some(7),7));
+        assert!(named_read_scope_matches(opened,opened,true,Some(0),0));
+        assert!(!named_read_scope_matches(opened,Path::new("/synthetic/other.bin"),true,Some(7),7));
+        assert!(!named_read_scope_matches(opened,opened,false,Some(7),7));
+        assert!(!named_read_scope_matches(opened,opened,true,None,7));
+        assert!(!named_read_scope_matches(opened,opened,true,Some(6),7));
+        assert!(!named_read_scope_matches(opened,opened,true,Some(8),7));
     }
     #[test]
     fn statvfs_geometry_checks_bounds_and_overflow(){
