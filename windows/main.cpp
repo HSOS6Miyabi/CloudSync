@@ -44,6 +44,7 @@
 #include "transfer_advisory_v2_receiver.h"
 #include "native_advisory_launch_admission.h"
 #include "wps_thumbnail_policy.h"
+#include "explorer_processing_notice.h"
 #include "cloud_media_http.h"
 #include "agent_exit_drain_contract.h"
 #include "local_build_identity_label.h"
@@ -8118,6 +8119,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         detailsHost.Children().Append(providerRecycleCard);
         if(cloudPreview.card)detailsHost.Children().Append(cloudPreview.card);
         if(previewCapabilityCard)detailsHost.Children().Append(previewCapabilityCard);
+        // Read-only legend; never a capability toggle or assertion about this workspace.
+        auto explorerLegend=StackPanel();explorerLegend.Spacing(6);
+        explorerLegend.Children().Append(raw_subdued(hstring(explorer_processing_notice::scope_and_status(ui::chinese()))));
+        explorerLegend.Children().Append(raw_subdued(hstring(explorer_processing_notice::policy_and_split(ui::chinese()))));
+        auto explorerLegendCard=setting_card(hstring(explorer_processing_notice::title(ui::chinese())),L"",explorerLegend);
+        Automation::AutomationProperties::SetAutomationId(explorerLegendCard,L"ExplorerStatusLegendReadOnly");
+        detailsHost.Children().Append(explorerLegendCard);
         auto folders=StackPanel();folders.Spacing(12);root=TextBox();root.Header(box_value(ui::htr(L"CloudSync folder")));root.Text(hstring(load_setting(L"Root")));Automation::AutomationProperties::SetAutomationId(root,L"SettingsLocalFolder");Automation::AutomationProperties::SetName(root,ui::htr(L"CloudSync folder"));folders.Children().Append(folder_field(root,L"SettingsBrowseLocalFolder",L"Browse for the local sync folder"));root.MinHeight(44);
         state=TextBox();state.Header(box_value(ui::htr(L"Index directory")));
         auto savedIndex=load_setting(L"State");
