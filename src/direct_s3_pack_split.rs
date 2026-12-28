@@ -2143,6 +2143,27 @@ impl DirectS3DataPackSession {
         ))
     }
 
+    pub fn observe_manifest_readonly(
+        &self,
+        seal: &HistoricalSeal,
+        codec: &impl RecordCodec,
+    ) -> Result<Manifest> {
+        let (op, runtime) = self.s3_parts()?;
+        let scope = self.build_scope(None)?;
+        let m_key = scope.historical_key(seal)?;
+        let m_wire = s3_conditional_get_full_once(
+            op,
+            runtime,
+            &m_key,
+            &seal.etag,
+            S3_PREVIEW_MANIFEST_MAX,
+            Some(seal.bytes),
+            Some(&seal.digest),
+        )
+        .map_err(|e| anyhow::anyhow!("read Data pack manifest failed: {e}"))?;
+        s3_data_pack_scope::verify_manifest(&scope, seal, &m_wire, codec)
+    }
+
     pub fn cold_read_current_record(
         &self,
         logical_id: &str,

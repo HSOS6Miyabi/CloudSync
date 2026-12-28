@@ -238,7 +238,7 @@ fn verified_ftp_published_stamp(store:&Store,dest:&str,new:&Entry,p:&str)->Resul
     ensure!(after==before,"Direct FTP published target changed during read: {p}");
     Ok(after)
 }
-pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,summary_cache:Option<SummaryReadCache>,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,summary_cache:Option<SummaryReadCache>,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
     pub fn preflight_desktop_index(root:&Path,state:&Path,initialize:bool,profile:&str)->Result<DirectIndexPreflight>{
@@ -369,7 +369,7 @@ impl Direct{
         }else{None};
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
-            let d=Self{w,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            let d=Self{w,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
             writer.verify()?;
             let outcome=d.reconcile_local_update()?;
             writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
@@ -391,10 +391,101 @@ impl Direct{
         writer.release().context("Direct initialization committed; writer release not confirmed")?;
         let writer_release_us=gap_lap(&mut at);
         if at.is_some(){gap_line(format_args!("phase=open workspace_preflight_us={workspace_preflight_us} store_overlap_us={store_overlap_us} db_config_binding_us={db_config_binding_us} writer_lock_us={writer_lock_us} owner_us={owner_us} binding_commit_us={binding_commit_us} writer_release_us={writer_release_us}"));}
-        Ok(Self{w,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        let s3_processor_route=if crate::direct_s3_processor_route::DirectS3RouteConfig::config_path(&w.state).exists(){
+            ensure!(mode==DirectMode::OneWay,"Direct S3 Pack/Split route requires ordinary Direct OneWay workspace mode");
+            crate::direct_s3_processor_route::DirectS3RouteAttachment::load_default_if_enabled(&store,&w.state,None)?
+        }else{None};
+        Ok(Self{w,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     pub fn selection_binding(&self)->&crate::allow_roots::Binding{&self.selection_binding}
+    pub fn epoch(&self)->Result<String>{self.db.epoch()}
+    pub fn destination_fingerprint(&self)->Result<String>{
+        Ok(self.db.db.query_row("SELECT value FROM meta WHERE key='direct_destination'",[],|r|r.get(0))?)
+    }
+    pub fn qualify_s3_pack_split_backend(&self,label:&str)->crate::remote_store::direct_s3_pack_split::DirectBackendMatrixRow{
+        crate::remote_store::direct_s3_pack_split::qualify_direct_pack_split_store(&self.store,label)
+    }
+    pub fn enable_s3_processor_route(&mut self,request:crate::direct_s3_processor_route::DirectS3RouteEnableRequest)->Result<crate::direct_s3_processor_route::DirectS3RouteConfig>{
+        use crate::direct_s3_processor_route::{DirectS3DurableCatalogAdapter,DirectS3RouteAttachment,DirectS3RouteRuntimeStatus,P6SessionCatalogAdapter,Admission,resolve_master_key};
+        ensure!(self.mode==DirectMode::OneWay,"Direct S3 Pack/Split opt-in requires ordinary Direct workspace mode");
+        let qual=self.qualify_s3_pack_split_backend("direct-s3-route-enable");
+        ensure!(qual.support.remote_pack_split_enabled(),"Direct S3 Pack/Split opt-in rejected (0 Raw fallback): backend '{}' unsupported: {:?}",qual.backend_scheme,qual.support);
+        let sel_store=crate::allow_roots::LocalPolicyStore::open(self.w.state.clone(),self.selection_binding.clone())
+            .map_err(|e|anyhow::anyhow!("Direct selection state: {e:?}"))?;
+        let sel_policy=sel_store.load().map_err(|e|anyhow::anyhow!("Direct selection policy: {e:?}"))?;
+        ensure!(sel_policy.revision()==request.expected_selection_revision,"Direct selection revision mismatch (live {}, expected {})",sel_policy.revision(),request.expected_selection_revision);
+        let dest=self.destination_fingerprint()?;
+        let cfg=request.build_config(&self.selection_binding,&dest)?;
+        cfg.save_atomic(&self.w.state)?;
+        let resolved_key=resolve_master_key(&cfg,request.master_key_override);
+        let adapter=std::sync::Arc::new(P6SessionCatalogAdapter::new(self.store.clone(),cfg.clone(),&self.w.state,resolved_key.clone())?);
+        let committed=adapter.list_committed().unwrap_or_default();
+        let status=DirectS3RouteRuntimeStatus{
+            schema:1,
+            enrolled:true,
+            admission:Admission::ExplicitOptIn,
+            binding:Some(cfg.binding.clone()),
+            repo_id:Some(cfg.repo_id.clone()),
+            expected_selection_revision:Some(cfg.expected_selection_revision),
+            expected_policy_revision:Some(cfg.expected_policy_revision),
+            expected_split_revision:Some(cfg.expected_split_revision),
+            qualification:Some(qual.clone()),
+            unresolved_hold:None,
+            committed_count:committed.len(),
+            committed_records:committed,
+            last_pass:None,
+            raw_fallback_count:0,
+        };
+        adapter.record_runtime_status(&status)?;
+        self.s3_processor_route=Some(DirectS3RouteAttachment{
+            config:cfg.clone(),
+            master_key:resolved_key,
+            adapter,
+            cached_qualification:Some(qual),
+            last_report:None,
+        });
+        Ok(cfg)
+    }
+    pub fn attach_s3_processor_route(&mut self,attachment:crate::direct_s3_processor_route::DirectS3RouteAttachment)->Result<()>{
+        ensure!(self.mode==DirectMode::OneWay,"Direct S3 Pack/Split attachment requires ordinary Direct workspace mode");
+        attachment.config.validate()?;
+        self.s3_processor_route=Some(attachment);
+        Ok(())
+    }
+    pub fn set_s3_processor_route_master_key(&mut self,master_key:Option<String>)->Result<()>{
+        if let Some(att)=self.s3_processor_route.as_mut(){
+            att.set_master_key(master_key);
+            let adapter=std::sync::Arc::new(crate::direct_s3_processor_route::P6SessionCatalogAdapter::new(
+                self.store.clone(),att.config.clone(),&self.w.state,att.master_key.clone()
+            )?);
+            att.adapter=adapter;
+        }
+        Ok(())
+    }
+    pub fn s3_processor_route_status(&self)->Result<crate::direct_s3_processor_route::DirectS3RouteRuntimeStatus>{
+        if let Some(att)=self.s3_processor_route.as_ref(){
+            if let Some(saved)=att.adapter.load_runtime_status()?{
+                return Ok(saved);
+            }
+        }
+        crate::direct_s3_processor_route::inspect_workspace_route_status(&self.w.state,Some(&self.store),self.s3_processor_route.as_ref().and_then(|a|a.master_key.clone()))
+    }
+    pub fn last_s3_processor_route_report(&self)->Option<&crate::direct_s3_processor_route::DirectS3RoutePassReport>{
+        self.s3_processor_route.as_ref().and_then(|a|a.last_report.as_ref())
+    }
+    pub fn cold_read_s3_routed_file(&self,relative_path:&str,output_path:&Path,master_key_override:Option<&str>)->Result<crate::direct_s3_processor_route::ColdReadVerificationReceipt>{
+        let canonical=relative_path.to_lowercase();
+        let att=self.s3_processor_route.as_ref().context("Direct S3 Pack/Split route is not enabled on this workspace")?;
+        let record=att.adapter.lookup_committed(&canonical)?.with_context(||format!("no committed Direct S3 Pack/Split record for '{relative_path}'"))?;
+        if let Some(override_key)=master_key_override{
+            let adapter=crate::direct_s3_processor_route::P6SessionCatalogAdapter::new(
+                self.store.clone(),att.config.clone(),&self.w.state,Some(override_key.to_owned())
+            )?;
+            return crate::direct_s3_processor_route::DirectS3DurableCatalogAdapter::cold_read_committed(&adapter,&record,output_path);
+        }
+        att.adapter.cold_read_committed(&record,output_path)
+    }
     fn read_rules(&self)->Result<Rules>{
         let store=crate::allow_roots::LocalPolicyStore::open(self.w.state.clone(),self.selection_binding.clone())
             .map_err(|e|anyhow::anyhow!("Direct selection state: {e:?}"))?;
@@ -755,6 +846,47 @@ impl Direct{
         let pre_shards_us=gap_lap(&mut at); // Inclusive boundary only, not another shard profiler.
         let rules=self.read_rules()?;
         let changed=clientdb::configure_rules(&self.db,&rules)?;
+        if self.s3_processor_route.is_some(){
+            let (scan_mode,cursor)=journal::plan_client(&self.w,&self.db,Scan::Full(force||changed),!force&&!changed)?;
+            let scan_mode=if verify_boundary&&cursor.is_none(){Scan::Full(true)}else{scan_mode};
+            clientdb::observe_filtered(&self.w,&self.db,scan_mode,&rules)?;
+            journal::save(&self.db,cursor.as_ref())?;
+            if changed{clientdb::finish_rules_scan(&self.db)?;}
+            let observed_files:Vec<String>={
+                let mut q=self.db.db.prepare("SELECT path FROM client_entries WHERE scope=2 AND json_extract(entry,'$.kind')='file' ORDER BY path")?;
+                let rows=q.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            let epoch=self.db.epoch()?;
+            let dest=self.destination_fingerprint()?;
+            let pass_inputs=crate::direct_s3_processor_route::DirectPassInputs{
+                workspace_root:&self.w.root,
+                state_dir:&self.w.state,
+                store:&self.store,
+                selection_binding:&self.selection_binding,
+                index_epoch:&epoch,
+                destination_fingerprint:&dest,
+                owner_bytes:&self.owner,
+                rules:&rules,
+                observed_files:&observed_files,
+            };
+            let report=crate::direct_s3_processor_route::execute_opted_in_direct_s3_pass(
+                self.s3_processor_route.as_mut().unwrap(),
+                &pass_inputs,
+            )?;
+            writer.release().context("Direct S3 Pack/Split route pass committed; writer release not confirmed")?;
+            println!("SYNC SUMMARY {}",serde_json::json!({
+                "mode":"direct_s3_pack_split_route",
+                "packed_files":report.packed_files,
+                "split_files":report.split_files,
+                "already_committed_files":report.already_committed_files,
+                "held_singletons":report.held_singletons,
+                "held_other":report.held_other,
+                "raw_fallback_count":report.raw_fallback_count,
+                "counts_basis":"direct_s3_processor_route"
+            }));
+            return Ok(());
+        }
         if self.mode==DirectMode::Bidirectional{
             let (applied,conflicts,recovered,sftp_copies)=self.sync_bidirectional_pass(&rules,changed,timing)?;
             let (files,bytes):(u64,u64)=self.db.db.query_row(
