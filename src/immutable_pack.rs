@@ -194,6 +194,19 @@ impl PackBuilder{
  pub fn supports_target(group:Domain,target:usize)->bool{match group{Domain::Data=>[8*MIB,16*MIB,32*MIB].contains(&target),Domain::Preview=>[256*1024,512*1024,768*1024,MIB].contains(&target)}}
  pub fn new(dir:PathBuf,target:usize)->Result<Self>{ensure!(Self::supports_target(Domain::Data,target)||Self::supports_target(Domain::Preview,target),"unvalidated pack target");let m=fs::symlink_metadata(&dir)?;ensure!(m.is_dir()&&!m.file_type().is_symlink(),"missing trusted staging dir");#[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"staging reparse point");}let hard=if target<=MIB{MIB}else{target};Ok(Self{target,hard,dir,directory_data_small_test:false})}
  #[cfg(test)] fn directory_data_768k_test_only(dir:PathBuf)->Result<Self>{let mut b=Self::new(dir,768*1024)?;b.hard=b.target;b.directory_data_small_test=true;Ok(b)}
+ // Same existing directory rollover estimate, with no stage creation. Only
+ // the explicitly opted Data scheduler uses complete ranges; old build is
+ // unchanged. Actual per-range build still validates footer and hard cap.
+ pub(crate) fn data_directory_ranges(&self,records:&[Encoded])->Result<Vec<std::ops::Range<usize>>>{
+  ensure!(Self::supports_target(Domain::Data,self.target)&&!self.directory_data_small_test,"Data scheduler target");if records.is_empty(){return Ok(Vec::new())}
+  let class=PackClass::from_record(&records[0],GroupMode::Directory);let mut ranges=Vec::new();let(mut start,mut pos,mut header_estimate)=(0usize,0usize,256usize);
+  for (i,r) in records.iter().enumerate(){ensure!(r.identity.domain==Domain::Data&&class.matches(&r.identity,&r.placement)&&!r.bytes.is_empty()&&r.bytes.len()<=self.hard,"Data scheduler record scope/extent");
+   let sample=Entry{identity:r.identity.clone(),placement:r.placement.clone(),pack_id:String::new(),offset:pos as u64,stored_len:r.bytes.len() as u64,stored_digest:hash(&r.bytes)};
+   let added=serde_json::to_vec(&sample)?.len()+2;
+   if i>start&&(header_estimate+added>MIB||pos.checked_add(r.bytes.len()).and_then(|n|n.checked_add(header_estimate+added+4096+12)).context("Data scheduler projection overflow")?>self.target){ranges.push(start..i);start=i;pos=0;header_estimate=256;}
+   pos=pos.checked_add(r.bytes.len()).context("Data scheduler payload overflow")?;header_estimate=header_estimate.checked_add(added).context("Data scheduler footer overflow")?;
+  }ranges.push(start..records.len());Ok(ranges)
+ }
  pub fn build(&self,group:Domain,records:&[Encoded],mode:GroupMode,codec:&impl RecordCodec)->Result<(Vec<Stage>,Vec<Entry>)>{
   if records.is_empty(){return Ok((vec![],vec![]))}
   if self.directory_data_small_test{ensure!(group==Domain::Data&&matches!(mode,GroupMode::Directory),"explicit small data mode is directory-only");}else{ensure!(Self::supports_target(group,self.target),"domain-specific pack target");}
@@ -347,6 +360,23 @@ pub fn append_generation(store:&impl PackStore,old:&Manifest,new_packs:&[Stage],
  for e in new_entries{ensure!(old.binding_id==e.identity.binding_id&&store.permits(&e.identity.binding_id,&e.identity.directory_id),"unauthorized record");let tuple=(e.identity.logical_id.clone(),e.identity.domain);let k=record_key(&tuple.0,tuple.1);ensure!(touched.insert(tuple),"duplicate logical record");ensure!(!old.tombstones.contains_key(&k),"tombstoned logical identity cannot be reused by offline update");let expected=old.entries.get(&k).map_or(1,|prev|prev.identity.logical_revision.checked_add(1).unwrap_or(0));ensure!(expected>0&&e.identity.logical_revision==expected,"stale logical revision");ensure!(new_ids.contains(e.pack_id.as_str()),"new record must reference a new immutable pack");let info=next.packs.get(&e.pack_id).context("missing pack")?;ensure!(info.domain==e.identity.domain&&e.offset.checked_add(e.stored_len).is_some_and(|end|end<=info.payload_len),"invalid packed record");next.entries.insert(k,e);}
  for p in new_packs{store.create_immutable(&p.info,&p.path)?;let recovered=rebuild_index(store,&p.info,codec)?;for e in recovered{ensure!(next.entries.get(&record_key(&e.identity.logical_id,e.identity.domain))==Some(&e),"published manifest disagrees with authenticated pack footer");}}
  for (id,domain) in touched{read_entry(store,&next,&id,domain,codec)?;}
+ commit(store,old.generation,&next,codec)?;Ok(next)
+}
+// Private mixed replacement+relocation in one authenticated manifest CAS.
+// One changed existing Data record advances logical revision; one unchanged
+// sibling retains exact stored bytes/revision. No public ordinary route.
+pub(crate) fn replace_with_relocated_sibling(store:&impl PackStore,old:&Manifest,stage:&Stage,changed:&Entry,sibling:&Entry,codec:&impl RecordCodec)->Result<Manifest>{
+ verify_prior(store,old,codec)?;let ci=&changed.identity;let si=&sibling.identity;let ck=record_key(&ci.logical_id,Domain::Data);let sk=record_key(&si.logical_id,Domain::Data);
+ ensure!(ck!=sk&&ci.domain==Domain::Data&&si.domain==Domain::Data&&changed.pack_id==stage.info.id&&sibling.pack_id==stage.info.id&&stage.info.domain==Domain::Data&&!old.packs.contains_key(&stage.info.id),"replacement pair/pack invalid");
+ let a=old.entries.get(&ck).context("replacement changed record absent")?;let b=old.entries.get(&sk).context("replacement sibling absent")?;
+ let ap=old.packs.get(&a.pack_id).context("replacement prior pack absent")?;let bp=old.packs.get(&b.pack_id).context("replacement sibling pack absent")?;
+ ensure!(a.identity.domain==Domain::Data&&b.identity.domain==Domain::Data&&ap.class==bp.class&&ap.class==stage.info.class&&stage.info.class.binding_id==old.binding_id&&ci.binding_id==old.binding_id&&si.binding_id==old.binding_id&&ci.directory_id==si.directory_id&&ci.directory_id==a.identity.directory_id&&ci.policy_revision==a.identity.policy_revision&&ci.encrypted==a.identity.encrypted&&ci.key_version==a.identity.key_version&&changed.placement==a.placement&&ci.logical_revision==a.identity.logical_revision.checked_add(1).context("replacement revision overflow")?&&ci.plain_digest!=a.identity.plain_digest&&ci.source_version==ci.plain_digest,"replacement changed identity/class differs");
+ ensure!(sibling.identity==b.identity&&sibling.placement==b.placement&&sibling.stored_len==b.stored_len&&sibling.stored_digest==b.stored_digest,"replacement sibling must retain exact logical revision and wire bytes");
+ ensure!(store.permits_selected_record_v1(a,ap)&&store.permits_selected_record_v1(b,bp)&&store.permits(&ci.binding_id,&ci.directory_id)&&store.permits(&si.binding_id,&si.directory_id),"replacement record scope denied");
+ let mut next=old.clone();next.generation=old.generation.checked_add(1).context("replacement generation overflow")?;next.packs.insert(stage.info.id.clone(),stage.info.clone());next.entries.insert(ck,changed.clone());next.entries.insert(sk,sibling.clone());validate_manifest(&next)?;
+ store.create_immutable(&stage.info,&stage.path)?;let recovered=rebuild_index(store,&stage.info,codec)?;
+ ensure!(recovered.len()==2&&recovered.iter().any(|e|e==changed)&&recovered.iter().any(|e|e==sibling),"replacement exact footer census differs");
+ read_entry(store,&next,&ci.logical_id,Domain::Data,codec)?;read_entry(store,&next,&si.logical_id,Domain::Data,codec)?;
  commit(store,old.generation,&next,codec)?;Ok(next)
 }
 // A plan only. Caller must include all pinned generations/live reader pins and

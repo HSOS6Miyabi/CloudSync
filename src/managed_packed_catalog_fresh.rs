@@ -3,6 +3,7 @@
 #[path="managed_packed_catalog_cli.rs"] pub(crate) mod cli;
 #[path="managed_packed_catalog_next.rs"] pub(super) mod next;
 #[path="managed_packed_catalog_layout.rs"] pub(crate) mod layout;
+#[path="managed_packed_catalog_replacement.rs"] mod replacement;
 use super::*;
 use crate::{allow_roots::Binding, large_file_chunk_local::RootLease,
     local_managed_repository::{self as repository, Authority, CatalogKey, LocalManagedRepository, Marker, CHILDREN},

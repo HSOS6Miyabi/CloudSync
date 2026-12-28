@@ -25,11 +25,21 @@ use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},
  #[cfg(windows)]
  pub fn managed_packed_data_read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_read_next(state,path,output,execute)}
  #[cfg(windows)]
+ pub fn managed_packed_data_configure_scheduler(state:&Path,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_configure_scheduler(state,leaves,prior_catalog,prior_baseline,execute)}
+ #[cfg(windows)]
+ pub fn managed_packed_data_run_scheduler(state:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_run_scheduler(state,execute)}
+ #[cfg(windows)]
+ pub fn managed_packed_data_replace(state:&Path,changed:&str,sibling:&str,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::cli_replace(state,changed,sibling,prior_catalog,prior_baseline,execute)}
+ #[cfg(windows)]
+ pub fn managed_packed_data_read_replaced(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::cli_read_replaced(state,path,output,execute)}
+ #[cfg(windows)]
  pub(crate) use packed_catalog_successor::fresh::layout::CurrentPackedLayoutProof;
  #[cfg(windows)]
  pub(crate) use packed_catalog_successor::fresh::cli::with_current_manual_layout as with_current_manual_packed_layout;
  #[cfg(windows)]
  pub(crate) use packed_catalog_successor::fresh::cli::batch::next_cli::with_current_folder_layout as with_current_folder_packed_layout;
+ #[cfg(windows)]
+ pub(crate) use packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::with_current_replacement_layout as with_current_replaced_packed_layout;
  #[cfg(windows)]
  #[path="managed_streaming_catalog_v4_attachment.rs"] mod streaming_catalog_v4_attachment;
  #[cfg(windows)]
@@ -50,6 +60,8 @@ use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},
  pub fn managed_streaming_v4_sync_next(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::sync_next(state,path,expected,execute)}
  #[cfg(windows)]
  pub fn managed_streaming_v4_read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_next(state,path,output,execute)}
+   #[cfg(windows)]
+ pub fn managed_streaming_v4_watch(state:&Path,path:&str,interval_seconds:u64,max_polls:u32,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_watch(state,path,interval_seconds,max_polls,execute)}
  #[cfg(windows)]
  pub fn managed_split_v3_init(state:&Path,workspace:&Path,repository:&Path,selected:Vec<String>,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_init(state,workspace,repository,selected,execute)}
  #[cfg(windows)]

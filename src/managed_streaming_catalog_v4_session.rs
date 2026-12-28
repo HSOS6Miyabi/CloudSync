@@ -12,6 +12,7 @@ const JOURNAL:&str="journal";
 const SCRATCH:&str="scratch";
 const PROFILE_DOMAIN:&str="managed-v4-first-profile";
 const REVISION:u64=1;
+#[path="managed_streaming_catalog_v4_watch.rs"] pub(in super::super) mod watch;
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 struct PublicV4{version:u32,binding:Binding,repo_id:String,parameters:PublicParameters}
@@ -541,4 +542,56 @@ fn managed_streaming_v4_second_split_to_nonsplit_current_proof()->Result<()>{
     assert_eq!(fs::read(&head1)?,old_head);assert_eq!(fs::read(journal.join("baseline.v4"))?,old_baseline);
     assert_eq!(fs::read(journal.join("manifest.v4"))?,old_manifest);
     lease.verify()?;Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn managed_streaming_v4_chain_seed_and_prepare_third_from_actual_history()->Result<()>{
+    use super::successor::chain::PreparedThirdOutcome;
+    let base=std::env::temp_dir().canonicalize()?;
+    let owned=base.join(format!("v4cseed-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+    security::create_private(&owned)?;let lease=RootLease::open(&owned)?;
+    let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
+    for p in [&w,&s,&o]{security::create_private(p)?;}
+    let source=w.join("a.bin");let mut expected=vec![0x6du8;4*1024*1024+17];
+    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;f.write_all(&expected)?;f.sync_all()?;drop(f);
+    let secret="synthetic-real-v4-chain-seed-master";init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
+    let(owner,key,codec)=open_owner(&s,secret)?;
+    assert_eq!(put_owned(&owner,&key,&codec,"a.bin",None)?["generation"],1);
+    let f=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+    let source_id=security::locked_id(&f)?;drop(f);
+    let mut f=fs::OpenOptions::new().write(true).open(&source)?;f.write_all(&[0x72])?;f.sync_all()?;drop(f);expected[0]=0x72;
+    assert_eq!(sync_next_owned(&owner,&key,&codec,"a.bin",1,None,0)?["generation"],2);
+    let(p,blob)=owner.profile.as_ref().context("fixture actual profile")?;
+    let journal=p.state.join(JOURNAL);let scratch=p.state.join(SCRATCH);
+    let head2=fs::read(gen(&p.repository.join(DIRS[1]),2))?;let baseline2=fs::read(journal.join("next").join("baseline.v4"))?;
+    let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&owner,&p.route,REVISION)?;
+    store.with_actual_chain_seed(&key,&p.route,REVISION,"a.bin",&p.logical_id,&p.workspace_id,&journal,&blob.digest,None,&codec,
+        ||owner.current(),|history,verify|{
+            verify()?;assert_eq!(history.generation()?,2);assert_eq!(history.retained_generations(),2);
+            assert_eq!(history.retained_members(),6);verify()
+        })?;
+    let unchanged:PreparedThirdOutcome<()>=store.with_prepared_third_selection(&key,&p.route,REVISION,"a.bin",&p.logical_id,&p.workspace,&p.workspace_id,
+        &journal,&scratch,&blob.digest,None,&codec,||owner.current(),|_,_|anyhow::bail!("no-op cannot issue proposal"))?;
+    assert!(matches!(unchanged,PreparedThirdOutcome::NoChange));assert!(absent(&journal.join("chain")).is_ok());
+    let mut f=fs::OpenOptions::new().write(true).open(&source)?;f.write_all(&[0x83])?;f.sync_all()?;drop(f);
+    let mut third=expected.clone();third[0]=0x83;
+    let prepared=store.with_prepared_third_selection(&key,&p.route,REVISION,"a.bin",&p.logical_id,&p.workspace,&p.workspace_id,
+        &journal,&scratch,&blob.digest,None,&codec,||owner.current(),|selection,verify|{
+            verify()?;assert_eq!(selection.expected_generation(),2);assert_eq!(selection.next_generation(),3);
+            assert_eq!(selection.prior_catalog_digest(),hash(&head2));assert_eq!(selection.prior_baseline_digest(),hash(&baseline2));
+            assert_eq!(selection.source_file_id(),source_id);assert_eq!(selection.source_bytes(),third.len() as u64);
+            assert_eq!(selection.source_digest(),hash(&third));assert!(opaque(selection.proposal_id()));assert!(opaque(selection.storage_id()));
+            verify()?;Ok(selection.storage_id().to_owned())
+        })?;
+    let storage=match prepared{PreparedThirdOutcome::Prepared(value)=>value,_=>anyhow::bail!("changed source should prepare third")};
+    assert!(absent(&p.repository.join(DIRS[0]).join(storage)).is_ok());assert!(absent(&journal.join("chain")).is_ok());
+    assert!(absent(&gen(&p.repository.join(DIRS[1]),3)).is_ok());
+    assert_eq!(fs::read(gen(&p.repository.join(DIRS[1]),2))?,head2);
+    assert_eq!(fs::read(journal.join("next").join("baseline.v4"))?,baseline2);
+    drop(store);drop(owner);drop(key);drop(codec);
+    assert_eq!(fs::read(&source)?,third);fs::remove_file(&source)?;
+    let(owner,key,codec)=open_owner(&s,secret)?;let out=o.join("still-generation2.bin");
+    assert_eq!(read_next_owned(&owner,&key,&codec,"a.bin",&out,None)?["generation"],2);
+    assert_eq!(fs::read(&out)?,expected);lease.verify()?;Ok(())
 }

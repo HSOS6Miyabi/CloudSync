@@ -171,6 +171,10 @@ impl CurrentV4LayoutProof<'_>{
     pub(crate) fn previous_catalog_seal_digest(&self)->Option<&str>{self.previous_catalog_seal_digest}
     pub(crate) fn previous_baseline_digest(&self)->Option<&str>{self.previous_baseline_digest}
 }
+// Narrow scheduler routing observation, not a publication grant. The
+// mutation or read-only no-op path requalifies full current physical proof.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct WatchHead{generation:u64,source_id:Option<String>,logical_bytes:u64,logical_digest:Option<String>}
 struct FirstStore<'a, A: Authority> {
     path: PathBuf, binding: Binding, repo_id: String, authority: &'a A,
     root: RootLease, marker: Blob, lock: File, lock_id: String,
@@ -456,6 +460,34 @@ impl<'a, A: Authority> FirstStore<'a, A> {
                         qualify()?;let result=use_proof(&proof,&qualify)?;qualify()?;Ok(result)
                     })
             })
+    }
+    fn inspect_watch_head(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
+        workspace_id:&str,journal_root:&Path,scratch_root:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,
+        current:impl Fn()->Result<()>)->Result<WatchHead>{
+        self.guard()?;current()?;
+        ensure!(key.binding==self.binding&&key.repo_id==self.repo_id&&opaque(profile_digest)&&
+            self.authority.object(&self.binding,logical_id,logical_path),"V4 watch current selected owner denied");
+        let cat=self.path.join(DIRS[1]);let logical=self.path.join(DIRS[0]);let proposals=self.path.join(DIRS[2]);
+        if exact_names(&cat,&[]).is_ok(){
+            // No first/next pending and no orphan group, stage, or prior
+            // output may be interpreted as an available fresh generation.
+            let journal_lease=RootLease::open(journal_root)?;let scratch_lease=RootLease::open(scratch_root)?;
+            exact_names(&logical,&[])?;exact_names(&proposals,&[])?;exact_names(journal_root,&[])?;exact_names(scratch_root,&[])?;
+            journal_lease.verify()?;scratch_lease.verify()?;self.guard()?;current()?;
+            return Ok(WatchHead{generation:0,source_id:None,logical_bytes:0,logical_digest:None})
+        }
+        if exact_names(&cat,&["generation-00000000000000000001"]).is_ok(){
+            return self.with_committed_context(key,route,revision,logical_path,logical_id,journal_root,workspace_id,content_key,current,
+                |row,selected,_,_,_,_,verify|{
+                    verify()?;Ok(WatchHead{generation:1,source_id:Some(selected.source_id.clone()),
+                        logical_bytes:row.logical_bytes,logical_digest:Some(row.logical_digest.clone())})
+                })
+        }
+        if exact_names(&cat,&["generation-00000000000000000001","generation-00000000000000000002"]).is_ok(){
+            return self.inspect_second_watch_head(key,route,revision,logical_path,logical_id,workspace_id,journal_root,
+                profile_digest,content_key,current)
+        }
+        anyhow::bail!("V4 watch committed generation unknown; do not replay")
     }
     // Low-level exact metadata CAS. Real caller above retains the current
     // pending, source and P5 membership during every fence.

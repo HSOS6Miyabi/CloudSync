@@ -2,6 +2,7 @@
 //! No ordinary/V1/V3 caller; no automatic replay, no deletion/replacement of
 //! prior history. A later explicit current-reader/profile entry is separate.
 use super::*;
+#[path="managed_streaming_catalog_v4_chain.rs"] pub(super) mod chain;
 const NEXT_DOMAIN:&str="catalog-v4-streaming-successor-v1";
 const NEXT_PENDING:&str="catalog-v4-next-pending-v1";
 const NEXT_INTENT:&str="catalog-v4-next-intent-v1";
@@ -65,6 +66,9 @@ struct SecondContext<'a>{
     old:&'a FirstRowV4,row:&'a FirstRowV4,prior:&'a SelectedPendingV4,selected:&'a SelectedPendingV4,
     old_group:&'a Path,group:&'a Path,old_manifest:&'a [u8],manifest:&'a [u8],
     prior_catalog_digest:&'a str,prior_baseline_digest:&'a str,catalog_digest:&'a str,baseline_digest:&'a str,pending_digest:&'a str,
+    // Private retained exact held metadata, ordered pending/manifest/intent/
+    // attempt/catalog/baseline; used only by detached chain seed.
+    first_metadata:[&'a Blob;6],second_metadata:[&'a Blob;6],
 }
 impl<A:Authority> FirstStore<'_,A>{
     pub(super) fn sync_second_selected(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,workspace:&Path,workspace_id:&str,
@@ -355,8 +359,17 @@ impl<A:Authority> FirstStore<'_,A>{
         };
         let ctx=SecondContext{old:&old,row:&row,prior:&selected,selected:ns,old_group:&old_group,group:&group,
             old_manifest:&mw1,manifest:&mw2,prior_catalog_digest:&head1.digest,prior_baseline_digest:&b1.digest,
-            catalog_digest:&head2.digest,baseline_digest:&b2.digest,pending_digest:&p2.digest};
+            catalog_digest:&head2.digest,baseline_digest:&b2.digest,pending_digest:&p2.digest,
+            first_metadata:[&p1,&m1,&i1,&a1,&head1,&b1],second_metadata:[&p2,&m2,&i2,&a2,&head2,&b2]};
         verify()?;let value=use_context(&ctx,&verify)?;verify()?;Ok(value)
+    }
+    pub(super) fn inspect_second_watch_head(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
+        workspace_id:&str,journal_root:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,current:impl Fn()->Result<()>)->Result<WatchHead>{
+        self.with_second_committed_context(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,
+            content_key,current,|ctx,verify|{
+                verify()?;Ok(WatchHead{generation:2,source_id:Some(ctx.selected.source_id.clone()),
+                    logical_bytes:ctx.row.logical_bytes,logical_digest:Some(ctx.row.logical_digest.clone())})
+            })
     }
     // Exact current-generation2 proof: original selected physical file must
     // still be resident and its *new* authenticated bytes must still match.

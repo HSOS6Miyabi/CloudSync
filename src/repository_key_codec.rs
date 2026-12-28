@@ -82,3 +82,52 @@
   fn seal(&self,m:&logical_object::Manifest)->Result<Vec<u8>>{ensure!(m.generation>0&&m.record.binding==self.binding&&(!m.record.content_crypt||m.record.key_version==Some(self.version)),"wrong logical manifest binding/version");seal(&self.logical_manifest,&serde_json::to_vec(&(&self.binding,m.generation))?,&serde_json::to_vec(m)?,MAX_LOGICAL_MANIFEST)}
   fn open(&self,b:&[u8],g:u64)->Result<logical_object::Manifest>{ensure!(g>0,"invalid generation");let decoded=open(&self.logical_manifest,&serde_json::to_vec(&(&self.binding,g))?,b,MAX_LOGICAL_MANIFEST)?;let m:logical_object::Manifest=serde_json::from_slice(&decoded)?;ensure!(m.generation==g&&m.record.binding==self.binding&&(!m.record.content_crypt||m.record.key_version==Some(self.version)),"wrong logical manifest binding/version");Ok(m)}
  }
+
+
+ // Private marker2 Data-only operation key suite. The six-purpose public
+ // KeySuite and every existing domain/wire format stay unchanged. The caller
+ // derives this only after exact profile/catalog admission; the master is
+ // never retained or cached, and RcloneCrypt keeps its existing zeroized
+ // derivation buffer. Clear-data profiles do not derive a record key.
+ pub(crate) struct DataPackKeySuite{
+  version:u32,pack_binding:String,data:Option<RcloneCrypt>,index:RcloneCrypt,manifest:RcloneCrypt,
+ }
+ impl DataPackKeySuite{
+  pub(crate) fn new(master:&str,params:&PublicParameters,binding:&Binding,encrypted:bool)->Result<Self>{
+   ensure!(!master.is_empty()&&master.len()<=1024&&params.scheme==1&&params.key_version>0&&params.salt!=[0;32],"invalid Data pack key parameters");
+   let bind=pack_binding(binding)?;let key=|d|derive(master,params,&bind,d);
+   let data=if encrypted{Some(key("record/data")?)}else{None};let index=key("footer/data")?;let manifest=key("manifest/pack")?;
+   Ok(Self{version:params.key_version,pack_binding:bind,data,index,manifest})
+  }
+  fn valid_identity(&self,i:&Identity)->bool{i.domain==Domain::Data&&i.binding_id==self.pack_binding&&if i.encrypted{i.key_version==Some(self.version)&&self.data.is_some()}else{i.key_version.is_none()}}
+  fn valid_class(&self,c:&PackClass)->bool{c.domain==Domain::Data&&c.binding_id==self.pack_binding&&if c.encrypted{c.key_version==Some(self.version)&&self.data.is_some()}else{c.key_version.is_none()}}
+  fn valid_manifest(&self,m:&immutable_pack::Manifest)->bool{m.generation>0&&m.binding_id==self.pack_binding&&m.entries.values().all(|e|self.valid_identity(&e.identity))&&m.packs.values().all(|p|p.domain==Domain::Data&&self.valid_class(&p.class))&&m.tombstones.keys().all(|k|k.starts_with("data:"))}
+ }
+ impl RecordCodec for DataPackKeySuite{
+  fn authenticated(&self,d:Domain,v:u32)->bool{d==Domain::Data&&v==self.version&&self.data.is_some()}
+  fn seal(&self,i:&Identity,b:&[u8])->Result<Vec<u8>>{ensure!(self.valid_identity(i)&&b.len()<=MAX_RECORD,"wrong Data record scope/extent");if !i.encrypted{return Ok(b.to_vec())}seal(self.data.as_ref().context("Data record key unavailable")?,&serde_json::to_vec(i)?,b,MAX_RECORD)}
+  fn open(&self,i:&Identity,b:&[u8])->Result<Vec<u8>>{ensure!(self.valid_identity(i),"wrong Data record scope");if !i.encrypted{ensure!(b.len()<=MAX_RECORD,"Data record extent");return Ok(b.to_vec())}open(self.data.as_ref().context("Data record key unavailable")?,&serde_json::to_vec(i)?,b,MAX_RECORD)}
+  fn authenticated_index(&self,c:&PackClass)->bool{self.valid_class(c)}
+  fn seal_footer(&self,c:&PackClass,b:&[u8])->Result<Vec<u8>>{ensure!(self.valid_class(c),"wrong Data footer class");seal(&self.index,&serde_json::to_vec(c)?,b,MAX_FOOTER)}
+  fn open_footer(&self,c:&PackClass,b:&[u8])->Result<Vec<u8>>{ensure!(self.valid_class(c),"wrong Data footer class");open(&self.index,&serde_json::to_vec(c)?,b,MAX_FOOTER)}
+  fn authenticated_manifest(&self)->bool{true}
+  fn seal_manifest(&self,m:&immutable_pack::Manifest)->Result<Vec<u8>>{ensure!(self.valid_manifest(m),"wrong Data manifest scope");seal(&self.manifest,&serde_json::to_vec(&(&self.pack_binding,m.generation))?,&serde_json::to_vec(m)?,MAX_PACK_MANIFEST)}
+  fn open_manifest(&self,b:&[u8],g:u64)->Result<immutable_pack::Manifest>{ensure!(g>0,"invalid Data generation");let decoded=open(&self.manifest,&serde_json::to_vec(&(&self.pack_binding,g))?,b,MAX_PACK_MANIFEST)?;let m:immutable_pack::Manifest=serde_json::from_slice(&decoded)?;ensure!(m.generation==g&&self.valid_manifest(&m),"wrong Data manifest scope");Ok(m)}
+ }
+ #[cfg(test)]
+ #[test]
+ fn data_pack_operation_keys_keep_legacy_wire_and_refuse_preview_domain()->Result<()>{
+  use crate::immutable_pack::{Format,Placement,Entry,PackInfo,Manifest};use std::collections::BTreeMap;
+  let binding=Binding::new("local","data-only-key-fixture","owned").map_err(|_|anyhow::anyhow!("fixture binding"))?;let p=PublicParameters{scheme:1,salt:[43;32],key_version:1};let master="synthetic Data-only wire";let t=std::time::Instant::now();let old=KeySuite::new(master,&p,&binding)?;let old_ms=t.elapsed().as_millis();let t=std::time::Instant::now();let data=DataPackKeySuite::new(master,&p,&binding,true)?;let data_ms=t.elapsed().as_millis();let h=|s:&str|blake3::hash(s.as_bytes()).to_hex().to_string();let b=pack_binding(&binding)?;
+  let i=Identity{logical_id:h("id"),source_version:h("version"),logical_revision:1,binding_id:b.clone(),directory_id:h("dir"),policy_revision:1,domain:Domain::Data,format:Format::Raw,encrypted:true,key_version:Some(1),plain_len:4,plain_digest:h("data")};
+  assert_eq!(RecordCodec::open(&data,&i,&RecordCodec::seal(&old,&i,b"data")?)?,b"data");assert_eq!(RecordCodec::open(&old,&i,&RecordCodec::seal(&data,&i,b"data")?)?,b"data");
+  let c=PackClass{domain:Domain::Data,binding_id:b.clone(),parent_id:h("parent"),directory_id:Some(h("dir")),policy_revision:1,key_version:Some(1),encrypted:true,temperature:1};
+  assert_eq!(data.open_footer(&c,&old.seal_footer(&c,b"footer")?)?,b"footer");assert_eq!(old.open_footer(&c,&data.seal_footer(&c,b"footer")?)?,b"footer");
+  let pack=PackInfo{domain:Domain::Data,class:c.clone(),id:h("pack"),len:32,payload_len:16};let entry=Entry{identity:i.clone(),placement:Placement{parent_id:h("parent"),temperature:1},pack_id:pack.id.clone(),offset:0,stored_len:4,stored_digest:h("wire")};
+  let m=Manifest{generation:1,binding_id:b.clone(),entries:BTreeMap::from([(format!("data:{}",i.logical_id),entry)]),packs:BTreeMap::from([(pack.id.clone(),pack)]),tombstones:BTreeMap::new()};
+  assert_eq!(data.open_manifest(&old.seal_manifest(&m)?,1)?,m);assert_eq!(old.open_manifest(&data.seal_manifest(&m)?,1)?,m);
+  let mut preview=i.clone();preview.domain=Domain::Preview;assert!(!data.authenticated(Domain::Preview,1));assert!(RecordCodec::seal(&data,&preview,b"data").is_err());assert!(RecordCodec::open(&data,&preview,&RecordCodec::seal(&old,&preview,b"data")?).is_err());
+  let mut pc=c.clone();pc.domain=Domain::Preview;assert!(data.open_footer(&pc,&old.seal_footer(&pc,b"footer")?).is_err());
+  let mut bad=m.clone();bad.tombstones.insert(format!("preview:{}",h("other")),immutable_pack::Tombstone{logical_revision:1,source_version:h("other version")});assert!(data.open_manifest(&old.seal_manifest(&bad)?,1).is_err());
+  let t=std::time::Instant::now();let clear=DataPackKeySuite::new(master,&p,&binding,false)?;let clear_ms=t.elapsed().as_millis();println!("DATA_PACK_KDF_TIMING full6_ms={old_ms} encrypted3_ms={data_ms} clear2_ms={clear_ms}");assert!(clear.data.is_none()&&!clear.authenticated(Domain::Data,1));assert!(clear.open_manifest(&old.seal_manifest(&m)?,1).is_err());let mut raw=i;raw.encrypted=false;raw.key_version=None;assert_eq!(RecordCodec::seal(&clear,&raw,b"data")?,b"data");Ok(())
+ }
