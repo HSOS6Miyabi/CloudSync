@@ -5,6 +5,7 @@
 #include "managed_workspace_picker_panel_model.h"
 #include "managed_workspace_picker_panel_layout_spec.h"
 #include <winrt/Microsoft.UI.Xaml.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
@@ -24,6 +25,8 @@ struct Actions{
     std::function<void(std::wstring)> browse;
     // Accepted changes must rebuild from the current Model view; false keeps the prior checkbox.
     std::function<bool(std::wstring,bool)> check;
+    std::function<void(std::wstring,std::wstring,transparent_name_crypt::Mode)> applyNameCipher;
+    std::function<void()> clearNameCipher;
     bool complete()const{return refresh&&first&&next&&review&&cancel&&clear&&ancestor&&browse&&check;}
 };
 inline controls::TextBlock text(std::wstring_view s,double size=14){
@@ -47,6 +50,46 @@ static controls::Grid render_snapshot(View const& v,Actions actions,bool chinese
     auto place=[&](ux::FrameworkElement const& element,int row){if(spec.wholeScroll)compact.Children().Append(element);else{controls::Grid::SetRow(element,row);page.Children().Append(element);}};
     for(auto type:{ux::GridUnitType::Auto,ux::GridUnitType::Auto,ux::GridUnitType::Star,ux::GridUnitType::Auto,ux::GridUnitType::Auto}){controls::RowDefinition row;row.Height({1,type});page.RowDefinitions().Append(row);}
     controls::StackPanel header;header.Spacing(4);header.Children().Append(text(v.title,24));header.Children().Append(text(v.notice));header.Children().Append(text(t(L"Managed logical names; choosing folders does not change content encryption.",L"使用托管逻辑名称；选择文件夹不会改变内容加密。")));auto status=text(v.status);automation::AutomationProperties::SetLiveSetting(status,automation::Peers::AutomationLiveSetting::Polite);header.Children().Append(status);auto selected=text(v.selectionLabel);automation::AutomationProperties::SetLiveSetting(selected,automation::Peers::AutomationLiveSetting::Polite);header.Children().Append(selected);if(!v.pageLabel.empty()){auto pageLabel=text(v.pageLabel);automation::AutomationProperties::SetLiveSetting(pageLabel,automation::Peers::AutomationLiveSetting::Polite);header.Children().Append(pageLabel);}
+    if(actions.applyNameCipher&&actions.clearNameCipher){
+        controls::Expander cryptExp;cryptExp.Header(text(t(L"Optional: decrypt encrypted folder names",L"可选：解密透明加密的文件夹名称")));
+        cryptExp.HorizontalAlignment(ux::HorizontalAlignment::Stretch);cryptExp.HorizontalContentAlignment(ux::HorizontalAlignment::Stretch);
+        cryptExp.IsExpanded(v.nameCipherActive);
+        automation::AutomationProperties::SetAutomationId(cryptExp,L"ManagedReviewDecryptExpander");
+        controls::StackPanel cryptBody;cryptBody.Spacing(6);
+        cryptBody.Children().Append(text(t(L"Decrypts rclone / OpenList encrypted folder names for display only without altering canonical sync paths. Leave empty to show raw names as-is.",L"仅用于解密显示透明加密（rclone / OpenList crypt）的文件夹可读原名，不改变规范化同步路径；留空则原样显示混乱名称。"),12));
+        controls::PasswordBox pwBox;pwBox.PlaceholderText(winrt::hstring(t(L"Decryption key (optional)",L"解密密钥（可选，留空原样显示）")));
+        pwBox.PasswordRevealMode(controls::PasswordRevealMode::Peek);pwBox.MaxLength(4096);pwBox.IsEnabled(!synthetic&&v.canRefresh);
+        automation::AutomationProperties::SetAutomationId(pwBox,L"ManagedReviewDecryptPassword");
+        automation::AutomationProperties::SetName(pwBox,winrt::hstring(t(L"Decryption key (optional)",L"解密密钥（可选，留空原样显示）")));
+        controls::PasswordBox saltBox;saltBox.PlaceholderText(winrt::hstring(t(L"Optional salt (password2)",L"可选盐值（password2 / salt）")));
+        saltBox.PasswordRevealMode(controls::PasswordRevealMode::Peek);saltBox.MaxLength(4096);saltBox.IsEnabled(!synthetic&&v.canRefresh);
+        automation::AutomationProperties::SetAutomationId(saltBox,L"ManagedReviewDecryptSalt");
+        automation::AutomationProperties::SetName(saltBox,winrt::hstring(t(L"Optional salt (password2)",L"可选盐值（password2 / salt）")));
+        controls::ComboBox modeBox;modeBox.HorizontalAlignment(ux::HorizontalAlignment::Stretch);modeBox.IsEnabled(!synthetic&&v.canRefresh);
+        for(auto item:{t(L"Auto (rclone / OpenList)",L"自动识别（rclone / OpenList）"),t(L"Standard · Base32",L"Standard · Base32（rclone 默认）"),t(L"Standard · Base64",L"Standard · Base64（OpenList 默认）"),L"Standard · Base32768",t(L"Obfuscate",L"Obfuscate（名称混淆）")})
+            modeBox.Items().Append(winrt::box_value(winrt::hstring(item)));
+        modeBox.SelectedIndex(static_cast<int>(v.nameCipherMode));
+        automation::AutomationProperties::SetAutomationId(modeBox,L"ManagedReviewDecryptMode");
+        automation::AutomationProperties::SetName(modeBox,winrt::hstring(t(L"Filename encryption format",L"目录名称加密格式")));
+        auto applyCb=actions.applyNameCipher;auto clearCb=actions.clearNameCipher;
+        auto applyBtn=button(t(L"Apply key",L"应用密钥"),L"ManagedReviewDecryptApply",!synthetic&&v.canRefresh,[pwBox,saltBox,modeBox,applyCb]{
+            std::wstring pw(pwBox.Password()),salt(saltBox.Password());
+            auto m=transparent_name_crypt::mode_from_index(modeBox.SelectedIndex());
+            pwBox.Password(L"");saltBox.Password(L"");
+            struct Wipe{std::wstring& a;std::wstring& b;~Wipe(){transparent_name_crypt::wipe_wstring(a);transparent_name_crypt::wipe_wstring(b);}} wipe{pw,salt};
+            applyCb(pw,salt,m);
+        });
+        auto clearBtn=button(t(L"Clear key",L"清除密钥"),L"ManagedReviewDecryptClear",!synthetic&&v.canRefresh&&v.nameCipherActive,[pwBox,saltBox,clearCb]{
+            pwBox.Password(L"");saltBox.Password(L"");clearCb();
+        });
+        controls::Grid cryptBtns;cryptBtns.ColumnSpacing(6);
+        for(int i=0;i<2;++i){controls::ColumnDefinition col;col.Width({1,ux::GridUnitType::Star});cryptBtns.ColumnDefinitions().Append(col);}
+        applyBtn.HorizontalAlignment(ux::HorizontalAlignment::Stretch);clearBtn.HorizontalAlignment(ux::HorizontalAlignment::Stretch);
+        controls::Grid::SetColumn(clearBtn,1);cryptBtns.Children().Append(applyBtn);cryptBtns.Children().Append(clearBtn);
+        cryptBody.Children().Append(pwBox);cryptBody.Children().Append(saltBox);cryptBody.Children().Append(modeBox);cryptBody.Children().Append(cryptBtns);
+        if(!v.nameCipherStatus.empty()){auto st=text(v.nameCipherStatus,12);automation::AutomationProperties::SetAutomationId(st,L"ManagedReviewDecryptStatus");cryptBody.Children().Append(st);}
+        cryptExp.Content(cryptBody);header.Children().Append(cryptExp);
+    }
     if(spec.wholeScroll&&v.canCancel)header.Children().Append(button(t(L"Cancel query",L"取消查询"),L"ManagedReviewCancel",true,actions.cancel));
     place(header,0);
     // Breadcrumb text is wrapped in a bounded vertical scroll viewport.

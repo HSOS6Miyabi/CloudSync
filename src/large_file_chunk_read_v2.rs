@@ -47,6 +47,45 @@ impl VerifiedWireV2<'_> {
     }
 }
 impl VerifiedWireV2<'_> {
+    /// The explicitly Raw logical adapter can promote only a complete actual
+    /// held-file readback to its logical identity. Rewind is not exposed to the
+    /// consumer, and any read/guard/extent failure permanently retires this
+    /// capability. This does no second disk copy or immutable reconstruction.
+    pub(crate) fn verify_readback_and_rewind(
+        &mut self,
+        current: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let result = (|| -> Result<()> {
+            ensure!(!self.failed, "verified wire reader retired");
+            current()?;
+            self.check_read()?;
+            self.file.seek(SeekFrom::Start(0))?;
+            self.check_read()?;
+            current()?;
+            let mut hash=blake3::Hasher::new();
+            let mut count=0u64;
+            let mut block=[0u8;64*1024];
+            loop {
+                current()?;
+                let n=self.read(&mut block)?;
+                current()?;
+                if n==0 {break;}
+                count=count.checked_add(n as u64).context("verified wire readback overflow")?;
+                ensure!(count<=self.size,"verified wire readback exceeds extent");
+                hash.update(&block[..n]);
+            }
+            ensure!(count==self.size && hash.finalize().to_hex().as_str()==self.digest,
+                "verified wire independent held readback differs");
+            current()?;
+            self.check_read()?;
+            self.file.seek(SeekFrom::Start(0))?;
+            self.check_read()?;
+            current()
+        })();
+        if result.is_err(){self.failed=true;}
+        result
+    }
+
     fn check_read(&self) -> Result<()> {
         self.root.verify()?;
         permit(self.store, &self.context)?;
@@ -576,6 +615,27 @@ mod tests {
             small_wrapper: small,
             hashes: chunk::WireHashes::default(),
         }
+    }
+    #[test]
+    fn verified_wire_raw_promotion_rejects_actual_held_stage_corruption() -> Result<()> {
+        let bytes:Vec<u8>=(0..145).map(|i|(i%251) as u8).collect();
+        let (m,objects)=fixture(&bytes,rclone_recipe(false))?;
+        let key=codec(&m.context)?;
+        let store=FixtureStore::new(&m.context,&objects,Fault::None)?;
+        let sealed=key.seal(&m,&m.context,limits())?;
+        let owned=tempfile::tempdir()?;let private=owned.path().join("raw-promotion");
+        security::create_private(&private)?;let root=private.canonicalize()?;
+        let mut actual=read_verified_wire(&store,&key,&sealed,&m.context,WireRoleV2::Data,limits(),&root)?;
+        // Own fixture's exact held file only: corrupt one existing byte after
+        // original reconstruction, retaining the physical identity/extent.
+        actual.file.seek(SeekFrom::Start(0))?;
+        actual.file.write_all(&[bytes[0]^0xff])?;actual.file.sync_all()?;
+        assert_eq!(actual.file.metadata()?.len(),bytes.len() as u64);
+        assert!(actual.verify_readback_and_rewind(&||Ok(())).is_err());
+        let mut untouched=[0x7au8;64];
+        assert!(actual.read(&mut untouched).is_err());assert_eq!(untouched,[0x7au8;64]);
+        assert!(actual.verify_readback_and_rewind(&||Ok(())).is_err());
+        Ok(())
     }
     #[test]
     fn verified_wire_v2_reads_actual_owned_raw_wrapper_split_and_empty() -> Result<()> {

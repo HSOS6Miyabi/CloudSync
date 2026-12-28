@@ -1,6 +1,7 @@
 #pragma once
 #include "managed_workspace_picker_active_model.h"
 #include <winrt/Microsoft.UI.Xaml.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
@@ -18,11 +19,11 @@ inline controls::TextBox complete_roots(Selection const& selection,bool zh){
 }
 inline std::wstring counts(Counts const& c,bool zh){return t(zh,L"Included ",L"纳入 ")+std::to_wstring(c.included)+t(zh,L"; transit ",L"；仅通行 ")+std::to_wstring(c.traverseOnly)+t(zh,L"; excluded ",L"；排除 ")+std::to_wstring(c.excluded);}
 inline void presence(controls::StackPanel const& p,PresenceCounts const& c,bool zh){p.Children().Append(text(t(zh,L"Local only: ",L"仅本地：")+counts(c.local,zh)));p.Children().Append(text(t(zh,L"Remote only: ",L"仅远端：")+counts(c.remote,zh)));p.Children().Append(text(t(zh,L"Both: ",L"两端都有：")+counts(c.both,zh)));}
-inline controls::ScrollViewer render(Model const& model,bool hasDraft,bool hasContext,bool chinese,Actions actions){
+inline controls::ScrollViewer render(Model const& model,bool hasDraft,bool hasContext,bool chinese,Actions actions,std::function<std::wstring(std::wstring_view)> displayPath={}){
     auto v=model.view();controls::StackPanel body;body.Spacing(10);body.Padding({16,12,16,12});
     body.Children().Append(text(t(chinese,L"Active sync scope",L"当前同步范围"),20));
     body.Children().Append(text(t(chinese,L"Reviewing does not change settings. Confirming changes only the local scope record; it does not start sync, download excluded files or delete anything.",L"预览不会修改设置。确认只修改本地同步范围记录，不会立即同步、下载排除的文件或删除文件。")));
-    body.Children().Append(text(t(chinese,L"Folder selection uses the authenticated managed catalog's logical names. Content encryption and compression are not changed by choosing folders. External encrypted filename namespaces are not interpreted here.",L"选择文件夹使用已验证托管目录中的逻辑名称，不改变内容加密或压缩配置。此处不会解释外部加密文件名命名空间。")));
+    body.Children().Append(text(t(chinese,L"Folder selection commits canonical logical names from the authenticated managed catalog without changing content encryption or compression. If an optional display decryption key is active on the folder tab, decrypted names are shown as a read-only preview while raw names remain unchanged when no key is applied.",L"选择文件夹提交已验证托管目录中的规范化名称，不改变内容加密或压缩配置。若在“选择文件夹”页应用了可选解密密钥，仅用于只读解密显示可读名称；未提供密钥时原样显示。")));
     if(v.contentConfiguration){auto const& c=*v.contentConfiguration;
         body.Children().Append(text(t(chinese,L"Verified configured content encryption: ",L"已验证的内容加密配置：")+(c.contentCrypt?t(chinese,L"enabled",L"开启"):t(chinese,L"disabled",L"关闭"))+t(chinese,L"; compression: ",L"；压缩：")+c.compression));
         body.Children().Append(text(t(chinese,L"This is the profile configuration, not a claim that every existing file uses the same format.",L"此为配置，不表示每个历史文件均使用同一格式。")));
@@ -30,7 +31,8 @@ inline controls::ScrollViewer render(Model const& model,bool hasDraft,bool hasCo
     if(v.lastConfirmed)body.Children().Append(text(t(chinese,L"Scope confirmed and independently read back. No synchronization was started.",L"范围已确认，并已独立读取核验。未启动同步。")));
     if(v.state==ModelState::Unavailable){body.Children().Append(text(t(chinese,L"Unavailable: a verified matching app/companion and launch gate are required.",L"暂不可用：需要已验证的匹配应用、命令行组件及进程启动授权。")));}
     else if(v.status){auto const& s=*v.status;body.Children().Append(text(t(chinese,L"Verified active revision: ",L"已验证当前版本：")+std::to_wstring(s.revision)));
-        if(s.selection){body.Children().Append(text(s.selection->all?t(chinese,L"Ordinary All scope",L"普通全部同步范围"):t(chinese,L"Selected folders (canonical roots)",L"已选文件夹（规范化目录）")+L" ("+std::to_wstring(s.selection->roots.size())+L")"));body.Children().Append(complete_roots(*s.selection,chinese));}
+        if(s.selection){body.Children().Append(text(s.selection->all?t(chinese,L"Ordinary All scope",L"普通全部同步范围"):t(chinese,L"Selected folders (canonical roots)",L"已选文件夹（规范化目录）")+L" ("+std::to_wstring(s.selection->roots.size())+L")"));body.Children().Append(complete_roots(*s.selection,chinese));
+            if(displayPath&&!s.selection->all&&!s.selection->roots.empty()){std::wstring dec;bool diff=false;for(auto const& r:s.selection->roots){auto d=displayPath(r);if(d!=r)diff=true;if(!dec.empty())dec+=L"\r\n";dec+=d;}if(diff){body.Children().Append(text(t(chinese,L"Decrypted folder names preview:",L"解密后可读目录名预览："),13));controls::TextBox pb;pb.IsReadOnly(true);pb.AcceptsReturn(true);pb.TextWrapping(ux::TextWrapping::Wrap);pb.MaxHeight(140);pb.Text(winrt::hstring(dec));automation::AutomationProperties::SetAutomationId(pb,L"ManagedActiveDecryptedPreview");body.Children().Append(pb);}}}
         if(s.uncertain)body.Children().Append(text(t(chinese,L"Publication is uncertain. Inspect current status; no further confirmation is allowed.",L"上次范围写入状态不明确。请检查当前状态；暂不允许再次确认。")));
         else if(s.ordinaryHeld)body.Children().Append(text(t(chinese,L"Ordinary unrestricted sync is held. The separate fresh-only action handles at most 128 currently qualified new files under selected existing typed directories; continuous sync, replacements, moves, deletions and preview publication are not enabled.",L"普通全量同步已暂停。独立的新增文件操作最多处理所选实际目录下当前已核验的 128 个新文件；不启用持续同步、替换、移动、删除或预览发布。")));
     }else body.Children().Append(text(v.state==ModelState::Unknown?t(chinese,L"Previous scope or content operation is uncertain. Refresh verified status before a new explicit request; never assume rollback.",L"上次范围或内容操作状态不明。请刷新已验证状态后再明确发起新请求，不能假定已回滚。"):t(chinese,L"Load current verified scope before reviewing changes.",L"请先读取当前已验证的同步范围。")));

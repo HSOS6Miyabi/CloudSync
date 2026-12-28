@@ -63,6 +63,8 @@
 #include "local_build_identity_label.h"
 #include "wps_login_action_grid.h"
 #include "machine_install_admission.h"
+#include <variant>
+#include "transparent_name_crypt.h"
 #ifndef CLOUDSYNC_LOCAL_BUILD_ID
 #define CLOUDSYNC_LOCAL_BUILD_ID L""
 #endif
@@ -6124,7 +6126,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             s->inspect.truncated,s->missingSaved,s->selectedKeys.size(),data.folders.size(),
             selected==data.folders.front()&&selected==wps_ui::folder_key(node),
             node.kind==L"folder",node.group_id,node.file_id,node.path))return std::nullopt;
-        return node.path+(ui::chinese()?L"（空间 ID ":L" (space ID ")+std::to_wstring(node.group_id)+
+        auto shownPath=wps_ui::display_folder_path(node,s->nameCipher);
+        return shownPath+(ui::chinese()?L"（空间 ID ":L" (space ID ")+std::to_wstring(node.group_id)+
             (ui::chinese()?L"，文件夹 ID ":L", folder ID ")+std::to_wstring(node.file_id)+(ui::chinese()?L"）":L")");
     }
     void set_wps_status(std::shared_ptr<wps_ui::WpsSetup> const& s,std::wstring const& message,int kind=0){
@@ -6170,8 +6173,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 (ui::chinese()?L"仅对已记录并确切识别的返回原对象尝试恢复；不是恢复所有删除，也不保证回收站仍有该对象。":L"Only an exactly identified, previously tracked returned original may be recovered; not all deletes or recycle entries are recoverable.")));
         }
         if(s->conflictCopies)s->conflictCopies.IsEnabled(idle);
+        bool canDecrypt=idle&&s->scopeFolders&&toggle_checked(s->scopeFolders);
+        if(s->decryptPassword)s->decryptPassword.IsEnabled(canDecrypt);
+        if(s->decryptSalt)s->decryptSalt.IsEnabled(canDecrypt);
+        if(s->decryptMode)s->decryptMode.IsEnabled(canDecrypt);
+        if(s->decryptApply)s->decryptApply.IsEnabled(canDecrypt);
+        if(s->decryptClear)s->decryptClear.IsEnabled(canDecrypt&&(s->nameCipher.has_value()||(s->decryptPassword&&!s->decryptPassword.Password().empty())||(s->decryptSalt&&!s->decryptSalt.Password().empty())));
         for(auto& row:s->rows){
-            if(row.check)row.check.IsEnabled(idle&&s->scopeFolders&&toggle_checked(s->scopeFolders));
+            if(row.check)row.check.IsEnabled(canDecrypt);
             if(row.expand)row.expand.IsEnabled(idle&&row.depth<static_cast<int>(wps_ui::max_inspect_depth));
         }
     }
@@ -6205,6 +6214,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void update_wps_scope(std::shared_ptr<wps_ui::WpsSetup> const& s){
         if(!s)return;
         bool folders=s->scopeFolders&&toggle_checked(s->scopeFolders);
+        if(s->decryptExpander)s->decryptExpander.Visibility(folders?Visibility::Visible:Visibility::Collapsed);
         if(s->folderScroll)s->folderScroll.Visibility(folders&&s->treeLoaded?Visibility::Visible:Visibility::Collapsed);
         if(s->folderHint){
             std::wstring hint;
@@ -6272,7 +6282,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto const folder=found->second;
             bool expanded=s->expandedKeys.contains(key),loading=s->expandingKey==key,loaded=s->loadedKeys.contains(key);
             bool atLimit=depth>=static_cast<int>(wps_ui::max_inspect_depth);
-            auto toggleLabel=loading?(ui::tr(L"Loading subfolders of ")+folder.path):((expanded?ui::tr(L"Collapse subfolders of "):ui::tr(L"Expand subfolders of "))+folder.path);
+            auto shownLabel=wps_ui::display_space_label(folder,s->nameCipher);
+            auto shownPath=wps_ui::display_folder_path(folder,s->nameCipher);
+            auto toggleLabel=loading?(ui::tr(L"Loading subfolders of ")+shownPath):((expanded?ui::tr(L"Collapse subfolders of "):ui::tr(L"Expand subfolders of "))+shownPath);
             auto toggle=icon_button(hstring(toggleLabel),hstring(expanded||loading?L"\uE70D":L"\uE76C"));
             toggle.Width(32);toggle.Height(30);toggle.MinWidth(0);toggle.Padding({0,0,0,0});
             toggle.HorizontalContentAlignment(HorizontalAlignment::Center);toggle.VerticalContentAlignment(VerticalAlignment::Center);
@@ -6282,10 +6294,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto keyCopy=key;
             toggle.Click([this,s,keyCopy](auto&&,auto&&){wps_toggle_folder(s,keyCopy);});
             auto box=CheckBox();box.MinHeight(30);
-            auto label=raw_text(hstring(wps_ui::space_label(folder)),14);label.TextWrapping(TextWrapping::Wrap);label.MaxLines(2);label.TextTrimming(TextTrimming::CharacterEllipsis);label.MaxWidth(500);
+            auto label=raw_text(hstring(shownLabel),14);label.TextWrapping(TextWrapping::Wrap);label.MaxLines(2);label.TextTrimming(TextTrimming::CharacterEllipsis);label.MaxWidth(500);
             box.Content(label);box.IsChecked(std::find(s->selectedKeys.begin(),s->selectedKeys.end(),key)!=s->selectedKeys.end());
-            Automation::AutomationProperties::SetName(box,hstring(ui::tr(L"Sync ")+folder.path));
-            ToolTipService::SetToolTip(box,box_value(hstring(folder.path)));
+            Automation::AutomationProperties::SetName(box,hstring(ui::tr(L"Sync ")+shownPath));
+            auto tipText=(s->nameCipher&&shownPath!=folder.path)?(shownPath+L"\n"+(ui::chinese()?L"远端加密原名：":L"Encrypted name: ")+folder.path):shownPath;
+            ToolTipService::SetToolTip(box,box_value(hstring(tipText)));
             auto position=s->rows.size();
             auto toggled=[this,s,position](auto const& sender,auto&&){
                 if(!s||s->closed||position>=s->rows.size())return;
@@ -6360,7 +6373,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             std::wstring scope=ui::tr(L"Selected folders and teams");
             if(!data.folders.empty()){
                 scope+=L" ("+std::to_wstring(data.folders.size())+L")";
-                size_t shown=0;for(auto const& key:data.folders){if(shown>=6){scope+=L", …";break;}if(auto node=s->nodes.find(key);node!=s->nodes.end()){scope+=(shown?L"; ":(L" · "))+node->second.path;++shown;}}
+                size_t shown=0;for(auto const& key:data.folders){if(shown>=6){scope+=L", …";break;}if(auto node=s->nodes.find(key);node!=s->nodes.end()){scope+=(shown?L"; ":(L" · "))+wps_ui::display_folder_path(node->second,s->nameCipher);++shown;}}
             }
             if(data.folders.empty())scope+=ui::chinese()?L" · 尚无已验证的文件夹选择":L" · No verified folder selection yet";
             add_row(L"Scope",scope,data.folders.empty()?warning_brush(theme):nullptr,false);
@@ -6506,6 +6519,46 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         s->form.Children().Append(subdued(L"All accessible private and team spaces are synchronized."));
         s->form.Children().Append(s->scopeFolders);
         s->folderHint=subdued(L"Verify your sign-in to load folders and teams.");s->folderHint.TextWrapping(TextWrapping::Wrap);s->form.Children().Append(s->folderHint);
+        s->decryptExpander=Expander();
+        s->decryptExpander.Header(box_value(ui::htr(L"Optional: decrypt encrypted folder names")));
+        s->decryptExpander.HorizontalAlignment(HorizontalAlignment::Stretch);
+        s->decryptExpander.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+        s->decryptExpander.IsExpanded(false);
+        s->decryptExpander.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(s->decryptExpander,L"WpsFolderDecryptExpander");
+        auto decryptBody=StackPanel();decryptBody.Spacing(6);
+        decryptBody.Children().Append(subdued(L"For rclone / OpenList transparent encryption: enter the key to display readable folder names. Leave empty to display raw names as-is; unencrypted folders stay unchanged.",12));
+        auto decryptInputs=Grid();decryptInputs.ColumnSpacing(8);col_def(decryptInputs,GridUnitType::Star);col_def(decryptInputs,GridUnitType::Star);
+        s->decryptPassword=PasswordBox();s->decryptPassword.PlaceholderText(ui::htr(L"Decryption key (optional)"));
+        s->decryptPassword.PasswordRevealMode(PasswordRevealMode::Peek);s->decryptPassword.MaxLength(4096);
+        Automation::AutomationProperties::SetAutomationId(s->decryptPassword,L"WpsFolderDecryptPassword");
+        Automation::AutomationProperties::SetName(s->decryptPassword,ui::htr(L"Decryption key (optional)"));
+        s->decryptSalt=PasswordBox();s->decryptSalt.PlaceholderText(ui::htr(L"Optional salt (password2)"));
+        s->decryptSalt.PasswordRevealMode(PasswordRevealMode::Peek);s->decryptSalt.MaxLength(4096);
+        Automation::AutomationProperties::SetAutomationId(s->decryptSalt,L"WpsFolderDecryptSalt");
+        Automation::AutomationProperties::SetName(s->decryptSalt,ui::htr(L"Optional salt (password2)"));
+        Grid::SetColumn(s->decryptSalt,1);
+        decryptInputs.Children().Append(s->decryptPassword);decryptInputs.Children().Append(s->decryptSalt);
+        decryptBody.Children().Append(decryptInputs);
+        auto decryptActions=Grid();decryptActions.ColumnSpacing(8);
+        col_def(decryptActions,GridUnitType::Star);col_def(decryptActions,GridUnitType::Auto);col_def(decryptActions,GridUnitType::Auto);
+        s->decryptMode=ComboBox();s->decryptMode.HorizontalAlignment(HorizontalAlignment::Stretch);
+        for(auto item:{L"Auto (rclone / OpenList)",L"Standard · Base32",L"Standard · Base64",L"Standard · Base32768",L"Obfuscate"})
+            s->decryptMode.Items().Append(box_value(ui::htr(item)));
+        s->decryptMode.SelectedIndex(0);
+        Automation::AutomationProperties::SetAutomationId(s->decryptMode,L"WpsFolderDecryptMode");
+        Automation::AutomationProperties::SetName(s->decryptMode,ui::htr(L"Filename encryption format"));
+        s->decryptApply=button(L"Apply key");Automation::AutomationProperties::SetAutomationId(s->decryptApply,L"WpsFolderDecryptApply");
+        s->decryptClear=button(L"Clear key");Automation::AutomationProperties::SetAutomationId(s->decryptClear,L"WpsFolderDecryptClear");
+        Grid::SetColumn(s->decryptApply,1);Grid::SetColumn(s->decryptClear,2);
+        decryptActions.Children().Append(s->decryptMode);decryptActions.Children().Append(s->decryptApply);decryptActions.Children().Append(s->decryptClear);
+        decryptBody.Children().Append(decryptActions);
+        s->decryptStatus=subdued(L"No decryption key applied. Folder names are shown as-is.",12);
+        s->decryptStatus.TextWrapping(TextWrapping::Wrap);
+        Automation::AutomationProperties::SetAutomationId(s->decryptStatus,L"WpsFolderDecryptStatus");
+        decryptBody.Children().Append(s->decryptStatus);
+        s->decryptExpander.Content(decryptBody);
+        s->form.Children().Append(s->decryptExpander);
         s->folderPanel=StackPanel();s->folderPanel.Spacing(2);
         s->folderScroll=ScrollViewer();s->folderScroll.Content(s->folderPanel);s->folderScroll.MaxHeight(240);s->folderScroll.MinHeight(48);
         s->folderScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);s->folderScroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
@@ -6625,6 +6678,46 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         s->test.Click([this,s](auto&&,auto&&){wps_test(s);});
         s->scopeDrive.Checked([this,s](auto&&,auto&&){update_wps_scope(s);update_wps_review(s);});
         s->scopeFolders.Checked([this,s](auto&&,auto&&){update_wps_scope(s);update_wps_review(s);});
+        auto clearWpsDecrypt=[this,s]{
+            if(!s||wps_busy(s)||s->closed)return;
+            if(s->nameCipher){s->nameCipher->clear();s->nameCipher.reset();}
+            if(s->decryptPassword)s->decryptPassword.Password(L"");
+            if(s->decryptSalt)s->decryptSalt.Password(L"");
+            if(s->decryptStatus)s->decryptStatus.Text(ui::htr(L"No decryption key applied. Folder names are shown as-is."));
+            if(s->treeLoaded)build_wps_rows(s);else refresh_wps_controls(s);
+            update_wps_review(s);
+        };
+        auto applyWpsDecrypt=[this,s,clearWpsDecrypt]{
+            if(!s||wps_busy(s)||s->closed)return;
+            std::wstring pw=s->decryptPassword?std::wstring(s->decryptPassword.Password()):std::wstring{};
+            std::wstring salt=s->decryptSalt?std::wstring(s->decryptSalt.Password()):std::wstring{};
+            struct Wipe{std::wstring& a;std::wstring& b;~Wipe(){wps_ui::zero_string(a);wps_ui::zero_string(b);}} wipe{pw,salt};
+            if(pw.empty()){clearWpsDecrypt();return;}
+            auto mode=transparent_name_crypt::mode_from_index(s->decryptMode?s->decryptMode.SelectedIndex():0);
+            try{
+                if(s->nameCipher){s->nameCipher->clear();s->nameCipher.reset();}
+                s->nameCipher=transparent_name_crypt::NameCipher::derive(pw,salt,mode);
+                size_t total=0,decrypted=0;
+                for(auto const& [_,f]:s->nodes){
+                    if(f.is_space())continue;
+                    ++total;
+                    if(wps_ui::display_space_label(f,s->nameCipher)!=f.name)++decrypted;
+                }
+                if(s->decryptStatus)s->decryptStatus.Text(hstring(
+                    (ui::chinese()?L"已应用解密密钥：当前已解密 ":L"Decryption key active: ")+
+                    std::to_wstring(decrypted)+L" / "+std::to_wstring(total)+
+                    (ui::chinese()?L" 个已加载文件夹；未加密或未匹配的文件夹原样显示。":L" loaded folder(s) decrypted; unmatched folders shown as-is.")));
+            }catch(...){
+                if(s->nameCipher){s->nameCipher->clear();s->nameCipher.reset();}
+                if(s->decryptStatus)s->decryptStatus.Text(ui::htr(L"Could not apply decryption key. Showing raw folder names."));
+            }
+            if(s->treeLoaded)build_wps_rows(s);else refresh_wps_controls(s);
+            update_wps_review(s);
+        };
+        s->decryptApply.Click([applyWpsDecrypt](auto&&,auto&&){applyWpsDecrypt();});
+        s->decryptClear.Click([clearWpsDecrypt](auto&&,auto&&){clearWpsDecrypt();});
+        s->decryptPassword.PasswordChanged([this,s](auto&&,auto&&){refresh_wps_controls(s);});
+        s->decryptSalt.PasswordChanged([this,s](auto&&,auto&&){refresh_wps_controls(s);});
         // Subscribe after initial IsOn. The account dialog has no later setter.
         s->deleteBoth.Toggled([this,s](auto const& sender,auto&&){
             if(s->closed||wps_busy(s)||!s->deleteBoth||sender!=s->deleteBoth)return;

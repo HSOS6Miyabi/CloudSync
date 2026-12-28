@@ -32,7 +32,9 @@ class Host : public std::enable_shared_from_this<Host>{
                 a.confirm=[owner]{if(auto h=owner();h&&h->idle())h->launch_active(h->settings_.confirm(true));};
                 a.batch=[owner]{if(auto h=owner();h&&h->idle())h->launch_active(h->settings_.batch(true));};
                 a.cancel=[owner]{if(auto h=owner()){h->active_.cancel_observation();h->redraw();}};
-                body_.Children().Append(active::ui::render(settings_,picker_.active_draft().has_value(),picker_.view().observation.has_value(),chinese_,std::move(a)));return;
+                std::function<std::wstring(std::wstring_view)> displayFn;
+                if(picker_.name_cipher_active())displayFn=[this](std::wstring_view p){return picker_.decrypt_display_path(p);};
+                body_.Children().Append(active::ui::render(settings_,picker_.active_draft().has_value(),picker_.view().observation.has_value(),chinese_,std::move(a),std::move(displayFn)));return;
             }
             panel::layout::Actions actions;
             actions.refresh=[owner]{if(auto h=owner();h&&h->idle()){h->settings_.invalidate_review();h->launch_picker(h->picker_.refresh());}};
@@ -44,6 +46,11 @@ class Host : public std::enable_shared_from_this<Host>{
             actions.ancestor=[owner](std::size_t index){if(auto h=owner();h&&h->idle()){h->settings_.invalidate_review();h->launch_picker(h->picker_.ancestor(index));}};
             actions.browse=[owner](std::wstring path){if(auto h=owner();h&&h->idle()){h->settings_.invalidate_review();h->launch_picker(h->picker_.child(path));}};
             actions.check=[owner](std::wstring path,bool checked){auto h=owner();if(!h||!h->idle())return false;auto context=h->picker_.view().observation;if(!h->picker_.choose(path,checked))return false;h->settings_.invalidate_review();h->redraw(panel::FocusAnchor{panel::FocusKind::IncludeFolder,std::move(path),context});return true;};
+            actions.applyNameCipher=[owner](std::wstring pw,std::wstring salt,transparent_name_crypt::Mode mode){
+                struct Wipe{std::wstring& a;std::wstring& b;~Wipe(){transparent_name_crypt::wipe_wstring(a);transparent_name_crypt::wipe_wstring(b);}} wipe{pw,salt};
+                if(auto h=owner();h&&h->idle()){try{h->picker_.set_name_cipher(pw,salt,mode);}catch(...){h->picker_.clear_name_cipher();}h->redraw();}
+            };
+            actions.clearNameCipher=[owner]{if(auto h=owner();h&&h->idle()){h->picker_.clear_name_cipher();h->redraw();}};
             auto content=panel::layout::Renderer::render(picker_,std::move(actions),chinese_,width_,height_,scale_);if(!content){hold();return;}
             if(focus)content.Loaded([weak,current,focus=*focus](auto const& sender,auto&&){if(auto h=weak.lock();h&&h->usable()&&h->generation_==current&&!h->showSettings_){auto actual=sender.template try_as<controls::Grid>();if(actual&&h->body_.Children().Size()==1&&h->body_.Children().GetAt(0)==actual)panel::layout::Renderer::restore_focus(actual,h->picker_,focus);}});
             body_.Children().Append(content);
@@ -71,7 +78,7 @@ class Host : public std::enable_shared_from_this<Host>{
         // Real measured viewport. No synthetic screenshot or dimensions used.
         body_.Loaded([weak](auto&&,auto&&){if(auto h=weak.lock())h->measure();});body_.SizeChanged([weak](auto&&,auto&&){if(auto h=weak.lock())h->measure();});
         window_.AppWindow().Closing([weak](auto&&,auto const& args){if(auto h=weak.lock();h&&!h->idle()){args.Cancel(true);if(h->picker_.cancel())h->browse_.cancel();h->active_.cancel_observation();h->redraw();}});
-        window_.Closed([weak](auto&&,auto&&){if(auto h=weak.lock()){h->closed_=true;if(h->idle()&&h->timer_)h->timer_.Stop();}});
+        window_.Closed([weak](auto&&,auto&&){if(auto h=weak.lock()){h->closed_=true;h->picker_.clear_name_cipher();if(h->idle()&&h->timer_)h->timer_.Stop();}});
         timer_=window_.DispatcherQueue().CreateTimer();timer_.Interval(std::chrono::milliseconds(100));timer_.Tick([weak](auto&&,auto&&){if(auto h=weak.lock()){h->poll();h->measure();}});timer_.Start();window_.Content(root_);
     }
  public:

@@ -2,6 +2,7 @@
 // Inactive prospective view/model. No process launch, key, UI route, persistence
 // or policy change. Production admission is absent until independently wired.
 #include "managed_workspace_picker_transport.h"
+#include "transparent_name_crypt.h"
 namespace managed_workspace_picker::panel {
 namespace tr=transport;
 enum class ViewState{Unavailable,Empty,Loading,Ready,Reviewing,CancelPending,Canceled,RefreshRequired,Failed};
@@ -13,7 +14,9 @@ struct View{
     ViewState state{ViewState::Unavailable};std::wstring title,notice,status,pageLabel,selectionLabel,selectionMore;
     std::vector<std::wstring> breadcrumbLabels,breadcrumbPaths,selectedPaths;std::vector<RowView> rows;
     std::optional<Summary> summary;std::optional<Context> observation;
-    bool visible{},canRefresh{},canFirst{},canNext{},canPreview{},canCancel{},canClear{};
+    bool visible{},canRefresh{},canFirst{},canNext{},canPreview{},canCancel{},canClear{},nameCipherActive{};
+    transparent_name_crypt::Mode nameCipherMode{transparent_name_crypt::Mode::Auto};
+    std::wstring nameCipherStatus;
 };
 // Pure action identity/focus contract. The host may restore focus only within its
 // current rendered panel, after a same-context accepted row or known fallback.
@@ -60,6 +63,8 @@ class Model{
     std::shared_ptr<tr::InheritanceGate> inheritance_;std::shared_ptr<tr::CompanionAdmission> companion_;
     proof::ProofSession session_;std::optional<Pending> pending_;std::optional<Summary> summary_;
     bool chinese_{};std::uint64_t sequence_{};ViewState state_{ViewState::Unavailable};
+    std::optional<transparent_name_crypt::NameCipher> nameCipher_;
+    transparent_name_crypt::Mode nameCipherMode_{transparent_name_crypt::Mode::Auto};
     bool qualified()const{return inheritance_&&companion_&&inheritance_->qualified()&&companion_->qualified();}
     std::wstring t(wchar_t const* en,wchar_t const* zh)const{return chinese_?zh:en;}
     std::optional<Pending> begin(std::optional<proof::ProofRequest> request){
@@ -95,6 +100,17 @@ class Model{
         bool ok=checked?session_.choose(path):session_.unchoose(path);if(ok)summary_.reset();return ok;
     }
     bool clear(){if(!editable())return false;session_.clear_choices();summary_.reset();return true;}
+    bool set_name_cipher(std::wstring_view password,std::wstring_view salt={},transparent_name_crypt::Mode mode=transparent_name_crypt::Mode::Auto){
+        nameCipherMode_=mode;
+        if(nameCipher_){nameCipher_->clear();nameCipher_.reset();}
+        if(password.empty())return false;
+        nameCipher_=transparent_name_crypt::NameCipher::derive(password,salt,mode);
+        return nameCipher_.has_value();
+    }
+    void clear_name_cipher()noexcept{if(nameCipher_){nameCipher_->clear();nameCipher_.reset();}}
+    bool name_cipher_active()const noexcept{return nameCipher_.has_value();}
+    std::wstring decrypt_display_path(std::wstring_view p)const{return nameCipher_?nameCipher_->decrypt_path_lossy(p):std::wstring(p);}
+    std::wstring decrypt_display_segment(std::wstring_view s)const{return nameCipher_?nameCipher_->decrypt_segment_lossy(s):std::wstring(s);}
     // A real content attempt invalidates its old tree/inventory proof even
     // after a held terminal. Do not silently refresh or preserve stale draft.
     bool invalidate_after_content_operation(){if(pending_)return false;session_.refresh();summary_.reset();state_=ViewState::RefreshRequired;return true;}
@@ -131,7 +147,9 @@ class Model{
         out.canRefresh=!pending_;out.canCancel=pending_&&!pending_->canceled;
         out.canPreview=editable();out.canClear=editable()&&!session_.selected().empty();
         out.canFirst=editable()&&session_.current_offset()>0;out.canNext=editable()&&session_.next().has_value();out.summary=editable()?summary_:std::nullopt;
+        out.nameCipherActive=nameCipher_.has_value();out.nameCipherMode=nameCipherMode_;
         out.selectedPaths=selected_display_paths(session_.selected());
+        if(nameCipher_)for(auto& p:out.selectedPaths)p=nameCipher_->decrypt_path_lossy(p);
         auto total=session_.selected().size();out.selectionLabel=t(L"Draft selected folders: ",L"草稿已选文件夹：")+std::to_wstring(total);
         if(out.selectedPaths.size()<total)out.selectionMore=t(L"Additional draft folders: ",L"另有草稿文件夹：")+std::to_wstring(total-out.selectedPaths.size());
         if(session_.context()&&(state_==ViewState::Ready||pending_)){auto count=session_.visible().size();auto start=session_.current_offset();out.pageLabel=count?t(L"Items ",L"当前条目 ")+std::to_wstring(start+1)+L"–"+std::to_wstring(start+count):t(L"This page is empty.",L"当前页为空。");}
@@ -147,17 +165,28 @@ class Model{
             default:break;
         }
         out.breadcrumbLabels.push_back(t(L"Workspace",L"工作区"));out.breadcrumbPaths.push_back(L"");
+        std::size_t decryptedDirs=0,totalDirs=0;
         if(state_==ViewState::Ready||pending_){
-            for(auto const& c:session_.breadcrumbs()){out.breadcrumbLabels.push_back(c.display.substr(c.display.find_last_of(L'/')==c.display.npos?0:c.display.find_last_of(L'/')+1));out.breadcrumbPaths.push_back(c.display);}
+            for(auto const& c:session_.breadcrumbs()){
+                auto leaf=c.display.substr(c.display.find_last_of(L'/')==c.display.npos?0:c.display.find_last_of(L'/')+1);
+                out.breadcrumbLabels.push_back(decrypt_display_segment(leaf));out.breadcrumbPaths.push_back(c.display);
+            }
             for(auto const& row:session_.visible()){
                 auto const& d=row.display;bool dir=d.kind==Kind::Directory;
                 bool selected=std::any_of(session_.selected().begin(),session_.selected().end(),[&](auto const& c){return c.key==row.key;});
                 bool inherited=std::any_of(session_.selected().begin(),session_.selected().end(),[&](auto const& c){return c.key!=row.key&&covers(c.key,row.key);});
                 auto presence=d.presence==Presence::Local?t(L"Local",L"本地"):d.presence==Presence::Remote?t(L"Remote",L"远端"):t(L"Both",L"两端");
                 auto status=inherited?presence+t(L" · Included by ancestor",L" · 继承包含"):presence;
-                out.rows.push_back({d.path,d.label,status,d.path+L" · "+status,dir,selected||inherited,inherited,draft_check_enabled(dir,editable(),inherited,selected,total),dir&&editable(),true});
+                auto shownLabel=dir?decrypt_display_segment(d.label):d.label;
+                auto shownPath=dir?decrypt_display_path(d.path):d.path;
+                if(dir){++totalDirs;if(shownLabel!=d.label)++decryptedDirs;}
+                out.rows.push_back({d.path,shownLabel,status,shownPath+L" · "+status,dir,selected||inherited,inherited,draft_check_enabled(dir,editable(),inherited,selected,total),dir&&editable(),true});
             }
-        }return out;
+        }
+        out.nameCipherStatus=nameCipher_
+            ?(t(L"Decryption key active: ",L"已应用解密密钥：本页已解密 ")+std::to_wstring(decryptedDirs)+L" / "+std::to_wstring(totalDirs)+t(L" folder(s) on this page; unmatched folders shown as-is.",L" 个文件夹；未加密或未匹配名称原样显示。"))
+            :t(L"No decryption key applied. Folder names are shown as-is.",L"未提供解密密钥，文件夹名称按原样显示。");
+        return out;
     }
 };
 }

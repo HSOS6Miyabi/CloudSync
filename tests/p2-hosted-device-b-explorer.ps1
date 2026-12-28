@@ -412,10 +412,16 @@ function Capture-RealExplorerScene([string]$SceneLabel,[string]$BundleSubdir,[bo
         $winW = [Math]::Max(320, $wr.Right - $wr.Left)
         $winH = [Math]::Max(240, $wr.Bottom - $wr.Top)
 
-        # Enumerate live UIA items inside Explorer
-        $uiaRoot = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        # Enumerate live UIA items inside Explorer; it is an optional observation,
+        # not the actual screenshot/hash or independent visual acceptance proof.
         $uiaItems = @()
-        foreach ($el in $uiaRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) {
+        $uiaObservationAvailable = $false
+        try {
+            $uiaRoot = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            $uiaList = $uiaRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            $uiaObservationAvailable = $true
+        } catch { $uiaList = @() }
+        foreach ($el in $uiaList) {
             try {
                 if ($el.Current.ControlType -in @([System.Windows.Automation.ControlType]::ListItem,[System.Windows.Automation.ControlType]::DataItem) -and -not $el.Current.IsOffscreen) {
                     $r = $el.Current.BoundingRectangle
@@ -493,6 +499,7 @@ function Capture-RealExplorerScene([string]$SceneLabel,[string]$BundleSubdir,[bo
             window_screenshot_sha256 = (Get-FileHash -LiteralPath $winShot -Algorithm SHA256).Hash
             desktop_screenshot = [IO.Path]::GetFileName($deskShot)
             desktop_screenshot_sha256 = (Get-FileHash -LiteralPath $deskShot -Algorithm SHA256).Hash
+            uia_observation_available = $uiaObservationAvailable
             uia_visible_items = $uiaItems
             http_telemetry = $finalTel
             item_probes = $itemProbes

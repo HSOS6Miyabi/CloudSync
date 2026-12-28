@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "transparent_name_crypt.h"
 
 namespace selection_ui {
 enum class Check { Unchecked, Mixed, Checked };
@@ -121,6 +122,7 @@ struct Source {
     std::function<Preview(Proposal const&)> preview;
     std::function<Commit(Proposal const&)> commit;
     std::function<std::wstring(std::wstring_view)> translate;
+    std::function<void(std::wstring_view,std::wstring_view,transparent_name_crypt::Mode)> configure_name_cipher;
 };
 // Keep display order and membership separately; appending a page must not
 // scan every folder already displayed. Roll back the index if append fails.
@@ -179,6 +181,56 @@ struct FolderCache {
         }
     }
 };
+struct DisplayProjection {
+    std::optional<transparent_name_crypt::NameCipher> cipher;
+    bool active() const noexcept { return cipher.has_value(); }
+    void clear() noexcept {
+        if (cipher) {
+            cipher->clear();
+            cipher.reset();
+        }
+    }
+    bool apply(
+        std::wstring_view password,
+        std::wstring_view salt = {},
+        transparent_name_crypt::Mode mode = transparent_name_crypt::Mode::Auto)
+    {
+        clear();
+        cipher = transparent_name_crypt::NameCipher::derive(password, salt, mode);
+        return cipher.has_value();
+    }
+    std::wstring label(Node const& node) const {
+        if (!cipher || node.relative.empty()) return node.label;
+        return cipher->decrypt_segment_lossy(node.label);
+    }
+    std::wstring relative(Node const& node, FolderCache const& cache) const {
+        if (node.relative.empty()) return {};
+        if (!cipher) return node.relative;
+        std::wstring out;
+        size_t start = 0;
+        while (start <= node.relative.size()) {
+            auto slash = node.relative.find(L'/', start);
+            if (slash == std::wstring::npos) slash = node.relative.size();
+            auto prefix = node.relative.substr(0, slash);
+            std::wstring rawSeg = node.relative.substr(start, slash - start);
+            if (prefix == node.relative) {
+                rawSeg = node.label;
+            } else {
+                for (auto const& [_, cached] : cache.nodes) {
+                    if (cached.relative == prefix) {
+                        rawSeg = cached.label;
+                        break;
+                    }
+                }
+            }
+            if (!out.empty()) out.push_back(L'/');
+            out += cipher->decrypt_segment_lossy(rawSeg);
+            if (slash == node.relative.size()) break;
+            start = slash + 1;
+        }
+        return out;
+    }
+};
 } // namespace selection_ui
 
 #ifndef CLOUDSYNC_SELECTION_MODEL_ONLY
@@ -216,6 +268,7 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
     Source source_;
     Draft draft_;
     FolderCache cache_;
+    DisplayProjection display_;
     std::vector<VisibleRow> visible_;
     std::vector<std::wstring> search_rows_;
     std::set<std::wstring> search_membership_;
@@ -227,6 +280,11 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
     std::map<std::wstring,Realized> realized_;
     uint64_t generation_=0;
     controls::TextBox searchBox_{nullptr};
+    controls::Expander decryptExpander_{nullptr};
+    controls::PasswordBox decryptPassword_{nullptr},decryptSalt_{nullptr};
+    controls::ComboBox decryptMode_{nullptr};
+    controls::Button applyDecrypt_{nullptr},clearDecrypt_{nullptr};
+    controls::TextBlock decryptStatus_{nullptr};
     controls::TextBlock status_{nullptr},summary_{nullptr},focusStatus_{nullptr};
     controls::Button expand_{nullptr},collapse_{nullptr},more_{nullptr},include_{nullptr},exclude_{nullptr};
     controls::Button searchButton_{nullptr},clearSearch_{nullptr},all_{nullptr},none_{nullptr};
@@ -284,9 +342,48 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
             index=*row.parent_index;
         }
     }
+    std::wstring display_label(Node const& node)const{return display_.label(node);}
     std::wstring row_caption(Node const& node)const{
-        if(search_.empty()||node.relative.empty())return node.label;
-        return node.label+L" — "+node.relative;
+        auto shown=display_label(node);
+        if(search_.empty()||node.relative.empty())return shown;
+        return shown+L" — "+display_.relative(node,cache_);
+    }
+    void wipe_decrypt_inputs() noexcept {
+        display_.clear();
+        try{if(decryptPassword_)decryptPassword_.Password(L"");if(decryptSalt_)decryptSalt_.Password(L"");}catch(...){}
+    }
+    void apply_decrypt(){
+        if(loading_||interaction_blocked())return;
+        std::wstring pw=decryptPassword_?std::wstring(decryptPassword_.Password()):std::wstring{};
+        std::wstring salt=decryptSalt_?std::wstring(decryptSalt_.Password()):std::wstring{};
+        struct Wipe{std::wstring& a;std::wstring& b;~Wipe(){transparent_name_crypt::wipe_wstring(a);transparent_name_crypt::wipe_wstring(b);}} wipe{pw,salt};
+        if(pw.empty()){clear_decrypt();return;}
+        auto mode=transparent_name_crypt::mode_from_index(decryptMode_?decryptMode_.SelectedIndex():0);
+        try{
+            display_.apply(pw,salt,mode);
+            if(source_.configure_name_cipher)source_.configure_name_cipher(pw,salt,mode);
+            size_t total=0,decrypted=0;
+            for(auto const& [_,n]:cache_.nodes){
+                if(n.relative.empty())continue;
+                ++total;
+                if(display_.label(n)!=n.label)++decrypted;
+            }
+            if(decryptStatus_)decryptStatus_.Text(hstring(tr(L"Decryption key active: ")+std::to_wstring(decrypted)+L" / "+std::to_wstring(total)+tr(L" loaded folder(s) decrypted; unmatched folders shown as-is.")));
+            update_realized();
+        }catch(...){
+            display_.clear();
+            if(decryptStatus_)decryptStatus_.Text(label(L"Could not apply decryption key. Showing raw folder names."));
+            update_realized();
+        }
+    }
+    void clear_decrypt(){
+        if(loading_||interaction_blocked())return;
+        display_.clear();
+        if(decryptPassword_)decryptPassword_.Password(L"");
+        if(decryptSalt_)decryptSalt_.Password(L"");
+        if(source_.configure_name_cipher)source_.configure_name_cipher(L"",L"",transparent_name_crypt::Mode::Auto);
+        if(decryptStatus_)decryptStatus_.Text(label(L"No decryption key applied. Folder names are shown as-is."));
+        update_realized();
     }
     bool interaction_blocked()const noexcept{return selection_interaction_blocked(committing_,commit_uncertain_);}
     void refresh_clear_search(){
@@ -302,15 +399,22 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         auto moreLabel=label(restart?L"Restart listing":L"Load more");
         auto moreName=std::wstring(moreLabel);
         if(treeTarget){auto const& n=cache_.nodes.at(*treeTarget);
-            moreName+=L" — "+(n.relative.empty()?n.label:n.relative);
-            if(*treeTarget!=selected_)moreLabel=hstring(std::wstring(moreLabel)+L" — "+n.label);
+            auto shownTarget=display_label(n);
+            moreName+=L" — "+(n.relative.empty()?shownTarget:display_.relative(n,cache_));
+            if(*treeTarget!=selected_)moreLabel=hstring(std::wstring(moreLabel)+L" — "+shownTarget);
         }
         more_.Content(box_value(moreLabel));auto_ui::AutomationProperties::SetName(more_,hstring(moreName));
         controls::ToolTipService::SetToolTip(more_,box_value(hstring(moreName)));
         more_.IsEnabled(!loading_&&!interaction_blocked()&&next);
         include_.IsEnabled(bool(node)&&!interaction_blocked());exclude_.IsEnabled(bool(node)&&!interaction_blocked());
         all_.IsEnabled(!interaction_blocked());none_.IsEnabled(!interaction_blocked());
-        searchBox_.IsEnabled(search_change_allowed(loading_,interaction_blocked()));searchButton_.IsEnabled(search_change_allowed(loading_,interaction_blocked()));refresh_clear_search();
+        bool canCrypt=search_change_allowed(loading_,interaction_blocked());
+        if(decryptPassword_)decryptPassword_.IsEnabled(canCrypt);
+        if(decryptSalt_)decryptSalt_.IsEnabled(canCrypt);
+        if(decryptMode_)decryptMode_.IsEnabled(canCrypt);
+        if(applyDecrypt_)applyDecrypt_.IsEnabled(canCrypt);
+        if(clearDecrypt_)clearDecrypt_.IsEnabled(canCrypt&&(display_.active()||(decryptPassword_&&!decryptPassword_.Password().empty())||(decryptSalt_&&!decryptSalt_.Password().empty())));
+        searchBox_.IsEnabled(canCrypt);searchButton_.IsEnabled(canCrypt);refresh_clear_search();
         list.IsEnabled(!interaction_blocked());
         primary_.IsEnabled(!loading_&&!interaction_blocked());
         cancel_.IsEnabled(selection_close_allowed(committing_));
@@ -331,7 +435,8 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         bool expanded=cache_.expanded.contains(node.cursor);
         expand.Content(box_value(hstring(expanded?L"▾":L"▸")));expand.Opacity(canExpand?1.0:0.0);
         expand.IsEnabled(canExpand&&!loading_&&!interaction_blocked());expand.IsTabStop(canExpand&&!commit_uncertain_);
-        auto_ui::AutomationProperties::SetName(expand,hstring(tr(expanded?L"Collapse folder":L"Expand folder")+L" "+node.label));
+        auto shownLabel=display_label(node);
+        auto_ui::AutomationProperties::SetName(expand,hstring(tr(expanded?L"Collapse folder":L"Expand folder")+L" "+shownLabel));
         auto expected=draft_.check(node.relative);
         if(expected==Check::Mixed)check.IsChecked(nullptr);else check.IsChecked(expected==Check::Checked);
         check.IsEnabled(!interaction_blocked());
@@ -339,7 +444,8 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         auto caption=row_caption(node);
         auto_ui::AutomationProperties::SetName(check,hstring(caption+L" — "+state));
         text.Text(hstring(caption));
-        controls::ToolTipService::SetToolTip(text,search_.empty()?winrt::Windows::Foundation::IInspectable{nullptr}:box_value(hstring(caption)));
+        bool wasDecrypted=display_.active()&&!node.relative.empty()&&shownLabel!=node.label;
+        controls::ToolTipService::SetToolTip(text,wasDecrypted?box_value(hstring(caption+L"\n"+tr(L"Encrypted name: ")+node.label)):(search_.empty()?winrt::Windows::Foundation::IInspectable{nullptr}:box_value(hstring(caption))));
         auto_ui::AutomationProperties::SetName(grid,hstring(caption+L" — "+state));
     }
     void update_realized(){
@@ -539,7 +645,8 @@ public:
     }
     Draft const& draft() const{return draft_;}
     size_t visible_count()const{return visible_.size();}
-    ~Dialog(){release_owner();}
+    DisplayProjection const& display_projection()const noexcept{return display_;}
+    ~Dialog(){wipe_decrypt_inputs();release_owner();}
     ux::Window window()const{return window_;}
     HWND window_handle()const noexcept{return handle_;}
     ux::DependencyObject content()const{return window_.Content().as<ux::DependencyObject>();}
@@ -585,7 +692,51 @@ public:
         searchButton_=button(L"Search",L"SelectiveSearch");clearSearch_=button(L"Clear search",L"SelectiveClearSearch");
         all_=button(L"Include all",L"SelectiveAll");none_=button(L"Exclude all",L"SelectiveNone");
         int sb=0;for(auto const& b:{searchButton_,clearSearch_,all_,none_}){b.HorizontalAlignment(ux::HorizontalAlignment::Stretch);controls::Grid::SetColumn(b,sb%2);controls::Grid::SetRow(b,sb/2);searchButtons.Children().Append(b);++sb;}
-        searchBar.Children().Append(searchButtons);grid.Children().Append(searchBar);
+        searchBar.Children().Append(searchButtons);
+        decryptExpander_=controls::Expander();
+        decryptExpander_.Header(box_value(label(L"Optional: decrypt encrypted folder names")));
+        decryptExpander_.HorizontalAlignment(ux::HorizontalAlignment::Stretch);
+        decryptExpander_.HorizontalContentAlignment(ux::HorizontalAlignment::Stretch);
+        decryptExpander_.IsExpanded(false);
+        auto_ui::AutomationProperties::SetAutomationId(decryptExpander_,L"SelectiveDecryptExpander");
+        controls::StackPanel decryptBody;decryptBody.Spacing(6);
+        auto decryptNote=controls::TextBlock();decryptNote.TextWrapping(ux::TextWrapping::Wrap);decryptNote.FontSize(12);decryptNote.Opacity(0.8);
+        decryptNote.Text(label(L"For rclone / OpenList transparent encryption: enter the key to display readable folder names. Leave empty to display raw names as-is; unencrypted folders stay unchanged."));
+        decryptBody.Children().Append(decryptNote);
+        auto keyInputs=controls::Grid();keyInputs.ColumnSpacing(6);
+        for(int i=0;i<2;++i){controls::ColumnDefinition col;col.Width({1,ux::GridUnitType::Star});keyInputs.ColumnDefinitions().Append(col);}
+        decryptPassword_=controls::PasswordBox();decryptPassword_.PlaceholderText(label(L"Decryption key (optional)"));
+        decryptPassword_.PasswordRevealMode(controls::PasswordRevealMode::Peek);decryptPassword_.MaxLength(4096);
+        auto_ui::AutomationProperties::SetAutomationId(decryptPassword_,L"SelectiveDecryptPassword");
+        auto_ui::AutomationProperties::SetName(decryptPassword_,label(L"Decryption key (optional)"));
+        decryptSalt_=controls::PasswordBox();decryptSalt_.PlaceholderText(label(L"Optional salt (password2)"));
+        decryptSalt_.PasswordRevealMode(controls::PasswordRevealMode::Peek);decryptSalt_.MaxLength(4096);
+        auto_ui::AutomationProperties::SetAutomationId(decryptSalt_,L"SelectiveDecryptSalt");
+        auto_ui::AutomationProperties::SetName(decryptSalt_,label(L"Optional salt (password2)"));
+        controls::Grid::SetColumn(decryptSalt_,1);
+        keyInputs.Children().Append(decryptPassword_);keyInputs.Children().Append(decryptSalt_);
+        decryptBody.Children().Append(keyInputs);
+        auto keyActions=controls::Grid();keyActions.ColumnSpacing(6);
+        controls::ColumnDefinition modeCol;modeCol.Width({2,ux::GridUnitType::Star});keyActions.ColumnDefinitions().Append(modeCol);
+        for(int i=0;i<2;++i){controls::ColumnDefinition col;col.Width({1,ux::GridUnitType::Star});keyActions.ColumnDefinitions().Append(col);}
+        decryptMode_=controls::ComboBox();decryptMode_.HorizontalAlignment(ux::HorizontalAlignment::Stretch);
+        for(auto item:{L"Auto (rclone / OpenList)",L"Standard · Base32",L"Standard · Base64",L"Standard · Base32768",L"Obfuscate"})
+            decryptMode_.Items().Append(box_value(label(item)));
+        decryptMode_.SelectedIndex(0);
+        auto_ui::AutomationProperties::SetAutomationId(decryptMode_,L"SelectiveDecryptMode");
+        auto_ui::AutomationProperties::SetName(decryptMode_,label(L"Filename encryption format"));
+        applyDecrypt_=button(L"Apply key",L"SelectiveApplyDecrypt");applyDecrypt_.HorizontalAlignment(ux::HorizontalAlignment::Stretch);
+        clearDecrypt_=button(L"Clear key",L"SelectiveClearDecrypt");clearDecrypt_.HorizontalAlignment(ux::HorizontalAlignment::Stretch);
+        controls::Grid::SetColumn(applyDecrypt_,1);controls::Grid::SetColumn(clearDecrypt_,2);
+        keyActions.Children().Append(decryptMode_);keyActions.Children().Append(applyDecrypt_);keyActions.Children().Append(clearDecrypt_);
+        decryptBody.Children().Append(keyActions);
+        decryptStatus_=controls::TextBlock();decryptStatus_.TextWrapping(ux::TextWrapping::Wrap);decryptStatus_.FontSize(12);
+        decryptStatus_.Text(label(L"No decryption key applied. Folder names are shown as-is."));
+        auto_ui::AutomationProperties::SetAutomationId(decryptStatus_,L"SelectiveDecryptStatus");
+        decryptBody.Children().Append(decryptStatus_);
+        decryptExpander_.Content(decryptBody);
+        searchBar.Children().Append(decryptExpander_);
+        grid.Children().Append(searchBar);
         auto actions=controls::Grid();actions.RowSpacing(6);actions.ColumnSpacing(6);
         for(int i=0;i<3;++i){controls::ColumnDefinition column;column.Width({1,ux::GridUnitType::Star});actions.ColumnDefinitions().Append(column);}
         for(int i=0;i<2;++i){controls::RowDefinition row;row.Height({1,ux::GridUnitType::Auto});actions.RowDefinitions().Append(row);}
@@ -627,6 +778,16 @@ public:
         searchButton_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->do_search();});
         clearSearch_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->clear_search();});
         searchBox_.TextChanged([weak](auto&&,auto&&){if(auto self=weak.lock();self&&!self->closed_)self->refresh_clear_search();});
+        applyDecrypt_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->apply_decrypt();});
+        clearDecrypt_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->clear_decrypt();});
+        auto onCryptInputChanged=[weak](auto&&,auto&&){if(auto self=weak.lock();self&&!self->closed_)self->refresh_buttons();};
+        decryptPassword_.PasswordChanged(onCryptInputChanged);
+        decryptSalt_.PasswordChanged(onCryptInputChanged);
+        auto onCryptEnter=[weak](auto&&,ux::Input::KeyRoutedEventArgs const& e){
+            if(e.Key()==winrt::Windows::System::VirtualKey::Enter){if(auto self=weak.lock())self->apply_decrypt();e.Handled(true);}
+        };
+        decryptPassword_.KeyDown(onCryptEnter);
+        decryptSalt_.KeyDown(onCryptEnter);
         all_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->set_all(true);});
         none_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->set_all(false);});
         expand_.Click([weak](auto&&,auto&&){if(auto self=weak.lock())self->expand_selected();});
@@ -656,7 +817,7 @@ public:
         }});
         aw.Closing([weak](auto&&,auto const& args){if(auto self=weak.lock();self&&!selection_close_allowed(self->committing_))args.Cancel(true);});
         window_.Closed([weak](auto&&,auto&&){if(auto self=weak.lock()){
-            self->closed_=true;++self->generation_;self->release_owner();SetEvent(self->finished_.get());
+            self->closed_=true;++self->generation_;self->wipe_decrypt_inputs();self->release_owner();SetEvent(self->finished_.get());
         }});
         render();
     }

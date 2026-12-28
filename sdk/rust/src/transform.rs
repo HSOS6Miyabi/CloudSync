@@ -1801,3 +1801,7 @@ fn bounded_one_object_decode_rejects_wrong_key_checksum_trailing_and_zero_pub(){
 }
 
 include!("transform_streaming_large.rs");
+
+#[path = "transform_name_crypt.rs"]
+pub mod name_crypt;
+pub use name_crypt::{NameEncoding, NameEncryptionMode, RcloneNameCipher};

@@ -1,16 +1,16 @@
 # 外部分派验收报告合入索引（2026-12-28，Windows x64）
 
-本索引汇总用户已经接受的独立 P1/P2/P3/P5/P6 实际验收，区分被测产物、源码合入及待完成范围。保留各报告原判定，不重复执行已完成项目。编制基线为本地修正候选 5be4f88f5d75652f5002a2e066745a4d37e5a8d0（树 60dc20589dd7f02ea7038b6812e6c098b017af32）；其祖先 240dce9 为已交付 x64 常规包源码。P1/P2 的选择性源码补充由各负责人另行合入，本索引本身不证明候选已成为 main 或已重新打包。ARM64 按用户要求跳过。
+本索引汇总用户已经接受的独立 P1/P2/P3/P5/P6 实际验收，区分被测产物、源码合入及待完成范围。保留各报告原判定，不重复执行已完成项目。编制基线为本地修正候选 5be4f88f5d75652f5002a2e066745a4d37e5a8d0（树 60dc20589dd7f02ea7038b6812e6c098b017af32）；其祖先 240dce9 为已交付 x64 常规包源码。第一批独立报告源码已普通合入 main f0f4e00544102f939283b4c79755e7faa0238c6c（树 215d90889cd452ff93ed8c306b3077138d9f9a97）；本次第二批是新增 P2 x64 Step8 与 P6 透明名称外部验收的选择性源码及报告增补，本索引不证明该第二批已重新打包。ARM64 按用户要求跳过。
 
 ## 摘要
 
 | 分派 | 用户接受的实际范围 | 当前源码及边界 |
 |---|---|---|
 | P1 | 干净 Win11 x64 全局安装、0.0.99→0.1.0 中文交互升级、Explorer 四视图/状态属性、精确卸载；独立冲突/观察器修复与二级菜单/快路径验收 | 旧冻结包与外部补丁对应的实际验收，不代表后来修改后的全部 Shell/安装器已重跑；需保留补丁窄范围及卸载保护 |
-| P2 | Device A/B 跨设备加密缩略图包，步骤 1–7 已接受 | 步骤 8 实际 Explorer/Shell 冷缩略图仍待终态；仅合入测试源码，不提交生成包、截图归档或 ARM64 自动工作流 |
+| P2 | Device A/B 跨设备加密缩略图包，步骤 1–8 x64 已接受；MP4 实际 Shell 缩略图与 WPS 在线包另有边界 | 步骤 8 的两幅场景四张真实截图及原件不下载证据已接受；MP4 系统默认图标、WPS 在线包仍 HOLD。仅合入测试源码，不提交生成包或 ARM64 自动工作流 |
 | P3 | WPS 三大实盘场景、SDK Rust/Java 回归 | 独立 provider 恢复与本地原对象恢复保持各自契约；5be 含 P3 选择性合入及本地纯测试修复，当前组合新测试未全部完成 |
 | P5 | 10 份超过 1 GiB 流式切块、rclone/OpenList 双向互操作及故障恢复实际回执 | 八个源码/文档/测试路径已在 4fc237c 精确合入；保留旧 V1/V2/V3 契约和默认 Off，不声明目录自动同步或 Explorer ID7 |
-| P6 | D1–D7、D8b 已独立实测接受；ProgramFiles ACL B1、C++ COM 生命周期 B2 修正 | 五路径合入 e3734b9，现 5be 仍逐字节一致。普通 helper 专用窗口的干净机联调 D10 尚待匹配常规三件套；D9 首版不支持持续/删除/移动/建目录等 |
+| P6 | D1–D7、D8b 已独立实测接受；ProgramFiles ACL B1、C++ COM 生命周期 B2 修正；新增可选透明目录名称解密实测通过 | 五路径合入 e3734b9，现 5be 仍逐字节一致。普通 helper 专用窗口的干净机联调 D10 尚待匹配常规三件套；D9 首版不支持持续/删除/移动/建目录等 |
 
 ## P1：安装、Shell 状态、Explorer 二级菜单
 
@@ -21,10 +21,12 @@
 
 ## P2：跨设备缩略图包
 
-- 独立源码基线 0180661，最终外部版本 73136f3d646bdce8c7d3ae3a39c5a0c6ac8fcdc8，六个独立测试提交。用户已接受 Device A/B 步骤 1–7，包括已资格化的跨设备包链路；不重新执行这些步骤。
-- 选择性源码目标仅 tests/p2_cross_device_thumbnail_pack_acceptance.rs 与 tests/p2-hosted-device-b-explorer.ps1；不提交外部生成的 tests/fixtures/p2-device-a-bundles.zip 与自启动/含 ARM64 的 .github/workflows/p2-device-b-acceptance.yml。后续脚本的捕图控制修正不自动提升步骤 8 为 PASS；它仍需实际正常 Explorer 窗口、接收端冷占位对象与独立零原件访问证据。
-- 保持既有缩略图运输/包加密证据与 Explorer 实际展现证据分开，已完成链路不重复。现存截图或先前设备上的缓存不能代替步骤 8。其中已独立核验的 Device A 回执 SHA-256 A1DD0B2077E6D580AC56FBC9684174D062F0540DDEB58788B48FA2C1CF0BCACC / 20,701 B，Device B x64 回执 F4A413BFFF63076A448327FF986C4C5BD3EAE46C323A47C99147B7E4C71D72E8 / 11,468 B，DLL 矩阵 FC62E5C6DD010DAEA4BA575727DD9261DD4B078C6AB146FCA7FF233E50C42085 / 659 B；x64 14 张 PNG 摘要吻合、原件字节 0、无本地 Worker，错误授权/密钥/旧代次不混用通过。Step 8 冷 Explorer 真实视觉仍待验。前瞻的测试守卫候选 1ec68fe5803cca2e416fe543337a44cfc6d040a6（树 a7148073aeebbf4404f95a3ec33df891c5508527）仅两个测试文件，拒绝占用的 Device A bundle 路径并要求前瞻 Device B 明确 fresh disposable x64；不改外部实际回执的归属。
+- 独立源码基线 0180661，最终外部版本 73136f3d646bdce8c7d3ae3a39c5a0c6ac8fcdc8，六个独立测试提交。用户已接受 Device A/B 步骤 1–7，包括已资格化的跨设备包链路；之后 x64 Step 8 实机视觉也已接受，均不重新执行。
+- 选择性源码目标仅 tests/p2_cross_device_thumbnail_pack_acceptance.rs 与 tests/p2-hosted-device-b-explorer.ps1；不提交外部生成的 tests/fixtures/p2-device-a-bundles.zip 与自启动/含 ARM64 的 .github/workflows/p2-device-b-acceptance.yml。后续独立 x64 Step 8 已有实际 Windows Server 2025 托管桌面 Explorer 证据（run 52251055121，x64 job 成功；整体 ARM64 失败按用户要求跳过）。旧捕图控制修正不作为替代证据。
+- 保持既有缩略图运输/包加密证据与 Explorer 实际展现证据分开，已完成链路不重复。现存旧缓存不得代替新接收端实际证据；x64 实际证据见下。其中已独立核验的 Device A 回执 SHA-256 A1DD0B2077E6D580AC56FBC9684174D062F0540DDEB58788B48FA2C1CF0BCACC / 20,701 B，Device B x64 回执 F4A413BFFF63076A448327FF986C4C5BD3EAE46C323A47C99147B7E4C71D72E8 / 11,468 B，DLL 矩阵 FC62E5C6DD010DAEA4BA575727DD9261DD4B078C6AB146FCA7FF233E50C42085 / 659 B；x64 14 张 PNG 摘要吻合、原件字节 0、无本地 Worker，错误授权/密钥/旧代次不混用通过。后续 x64 Step 8 已实际通过下列限定视觉范围。前瞻的测试守卫候选 1ec68fe5803cca2e416fe543337a44cfc6d040a6（树 a7148073aeebbf4404f95a3ec33df891c5508527）仅两个测试文件，拒绝占用的 Device A bundle 路径并要求前瞻 Device B 明确 fresh disposable x64；不改外部实际回执的归属。
 
+- 新增 Step 8 实际 x64 Device B 回执 SHA-256 106C4E49B56B740CD61C99A89AF34A2EF0AB2640FFD8F0A64C1DF622F6E6AC03 / 11,513 B，实际 Explorer 视觉回执 692BF488FE03B3354CE516352B2E76477B890CD54400187468693D540F924969 / 40,963 B。正常 Explorer 256px、100% DPI，两个真实场景各七个 UIA 条目/对象，四张实际截图独立核对全哈希；原件读取字节两组均为0，包范围请求11/10，本机 resident Worker 不存在。四张窗口/桌面截图 SHA-256（场景1窗口、场景1桌面、场景2窗口、场景2桌面）：1DD164B2DEA4234DD327D3CD45ACFAA01187FF7C846E6A844FDCCA173B321155、A5C8F9D868CA40C37CD45082EBA8CD24AA678A17FD4AC94F21C33F738E7A0F1F、54339E7FE1E49FA235356677048186706EABD0C5482BF427C4851F61648C946A、34CA4A0068E532D28D06216223E78E9F2EF7BD735D1DA187A458718CBC5C109D。
+- 视觉范围边界：MP4 当前系统 ProgID/默认图标，不据此声称系统 Explorer 原生视频缩略图通过；WPS 在线包实际验收仍 HOLD。外部源码 3db2d9b0284108267e85f87023ef33475a512aef（树 da80afcae2702acebb39c6cf0c5df47adc5a08aa），后续选择性候选 0569595c60be02be889b30ea0d237a261d083ac4（树 fbc55b186b25aef9f8bfc876294fe76337f96a2d，直接 f0f4）仅 X64 视觉脚本区分 UIA 可用性及实际截图/哈希证据，未修改核心传输或重跑旧对象。保留前瞻 disposable host 守卫。
 ## P3：WPS 原对象恢复、双端并发、秒传控制
 
 - 外部源码 690913c5ade642d963a72b62580708b10f872a19，基于 0180661；实盘三场景已接受：同名不同代原对象精确回收恢复/重复与占用冲突；A/B 删除编辑并发与跨代隔离；启用/关闭秒传对照、普通 2 MiB+137 B 单请求及 21 MiB+37 B 三分片 bigks3、失败保留与不自动重放。历史六步 WPS 结果未重复。Rust SDK 136 + live 1、Java SDK 45 实测通过。
@@ -46,6 +48,12 @@
 - D10 干净机同源码常规 Desktop/CLI/SelectionSettings helper 专用窗口实际 Confirm、关闭拦截、批量、Restore All 待验：240d 当时常规可选 helper target 编译 RED，默认交付包明确不包含它；后续独立可选 helper 编译候选已实际 PASS，但未纳入该默认包或做实际安装，不能把该次独立编译当生产安装资格。保持普通默认 All 与现有策略，不自动同步未选范围。
 - P6-ACCEPTANCE-REPORT-20261228.md SHA-256 10A26FF05B78432BE306428D2D2F671A4F018AFE3988D6FB8822FB64BB81613C / 23,585 B。报告外部执行脚本/原始环境回执仅作验收证据，不原样作为仓库活跃脚本；其中主机/配置专属值不应随源码合入。独立报告源码补丁已完整保留。
 
+### P6 新增实测：透明加密目录名称可选解密显示
+
+- 新外部源码 fa194edfa83c7e6e9ce4e6a770b452146987c7a4（树 7e8bf5b445574c27e587e83f91e15956754e474b，基线 4fc237c），21 路径 +3039/-37；统一补丁 SHA-256 9F7058124675502452CA4288CC2F05AED285108465F3D859DF922E193B25F084 / 211,829 B，实际总回执 5644B61404C9868D7B244BCD8476B0B1F26A85B54A5638218087C1FF105C97EA / 3,031 B；更新后完整 P6 报告 SHA-256 F2E94EE07E898F024234E4A910A0FB882044388EDA379024EA276D01106B6BBD / 26,828 B，前述旧报告指纹仍作为原验收锚点。
+- 已接受实际验收：官方 rclone v1.76.1 十二组真值（Standard Base32/Base64+salt/Base32768/Obfuscate）；Rust SDK 新 name_crypt 2/2、Direct remote selection 4/4；C++ CNG /W4 /WX oracle、Managed Active 契约、WPS 中文 existing editor 14 项全部通过。独立常规 Release Desktop/SelectionSettings 编译通过；三类模型契约与实际 WinUI 3 UIA/PrintWindow 1540×1575 HiDPI 验收 PASS，三张实际截图展示无密钥原样、可选解密的混合目录、清除密钥恢复原样。不能把该独立产物自动算为已安装的当前默认包。
+- 可选名称解密只是瞬态显示/搜索投影，不改任何保存配置路径或对象身份。Direct 原始相对路径/cursor，WPS group_id:file_id，Managed row path/choice key/selection roots 的规范身份不变。不输入或清除密钥时保留原样；明文与无法匹配名称原样显示，不改变同步内容、自动启动或旧 V1/V2/V3 的默认加密策略。SDK 扩展为公开新增类型，无 Java/CF 原生差异。详细契约 docs/SELECTIVE-SYNC-TRANSPARENT-NAME-CRYPT-CONTRACT-ZH.md。
+- 选择性合入候选 1a4ac9afe3ef54c092fe81f9709bcff3a8bc21ed（树 a01ccf719c98204b5b646a847e8b597db982ef26，直接 f0f4），无冲突，21 外部路径中一条 helper wWinMain 已完全一致，故20实际变化；保留 P3 SDK README/client、P5 streaming、Direct owner marker、容量文案和可选 helper WinRT 修复。旧桌面 DirectSelection --profile 本地 helper 仍只支持原 Request 集合，新 set_name_cipher 搜索处理位于独立 DirectRemoteSelectionSession；故当前已接受的显示投影和独立远端 selector 测试不等于旧桌面 helper 的解密搜索或远端独有目录可用。该兼容性缺口单独补充，不阻断外部已验收源码合入，不自动切换到可能写入状态的远端入口。
 ## 当前额外本地界面验收（非外部报告替代）
 
 - 240d x64 常规 Desktop + CLI 真实独立合成配置：WPS 六个实际控件状态（Off/Off、开启记录后自动开关可用、显式自动、关闭记录清除自动、FoD 禁用两项、恢复 ordinary）已接受；专属进程后来普通 Quit 自然0，原控制器超时与第一次视觉 HOLD 保留，未保存或连接 provider，不代表远端实际恢复。

@@ -4,7 +4,7 @@
 use super::local_chunk_admission_v2::LocalCandidateV2;
 use super::*;
 use crate::{
-    large_file_chunk_decode_v2::read_verified_logical,
+    large_file_chunk_decode_v2::{read_verified_logical, read_verified_v3_raw_logical, v3_direct_raw_eligible, VerifiedV3LogicalRead},
     large_file_chunk_manifest_v2::{
         ChunkManifestCodecV2, ManifestContextV2, ManifestLimitsV2, SEALED_V2_MAX,
     },
@@ -416,16 +416,18 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
                 && manifest.base.logical_digest == *logical_digest,
             "V3 exact primary split/logical proof differs"
         );
-        let mut reader = read_verified_logical(
-            &object,
-            codec,
-            &wire,
-            context,
-            content_key,
-            limits,
-            private_stage,
-            quota,
-        )?;
+        // Raw-only direct adapter: exact authenticated single Data identity
+        // already proves logical == wire, so avoid a redundant SDK decode and
+        // second retained logical file. Never fall back on a failed raw proof.
+        let mut reader = if content_key.is_none() && v3_direct_raw_eligible(&manifest) {
+            VerifiedV3LogicalRead::Raw(read_verified_v3_raw_logical(
+                &object,codec,&wire,context,limits,private_stage,quota,&current,
+            )?)
+        } else {
+            VerifiedV3LogicalRead::Decoded(read_verified_logical(
+                &object,codec,&wire,context,content_key,limits,private_stage,quota,
+            )?)
+        };
         ensure!(
             reader.len() == *logical_size
                 && blake3::Hash::from_bytes(reader.digest()).to_hex().as_str() == logical_digest,

@@ -5,10 +5,10 @@
 use crate::{
     large_file_chunk_local::RootLease,
     large_file_chunk_manifest_v2::{
-        ChunkManifestCodecV2, ManifestContextV2, ManifestLimitsV2, WireRoleV2,
+        ChunkManifestCodecV2, ChunkManifestV2, ManifestContextV2, ManifestLimitsV2, WireRoleV2,
     },
-    large_file_chunk_read_v2::read_verified_wire,
-    logical_object::{ObjectRef, Record},
+    large_file_chunk_read_v2::{read_verified_wire, VerifiedWireV2},
+    logical_object::{Layout, ObjectRef, PlainNaming, Record},
     managed_local_security as security,
     streaming_object::{self, StreamingObjectStore},
 };
@@ -178,6 +178,86 @@ impl Read for VerifiedLogicalV2<'_> {
             }
         }
     }
+}
+
+/// Only authenticated V3 split Raw CompatibleSingle can use the direct held
+/// wire capability. Legacy, crypt, compression/sidecar and unknown modes
+/// remain on their existing decoder contract without fallback on failure.
+pub(crate) fn v3_direct_raw_eligible(manifest: &ChunkManifestV2) -> bool {
+    let r=&manifest.base;
+    let [data]=manifest.groups.as_slice() else {return false;};
+    r.version==1
+        && matches!(&r.layout,Layout::CompatibleSingle)
+        && r.naming==PlainNaming::RcloneNoSuffix
+        && !r.content_crypt && r.key_version.is_none() && r.sidecar.is_none()
+        && r.logical_size>0 && r.logical_size==r.data.size
+        && r.logical_digest==r.data.id && r.logical_name==r.data.wire_name
+        && data.role==WireRoleV2::Data && data.original==r.data
+        && data.parts.len()>=2 && data.parts.iter().all(|p| p.bytes>0)
+}
+pub(crate) struct VerifiedRawLogicalV2<'a> {
+    wire: VerifiedWireV2<'a>,
+    len: u64,
+    digest: [u8;32],
+}
+impl Read for VerifiedRawLogicalV2<'_> {
+    fn read(&mut self, out:&mut[u8])->io::Result<usize>{self.wire.read(out)}
+}
+/// Private V3 adapter only; old read_verified_logical returns the exact same
+/// existing type and still uses its decoder. No public SDK contract change.
+pub(crate) enum VerifiedV3LogicalRead<'a> {
+    Raw(VerifiedRawLogicalV2<'a>),
+    Decoded(VerifiedLogicalV2<'a>),
+}
+impl VerifiedV3LogicalRead<'_>{
+    pub(crate) fn len(&self)->u64 {match self{Self::Raw(r)=>r.len,Self::Decoded(r)=>r.len()}}
+    pub(crate) fn digest(&self)->[u8;32] {match self{Self::Raw(r)=>r.digest,Self::Decoded(r)=>r.digest()}}
+}
+impl Read for VerifiedV3LogicalRead<'_>{
+    fn read(&mut self,out:&mut[u8])->io::Result<usize>{
+        match self{Self::Raw(r)=>r.read(out),Self::Decoded(r)=>r.read(out)}
+    }
+}
+
+/// Create exactly one verified wire stage, independently read its held bytes
+/// back and rewind before returning a Read-only logical capability. This is
+/// safe only when authenticated logical and Raw wire identities are identical.
+/// The existing V2 manifest cap and 8GiB private-operation ceiling remain.
+pub(crate) fn read_verified_v3_raw_logical<'a>(
+    store:&'a impl StreamingObjectStore,
+    codec:&ChunkManifestCodecV2,
+    sealed:&[u8],
+    expected:&ManifestContextV2,
+    limits:ManifestLimitsV2,
+    private_stage_root:&Path,
+    max_private_operation_bytes:u64,
+    current:&dyn Fn()->Result<()>,
+)->Result<VerifiedRawLogicalV2<'a>>{
+    current()?;
+    allowed(store,expected)?;
+    let manifest=codec.open(sealed,expected,limits)?;
+    ensure!(v3_direct_raw_eligible(&manifest),"V3 direct Raw layout not admitted");
+    let r=&manifest.base;
+    let need=r.logical_size.checked_add(128*1024)
+        .and_then(|n|n.checked_add(u64::try_from(sealed.len()).ok()?))
+        .context("V3 direct Raw private quota overflow")?;
+    ensure!(max_private_operation_bytes>0
+        && max_private_operation_bytes<=PRIVATE_OPERATION_MAX
+        && need<=max_private_operation_bytes,"V3 direct Raw private quota unavailable");
+    let parent=RootLease::open(private_stage_root)?;
+    ensure!(fs2::available_space(private_stage_root)? >= need,"V3 direct Raw private stage space");
+    current()?;
+    allowed(store,expected)?;
+    let (stage,root)=fresh_operation(private_stage_root,&parent,store,expected)?;
+    root.verify()?;current()?;
+    let mut wire=read_verified_wire(store,codec,sealed,expected,WireRoleV2::Data,limits,&stage)?;
+    ensure!(wire.role()==WireRoleV2::Data && wire.size()==r.logical_size
+        && wire.digest()==r.logical_digest,"V3 direct Raw wire/logical identity differs");
+    current()?;
+    wire.verify_readback_and_rewind(current)?;
+    root.verify()?;parent.verify()?;allowed(store,expected)?;current()?;
+    let digest=*blake3::Hash::from_hex(&r.logical_digest)?.as_bytes();
+    Ok(VerifiedRawLogicalV2{wire,len:r.logical_size,digest})
 }
 
 fn nonce() -> Result<String> {
@@ -637,6 +717,90 @@ mod tests {
             })
             .collect();
         block.repeat(16)
+    }
+    fn retained_stage_files(root:&Path)->Result<Vec<(String,u64)>>{
+        let mut stack=vec![root.to_owned()];let mut files=Vec::new();
+        while let Some(dir)=stack.pop(){
+            for entry in fs::read_dir(dir)?{
+                let entry=entry?;
+                if entry.file_type()?.is_dir(){stack.push(entry.path());}
+                else{
+                    ensure!(entry.file_type()?.is_file(),"unexpected private fixture stage");
+                    files.push((entry.file_name().into_string().map_err(|_|anyhow::anyhow!("fixture stage name"))?,entry.metadata()?.len()));
+                }
+            }
+        }
+        Ok(files)
+    }
+    #[test]
+    fn private_v3_raw_uses_one_held_wire_stage_without_decoder_copy() -> Result<()> {
+        let owned=tempfile::tempdir()?;
+        let encode=private_fixture(owned.path(),"encode")?;
+        let out=private_fixture(owned.path(),"raw-one-stage")?;
+        let c=ctx();let mk=codec(&c)?;let data=source_data();
+        let (base,wires)=actual_encoded(&c,&data,StreamMode::Raw,None,&encode)?;
+        let (manifest,objects)=make_manifest(&c,base,&wires)?;
+        assert!(v3_direct_raw_eligible(&manifest));
+        let sealed=mk.seal(&manifest,&c,limits())?;
+        let store=TestStore::new(&c,&objects)?;
+        let quota=manifest.base.logical_size+128*1024+sealed.len() as u64;
+        assert!(private_requirement(&manifest.base,sealed.len())?>quota);
+        let checks=Cell::new(0usize);
+        let guard=||{checks.set(checks.get()+1);Ok(())};
+        let raw=read_verified_v3_raw_logical(&store,&mk,&sealed,&c,limits(),&out,quota,&guard)?;
+        let mut reader=VerifiedV3LogicalRead::Raw(raw);
+        assert_eq!(reader.len(),data.len() as u64);
+        assert_eq!(reader.digest(),*blake3::hash(&data).as_bytes());
+        let reads=manifest.groups[0].parts.len()+manifest.groups[0].markers.len();
+        assert_eq!(store.reads.get(),reads);
+        let files=retained_stage_files(&out)?;
+        assert_eq!(files.len(),1);
+        assert!(files[0].0.starts_with(".cloudsync-v2-unclaimed-"));
+        assert_eq!(files[0].1,data.len() as u64);
+        assert!(checks.get()>5); // independent actual held readback was fenced
+        let mut actual=Vec::new();reader.read_to_end(&mut actual)?;
+        assert_eq!(actual,data);
+        assert_eq!(store.reads.get(),reads); // no decoder bridge reconstruction
+        assert_eq!(retained_stage_files(&out)?,files);
+        Ok(())
+    }
+
+    #[test]
+    fn private_v3_raw_direct_rejects_transform_quota_and_current_drift() -> Result<()> {
+        let owned=tempfile::tempdir()?;
+        let encode=private_fixture(owned.path(),"encode")?;
+        let out=private_fixture(owned.path(),"raw-held-denied")?;
+        let c=ctx();let mk=codec(&c)?;let data=source_data();
+        let key=RcloneCrypt::new("synthetic-direct-raw-exclusion",None)?;
+        for (mode,crypt) in [(StreamMode::Raw,true),(StreamMode::Gzip,false)]{
+            let (base,wires)=actual_encoded(&c,&data,mode,crypt.then_some(&key),&encode)?;
+            let (manifest,objects)=make_manifest(&c,base,&wires)?;
+            assert!(!v3_direct_raw_eligible(&manifest));
+            let sealed=mk.seal(&manifest,&c,limits())?;let store=TestStore::new(&c,&objects)?;
+            assert!(read_verified_v3_raw_logical(&store,&mk,&sealed,&c,limits(),&out,OP_QUOTA,&||Ok(())).is_err());
+            assert_eq!(store.reads.get(),0);
+        }
+        assert!(fs::read_dir(&out)?.next().is_none());
+        let (base,wires)=actual_encoded(&c,&data,StreamMode::Raw,None,&encode)?;
+        let (manifest,objects)=make_manifest(&c,base,&wires)?;
+        let sealed=mk.seal(&manifest,&c,limits())?;let store=TestStore::new(&c,&objects)?;
+        let quota=manifest.base.logical_size+128*1024+sealed.len() as u64;
+        assert!(read_verified_v3_raw_logical(&store,&mk,&sealed,&c,limits(),&out,quota-1,&||Ok(())).is_err());
+        assert_eq!(store.reads.get(),0);assert!(fs::read_dir(&out)?.next().is_none());
+        // Drift after actual immutable reconstruction but before the held raw
+        // file's independent readback must never expose a logical capability.
+        let calls=Cell::new(0usize);
+        let current=||->Result<()>{let n=calls.get()+1;calls.set(n);ensure!(n<5,"synthetic current catalog drift");Ok(())};
+        assert!(read_verified_v3_raw_logical(&store,&mk,&sealed,&c,limits(),&out,quota,&current).is_err());
+        assert_eq!(store.reads.get(),manifest.groups[0].parts.len()+manifest.groups[0].markers.len());
+        assert_eq!(retained_stage_files(&out)?.len(),1);
+        let live=private_fixture(owned.path(),"raw-held-live")?;
+        let mut actual=read_verified_v3_raw_logical(&store,&mk,&sealed,&c,limits(),&live,quota,&||Ok(()))?;
+        let mut first=[0u8;1];actual.read_exact(&mut first)?;assert_eq!(first,[data[0]]);
+        store.grant.set(false);let mut next=[0x7au8;64];
+        assert!(actual.read(&mut next).is_err());assert_eq!(next,[0x7au8;64]);
+        store.grant.set(true);assert!(actual.read(&mut next).is_err());assert_eq!(next,[0x7au8;64]);
+        Ok(())
     }
     #[test]
     fn private_v2_logical_decodes_actual_raw_crypt_gzip_zstd_and_empty() -> Result<()> {

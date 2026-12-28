@@ -362,3 +362,19 @@ target_compile_features(CloudSyncDirectDeletionLanguageTest PRIVATE cxx_std_20)
 target_compile_options(CloudSyncDirectDeletionLanguageTest PRIVATE /utf-8 /W4)
 target_compile_options(CloudSyncWorkspaceNameReuseTest PRIVATE /utf-8 /W4)
 target_link_libraries(CloudSyncWorkspaceNameReuseTest PRIVATE advapi32 ole32)
+
+# Opt-in transparent encrypted folder-name decryption oracle & live WinUI UIA tests.
+add_executable(CloudSyncTransparentNameCryptTest EXCLUDE_FROM_ALL transparent_name_crypt_test.cpp)
+target_compile_features(CloudSyncTransparentNameCryptTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncTransparentNameCryptTest PRIVATE /utf-8 /W4 /WX /UNDEBUG)
+target_link_libraries(CloudSyncTransparentNameCryptTest PRIVATE bcrypt)
+
+add_executable(CloudSyncSelectiveDecryptUiTest EXCLUDE_FROM_ALL selective_sync_decrypt_ui_test.cpp app.manifest)
+target_compile_features(CloudSyncSelectiveDecryptUiTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncSelectiveDecryptUiTest PRIVATE /utf-8 /W4 /bigobj)
+target_compile_definitions(CloudSyncSelectiveDecryptUiTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(CloudSyncSelectiveDecryptUiTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/.winapp/include")
+target_link_directories(CloudSyncSelectiveDecryptUiTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/.winapp/lib/${APP_ARCH}")
+target_link_libraries(CloudSyncSelectiveDecryptUiTest PRIVATE WindowsApp Microsoft.WindowsAppRuntime.Bootstrap ole32 user32 gdi32 gdiplus bcrypt crypt32)
+add_custom_command(TARGET CloudSyncSelectiveDecryptUiTest POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+    "${BOOTSTRAP_DLL}" "$<TARGET_FILE_DIR:CloudSyncSelectiveDecryptUiTest>")

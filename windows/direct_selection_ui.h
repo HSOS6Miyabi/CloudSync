@@ -45,6 +45,7 @@ struct Pipe{
         std::thread watchdog([&]{if(WaitForSingleObject(done.value,15000)!=WAIT_OBJECT_0){timedOut=true;TerminateProcess(process.value,1);}});
         struct Watch{Handle& done;std::thread& thread;~Watch(){SetEvent(done.value);if(thread.joinable())thread.join();}} watch{done,watchdog};
         try{
+            struct WipeWire{std::string& s;~WipeWire(){if(!s.empty())SecureZeroMemory(s.data(),s.size());}} wipeWire{wire};
             for(size_t offset=0;offset<wire.size();){DWORD n=0,sz=static_cast<DWORD>(std::min<size_t>(wire.size()-offset,65536));if(!WriteFile(input.value,wire.data()+offset,sz,&n,nullptr)||!n)throw std::runtime_error("Selector request failed");offset+=n;}
             auto delim=buffer.find('\n');while(delim==std::string::npos){char chunk[8192];DWORD got=0;if(!ReadFile(output.value,chunk,sizeof(chunk),&got,nullptr)||!got)throw std::runtime_error("Selector response failed");buffer.append(chunk,got);if(buffer.size()>8*1024*1024)throw std::runtime_error("Selector response too large");delim=buffer.find('\n');}
             auto line=buffer.substr(0,delim);buffer.erase(0,delim+1);auto response=json::JsonObject::Parse(winrt::to_hstring(line));if(timedOut)throw std::runtime_error("Selector timed out");
@@ -80,6 +81,23 @@ inline std::wstring tr(std::wstring_view s,bool chinese){if(!chinese)return std:
     {L"Folder response did not match this workspace. Existing selections were kept.",L"返回的文件夹不属于当前工作区，已保留选择。"},{L"Include all",L"同步全部"},{L"Include",L"同步"},{L"Included",L"已包含"},{L"Load more",L"加载更多"},{L"Restart listing",L"从第一页重新加载"},
     {L"No matching folders.",L"没有匹配的文件夹。"},{L"No matches on this page. Choose Load more to continue.",L"本页没有匹配结果，可选择“加载更多”。"},
     {L"Loading folders…",L"正在加载文件夹…"},{L"Partially selected",L"部分选择"},{L"Review changes",L"检查变更"},{L"Save selection",L"保存选择"},{L"Search authorized folders",L"搜索当前工作区文件夹"},{L"Search is too long.",L"搜索内容过长。"},{L"Search",L"搜索"},
+    {L"Optional: decrypt encrypted folder names",L"可选：解密透明加密的文件夹名称"},
+    {L"For rclone / OpenList transparent encryption: enter the key to display readable folder names. Leave empty to display raw names as-is; unencrypted folders stay unchanged.",L"若部分文件夹启用了透明加密（rclone / OpenList crypt），可输入密钥以显示解密后的可读名称；留空则原样显示混乱名称，未加密文件夹保持不变。"},
+    {L"Decryption key (optional)",L"解密密钥（可选，留空原样显示）"},
+    {L"Optional salt (password2)",L"可选盐值（password2 / salt）"},
+    {L"Filename encryption format",L"目录名称加密格式"},
+    {L"Auto (rclone / OpenList)",L"自动识别（rclone / OpenList）"},
+    {L"Standard · Base32",L"Standard · Base32（rclone 默认）"},
+    {L"Standard · Base64",L"Standard · Base64（OpenList 默认）"},
+    {L"Standard · Base32768",L"Standard · Base32768"},
+    {L"Obfuscate",L"Obfuscate（名称混淆）"},
+    {L"Apply key",L"应用密钥"},
+    {L"Clear key",L"清除密钥"},
+    {L"No decryption key applied. Folder names are shown as-is.",L"未提供解密密钥，文件夹名称按原样显示。"},
+    {L"Decryption key active: ",L"已应用解密密钥：当前已解密 "},
+    {L" loaded folder(s) decrypted; unmatched folders shown as-is.",L" 个已加载文件夹；未加密或未匹配的文件夹原样显示。"},
+    {L"Could not apply decryption key. Showing raw folder names.",L"无法应用解密密钥，文件夹名称按原样显示。"},
+    {L"Encrypted name: ",L"远端加密原名："},
     {selection_ui::uncertain_commit_message,L"无法确认保存结果。请关闭并重新打开，以核对当前选择。"},{L"Unable to review selection. No changes saved.",L"无法检查选择，未保存更改。"}};auto it=labels.find(s);return it==labels.end()?std::wstring(s):std::wstring(it->second);}
 struct BoundSource{std::shared_ptr<Pipe> pipe;selection_ui::Source source;};
 inline BoundSource open(fs::path const& exe,std::wstring const& profile,fs::path const& savedRoot,fs::path const& savedState,bool chinese){
@@ -88,6 +106,14 @@ inline BoundSource open(fs::path const& exe,std::wstring const& profile,fs::path
     selection_ui::Source source;source.binding=binding(hello.GetNamedObject(L"binding"));source.root=node(hello.GetNamedObject(L"root"));source.revision=revision(str(hello,L"revision"));if(source.binding.backend!=L"direct")throw std::runtime_error("Wrong selector mode");
     auto initial=source.initial=draft(hello.GetNamedObject(L"selection"));auto original=hello.GetNamedObject(L"selection");auto bound=source.binding;
     source.translate=[chinese](std::wstring_view key){return tr(key,chinese);};
+    source.configure_name_cipher=[pipe,bound](std::wstring_view pw,std::wstring_view salt,transparent_name_crypt::Mode mode){
+        try{
+            auto o=request(L"set_name_cipher");o.Insert(L"binding",binding(bound));
+            put(o,L"password",std::wstring(pw));put(o,L"password2",std::wstring(salt));
+            put(o,L"mode",transparent_name_crypt::mode_wire_name(mode));
+            pipe->call(o);
+        }catch(...){}
+    };
     source.load=[pipe,bound](selection_ui::Query const& q){auto o=request(L"load");o.Insert(L"binding",binding(bound));json::JsonObject query;put(query,L"parent_cursor",q.parent_cursor);put(query,L"continuation",q.continuation);put(query,L"search",q.search);o.Insert(L"query",query);auto answer=pipe->call(o);if(!answer)throw std::runtime_error("Folder request refused");selection_ui::Page page{binding(answer.GetNamedObject(L"binding")),str(answer,L"parent_cursor"),str(answer,L"search"),{},str(answer,L"continuation")};auto entries=answer.GetNamedArray(L"entries");if(entries.Size()>256)throw std::runtime_error("Invalid folder page");for(auto const& v:entries)page.entries.push_back(node(v.GetObject()));return page;};
     auto proposal=[initial,original](wchar_t const* op,selection_ui::Proposal const& p){auto o=request(op);o.Insert(L"binding",binding(p.binding));put(o,L"expected_revision",std::to_wstring(p.expected_revision));o.Insert(L"selection",selection(p.selection,initial,original));return o;};
     source.preview=[pipe,proposal,chinese](selection_ui::Proposal const& p){auto v=pipe->call(proposal(L"preview",p));if(!v)return selection_ui::Preview{false,tr(L"Unable to review selection. No changes saved.",chinese)};if(revision(str(v,L"expected_revision"))!=p.expected_revision||v.GetNamedBoolean(L"default_include")!=p.selection.default_include)throw std::runtime_error("Selector preview mismatch");auto count=[](double q){if(!(q>=0&&q<=4096))throw std::runtime_error("Invalid preview count");auto n=static_cast<uint64_t>(q);if(static_cast<double>(n)!=q)throw std::runtime_error("Invalid preview count");return n;};auto changes=count(v.GetNamedNumber(L"added_or_changed")),removed=count(v.GetNamedNumber(L"removed"));return selection_ui::Preview{true,(chinese?L"将新增或修改 ":L"Add or change ")+std::to_wstring(changes)+(chinese?L" 项，移除 ":L" rules; remove ")+std::to_wstring(removed)+(chinese?L" 项选择规则。不会删除文件。":L" previous rules. No files will be deleted.")};};

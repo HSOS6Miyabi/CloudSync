@@ -13,6 +13,7 @@
 #include "wps_deletion_intent.h"
 #include "wps_existing_edit_contract.h"
 #include "wps_deletion_display.h"
+#include "transparent_name_crypt.h"
 
 namespace wps_ui {
 constexpr wchar_t sign_in_url[]=L"https://www.kdocs.cn/latest";
@@ -201,6 +202,23 @@ inline std::wstring space_label(InspectFolder const& folder){
     }
     return folder.name;
 }
+inline std::wstring display_space_label(
+    InspectFolder const& folder,
+    std::optional<transparent_name_crypt::NameCipher> const& cipher)
+{
+    if(folder.is_space()||!cipher)return space_label(folder);
+    return cipher->decrypt_segment_lossy(folder.name);
+}
+inline std::wstring display_folder_path(
+    InspectFolder const& folder,
+    std::optional<transparent_name_crypt::NameCipher> const& cipher)
+{
+    if(folder.is_space()||!cipher||folder.path.empty())return folder.path;
+    auto slash=folder.path.find(L'/');
+    if(slash==std::wstring::npos)return cipher->decrypt_segment_lossy(folder.path);
+    // Preserve leading WPS space prefix segment verbatim; decrypt nested folder segments lossily.
+    return folder.path.substr(0,slash+1)+cipher->decrypt_path_lossy(std::wstring_view(folder.path).substr(slash+1));
+}
 
 // Preserve raw policy keys. Only exact off is supported as a versioned mode.
 struct LegacyDeletion {
@@ -380,6 +398,12 @@ struct WpsSetup{
     Button openSignIn{nullptr},paste{nullptr},verify{nullptr},test{nullptr},defaultIndex{nullptr};
     Button webSignIn{nullptr},deleteBothOff{nullptr};
     RadioButton scopeDrive{nullptr},scopeFolders{nullptr};
+    Expander decryptExpander{nullptr};
+    PasswordBox decryptPassword{nullptr},decryptSalt{nullptr};
+    ComboBox decryptMode{nullptr};
+    Button decryptApply{nullptr},decryptClear{nullptr};
+    TextBlock decryptStatus{nullptr};
+    std::optional<transparent_name_crypt::NameCipher> nameCipher;
     TextBox root{nullptr},state{nullptr},interval{nullptr};
     ToggleSwitch deleteBoth{nullptr};
     std::optional<LegacyDeletion> savedDeletion;
@@ -422,6 +446,8 @@ struct WpsSetup{
     winrt::event_token themeToken{};
     bool themeHooked=false;
     ~WpsSetup(){
+        if(nameCipher){nameCipher->clear();nameCipher.reset();}
+        try{if(decryptPassword)decryptPassword.Password(L"");if(decryptSalt)decryptSalt.Password(L"");}catch(...){}
         zero_string(savedCookie);zero_string(verifiedCookie);
         zero_string(existingManagedCookie);
     }

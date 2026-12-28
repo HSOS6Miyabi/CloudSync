@@ -149,8 +149,28 @@ placeholders and encrypted range reads fall back to whole-object decode
 block or truncated stream is an error; a ciphertext truncated exactly at a
 64 KiB block boundary is indistinguishable from a shorter file unless wrapped in
 an authenticated size/chunk manifest or compress sidecar (same as rclone).
-Filename encryption remains intentionally unsupported (`filename_encryption=off`
-only). `cargo test -p wps365-sdk --test transform` runs the roundtrip/safety
+The `WpsClient` single-object upload/download pipeline keeps stored remote object
+names unchanged (`filename_encryption=off` on the automatic `WpsClient` write
+path). For selective-sync folder pickers, directory browsers, and external
+`rclone crypt` / OpenList `drivers/crypt` repositories where some or all folder
+names are transparently encrypted, `wps365_sdk::transform` (re-exported at the
+crate root) provides `RcloneNameCipher`, `NameEncryptionMode` (`Off`,
+`Standard`, `Obfuscate`, `Auto`), and `NameEncoding` (`Base32`, `Base64`,
+`Base32768`):
+
+- `RcloneNameCipher::new(password, password2) -> Result<Self>` — derives bytes
+  `32..64` (AES-256 EME name key) and `64..80` (16-byte EME tweak) from
+  `scrypt(password, salt, N=16384, r=8, p=1, 80)` and zeroizes key material on
+  drop.
+- `RcloneNameCipher::decrypt_segment(segment, mode, encoding) -> Result<String>`
+  and `encrypt_segment(plaintext, mode, encoding) -> Result<String>` — exact
+  Halevi-Rogaway EME-AES-256 + PKCS#7 (`Base32` `rclone` default, `Base64`
+  `OpenList` default, `Base32768` `SafeEncoding`) and `Obfuscate` (`<0..255>.`
+  rune rotation with checksum verification).
+- `RcloneNameCipher::decrypt_segment_lossy` and `decrypt_path_lossy` — decrypt
+  transparently encrypted folder/path segments for human-readable UI display
+  while preserving unencrypted sibling folders or unmatched segments verbatim
+  as-is. `cargo test -p wps365-sdk --test transform` runs the roundtrip/safety
 tests and the rclone crypt/compress oracle (set `RCLONE_BIN` or have `rclone`
 on `PATH`; oracle tests skip cleanly when rclone is absent).
 
@@ -496,6 +516,7 @@ cargo test --test wps_mock
 | `src/config.rs` | `WpsConfig` trait and standalone `Config` |
 | `src/model.rs` | `Entry`, BLAKE3/path helpers shared with the client |
 | `src/sync.rs` | Standalone baseline-backed two-way `Syncer` |
+| `src/transform.rs`, `src/transform_streaming_large.rs`, `src/transform_name_crypt.rs` | Transparent compression (`sgzip` / seekable Zstd), `RCLONE\0\0` content encryption, `>1 GiB` streaming transforms, and `RcloneNameCipher` directory/filename decryption |
 | `src/auth/nwafu.rs` | pure-HTTP NWAFU SSO + TOTP login and redacted session result |
 | `src/auth/wps_email.rs` | WPS native email/password login via the bundled helper, helper discovery, bounded execution and redacted session result |
 

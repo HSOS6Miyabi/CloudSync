@@ -127,6 +127,11 @@ pub struct DirectRemoteSelectionSession {
     by_folded: BTreeMap<String, String>,
     pending: BTreeMap<String, PendingStream>,
     reviewed: Option<ReviewedProposal>,
+    name_cipher: Option<(
+        wps365_sdk::RcloneNameCipher,
+        wps365_sdk::NameEncryptionMode,
+        wps365_sdk::NameEncoding,
+    )>,
     closed: bool,
 }
 
@@ -232,6 +237,7 @@ impl DirectRemoteSelectionSession {
             by_folded,
             pending: BTreeMap::new(),
             reviewed: None,
+            name_cipher: None,
             closed: false,
         })
     }
@@ -242,6 +248,35 @@ impl DirectRemoteSelectionSession {
 
     pub fn root_node(&self) -> &DirectFolderNode {
         &self.nodes[&self.root_cursor].node
+    }
+
+    /// Configure or clear an optional transient `rclone` / `OpenList` directory-name
+    /// decryption key used during directory search. Passing an empty `password` or
+    /// `mode = "off"` clears the active cipher and reverts to raw-name matching only.
+    pub fn set_name_decryption(
+        &mut self,
+        binding: &Binding,
+        password: &str,
+        password2: Option<&str>,
+        mode_spec: &str,
+    ) -> Result<bool> {
+        self.check_active(binding)?;
+        self.pending.retain(|_, p| p.search.is_empty());
+        if password.is_empty() {
+            self.name_cipher = None;
+            return Ok(false);
+        }
+        let (mode, encoding) = wps365_sdk::NameEncryptionMode::parse_mode_and_encoding(mode_spec)?;
+        if mode == wps365_sdk::NameEncryptionMode::Off {
+            self.name_cipher = None;
+            return Ok(false);
+        }
+        let cipher = wps365_sdk::RcloneNameCipher::new(
+            password,
+            password2.filter(|s| !s.is_empty()),
+        )?;
+        self.name_cipher = Some((cipher, mode, encoding));
+        Ok(true)
     }
 
     pub fn policy(&self) -> Result<Policy> {
@@ -514,9 +549,28 @@ impl DirectRemoteSelectionSession {
                     };
                     let children = self.enumerate_direct_children(&parent)?;
                     for key in children {
-                        let n = &self.nodes[&key].node;
-                        if n.relative.contains(&needle) || n.label.to_lowercase().contains(&needle)
-                        {
+                        let rec = &self.nodes[&key];
+                        let n = &rec.node;
+                        let mut matched = n.relative.contains(&needle)
+                            || n.label.to_lowercase().contains(&needle);
+                        if !matched {
+                            if let Some((cipher, mode, encoding)) = &self.name_cipher {
+                                let exact_rel = if rec.has_remote && !rec.remote_rel.is_empty() {
+                                    &rec.remote_rel
+                                } else if !rec.local_rel.is_empty() {
+                                    &rec.local_rel
+                                } else {
+                                    &n.relative
+                                };
+                                let dec_label =
+                                    cipher.decrypt_segment_lossy(&n.label, *mode, *encoding);
+                                let dec_rel =
+                                    cipher.decrypt_path_lossy(exact_rel, *mode, *encoding);
+                                matched = dec_label.to_lowercase().contains(&needle)
+                                    || dec_rel.to_lowercase().contains(&needle);
+                            }
+                        }
+                        if matched {
                             search.matches.push_back(key.clone());
                         }
                         search.queue.push_back(key);
@@ -676,6 +730,7 @@ impl DirectRemoteSelectionSession {
         self.closed = true;
         self.pending.clear();
         self.reviewed = None;
+        self.name_cipher = None;
         Outcome::Cancelled
     }
 }
@@ -698,6 +753,14 @@ enum PipeRequest {
         expected_revision: String,
         selection: Selection,
     },
+    SetNameCipher {
+        binding: Binding,
+        password: String,
+        #[serde(default)]
+        password2: String,
+        #[serde(default)]
+        mode: String,
+    },
     Cancel {},
 }
 
@@ -719,9 +782,26 @@ pub fn serve_pipe(
             n as u64 <= MAX_FRAME_BYTES && line.last() == Some(&b'\n'),
             "invalid selector frame"
         );
-        let response = serde_json::from_slice::<PipeRequest>(&line)
-            .map_err(anyhow::Error::from)
-            .and_then(|req| match req {
+        let parsed = serde_json::from_slice::<PipeRequest>(&line).map_err(anyhow::Error::from);
+        zeroize::Zeroize::zeroize(&mut line);
+        let response = parsed.and_then(|req| match req {
+                PipeRequest::SetNameCipher {
+                    binding,
+                    mut password,
+                    mut password2,
+                    mode,
+                } => {
+                    let res = session.set_name_decryption(
+                        &binding,
+                        &password,
+                        Some(password2.as_str()),
+                        &mode,
+                    );
+                    zeroize::Zeroize::zeroize(&mut password);
+                    zeroize::Zeroize::zeroize(&mut password2);
+                    let active = res?;
+                    Ok((json!({"active": active}), false))
+                }
                 PipeRequest::Cancel {} => {
                     session.cancel();
                     Ok((json!({"result": "cancelled"}), true))
@@ -1157,6 +1237,110 @@ mod tests {
         assert_eq!(zh_page.entries.len(), 1);
         assert_eq!(zh_page.entries[0].relative, "cat_295/研发归档_中文");
         assert_eq!(zh_page.entries[0].presence, "remote");
+        Ok(())
+    }
+
+    #[test]
+    fn remote_selection_optional_name_cipher_searches_decrypted_mixed_folders_and_commits_canonical_scope(
+    ) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&state)?;
+        fs::create_dir_all(&peer)?;
+
+        let cfg = local_cfg(&peer);
+        {
+            let pre = Direct::preflight_index(&root, &state, true)?;
+            let _d = Direct::open_bidirectional(
+                &root,
+                &state,
+                &cfg,
+                true,
+                BidirectionalOptions::default(),
+                pre,
+            )?;
+        }
+
+        let enc_parent = "b7aj3sgo13h86boudtasgfeamvas1qlao2ptr4qe85furnqbnprg";
+        let enc_child = "74.kMJEzxON";
+        fs::create_dir_all(peer.join("files").join("PublicPlain"))?;
+        fs::create_dir_all(peer.join("files").join(enc_parent).join(enc_child))?;
+
+        let mut session = DirectRemoteSelectionSession::open(&root, &state, Some(&cfg))?;
+        let binding = session.binding().clone();
+        let root_cursor = session.root_node().cursor.clone();
+
+        let root_page = session.load(
+            &binding,
+            DirectFolderQuery {
+                parent_cursor: root_cursor.clone(),
+                continuation: String::new(),
+                search: String::new(),
+                page_size: Some(64),
+            },
+        )?;
+        let labels: Vec<&str> = root_page.entries.iter().map(|e| e.label.as_str()).collect();
+        assert!(labels.contains(&"PublicPlain"));
+        assert!(labels.contains(&enc_parent));
+
+        let no_key_search = session.load(
+            &binding,
+            DirectFolderQuery {
+                parent_cursor: root_cursor.clone(),
+                continuation: String::new(),
+                search: "科研财务".into(),
+                page_size: Some(64),
+            },
+        )?;
+        assert!(no_key_search.entries.is_empty());
+
+        assert!(session.set_name_decryption(&binding, "my-secret-key-2026", None, "auto")?);
+        let found_cjk = session.load(
+            &binding,
+            DirectFolderQuery {
+                parent_cursor: root_cursor.clone(),
+                continuation: String::new(),
+                search: "科研财务".into(),
+                page_size: Some(64),
+            },
+        )?;
+        assert_eq!(found_cjk.entries.len(), 2);
+        assert_eq!(found_cjk.entries[0].relative, enc_parent);
+
+        let found_nested = session.load(
+            &binding,
+            DirectFolderQuery {
+                parent_cursor: root_cursor.clone(),
+                continuation: String::new(),
+                search: "projects".into(),
+                page_size: Some(64),
+            },
+        )?;
+        assert_eq!(found_nested.entries.len(), 1);
+        let expected_canonical = format!("{enc_parent}/{}", enc_child.to_lowercase());
+        assert_eq!(found_nested.entries[0].relative, expected_canonical);
+
+        let sel = Selection::Only(vec![expected_canonical.clone()]);
+        let prev = session.preview(&binding, 0, sel.clone())?;
+        assert_eq!(prev.added_or_changed, 1);
+        let out = session.commit(&binding, 0, sel.clone())?;
+        assert_eq!(out, Outcome::Committed(1));
+        assert_eq!(session.policy()?.selection(), &sel);
+
+        assert!(!session.set_name_decryption(&binding, "", None, "auto")?);
+        let cleared_search = session.load(
+            &binding,
+            DirectFolderQuery {
+                parent_cursor: root_cursor,
+                continuation: String::new(),
+                search: "科研财务".into(),
+                page_size: Some(64),
+            },
+        )?;
+        assert!(cleared_search.entries.is_empty());
         Ok(())
     }
 }

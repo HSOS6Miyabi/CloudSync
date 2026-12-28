@@ -30,6 +30,8 @@
 #include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
+#include <variant>
+#include "transparent_name_crypt.h"
 #include <winhttp.h>
 #include <filesystem>
 #include <functional>
