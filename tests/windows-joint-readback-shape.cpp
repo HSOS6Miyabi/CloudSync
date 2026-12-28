@@ -32,5 +32,27 @@ int main(){
     assert(canonical_id(L"1 ",0)==0&&canonical_id(L"1junk",0)==0);
     assert(canonical_id(L"01",0)==0&&canonical_id(L"1",1)==0);
     assert(canonical_id(L"3",5)==0);
+
+    // R3-8 Joint V3 display projection & confirmed-empty inner store classification.
+    assert(omit_from_v3_display_projection(1,202));
+    assert(!omit_from_v3_display_projection(1,231));
+    assert(!omit_from_v3_display_projection(2,232));
+    assert(!omit_from_v3_display_projection(2,233));
+    assert(!omit_from_v3_display_projection(3,241));
+    assert(!omit_from_v3_display_projection(4,242));
+    assert(!omit_from_v3_display_projection(5,243));
+    assert(!omit_from_v3_display_projection(6,244));
+    assert(!omit_from_v3_display_projection(7,245));
+
+    assert(classify_v3_inner_store(true,true,1,true,true,true,false,false,false)==V3StoreShape::ConfirmedEmpty);
+    assert(classify_v3_inner_store(true,true,4,false,false,false,true,true,true)==V3StoreShape::NonEmpty);
+    assert(classify_v3_inner_store(false,true,1,true,true,true,false,false,false)==V3StoreShape::Malformed);
+    assert(classify_v3_inner_store(true,false,1,true,true,true,false,false,false)==V3StoreShape::Malformed);
+    assert(classify_v3_inner_store(true,true,0,true,true,true,false,false,false)==V3StoreShape::Malformed);
+    assert(classify_v3_inner_store(true,true,2,true,true,true,false,false,false)==V3StoreShape::Malformed);
+    assert(classify_v3_inner_store(true,true,3,false,false,false,true,true,true)==V3StoreShape::Malformed);
+    assert(classify_v3_inner_store(true,true,5,false,false,false,true,true,true)==V3StoreShape::Malformed);
+    assert(classify_v3_inner_store(true,true,1,false,true,true,true,false,false)==V3StoreShape::Malformed);
+    assert(classify_v3_inner_store(true,true,4,true,false,false,false,true,true)==V3StoreShape::Malformed);
     return 0;
 }
