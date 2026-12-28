@@ -99,26 +99,59 @@ XSalsa20-Poly1305 (NaCl secretbox) blocks with a 16-byte tag and an
 incremented nonce, key = first 32 bytes of `scrypt(password, salt, N=16384,
 r=8, p=1, 80)`. Supported crypt options are `filename_encryption=off` and
 `directory_name_encryption=false`; content produced here decrypts in
-rclone/OpenList and vice versa (validated against rclone v1.72.1). Compression
-emits a standard gzip member with rclone `sgzip`'s 1 MiB independent-block
-framing. For the full two-object `rclone compress` layout (`<name>.<size>.gz`
-+ `<name>.json`, plus `.bin` for incompressible data), use
-`transform::compress_rclone_parts` / `decompress_rclone_parts`; the WPS
-single-object path stores the gzip stream alone and leaves the logical name
-unchanged, so OpenList/rclone `crypt` should use an empty suffix
-(`suffix = ""`) and the rclone `compress` backend requires its metadata
-sidecar (the combined output is still readable as `rclone crypt` → gzip).
+rclone/OpenList and vice versa (validated against official `rclone v1.72.1`
+and `v1.76.1`, and `OpenList 812488e2`). Compression supports both standard
+gzip with rclone `sgzip`'s 1 MiB independent-block framing (`CompressModeV2::Gzip`,
+`Mode 2`) and seekable Zstd framing (`CompressModeV2::Zstd`, `Mode 4`, 32 KiB
+independent frames + skippable seek table footer `0x8F92EAB1` and cumulative
+logical offsets in `CompressionMetadataZstd.BlockData`). For the full two-object
+`rclone compress` layout (`<name>.<len_b64>.gz` / `<name>.<len_b64>.zst` +
+`<name>.json`, plus `.bin` for incompressible `Mode 0` fallback), use
+`transform::compress_rclone_parts` / `decompress_rclone_parts` or the
+large-file streaming helpers below; the WPS single-object path stores the
+compressed stream alone and leaves the logical name unchanged, so
+OpenList/rclone `crypt` should use an empty suffix (`suffix = ""`) on single-object
+WPS paths while external `rclone compress` backends use the two-object sidecar pair.
 
-**Operational notes.** With transforms enabled, Files On-Demand
+**Large-file (`>1 GiB`) O(1)-memory & zero-spill streaming transform APIs.**
+For multi-GiB chunked pipelines (`Compress -> Encrypt -> Split` with
+`filename_encryption=off`, see [`../../docs/LARGE-FILE-STREAMING-CHUNK-P5-CONTRACT-ZH.md`](../../docs/LARGE-FILE-STREAMING-CHUNK-P5-CONTRACT-ZH.md)),
+`wps365_sdk::transform` exposes additive streaming primitives (implemented in
+[`src/transform_streaming_large.rs`](src/transform_streaming_large.rs)) that
+preserve all existing `WpsClient` and small-file stage APIs unchanged:
+
+- `RcloneCrypt::plaintext_size(encrypted_len: u64) -> Result<u64>` — exact
+  ciphertext-to-plaintext length calculation rejecting truncated headers or
+  incomplete trailing Poly1305 tags.
+- `RcloneCrypt::decrypt_stream<'a, R: Read>(&'a self, input: R) -> Result<RcloneCryptStreamReader<'a, R>>`
+  and `RcloneCryptStreamReader` — incremental `Read` adapter authenticating the
+  32-byte `RCLONE\0\0` + nonce header and each 64 KiB XSalsa20-Poly1305 block
+  on the fly with zero intermediate disk spill and O(1) memory (`~128 KiB`
+  internal frame buffers).
+- `transform::encode_rclone_pair_large_to_private_stage(name, source, expected, mode, level, limits, stage_dir) -> Result<StagedRclonePair>` —
+  streams multi-GiB inputs into a private staging pair (`Mode 0` `.bin`,
+  `Mode 2` `sgzip` `.gz`, or `Mode 4` 32 KiB seekable Zstd `.zst` + `.json`
+  sidecar with official `rclone v1.76.1` cumulative logical `BlockData` offsets
+  and automatic `RCLONE_COMPRESS_MIN_RATIO` incompressible fallback).
+- `transform::decode_rclone_pair_streaming(data_name, data, stored_len, metadata, expected, limits, out) -> Result<u64>` —
+  single-pass forward `Read -> Write` decoder (requiring no `Seek` and zero
+  temporary spill files) for `Mode 0`, `Mode 2`, and `Mode 4`, verifying exact
+  logical length, BLAKE3, sidecar MD5, Gzip block sums, and Zstd seek-table
+  frame descriptors/XXH64 checksums.
+- `transform::gzip_decompress_streaming(data, out) -> Result<u64>` — single-pass
+  streaming Gzip decompressor verifying zero trailing unconsumed bytes for
+  foreign unpinned streams.
+
+**Operational notes.** With transforms enabled on `WpsClient`, Files On-Demand
 placeholders and encrypted range reads fall back to whole-object decode
 (`read_range*` decodes and slices). A wrong password, bad magic, corrupt
 block or truncated stream is an error; a ciphertext truncated exactly at a
-64 KiB block boundary is indistinguishable from a shorter file (same as
-rclone). Compression/decryption spills to unnamed temporary files, keeping
-memory bounded. `transform.rs` implements no zstd and no filename encryption.
-`cargo test -p wps365-sdk --test transform` runs the roundtrip/safety tests
-and the rclone crypt/compress oracle (set `RCLONE_BIN` or have `rclone` on
-`PATH`; oracle tests skip cleanly when rclone is absent).
+64 KiB block boundary is indistinguishable from a shorter file unless wrapped in
+an authenticated size/chunk manifest or compress sidecar (same as rclone).
+Filename encryption remains intentionally unsupported (`filename_encryption=off`
+only). `cargo test -p wps365-sdk --test transform` runs the roundtrip/safety
+tests and the rclone crypt/compress oracle (set `RCLONE_BIN` or have `rclone`
+on `PATH`; oracle tests skip cleanly when rclone is absent).
 
 Any host configuration type can be used directly by implementing `wps365_sdk::WpsConfig`:
 

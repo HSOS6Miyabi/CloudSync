@@ -44,6 +44,7 @@ pub mod large_file_chunk_manifest_v2;
 #[cfg(test)] mod large_file_chunk_capacity_v2_model;
 #[cfg(windows)] pub(crate) mod large_file_chunk_external_root_v2;
 #[cfg(windows)] pub mod large_file_chunk_local;
+#[cfg(windows)] pub mod large_file_streaming_chunk;
 pub mod local_managed_repository;
 #[cfg(windows)]
 mod managed_local_security;

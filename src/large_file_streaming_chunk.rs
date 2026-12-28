@@ -1,0 +1,3258 @@
+//! Additive >1GiB streaming large-file transparent chunking, recoverable staging
+//! directory semantics, combined `compress -> encrypt -> chunk` pipeline, and
+//! bidirectional external interoperability with official `rclone` and `OpenList`.
+//!
+//! Design invariants:
+//! - Default `Off`: unconfigured profiles and existing V1 (`logical_object` /
+//!   `processor_policy`) and V2/V3 (`large_file_chunk_manifest_v2` /
+//!   `managed_split_catalog_v3`) limits and schemas remain completely untouched.
+//! - Does NOT claim transparent Cloud Filter directory registration or automatic
+//!   background sync (`AUTO_SYNC_DIRECTORY_REGISTERED == false`).
+//! - O(1) bounded memory (~64 KiB I/O frames, 64 KiB crypt blocks, 1 MiB
+//!   compression blocks) and bounded staging disk space (0 intermediate whole-file
+//!   copies for Raw/Crypt; 1 bounded compressed stage for Compress+Crypt writes;
+//!   0 intermediate disk spill on streaming `Reassemble -> Decrypt -> Decompress`).
+//! - Transform order is strictly `Compress -> Encrypt -> Split` on write and
+//!   `Reassemble -> Decrypt -> Decompress` on read, preserving logical filenames
+//!   (`filename_encryption = off`, `.bin` wire suffix when encrypted).
+
+use crate::{
+    allow_roots::Binding,
+    large_file_chunk::{self as chunk, Limits as ChunkLimits, WireHashes},
+    managed_local_security as security,
+    model::valid_path,
+    repository_key_codec::{pack_binding, PublicParameters},
+};
+use anyhow::{bail, ensure, Context, Result};
+use md5::{Digest as _, Md5};
+use serde::{Deserialize, Serialize};
+use sha1::Sha1;
+use sha2::Sha256;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::windows::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+use windows_sys::Win32::{
+    Foundation::HANDLE,
+    Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ},
+    System::Threading::GetCurrentProcess,
+};
+use wps365_sdk::transform::{
+    self, CompressModeV2, DecodeStageLimits, ExpectedLogical, RcloneCrypt, RcloneObjectMetadata,
+    RCLONE_COMPRESS_MODE_GZIP, RCLONE_COMPRESS_MODE_UNCOMPRESSED, RCLONE_COMPRESS_MODE_ZSTD,
+};
+
+/// Explicit boundary marker: transparent Cloud Filter sync-root directory
+/// registration is NOT enabled by this module.
+pub const AUTO_SYNC_DIRECTORY_REGISTERED: bool = false;
+
+const IO_BUF_BYTES: usize = 64 * 1024;
+const MIN_ALLOWED_PART_BYTES: u64 = 1024;
+const MAX_ALLOWED_DATA_PARTS: u32 = 16_384;
+const MANIFEST_V4_VERSION: u32 = 4;
+
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCountersEx {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn K32GetProcessMemoryInfo(
+        process: HANDLE,
+        ppsmemcounters: *mut ProcessMemoryCountersEx,
+        cb: u32,
+    ) -> i32;
+}
+
+/// Real OS-level process memory snapshot from Win32 `K32GetProcessMemoryInfo`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessMemorySnapshot {
+    pub working_set_bytes: u64,
+    pub peak_working_set_bytes: u64,
+    pub private_usage_bytes: u64,
+    pub peak_pagefile_bytes: u64,
+}
+
+impl ProcessMemorySnapshot {
+    pub fn capture() -> Self {
+        let mut pmc = ProcessMemoryCountersEx {
+            cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+        if ok == 0 {
+            return Self::default();
+        }
+        Self {
+            working_set_bytes: pmc.working_set_size as u64,
+            peak_working_set_bytes: pmc.peak_working_set_size as u64,
+            private_usage_bytes: pmc.private_usage as u64,
+            peak_pagefile_bytes: pmc.peak_pagefile_usage as u64,
+        }
+    }
+}
+
+/// Bounded memory & timing telemetry recorded across a streaming operation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationTelemetry {
+    pub before: ProcessMemorySnapshot,
+    pub after: ProcessMemorySnapshot,
+    pub peak_working_set_bytes: u64,
+    pub working_set_delta_bytes: i64,
+    pub elapsed_ms: u64,
+    pub peak_extra_stage_disk_bytes: u64,
+}
+
+/// Hash selection for rclone `chunker` `simplejson` metadata.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RcloneHashMode {
+    #[default]
+    Md5,
+    Sha1,
+    None,
+}
+
+/// External physical wire format for chunked objects.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExternalChunkFormat {
+    RcloneChunker {
+        pattern: String,
+        start_from: u8,
+        txn: Option<String>,
+        hash_mode: RcloneHashMode,
+    },
+    OpenListFolder {
+        prefix: String,
+        suffix: String,
+        store_hashes: bool,
+    },
+}
+
+impl ExternalChunkFormat {
+    pub fn rclone_default(txn: Option<String>) -> Self {
+        Self::RcloneChunker {
+            pattern: "*.rclone_chunk.###".into(),
+            start_from: 1,
+            txn,
+            hash_mode: RcloneHashMode::Md5,
+        }
+    }
+
+    pub fn openlist_default(suffix: &str, store_hashes: bool) -> Self {
+        Self::OpenListFolder {
+            prefix: "[openlist_chunk]".into(),
+            suffix: suffix.into(),
+            store_hashes,
+        }
+    }
+}
+
+/// Explicit large-scale capacity limits (separate from legacy V1 8MiB / V2 1GiB).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LargeScaleLimits {
+    pub max_logical_bytes: u64,
+    pub max_wire_bytes: u64,
+    pub min_part_bytes: u64,
+    pub max_part_bytes: u64,
+    pub max_data_parts: u32,
+    pub max_sidecar_bytes: usize,
+    pub max_manifest_bytes: usize,
+    pub max_name_bytes: usize,
+    pub reserve_free_disk_bytes: u64,
+}
+
+impl LargeScaleLimits {
+    /// Production-oriented large-scale profile supporting up to 64 GiB logical
+    /// files and 4,096 data parts (e.g. 64 GiB at 16 MiB parts, 16 GiB at 4 MiB).
+    pub fn standard_large() -> Self {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        Self {
+            max_logical_bytes: 64 * GIB,
+            max_wire_bytes: 65 * GIB,
+            min_part_bytes: 4 * MIB,
+            max_part_bytes: 256 * MIB,
+            max_data_parts: 4_096,
+            max_sidecar_bytes: 8 * 1024 * 1024,
+            max_manifest_bytes: 512 * 1024,
+            max_name_bytes: 255,
+            reserve_free_disk_bytes: 512 * MIB,
+        }
+    }
+
+    /// Explicit bounded profile for fine-grained boundary / max-part tests.
+    pub fn custom_bounded(
+        max_logical_bytes: u64,
+        max_wire_bytes: u64,
+        min_part_bytes: u64,
+        max_part_bytes: u64,
+        max_data_parts: u32,
+        reserve_free_disk_bytes: u64,
+    ) -> Result<Self> {
+        let s = Self {
+            max_logical_bytes,
+            max_wire_bytes,
+            min_part_bytes,
+            max_part_bytes,
+            max_data_parts,
+            max_sidecar_bytes: 8 * 1024 * 1024,
+            max_manifest_bytes: 512 * 1024,
+            max_name_bytes: 255,
+            reserve_free_disk_bytes,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.max_logical_bytes > 0
+                && self.max_logical_bytes <= i64::MAX as u64
+                && self.max_wire_bytes >= self.max_logical_bytes
+                && self.max_wire_bytes <= i64::MAX as u64
+                && self.min_part_bytes >= MIN_ALLOWED_PART_BYTES
+                && self.max_part_bytes >= self.min_part_bytes
+                && self.max_data_parts >= 2
+                && self.max_data_parts <= MAX_ALLOWED_DATA_PARTS
+                && self.max_sidecar_bytes >= 64 * 1024
+                && self.max_sidecar_bytes <= 16 * 1024 * 1024
+                && self.max_manifest_bytes >= 48 * 1024
+                && self.max_manifest_bytes <= 2 * 1024 * 1024
+                && (64..=255).contains(&self.max_name_bytes),
+            "invalid LargeScaleLimits bounds"
+        );
+        Ok(())
+    }
+
+    fn chunk_limits(self) -> ChunkLimits {
+        ChunkLimits {
+            max_object_bytes: self.max_wire_bytes,
+            max_part_bytes: self.max_part_bytes,
+            max_parts: self.max_data_parts,
+            max_name_bytes: self.max_name_bytes,
+        }
+    }
+}
+
+/// Explicit opt-in split configuration. Default is `Off`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LargeSplitConfig {
+    pub format: ExternalChunkFormat,
+    /// Threshold evaluated on post-compression, post-encryption wire bytes.
+    pub threshold_bytes: u64,
+    pub part_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum LargeSplitMode {
+    #[default]
+    Off,
+    Explicit(LargeSplitConfig),
+}
+
+impl LargeSplitConfig {
+    pub fn validate(&self, limits: LargeScaleLimits) -> Result<()> {
+        limits.validate()?;
+        ensure!(
+            self.part_bytes >= limits.min_part_bytes
+                && self.part_bytes <= limits.max_part_bytes
+                && self.threshold_bytes >= self.part_bytes
+                && self.threshold_bytes <= limits.max_wire_bytes,
+            "invalid split threshold/part_bytes for LargeScaleLimits"
+        );
+        match &self.format {
+            ExternalChunkFormat::RcloneChunker {
+                pattern,
+                start_from,
+                txn,
+                ..
+            } => {
+                let fmt = chunk::RcloneFormat {
+                    pattern: pattern.clone(),
+                    start_from: *start_from,
+                };
+                let _ = chunk::plan_rclone(
+                    "probe.bin",
+                    self.part_bytes + 1,
+                    self.part_bytes,
+                    &fmt,
+                    true,
+                    false,
+                    txn.as_deref(),
+                    WireHashes {
+                        md5: Some("0".repeat(32)),
+                        ..Default::default()
+                    },
+                    limits.chunk_limits(),
+                )?;
+            }
+            ExternalChunkFormat::OpenListFolder { prefix, suffix, .. } => {
+                let fmt = chunk::OpenListFormat {
+                    prefix: prefix.clone(),
+                    suffix: suffix.clone(),
+                    large_only: true,
+                };
+                let _ = chunk::plan_openlist(
+                    "probe.bin",
+                    self.part_bytes + 1,
+                    self.part_bytes,
+                    &fmt,
+                    WireHashes::default(),
+                    limits.chunk_limits(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Combined transform specification: `Compress -> Encrypt -> Split` on write,
+/// `Reassemble -> Decrypt -> Decompress` on read, keeping logical filename.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombinedTransformSpec {
+    pub compress: CompressModeV2,
+    pub compression_level: u32,
+    pub encrypt: bool,
+    pub key_version: Option<u32>,
+}
+
+impl Default for CombinedTransformSpec {
+    fn default() -> Self {
+        Self {
+            compress: CompressModeV2::Off,
+            compression_level: 6,
+            encrypt: false,
+            key_version: None,
+        }
+    }
+}
+
+impl CombinedTransformSpec {
+    pub fn raw() -> Self {
+        Self::default()
+    }
+
+    pub fn crypt_only(key_version: u32) -> Self {
+        Self {
+            compress: CompressModeV2::Off,
+            compression_level: 6,
+            encrypt: true,
+            key_version: Some(key_version),
+        }
+    }
+
+    pub fn combined(compress: CompressModeV2, level: u32, encrypt: bool, key_version: Option<u32>) -> Self {
+        Self {
+            compress,
+            compression_level: level,
+            encrypt,
+            key_version,
+        }
+    }
+
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            (1..=9).contains(&self.compression_level),
+            "compression level must be 1..=9"
+        );
+        if self.encrypt {
+            ensure!(
+                self.key_version.is_some_and(|v| v > 0),
+                "encrypted transform requires non-zero key_version"
+            );
+        } else {
+            ensure!(
+                self.key_version.is_none(),
+                "unencrypted transform must not carry key_version"
+            );
+        }
+        Ok(())
+    }
+
+    fn fingerprint(self, crypt_fingerprint: Option<&str>) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"CloudSync/p5-combined-transform-v4\0");
+        h.update(&[match self.compress {
+            CompressModeV2::Off => 0,
+            CompressModeV2::Gzip => 2,
+            CompressModeV2::Zstd => 4,
+        }]);
+        h.update(&self.compression_level.to_le_bytes());
+        h.update(&[u8::from(self.encrypt)]);
+        h.update(&self.key_version.unwrap_or(0).to_le_bytes());
+        if let Some(cf) = crypt_fingerprint {
+            h.update(cf.as_bytes());
+        }
+        h.finalize().to_hex().to_string()
+    }
+}
+
+/// Cryptographic material for content encryption (kept separate from serializable specs).
+pub struct ContentKeyMaterial<'a> {
+    pub key_version: u32,
+    pub crypt: &'a RcloneCrypt,
+    pub key_tag: String,
+}
+
+impl<'a> ContentKeyMaterial<'a> {
+    pub fn new(key_version: u32, crypt: &'a RcloneCrypt, password: &str, salt: Option<&str>) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(b"CloudSync/p5-key-tag-v4\0");
+        h.update(&key_version.to_le_bytes());
+        h.update(blake3::hash(password.as_bytes()).as_bytes());
+        h.update(blake3::hash(salt.unwrap_or("").as_bytes()).as_bytes());
+        Self {
+            key_version,
+            crypt,
+            key_tag: h.finalize().to_hex().to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicalMemberRole {
+    DataChunk,
+    DataPlain,
+    CommitMarker,
+    SidecarPlain,
+    SidecarChunk,
+    SidecarCommitMarker,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalMemberRecord {
+    pub relative_path: String,
+    pub role: PhysicalMemberRole,
+    pub index: Option<u32>,
+    pub offset_in_wire: u64,
+    pub bytes: u64,
+    pub blake3: String,
+    pub sha256: String,
+    pub win32_file_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum WireSplitOutcome {
+    PassThrough,
+    OnePartWrapper,
+    Split { data_parts: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGroupDescriptorV4 {
+    pub wire_name: String,
+    pub wire_bytes: u64,
+    pub wire_blake3: String,
+    pub wire_sha256: String,
+    pub wire_md5: String,
+    pub wire_sha1: String,
+    pub outcome: WireSplitOutcome,
+    pub members: Vec<PhysicalMemberRecord>,
+}
+
+/// Additive V4 sealed manifest supporting >1GiB and up to 4,096+ parts without
+/// touching V1 `Record` or V2 `ChunkManifestV2`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LargeChunkManifestV4 {
+    pub version: u32,
+    pub seal_key_version: u32,
+    pub binding: Binding,
+    pub repo_id: String,
+    pub proposal_id: String,
+    pub logical_name: String,
+    pub logical_bytes: u64,
+    pub logical_blake3: String,
+    pub logical_sha256: String,
+    pub logical_md5: String,
+    pub transform: CombinedTransformSpec,
+    pub actual_compress_mode: Option<u8>,
+    pub split_mode: LargeSplitMode,
+    pub data_group: WireGroupDescriptorV4,
+    pub sidecar_group: Option<WireGroupDescriptorV4>,
+}
+
+/// Domain-separated manifest codec for `LargeChunkManifestV4`.
+pub struct LargeChunkManifestCodecV4 {
+    binding: Binding,
+    repo_id: String,
+    key_version: u32,
+    cipher: RcloneCrypt,
+}
+
+impl LargeChunkManifestCodecV4 {
+    pub fn new(
+        master: &str,
+        params: &PublicParameters,
+        binding: &Binding,
+        repo_id: &str,
+    ) -> Result<Self> {
+        ensure!(
+            !master.is_empty()
+                && master.len() <= 1024
+                && params.scheme == 1
+                && params.salt != [0; 32]
+                && params.key_version > 0
+                && repo_id.len() == 64
+                && repo_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid V4 manifest codec parameters"
+        );
+        let salt = blake3::Hash::from_bytes(params.salt).to_hex();
+        let bind = pack_binding(binding)?;
+        let domain = format!(
+            "CloudSync/internal-kdf/v1/salt/{salt}/repository/{bind}/local-repository/{repo_id}/key/{}/purpose/manifest/large-streaming-split-v4",
+            params.key_version
+        );
+        Ok(Self {
+            binding: binding.clone(),
+            repo_id: repo_id.to_owned(),
+            key_version: params.key_version,
+            cipher: RcloneCrypt::new(master, Some(&domain))?,
+        })
+    }
+
+    pub fn seal(&self, manifest: &LargeChunkManifestV4, limits: LargeScaleLimits) -> Result<Vec<u8>> {
+        limits.validate()?;
+        ensure!(
+            manifest.version == MANIFEST_V4_VERSION
+                && manifest.seal_key_version == self.key_version
+                && manifest.binding == self.binding
+                && manifest.repo_id == self.repo_id,
+            "V4 manifest domain/key version mismatch"
+        );
+        let plain = serde_json::to_vec(manifest)?;
+        ensure!(
+            plain.len() <= limits.max_manifest_bytes,
+            "V4 manifest exceeds max_manifest_bytes"
+        );
+        let mut out = Vec::with_capacity(plain.len() + 64);
+        self.cipher.encrypt(&plain[..], &mut out)?;
+        Ok(out)
+    }
+
+    pub fn open(&self, sealed: &[u8], limits: LargeScaleLimits) -> Result<LargeChunkManifestV4> {
+        limits.validate()?;
+        let max_cipher = RcloneCrypt::encrypted_size(limits.max_manifest_bytes as u64) as usize;
+        ensure!(
+            !sealed.is_empty() && sealed.len() <= max_cipher,
+            "sealed V4 manifest out of bounds"
+        );
+        let mut plain = Vec::new();
+        self.cipher.decrypt(sealed, &mut plain)?;
+        ensure!(
+            plain.len() <= limits.max_manifest_bytes,
+            "unsealed V4 manifest exceeds bound"
+        );
+        let m: LargeChunkManifestV4 = serde_json::from_slice(&plain)?;
+        ensure!(
+            m.version == MANIFEST_V4_VERSION
+                && m.seal_key_version == self.key_version
+                && m.binding == self.binding
+                && m.repo_id == self.repo_id,
+            "opened V4 manifest domain/version mismatch"
+        );
+        Ok(m)
+    }
+}
+
+/// Fault injection hooks for recoverable staging / crash-resume verification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FaultInjection {
+    #[default]
+    None,
+    /// Halt publication after `count` data chunks have been written & synced,
+    /// before publishing remaining data chunks or commit markers.
+    InterruptAfterDataParts(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportReceipt {
+    pub proposal_id: String,
+    pub logical_name: String,
+    pub logical_bytes: u64,
+    pub logical_blake3: String,
+    pub logical_sha256: String,
+    pub logical_md5: String,
+    pub actual_compress_mode: Option<u8>,
+    pub data_group: WireGroupDescriptorV4,
+    pub sidecar_group: Option<WireGroupDescriptorV4>,
+    pub physical_members_total: usize,
+    pub physical_bytes_total: u64,
+    pub reused_data_parts: usize,
+    pub reused_data_bytes: u64,
+    pub retransmitted_data_parts: usize,
+    pub retransmitted_data_bytes: u64,
+    pub sealed_manifest_v4: Option<Vec<u8>>,
+    pub auto_sync_registered: bool,
+    pub telemetry: OperationTelemetry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExportOutcome {
+    Committed(ExportReceipt),
+    InterruptedPending {
+        proposal_id: String,
+        journal_op_dir: PathBuf,
+        published_data_parts: usize,
+        total_data_parts: usize,
+        telemetry: OperationTelemetry,
+    },
+    TargetOccupiedCollisionHold {
+        conflicting_relative_path: String,
+    },
+    SourceDriftedHold {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReceipt {
+    pub output_path: PathBuf,
+    pub output_win32_file_id: String,
+    pub logical_name: String,
+    pub logical_bytes: u64,
+    pub logical_blake3: String,
+    pub logical_sha256: String,
+    pub logical_md5: String,
+    pub actual_compress_mode: Option<u8>,
+    pub data_wire_name: String,
+    pub data_wire_bytes: u64,
+    pub data_wire_blake3: String,
+    pub data_wire_sha256: String,
+    pub data_parts_count: usize,
+    pub marker_count: usize,
+    pub sidecar_members_count: usize,
+    pub physical_members_total: usize,
+    pub physical_members: Vec<PhysicalMemberRecord>,
+    pub telemetry: OperationTelemetry,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StagedPartJournalEntry {
+    index: u32,
+    relative_path: String,
+    stage_filename: String,
+    offset_in_wire: u64,
+    bytes: u64,
+    blake3: String,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StagedMarkerJournalEntry {
+    relative_path: String,
+    raw_bytes: Vec<u8>,
+    blake3: String,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StagedRoleJournal {
+    wire_name: String,
+    wire_bytes: u64,
+    wire_blake3: String,
+    wire_sha256: String,
+    wire_md5: String,
+    wire_sha1: String,
+    outcome: WireSplitOutcome,
+    openlist_folder: Option<String>,
+    parts: Vec<StagedPartJournalEntry>,
+    markers: Vec<StagedMarkerJournalEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RecoverableIntentJournal {
+    proposal_id: String,
+    logical_name: String,
+    source_file_id: String,
+    source_bytes: u64,
+    source_blake3: String,
+    source_sha256: String,
+    source_md5: String,
+    transform: CombinedTransformSpec,
+    transform_fingerprint: String,
+    actual_compress_mode: Option<u8>,
+    split_mode: LargeSplitMode,
+    data_role: StagedRoleJournal,
+    sidecar_role: Option<StagedRoleJournal>,
+}
+
+fn random_proposal_id() -> Result<String> {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("proposal random failed: {e}"))?;
+    Ok(b.iter().map(|v| format!("{v:02x}")).collect())
+}
+
+fn ensure_ordinary_dir(p: &Path) -> Result<PathBuf> {
+    security::ordinary(p, true)?;
+    security::local_ntfs(p)?;
+    let c = p.canonicalize()?;
+    ensure!(c == p, "directory path must be canonical: {}", p.display());
+    Ok(c)
+}
+
+fn open_held_source(path: &Path, max_bytes: u64) -> Result<(File, String, u64)> {
+    security::ordinary(path, false)?;
+    security::local_ntfs(path)?;
+    ensure!(
+        path.canonicalize()? == path,
+        "source path must be canonical: {}",
+        path.display()
+    );
+    let f = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let id = security::locked_id(&f)?;
+    let len = f.metadata()?.len();
+    ensure!(
+        len <= max_bytes,
+        "source size {len} exceeds max_logical_bytes {max_bytes}"
+    );
+    Ok((f, id, len))
+}
+
+fn hash_file_streaming(file: &mut File, expected_len: u64) -> Result<(String, String, String)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut b3 = blake3::Hasher::new();
+    let mut s256 = Sha256::new();
+    let mut md = Md5::new();
+    let mut buf = vec![0u8; IO_BUF_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .context("source hash byte count overflow")?;
+        ensure!(total <= expected_len, "source grew during streaming hash");
+        b3.update(&buf[..n]);
+        s256.update(&buf[..n]);
+        md.update(&buf[..n]);
+    }
+    ensure!(total == expected_len, "source truncated during streaming hash");
+    file.seek(SeekFrom::Start(0))?;
+    Ok((
+        b3.finalize().to_hex().to_string(),
+        format!("{:x}", s256.finalize()),
+        format!("{:x}", md.finalize()),
+    ))
+}
+
+fn verify_existing_file_digests(path: &Path, expected_bytes: u64, want_b3: &str, want_sha256: &str) -> Result<Option<String>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != expected_bytes {
+        return Ok(None);
+    }
+    if security::ordinary(path, false).is_err() {
+        return Ok(None);
+    }
+    let mut f = match OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(_) => return Ok(None),
+    };
+    let id = security::locked_id(&f)?;
+    let mut b3 = blake3::Hasher::new();
+    let mut s256 = Sha256::new();
+    let mut buf = vec![0u8; IO_BUF_BYTES];
+    let mut n_tot = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        n_tot += n as u64;
+        if n_tot > expected_bytes {
+            return Ok(None);
+        }
+        b3.update(&buf[..n]);
+        s256.update(&buf[..n]);
+    }
+    if n_tot != expected_bytes {
+        return Ok(None);
+    }
+    if security::locked_id(&f)? != id {
+        return Ok(None);
+    }
+    let got_b3 = b3.finalize().to_hex().to_string();
+    let got_sha = format!("{:x}", s256.finalize());
+    if got_b3 == want_b3 && got_sha == want_sha256 {
+        Ok(Some(id))
+    } else {
+        Ok(None)
+    }
+}
+
+struct StreamingPartSlicer<'a> {
+    staged_dir: &'a Path,
+    role_tag: &'a str,
+    wire_name: String,
+    expected_wire_bytes: u64,
+    split_mode: &'a LargeSplitMode,
+    limits: LargeScaleLimits,
+    small_wire_probe: Vec<u8>,
+    decided: Option<(WireSplitOutcome, Option<String>)>,
+    current_part_idx: u32,
+    current_part_offset: u64,
+    current_part_written: u64,
+    current_file: Option<(File, String, String)>,
+    current_b3: blake3::Hasher,
+    current_sha256: Sha256,
+    parts: Vec<StagedPartJournalEntry>,
+    whole_written: u64,
+    whole_b3: blake3::Hasher,
+    whole_sha256: Sha256,
+    whole_md5: Md5,
+    whole_sha1: Sha1,
+    peak_rss: u64,
+}
+
+impl<'a> StreamingPartSlicer<'a> {
+    fn new(
+        staged_dir: &'a Path,
+        role_tag: &'a str,
+        wire_name: String,
+        expected_wire_bytes: u64,
+        split_mode: &'a LargeSplitMode,
+        limits: LargeScaleLimits,
+    ) -> Result<Self> {
+        ensure!(
+            expected_wire_bytes <= limits.max_wire_bytes,
+            "wire bytes {expected_wire_bytes} exceed max_wire_bytes {}",
+            limits.max_wire_bytes
+        );
+        limits.chunk_limits().leaf(&wire_name)?;
+        Ok(Self {
+            staged_dir,
+            role_tag,
+            wire_name,
+            expected_wire_bytes,
+            split_mode,
+            limits,
+            small_wire_probe: Vec::new(),
+            decided: None,
+            current_part_idx: 0,
+            current_part_offset: 0,
+            current_part_written: 0,
+            current_file: None,
+            current_b3: blake3::Hasher::new(),
+            current_sha256: Sha256::new(),
+            parts: Vec::new(),
+            whole_written: 0,
+            whole_b3: blake3::Hasher::new(),
+            whole_sha256: Sha256::new(),
+            whole_md5: Md5::new(),
+            whole_sha1: Sha1::new(),
+            peak_rss: ProcessMemorySnapshot::capture().peak_working_set_bytes,
+        })
+    }
+
+    fn decide_if_ready(&mut self, small_complete: Option<&[u8]>) -> Result<()> {
+        if self.decided.is_some() {
+            return Ok(());
+        }
+        let cl = self.limits.chunk_limits();
+        let (outcome, folder) = match self.split_mode {
+            LargeSplitMode::Off => (WireSplitOutcome::PassThrough, None),
+            LargeSplitMode::Explicit(cfg) => {
+                cfg.validate(self.limits)?;
+                if self.expected_wire_bytes <= cfg.threshold_bytes {
+                    let needs_wrapper = match &cfg.format {
+                        ExternalChunkFormat::RcloneChunker { .. }
+                            if self.expected_wire_bytes <= chunk::RCLONE_META_READ_MAX as u64 =>
+                        {
+                            let probe = small_complete.context("small rclone probe required")?;
+                            chunk::rclone_small_needs_wrapper(probe)
+                        }
+                        _ => false,
+                    };
+                    if needs_wrapper {
+                        (WireSplitOutcome::OnePartWrapper, None)
+                    } else {
+                        (WireSplitOutcome::PassThrough, None)
+                    }
+                } else {
+                    let n = 1 + (self.expected_wire_bytes - 1) / cfg.part_bytes;
+                    ensure!(
+                        n >= 2 && n <= u64::from(self.limits.max_data_parts),
+                        "split data part count {n} exceeds max_data_parts {}",
+                        self.limits.max_data_parts
+                    );
+                    let folder = match &cfg.format {
+                        ExternalChunkFormat::OpenListFolder { prefix, .. } => {
+                            let f = format!("{prefix}{}", self.wire_name);
+                            cl.leaf(&f)?;
+                            Some(f)
+                        }
+                        ExternalChunkFormat::RcloneChunker { .. } => None,
+                    };
+                    (
+                        WireSplitOutcome::Split {
+                            data_parts: n as u32,
+                        },
+                        folder,
+                    )
+                }
+            }
+        };
+        self.decided = Some((outcome, folder));
+        Ok(())
+    }
+
+    fn part_relative_path(&self, index: u32, outcome: WireSplitOutcome) -> Result<String> {
+        let cl = self.limits.chunk_limits();
+        match (outcome, self.split_mode) {
+            (WireSplitOutcome::PassThrough, _) => Ok(self.wire_name.clone()),
+            (_, LargeSplitMode::Off) => bail!("unexpected split outcome when mode is Off"),
+            (outcome, LargeSplitMode::Explicit(cfg)) => match &cfg.format {
+                ExternalChunkFormat::RcloneChunker {
+                    pattern,
+                    start_from,
+                    txn,
+                    ..
+                } => {
+                    let fmt = chunk::RcloneFormat {
+                        pattern: pattern.clone(),
+                        start_from: *start_from,
+                    };
+                    let force_small = outcome == WireSplitOutcome::OnePartWrapper;
+                    let plan = chunk::plan_rclone(
+                        &self.wire_name,
+                        self.expected_wire_bytes,
+                        cfg.part_bytes,
+                        &fmt,
+                        true,
+                        force_small,
+                        txn.as_deref(),
+                        WireHashes::default(),
+                        cl,
+                    )?;
+                    Ok(plan
+                        .parts()
+                        .get(index as usize)
+                        .context("part index out of plan bounds")?
+                        .path
+                        .clone())
+                }
+                ExternalChunkFormat::OpenListFolder { prefix, suffix, .. } => {
+                    let folder = format!("{prefix}{}", self.wire_name);
+                    let leaf = format!("{index}{suffix}");
+                    cl.leaf(&folder)?;
+                    cl.leaf(&leaf)?;
+                    Ok(format!("{folder}/{leaf}"))
+                }
+            },
+        }
+    }
+
+    fn max_current_part_cap(&self, outcome: WireSplitOutcome) -> u64 {
+        match (outcome, self.split_mode) {
+            (WireSplitOutcome::PassThrough, _) => self.expected_wire_bytes.max(1),
+            (_, LargeSplitMode::Explicit(cfg)) => cfg.part_bytes,
+            (_, LargeSplitMode::Off) => self.expected_wire_bytes.max(1),
+        }
+    }
+
+    fn open_next_part(&mut self, outcome: WireSplitOutcome) -> Result<()> {
+        let idx = self.current_part_idx;
+        let rel = self.part_relative_path(idx, outcome)?;
+        let stage_name = format!("{}-part-{idx:05}.part", self.role_tag);
+        let stage_path = self.staged_dir.join(&stage_name);
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&stage_path)?;
+        self.current_file = Some((f, stage_name, rel));
+        self.current_part_offset = self.whole_written - self.current_part_written;
+        self.current_b3 = blake3::Hasher::new();
+        self.current_sha256 = Sha256::new();
+        Ok(())
+    }
+
+    fn close_current_part(&mut self) -> Result<()> {
+        let Some((mut f, stage_filename, relative_path)) = self.current_file.take() else {
+            return Ok(());
+        };
+        f.flush()?;
+        f.sync_all()?;
+        drop(f);
+        let entry = StagedPartJournalEntry {
+            index: self.current_part_idx,
+            relative_path: relative_path.clone(),
+            stage_filename,
+            offset_in_wire: self.current_part_offset,
+            bytes: self.current_part_written,
+            blake3: self.current_b3.finalize().to_hex().to_string(),
+            sha256: format!("{:x}", self.current_sha256.clone().finalize()),
+        };
+        let receipt_path = self
+            .staged_dir
+            .join(format!("{}-part-{:05}.receipt.json", self.role_tag, self.current_part_idx));
+        let mut rf = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&receipt_path)?;
+        rf.write_all(&serde_json::to_vec(&entry)?)?;
+        rf.sync_all()?;
+        self.parts.push(entry);
+        self.current_part_idx += 1;
+        self.current_part_written = 0;
+        self.peak_rss = self
+            .peak_rss
+            .max(ProcessMemorySnapshot::capture().peak_working_set_bytes);
+        Ok(())
+    }
+
+    fn append_decided(&mut self, mut bytes: &[u8]) -> Result<()> {
+        let (outcome, _) = self.decided.as_ref().expect("decision ready").clone();
+        let cap = self.max_current_part_cap(outcome);
+        if self.expected_wire_bytes == 0 && self.parts.is_empty() && self.current_file.is_none() {
+            self.open_next_part(outcome)?;
+            self.close_current_part()?;
+            return Ok(());
+        }
+        while !bytes.is_empty() {
+            if self.current_file.is_none() {
+                self.current_part_offset = self.whole_written;
+                let rel = self.part_relative_path(self.current_part_idx, outcome)?;
+                let stage_name = format!("{}-part-{:05}.part", self.role_tag, self.current_part_idx);
+                let stage_path = self.staged_dir.join(&stage_name);
+                let f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&stage_path)?;
+                self.current_file = Some((f, stage_name, rel));
+                self.current_part_written = 0;
+                self.current_b3 = blake3::Hasher::new();
+                self.current_sha256 = Sha256::new();
+            }
+            let room = (cap - self.current_part_written) as usize;
+            let take = bytes.len().min(room);
+            let slice = &bytes[..take];
+            self.whole_written = self
+                .whole_written
+                .checked_add(take as u64)
+                .context("wire write overflow")?;
+            ensure!(
+                self.whole_written <= self.expected_wire_bytes,
+                "wire stream exceeded expected wire extent"
+            );
+            self.whole_b3.update(slice);
+            self.whole_sha256.update(slice);
+            self.whole_md5.update(slice);
+            self.whole_sha1.update(slice);
+            self.current_b3.update(slice);
+            self.current_sha256.update(slice);
+            if let Some((f, _, _)) = &mut self.current_file {
+                f.write_all(slice)?;
+            }
+            self.current_part_written += take as u64;
+            bytes = &bytes[take..];
+            if self.current_part_written == cap {
+                self.close_current_part()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(StagedRoleJournal, u64)> {
+        if self.decided.is_none() {
+            let buffered = std::mem::take(&mut self.small_wire_probe);
+            ensure!(
+                buffered.len() as u64 == self.expected_wire_bytes,
+                "buffered small wire mismatch"
+            );
+            self.decide_if_ready(Some(&buffered))?;
+            self.append_decided(&buffered)?;
+        }
+        if self.current_file.is_some() {
+            self.close_current_part()?;
+        } else if self.expected_wire_bytes == 0 && self.parts.is_empty() {
+            let (outcome, _) = self.decided.as_ref().unwrap().clone();
+            self.append_decided(&[])?;
+            let _ = outcome;
+        }
+        ensure!(
+            self.whole_written == self.expected_wire_bytes,
+            "wire stream short: wrote {} expected {}",
+            self.whole_written,
+            self.expected_wire_bytes
+        );
+        let (outcome, openlist_folder) = self.decided.take().context("missing split decision")?;
+        let wire_b3 = self.whole_b3.finalize().to_hex().to_string();
+        let wire_sha256 = format!("{:x}", self.whole_sha256.finalize());
+        let wire_md5 = format!("{:x}", self.whole_md5.finalize());
+        let wire_sha1 = format!("{:x}", self.whole_sha1.finalize());
+
+        let mut markers = Vec::new();
+        if matches!(outcome, WireSplitOutcome::OnePartWrapper | WireSplitOutcome::Split { .. }) {
+            if let LargeSplitMode::Explicit(cfg) = self.split_mode {
+                match &cfg.format {
+                    ExternalChunkFormat::RcloneChunker {
+                        txn, hash_mode, ..
+                    } => {
+                        let meta = chunk::RcloneMetadata {
+                            ver: if txn.is_some() { 2 } else { 1 },
+                            size: self.expected_wire_bytes,
+                            nchunks: self.parts.len() as u32,
+                            md5: (*hash_mode == RcloneHashMode::Md5).then(|| wire_md5.clone()),
+                            sha1: (*hash_mode == RcloneHashMode::Sha1).then(|| wire_sha1.clone()),
+                            txn: txn.clone(),
+                        };
+                        let raw = meta.encode()?;
+                        markers.push(StagedMarkerJournalEntry {
+                            relative_path: self.wire_name.clone(),
+                            blake3: blake3::hash(&raw).to_hex().to_string(),
+                            sha256: format!("{:x}", Sha256::digest(&raw)),
+                            raw_bytes: raw,
+                        });
+                    }
+                    ExternalChunkFormat::OpenListFolder {
+                        prefix,
+                        suffix,
+                        store_hashes,
+                    } => {
+                        if *store_hashes {
+                            let folder = format!("{prefix}{}", self.wire_name);
+                            for (kind, digest) in [
+                                ("md5", &wire_md5),
+                                ("sha1", &wire_sha1),
+                                ("sha256", &wire_sha256),
+                            ] {
+                                let rel = format!("{folder}/hash_{kind}_{digest}{suffix}");
+                                let raw = vec![0u8];
+                                markers.push(StagedMarkerJournalEntry {
+                                    relative_path: rel,
+                                    blake3: blake3::hash(&raw).to_hex().to_string(),
+                                    sha256: format!("{:x}", Sha256::digest(&raw)),
+                                    raw_bytes: raw,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let peak = self
+            .peak_rss
+            .max(ProcessMemorySnapshot::capture().peak_working_set_bytes);
+        Ok((
+            StagedRoleJournal {
+                wire_name: self.wire_name,
+                wire_bytes: self.expected_wire_bytes,
+                wire_blake3: wire_b3,
+                wire_sha256,
+                wire_md5,
+                wire_sha1,
+                outcome,
+                openlist_folder,
+                parts: self.parts,
+                markers,
+            },
+            peak,
+        ))
+    }
+}
+
+impl Write for StreamingPartSlicer<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let defer_small = self.decided.is_none()
+            && matches!(
+                self.split_mode,
+                LargeSplitMode::Explicit(LargeSplitConfig {
+                    format: ExternalChunkFormat::RcloneChunker { .. },
+                    threshold_bytes,
+                    ..
+                }) if self.expected_wire_bytes <= *threshold_bytes
+                    && self.expected_wire_bytes <= chunk::RCLONE_META_READ_MAX as u64
+            );
+        if defer_small {
+            let next_len = self.small_wire_probe.len() + buf.len();
+            if next_len as u64 > self.expected_wire_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "small wire probe exceeded expected size",
+                ));
+            }
+            self.small_wire_probe.extend_from_slice(buf);
+            if self.small_wire_probe.len() as u64 == self.expected_wire_bytes {
+                let buffered = std::mem::take(&mut self.small_wire_probe);
+                self.decide_if_ready(Some(&buffered))
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                self.append_decided(&buffered)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+            }
+            return Ok(buf.len());
+        }
+        if self.decided.is_none() {
+            self.decide_if_ready(None)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+        }
+        self.append_decided(buf)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some((f, _, _)) = &mut self.current_file {
+            f.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn check_destination_collisions(
+    dest_root: &Path,
+    data_role: &StagedRoleJournal,
+    sidecar_role: Option<&StagedRoleJournal>,
+) -> Result<Option<String>> {
+    for role in [Some(data_role), sidecar_role].into_iter().flatten() {
+        if fs::symlink_metadata(dest_root.join(&role.wire_name)).is_ok() {
+            return Ok(Some(role.wire_name.clone()));
+        }
+        if let Some(folder) = &role.openlist_folder {
+            if fs::symlink_metadata(dest_root.join(folder)).is_ok() {
+                return Ok(Some(folder.clone()));
+            }
+        }
+        for p in &role.parts {
+            if fs::symlink_metadata(dest_root.join(&p.relative_path)).is_ok() {
+                return Ok(Some(p.relative_path.clone()));
+            }
+        }
+        for m in &role.markers {
+            if fs::symlink_metadata(dest_root.join(&m.relative_path)).is_ok() {
+                return Ok(Some(m.relative_path.clone()));
+            }
+        }
+        let chunk_prefix = format!("{}.rclone_chunk.", role.wire_name);
+        for entry in fs::read_dir(dest_root)? {
+            let entry = entry?;
+            if let Ok(name) = entry.file_name().into_string() {
+                if name.eq_ignore_ascii_case(&role.wire_name)
+                    || name
+                        .to_ascii_lowercase()
+                        .starts_with(&chunk_prefix.to_ascii_lowercase())
+                {
+                    return Ok(Some(name));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn copy_staged_file_create_new(src: &Path, dst: &Path, expected_bytes: u64, expected_b3: &str) -> Result<String> {
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(src)?;
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dst)?;
+    let mut buf = vec![0u8; IO_BUF_BYTES];
+    let mut b3 = blake3::Hasher::new();
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        ensure!(total <= expected_bytes, "staged part copy exceeded size");
+        b3.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+    }
+    ensure!(
+        total == expected_bytes && b3.finalize().to_hex().as_str() == expected_b3,
+        "staged part copy integrity mismatch"
+    );
+    writer.flush()?;
+    writer.sync_all()?;
+    let id = security::locked_id(&writer)?;
+    Ok(id)
+}
+
+fn publish_role_from_journal(
+    dest_root: &Path,
+    staged_dir: &Path,
+    role: &StagedRoleJournal,
+    is_sidecar: bool,
+    allow_reuse_existing_parts: bool,
+    fault: FaultInjection,
+) -> Result<std::result::Result<(WireGroupDescriptorV4, usize, u64, usize, u64), (usize, Option<String>)>> {
+    if let Some(folder) = &role.openlist_folder {
+        let dir_path = dest_root.join(folder);
+        if allow_reuse_existing_parts {
+            if !dir_path.exists() {
+                fs::create_dir(&dir_path)?;
+            } else {
+                security::ordinary(&dir_path, true)?;
+            }
+        } else {
+            match fs::create_dir(&dir_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return Ok(Err((0, Some(folder.clone()))));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    let mut members = Vec::with_capacity(role.parts.len() + role.markers.len());
+    let mut reused_parts = 0usize;
+    let mut reused_bytes = 0u64;
+    let mut sent_parts = 0usize;
+    let mut sent_bytes = 0u64;
+
+    let part_role = match (is_sidecar, role.outcome) {
+        (false, WireSplitOutcome::PassThrough) => PhysicalMemberRole::DataPlain,
+        (false, _) => PhysicalMemberRole::DataChunk,
+        (true, WireSplitOutcome::PassThrough) => PhysicalMemberRole::SidecarPlain,
+        (true, _) => PhysicalMemberRole::SidecarChunk,
+    };
+
+    for (idx, part) in role.parts.iter().enumerate() {
+        let dst = dest_root.join(&part.relative_path);
+        let src = staged_dir.join(&part.stage_filename);
+        let file_id = if allow_reuse_existing_parts {
+            if let Some(existing_id) =
+                verify_existing_file_digests(&dst, part.bytes, &part.blake3, &part.sha256)?
+            {
+                reused_parts += 1;
+                reused_bytes += part.bytes;
+                existing_id
+            } else {
+                if fs::symlink_metadata(&dst).is_ok() {
+                    security::ordinary(&dst, false)?;
+                    fs::remove_file(&dst)?;
+                }
+                let id = copy_staged_file_create_new(&src, &dst, part.bytes, &part.blake3)?;
+                sent_parts += 1;
+                sent_bytes += part.bytes;
+                id
+            }
+        } else {
+            match copy_staged_file_create_new(&src, &dst, part.bytes, &part.blake3) {
+                Ok(id) => {
+                    sent_parts += 1;
+                    sent_bytes += part.bytes;
+                    id
+                }
+                Err(e)
+                    if e.downcast_ref::<io::Error>()
+                        .is_some_and(|ioe| ioe.kind() == io::ErrorKind::AlreadyExists) =>
+                {
+                    return Ok(Err((idx, Some(part.relative_path.clone()))));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        members.push(PhysicalMemberRecord {
+            relative_path: part.relative_path.clone(),
+            role: part_role,
+            index: Some(part.index),
+            offset_in_wire: part.offset_in_wire,
+            bytes: part.bytes,
+            blake3: part.blake3.clone(),
+            sha256: part.sha256.clone(),
+            win32_file_id: file_id,
+        });
+        if !is_sidecar {
+            if let FaultInjection::InterruptAfterDataParts(stop_at) = fault {
+                if idx + 1 == stop_at && stop_at < role.parts.len() {
+                    return Ok(Err((idx + 1, None)));
+                }
+            }
+        }
+    }
+
+    let marker_role = if is_sidecar {
+        PhysicalMemberRole::SidecarCommitMarker
+    } else {
+        PhysicalMemberRole::CommitMarker
+    };
+    for marker in &role.markers {
+        let dst = dest_root.join(&marker.relative_path);
+        let mut f = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&dst)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if allow_reuse_existing_parts {
+                    if let Some(id) = verify_existing_file_digests(
+                        &dst,
+                        marker.raw_bytes.len() as u64,
+                        &marker.blake3,
+                        &marker.sha256,
+                    )? {
+                        members.push(PhysicalMemberRecord {
+                            relative_path: marker.relative_path.clone(),
+                            role: marker_role,
+                            index: None,
+                            offset_in_wire: role.wire_bytes,
+                            bytes: marker.raw_bytes.len() as u64,
+                            blake3: marker.blake3.clone(),
+                            sha256: marker.sha256.clone(),
+                            win32_file_id: id,
+                        });
+                        continue;
+                    }
+                }
+                return Ok(Err((role.parts.len(), Some(marker.relative_path.clone()))));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        f.write_all(&marker.raw_bytes)?;
+        f.flush()?;
+        f.sync_all()?;
+        let id = security::locked_id(&f)?;
+        drop(f);
+        members.push(PhysicalMemberRecord {
+            relative_path: marker.relative_path.clone(),
+            role: marker_role,
+            index: None,
+            offset_in_wire: role.wire_bytes,
+            bytes: marker.raw_bytes.len() as u64,
+            blake3: marker.blake3.clone(),
+            sha256: marker.sha256.clone(),
+            win32_file_id: id,
+        });
+    }
+
+    // Post-commit physical verification of every member on disk
+    for m in &members {
+        let p = dest_root.join(&m.relative_path);
+        security::ordinary(&p, false)?;
+        ensure!(
+            fs::metadata(&p)?.len() == m.bytes && security::identity(&p, false)? == m.win32_file_id,
+            "post-commit member identity or length changed: {}",
+            m.relative_path
+        );
+    }
+
+    Ok(Ok((
+        WireGroupDescriptorV4 {
+            wire_name: role.wire_name.clone(),
+            wire_bytes: role.wire_bytes,
+            wire_blake3: role.wire_blake3.clone(),
+            wire_sha256: role.wire_sha256.clone(),
+            wire_md5: role.wire_md5.clone(),
+            wire_sha1: role.wire_sha1.clone(),
+            outcome: role.outcome,
+            members,
+        },
+        reused_parts,
+        reused_bytes,
+        sent_parts,
+        sent_bytes,
+    )))
+}
+
+/// Stream a logical file (`>1 GiB` capable) through `Compress -> Encrypt -> Split`
+/// with recoverable journal staging, bounded RAM, and bounded disk usage.
+#[allow(clippy::too_many_arguments)]
+pub fn export_large_streaming_recoverable(
+    source_path: &Path,
+    logical_name: &str,
+    destination_root: &Path,
+    journal_root: &Path,
+    transform: CombinedTransformSpec,
+    content_key: Option<&ContentKeyMaterial<'_>>,
+    split_mode: &LargeSplitMode,
+    limits: LargeScaleLimits,
+    manifest_seal: Option<(&Binding, &str, &LargeChunkManifestCodecV4)>,
+    fault: FaultInjection,
+) -> Result<ExportOutcome> {
+    let started = Instant::now();
+    let mem_before = ProcessMemorySnapshot::capture();
+    let mut peak_rss = mem_before.peak_working_set_bytes;
+
+    limits.validate()?;
+    transform.validate()?;
+    ensure!(
+        valid_path(logical_name) && !logical_name.contains('/'),
+        "logical_name must be a single valid logical leaf"
+    );
+    limits.chunk_limits().leaf(logical_name)?;
+    if let LargeSplitMode::Explicit(cfg) = split_mode {
+        cfg.validate(limits)?;
+    }
+    if transform.encrypt {
+        let ck = content_key.context("missing ContentKeyMaterial for encrypted export")?;
+        ensure!(
+            Some(ck.key_version) == transform.key_version,
+            "ContentKeyMaterial key_version differs from CombinedTransformSpec"
+        );
+    } else {
+        ensure!(content_key.is_none(), "unexpected ContentKeyMaterial when encrypt=false");
+    }
+
+    let dest_root = ensure_ordinary_dir(destination_root)?;
+    let journal_dir = ensure_ordinary_dir(journal_root)?;
+    ensure!(
+        dest_root != journal_dir
+            && !dest_root.starts_with(&journal_dir)
+            && !journal_dir.starts_with(&dest_root),
+        "destination_root and journal_root must be disjoint"
+    );
+
+    let (mut source_file, source_id, source_bytes) =
+        open_held_source(source_path, limits.max_logical_bytes)?;
+
+    // Conservative disk precheck: staged parts + destination parts + reserve
+    let approx_wire = if transform.encrypt {
+        RcloneCrypt::encrypted_size(source_bytes)
+    } else {
+        source_bytes
+    };
+    let required_free = approx_wire
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(limits.reserve_free_disk_bytes))
+        .context("disk space requirement overflow")?;
+    ensure!(
+        fs2::available_space(&dest_root)? >= required_free
+            && fs2::available_space(&journal_dir)? >= required_free,
+        "insufficient free disk space for recoverable streaming export"
+    );
+
+    let proposal_id = random_proposal_id()?;
+    let op_dir = journal_dir.join(format!("op-{}", &proposal_id[..32]));
+    let staged_dir = op_dir.join("staged");
+    fs::create_dir(&op_dir)?;
+    fs::create_dir(&staged_dir)?;
+
+    let (source_b3, source_sha256, source_md5) = hash_file_streaming(&mut source_file, source_bytes)?;
+    ensure!(
+        security::locked_id(&source_file)? == source_id
+            && source_file.metadata()?.len() == source_bytes,
+        "source mutated during initial streaming digest"
+    );
+    let expected_logical = ExpectedLogical {
+        len: source_bytes,
+        blake3: *blake3::Hash::from_hex(&source_b3)?.as_bytes(),
+    };
+
+    let mut peak_extra_stage_disk = 0u64;
+    let (actual_compress_mode, data_role, sidecar_role) = if transform.compress == CompressModeV2::Off
+    {
+        let wire_name = if transform.encrypt {
+            format!("{logical_name}.bin")
+        } else {
+            logical_name.to_owned()
+        };
+        let wire_len = if transform.encrypt {
+            RcloneCrypt::encrypted_size(source_bytes)
+        } else {
+            source_bytes
+        };
+        let mut slicer = StreamingPartSlicer::new(
+            &staged_dir,
+            "data",
+            wire_name,
+            wire_len,
+            split_mode,
+            limits,
+        )?;
+        source_file.seek(SeekFrom::Start(0))?;
+        if transform.encrypt {
+            let ck = content_key.unwrap();
+            let written = ck.crypt.encrypt(&mut source_file, &mut slicer)?;
+            ensure!(written == wire_len, "encrypted wire length mismatch");
+        } else {
+            let mut buf = vec![0u8; IO_BUF_BYTES];
+            let mut copied = 0u64;
+            loop {
+                let n = source_file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                slicer.write_all(&buf[..n])?;
+                copied += n as u64;
+            }
+            ensure!(copied == wire_len, "raw wire length mismatch");
+        }
+        let (role, p_rss) = slicer.finish()?;
+        peak_rss = peak_rss.max(p_rss);
+        (None, role, None)
+    } else {
+        let compress_stage_dir = op_dir.join("compress-tmp");
+        fs::create_dir(&compress_stage_dir)?;
+        let sdk_limits = DecodeStageLimits {
+            max_plain: limits.max_logical_bytes,
+            max_stored: limits.max_wire_bytes,
+            max_metadata: limits.max_sidecar_bytes,
+        };
+        source_file.seek(SeekFrom::Start(0))?;
+        let pair = transform::encode_rclone_pair_large_to_private_stage(
+            logical_name,
+            &mut source_file,
+            expected_logical,
+            transform.compress,
+            transform.compression_level,
+            sdk_limits,
+            &compress_stage_dir,
+        )?;
+        peak_extra_stage_disk = pair.data_len;
+        peak_rss = peak_rss.max(ProcessMemorySnapshot::capture().peak_working_set_bytes);
+
+        let actual_mode = pair.metadata_struct.mode;
+        let data_wire_name = if transform.encrypt {
+            format!("{}.bin", pair.data_name)
+        } else {
+            pair.data_name.clone()
+        };
+        let data_wire_len = if transform.encrypt {
+            RcloneCrypt::encrypted_size(pair.data_len)
+        } else {
+            pair.data_len
+        };
+        let mut data_slicer = StreamingPartSlicer::new(
+            &staged_dir,
+            "data",
+            data_wire_name,
+            data_wire_len,
+            split_mode,
+            limits,
+        )?;
+        let mut compressed_reader = File::open(pair.data_path())?;
+        if transform.encrypt {
+            let ck = content_key.unwrap();
+            let written = ck.crypt.encrypt(&mut compressed_reader, &mut data_slicer)?;
+            ensure!(written == data_wire_len, "encrypted compressed data length mismatch");
+        } else {
+            let mut buf = vec![0u8; IO_BUF_BYTES];
+            loop {
+                let n = compressed_reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                data_slicer.write_all(&buf[..n])?;
+            }
+        }
+        drop(compressed_reader);
+        let sidecar_plain = pair.metadata.clone();
+        let sidecar_base = pair.metadata_name.clone();
+        // Drop `pair` immediately so the temporary compressed stage is freed before publication!
+        drop(pair);
+        let _ = fs::remove_dir(&compress_stage_dir);
+
+        let (d_role, p_rss1) = data_slicer.finish()?;
+        peak_rss = peak_rss.max(p_rss1);
+
+        let side_wire_name = if transform.encrypt {
+            format!("{sidecar_base}.bin")
+        } else {
+            sidecar_base
+        };
+        let side_wire_len = if transform.encrypt {
+            RcloneCrypt::encrypted_size(sidecar_plain.len() as u64)
+        } else {
+            sidecar_plain.len() as u64
+        };
+        let mut side_slicer = StreamingPartSlicer::new(
+            &staged_dir,
+            "sidecar",
+            side_wire_name,
+            side_wire_len,
+            split_mode,
+            limits,
+        )?;
+        if transform.encrypt {
+            let ck = content_key.unwrap();
+            ck.crypt.encrypt(&sidecar_plain[..], &mut side_slicer)?;
+        } else {
+            side_slicer.write_all(&sidecar_plain)?;
+        }
+        let (s_role, p_rss2) = side_slicer.finish()?;
+        peak_rss = peak_rss.max(p_rss2);
+        (Some(actual_mode), d_role, Some(s_role))
+    };
+
+    ensure!(
+        security::locked_id(&source_file)? == source_id
+            && source_file.metadata()?.len() == source_bytes,
+        "source mutated during streaming chunk preparation"
+    );
+
+    let intent = RecoverableIntentJournal {
+        proposal_id: proposal_id.clone(),
+        logical_name: logical_name.to_owned(),
+        source_file_id: source_id,
+        source_bytes,
+        source_blake3: source_b3.clone(),
+        source_sha256: source_sha256.clone(),
+        source_md5: source_md5.clone(),
+        transform,
+        transform_fingerprint: transform.fingerprint(content_key.map(|k| k.key_tag.as_str())),
+        actual_compress_mode,
+        split_mode: split_mode.clone(),
+        data_role: data_role.clone(),
+        sidecar_role: sidecar_role.clone(),
+    };
+    let intent_path = op_dir.join("intent.json");
+    {
+        let mut inf = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&intent_path)?;
+        inf.write_all(&serde_json::to_vec_pretty(&intent)?)?;
+        inf.sync_all()?;
+    }
+
+    if let Some(conflict) =
+        check_destination_collisions(&dest_root, &data_role, sidecar_role.as_ref())?
+    {
+        let _ = fs::remove_dir_all(&op_dir);
+        return Ok(ExportOutcome::TargetOccupiedCollisionHold {
+            conflicting_relative_path: conflict,
+        });
+    }
+
+    let total_data_parts = data_role.parts.len();
+    let (data_desc, reused_p, reused_b, sent_p, sent_b) =
+        match publish_role_from_journal(&dest_root, &staged_dir, &data_role, false, false, fault)? {
+            Ok(ok) => ok,
+            Err((published_count, Some(conflict))) => {
+                let _ = published_count;
+                return Ok(ExportOutcome::TargetOccupiedCollisionHold {
+                    conflicting_relative_path: conflict,
+                });
+            }
+            Err((published_count, None)) => {
+                let mem_after = ProcessMemorySnapshot::capture();
+                peak_rss = peak_rss.max(mem_after.peak_working_set_bytes);
+                let telemetry = OperationTelemetry {
+                    before: mem_before,
+                    after: mem_after,
+                    peak_working_set_bytes: peak_rss,
+                    working_set_delta_bytes: mem_after.working_set_bytes as i64
+                        - mem_before.working_set_bytes as i64,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    peak_extra_stage_disk_bytes: peak_extra_stage_disk,
+                };
+                return Ok(ExportOutcome::InterruptedPending {
+                    proposal_id,
+                    journal_op_dir: op_dir,
+                    published_data_parts: published_count,
+                    total_data_parts,
+                    telemetry,
+                });
+            }
+        };
+
+    let sidecar_desc = if let Some(s_role) = &sidecar_role {
+        match publish_role_from_journal(
+            &dest_root,
+            &staged_dir,
+            s_role,
+            true,
+            false,
+            FaultInjection::None,
+        )? {
+            Ok((desc, _, _, _, _)) => Some(desc),
+            Err((_, Some(conflict))) => {
+                return Ok(ExportOutcome::TargetOccupiedCollisionHold {
+                    conflicting_relative_path: conflict,
+                });
+            }
+            Err((_, None)) => unreachable!(),
+        }
+    } else {
+        None
+    };
+
+    let sealed_manifest_v4 = if let Some((binding, repo_id, codec)) = manifest_seal {
+        let m4 = LargeChunkManifestV4 {
+            version: MANIFEST_V4_VERSION,
+            seal_key_version: codec.key_version,
+            binding: binding.clone(),
+            repo_id: repo_id.to_owned(),
+            proposal_id: proposal_id.clone(),
+            logical_name: logical_name.to_owned(),
+            logical_bytes: source_bytes,
+            logical_blake3: source_b3.clone(),
+            logical_sha256: source_sha256.clone(),
+            logical_md5: source_md5.clone(),
+            transform,
+            actual_compress_mode,
+            split_mode: split_mode.clone(),
+            data_group: data_desc.clone(),
+            sidecar_group: sidecar_desc.clone(),
+        };
+        Some(codec.seal(&m4, limits)?)
+    } else {
+        None
+    };
+
+    // Clean up journal stage after confirmed commit and save compact commit receipt
+    let _ = fs::remove_dir_all(&staged_dir);
+    let mem_after = ProcessMemorySnapshot::capture();
+    peak_rss = peak_rss.max(mem_after.peak_working_set_bytes);
+    let telemetry = OperationTelemetry {
+        before: mem_before,
+        after: mem_after,
+        peak_working_set_bytes: peak_rss,
+        working_set_delta_bytes: mem_after.working_set_bytes as i64
+            - mem_before.working_set_bytes as i64,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        peak_extra_stage_disk_bytes: peak_extra_stage_disk,
+    };
+
+    let physical_members_total = data_desc.members.len()
+        + sidecar_desc.as_ref().map_or(0, |s| s.members.len());
+    let physical_bytes_total = data_desc
+        .members
+        .iter()
+        .chain(sidecar_desc.iter().flat_map(|s| s.members.iter()))
+        .map(|m| m.bytes)
+        .sum();
+
+    let receipt = ExportReceipt {
+        proposal_id,
+        logical_name: logical_name.to_owned(),
+        logical_bytes: source_bytes,
+        logical_blake3: source_b3,
+        logical_sha256: source_sha256,
+        logical_md5: source_md5,
+        actual_compress_mode,
+        data_group: data_desc,
+        sidecar_group: sidecar_desc,
+        physical_members_total,
+        physical_bytes_total,
+        reused_data_parts: reused_p,
+        reused_data_bytes: reused_b,
+        retransmitted_data_parts: sent_p,
+        retransmitted_data_bytes: sent_b,
+        sealed_manifest_v4,
+        auto_sync_registered: AUTO_SYNC_DIRECTORY_REGISTERED,
+        telemetry,
+    };
+    let commit_path = op_dir.join("commit.json");
+    let mut cf = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&commit_path)?;
+    cf.write_all(&serde_json::to_vec_pretty(&receipt)?)?;
+    cf.sync_all()?;
+
+    Ok(ExportOutcome::Committed(receipt))
+}
+
+/// Resume an interrupted recoverable export after crash / network / process stop.
+/// Re-verifies source identity (`Win32 file_id` + `BLAKE3`) and reuses all intact
+/// destination parts verified by full `BLAKE3` + `SHA-256`, retransmitting only
+/// missing or torn/corrupted parts.
+pub fn resume_large_streaming_recoverable(
+    source_path: &Path,
+    destination_root: &Path,
+    journal_op_dir: &Path,
+    content_key: Option<&ContentKeyMaterial<'_>>,
+    limits: LargeScaleLimits,
+    manifest_seal: Option<(&Binding, &str, &LargeChunkManifestCodecV4)>,
+) -> Result<ExportOutcome> {
+    let started = Instant::now();
+    let mem_before = ProcessMemorySnapshot::capture();
+    limits.validate()?;
+    let dest_root = ensure_ordinary_dir(destination_root)?;
+    let op_dir = ensure_ordinary_dir(journal_op_dir)?;
+    let staged_dir = op_dir.join("staged");
+    ensure!(
+        !op_dir.join("commit.json").exists(),
+        "recoverable operation is already committed"
+    );
+    let intent_bytes = fs::read(op_dir.join("intent.json"))?;
+    let intent: RecoverableIntentJournal = serde_json::from_slice(&intent_bytes)?;
+
+    let expected_fp = intent
+        .transform
+        .fingerprint(content_key.map(|k| k.key_tag.as_str()));
+    ensure!(
+        expected_fp == intent.transform_fingerprint,
+        "resume key or transform configuration does not match journaled intent"
+    );
+
+    let (mut source_file, cur_id, cur_len) = match open_held_source(source_path, limits.max_logical_bytes)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(ExportOutcome::SourceDriftedHold {
+                reason: format!("source unavailable on resume: {e}"),
+            });
+        }
+    };
+    if cur_id != intent.source_file_id || cur_len != intent.source_bytes {
+        return Ok(ExportOutcome::SourceDriftedHold {
+            reason: "source Win32 file_id or byte size changed before resume".into(),
+        });
+    }
+    let (cur_b3, cur_sha256, cur_md5) = hash_file_streaming(&mut source_file, cur_len)?;
+    if cur_b3 != intent.source_blake3 || cur_sha256 != intent.source_sha256 {
+        return Ok(ExportOutcome::SourceDriftedHold {
+            reason: "source content digest changed before resume".into(),
+        });
+    }
+
+    let (data_desc, reused_p, reused_b, sent_p, sent_b) = match publish_role_from_journal(
+        &dest_root,
+        &staged_dir,
+        &intent.data_role,
+        false,
+        true,
+        FaultInjection::None,
+    )? {
+        Ok(v) => v,
+        Err((_, Some(conflict))) => {
+            return Ok(ExportOutcome::TargetOccupiedCollisionHold {
+                conflicting_relative_path: conflict,
+            });
+        }
+        Err((_, None)) => bail!("unexpected interruption during resume"),
+    };
+
+    let sidecar_desc = if let Some(s_role) = &intent.sidecar_role {
+        match publish_role_from_journal(
+            &dest_root,
+            &staged_dir,
+            s_role,
+            true,
+            true,
+            FaultInjection::None,
+        )? {
+            Ok((desc, _, _, _, _)) => Some(desc),
+            Err((_, Some(conflict))) => {
+                return Ok(ExportOutcome::TargetOccupiedCollisionHold {
+                    conflicting_relative_path: conflict,
+                });
+            }
+            Err((_, None)) => unreachable!(),
+        }
+    } else {
+        None
+    };
+
+    let sealed_manifest_v4 = if let Some((binding, repo_id, codec)) = manifest_seal {
+        let m4 = LargeChunkManifestV4 {
+            version: MANIFEST_V4_VERSION,
+            seal_key_version: codec.key_version,
+            binding: binding.clone(),
+            repo_id: repo_id.to_owned(),
+            proposal_id: intent.proposal_id.clone(),
+            logical_name: intent.logical_name.clone(),
+            logical_bytes: cur_len,
+            logical_blake3: cur_b3.clone(),
+            logical_sha256: cur_sha256.clone(),
+            logical_md5: cur_md5.clone(),
+            transform: intent.transform,
+            actual_compress_mode: intent.actual_compress_mode,
+            split_mode: intent.split_mode.clone(),
+            data_group: data_desc.clone(),
+            sidecar_group: sidecar_desc.clone(),
+        };
+        Some(codec.seal(&m4, limits)?)
+    } else {
+        None
+    };
+
+    let _ = fs::remove_dir_all(&staged_dir);
+    let mem_after = ProcessMemorySnapshot::capture();
+    let peak_rss = mem_before
+        .peak_working_set_bytes
+        .max(mem_after.peak_working_set_bytes);
+    let telemetry = OperationTelemetry {
+        before: mem_before,
+        after: mem_after,
+        peak_working_set_bytes: peak_rss,
+        working_set_delta_bytes: mem_after.working_set_bytes as i64
+            - mem_before.working_set_bytes as i64,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        peak_extra_stage_disk_bytes: 0,
+    };
+
+    let physical_members_total =
+        data_desc.members.len() + sidecar_desc.as_ref().map_or(0, |s| s.members.len());
+    let physical_bytes_total = data_desc
+        .members
+        .iter()
+        .chain(sidecar_desc.iter().flat_map(|s| s.members.iter()))
+        .map(|m| m.bytes)
+        .sum();
+
+    let receipt = ExportReceipt {
+        proposal_id: intent.proposal_id,
+        logical_name: intent.logical_name,
+        logical_bytes: cur_len,
+        logical_blake3: cur_b3,
+        logical_sha256: cur_sha256,
+        logical_md5: cur_md5,
+        actual_compress_mode: intent.actual_compress_mode,
+        data_group: data_desc,
+        sidecar_group: sidecar_desc,
+        physical_members_total,
+        physical_bytes_total,
+        reused_data_parts: reused_p,
+        reused_data_bytes: reused_b,
+        retransmitted_data_parts: sent_p,
+        retransmitted_data_bytes: sent_b,
+        sealed_manifest_v4,
+        auto_sync_registered: AUTO_SYNC_DIRECTORY_REGISTERED,
+        telemetry,
+    };
+    let mut cf = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(op_dir.join("commit.json"))?;
+    cf.write_all(&serde_json::to_vec_pretty(&receipt)?)?;
+    cf.sync_all()?;
+    Ok(ExportOutcome::Committed(receipt))
+}
+
+struct DiscoveredWirePlan {
+    plan: chunk::Plan,
+    part_file_ids: Vec<(String, String)>,
+    marker_records: Vec<PhysicalMemberRecord>,
+}
+
+fn discover_wire_plan_in_root(
+    physical_root: &Path,
+    wire_name: &str,
+    split_mode: &LargeSplitMode,
+    expected_wire_bytes: Option<u64>,
+    is_sidecar: bool,
+    limits: LargeScaleLimits,
+) -> Result<DiscoveredWirePlan> {
+    let cl = limits.chunk_limits();
+    cl.leaf(wire_name)?;
+    let marker_role = if is_sidecar {
+        PhysicalMemberRole::SidecarCommitMarker
+    } else {
+        PhysicalMemberRole::CommitMarker
+    };
+
+    match split_mode {
+        LargeSplitMode::Off => {
+            let p = physical_root.join(wire_name);
+            security::ordinary(&p, false)?;
+            let sz = fs::metadata(&p)?.len();
+            if let Some(want) = expected_wire_bytes {
+                ensure!(sz == want, "plain wire size {sz} differs from expected {want}");
+            }
+            let id = security::identity(&p, false)?;
+            let plan = chunk::read_plain(
+                wire_name,
+                sz,
+                WireHashes::default(),
+                &chunk::Member {
+                    path: wire_name.to_owned(),
+                    size: sz,
+                    is_file: true,
+                },
+                cl,
+            )?;
+            Ok(DiscoveredWirePlan {
+                plan,
+                part_file_ids: vec![(wire_name.to_owned(), id)],
+                marker_records: vec![],
+            })
+        }
+        LargeSplitMode::Explicit(cfg) => {
+            cfg.validate(limits)?;
+            match &cfg.format {
+                ExternalChunkFormat::RcloneChunker {
+                    pattern,
+                    start_from,
+                    ..
+                } => {
+                    let fmt = chunk::RcloneFormat {
+                        pattern: pattern.clone(),
+                        start_from: *start_from,
+                    };
+                    let start_hash = pattern.find('#').context("rclone pattern #")?;
+                    let infix = &pattern[1..start_hash];
+                    let chunk_prefix_lower = format!("{wire_name}{infix}").to_ascii_lowercase();
+                    let wire_lower = wire_name.to_ascii_lowercase();
+
+                    let mut matching_members = Vec::new();
+                    let mut id_map = BTreeMap::new();
+                    let mut has_chunk_files = false;
+                    let mut base_file_info: Option<(PathBuf, u64, String)> = None;
+
+                    for entry in fs::read_dir(physical_root)? {
+                        let entry = entry?;
+                        let name = entry
+                            .file_name()
+                            .into_string()
+                            .map_err(|_| anyhow::anyhow!("non-unicode filename in physical_root"))?;
+                        let lower = name.to_ascii_lowercase();
+                        if lower == wire_lower {
+                            security::ordinary(&entry.path(), false)?;
+                            let len = entry.metadata()?.len();
+                            let id = security::identity(&entry.path(), false)?;
+                            ensure!(base_file_info.is_none(), "case-colliding wire marker");
+                            base_file_info = Some((entry.path(), len, id.clone()));
+                            matching_members.push(chunk::Member {
+                                path: name.clone(),
+                                size: len,
+                                is_file: true,
+                            });
+                            id_map.insert(name, id);
+                        } else if lower.starts_with(&chunk_prefix_lower) {
+                            // Ensure it is not a sidecar/other extension sharing prefix (e.g. `foo` vs `foo.json`)
+                            security::ordinary(&entry.path(), false)?;
+                            let len = entry.metadata()?.len();
+                            let id = security::identity(&entry.path(), false)?;
+                            has_chunk_files = true;
+                            matching_members.push(chunk::Member {
+                                path: name.clone(),
+                                size: len,
+                                is_file: true,
+                            });
+                            id_map.insert(name, id);
+                        }
+                    }
+
+                    let (base_path, base_len, base_id) =
+                        base_file_info.with_context(|| format!("missing wire object or rclone metadata marker: {wire_name}"))?;
+
+                    let treat_as_chunked = if has_chunk_files {
+                        true
+                    } else if base_len <= chunk::RCLONE_META_READ_MAX as u64 {
+                        let raw = fs::read(&base_path)?;
+                        chunk::RcloneMetadata::parse(&raw).is_ok()
+                    } else {
+                        false
+                    };
+
+                    if treat_as_chunked {
+                        ensure!(
+                            base_len <= chunk::RCLONE_META_READ_MAX as u64,
+                            "rclone chunker marker exceeds metadata cap while chunk files exist"
+                        );
+                        let raw_meta = fs::read(&base_path)?;
+                        let plan = chunk::read_rclone(
+                            wire_name,
+                            cfg.part_bytes,
+                            &fmt,
+                            &raw_meta,
+                            &matching_members,
+                            cl,
+                        )?;
+                        if let Some(want) = expected_wire_bytes {
+                            ensure!(
+                                plan.total() == want,
+                                "rclone declared wire size {} differs from expected {}",
+                                plan.total(),
+                                want
+                            );
+                        }
+                        let mut part_ids = Vec::with_capacity(plan.parts().len());
+                        for p in plan.parts() {
+                            let id = id_map
+                                .get(&p.path)
+                                .context("missing rclone chunk physical ID")?
+                                .clone();
+                            part_ids.push((p.path.clone(), id));
+                        }
+                        let marker_rec = PhysicalMemberRecord {
+                            relative_path: wire_name.to_owned(),
+                            role: marker_role,
+                            index: None,
+                            offset_in_wire: plan.total(),
+                            bytes: raw_meta.len() as u64,
+                            blake3: blake3::hash(&raw_meta).to_hex().to_string(),
+                            sha256: format!("{:x}", Sha256::digest(&raw_meta)),
+                            win32_file_id: base_id,
+                        };
+                        Ok(DiscoveredWirePlan {
+                            plan,
+                            part_file_ids: part_ids,
+                            marker_records: vec![marker_rec],
+                        })
+                    } else {
+                        if let Some(want) = expected_wire_bytes {
+                            ensure!(
+                                base_len == want,
+                                "plain rclone wire size {base_len} differs from expected {want}"
+                            );
+                        }
+                        let plan = chunk::read_plain(
+                            wire_name,
+                            base_len,
+                            WireHashes::default(),
+                            &chunk::Member {
+                                path: wire_name.to_owned(),
+                                size: base_len,
+                                is_file: true,
+                            },
+                            cl,
+                        )?;
+                        Ok(DiscoveredWirePlan {
+                            plan,
+                            part_file_ids: vec![(wire_name.to_owned(), base_id)],
+                            marker_records: vec![],
+                        })
+                    }
+                }
+                ExternalChunkFormat::OpenListFolder { prefix, suffix, .. } => {
+                    let folder_name = format!("{prefix}{wire_name}");
+                    let folder_path = physical_root.join(&folder_name);
+                    let plain_path = physical_root.join(wire_name);
+                    let folder_exists = fs::symlink_metadata(&folder_path).is_ok();
+                    let plain_exists = fs::symlink_metadata(&plain_path).is_ok();
+                    ensure!(
+                        !(folder_exists && plain_exists),
+                        "ambiguous OpenList physical layout: both plain wire and chunk folder exist for {wire_name}"
+                    );
+                    if folder_exists {
+                        security::ordinary(&folder_path, true)?;
+                        let fmt = chunk::OpenListFormat {
+                            prefix: prefix.clone(),
+                            suffix: suffix.clone(),
+                            large_only: true,
+                        };
+                        let mut members = Vec::new();
+                        let mut id_map = BTreeMap::new();
+                        for entry in fs::read_dir(&folder_path)? {
+                            let entry = entry?;
+                            let leaf = entry
+                                .file_name()
+                                .into_string()
+                                .map_err(|_| anyhow::anyhow!("non-unicode OpenList member"))?;
+                            security::ordinary(&entry.path(), false)?;
+                            let sz = entry.metadata()?.len();
+                            let id = security::identity(&entry.path(), false)?;
+                            let rel = format!("{folder_name}/{leaf}");
+                            members.push(chunk::Member {
+                                path: rel.clone(),
+                                size: sz,
+                                is_file: true,
+                            });
+                            id_map.insert(rel, id);
+                        }
+                        let plan = chunk::read_openlist(
+                            wire_name,
+                            cfg.part_bytes,
+                            &fmt,
+                            &members,
+                            expected_wire_bytes,
+                            cl,
+                        )?;
+                        ensure!(
+                            expected_wire_bytes.is_some()
+                                || plan.hashes().md5.is_some()
+                                || plan.hashes().sha1.is_some()
+                                || plan.hashes().sha256.is_some(),
+                            "OpenList group requires either expected_wire_bytes or at least one hash marker to prevent undetected missing tail"
+                        );
+                        let mut part_ids = Vec::with_capacity(plan.parts().len());
+                        for p in plan.parts() {
+                            let id = id_map
+                                .get(&p.path)
+                                .context("missing OpenList part ID")?
+                                .clone();
+                            part_ids.push((p.path.clone(), id));
+                        }
+                        let mut marker_records = Vec::with_capacity(plan.markers().len());
+                        for m in plan.markers() {
+                            let p = physical_root.join(&m.path);
+                            let raw = fs::read(&p)?;
+                            ensure!(raw == m.bytes, "OpenList hash marker byte must be 0x00");
+                            marker_records.push(PhysicalMemberRecord {
+                                relative_path: m.path.clone(),
+                                role: marker_role,
+                                index: None,
+                                offset_in_wire: plan.total(),
+                                bytes: raw.len() as u64,
+                                blake3: blake3::hash(&raw).to_hex().to_string(),
+                                sha256: format!("{:x}", Sha256::digest(&raw)),
+                                win32_file_id: id_map.get(&m.path).unwrap().clone(),
+                            });
+                        }
+                        Ok(DiscoveredWirePlan {
+                            plan,
+                            part_file_ids: part_ids,
+                            marker_records,
+                        })
+                    } else {
+                        ensure!(plain_exists, "missing OpenList plain or chunked object for {wire_name}");
+                        security::ordinary(&plain_path, false)?;
+                        let sz = fs::metadata(&plain_path)?.len();
+                        if let Some(want) = expected_wire_bytes {
+                            ensure!(sz == want, "plain OpenList wire size mismatch");
+                        }
+                        let id = security::identity(&plain_path, false)?;
+                        let plan = chunk::read_plain(
+                            wire_name,
+                            sz,
+                            WireHashes::default(),
+                            &chunk::Member {
+                                path: wire_name.to_owned(),
+                                size: sz,
+                                is_file: true,
+                            },
+                            cl,
+                        )?;
+                        Ok(DiscoveredWirePlan {
+                            plan,
+                            part_file_ids: vec![(wire_name.to_owned(), id)],
+                            marker_records: vec![],
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct SequentialWireGroupReader<'a> {
+    physical_root: &'a Path,
+    plan: chunk::Plan,
+    part_file_ids: Vec<(String, String)>,
+    is_sidecar: bool,
+    idx: usize,
+    current_file: Option<(File, String, u64)>,
+    current_b3: blake3::Hasher,
+    current_sha256: Sha256,
+    current_offset: u64,
+    current_expected: u64,
+    part_records: Vec<PhysicalMemberRecord>,
+    whole_read: u64,
+    whole_b3: blake3::Hasher,
+    whole_sha256: Sha256,
+    whole_md5: Md5,
+    whole_sha1: Sha1,
+    verified_eof: bool,
+    failed: bool,
+}
+
+impl<'a> SequentialWireGroupReader<'a> {
+    fn new(physical_root: &'a Path, discovered: DiscoveredWirePlan, is_sidecar: bool) -> Self {
+        let cap = discovered.plan.parts().len();
+        Self {
+            physical_root,
+            plan: discovered.plan,
+            part_file_ids: discovered.part_file_ids,
+            is_sidecar,
+            idx: 0,
+            current_file: None,
+            current_b3: blake3::Hasher::new(),
+            current_sha256: Sha256::new(),
+            current_offset: 0,
+            current_expected: 0,
+            part_records: Vec::with_capacity(cap),
+            whole_read: 0,
+            whole_b3: blake3::Hasher::new(),
+            whole_sha256: Sha256::new(),
+            whole_md5: Md5::new(),
+            whole_sha1: Sha1::new(),
+            verified_eof: false,
+            failed: false,
+        }
+    }
+
+    fn part_role(&self) -> PhysicalMemberRole {
+        match (self.is_sidecar, self.plan.extent()) {
+            (false, chunk::Extent::Plain) => PhysicalMemberRole::DataPlain,
+            (false, _) => PhysicalMemberRole::DataChunk,
+            (true, chunk::Extent::Plain) => PhysicalMemberRole::SidecarPlain,
+            (true, _) => PhysicalMemberRole::SidecarChunk,
+        }
+    }
+
+    fn open_part(&mut self, index: usize) -> io::Result<()> {
+        let part = &self.plan.parts()[index];
+        let (rel, pinned_id) = &self.part_file_ids[index];
+        let full = self.physical_root.join(rel);
+        security::ordinary(&full, false).map_err(|e| io::Error::other(e.to_string()))?;
+        let f = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&full)?;
+        let got_id = security::locked_id(&f).map_err(|e| io::Error::other(e.to_string()))?;
+        let len = f.metadata()?.len();
+        if &got_id != pinned_id || len != part.size {
+            self.failed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("concurrent physical chunk mutation detected on {rel}"),
+            ));
+        }
+        self.current_file = Some((f, pinned_id.clone(), part.size));
+        self.current_b3 = blake3::Hasher::new();
+        self.current_sha256 = Sha256::new();
+        self.current_offset = part.offset;
+        self.current_expected = part.size;
+        Ok(())
+    }
+
+    fn finalize_current_part(&mut self) -> io::Result<()> {
+        let Some((mut f, pinned_id, remaining)) = self.current_file.take() else {
+            return Ok(());
+        };
+        if remaining != 0 {
+            self.failed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short chunk read",
+            ));
+        }
+        let mut extra = [0u8; 1];
+        if f.read(&mut extra)? != 0 {
+            self.failed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk grew past expected size during read",
+            ));
+        }
+        let got_id = security::locked_id(&f).map_err(|e| io::Error::other(e.to_string()))?;
+        if got_id != pinned_id {
+            self.failed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk handle identity changed during read",
+            ));
+        }
+        let rel = self.part_file_ids[self.idx].0.clone();
+        self.part_records.push(PhysicalMemberRecord {
+            relative_path: rel,
+            role: self.part_role(),
+            index: Some(self.idx as u32),
+            offset_in_wire: self.current_offset,
+            bytes: self.current_expected,
+            blake3: self.current_b3.finalize().to_hex().to_string(),
+            sha256: format!("{:x}", self.current_sha256.clone().finalize()),
+            win32_file_id: pinned_id,
+        });
+        self.idx += 1;
+        Ok(())
+    }
+
+    fn verify_whole_eof(&mut self) -> io::Result<(String, String)> {
+        if self.whole_read != self.plan.total() {
+            self.failed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "reassembled wire total {} differs from planned {}",
+                    self.whole_read,
+                    self.plan.total()
+                ),
+            ));
+        }
+        let md5 = format!("{:x}", self.whole_md5.clone().finalize());
+        let sha1 = format!("{:x}", self.whole_sha1.clone().finalize());
+        let sha256 = format!("{:x}", self.whole_sha256.clone().finalize());
+        let b3 = self.whole_b3.finalize().to_hex().to_string();
+        let declared = self.plan.hashes();
+        let matches = declared
+            .md5
+            .as_ref()
+            .is_none_or(|w| w.eq_ignore_ascii_case(&md5))
+            && declared
+                .sha1
+                .as_ref()
+                .is_none_or(|w| w.eq_ignore_ascii_case(&sha1))
+            && declared
+                .sha256
+                .as_ref()
+                .is_none_or(|w| w.eq_ignore_ascii_case(&sha256));
+        if !matches {
+            self.failed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reassembled wire failed declared MD5/SHA1/SHA256 verification",
+            ));
+        }
+        self.verified_eof = true;
+        Ok((b3, sha256))
+    }
+}
+
+impl Read for SequentialWireGroupReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.failed {
+            return Err(io::Error::other("wire group reader already failed"));
+        }
+        if out.is_empty() || self.verified_eof {
+            return Ok(0);
+        }
+        loop {
+            if self.current_file.is_none() {
+                if self.idx >= self.plan.parts().len() {
+                    self.verify_whole_eof()?;
+                    return Ok(0);
+                }
+                self.open_part(self.idx)?;
+            }
+            let (f, _, rem) = self.current_file.as_mut().unwrap();
+            if *rem == 0 {
+                self.finalize_current_part()?;
+                continue;
+            }
+            let cap = (*rem).min(out.len() as u64) as usize;
+            let n = f.read(&mut out[..cap])?;
+            if n == 0 {
+                self.failed = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF inside physical chunk",
+                ));
+            }
+            *rem -= n as u64;
+            self.whole_read += n as u64;
+            let slice = &out[..n];
+            self.current_b3.update(slice);
+            self.current_sha256.update(slice);
+            self.whole_b3.update(slice);
+            self.whole_sha256.update(slice);
+            self.whole_md5.update(slice);
+            self.whole_sha1.update(slice);
+            if *rem == 0 {
+                self.finalize_current_part()?;
+            }
+            return Ok(n);
+        }
+    }
+}
+
+/// Zero-spill streaming reader: reassembles physical chunks (`rclone chunker` or
+/// `OpenList chunk`), decrypts (`RcloneCrypt`), and decompresses (`Gzip` / `Zstd` / `Raw`)
+/// in a single streaming pass into `output_path` (`CREATE_NEW`) with bounded RAM
+/// and zero intermediate wire/decrypted temporary files.
+#[allow(clippy::too_many_arguments)]
+pub fn import_large_streaming_logical(
+    physical_root: &Path,
+    logical_name: &str,
+    output_path: &Path,
+    transform: CombinedTransformSpec,
+    content_key: Option<&ContentKeyMaterial<'_>>,
+    split_mode: &LargeSplitMode,
+    expected_logical_bytes: Option<u64>,
+    expected_logical_blake3: Option<&str>,
+    sealed_manifest_v4: Option<(&[u8], &LargeChunkManifestCodecV4)>,
+    limits: LargeScaleLimits,
+) -> Result<ImportReceipt> {
+    let started = Instant::now();
+    let mem_before = ProcessMemorySnapshot::capture();
+    let mut peak_rss = mem_before.peak_working_set_bytes;
+
+    limits.validate()?;
+    transform.validate()?;
+    ensure!(
+        valid_path(logical_name) && !logical_name.contains('/'),
+        "logical_name must be a single valid leaf"
+    );
+    limits.chunk_limits().leaf(logical_name)?;
+    if transform.encrypt {
+        let ck = content_key.context("missing ContentKeyMaterial for encrypted import")?;
+        ensure!(
+            Some(ck.key_version) == transform.key_version,
+            "ContentKeyMaterial key_version differs from CombinedTransformSpec"
+        );
+    } else {
+        ensure!(content_key.is_none(), "unexpected ContentKeyMaterial when encrypt=false");
+    }
+
+    let root = ensure_ordinary_dir(physical_root)?;
+    let out_parent = ensure_ordinary_dir(
+        output_path
+            .parent()
+            .context("output_path parent directory required")?,
+    )?;
+    ensure!(
+        out_parent != root && !out_parent.starts_with(&root),
+        "output_path parent must be disjoint from physical_root"
+    );
+    let out_full = out_parent.join(output_path.file_name().context("output_path filename")?);
+    ensure!(
+        fs::symlink_metadata(&out_full).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+        "output_path already exists: {}",
+        out_full.display()
+    );
+
+    let opened_manifest = if let Some((raw, codec)) = sealed_manifest_v4 {
+        let m = codec.open(raw, limits)?;
+        ensure!(
+            m.logical_name == logical_name && m.transform == transform,
+            "V4 sealed manifest logical_name/transform mismatch"
+        );
+        if let Some(wb) = expected_logical_bytes {
+            ensure!(m.logical_bytes == wb, "V4 manifest logical_bytes mismatch");
+        }
+        if let Some(wh) = expected_logical_blake3 {
+            ensure!(
+                m.logical_blake3.eq_ignore_ascii_case(wh),
+                "V4 manifest logical_blake3 mismatch"
+            );
+        }
+        Some(m)
+    } else {
+        None
+    };
+
+    // Step 1: If compression is enabled, read & authenticate `<logical_name>.json[.bin]` sidecar first.
+    let mut sidecar_members = Vec::new();
+    let (actual_compress_mode, sidecar_bytes, data_wire_name, plain_data_name, pinned_logical_size) =
+        if transform.compress == CompressModeV2::Off {
+            let wire_name = if transform.encrypt {
+                format!("{logical_name}.bin")
+            } else {
+                logical_name.to_owned()
+            };
+            (None, None, wire_name.clone(), wire_name, expected_logical_bytes)
+        } else {
+            let side_wire_name = if transform.encrypt {
+                format!("{logical_name}.json.bin")
+            } else {
+                format!("{logical_name}.json")
+            };
+            let max_side_wire = if transform.encrypt {
+                RcloneCrypt::encrypted_size(limits.max_sidecar_bytes as u64)
+            } else {
+                limits.max_sidecar_bytes as u64
+            };
+            let side_disc = discover_wire_plan_in_root(
+                &root,
+                &side_wire_name,
+                split_mode,
+                opened_manifest
+                    .as_ref()
+                    .and_then(|m| m.sidecar_group.as_ref().map(|g| g.wire_bytes)),
+                true,
+                limits,
+            )?;
+            ensure!(
+                side_disc.plan.total() <= max_side_wire,
+                "sidecar wire exceeds max_sidecar_bytes"
+            );
+            let side_markers = side_disc.marker_records.clone();
+            let mut side_reader = SequentialWireGroupReader::new(&root, side_disc, true);
+            let mut plain_sidecar = Vec::new();
+            if transform.encrypt {
+                let ck = content_key.unwrap();
+                let mut dec = ck.crypt.decrypt_stream(&mut side_reader)?;
+                (&mut dec)
+                    .take(limits.max_sidecar_bytes as u64 + 1)
+                    .read_to_end(&mut plain_sidecar)?;
+            } else {
+                (&mut side_reader)
+                    .take(limits.max_sidecar_bytes as u64 + 1)
+                    .read_to_end(&mut plain_sidecar)?;
+            }
+            let mut drain = [0u8; 1];
+            ensure!(
+                side_reader.read(&mut drain)? == 0 && side_reader.verified_eof,
+                "sidecar wire group did not reach verified EOF"
+            );
+            ensure!(
+                plain_sidecar.len() <= limits.max_sidecar_bytes,
+                "decrypted sidecar exceeds max_sidecar_bytes"
+            );
+            sidecar_members.extend(side_reader.part_records);
+            sidecar_members.extend(side_markers);
+
+            let parsed: RcloneObjectMetadata =
+                serde_json::from_slice(&plain_sidecar).context("parse rclone compress sidecar")?;
+            let side_logical_len =
+                u64::try_from(parsed.size).context("negative sidecar logical size")?;
+            ensure!(
+                side_logical_len <= limits.max_logical_bytes,
+                "sidecar logical size exceeds max_logical_bytes"
+            );
+            if let Some(want_len) = expected_logical_bytes {
+                ensure!(
+                    side_logical_len == want_len,
+                    "sidecar logical size {side_logical_len} disagrees with expected {want_len}"
+                );
+            }
+            let expected_modes: &[u8] = match transform.compress {
+                CompressModeV2::Gzip => &[RCLONE_COMPRESS_MODE_UNCOMPRESSED, RCLONE_COMPRESS_MODE_GZIP],
+                CompressModeV2::Zstd => &[RCLONE_COMPRESS_MODE_UNCOMPRESSED, RCLONE_COMPRESS_MODE_ZSTD],
+                CompressModeV2::Off => unreachable!(),
+            };
+            ensure!(
+                expected_modes.contains(&parsed.mode),
+                "sidecar compression mode {} incompatible with configured {:?}",
+                parsed.mode,
+                transform.compress
+            );
+            let inner_data_name =
+                transform::rclone_compress_data_name(logical_name, side_logical_len, parsed.mode)?;
+            let wire_data_name = if transform.encrypt {
+                format!("{inner_data_name}.bin")
+            } else {
+                inner_data_name.clone()
+            };
+            (
+                Some(parsed.mode),
+                Some((plain_sidecar, parsed.md5)),
+                wire_data_name,
+                inner_data_name,
+                Some(side_logical_len),
+            )
+        };
+
+    // Step 2: Discover and validate physical data wire group
+    let expected_data_wire_bytes = if let Some(m) = &opened_manifest {
+        Some(m.data_group.wire_bytes)
+    } else if transform.compress == CompressModeV2::Off {
+        pinned_logical_size.map(|sz| {
+            if transform.encrypt {
+                RcloneCrypt::encrypted_size(sz)
+            } else {
+                sz
+            }
+        })
+    } else {
+        None
+    };
+
+    let data_disc = discover_wire_plan_in_root(
+        &root,
+        &data_wire_name,
+        split_mode,
+        expected_data_wire_bytes,
+        false,
+        limits,
+    )?;
+    let data_wire_bytes = data_disc.plan.total();
+    let decrypted_data_bytes = if transform.encrypt {
+        RcloneCrypt::plaintext_size(data_wire_bytes)?
+    } else {
+        data_wire_bytes
+    };
+    let final_expected_logical = if transform.compress == CompressModeV2::Off {
+        if let Some(want) = pinned_logical_size {
+            ensure!(
+                decrypted_data_bytes == want,
+                "decrypted wire length {decrypted_data_bytes} differs from expected logical {want}"
+            );
+        }
+        decrypted_data_bytes
+    } else {
+        pinned_logical_size.expect("sidecar provides logical size")
+    };
+
+    ensure!(
+        fs2::available_space(&out_parent)?
+            >= final_expected_logical
+                .checked_add(limits.reserve_free_disk_bytes)
+                .context("import free space overflow")?,
+        "insufficient free space for logical output + reserve"
+    );
+
+    let data_parts_count = data_disc.plan.parts().len();
+    let marker_count = data_disc.marker_records.len();
+    let data_markers = data_disc.marker_records.clone();
+    let mut data_reader = SequentialWireGroupReader::new(&root, data_disc, false);
+
+    // Stage into temporary unclaimed filename in `out_parent`, rename/keep only after 100% verification!
+    let tmp_out = out_parent.join(format!(
+        ".cs-p5-unclaimed-{}-{}",
+        std::process::id(),
+        &random_proposal_id()?[..16]
+    ));
+    let stream_res = (|| -> Result<(String, String, String, String, String)> {
+        let mut out_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&tmp_out)?;
+
+        struct LogicalVerifyWriter<W> {
+            inner: W,
+            b3: blake3::Hasher,
+            sha256: Sha256,
+            md5: Md5,
+            written: u64,
+            cap: u64,
+        }
+        impl<W: Write> Write for LogicalVerifyWriter<W> {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if self.written.checked_add(b.len() as u64).is_none_or(|n| n > self.cap) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "decoded logical bytes exceeded cap",
+                    ));
+                }
+                let n = self.inner.write(b)?;
+                self.b3.update(&b[..n]);
+                self.sha256.update(&b[..n]);
+                self.md5.update(&b[..n]);
+                self.written += n as u64;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        let mut sink = LogicalVerifyWriter {
+            inner: &mut out_file,
+            b3: blake3::Hasher::new(),
+            sha256: Sha256::new(),
+            md5: Md5::new(),
+            written: 0,
+            cap: final_expected_logical,
+        };
+
+        if let Some((side_meta_bytes, side_md5)) = &sidecar_bytes {
+            // Note: For foreign files where BLAKE3 wasn't known prior to reading,
+            // we verify sidecar MD5 + length + block/seek tables during streaming,
+            // and check optional caller/manifest BLAKE3 right after!
+            let sdk_limits = DecodeStageLimits {
+                max_plain: limits.max_logical_bytes,
+                max_stored: limits.max_wire_bytes,
+                max_metadata: limits.max_sidecar_bytes,
+            };
+            if let Some(want_b3_hex) = expected_logical_blake3.or_else(|| {
+                opened_manifest.as_ref().map(|m| m.logical_blake3.as_str())
+            }) {
+                let want_b3 = *blake3::Hash::from_hex(want_b3_hex)?.as_bytes();
+                let exp = ExpectedLogical {
+                    len: final_expected_logical,
+                    blake3: want_b3,
+                };
+                if transform.encrypt {
+                    let ck = content_key.unwrap();
+                    let dec = ck.crypt.decrypt_stream(&mut data_reader)?;
+                    transform::decode_rclone_pair_streaming(
+                        &plain_data_name,
+                        dec,
+                        decrypted_data_bytes,
+                        side_meta_bytes,
+                        exp,
+                        sdk_limits,
+                        &mut sink,
+                    )?;
+                } else {
+                    transform::decode_rclone_pair_streaming(
+                        &plain_data_name,
+                        &mut data_reader,
+                        decrypted_data_bytes,
+                        side_meta_bytes,
+                        exp,
+                        sdk_limits,
+                        &mut sink,
+                    )?;
+                }
+            } else {
+                // Foreign compressed stream without pre-known BLAKE3: decode via the same
+                // strict Gzip/Zstd/Raw verifier and verify sidecar MD5 + exact size.
+                let meta: RcloneObjectMetadata = serde_json::from_slice(side_meta_bytes)?;
+                let mut dec_box: Box<dyn Read> = if transform.encrypt {
+                    Box::new(content_key.unwrap().crypt.decrypt_stream(&mut data_reader)?)
+                } else {
+                    Box::new(&mut data_reader)
+                };
+                match meta.mode {
+                    RCLONE_COMPRESS_MODE_UNCOMPRESSED => {
+                        ensure!(
+                            plain_data_name.ends_with(".bin")
+                                && decrypted_data_bytes == final_expected_logical,
+                            "foreign raw pair mismatch"
+                        );
+                        io::copy(&mut dec_box, &mut sink)?;
+                    }
+                    RCLONE_COMPRESS_MODE_GZIP => {
+                        let gz = meta.gzip.as_ref().context("missing foreign gzip meta")?;
+                        let blocks = gz.block_data.as_ref().context("missing foreign gzip blocks")?;
+                        let sum: u64 = blocks.iter().map(|&x| u64::from(x)).sum();
+                        ensure!(sum + 8 == decrypted_data_bytes, "foreign gzip block sum mismatch");
+                        transform::gzip_decompress_streaming(&mut dec_box, &mut sink)?;
+                    }
+                    RCLONE_COMPRESS_MODE_ZSTD => {
+                        // Two-stage free: compute BLAKE3 from stream while decoding single-pass Zstd!
+                        let z: transform::RcloneZstdMetadata =
+                            serde_json::from_value(meta.zstd.context("missing foreign zstd meta")?)?;
+                        decode_foreign_zstd_stream(&mut dec_box, decrypted_data_bytes, &z, &mut sink)?;
+                    }
+                    other => bail!("unsupported foreign compress mode {other}"),
+                }
+                let mut extra = [0u8; 1];
+                ensure!(dec_box.read(&mut extra)? == 0, "unconsumed decrypted bytes");
+                drop(dec_box);
+                if !side_md5.is_empty() {
+                    let got_md5 = format!("{:x}", sink.md5.clone().finalize());
+                    ensure!(
+                        got_md5.eq_ignore_ascii_case(side_md5),
+                        "foreign sidecar MD5 mismatch"
+                    );
+                }
+            }
+        } else if transform.encrypt {
+            let ck = content_key.unwrap();
+            let mut dec = ck.crypt.decrypt_stream(&mut data_reader)?;
+            io::copy(&mut dec, &mut sink)?;
+        } else {
+            io::copy(&mut data_reader, &mut sink)?;
+        }
+
+        // Trigger and verify whole-wire EOF on `data_reader`!
+        let mut eof_probe = [0u8; 1];
+        ensure!(
+            data_reader.read(&mut eof_probe)? == 0 && data_reader.verified_eof,
+            "data wire group did not reach verified whole-hash EOF"
+        );
+        let wire_b3 = data_reader.whole_b3.finalize().to_hex().to_string();
+        let wire_sha256 = format!("{:x}", data_reader.whole_sha256.clone().finalize());
+
+        ensure!(
+            sink.written == final_expected_logical,
+            "decoded logical size {} differs from expected {}",
+            sink.written,
+            final_expected_logical
+        );
+        sink.flush()?;
+        let log_b3 = sink.b3.finalize().to_hex().to_string();
+        let log_sha256 = format!("{:x}", sink.sha256.clone().finalize());
+        let log_md5 = format!("{:x}", sink.md5.clone().finalize());
+        drop(sink);
+
+        if let Some(want_b3) = expected_logical_blake3 {
+            ensure!(
+                log_b3.eq_ignore_ascii_case(want_b3),
+                "decoded logical BLAKE3 differs from expected"
+            );
+        }
+        if let Some(m) = &opened_manifest {
+            ensure!(
+                log_b3 == m.logical_blake3
+                    && log_sha256 == m.logical_sha256
+                    && wire_b3 == m.data_group.wire_blake3
+                    && wire_sha256 == m.data_group.wire_sha256,
+                "decoded digests differ from authenticated V4 manifest"
+            );
+        }
+        out_file.sync_all()?;
+        Ok((log_b3, log_sha256, log_md5, wire_b3, wire_sha256))
+    })();
+
+    let (log_b3, log_sha256, log_md5, wire_b3, wire_sha256) = match stream_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(err);
+        }
+    };
+
+    if let Err(e) = security::move_no_replace(&tmp_out, &out_full) {
+        let _ = fs::remove_file(&tmp_out);
+        return Err(e);
+    }
+    let out_id = security::identity(&out_full, false)?;
+
+    let mut all_members = Vec::with_capacity(
+        data_reader.part_records.len() + data_markers.len() + sidecar_members.len(),
+    );
+    let sidecar_members_count = sidecar_members.len();
+    all_members.extend(data_reader.part_records);
+    all_members.extend(data_markers);
+    all_members.extend(sidecar_members);
+
+    let mem_after = ProcessMemorySnapshot::capture();
+    peak_rss = peak_rss.max(mem_after.peak_working_set_bytes);
+    let telemetry = OperationTelemetry {
+        before: mem_before,
+        after: mem_after,
+        peak_working_set_bytes: peak_rss,
+        working_set_delta_bytes: mem_after.working_set_bytes as i64
+            - mem_before.working_set_bytes as i64,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        peak_extra_stage_disk_bytes: 0,
+    };
+
+    Ok(ImportReceipt {
+        output_path: out_full,
+        output_win32_file_id: out_id,
+        logical_name: logical_name.to_owned(),
+        logical_bytes: final_expected_logical,
+        logical_blake3: log_b3,
+        logical_sha256: log_sha256,
+        logical_md5: log_md5,
+        actual_compress_mode,
+        data_wire_name,
+        data_wire_bytes,
+        data_wire_blake3: wire_b3,
+        data_wire_sha256: wire_sha256,
+        data_parts_count,
+        marker_count,
+        sidecar_members_count,
+        physical_members_total: all_members.len(),
+        physical_members: all_members,
+        telemetry,
+    })
+}
+
+fn decode_foreign_zstd_stream<R: Read, W: Write>(
+    data: &mut R,
+    stored_len: u64,
+    z: &transform::RcloneZstdMetadata,
+    out: &mut W,
+) -> Result<u64> {
+    let offsets = z.block_data.as_ref().context("missing foreign zstd BlockData")?;
+    ensure!(
+        !offsets.is_empty() && offsets[0] == 0,
+        "invalid foreign zstd BlockData"
+    );
+    let expected_frames = offsets.len() - 1;
+    let mut dctx = zstd::zstd_safe::DCtx::create();
+    dctx.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(23))
+        .map_err(|c| anyhow::anyhow!("zstd window log: {c}"))?;
+    let mut in_buf = vec![0u8; IO_BUF_BYTES];
+    let mut in_pos = 0usize;
+    let mut in_len = 0usize;
+    let mut out_buf = vec![0u8; 128 * 1024];
+    let mut consumed = 0u64;
+    let mut observed = Vec::with_capacity(expected_frames);
+
+    for _ in 0..expected_frames {
+        dctx.reset(zstd::zstd_safe::ResetDirective::SessionOnly)
+            .map_err(|c| anyhow::anyhow!("zstd reset: {c}"))?;
+        let mut fc = 0u64;
+        let mut fd = 0u64;
+        loop {
+            if in_pos == in_len {
+                in_len = data.read(&mut in_buf)?;
+                in_pos = 0;
+                ensure!(in_len > 0, "truncated foreign zstd frame");
+            }
+            let mut ib = zstd::zstd_safe::InBuffer::around(&in_buf[in_pos..in_len]);
+            let mut ob = zstd::zstd_safe::OutBuffer::around(&mut out_buf);
+            let hint = dctx
+                .decompress_stream(&mut ob, &mut ib)
+                .map_err(|c| anyhow::anyhow!("foreign zstd decode: {c}"))?;
+            let r = ib.pos();
+            let w = ob.pos();
+            in_pos += r;
+            fc += r as u64;
+            consumed += r as u64;
+            if w > 0 {
+                fd += w as u64;
+                ensure!(fd <= transform::ZSTD_BLOCK_SIZE as u64, "zstd frame > 1MiB");
+                out.write_all(&ob.as_slice()[..w])?;
+            }
+            if hint == 0 {
+                break;
+            }
+        }
+        observed.push((u32::try_from(fc)?, u32::try_from(fd)?));
+    }
+    let table_len = stored_len
+        .checked_sub(consumed)
+        .context("foreign zstd frames exceeded stored_len")?;
+    ensure!((17..=64 * 1024 * 1024).contains(&table_len), "bad seek table size");
+    let mut table = Vec::with_capacity(table_len as usize);
+    if in_pos < in_len {
+        table.extend_from_slice(&in_buf[in_pos..in_len]);
+    }
+    while (table.len() as u64) < table_len {
+        let n = data.read(&mut in_buf)?;
+        ensure!(n > 0, "truncated foreign zstd seek table");
+        table.extend_from_slice(&in_buf[..n]);
+    }
+    let footer = &table[table.len() - 9..];
+    let magic = u32::from_le_bytes(footer[5..9].try_into()?);
+    ensure!(magic == 0x8F92EAB1, "missing zstd seekable footer magic");
+    let num = u32::from_le_bytes(footer[0..4].try_into()?) as usize;
+    let desc = footer[4];
+    let entry_size = if desc & 0x80 != 0 { 12usize } else { 8usize };
+    ensure!(
+        num == expected_frames && table.len() == num * entry_size + 17,
+        "foreign zstd seek table dimensions mismatch"
+    );
+    let mut total_logical = 0u64;
+    for (i, &(fc, fd)) in observed.iter().enumerate() {
+        let off = 8 + i * entry_size;
+        let tc = u32::from_le_bytes(table[off..off + 4].try_into()?);
+        let td = u32::from_le_bytes(table[off + 4..off + 8].try_into()?);
+        ensure!(fc == tc && fd == td, "foreign zstd seek entry {i} mismatch");
+        total_logical += u64::from(td);
+    }
+    ensure!(
+        total_logical == z.size as u64,
+        "foreign zstd logical total mismatch"
+    );
+    Ok(total_logical)
+}
+
+/// Stateless O(1)-memory deterministic raw stream `(pos % 251)` matching the
+/// Go OpenList fixture (`csLargeReader`).
+pub struct DeterministicMod251Stream {
+    pos: u64,
+    len: u64,
+}
+
+impl DeterministicMod251Stream {
+    pub fn new(len: u64) -> Self {
+        Self { pos: 0, len }
+    }
+}
+
+impl Read for DeterministicMod251Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = (self.len - self.pos).min(buf.len() as u64) as usize;
+        for (i, b) in buf[..n].iter_mut().enumerate() {
+            *b = ((self.pos + i as u64) % 251) as u8;
+        }
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+/// Stateless O(1)-memory mixed-compressibility >1GiB stream generator:
+/// Within each 1 MiB block, the first `compressible_prefix_bytes` (e.g. 240 KiB)
+/// are structured repeating log bytes and the remainder are deterministic
+/// SplitMix64 high-entropy bytes, yielding ~18-24% compression savings (`>10%`
+/// threshold so Gzip Mode 2 / Zstd Mode 4 stay active while post-compressed
+/// wire remains `> 1 GiB`).
+pub struct MixedCompressibleLargeStream {
+    pos: u64,
+    len: u64,
+    compressible_prefix_per_mib: u64,
+    seed: u64,
+}
+
+impl MixedCompressibleLargeStream {
+    pub fn new(len: u64, compressible_prefix_per_mib: u64, seed: u64) -> Self {
+        Self {
+            pos: 0,
+            len,
+            compressible_prefix_per_mib: compressible_prefix_per_mib.min(1024 * 1024),
+            seed,
+        }
+    }
+
+    #[inline]
+    fn byte_at(&self, offset: u64) -> u8 {
+        let in_mib = offset & ((1024 * 1024) - 1);
+        if in_mib < self.compressible_prefix_per_mib {
+            const PATTERN: &[u8; 64] =
+                b"CLOUDSYNC-P5-STREAMING-CHUNK-INTEROP-RECORD-BLOCK-HEADER-202612\n";
+            PATTERN[(in_mib as usize) & 63]
+        } else {
+            let word_idx = offset >> 3;
+            let mut z = (word_idx ^ self.seed).wrapping_add(0x9E3779B97F4A7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+            z ^= z >> 31;
+            ((z >> ((offset & 7) * 8)) & 0xFF) as u8
+        }
+    }
+
+    /// Write the stream to `path` (`CREATE_NEW`) in 64 KiB chunks while computing
+    /// independent `(blake3_hex, sha256_hex, md5_hex)` in O(1) RAM.
+    pub fn materialize_to_file(
+        &mut self,
+        path: &Path,
+    ) -> Result<(u64, String, String, String)> {
+        self.pos = 0;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let mut b3 = blake3::Hasher::new();
+        let mut s256 = Sha256::new();
+        let mut md = Md5::new();
+        let mut buf = vec![0u8; IO_BUF_BYTES];
+        let mut written = 0u64;
+        loop {
+            let n = self.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            f.write_all(&buf[..n])?;
+            b3.update(&buf[..n]);
+            s256.update(&buf[..n]);
+            md.update(&buf[..n]);
+            written += n as u64;
+        }
+        f.flush()?;
+        f.sync_all()?;
+        ensure!(written == self.len, "materialized stream size mismatch");
+        Ok((
+            written,
+            b3.finalize().to_hex().to_string(),
+            format!("{:x}", s256.finalize()),
+            format!("{:x}", md.finalize()),
+        ))
+    }
+}
+
+impl Read for MixedCompressibleLargeStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = (self.len - self.pos).min(buf.len() as u64) as usize;
+        let mut idx = 0usize;
+        while idx < n {
+            let off = self.pos + idx as u64;
+            let in_mib = off & ((1024 * 1024) - 1);
+            if in_mib >= self.compressible_prefix_per_mib && (off & 7) == 0 && idx + 8 <= n {
+                let word_idx = off >> 3;
+                let mut z = (word_idx ^ self.seed).wrapping_add(0x9E3779B97F4A7C15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+                z ^= z >> 31;
+                buf[idx..idx + 8].copy_from_slice(&z.to_le_bytes());
+                idx += 8;
+            } else {
+                buf[idx] = self.byte_at(off);
+                idx += 1;
+            }
+        }
+        self.pos += n as u64;
+        Ok(n)
+    }
+}

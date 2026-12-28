@@ -1799,3 +1799,5 @@ fn bounded_one_object_decode_rejects_wrong_key_checksum_trailing_and_zero_pub(){
         assert!(transform.decode_reader_bounded(Cursor::new(&trailing),trailing.len() as u64,&mut Vec::new(),None,budget).is_err());
     }
 }
+
+include!("transform_streaming_large.rs");

@@ -1,0 +1,652 @@
+// Additive O(1)-memory / zero-spill streaming helpers for >1GiB chunk interop.
+// Included at the end of `sdk/rust/src/transform.rs`; existing SDK contracts remain unchanged.
+
+/// Streaming `Read` adapter over an rclone `crypt` ciphertext stream.
+/// Authenticates the 32-byte header and each 64 KiB XSalsa20-Poly1305 frame
+/// incrementally without spilling decrypted bytes to disk.
+pub struct RcloneCryptStreamReader<'a, R> {
+    crypt: &'a RcloneCrypt,
+    input: R,
+    nonce: [u8; 24],
+    frame_buf: Vec<u8>,
+    plain_buf: Vec<u8>,
+    plain_pos: usize,
+    eof: bool,
+    failed: bool,
+}
+
+impl RcloneCrypt {
+    /// Exact plaintext length corresponding to `encrypted_len` ciphertext bytes.
+    pub fn plaintext_size(encrypted_len: u64) -> Result<u64> {
+        ensure!(
+            encrypted_len >= CRYPT_HEADER_SIZE as u64,
+            "rclone crypt: ciphertext shorter than 32-byte header ({encrypted_len} bytes)"
+        );
+        let body = encrypted_len - CRYPT_HEADER_SIZE as u64;
+        if body == 0 {
+            return Ok(0);
+        }
+        let full_blocks = body / (CRYPT_BLOCK_SIZE as u64);
+        let rem = body % (CRYPT_BLOCK_SIZE as u64);
+        if rem > 0 {
+            ensure!(
+                rem > CRYPT_BLOCK_OVERHEAD as u64,
+                "rclone crypt: truncated final ciphertext block ({rem} bytes)"
+            );
+        }
+        Ok(full_blocks * (CRYPT_BLOCK_DATA_SIZE as u64)
+            + if rem > 0 {
+                rem - CRYPT_BLOCK_OVERHEAD as u64
+            } else {
+                0
+            })
+    }
+
+    /// Wrap `input` in an authenticated incremental decrypting `Read` stream.
+    pub fn decrypt_stream<'a, R: Read>(&'a self, mut input: R) -> Result<RcloneCryptStreamReader<'a, R>> {
+        let mut header = [0u8; CRYPT_HEADER_SIZE];
+        let got = read_full(&mut input, &mut header).context("read rclone crypt header")?;
+        if got < CRYPT_HEADER_SIZE {
+            bail!("rclone crypt: file is too short to be encrypted ({got} bytes)");
+        }
+        if &header[..CRYPT_MAGIC.len()] != CRYPT_MAGIC {
+            bail!("rclone crypt: not an encrypted file - bad magic string");
+        }
+        let nonce: [u8; 24] = header[CRYPT_MAGIC.len()..].try_into().expect("24-byte nonce");
+        Ok(RcloneCryptStreamReader {
+            crypt: self,
+            input,
+            nonce,
+            frame_buf: vec![0u8; CRYPT_BLOCK_SIZE],
+            plain_buf: Vec::with_capacity(CRYPT_BLOCK_DATA_SIZE),
+            plain_pos: 0,
+            eof: false,
+            failed: false,
+        })
+    }
+}
+
+impl<R: Read> Read for RcloneCryptStreamReader<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.failed {
+            return Err(std::io::Error::other("rclone crypt stream reader already failed"));
+        }
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.plain_pos >= self.plain_buf.len() {
+            if self.eof {
+                return Ok(0);
+            }
+            let count = match read_full(&mut self.input, &mut self.frame_buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.failed = true;
+                    return Err(e);
+                }
+            };
+            if count == 0 {
+                self.eof = true;
+                return Ok(0);
+            }
+            if count < CRYPT_BLOCK_SIZE {
+                if count <= CRYPT_BLOCK_OVERHEAD {
+                    self.failed = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("rclone crypt: truncated final block ({count} bytes)"),
+                    ));
+                }
+                let plain = match self.crypt.open_block(&self.nonce, &self.frame_buf[..count]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.failed = true;
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()));
+                    }
+                };
+                let mut trailing = [0u8; 1];
+                match self.input.read(&mut trailing) {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        self.failed = true;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "rclone crypt: trailing data after final block",
+                        ));
+                    }
+                    Err(e) => {
+                        self.failed = true;
+                        return Err(e);
+                    }
+                }
+                self.plain_buf = plain;
+                self.plain_pos = 0;
+                self.eof = true;
+            } else {
+                let plain = match self.crypt.open_block(&self.nonce, &self.frame_buf[..count]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.failed = true;
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()));
+                    }
+                };
+                increment_nonce(&mut self.nonce);
+                self.plain_buf = plain;
+                self.plain_pos = 0;
+            }
+        }
+        let avail = self.plain_buf.len() - self.plain_pos;
+        let take = avail.min(out.len());
+        out[..take].copy_from_slice(&self.plain_buf[self.plain_pos..self.plain_pos + take]);
+        self.plain_pos += take;
+        Ok(take)
+    }
+}
+
+fn encode_seekable_zstd_official_logical_offsets<R: Read, W: Write>(
+    mut input: R,
+    mut out: W,
+    level: u32,
+    max_metadata: usize,
+) -> Result<Option<Vec<u32>>> {
+    ensure!((1..=9).contains(&level), "zstd level must be 1..=9");
+    let mut logical_offsets = vec![0u32];
+    let mut entries = Vec::new();
+    let mut compressed_total = 0u64;
+    let mut logical_total = 0u64;
+    let mut block = vec![0u8; ZSTD_BLOCK_SIZE];
+    loop {
+        let n = read_full(&mut input, &mut block)?;
+        if n == 0 {
+            break;
+        }
+        ensure!(
+            entries.len().checked_add(12).is_some_and(|sz| sz <= max_metadata.saturating_mul(4)),
+            "zstd seek table exceeds metadata budget"
+        );
+        let mut frame = Vec::new();
+        zstd_compress(&block[..n], &mut frame, level)?;
+        let compressed = u32::try_from(frame.len()).context("zstd frame too large")?;
+        compressed_total = compressed_total
+            .checked_add(u64::from(compressed))
+            .context("zstd compressed total overflow")?;
+        logical_total = logical_total
+            .checked_add(n as u64)
+            .context("zstd logical total overflow")?;
+        if compressed_total > u32::MAX as u64 || logical_total > u32::MAX as u64 {
+            return Ok(None);
+        }
+        logical_offsets.push(logical_total as u32);
+        entries.extend(compressed.to_le_bytes());
+        entries.extend((n as u32).to_le_bytes());
+        entries.extend(zstd_frame_checksum(&block[..n]).to_le_bytes());
+        out.write_all(&frame)?;
+    }
+    let count = u32::try_from(logical_offsets.len() - 1).context("too many Zstd frames")?;
+    let len = u32::try_from(entries.len())
+        .context("zstd table too large")?
+        .checked_add(9)
+        .context("zstd table too large")?;
+    out.write_all(&SEEK_TABLE_SKIPPABLE.to_le_bytes())?;
+    out.write_all(&len.to_le_bytes())?;
+    out.write_all(&entries)?;
+    out.write_all(&count.to_le_bytes())?;
+    out.write_all(&[0x80])?;
+    out.write_all(&SEEKABLE_MAGIC.to_le_bytes())?;
+    Ok(Some(logical_offsets))
+}
+
+/// Large-scale streaming rclone-compress pair encoder.
+/// Preserves official rclone cumulative logical offsets in `CompressionMetadataZstd`
+/// and supports >1GiB streams with bounded per-block RAM.
+pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
+    name: &str,
+    mut source: R,
+    expected: ExpectedLogical,
+    mode: CompressModeV2,
+    level: u32,
+    limits: DecodeStageLimits,
+    stage_dir: &Path,
+) -> Result<StagedRclonePair> {
+    ensure!(
+        !name.is_empty()
+            && !name.contains(['/', '\\', '\0'])
+            && expected.len <= limits.max_plain
+            && expected.len <= i64::MAX as u64,
+        "invalid logical name or resource size"
+    );
+    ensure!((1..=9).contains(&level), "compression level must be 1..=9");
+    let m = std::fs::symlink_metadata(stage_dir)?;
+    ensure!(
+        m.is_dir() && !m.file_type().is_symlink(),
+        "invalid private staging directory"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(m.file_attributes() & 0x400 == 0, "private staging reparse point");
+    }
+    ensure!(
+        source.seek(SeekFrom::End(0))? == expected.len,
+        "source size changed"
+    );
+    source.seek(SeekFrom::Start(0))?;
+    let blocks = expected.len.div_ceil(GZIP_BLOCK_SIZE as u64).max(1);
+    if mode != CompressModeV2::Off {
+        ensure!(
+            blocks <= (limits.max_metadata as u64).saturating_mul(2),
+            "compression block count exceeds metadata budget"
+        );
+    }
+    let mut stage = tempfile::NamedTempFile::new_in(stage_dir)?;
+    let mut reader = InputDigest::new(&mut source, expected);
+    let mut writer = LimitedStored::new(stage.as_file_mut(), limits.max_stored);
+    let mut representable = true;
+    let (mut gzip, mut zstd) = match mode {
+        CompressModeV2::Off => {
+            std::io::copy(&mut reader, &mut writer)?;
+            (None, None)
+        }
+        CompressModeV2::Gzip => {
+            let (size, index) = gzip_compress(&mut reader, &mut writer, level)?;
+            ensure!(size == expected.len, "gzip source size changed");
+            (
+                Some(RcloneGzipMetadata {
+                    block_size: GZIP_BLOCK_SIZE,
+                    size: expected.len as i64,
+                    block_data: Some(index),
+                }),
+                None,
+            )
+        }
+        CompressModeV2::Zstd => {
+            match encode_seekable_zstd_official_logical_offsets(
+                &mut reader,
+                &mut writer,
+                level,
+                limits.max_metadata,
+            )? {
+                Some(index) => (
+                    None,
+                    Some(RcloneZstdMetadata {
+                        block_size: ZSTD_BLOCK_SIZE,
+                        size: expected.len as i64,
+                        block_data: Some(index),
+                    }),
+                ),
+                None => {
+                    representable = false;
+                    (None, None)
+                }
+            }
+        }
+    };
+    let mut md5 = if representable {
+        Some(reader.verify()?)
+    } else {
+        None
+    };
+    drop(reader);
+    writer.flush()?;
+    let mut size = writer.total;
+    let mut hash = *writer.hash.finalize().as_bytes();
+    drop(writer);
+    let useful = representable
+        && mode != CompressModeV2::Off
+        && expected.len > 0
+        && (expected.len as f64) / (size.max(1) as f64) > RCLONE_COMPRESS_MIN_RATIO;
+    let actual = if useful {
+        match mode {
+            CompressModeV2::Gzip => RCLONE_COMPRESS_MODE_GZIP,
+            CompressModeV2::Zstd => RCLONE_COMPRESS_MODE_ZSTD,
+            CompressModeV2::Off => unreachable!(),
+        }
+    } else {
+        if mode != CompressModeV2::Off {
+            source.seek(SeekFrom::Start(0))?;
+            let mut raw = tempfile::NamedTempFile::new_in(stage_dir)?;
+            let mut fresh = InputDigest::new(&mut source, expected);
+            let mut raw_writer = LimitedStored::new(raw.as_file_mut(), limits.max_stored);
+            std::io::copy(&mut fresh, &mut raw_writer)?;
+            let fresh_md5 = fresh.verify()?;
+            ensure!(
+                md5.as_ref().is_none_or(|v| v == &fresh_md5),
+                "source changed between compression and raw fallback"
+            );
+            md5 = Some(fresh_md5);
+            raw_writer.flush()?;
+            size = raw_writer.total;
+            hash = *raw_writer.hash.finalize().as_bytes();
+            drop(raw_writer);
+            drop(fresh);
+            stage = raw;
+        }
+        if mode == CompressModeV2::Gzip {
+            gzip = Some(RcloneGzipMetadata {
+                block_size: 0,
+                size: 0,
+                block_data: None,
+            });
+        }
+        if mode == CompressModeV2::Zstd {
+            zstd = Some(RcloneZstdMetadata {
+                block_size: 0,
+                size: 0,
+                block_data: None,
+            });
+        }
+        RCLONE_COMPRESS_MODE_UNCOMPRESSED
+    };
+    let meta = RcloneObjectMetadata {
+        mode: actual,
+        size: expected.len as i64,
+        md5: md5.context("source integrity not verified")?,
+        mime_type: mime_guess::from_path(name)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_owned(),
+        gzip,
+        zstd: zstd.map(serde_json::to_value).transpose()?,
+    };
+    let metadata = serde_json::to_vec(&meta)?;
+    ensure!(
+        metadata.len() <= limits.max_metadata,
+        "rclone sidecar exceeds caller limit"
+    );
+    stage.as_file().sync_all()?;
+    let data_name = rclone_compress_data_name(name, expected.len, actual)?;
+    Ok(StagedRclonePair {
+        data: stage,
+        data_name,
+        metadata_name: format!("{name}.json"),
+        metadata,
+        metadata_struct: meta,
+        data_len: size,
+        data_blake3: hash,
+    })
+}
+
+fn decode_seekable_zstd_single_pass<R: Read, W: Write>(
+    mut data: R,
+    stored_len: u64,
+    meta: &RcloneZstdMetadata,
+    out: &mut W,
+) -> Result<u64> {
+    ensure!(meta.size >= 0 && stored_len >= 17, "invalid zstd size/seek table");
+    let offsets = meta.block_data.as_ref().context("missing zstd block table")?;
+    ensure!(
+        !offsets.is_empty() && offsets.first() == Some(&0),
+        "zstd block table mismatch"
+    );
+    let expected_frames = offsets.len() - 1;
+    let mut observed: Vec<(u32, u32, u32)> = Vec::with_capacity(expected_frames);
+    let mut dctx = zstd::zstd_safe::DCtx::create();
+    dctx.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
+        RCLONE_ZSTD_MAX_WINDOW_LOG,
+    ))
+    .map_err(|code| anyhow::anyhow!("zstd window log parameter error: {code}"))?;
+
+    let mut in_buf = vec![0u8; 64 * 1024];
+    let mut in_pos = 0usize;
+    let mut in_len = 0usize;
+    let mut out_buf = vec![0u8; 128 * 1024];
+    let mut consumed_total = 0u64;
+
+    for _ in 0..expected_frames {
+        dctx.reset(zstd::zstd_safe::ResetDirective::SessionOnly)
+            .map_err(|code| anyhow::anyhow!("zstd reset error: {code}"))?;
+        let mut frame_compressed = 0u64;
+        let mut frame_decoded = 0u64;
+        let mut xxh = xxhash_rust::xxh64::Xxh64::new(0);
+        loop {
+            if in_pos == in_len {
+                in_len = data.read(&mut in_buf)?;
+                in_pos = 0;
+                ensure!(in_len > 0, "unexpected EOF inside zstd seekable frame");
+            }
+            let mut input_slice = zstd::zstd_safe::InBuffer::around(&in_buf[in_pos..in_len]);
+            let mut output_slice = zstd::zstd_safe::OutBuffer::around(&mut out_buf);
+            let hint = dctx
+                .decompress_stream(&mut output_slice, &mut input_slice)
+                .map_err(|code| anyhow::anyhow!("zstd frame decode failed: {code}"))?;
+            let read_now = input_slice.pos();
+            let wrote_now = output_slice.pos();
+            in_pos += read_now;
+            frame_compressed = frame_compressed
+                .checked_add(read_now as u64)
+                .context("zstd frame compressed overflow")?;
+            consumed_total = consumed_total
+                .checked_add(read_now as u64)
+                .context("zstd stream offset overflow")?;
+            if wrote_now > 0 {
+                frame_decoded = frame_decoded
+                    .checked_add(wrote_now as u64)
+                    .context("zstd frame decoded overflow")?;
+                ensure!(
+                    frame_decoded <= ZSTD_BLOCK_SIZE as u64,
+                    "zstd frame decoded length exceeds 1MiB block cap"
+                );
+                let slice = &output_slice.as_slice()[..wrote_now];
+                xxh.update(slice);
+                out.write_all(slice)?;
+            }
+            if hint == 0 {
+                break;
+            }
+        }
+        ensure!(
+            frame_compressed > 0
+                && frame_compressed <= 8 * 1024 * 1024
+                && frame_decoded > 0
+                && frame_decoded <= ZSTD_BLOCK_SIZE as u64,
+            "invalid zstd seekable frame dimensions"
+        );
+        observed.push((
+            u32::try_from(frame_compressed)?,
+            u32::try_from(frame_decoded)?,
+            xxh.digest() as u32,
+        ));
+    }
+
+    let table_len = stored_len
+        .checked_sub(consumed_total)
+        .context("zstd frames exceeded stored length")?;
+    ensure!(
+        (17..=64 * 1024 * 1024).contains(&table_len),
+        "invalid zstd seek table byte size ({table_len})"
+    );
+    let mut table = Vec::with_capacity(table_len as usize);
+    if in_pos < in_len {
+        table.extend_from_slice(&in_buf[in_pos..in_len]);
+    }
+    while (table.len() as u64) < table_len {
+        let n = data.read(&mut in_buf)?;
+        ensure!(n > 0, "truncated zstd seek table");
+        table.extend_from_slice(&in_buf[..n]);
+    }
+    let mut extra = [0u8; 1];
+    ensure!(
+        table.len() as u64 == table_len && data.read(&mut extra)? == 0,
+        "unexpected trailing bytes after zstd seek table"
+    );
+    let footer = &table[table.len() - 9..];
+    ensure!(
+        read_seek_u32(&footer[5..])? == SEEKABLE_MAGIC,
+        "missing zstd seekable footer magic"
+    );
+    let num_frames = read_seek_u32(footer)? as usize;
+    let desc = footer[4];
+    ensure!(
+        desc & 0x7c == 0 && num_frames == expected_frames,
+        "zstd seek table frame count or descriptor mismatch"
+    );
+    let checksum = desc & 0x80 != 0;
+    let entry_size = if checksum { 12usize } else { 8usize };
+    let expected_table_len = num_frames
+        .checked_mul(entry_size)
+        .and_then(|x| x.checked_add(17))
+        .context("zstd seek table length overflow")?;
+    ensure!(
+        table.len() == expected_table_len
+            && read_seek_u32(&table[..4])? == SEEK_TABLE_SKIPPABLE
+            && read_seek_u32(&table[4..8])? as usize == expected_table_len - 8,
+        "zstd seek table header mismatch"
+    );
+    let mut positions = SeekOffsetMatch::new();
+    for (i, &(obs_c, obs_d, obs_xxh)) in observed.iter().enumerate() {
+        let off = 8 + i * entry_size;
+        let tbl_c = read_seek_u32(&table[off..])?;
+        let tbl_d = read_seek_u32(&table[off + 4..])?;
+        ensure!(
+            obs_c == tbl_c && obs_d == tbl_d,
+            "zstd frame {i} size disagrees with seek table"
+        );
+        if checksum {
+            let tbl_xxh = read_seek_u32(&table[off + 8..])?;
+            ensure!(obs_xxh == tbl_xxh, "zstd frame {i} XXH64 checksum mismatch");
+        }
+        positions.advance(
+            tbl_c as usize,
+            tbl_d as usize,
+            offsets[i + 1],
+            consumed_total,
+            meta.size as u64,
+        )?;
+    }
+    let total = positions.logical;
+    positions.finish(consumed_total, meta.size as u64)?;
+    Ok(total)
+}
+
+/// Zero-spill streaming decoder for rclone-compress pairs (`Mode 0`, `Mode 2`, `Mode 4`).
+/// Consumes `data` in a single forward pass without `Seek` or temporary spill files,
+/// verifying MD5, BLAKE3, logical length, and format-specific block/seek tables.
+pub fn decode_rclone_pair_streaming<R: Read, W: Write>(
+    data_name: &str,
+    data: R,
+    stored_len: u64,
+    metadata: &[u8],
+    expected: ExpectedLogical,
+    limits: DecodeStageLimits,
+    out: W,
+) -> Result<u64> {
+    use md5::Digest;
+    ensure!(
+        metadata.len() <= limits.max_metadata
+            && expected.len <= limits.max_plain
+            && stored_len <= limits.max_stored,
+        "object exceeds caller streaming resource limits"
+    );
+    let meta: RcloneObjectMetadata =
+        serde_json::from_slice(metadata).context("decode rclone sidecar")?;
+    ensure!(
+        u64::try_from(meta.size).ok() == Some(expected.len),
+        "sidecar and expected logical size disagree"
+    );
+    ensure!(
+        meta.md5.is_empty()
+            || (meta.md5.len() == 32 && meta.md5.bytes().all(|b| b.is_ascii_hexdigit())),
+        "rclone sidecar MD5 invalid"
+    );
+    let mut stored = ExactStoredReader {
+        input: data,
+        remaining: stored_len,
+        ended: false,
+    };
+    let mut sink = StageDigest {
+        out,
+        hash: blake3::Hasher::new(),
+        md5: md5::Md5::new(),
+        total: 0,
+        limit: expected.len,
+    };
+    match meta.mode {
+        RCLONE_COMPRESS_MODE_UNCOMPRESSED => {
+            ensure!(
+                data_name.ends_with(".bin") && stored_len == expected.len,
+                "raw pair name/size mismatch"
+            );
+            std::io::copy(&mut stored, &mut sink)?;
+            stored.finish()?;
+        }
+        RCLONE_COMPRESS_MODE_GZIP => {
+            ensure!(
+                rclone_gzip_name_matches_size(data_name, expected.len),
+                "gzip pair name/size mismatch"
+            );
+            let gz = meta.gzip.as_ref().context("missing gzip metadata")?;
+            ensure!(
+                gz.block_size == GZIP_BLOCK_SIZE && gz.size == meta.size,
+                "invalid gzip block metadata"
+            );
+            let blocks = gz.block_data.as_ref().context("missing gzip block table")?;
+            let min = if expected.len == 0 {
+                1
+            } else {
+                expected.len.div_ceil(GZIP_BLOCK_SIZE as u64)
+            };
+            ensure!(
+                !blocks.is_empty() && blocks.len() as u64 >= min,
+                "incomplete gzip block table"
+            );
+            let sum = blocks.iter().try_fold(0u64, |acc, &n| {
+                acc.checked_add(u64::from(n)).context("gzip table overflow")
+            })?;
+            ensure!(
+                sum.checked_add(8) == Some(stored_len),
+                "gzip block table stored length mismatch"
+            );
+            let mut decoder =
+                flate2::bufread::GzDecoder::new(BufReader::with_capacity(64 * 1024, &mut stored));
+            std::io::copy(&mut decoder, &mut sink)?;
+            let mut source = decoder.into_inner();
+            ensure!(source.fill_buf()?.is_empty(), "unexpected trailing gzip bytes");
+            stored.finish()?;
+        }
+        RCLONE_COMPRESS_MODE_ZSTD => {
+            ensure!(
+                data_name.ends_with(".zst")
+                    && rclone_compress_original_size(data_name) == Some(expected.len),
+                "zstd pair name/size mismatch"
+            );
+            ensure!(!meta.md5.is_empty(), "rclone zstd MD5 missing");
+            let z: RcloneZstdMetadata =
+                serde_json::from_value(meta.zstd.clone().context("missing zstd metadata")?)?;
+            ensure!(
+                z.size == meta.size && z.block_size == ZSTD_BLOCK_SIZE,
+                "zstd sidecar data mismatch"
+            );
+            decode_seekable_zstd_single_pass(&mut stored, stored_len, &z, &mut sink)?;
+            stored.finish()?;
+        }
+        other => bail!("unsupported rclone compression mode {other}"),
+    }
+    ensure!(
+        sink.total == expected.len && sink.hash.finalize().as_bytes() == &expected.blake3,
+        "logical file length or strong BLAKE3 digest mismatch"
+    );
+    if !meta.md5.is_empty() {
+        let actual: String = sink
+            .md5
+            .clone()
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        ensure!(
+            actual.eq_ignore_ascii_case(&meta.md5),
+            "rclone pair MD5 mismatch"
+        );
+    }
+    sink.flush()?;
+    Ok(sink.total)
+}
+
+/// Single-pass streaming Gzip decompression helper verifying zero trailing unconsumed bytes.
+pub fn gzip_decompress_streaming<R: Read, W: Write>(data: R, out: &mut W) -> Result<u64> {
+    let mut decoder = flate2::bufread::GzDecoder::new(BufReader::with_capacity(64 * 1024, data));
+    let written = std::io::copy(&mut decoder, out)?;
+    let mut source = decoder.into_inner();
+    ensure!(source.fill_buf()?.is_empty(), "trailing foreign gzip bytes");
+    Ok(written)
+}
