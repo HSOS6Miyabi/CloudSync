@@ -46,7 +46,7 @@
  #[derive(Clone,Debug,Serialize,Deserialize)]struct Upload{path:String,logical_id:String,proposal:String,expected:u64,content:Snapshot,#[serde(default,skip_serializing_if="Option::is_none")]local_id:Option<String>,#[serde(default,skip_serializing_if="Option::is_none")]recipe:Option<crate::processor_policy::ManagedWriteRecipe>}
  #[derive(Clone,Debug,Serialize,Deserialize)]struct Pending{op:String,path:String,before:Snapshot,after:Snapshot,remote_id:String,#[serde(default,skip_serializing_if="Option::is_none")]acl:Option<AclPending>}
  #[derive(Clone,Debug,Serialize,Deserialize)]struct AclPending{fingerprint:String,original_id:String,stage_id:Option<String>,parent_id:String,#[serde(default)]same_parent:bool}
- struct IndexDb{root:PathBuf,root_id:String,history_id:String,db:Connection,_lock:std::fs::File}
+ struct IndexDb{root:PathBuf,root_id:String,history_id:String,db:Connection,_lock:std::fs::File,scope_epoch:Option<[u8;16]>}
  #[cfg_attr(test,derive(Clone))]
  #[derive(Default,Debug,Serialize)]pub struct SyncReport{pub uploaded:usize,pub downloaded:usize,pub local_updates:usize,pub adopted:usize,pub local_directories:usize,pub remote_directories:usize,pub conflicts:Vec<String>,pub deferred:Vec<String>,pub conflict_proposals:BTreeMap<String,String>}
  fn key(p:&str)->String{p.to_lowercase()}
@@ -71,7 +71,7 @@
    if file.exists(){security::ordinary(&file,false)?;}let db=Connection::open(file)?;db.busy_timeout(std::time::Duration::from_secs(5))?;
    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS baseline(k TEXT PRIMARY KEY,path TEXT NOT NULL,logical_id TEXT NOT NULL,digest TEXT NOT NULL,size INTEGER NOT NULL,local_id TEXT); CREATE TABLE IF NOT EXISTS pending(k TEXT PRIMARY KEY,body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS upload_outbox(k TEXT PRIMARY KEY,body TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('pending','conflict'))); CREATE TABLE IF NOT EXISTS dir_baseline(k TEXT PRIMARY KEY,path TEXT NOT NULL,logical_id TEXT,local_id TEXT);")?;
    for table in ["baseline","dir_baseline"]{let mut q=db.prepare(&format!("PRAGMA table_info({table})"))?;let cols=q.query_map([],|row|row.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;drop(q);if !cols.iter().any(|x|x=="local_id"){db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN local_id TEXT;"))?;}}
-   let value=Self{root,root_id,history_id,db,_lock:lock};value.check_history_dirs()?;Ok(value)
+   let value=Self{root,root_id,history_id,db,_lock:lock,scope_epoch:None};value.check_history_dirs()?;Ok(value)
   }
   fn base(&self,path:&str)->Result<Option<Identity>>{#[cfg(test)] note_count(|c|c.baseline_queries+=1);
    let r:Option<(String,i64)>=self.db.query_row("SELECT digest,size FROM baseline WHERE k=?1",[key(path)],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
@@ -712,6 +712,47 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
   }
   #[cfg(test)]
 
+  pub(super) fn fixture_selected_pass_witness_short_borrows(&self)->Result<serde_json::Value>{
+   use active_selection_store::{ActiveStore,SelectedPassWitness};
+   use crate::managed_active_selection_contract::ActivationConfirmation;
+   use crate::managed_scope_gate::DirectoryAdmission;
+   ensure!(std::thread::current().name()==Some("managed_local_profile::managed_sync_tests::sync_worker"),"selected pass fixture worker not exact");
+   let root=PathBuf::from(std::env::var_os("CS_OWN_SYNC_ROOT").context("fixture root missing")?).canonicalize()?;
+   ensure!(root.parent()==Some(std::env::temp_dir().canonicalize()?.as_path())&&root.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-"))&&self.state==root.join("state-a")&&self.profile.workspace==root.join("workspace-a")&&self.profile.repository==root.join("repo"),"selected pass fixture profile escaped scope");
+   let mut db=IndexDb::open(self)?;
+   ensure!(SelectedPassWitness::begin(self,&mut db)?.is_none()&&db.scope_epoch.is_none(),"default All minted selected epoch");
+   let page=self.workspace_selection_tree_json("",None,0,128)?;
+   let context:ManagedWorkspaceContext=serde_json::from_value(page["context"].clone())?;
+   let raw=serde_json::to_vec(&ManagedWorkspaceSelectionDraft{context:context.clone(),selection:crate::allow_roots::Selection::Only(vec!["Included".into()])})?;
+   {let mut store=ActiveStore::open(self,&db)?;let receipt=store.review(&raw)?;store.append(&raw,&ActivationConfirmation{expected_revision:0,receipt})?;}
+   let witness=SelectedPassWitness::begin(self,&mut db)?.context("selected pass witness missing")?;
+   ensure!(witness.revision()==1&&witness.file(self,&db,"Included/file.txt",false)?&&!witness.file(self,&db,"Excluded/file.txt",false)?&&!witness.file(self,&db,"Included/file.txt",true)?&&witness.directory(self,&db,"Included",false)?==DirectoryAdmission::Admitted&&witness.directory(self,&db,"Excluded",false)?==DirectoryAdmission::Excluded,"selected pass scope mismatch");
+   witness.verify_initial(self,&db)?;
+   ensure!(SelectedPassWitness::begin(self,&mut db).is_err(),"second selected witness epoch accepted");
+   // A short reborrow ends before an existing mutable transaction. Re-save
+   // only the admitted, already identical baseline in this owned fixture;
+   // never touch the excluded baseline or interpret omitted inventory.
+   ensure!(db.uploads()?.is_empty()&&db.pendings()?.is_empty(),"selected pass fixture unresolved rows");
+   let anchors=db.file_anchors()?;let anchor=anchors.iter().find(|a|a.path=="Included/file.txt").context("selected pass admitted baseline missing")?;
+   let cat=self.sync_catalog()?;let actual=cat.file_by_path(&anchor.path).context("selected pass admitted catalog missing")?;
+   let id=anchor.local_id.as_deref().context("selected pass admitted FileID missing")?;let content=Identity{digest:anchor.digest.clone(),size:anchor.size};
+   ensure!(actual.id==anchor.logical_id&&actual.digest==anchor.digest&&actual.size==anchor.size&&local_id_for(self,&anchor.path,false)?==id&&witness.file(self,&db,&anchor.path,false)?,"selected pass admitted baseline qualification mismatch");
+   db.save(&anchor.path,Some((&anchor.logical_id,&content,id)))?;
+   witness.verify_current(self,&db)?;
+   // Reopening the same persistent sync.lock path must not make an old
+   // detached witness current. Even a new valid selected epoch is distinct.
+   drop(db);let mut db=IndexDb::open(self)?;
+   ensure!(witness.verify_current(self,&db).is_err(),"selected witness crossed index lock lifetime");
+   let current=SelectedPassWitness::begin(self,&mut db)?.context("new selected pass missing")?;
+   ensure!(witness.verify_current(self,&db).is_err()&&current.file(self,&db,"Included/file.txt",false)?,"old selected epoch reused");
+   let restore=serde_json::to_vec(&ManagedWorkspaceSelectionDraft{context,selection:crate::allow_roots::Selection::All})?;
+   {let mut store=ActiveStore::open(self,&db)?;let receipt=store.review(&restore)?;store.append(&restore,&ActivationConfirmation{expected_revision:1,receipt})?;}
+   ensure!(current.verify_current(self,&db).is_err()&&current.file(self,&db,"Included/file.txt",false).is_err(),"selected witness accepted changed revision");
+   drop(db);let mut db=IndexDb::open(self)?;
+   ensure!(SelectedPassWitness::begin(self,&mut db)?.is_none()&&db.scope_epoch.is_none(),"restored All minted selected epoch");
+   Ok(serde_json::json!({"short_borrow":true,"excluded_held":true,"reopened_epoch_held":true,"revision_drift_held":true,"legacy_all":true,"sync_activated":false}))
+  }
+  #[cfg(test)]
   pub(super) fn fixture_active_selection_store_review_and_reopen(&self)->Result<serde_json::Value>{
    use crate::managed_active_selection_contract::{ActivationConfirmation,ACTIVE_PREFIX};
    ensure!(std::thread::current().name()==Some("managed_local_profile::managed_sync_tests::sync_worker"),"active selection fixture worker not exact");
