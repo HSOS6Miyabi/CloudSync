@@ -290,6 +290,7 @@ endforeach()
 target_link_libraries(CloudSyncShell PRIVATE windowsapp)
 add_executable(CloudSyncShellTest shell_test.cpp)
 target_compile_definitions(CloudSyncShellTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(CloudSyncShellTest PRIVATE /utf-8)
 target_link_libraries(CloudSyncShellTest PRIVATE ole32 shell32 advapi32 uuid)
 
 # Opt-in isolated developer DPAPI binding test; never part of default or install.

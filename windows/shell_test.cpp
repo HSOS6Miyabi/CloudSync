@@ -41,8 +41,68 @@ bool remove_fixture_path(fs::path const& path,bool directory){
     if(!fixture_path_type(path,directory))return false;
     std::error_code ec;fs::remove(path,ec);return !ec;
 }
+constexpr CLSID titleIds[]={
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x41}},
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x42}},
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x43}},
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x44}},
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x45}},
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x46}},
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x47}},
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x48}}
+};
+const wchar_t* expectedTitles[]={
+    L"Exclude from synchronization",L"Remove manual sync exclusion",L"File version history",
+    L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access",
+    L"Preprocessor policy…"
+};
+const wchar_t* expectedTitlesZh[]={L"排除同步",L"移除手工同步排除",L"文件版本历史",L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问",L"透明预处理策略…"};
+void verify_title(IExplorerCommand* command,IShellItemArray* selection,unsigned i){
+    require(command&&i<8,"title action index invalid");
+    PWSTR title=nullptr;check(command->GetTitle(selection,&title));
+    const bool chinese=PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE;
+    const std::wstring expectedTitle=(chinese?expectedTitlesZh:expectedTitles)[i];
+    const std::wstring observedTitle=title?std::wstring(title):std::wstring();
+    const bool exactTitle=title&&observedTitle==expectedTitle;
+    if(!exactTitle){
+        // Fixed command titles only: render UTF-16 units in ASCII so
+        // CI console encoding cannot hide an encoding mismatch.
+        auto units=[](const char* label,std::wstring const& value){
+            std::cerr<<' '<<label<<"_length="<<value.size()<<' '<<label<<"_units=";
+            for(size_t n=0;n<value.size()&&n<64;++n)
+                std::cerr<<' '<<std::hex<<static_cast<unsigned>(value[n])<<std::dec;
+            if(value.size()>64)std::cerr<<" (truncated)";
+        };
+        std::cerr<<"incorrect command title action_index="<<i<<" locale="<<(chinese?"zh":"en")
+                 <<" title_present="<<(title?1:0);
+        units("expected",expectedTitle);units("observed",observedTitle);std::cerr<<'\n';
+    }
+    CoTaskMemFree(title);require(exactTitle,"incorrect command title");
+}
+int titles_only(const wchar_t* dllPath){
+    // GetTitle deliberately ignores selection. This focused check uses the
+    // same class IDs, literal expectations and exact comparison as full CI,
+    // without any synthetic profile, filesystem fixture or registry writes.
+    check(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED));
+    HMODULE dll=nullptr;int result=0;
+    try{
+        dll=LoadLibraryW(dllPath);require(dll!=nullptr,"shell DLL could not load");
+        using GetFactory=HRESULT(__stdcall*)(REFCLSID,REFIID,void**);
+        auto factory=reinterpret_cast<GetFactory>(GetProcAddress(dll,"DllGetClassObject"));require(factory!=nullptr,"missing COM entry point");
+        for(unsigned i=0;i<8;++i){
+            ComPtr<IClassFactory> f;check(factory(titleIds[i],IID_PPV_ARGS(&f)));
+            ComPtr<IExplorerCommand> command;check(f->CreateInstance(nullptr,IID_PPV_ARGS(&command)));
+            verify_title(command.Get(),nullptr,i);
+        }
+        std::cout<<"PASS: exact Explorer command titles (8), no profile or registry fixture\n";
+    }catch(std::exception const& e){std::cerr<<e.what()<<"\n";result=1;}
+    if(dll)FreeLibrary(dll);CoUninitialize();return result;
+}
 int wmain(int argc,wchar_t** argv){
-    const bool processorOnly=argc==3&&std::wstring(argv[2])==L"--processor-policy-only";if(argc!=2&&!processorOnly)return 2;
+    const bool processorOnly=argc==3&&std::wstring(argv[2])==L"--processor-policy-only";
+    const bool titlesOnly=argc==3&&std::wstring(argv[2])==L"--titles-only";
+    if(argc!=2&&!processorOnly&&!titlesOnly)return 2;
+    if(titlesOnly)return titles_only(argv[1]);
     check(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED));
     GUID guid{};wchar_t nonce[39]{};
     if(FAILED(CoCreateGuid(&guid))||StringFromGUID2(guid,nonce,39)!=39){CoUninitialize();return 1;}
@@ -94,22 +154,7 @@ int wmain(int argc,wchar_t** argv){
         auto factory=reinterpret_cast<GetFactory>(GetProcAddress(dll,"DllGetClassObject"));require(factory!=nullptr,"missing COM entry point");
         auto canUnload=reinterpret_cast<CanUnload>(GetProcAddress(dll,"DllCanUnloadNow"));require(canUnload!=nullptr,"missing DllCanUnloadNow");
         constexpr CLSID rootMenuId={0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x40}};
-        constexpr CLSID ids[]={
-            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x41}},
-            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x42}},
-            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x43}},
-            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x44}},
-            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x45}},
-            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x46}},
-            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x47}},
-            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x48}}
-        };
-        const wchar_t* expectedTitles[]={
-            L"Exclude from synchronization",L"Remove manual sync exclusion",L"File version history",
-            L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access",
-            L"Preprocessor policy…"
-        };
-        const wchar_t* expectedTitlesZh[]={L"排除同步",L"移除手工同步排除",L"文件版本历史",L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问",L"透明预处理策略…"};
+        auto const& ids=titleIds;
         auto file=items(canonicalRoot/L"file.txt"),folder=items(canonicalRoot/L"folder"),rootFolder=items(canonicalRoot),outside=items(canonicalOutside);
         auto managedFile=items(canonicalManagedRoot/L"managed-file.txt"),managedFolder=items(canonicalManagedRoot/L"subfolder"),managedRootFolder=items(canonicalManagedRoot);
         ComPtr<IShellItem> selected;check(file->GetItemAt(0,&selected));
@@ -254,8 +299,7 @@ int wmain(int argc,wchar_t** argv){
         for(unsigned i=0;i<8;++i){
             ComPtr<IClassFactory> f;check(factory(ids[i],IID_PPV_ARGS(&f)));
             check(f->CreateInstance(nullptr,IID_PPV_ARGS(&commands[i])));
-            PWSTR title=nullptr;check(commands[i]->GetTitle(file.Get(),&title));
-            require(title&&std::wstring(title)==(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?expectedTitlesZh:expectedTitles)[i],"incorrect command title");CoTaskMemFree(title);
+            verify_title(commands[i].Get(),file.Get(),i);
             require(commands[i]->GetIcon(file.Get(),nullptr)==E_POINTER,"icon query must validate its output pointer");
             PWSTR tip=nullptr;
             auto tipResult=commands[i]->GetToolTip(file.Get(),&tip);
