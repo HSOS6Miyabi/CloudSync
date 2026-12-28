@@ -549,6 +549,89 @@ mod tests {
         );
         Ok(())
     }
+    /// Separate cross-project actual producer fixture: the Go driver must finish
+    /// natural0 first, under a separate runner with immutable source/receipt pins.
+    /// This consumer cannot synthesize missing members or infer a missing tail.
+    #[test]
+    #[ignore = "requires explicit owned real OpenList Chunk.Put/Get/Link fixture"]
+    fn local_import_actual_openlist_chunk_driver_foreign_group() -> Result<()> {
+        use md5::{Digest as _, Md5};
+        use sha1::Sha1;
+        use sha2::Sha256;
+        const SIZE: u64 = 2 * 65536 + 17;
+        ensure!(std::env::var("CS_OWN_OPENLIST_CHUNK_CONSUMER").ok().as_deref()
+            == Some("EXACT_OPENLIST_CHUNK_LOCAL_FOREIGN_V1"), "explicit fixture permit required");
+        let given=PathBuf::from(std::env::var("CS_OWN_OPENLIST_CHUNK_ROOT")?);
+        ensure!(given.is_absolute(),"absolute owned fixture path");
+        let root=given.canonicalize()?;
+        let leaf=root.file_name().and_then(|n|n.to_str()).context("fixture name")?;
+        let nonce=leaf.strip_prefix("olc-").context("fixture prefix")?;
+        ensure!(nonce.len()==16 && nonce.bytes().all(|x|x.is_ascii_hexdigit()),"fixture nonce");
+        let lease=RootLease::open(&root)?;
+        let foreign=root.join("foreign");
+        let sink=root.join("cs-import");
+        ensure!(fs::read_dir(&root)?.count()==1 && foreign.is_dir(),"unexpected producer-root census");
+        let foreign_lease=RootLease::open(&foreign)?;
+        let group=foreign.join("[openlist_chunk]foreign.bin");
+        let group_lease=RootLease::open(&group)?;
+        ensure!(fs::read_dir(&foreign)?.count()==1,"unexpected source census");
+        // Generate independent expected digest/extent from fixed deterministic
+        // bytes; never derive trusted expected length or hash from listed chunks.
+        let mut md=Md5::new();let mut s1=Sha1::new();let mut s256=Sha256::new();let mut b3=blake3::Hasher::new();
+        let mut buf=[0u8;65536];let mut pos=0u64;
+        while pos<SIZE {
+            let n=(SIZE-pos).min(buf.len() as u64) as usize;
+            for (i,b) in buf[..n].iter_mut().enumerate(){*b=((pos+i as u64)%251) as u8;}
+            md.update(&buf[..n]);s1.update(&buf[..n]);s256.update(&buf[..n]);b3.update(&buf[..n]);pos+=n as u64;
+        }
+        let md=format!("{:x}",md.finalize());let s1=format!("{:x}",s1.finalize());let s256=format!("{:x}",s256.finalize());
+        let expected=*b3.finalize().as_bytes();
+        let expected_members=BTreeMap::from([
+            ("0.jpg".to_owned(),65536u64),("1.jpg".to_owned(),65536),("2.jpg".to_owned(),17),
+            (format!("hash_md5_{md}.jpg"),1),(format!("hash_sha1_{s1}.jpg"),1),(format!("hash_sha256_{s256}.jpg"),1),
+        ]);
+        let census=||->Result<BTreeMap<String,(String,u64)>>{
+            lease.verify()?;foreign_lease.verify()?;group_lease.verify()?;
+            ensure!(fs::read_dir(&foreign)?.count()==1,"foreign root changed");
+            let mut observed=BTreeMap::new();
+            for entry in fs::read_dir(&group)? {
+                let entry=entry?;let name=entry.file_name().into_string().map_err(|_|anyhow::anyhow!("nonunicode fixture leaf"))?;
+                let extent=*expected_members.get(&name).context("unexpected actual OpenList member")?;
+                security::ordinary(&entry.path(),false)?;
+                ensure!(entry.metadata()?.len()==extent,"actual member extent mismatch");
+                if extent==1 {ensure!(fs::read(entry.path())?==[0u8],"actual marker bytes mismatch");}
+                ensure!(observed.insert(name,(security::identity(&entry.path(),false)?,extent)).is_none(),"duplicate member");
+            }
+            ensure!(observed.len()==expected_members.len(),"missing actual member");
+            Ok(observed)
+        };
+        let before=census()?;
+        ensure!(before.values().map(|(id,_)|id).collect::<BTreeSet<_>>().len()==before.len(),"physical member aliases");
+        // Only after exact external census, create a private independent sink.
+        security::create_private(&sink)?;
+        let sink_lease=RootLease::open(&sink)?;
+        let format=chunk::OpenListFormat{suffix:".jpg".to_owned(),large_only:true,..Default::default()};
+        let verified=import_verified(&foreign,&sink,"foreign.bin",PhysicalKind::OpenList(&format,65536),SIZE,expected,limits(),quota())?;
+        ensure!(verified.wire_bytes()==SIZE && verified.wire_blake3()==expected,"actual independent verified import identity");
+        struct HashSink{n:u64,h:blake3::Hasher}
+        impl Write for HashSink{
+            fn write(&mut self,b:&[u8])->std::io::Result<usize>{
+                self.n=self.n.checked_add(b.len() as u64).ok_or_else(||std::io::Error::other("count overflow"))?;
+                if self.n>SIZE{return Err(std::io::Error::other("unexpected import extent"));}
+                self.h.update(b);Ok(b.len())
+            }
+            fn flush(&mut self)->std::io::Result<()>{Ok(())}
+        }
+        let mut actual=HashSink{n:0,h:blake3::Hasher::new()};
+        verified.copy_verified(&mut actual)?;
+        ensure!(actual.n==SIZE && actual.h.finalize().as_bytes()==&expected,"independent cold readback differs");
+        ensure!(census()?==before,"actual foreign source identities changed");
+        sink_lease.verify()?;
+        ensure!(fs::read_dir(&sink)?.count()==1,"unexpected private sink census");
+        println!("CS_OPENLIST_CHUNK_CONSUMER actual_import=true bytes={SIZE} blake3={} sha256={s256} members={}",blake3::Hash::from_bytes(expected).to_hex(),before.len());
+        Ok(())
+    }
+
     #[test]
     fn local_import_failed_digest_and_quota_never_return_verified_sink() -> Result<()> {
         let root = root()?;
