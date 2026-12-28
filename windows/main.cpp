@@ -11589,13 +11589,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         return nullptr;
                     };
                     auto verifySummaryRow=[&](Grid const& row,bool stacked){
-                        if(!row||wizard_footer_layout::stack_review_row(row.ActualWidth())!=stacked||row.Children().Size()!=2)
+                        if(!row||wizard_footer_layout::stack_review_row(row.ActualWidth())!=stacked||row.Children().Size()!=2||row.ColumnDefinitions().Size()<2)
                             throw std::runtime_error("wizard summary row width/layout is unavailable");
                         auto label=row.Children().GetAt(0).as<TextBlock>();auto value=row.Children().GetAt(1).as<TextBlock>();
                         auto l=label.TransformToVisual(row).TransformPoint({0,0});auto v=value.TransformToVisual(row).TransformPoint({0,0});
+                        auto col0Width=row.ColumnDefinitions().GetAt(0).ActualWidth();
+                        auto col1Width=row.ColumnDefinitions().GetAt(1).ActualWidth();
                         if(!value.IsTextSelectionEnabled()||value.TextWrapping()!=TextWrapping::Wrap||label.ActualWidth()<=0||value.ActualWidth()<=0||
                             l.X<0||v.X<0||v.X+value.ActualWidth()>row.ActualWidth()+1||
-                            (stacked?(std::abs(l.X-v.X)>1||v.X+value.ActualWidth()+1<row.ActualWidth()||v.Y+1<l.Y+label.ActualHeight()||Grid::GetRow(value)!=1):
+                            (stacked?(std::abs(l.X-v.X)>1||col0Width+1<row.ActualWidth()||col1Width>1||v.X+value.ActualWidth()<=150||v.Y+1<l.Y+label.ActualHeight()||Grid::GetRow(value)!=1||Grid::GetColumn(value)!=0):
                                 (v.X+1<l.X+label.ActualWidth()||std::abs(l.Y-v.Y)>1||Grid::GetColumn(value)!=1)))
                             throw std::runtime_error("wizard summary label/value overlap or lose readable width");
                     };
