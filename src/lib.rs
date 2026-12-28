@@ -124,5 +124,5 @@ mod native_progress_mailbox_model;
 
 #[cfg(test)]
 mod direct_s3_processor_route;
-#[cfg(test)]
-mod direct_s3_host_catalog_contract;
+pub mod direct_s3_host_catalog_contract;
+pub mod direct_s3_host_catalog_sqlite;
