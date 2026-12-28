@@ -19,6 +19,9 @@ use std::{
 #[path="large_file_chunk_external_writer_v2.rs"]
 pub(crate) mod writer;
 
+#[path="large_file_chunk_fresh_descriptor_v2.rs"]
+pub(crate) mod fresh_descriptor;
+
 const EXACT_TESTED_PART_BYTES: u64 = 64 * 1024;
 const MAX_MEMBERS: usize = 128;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
