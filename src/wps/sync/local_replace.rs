@@ -465,6 +465,8 @@ mod tests{
         let result=inspect_pending(&root,&state,true,1024)?;
         assert_eq!(result["phase"],"published");assert_eq!(result["already_published_candidate"],true);
         assert_eq!(result["settlement_enabled"],false);
+        assert_eq!(result["upload_history_provenance"],"upload_history_unqualified_retained");
+        assert!(result["proposed_baseline_digest"].is_null());
         assert_eq!(result["active"]["status"],"recorded_download");
         assert_eq!(result["original_quarantine"]["status"],"recorded_original");
         assert_eq!(result["download_stage"]["status"],"absent");
@@ -472,6 +474,49 @@ mod tests{
         assert_eq!(limited["already_published_candidate"],false);
         assert_eq!(limited["active"]["status"],"read_budget_exceeded");
         assert_eq!(fs::read(&db)?,raw);assert_eq!(fs::read(root.join("a.bin"))?,NEW);assert_eq!(fs::read(old)?,OLD);
+        Ok(())
+    }
+
+    #[test]
+    fn wps_existing_replacement_proposed_baseline_requires_exact_upload_history()->Result<()>{
+        let mut f=Fixture::open()?;
+        f.db.execute_batch(recovery::UPLOAD_DDL)?;
+        let p=f.publish(|_|Ok(()))?;let pending=p.r.clone();let old=p.names.old.clone();drop(p);
+        let root=f.w.root.clone();let state=f.w.state.clone();
+        drop(f.db);drop(f.w);
+        let db=state.join("wps-sync.db");fs::rename(state.join("replace-test.sqlite"),&db)?;
+        let original=fs::read(&db)?;
+        let no_history=inspect_pending(&root,&state,true,2048)?;
+        assert_eq!(no_history["already_published_candidate"],true);
+        assert_eq!(no_history["upload_history_provenance"],"exact_no_matching_revision");
+        let none_digest=no_history["proposed_baseline_digest"].as_str().context("no-history proof absent")?.to_owned();
+        assert!(crate::ordinary_file::valid_digest(&none_digest));
+        assert!(crate::ordinary_file::valid_digest(no_history["observation_digest"].as_str().unwrap()));
+        assert_eq!(no_history["operation"],pending.op);
+        assert_eq!(fs::read(&db)?,original);
+
+        let id="a".repeat(32);let dir=state.join("wps-upload-history-v1");security::create_private(&dir)?;
+        let path=dir.join(format!("{id}.revision"));
+        let mut archive=security::open_move_locked(&path,true)?;archive.write_all(NEW)?;archive.sync_all()?;drop(archive);
+        let writer=Connection::open(&db)?;
+        writer.execute("INSERT INTO wps_upload_revision VALUES(?1,'a.bin',7,6,'a.bin',9,1,?2,?3,9,2)",
+            params![id,pending.new_hash,pending.new_size])?;drop(writer);
+        let original=fs::read(&db)?;
+        let qualified=inspect_pending(&root,&state,true,2048)?;
+        assert_eq!(qualified["upload_history_provenance"],"confirmed_archive");
+        assert_ne!(qualified["proposed_baseline_digest"],none_digest.as_str());
+        assert_eq!(qualified["settlement_enabled"],false);
+        assert_eq!(fs::read(&db)?,original);assert_eq!(fs::read(&path)?,NEW);
+        let writer=Connection::open(&db)?;
+        writer.execute("INSERT INTO wps_upload_revision VALUES(?1,'a.bin',7,6,'a.bin',9,1,?2,?3,NULL,NULL)",
+            params!["b".repeat(32),pending.new_hash,pending.new_size])?;drop(writer);
+        let original=fs::read(&db)?;
+        let held=inspect_pending(&root,&state,true,2048)?;
+        assert_eq!(held["upload_history_provenance"],"upload_history_unqualified_retained");
+        assert!(held["proposed_baseline_digest"].is_null());
+        assert_eq!(held["settlement_enabled"],false);
+        assert_eq!(fs::read(&db)?,original);assert_eq!(fs::read(old)?,OLD);
+        assert_eq!(fs::read(root.join("a.bin"))?,NEW);
         Ok(())
     }
 }
