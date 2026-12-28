@@ -318,6 +318,23 @@ pub fn load_manifest(store:&impl PackStore,binding_id:&str,generation:u64,codec:
 pub fn read_committed_record(store:&impl PackStore,binding_id:&str,generation:u64,id:&str,domain:Domain,codec:&impl RecordCodec)->Result<Vec<u8>>{
  let m=load_manifest(store,binding_id,generation,codec)?;read_entry(store,&m,id,domain,codec)
 }
+/// Exact catalog-selected Data record access. A separate authenticated catalog
+/// owner supplies the descriptor and rechecks its current selected observation.
+/// No creation, manifest publication, current-head alias or Preview fallback.
+pub(crate) fn read_bound_data_record(store:&impl PackStore,binding_id:&str,generation:u64,
+ sealed_digest:&str,entry:&Entry,pack:&PackInfo,codec:&impl RecordCodec,fence:impl Fn()->Result<()>)->Result<Vec<u8>>{
+ fence()?;
+ let (m,sealed)=load_manifest_with_sealed(store,binding_id,generation,codec)?;
+ ensure!(opaque(sealed_digest)&&hash(&sealed)==sealed_digest&&entry.identity.domain==Domain::Data&&pack.domain==Domain::Data
+    && entry.identity.binding_id==binding_id&&entry.pack_id==pack.id,"packed catalog manifest identity mismatch");
+ let key=record_key(&entry.identity.logical_id,Domain::Data);
+ ensure!(!m.tombstones.contains_key(&key)&&m.entries.get(&key)==Some(entry)&&m.packs.get(&pack.id)==Some(pack),"packed catalog descriptor differs from authenticated manifest");
+ fence()?;
+ let bytes=read_entry(store,&m,&entry.identity.logical_id,Domain::Data,codec)?;
+ let final_sealed=store.read_manifest(generation)?;
+ ensure!(final_sealed.len()<=MAX_MANIFEST_STORED&&final_sealed==sealed,"packed catalog sealed manifest changed");
+ fence()?;Ok(bytes)
+}
 /// Retrieve immutable authenticated-record bytes for a relocation without re-encoding.
 pub fn copy_committed_live_record(store:&impl PackStore,binding_id:&str,generation:u64,id:&str,domain:Domain,codec:&impl RecordCodec)->Result<Encoded>{
  let m=load_manifest(store,binding_id,generation,codec)?;copy_live_record(store,&m,id,domain)

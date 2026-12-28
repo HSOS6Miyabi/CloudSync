@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use crate::{allow_roots::Binding, large_file_streaming_chunk::{ExternalChunkFormat, LargeScaleLimits, LargeSplitConfig, WireSplitOutcome}, model::valid_path};
 
+#[cfg(windows)]
+#[path = "managed_streaming_catalog_v4_held_members.rs"] mod held_members;
+#[cfg(windows)]
+pub(crate) use held_members::{with_observed_first_candidate,with_cold_verified_read};
 const VERSION: u32 = 4;
 const MAX_ROWS: usize = 8192;
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
@@ -38,7 +42,7 @@ pub(crate) enum StreamingRouteV4 {
     FreshLocalStreaming { split: LargeSplitConfig },
 }
 impl StreamingRouteV4 {
-    fn explicit(&self) -> Result<&LargeSplitConfig> {
+    pub(crate) fn explicit(&self) -> Result<&LargeSplitConfig> {
         let Self::FreshLocalStreaming { split } = self else {
             anyhow::bail!("explicit V4 streaming route required");
         };
@@ -48,7 +52,7 @@ impl StreamingRouteV4 {
 }
 
 // Separate storage identity; the logical external wire leaf is never this ID.
-fn storage_id(logical_id: &str, proposal_id: &str) -> String {
+pub(crate) fn storage_id(logical_id: &str, proposal_id: &str) -> String {
     blake3::hash(format!("{DOMAIN}/{logical_id}/{proposal_id}").as_bytes()).to_hex().to_string()
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -129,7 +133,32 @@ pub(crate) struct StreamingCatalogWireV4 {
     // A sorted array, not a map whose duplicate JSON keys could collapse.
     entries: Vec<EntryV4>,
 }
+// Private first-row association, not authority to commit or publish.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FirstRowV4 {
+    pub(crate) selection_revision: u64,
+    pub(crate) logical_id: String,
+    pub(crate) path: String,
+    pub(crate) proposal_id: String,
+    pub(crate) storage_id: String,
+    pub(crate) logical_bytes: u64,
+    pub(crate) logical_digest: String,
+    pub(crate) sealed_manifest_digest: String,
+    pub(crate) physical_census_digest: String,
+    pub(crate) terminal_receipt_digest: String,
+}
 impl StreamingCatalogWireV4 {
+    pub(crate) fn first_row_scope(&self) -> Result<FirstRowV4> {
+        self.validate(&self.route,&self.binding,&self.repo_id,self.selection_revision,1)?;
+        let row = self.entries.first().context("V4 first row missing")?;
+        let EntryLayoutV4::StreamingV4 { observed } = &row.layout;
+        Ok(FirstRowV4 { selection_revision:self.selection_revision, logical_id:row.logical_id.clone(),
+            path:row.path.clone(), proposal_id:observed.proposal_id.clone(), storage_id:observed.storage_id.clone(),
+            logical_bytes:observed.logical_bytes,logical_digest:observed.logical_digest.clone(),
+            sealed_manifest_digest:observed.sealed_manifest_digest.clone(), physical_census_digest:observed.physical_census_digest.clone(),
+            terminal_receipt_digest:observed.terminal_receipt_digest.clone() })
+    }
     pub(crate) fn fresh(
         route: StreamingRouteV4, binding: Binding, repo_id: String, selection_revision: u64,
     ) -> Result<Self> {
@@ -375,10 +404,10 @@ fn candidate_from_p5_outcome(route: &StreamingRouteV4, binding: &Binding,
 mod tests {
     use super::*;
     fn binding() -> Binding { Binding::new("local", "fixture", "root").unwrap() }
-    fn route() -> StreamingRouteV4 {
+    pub(super) fn route() -> StreamingRouteV4 {
         StreamingRouteV4::FreshLocalStreaming { split: LargeSplitConfig { format: ExternalChunkFormat::rclone_default(None), threshold_bytes: 4*1024*1024, part_bytes: 4*1024*1024 } }
     }
-    fn sample() -> StreamingCatalogWireV4 {
+    pub(super) fn sample() -> StreamingCatalogWireV4 {
         let mut c = StreamingCatalogWireV4::fresh(route(), binding(), "a".repeat(64), 1).unwrap();
         c.generation=1;
         let logical_id="b".repeat(64);let proposal_id="c".repeat(64);
@@ -544,4 +573,9 @@ mod tests {
             journal_op_dir:"synthetic".into(),published_data_parts:1,total_data_parts:2,
             telemetry:Default::default()}).is_err());
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_first_wire_v4() -> (StreamingCatalogWireV4, StreamingRouteV4, Binding, String) {
+    let model=tests::sample(); (model.clone(),tests::route(),model.binding.clone(),model.repo_id.clone())
 }

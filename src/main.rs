@@ -103,6 +103,12 @@ enum Command{
     /// Explicit internal split catalog V3 (new private profile only; first selected file, no legacy migration).
     #[cfg(windows)]
     ManagedSplitV3{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedSplitV3Command},
+    /// Explicit first two-file Data Pack in a new private isolated Local repository.
+    #[cfg(windows)]
+    ManagedPackedData{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedPackedDataCommand},
+    /// Explicit fresh selected V4 streaming repository. No automatic sync or old profile adoption.
+    #[cfg(windows)]
+    ManagedStreamingV4{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedStreamingV4Command},
     /// Mirror local files directly to a client-owned storage destination.
     Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long,requires="once",conflicts_with_all=["check_remote_mtime","delete_remote"],help="Permanently bind this index to two-way additions only (Windows Local/S3/WebDAV). Edits and deletes stop sync.")]sync_additions:bool,#[arg(long,requires="once",conflicts_with_all=["sync_additions","check_remote_mtime","delete_remote"],help="Guarded two-way Local file updates on Windows. Dedicated index, retain prior versions and stop on conflicts or removals.")]sync_local_updates:bool,#[arg(long,requires="once",conflicts_with_all=["initialize","sync_additions","sync_local_updates","check_remote_mtime","delete_remote"],help="Recover one interrupted Windows Local update by exact receipt. No ordinary sync.")]recover_local_update:bool,#[arg(long,conflicts_with_all=["check_remote_mtime","sync_additions","sync_local_updates","recover_local_update"],help="Opt-in general Direct bidirectional synchronization (Local, S3, WebDAV, SFTP) with verified versions, conflict protection, and durable journal recovery.")]sync_bidirectional:bool,#[arg(long,requires="sync_bidirectional",help="Propagate verified remote deletions to local files and empty directories.")]delete_local:bool,#[arg(long,requires="sync_bidirectional",help="Converge two-way concurrent file edits by keeping the remote version alongside as a conflict copy.")]conflict_copy:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
     /// Browse, search, paginate, preview, or commit Direct selective-sync folder policies across Local, S3, WebDAV, and SFTP.
@@ -187,12 +193,41 @@ impl ManagedSplitV3PartProfile {
 }
 #[cfg(windows)]
 #[derive(Subcommand)]
+enum ManagedStreamingV4Command{
+    /// Initialize a fresh private one-file profile; explicit portable 4/8 MiB part, not S3 wire sizing.
+    Init{#[arg(long)]workspace:PathBuf,#[arg(long)]repository:PathBuf,#[arg(long)]select:String,
+        #[arg(long,default_value="off",value_parser=["off","gzip","zstd"])]compression:String,
+        #[arg(long)]content_crypt:bool,#[arg(long,value_enum,default_value="standard-4-mib")]part_profile:ManagedSplitV3PartProfile,
+        #[arg(long,required=true)]execute:bool},
+    PutFirst{#[arg(long)]path:String,#[arg(long,required=true)]execute:bool},
+    ReadFirst{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
+}
+#[cfg(windows)]
+#[derive(Subcommand)]
 enum ManagedSplitV3Command{
     /// Initialize an explicitly selected new V3 profile: existing empty private state, new repository, existing private workspace.
     Init{#[arg(long)]workspace:PathBuf,#[arg(long)]repository:PathBuf,#[arg(long,required=true)]select:Vec<String>,#[arg(long,value_enum,default_value="standard-4-mib")]part_profile:ManagedSplitV3PartProfile,#[arg(long,required=true)]execute:bool},
     /// First fresh root-level selected Raw file: fixed 4MiB/508MiB or explicit 8MiB/1016MiB extent. No overwrite or second generation.
     SyncFirst{#[arg(long)]path:String,#[arg(long,required=true)]execute:bool},
     /// Verified cold read of the one committed selected V3 file to a new separate private destination; never overwrite or change baseline.
+    ReadFirst{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
+}
+#[cfg(windows)]
+#[derive(Clone,Copy,clap::ValueEnum)]
+enum ManagedPackedDataTarget{
+    #[value(name="8-mib")] Mib8,
+    #[value(name="16-mib")] Mib16,
+    #[value(name="32-mib")] Mib32,
+}
+#[cfg(windows)]
+impl ManagedPackedDataTarget{fn bytes(&self)->usize{match self{Self::Mib8=>8*1024*1024,Self::Mib16=>16*1024*1024,Self::Mib32=>32*1024*1024}}}
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum ManagedPackedDataCommand{
+    PutFirst{#[arg(long)]workspace:PathBuf,#[arg(long)]repository:PathBuf,#[arg(long,required=true,num_args=2)]select:Vec<String>,#[arg(long,value_enum,default_value="raw")]compression:ManagedCompression,#[arg(long)]content_crypt:bool,#[arg(long,required=true)]execute:bool},
+    /// Pack 2–32 explicitly selected same-folder leaves in a new private profile; singleton groups remain uncommitted.
+    PutFolderBatch{#[arg(long)]workspace:PathBuf,#[arg(long)]repository:PathBuf,#[arg(long)]folder:String,#[arg(long,required=true,num_args=2..=32)]select:Vec<String>,#[arg(long,value_enum,default_value="16-mib")]target:ManagedPackedDataTarget,#[arg(long,value_enum,default_value="raw")]compression:ManagedCompression,#[arg(long)]content_crypt:bool,#[arg(long,required=true)]execute:bool},
+    ReadBatchFile{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
     ReadFirst{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
 }
 #[cfg(windows)]
@@ -683,6 +718,18 @@ fn run()->Result<()>{
         return Ok(())
     }
     #[cfg(windows)]
+    if let Command::ManagedStreamingV4{state,command}=&a.command{
+        let out=match command{
+            ManagedStreamingV4Command::Init{workspace,repository,select,compression,content_crypt,part_profile,execute}=>
+                cloudsync::local_managed_repository::managed_streaming_v4_init(state,workspace,repository,select,compression,*content_crypt,part_profile.bytes(),*execute)?,
+            ManagedStreamingV4Command::PutFirst{path,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_put_first(state,path,*execute)?,
+            ManagedStreamingV4Command::ReadFirst{path,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_first(state,path,output,*execute)?,
+        };
+        println!("{}",serde_json::to_string(&out)?);
+        ensure!(out["status"]!="held_after_attempt","V4 retained attempt unresolved; inspect, do not replay");
+        return Ok(())
+    }
+    #[cfg(windows)]
     if let Command::ManagedSplitV3{state,command}=&a.command{
         let out=match command{
             ManagedSplitV3Command::Init{workspace,repository,select,part_profile,execute}=>cloudsync::local_managed_repository::managed_split_v3_init_with_part(state,workspace,repository,select.clone(),*execute,part_profile.bytes())?,
@@ -730,6 +777,22 @@ fn run()->Result<()>{
         };
         println!("{}",serde_json::to_string(&out)?);
         return Ok(());
+    }
+    #[cfg(windows)]
+    if let Command::ManagedPackedData{state,command}=&a.command{
+        let out=match command{
+            ManagedPackedDataCommand::PutFirst{workspace,repository,select,compression,content_crypt,execute}=>{
+                let format=match compression{ManagedCompression::Raw=>cloudsync::immutable_pack::Format::Raw,ManagedCompression::Gzip=>cloudsync::immutable_pack::Format::Gzip,ManagedCompression::Zstd=>cloudsync::immutable_pack::Format::Zstd};
+                cloudsync::local_managed_repository::managed_packed_data_put_first(state,workspace,repository,select.clone(),format,*content_crypt,*execute)?
+            },
+            ManagedPackedDataCommand::ReadFirst{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_first(state,path,output,*execute)?,
+            ManagedPackedDataCommand::PutFolderBatch{workspace,repository,folder,select,target,compression,content_crypt,execute}=>{
+                let format=match compression{ManagedCompression::Raw=>cloudsync::immutable_pack::Format::Raw,ManagedCompression::Gzip=>cloudsync::immutable_pack::Format::Gzip,ManagedCompression::Zstd=>cloudsync::immutable_pack::Format::Zstd};
+                cloudsync::local_managed_repository::managed_packed_data_put_folder_batch(state,workspace,repository,folder.clone(),select.clone(),target.bytes(),format,*content_crypt,*execute)?
+            },
+            ManagedPackedDataCommand::ReadBatchFile{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_batch_file(state,path,output,*execute)?,
+        };
+        println!("{}",serde_json::to_string(&out)?);ensure!(out["status"]!="held_retained_state"&&out["status"]!="held_singleton_requires_separate_scope","packed state unresolved or singleton; inspect retained state, do not replay");return Ok(())
     }
     #[cfg(windows)]
     if let Command::ManagedLocal{state,command}=&a.command{
@@ -895,7 +958,7 @@ fn run()->Result<()>{
         #[cfg(windows)]
         Command::ManagedLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
-        Command::ManagedSplitV3{..}=>unreachable!("handled before ordinary workspace initialization"),
+        Command::ManagedSplitV3{..}|Command::ManagedPackedData{..}|Command::ManagedStreamingV4{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(debug_assertions)]
         Command::WpsProbeFolder{personal_space,storage,folder,mode}=>{
             let mut config=cloudsync::remote_store::Config::read(&storage)?;
@@ -1402,6 +1465,27 @@ fn managed_local_fresh_raw_export_cli_requires_explicit_execute_and_fixed_profil
 
 #[cfg(all(test,windows))]
 #[test]
+fn managed_streaming_v4_distinct_cli_requires_execute_and_explicit_profile(){
+ std::thread::Builder::new().name("v4-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
+    let init=["cloudsync","managed-streaming-v4","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin"];
+    assert!(Args::try_parse_from(init).is_err());let mut exact=init.to_vec();exact.push("--execute");
+    assert!(matches!(Args::try_parse_from(exact).unwrap().command,Command::ManagedStreamingV4{command:ManagedStreamingV4Command::Init{
+        content_crypt:false,part_profile:ManagedSplitV3PartProfile::Standard4MiB,execute:true,compression,..},..} if compression=="off"));
+    let mut combined=init.to_vec();combined.extend(["--compression","gzip","--content-crypt","--part-profile","standard-8-mib","--execute"]);
+    assert!(matches!(Args::try_parse_from(combined).unwrap().command,Command::ManagedStreamingV4{command:ManagedStreamingV4Command::Init{
+        content_crypt:true,part_profile:ManagedSplitV3PartProfile::Standard8MiB,execute:true,compression,..},..} if compression=="gzip"));
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","put-first","--path","fresh.bin"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","put-first","--path","fresh.bin","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::PutFirst{execute:true,..},..}));
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-first","--path","fresh.bin","--output","new.bin"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-first","--path","fresh.bin","--output","new.bin","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::ReadFirst{execute:true,..},..}));
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","sync-first","--path","fresh.bin","--execute"]).unwrap().command,
+        Command::ManagedSplitV3{..}));
+ }).expect("V4 parser fixture spawn").join().expect("V4 parser fixture assertions");
+}
+#[cfg(all(test,windows))]
+#[test]
 fn managed_split_v3_explicit_cli_is_distinct_and_requires_execute(){
  let init=["cloudsync","managed-split-v3","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin"];
  assert!(Args::try_parse_from(init).is_err());let mut exact=init.to_vec();exact.push("--execute");
@@ -1435,4 +1519,31 @@ fn managed_processor_rule_cli_is_additive_explicit_and_cas_bound(){
  let ordinary=Args::try_parse_from(["cloudsync","processor-policy","--root","fixture-root","--state","fixture-state","get"]).unwrap();
  assert!(matches!(ordinary.command,Command::ProcessorPolicy{command:WorkspaceProcessorPolicyCommand::Get{target:None},..}));
   }).expect("start processor CLI parser fixture").join().expect("processor CLI parser fixture panicked");
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_packed_data_cli_requires_explicit_two_input_manual_scope(){
+    // The production parser uses a 32MiB stack; preserve that exact context.
+    std::thread::Builder::new().name("managed_packed_data_cli_requires_explicit_two_input_manual_scope".into()).stack_size(32*1024*1024).spawn(||{
+    use clap::Parser;
+    let args=["cloudsync","managed-packed-data","--state","state","put-first","--workspace","work","--repository","repo","--select","one.bin","two.bin","--compression","gzip","--content-crypt","--execute"];
+    assert!(matches!(Args::try_parse_from(args).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::PutFirst{select,compression:ManagedCompression::Gzip,content_crypt:true,execute:true,..},..} if select==["one.bin","two.bin"]));
+    assert!(Args::try_parse_from(&args[..args.len()-1]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","put-first","--workspace","work","--repository","repo","--select","one.bin","--execute"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","read-first","--path","one.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReadFirst{execute:true,..},..}));
+    }).expect("start packed CLI parser fixture").join().expect("packed CLI parser fixture panicked");
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_packed_folder_batch_cli_requires_explicit_folder_target_and_selected_leaves(){
+    // The production parser uses a 32MiB stack; preserve that exact context.
+    std::thread::Builder::new().name("managed_packed_folder_batch_cli_requires_explicit_folder_target_and_selected_leaves".into()).stack_size(32*1024*1024).spawn(||{
+    use clap::Parser;
+    let args=["cloudsync","managed-packed-data","--state","state","put-folder-batch","--workspace","work","--repository","repo","--folder","Docs","--select","a.bin","b.bin","c.bin","d.bin","--target","8-mib","--execute"];
+    assert!(matches!(Args::try_parse_from(args).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::PutFolderBatch{folder,select,target,execute:true,..},..} if folder=="Docs"&&select.len()==4&&target.bytes()==8*1024*1024));
+    assert!(Args::try_parse_from(&args[..args.len()-1]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","read-batch-file","--path","Docs/a.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReadBatchFile{execute:true,..},..}));
+    }).expect("start packed CLI parser fixture").join().expect("packed CLI parser fixture panicked");
 }

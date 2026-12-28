@@ -32,7 +32,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::windows::fs::OpenOptionsExt,
+    os::windows::fs::{MetadataExt,OpenOptionsExt},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -712,8 +712,21 @@ fn ensure_ordinary_dir(p: &Path) -> Result<PathBuf> {
     Ok(c)
 }
 
+// Fresh selected V4 explicitly forbids placeholder/recall source reads.
+// Existing external P5 public export/resume source behavior stays unchanged.
+pub(crate) fn v4_resident_attributes(attributes:u32)->bool{
+    const REPARSE:u32=0x00000400;const OFFLINE:u32=0x00001000;const RECALL_ON_OPEN:u32=0x00040000;const RECALL_ON_DATA_ACCESS:u32=0x00400000;
+    attributes&(REPARSE|OFFLINE|RECALL_ON_OPEN|RECALL_ON_DATA_ACCESS)==0
+}
+pub(crate) fn v4_resident_metadata(meta:&fs::Metadata)->Result<()>{
+    ensure!(v4_resident_attributes(meta.file_attributes()),"V4 selected source is reparse, offline or recall-required");Ok(())
+}
 fn open_held_source(path: &Path, max_bytes: u64) -> Result<(File, String, u64)> {
-    security::ordinary(path, false)?;
+    open_held_source_checked(path,max_bytes,false)
+}
+fn open_held_source_checked(path:&Path,max_bytes:u64,require_resident:bool)->Result<(File,String,u64)>{
+    let named=security::ordinary(path, false)?;
+    if require_resident{v4_resident_metadata(&named)?;}
     security::local_ntfs(path)?;
     ensure!(
         path.canonicalize()? == path,
@@ -723,10 +736,11 @@ fn open_held_source(path: &Path, max_bytes: u64) -> Result<(File, String, u64)> 
     let f = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|if require_resident{0x00100000}else{0})
         .open(path)?;
     let id = security::locked_id(&f)?;
-    let len = f.metadata()?.len();
+    let held=f.metadata()?;if require_resident{v4_resident_metadata(&held)?;security::locked_path_matches(&f,path)?;}
+    let len = held.len();
     ensure!(
         len <= max_bytes,
         "source size {len} exceeds max_logical_bytes {max_bytes}"
@@ -1509,6 +1523,51 @@ pub fn export_large_streaming_recoverable(
     manifest_seal: Option<(&Binding, &str, &LargeChunkManifestCodecV4)>,
     fault: FaultInjection,
 ) -> Result<ExportOutcome> {
+    export_large_streaming_impl(source_path,logical_name,destination_root,journal_root,transform,content_key,split_mode,limits,manifest_seal,fault,None)
+}
+
+// Crate-private single-use reservation for a fresh authenticated catalog
+// route. No public caller can supply or replay a prior proposal ID. Existing
+// public exports still generate their ID at the original point.
+pub(crate) struct PreparedStreamingProposal(String);
+impl PreparedStreamingProposal {
+    pub(crate) fn reserve() -> Result<Self> {
+        let value=random_proposal_id()?;
+        ensure!(value.bytes().any(|b|b!=b'0'),"empty streaming proposal");
+        Ok(Self(value))
+    }
+    pub(crate) fn id(&self)->&str{&self.0}
+}
+
+pub(crate) fn export_large_streaming_prepared(
+    source_path: &Path,
+    logical_name: &str,
+    destination_root: &Path,
+    journal_root: &Path,
+    transform: CombinedTransformSpec,
+    content_key: Option<&ContentKeyMaterial<'_>>,
+    split_mode: &LargeSplitMode,
+    limits: LargeScaleLimits,
+    manifest_seal: Option<(&Binding, &str, &LargeChunkManifestCodecV4)>,
+    fault: FaultInjection,
+    proposal: PreparedStreamingProposal,
+) -> Result<ExportOutcome> {
+    export_large_streaming_impl(source_path,logical_name,destination_root,journal_root,transform,content_key,split_mode,limits,manifest_seal,fault,Some(proposal))
+}
+
+fn export_large_streaming_impl(
+    source_path: &Path,
+    logical_name: &str,
+    destination_root: &Path,
+    journal_root: &Path,
+    transform: CombinedTransformSpec,
+    content_key: Option<&ContentKeyMaterial<'_>>,
+    split_mode: &LargeSplitMode,
+    limits: LargeScaleLimits,
+    manifest_seal: Option<(&Binding, &str, &LargeChunkManifestCodecV4)>,
+    fault: FaultInjection,
+    proposal: Option<PreparedStreamingProposal>,
+) -> Result<ExportOutcome> {
     let started = Instant::now();
     let mem_before = ProcessMemorySnapshot::capture();
     let mut peak_rss = mem_before.peak_working_set_bytes;
@@ -1543,7 +1602,7 @@ pub fn export_large_streaming_recoverable(
     );
 
     let (mut source_file, source_id, source_bytes) =
-        open_held_source(source_path, limits.max_logical_bytes)?;
+        open_held_source_checked(source_path,limits.max_logical_bytes,proposal.is_some())?;
 
     // Conservative disk precheck: staged parts + destination parts + reserve
     let approx_wire = if transform.encrypt {
@@ -1561,13 +1620,15 @@ pub fn export_large_streaming_recoverable(
         "insufficient free disk space for recoverable streaming export"
     );
 
-    let proposal_id = random_proposal_id()?;
+    let require_resident=proposal.is_some();
+    let proposal_id = match proposal {Some(p)=>p.0,None=>random_proposal_id()?};
     let op_dir = journal_dir.join(format!("op-{}", &proposal_id[..32]));
     let staged_dir = op_dir.join("staged");
     fs::create_dir(&op_dir)?;
     fs::create_dir(&staged_dir)?;
 
     let (source_b3, source_sha256, source_md5) = hash_file_streaming(&mut source_file, source_bytes)?;
+    if require_resident{v4_resident_metadata(&source_file.metadata()?)?;security::locked_path_matches(&source_file,source_path)?;}
     ensure!(
         security::locked_id(&source_file)? == source_id
             && source_file.metadata()?.len() == source_bytes,
@@ -1714,6 +1775,7 @@ pub fn export_large_streaming_recoverable(
         (Some(actual_mode), d_role, Some(s_role))
     };
 
+    if require_resident{v4_resident_metadata(&source_file.metadata()?)?;security::locked_path_matches(&source_file,source_path)?;}
     ensure!(
         security::locked_id(&source_file)? == source_id
             && source_file.metadata()?.len() == source_bytes,
@@ -3255,4 +3317,11 @@ impl Read for MixedCompressibleLargeStream {
         self.pos += n as u64;
         Ok(n)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn streaming_v4_resident_source_flags_exclude_offline_and_recall(){
+    assert!(v4_resident_attributes(0x80));assert!(v4_resident_attributes(0x20));
+    for flag in [0x400,0x1000,0x40000,0x400000]{assert!(!v4_resident_attributes(flag));assert!(!v4_resident_attributes(flag|0x20));}
 }

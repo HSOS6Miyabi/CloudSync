@@ -11,6 +11,26 @@ use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},
  #[cfg(windows)]
  #[path="managed_split_catalog_v3.rs"] mod split_catalog_v3;
  #[cfg(windows)]
+ #[path="managed_packed_catalog_successor.rs"] pub(crate) mod packed_catalog_successor;
+ #[cfg(windows)]
+ pub fn managed_packed_data_put_first(state:&Path,workspace:&Path,repository:&Path,paths:Vec<String>,format:crate::immutable_pack::Format,encrypted:bool,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::cli_put_first(state,workspace,repository,paths,format,encrypted,execute)}
+ #[cfg(windows)]
+ pub fn managed_packed_data_read_first(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::cli_read_first(state,path,output,execute)}
+ #[cfg(windows)]
+ pub fn managed_packed_data_put_folder_batch(state:&Path,workspace:&Path,repository:&Path,folder:String,leaves:Vec<String>,target:usize,format:crate::immutable_pack::Format,encrypted:bool,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::cli_put_batch(state,workspace,repository,folder,leaves,target,format,encrypted,execute)}
+ #[cfg(windows)]
+ pub fn managed_packed_data_read_batch_file(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::cli_read_batch(state,path,output,execute)}
+ #[cfg(windows)]
+ #[path="managed_streaming_catalog_v4_attachment.rs"] mod streaming_catalog_v4_attachment;
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_init(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{
+    streaming_catalog_v4_attachment::session::init(state,workspace,repository,selected,compression,encrypt,part,execute)
+ }
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_put_first(state:&Path,path:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::put_first(state,path,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_read_first(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_first(state,path,output,execute)}
+ #[cfg(windows)]
  pub fn managed_split_v3_init(state:&Path,workspace:&Path,repository:&Path,selected:Vec<String>,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_init(state,workspace,repository,selected,execute)}
  #[cfg(windows)]
  pub fn managed_split_v3_init_with_part(state:&Path,workspace:&Path,repository:&Path,selected:Vec<String>,execute:bool,part:u64)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_init_with_part(state,workspace,repository,selected,execute,part)}
@@ -72,6 +92,8 @@ pub trait Authority{
  fn object(&self,_binding:&Binding,_logical_id:&str,_logical_path:&str)->bool{false}
  // Pack manifests may describe the entire root: root-wide grant is mandatory.
  fn all_packs(&self,_binding:&Binding)->bool{false}
+ // Distinct fresh packed-data repository admission, never inferred from old catalog grants.
+ fn fresh_packed_data_catalog(&self,_binding:&Binding,_repo_id:&str,_path:&Path)->bool{false}
 
  // Root-wide directory catalog authority; history is separate from current path.
  fn catalog(&self,_binding:&Binding)->bool{false}
