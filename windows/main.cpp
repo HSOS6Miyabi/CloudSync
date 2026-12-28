@@ -5549,16 +5549,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 status=ui::tr(L"Refresh to check storage usage again.");
             }
             if(v.compact&&!error&&!status.empty()&&detail.empty()){detail=status;status.clear();}
-            v.summary.Text(hstring(summary));
             v.bar.Visibility(showBar?Visibility::Visible:Visibility::Collapsed);
             v.bar.Value(showBar?percent:0.0);
             Automation::AutomationProperties::SetName(v.bar,hstring(ui::tr(L"Storage used")));
-            Automation::AutomationProperties::SetHelpText(v.bar,hstring(summary));
             const bool trayCapacity=&v==&capacityPanel;
             if(!loading&&trayCapacity&&(error||capacity.state==L"unsupported")&&!capacity.detail.empty())
                 summary=capped_text(capacity.detail,120);
             if(!loading&&capacity.state==L"ok"&&capacity.backend==L"wps"&&!capacity.detail.empty())
                 summary=capacity.detail+L" · "+summary;
+            v.summary.Text(hstring(summary));
+            Automation::AutomationProperties::SetHelpText(v.bar,hstring(summary));
             v.detail.Text(hstring(detail));v.detail.Visibility(!trayCapacity&&!detail.empty()?Visibility::Visible:Visibility::Collapsed);
             v.source.Text(hstring(source));v.source.Visibility(!trayCapacity&&!source.empty()?Visibility::Visible:Visibility::Collapsed);
             v.status.Text(hstring(status));v.status.Visibility(!trayCapacity&&!status.empty()?Visibility::Visible:Visibility::Collapsed);
