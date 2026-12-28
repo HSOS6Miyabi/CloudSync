@@ -1,0 +1,106 @@
+{
+  "schema": "p1-public-evidence-subset-v1",
+  "originalSourceCommit": "3c67b1f4d7bda2d24557190a16b8d229632f0875",
+  "originalSourceTree": "104079173abfe4429465fc06988c5f76f1a9a981",
+  "fixtureSourceCommit": "ed44be067a05741523858f0bc7641b7a722bdde7",
+  "fixtureSourceTree": "a2169768b264f35b7c0929a573387f4e4de224c5",
+  "selector": "registered_joint_same_file_wide_policy_visual",
+  "originalEvidenceCount": 11,
+  "publishedOriginalCropCount": 5,
+  "originalEvidence": [
+    {
+      "file": "details-full.png",
+      "bytes": 151522,
+      "sha256": "21942736B2DAAF08EA3AB1856DAE311277BD75BEC4C0D3002FF2A253BD168D51",
+      "includedOriginalCrop": false,
+      "retainedOriginalLocally": true
+    },
+    {
+      "file": "details-row.png",
+      "bytes": 8467,
+      "sha256": "AE0772FF3C44EA0ED1A0DE54F508823A67784280720DE0F0D34D86EFB4ED2639",
+      "includedOriginalCrop": true,
+      "retainedOriginalLocally": true
+    },
+    {
+      "file": "details-policy-cell.png",
+      "bytes": 4711,
+      "sha256": "12A01FDB8514D2A6895D5E195F94A013F0D96A869734AEAB4C56AB91F5BCB142",
+      "includedOriginalCrop": true,
+      "retainedOriginalLocally": true
+    },
+    {
+      "file": "properties-details-full.png",
+      "bytes": 39731,
+      "sha256": "C66F420F27E4AF65CECAAFB1A37B28125FF6845A1FF8F861B8A255462C671342",
+      "includedOriginalCrop": false,
+      "retainedOriginalLocally": true
+    },
+    {
+      "file": "properties-details-page.png",
+      "bytes": 25834,
+      "sha256": "8F4240AA5BFF49C91CBF35F44E70356E9FA20660D2D7FA0D5FD3A9CE246BBB65",
+      "includedOriginalCrop": false,
+      "retainedOriginalLocally": true
+    },
+    {
+      "file": "large-icons-full.png",
+      "bytes": 153227,
+      "sha256": "447ACA1F5C8D65C80C903212112BED7C33A6FF9839A7B0D2FF46DF56B726DA09",
+      "includedOriginalCrop": false,
+      "retainedOriginalLocally": true
+    },
+    {
+      "file": "large-icons-item.png",
+      "bytes": 3751,
+      "sha256": "383A7FB16F386E9ECC5987FDF931C6C41F1992C2594C6048F6E576E67479D5F8",
+      "includedOriginalCrop": true,
+      "retainedOriginalLocally": true
+    },
+    {
+      "file": "medium-icons-full.png",
+      "bytes": 152087,
+      "sha256": "4E00A6AE6A74E43F9EA879A01D2A75F42D579DF806A40FDED02417FCC186B80F",
+      "includedOriginalCrop": false,
+      "retainedOriginalLocally": true
+    },
+    {
+      "file": "medium-icons-item.png",
+      "bytes": 3000,
+      "sha256": "BB409F6274131E03A546FC24C686F8013A486A5F947B228EA08BD678C103BED5",
+      "includedOriginalCrop": true,
+      "retainedOriginalLocally": true
+    },
+    {
+      "file": "small-icons-full.png",
+      "bytes": 151173,
+      "sha256": "94E27FE0DFE22B41B02C2B50400B8EEC58CDC450CAA7F81EB114DD90ECDFCF22",
+      "includedOriginalCrop": false,
+      "retainedOriginalLocally": true
+    },
+    {
+      "file": "small-icons-item.png",
+      "bytes": 2845,
+      "sha256": "BE8BB2516CB463C74A1A356E34CA0A497C911883D9F3DB24E90BDBA61288457A",
+      "includedOriginalCrop": true,
+      "retainedOriginalLocally": true
+    }
+  ],
+  "actualEvidenceScope": {
+    "v2PolicyOnly": true,
+    "id7": false,
+    "naturalExit": 0,
+    "controllerIssues": 0,
+    "detailsSameItemSixGlyphs": true,
+    "otherIconViewsTwoVisibleClusters": true,
+    "otherIconViewsFullFivePolicyStripObserved": false,
+    "grayGlyphRoleVerified": false,
+    "propertiesMetadataOnly": true,
+    "jointV3Actual": false,
+    "win11Actual": false,
+    "columnAndViewRestored": true,
+    "nativeAbsenceAfterRetirement": true,
+    "contentUnchanged": true
+  },
+  "note": "Only five original, unmodified crops are included. All six other original screenshots and the original evidence metadata remain retained in the local external source. Their hashes identify originals, not newly redacted or regenerated images."
+}
