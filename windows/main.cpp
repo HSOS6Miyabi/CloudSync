@@ -8685,7 +8685,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             localHost.stop_connecting=[]{};
             auto wizard=std::make_shared<setup_ui::WizardUi>(std::move(localHost));wizard->build(fixture);
             setup_ui::Initial initial;initial.configured=true;initial.server_url=L"http://127.0.0.1:1";
-            initial.token=L"synthetic-fixture-not-credentials";initial.root=rootPath.wstring();initial.state=statePath.wstring();
+            initial.token=L"0123456789abcdef"; // fixed synthetic value, never sentinitial.root=rootPath.wstring();initial.state=statePath.wstring();
             wizard->open(initial);for(int i=0;i<5;++i)wizard->next();
             if(!wizard->waiting_for_reconnect()||wizard->step()!=setup_ui::Step::Review||child)
                 throw std::runtime_error("retry notice fixture did not reach isolated connecting Review");
@@ -8741,7 +8741,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(file!=INVALID_HANDLE_VALUE){
                 std::string_view data=passed?
                     R"({"scope":"owned_retry_notice_ui_fixture","passed":true,"real_winui_layout_peer":true,"actual_sync_agent":false,"provider_tested":false,"pixel_tested":false})":
-                    R"({"scope":"owned_retry_notice_ui_fixture","passed":false,"actual_sync_agent":false,"provider_tested":false,"pixel_tested":false})";
+                    R"({"scope":"owned_retry_notice_ui_fixture","passed":false,"actual_sync_agent":null,"provider_tested":false,"pixel_tested":false})";
                 DWORD written{};auto saved=WriteFile(file,data.data(),static_cast<DWORD>(data.size()),&written,nullptr)&&written==data.size()&&FlushFileBuffers(file);
                 CloseHandle(file);passed=passed&&saved;
             }else passed=false;
