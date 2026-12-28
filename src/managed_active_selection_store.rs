@@ -31,6 +31,68 @@ pub(super) struct ActiveRevisionLease<'store,'session>{
  history:History,
  gate:crate::managed_scope_gate::ManagedScopeGate,
 }
+// Prospective selected-pass witness owns the state-root lease, not a borrow
+// of the mutable IndexDb. A short read-only reborrow verifies the *same*
+// live index epoch before each future engine boundary. No shipping caller.
+// This is not operation authority: actual item/version, parent and provider
+// checks still belong to the existing operation immediately at mutation.
+pub(super) struct SelectedPassWitness{
+ epoch:[u8;16],
+ history:History,
+ scope:String,
+ lock_id:String,
+ state_id:String,
+ gate:crate::managed_scope_gate::ManagedScopeGate,
+ initial:active_selection_preflight::Observation,
+ _state_lease:fs::File,
+}
+impl SelectedPassWitness{
+ // None/no record or explicit All does not allocate an epoch or change the
+ // existing sync semantics. Caller must already hold the genuine sync lock.
+ pub(super) fn begin(session:&ManagedSession,index:&mut IndexDb)->Result<Option<Self>>{
+   ensure!(index.scope_epoch.is_none(),"managed selected pass epoch already started");
+   let (history,scope,lock_id,state_id,gate,initial,state_lease)={
+     let store=ActiveStore::open(session,index)?;
+     let history=store.history()?;
+     let Some(record)=history.latest.as_ref() else{return Ok(None)};
+     if matches!(record.selection(),crate::allow_roots::Selection::All){return Ok(None)}
+     let gate=crate::managed_scope_gate::ManagedScopeGate::checked(Some(record.selection().clone()))?;
+     ensure!(gate.only_roots().is_some(),"managed selected pass requires explicit nonempty roots");
+     let initial=active_selection_preflight::observe(session,index,&gate,&session.sync_catalog()?,false,None)?;
+     active_selection_preflight::verify_current(session,index,&initial)?;
+     ensure!(store.history()?==history,"managed selected history changed before pass");
+     (history,store.scope,store.lock_id,store.identity,gate,initial,store._root_lease)
+   };
+   let mut epoch=[0u8;16];getrandom::fill(&mut epoch).map_err(|_|anyhow::anyhow!("managed selected pass epoch unavailable"))?;
+   index.scope_epoch=Some(epoch);
+   let result=Self{epoch,history,scope,lock_id,state_id,gate,initial,_state_lease:state_lease};
+   // Failed final verification or dropped witness poisons this in-memory epoch.
+   // The caller must stop this pass and reopen the actual lock, never reset it.
+   result.verify_initial(session,index)?;Ok(Some(result))
+ }
+ pub(super) fn revision(&self)->u64{self.history.latest.as_ref().map_or(0,|r|r.revision())}
+ pub(super) fn verify_current(&self,session:&ManagedSession,index:&IndexDb)->Result<()>{
+   ensure!(index.scope_epoch==Some(self.epoch),"managed selected pass epoch changed; reopen");
+   let store=ActiveStore::open(session,index)?;
+   ensure!(store.scope==self.scope&&store.lock_id==self.lock_id&&store.identity==self.state_id,"managed selected pass binding changed");
+   ensure!(store.history()?==self.history,"managed selected pass revision changed; reopen");
+   Ok(())
+ }
+ // Separate initial full-inventory proof: use once before any reconciliation.
+ // Later mutations change inventory/catalog normally; do not treat that as
+ // scope omission or reuse this initial snapshot as an operation grant.
+ pub(super) fn verify_initial(&self,session:&ManagedSession,index:&IndexDb)->Result<()>{
+   self.verify_current(session,index)?;
+   active_selection_preflight::verify_current(session,index,&self.initial)?;
+   self.verify_current(session,index)
+ }
+ pub(super) fn file(&self,session:&ManagedSession,index:&IndexDb,path:&str,excluded:bool)->Result<bool>{
+   self.verify_current(session,index)?;self.gate.file(path,excluded)
+ }
+ pub(super) fn directory(&self,session:&ManagedSession,index:&IndexDb,path:&str,excluded:bool)->Result<crate::managed_scope_gate::DirectoryAdmission>{
+   self.verify_current(session,index)?;self.gate.directory(path,excluded)
+ }
+}
 const CLASSIFY_BATCH_ITEMS:usize=4096;
 const CLASSIFY_BATCH_PATH_BYTES:usize=1024*1024;
 #[derive(Clone,Copy)]

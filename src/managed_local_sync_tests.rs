@@ -21,6 +21,7 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "init-a"=>run(&a,Action::Init{workspace:r.join("workspace-a"),repository:r.join("repo"),compression:Compression::Zstd,content_crypt:true}).unwrap(),
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
+ "selected-pass-witness-a"=>ManagedSession::open(&a).unwrap().fixture_selected_pass_witness_short_borrows().unwrap(),
  "active-scope-store-a"=>ManagedSession::open(&a).unwrap().fixture_active_selection_store_review_and_reopen().unwrap(),
  "active-scope-preflight-hold-a"=>ManagedSession::open(&a).unwrap().fixture_active_selection_preflight_hold().unwrap(),
  "workspace-selection-union-b"=>{
@@ -497,6 +498,21 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
  assert!(!fs::read_dir(r.join("state-a")).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".cloudsync-managed-active-selection-stage-v1-")));
 }
 
+ #[test]fn managed_selected_pass_witness_short_borrow_and_reopen_fence(){
+   let r=fixture_root(true);worker(&r,"init-a");let wa=r.join("workspace-a");
+   for folder in ["Included","Excluded"]{fs::create_dir(wa.join(folder)).unwrap();write_owned(wa.join(folder).join("file.txt"),b"retained").unwrap();}
+   assert_eq!(worker(&r,"sync-a")["uploaded"],2);
+   let index=wa.join(".cloudsync-managed-state");let marker=fs::read(index.join("index-marker.json")).unwrap();
+   let repo=own_inventory(&r.join("repo"));let logical=worker(&r,"list-a");
+   let snapshot=||{let db=rusqlite::Connection::open_with_flags(index.join("index.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+     let mut q=db.prepare("SELECT k,path,logical_id,digest,size,local_id FROM baseline ORDER BY k").unwrap();
+     let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();rows};
+   let before=snapshot();let result=worker(&r,"selected-pass-witness-a");
+   for key in ["short_borrow","excluded_held","reopened_epoch_held","revision_drift_held","legacy_all"]{assert_eq!(result[key],true)}assert_eq!(result["sync_activated"],false);
+   assert_eq!(snapshot(),before);assert_eq!(fs::read(index.join("index-marker.json")).unwrap(),marker);
+   assert_eq!(worker(&r,"list-a"),logical);assert_eq!(own_inventory(&r.join("repo")),repo);
+   assert_eq!(fs::read(wa.join("Included/file.txt")).unwrap(),b"retained");assert_eq!(fs::read(wa.join("Excluded/file.txt")).unwrap(),b"retained");
+ }
 #[test]fn managed_active_selection_store_fixture_no_overwrite_and_reopen(){
  let r=fixture_root(true);worker(&r,"init-a");let wa=r.join("workspace-a");
  for folder in ["Included","Excluded"]{fs::create_dir(wa.join(folder)).unwrap();write_owned(wa.join(folder).join("file.txt"),b"retained").unwrap();}
