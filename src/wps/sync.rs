@@ -2096,8 +2096,15 @@ fn pending_upload_revision_for_target(db:&Connection,path:&str,group:i64,parent:
 // logical paths, not a textual prefix or a guessed case/alias mapping. For a
 // directory action also match actual snapshot descendants by their exact WPS
 // namespace or known stable positive ID within the same group. No remote I/O.
+fn has_pending_upload_revisions(db:&Connection)->Result<bool>{
+ Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision
+   WHERE confirmed_id IS NULL OR confirmed_ver IS NULL
+    OR typeof(confirmed_id)<>'integer' OR typeof(confirmed_ver)<>'integer'
+    OR confirmed_id<=0 OR confirmed_ver<=0)",[],|r|r.get(0))?)
+}
 fn pending_upload_subtree_intersects(db:&Connection,prefix:&str,remote:&BTreeMap<String,RemoteNode>,target_dir:Option<(i64,i64)>)->Result<bool>{
  ensure!(model::valid_path(prefix),"invalid pending upload subtree");
+ let slash_prefix=format!("{prefix}/");
  let mut statement=db.prepare("SELECT path,group_id,parent_id,remote_name,expected_id FROM wps_upload_revision
    WHERE confirmed_id IS NULL OR confirmed_ver IS NULL
     OR typeof(confirmed_id)<>'integer' OR typeof(confirmed_ver)<>'integer'
@@ -2111,7 +2118,7 @@ fn pending_upload_subtree_intersects(db:&Connection,prefix:&str,remote:&BTreeMap
   // positive parent ID still proves intersection with the target directory
   // or an observed descendant directory in the same positive group.
   if group>0&&parent>0&&target_dir==Some((group,parent)){return Ok(true)}
-  if remote.iter().any(|(p,n)|!n.is_root&&is_descendant(p,prefix)&&n.group_id==group&&
+  if remote.range::<str, _>((std::ops::Bound::Included(slash_prefix.as_str()), std::ops::Bound::Unbounded)).take_while(|(p,_)|p.starts_with(&slash_prefix)).any(|(_,n)|!n.is_root&&n.group_id==group&&
        ((id>0&&n.id==id)||(n.parent_id==parent&&n.remote_name==name)||
         (group>0&&parent>0&&n.kind=="dir"&&n.id==parent))){return Ok(true)}
  }
@@ -2166,7 +2173,14 @@ fn deferred_planner_directory_topology(base:Option<&Baseline>,node:Option<&Remot
     b.group_id==n.group_id&&b.remote_id==n.id&&b.parent_id==n.parent_id&&b.remote_name==n.remote_name)
 }
 fn planner_path_skipped(skip:&BTreeSet<String>,path:&str)->bool{
- skip.iter().any(|prefix|path==prefix||is_descendant(path,prefix))
+ if skip.is_empty(){return false}
+ if skip.contains(path){return true}
+ let mut cursor=path;
+ while let Some((parent,_))=cursor.rsplit_once('/'){
+  if skip.contains(parent){return true}
+  cursor=parent;
+ }
+ false
 }
 
 // Before a rename/move, both actual namespaces must be free of unresolved
@@ -3108,25 +3122,37 @@ impl WpsSync {
     }
 
     fn subtree_remote_changed(&self, prefix: &str, remote: &BTreeMap<String, RemoteNode>) -> bool {
-        for (path, base) in self.baseline.iter() {
-            if !is_descendant(path, prefix) {
-                continue;
-            }
+        let slash_prefix = format!("{prefix}/");
+        let range = (
+            std::ops::Bound::Included(slash_prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        );
+        for (path, base) in self
+            .baseline
+            .range::<str, _>(range)
+            .take_while(|(p, _)| p.starts_with(&slash_prefix))
+        {
             let Some(node) = remote.get(path) else { return true };
             if !matches_base_remote(base, node) {
                 return true;
             }
         }
-        remote.iter().any(|(path, node)| {
-            !node.is_root && is_descendant(path, prefix) && !self.baseline.contains_key(path)
-        })
+        remote
+            .range::<str, _>(range)
+            .take_while(|(p, _)| p.starts_with(&slash_prefix))
+            .any(|(path, node)| !node.is_root && !self.baseline.contains_key(path))
     }
 
     fn subtree_local_changed(&self, prefix: &str, local: &BTreeMap<String, Entry>) -> bool {
-        for (path, entry) in local.iter() {
-            if !is_descendant(path, prefix) {
-                continue;
-            }
+        let slash_prefix = format!("{prefix}/");
+        let range = (
+            std::ops::Bound::Included(slash_prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        );
+        for (path, entry) in local
+            .range::<str, _>(range)
+            .take_while(|(p, _)| p.starts_with(&slash_prefix))
+        {
             match self.baseline.get(path) {
                 None => return true,
                 Some(base) if !base.local_matches(entry) => return true,
@@ -3157,15 +3183,34 @@ impl WpsSync {
             parent.is_empty() || root_display.iter().any(|r| r == parent) || local.get(parent).is_some_and(|e| e.kind == "dir")
         };
         // 1. Remote renames/moves by stable ID -> rename local in place.
-        let baseline_snapshot: Vec<(String, Baseline)> = self.baseline.iter().map(|(p, b)| (p.clone(), b.clone())).collect();
-        for (old, base) in &baseline_snapshot {
-            if base.kind != "file" || remote.contains_key(old) {
+        // Only snapshot missing baseline files (zero work on steady-state passes)
+        // and index remote files by `(group_id, id)` for O(1) lookup.
+        let missing_files: Vec<(String, Baseline)> = self
+            .baseline
+            .iter()
+            .filter(|(p, b)| b.kind == "file" && !remote.contains_key(*p))
+            .map(|(p, b)| (p.clone(), b.clone()))
+            .collect();
+        let mut remote_file_by_id: std::collections::HashMap<(i64, i64), Vec<String>> =
+            std::collections::HashMap::new();
+        if !missing_files.is_empty() {
+            for (path, n) in remote.iter() {
+                if n.kind == "file" {
+                    remote_file_by_id
+                        .entry((n.group_id, n.id))
+                        .or_default()
+                        .push(path.clone());
+                }
+            }
+        }
+        for (old, base) in &missing_files {
+            if remote.contains_key(old) {
                 continue;
             }
-            let Some((new_path, node)) = remote
-                .iter()
-                .find(|(path, n)| n.id == base.remote_id && n.group_id == base.group_id && path.as_str() != old.as_str() && n.kind == "file")
-                .map(|(p, n)| (p.clone(), n.clone()))
+            let Some((new_path, node)) = remote_file_by_id
+                .get(&(base.group_id, base.remote_id))
+                .and_then(|paths| paths.iter().find(|p| p.as_str() != old.as_str()))
+                .and_then(|p| remote.get(p).map(|n| (p.clone(), n.clone())))
             else {
                 continue;
             };
@@ -3389,20 +3434,27 @@ impl WpsSync {
     }
 
     fn plan(&mut self, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>,recycle:&LocalRecycleShield) -> Result<(Vec<Action>,bool)> {
+        enum PlanBaselineOp {
+            Save(String, Baseline),
+            Remove(String),
+            RemoveTree(String),
+        }
         let mut paths: BTreeSet<String> = BTreeSet::new();
         paths.extend(local.keys().cloned());
         paths.extend(remote.iter().filter(|(_, n)| !n.is_root).map(|(p, _)| p.clone()));
         paths.extend(self.baseline.keys().cloned());
         let mut actions = Vec::new();
         let mut skip: BTreeSet<String> = BTreeSet::new();
-        let mut restore_local: Vec<String> = Vec::new();
-        let mut restore_remote: Vec<String> = Vec::new();
+        let mut restore_local: BTreeSet<String> = BTreeSet::new();
+        let mut restore_remote: BTreeSet<String> = BTreeSet::new();
         let mut pending_bookkeeping=false;
+        let has_pending_revisions = has_pending_upload_revisions(&self.db)?;
+        let mut baseline_ops: Vec<PlanBaselineOp> = Vec::new();
         // Defer only the matched bookkeeping target, not unrelated paths.
         // Return a separate incomplete-pass flag after other legal actions.
         macro_rules! protect_bookkeeping{
             ($path:expr,$subtree:expr,$skip_children:expr)=>{
-                if pending_planner_bookkeeping(&self.db,$path,self.baseline.get($path),remote.get($path),remote,$subtree)?{
+                if has_pending_revisions && pending_planner_bookkeeping(&self.db,$path,self.baseline.get($path),remote.get($path),remote,$subtree)?{
                     pending_bookkeeping=true;
                     if $skip_children||deferred_planner_directory_topology(self.baseline.get($path),remote.get($path)){
                         skip.insert(($path).to_string());
@@ -3423,15 +3475,18 @@ impl WpsSync {
             let l = local.get(&path);
             let r = remote.get(&path);
 
-            if restore_local.iter().any(|prefix| path == *prefix || is_descendant(&path, prefix)) {
+            if planner_path_skipped(&restore_local, &path) {
                 if let Some(node) = r {
                     if node.kind == "dir" {
                         if !l.is_some_and(|e| e.kind == "dir") {
                             actions.push(Action::CreateLocalDir { path: path.clone() });
                         } else {
                             protect_bookkeeping!(&path,false,false);
-                            self.save_baseline(&path, &Baseline::dir(node.group_id, node.id, node.parent_id, &node.remote_name, node.mtime, node.fver))?;
-                            self.baseline.insert(path.clone(), Baseline::dir(node.group_id, node.id, node.parent_id, &node.remote_name, node.mtime, node.fver));
+                            let refreshed = Baseline::dir(node.group_id, node.id, node.parent_id, &node.remote_name, node.mtime, node.fver);
+                            if base.as_ref() != Some(&refreshed) {
+                                baseline_ops.push(PlanBaselineOp::Save(path.clone(), refreshed.clone()));
+                                self.baseline.insert(path.clone(), refreshed);
+                            }
                         }
                     } else if !l.is_some_and(|e| e.kind == "dir") {
                         if l.is_none() {
@@ -3450,12 +3505,12 @@ impl WpsSync {
                     // part of the subtree changed: restore the current remote
                     // shape, which no longer contains this entry.
                     protect_bookkeeping!(&path,false,false);
-                    self.remove_baseline(&path)?;
+                    baseline_ops.push(PlanBaselineOp::Remove(path.clone()));
                     self.baseline.remove(&path);
                 }
                 continue;
             }
-            if restore_remote.iter().any(|prefix| path == *prefix || is_descendant(&path, prefix)) {
+            if planner_path_skipped(&restore_remote, &path) {
                 if let Some(entry) = l {
                     if entry.kind == "dir" {
                         if !r.is_some_and(|n| n.kind == "dir") {
@@ -3472,7 +3527,7 @@ impl WpsSync {
                     // Local deleted this path while another part of the subtree
                     // changed: recreate the remote from what remains locally.
                     protect_bookkeeping!(&path,false,false);
-                    self.remove_baseline(&path)?;
+                    baseline_ops.push(PlanBaselineOp::Remove(path.clone()));
                     self.baseline.remove(&path);
                 }
                 continue;
@@ -3492,7 +3547,7 @@ impl WpsSync {
                     refreshed.local_mtime = le.modified;
                     refreshed.local_file_key = le.file_key.clone();
                     protect_bookkeeping!(&path,false,false);
-                    self.save_baseline(&path, &refreshed)?;
+                    baseline_ops.push(PlanBaselineOp::Save(path.clone(), refreshed.clone()));
                     self.baseline.insert(path.clone(), refreshed);
                     continue;
                 }
@@ -3507,8 +3562,10 @@ impl WpsSync {
                             let mut refreshed = Baseline::from_parts(&identity.entry(), &re.as_file(), re.parent_id);
                             refreshed.local_file_key = le.file_key.clone();
                             protect_bookkeeping!(&path,false,false);
-                            self.save_baseline(&path, &refreshed)?;
-                            self.baseline.insert(path.clone(), refreshed);
+                            if base.as_ref() != Some(&refreshed) {
+                                baseline_ops.push(PlanBaselineOp::Save(path.clone(), refreshed.clone()));
+                                self.baseline.insert(path.clone(), refreshed);
+                            }
                             continue;
                         }
                     }
@@ -3528,7 +3585,7 @@ impl WpsSync {
                     // Holding that exact regular-file conflict in the plan
                     // lets unrelated actions progress without retry/adoption.
                     // The actual mutation-time pending checks remain intact.
-                    if !kind_changed && le.kind=="file" && re.kind=="file" &&
+                    if has_pending_revisions && !kind_changed && le.kind=="file" && re.kind=="file" &&
                         base.as_ref().is_none_or(|b|b.kind=="file") &&
                         pending_planner_bookkeeping(&self.db,&path,base.as_ref(),Some(re),remote,false)? {
                         pending_bookkeeping=true;
@@ -3559,12 +3616,14 @@ impl WpsSync {
                             refreshed.local_mtime = le.modified;
                             refreshed.local_file_key = le.file_key.clone();
                             protect_bookkeeping!(&path,false,false);
-                            self.save_baseline(&path, &refreshed)?;
-                            self.baseline.insert(path.clone(), refreshed);
+                            if refreshed != base {
+                                baseline_ops.push(PlanBaselineOp::Save(path.clone(), refreshed.clone()));
+                                self.baseline.insert(path.clone(), refreshed);
+                            }
                         }
                         (None, Some(re)) if re.kind == "dir" => {
                             if self.subtree_remote_changed(&path, remote) || !self.options.delete_remote {
-                                restore_local.push(path.clone());
+                                restore_local.insert(path.clone());
                                 actions.push(Action::CreateLocalDir { path: path.clone() });
                             } else {
                                 actions.push(Action::DeleteRemoteDir { path: path.clone() });
@@ -3573,7 +3632,7 @@ impl WpsSync {
                         }
                         (Some(le), None) if le.kind == "dir" => {
                             if self.subtree_local_changed(&path, local) || !self.options.delete_local {
-                                restore_remote.push(path.clone());
+                                restore_remote.insert(path.clone());
                                 actions.push(Action::CreateRemoteDir { path: path.clone() });
                             } else {
                                 actions.push(Action::DeleteLocalDir { path: path.clone() });
@@ -3597,7 +3656,7 @@ impl WpsSync {
                         }
                         (None, None) => {
                             protect_bookkeeping!(&path,true,true);
-                            self.remove_baseline_tree(&path)?;
+                            baseline_ops.push(PlanBaselineOp::RemoveTree(path.clone()));
                             self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
                         }
                         _ => {
@@ -3609,7 +3668,7 @@ impl WpsSync {
                 Some(base) if base.kind == "file" => match (l, r) {
                     (None, None) => {
                         protect_bookkeeping!(&path,false,false);
-                        self.remove_baseline(&path)?;
+                        baseline_ops.push(PlanBaselineOp::Remove(path.clone()));
                         self.baseline.remove(&path);
                     }
                     (None, Some(re)) if re.kind == "file" => {
@@ -3643,7 +3702,7 @@ impl WpsSync {
                         // A former file was deleted locally and replaced by a
                         // remote directory. Remove the stale file baseline.
                         protect_bookkeeping!(&path,false,true);
-                        self.remove_baseline(&path)?;
+                        baseline_ops.push(PlanBaselineOp::Remove(path.clone()));
                         self.baseline.remove(&path);
                         actions.push(Action::CreateLocalDir { path: path.clone() });
                         skip.insert(path.clone());
@@ -3663,13 +3722,15 @@ impl WpsSync {
                             }
                         } else {
                             // Content and remote revision are unchanged. Update
-                            // the cached local metadata without writing a file.
+                            // cached local metadata only when it actually changed.
                             let mut refreshed = base.clone();
                             refreshed.local_mtime = le.modified;
                             refreshed.local_file_key = le.file_key.clone();
                             protect_bookkeeping!(&path,false,false);
-                            self.save_baseline(&path, &refreshed)?;
-                            self.baseline.insert(path.clone(), refreshed);
+                            if refreshed != base {
+                                baseline_ops.push(PlanBaselineOp::Save(path.clone(), refreshed.clone()));
+                                self.baseline.insert(path.clone(), refreshed);
+                            }
                         }
                     }
                     _ => {
@@ -3679,12 +3740,11 @@ impl WpsSync {
                 },
                 _ => match (l, r) {
                     (Some(le), Some(re)) if le.kind == "dir" && re.kind == "dir" => {
-                        let refreshed = Baseline::dir(re.group_id, re.id, re.parent_id, &re.remote_name, re.mtime, re.fver);
-                        let mut refreshed = refreshed;
+                        let mut refreshed = Baseline::dir(re.group_id, re.id, re.parent_id, &re.remote_name, re.mtime, re.fver);
                         refreshed.local_mtime = le.modified;
                         refreshed.local_file_key = le.file_key.clone();
                         protect_bookkeeping!(&path,false,false);
-                        self.save_baseline(&path, &refreshed)?;
+                        baseline_ops.push(PlanBaselineOp::Save(path.clone(), refreshed.clone()));
                         self.baseline.insert(path.clone(), refreshed);
                     }
                     (Some(le), None) if le.kind == "dir" => {
@@ -3709,6 +3769,28 @@ impl WpsSync {
                     _ => {}
                 },
             }
+        }
+        if !baseline_ops.is_empty() {
+            let tx = self.db.unchecked_transaction()?;
+            for op in &baseline_ops {
+                match op {
+                    PlanBaselineOp::Save(path, value) => {
+                        let data = serde_json::to_string(value)?;
+                        tx.prepare_cached(
+                            "INSERT INTO wps_base(path,data) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET data=excluded.data",
+                        )?
+                        .execute(params![path, data])?;
+                    }
+                    PlanBaselineOp::Remove(path) => {
+                        tx.prepare_cached("DELETE FROM wps_base WHERE path=?1")?
+                            .execute([path])?;
+                    }
+                    PlanBaselineOp::RemoveTree(path) => {
+                        delete_baseline_tree_exact(&tx, path)?;
+                    }
+                }
+            }
+            tx.commit()?;
         }
         actions.sort_by(|a, b| a.phase().cmp(&b.phase()).then_with(|| match a.phase() {
             1 => a.depth().cmp(&b.depth()).then_with(|| a.path().cmp(b.path())),
@@ -6263,6 +6345,85 @@ fn settle_resolved_conflict_baseline(db:&mut Connection,baseline:&mut BTreeMap<S
     tx.commit()?;
     baseline.retain(|key,_|key!=path&&!is_descendant(key,path));
     baseline.insert(path.to_owned(),value);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn planner_path_skipped_and_subtree_range_boundaries_are_exact()->Result<()> {
+    let skip: BTreeSet<String> = ["a/b", "dir", "x/y/z"].into_iter().map(str::to_owned).collect();
+    for (path, expected) in [
+        ("a", false),
+        ("a/b", true),
+        ("a/b/c", true),
+        ("a/b/c/d", true),
+        ("a/bc", false),
+        ("a/b-2/c", false),
+        ("dir", true),
+        ("dir/file.txt", true),
+        ("dir2/file.txt", false),
+        ("dir-other/file.txt", false),
+        ("x/y/z", true),
+        ("x/y/z/leaf", true),
+        ("x/y/zz/leaf", false),
+    ] {
+        assert_eq!(planner_path_skipped(&skip, path), expected, "mismatch for {path}");
+        let linear = skip.iter().any(|prefix| path == prefix || is_descendant(path, prefix));
+        assert_eq!(planner_path_skipped(&skip, path), linear, "parity mismatch for {path}");
+    }
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE wps_upload_revision(
+            path TEXT PRIMARY KEY,
+            group_id INTEGER NOT NULL,
+            parent_id INTEGER NOT NULL,
+            remote_name TEXT NOT NULL,
+            expected_id INTEGER NOT NULL,
+            confirmed_id INTEGER,
+            confirmed_ver INTEGER
+        );",
+    )?;
+    assert!(!has_pending_upload_revisions(&db)?);
+    db.execute(
+        "INSERT INTO wps_upload_revision VALUES('dir2/item.txt', 1, 10, 'item.txt', 20, NULL, NULL)",
+        [],
+    )?;
+    assert!(has_pending_upload_revisions(&db)?);
+    let mut remote = BTreeMap::new();
+    remote.insert(
+        "dir/child.txt".to_owned(),
+        RemoteNode {
+            path: "dir/child.txt".into(),
+            kind: "file".into(),
+            group_id: 1,
+            id: 21,
+            parent_id: 11,
+            remote_name: "child.txt".into(),
+            fver: 1,
+            size: 10,
+            mtime: 1,
+            fsha: "a".repeat(40),
+            is_root: false,
+        },
+    );
+    remote.insert(
+        "dir2/item.txt".to_owned(),
+        RemoteNode {
+            path: "dir2/item.txt".into(),
+            kind: "file".into(),
+            group_id: 1,
+            id: 20,
+            parent_id: 10,
+            remote_name: "item.txt".into(),
+            fver: 1,
+            size: 10,
+            mtime: 1,
+            fsha: "b".repeat(40),
+            is_root: false,
+        },
+    );
+    assert!(!pending_upload_subtree_intersects(&db, "dir", &remote, Some((1, 11)))?);
+    assert!(pending_upload_subtree_intersects(&db, "dir2", &remote, Some((1, 10)))?);
     Ok(())
 }
 

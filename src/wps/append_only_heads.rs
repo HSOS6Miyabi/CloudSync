@@ -174,6 +174,7 @@ impl HeadBody {
         Ok(())
     }
     pub(crate) fn proposed_name(&self)->String{format!("head-{}.json",self.operation)}
+    pub(crate) fn scope(&self)->&HeadScope{&self.scope}
     pub(crate) fn generation(&self)->u64{self.generation}
     pub(crate) fn parent_head(&self)->Option<&str>{self.parent_head.as_deref()}
     pub(crate) fn objects(&self)->&[ObjectRef]{&self.objects}

@@ -90,7 +90,7 @@ public final class CookieJar {
                 if (an.equals("max-age")) {
                     sawMaxAge = true;
                     try {
-                        if (Long.parseLong(av) < 0) delete = true;
+                        if (Long.parseLong(av) <= 0) delete = true;
                     } catch (NumberFormatException ignored) {
                         // ignore malformed attribute
                     }

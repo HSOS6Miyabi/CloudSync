@@ -9,6 +9,7 @@ import com.cloudsync.wps.auth.NwafuSliderCaptcha;
 import com.cloudsync.wps.auth.WpsEmailCredentials;
 import com.cloudsync.wps.auth.WpsEmailLoginClient;
 import com.cloudsync.wps.auth.WpsEmailLoginOptions;
+import com.cloudsync.wps.internal.CookieJar;
 import com.cloudsync.wps.internal.Json;
 import com.cloudsync.wps.model.WpsFile;
 import com.cloudsync.wps.model.WpsHistory;
@@ -172,6 +173,7 @@ public final class AllTests {
         test("email: helper auto-login, env-only credentials and cookie > email > NWAFU precedence", AllTests::emailAutoLoginAndPrecedence);
         test("email: session-file reuse and automatic re-login through WpsFolderSync", AllTests::emailSessionReuseAndSyncRelogin);
         test("email: helper failure/timeout diagnostics, auth-safe args and helper discovery", AllTests::emailHelperFailuresAndDiscovery);
+        test("audit: CookieJar Max-Age=0 deletion, Json max-depth guard, concurrent refresh dedup & bounded download", AllTests::auditSecurityAndConcurrencyFixes);
         System.out.println();
         System.out.println("Tests run: " + (passed + failed) + ", passed: " + passed + ", failed: " + failed);
         if (failed > 0) System.exit(1);
@@ -2075,5 +2077,145 @@ public final class AllTests {
             check(e.getMessage().contains("wps_email_helper"), "missing helper error names config key");
         }
         check(baseOptions.timeout().toSeconds() == 5, "email options builder");
+    }
+
+    private static void auditSecurityAndConcurrencyFixes() throws Exception {
+        // 1. CookieJar RFC 6265 Max-Age=0 must delete the cookie rather than storing an empty value.
+        CookieJar jar = CookieJar.parse("wps_sid=live; rtk_s=secret; keep=1");
+        CookieJar.MergeResult res = jar.merge(List.of("rtk_s=; Path=/; Max-Age=0"));
+        check(res.changed(), "Max-Age=0 should report cookie jar changed");
+        check(!jar.header().contains("rtk_s="), "Max-Age=0 must delete cookie: " + jar.header());
+        check(jar.header().contains("wps_sid=live") && jar.header().contains("keep=1"),
+                "unrelated cookies must remain intact");
+
+        // 2. Json parser must reject deeply nested inputs with IllegalArgumentException instead of StackOverflowError.
+        StringBuilder deep = new StringBuilder();
+        for (int i = 0; i < 300; i++) deep.append('[');
+        for (int i = 0; i < 300; i++) deep.append(']');
+        boolean depthRejected = false;
+        try {
+            Json.parse(deep.toString());
+        } catch (IllegalArgumentException e) {
+            depthRejected = e.getMessage().contains("depth");
+        }
+        check(depthRejected, "deeply nested JSON array must throw IllegalArgumentException");
+
+        StringBuilder okDepth = new StringBuilder();
+        for (int i = 0; i < 64; i++) okDepth.append("{\"a\":");
+        okDepth.append("1");
+        for (int i = 0; i < 64; i++) okDepth.append('}');
+        check(Json.parseObject(okDepth.toString()).containsKey("a"), "moderate depth JSON must still parse");
+
+        // 3. Concurrent 401 refresh stampede deduplication: 8 parallel callers seeing 401 on a stale
+        //    cookie must coalesce into EXACTLY ONE grant_token rotation instead of 8.
+        com.sun.net.httpserver.HttpServer authSrv = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        authSrv.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
+        java.util.concurrent.atomic.AtomicInteger grantCalls = new java.util.concurrent.atomic.AtomicInteger();
+        String authBase = "http://127.0.0.1:" + authSrv.getAddress().getPort();
+        authSrv.createContext("/api/v3/islogin", ex -> {
+            String ck = ex.getRequestHeaders().getFirst("Cookie");
+            if (ck != null && ck.contains("wps_sid=fresh-sid")) {
+                byte[] ok = utf8("{\"result\":\"ok\",\"userid\":42,\"companyid\":0,\"is_company_account\":false}");
+                ex.sendResponseHeaders(200, ok.length);
+                try (OutputStream os = ex.getResponseBody()) { os.write(ok); }
+            } else {
+                byte[] unauth = utf8("{\"result\":\"userNotLogin\",\"msg\":\"expired\"}");
+                ex.sendResponseHeaders(401, unauth.length);
+                try (OutputStream os = ex.getResponseBody()) { os.write(unauth); }
+            }
+        });
+        authSrv.createContext("/passport/secure/api/grant_token", ex -> {
+            grantCalls.incrementAndGet();
+            try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+            ex.getResponseHeaders().add("Set-Cookie", "wps_sid=fresh-sid; Max-Age=3600; Path=/");
+            ex.getResponseHeaders().add("Set-Cookie", "exp=3600; Max-Age=3600; Path=/");
+            byte[] ok = utf8("{\"result\":\"ok\"}");
+            ex.sendResponseHeaders(200, ok.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(ok); }
+        });
+        authSrv.start();
+        try {
+            Wps365Client client = new Wps365Client(Wps365Config.builder()
+                    .cookie("wps_sid=stale-sid; exp=3600")
+                    .driveBase(authBase).accountBase(authBase).plusBase(authBase).build());
+            int threads = 8;
+            java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(threads);
+            java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicInteger successes = new java.util.concurrent.atomic.AtomicInteger();
+            List<Throwable> errors = java.util.Collections.synchronizedList(new ArrayList<>());
+            List<Thread> pool = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                Thread t = new Thread(() -> {
+                    ready.countDown();
+                    try {
+                        start.await();
+                        WpsLoginInfo info = client.loginInfo();
+                        if (info.userId() == 42L) successes.incrementAndGet();
+                    } catch (Throwable err) {
+                        errors.add(err);
+                    }
+                });
+                t.start();
+                pool.add(t);
+            }
+            ready.await();
+            start.countDown();
+            for (Thread t : pool) t.join(15_000);
+            check(errors.isEmpty(), "concurrent 401 refresh callers should all succeed, errors=" + errors);
+            eq(threads, successes.get(), "all concurrent callers should receive loginInfo");
+            eq(1, grantCalls.get(), "concurrent 401 stampede must coalesce into exactly 1 grant_token call");
+        } finally {
+            authSrv.stop(0);
+        }
+
+        // 4. Bounded download handler aborts oversized chunked stream without buffering the full payload.
+        com.sun.net.httpserver.HttpServer rawSrv = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.atomic.AtomicInteger downloadHits = new java.util.concurrent.atomic.AtomicInteger();
+        int port = rawSrv.getAddress().getPort();
+        String base = "http://127.0.0.1:" + port;
+        rawSrv.createContext("/api/v5/files/77/metadata", ex -> {
+            byte[] resp = utf8("{\"result\":\"ok\",\"fileinfo\":{\"id\":77,\"groupid\":10,\"parentid\":0,"
+                    + "\"fname\":\"small.bin\",\"ftype\":\"file\",\"fver\":1,\"fsize\":16,"
+                    + "\"fsha\":\"0000000000000000000000000000000000000000\",\"mtime\":1700000000,\"deleted\":false}}");
+            ex.sendResponseHeaders(200, resp.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(resp); }
+        });
+        rawSrv.createContext("/api/v5/groups/10/files/77/download", ex -> {
+            byte[] resp = utf8("{\"result\":\"ok\",\"url\":\"" + base + "/blob/77\"}");
+            ex.sendResponseHeaders(200, resp.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(resp); }
+        });
+        rawSrv.createContext("/blob/77", ex -> {
+            downloadHits.incrementAndGet();
+            // Send chunked (length = 0 in HttpServer means chunked) with 1 MiB > expected 16 bytes!
+            ex.sendResponseHeaders(200, 0);
+            try (OutputStream os = ex.getResponseBody()) {
+                byte[] chunk = new byte[64 * 1024];
+                for (int i = 0; i < 16; i++) {
+                    os.write(chunk);
+                    os.flush();
+                }
+            } catch (IOException ignored) {
+                // Expected: client cancels stream as soon as > 16 bytes arrive!
+            }
+        });
+        rawSrv.start();
+        try {
+            Wps365Client c = new Wps365Client(Wps365Config.builder()
+                    .cookie("wps_sid=test; exp=3600")
+                    .driveBase(base).accountBase(base).plusBase(base).build());
+            boolean rejected = false;
+            try {
+                c.downloadFileVerified(10, 77);
+            } catch (WpsIntegrityException e) {
+                rejected = e.getMessage().contains("size mismatch");
+            }
+            check(rejected, "oversized chunked download must fail with WpsIntegrityException");
+            eq(1, downloadHits.get(), "oversized download mismatch must be fatal (no pointless retries)");
+        } finally {
+            rawSrv.stop(0);
+        }
     }
 }

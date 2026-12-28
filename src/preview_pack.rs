@@ -50,33 +50,76 @@ pub struct RenderedPreviewMetrics{
 /// all-transparent, or uniform solid-color frames (such as a failed black
 /// video decode or blank placeholder) cannot be published as real thumbnails.
 pub fn validate_native_rendered_preview(bytes:&[u8],mime:&str,max_edge:u32,extension:&str)->Result<RenderedPreviewMetrics>{
- let (w,h)=image_size(bytes,mime,max_edge)?;
- let format=match mime.to_ascii_lowercase().as_str(){
+ ensure!(!bytes.is_empty()&&bytes.len()<=desktop_preview::MAX_PREVIEW_BYTES,"invalid or oversized encoded preview");
+ let format=match mime{
   "image/png"=>image::ImageFormat::Png,
   "image/jpeg"=>image::ImageFormat::Jpeg,
   _=>anyhow::bail!("unsupported rendered preview mime"),
  };
- let rgba=image::load_from_memory_with_format(bytes,format)?.to_rgba8();
- ensure!(rgba.width()==w&&rgba.height()==h,"decoded preview dimensions disagree with header");
+ ensure!(image::guess_format(bytes).ok()==Some(format),"invalid or oversized encoded preview");
+ let mut reader=image::ImageReader::with_format(std::io::Cursor::new(bytes),format);
+ let mut limits=image::Limits::default();
+ limits.max_image_width=Some(max_edge);
+ limits.max_image_height=Some(max_edge);
+ limits.max_alloc=Some(32*1024*1024);
+ reader.limits(limits);
+ let decoded=reader.decode().map_err(|_|anyhow::anyhow!("invalid or oversized encoded preview"))?;
+ let (w,h)=(decoded.width(),decoded.height());
+ ensure!(w>0&&h>0&&w<=max_edge&&h<=max_edge,"invalid or oversized encoded preview");
+ let mut hist=[0u64;256];
+ match &decoded{
+  image::DynamicImage::ImageRgba8(img)=>{
+   for p in img.as_raw().chunks_exact(4){
+    if p[3]==0{continue}
+    let luma=((u32::from(p[0])*299+u32::from(p[1])*587+u32::from(p[2])*114)/1000) as usize;
+    hist[luma]+=1;
+   }
+  }
+  image::DynamicImage::ImageRgb8(img)=>{
+   for p in img.as_raw().chunks_exact(3){
+    let luma=((u32::from(p[0])*299+u32::from(p[1])*587+u32::from(p[2])*114)/1000) as usize;
+    hist[luma]+=1;
+   }
+  }
+  image::DynamicImage::ImageLuma8(img)=>{
+   for &y in img.as_raw(){
+    hist[usize::from(y)]+=1;
+   }
+  }
+  image::DynamicImage::ImageLumaA8(img)=>{
+   for p in img.as_raw().chunks_exact(2){
+    if p[1]==0{continue}
+    hist[usize::from(p[0])]+=1;
+   }
+  }
+  _=>{
+   let rgba=decoded.to_rgba8();
+   for p in rgba.as_raw().chunks_exact(4){
+    if p[3]==0{continue}
+    let luma=((u32::from(p[0])*299+u32::from(p[1])*587+u32::from(p[2])*114)/1000) as usize;
+    hist[luma]+=1;
+   }
+  }
+ }
  let mut visible=0u64;
  let mut min_luma=255u8;
  let mut max_luma=0u8;
- let mut sum=0.0f64;
- let mut sum_sq=0.0f64;
- for p in rgba.pixels(){
-  if p[3]==0{continue}
-  visible+=1;
-  let luma=((u32::from(p[0])*299+u32::from(p[1])*587+u32::from(p[2])*114)/1000) as u8;
-  if luma<min_luma{min_luma=luma;}
-  if luma>max_luma{max_luma=luma;}
-  let lf=f64::from(luma);
-  sum+=lf;
-  sum_sq+=lf*lf;
+ let mut sum=0u64;
+ let mut sum_sq=0u64;
+ for (luma,&count) in hist.iter().enumerate(){
+  if count==0{continue}
+  let l=luma as u8;
+  if l<min_luma{min_luma=l;}
+  if l>max_luma{max_luma=l;}
+  visible+=count;
+  let lu=luma as u64;
+  sum+=count*lu;
+  sum_sq+=count*lu*lu;
  }
  ensure!(visible>0,"rendered preview is blank or fully transparent");
  let spread=max_luma.saturating_sub(min_luma);
- let mean=sum/(visible as f64);
- let variance=((sum_sq/(visible as f64))-(mean*mean)).max(0.0);
+ let mean=(sum as f64)/(visible as f64);
+ let variance=(((sum_sq as f64)/(visible as f64))-(mean*mean)).max(0.0);
  let stddev=variance.sqrt();
  let ext=extension.trim_start_matches('.').to_ascii_lowercase();
  if matches!(ext.as_str(),"mp4"|"pdf"|"docx"|"xlsx"|"pptx"){

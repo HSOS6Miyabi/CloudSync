@@ -204,6 +204,7 @@ impl WpsMediaService {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .ok()?;
+        let _ = connection.busy_timeout(std::time::Duration::from_millis(1000));
         let sql=if require_off{
             "SELECT b.data FROM wps_base b WHERE b.path=?1 AND
              (SELECT COUNT(*) FROM wps_meta WHERE key COLLATE BINARY='transform_fingerprint')=1 AND

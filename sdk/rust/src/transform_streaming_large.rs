@@ -8,9 +8,11 @@ pub struct RcloneCryptStreamReader<'a, R> {
     crypt: &'a RcloneCrypt,
     input: R,
     nonce: [u8; 24],
+    /// Single reusable 64 KiB + 16 B frame buffer; authenticated plaintext sits
+    /// in-place at `frame_buf[plain_pos..plain_end]` with zero per-block allocs.
     frame_buf: Vec<u8>,
-    plain_buf: Vec<u8>,
     plain_pos: usize,
+    plain_end: usize,
     eof: bool,
     failed: bool,
 }
@@ -58,8 +60,8 @@ impl RcloneCrypt {
             input,
             nonce,
             frame_buf: vec![0u8; CRYPT_BLOCK_SIZE],
-            plain_buf: Vec::with_capacity(CRYPT_BLOCK_DATA_SIZE),
-            plain_pos: 0,
+            plain_pos: CRYPT_BLOCK_OVERHEAD,
+            plain_end: CRYPT_BLOCK_OVERHEAD,
             eof: false,
             failed: false,
         })
@@ -74,7 +76,7 @@ impl<R: Read> Read for RcloneCryptStreamReader<'_, R> {
         if out.is_empty() {
             return Ok(0);
         }
-        if self.plain_pos >= self.plain_buf.len() {
+        if self.plain_pos >= self.plain_end {
             if self.eof {
                 return Ok(0);
             }
@@ -97,13 +99,10 @@ impl<R: Read> Read for RcloneCryptStreamReader<'_, R> {
                         format!("rclone crypt: truncated final block ({count} bytes)"),
                     ));
                 }
-                let plain = match self.crypt.open_block(&self.nonce, &self.frame_buf[..count]) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.failed = true;
-                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()));
-                    }
-                };
+                if let Err(e) = self.crypt.open_block_in_place(&self.nonce, &mut self.frame_buf[..count]) {
+                    self.failed = true;
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()));
+                }
                 let mut trailing = [0u8; 1];
                 match self.input.read(&mut trailing) {
                     Ok(0) => {}
@@ -119,25 +118,22 @@ impl<R: Read> Read for RcloneCryptStreamReader<'_, R> {
                         return Err(e);
                     }
                 }
-                self.plain_buf = plain;
-                self.plain_pos = 0;
+                self.plain_pos = CRYPT_BLOCK_OVERHEAD;
+                self.plain_end = count;
                 self.eof = true;
             } else {
-                let plain = match self.crypt.open_block(&self.nonce, &self.frame_buf[..count]) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.failed = true;
-                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()));
-                    }
-                };
+                if let Err(e) = self.crypt.open_block_in_place(&self.nonce, &mut self.frame_buf[..count]) {
+                    self.failed = true;
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()));
+                }
                 increment_nonce(&mut self.nonce);
-                self.plain_buf = plain;
-                self.plain_pos = 0;
+                self.plain_pos = CRYPT_BLOCK_OVERHEAD;
+                self.plain_end = count;
             }
         }
-        let avail = self.plain_buf.len() - self.plain_pos;
+        let avail = self.plain_end - self.plain_pos;
         let take = avail.min(out.len());
-        out[..take].copy_from_slice(&self.plain_buf[self.plain_pos..self.plain_pos + take]);
+        out[..take].copy_from_slice(&self.frame_buf[self.plain_pos..self.plain_pos + take]);
         self.plain_pos += take;
         Ok(take)
     }
