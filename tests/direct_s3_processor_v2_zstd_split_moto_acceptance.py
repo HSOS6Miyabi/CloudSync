@@ -200,7 +200,7 @@ def sql_zstd(roles, logical, data, source_fid, summary):
     return admission, ack, plan, receipt
 
 
-def remote_zstd(remote,receipt,plan,plaintext):
+def remote_zstd(remote,receipt,plan,plaintext,previous_official=None):
     recipe=plan["zstd_split"]; wire_name=recipe["wire_name"]; sidecar_name=recipe["sidecar_name"]
     heads=[k for k in remote if k.startswith("data-split/") and k.endswith("/head")]
     need(len(heads)==1,"Zstd exact current Split head")
@@ -233,7 +233,16 @@ def remote_zstd(remote,receipt,plan,plaintext):
     need(len(wire)==recipe["wire_bytes"] and marker["size"]==len(wire) and marker["nchunks"]==2 and marker["md5"]==hashlib.md5(wire).hexdigest(),"Zstd exact primary wire marker")
     owner=".cloudsync-direct/processor-v1/owner";probes=[k for k in remote if k.startswith(".cloudsync-direct/processor-v1/probe/")]
     need(len(probes)==1 and set(remote)=={owner,probes[0],head_key,env_key}|keys and len(remote)==8,"Zstd exact remote census")
-    proof=oracle_zstd.verify_actual_zstd_pair(wire,sidecar,plaintext,wire_name=wire_name,metadata_name=sidecar_name,leaf=Path(plan["logical_scope"]).name)
+    if previous_official is None:
+        proof=oracle_zstd.verify_actual_zstd_pair(wire,sidecar,plaintext,wire_name=wire_name,metadata_name=sidecar_name,leaf=Path(plan["logical_scope"]).name)
+    else:
+        accepted=previous_official["proof"]
+        need(len(wire)==6292733 and len(sidecar)==315 and len(plaintext)==accepted["plaintext_bytes"]
+             and sha(wire)==accepted["wire_sha256"] and sha(sidecar)==accepted["sidecar_sha256"]
+             and sha(plaintext)==accepted["plaintext_sha256"],"fresh positive pair differs from accepted official pair; HOLD before cold")
+        proof={"exact_accepted_pair":True,"logical_bytes":len(plaintext),"wire_bytes":len(wire),"primary_parts":2,
+               "logical_sha256":hashlib.sha256(plaintext).hexdigest(),"wire_sha256":hashlib.sha256(wire).hexdigest(),
+               "sidecar_sha256":hashlib.sha256(sidecar).hexdigest(),"prior_official_replayed":False,"stdlib_replayed":False}
     return wire,sidecar,proof
 
 def official_plaintext(exe,scratch,env,sid,wire,sidecar,recipe,logical,expected):
@@ -330,11 +339,67 @@ def verify_prior_partial(prior):
          "prior actual positive scope/no further oracle or inspect")
     return {k:{"sha256":v[0],"bytes":v[1]} for k,v in pins.items()}
 
+def verify_prior_official(second, post):
+    """Only previously executed receipts: no remote or reader invocation."""
+    second_pins = {
+        'moto-driver.start.json': ('888FADC099E52C2F6215C36EDB49168AE7955D97650DF9CCF67EBFC0511BCF83', 1000),
+        'moto-driver.terminal.json': ('017CFC19A4552B173385FBF0715C6D6A9FC7622D04790B8D4AF26F8656C865E6', 711),
+        'moto-driver.stdout.raw': ('E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855', 0),
+        'moto-driver.stderr.raw': ('A69F4AF573A98DCA47E820C42EF1E469DAAC403910B2A93DB8FEED9BBD458EEE', 1259),
+        'owned-fixture/wire-events.json': ('EAEDBABA1C345A35F65A58667CC300AE91575EB4A523FD71B656098C6CDD1FE8', 134743),
+        'owned-fixture/positive/enroll.start.json': ('B46F1164214D1F8B8E9040B3D17029AA593D8FD8BC61F0AB50DD3F65D2248C99', 424),
+        'owned-fixture/positive/enroll.terminal.json': ('4F6C71F04A9570C285CB6435C5D2D99286D684F53AD6C7BA4FD548DD0698BA5F', 477),
+        'owned-fixture/positive/enroll.stdout': ('2EE03E9EC6DFA5AEF491C9480DF049CCAF51C531639D30E93ED8140A4165DE73', 255),
+        'owned-fixture/positive/enroll.stderr': ('E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855', 0),
+        'owned-fixture/positive/positive-processor.start.json': ('8B804D0F8A05B4B06F8714D7D5C1502BE77E4B7E34207290384AFD7C7B247176', 1194),
+        'owned-fixture/positive/positive-processor.terminal.json': ('8E5F11445E1EB49C3A15C923F41AF8ADE9D4B2B9600E491111E51C951506BA7C', 477),
+        'owned-fixture/positive/positive-processor.stdout': ('E046898F512EF9F217F01FC34D127039078EC37894B8482F00EB7023D1C12468', 469),
+        'owned-fixture/positive/positive-processor.stderr': ('E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855', 0),
+        'owned-fixture/positive/official-rclone/rclone-cat.terminal.json': ('293ED2EEF0EFF7449629E42532BA32897FBA62007871342084C6412CD014C061', 540),
+        'owned-fixture/positive/official-rclone/compress-only.conf': ('2BB1DB699421DC2E7A41B4E6FBB51B682B48B95D8630B67D3982427D31477132', 158),
+        'owned-fixture/positive/official-rclone/pair/Large.bin.AADAAAAAAAA.zst': ('4D35F67A528B5E056D376413AE3DB548862C8485C5B8AC80658FBBCBDD393B5C', 6292733),
+        'owned-fixture/positive/official-rclone/pair/Large.bin.json': ('6A9AC23E4767E4090A9BA2033B0A4D03ECF505646B6C8A80EBAA39705B1C8453', 315),
+        'owned-fixture/positive/root/Docs/Large.bin': ('3383EF4281072C01DB17CD1871A4111FFD49CCA110BFC978C88B920D547C3E33', 12582912),
+        'owned-fixture/positive/stage/ordinary-processor-zstd-primary-v2.bin': ('4D35F67A528B5E056D376413AE3DB548862C8485C5B8AC80658FBBCBDD393B5C', 6292733),
+        'owned-fixture/positive/catalog/ordinary-processor-catalog-v2.sqlite': ('893E37F0789B88B1D1285FBF5476B1C7FC982DA81A4C9FD54440DD199267E0A1', 28672),
+        'owned-fixture/positive/physical/ordinary-processor-physical-v2.intent': ('F482A6E3D49B7312C66A1EA01CB87BFF6299025FA6647502DF2CE214F32C7555', 7924),
+    }
+    post_pins = {
+        'post-only-rclone.py': ('F9A102ED73A92E7CC8629C5668A88FDB126E1934E04587FC9CC55BB8F48A8066', 5742),
+        'plan.json': ('2D3AC302370C3698138C311395DBC8E09A25D076190AE1BE259EA8EE6EAAEA57', 3030),
+        'claim.json': ('35967D883BEECDB9842B813BFEBD1072E693D034C6143875760B8623B4A3B8B7', 2851),
+        'start.json': ('188EDE106C22261241757A743485F1E3F0E7B3331F2B7C018A35D890C5418E01', 68),
+        'terminal.json': ('5FAA9B90B05FA35C95C4B51CB8BEF37DE7494193F697FE99944E1CC9698F2E89', 5980),
+    }
+    for base,pins in ((second,second_pins),(post,post_pins)):
+        ordinary_ancestors(base)
+        for relative,(digest,extent) in pins.items():
+            path=base/relative
+            ordinary_ancestors(path)
+            need(path.is_file() and path.stat().st_size==extent and file_sha(path)==digest,"prior official/second-positive evidence drift")
+    terminal=json.loads((post/"terminal.json").read_text(encoding="utf-8"))
+    plan=json.loads((post/"plan.json").read_text(encoding="utf-8"))
+    claim=json.loads((post/"claim.json").read_text(encoding="utf-8"))
+    need(terminal["passed"] is True and terminal["natural_exit"]==0 and terminal["pid"]==31072 and terminal["stderr_bytes"]==0
+         and terminal["issues"]==[] and terminal["unchanged"] is True and terminal["cold_not_run"] is True
+         and terminal["plaintext_bytes"]==12582912 and terminal["plaintext_sha256"]=="3383EF4281072C01DB17CD1871A4111FFD49CCA110BFC978C88B920D547C3E33"
+         and plan["level"]==-1 and plan["before"]==claim["before"]==terminal["before"]==terminal["after"],
+         "exact historical official post-only PASS")
+    old=second/"owned-fixture"/"positive"
+    need(not (old/"zstd-cold-inspect.start.json").exists() and not (second/"owned-fixture"/"result.json").exists(),
+         "prior cold must remain unrun")
+    proof={"historical_only":True,"pid":terminal["pid"],"natural_exit":terminal["natural_exit"],
+           "plaintext_bytes":terminal["plaintext_bytes"],"plaintext_sha256":terminal["plaintext_sha256"],
+           "terminal_sha256":post_pins["terminal.json"][0],"wire_sha256":second_pins["owned-fixture/positive/official-rclone/pair/Large.bin.AADAAAAAAAA.zst"][0],
+           "sidecar_sha256":second_pins["owned-fixture/positive/official-rclone/pair/Large.bin.json"][0]}
+    return {"second":second_pins,"post":post_pins,"proof":proof}
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--exe",type=Path,required=True);parser.add_argument("--exe-sha256",required=True)
     parser.add_argument("--fixture-dir",type=Path,required=True);parser.add_argument("--rclone",type=Path,required=True);parser.add_argument("--root-go",required=True)
     parser.add_argument("--positive-only-after-verified-negatives",type=Path)
+    parser.add_argument("--cold-only-after-verified-official",nargs=2,type=Path)
     args=parser.parse_args();need(os.name=="nt" and args.root_go==ROOT_GO,"explicit owned Zstd fixture GO required")
     exe=args.exe.resolve(strict=True);rclone=args.rclone.resolve(strict=True)
     ordinary_ancestors(exe);ordinary_ancestors(rclone)
@@ -350,6 +415,13 @@ def main():
              not prior.is_relative_to(fixture) and not fixture.is_relative_to(prior),
              "fresh continuation overlaps prior actual evidence")
         prior_pins=verify_prior_partial(prior)
+    previous_official=None
+    if args.cold_only_after_verified_official is not None:
+        need(prior_pins is not None,"cold continuation requires verified prior negatives")
+        second,post=(p.absolute() for p in args.cold_only_after_verified_official)
+        need(all(p.resolve(strict=True)==p and p!=fixture and not p.is_relative_to(fixture) and not fixture.is_relative_to(p)
+                 for p in (second,post)) and second!=post and prior not in (second,post),"distinct prior receipt roots")
+        previous_official=verify_prior_official(second,post)
     nonce=secrets.token_hex(8);bucket="cs-owned-zstd-"+nonce
     phase=["setup"];events=[];lock=threading.Lock();overflow=[False];backend=create_backend_app("s3")
     def audited(environ,start_response):
@@ -406,12 +478,14 @@ def main():
              and summary["legacy_raw_fallback"] is False and summary["ordinary_automatic"] is False and summary["restart_supported"] is False
              and summary["prepublication_reopen_verified"] is False,"actual Zstd-only typed positive")
         admission,ack,plan,receipt=sql_zstd(pr,logical,pos_data,source_fid,summary)
-        phase[0]="positive-readback";remote=remote_read(s3,bucket,pos_prefix);wire,sidecar,proof=remote_zstd(remote,receipt,plan,pos_data)
+        phase[0]="positive-readback";remote=remote_read(s3,bucket,pos_prefix);wire,sidecar,proof=remote_zstd(remote,receipt,plan,pos_data,previous_official)
         heads=[e for e in events if e["phase"]=="positive-processor" and e["method"]=="PUT" and e["key"].endswith("/head")]
         need(len(heads)==1 and heads[0]["status"]==200 and heads[0]["if_none_match"]=="*" and heads[0]["if_match"] is None,"Zstd exact first head CAS")
         staged=stage/"ordinary-processor-zstd-primary-v2.bin";need(list(stage.iterdir())==[staged] and fresh.dir_fid(stage)==stage_fid and file_sha(staged)==sha(wire),"actual retained compression scratch")
         stage_pin=(physical_id(staged),staged.stat().st_size,file_sha(staged),staged.stat().st_mtime_ns,stage.stat().st_mtime_ns)
-        oracle=official_plaintext(rclone,positive/"official-rclone",fixture_env(positive/"temp"),sid,wire,sidecar,plan["zstd_split"],logical,pos_data)
+        oracle=None
+        if previous_official is None:
+            oracle=official_plaintext(rclone,positive/"official-rclone",fixture_env(positive/"temp"),sid,wire,sidecar,plan["zstd_split"],logical,pos_data)
         local_before=cold.observe_local(pr,**obs);new_json(positive/"cold-before.json",local_before)
         phase[0]="zstd-cold-inspect";pe["CLOUDSYNC_DIRECT_PROCESSOR_FIXTURE_MASTER"]=master
         inspect=["direct-s3-processor-v2-inspect","--inspect",*pc,"--journal-state",str(pr["journal"]),"--catalog-state",str(pr["catalog"]),"--physical-state",str(pr["physical"]),"--scope-digest",reviewed]
@@ -435,7 +509,10 @@ def main():
             need(verify_prior_partial(prior)==prior_pins,"prior partial actual evidence changed")
             need(not negatives and not any(e["phase"] in ("below_threshold-enroll","below_threshold-negative","raw_refusal-enroll","raw_refusal-negative") for e in events),
                  "prior negative replay")
-        outcome={"actual":True,"scope":summary,"negatives":negatives,"prior_negatives_verified":prior_pins is not None,"prior_partial_receipts":prior_pins,"fresh_positive_prerequisite_only":prior_pins is not None,"positive_compression":proof,"retained_stage":{"fid":stage_pin[0],"bytes":stage_pin[1],"sha256":stage_pin[2],"mtime_ns":stage_pin[3],"stage_dir_mtime_ns":stage_pin[4]},"first_head_if_none_match":True,"official_rclone_content_oracle":oracle,"cold_receipt":result,"cold_wire":cold_wire,"remote_objects":len(remote),"no_remote_mutation_observed_cold":True,
+        if previous_official is not None:
+            need(verify_prior_official(second,post)==previous_official and oracle is None and not (positive/"official-rclone").exists(),
+                 "historical official evidence drift or replay")
+        outcome={"cold_only_after_verified_official":previous_official is not None,"prior_official":previous_official,"actual":True,"scope":summary,"negatives":negatives,"prior_negatives_verified":prior_pins is not None,"prior_partial_receipts":prior_pins,"fresh_positive_prerequisite_only":prior_pins is not None,"positive_compression":proof,"retained_stage":{"fid":stage_pin[0],"bytes":stage_pin[1],"sha256":stage_pin[2],"mtime_ns":stage_pin[3],"stage_dir_mtime_ns":stage_pin[4]},"first_head_if_none_match":True,"official_rclone_content_oracle":oracle,"cold_receipt":result,"cold_wire":cold_wire,"remote_objects":len(remote),"no_remote_mutation_observed_cold":True,
             "no_local_mutation_observed_cold":True,"old_raw_crypt_cases_repeated":False,"real_provider":False,"ordinary_automatic":False,"full_OpenList_mount_claim":False,"wire_events":len(events)}
     finally:
         server.shutdown();worker.join();server.server_close();new_json(fixture/"wire-events.json",{"overflow":overflow[0],"events":events})
