@@ -71,9 +71,14 @@ extern "C" int32_t cs_connect_joint_v3(const wchar_t* root,const uint8_t* expect
     own=cs_root_owned_joint_v3(root,expected_generation,expected_volume,expected_file);
     if(own!=S_OK){
         context->hydration_admission.begin_close();
-        CfDisconnectSyncRoot(context->key);
-        std::unique_lock<std::mutex> lock(context->mutex);
-        context->drained.wait(lock,[&]{return context->active==0;});
+        const auto disc=CfDisconnectSyncRoot(context->key);
+        if(FAILED(disc)){
+            context->hydration_admission.failed_close(true);
+            context.release();
+        }else{
+            std::unique_lock<std::mutex> lock(context->mutex);
+            context->drained.wait(lock,[&]{return context->active==0;});
+        }
         return FAILED(own)?own:E_ACCESSDENIED;
     }
     *out=context.release();

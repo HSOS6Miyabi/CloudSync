@@ -322,6 +322,9 @@ add_executable(CloudSyncExplorerItemStatusContractTest EXCLUDE_FROM_ALL explorer
 target_compile_options(CloudSyncExplorerItemStatusContractTest PRIVATE /utf-8 /W4)
 add_executable(CloudSyncExplorerJointProcessorProjectionTest EXCLUDE_FROM_ALL explorer_joint_processor_projection_test.cpp)
 target_compile_options(CloudSyncExplorerJointProcessorProjectionTest PRIVATE /utf-8 /W4)
+add_executable(CloudSyncExplorerJointV3DesktopRouteTest EXCLUDE_FROM_ALL explorer_joint_v3_desktop_route_test.cpp)
+target_compile_features(CloudSyncExplorerJointV3DesktopRouteTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncExplorerJointV3DesktopRouteTest PRIVATE /utf-8 /W4 /WX)
 # Pure agent-output contracts; opt-in, no product launch, no install, no registration.
 add_executable(CloudSyncAgentLineFramerContractTest EXCLUDE_FROM_ALL agent_line_framer_contract_test.cpp)
 target_compile_options(CloudSyncAgentLineFramerContractTest PRIVATE /utf-8 /W4)
