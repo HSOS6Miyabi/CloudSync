@@ -516,6 +516,7 @@ cargo test --test wps_mock
 | `src/config.rs` | `WpsConfig` trait and standalone `Config` |
 | `src/model.rs` | `Entry`, BLAKE3/path helpers shared with the client |
 | `src/sync.rs` | Standalone baseline-backed two-way `Syncer` |
+| `src/strict_raw_range.rs` | Strict DNS-pinned HTTPS HTTP `206 Partial Content` byte-range reader, `Content-Range` verifier, and range digest checks |
 | `src/transform.rs`, `src/transform_streaming_large.rs`, `src/transform_name_crypt.rs` | Transparent compression (`sgzip` / seekable Zstd), `RCLONE\0\0` content encryption, `>1 GiB` streaming transforms, and `RcloneNameCipher` directory/filename decryption |
 | `src/auth/nwafu.rs` | pure-HTTP NWAFU SSO + TOTP login and redacted session result |
 | `src/auth/wps_email.rs` | WPS native email/password login via the bundled helper, helper discovery, bounded execution and redacted session result |
@@ -536,3 +537,20 @@ upload_file_for_path_with_stats and download_to_for_path. With no rules the old
 methods, defaults, binding fingerprint and wire format remain unchanged.
 Policy changes require a separately qualified workspace binding, not migration
 of existing objects. NameCipher is independent.
+
+### Strict read-only live v5 corroboration and HTTP 206 range observation
+
+`FreshCodecReadOnlyOwnerV2` (`wps_fresh_path_policy_readonly_v1 = "true"`) disables
+automatic HTTP transport decompression (`Accept-Encoding: identity`) so control-plane
+`Content-Length` framing matches wire bytes on live `drive.wps.cn`, and corroborates
+live `GET /api/v5/files/{id}/metadata?include=group` responses (which return `fileid`,
+`sharefolder`, and omit `deleted` for active entries) against a complete terminal
+`GET /api/v5/groups/{gid}/files` parent listing (`observe_directory_children_v2`).
+For encrypted remote preview packs (`Domain::Preview`), `resolve_approved_storage_v2`,
+`read_strict_raw_range_observed_v2`, and `read_strict_head_envelope_v2` perform
+DNS-pinned HTTPS `Range: bytes=start-end` requests against signed `ks3`/`kdocs`
+download URLs, accepting only `206 Partial Content` with exact `Content-Range`,
+`Content-Length`, and digest verification (`StrictRawRangeReceiptV2`). WPS OpenAPI v5
+provides no server-side atomic CAS precondition (`atomic_provider_cas = false`);
+concurrent mutations and multi-head states are observed and held rather than
+claimed atomic. See [`../../docs/P5-WPS-CONTROLLED-PATH-POLICY-PREVIEW-PACK-20261228-ZH.md`](../../docs/P5-WPS-CONTROLLED-PATH-POLICY-PREVIEW-PACK-20261228-ZH.md).

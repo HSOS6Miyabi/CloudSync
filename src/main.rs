@@ -44,6 +44,13 @@ enum Command{
         #[arg(long,required=true)]execute:bool,#[arg(long,default_value_t=1073741824u64)]max_bytes:u64,
         #[arg(long)]operation:String,#[arg(long)]epoch:u64,#[arg(long)]pending_digest:String,
         #[arg(long)]observation_digest:String,#[arg(long)]proposed_baseline_digest:String},
+    /// Explicit opt-in P5 controlled WPS path-policy and remote encrypted preview-pack commands.
+    #[cfg(windows)]
+    #[command(hide=true)]
+    WpsControlledP5{
+        #[command(subcommand)]
+        command:cloudsync::wps::remote_preview_pack::WpsControlledP5Command,
+    },
     /// Report implemented disconnected local folder-selection editors without accessing any profile.
     SelectionCapabilities,
     /// Report implemented pause hydration policy without accessing a profile.
@@ -757,6 +764,11 @@ fn run()->Result<()>{
         return Ok(());
     }
     #[cfg(windows)]
+    if matches!(&a.command,Command::WpsControlledP5{..}){
+        let Command::WpsControlledP5{command}=a.command else{unreachable!()};
+        return cloudsync::wps::remote_preview_pack::run_cli(command);
+    }
+    #[cfg(windows)]
     let _machine_runtime=if matches!(&a.command,Command::MachineUninstallCensus{..}){None}
         else{cloudsync::cloud::machine_runtime_admission()?};
     // Reject invalid Native startup before even obtaining a desktop profile
@@ -1170,7 +1182,7 @@ fn run()->Result<()>{
         Command::TransportCapabilities=>unreachable!("reported before backend initialization"),
         Command::ProcessorPolicyCapabilities=>unreachable!("reported before backend initialization"),
         #[cfg(windows)]
-        Command::WpsPathPolicyInspect{..}=>unreachable!("handled before machine/profile initialization"),
+        Command::WpsPathPolicyInspect{..}|Command::WpsControlledP5{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
         Command::WpsLocalReplaceInspect{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
