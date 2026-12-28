@@ -6,7 +6,7 @@ use super::*;
 use crate::{large_file_chunk_local::RootLease, managed_local_security as security,
     managed_streaming_catalog_v4_model::{StreamingCatalogWireV4, StreamingRouteV4, FirstRowV4,storage_id,with_observed_first_candidate,with_cold_verified_read,with_current_manifest_proof},
     large_file_streaming_chunk::{PreparedStreamingProposal,CombinedTransformSpec,ContentKeyMaterial,LargeChunkManifestCodecV4,
-        LargeScaleLimits,LargeSplitMode,FaultInjection,ExportOutcome,export_large_streaming_prepared,v4_resident_metadata,LargeChunkManifestV4,WireSplitOutcome}};
+        LargeScaleLimits,LargeSplitMode,FaultInjection,ExportOutcome,export_large_streaming_prepared,v4_resident_metadata,LargeChunkManifestV4,WireSplitOutcome,ExternalChunkFormat}};
 use std::os::windows::fs::OpenOptionsExt;
 const SELECTED_DOMAIN:&str="catalog-v4-selected-first-pending";
 const BASELINE_DOMAIN:&str="catalog-v4-selected-first-baseline";
@@ -17,6 +17,49 @@ const INTENT_DOMAIN: &str = "catalog-v4-first-attach-intent";
 const ATTEMPT_DOMAIN: &str = "catalog-v4-first-attach-attempt";
 const DIRS: [&str; 3] = ["logical", "catalog-generations", "proposals"];
 const TOP: [&str; 5] = ["repository.json", "writer.lock", "logical", "catalog-generations", "proposals"];
+// This deliberately conservative ordinary Win32 path budget is only for the
+// first explicit same-owner V4 route; it is neither a public P5 format limit
+// nor an inference about other providers' paths. Count UTF-16 code units.
+const V4_PATH_BUDGET:usize=240;
+fn path_units(path:&Path)->usize{use std::os::windows::ffi::OsStrExt;path.as_os_str().encode_wide().count()}
+fn v4_path_budget(path:&Path)->Result<()>{
+    ensure!(path_units(path)<=V4_PATH_BUDGET,"V4 private path exceeds first-route budget");Ok(())
+}
+fn cold_temporary_projection(parent:&Path)->PathBuf{
+    parent.join(".cs-p5-unclaimed-4294967295-aaaaaaaaaaaaaaaa")
+}
+fn v4_cold_output_budget(output:&Path)->Result<()>{
+    let parent=output.parent().context("V4 output parent required")?;
+    v4_path_budget(output)?;v4_path_budget(&cold_temporary_projection(parent))
+}
+fn first_path_projections(workspace:&Path,repo:&Path,journal_root:&Path,scratch_root:&Path,logical_path:&str)->Vec<PathBuf>{
+    let id="a".repeat(64);let group=repo.join("logical").join(&id);
+    let op=journal_root.join("p5").join(format!("op-{}","a".repeat(32)));
+    // P5 standard rclone names: original-size Base64URL no-pad is 11 chars
+    // for u64, followed by .gz/.zst then optional .bin content encryption.
+    // Fixed first route has no transaction suffix and at most 60 chunks;
+    // project the entire 3-digit rclone suffix for either data or sidecar.
+    let data=format!("{logical_path}.AAAAAAAAAAA.zst.bin.rclone_chunk.999");
+    let sidecar=format!("{logical_path}.json.bin.rclone_chunk.999");
+    vec![workspace.join(logical_path),repo.join("repository.json"),repo.join("writer.lock"),
+        group.join(data),group.join(sidecar),
+        repo.join("catalog-generations").join(format!(".staging-v4-{id}")),
+        repo.join("catalog-generations").join("generation-00000000000000000001"),
+        repo.join("proposals").join(format!("{id}.v4-attempt")),
+        repo.join("proposals").join(format!("{id}.v4-intent")),
+        journal_root.join("selected.pending"),journal_root.join("baseline.v4"),journal_root.join("manifest.v4"),
+        op.join("intent.json"),op.join("commit.json"),
+        op.join("staged").join("sidecar-part-00060.receipt.json"),
+        op.join("staged").join("sidecar-part-00060.part"),
+        // SDK uses NamedTempFile in compress-tmp; reserve a conservative
+        // 64 ASCII-unit leaf (larger than its ordinary .tmp random name).
+        op.join("compress-tmp").join("a".repeat(64)),
+        scratch_root.join("readback.bin"),cold_temporary_projection(scratch_root)]
+}
+fn v4_first_path_budget(workspace:&Path,repo:&Path,journal_root:&Path,scratch_root:&Path,logical_path:&str)->Result<()>{
+    for p in first_path_projections(workspace,repo,journal_root,scratch_root,logical_path){v4_path_budget(&p)?;}Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FirstCommitV4 { CommittedPhysicalHead, NoConfirmedAttempt, UncertainAfterAttempt }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -209,7 +252,9 @@ impl<'a, A: Authority> FirstStore<'a, A> {
             valid_path(logical_path)&&logical_path.is_ascii()&&!logical_path.contains('/')&&
             !crate::local_apply_contract::reserved(logical_path)&&!logical_path.to_ascii_lowercase().starts_with(".cloudsync")&&
             self.authority.object(&self.binding,logical_id,logical_path),"V4 selected fresh scope denied");
-        let split=LargeSplitMode::Explicit(route.explicit()?.clone());
+        let config=route.explicit()?;
+        ensure!(config.format==ExternalChunkFormat::rclone_default(None),"V4 first route requires fixed standard rclone name profile");
+        let split=LargeSplitMode::Explicit(config.clone());
         for root in [workspace,journal_root,scratch_root,&self.path]{
             ensure!(root.canonicalize()?==root,"V4 noncanonical root");
         }
@@ -217,6 +262,9 @@ impl<'a, A: Authority> FirstStore<'a, A> {
         for (i,a) in roots.iter().enumerate(){for b in roots.iter().skip(i+1){
             ensure!(!a.starts_with(b)&&!b.starts_with(a),"V4 fresh roots overlap");
         }}
+        // Reject even the longest projected compressed/crypt/sidecar
+        // path before creating selected.pending or any P5 member.
+        v4_first_path_budget(workspace,&self.path,journal_root,scratch_root,logical_path)?;
         let workspace_lease=RootLease::open(workspace)?;
         let journal_lease=RootLease::open(journal_root)?;let scratch_lease=RootLease::open(scratch_root)?;
         exact_names(journal_root,&[])?;exact_names(scratch_root,&[])?;exact_names(&self.path.join(DIRS[0]),&[])?;
@@ -308,6 +356,7 @@ impl<'a, A: Authority> FirstStore<'a, A> {
     fn cold_read_selected_first(&self,key:&CatalogKey,route:StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
         journal_root:&Path,output:&Path,expected_workspace_id:&str,content_key:Option<&ContentKeyMaterial<'_>>,
         codec:&LargeChunkManifestCodecV4,current:impl Fn()->Result<()>)->Result<()>{
+        v4_cold_output_budget(output)?;
         let parent=output.parent().context("V4 cold output parent")?;
         ensure!(parent.canonicalize()?==parent&&!parent.starts_with(&self.path)&&!self.path.starts_with(parent)&&
             !parent.starts_with(journal_root)&&!journal_root.starts_with(parent),"V4 cold root overlap or noncanonical");
@@ -598,6 +647,45 @@ mod tests {
             assert!(absent(&out).is_ok());
         }
         owner.verify()?;Ok(())
+    }
+    #[test]
+    fn streaming_v4_projected_path_budget_covers_transforms_and_stage_boundaries()->Result<()>{
+        let short=PathBuf::from(r"C:\v");let leaf="z.bin";
+        let projections=first_path_projections(&short,&short,&short,&short,leaf);
+        assert!(projections.iter().any(|p|p.ends_with("z.bin.AAAAAAAAAAA.zst.bin.rclone_chunk.999")));
+        assert!(projections.iter().any(|p|p.ends_with("z.bin.json.bin.rclone_chunk.999")));
+        assert!(projections.iter().any(|p|p.ends_with("sidecar-part-00060.receipt.json")));
+        assert!(projections.iter().any(|p|p.ends_with(".cs-p5-unclaimed-4294967295-aaaaaaaaaaaaaaaa")));
+        // Independently vary each root. Last admitted extent must be exactly
+        // 240 UTF-16 units, and one additional unit rejects before creation.
+        for which in 0..4{
+            let base_len=path_units(&short);
+            let roots=[&short,&short,&short,&short];
+            // Ensure the independently grown root dominates every other
+            // short-root projection even when it is the source leaf only.
+            let grown=PathBuf::from(format!(r"C:\{}","x".repeat(180)));
+            let mut expanded=roots;expanded[which]=&grown;
+            let max=first_path_projections(expanded[0],expanded[1],expanded[2],expanded[3],leaf)
+                .iter().map(|p|path_units(p)).max().context("projection")?;
+            let overhead=max.checked_sub(path_units(&grown)).context("root projection overhead")?;
+            let exact_len=V4_PATH_BUDGET.checked_sub(overhead).context("boundary root")?;
+            assert!(exact_len>=base_len);
+            let exact=PathBuf::from(format!(r"C:\{}","x".repeat(exact_len-3)));
+            let mut actual=roots;actual[which]=&exact;
+            assert_eq!(first_path_projections(actual[0],actual[1],actual[2],actual[3],leaf).iter().map(|p|path_units(p)).max(),Some(V4_PATH_BUDGET));
+            v4_first_path_budget(actual[0],actual[1],actual[2],actual[3],leaf)?;
+            let too_long=PathBuf::from(format!(r"C:\{}","x".repeat(exact_len-2)));actual[which]=&too_long;
+            assert!(v4_first_path_budget(actual[0],actual[1],actual[2],actual[3],leaf).is_err());
+        }
+        let wide=PathBuf::from(format!(r"C:\{}{}","x".repeat(235),"😀"));assert_eq!(path_units(&wide),240);
+        v4_path_budget(&wide)?;assert!(v4_path_budget(&wide.join("x")).is_err());
+        let cold_parent=PathBuf::from(format!(r"C:\{}","x".repeat(200)));
+        let temporary=cold_temporary_projection(&cold_parent);
+        let n=path_units(&temporary)-path_units(&cold_parent);
+        let exact=PathBuf::from(format!(r"C:\{}","x".repeat(V4_PATH_BUDGET-n-3)));
+        v4_cold_output_budget(&exact.join("a.bin"))?;
+        let beyond=PathBuf::from(format!(r"C:\{}","x".repeat(V4_PATH_BUDGET-n-2)));
+        assert!(v4_cold_output_budget(&beyond.join("a.bin")).is_err());Ok(())
     }
     #[test] fn streaming_v4_actual_combined_split_catalog_first()->Result<()>{actual_split_fixture(false,0)}
     #[test] fn streaming_v4_actual_compressed_below_wire_threshold()->Result<()>{actual_split_fixture(true,0)}

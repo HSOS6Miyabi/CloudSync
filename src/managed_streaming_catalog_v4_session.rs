@@ -31,12 +31,8 @@ fn fresh_id()->Result<String>{let mut bytes=[0u8;32];getrandom::fill(&mut bytes)
     let id=blake3::Hash::from_bytes(bytes).to_hex().to_string();ensure!(id.bytes().any(|b|b!=b'0'),"V4 empty repo ID");Ok(id)}
 fn logical_id(public:&PublicV4,path:&str)->String{hash(format!("CS/V4/first-selected/{}/{path}",public.repo_id).as_bytes())}
 fn check_path_budget(state:&Path,repo:&Path,workspace:&Path,path:&str)->Result<()>{
-    use std::os::windows::ffi::OsStrExt;
-    let projection=repo.join("logical").join("a".repeat(64)).join(format!("{path}.rclone_chunk.999"));
-    let staging=state.join(JOURNAL).join("p5").join(format!("op-{}","a".repeat(32))).join("staged").join("data-part-00001.receipt.json");
-    for p in [projection,staging,workspace.join(path),state.join(PROFILE)]{
-        ensure!(p.as_os_str().encode_wide().count()<=240,"V4 private path exceeds first-route budget");
-    }Ok(())
+    v4_first_path_budget(workspace,repo,&state.join(JOURNAL),&state.join(SCRATCH),path)?;
+    v4_path_budget(&state.join(PUBLIC))?;v4_path_budget(&state.join(PROFILE))
 }
 fn master()->Result<Zeroizing<String>>{
     let value=Zeroizing::new(std::env::var("CLOUDSYNC_MANAGED_MASTER").map_err(|_|anyhow::anyhow!("V4 managed master required"))?);
