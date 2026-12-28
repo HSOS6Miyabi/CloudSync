@@ -8678,7 +8678,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         bool passed=false;
         try{
             if(!smoke||!smokeRetryNoticeOnly||smokeDirectory.empty()||!profileId.starts_with(L"smoke-")||
-               !smokeRetiredName.empty()||smokeCleanup||child||workspace_configured())
+               !smokeRetiredName.empty()||smokeCleanup||child||
+               !load_setting(L"Root").empty()||!load_setting(L"State").empty()||
+               !load_setting(L"SetupWizardCompleted").empty())
                 throw std::runtime_error("retry notice smoke isolation missing");
             smokeRetainDirectory=true;
             auto rootPath=smokeDirectory/L"retry-notice-root",statePath=smokeDirectory/L"retry-notice-index";
@@ -8754,7 +8756,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 CloseHandle(file);passed=passed&&saved;
             }else passed=false;
         }else passed=false;
-        smokePassed=passed;trace(passed?"retry notice smoke: PASS":"retry notice smoke: HOLD/RED");quit();
+        smokePassed=passed;trace(passed?"retry notice smoke: PASS":"retry notice smoke: HOLD/RED");
+        // Dedicated window only: no normal tray/agent/timer teardown path.
+        try{settings.Close();}catch(...){smokePassed=false;}
+        Application::Current().Exit();
     }
     winrt::fire_and_forget smoke_test(){
         auto lifetime=get_strong();winrt::apartment_context ui;
@@ -10690,6 +10695,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         trace("OnLaunched: initialize resources");
         UnhandledException([](auto&&,UnhandledExceptionEventArgs const& e){trace("Unhandled XAML: "+to_string(e.Message()));});
         Resources().MergedDictionaries().Append(XamlControlsResources());trace("OnLaunched: resources ready");
+        if(smokeRetryNoticeOnly){
+            // No settings/panel/tray/periodic update or companion CLI startup.
+            // Build only a real test-owned WinUI window and the actual WizardUi.
+            smoke=!smokeDirectory.empty();
+            if(!smoke||!profileId.starts_with(L"smoke-"))throw std::runtime_error("retry notice smoke admission missing");
+            settings=Window();settings.Title(L"CloudSync retry notice fixture");fit_settings(settings,620,650);
+            settings.Content(Grid());settings.Closed([](auto&&,auto&&){Application::Current().Exit();});
+            settings.Activate();smoke_retry_notice_only();return;
+        }
         if(workspacePendingRecoveryRequested){open_pending_recovery_window();return;}if(workspaceChooserRequested){open_workspace_chooser();return;}
         if(managedLocalSetupRequested||profile_is_managed_manual(profileId)){open_managed_window();return;}
         require_known_profile_mode();
@@ -10737,7 +10751,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(firstUseTest||firstUseFailure||firstUseResume||firstUseWps||firstUseWpsDiagnostic||firstUsePause||firstUseWebdav||firstUseFtps||firstUseSftp){show_settings(0);first_use_local_test(firstUseFailure,firstUseResume,firstUseWps,firstUseWpsDiagnostic,firstUsePause,firstUseWebdav,firstUseRetained,firstUseCapability,firstUseFtps,firstUseSftp,firstUseDirectSelection);return;}
         if(pauseRestartRequested){fs::path local,index,remote;if(!pause_restart_fixture(local,index,remote)){first_use_pause_restart_test();return;}}
 #endif
-        if(smokeRetryNoticeOnly){show_settings(0);smoke_retry_notice_only();return;}
+        // Retry-notice-only is handled before ordinary startup.
         if(!smokeDirectory.empty()&&smokeRetiredName.empty()&&!pauseRestartRequested){trace("smoke: activate settings");show_settings(0);trace("smoke: settings active");smoke_test();return;}
         auto directStartup=review_unfinished_direct_startup();
         if(directStartup!=DirectPendingStartup::Legacy){
@@ -10915,7 +10929,18 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             isolation.initialize();
             wchar_t census[16]{};
             auto length=GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16);
-            if(smokeRetryNoticeOnly&&length)return 64; // never combine distinct smoke scopes
+            if(smokeRetryNoticeOnly){
+                if(length||smokeDirectory.empty()||!profileId.starts_with(L"smoke-"))return 64;
+                // No profile loading, retirement query, global presence mutex,
+                // shell forwarding, ordinary agent, tray or network setup.
+                // Requires only ordinary Desktop and the standard WinApp runtime.
+                try{
+                    check_hresult(MddBootstrapInitialize2(0x00010008,L"",PACKAGE_VERSION{},0x0010));
+                    struct Runtime{~Runtime(){MddBootstrapShutdown();}} runtime;
+                    Application::Start([](auto&&){make<App>();});
+                    return smokePassed?0:1;
+                }catch(...){trace("retry notice smoke: startup failed");return 1;}
+            }
             smokeCleanup=length==7&&std::wstring_view(census)==L"cleanup";
             if(smokeCleanup||(length==5&&std::wstring_view(census)==L"reuse")){
                 try{isolation.seed_retired_workspace();}catch(...){trace("smoke: replacement fixture failed");return 1;}
