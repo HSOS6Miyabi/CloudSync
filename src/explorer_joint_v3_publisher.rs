@@ -698,7 +698,7 @@ fn raw_read_joint_v3_custom_states(
         return Ok(StrictReadback::MalformedOrDrifted);
     }
     match serde_json::from_slice::<Vec<CustomStateEntry>>(&buf[..written as usize]) {
-        Ok(entries) if !entries.is_empty() => Ok(StrictReadback::Exact(entries)),
+        Ok(entries) if !entries.is_empty() || &buf[..written as usize]==b"[]" => Ok(StrictReadback::Exact(entries)),
         _ => Ok(StrictReadback::MalformedOrDrifted),
     }
 }
@@ -737,6 +737,10 @@ pub fn read_joint_v3_custom_states_strict(
     }
 }
 
+fn projected_v3_resources(semantic:&[(u8,u16)])->Vec<(u8,u16)> {
+    semantic.iter().copied().filter(|&entry|entry!=ID1_INCLUDED_RESOURCE).collect()
+}
+
 fn verify_entries_match_vector(
     entries: &[CustomStateEntry],
     expected: &[(u8, u16)],
@@ -764,6 +768,16 @@ fn verify_entries_match_vector(
     }
     let canonical = serde_json::to_vec(entries)?;
     Ok(blake3::hash(&canonical).to_hex().to_string())
+}
+
+fn verify_prior_v3_presentation(entries:&[CustomStateEntry],semantic:&[(u8,u16)],stored:&str)->Result<(String,bool)> {
+    let projected=projected_v3_resources(semantic);
+    if let Ok(digest)=verify_entries_match_vector(entries,&projected) {
+        if digest==stored{return Ok((digest,true));}
+    }
+    let digest=verify_entries_match_vector(entries,semantic)?;
+    ensure!(digest==stored,"prior Joint V3 PKEY ACK digest drifted from durable record");
+    Ok((digest,false))
 }
 
 pub struct JointV3RootOwner {
@@ -1372,6 +1386,10 @@ impl JointV3RootOwner {
         live_proof_fence()?;
 
         let gen_hex = self.registration_generation_hex();
+        let published_resources=projected_v3_resources(&spec.resources);
+        // Only Some(prior) can authorize a legacy presentation migration.
+        // None preserves the initial-publication route; a missing row is
+        // never treated as an old ACK or a proven empty display.
         let prior = self.read_stored_item(&spec.item_physical_id)?;
         if let Some(old) = &prior {
             ensure!(
@@ -1438,14 +1456,15 @@ impl JointV3RootOwner {
                 StrictReadback::Exact(v) => v,
                 _ => bail!("prior acknowledged Joint V3 custom states missing or drifted on item"),
             };
-            let live_prior_digest = verify_entries_match_vector(&live_prior_entries, &old.vector)?;
-            ensure!(
-                &live_prior_digest == old_ack,
-                "prior Joint V3 PKEY ACK digest drifted from durable record"
-            );
+            // The durable vector remains semantic. The old full presentation
+            // or the new projected presentation must match the complete exact
+            // actual readback and the already-stored ACK digest, never a
+            // synthesized receipt. Only a verified legacy plus needs a write.
+            let (live_prior_digest,prior_is_projected)=
+                verify_prior_v3_presentation(&live_prior_entries,&old.vector,old_ack)?;
 
             // Idempotent no-op if the exact vector and digests are already live and acknowledged!
-            if old.vector == spec.resources
+            if prior_is_projected && old.vector == spec.resources
                 && old.relative_path == spec.relative_path
                 && old.layout_tag == spec.layout_mode.tag()
                 && old.catalog_generation == spec.catalog_generation
@@ -1466,7 +1485,7 @@ impl JointV3RootOwner {
                     layout_mode: spec.layout_mode,
                     id5_published: new_has_id5,
                     id7_published: new_has_id7,
-                    published_resources: spec.resources,
+                    published_resources,
                     readback_states: live_prior_entries,
                     ack_digest: live_prior_digest,
                 });
@@ -1703,7 +1722,7 @@ impl JointV3RootOwner {
         }
 
         let entries = readback_entries.context("missing Joint V3 ACK readback")?;
-        let ack_digest = match verify_entries_match_vector(&entries, &spec.resources)
+        let ack_digest = match verify_entries_match_vector(&entries, &published_resources)
             .and_then(|d| {
                 live_proof_fence()?;
                 self.verify_live_owner()?;
@@ -1755,7 +1774,7 @@ impl JointV3RootOwner {
             registration_generation_hex: gen_hex,
             catalog_generation: spec.catalog_generation,
             layout_mode: spec.layout_mode,
-            published_resources: spec.resources,
+            published_resources,
             readback_states: entries,
             ack_digest,
             id5_published,
@@ -2595,9 +2614,17 @@ impl JointV3RootOwner {
                 ensure!(old.relative_path == rel && old.state == "Acknowledged"
                     && old.catalog_generation == prior.catalog_generation
                     && old.ack_digest.as_deref() == Some(prior.ack_digest.as_str())
-                    && valid_digest_hex(&prior.ack_digest)
-                    && old.vector == prior.published_resources,
+                    && valid_digest_hex(&prior.ack_digest),
                     "guarded projection durable prior ACK changed");
+                // The receipt describes actual display, whereas old.vector
+                // retains semantic scope. Require the exact old or projected
+                // readback digest and receipt vector. publish_v4_proof then
+                // independently checks the live PKEY before mutation.
+                let (_,prior_projected)=verify_prior_v3_presentation(
+                    &prior.readback_states,&old.vector,&prior.ack_digest)?;
+                let prior_resources=if prior_projected{projected_v3_resources(&old.vector)}else{old.vector.clone()};
+                ensure!(prior.published_resources==prior_resources,
+                    "guarded projection prior receipt display vector changed");
                 let mut held = fs::OpenOptions::new().read(true).share_mode(1)
                     .custom_flags(0x00200000 | 0x00100000).open(&target)?;
                 Self::verify_held_sync_root_file(&self.sync_root, &held, &target, &item_id)?;
@@ -2797,6 +2824,25 @@ fn revert_placeholders_preserving_content(root: &Path) -> Result<usize> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn display_projection_removes_only_default_inclusion_and_accepts_exact_empty() {
+        assert!(projected_v3_resources(&[ID1_INCLUDED_RESOURCE]).is_empty());
+        assert_eq!(projected_v3_resources(&[ID1_INCLUDED_RESOURCE,ID3_CRYPT_RESOURCE,ID7_SPLIT_RESOURCE]),
+            vec![ID3_CRYPT_RESOURCE,ID7_SPLIT_RESOURCE]);
+        assert_eq!(projected_v3_resources(&[(1,231)]),vec![(1,231)]);
+        assert!(verify_entries_match_vector(&[],&[]).is_ok());
+        assert!(verify_entries_match_vector(&[],&[ID7_SPLIT_RESOURCE]).is_err());
+        let old=CustomStateEntry{id:1,id_raw:"1".into(),value:expected_v3_label(1,202).unwrap().into(),
+            icon_reference:"fixture,-202".into()};
+        let semantic=[ID1_INCLUDED_RESOURCE];
+        let old_digest=verify_entries_match_vector(std::slice::from_ref(&old),&semantic).unwrap();
+        assert_eq!(verify_prior_v3_presentation(std::slice::from_ref(&old),&semantic,&old_digest).unwrap(),(old_digest.clone(),false));
+        let new_digest=verify_entries_match_vector(&[],&[]).unwrap();
+        assert_eq!(verify_prior_v3_presentation(&[],&semantic,&new_digest).unwrap(),(new_digest.clone(),true));
+        assert!(verify_prior_v3_presentation(&[],&semantic,&old_digest).is_err());
+        assert!(verify_prior_v3_presentation(&[old],&semantic,&new_digest).is_err());
+    }
 
     #[test]
     fn configured_pack_flag_never_emits_id5_without_packed_layout_proof() {

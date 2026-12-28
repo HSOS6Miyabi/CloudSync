@@ -76,9 +76,15 @@ pub(crate) trait JointOwner{
  fn scope_reinclude_current(&self,_old:FullVector,_next:FullVector)->bool{false}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
-pub(crate) struct FullVector{pub item:JointItem,pub policy:VerifiedPolicyGlyphState}
+pub(crate) struct FullVector{
+ pub item:JointItem,pub policy:VerifiedPolicyGlyphState,
+ #[serde(default,skip_serializing_if="legacy_presentation")]
+ pub presentation_revision:u8,
+}
+fn legacy_presentation(revision:&u8)->bool{*revision==0}
+const DISPLAY_PRESENTATION_REVISION:u8=1;
 impl FullVector{
- fn valid(self)->bool{self.item.binds(self.policy)}
+ fn valid(self)->bool{self.presentation_revision<=DISPLAY_PRESENTATION_REVISION&&self.item.binds(self.policy)}
  // Ordered pure resource projection only; no Shell call/schema registration.
  // ID1 preserves the existing included/excluded selection resource. ID2 is
  // positive verified terminal failure or conflict, separate from ID1.
@@ -100,7 +106,7 @@ impl FullVector{
   self.item.binding_digest==old.item.binding_digest&&self.item.path_digest==old.item.path_digest
  }
  fn monotonic(self,old:Self)->bool{
-  self.same_identity(old)&&self.item.scope_epoch>=old.item.scope_epoch&&
+  self.same_identity(old)&&self.presentation_revision>=old.presentation_revision&&self.item.scope_epoch>=old.item.scope_epoch&&
   (self.item.scope_epoch>old.item.scope_epoch||self.item.excluded==old.item.excluded)&&
   self.policy.control_generation>=old.policy.control_generation&&self.policy.policy_revision>=old.policy.policy_revision&&
   self.policy.catalog_generation>=old.policy.catalog_generation&&
@@ -223,6 +229,16 @@ impl JointQueue{
  }
  // Determine whether the exact existing row needs its separate live ID1
  // clearance proof, including a restart between desired and ACK.
+ // A legacy acknowledged Included display may be reprojected only from a
+ // current qualified owner and exact live legacy display. No old pending
+ // attempt is ever promoted to presentation authority.
+ pub(crate) fn legacy_included_ack(&self,owner:&impl JointOwner,key:ItemKey)->Result<Option<FullVector>>{
+  self.verify(owner)?;
+  let old=row(&self.c,key)?.and_then(|r|(!r.attempt).then_some(r.ack).flatten())
+      .filter(|a|a.presentation_revision==0&&!a.item.excluded);
+  self.verify(owner)?;
+  Ok(old)
+ }
  pub(crate) fn scope_reinclude_pending(&self,owner:&impl JointOwner,key:ItemKey)->Result<bool>{
   self.verify(owner)?;
   let needed=row(&self.c,key)?.is_some_and(|r|r.desired.item.excluded||r.ack.is_some_and(|a|a.item.excluded));
@@ -257,7 +273,7 @@ fn row(c:&Connection,key:ItemKey)->Result<Option<Row>>{
 fn current(owner:&impl JointOwner,lease:Digest,p:Option<VerifiedPolicyGlyphState>)->Option<FullVector>{
  if lease==[0;32]||owner.lease_id()!=Some(lease){return None}
  let item=owner.current()?;let policy=p?;
- let v=FullVector{item,policy};
+ let v=FullVector{item,policy,presentation_revision:DISPLAY_PRESENTATION_REVISION};
  (v.valid()&&owner.current_policy()==Some(policy)&&owner.current()==Some(item)&&owner.current_policy()==Some(policy)&&owner.current()==Some(item)&&owner.lease_id()==Some(lease)).then_some(v)
 }
 fn structural_positive(next:FullVector,old:FullVector)->bool{
@@ -298,6 +314,10 @@ pub(crate) fn observe(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Verified
  if old.attempt{return Ok(Decision::AttemptUncertain)}
  if !v.monotonic(old.desired){return Ok(Decision::UnknownRetained)}
  if !pending_scope_permitted(owner,old,v){return Ok(Decision::ClearHeld)}
+ // Acknowledged old exclusion already has the same visible projection.
+ // Avoid new native writes for a presentation-only no-op on excluded items.
+ if v.item.excluded&&old.desired.presentation_revision==0&&old.ack==Some(old.desired)&&
+      v.item==old.desired.item&&v.policy==old.desired.policy{return Ok(Decision::NoChange)}
  if v==old.desired{
   return Ok(if old.ack==Some(v){Decision::NoChange}else{Decision::Ready(Job{vector:v,generation:old.generation})})
  }
@@ -411,10 +431,10 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
  }
  #[test]fn known_absence_can_project_fresh_glyphs_but_never_clear_prior_id2(){
   let(i,p)=fixture();let p=VerifiedPolicyGlyphState{mask:15,..p};
-  let healthy=FullVector{item:JointItem{badge:PositiveBadge::KnownAbsent{proof:[20;32]},..i},policy:p};
-  let unknown=FullVector{item:JointItem{badge:PositiveBadge::KnownAbsent{proof:[0;32]},..i},policy:p};
-  let conflict=FullVector{item:i,policy:p};
-  let failure=FullVector{item:JointItem{badge:PositiveBadge::Failure{cause:[21;32]},..i},policy:p};
+  let healthy=FullVector{item:JointItem{badge:PositiveBadge::KnownAbsent{proof:[20;32]},..i},policy:p,presentation_revision:DISPLAY_PRESENTATION_REVISION};
+  let unknown=FullVector{item:JointItem{badge:PositiveBadge::KnownAbsent{proof:[0;32]},..i},policy:p,presentation_revision:DISPLAY_PRESENTATION_REVISION};
+  let conflict=FullVector{item:i,policy:p,presentation_revision:DISPLAY_PRESENTATION_REVISION};
+  let failure=FullVector{item:JointItem{badge:PositiveBadge::Failure{cause:[21;32]},..i},policy:p,presentation_revision:DISPLAY_PRESENTATION_REVISION};
   // Preserve the existing serialized positive variants exactly.
   let conflict_cause=[9u8;32];let failure_cause=[21u8;32];
   for (wire,badge) in [
@@ -431,9 +451,33 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
   assert!(positive(healthy,healthy)&&positive(conflict,healthy)&&positive(failure,healthy));
   assert!(!positive(healthy,conflict)&&!positive(healthy,failure)&&!positive(conflict,failure));
   // Badge absence does not change scope or processor clear guards.
-  let excluded=FullVector{item:JointItem{scope_epoch:2,excluded:true,..healthy.item},policy:p};
+  let excluded=FullVector{item:JointItem{scope_epoch:2,excluded:true,..healthy.item},policy:p,presentation_revision:DISPLAY_PRESENTATION_REVISION};
   let fewer=FullVector{policy:VerifiedPolicyGlyphState{mask:7,..p},..healthy};
   assert!(positive(excluded,healthy));assert!(!positive(healthy,excluded));assert!(!positive(fewer,healthy));
+ }
+ #[test]fn legacy_presentation_bytes_and_one_current_revision_cas()->Result<()>{
+  let d=tempfile::tempdir()?;let(i,p)=fixture();
+  let owner=Owner(Cell::new(Some(i)),Cell::new(Some(p)),d.path().join("joint.db"),Cell::new(true));
+  let mut q=JointQueue::initialize_fresh(&owner.2,&owner)?;
+  let legacy=FullVector{item:i,policy:p,presentation_revision:0};
+  let bytes=serde_json::to_vec(&legacy)?;
+  assert!(!String::from_utf8(bytes.clone())?.contains("presentation_revision"));
+  assert_eq!(decode(&bytes)?,legacy);
+  q.c.execute("INSERT INTO explorer_joint_policy_item_v1(root,item,witness,generation,desired,ack,attempt,receipt) VALUES(?1,?2,?3,1,?4,?4,0,?5)",
+      params![i.key.root.as_slice(),i.key.item.as_slice(),i.key.physical.as_slice(),bytes,[33u8;32].as_slice()])?;
+  assert_eq!(q.legacy_included_ack(&owner,i.key)?,Some(legacy));
+  let Decision::Ready(job)=observe(&mut q,&owner,Some(p))?else{panic!("qualified presentation revision")};
+  assert_eq!(job.generation,2);assert_eq!(job.vector.presentation_revision,1);
+  assert_eq!(job.vector.item,legacy.item);assert_eq!(job.vector.policy,legacy.policy);
+  assert_eq!(job.vector.resources(),legacy.resources());
+  assert_eq!(row(&q.c,i.key)?.unwrap().ack,Some(legacy));
+  assert!(begin_attempt(&mut q,&owner,Some(p),job)?);
+  assert_eq!(observe(&mut q,&owner,Some(p))?,Decision::AttemptUncertain);
+  assert!(q.legacy_included_ack(&owner,i.key)?.is_none());
+  assert!(acknowledge(&mut q,&owner,Some(p),job,[34;32],&Proof(true))?);
+  assert_eq!(observe(&mut q,&owner,Some(p))?,Decision::NoChange);
+  assert_eq!(row(&q.c,i.key)?.unwrap().ack,Some(job.vector));
+  Ok(())
  }
  #[test]fn unknown_fresh_and_uncertain_attempt_never_clear_or_replay()->Result<()>{
   let d=tempfile::tempdir()?;let(i,p)=fixture();

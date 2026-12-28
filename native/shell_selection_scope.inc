@@ -845,7 +845,9 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
             prev_id=prop_ids[k];
             StorageProviderItemProperty prop;
             if(!map_joint_property_entry(prop_ids[k],icon_ids[k],icons.module,prop))return E_INVALIDARG;
-            properties.Append(prop);
+            // Included is an implicit display default. Semantic scope and
+            // all original held-item qualification remain unchanged.
+            if(prop_ids[k]!=1||icon_ids[k]!=202)properties.Append(prop);
         }
         auto verify=[&]{
             FILE_ATTRIBUTE_TAG_INFO live_tag{};

@@ -93,7 +93,7 @@ fn run_phase(base: &Path, second: bool) -> Result<bool> {
         let states = cloud::shell_read_item_properties(&item)?.custom_states;
         let ids: Vec<_> = states.iter().map(|s| s.id).collect();
         eprintln!("reconnect={second} item={name} id={original} wrote={wrote} states={ids:?}");
-        ensure!(ids == [1, 3, 4, 5, 6]);
+        ensure!(ids == [3, 4, 5, 6]);
         if second {
             // Match service_policy before publishing the custom scope badge.
             use std::os::windows::ffi::OsStrExt;
@@ -120,7 +120,7 @@ fn run_phase(base: &Path, second: bool) -> Result<bool> {
             ensure!(
                 after.len() == 5 && after[0].id == 1 && after[0].icon_reference.ends_with(",-231")
             );
-            ensure!(after[1..] == states[1..]);
+            ensure!(after[1..] == states[..]);
         }
         ensure!(original == cloud::file_id(&item)?);
     }

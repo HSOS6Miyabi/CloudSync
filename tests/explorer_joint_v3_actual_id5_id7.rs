@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use cloudsync::cloud;
 use cloudsync::explorer_joint_v3_publisher::{
-    ID1_INCLUDED_RESOURCE, ID3_CRYPT_RESOURCE, ID4_COMPRESS_RESOURCE, ID5_PACK_RESOURCE,
+    ID3_CRYPT_RESOURCE, ID4_COMPRESS_RESOURCE, ID5_PACK_RESOURCE,
     ID6_PREVIEW_RESOURCE, ID7_SPLIT_RESOURCE, JointV3ConfiguredPolicy, JointV3LayoutMode,
     JointV3RootOwner, JointV3SyncHealth, create_private_dir, observe_joint_v3_registration,
     owned_root_joint_v3, read_joint_v3_custom_states_strict,
@@ -215,7 +215,6 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
     assert_eq!(
         unpacked_receipt.published_resources,
         vec![
-            ID1_INCLUDED_RESOURCE,
             ID3_CRYPT_RESOURCE,
             ID4_COMPRESS_RESOURCE,
             ID6_PREVIEW_RESOURCE
@@ -224,7 +223,7 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
     let unpacked_states = read_joint_v3_custom_states_strict(&v3_root, &d_unpacked)?;
     assert_eq!(
         unpacked_states.iter().map(|e| e.id).collect::<Vec<_>>(),
-        vec![1, 3, 4, 6]
+        vec![3, 4, 6]
     );
 
     // 4. Positive Case 1: Real 2-file marker2 DataPack -> publishes ID5 (-243) on both files.
@@ -304,7 +303,6 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
         assert_eq!(
             receipt.published_resources,
             vec![
-                ID1_INCLUDED_RESOURCE,
                 ID3_CRYPT_RESOURCE,
                 ID4_COMPRESS_RESOURCE,
                 ID5_PACK_RESOURCE,
@@ -314,7 +312,7 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
         let readback = read_joint_v3_custom_states_strict(&v3_root, file)?;
         assert_eq!(
             readback.iter().map(|e| e.id).collect::<Vec<_>>(),
-            vec![1, 3, 4, 5, 6]
+            vec![3, 4, 5, 6]
         );
         let id5_entry = readback.iter().find(|e| e.id == 5).context("missing ID5")?;
         assert_eq!(id5_entry.value, "Packing enabled / 已启用打包");
@@ -378,7 +376,7 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
     let split_states = read_joint_v3_custom_states_strict(&v3_root, &d_split)?;
     assert_eq!(
         split_states.iter().map(|e| e.id).collect::<Vec<_>>(),
-        vec![1, 3, 4, 6, 7]
+        vec![3, 4, 6, 7]
     );
     let id7_entry = split_states.iter().find(|e| e.id == 7).context("missing ID7")?;
     assert_eq!(
@@ -432,7 +430,7 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
         !d_single.exists(),
         "rejected require_split=true single-chunk V4 must not touch SyncRoot"
     );
-    // Publishing non-split V4 emits [1,3,4,6] WITHOUT ID7 and WITHOUT ID5!
+    // Publishing non-split V4 emits [3,4,6] WITHOUT ID7 and WITHOUT ID5!
     let single_receipt = owner.publish_streaming_v4_state(
         &v4_single_state,
         &workspace,
@@ -449,7 +447,7 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
     let single_states = read_joint_v3_custom_states_strict(&v3_root, &d_single)?;
     assert_eq!(
         single_states.iter().map(|e| e.id).collect::<Vec<_>>(),
-        vec![1, 3, 4, 6]
+        vec![3, 4, 6]
     );
 
     // Optional interactive Explorer visual screenshot pause when requested by visual controller.
@@ -566,7 +564,7 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
             .iter()
             .map(|e| e.id)
             .collect::<Vec<_>>(),
-        vec![1, 3, 4, 5, 6]
+        vec![3, 4, 5, 6]
     );
 
     // V4 Gen1 Split -> Gen2 NonSplit clears ID7 cleanly on the SAME physical SyncRoot item,
@@ -609,7 +607,7 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
             .iter()
             .map(|e| e.id)
             .collect::<Vec<_>>(),
-        vec![1, 7]
+        vec![7]
     );
 
     let trans_gen2_bytes = vec![0xABu8; 128 * 1024];
@@ -638,7 +636,7 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
             .iter()
             .map(|e| e.id)
             .collect::<Vec<_>>(),
-        vec![1]
+        Vec::<i32>::new()
     );
     // Stale Gen1 replay must be rejected!
     assert!(

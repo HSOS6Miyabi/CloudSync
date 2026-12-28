@@ -293,7 +293,7 @@ struct NativeReadbackProof<'a> {
     expected_receipt: [u8; 32],
     verified_ok: bool,
     expected_states: &'a [super::CustomStateEntry],
-    observe_again: &'a dyn Fn(&Path) -> Result<Vec<super::CustomStateEntry>>,
+    observe_again: &'a dyn Fn(&Path) -> Result<Option<Vec<super::CustomStateEntry>>>,
 }
 
 impl JointPublicationProof for NativeReadbackProof<'_> {
@@ -306,7 +306,7 @@ impl JointPublicationProof for NativeReadbackProof<'_> {
             && super::file_id(self.target).ok().and_then(|s| split_hex_identity(&s)) == Some(self.item_id)
             // Every ACK verification must observe the current property store.
             && (self.observe_again)(self.target).is_ok_and(|states|
-                states.as_slice() == self.expected_states)
+                states.as_deref() == Some(self.expected_states))
             && super::file_id(self.target).ok().and_then(|s| split_hex_identity(&s)) == Some(self.item_id)
             && load_verified_explorer_processor_policy(self.state_dir).ok().flatten().is_some_and(|cfg| {
                 cfg.policy_digest == self.config.policy_digest
@@ -490,7 +490,7 @@ impl JointWorkspacePublisher {
                 Err(err) => { registration_drift.set(true); Err(err) }
             }
         };
-        let result = self.publish_with_native_terminal_bound(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
+        let result = self.publish_with_native_terminal_bound_strict(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
             excluded, badge_evidence, expected_file_id, live_client_scope, |target, (rv, rf), (iv, file), is_dir, resources, terminal| {
                 super::publish_in_generation(root, target, &generation, rv, rf, iv, file, is_dir, resources)?;
                 check_generation()?;
@@ -581,7 +581,29 @@ impl JointWorkspacePublisher {
     )->Result<bool>{
         self.publish_with_native_terminal_bound(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,excluded,badge_evidence,expected_file_id,false,publish,observe_again)
     }
+    #[cfg(test)]
     fn publish_with_native_terminal_bound(
+        &mut self,root:&Path,state_dir:&Path,owner_epoch_label:&str,rel_path:&str,
+        source_identity_tag:&str,excluded:bool,badge_evidence:&JointBadgeEvidence,
+        expected_file_id:Option<&str>,live_client_scope:bool,
+        publish:impl FnOnce(&Path,(u64,u64),(u64,u64),bool,&[(u8,u16)],&std::cell::Cell<bool>)->Result<Vec<super::CustomStateEntry>>,
+        observe_again:impl Fn(&Path)->Result<Vec<super::CustomStateEntry>>,
+    )->Result<bool>{
+        // Historical fixtures supply semantic tuples rather than the native
+        // projected wire shape. Exact valid Included fixture is omitted; an
+        // explicitly empty old fixture still represents malformed readback.
+        fn fixture_projection(states:Vec<super::CustomStateEntry>)->Option<Vec<super::CustomStateEntry>>{
+            if states.is_empty(){return None;}
+            Some(states.into_iter().filter(|s|!(s.id==1&&s.id_raw=="1"&&
+                joint_property_value(1,202)==Some(s.value.as_str())&&s.icon_reference=="fixture,-202")).collect())
+        }
+        self.publish_with_native_terminal_bound_strict(root,state_dir,owner_epoch_label,rel_path,
+            source_identity_tag,excluded,badge_evidence,expected_file_id,live_client_scope,
+            |target,rv,iv,is_dir,resources,terminal|publish(target,rv,iv,is_dir,resources,terminal).map(fixture_projection),
+            |target|observe_again(target).map(fixture_projection))
+    }
+
+    fn publish_with_native_terminal_bound_strict(
         &mut self,
         root: &Path,
         state_dir: &Path,
@@ -592,8 +614,8 @@ impl JointWorkspacePublisher {
         badge_evidence: &JointBadgeEvidence,
         expected_file_id: Option<&str>, live_client_scope:bool,
         publish: impl FnOnce(&Path, (u64, u64), (u64, u64), bool, &[(u8, u16)], &std::cell::Cell<bool>)
-            -> Result<Vec<super::CustomStateEntry>>,
-        observe_again: impl Fn(&Path) -> Result<Vec<super::CustomStateEntry>>,
+            -> Result<Option<Vec<super::CustomStateEntry>>>,
+        observe_again: impl Fn(&Path) -> Result<Option<Vec<super::CustomStateEntry>>>,
     ) -> Result<bool> {
         // Consume before any qualification. A second read error or drift
         // cannot indefinitely recycle this witness.
@@ -762,6 +784,26 @@ impl JointWorkspacePublisher {
             || job.vector.item != joint_item || Some(job.vector.policy) != policy_state) {
             return Ok(false);
         }
+        // A historical visible-Included ACK is not new presentation authority.
+        // Read its exact complete legacy vector under the current registration,
+        // item and policy fence before creating a new presentation attempt.
+        // Once attempted, uncertainty remains sticky; do not mint a volatile
+        // recovery witness from a legacy migration.
+        if policy_state.is_none()||owner.current()!=Some(joint_item){return Ok(false);}
+        let legacy_before=if recovery.is_none(){
+            // A simultaneous policy/source/scope change does not substitute
+            // for exact legacy PKEY proof. If a CF revert removed the bag,
+            // leave migration held rather than infer clearing authority.
+            if let Some(old)=self.queue.legacy_included_ack(&owner,key)?{
+                let Some(expected)=old.resources() else{return Ok(false);};
+                let Some(states)=observe_again(&target)? else{return Ok(false);};
+                if !matches_joint_readback(&states,&expected)||
+                    super::file_id(&target).ok().and_then(|id|split_hex_identity(&id))!=Some((item_vol,item_fid)){
+                    return Ok(false);
+                }
+                Some(states)
+            }else{None}
+        }else{None};
         let (job, states) = if let Some((job, _)) = recovery {
             if !self.queue.pending_exact(&owner, policy_state, job)? {
                 return Ok(false);
@@ -771,6 +813,12 @@ impl JointWorkspacePublisher {
             (job, observe_again(&target)?)
         } else {
             let Decision::Ready(job) = joint::observe(&mut self.queue, &owner, policy_state)? else { return Ok(false); };
+            if let Some(prior)=legacy_before.as_ref(){
+                if observe_again(&target)?.as_deref()!=Some(prior.as_slice())||
+                    super::file_id(&target).ok().and_then(|id|split_hex_identity(&id))!=Some((item_vol,item_fid)){
+                    return Ok(false);
+                }
+            }
             if !joint::begin_attempt(&mut self.queue, &owner, policy_state, job)? {
                 return Ok(false);
             }
@@ -780,7 +828,7 @@ impl JointWorkspacePublisher {
             match publish(&target, (root_vol, root_fid), (item_vol, item_fid), is_dir, &resources, &terminal) {
                 Ok(states) => (job, states),
                 Err(err) => {
-                    if terminal.get() && self.native_readback_recovery.len() < 256
+                    if legacy_before.is_none() && terminal.get() && self.native_readback_recovery.len() < 256
                         && super::file_id(&target).ok().and_then(|s| split_hex_identity(&s)) == Some((item_vol,item_fid))
                         && super::file_id(root).ok().as_deref() == Some(self.grant.root_id.as_str())
                         && super::file_id(state_dir).ok().as_deref() == Some(self.grant.state_id.as_str()) {
@@ -793,7 +841,9 @@ impl JointWorkspacePublisher {
         let Some(resources) = job.vector.resources() else { return Ok(false); };
         // A changed policy or a path replacement during SetAsync/readback
         // must leave the durable attempt uncertain, even if the icons match.
-        let matches_readback = matches_joint_readback(&states, &resources);
+        let Some(states)=states else{return Ok(false);};
+        let display_resources:Vec<_>=resources.into_iter().filter(|&r|r!=(1,202)).collect();
+        let matches_readback = matches_joint_readback(&states, &display_resources);
         let states_bytes = serde_json::to_vec(&states)?;
         let receipt = nonzero_hash(
             "joint-ack-receipt",
@@ -1156,6 +1206,187 @@ mod joint_queue_workspace_tests {
         let acked:i64=db.query_row("SELECT count(*) FROM explorer_joint_policy_item_v1 WHERE attempt=0 AND ack IS NOT NULL AND receipt IS NOT NULL",
             [],|r|r.get(0))?;
         assert_eq!((count,acked),(7,1));
+        Ok(())
+    }
+
+    #[test]
+    fn strict_projected_empty_is_not_malformed_or_unknown() -> Result<()> {
+        let root=tempfile::tempdir()?;
+        let state=tempfile::tempdir()?;
+        set_policy(state.path(),1)?;
+        let mut publisher=JointWorkspacePublisher::open_owned_queue(root.path(),state.path())?;
+        for (name,exact) in [("exact-empty",true),("unknown",false)]{
+            fs::write(root.path().join(name),b"sample")?;
+            let result=publisher.publish_with_native_terminal_bound_strict(
+                root.path(),state.path(),"epoch",name,"v1",false,&JointBadgeEvidence::KnownAbsent,
+                None,false,|_,_,_,_,semantic,_|{
+                    assert_eq!(semantic,&[(1,202)]);
+                    Ok(exact.then(Vec::new))
+                },|_|Ok(exact.then(Vec::new)))?;
+            assert_eq!(result,exact);
+        }
+        assert!(!publisher.publish_with_native_terminal_bound_strict(
+            root.path(),state.path(),"epoch","unknown","v1",false,&JointBadgeEvidence::KnownAbsent,
+            None,false,|_,_,_,_,_,_|panic!("uncertain empty cannot be replayed"),|_|panic!("no recovery"))?);
+        let semantic=[(1,202),(3,241),(5,243)];
+        let display=semantic.into_iter().filter(|&p|p!=(1,202)).collect::<Vec<_>>();
+        assert!(matches_joint_readback(&fake_readback(&display),&display));
+        assert!(matches_joint_readback(&fake_readback(&[(1,231)]),&[(1,231)]));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_visible_ack_requires_actual_full_readback_before_any_revision_write() -> Result<()> {
+        let root=tempfile::tempdir()?;let state=tempfile::tempdir()?;
+        let name="legacy";fs::write(root.path().join(name),b"sample")?;
+        set_policy(state.path(),1)?;
+        let mut publisher=JointWorkspacePublisher::open_owned_queue(root.path(),state.path())?;
+        // Produce a normal fixture ACK, then construct exact old-format
+        // durable bytes to exercise migration without an OS or old binary.
+        assert!(publisher.publish_with_native_terminal_bound_strict(
+            root.path(),state.path(),"epoch",name,"v1",false,&JointBadgeEvidence::KnownAbsent,
+            None,false,|_,_,_,_,_,_|Ok(Some(Vec::new())),|_|Ok(Some(Vec::new())))?);
+        let db=rusqlite::Connection::open(&publisher.db_path)?;
+        let raw:Vec<u8>=db.query_row("SELECT desired FROM explorer_joint_policy_item_v1",[],|r|r.get(0))?;
+        let mut prior:joint::FullVector=serde_json::from_slice(&raw)?;
+        prior.presentation_revision=0;
+        let legacy=serde_json::to_vec(&prior)?;
+        assert_eq!(db.execute("UPDATE explorer_joint_policy_item_v1 SET desired=?1,ack=?1,receipt=?2",
+            rusqlite::params![legacy,[77u8;32].as_slice()])?,1);
+        // A current legitimate badge advancement must not bypass missing
+        // prior display proof; no native write is permitted.
+        assert!(!publisher.publish_with_native_terminal_bound_strict(
+            root.path(),state.path(),"epoch",name,"v1",false,&JointBadgeEvidence::Conflict("new".into()),
+            None,false,|_,_,_,_,_,_|panic!("legacy missing readback must hold"),|_|Ok(None))?);
+        let generation:i64=db.query_row("SELECT generation FROM explorer_joint_policy_item_v1",[],|r|r.get(0))?;
+        assert_eq!(generation,1);
+        let observed=std::cell::RefCell::new(fake_readback(&[(1,202)]));
+        let writes=std::cell::Cell::new(0);
+        assert!(publisher.publish_with_native_terminal_bound_strict(
+            root.path(),state.path(),"epoch",name,"v1",false,&JointBadgeEvidence::KnownAbsent,
+            None,false,|_,_,_,_,semantic,_|{
+                assert_eq!(semantic,&[(1,202)]);writes.set(writes.get()+1);
+                observed.replace(Vec::new());Ok(Some(Vec::new()))
+            },|_|Ok(Some(observed.borrow().clone())))?);
+        assert_eq!(writes.get(),1);
+        let (generation,ack):(i64,Vec<u8>)=db.query_row("SELECT generation,ack FROM explorer_joint_policy_item_v1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let ack:joint::FullVector=serde_json::from_slice(&ack)?;
+        assert_eq!(generation,2);assert_eq!(ack.presentation_revision,1);
+        assert_eq!(ack.item,prior.item);assert_eq!(ack.policy,prior.policy);
+        Ok(())
+    }
+
+    fn owned_plus_product_fixture()->Result<(tempfile::TempDir,crate::large_file_chunk_local::RootLease)> {
+        ensure!(std::env::var("CLOUDSYNC_PLUS_PRODUCT_ACTUAL").as_deref()==Ok("1"));
+        ensure!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()==Ok("1"));
+        ensure!(std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()==Ok("1"));
+        ensure!(std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").is_some());
+        let parent=PathBuf::from(std::env::var_os("CLOUDSYNC_PLUS_PRODUCT_PARENT").context("owned test parent")?);
+        ensure!(parent.is_absolute()&&parent.canonicalize()?==parent&&parent.read_dir()?.next().is_none());
+        let lease=crate::large_file_chunk_local::RootLease::open(&parent)?;
+        let mut dir=tempfile::Builder::new().prefix("plus-product-").tempdir_in(&parent)?;
+        ensure!(dir.path().parent()==Some(parent.as_path()));
+        dir.disable_cleanup(true);
+        Ok((dir,lease))
+    }
+
+    #[test]
+    #[ignore = "requires explicitly authorized fresh private Windows CF/Explorer fixture"]
+    fn owned_v2_projected_display_actual() -> Result<()> {
+        use crate::{cloud,explorer_joint_v3_publisher::create_private_dir,processor_policy::{Kind,Patch}};
+        let (dir,lease)=owned_plus_product_fixture()?;
+        let base=dir.path().canonicalize()?;
+        const PAYLOAD:&[u8]=b"owned product projection fixture";
+        let root=base.join("v2-root");let state=base.join("v2-state");
+        create_private_dir(&root)?;create_private_dir(&state)?;
+        let root_id=cloud::file_id(&root)?;
+        ensure!(!cloud::owned_root(&root)?&&!cloud::explorer_registered(&root)?);
+        write_verified_explorer_processor_policy(&state,Binding::new("native","plus-projection","owned").unwrap(),
+            1,Effective::default(),vec![Rule{kind:Kind::File,path:"processor.bin".into(),
+                patch:Patch{compress:Some(Compression::Zstd),..Default::default()}}],1,true)?;
+        let mut provider=cloud::Provider::start_with_options(&root,"http://127.0.0.1:9".into(),
+            "owned-plus-projection".into(),false,true)?;
+        let mut item_ids=Vec::new();
+        let v2=(||->Result<()>{
+            let q=cloud::shell_query_sync_root(&root)?;
+            ensure!(q.by_id_property_ids==[1,2,3,4,5,6]&&q.by_folder_property_ids==q.by_id_property_ids);
+            let mut publisher=cloud::JointWorkspacePublisher::open_fresh_if_configured(&root,&state)?.context("V2 queue")?;
+            for (name,excluded,expected) in [
+                ("plain.bin",false,vec![]),
+                ("processor.bin",false,vec![(4u8,242u16),(6,244)]),
+                ("excluded.bin",true,vec![(1,231)]),
+            ]{
+                let file=root.join(name);fs::write(&file,PAYLOAD)?;
+                if excluded{provider.policy(&file,true,false)?;ensure!(cloud::placeholder_is_excluded(&file)?==Some(true));}
+                let id=cloud::file_id(&file)?;item_ids.push((file.clone(),id.clone()));
+                ensure!(publisher.publish_item(&root,&state,"epoch",name,"v1",excluded,&JointBadgeEvidence::KnownAbsent)?);
+                let observed=super::super::shell_read_joint_custom_states(&root,&file)?.context("V2 exact strict display")?;
+                ensure!(matches_joint_readback(&observed,&expected));
+                let public=cloud::shell_read_item_properties(&file)?;
+                ensure!(public.custom_provider_fqid==q.by_id_id&&public.custom_states==observed&&cloud::file_id(&file)?==id);
+                ensure!(!publisher.publish_item(&root,&state,"epoch",name,"v1",excluded,&JointBadgeEvidence::KnownAbsent)?);
+                println!("PLUS_PRODUCT_V2 {name} exact={expected:?}");
+            }
+            Ok(())
+        })();
+        ensure!(cloud::file_id(&root)?==root_id);
+        if let Err(error)=provider.disconnect(){std::mem::forget(provider);return Err(error);}
+        drop(provider);
+        ensure!(cloud::file_id(&root)?==root_id&&cloud::owned_root(&root)?&&cloud::explorer_registered(&root)?);
+        cloud::revert_tree(&root,false)?;
+        ensure!(cloud::file_id(&root)?==root_id);
+        cloud::unregister(&root)?;
+        let q=cloud::shell_query_sync_root(&root)?;
+        ensure!(!q.registry_present&&!q.by_id_found&&!q.by_folder_found&&q.cf_definitely_absent&&cloud::file_id(&root)?==root_id);
+        for (file,id) in &item_ids{ensure!(cloud::file_id(file)?==*id&&fs::read(file)?==PAYLOAD);}
+        v2?;ensure!(item_ids.len()==3);lease.verify()?;
+        println!("PLUS_PRODUCT_V2_RETIRED four-way absence same physical items and content preserved; no pixels");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires explicitly authorized fresh private Windows CF/Explorer fixture"]
+    fn owned_v3_projected_display_actual() -> Result<()> {
+        use crate::{cloud,explorer_joint_v3_publisher::{create_private_dir,JointV3RootOwner,
+            JointV3ConfiguredPolicy,read_joint_v3_custom_states_strict}};
+        let (dir,lease)=owned_plus_product_fixture()?;
+        let base=dir.path().canonicalize()?;
+        const PAYLOAD:&[u8]=b"owned product projection fixture";
+        let root=base.join("v3-root");let state=base.join("v3-state");
+        create_private_dir(&root)?;create_private_dir(&state)?;
+        let root_id=cloud::file_id(&root)?;
+        let mut owner=JointV3RootOwner::register_fresh_root(&state,&root)?;
+        let mut item_ids=Vec::new();
+        let v3=(||->Result<()>{
+            owner.connect_cf()?;
+            let q=cloud::shell_query_sync_root(&root)?;
+            ensure!(q.by_id_property_ids==[1,2,3,4,5,6,7]&&q.by_folder_property_ids==q.by_id_property_ids);
+            for (name,policy,expected) in [
+                ("plain.bin",JointV3ConfiguredPolicy::included_plain(),vec![]),
+                ("processor.bin",JointV3ConfiguredPolicy{crypt_configured:true,..Default::default()},vec![(3u8,241u16)]),
+                ("excluded.bin",JointV3ConfiguredPolicy{included:false,..Default::default()},vec![(1,231)]),
+            ]{
+                let file=root.join(name);fs::write(&file,PAYLOAD)?;
+                let id=cloud::file_id(&file)?;item_ids.push((file.clone(),id.clone()));
+                let receipt=owner.publish_configured_policy_only(&file,&policy,None)?;
+                ensure!(receipt.published_resources==expected&&!receipt.id5_published&&!receipt.id7_published);
+                let observed=read_joint_v3_custom_states_strict(&root,&file)?;
+                ensure!(observed==receipt.readback_states&&matches_joint_readback(&observed,&expected));
+                let public=cloud::shell_read_item_properties(&file)?;
+                ensure!(public.custom_provider_fqid==q.by_id_id&&public.custom_states==observed&&cloud::file_id(&file)?==id);
+                let again=owner.publish_configured_policy_only(&file,&policy,None)?;
+                ensure!(again.ack_digest==receipt.ack_digest&&again.published_resources==receipt.published_resources);
+                println!("PLUS_PRODUCT_V3 {name} exact={expected:?}");
+            }
+            Ok(())
+        })();
+        ensure!(cloud::file_id(&root)?==root_id);
+        let retired=owner.retire_and_unregister()?;
+        ensure!(retired.registry_absent&&retired.winrt_by_id_absent&&retired.winrt_by_folder_absent&&retired.cf_definitely_absent&&retired.plain_tree_verified);
+        ensure!(cloud::file_id(&root)?==root_id);
+        for (file,id) in &item_ids{ensure!(cloud::file_id(file)?==*id&&fs::read(file)?==PAYLOAD);}
+        v3?;ensure!(item_ids.len()==3);lease.verify()?;
+        println!("PLUS_PRODUCT_V3_RETIRED four-way absence same physical items and content preserved; policy-only, no pixels");
         Ok(())
     }
 

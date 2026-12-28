@@ -75,8 +75,8 @@ fn registered_joint_same_file_wide_policy_visual()->Result<()> {
             identity(&root,&file,&root_id,&file_id)?;
             let p=cloud::shell_read_item_properties(&file)?;
             let ids=p.custom_states.iter().map(|s|s.id).collect::<Vec<_>>();
-            ensure!(ids==[1,3,4,5,6]&&p.custom_provider_fqid==q.by_id_id,"actual same-file policy vector differs");
-            for (entry,resource) in p.custom_states.iter().zip([202,241,242,243,244]){
+            ensure!(ids==[3,4,5,6]&&p.custom_provider_fqid==q.by_id_id,"actual same-file policy vector differs");
+            for (entry,resource) in p.custom_states.iter().zip([241,242,243,244]){
                 ensure!(entry.id_raw==entry.id.to_string()&&!entry.value.is_empty()&&
                     entry.icon_reference.ends_with(&format!(",-{resource}")),"actual custom property shape differs");
             }

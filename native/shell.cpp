@@ -1186,6 +1186,22 @@ extern "C" int32_t cs_shell_read_joint_custom_states(const wchar_t* root,const w
         // verifies the registration generation around every observation.
         if(fqid.value.vt!=VT_LPWSTR||!nonempty(fqid.value.pwszVal,4096,provider_fqid)||
            !same_provider(provider_fqid,root_id(root)))return S_FALSE;
+        // Actual clear is a serialized property bag, exact inner and outer
+        // FQID, and all three property variants VT_EMPTY. Missing or malformed
+        // blobs are never successful empty readbacks.
+        ScopeIcons qualified_icons;
+        if(!joint_schema_icons(qualified_icons))return S_FALSE;
+        if(ids.value.vt==VT_EMPTY||vals.value.vt==VT_EMPTY||icons.value.vt==VT_EMPTY){
+            PropertyValue outer_fqid;
+            std::wstring outer;
+            const bool outer_exact=item->GetProperty(fqid_key,&outer_fqid.value)==S_OK&&
+                outer_fqid.value.vt==VT_LPWSTR&&nonempty(outer_fqid.value.pwszVal,4096,outer)&&
+                same_provider(outer,root_id(root));
+            if(blob.value.vt!=(VT_VECTOR|VT_UI1)||
+               !projected_empty(outer_exact,ids.value.vt==VT_EMPTY,vals.value.vt==VT_EMPTY,icons.value.vt==VT_EMPTY))
+                return S_FALSE;
+            return write_json_buffer("[]",out,cap,written);
+        }
         auto vector=[&](PROPVARIANT const& v,size_t cap,std::vector<std::wstring>& result){
             if(v.vt==VT_LPWSTR){std::wstring value;if(!nonempty(v.pwszVal,cap,value))return false;result.push_back(std::move(value));return true;}
             if(v.vt!=(VT_VECTOR|VT_LPWSTR)||!v.calpwstr.pElems||v.calpwstr.cElems==0||v.calpwstr.cElems>6)return false;
@@ -1198,13 +1214,11 @@ extern "C" int32_t cs_shell_read_joint_custom_states(const wchar_t* root,const w
         // Qualify exactly the same current resource module as publication.
         // Retired/foreign module references with identical numeric suffixes
         // are malformed evidence, not a transient readback recovery grant.
-        ScopeIcons qualified_icons;
-        if(!joint_schema_icons(qualified_icons))return S_FALSE;
         for(auto const& reference:references)
             if(!same_icon_module(reference,qualified_icons.module))return S_FALSE;
         std::string json="[";int prior=0;
         for(size_t i=0;i<raw_ids.size();++i){
-            const auto id=canonical_id(raw_ids[i],prior);if(!id)return S_FALSE;prior=id;
+            const auto id=canonical_display_id(raw_ids[i],prior);if(!id)return S_FALSE;prior=id;
             if(i)json+=",";
             json+="{\"id\":"+std::to_string(id)+",\"id_raw\":"+json_string(raw_ids[i])+
                 ",\"value\":"+json_string(values[i])+",\"icon_reference\":"+json_string(references[i])+"}";

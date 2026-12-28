@@ -521,32 +521,32 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     if has_desktop_icons {
         let vault_dir_props = cloud::shell_read_item_properties(&up_dir).unwrap();
         let vault_ids: Vec<i32> = vault_dir_props.custom_states.iter().map(|s| s.id).collect();
-        assert_eq!(vault_ids, vec![1, 3, 4, 5, 6], "directory must receive Crypt/Compress/Pack/Preview IDs");
+        assert_eq!(vault_ids, vec![3, 4, 5, 6], "directory must receive Crypt/Compress/Pack/Preview IDs");
         assert!(vault_dir_props.custom_provider_fqid.starts_with("CloudSync!S-1-5-"));
-        let vault_icons: Vec<bool> = [",-202", ",-241", ",-242", ",-243", ",-244"]
+        let vault_icons: Vec<bool> = [",-241", ",-242", ",-243", ",-244"]
             .iter()
             .zip(vault_dir_props.custom_states.iter())
             .map(|(suf, st)| st.icon_reference.ends_with(suf))
             .collect();
-        assert_eq!(vault_icons, vec![true, true, true, true, true]);
+        assert_eq!(vault_icons, vec![true, true, true, true]);
         sanitize_readback("vault/", &vault_dir_props);
 
         let vault_file_props = cloud::shell_read_item_properties(&up_file).unwrap();
         let file_ids: Vec<i32> = vault_file_props.custom_states.iter().map(|s| s.id).collect();
-        assert_eq!(file_ids, vec![1, 3, 4, 5, 6]);
+        assert_eq!(file_ids, vec![3, 4, 5, 6]);
         assert!(vault_file_props.custom_provider_fqid.starts_with("CloudSync!S-1-5-"));
         sanitize_readback("vault/secret-a.bin", &vault_file_props);
 
         let comp_props = cloud::shell_read_item_properties(&client_root.join("compressed.bin")).unwrap();
         let comp_ids: Vec<i32> = comp_props.custom_states.iter().map(|s| s.id).collect();
-        assert_eq!(comp_ids, vec![1, 4, 6]);
+        assert_eq!(comp_ids, vec![4, 6]);
         sanitize_readback("compressed.bin", &comp_props);
 
-        // Negative control: plain.txt has only ID 1 (202), zero 3..6 processor icons
+        // Negative control: included plain.txt has no visible custom icons, but exact provider FQID persists.
         let plain_props = cloud::shell_read_item_properties(&client_root.join("plain.txt")).unwrap();
         let plain_ids: Vec<i32> = plain_props.custom_states.iter().map(|s| s.id).collect();
-        assert_eq!(plain_ids, vec![1]);
-        assert!(plain_props.custom_states[0].icon_reference.ends_with(",-202"));
+        assert!(plain_ids.is_empty());
+        assert_eq!(plain_props.custom_provider_fqid,vault_dir_props.custom_provider_fqid);
         sanitize_readback("plain.txt", &plain_props);
     }
 
@@ -1005,7 +1005,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
             let restored_cf = root_a.join("cf_origin.bin");
             fs::rename(&moved_cf, &restored_cf).unwrap();
             assert_eq!(raw_publish(&root_a, &restored_cf, &gen_a1, (rv_a, rf_a), (m_v, m_fid), false, &[(1, 202)]), 0);
-            assert_eq!(cloud::shell_read_item_properties(&restored_cf).unwrap().custom_states.len(), 1);
+            assert!(cloud::shell_read_item_properties(&restored_cf).unwrap().custom_states.is_empty());
             fs::remove_file(&restored_cf).unwrap();
 
             // Replaced Item 5: Foreign / non-Native CF placeholder rejected
@@ -1034,7 +1034,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
             assert!(pub_a1.publish_item(&root_a, &state_a, "ep1", "vault", "dir:v1", false, &cloud::JointBadgeEvidence::KnownAbsent).unwrap());
             assert!(pub_a1.publish_item(&root_a, &state_a, "ep1", "vault/doc.bin", "file:v1", false, &cloud::JointBadgeEvidence::KnownAbsent).unwrap());
             let prior_vault = cloud::shell_read_item_properties(&root_a.join("vault")).unwrap().custom_states;
-            assert_eq!(prior_vault.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 3, 4, 5, 6]);
+            assert_eq!(prior_vault.iter().map(|s| s.id).collect::<Vec<_>>(), vec![3, 4, 5, 6]);
 
             drop(prov_a1);
             cloud::revert_tree(&root_a, false).unwrap();

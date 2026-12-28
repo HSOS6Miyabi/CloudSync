@@ -30,6 +30,19 @@ constexpr bool same_provider(std::wstring_view actual,std::wstring_view expected
 constexpr bool vector_counts(std::size_t ids,std::size_t values,std::size_t icons) noexcept {
     return ids>=1&&ids<=6&&ids==values&&ids==icons;
 }
+constexpr bool projected_empty(bool authenticated_outer_fqid,bool ids_empty,
+                               bool values_empty,bool icons_empty) noexcept {
+    return authenticated_outer_fqid&&ids_empty&&values_empty&&icons_empty;
+}
+constexpr int canonical_display_id(std::wstring_view raw,int previous) noexcept {
+    if(raw.size()!=1||raw[0]<L'1'||raw[0]>L'6')return 0;
+    const int id=static_cast<int>(raw[0]-L'0');
+    return id>previous?id:0;
+}
+static_assert(projected_empty(true,true,true,true));
+static_assert(!projected_empty(false,true,true,true)&&!projected_empty(true,false,true,true)
+    &&!projected_empty(true,true,false,true)&&!projected_empty(true,true,true,false));
+static_assert(canonical_display_id(L"3",0)==3&&canonical_display_id(L"2",3)==0);
 constexpr int canonical_id(std::wstring_view raw,int previous) noexcept {
     if(raw.size()!=1||raw[0]<L'1'||raw[0]>L'6')return 0;
     const int id=static_cast<int>(raw[0]-L'0');

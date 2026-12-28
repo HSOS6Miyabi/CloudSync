@@ -337,23 +337,28 @@ pub fn shell_read_item_properties(p:&Path)->Result<ShellItemProperties>{
 }
 // Strict ACK-only observer. S_FALSE is a malformed/unknown vector, never
 // absence or an eligible transient recovery; native read errors propagate.
-fn shell_read_joint_custom_states(root:&Path,path:&Path)->Result<Vec<CustomStateEntry>>{
+fn shell_read_joint_custom_states(root:&Path,path:&Path)->Result<Option<Vec<CustomStateEntry>>>{
     let r=wide(root);let w=wide(path);
     let mut bytes=vec![0u8;65536];let mut written=0u32;
     let result=unsafe{cs_shell_read_joint_custom_states(r.as_ptr(),w.as_ptr(),bytes.as_mut_ptr(),bytes.len() as u32,&mut written)};
     decode_joint_custom_states(result,written,&bytes)
 }
-fn decode_joint_custom_states(result:i32,written:u32,bytes:&[u8])->Result<Vec<CustomStateEntry>>{
-    if hr(result)?!=0{return Ok(Vec::new())}
-    if written==0||written as usize>bytes.len(){return Ok(Vec::new())}
-    // A malformed transport shape is not a temporary property-store read.
-    Ok(serde_json::from_slice::<Vec<CustomStateEntry>>(&bytes[..written as usize]).unwrap_or_default())
+fn decode_joint_custom_states(result:i32,written:u32,bytes:&[u8])->Result<Option<Vec<CustomStateEntry>>>{
+    if hr(result)?!=0{return Ok(None)}
+    if written==0||written as usize>bytes.len(){return Ok(None)}
+    // None is malformed/unqualified and cannot ACK or mint recovery. Some([])
+    // is reserved for the native strict authenticated serialized empty shape.
+    let bytes=&bytes[..written as usize];
+    Ok(match serde_json::from_slice::<Vec<CustomStateEntry>>(bytes){
+        Ok(entries) if !entries.is_empty()||bytes==b"[]" => Some(entries),
+        _ => None,
+    })
 }
 #[cfg(test)]
 #[test]
 fn strict_ack_readback_unavailable_is_error_and_malformed_is_not_a_recovery(){
     let valid=br#"[{"id":1,"id_raw":"1","value":"shape fixture","icon_reference":"fixture,-202"}]"#;
-    let exact=decode_joint_custom_states(0,valid.len() as u32,valid).unwrap();
+    let exact=decode_joint_custom_states(0,valid.len() as u32,valid).unwrap().unwrap();
     assert_eq!(exact.len(),1);assert_eq!(exact[0].id_raw,"1");
     // ERROR_NOT_READY (native explicit missing property blob) and genuine
     // failed HRESULT remain errors for the same-process one-use recovery.
@@ -362,11 +367,14 @@ fn strict_ack_readback_unavailable_is_error_and_malformed_is_not_a_recovery(){
     }
     // S_FALSE, wrong successful code, missing/invalid/truncated shape cannot
     // produce an ACK vector or a terminal recovery witness.
-    assert!(decode_joint_custom_states(1,valid.len() as u32,valid).unwrap().is_empty());
-    assert!(decode_joint_custom_states(2,valid.len() as u32,valid).unwrap().is_empty());
-    assert!(decode_joint_custom_states(0,0,valid).unwrap().is_empty());
-    assert!(decode_joint_custom_states(0,valid.len() as u32+1,valid).unwrap().is_empty());
-    assert!(decode_joint_custom_states(0,4,b"junk").unwrap().is_empty());
+    assert!(decode_joint_custom_states(1,valid.len() as u32,valid).unwrap().is_none());
+    assert!(decode_joint_custom_states(2,valid.len() as u32,valid).unwrap().is_none());
+    assert!(decode_joint_custom_states(0,0,valid).unwrap().is_none());
+    assert!(decode_joint_custom_states(0,valid.len() as u32+1,valid).unwrap().is_none());
+    assert!(decode_joint_custom_states(0,4,b"junk").unwrap().is_none());
+    assert_eq!(decode_joint_custom_states(0,2,b"[]").unwrap(),Some(Vec::new()));
+    assert!(decode_joint_custom_states(0,3,b"[] ").unwrap().is_none());
+    assert!(decode_joint_custom_states(1,2,b"[]").unwrap().is_none());
 }
 pub fn shell_joint_schema_qualified(root:&Path)->Result<bool>{
     Ok(joint_generation(root)?.is_some())

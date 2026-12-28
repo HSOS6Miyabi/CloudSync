@@ -140,10 +140,10 @@ int canonical_joint_v3_id(std::wstring const& raw,int prior){
     return v>prior?v:0;
 }
 
-bool validate_joint_v3_vector_shape(const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,bool is_directory){
+bool validate_joint_v3_vector_shape(const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,bool is_directory,bool require_scope=true){
     if(!prop_ids||!icon_ids||count==0||count>7)return false;
-    if(!joint_has_scope_entry(prop_ids[0],icon_ids[0]))return false;
-    const bool excluded=(icon_ids[0]==231);
+    if((require_scope||prop_ids[0]==1)&&!joint_has_scope_entry(prop_ids[0],icon_ids[0]))return false;
+    const bool excluded=(prop_ids[0]==1&&icon_ids[0]==231);
     if(excluded&&count>1)return false;
     bool has_pack=false,has_split=false;
     uint8_t prev=0;
@@ -488,7 +488,7 @@ extern "C" int32_t cs_shell_publish_joint_v3_vector(
         for(uint32_t k=0;k<count;++k){
             StorageProviderItemProperty prop;
             if(!map_joint_v3_property_entry(prop_ids[k],icon_ids[k],icons.module,prop))return E_INVALIDARG;
-            properties.Append(prop);
+            if(prop_ids[k]!=1||icon_ids[k]!=202)properties.Append(prop);
         }
 
         auto verify=[&]{
@@ -644,7 +644,17 @@ extern "C" int32_t cs_shell_read_joint_v3_custom_states(
             return true;
         };
         std::vector<std::wstring> raw_ids,values,references;
-        if(!vector7(ids.value,1,raw_ids)||!vector7(vals.value,1024,values)||!vector7(icons.value,8192,references)||
+        const bool any_empty=ids.value.vt==VT_EMPTY||vals.value.vt==VT_EMPTY||icons.value.vt==VT_EMPTY;
+        if(any_empty){
+            PropertyValue outer_fqid;
+            std::wstring outer;
+            const bool outer_exact=item->GetProperty(fqid_key,&outer_fqid.value)==S_OK&&
+                outer_fqid.value.vt==VT_LPWSTR&&nonempty(outer_fqid.value.pwszVal,4096,outer)&&
+                same_provider(outer,root_id(root));
+            if(blob.value.vt!=(VT_VECTOR|VT_UI1)||
+               !projected_empty(outer_exact,ids.value.vt==VT_EMPTY,vals.value.vt==VT_EMPTY,icons.value.vt==VT_EMPTY))
+                return S_FALSE;
+        }else if(!vector7(ids.value,1,raw_ids)||!vector7(vals.value,1024,values)||!vector7(icons.value,8192,references)||
            raw_ids.empty()||raw_ids.size()>7||raw_ids.size()!=values.size()||raw_ids.size()!=references.size())
             return S_FALSE;
 
@@ -669,8 +679,8 @@ extern "C" int32_t cs_shell_read_joint_v3_custom_states(
                 ",\"value\":"+json_string(values[k])+",\"icon_reference\":"+json_string(references[k])+"}";
         }
         json+="]";
-        if(!validate_joint_v3_vector_shape(parsed_props.data(),parsed_icons.data(),
-               static_cast<uint32_t>(parsed_props.size()),is_directory!=0))
+        if(!any_empty&&!validate_joint_v3_vector_shape(parsed_props.data(),parsed_icons.data(),
+               static_cast<uint32_t>(parsed_props.size()),is_directory!=0,false))
             return S_FALSE;
 
         ScopeIcons icons_after;

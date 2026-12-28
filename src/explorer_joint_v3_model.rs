@@ -424,7 +424,7 @@ mod tests {
             policy_digest: [14; 32],
             mask: 15,
         };
-        FullVector { item, policy }
+        FullVector { item, policy, presentation_revision: 1 }
     }
     fn reg(version: SchemaVersion, definitions: &'static [Definition]) -> Registration<'static> {
         Registration {
