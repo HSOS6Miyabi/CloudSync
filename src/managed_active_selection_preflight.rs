@@ -53,6 +53,19 @@ pub(super) fn observe(s:&ManagedSession,db:&IndexDb,gate:&ManagedScopeGate,initi
  let(files,dirs)=local;
  Ok(Observation{context,files,dirs,ids})
 }
+// RestoreAll is a policy change only, not a selected reconciliation grant.
+// Do not make restoration impossible merely because excluded paths changed
+// while selected. Exact current full proof, identities and unresolved rows
+// still gate publication; the subsequent ordinary pass handles conflicts.
+pub(super) fn observe_restore(s:&ManagedSession,db:&IndexDb,initial:&crate::local_managed_repository::Catalog,expected:&ManagedWorkspaceContext)->Result<Observation>{
+ db.check_history_dirs()?;security::locked_path_matches(&db._lock,&db.root.join("sync.lock"))?;
+ ensure!(db.uploads()?.is_empty()&&db.pendings()?.is_empty(),"managed active selection unresolved operations; review later");
+ let local=scan(s)?;let(files,dirs)=(&local.0,&local.1);
+ let context=managed_workspace_tree::context(s.selection_context_for(initial.generation())?,&local)?;
+ ensure!(&context==expected,"managed active restoration review context changed");
+ let ids=scoped_fixture_ids(s,files,dirs)?;let(files,dirs)=local;
+ Ok(Observation{context,files,dirs,ids})
+}
 pub(super) fn verify_current(s:&ManagedSession,db:&IndexDb,observation:&Observation)->Result<()>{
  db.check_history_dirs()?;security::locked_path_matches(&db._lock,&db.root.join("sync.lock"))?;
  let (files,dirs)=scan(s)?;let current=s.sync_catalog()?;

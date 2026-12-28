@@ -681,6 +681,58 @@ impl<'a, A: Authority> FirstLocalV3<'a, A> {
         expected_selected: Option<(&str, &str)>,
         consume: impl FnOnce(&mut dyn Read) -> Result<T>,
     ) -> Result<T> {
+        self.with_committed_first_layout_bound(
+            proposal,
+            key,
+            codec,
+            content_key,
+            limits,
+            stage,
+            quota,
+            expected_selected,
+            consume,
+        )
+        .map(|(value, _)| value)
+    }
+
+    fn with_committed_first_layout_bound<T>(
+        &self,
+        proposal: &str,
+        key: &CatalogKey,
+        codec: &ChunkManifestCodecV2,
+        content_key: Option<(u32, &RcloneCrypt)>,
+        limits: ManifestLimitsV2,
+        stage: &Path,
+        quota: u64,
+        expected_selected: Option<(&str, &str)>,
+        consume: impl FnOnce(&mut dyn Read) -> Result<T>,
+    ) -> Result<(T, VerifiedDataLayoutV3)> {
+        self.with_committed_first_layout_gate(
+            proposal,
+            key,
+            codec,
+            content_key,
+            limits,
+            stage,
+            quota,
+            expected_selected,
+            None,
+            |reader, _| consume(reader),
+        )
+    }
+    fn with_committed_first_layout_gate<T>(
+        &self,
+        proposal: &str,
+        key: &CatalogKey,
+        codec: &ChunkManifestCodecV2,
+        content_key: Option<(u32, &RcloneCrypt)>,
+        limits: ManifestLimitsV2,
+        stage: &Path,
+        quota: u64,
+        expected_selected: Option<(&str, &str)>,
+        expected_anchor: Option<(&ObjectRef, u64, &str)>,
+        consume: impl FnOnce(&mut dyn Read, &dyn Fn() -> Result<()>) -> Result<T>,
+    ) -> Result<(T, VerifiedDataLayoutV3)> {
         self.guard(key)?;
         ensure!(
             opaque(proposal) && self.base.catalog_latest(key)? == 1,
@@ -746,6 +798,12 @@ impl<'a, A: Authority> FirstLocalV3<'a, A> {
             "V3 first head contains unexpected items"
         );
         let row = snapshot.split_row(&intent.logical_id)?;
+        if let Some((reference, size, digest)) = expected_anchor {
+            ensure!(
+                matches!(&row.anchor, AnchorV3::SplitV2{sealed_reference,logical_size,logical_digest,..} if sealed_reference==reference&&*logical_size==size&&logical_digest==digest),
+                "V3 held committed anchor differs from exact retained baseline"
+            );
+        }
         ensure!(
             matches!(&row.anchor, AnchorV3::SplitV2 { context, .. } if context.proposal_id == proposal),
             "V3 exact proposal anchor differs"
@@ -765,7 +823,7 @@ impl<'a, A: Authority> FirstLocalV3<'a, A> {
             attempt_file.identity(&self.journal)?;
             head.identity(&self.catalog)
         };
-        self.base.read_verified_v3_snapshot(
+        self.base.read_verified_v3_snapshot_gate(
             &sealed,
             1,
             &intent.logical_id,

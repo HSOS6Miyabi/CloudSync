@@ -164,6 +164,31 @@ impl ActiveRevisionLease<'_,'_>{
  }
 }
 
+// Called only under the existing live IndexDb sync.lock. No-record workspaces
+// retain legacy behavior: scan names only; do not open or initialize an active
+// store unless a reserved record/stage is actually observed. Existing aliases
+// and unreadable/unknown histories fail closed instead of becoming All.
+pub(super) fn active_namespace(session:&ManagedSession)->Result<(bool,bool)>{
+ let mut records=false;let mut stages=false;
+ let (state,profile)=existing_profile(&session.state)?;ensure!(state==session.state&&profile==session.profile,"managed active state binding changed");
+ security::private_dir(&session.state)?;ensure!(security::identity(&session.state,true)?==session.profile.state_id,"managed active state identity changed");
+ for entry in fs::read_dir(&session.state)?{
+   let name=entry?.file_name();
+   let prefix=|p:&str|name.encode_wide().take(p.len()).map(|u|if (65..=90).contains(&u){u+32}else{u}).eq(p.bytes().map(u16::from));
+   records|=prefix(ACTIVE_PREFIX);stages|=prefix(STAGE_PREFIX);
+ }
+ ensure!(security::identity(&session.state,true)?==session.profile.state_id,"managed active state identity changed");Ok((records,stages))
+}
+pub(super) fn guard_ordinary(session:&ManagedSession,index:&IndexDb)->Result<()>{
+ index.check_history_dirs()?;security::locked_path_matches(&index._lock,&index.root.join("sync.lock"))?;
+ let(records,stages)=active_namespace(session)?;
+ if !records&&!stages{return Ok(())}
+ let store=ActiveStore::open(session,index)?;
+ let record=store.latest()?.context("managed active selection publication uncertain; inspect before ordinary sync")?;
+ ensure!(!stages&&matches!(record.selection(),crate::allow_roots::Selection::All),"managed active selection requires explicit selected sync; unrestricted sync and preview are held");
+ Ok(())
+}
+
 impl<'a> ActiveStore<'a>{
  pub(super) fn open(session:&'a ManagedSession,index:&'a IndexDb)->Result<Self>{
    // Future caller must have acquired the existing index lock; do not
@@ -255,11 +280,14 @@ impl<'a> ActiveStore<'a>{
    let gate=crate::managed_scope_gate::ManagedScopeGate::checked(selection)?;
    let lease=ActiveRevisionLease{store:self,history,gate};lease.verify_current()?;Ok(lease)
  }
- pub(super) fn review(&self,submitted:&[u8])->Result<ReviewReceipt>{
+ pub(super) fn describe_review(&self,submitted:&[u8])->Result<(ReviewedScope,Option<ActiveSelectionRecord>)>{
    let before=self.history()?;
    let reviewed=ReviewedScope::observe(self.session,submitted,before.latest.as_ref())?;
    ensure!(self.history()?==before,"managed active history changed during review");
-   Ok(reviewed.receipt().clone())
+   Ok((reviewed,before.latest))
+ }
+ pub(super) fn review(&self,submitted:&[u8])->Result<ReviewReceipt>{
+   Ok(self.describe_review(submitted)?.0.receipt().clone())
  }
  fn no_unresolved(&self)->Result<()>{
    self.verify()?;ensure!(self.index.uploads()?.is_empty()&&self.index.pendings()?.is_empty(),"managed active selection unresolved operations; review later");Ok(())
@@ -273,7 +301,7 @@ impl<'a> ActiveStore<'a>{
    let record=review.successor(confirmation,before.latest.as_ref())?;
    let gate=crate::managed_scope_gate::ManagedScopeGate::checked(Some(record.selection().clone()))?;
    let allow_all=matches!(record.selection(),crate::allow_roots::Selection::All);
-   let admission=active_selection_preflight::observe(self.session,self.index,&gate,&self.session.sync_catalog()?,allow_all,Some(&confirmation.receipt.context))?;
+   let admission=if allow_all{active_selection_preflight::observe_restore(self.session,self.index,&self.session.sync_catalog()?,&confirmation.receipt.context)?}else{active_selection_preflight::observe(self.session,self.index,&gate,&self.session.sync_catalog()?,false,Some(&confirmation.receipt.context))?};
    let bytes=serde_json::to_vec(&record)?;
    ensure!(bytes.len()<=ACTIVE_RECORD_LIMIT&&before.bytes.checked_add(bytes.len()).is_some_and(|n|n<=HISTORY_LIMIT),"managed active history publication bound");
    self.stage_capacity()?;
@@ -294,7 +322,7 @@ impl<'a> ActiveStore<'a>{
    let fresh=ReviewedScope::observe(self.session,submitted,before.latest.as_ref())?;
    ensure!(fresh.successor(confirmation,before.latest.as_ref())?==record,"managed active review changed before publication");
    self.verify()?;self.no_unresolved()?;
-   let current_admission=active_selection_preflight::observe(self.session,self.index,&gate,&self.session.sync_catalog()?,allow_all,Some(&confirmation.receipt.context))?;
+   let current_admission=if allow_all{active_selection_preflight::observe_restore(self.session,self.index,&self.session.sync_catalog()?,&confirmation.receipt.context)?}else{active_selection_preflight::observe(self.session,self.index,&gate,&self.session.sync_catalog()?,false,Some(&confirmation.receipt.context))?};
    ensure!(admission==current_admission,"managed active selection preflight changed before publication");
    parent.verify_leaf(&stage,&file)?;security::private_file_locked(&file)?;
    security::rename_locked(&file,&dest)?;

@@ -82,6 +82,9 @@ enum Command{
     /// Explicit new private managed Local repository (manual operations; no automatic migration).
     #[cfg(windows)]
     ManagedLocal{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedLocalCommand},
+    /// Explicit internal split catalog V3 (new private profile only; first selected file, no legacy migration).
+    #[cfg(windows)]
+    ManagedSplitV3{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedSplitV3Command},
     /// Mirror local files directly to a client-owned storage destination.
     Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long,requires="once",conflicts_with_all=["check_remote_mtime","delete_remote"],help="Permanently bind this index to two-way additions only (Windows Local/S3/WebDAV). Edits and deletes stop sync.")]sync_additions:bool,#[arg(long,requires="once",conflicts_with_all=["sync_additions","check_remote_mtime","delete_remote"],help="Guarded two-way Local file updates on Windows. Dedicated index, retain prior versions and stop on conflicts or removals.")]sync_local_updates:bool,#[arg(long,requires="once",conflicts_with_all=["initialize","sync_additions","sync_local_updates","check_remote_mtime","delete_remote"],help="Recover one interrupted Windows Local update by exact receipt. No ordinary sync.")]recover_local_update:bool,#[arg(long,conflicts_with_all=["check_remote_mtime","sync_additions","sync_local_updates","recover_local_update"],help="Opt-in general Direct bidirectional synchronization (Local, S3, WebDAV, SFTP) with verified versions, conflict protection, and durable journal recovery.")]sync_bidirectional:bool,#[arg(long,requires="sync_bidirectional",help="Propagate verified remote deletions to local files and empty directories.")]delete_local:bool,#[arg(long,requires="sync_bidirectional",help="Converge two-way concurrent file edits by keeping the remote version alongside as a conflict copy.")]conflict_copy:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
     /// Browse, search, paginate, preview, or commit Direct selective-sync folder policies across Local, S3, WebDAV, and SFTP.
@@ -151,6 +154,28 @@ enum ManagedFreshRawPartProfile{
     Standard4MiB,
 }
 #[cfg(windows)]
+#[derive(Clone,Copy,ValueEnum)]
+enum ManagedSplitV3PartProfile {
+    #[value(name="standard-4-mib")]
+    Standard4MiB,
+    #[value(name="standard-8-mib")]
+    Standard8MiB,
+}
+#[cfg(windows)]
+impl ManagedSplitV3PartProfile {
+    fn bytes(self)->u64 { match self { Self::Standard4MiB=>4*1024*1024, Self::Standard8MiB=>8*1024*1024 } }
+}
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum ManagedSplitV3Command{
+    /// Initialize an explicitly selected new V3 profile: existing empty private state, new repository, existing private workspace.
+    Init{#[arg(long)]workspace:PathBuf,#[arg(long)]repository:PathBuf,#[arg(long,required=true)]select:Vec<String>,#[arg(long,value_enum,default_value="standard-4-mib")]part_profile:ManagedSplitV3PartProfile,#[arg(long,required=true)]execute:bool},
+    /// First fresh root-level selected Raw file: fixed 4MiB/508MiB or explicit 8MiB/1016MiB extent. No overwrite or second generation.
+    SyncFirst{#[arg(long)]path:String,#[arg(long,required=true)]execute:bool},
+    /// Verified cold read of the one committed selected V3 file to a new separate private destination; never overwrite or change baseline.
+    ReadFirst{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
+}
+#[cfg(windows)]
 #[derive(Subcommand)]
 enum ManagedLocalCommand{
     /// Initialize an empty local workspace and a new private managed repository.
@@ -178,6 +203,21 @@ enum ManagedLocalCommand{
         /// Publish encrypted previews of fully resident files after this pass only.
         #[arg(long)]publish_previews:bool,
     },
+    /// Read the exact effective active selection and revision; no initialization or synchronization.
+    WorkspaceSelectionActiveStatus,
+    /// Review the exact bounded workspace draft on stdin, with current active revision and confirmation hashes.
+    WorkspaceSelectionActiveReview,
+    /// Confirm the exact reviewed stdin draft. Local immutable scope record only; no automatic sync.
+    WorkspaceSelectionActiveConfirm{
+        #[arg(long)]expected_revision:u64,
+        #[arg(long)]submitted_sha256:String,
+        #[arg(long)]review_sha256:String,
+        /// Must be supplied explicitly for an All draft; never implies a sync.
+        #[arg(long)]restore_all:bool,
+        #[arg(long)]execute:bool,
+    },
+    /// Run one explicitly named fresh file in an existing confirmed selected scope. No ordinary fallback.
+    SelectedSyncFreshOnce{#[arg(long)]path:String,#[arg(long)]expected_revision:u64,#[arg(long)]expected_generation:u64,#[arg(long)]execute:bool},
     /// Read an already published encrypted thumbnail, never hydrate or render a source.
     Preview{#[arg(long)]path:String},
     /// Report packed preview capabilities for this authenticated session.
@@ -229,6 +269,8 @@ impl ManagedLocalCommand{
             Self::Preview{..}|Self::PreviewCapabilities=>unreachable!("handled as read-only managed preview query"),
             Self::NativePreviewDeploymentStatus=>unreachable!("handled as read-only deployment status"),
             Self::SyncOnce{publish_previews}=>if *publish_previews{Action::SyncOnceWithPreviews}else{Action::SyncOnce},
+            Self::WorkspaceSelectionActiveStatus|Self::WorkspaceSelectionActiveReview|Self::WorkspaceSelectionActiveConfirm{..}=>unreachable!("handled as explicit active selection state operation"),
+            Self::SelectedSyncFreshOnce{..}=>unreachable!("handled as separate explicit selected fresh sync"),
             Self::Put{path,expected}=>Action::Put{path:path.clone(),expected:*expected},
             Self::FreshRawExport{..}=>unreachable!("handled as separate explicit detached raw export"),
             Self::Get{path}=>Action::Get{path:path.clone()},
@@ -494,6 +536,17 @@ fn run()->Result<()>{
         return Ok(())
     }
     #[cfg(windows)]
+    if let Command::ManagedSplitV3{state,command}=&a.command{
+        let out=match command{
+            ManagedSplitV3Command::Init{workspace,repository,select,part_profile,execute}=>cloudsync::local_managed_repository::managed_split_v3_init_with_part(state,workspace,repository,select.clone(),*execute,part_profile.bytes())?,
+            ManagedSplitV3Command::SyncFirst{path,execute}=>cloudsync::local_managed_repository::managed_split_v3_sync_first(state,path,*execute)?,
+            ManagedSplitV3Command::ReadFirst{path,output,execute}=>cloudsync::local_managed_repository::managed_split_v3_read_first(state,path,output,*execute)?,
+        };
+        println!("{}",serde_json::to_string(&out)?);
+        ensure!(out["status"]!="held_after_attempt"&&out["status"]!="held_retained_state"&&out["status"]!="held_output_attempt","V3 selected state unresolved; inspect retained state, do not replay");
+        return Ok(())
+    }
+    #[cfg(windows)]
     if let Command::ManagedLocal{state,command}=&a.command{
         let out=match command{
             ManagedLocalCommand::SelectionTree{parent,generation,offset,page_size}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.selection_tree_json(parent,*generation,*offset,*page_size)?,
@@ -520,6 +573,21 @@ fn run()->Result<()>{
                 // parses the same exact bytes and hashes those bytes itself.
                 managed_workspace_draft_read(bytes.as_slice())?;
                 cloudsync::managed_local_profile::ManagedSession::open(state)?.preview_workspace_selection_proof(&bytes)?
+            },
+            ManagedLocalCommand::WorkspaceSelectionActiveStatus=>cloudsync::managed_local_profile::ManagedSession::open(state)?.active_selection_status()?,
+            ManagedLocalCommand::WorkspaceSelectionActiveReview=>{
+                let raw=managed_workspace_draft_bytes(std::io::stdin().lock())?;managed_workspace_draft_read(raw.as_slice())?;
+                cloudsync::managed_local_profile::ManagedSession::open(state)?.review_active_selection(&raw)?
+            },
+            ManagedLocalCommand::WorkspaceSelectionActiveConfirm{expected_revision,submitted_sha256,review_sha256,restore_all,execute}=>{
+                ensure!(*execute&&managed_workspace_digest(submitted_sha256)&&managed_workspace_digest(review_sha256),"explicit active selection confirmation hashes and execution required");
+                let raw=managed_workspace_draft_bytes(std::io::stdin().lock())?;let draft=managed_workspace_draft_read(raw.as_slice())?;
+                ensure!(matches!(&draft.selection,cloudsync::allow_roots::Selection::All)==*restore_all,"explicit restore-all confirmation must match draft");
+                cloudsync::managed_local_profile::ManagedSession::open(state)?.confirm_active_selection(&raw,*expected_revision,submitted_sha256,review_sha256,*restore_all)?
+            },
+            ManagedLocalCommand::SelectedSyncFreshOnce{path,expected_revision,expected_generation,execute}=>{
+                ensure!(*execute&&*expected_revision>0,"explicit selected fresh sync execution and revision required");
+                cloudsync::managed_local_profile::ManagedSession::open(state)?.selected_sync_fresh_once(path,*expected_revision,*expected_generation)?
             },
             ManagedLocalCommand::Preview{path}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.read_packed_preview_json(path)?,
             ManagedLocalCommand::PreviewCapabilities=>cloudsync::managed_local_profile::ManagedSession::open(state)?.packed_preview_capabilities()?,
@@ -599,6 +667,8 @@ fn run()->Result<()>{
         Command::WorkspaceCheckReconnect{..}|Command::WorkspaceRetirementStatus{..}|Command::WorkspaceRetire{..}|Command::WorkspaceRemoveLocal{..}|Command::WorkspaceFinishRetiredKeepLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
         Command::ManagedLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
+        #[cfg(windows)]
+        Command::ManagedSplitV3{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(debug_assertions)]
         Command::WpsProbeFolder{personal_space,storage,folder,mode}=>{
             let mut config=cloudsync::remote_store::Config::read(&storage)?;
@@ -945,6 +1015,27 @@ fn run()->Result<()>{
 
 #[cfg(all(test,windows))]
 #[test]
+fn managed_active_selection_cli_explicit_confirmation_and_restore(){
+ let a=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-status"]).unwrap();assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionActiveStatus,..}));
+ let a=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-review"]).unwrap();assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionActiveReview,..}));
+ let raw="a".repeat(64);let proof="b".repeat(64);
+ let a=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-confirm","--expected-revision","1","--submitted-sha256",&raw,"--review-sha256",&proof,"--restore-all","--execute"]).unwrap();
+ assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionActiveConfirm{expected_revision:1,restore_all:true,execute:true,..},..}));
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-confirm","--expected-revision","1","--submitted-sha256",&raw,"--execute"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-review","--execute"]).is_err());
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_selected_fresh_cli_requires_exact_revision_generation_and_no_full_fallback(){
+ let a=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-once","--path","Included/file.txt","--expected-revision","1","--expected-generation","2","--execute"]).unwrap();
+ assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::SelectedSyncFreshOnce{path,expected_revision:1,expected_generation:2,execute:true},..}if path=="Included/file.txt"));
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-once","--path","Included/file.txt","--expected-generation","2","--execute"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-once","--path","Included/file.txt","--expected-revision","1","--expected-generation","2","--publish-previews"]).is_err());
+}
+
+#[cfg(all(test,windows))]
+#[test]
 fn managed_local_cold_preview_commands_parse_without_changing_sync_contract(){
  let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","preview","--path","Projects/Docs/file.pdf"]).unwrap();
  assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::Preview{path},..} if path=="Projects/Docs/file.pdf"));
@@ -1039,4 +1130,19 @@ fn managed_local_fresh_raw_export_cli_requires_explicit_execute_and_fixed_profil
  exact[14]="16-mib";
  assert!(Args::try_parse_from(exact).is_err());
  assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","sync-once","--execute"]).is_err());
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_split_v3_explicit_cli_is_distinct_and_requires_execute(){
+ let init=["cloudsync","managed-split-v3","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin"];
+ assert!(Args::try_parse_from(init).is_err());let mut exact=init.to_vec();exact.push("--execute");
+ assert!(matches!(Args::try_parse_from(exact).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::Init{part_profile:ManagedSplitV3PartProfile::Standard4MiB,execute:true,..},..}));
+ assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin","--part-profile","standard-8-mib","--execute"]).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::Init{part_profile:ManagedSplitV3PartProfile::Standard8MiB,execute:true,..},..}));
+ assert!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin","--part-profile","standard-16-mib","--execute"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","sync-first","--path","fresh.bin"]).is_err());
+ assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","sync-first","--path","fresh.bin","--execute"]).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::SyncFirst{path,execute:true},..} if path=="fresh.bin"));
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--state","state","sync-first","--path","fresh.bin","--execute"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","read-first","--path","fresh.bin","--output","new.bin"]).is_err());
+ assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","read-first","--path","fresh.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::ReadFirst{path,execute:true,..},..} if path=="fresh.bin"));
 }

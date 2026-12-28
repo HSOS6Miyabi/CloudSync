@@ -10,6 +10,14 @@ use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},
  #[path="large_file_chunk_local_admission_v2.rs"] mod local_chunk_admission_v2;
  #[cfg(windows)]
  #[path="managed_split_catalog_v3.rs"] mod split_catalog_v3;
+ #[cfg(windows)]
+ pub fn managed_split_v3_init(state:&Path,workspace:&Path,repository:&Path,selected:Vec<String>,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_init(state,workspace,repository,selected,execute)}
+ #[cfg(windows)]
+ pub fn managed_split_v3_init_with_part(state:&Path,workspace:&Path,repository:&Path,selected:Vec<String>,execute:bool,part:u64)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_init_with_part(state,workspace,repository,selected,execute,part)}
+ #[cfg(windows)]
+ pub fn managed_split_v3_sync_first(state:&Path,path:&str,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_sync_first(state,path,execute)}
+ #[cfg(windows)]
+ pub fn managed_split_v3_read_first(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cold::cli_read_first(state,path,output,execute)}
 const MANIFEST_MAX:usize=16*1024*1024+65536;
 const PACK_MAX:u64=32*1024*1024;
 const RANGE_MAX:u64=9*1024*1024;

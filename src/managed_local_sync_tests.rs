@@ -21,6 +21,11 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "init-a"=>run(&a,Action::Init{workspace:r.join("workspace-a"),repository:r.join("repo"),compression:Compression::Zstd,content_crypt:true}).unwrap(),
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
+ "selected-explicit-missing-anchor-a"=>ManagedSession::open(&a).unwrap().fixture_selected_explicit_missing_anchor_hold().unwrap(),
+ "selected-ack-rollback-a"=>ManagedSession::open(&a).unwrap().fixture_selected_ack_rollback().unwrap(),
+ "active-user-confirm-roundtrip-a"=>ManagedSession::open(&a).unwrap().fixture_active_user_confirmation_roundtrip().unwrap(),
+ "selected-explicit-upload-a"=>ManagedSession::open(&a).unwrap().fixture_selected_explicit_route("Included/local.txt").unwrap(),
+ "selected-explicit-download-a"=>ManagedSession::open(&a).unwrap().fixture_selected_explicit_route("Included/remote.txt").unwrap(),
  "selected-fresh-download-a"=>ManagedSession::open(&a).unwrap().fixture_selected_fresh_remote_download().unwrap(),
  "selected-fresh-upload-a"=>ManagedSession::open(&a).unwrap().fixture_selected_fresh_local_upload().unwrap(),
  "selected-fresh-upload-read-b"=>run(&b,Action::Get{path:"Included/local.txt".into()}).unwrap(),
@@ -501,6 +506,44 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
  assert!(!fs::read_dir(r.join("state-a")).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".cloudsync-managed-active-selection-stage-v1-")));
 }
 
+ #[test]fn managed_selected_ack_precommit_fence_rolls_back_baseline_and_exact_outbox(){
+   let r=fixture_root(true);worker(&r,"init-a");let wa=r.join("workspace-a");fs::create_dir(wa.join("Included")).unwrap();write_owned(wa.join("Included").join("local.txt"),b"owned rollback source").unwrap();
+   let got=worker(&r,"selected-ack-rollback-a");for key in ["rolled_back","outbox_retained","baseline_absent","no_remote_commit"]{assert_eq!(got[key],true)}assert_eq!(fs::read(wa.join("Included").join("local.txt")).unwrap(),b"owned rollback source");
+ }
+ #[test]fn managed_active_user_confirm_fresh_then_restore_all_without_sync(){
+   let r=fixture_root(true);worker(&r,"init-a");worker(&r,"attach-b");let wa=r.join("workspace-a");let wb=r.join("workspace-b");
+   for folder in ["Included","Excluded"]{fs::create_dir(wa.join(folder)).unwrap();fs::create_dir(wb.join(folder)).unwrap();}
+   write_owned(wb.join("Excluded").join("remote.txt"),b"remote retained").unwrap();assert_eq!(worker(&r,"sync-b")["uploaded"],1);
+   write_owned(wa.join("Included").join("local.txt"),b"admitted local").unwrap();write_owned(wa.join("Included").join("second.txt"),b"not yet requested").unwrap();write_owned(wa.join("Excluded").join("local.txt"),b"local retained").unwrap();
+   write_owned(wa.join("root.txt"),b"root file not a folder").unwrap();
+   let peer=own_inventory(&wb);let state_b=own_inventory(&r.join("state-b"));let before=worker(&r,"list-a");let got=worker(&r,"active-user-confirm-roundtrip-a");
+   for key in ["review_without_index","invalid_confirmation_held","restored_all","restored_without_sync"]{assert_eq!(got[key],true)}assert_eq!(got["active_revision"],2);assert_eq!(got["selected_uploaded"],1);
+   assert_eq!(own_inventory(&wb),peer);assert_eq!(own_inventory(&r.join("state-b")),state_b);let after=worker(&r,"list-a");assert_eq!(after["directories"],before["directories"]);assert_eq!(after["files"].as_array().unwrap().len(),2);
+   assert_eq!(fs::read(wa.join("Included").join("second.txt")).unwrap(),b"not yet requested");assert_eq!(fs::read(wa.join("Excluded").join("local.txt")).unwrap(),b"local retained");assert!(!wa.join("Excluded").join("remote.txt").exists());
+ }
+ #[test]fn managed_selected_explicit_route_holds_missing_both_anchor(){
+   let r=fixture_root(true);worker(&r,"init-a");let wa=r.join("workspace-a");fs::create_dir(wa.join("Included")).unwrap();
+   write_owned(wa.join("Included").join("old.txt"),b"retained previous anchor").unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+   write_owned(wa.join("Included").join("new.txt"),b"fresh target held").unwrap();let got=worker(&r,"selected-explicit-missing-anchor-a");
+   assert_eq!(got["held"],true);assert_eq!(got["baseline_retained"],true);assert_eq!(got["target_published"],false);assert_eq!(got["restored_after_missing_anchor"],true);assert_eq!(fs::read(wa.join("Included").join("new.txt")).unwrap(),b"fresh target held");assert!(!wa.join("Included").join("old.txt").exists());
+ }
+ #[test]fn managed_selected_explicit_route_fresh_only_and_ordinary_guard(){
+   for download in [false,true]{
+     let r=fixture_root(true);worker(&r,"init-a");worker(&r,"attach-b");let wa=r.join("workspace-a");let wb=r.join("workspace-b");
+     for folder in ["Included","Excluded"]{fs::create_dir(wa.join(folder)).unwrap();fs::create_dir(wb.join(folder)).unwrap();}
+     write_owned(wb.join("Excluded").join("remote.txt"),b"remote retained").unwrap();write_owned(wa.join("Excluded").join("local.txt"),b"local retained").unwrap();
+     if download{write_owned(wb.join("Included").join("remote.txt"),b"admitted remote").unwrap();}else{write_owned(wa.join("Included").join("local.txt"),b"admitted local").unwrap();}
+     assert_eq!(worker(&r,"sync-b")["uploaded"],if download{2}else{1});
+     let old=worker(&r,"list-a");let old_peer=own_inventory(&wb);let old_state=own_inventory(&r.join("state-b"));let old_repo=own_inventory(&r.join("repo"));
+     let result=worker(&r,if download{"selected-explicit-download-a"}else{"selected-explicit-upload-a"});
+     assert_eq!(result["revision"],1);assert_eq!(result["uploaded"],if download{0}else{1});assert_eq!(result["downloaded"],if download{1}else{0});assert_eq!(result["unrestricted_sync"],false);assert_eq!(result["preview_published"],false);
+     assert_eq!(fs::read(wa.join("Excluded").join("local.txt")).unwrap(),b"local retained");assert!(!wa.join("Excluded").join("remote.txt").exists());assert_eq!(own_inventory(&wb),old_peer);assert_eq!(own_inventory(&r.join("state-b")),old_state);
+     let now=worker(&r,"list-a");assert_eq!(now["directories"],old["directories"]);
+     if download{assert_eq!(fs::read(wa.join("Included").join("remote.txt")).unwrap(),b"admitted remote");assert_eq!(now,old);assert_eq!(own_inventory(&r.join("repo")),old_repo);}else{let f=now["files"].as_array().unwrap().iter().find(|f|f["path"]=="Included/local.txt").unwrap();assert_eq!(f["digest"],blake3::hash(b"admitted local").to_hex().as_str());assert_eq!(f["size"],14);}
+     let index=wa.join(".cloudsync-managed-state");let db=rusqlite::Connection::open_with_flags(index.join("index.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();assert_eq!(db.query_row("SELECT COUNT(*) FROM baseline",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+     for table in ["pending","upload_outbox","dir_baseline"]{assert_eq!(db.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),0)}
+   }
+ }
  #[test]fn managed_selected_fresh_remote_download_holds_excluded_sibling(){
    let r=fixture_root(true);worker(&r,"init-a");worker(&r,"attach-b");let wa=r.join("workspace-a");let wb=r.join("workspace-b");
    for folder in ["Included","Excluded"]{fs::create_dir(wb.join(folder)).unwrap();fs::create_dir(wa.join(folder)).unwrap();}
