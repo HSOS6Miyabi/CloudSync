@@ -58,6 +58,8 @@
 #include "wps_thumbnail_policy.h"
 #include "explorer_processing_notice.h"
 #include "explorer_schema_status_view.h"
+#include "explorer_joint_v3_desktop_route.h"
+#include "r2_7_workspace_options_view.h"
 #include "cloud_media_http.h"
 #include "agent_exit_drain_contract.h"
 #include "local_build_identity_label.h"
@@ -1713,7 +1715,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     uint64_t cloudServerStartedAt=0,cloudServerStopAt=0;
     int settingsStatusKind=0; std::wstring settingsOperationMessage,wpsPassMessage;
     bool storageEditorOpen=false,storageTestBusy=false;
-    ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};TextBlock directDeleteNote{nullptr};bool historyOpen=false,nativeCloudPreference=true;
+    ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};TextBlock directDeleteNote{nullptr},directS3RouteStatus{nullptr};Button directS3RouteCheck{nullptr};bool directS3RouteBusy=false;bool historyOpen=false,nativeCloudPreference=true;
     ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr},automaticUpdates{nullptr};
     ComboBox transport{nullptr},pauseHydrationPicker{nullptr};
     StackPanel pauseHydrationRow{nullptr};Button pauseHydrationSave{nullptr};TextBlock pauseHydrationHint{nullptr},panelHydrationState{nullptr};
@@ -2642,6 +2644,65 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             co_return;
         }
         shown.Text(hstring(explorer_schema_status_view::message(result.state,ui::chinese())));
+    }
+    winrt::fire_and_forget inspect_saved_direct_s3_route(){
+        if(directS3RouteBusy||quitting||!directS3RouteStatus||!directS3RouteCheck||!settings)co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        auto savedState=load_setting(L"State"),id=profileId;
+        auto shown=directS3RouteStatus;auto check=directS3RouteCheck;auto window=settings;auto content=window.Content();
+        if(savedState.empty()){shown.Text(hstring(ui::chinese()?L"尚未保存索引目录，无法检查 Direct S3 路由状态。":L"No index folder has been saved; Direct S3 route status cannot be checked."));co_return;}
+        directS3RouteBusy=true;check.IsEnabled(false);
+        shown.Text(hstring(ui::chinese()?L"正在只读检查 Direct S3 Pack/Split 路由状态…":L"Checking Direct S3 Pack/Split route status (read-only)…"));
+        struct RouteProbeResult{bool ok=false;r2_7_workspace_options::DirectS3RouteState state=r2_7_workspace_options::DirectS3RouteState::Unknown;uint64_t committed=0;std::wstring hold;};
+        co_await winrt::resume_background();
+        RouteProbeResult probe{};
+        try{
+            auto exe=executable_dir()/L"cloudsync.exe";
+            if(fs::is_regular_file(exe)&&fs::path(savedState).is_absolute()&&savedState.find_first_of(L"\"\r\n")==std::wstring::npos){
+                auto raw=run_agent(L"direct-s3-route --state "+quote(savedState)+L" status");
+                auto line=joint_v3_extract_single_json_line(raw);
+                if(!line.empty()){
+                    auto obj=Windows::Data::Json::JsonObject::Parse(to_hstring(line));
+                    r2_7_workspace_options::DirectS3RouteFacts facts{};
+                    if(obj.HasKey(L"schema"))facts.schema=static_cast<uint32_t>(obj.GetNamedNumber(L"schema"));
+                    if(obj.HasKey(L"enrolled"))facts.enrolled=obj.GetNamedBoolean(L"enrolled");
+                    std::wstring adm=joint_v3_opt_string(obj,L"admission");
+                    facts.admission=adm;
+                    probe.hold=joint_v3_opt_string(obj,L"unresolved_hold");
+                    facts.has_unresolved_hold=!probe.hold.empty();
+                    if(obj.HasKey(L"committed_count"))facts.committed_count=static_cast<uint64_t>(obj.GetNamedNumber(L"committed_count"));
+                    if(obj.HasKey(L"raw_fallback_count"))facts.raw_fallback_count=static_cast<uint64_t>(obj.GetNamedNumber(L"raw_fallback_count"));
+                    probe.committed=facts.committed_count;
+                    probe.state=r2_7_workspace_options::classify_direct_s3_route(facts);
+                    probe.ok=true;
+                }
+            }
+        }catch(...){}
+        co_await ui;
+        directS3RouteBusy=false;
+        if(quitting)co_return;
+        if(directS3RouteCheck)directS3RouteCheck.IsEnabled(true);
+        if(!settings||settings!=window||settings.Content()!=content||directS3RouteStatus!=shown||profileId!=id)co_return;
+        shown.Text(hstring(r2_7_workspace_options::direct_s3_route_message(probe.ok?probe.state:r2_7_workspace_options::DirectS3RouteState::Unknown,probe.committed,probe.hold,ui::chinese())));
+    }
+    winrt::fire_and_forget inspect_saved_joint_v3_status(){
+        if(jointV3Busy||quitting||!jointV3PhaseText||!jointV3RefreshBtn||!settings)co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        auto savedRoot=load_setting(L"Root"),savedState=load_setting(L"State"),id=profileId;
+        auto phaseText=jointV3PhaseText;auto btn=jointV3RefreshBtn;auto window=settings;auto content=window.Content();
+        if(savedRoot.empty()||savedState.empty()){
+            phaseText.Text(hstring(ui::chinese()?L"尚未保存同步目录与索引目录，未执行 Joint V3 状态检查。":L"Save both sync folder and index folder before checking Joint V3 status."));
+            co_return;
+        }
+        jointV3Busy=true;joint_v3_update_button_states();
+        phaseText.Text(hstring(ui::chinese()?L"正在只读检查 Joint V3 产品状态（不自动升级 V1/V2）…":L"Checking Joint V3 product status (read-only; V1/V2 are never auto-upgraded)…"));
+        co_await winrt::resume_background();
+        auto snap=joint_v3_inspect_status(fs::path(savedState),fs::path(savedRoot));
+        co_await ui;
+        jointV3Busy=false;
+        if(quitting)co_return;
+        if(!settings||settings!=window||settings.Content()!=content||jointV3PhaseText!=phaseText||jointV3RefreshBtn!=btn||profileId!=id){joint_v3_update_button_states();co_return;}
+        joint_v3_apply_status_to_ui(snap);
     }
     winrt::fire_and_forget refresh_pause_hydration_capability(){
         if(pauseHydrationProbeBusy||quitting)co_return;pauseHydrationProbeBusy=true;auto lifetime=get_strong();winrt::apartment_context ui;
@@ -8418,6 +8479,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         deleteRemote=toggle(L"Propagate local file deletions",load_setting(L"DirectDelete",L"0")==L"1");storage.Children().Append(deleteRemote);
         directDeleteNote=subdued(direct_deletion_ui::settings);directDeleteNote.TextWrapping(TextWrapping::Wrap);storage.Children().Append(directDeleteNote);
         deleteRemote.Toggled([this](auto&&,auto&&){refresh_direct_delete_control();});
+        directS3RouteStatus=raw_subdued(hstring(ui::chinese()?L"Direct S3 自动 Pack/Split 路由默认关闭；可只读检查已保存索引的显式启用状态（不自动迁移旧配置）。":L"Direct S3 automatic Pack/Split routing is opt-in only; inspect the saved index status read-only (no legacy migration)."));
+        directS3RouteStatus.TextWrapping(TextWrapping::Wrap);
+        Automation::AutomationProperties::SetAutomationId(directS3RouteStatus,L"DirectS3RouteStatusReadOnly");
+        directS3RouteCheck=button(hstring(ui::chinese()?L"检查 Direct S3 Pack/Split 路由状态":L"Check Direct S3 Pack/Split route status"));
+        Automation::AutomationProperties::SetAutomationId(directS3RouteCheck,L"DirectS3RouteCheckStatus");
+        directS3RouteCheck.IsEnabled(!directS3RouteBusy);
+        directS3RouteCheck.Click([this](auto&&,auto&&){inspect_saved_direct_s3_route();});
+        storage.Children().Append(directS3RouteStatus);
+        storage.Children().Append(directS3RouteCheck);
         repositoryLabel=TextBox();repositoryLabel.Header(box_value(ui::htr(L"Repository workspace label")));repositoryLabel.Text(hstring(load_setting(L"RepositoryLabel",profileId)));storage.Children().Append(repositoryLabel);
         repositoryPassword=PasswordBox();repositoryPassword.Header(box_value(ui::htr(L"Restic repository password")));auto pass=load_secret(L"RepositoryPassword");repositoryPassword.Password(hstring(pass));if(!pass.empty())remember.IsOn(true);SecureZeroMemory(pass.data(),pass.size()*sizeof(wchar_t));storage.Children().Append(repositoryPassword);
         remoteCheck=TextBox();remoteCheck.Header(box_value(ui::htr(L"Remote snapshot check interval (seconds, 0 = disable automatic checks)")));remoteCheck.Text(hstring(load_setting(L"RemoteCheck",L"60")));storage.Children().Append(remoteCheck);
@@ -8455,7 +8525,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto m=mode();auto native=m==0?Visibility::Visible:Visibility::Collapsed;auto direct=m==1?Visibility::Visible:Visibility::Collapsed;auto restic=m==2?Visibility::Visible:Visibility::Collapsed;auto wpsVisible=m==3?Visibility::Visible:Visibility::Collapsed;
             server.Visibility(native);token.Visibility(native);storageCard.Visibility((m==1||m==2)?Visibility::Visible:Visibility::Collapsed);wpsCard.Visibility(wpsVisible);if(cloudPreview.card)cloudPreview.card.Visibility(wpsVisible);remember.Visibility((m==1||m==3)?Visibility::Collapsed:Visibility::Visible);
             interval.Visibility(m==3?Visibility::Collapsed:Visibility::Visible);directRememberNote.Visibility(direct);directHistoryNote.Visibility(direct);
-            initializeDirect.Visibility(direct);checkMtime.Visibility(direct);deleteRemote.Visibility(direct);directDeleteNote.Visibility(direct);refresh_direct_delete_control();
+            initializeDirect.Visibility(direct);checkMtime.Visibility(direct);deleteRemote.Visibility(direct);directDeleteNote.Visibility(direct);if(directS3RouteStatus)directS3RouteStatus.Visibility(direct);if(directS3RouteCheck)directS3RouteCheck.Visibility(direct);refresh_direct_delete_control();
             repositoryLabel.Visibility(restic);repositoryPassword.Visibility(restic);remoteCheck.Visibility(restic);remoteCheckNote.Visibility(restic);initRepo.Visibility(restic);historyButton.Visibility(restic);
             auto wpsCloud=m==3&&wps_config_cloud_files();
             cloud.IsEnabled(m==0);cloud.IsOn(m==2||(m==0&&nativeCloudPreference)||wpsCloud);update_mode_cards();refresh_wps_card();update_mount_controls();update_cloud_preview_controls();refresh_provider_recycle_capability();
@@ -8483,6 +8553,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         explorerSchemaCheck.Click([this](auto&&,auto&&){inspect_saved_explorer_schema();});
         explorerLegend.Children().Append(explorerSchemaStatus);
         explorerLegend.Children().Append(explorerSchemaCheck);
+        jointV3PhaseText=raw_subdued(hstring(ui::chinese()?L"Joint V3（7 项定义）产品状态仅在明确请求时只读检查，绝不自动升级旧版或 V2 同步根。":L"Joint V3 (7-definition) product status is read-only on request and never auto-upgrades legacy or V2 roots."));
+        jointV3PhaseText.TextWrapping(TextWrapping::Wrap);
+        Automation::AutomationProperties::SetAutomationId(jointV3PhaseText,L"JointV3StatusReadOnly");
+        jointV3DetailText=raw_subdued(L"");jointV3DetailText.TextWrapping(TextWrapping::Wrap);
+        Automation::AutomationProperties::SetAutomationId(jointV3DetailText,L"JointV3StatusDetailReadOnly");
+        jointV3RefreshBtn=button(hstring(ui::chinese()?L"检查已保存目录的 Joint V3 状态":L"Check saved folder's Joint V3 status"));
+        Automation::AutomationProperties::SetAutomationId(jointV3RefreshBtn,L"JointV3CheckSavedRoot");
+        jointV3RefreshBtn.IsEnabled(!jointV3Busy);
+        jointV3RefreshBtn.Click([this](auto&&,auto&&){inspect_saved_joint_v3_status();});
+        explorerLegend.Children().Append(jointV3PhaseText);
+        explorerLegend.Children().Append(jointV3DetailText);
+        explorerLegend.Children().Append(jointV3RefreshBtn);
         auto explorerLegendCard=setting_card(hstring(explorer_processing_notice::title(ui::chinese())),L"",explorerLegend);
         Automation::AutomationProperties::SetAutomationId(explorerLegendCard,L"ExplorerStatusLegendReadOnly");
         detailsHost.Children().Append(explorerLegendCard);
@@ -9038,6 +9120,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }catch(...){if(!quitting)settings_message(ui::chinese()?L"无法安全编辑当前索引的排除规则。请检查已保存的索引和规则文件。":L"Could not safely edit rules for the current index. Check the saved index and rule file.",2);}
     }
 #include "direct_selection_app.h"
+#include "explorer_joint_v3_desktop_app.h"
+// R2-1 insertion slot: managed_packed_desktop_app.h will be included here on R2-1 handoff.
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 #include "first_use_local_test.h"
 #include "ordinary_local_ui_fixture.h"

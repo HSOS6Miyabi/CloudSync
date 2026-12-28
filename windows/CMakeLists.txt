@@ -384,3 +384,7 @@ target_link_directories(CloudSyncSelectiveDecryptUiTest PRIVATE "${CMAKE_CURRENT
 target_link_libraries(CloudSyncSelectiveDecryptUiTest PRIVATE WindowsApp Microsoft.WindowsAppRuntime.Bootstrap ole32 user32 gdi32 gdiplus bcrypt crypt32)
 add_custom_command(TARGET CloudSyncSelectiveDecryptUiTest POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     "${BOOTSTRAP_DLL}" "$<TARGET_FILE_DIR:CloudSyncSelectiveDecryptUiTest>")
+
+add_executable(CloudSyncR27WorkspaceOptionsTest EXCLUDE_FROM_ALL r2_7_workspace_options_view_test.cpp)
+target_compile_features(CloudSyncR27WorkspaceOptionsTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncR27WorkspaceOptionsTest PRIVATE /utf-8 /W4 /WX /UNDEBUG)
