@@ -107,9 +107,9 @@ enum class ExistingSchema : uint32_t {
     Unknown, LegacyNoDefinitions, LegacyScopeOnly, JointV2Empty,
     JointV2Complete, JointV2ResourceUnavailable
 };
-constexpr ExistingSchema classify_existing_schema(bool legacy,bool v2,SchemaView a,SchemaView b,bool resources) noexcept {
-    if(legacy==v2||a!=b)return ExistingSchema::Unknown;
-    if(legacy){
+constexpr ExistingSchema classify_existing_schema(bool is_legacy_id,bool v2,SchemaView a,SchemaView b,bool resources) noexcept {
+    if(is_legacy_id==v2||a!=b)return ExistingSchema::Unknown;
+    if(is_legacy_id){
         if(a==SchemaView::Empty)return ExistingSchema::LegacyNoDefinitions;
         if(a==SchemaView::ScopeOnly)return ExistingSchema::LegacyScopeOnly;
     }else if(v2){

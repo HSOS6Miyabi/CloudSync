@@ -27,8 +27,21 @@ struct ScopeApartment {
     ~ScopeApartment(){winrt::uninit_apartment();}
 };
 struct ModuleData {
-    HMODULE value{};
+    HMODULE value = nullptr;
+    ModuleData() = default;
+    explicit ModuleData(HMODULE m) noexcept : value(m) {}
     ~ModuleData(){if(value)FreeLibrary(value);}
+    ModuleData(const ModuleData&)=delete;
+    ModuleData& operator=(const ModuleData&)=delete;
+    ModuleData(ModuleData&& other) noexcept : value(other.value){other.value=nullptr;}
+    ModuleData& operator=(ModuleData&& other) noexcept {
+        if(this!=&other){
+            if(value)FreeLibrary(value);
+            value=other.value;
+            other.value=nullptr;
+        }
+        return *this;
+    }
 };
 bool same_path(std::wstring const& a,std::wstring const& b){
     return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,FALSE)==CSTR_EQUAL;
@@ -257,7 +270,7 @@ bool matching_registration_fields(StorageProviderSyncRootInfo const& info,const 
     return cs_registration::decode(context.data(),context.size(),folder_id(root),joint);
 }
 bool same_owned_registration(StorageProviderSyncRootInfo const& info,const wchar_t* root){
-    return info&&info.ProviderId()==provider&&matching_registration_fields(info,root,nullptr);
+    return info&&info.ProviderId()==kProviderId&&matching_registration_fields(info,root,nullptr);
 }
 bool registry_provider_admitted(std::wstring const& id){
     const auto key=L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\"+id;
@@ -279,14 +292,14 @@ bool joint_schema_definition(StorageProviderSyncRootInfo const& info);
 bool joint_registration(StorageProviderSyncRootInfo const& info,const wchar_t* root,cs_registration::Identity& binding,bool require_schema=false){
     const auto id=root_id(root);
     if(!matching_registration_fields(info,root,nullptr)||!registry_root(id,root)||!registry_provider_admitted(id))return false;
-    if(info.ProviderId()!=provider&&info.ProviderId()!=winrt::guid{})return false;
+    if(info.ProviderId()!=kProviderId&&info.ProviderId()!=winrt::guid{})return false;
     winrt::com_array<uint8_t> context;
     CryptographicBuffer::CopyToByteArray(info.Context(),context);
     auto f=folder_id(root);
     if(!cs_registration::decode(context.data(),context.size(),f,binding))return false;
     auto by_folder=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(info.Path());
     if(!matching_registration_fields(by_folder,root,nullptr)||
-        (by_folder.ProviderId()!=provider&&by_folder.ProviderId()!=winrt::guid{}))return false;
+        (by_folder.ProviderId()!=kProviderId&&by_folder.ProviderId()!=winrt::guid{}))return false;
     winrt::com_array<uint8_t> other;
     CryptographicBuffer::CopyToByteArray(by_folder.Context(),other);
     if(other.size()!=sizeof binding||memcmp(other.data(),&binding,sizeof binding)!=0)return false;
@@ -309,7 +322,7 @@ bool same_lifecycle_registration(StorageProviderSyncRootInfo const& info,const w
     }
     if(stage)*stage="provider ID";
     const auto current=info.ProviderId();
-    if(current==provider)return true;
+    if(current==kProviderId)return true;
     // Some Windows builds return GUID_NULL for a registered desktop provider.
     // Require exact Cloud Filter file ID and identity in addition to the
     // SID-specific registry mapping, WinRT ID, folder path and context above.
@@ -380,7 +393,7 @@ bool joint_v3_view(StorageProviderSyncRootInfo const& info,const wchar_t* root,
     BY_HANDLE_FILE_INFORMATION const& physical,cs_registration::IdentityV3& binding){
     if(!info||info.Id()!=root_id(root)||!info.Path()||
        !same_path(info.Path().Path().c_str(),shell_path(root))||
-       !info.Context()||(info.ProviderId()!=provider&&info.ProviderId()!=winrt::guid{})||
+       !info.Context()||(info.ProviderId()!=kProviderId&&info.ProviderId()!=winrt::guid{})||
        !joint_schema_definition_v3(info))return false;
     winrt::com_array<uint8_t> context;
     CryptographicBuffer::CopyToByteArray(info.Context(),context);
@@ -756,24 +769,24 @@ extern "C" int32_t cs_shell_explorer_schema_status(const wchar_t* root,uint32_t*
                named.nFileIndexHigh!=physical.nFileIndexHigh||named.nFileIndexLow!=physical.nFileIndexLow)return false;
             auto by_id=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
             if(!matching_registration_fields(by_id,root,nullptr)||
-               (by_id.ProviderId()!=provider&&by_id.ProviderId()!=winrt::guid{}))return false;
+               (by_id.ProviderId()!=kProviderId&&by_id.ProviderId()!=winrt::guid{}))return false;
             auto by_folder=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(by_id.Path());
             if(!matching_registration_fields(by_folder,root,nullptr)||
-               (by_folder.ProviderId()!=provider&&by_folder.ProviderId()!=winrt::guid{}))return false;
+               (by_folder.ProviderId()!=kProviderId&&by_folder.ProviderId()!=winrt::guid{}))return false;
             winrt::com_array<uint8_t> a,b;
             CryptographicBuffer::CopyToByteArray(by_id.Context(),a);
             CryptographicBuffer::CopyToByteArray(by_folder.Context(),b);
             if(a.size()==0||a.size()!=b.size()||memcmp(a.data(),b.data(),a.size()))return false;
-            const bool legacy=is_legacy(a.data(),a.size());
+            const bool is_legacy_reg=is_legacy(a.data(),a.size());
             Identity v2{};
             const bool joint=decode(a.data(),a.size(),physical,v2);
-            if(legacy==joint||!root_witness(held.h,root_file,joint?&v2:nullptr))return false;
+            if(is_legacy_reg==joint||!root_witness(held.h,root_file,joint?&v2:nullptr))return false;
             auto first=view(by_id),second=view(by_folder);
             bool resource_qualified=false;
             if(joint&&first==SchemaView::CompleteJointV2&&second==first){
                 ScopeIcons icons;resource_qualified=joint_schema_icons(icons);
             }
-            result.schema=classify_existing_schema(legacy,joint,first,second,resource_qualified);
+            result.schema=classify_existing_schema(is_legacy_reg,joint,first,second,resource_qualified);
             result.context.assign(a.begin(),a.end());
             return result.schema!=ExistingSchema::Unknown;
         };

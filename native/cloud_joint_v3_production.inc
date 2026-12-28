@@ -5,32 +5,35 @@ extern "C" int32_t cs_shell_observe_joint_v3_registration(const wchar_t*,uint8_t
 
 extern "C" int32_t cs_root_owned_joint_v3(const wchar_t* root,const uint8_t* expected_generation,
     uint64_t expected_volume,uint64_t expected_file){
-    if(!root||!*root)return E_INVALIDARG;
-    auto h=open(root,FILE_READ_ATTRIBUTES,sharing);
-    if(!h)return HRESULT_FROM_WIN32(GetLastError());
-    BY_HANDLE_FILE_INFORMATION f{};
-    if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
-    if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))return E_INVALIDARG;
-    const uint64_t fileId=(uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow;
-    if(expected_volume&&f.dwVolumeSerialNumber!=expected_volume)return S_FALSE;
-    if(expected_file&&fileId!=expected_file)return S_FALSE;
-    std::vector<uint8_t> data(8192);DWORD used=0;
-    const auto hr=CfGetSyncRootInfoByHandle(h,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
-    if(no_sync_root(hr)&&!(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return S_FALSE;
-    if(FAILED(hr))return hr;
-    constexpr size_t offset=offsetof(CF_SYNC_ROOT_STANDARD_INFO,SyncRootIdentity);
-    if(used<offset)return E_INVALIDARG;
-    const auto* i=reinterpret_cast<CF_SYNC_ROOT_STANDARD_INFO const*>(data.data());
-    if(static_cast<uint64_t>(i->SyncRootFileId.QuadPart)!=fileId)return S_FALSE;
-    if(i->SyncRootIdentityLength>used-offset)return E_INVALIDARG;
-    cs_registration::IdentityV3 v3{};
-    if(!cs_registration::decode_v3(i->SyncRootIdentity,i->SyncRootIdentityLength,f,v3))return S_FALSE;
-    if(expected_generation){
-        GUID gen{};
-        memcpy(&gen,expected_generation,sizeof(GUID));
-        if(IsEqualGUID(gen,GUID_NULL)||!IsEqualGUID(v3.generation,gen))return S_FALSE;
-    }
-    return S_OK;
+    try{
+        if(!root||!*root)return E_INVALIDARG;
+        auto h=open(root,FILE_READ_ATTRIBUTES,sharing);
+        if(!h)return HRESULT_FROM_WIN32(GetLastError());
+        BY_HANDLE_FILE_INFORMATION f{};
+        if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
+        if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))return E_INVALIDARG;
+        const uint64_t fileId=(uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow;
+        if(expected_volume&&f.dwVolumeSerialNumber!=expected_volume)return S_FALSE;
+        if(expected_file&&fileId!=expected_file)return S_FALSE;
+        alignas(CF_SYNC_ROOT_STANDARD_INFO) uint8_t data[8192]{};DWORD used=0;
+        const auto hr=CfGetSyncRootInfoByHandle(h,CF_SYNC_ROOT_INFO_STANDARD,data,static_cast<DWORD>(sizeof(data)),&used);
+        if(no_sync_root(hr)&&!(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return S_FALSE;
+        if(FAILED(hr))return hr;
+        constexpr size_t offset=offsetof(CF_SYNC_ROOT_STANDARD_INFO,SyncRootIdentity);
+        if(used<offset||used>sizeof(data))return E_INVALIDARG;
+        const auto* i=reinterpret_cast<CF_SYNC_ROOT_STANDARD_INFO const*>(data);
+        if(static_cast<uint64_t>(i->SyncRootFileId.QuadPart)!=fileId)return S_FALSE;
+        if(i->SyncRootIdentityLength>used-offset)return E_INVALIDARG;
+        cs_registration::IdentityV3 v3{};
+        if(!cs_registration::decode_v3(i->SyncRootIdentity,i->SyncRootIdentityLength,f,v3))return S_FALSE;
+        if(expected_generation){
+            GUID gen{};
+            memcpy(&gen,expected_generation,sizeof(GUID));
+            if(IsEqualGUID(gen,GUID_NULL)||!IsEqualGUID(v3.generation,gen))return S_FALSE;
+        }
+        return S_OK;
+    }catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
+    catch(...){return E_UNEXPECTED;}
 }
 
 extern "C" int32_t cs_connect_joint_v3(const wchar_t* root,const uint8_t* expected_generation,
@@ -39,48 +42,60 @@ extern "C" int32_t cs_connect_joint_v3(const wchar_t* root,const uint8_t* expect
     if(!root||!*root||!expected_generation||!expected_volume||!expected_file||!read||!out||
        (reject_initial!=0&&reject_initial!=1))return E_INVALIDARG;
     *out=nullptr;
-    GUID gen{};
-    memcpy(&gen,expected_generation,sizeof(GUID));
-    if(IsEqualGUID(gen,GUID_NULL))return E_INVALIDARG;
+    try{
+        GUID gen{};
+        memcpy(&gen,expected_generation,sizeof(GUID));
+        if(IsEqualGUID(gen,GUID_NULL))return E_INVALIDARG;
 
-    auto own=cs_root_owned_joint_v3(root,expected_generation,expected_volume,expected_file);
-    if(FAILED(own))return own;
-    if(own!=S_OK)return E_ACCESSDENIED;
+        auto own=cs_root_owned_joint_v3(root,expected_generation,expected_volume,expected_file);
+        if(FAILED(own))return own;
+        if(own!=S_OK)return E_ACCESSDENIED;
 
-    uint8_t observed_gen[16]{};
-    uint64_t observed_vol=0,observed_file=0;
-    const auto shell_obs=cs_shell_observe_joint_v3_registration(root,observed_gen,&observed_vol,&observed_file);
-    if(FAILED(shell_obs))return shell_obs;
-    if(shell_obs!=S_OK||memcmp(observed_gen,expected_generation,16)!=0||
-       observed_vol!=expected_volume||observed_file!=expected_file){
-        return E_ACCESSDENIED;
-    }
-
-    auto context=std::make_unique<Context>();
-    context->read=read;
-    context->user=user;
-    context->hydration_admission.set_pause_reject(reject_initial!=0);
-    static const CF_CALLBACK_REGISTRATION callbacks[]={
-        {CF_CALLBACK_TYPE_FETCH_DATA,fetch},
-        {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,notify_dehydrate},
-        {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE_COMPLETION,notify_dehydrate_completion},
-        CF_CALLBACK_REGISTRATION_END};
-    const auto hr=CfConnectSyncRoot(root,callbacks,context.get(),CF_CONNECT_FLAG_NONE,&context->key);
-    if(FAILED(hr))return hr;
-
-    own=cs_root_owned_joint_v3(root,expected_generation,expected_volume,expected_file);
-    if(own!=S_OK){
-        context->hydration_admission.begin_close();
-        const auto disc=CfDisconnectSyncRoot(context->key);
-        if(FAILED(disc)){
-            context->hydration_admission.failed_close(true);
-            context.release();
-        }else{
-            std::unique_lock<std::mutex> lock(context->mutex);
-            context->drained.wait(lock,[&]{return context->active==0;});
+        uint8_t observed_gen[16]{};
+        uint64_t observed_vol=0,observed_file=0;
+        const auto shell_obs=cs_shell_observe_joint_v3_registration(root,observed_gen,&observed_vol,&observed_file);
+        if(FAILED(shell_obs))return shell_obs;
+        if(shell_obs!=S_OK||memcmp(observed_gen,expected_generation,16)!=0||
+           observed_vol!=expected_volume||observed_file!=expected_file){
+            return E_ACCESSDENIED;
         }
-        return FAILED(own)?own:E_ACCESSDENIED;
-    }
-    *out=context.release();
-    return S_OK;
+
+        auto context=std::make_unique<Context>();
+        context->read=read;
+        context->user=user;
+        context->hydration_admission.set_pause_reject(reject_initial!=0);
+        static const CF_CALLBACK_REGISTRATION callbacks[]={
+            {CF_CALLBACK_TYPE_FETCH_DATA,fetch},
+            {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,notify_dehydrate},
+            {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE_COMPLETION,notify_dehydrate_completion},
+            CF_CALLBACK_REGISTRATION_END};
+        const auto hr=CfConnectSyncRoot(root,callbacks,context.get(),CF_CONNECT_FLAG_NONE,&context->key);
+        if(FAILED(hr))return hr;
+
+        auto disconnect_safely=[&]() noexcept {
+            context->hydration_admission.begin_close();
+            const auto disc=CfDisconnectSyncRoot(context->key);
+            if(FAILED(disc)){
+                context->hydration_admission.failed_close(true);
+                context.release();
+            }else{
+                std::unique_lock<std::mutex> lock(context->mutex);
+                context->drained.wait(lock,[&]{return context->active==0;});
+            }
+        };
+
+        try{
+            own=cs_root_owned_joint_v3(root,expected_generation,expected_volume,expected_file);
+        }catch(...){
+            disconnect_safely();
+            return E_UNEXPECTED;
+        }
+        if(own!=S_OK){
+            disconnect_safely();
+            return FAILED(own)?own:E_ACCESSDENIED;
+        }
+        *out=context.release();
+        return S_OK;
+    }catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
+    catch(...){return E_UNEXPECTED;}
 }

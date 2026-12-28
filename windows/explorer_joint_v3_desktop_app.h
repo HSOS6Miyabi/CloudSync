@@ -321,31 +321,52 @@ JointV3ExecOutput joint_v3_invoke_cli(
 
     auto deadline = GetTickCount64() + timeoutMs;
     bool timedOut = false, readFailed = false, tooLarge = false;
+    auto drain_available = [&]() -> bool {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(reader.value, nullptr, 0, nullptr, &avail, nullptr)) {
+            if (GetLastError() != ERROR_BROKEN_PIPE) {
+                readFailed = true;
+            }
+            return false;
+        }
+        if (!avail) return false;
+        char chunk[4096]{};
+        DWORD n = 0;
+        if (!ReadFile(reader.value, chunk, std::min<DWORD>(avail, sizeof(chunk)), &n, nullptr)) {
+            if (GetLastError() != ERROR_BROKEN_PIPE) {
+                readFailed = true;
+            }
+            return false;
+        }
+        if (out.rawJson.size() + n <= 4u * 1024u * 1024u && !tooLarge) {
+            out.rawJson.append(chunk, n);
+        } else {
+            tooLarge = true;
+        }
+        SecureZeroMemory(chunk, sizeof(chunk));
+        return n > 0;
+    };
     for (;;) {
         if (GetTickCount64() >= deadline) {
             timedOut = true;
             break;
         }
-        DWORD avail = 0;
-        if (PeekNamedPipe(reader.value, nullptr, 0, nullptr, &avail, nullptr) && avail) {
-            char chunk[4096]{};
-            DWORD n = 0;
-            if (!ReadFile(reader.value, chunk, std::min<DWORD>(avail, sizeof(chunk)), &n, nullptr)) {
-                readFailed = true;
-                break;
-            }
-            if (out.rawJson.size() + n <= 4u * 1024u * 1024u && !tooLarge) {
-                out.rawJson.append(chunk, n);
-            } else {
-                tooLarge = true;
-            }
-            SecureZeroMemory(chunk, sizeof(chunk));
+        if (drain_available()) {
             continue;
         }
-        if (WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0) {
+        if (readFailed) {
             break;
         }
-        Sleep(15);
+        const DWORD waitRc = WaitForSingleObject(child.value, 5);
+        if (waitRc == WAIT_OBJECT_0) {
+            // Drain any remaining buffered pipe output emitted right before exit.
+            while (!readFailed && drain_available()) {}
+            break;
+        }
+        if (waitRc == WAIT_FAILED) {
+            readFailed = true;
+            break;
+        }
     }
     if (timedOut || readFailed) {
         TerminateProcess(child.value, 1);

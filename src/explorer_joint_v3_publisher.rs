@@ -242,7 +242,7 @@ pub fn expected_v3_label(prop_id: u8, icon_id: u16) -> Option<&'static str> {
         (1, 202) => Some("Included in sync scope / 已纳入同步范围"),
         (1, 231) => Some("Excluded from sync / 已排除同步"),
         (2, 232) => Some("Sync failed / 同步失败"),
-        (2, 233) => Some("Sync conflict / 已同步冲突").filter(|_| false).or(Some("Sync conflict / 同步冲突")),
+        (2, 233) => Some("Sync conflict / 同步冲突"),
         (3, 241) => Some("Encryption enabled / 已启用加密"),
         (4, 242) => Some("Compression enabled / 已启用压缩"),
         (5, 243) => Some("Packing enabled / 已启用打包"),
@@ -890,7 +890,7 @@ struct JointV3CallbackHolder {
 
 struct JointV3CfConnection {
     ptr: *mut c_void,
-    _holder: Box<JointV3CallbackHolder>,
+    holder: Option<Box<JointV3CallbackHolder>>,
 }
 unsafe impl Send for JointV3CfConnection {}
 unsafe impl Sync for JointV3CfConnection {}
@@ -952,7 +952,7 @@ impl JointV3CfConnection {
         ensure!(code == 0 && !ptr.is_null(), "Joint V3 Cloud Filter connect declined");
         Ok(Self {
             ptr,
-            _holder: holder,
+            holder: Some(holder),
         })
     }
 
@@ -960,10 +960,21 @@ impl JointV3CfConnection {
         if self.ptr.is_null() {
             return Ok(());
         }
-        let code = hr_check(unsafe { cs_disconnect(self.ptr, i32::from(terminal)) })
-            .context("disconnect Joint V3 Cloud Filter sync root")?;
-        ensure!(code == 0, "Joint V3 Cloud Filter disconnect declined");
+        let raw = unsafe { cs_disconnect(self.ptr, i32::from(terminal)) };
+        if raw < 0 {
+            if terminal {
+                // Native Context remains intentionally pinned until process exit when
+                // terminal CfDisconnectSyncRoot fails; retain holder to avoid UAF.
+                if let Some(h) = self.holder.take() {
+                    let _ = Box::into_raw(h);
+                }
+                self.ptr = std::ptr::null_mut();
+            }
+            hr_check(raw).context("disconnect Joint V3 Cloud Filter sync root")?;
+        }
+        ensure!(raw == 0, "Joint V3 Cloud Filter disconnect declined");
         self.ptr = std::ptr::null_mut();
+        let _ = self.holder.take();
         Ok(())
     }
 }
@@ -971,8 +982,13 @@ impl JointV3CfConnection {
 impl Drop for JointV3CfConnection {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            let _ = unsafe { cs_disconnect(self.ptr, 1) };
+            let raw = unsafe { cs_disconnect(self.ptr, 1) };
             self.ptr = std::ptr::null_mut();
+            if raw < 0 {
+                if let Some(h) = self.holder.take() {
+                    let _ = Box::into_raw(h);
+                }
+            }
         }
     }
 }
@@ -3292,6 +3308,7 @@ impl JointV3RootOwner {
             compose_v3_final_vector(base_entries, JointV3LayoutMode::ConfiguredPolicyUnpacked)?;
         debug_assert!(!resources.contains(&ID5_PACK_RESOURCE));
         debug_assert!(!resources.contains(&ID7_SPLIT_RESOURCE));
+        let logical_resources = ensure_logical_v3_vector(resources);
 
         let (canonical_target, rel, item_id, vol, file) = self.resolve_same_root_file(target)?;
         let held = fs::OpenOptions::new()
@@ -3302,10 +3319,26 @@ impl JointV3RootOwner {
         Self::verify_held_sync_root_file(&self.sync_root, &held, &canonical_target, &item_id)?;
         let (expected_len, source_digest) = Self::hash_file_streaming(&canonical_target)?;
         let policy_marker = blake3::hash(
-            format!("v3-final-projected:{:?}:{}", resources, source_digest).as_bytes(),
+            format!("v3-final-projected:{:?}:{}", logical_resources, source_digest).as_bytes(),
         )
         .to_hex()
         .to_string();
+
+        let catalog_generation = match self.read_stored_item(&item_id)? {
+            Some(old)
+                if old.state == "Acknowledged"
+                    && old.layout_tag == JointV3LayoutMode::ConfiguredPolicyUnpacked.tag() =>
+            {
+                if old.source_digest == source_digest && old.catalog_digest == policy_marker {
+                    old.catalog_generation
+                } else {
+                    old.catalog_generation
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("V3 policy catalog generation overflow"))?
+                }
+            }
+            _ => 1,
+        };
 
         let sync_root_copy = self.sync_root.clone();
         let expected_item_id = item_id.clone();
@@ -3332,14 +3365,14 @@ impl JointV3RootOwner {
             item_volume: vol,
             item_file: file,
             layout_mode: JointV3LayoutMode::ConfiguredPolicyUnpacked,
-            catalog_generation: 1,
+            catalog_generation,
             source_digest: source_digest.clone(),
             manifest_digest: policy_marker.clone(),
             catalog_digest: policy_marker.clone(),
             baseline_digest: policy_marker,
             predecessor_catalog_digest: None,
             predecessor_baseline_digest: None,
-            resources: ensure_logical_v3_vector(resources),
+            resources: logical_resources,
             republish_fence: None,
         };
         self.execute_item_publication(spec, &check_file, cancel)
@@ -3892,9 +3925,16 @@ impl JointV3RootOwner {
         );
 
         let mut new_owner_epoch = fresh_token_16()?;
-        if new_owner_epoch == stored_epoch {
+        for _ in 0..8 {
+            if new_owner_epoch != stored_epoch {
+                break;
+            }
             new_owner_epoch = fresh_token_16()?;
         }
+        ensure!(
+            new_owner_epoch != stored_epoch,
+            "Joint V3 rearm failed to mint distinct owner_epoch"
+        );
         let new_epoch_hex = hex_bytes(&new_owner_epoch);
         let now = now_unix_ms();
         let cas = db.execute(
@@ -4054,13 +4094,27 @@ impl JointV3RootOwner {
         let (before_files, before_tree_digest) = snapshot_plain_tree_content(sync_root)?;
 
         let mut new_generation = fresh_token_16()?;
-        if new_generation == stored_gen {
+        for _ in 0..8 {
+            if new_generation != stored_gen {
+                break;
+            }
             new_generation = fresh_token_16()?;
         }
+        ensure!(
+            new_generation != stored_gen,
+            "Joint V3 rejoin failed to mint distinct registration_generation"
+        );
         let mut new_owner_epoch = fresh_token_16()?;
-        if new_owner_epoch == stored_epoch {
+        for _ in 0..8 {
+            if new_owner_epoch != stored_epoch {
+                break;
+            }
             new_owner_epoch = fresh_token_16()?;
         }
+        ensure!(
+            new_owner_epoch != stored_epoch,
+            "Joint V3 rejoin failed to mint distinct owner_epoch"
+        );
         let attempt_hex = hex_bytes(&fresh_token_16()?);
         let new_gen_hex = hex_bytes(&new_generation);
         let new_epoch_hex = hex_bytes(&new_owner_epoch);
