@@ -27,7 +27,7 @@ use md5::{Digest, Md5};
 use std::{
     cell::{Cell, RefCell},
     io::{Seek, SeekFrom},
-    os::windows::fs::OpenOptionsExt,
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 
@@ -47,6 +47,50 @@ fn profile_token(profile: &Profile) -> Result<[u8; 32]> {
 }
 fn unused_historical_id(catalog: &crate::local_managed_repository::Catalog, id: &str) -> bool {
     !catalog.deleted(id) && !catalog.directory_deleted(id)
+}
+// Conservative admission only for this new experimental manual route.
+// Windows's other production paths/contracts are untouched.
+const EXPERIMENTAL_PATH_UNITS: usize = 240;
+fn operation_path(stage: &Path, proposal_id: &str) -> Result<PathBuf> {
+    ensure!(opaque(proposal_id), "fresh export proposal ID");
+    // 128-bit random prefix from the full proposal ID, used only to name a
+    // new private directory. The full authenticated ID remains in ctx/seal,
+    // intent and attempt; any prefix collision is a hard CREATE_NEW refusal.
+    Ok(stage.join(format!("fx-{}", &proposal_id[..32])))
+}
+fn projected_path_units(
+    stage: &Path,
+    root: &Path,
+    journal: &Path,
+    leaf: &str,
+    proposal_id: &str,
+    source: &Path,
+) -> Result<usize> {
+    let operation = operation_path(stage, proposal_id)?;
+    let group = operation
+        .join("components")
+        .join(format!(".cloudsync-v2-group-{}", "a".repeat(32)));
+    let member = group.join(format!(".cloudsync-v2-member-{}", "a".repeat(32)));
+    let original = operation
+        .join("original")
+        .join(format!(".tmp{}", "a".repeat(16)));
+    // Fixed admitted rclone pattern, last possible part (127), exact 8-hex
+    // transaction suffix. Journal and marker paths are independent roots.
+    let last_part = root.join(format!("{leaf}.rclone_chunk.127_{}", &proposal_id[..8]));
+    let marker = root.join(leaf);
+    let journal_record = journal.join("candidate-observation-v2.json");
+    Ok([
+        member.as_path(),
+        original.as_path(),
+        last_part.as_path(),
+        marker.as_path(),
+        journal_record.as_path(),
+        source,
+    ]
+    .into_iter()
+    .map(|p| p.as_os_str().encode_wide().count())
+    .max()
+    .unwrap_or(0))
 }
 struct HeldSource {
     path: PathBuf,
@@ -291,6 +335,7 @@ impl<'a> FreshAuthority<'a> {
             revoked: Cell::new(false),
         };
         value.check()?;
+        value.check_path_budget()?;
         Ok(value)
     }
     fn live(&self) -> Result<()> {
@@ -355,6 +400,20 @@ impl<'a> FreshAuthority<'a> {
                 && unused_historical_id(&catalog, &self.ctx.logical_id)
                 && repo.catalog_latest(&self.session.keys.catalog)? == g,
             "fresh export catalog name/id occupied or changed"
+        );
+        Ok(())
+    }
+    fn check_path_budget(&self) -> Result<()> {
+        ensure!(
+            projected_path_units(
+                &self.session.state.join("stage"),
+                &self.root,
+                &self.journal,
+                &self.ctx.logical_path,
+                &self.ctx.proposal_id,
+                &self.source.path
+            )? <= EXPERIMENTAL_PATH_UNITS,
+            "experimental fresh Local export path budget"
         );
         Ok(())
     }
@@ -552,7 +611,8 @@ fn export_after_open(
     // Separate retained private operation, no general cleanup/retry path.
     let stage_base = session.state.join("stage");
     let stage_lease = RootLease::open(&stage_base)?;
-    let operation = stage_base.join(format!("fresh-export-{}", authority.ctx.proposal_id));
+    authority.check_path_budget()?;
+    let operation = operation_path(&stage_base, &authority.ctx.proposal_id)?;
     security::create_private(&operation)?;
     let operation_lease = RootLease::open(&operation)?;
     let source_stage = operation.join("original");
@@ -817,6 +877,32 @@ mod tests {
         assert!(!unused_historical_id(&historical, &file_id));
         assert!(!unused_historical_id(&historical, &dir_id));
         assert!(unused_historical_id(&historical, &"e".repeat(64)));
+        // Same 128-bit prefix is intentionally not a durable unique identity.
+        // Create-new must refuse the second path and preserve the first scope.
+        let stage = f.session.state.join("stage");
+        let a = format!("{}{}", "1".repeat(32), "2".repeat(32));
+        let b = format!("{}{}", "1".repeat(32), "3".repeat(32));
+        assert_ne!(a, b);
+        let first = operation_path(&stage, &a)?;
+        let collision = operation_path(&stage, &b)?;
+        assert_eq!(first, collision);
+        assert!(
+            projected_path_units(
+                &stage,
+                &f.root,
+                &f.journal,
+                "fresh.bin",
+                &a,
+                &f.session.profile.workspace.join("fresh.bin")
+            )? <= EXPERIMENTAL_PATH_UNITS
+        );
+        security::create_private(&first)?;
+        let id = security::identity(&first, true)?;
+        let marker = first.join("owned-sentinel");
+        security::fixture_write_owned_file(&marker, b"prefix collision sentinel")?;
+        assert!(security::create_private(&collision).is_err());
+        assert_eq!(security::identity(&first, true)?, id);
+        assert_eq!(fs::read(&marker)?, b"prefix collision sentinel");
         let before = f.session.execute(Action::List)?;
         assert!(f.run(f.generation + 1).is_err());
         assert!(fs::read_dir(&f.root)?.next().is_none());
