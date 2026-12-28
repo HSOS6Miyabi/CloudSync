@@ -132,3 +132,6 @@ mod direct_s3_host_catalog_sqlite;
 
 #[cfg(test)]
 mod explorer_joint_v3_retirement_model;
+
+#[cfg(all(test, windows))]
+mod explorer_joint_v3_projection_update_model;

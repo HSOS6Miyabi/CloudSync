@@ -2,7 +2,7 @@
 // All observations are supplied by a future authenticated, held host owner.
 // Equality here is necessary, not proof that the remote observation is true.
 use anyhow::{ensure, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const SPLIT_NAMESPACE: &str = ".cloudsync-direct/processor-v1/s3-split";
@@ -69,14 +69,57 @@ impl HostSnapshot {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+// Cold wire strings are checked before retaining their owned allocation.
+// serde_json may use bounded scratch space for escaped strings; the enclosing
+// input has its own byte cap and exact canonical re-encoding requirement.
+fn cold_text<'de, D: serde::Deserializer<'de>>(d: D, max: usize, check: fn(&str) -> bool) -> std::result::Result<String, D::Error> {
+    struct CheckedText { max: usize, check: fn(&str) -> bool }
+    impl<'de> serde::de::Visitor<'de> for CheckedText {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "qualified cold text of at most {} bytes", self.max)
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<String, E> {
+            if v.len() > self.max || !(self.check)(v) { return Err(E::custom("cold text extent or value")); }
+            Ok(v.to_owned())
+        }
+    }
+    d.deserialize_str(CheckedText { max, check })
+}
+fn cold_digest<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    cold_text(d, 64, digest_text)
+}
+fn cold_path<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    cold_text(d, 4096, |p| canonical_path(p).is_ok())
+}
+fn cold_key<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    cold_text(d, 256, |k| k.starts_with(SPLIT_NAMESPACE) && k.ends_with("/head"))
+}
+fn cold_etag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    cold_text(d, 256, strong_etag)
+}
+fn cold_positive<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
+    let n = u64::deserialize(d)?;
+    if n == 0 { return Err(serde::de::Error::custom("cold positive integer required")); }
+    Ok(n)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct FreshSplit {
+    #[serde(deserialize_with = "cold_path")]
     pub(crate) path: String,
+    #[serde(deserialize_with = "cold_digest")]
     pub(crate) logical_id: String,
+    #[serde(deserialize_with = "cold_digest")]
     pub(crate) source_identity_digest: String,
+    #[serde(deserialize_with = "cold_digest")]
     pub(crate) logical_digest: String,
+    #[serde(deserialize_with = "cold_positive")]
     pub(crate) logical_bytes: u64,
+    #[serde(deserialize_with = "cold_digest")]
     pub(crate) prepared_manifest_digest: String,
+    #[serde(deserialize_with = "cold_digest")]
     pub(crate) prepared_head_digest: String,
 }
 impl FreshSplit {
@@ -88,17 +131,28 @@ impl FreshSplit {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ObservedSplitHead {
+    #[serde(deserialize_with = "cold_key")]
     pub(crate) key: String,
+    #[serde(deserialize_with = "cold_positive")]
     pub(crate) generation: u64,
+    #[serde(deserialize_with = "cold_path")]
     pub(crate) path: String,
+    #[serde(deserialize_with = "cold_digest")]
     pub(crate) logical_id: String,
+    #[serde(deserialize_with = "cold_digest")]
     pub(crate) source_identity_digest: String,
+    #[serde(deserialize_with = "cold_digest")]
     pub(crate) logical_digest: String,
+    #[serde(deserialize_with = "cold_positive")]
     pub(crate) logical_bytes: u64,
+    #[serde(deserialize_with = "cold_digest")]
     pub(crate) manifest_digest: String,
+    #[serde(deserialize_with = "cold_digest")]
     pub(crate) head_digest: String,
+    #[serde(deserialize_with = "cold_etag")]
     pub(crate) etag: String,
     pub(crate) policy_revision: u64,
     pub(crate) split_revision: u64,
@@ -141,6 +195,68 @@ impl Catalog {
         }
         Ok(())
     }
+    // Only the detached fresh-only catalog is restorable. The independently
+    // qualified current host is mandatory; serialized identity is not authority.
+    pub(crate) fn recover_cold(host: &HostSnapshot, raw: &[u8], seal: &str, generation: i64) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct ColdPath(#[serde(deserialize_with = "cold_path")] String);
+        struct ColdRows(BTreeMap<String, ObservedSplitHead>);
+        impl<'de> Deserialize<'de> for ColdRows {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                struct Rows;
+                impl<'de> serde::de::Visitor<'de> for Rows {
+                    type Value = ColdRows;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(f, "bounded unique canonical fresh rows")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                        let mut rows = BTreeMap::new();
+                        while let Some(ColdPath(path)) = map.next_key::<ColdPath>()? {
+                            if rows.len() >= MAX_CATALOG_ROWS || rows.contains_key(&path)
+                                || canonical_path(&path).ok().as_deref() != Some(path.as_str()) {
+                                return Err(serde::de::Error::custom("cold row count, duplicate or path"));
+                            }
+                            let row: ObservedSplitHead = map.next_value()?;
+                            if row.generation != 1 {
+                                return Err(serde::de::Error::custom("cold row not fresh generation"));
+                            }
+                            rows.insert(path, row);
+                        }
+                        Ok(ColdRows(rows))
+                    }
+                }
+                d.deserialize_map(Rows)
+            }
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ColdCatalog {
+            #[serde(deserialize_with = "cold_digest")]
+            host_scope: String,
+            generation: u64,
+            rows: ColdRows,
+        }
+        ensure!(!raw.is_empty() && raw.len() <= 16 * 1024 * 1024 && digest_text(seal)
+            && blake3::hash(raw).to_hex().as_str() == seal, "cold catalog extent/digest mismatch");
+        let generation = u64::try_from(generation).context("cold catalog generation invalid")?;
+        ensure!(generation <= MAX_CATALOG_ROWS as u64, "cold catalog generation exceeds bound");
+        let wire: ColdCatalog = serde_json::from_slice(raw)?;
+        ensure!(wire.generation == generation && generation == wire.rows.0.len() as u64
+            && wire.rows.0.values().all(|r| r.generation == 1), "cold fresh-only generation/count mismatch");
+        let restored = Self { host_scope: wire.host_scope, generation: wire.generation, rows: wire.rows.0 };
+        restored.validate(host)?;
+        ensure!(serde_json::to_vec(&restored)? == raw && restored.sealed_digest(host)? == seal,
+            "cold catalog is not exact canonical bytes");
+        Ok(restored)
+    }
+
+    pub(crate) fn contains_exact_head(&self, host: &HostSnapshot, observed: &ObservedSplitHead) -> Result<bool> {
+        self.validate(host)?;
+        let path = observed.validate(host)?;
+        Ok(self.rows.get(&path) == Some(observed))
+    }
+
     pub(crate) fn sealed_digest(&self, host: &HostSnapshot) -> Result<String> {
         self.validate(host)?;
         digest(self)

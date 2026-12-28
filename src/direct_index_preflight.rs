@@ -311,6 +311,43 @@ impl DirectIndexPreflight {
         };
         Ok(Self{root,root_id,state,state_before,files,sidecars:seen,fresh_neighbors})
     }
+    // Detached prospective opt-in admission only. Never route the existing
+    // ordinary Direct mode through this gate and never initialize a database
+    // merely to inspect it. After a positive fresh observation the future
+    // caller must still qualify workspace/remote owner and lock/recheck.
+    #[cfg(all(test,windows))]
+    fn inspect_processor_fresh(root:&Path,state:&Path,explicit_opt_in:bool)->Result<Self>{
+        ensure!(explicit_opt_in,"explicit Direct S3 processor enrollment required");
+        let mut checked=Self::inspect(root,state,true,false)?;
+        if checked.is_fresh(){
+            ensure!(checked.fresh_neighbors.as_ref().is_some_and(|n|n.is_empty()),
+                "Direct S3 processor enrollment requires dedicated empty state; neighbors retained");
+            return Ok(checked);
+        }
+        // Existing WAL/SHM means even the historical view is not a fresh
+        // enrollment. Ordinary inspect has already qualified only a private
+        // clone; never checkpoint or change the original here.
+        ensure!(checked.sidecars.is_empty(),"Direct S3 processor enrollment refuses historical recovery sidecars; originals retained");
+        let mut stage=PrivateStage::new()?;
+        let base=stage.child("base")?;stage.verify_child(&base)?;
+        let main=checked.files.iter_mut().find(|f|f.name==DB).context("Direct main held proof missing")?;
+        main.copy_to(&base)?;
+        let (db,_)=snapshot_view(&base.join(DB),&checked.root,&checked.root_id,false)?;
+        let version:i64=db.query_row("PRAGMA main.user_version",[],|r|r.get(0))?;
+        let application:i64=db.query_row("PRAGMA main.application_id",[],|r|r.get(0))?;
+        // Ordinary Direct currently has no version migration protocol. Even a
+        // known legacy version is not permission to adopt any existing index.
+        ensure!(version==0&&application==0,"Direct S3 processor enrollment unknown legacy index version; original retained");
+        let ordinary_meta:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='meta' AND tbl_name='meta')",[],|r|r.get(0))?;
+        ensure!(ordinary_meta,"Direct S3 processor enrollment unknown legacy schema; original retained");
+        let legacy:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.meta WHERE key='client')",[],|r|r.get(0))?;
+        ensure!(!legacy,"Direct S3 processor enrollment legacy client state requires separate migration; original retained");
+        drop(db);
+        // No old Direct schema, even one that passes ordinary preflight, is
+        // admitted into the new dedicated processor index. No Index::open,
+        // Workspace::open, Store::open, migration, or pending reconciliation.
+        anyhow::bail!("Direct S3 processor enrollment existing ordinary index not eligible; original retained")
+    }
     pub fn is_fresh(&self)->bool{self.files.is_empty()}
     pub(super) fn verify_locked(mut self,w:&Workspace)->Result<()> {
         w.verify()?;
@@ -561,6 +598,48 @@ mod tests {
         let(_t,root,state)=fixture();committed_wal(&root,&state,true);
         let before=inventory(&state);assert!(DirectIndexPreflight::inspect(&root,&state,false,false).is_err());
         assert_eq!(inventory(&state),before);assert!(!root.join(model::WORK).exists());
+    }
+    #[test]
+    fn direct_s3_processor_fresh_opt_in_preserves_legacy_index_and_sidecars()->Result<()>{
+        let(_t,root,state)=fixture();
+        assert!(DirectIndexPreflight::inspect_processor_fresh(&root,&state,false).is_err());
+        assert!(inventory(&state).is_empty()&&!root.join(model::WORK).exists());
+        assert!(DirectIndexPreflight::inspect_processor_fresh(&root,&state,true)?.is_fresh());
+        assert!(inventory(&state).is_empty()&&!root.join(model::WORK).exists());
+        fs::write(state.join("ordinary-neighbor.txt"),b"keep existing neighbor")?;
+        let before=inventory(&state);
+        assert!(DirectIndexPreflight::inspect_processor_fresh(&root,&state,true).is_err());
+        assert_eq!(inventory(&state),before);
+        // Independent historic fixtures: matching root and epoch are not
+        // enough to admit a new processor index. Preserve actual byte images.
+        for case in 0..4{
+            let(_t,root,state)=fixture();
+            if case==3 {
+                committed_wal(&root,&state,false);
+                // Actual prior committed WAL and its original membership are
+                // protected, not a synthetic fabricated/corrupt WAL prefix.
+                assert!(state.join(WAL).is_file());
+            }else{
+                let index=crate::index::Index::open(&state.join(DB),&root)?;
+                match case{
+                    0=>index.db.execute_batch("PRAGMA user_version=77;")?,
+                    1=>{index.db.execute("INSERT INTO meta VALUES('client','legacy fixture must not migrate')",[])?;},
+                    2=>{},
+                    _=>unreachable!(),
+                }
+                drop(index);
+                assert!(sidecars(&state)?.is_empty());
+            }
+            let before=inventory(&state);
+            let identities:Vec<_>=before.iter().map(|(name,_)|(name.clone(),fingerprint(&state.join(name)).unwrap())).collect();
+            let error=DirectIndexPreflight::inspect_processor_fresh(&root,&state,true).err().context("historic processor enrollment admitted")?;
+            let want=match case{0=>"unknown legacy index version",1=>"legacy client state",2=>"existing ordinary index not eligible",3=>"historical recovery sidecars",_=>unreachable!()};
+            assert!(format!("{error:#}").contains(want),"wrong admission guard: {error:#}");
+            assert_eq!(inventory(&state),before);
+            assert!(identities.iter().all(|(name,id)|fingerprint(&state.join(name)).ok().as_ref()==Some(id)));
+            assert!(!root.join(model::WORK).exists());
+        }
+        Ok(())
     }
     #[test]
     fn direct_fresh_empty_and_marker_allowed_unknown_state_refused(){

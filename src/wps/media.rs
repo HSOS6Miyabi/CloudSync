@@ -78,6 +78,8 @@ struct BaselineRow {
     #[serde(default)]
     remote_size: u64,
     #[serde(default)]
+    remote_mtime: i64,
+    #[serde(default)]
     fsha: String,
     #[serde(default)]
     local_file_key: String,
@@ -101,7 +103,7 @@ impl BaselineRow {
                 == entry.hash;
         (downloaded || placeholder).then(||WpsMapping {
             group_id:self.group_id,file_id:self.remote_id,fver:self.fver,
-            remote_size:self.remote_size,fsha:self.fsha.clone(),baseline_hash:self.hash.clone(),
+            remote_size:self.remote_size,remote_mtime:self.remote_mtime,fsha:self.fsha.clone(),baseline_hash:self.hash.clone(),
             baseline_size:self.size,baseline_file_key:self.local_file_key.clone(),baseline_mtime:self.local_mtime,
         })
     }
@@ -359,9 +361,10 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
                 let outcome=tokio::task::spawn_blocking(move || -> Result<Option<wps365_sdk::CloudThumbnail>>{
                     let current=||worker.thumbnail_mapping_is_current(&workspace,&relative,&expected_entry,&worker_mapping);
                     if !current(){return Ok(None)}
-                    let thumbnail=worker.fetch_thumbnail(file_id,max_edge);
+                    let thumbnail=media_revision::observed_vendor_thumbnail(&worker_mapping,
+                        ||worker.client.metadata(file_id),||worker.fetch_thumbnail(file_id,max_edge));
                     if !current(){return Ok(None)}
-                    thumbnail.map(Some)
+                    thumbnail
                 }).await;
                 match outcome {
                     Ok(Ok(None))=>return stale(),
@@ -539,7 +542,7 @@ mod tests {
         let e=Entry{kind:"file".into(),size:m.len(),hash:"a".repeat(64),
             modified:m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos().min(u64::MAX as u128) as u64,
             file_key:crate::model::file_key(&path,&m),..Entry::default()};
-        let map=WpsMapping{group_id:1,file_id:2,fver:3,remote_size:123,fsha:"synthetic".into(),baseline_hash:e.hash.clone(),
+        let map=WpsMapping{group_id:1,file_id:2,fver:3,remote_size:123,remote_mtime:123,fsha:"synthetic".into(),baseline_hash:e.hash.clone(),
             baseline_size:e.size,baseline_file_key:e.file_key.clone(),baseline_mtime:e.modified};
         assert!(!e.file_key.is_empty());assert!(physical_mapping_is_current(&path,"owned.pdf",&e,&map));
         std::fs::rename(&path,dir.path().join("held-old.pdf")).unwrap();

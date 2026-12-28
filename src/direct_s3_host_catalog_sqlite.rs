@@ -101,7 +101,7 @@ fn read_tx<T>(db: &Connection, action: impl FnOnce(&Transaction<'_>) -> Result<T
 }
 
 // Persist only this exact canonical serialization, not a deserialized authority.
-// The existing model exports a checked digest, not a cold reconstruction API.
+// Cold reconstruction below is checked against an independently supplied current host.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CatalogValue { raw: Vec<u8>, seal: String, generation: i64 }
 fn catalog_value(host: &HostSnapshot, catalog: &Catalog) -> Result<CatalogValue> {
@@ -118,7 +118,7 @@ fn owner_value(host: &HostSnapshot) -> Result<(Vec<u8>, String)> {
     let seal = hash(&raw);
     Ok((raw, seal))
 }
-fn exact_baseline(db: &Connection, host: &HostSnapshot, expected: &CatalogValue) -> Result<(Vec<u8>, String)> {
+fn stored_baseline(db: &Connection, host: &HostSnapshot) -> Result<CatalogValue> {
     let (owner_raw, owner_digest) = owner_value(host)?;
     let count: i64 = db.query_row("SELECT count(*) FROM main.cs_s3_catalog_v1", [], |r| r.get(0))?;
     ensure!(count == 1, "dedicated catalog singleton missing");
@@ -134,9 +134,13 @@ fn exact_baseline(db: &Connection, host: &HostSnapshot, expected: &CatalogValue)
         [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
     checked_raw(&row.0, &row.1)?;
     checked_raw(&row.2, &row.3)?;
-    ensure!(row == (owner_raw.clone(), owner_digest.clone(), expected.raw.clone(),
-        expected.seal.clone(), expected.generation), "dedicated catalog owner/revision/prior changed");
-    Ok((owner_raw, owner_digest))
+    ensure!(row.0 == owner_raw && row.1 == owner_digest, "dedicated catalog owner/revision/prior changed");
+    Ok(CatalogValue { raw: row.2, seal: row.3, generation: row.4 })
+}
+
+fn exact_baseline(db: &Connection, host: &HostSnapshot, expected: &CatalogValue) -> Result<(Vec<u8>, String)> {
+    ensure!(&stored_baseline(db, host)? == expected, "dedicated catalog owner/revision/prior changed");
+    owner_value(host)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -329,6 +333,51 @@ fn inspect_committed(db: &Connection, current: &HostSnapshot, catalog: &Catalog,
     })
 }
 
+// A successful decode is a local observation only, never permission for a
+// provider submission. Receipt qualification and pending read are in one snapshot.
+struct ColdInspection {
+    catalog: Catalog,
+    pending: Option<Review>,
+    committed: Option<Receipt>,
+}
+fn cold_inspect(db: &Connection, current: &HostSnapshot,
+    reviewed: Option<(&Review, &ObservedSplitHead)>) -> Result<ColdInspection> {
+    read_tx(db, |tx| {
+        schema(tx, false)?;
+        let stored = stored_baseline(tx, current)?;
+        let catalog = Catalog::recover_cold(current, &stored.raw, &stored.seal, stored.generation)?;
+        let p = pending(tx)?;
+        if let Some(v) = &p {
+            ensure!(v.prior_digest == stored.seal && v.prior_generation == stored.generation,
+                "cold pending predecessor changed");
+            // Recover only a candidate shape, not an owner or remote observation.
+            let (_domain, _op, _host, _prior, _gen, selected):
+                (serde::de::IgnoredAny, serde::de::IgnoredAny, serde::de::IgnoredAny,
+                 serde::de::IgnoredAny, serde::de::IgnoredAny, FreshSplit) =
+                serde_json::from_slice(&v.draft_raw)?;
+            ensure!(draft_review(current, &stored, &selected, &v.operation)? == *v,
+                "cold pending canonical review mismatch");
+            FreshDraft::plan(current, current, &catalog, &stored.seal, selected, None)?;
+            ensure!(read_receipt(tx, &v.operation)?.is_none(), "cold pending already has receipt");
+        }
+        let committed = if let Some((review, observed)) = reviewed {
+            checked_raw(&review.draft_raw, &review.draft_digest)?;
+            ensure!(digest_text(&review.operation) && digest_text(&review.prior_digest)
+                && review.prior_generation >= 0, "invalid cold reviewed identity");
+            if let Some(r) = read_receipt(tx, &review.operation)? {
+                let (_, owner_digest) = owner_value(current)?;
+                ensure!(p.is_none() && r.owner_digest == owner_digest
+                    && r.draft_digest == review.draft_digest && r.prior_catalog_digest == review.prior_digest
+                    && r.prior_generation == review.prior_generation && r.next_catalog_digest == stored.seal
+                    && r.next_generation == stored.generation && r.observed_digest == hash(&bytes(observed)?)
+                    && catalog.contains_exact_head(current, observed)?, "cold receipt not exact current reviewed commit");
+                Some(r)
+            } else { None } // No receipt is not proof of absence or a retry permit.
+        } else { None };
+        Ok(ColdInspection { catalog, pending: p, committed })
+    })
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -497,6 +546,109 @@ mod tests {
         let mut db=f.writer()?;
         assert!(settle(&mut db,&host,&empty,&a,&p,&head,||panic!("replay reached commit"),||Ok(())).is_err());
         assert!(inspect_committed(&db,&host,&expected,&p,&head)?.is_some());
+        Ok(())
+    }
+    #[test]
+    fn direct_s3_local_catalog_cold_reconstruct_without_memory_and_corruption_hold() -> Result<()> {
+        let f = Fixture::new()?;
+        let host = owner(); let selected = selected("docs/a", '7'); let head = observed(&host, &selected);
+        let review = {
+            let mut db = f.writer()?;
+            let empty = initialize(&mut db, &host)?;
+            ready(&mut db, &host, &empty, &selected, '9')?
+        };
+        cold(&f.path)?;
+        {
+            let before = std::fs::read(&f.path)?;
+            let ro = f.reader()?;
+            let recovered = cold_inspect(&ro, &host, Some((&review, &head)))?;
+            assert_eq!(recovered.pending, Some(review.clone()));
+            assert!(recovered.committed.is_none());
+            assert_eq!(recovered.catalog, Catalog::empty_draft(&host)?);
+            drop(ro); cold(&f.path)?; assert_eq!(std::fs::read(&f.path)?, before);
+        }
+        // No Catalog survives this scope, including the returned next value.
+        {
+            let ro = f.reader()?;
+            let recovered = cold_inspect(&ro, &host, None)?;
+            let old = recovered.catalog;
+            drop(ro); cold(&f.path)?;
+            let mut db = f.writer()?;
+            let error = settle(&mut db, &host, &old, &selected, &review, &head,
+                || Ok(()), || anyhow::bail!("fixture lost commit response"))
+                .err().context("expected lost response")?;
+            assert!(format!("{error:#}").contains("do not retry"));
+        }
+        cold(&f.path)?;
+        let before = std::fs::read(&f.path)?;
+        {
+            let ro = f.reader()?;
+            let recovered = cold_inspect(&ro, &host, Some((&review, &head)))?;
+            assert!(recovered.pending.is_none());
+            let receipt = recovered.committed.context("cold receipt absent")?;
+            assert_eq!(receipt.next_generation, 1);
+            assert_eq!(recovered.catalog.sealed_digest(&host)?, receipt.next_catalog_digest);
+            let mut changed = host.clone(); changed.owner_record_digest = h('8');
+            assert!(cold_inspect(&ro, &changed, Some((&review, &head))).is_err());
+            let mut wrong = head.clone(); wrong.head_digest = h('9');
+            assert!(cold_inspect(&ro, &host, Some((&review, &wrong))).is_err());
+        }
+        cold(&f.path)?; assert_eq!(std::fs::read(&f.path)?, before);
+        let mut db = f.writer()?;
+        let stored = stored_baseline(&db, &host)?;
+        // Digest-only corruption, then canonical-sealed but inconsistent generation,
+        // then valid-shaped content with wrong embedded owner scope.
+        db.execute("UPDATE cs_s3_catalog_v1 SET catalog_digest=?1 WHERE slot=1", [h('8')])?;
+        assert!(cold_inspect(&db, &host, Some((&review, &head))).is_err());
+        db.execute("UPDATE cs_s3_catalog_v1 SET catalog_digest=?1,generation=2 WHERE slot=1", [&stored.seal])?;
+        assert!(cold_inspect(&db, &host, None).is_err());
+        let mut malformed: serde_json::Value = serde_json::from_slice(&stored.raw)?;
+        malformed["generation"] = 2.into();
+        let bad = serde_json::to_vec(&malformed)?;
+        db.execute("UPDATE cs_s3_catalog_v1 SET catalog_raw=?1,catalog_digest=?2 WHERE slot=1", params![bad,hash(&bad)])?;
+        assert!(cold_inspect(&db, &host, None).is_err());
+        let mut wrong_scope: serde_json::Value = serde_json::from_slice(&stored.raw)?;
+        wrong_scope["host_scope"] = h('9').into();
+        let bad = serde_json::to_vec(&wrong_scope)?;
+        db.execute("UPDATE cs_s3_catalog_v1 SET catalog_raw=?1,catalog_digest=?2,generation=1 WHERE slot=1", params![bad,hash(&bad)])?;
+        assert!(cold_inspect(&db, &host, None).is_err());
+        // Each malformed wire is correctly sealed. Reject before returning any
+        // reconstructed model even when the attacker recalculates the digest.
+        for (field, invalid) in [
+            ("path", serde_json::Value::String("x".repeat(4097))),
+            ("path", serde_json::Value::String("../escape".into())),
+            ("logical_digest", serde_json::Value::String("a".repeat(65))),
+            ("etag", serde_json::Value::String("x".repeat(257))),
+            ("generation", serde_json::json!(2)),
+            ("logical_bytes", serde_json::json!(-1)),
+        ] {
+            let mut wire: serde_json::Value = serde_json::from_slice(&stored.raw)?;
+            wire["rows"]["docs/a"][field] = invalid;
+            let bad = serde_json::to_vec(&wire)?;
+            db.execute("UPDATE cs_s3_catalog_v1 SET catalog_raw=?1,catalog_digest=?2,generation=1 WHERE slot=1",
+                params![bad,hash(&bad)])?;
+            assert!(cold_inspect(&db, &host, None).is_err(), "cold field accepted: {field}");
+        }
+        let mut wire: serde_json::Value = serde_json::from_slice(&stored.raw)?;
+        wire["generation"] = serde_json::json!(65_537);
+        let bad = serde_json::to_vec(&wire)?;
+        db.execute("UPDATE cs_s3_catalog_v1 SET catalog_raw=?1,catalog_digest=?2,generation=65537 WHERE slot=1",
+            params![bad,hash(&bad)])?;
+        assert!(cold_inspect(&db, &host, None).is_err());
+        // Duplicate path entries must be rejected while visiting rows, not
+        // silently overwritten by the map (including identical row contents).
+        let row = serde_json::to_string(&wire["rows"]["docs/a"])?;
+        let raw = format!("{{\"host_scope\":{},\"generation\":1,\"rows\":{{\"docs/a\":{row},\"docs/a\":{row}}}}}",
+            serde_json::to_string(&wire["host_scope"])?).into_bytes();
+        db.execute("UPDATE cs_s3_catalog_v1 SET catalog_raw=?1,catalog_digest=?2,generation=1 WHERE slot=1",
+            params![raw,hash(&raw)])?;
+        let err = cold_inspect(&db, &host, None).err().context("duplicate row accepted")?;
+        assert!(format!("{err:#}").contains("cold row count, duplicate or path"));
+        db.execute("UPDATE cs_s3_catalog_v1 SET catalog_raw=?1,catalog_digest=?2,generation=?3 WHERE slot=1",
+            params![stored.raw, stored.seal, stored.generation])?;
+        assert!(cold_inspect(&db, &host, Some((&review, &head)))?.committed.is_some());
+        let mut wrong_review = review.clone(); wrong_review.draft_digest = h('8');
+        assert!(cold_inspect(&db, &host, Some((&wrong_review, &head))).is_err());
         Ok(())
     }
 }

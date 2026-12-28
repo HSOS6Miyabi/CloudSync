@@ -2558,6 +2558,61 @@ impl JointV3RootOwner {
         )
     }
 
+    /// Future automatic route: only publish a previously acknowledged projection
+    /// whose held bytes already equal both prior and current authenticated data.
+    /// No creation, truncation, overwrite, hydration or automatic reconstruction.
+    /// A changed generation requiring new bytes needs a separate durable update
+    /// protocol; HOLD rather than risk replacing user or stale projection data.
+    #[allow(dead_code)]
+    pub(crate) fn publish_streaming_v4_existing_guarded(
+        &mut self,
+        v4_state: &Path,
+        workspace: &Path,
+        selected_path: &str,
+        expected_generation: u64,
+        master: &str,
+        material: Option<&ContentKeyMaterial<'_>>,
+        prior: &JointV3PublicationReceipt,
+        require_split: bool,
+        policy: &JointV3ConfiguredPolicy,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<JointV3PublicationReceipt> {
+        self.verify_live_owner()?;
+        with_current_streaming_v4_layout_at_generation(
+            v4_state, selected_path, expected_generation, master, material,
+            |proof, recheck| {
+                let (rel, source_id, bytes, digest, _) = Self::validate_v4_proof_precheck(
+                    workspace, proof, recheck, require_split, policy, cancel)?;
+                ensure!(prior.root_physical_id == self.root_physical_id
+                    && prior.registration_generation_hex == self.registration_generation_hex()
+                    && prior.relative_path == rel && prior.source_physical_id == source_id,
+                    "guarded projection prior receipt scope changed");
+                let candidate = self.sync_root.join(rel.replace('/', "\\"));
+                let (target, actual_rel, item_id, _, _) = self.resolve_same_root_file(&candidate)?;
+                ensure!(actual_rel == rel && item_id == prior.item_physical_id,
+                    "guarded projection path or prior FileID changed");
+                let old = self.read_stored_item(&item_id)?.context("guarded projection has no prior ACK")?;
+                ensure!(old.relative_path == rel && old.state == "Acknowledged"
+                    && old.catalog_generation == prior.catalog_generation
+                    && old.ack_digest.as_deref() == Some(prior.ack_digest.as_str())
+                    && valid_digest_hex(&prior.ack_digest)
+                    && old.vector == prior.published_resources,
+                    "guarded projection durable prior ACK changed");
+                let mut held = fs::OpenOptions::new().read(true).share_mode(1)
+                    .custom_flags(0x00200000 | 0x00100000).open(&target)?;
+                Self::verify_held_sync_root_file(&self.sync_root, &held, &target, &item_id)?;
+                verify_guarded_projection_bytes(&mut held, &item_id, bytes, &old.source_digest, &digest)?;
+                recheck()?;
+                Self::verify_held_sync_root_file(&self.sync_root, &held, &target, &item_id)?;
+                // The original backend proof and the deny-write/delete target
+                // handle both remain live through existing PKEY/ACK checks.
+                let result = self.publish_v4_proof(workspace, proof, recheck, require_split, policy, cancel)?;
+                Self::verify_held_sync_root_file(&self.sync_root, &held, &target, &item_id)?;
+                recheck()?;
+                Ok(result)
+            })
+    }
+
     /// Cleanly disconnects Cloud Filter, reverts any placeholders under `sync_root`
     /// while preserving 100% of original local file bytes, unregisters the Joint V3
     /// SyncRoot (`StorageProviderSyncRootManager::Unregister` + `CfUnregisterSyncRoot`),
@@ -2650,6 +2705,68 @@ impl JointV3RootOwner {
             cf_definitely_absent,
             plain_tree_verified: true,
         })
+    }
+}
+
+// No mutation on mismatch, even when the live path/FileID is unchanged.
+fn verify_guarded_projection_bytes(
+    held: &mut File, expected_id: &str, expected_bytes: u64,
+    prior_digest: &str, current_digest: &str,
+) -> Result<()> {
+    ensure!(valid_digest_hex(prior_digest) && prior_digest == current_digest,
+        "guarded projection data changed; durable update required");
+    let m = held.metadata()?;
+    ensure!(m.is_file() && m.len() == expected_bytes
+        && m.file_attributes() & RESIDENT_FORBIDDEN_ATTRS == 0
+        && security::locked_id(held)? == expected_id,
+        "guarded projection held identity/extent changed");
+    let mut left = expected_bytes;
+    let mut buf = [0u8; 64 * 1024];
+    let mut hash = blake3::Hasher::new();
+    while left != 0 {
+        let n = usize::try_from(left.min(buf.len() as u64))?;
+        held.read_exact(&mut buf[..n])?;
+        hash.update(&buf[..n]);
+        left -= n as u64;
+    }
+    ensure!(held.read(&mut buf[..1])? == 0 && hash.finalize().to_hex().as_str() == current_digest
+        && security::locked_id(held)? == expected_id
+        && held.metadata()?.len() == expected_bytes,
+        "guarded projection bytes or EOF changed");
+    Ok(())
+}
+
+#[cfg(test)]
+mod guarded_projection_tests {
+    use super::*;
+    #[test]
+    fn v3_guarded_existing_projection_holds_changed_data_without_overwrite() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let p = t.path().join("projection.bin");
+        fs::write(&p,b"prior")?;
+        let id = security::identity(&p,false)?;
+        let digest = blake3::hash(b"prior").to_hex().to_string();
+        let changed = blake3::hash(b"other").to_hex().to_string();
+        let open = || fs::OpenOptions::new().read(true).share_mode(1)
+            .custom_flags(0x00200000 | 0x00100000).open(&p);
+        {
+            let mut held = open()?;
+            verify_guarded_projection_bytes(&mut held,&id,5,&digest,&digest)?;
+        }
+        {
+            let mut held = open()?;
+            assert!(verify_guarded_projection_bytes(&mut held,&id,5,&digest,&changed).is_err());
+        }
+        assert_eq!(fs::read(&p)?,b"prior");
+        fs::write(&p,b"other")?;
+        assert_eq!(security::identity(&p,false)?,id);
+        {
+            let mut held = open()?;
+            assert!(verify_guarded_projection_bytes(&mut held,&id,5,&digest,&digest).is_err());
+            assert!(verify_guarded_projection_bytes(&mut held,"bad",5,&changed,&changed).is_err());
+        }
+        assert_eq!(fs::read(&p)?,b"other");
+        Ok(())
     }
 }
 
