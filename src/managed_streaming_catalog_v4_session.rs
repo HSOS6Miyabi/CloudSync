@@ -236,3 +236,15 @@ fn managed_streaming_v4_explicit_owner_first_put_cold_no_replay()->Result<()>{
     assert!(read_owned(&owner,&key,&codec,"a.bin",&out,None).is_err());
     lease.verify()?;Ok(())
 }
+
+// Detached crate-private bridge entry: authenticated profile opened anew,
+// exact selected current scope and current physical verification retained
+// across a callback. No live native caller or public policy mutation.
+pub(crate) fn with_current_layout<T>(state:&Path,selected:&str,master:&str,content_key:Option<&ContentKeyMaterial<'_>>,
+    use_proof:impl FnOnce(&CurrentV4LayoutProof<'_>,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+    let(owner,key,codec)=open_owner(state,master)?;let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(selected==p.selected&&path_allowed(selected),"V4 layout path not selected");material_matches(p,content_key)?;
+    let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&owner,&p.route,REVISION)?;
+    store.with_current_selected_layout(&key,&p.route,REVISION,selected,&p.logical_id,&p.workspace,&p.workspace_id,
+        &p.state.join(JOURNAL),&blob.digest,content_key,&codec,||owner.current(),use_proof)
+}

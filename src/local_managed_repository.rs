@@ -23,6 +23,10 @@ use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},
  #[cfg(windows)]
  #[path="managed_streaming_catalog_v4_attachment.rs"] mod streaming_catalog_v4_attachment;
  #[cfg(windows)]
+ pub(crate) use streaming_catalog_v4_attachment::CurrentV4LayoutProof;
+ #[cfg(windows)]
+ pub(crate) use streaming_catalog_v4_attachment::session::with_current_layout as with_current_streaming_v4_layout;
+ #[cfg(windows)]
  pub fn managed_streaming_v4_init(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{
     streaming_catalog_v4_attachment::session::init(state,workspace,repository,selected,compression,encrypt,part,execute)
  }

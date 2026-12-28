@@ -4,9 +4,9 @@
 //! core, whose tests use an isolated synthetic grant and actual P5 IO only.
 use super::*;
 use crate::{large_file_chunk_local::RootLease, managed_local_security as security,
-    managed_streaming_catalog_v4_model::{StreamingCatalogWireV4, StreamingRouteV4, FirstRowV4,storage_id,with_observed_first_candidate,with_cold_verified_read},
+    managed_streaming_catalog_v4_model::{StreamingCatalogWireV4, StreamingRouteV4, FirstRowV4,storage_id,with_observed_first_candidate,with_cold_verified_read,with_current_manifest_proof},
     large_file_streaming_chunk::{PreparedStreamingProposal,CombinedTransformSpec,ContentKeyMaterial,LargeChunkManifestCodecV4,
-        LargeScaleLimits,LargeSplitMode,FaultInjection,ExportOutcome,export_large_streaming_prepared,v4_resident_metadata}};
+        LargeScaleLimits,LargeSplitMode,FaultInjection,ExportOutcome,export_large_streaming_prepared,v4_resident_metadata,LargeChunkManifestV4,WireSplitOutcome}};
 use std::os::windows::fs::OpenOptionsExt;
 const SELECTED_DOMAIN:&str="catalog-v4-selected-first-pending";
 const BASELINE_DOMAIN:&str="catalog-v4-selected-first-baseline";
@@ -100,6 +100,28 @@ impl Blob {
         file.read_exact(&mut data)?; ensure!(file.read(&mut [0])? == 0, "V4 metadata EOF");
         let blob = Self { file, path, id, bytes, digest: hash(&data) }; blob.check(lease)?; Ok((blob, data))
     }
+}
+/// Non-serializable, non-cloneable, callback-scoped proof. Private fields
+/// cannot be constructed by callers. This does NOT issue a CF registration,
+/// Explorer acknowledgement, live shell authority, or persisted grant.
+pub(crate) struct CurrentV4LayoutProof<'a>{
+    row:&'a FirstRowV4,manifest:&'a LargeChunkManifestV4,source_file_id:&'a str,workspace_file_id:&'a str,
+    repository_file_id:&'a str,profile_digest:&'a str,baseline_digest:&'a str,catalog_seal_digest:&'a str,pending_digest:&'a str,
+    data_parts:u32,data_wire_bytes:u64,actual_split:bool,
+}
+impl CurrentV4LayoutProof<'_>{
+    pub(crate) fn row(&self)->&FirstRowV4{self.row}
+    pub(crate) fn manifest(&self)->&LargeChunkManifestV4{self.manifest}
+    pub(crate) fn source_file_id(&self)->&str{self.source_file_id}
+    pub(crate) fn workspace_file_id(&self)->&str{self.workspace_file_id}
+    pub(crate) fn repository_file_id(&self)->&str{self.repository_file_id}
+    pub(crate) fn profile_digest(&self)->&str{self.profile_digest}
+    pub(crate) fn baseline_digest(&self)->&str{self.baseline_digest}
+    pub(crate) fn catalog_seal_digest(&self)->&str{self.catalog_seal_digest}
+    pub(crate) fn pending_digest(&self)->&str{self.pending_digest}
+    pub(crate) fn data_parts(&self)->u32{self.data_parts}
+    pub(crate) fn data_wire_bytes(&self)->u64{self.data_wire_bytes}
+    pub(crate) fn actual_split(&self)->bool{self.actual_split}
 }
 struct FirstStore<'a, A: Authority> {
     path: PathBuf, binding: Binding, repo_id: String, authority: &'a A,
@@ -286,20 +308,30 @@ impl<'a, A: Authority> FirstStore<'a, A> {
     fn cold_read_selected_first(&self,key:&CatalogKey,route:StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
         journal_root:&Path,output:&Path,expected_workspace_id:&str,content_key:Option<&ContentKeyMaterial<'_>>,
         codec:&LargeChunkManifestCodecV4,current:impl Fn()->Result<()>)->Result<()>{
+        let parent=output.parent().context("V4 cold output parent")?;
+        ensure!(parent.canonicalize()?==parent&&!parent.starts_with(&self.path)&&!self.path.starts_with(parent)&&
+            !parent.starts_with(journal_root)&&!journal_root.starts_with(parent),"V4 cold root overlap or noncanonical");
+        let out_lease=RootLease::open(parent)?;
+        self.with_committed_context(key,&route,revision,logical_path,logical_id,journal_root,expected_workspace_id,content_key,
+            ||{current()?;out_lease.verify()},|row,selection,_,group,sealed,_,verify|{
+                with_cold_verified_read(group,&route,&self.binding,&self.repo_id,row,&selection.transform,sealed,codec,output,content_key,
+                    |_,held_verify|{verify()?;held_verify()?;out_lease.verify()})
+            })
+    }
+    fn with_committed_context<T>(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
+        journal_root:&Path,expected_workspace_id:&str,content_key:Option<&ContentKeyMaterial<'_>>,
+        current:impl Fn()->Result<()>,use_context:impl FnOnce(&FirstRowV4,&SelectedPendingV4,&SelectedBaselineV4,&Path,&[u8],&str,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
         self.guard()?;current()?;
         ensure!(key.binding==self.binding&&key.repo_id==self.repo_id&&self.authority.object(&self.binding,logical_id,logical_path),
-            "V4 cold owner/selection denied");
-        let parent=output.parent().context("V4 cold output parent")?;
-        ensure!(journal_root.canonicalize()?==journal_root&&parent.canonicalize()?==parent&&
-            !journal_root.starts_with(&self.path)&&!self.path.starts_with(journal_root)&&
-            !parent.starts_with(&self.path)&&!self.path.starts_with(parent)&&!parent.starts_with(journal_root)&&!journal_root.starts_with(parent),
-            "V4 cold root overlap or noncanonical");
-        let journal_lease=RootLease::open(journal_root)?;let out_lease=RootLease::open(parent)?;
+            "V4 current owner/selection denied");
+        ensure!(journal_root.canonicalize()?==journal_root&&!journal_root.starts_with(&self.path)&&!self.path.starts_with(journal_root),
+            "V4 current journal scope");
+        let journal_lease=RootLease::open(journal_root)?;
         exact_names(journal_root,&["selected.pending","manifest.v4","baseline.v4","p5"])?;
         let (head,head_wire)=Blob::open(gen(&self.path.join(DIRS[1]),1),&self.catalog,META_CAP)?;
         let candidate:StreamingCatalogWireV4=key.open(CATALOG_DOMAIN,"1",&head_wire)?;
         let body=candidate.canonical_wire()?;
-        let shape=StreamingCatalogWireV4::parse_wire_shape(&body,route.clone(),&self.binding,&self.repo_id,revision,1)?;
+        let shape=StreamingCatalogWireV4::parse_wire_shape(&body,(*route).clone(),&self.binding,&self.repo_id,revision,1)?;
         let row=shape.first_row_scope()?;ensure!(row.path==logical_path&&row.logical_id==logical_id,"V4 cold selected row differs");
         let (pending,pending_wire)=Blob::open(journal_root.join("selected.pending"),&journal_lease,META_CAP)?;
         let selection:SelectedPendingV4=key.open(SELECTED_DOMAIN,&row.proposal_id,&pending_wire)?;
@@ -307,7 +339,7 @@ impl<'a, A: Authority> FirstStore<'a, A> {
             selection.logical_path==row.path&&selection.logical_id==row.logical_id&&selection.proposal_id==row.proposal_id&&
             selection.storage_id==row.storage_id&&selection.source_bytes==row.logical_bytes&&selection.source_digest==row.logical_digest&&
             selection.workspace_id==expected_workspace_id&&selection.journal_id==security::identity(journal_root,true)?&&selection.repository_id==self.root_id&&selection.writer_id==self.lock_id&&
-            selection.route==route&&selection.content_key_tag==content_key.map(|k|k.key_tag.clone()),"V4 cold pending association");
+            &selection.route==route&&selection.content_key_tag==content_key.map(|k|k.key_tag.clone()),"V4 cold pending association");
         let (manifest,sealed)=Blob::open(journal_root.join("manifest.v4"),&journal_lease,META_CAP)?;
         ensure!(manifest.digest==row.sealed_manifest_digest,"V4 cold manifest digest");
         let (baseline,baseline_wire)=Blob::open(journal_root.join("baseline.v4"),&journal_lease,META_CAP)?;
@@ -319,20 +351,55 @@ impl<'a, A: Authority> FirstStore<'a, A> {
         let group=self.path.join(DIRS[0]).join(&row.storage_id);let group_lease=RootLease::open(&group)?;
         let scope=ScopeV4{row:row.clone(),selected_pending_digest:pending.digest.clone(),source_file_id:selection.source_id.clone(),
             storage_dir_id:security::identity(&group,true)?};
-        let fence=||->Result<()>{self.guard()?;current()?;journal_lease.verify()?;out_lease.verify()?;group_lease.verify()?;
+        let fence=||->Result<()>{self.guard()?;current()?;journal_lease.verify()?;group_lease.verify()?;
             pending.check(&journal_lease)?;manifest.check(&journal_lease)?;baseline.check(&journal_lease)?;
             exact_names(journal_root,&["selected.pending","manifest.v4","baseline.v4","p5"])?;Ok(())};
         // Reconcile must open its own exact held head; release our exclusive
         // historical head only after exact baseline linkage, then recheck inside
         // the writer lease and repeat after the independent cold read.
         head.check(&self.catalog)?;drop(head);
-        fence()?;ensure!(self.reconcile(key,route.clone(),revision,&scope,&fence)==FirstCommitV4::CommittedPhysicalHead,
-            "V4 cold committed head unavailable");
-        with_cold_verified_read(&group,&route,&self.binding,&self.repo_id,&row,&selection.transform,&sealed,codec,output,content_key,
-            |_,held_verify|{
-                fence()?;held_verify()?;
-                ensure!(self.reconcile(key,route.clone(),revision,&scope,&fence)==FirstCommitV4::CommittedPhysicalHead,
-                    "V4 cold committed head changed");Ok(())
+        let verify=||->Result<()>{fence()?;ensure!(self.reconcile(key,(*route).clone(),revision,&scope,&fence)==FirstCommitV4::CommittedPhysicalHead,
+            "V4 committed head unavailable or changed");Ok(())};
+        verify()?;let result=use_context(&row,&selection,&prior,&group,&sealed,&baseline.digest,&verify)?;verify()?;Ok(result)
+    }
+    // Detached future native bridge: use exact current source, not only the
+    // historical baseline or a cold reconstruction. No writes or registration.
+    fn with_current_selected_layout<T>(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
+        workspace:&Path,workspace_id:&str,journal_root:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,
+        codec:&LargeChunkManifestCodecV4,current:impl Fn()->Result<()>,
+        use_proof:impl FnOnce(&CurrentV4LayoutProof<'_>,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+        ensure!(opaque(profile_digest)&&workspace.canonicalize()?==workspace&&security::identity(workspace,true)?==workspace_id,
+            "V4 layout current profile scope");
+        let workspace_lease=RootLease::open(workspace)?;
+        self.with_committed_context(key,route,revision,logical_path,logical_id,journal_root,workspace_id,content_key,current,
+            |row,selection,prior,group,sealed,baseline_digest,verify|{
+                let source=workspace.join(logical_path);v4_resident_metadata(&security::ordinary(&source,false)?)?;
+                ensure!(source.canonicalize()?==source,"V4 layout selected source canonical");
+                let mut file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+                let check_source=|f:&File|->Result<()>{
+                    workspace_lease.verify()?;verify()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
+                    v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
+                    ensure!(security::identity(workspace,true)?==workspace_id&&security::locked_id(f)?==selection.source_id&&
+                        meta.len()==row.logical_bytes,"V4 layout current source differs");Ok(())
+                };
+                check_source(&file)?;
+                let mut hash=blake3::Hasher::new();let mut buf=vec![0;64*1024];let mut left=row.logical_bytes;
+                while left>0{let n=left.min(buf.len() as u64) as usize;file.read_exact(&mut buf[..n])?;hash.update(&buf[..n]);left-=n as u64;}
+                ensure!(file.read(&mut [0])?==0&&hash.finalize().to_hex().as_str()==row.logical_digest,"V4 layout current source digest/EOF differs");
+                check_source(&file)?;
+                with_current_manifest_proof(group,route,&self.binding,&self.repo_id,row,&selection.transform,sealed,codec,
+                    |manifest,held_verify|{
+                        let(data_parts,actual_split)=match manifest.data_group.outcome{
+                            WireSplitOutcome::Split{data_parts}=>{ensure!(data_parts>=2&&manifest.data_group.wire_bytes>0,
+                                "V4 primary split evidence differs");(data_parts,true)},
+                            WireSplitOutcome::PassThrough|WireSplitOutcome::OnePartWrapper=>(1,false)
+                        };
+                        let proof=CurrentV4LayoutProof{row,manifest,source_file_id:&selection.source_id,workspace_file_id:workspace_id,
+                            repository_file_id:&self.root_id,profile_digest,baseline_digest,catalog_seal_digest:&prior.catalog_digest,
+                            pending_digest:&prior.pending_digest,data_parts,data_wire_bytes:manifest.data_group.wire_bytes,actual_split};
+                        let qualify=||->Result<()>{check_source(&file)?;held_verify()};
+                        qualify()?;let result=use_proof(&proof,&qualify)?;qualify()?;Ok(result)
+                    })
             })
     }
     // Low-level exact metadata CAS. Real caller above retains the current
@@ -511,9 +578,18 @@ mod tests {
         let cold=owned.join("c");security::create_private(&cold)?;let cold=cold.canonicalize()?;
         let out=cold.join("cold.bin");
         if fault==0{
+            let workspace_id=security::identity(&workspace,true)?;
+            reopened.with_current_selected_layout(&key,&route,1,"sample.bin",&logical_id,&workspace,&workspace_id,&journal,
+                &"d".repeat(64),Some(&content),&codec,current,|proof,verify|{
+                    verify()?;assert_eq!(proof.actual_split(),!compressible);
+                    assert_eq!(proof.row().logical_digest,hash(&body));assert!(proof.data_parts()>=1);
+                    assert_eq!(proof.actual_split(),proof.data_parts()>=2);verify()
+                })?;
             // Delete only this fixture's original selected file after successful
             // commit; independent cold read can no longer use source bytes.
             fs::remove_file(&source)?;
+            assert!(reopened.with_current_selected_layout(&key,&route,1,"sample.bin",&logical_id,&workspace,
+                &workspace_id,&journal,&"d".repeat(64),Some(&content),&codec,current,|_,_|Ok(())).is_err());
             reopened.cold_read_selected_first(&key,route.clone(),1,"sample.bin",&logical_id,&journal,&out,&security::identity(&workspace,true)?,Some(&content),&codec,current)?;
             assert_eq!(fs::read(&out)?,body);
             assert!(reopened.cold_read_selected_first(&key,route,1,"sample.bin",&logical_id,&journal,&out,&security::identity(&workspace,true)?,Some(&content),&codec,current).is_err());

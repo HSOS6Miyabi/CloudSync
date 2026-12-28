@@ -10,7 +10,7 @@ use crate::{allow_roots::Binding, large_file_streaming_chunk::{ExternalChunkForm
 #[cfg(windows)]
 #[path = "managed_streaming_catalog_v4_held_members.rs"] mod held_members;
 #[cfg(windows)]
-pub(crate) use held_members::{with_observed_first_candidate,with_cold_verified_read};
+pub(crate) use held_members::{with_observed_first_candidate,with_cold_verified_read,with_current_manifest_proof};
 const VERSION: u32 = 4;
 const MAX_ROWS: usize = 8192;
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;

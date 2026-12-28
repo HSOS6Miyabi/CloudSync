@@ -141,6 +141,34 @@ impl<'a> HeldP5Members<'a> {
         })();if r.is_err(){self.retired.set(true);}r
     }
 }
+// Current read-only membership qualification, independent of the historical
+// importer and without writing a scratch output. Every retained member is
+// fully hashed while held no-write/delete. The sealed manifest/census is
+// authoritative only under the already-authenticated committed row.
+pub(crate) fn with_current_manifest_proof<T>(path:&Path,route:&StreamingRouteV4,binding:&Binding,repo:&str,row:&FirstRowV4,
+    transform:&CombinedTransformSpec,sealed:&[u8],codec:&LargeChunkManifestCodecV4,
+    use_proof:impl FnOnce(&LargeChunkManifestV4,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+    use sha2::{Digest,Sha256};
+    let limits=LargeScaleLimits::standard_large();let manifest=codec.open(sealed,limits)?;
+    ensure!(manifest.binding==*binding&&manifest.repo_id==repo&&manifest.proposal_id==row.proposal_id&&
+        manifest.logical_name==row.path&&manifest.logical_bytes==row.logical_bytes&&manifest.logical_blake3==row.logical_digest&&
+        manifest.transform==*transform&&manifest.split_mode==LargeSplitMode::Explicit(route.explicit()?.clone())&&
+        blake3::hash(sealed).to_hex().as_str()==row.sealed_manifest_digest,"V4 current manifest/catalog association");
+    let held=HeldP5Members::acquire_manifest(path,route,manifest,sealed,None,None)?;
+    let m=&held.manifest;
+    let expected=member_census(m.data_group.members.iter().chain(m.sidecar_group.iter().flat_map(|g|g.members.iter())).collect())?;
+    ensure!(evidence_digest("CS/V4 historical P5 member census v1",&expected)?==row.physical_census_digest,
+        "V4 current authenticated census differs");
+    held.verify()?;let mut buf=vec![0;64*1024];
+    for member in held.files.values(){
+        let mut f=&member.file;f.seek(SeekFrom::Start(0))?;
+        let mut left=member.record.bytes;let mut h=blake3::Hasher::new();let mut sha=Sha256::new();
+        while left>0{let n=left.min(buf.len() as u64) as usize;f.read_exact(&mut buf[..n])?;h.update(&buf[..n]);sha.update(&buf[..n]);left-=n as u64;}
+        ensure!(f.read(&mut [0])?==0&&h.finalize().to_hex().as_str()==member.record.blake3&&
+            format!("{:x}",sha.finalize())==member.record.sha256,"V4 current held member full digest/EOF differs");
+    }
+    held.verify()?;let out=use_proof(m,&||held.verify())?;held.verify()?;Ok(out)
+}
 // A cold read never reconstructs historical ExportOutcome or its receipt.
 // It opens the actual sealed manifest and verifies current independent members
 // against the authenticated catalog row, then independently decodes to fresh output.
