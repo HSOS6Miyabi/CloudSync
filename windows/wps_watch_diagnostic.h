@@ -38,12 +38,34 @@ struct AttentionCopy{Copy title,detail;};
 constexpr AttentionCopy attention_copy(Attention value){
     if(value==Attention::Reconcile)return {
         {L"WPS 有未确认的操作",L"WPS operation needs reconciliation"},
-        {L"相关项目的未决记录已保留，不会自动替换或重复提交该项目。其他检查可以继续，请查看活动记录并核对该项目。",L"The unresolved record is retained; the affected item will not be automatically replaced or resubmitted. Other checks may continue; review Activity and reconcile this item."}};
+        {L"此工作区同步暂停，同步尚未完成。原文件、暂存文件、新文件与索引已保留，不会自动替换或重复提交。请查看活动记录并按只读检查或显式结算核对；不要删除索引，无待处理或未知状态不代表全局同步成功。",L"Synchronization for this workspace is paused. Synchronization is incomplete. Original, staged, and new files and the index are retained without automatic replacement or resubmission. Review Activity and check via read-only inspection or explicit settlement; do not delete the index. No-pending or unknown status is not global sync success."}};
     if(value==Attention::SignIn)return {
         {L"WPS 登录需要续期",L"WPS sign-in needs renewal"},
         {L"请通过正常 WPS 登录设置续期会话。当前同步未完成。",L"Renew the session through the normal WPS sign-in setup. Synchronization is incomplete."}};
     return {{L"",L""},{L"",L""}};
 }
+// The typed category can describe namespace/local-replace/upload holds.
+// Its copy must distinguish workspace pause and retention of original, staged,
+// and new files plus index from inspection/settlement, must never identify an
+// unrelated historical upload or promise a retry, and must never imply that
+// no_pending or UNKNOWN equals global sync success.
+static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"Synchronization for this workspace is paused")!=std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"Synchronization is incomplete")!=std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"Original, staged, and new files and the index are retained")!=std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"No-pending or unknown status is not global sync success")!=std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"Other checks may continue")==std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"upload")==std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"retry")==std::wstring_view::npos);
+static_assert(attention_copy(Attention::SignIn).detail.en.find(L"retry")==std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.zh.find(L"此工作区同步暂停")!=std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.zh.find(L"同步尚未完成")!=std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.zh.find(L"原文件、暂存文件、新文件与索引已保留")!=std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.zh.find(L"无待处理或未知状态不代表全局同步成功")!=std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.zh.find(L"其他检查可以继续")==std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.en.size()<=500);
+static_assert(attention_copy(Attention::Reconcile).detail.zh.size()<=500);
+static_assert(attention_copy(Attention::SignIn).detail.en.size()<=500);
+static_assert(attention_copy(Attention::SignIn).detail.zh.size()<=500);
 static_assert(attention_kind(Operation::watch,L"synchronization",L"reconciliation-required")==Attention::Reconcile);
 static_assert(attention_kind(Operation::startup,L"synchronization",L"reconciliation-required")==Attention::Reconcile);
 static_assert(attention_kind(Operation::watch,L"scope",L"reconciliation-required")==Attention::None);
