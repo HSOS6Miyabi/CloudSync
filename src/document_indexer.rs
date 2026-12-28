@@ -281,6 +281,31 @@ fn document_no_store(mut response:Response)->Response{
     response
 }
 
+// Exact path index preflight for the native shell. The subsequent thumbnail
+// request retains its existing independent version/source/physical checks.
+// Never examine file data or enumerate the full index here.
+#[derive(Deserialize)]
+pub(crate) struct ThumbnailVersionQuery { path: String }
+
+pub(crate) async fn thumbnail_version(State(server): State<Server>, Query(q): Query<ThumbnailVersionQuery>) -> Response {
+    if !valid_path(&q.path) { return document_no_store(invalid()); }
+    let result=tokio::task::spawn_blocking(move || -> Result<Entry> {
+        let db=server.db.lock().map_err(|_| anyhow::anyhow!("index unavailable"))?;
+        db.entry(&q.path)
+    }).await;
+    let response=match result {
+        Ok(Ok(e)) if e.kind=="file" && valid_hash(&e.hash) => (
+            [(header::CONTENT_TYPE,"application/vnd.cloudsync.thumbnail-version.v1")],
+            format!("{}\n{}\n{}\n",e.hash,e.modified,e.size)
+        ).into_response(),
+        // Distinguish an unavailable indexed version from the older router's
+        // empty unmatched-route 404; never induce a snapshot fallback here.
+        Ok(Ok(_)) => stale(),
+        _ => unavailable(),
+    };
+    document_no_store(response)
+}
+
 pub(crate) async fn thumbnail(State(server): State<Server>, Query(q): Query<Thumbnail>) -> Response {
     crate::wps::media::thumbnail(State(server), Query(q)).await
 }
@@ -492,6 +517,58 @@ pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn thumbnail_version_loopback_uses_exact_indexed_path_without_snapshot()->Result<()>{
+        let dir=tempfile::tempdir()?;
+        let root=dir.path().join("files");
+        let state=dir.path().join("state");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("nested"))?;
+        std::fs::write(root.join("nested").join("item space.jpg"),b"synthetic indexed bytes")?;
+        std::fs::write(root.join("neighbor.jpg"),b"unrelated fixture")?;
+        let token="synthetic-thumbnail-version-token";
+        let server=Server::open(&root,&state,token.into())?;
+        let expected=server.db.lock().unwrap().entry("nested/item space.jpg")?;
+        assert_eq!(expected.hash,crate::model::digest(b"synthetic indexed bytes"));
+        let app=server.router();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin=format!("http://{}",listener.local_addr()?);
+        let (stop,stopped)=tokio::sync::oneshot::channel::<()>();
+        let task=tokio::spawn(async move{
+            axum::serve(listener,app).with_graceful_shutdown(async {let _=stopped.await;}).await
+        });
+        let result=async {
+            let http=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?;
+            let url=format!("{origin}/v1/thumbnail/version");
+            let hit=http.get(&url).bearer_auth(token).query(&[("path","nested/item space.jpg")]).send().await?;
+            assert_eq!(hit.status(),StatusCode::OK);
+            assert_eq!(hit.headers()[header::CONTENT_TYPE],"application/vnd.cloudsync.thumbnail-version.v1");
+            assert_eq!(hit.headers()[header::CACHE_CONTROL],"private, no-store");
+            assert_eq!(hit.text().await?,format!("{}\n{}\n{}\n",expected.hash,expected.modified,expected.size));
+            for path in ["nested/missing.jpg","nested","nested/ITEM SPACE.JPG"] {
+                let miss=http.get(&url).bearer_auth(token).query(&[("path",path)]).send().await?;
+                assert_eq!(miss.status(),StatusCode::CONFLICT);
+            }
+            let invalid=http.get(&url).bearer_auth(token).query(&[("path","../neighbor.jpg")]).send().await?;
+            assert_eq!(invalid.status(),StatusCode::BAD_REQUEST);
+            let denied=http.get(&url).query(&[("path","nested/item space.jpg")]).send().await?;
+            assert_eq!(denied.status(),StatusCode::UNAUTHORIZED);
+            let absent=http.get(format!("{origin}/v1/thumbnail/version-unimplemented")).bearer_auth(token).send().await?;
+            assert_eq!(absent.status(),StatusCode::NOT_FOUND);
+            assert!(absent.headers().get(header::CONTENT_TYPE).is_none());
+            assert!(absent.bytes().await?.is_empty());
+            // An index lookup alone does not open original bytes. It remains
+            // an indexed version, not a current-file or preview grant.
+            std::fs::remove_file(root.join("nested").join("item space.jpg"))?;
+            let still_indexed=http.get(&url).bearer_auth(token).query(&[("path","nested/item space.jpg")]).send().await?;
+            assert_eq!(still_indexed.status(),StatusCode::OK);
+            assert_eq!(still_indexed.text().await?,format!("{}\n{}\n{}\n",expected.hash,expected.modified,expected.size));
+            Ok::<(),anyhow::Error>(())
+        }.await;
+        let _=stop.send(());
+        task.await??;
+        result
+    }
     #[tokio::test]
     async fn thumbnail_blocking_cancellation_retains_admission_until_work_exits(){
         // Private budget: no global static/semaphore or actual sidecar.

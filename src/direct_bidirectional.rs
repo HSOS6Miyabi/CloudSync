@@ -77,7 +77,7 @@ impl<T> Default for ScannedSide<T> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 struct JournalRow {
     op_id: String,
     path: String,
@@ -162,6 +162,8 @@ pub(super) fn validate_bidir_persisted_shape(db:&Connection)->Result<()>{
         ensure!(kind.as_deref().is_none_or(|k|k=="table"),"malformed Direct bidirectional table identity");
         Ok(kind.is_some())
     };
+    #[cfg(windows)]
+    pull_receipt_schema(db,false)?;
     if exists("direct_bidirectional_journal_v1")?{
         let mut stmt=db.prepare(BIDIR_PENDING_READ)?;
         let mut rows=stmt.query([])?;
@@ -180,6 +182,66 @@ pub(super) fn validate_bidir_persisted_shape(db:&Connection)->Result<()>{
     }
     Ok(())
 }
+
+#[cfg(windows)]
+const PULL_RECEIPT_SCHEMA:&str="CREATE TABLE direct_bidirectional_pull_receipt_v1(op_id TEXT PRIMARY KEY,journal_digest TEXT NOT NULL,stage_fid TEXT NOT NULL,base_fid TEXT,root_fid TEXT NOT NULL,work_fid TEXT NOT NULL,parent_fid TEXT NOT NULL,archive_fid TEXT) WITHOUT ROWID";
+#[cfg(windows)]
+fn pull_receipt_schema(db:&Connection,create:bool)->Result<bool>{
+    let exact:Option<i64>=db.query_row("SELECT CASE WHEN type='table' AND name='direct_bidirectional_pull_receipt_v1' AND tbl_name=name AND sql=?1 THEN 1 ELSE 0 END FROM main.sqlite_schema WHERE name='direct_bidirectional_pull_receipt_v1' COLLATE NOCASE",[PULL_RECEIPT_SCHEMA],|r|r.get(0)).optional()?;
+    match exact{Some(1)=>{},Some(_)=>anyhow::bail!("invalid Direct pull receipt schema"),None if create=>db.execute_batch(PULL_RECEIPT_SCHEMA)?,None=>return Ok(false)}
+    let others:i64=db.query_row("SELECT (SELECT count(*) FROM main.sqlite_schema WHERE tbl_name='direct_bidirectional_pull_receipt_v1' AND name!='direct_bidirectional_pull_receipt_v1')+(SELECT count(*) FROM temp.sqlite_schema WHERE name='direct_bidirectional_pull_receipt_v1' COLLATE NOCASE OR tbl_name='direct_bidirectional_pull_receipt_v1' COLLATE NOCASE)",[],|r|r.get(0))?;
+    ensure!(others==0,"unexpected Direct pull receipt schema object");Ok(true)
+}
+#[cfg(windows)]
+#[derive(Debug,Eq,PartialEq)]
+struct PullReceipt{journal_digest:String,stage_fid:String,base_fid:Option<String>,root_fid:String,work_fid:String,parent_fid:String,archive_fid:Option<String>}
+#[cfg(windows)]
+type PullBinding<'a>=Option<(&'a JournalRow,&'a PullReceipt)>;
+#[cfg(not(windows))]
+type PullBinding<'a>=Option<&'a JournalRow>;
+#[cfg(windows)]
+fn journal_digest(row:&JournalRow)->Result<String>{Ok(model::digest(&serde_json::to_vec(row)?))}
+#[cfg(windows)]
+fn pull_action(a:&str)->bool{matches!(a,"PULL_CREATE"|"PULL_UPDATE"|"RENAME_TO_LOCAL"|"CONFLICT_COPY_PULL")}
+#[cfg(windows)]
+fn pull_receipt(db:&Connection,row:&JournalRow)->Result<Option<PullReceipt>>{
+    if !pull_receipt_schema(db,false)?{return Ok(None)}
+    let receipt=db.query_row("SELECT journal_digest,stage_fid,base_fid,root_fid,work_fid,parent_fid,archive_fid FROM main.direct_bidirectional_pull_receipt_v1 WHERE op_id=?1 AND length(CAST(journal_digest AS BLOB))=64 AND length(CAST(stage_fid AS BLOB))=49 AND (base_fid IS NULL OR length(CAST(base_fid AS BLOB))=49) AND length(CAST(root_fid AS BLOB))=25 AND length(CAST(work_fid AS BLOB))=25 AND length(CAST(parent_fid AS BLOB))=25 AND (archive_fid IS NULL OR length(CAST(archive_fid AS BLOB))=25)",[&row.op_id],|r|Ok(PullReceipt{journal_digest:r.get(0)?,stage_fid:r.get(1)?,base_fid:r.get(2)?,root_fid:r.get(3)?,work_fid:r.get(4)?,parent_fid:r.get(5)?,archive_fid:r.get(6)?})).optional()?;
+    if let Some(ref p)=receipt{ensure!(p.journal_digest==journal_digest(row)?&&pull_action(&row.action)&&row.base_size.is_some()==p.base_fid.is_some()&&p.base_fid.is_some()==p.archive_fid.is_some(),"Direct pull receipt journal mismatch");}
+    Ok(receipt)
+}
+#[cfg(windows)]
+fn held_directory_id(path:&Path)->Result<(File,String)>{
+    let held=model::ordinary_directory_lease(path)?;let id=model::ordinary_handle_identity(&held,true)?;
+    ensure!(crate::managed_local_security::identity(path,true)?==id,"Direct pull parent changed");Ok((held,id))
+}
+#[cfg(windows)]
+fn open_pull_recovery_locked(path:&Path)->Result<File>{
+    use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_NO_RECALL,FILE_FLAG_OPEN_REPARSE_POINT,FILE_GENERIC_READ,DELETE};
+    let m=fs::symlink_metadata(path)?;
+    ensure!(m.is_file()&&m.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0,"nonresident pull recovery object retained");
+    let f=fs::OpenOptions::new().access_mode(FILE_GENERIC_READ|DELETE).share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_NO_RECALL|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let m=f.metadata()?;ensure!(m.is_file()&&m.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0,"pull recovery object changed");
+    let _=crate::remote_store::direct_local_file_id(&f)?;
+    crate::managed_local_security::locked_path_matches(&f,path)?;Ok(f)
+}
+#[cfg(windows)]
+fn held_pull_file(path:&Path,expected:&Identity,fid:&str)->Result<Option<File>>{
+    use std::os::windows::fs::MetadataExt;
+    let m=match fs::symlink_metadata(path){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),Ok(m)=>m};
+    if !m.is_file()||m.file_attributes()&(0x400|0x1000|0x40000|0x400000)!=0{return Ok(None)}
+    let mut held=open_pull_recovery_locked(path)?;
+    if held.metadata()?.file_attributes()&(0x400|0x1000|0x40000|0x400000)!=0{return Ok(None)}
+    if crate::remote_store::direct_local_file_id(&held)?!=fid||held.metadata()?.len()!=expected.size{return Ok(None)}
+    let bytes=crate::ordinary_file::copy_checked(&mut held,&mut std::io::sink(),expected.size)?;
+    if &bytes!=expected||crate::remote_store::direct_local_file_id(&held)?!=fid{return Ok(None)}
+    crate::managed_local_security::locked_path_matches(&held,path)?;
+    Ok(Some(held))
+}
+#[cfg(windows)]
+fn pull_name_absent(path:&Path)->Result<bool>{match fs::symlink_metadata(path){Ok(_)=>Ok(false),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(true),Err(e)=>Err(e.into())}}
 
 fn ensure_bidir_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -209,6 +271,8 @@ fn ensure_bidir_schema(db: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS direct_bidirectional_pending_op_v1
             ON direct_bidirectional_journal_v1(op_id) WHERE state='PENDING';",
     )?;
+    #[cfg(windows)]
+    pull_receipt_schema(db,true)?;
     Ok(())
 }
 
@@ -489,6 +553,12 @@ impl Direct {
         op_id: Option<&str>,
         webdav_attempt: Option<&direct_webdav_move::Attempt>,
     ) -> Result<()> {
+        self.commit_file_baseline_with_pull(path,identity,strong_etag,local_file_id,stamp,op_id,webdav_attempt,None)
+    }
+    fn commit_file_baseline_with_pull(
+        &self,path:&str,identity:&Identity,strong_etag:Option<&str>,local_file_id:Option<&str>,
+        stamp:&Stat,op_id:Option<&str>,webdav_attempt:Option<&direct_webdav_move::Attempt>,binding:PullBinding<'_>,
+    )->Result<()>{
         let sqlite_size=i64::try_from(identity.size).context("Direct baseline size exceeds SQLite INTEGER")?;
         let shard = model::prefix(path) as i64;
         let entry = Entry {
@@ -498,6 +568,14 @@ impl Direct {
             ..Entry::default()
         };
         let tx = rusqlite::Transaction::new_unchecked(&self.db.db, TransactionBehavior::Immediate)?;
+        #[cfg(windows)]
+        if let Some((reviewed,receipt))=binding{
+            ensure!(op_id==Some(reviewed.op_id.as_str())&&reviewed.path==path&&pull_action(&reviewed.action),"Direct pull baseline binding mismatch");
+            let row=tx.query_row("SELECT op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path FROM direct_bidirectional_journal_v1 WHERE op_id=?1 AND state='PENDING'",[&reviewed.op_id],read_pending_row)?;
+            ensure!(journal_digest(&row)?==journal_digest(reviewed)?&&pull_receipt(&tx,&row)?.as_ref()==Some(receipt)
+                &&row.target_size==Some(identity.size)&&row.target_digest.as_deref()==Some(identity.digest.as_str())
+                &&local_file_id==Some(receipt.stage_fid.as_str()),"Direct pull baseline physical generation mismatch");
+        }
         if let Some(attempt) = webdav_attempt {
             attempt.verify_before_commit(&tx)?;
         }
@@ -532,7 +610,7 @@ impl Direct {
         tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)", [shard])?;
         tx.execute("DELETE FROM client_pending WHERE path=?1", [path])?;
         if let Some(id) = op_id {
-            if webdav_attempt.is_some() || self.store.is_s3() || cfg!(windows) && matches!(self.store, Store::Local(_)) {
+            if binding.is_some() || webdav_attempt.is_some() || self.store.is_s3() || cfg!(windows) && matches!(self.store, Store::Local(_)) {
                 ensure!(tx.execute("UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1 AND path=?2 AND state='PENDING'", params![id,path])? == 1, "WebDAV bidirectional journal no longer matches pending operation");
             } else {
             tx.execute(
@@ -615,6 +693,110 @@ impl Direct {
         Ok(())
     }
 
+    // Exact pending operation and physical stage/predecessor generations
+    // committed before first local rename. No old pending name adoption.
+    #[cfg(windows)]
+    fn record_windows_pull_receipt(&self,op:&str,path:&str,stage_fid:&str,base_fid:Option<&str>,target:&Path,archive:Option<&Path>)->Result<(JournalRow,PullReceipt)>{
+        let (_root,root_fid)=held_directory_id(&self.w.root)?;
+        let (_work,work_fid)=held_directory_id(&self.w.work)?;
+        let (_parent,parent_fid)=held_directory_id(target.parent().context("pull parent")?)?;
+        let archive_hold=archive.map(held_directory_id).transpose()?;
+        let archive_fid=archive_hold.as_ref().map(|(_,id)|id.as_str());
+        let tx=rusqlite::Transaction::new_unchecked(&self.db.db,TransactionBehavior::Immediate)?;
+        ensure!(pull_receipt_schema(&tx,false)?,"missing Direct pull receipt schema");
+        let full:i64=tx.query_row("PRAGMA synchronous",[],|r|r.get(0))?;ensure!(full>=2,"Direct pull receipt requires FULL durability");
+        let row=tx.query_row("SELECT op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path FROM direct_bidirectional_journal_v1 WHERE op_id=?1 AND state='PENDING'",[op],read_pending_row)?;
+        validate_pending_row(&row)?;
+        ensure!(row.path==path&&pull_action(&row.action)&&row.base_size.is_some()==base_fid.is_some()&&base_fid.is_some()==archive_fid.is_some(),"Direct pull receipt binding");
+        ensure!(tx.execute("INSERT INTO main.direct_bidirectional_pull_receipt_v1 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![op,journal_digest(&row)?,stage_fid,base_fid,root_fid,work_fid,parent_fid,archive_fid])?==1,"Direct pull receipt insert");
+        let receipt=pull_receipt(&tx,&row)?.context("Direct pull receipt insert readback")?;
+        tx.commit().context("Direct pull receipt uncertain; retain stage; do not replay")?;Ok((row,receipt))
+    }
+    #[cfg(windows)]
+    fn finish_windows_pull_recovery(&self,row:&JournalRow,receipt:&PullReceipt,outcome:&str)->Result<()>{
+        let tx=rusqlite::Transaction::new_unchecked(&self.db.db,TransactionBehavior::Immediate)?;
+        let current=tx.query_row("SELECT op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path FROM direct_bidirectional_journal_v1 WHERE op_id=?1 AND state='PENDING'",[&row.op_id],read_pending_row)?;
+        ensure!(journal_digest(&current)?==journal_digest(row)?&&pull_receipt(&tx,&current)?.as_ref()==Some(receipt),"Direct pull recovery journal changed");
+        ensure!(tx.execute("UPDATE direct_bidirectional_journal_v1 SET state=?2 WHERE op_id=?1 AND state='PENDING'",params![row.op_id,outcome])?==1,"Direct pull recovery CAS");
+        tx.commit().context("Direct pull recovery settlement uncertain; do not replay")?;Ok(())
+    }
+    #[cfg(windows)]
+    fn recover_windows_pull(&self,row:&JournalRow,remote:Option<&DirectRemoteObservation>)->Result<&'static str>{
+        let Some(receipt)=pull_receipt(&self.db.db,row)? else{return Ok("HOLD_PENDING")};
+        let desired=Identity{size:row.target_size.context("pull target size")?,digest:row.target_digest.clone().context("pull target digest")?};
+        let base=row.base_size.zip(row.base_digest.clone()).map(|(size,digest)|Identity{size,digest});
+        let Some((target,_parents))=crate::remote_store::direct_local_path_lease(&self.w.root,&row.path)? else{return Ok("HOLD_PENDING")};
+        let (_root,root_fid)=held_directory_id(&self.w.root)?;
+        let (_work,work_fid)=held_directory_id(&self.w.work)?;
+        let (_parent,parent_fid)=held_directory_id(target.parent().context("pull parent")?)?;
+        if root_fid!=receipt.root_fid||work_fid!=receipt.work_fid||parent_fid!=receipt.parent_fid{return Ok("HOLD_PENDING")}
+        let archive=self.archive_dir_local();
+        let _archive=if let Some(want)=receipt.archive_fid.as_ref(){
+            let (h,id)=held_directory_id(&archive)?;if &id!=want{return Ok("HOLD_PENDING")}Some(h)
+        }else{None};
+        let stage=self.w.work.join(format!("bidir-stage-{}",row.op_id));
+        let prev=archive.join(format!("previous-{}",row.op_id));
+        let old=match (base.as_ref(),receipt.base_fid.as_deref()){
+            (Some(identity),Some(fid))=>held_pull_file(&prev,identity,fid)?,
+            (None,None)=>None,_=>return Ok("HOLD_PENDING"),
+        };
+        let old_retained=if base.is_some(){old.is_some()}else{pull_name_absent(&prev)?};
+        let remote_current=remote.is_some_and(|r|r.identity==desired);
+        // Already-published exact stage FID at active name, no stage-name
+        // alias, and previous generation still held for an update.
+        let mut published=if old_retained&&pull_name_absent(&stage)?{
+            held_pull_file(&target,&desired,&receipt.stage_fid)?
+        }else{None};
+        // Complete exact held stage only into genuinely absent destination.
+        if published.is_none()&&old_retained&&pull_name_absent(&target)?&&remote_current{
+            if let Some(held)=held_pull_file(&stage,&desired,&receipt.stage_fid)?{
+                self.w.verify()?;crate::managed_local_security::rename_locked(&held,&target)?;crate::managed_local_security::locked_path_matches(&held,&target)?;published=Some(held);
+            }
+        }
+        if let Some(mut held)=published{
+            if row.action!="CONFLICT_COPY_PULL"&&!remote_current{return Ok("HOLD_PENDING")}
+            held.seek(SeekFrom::Start(0))?;
+            ensure!(crate::ordinary_file::copy_checked(&mut held,&mut std::io::sink(),desired.size)?==desired
+                &&crate::remote_store::direct_local_file_id(&held)?==receipt.stage_fid,"published recovery generation changed");
+            crate::managed_local_security::locked_path_matches(&held,&target)?;
+            self.w.verify()?;
+            if row.action=="CONFLICT_COPY_PULL"{self.finish_windows_pull_recovery(row,&receipt,"SETTLED")?;}
+            else{
+                let r=remote.context("missing exact remote recovery observation")?;
+                let stamp=Stat{file:true,size:desired.size,modified:r.modified.clone()};
+                self.commit_file_baseline_with_pull(&row.path,&desired,r.strong_etag.as_deref(),Some(&receipt.stage_fid),&stamp,Some(&row.op_id),None,Some((row,&receipt)))?;
+            }
+            return Ok("SETTLED")
+        }
+        // Safe old generation rollback only with known physical predecessor;
+        // unknown bytes/objects remain under their existing names.
+        if let (Some(identity),Some(fid))=(base.as_ref(),receipt.base_fid.as_deref()){
+            if pull_name_absent(&prev)?{
+                if let Some(_held)=held_pull_file(&target,identity,fid)?{
+                    self.finish_windows_pull_recovery(row,&receipt,"ROLLED_BACK")?;return Ok("ROLLED_BACK")
+                }
+            }
+            if pull_name_absent(&target)?{
+                if let Some(held)=old{
+                    let stage_hold=if !pull_name_absent(&stage)?{
+                        use std::os::windows::fs::MetadataExt;
+                        let m=fs::symlink_metadata(&stage)?;
+                        if !m.is_file()||m.file_attributes()&(0x400|0x1000|0x40000|0x400000)!=0{return Ok("HOLD_PENDING")}
+                        let s=open_pull_recovery_locked(&stage)?;
+                        if s.metadata()?.file_attributes()&(0x400|0x1000|0x40000|0x400000)!=0{return Ok("HOLD_PENDING")}
+                        if crate::remote_store::direct_local_file_id(&s)?!=receipt.stage_fid{return Ok("HOLD_PENDING")}
+                        Some(s)
+                    }else{None};
+                    let _stage_hold=stage_hold;
+                    self.w.verify()?;crate::managed_local_security::rename_locked(&held,&target)?;
+                    crate::managed_local_security::locked_path_matches(&held,&target)?;
+                    self.finish_windows_pull_recovery(row,&receipt,"ROLLED_BACK")?;return Ok("ROLLED_BACK")
+                }
+            }
+        }
+        Ok("HOLD_PENDING")
+    }
+
     fn recover_bidirectional_journal(&self) -> Result<(usize, BTreeSet<String>)> {
         let mut q = self.db.db.prepare(BIDIR_PENDING_READ)?;
         let pending = q
@@ -627,6 +809,18 @@ impl Direct {
         let mut held_conflicts = BTreeSet::new();
         let archive_dir = self.archive_dir_local();
         for row in pending {
+            #[cfg(windows)]
+            if pull_action(&row.action){
+                let result=if pull_receipt(&self.db.db,&row)?.is_none(){"HOLD_PENDING"}else{
+                    let remote_path=if row.action=="CONFLICT_COPY_PULL"{row.aux_path.as_deref().context("missing conflict copy source")?}else{&row.path};
+                    ensure!(model::valid_path(remote_path),"invalid pull recovery source");
+                    let remote=self.store.observe_direct_verified(&Self::remote_path(remote_path),MAX_BIDIR_FILE_BYTES)?;
+                    self.recover_windows_pull(&row,remote.as_ref())?
+                };
+                if result=="HOLD_PENDING"{held_conflicts.insert(row.path.clone());}else{recovered+=1;}
+                println!("SYNC BIDIRECTIONAL RECOVERY {}",serde_json::json!({"op_id":row.op_id,"path":row.path,"action":row.action,"outcome":result}));
+                continue
+            }
             let base_id = row
                 .base_size
                 .zip(row.base_digest.clone())
@@ -1206,6 +1400,19 @@ impl Direct {
             return Ok(PullOutcome::ConcurrentLocalDrift);
         }
 
+        #[cfg(windows)]
+        let (_receipt_archive,receipt_binding)=if let Some(observed)=observed_local{
+            let Some(fid)=observed.file_id.as_deref() else{
+                self.mark_journal_state(&op_id,"CONFLICT_HELD")?;return Ok(PullOutcome::ConcurrentLocalDrift)
+            };
+            let archive=self.archive_dir_local();fs::create_dir_all(&archive)?;
+            let lease=model::ordinary_directory_lease(&archive)?;
+            let binding=self.record_windows_pull_receipt(&op_id,path,&staged_id,Some(fid),&target_path,Some(&archive))?;
+            (Some(lease),binding)
+        }else{
+            let binding=self.record_windows_pull_receipt(&op_id,path,&staged_id,None,&target_path,None)?;
+            (None,binding)
+        };
         if expected_local.is_some() {
             let archive_dir = self.archive_dir_local();
             let prev_path = archive_dir.join(format!("previous-{op_id}"));
@@ -1263,17 +1470,15 @@ impl Direct {
             modified: obs.modified,
         };
         if action == "CONFLICT_COPY_PULL" {
+            #[cfg(windows)]
+            self.finish_windows_pull_recovery(&receipt_binding.0,&receipt_binding.1,"SETTLED")?;
+            #[cfg(not(windows))]
             self.mark_journal_state(&op_id, "SETTLED")?;
         } else {
-            self.commit_file_baseline(
-                path,
-                &obs.identity,
-                obs.strong_etag.as_deref(),
-                final_local.file_id.as_deref(),
-                &stamp,
-                Some(&op_id),
-                None,
-            )?;
+            #[cfg(windows)]
+            self.commit_file_baseline_with_pull(path,&obs.identity,obs.strong_etag.as_deref(),final_local.file_id.as_deref(),&stamp,Some(&op_id),None,Some((&receipt_binding.0,&receipt_binding.1)))?;
+            #[cfg(not(windows))]
+            self.commit_file_baseline(path,&obs.identity,obs.strong_etag.as_deref(),final_local.file_id.as_deref(),&stamp,Some(&op_id),None)?;
         }
         Ok(PullOutcome::Applied)
     }
@@ -2919,6 +3124,66 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn record_owned_pull_fixture(d:&Direct,op:&str,path:&str,has_base:bool)->Result<String>{
+        let target=d.w.path(path)?;
+        let stage=d.w.work.join(format!("bidir-stage-{op}"));
+        let held=crate::managed_local_security::open_move_locked(&stage,false)?;
+        let stage_fid=crate::remote_store::direct_local_file_id(&held)?;
+        let base=if has_base{
+            let f=crate::managed_local_security::open_move_locked(&target,false)?;
+            let id=crate::remote_store::direct_local_file_id(&f)?;Some((f,id))
+        }else{None};
+        let archive=d.archive_dir_local();
+        if has_base{fs::create_dir_all(&archive)?;}
+        d.record_windows_pull_receipt(op,path,&stage_fid,base.as_ref().map(|(_,id)|id.as_str()),&target,has_base.then_some(archive.as_path()))?;
+        Ok(stage_fid)
+    }
+    #[cfg(windows)]
+    #[test]
+    fn bidirectional_windows_pull_recovery_requires_recorded_physical_generation()->Result<()>{
+        let tmp=tempfile::tempdir()?;let root=tmp.path().join("root");let state=tmp.path().join("state");let peer=tmp.path().join("peer");
+        for folder in [&root,&state,&peer]{fs::create_dir(folder)?;}
+        let cfg=local_cfg(&peer);let mut d=open_bidir(&root,&state,&cfg,true,BidirectionalOptions::default())?;
+        fs::write(root.join("same"),b"old")?;fs::write(root.join("exact"),b"old")?;d.sync(true)?;
+        let mut ops=Vec::new();
+        for path in ["same","exact"]{
+            let dest=root.join(path);let old=inspect_local_file_exact(&dest)?.context("old")?;
+            fs::write(peer.join("files").join(path),b"new-bytes")?;
+            let desired=Identity{size:9,digest:model::digest(b"new-bytes")};
+            let op=d.record_journal_begin(path,"PULL_UPDATE",Some(&old.identity),Some(&desired),None)?;
+            let stage=d.w.work.join(format!("bidir-stage-{op}"));fs::write(&stage,b"new-bytes")?;
+            let fid=record_owned_pull_fixture(&d,&op,path,true)?;
+            let prev=d.archive_dir_local().join(format!("previous-{op}"));
+            fs::rename(&dest,&prev)?;fs::rename(&stage,&dest)?;
+            assert_eq!(inspect_local_file_exact(&dest)?.context("published")?.file_id.as_deref(),Some(fid.as_str()));
+            ops.push((path,op,fid,prev));
+        }
+        // Same bytes from a later physical file must not settle the previous
+        // pending operation. Preserve both original and replacement.
+        let retained=tmp.path().join("retained-published");fs::rename(root.join("same"),&retained)?;
+        fs::write(root.join("same"),b"new-bytes")?;
+        let replacement=inspect_local_file_exact(&root.join("same"))?.context("replacement")?.file_id.context("replacement FID")?;
+        assert_ne!(replacement,ops[0].2);
+        // Legacy unreceipted ambiguous active bytes still cannot settle.
+        fs::write(peer.join("files/legacy"),b"legacy")?;fs::write(root.join("legacy"),b"legacy")?;
+        let legacy=Identity{size:6,digest:model::digest(b"legacy")};
+        let legacy_op=d.record_journal_begin("legacy","PULL_CREATE",None,Some(&legacy),None)?;
+        drop(d);
+        let d=open_bidir(&root,&state,&cfg,false,BidirectionalOptions::default())?;
+        let (_,held)=d.recover_bidirectional_journal()?;
+        assert!(held.contains("same")&&held.contains("legacy")&&!held.contains("exact"));
+        let status=|op:&str|->Result<String>{Ok(d.db.db.query_row("SELECT state FROM direct_bidirectional_journal_v1 WHERE op_id=?1",[op],|r|r.get(0))?)};
+        assert_eq!(status(&ops[0].1)?,"PENDING");assert_eq!(status(&ops[1].1)?,"SETTLED");assert_eq!(status(&legacy_op)?,"PENDING");
+        let baseline=|path:&str|->Result<(String,Option<String>)>{Ok(d.db.db.query_row("SELECT digest,local_file_id FROM direct_bidirectional_baseline_v1 WHERE path=?1",[path],|r|Ok((r.get(0)?,r.get(1)?)))?)};
+        assert_eq!(baseline("same")?.0,model::digest(b"old"));assert_eq!(baseline("exact")?,(model::digest(b"new-bytes"),Some(ops[1].2.clone())));
+        assert_eq!(fs::read(&retained)?,b"new-bytes");assert_eq!(fs::read(root.join("same"))?,b"new-bytes");
+        assert_eq!(inspect_local_file_exact(&root.join("same"))?.context("replacement retained")?.file_id.as_deref(),Some(replacement.as_str()));
+        for (_,_,_,prev) in &ops{assert_eq!(fs::read(prev)?,b"old");}
+        assert_eq!(fs::read(root.join("legacy"))?,b"legacy");
+        let (_,again)=d.recover_bidirectional_journal()?;assert!(again.contains("same")&&again.contains("legacy"));
+        Ok(())
+    }
     #[test]
     fn bidirectional_journal_recovery_settles_and_rolls_back_interrupted_update() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -2957,8 +3222,10 @@ mod tests {
             )?;
             let archive = d.archive_dir_local();
             fs::create_dir_all(&archive)?;
-            fs::rename(root.join("item.txt"), archive.join(format!("previous-{op_id}")))?;
             fs::write(d.w.work.join(format!("bidir-stage-{op_id}")), b"new-remote-bytes")?;
+            #[cfg(windows)]
+            record_owned_pull_fixture(&d,op_id,"item.txt",true)?;
+            fs::rename(root.join("item.txt"), archive.join(format!("previous-{op_id}")))?;
         }
         {
             let mut d = open_bidir(&root, &state, &cfg, false, BidirectionalOptions::default())?;
@@ -2987,6 +3254,11 @@ mod tests {
                 params![op_id, new_id.size as i64, new_id.digest, v3_id.size as i64, v3_id.digest],
             )?;
             let archive = d.archive_dir_local();
+            #[cfg(windows)]
+            {
+                fs::write(d.w.work.join(format!("bidir-stage-{op_id}")),b"unverified-v3")?;
+                record_owned_pull_fixture(&d,op_id,"item.txt",true)?;
+            }
             fs::rename(root.join("item.txt"), archive.join(format!("previous-{op_id}")))?;
             // Write corrupted stage bytes so stage verification fails -> rolls back previous-op2 cleanly, then syncs v3 cleanly!
             fs::write(d.w.work.join(format!("bidir-stage-{op_id}")), b"corrupt!!")?;
@@ -3220,6 +3492,8 @@ mod tests {
                 d.w.work.join(format!("bidir-stage-{op_id}")),
                 b"fresh-create-staged-bytes",
             )?;
+            #[cfg(windows)]
+            record_owned_pull_fixture(&d,op_id,"fresh_crash.txt",false)?;
         }
         {
             let mut d = open_bidir(&root, &state, &cfg, false, BidirectionalOptions::default())?;

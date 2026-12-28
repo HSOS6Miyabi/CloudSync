@@ -211,6 +211,13 @@ struct MockCloudMedia {
             respond(client, 401, "Unauthorized", "text/plain", "Unauthorized");
             return;
         }
+        if (path.rfind("/v1/thumbnail/version?", 0) == 0) {
+            // This historical mock is intentionally the old router: exact
+            // missing route has no representation or Content-Type.
+            const std::string absent = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send_all(client, absent.data(), absent.size());
+            return;
+        }
         if (path == "/v1/snapshot") {
             ++snapshot_hits;
             int mode=body_mode.load();

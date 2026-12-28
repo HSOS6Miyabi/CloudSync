@@ -836,12 +836,9 @@ int32_t cs_check_local_revert(const wchar_t* path){
 }
 // The conflict copy is already preserved remotely. Convert only the exact
 // locally changed, fully resident item before ordinary history takes over.
-int32_t cs_revert_conflict(const wchar_t* path,uint64_t volume,uint64_t file,uint64_t root_file,
-                           const uint8_t* identity,uint32_t length,uint64_t size){
-    if(!identity||!length)return E_INVALIDARG;
-    ShellRefresh refresh(path);
-    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);
-    if(!h)return HRESULT_FROM_WIN32(GetLastError());
+static int32_t revert_conflict_handle(HANDLE h,uint64_t volume,uint64_t file,uint64_t root_file,
+                           const uint8_t* identity,uint32_t length,uint64_t size,int expected_pin){
+    if(!h||h==INVALID_HANDLE_VALUE||!identity||!length)return E_INVALIDARG;
     BY_HANDLE_FILE_INFORMATION f{};
     if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
     if(f.dwVolumeSerialNumber!=volume||f.nNumberOfLinks!=1||
@@ -853,11 +850,31 @@ int32_t cs_revert_conflict(const wchar_t* path,uint64_t volume,uint64_t file,uin
     auto hr=standard_info(h,data,info);
     if(FAILED(hr))return hr;
     if(uint64_t(info->SyncRootFileId.QuadPart)!=root_file||info->InSyncState==CF_IN_SYNC_STATE_IN_SYNC||
-       info->PinState==CF_PIN_STATE_EXCLUDED||info->FileIdentityLength!=length||
+       info->PinState==CF_PIN_STATE_EXCLUDED||(expected_pin==1&&info->PinState!=CF_PIN_STATE_PINNED)||(expected_pin==0&&info->PinState==CF_PIN_STATE_PINNED)||info->FileIdentityLength!=length||
        memcmp(info->FileIdentity,identity,length)!=0)return S_FALSE;
-    hr=CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
-    if(SUCCEEDED(hr))refresh.changed=true;
-    return hr;
+    return CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
+}
+static int32_t revert_conflict_exact(const wchar_t* path,uint64_t volume,uint64_t file,uint64_t root_file,const uint8_t* identity,uint32_t length,uint64_t size,int expected_pin){
+    ShellRefresh refresh(path);Handle h(CreateFileW(path,GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS|(expected_pin>=0?FILE_FLAG_OPEN_NO_RECALL:0),nullptr));
+    if(!h)return HRESULT_FROM_WIN32(GetLastError());const auto hr=revert_conflict_handle(h,volume,file,root_file,identity,length,size,expected_pin);refresh.changed=hr==S_OK;return hr;
+}
+int32_t cs_revert_conflict(const wchar_t* path,uint64_t volume,uint64_t file,uint64_t root_file,const uint8_t* identity,uint32_t length,uint64_t size){return revert_conflict_exact(path,volume,file,root_file,identity,length,size,-1);}
+int32_t cs_revert_pinned_conflict_held(const wchar_t* path,HANDLE held,uint64_t volume,uint64_t file,uint64_t root_file,const uint8_t* identity,uint32_t length,uint64_t size){
+    ShellRefresh refresh(path);const auto hr=revert_conflict_handle(held,volume,file,root_file,identity,length,size,1);refresh.changed=hr==S_OK;return hr;
+}
+int32_t cs_revert_unpinned_conflict_exact(const wchar_t* path,uint64_t volume,uint64_t file,uint64_t root_file,const uint8_t* identity,uint32_t length,uint64_t size){return revert_conflict_exact(path,volume,file,root_file,identity,length,size,0);}
+int32_t cs_pin_conflict_exact(const wchar_t* path,uint64_t volume,uint64_t file,uint64_t root_file,const uint8_t* identity,uint32_t length,uint64_t size){
+    if(!identity||!length)return E_INVALIDARG;
+    ShellRefresh refresh(path);Handle h(CreateFileW(path,GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_NO_RECALL,nullptr));if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    BY_HANDLE_FILE_INFORMATION f{};if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
+    if(f.dwVolumeSerialNumber!=volume||f.nNumberOfLinks!=1||((uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow)!=file||((uint64_t(f.nFileSizeHigh)<<32)|f.nFileSizeLow)!=size)return S_FALSE;
+    FILE_ATTRIBUTE_TAG_INFO tag{};if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
+    const auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
+    if(state==CF_PLACEHOLDER_STATE_INVALID||!(state&CF_PLACEHOLDER_STATE_PLACEHOLDER)||(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK|CF_PLACEHOLDER_STATE_SYNC_ROOT)))return S_FALSE;
+    std::vector<uint8_t> data;CF_PLACEHOLDER_STANDARD_INFO* info=nullptr;auto hr=standard_info(h,data,info);if(FAILED(hr))return hr;
+    if(uint64_t(info->SyncRootFileId.QuadPart)!=root_file||info->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||info->ModifiedDataSize.QuadPart!=0||info->PinState==CF_PIN_STATE_EXCLUDED||info->FileIdentityLength!=length||memcmp(info->FileIdentity,identity,length)!=0)return S_FALSE;
+    if(info->PinState==CF_PIN_STATE_PINNED)return S_OK;
+    hr=CfSetPinState(h,CF_PIN_STATE_PINNED,CF_SET_PIN_FLAG_NONE,nullptr);refresh.changed=SUCCEEDED(hr);return hr;
 }
 int32_t cs_revert(const wchar_t* path,int allow_hydration){
     ShellRefresh refresh(path);
@@ -975,6 +992,19 @@ int32_t cs_mark_synced_directory(const wchar_t* path,uint64_t volume,uint64_t fi
         hr=CfConvertToPlaceholder(h,marker,sizeof(marker)-1,CF_CONVERT_FLAG_MARK_IN_SYNC,nullptr,nullptr);
     }
     refresh.changed=SUCCEEDED(hr);return hr;
+}
+// Only the admitted ordinary replacement may become a placeholder. Never
+// update an intervening CF identity or clear an existing exclusion/pin.
+int32_t cs_mark_conflict_fresh_exact(const wchar_t* path,const uint8_t* id,uint32_t len,uint64_t size,uint64_t modified,uint64_t volume,uint64_t file_id){
+    if(!id||!len)return E_INVALIDARG;
+    ShellRefresh refresh(path);Handle h(CreateFileW(path,GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL,nullptr));if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    BY_HANDLE_FILE_INFORMATION i{};if(!GetFileInformationByHandle(h,&i))return HRESULT_FROM_WIN32(GetLastError());
+    const uint64_t currentSize=(uint64_t(i.nFileSizeHigh)<<32)|i.nFileSizeLow;
+    const uint64_t ft=(uint64_t(i.ftLastWriteTime.dwHighDateTime)<<32)|i.ftLastWriteTime.dwLowDateTime;
+    const uint64_t ns=ft>=116444736000000000ULL?(ft-116444736000000000ULL)*100:0;
+    constexpr DWORD forbidden=FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_RECALL_ON_OPEN|FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    if(i.nNumberOfLinks!=1||(i.dwFileAttributes&forbidden)||currentSize!=size||ns!=modified||i.dwVolumeSerialNumber!=volume||((uint64_t(i.nFileIndexHigh)<<32)|i.nFileIndexLow)!=file_id)return S_FALSE;
+    const auto hr=CfConvertToPlaceholder(h,id,len,CF_CONVERT_FLAG_MARK_IN_SYNC,nullptr,nullptr);refresh.changed=SUCCEEDED(hr);return hr;
 }
 int32_t cs_mark(const wchar_t* path,const uint8_t* id,uint32_t len,uint64_t size,uint64_t modified,uint64_t volume,uint64_t file_id){
     ShellRefresh refresh(path);

@@ -64,6 +64,9 @@ extern "C"{
     fn cs_check_local_revert(p:*const u16)->i32;
     fn cs_revert(p:*const u16,allow_hydration:i32)->i32;
     fn cs_revert_conflict(path:*const u16,volume:u64,file:u64,root_file:u64,identity:*const u8,len:u32,size:u64)->i32;
+    fn cs_revert_unpinned_conflict_exact(path:*const u16,volume:u64,file:u64,root_file:u64,identity:*const u8,len:u32,size:u64)->i32;
+    fn cs_revert_pinned_conflict_held(path:*const u16,handle:*mut c_void,volume:u64,file:u64,root_file:u64,identity:*const u8,len:u32,size:u64)->i32;
+    fn cs_pin_conflict_exact(path:*const u16,volume:u64,file:u64,root_file:u64,identity:*const u8,len:u32,size:u64)->i32;
     fn cs_create(dir:*const u16,name:*const u16,size:i64,id:*const u8,len:u32)->i32;
     fn cs_create_version(dir:*const u16,name:*const u16,size:i64,modified:u64,id:*const u8,len:u32)->i32;
     fn cs_replace(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:i64,remove:i32)->i32;
@@ -71,6 +74,7 @@ extern "C"{
     fn cs_end_directory_read(handle:*mut c_void,stamp:i64);
     fn cs_mark_synced_directory(p:*const u16,volume:u64,file_id:u64)->i32;
     fn cs_mark(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64,volume:u64,file_id:u64)->i32;
+    fn cs_mark_conflict_fresh_exact(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64,volume:u64,file_id:u64)->i32;
 }
 #[derive(Serialize,Deserialize)]
 struct Identity{provider:String,path:String,entry:Entry}
@@ -647,6 +651,7 @@ pub(crate) fn mark_synced_directory(path:&Path,key:&str)->Result<()>{
     hr(unsafe{cs_mark_synced_directory(wide(path).as_ptr(),u64::from_str_radix(volume,16)?,u64::from_str_radix(id,16)?)})?;
     Ok(())
 }
+fn conflict_fid(s:&str)->Result<(u64,u64)>{let (v,f)=s.split_once(':').context("missing conflict physical identity")?;let x=(u64::from_str_radix(v,16)?,u64::from_str_radix(f,16)?);ensure!(x.0!=0&&x.1!=0,"zero conflict physical identity");Ok(x)}
 pub fn file_id(p:&Path)->Result<String>{
     let w=wide(p);let mut v=0;let mut i=0;let result=unsafe{cs_file_id(w.as_ptr(),&mut v,&mut i)};
     if result>=0{return Ok(format!("{v:x}:{i:x}"))}
@@ -1129,7 +1134,68 @@ impl Provider{
         }
         Ok(())
     }
-    pub(crate) fn prepare_preserved_conflict(&self,root:&Path,p:&str,old:&Entry)->Result<bool>{
+    pub(crate) fn pinned_conflict_identity(&self,root:&Path,p:&str,old:&Entry)->Result<Option<Vec<u8>>>{
+        let target=root.join(p);let Some(d)=details(&target)? else{return Ok(None)};
+        if d.pin!=1{return Ok(None)}
+        ensure!(parse(&d.identity)?.path==p&&d.state!=1&&d.size==old.size&&file_id(&target)?==old.file_key
+            &&owned_root(root)?&&local_thumbnail_available(&target)?,"pinned conflict scope changed");
+        Ok(Some(d.identity))
+    }
+    pub(crate) fn revert_pinned_conflict_exact(&self,root:&Path,p:&str,old:&Entry,root_id:&str,expected:&[u8])->Result<()> {
+        ensure!(file_id(root)?==root_id&&owned_root(root)?&&self.pinned_conflict_identity(root,p,old)?.as_deref()==Some(expected),"pinned conflict proof changed");
+        let (vol,fid)=conflict_fid(&old.file_key)?;let (rv,rf)=conflict_fid(root_id)?;ensure!(vol==rv,"pinned conflict volume changed");
+        // Verify old bytes and revert using the same exclusive, no-recall
+        // file handle; a concurrent same-FID edit cannot strip an old pin.
+        use std::os::windows::{ffi::OsStringExt,fs::OpenOptionsExt,io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION,GetFileInformationByHandle,GetFinalPathNameByHandleW};
+        let target=root.join(p);let canonical=target.canonicalize()?;
+        let mut held=std::fs::OpenOptions::new().read(true).write(true).share_mode(0).custom_flags(0x00100000).open(&target)?;
+        let mut m:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+        ensure!(unsafe{GetFileInformationByHandle(held.as_raw_handle() as _,&mut m)}!=0&&m.nNumberOfLinks==1
+            &&u64::from(m.dwVolumeSerialNumber)==vol&&((u64::from(m.nFileIndexHigh)<<32)|u64::from(m.nFileIndexLow))==fid
+            &&((u64::from(m.nFileSizeHigh)<<32)|u64::from(m.nFileSizeLow))==old.size
+            &&m.dwFileAttributes&(0x1000|0x40000|0x400000)==0,"held prior conflict identity/extent differs");
+        let mut named=vec![0u16;32768];let count=unsafe{GetFinalPathNameByHandleW(held.as_raw_handle() as _,named.as_mut_ptr(),named.len() as u32,0)} as usize;
+        ensure!(count>0&&count<named.len()&&std::ffi::OsString::from_wide(&named[..count]).as_os_str()==canonical.as_os_str(),"held prior conflict pathname differs");
+        let mut digest=blake3::Hasher::new();let n=std::io::copy(&mut held,&mut digest)?;
+        ensure!(n==old.size&&digest.finalize().to_hex().as_str()==old.hash,"held prior conflict bytes differ");
+        ensure!(hr(unsafe{cs_revert_pinned_conflict_held(wide(&target).as_ptr(),held.as_raw_handle(),vol,fid,rf,expected.as_ptr(),expected.len() as u32,old.size)})?==0,"pinned conflict revert uncertain");
+        drop(held);ensure!(file_id(&target)?==old.file_key,"pinned conflict file replaced");Ok(())
+    }
+    pub(crate) fn mark_and_pin_conflict_exact(&self,root:&Path,p:&str,e:&Entry,root_id:&str,item_id:&str)->Result<std::fs::File> {
+        let target=root.join(p);let expected=identity(p,e)?;
+        ensure!(owned_root(root)?&&file_id(root)?==root_id&&file_id(&target)?==item_id&&local_thumbnail_available(&target)?,"pinned conflict replacement scope changed");
+        crate::model::verify_file(&target,e)?;
+        let (vol,fid)=conflict_fid(item_id)?;let (rv,rf)=conflict_fid(root_id)?;ensure!(vol==rv,"pinned conflict replacement volume changed");
+        if let Some(d)=details(&target)?{
+            ensure!(d.identity==expected&&d.size==e.size&&d.state==1&&d.pin!=3,"pinned conflict replacement identity changed");
+        }else{
+            let m=std::fs::metadata(&target)?;let modified=m.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+            ensure!(m.len()==e.size&&file_id(&target)?==item_id,"pinned conflict replacement changed");
+            crate::model::verify_file(&target,e)?;
+            ensure!(hr(unsafe{cs_mark_conflict_fresh_exact(wide(&target).as_ptr(),expected.as_ptr(),expected.len() as u32,e.size,modified,vol,fid)})?==0,"pinned conflict mark uncertain");
+        }
+        ensure!(hr(unsafe{cs_pin_conflict_exact(wide(&target).as_ptr(),vol,fid,rf,expected.as_ptr(),expected.len() as u32,e.size)})?==0,"pinned conflict pin uncertain");
+        // Hold the exact resident replacement against writers and deletion
+        // until the caller's durable history/pending settlement finishes.
+        use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION,GetFileInformationByHandle};
+        ensure!(local_thumbnail_available(&target)?,"pinned conflict readback nonresident");
+        let mut held=std::fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00100000).open(&target)?;
+        let check=|f:&std::fs::File|->Result<()> {
+            let mut m:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+            ensure!(unsafe{GetFileInformationByHandle(f.as_raw_handle() as _,&mut m)}!=0&&m.nNumberOfLinks==1
+                &&m.dwFileAttributes&(0x1000|0x40000|0x400000)==0
+                &&format!("{:x}:{:x}",m.dwVolumeSerialNumber,(u64::from(m.nFileIndexHigh)<<32)|u64::from(m.nFileIndexLow))==item_id
+                &&((u64::from(m.nFileSizeHigh)<<32)|u64::from(m.nFileSizeLow))==e.size,"held pinned conflict identity/extent differs");
+            let d=details(&target)?.context("pinned replacement absent")?;
+            ensure!(file_id(root)?==root_id&&file_id(&target)?==item_id&&d.identity==expected&&d.pin==1&&d.state==1&&local_thumbnail_available(&target)?,"pinned conflict readback differs");Ok(())
+        };
+        check(&held)?;let mut digest=blake3::Hasher::new();let n=std::io::copy(&mut held,&mut digest)?;
+        ensure!(n==e.size&&digest.finalize().to_hex().as_str()==e.hash,"held pinned conflict bytes differ");check(&held)?;
+        Ok(held)
+    }
+    pub(crate) fn prepare_preserved_conflict(&self,root:&Path,p:&str,old:&Entry,reject_pinned:bool)->Result<bool>{
         let target=root.join(p);
         let Some(d)=details(&target)? else{return Ok(false)};
         ensure!(parse(&d.identity)?.path==p&&d.state!=1&&d.pin!=3&&d.size==old.size,
@@ -1141,8 +1207,9 @@ impl Provider{
         let (volume,file)=parse_key(&old.file_key)?;
         let (root_volume,root_file)=parse_key(&file_id(root)?)?;
         ensure!(volume==root_volume&&owned_root(root)?,"conflict root changed");
-        ensure!(hr(unsafe{cs_revert_conflict(wide(&target).as_ptr(),volume,file,root_file,
-            d.identity.as_ptr(),d.identity.len() as u32,d.size)})?==0,"conflicting placeholder identity changed");
+        ensure!(!reject_pinned||d.pin!=1,"pinned conflict requires durable repin admission");
+        let hr_value=unsafe{if reject_pinned{cs_revert_unpinned_conflict_exact(wide(&target).as_ptr(),volume,file,root_file,d.identity.as_ptr(),d.identity.len() as u32,d.size)}else{cs_revert_conflict(wide(&target).as_ptr(),volume,file,root_file,d.identity.as_ptr(),d.identity.len() as u32,d.size)}};
+        ensure!(hr(hr_value)?==0,"conflicting placeholder identity changed");
         ensure!(file_id(&target)?==old.file_key,"conflict file replaced");
         Ok(d.pin==1)
     }

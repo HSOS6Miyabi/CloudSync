@@ -3,7 +3,7 @@
 // IThumbnailProvider for the WPS 365 Files On-Demand workspace. For files
 // inside a registered WPS sync root it asks the Desktop's authenticated
 // loopback cloud-media server for the WPS native cloud thumbnail
-// (`/v1/snapshot` -> `/v1/thumbnail?max_edge=256`), which fetches the preview
+// (`/v1/thumbnail/version` -> `/v1/thumbnail?max_edge=256`), which fetches the preview
 // from WPS without downloading the file content. Already-local files prefer
 // their actual local thumbnail (built-in image decoder / existing provider);
 // only unavailable local thumbnail generation may fall back to WPS.
@@ -555,6 +555,7 @@ struct HttpResponse {
     bool complete = false;
     std::string body;
     std::wstring contentType;
+    bool contentTypeAbsent = false;
     std::wstring source;
     std::wstring error;
 };
@@ -610,17 +611,19 @@ HttpResponse http_get(unsigned short port, const std::wstring& path_and_query, c
         }
         declared=n;
     }else if(GetLastError()!=ERROR_WINHTTP_HEADER_NOT_FOUND){out.error=L"content length";close();return out;}
-    auto read_header = [&](const wchar_t* name, std::wstring& target) {
+    auto read_header = [&](const wchar_t* name, std::wstring& target, bool* absent = nullptr) {
         DWORD size = 0;
-        WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, nullptr, &size, WINHTTP_NO_HEADER_INDEX);
-        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || !size) return;
+        if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, nullptr, &size, WINHTTP_NO_HEADER_INDEX)) return;
+        const auto error = GetLastError();
+        if (absent) *absent = error == ERROR_WINHTTP_HEADER_NOT_FOUND;
+        if (error != ERROR_INSUFFICIENT_BUFFER || !size || size > 8192) return;
         std::wstring value(size / sizeof(wchar_t) + 1, L'\0');
         if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, value.data(), &size, WINHTTP_NO_HEADER_INDEX)) {
             while (!value.empty() && value.back() == L'\0') value.pop_back();
             target = value;
         }
     };
-    read_header(L"Content-Type", out.contentType);
+    read_header(L"Content-Type", out.contentType, &out.contentTypeAbsent);
     read_header(L"x-cloudsync-thumbnail-source", out.source);
     // ReadData's successful zero-byte read is the EOF indicator, unlike
     // QueryDataAvailable. Reuse one bounded buffer, and allow one extra byte
@@ -935,26 +938,49 @@ bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, 
 bool fetch_cloud_thumbnail(CloudEndpoint& endpoint, const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha) {
     auto relative = relative_to_root(path, endpoint.root);
     if (relative.empty()) return false;
-    auto snapshot = http_get(endpoint.port, L"/v1/snapshot", endpoint.token, kMaxSnapshotBytes);
-    if (!snapshot.complete || snapshot.status != 200 || snapshot.body.empty()) {
-        trace(L"cloud: snapshot unavailable");
+    const auto encoded_path = narrow_to_wide(url_encode(wide_to_utf8(relative)));
+    auto version = http_get(endpoint.port, L"/v1/thumbnail/version?path=" + encoded_path,
+        endpoint.token, 256);
+    std::string hash, modified, size;
+    if (version.complete && version.status == 200 &&
+        version.contentType == L"application/vnd.cloudsync.thumbnail-version.v1") {
+        // Strict bounded wire format: exactly three LF-terminated fields.
+        const auto first = version.body.find('\n');
+        const auto second = first == std::string::npos ? first : version.body.find('\n', first + 1);
+        if (first != 64 || second == std::string::npos ||
+            version.body.find('\n', second + 1) != version.body.size() - 1) return false;
+        hash = version.body.substr(0, first);
+        modified = version.body.substr(first + 1, second - first - 1);
+        size = version.body.substr(second + 1, version.body.size() - second - 2);
+        const auto valid_u64 = [](const std::string& n) {
+            return !n.empty() && n.size() <= 20 && (n.size() == 1 || n[0] != '0') &&
+                (n.size() < 20 || n <= "18446744073709551615");
+        };
+        if (!valid_u64(modified) || !valid_u64(size)) return false;
+    } else if (version.complete && version.status == 404 &&
+        version.body.empty() && version.contentTypeAbsent && version.contentType.empty()) {
+        // The old CloudSync router's unmatched route is an empty 404 without
+        // a media type. New route results never use this shape. Other errors,
+        // including missing rows, deny, and incomplete replies, are terminal.
+        auto snapshot = http_get(endpoint.port, L"/v1/snapshot", endpoint.token, kMaxSnapshotBytes);
+        if (!snapshot.complete || snapshot.status != 200 || snapshot.body.empty()) return false;
+        std::string entry, kind;
+        if (!find_snapshot_entry(snapshot.body, relative, entry) ||
+            !json_raw_member(entry, "kind", kind) || kind != "file" ||
+            !json_raw_member(entry, "hash", hash) ||
+            !json_raw_member(entry, "modified", modified) ||
+            !json_raw_member(entry, "size", size)) return false;
+    } else {
+        trace(L"cloud: indexed version unavailable");
         return false;
     }
-    std::string entry;
-    if (!find_snapshot_entry(snapshot.body, relative, entry)) {
-        trace(L"cloud: file not in synced index");
-        return false;
-    }
-    std::string kind, hash, modified, size;
-    if (!json_raw_member(entry, "kind", kind) || kind != "file") return false;
-    if (!json_raw_member(entry, "hash", hash) || hash.size() != 64) return false;
+    if (hash.size() != 64) return false;
     for (char c : hash) if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    if (!json_raw_member(entry, "modified", modified) || modified.empty() || modified.size() > 24) return false;
-    if (!json_raw_member(entry, "size", size) || size.empty() || size.size() > 24) return false;
+    if (modified.empty() || modified.size() > 24 || size.empty() || size.size() > 24) return false;
     for (char c : modified) if (c < '0' || c > '9') return false;
     for (char c : size) if (c < '0' || c > '9') return false;
 
-    std::wstring query = L"/v1/thumbnail?path=" + narrow_to_wide(url_encode(wide_to_utf8(relative))) + L"&modified=" + narrow_to_wide(modified) +
+    std::wstring query = L"/v1/thumbnail?path=" + encoded_path + L"&modified=" + narrow_to_wide(modified) +
         L"&size=" + narrow_to_wide(size) + L"&hash=" + narrow_to_wide(hash) + L"&max_edge=" + std::to_wstring(std::min<UINT>(cx, 1024));
     auto response = http_get(endpoint.port, query, endpoint.token, kMaxThumbnailBytes);
     if (!response.complete || response.status != 200 || response.body.empty()) {

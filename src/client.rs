@@ -9,6 +9,8 @@ use std::{collections::{BTreeSet,HashMap},fs::{self,File,OpenOptions},io::{BufRe
 #[path="transfer_advisory_v2_model.rs"] mod transfer_advisory_v2_model;
 #[allow(dead_code)]
 #[path="client_native_progress.rs"] mod client_native_progress;
+#[cfg(windows)]
+#[path="client_conflict_repin.rs"] mod conflict_repin;
 
 #[derive(Debug)]
 struct WatchInterrupted;
@@ -552,16 +554,24 @@ impl Client{
         let joint=if want_joint{
             crate::cloud::JointWorkspacePublisher::open_fresh_if_configured(&w.root,&w.state).ok().flatten()
         }else{None};
-        db.recover(&w)?;
+        #[cfg(windows)]
+        let tagged=conflict_repin::read(&db)?.is_some();
+        #[cfg(not(windows))]
+        let tagged=false;
+        if !tagged {db.recover(&w)?;}
         let http=Http::builder().pool_max_idle_per_host(32).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Self{
+        #[allow(unused_mut)]
+        let mut client=Self{
             w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,
             idle:None,exclusions:crate::exclusions::Rules::default(),pause_hydration,advisory:None,
             cloud_progress:std::sync::Arc::new(std::sync::Mutex::new(None)),
             joint_diagnostics:std::sync::Mutex::new(HashMap::new()),
             #[cfg(windows)]
             joint,
-        })
+        };
+        #[cfg(windows)]
+        if tagged {client.recover_conflict_repin()?;}
+        Ok(client)
     }
     pub fn set_parallelism(&mut self,n:usize)->Result<()>{ensure!((1..=transfer::MAX_PARALLELISM).contains(&n),"parallelism must be 1 to 32");self.parallelism=n;Ok(())}
     #[doc(hidden)]
@@ -1063,12 +1073,18 @@ impl Client{
         }else{
             ensure!(l.kind!="dir"&&r.kind!="dir"&&b.kind!="dir","directory conflict");
             let mut preserved_conflict=None;
+            #[cfg(windows)]
+            let mut conflict_commit=None;
             if l.kind=="file"{
                 let (parent,name)=p.rsplit_once('/').map_or(("",p),|(a,b)|(a,b));
                 let cp=format!("{}{}.conflict-{}-{}",if parent.is_empty(){String::new()}else{format!("{parent}/")},if name.len()<80{name.to_string()}else{digest(name.as_bytes())[..16].to_string()},&self.id[..8],&l.hash[..12]);
                 let prior=crate::clientdb::entry(&self.db.db,1,&cp)?;
                 ensure!(!prior.exists()||prior.same(&l),"conflict destination occupied");
-                if !prior.same(&l){self.push(s,&cp,p,&l,&prior,None,interrupt)?;}
+                let committed=if !prior.same(&l){self.push(s,&cp,p,&l,&prior,None,interrupt)?}else{prior};
+                #[cfg(windows)]
+                {conflict_commit=Some((cp.clone(),committed));}
+                #[cfg(not(windows))]
+                let _=committed;
                 self.activity(&cp,"conflict",l.size);
                 eprintln!("Preserved concurrent version: {cp}");
                 preserved_conflict=Some(cp);
@@ -1076,12 +1092,21 @@ impl Client{
             // The local version is now preserved. History accepts ordinary
             // files only, so detach the resident CF identity before pulling.
             #[cfg(windows)]
-            let repin=if let Some(provider)=self.cloud.as_ref().filter(|_|l.kind=="file"){
-                provider.prepare_preserved_conflict(&self.w.root,p,&l)?
+            let repaired=if let Some((cp,committed))=conflict_commit.as_ref().filter(|_|r.kind=="file"){
+                self.apply_pinned_conflict(p,&l,&r,cp,committed,interrupt)?
             }else{false};
-            action=if r.exists(){"downloaded"}else{"removed"};self.pull(p,&r,&l,None,interrupt)?;
-            #[cfg(windows)]
-            if repin&&r.kind=="file"{crate::cloud::keep_local(&self.w.path(p)?)?;}
+            #[cfg(not(windows))]
+            let repaired=false;
+            action=if r.exists(){"downloaded"}else{"removed"};
+            if !repaired {
+                #[cfg(windows)]
+                let repin=if let Some(provider)=self.cloud.as_ref().filter(|_|l.kind=="file"){
+                    provider.prepare_preserved_conflict(&self.w.root,p,&l,r.kind=="file")?
+                }else{false};
+                self.pull(p,&r,&l,None,interrupt)?;
+                #[cfg(windows)]
+                if repin&&r.kind=="file"{crate::cloud::keep_local(&self.w.path(p)?)?;}
+            }
             if self.cloud.is_some()&&l.kind=="file"{
                 if let Ok(fp)=self.w.path(p){
                     if fp.exists(){
@@ -1297,6 +1322,8 @@ impl Client{
     }
     fn sync_scan_with_interrupt(&mut self,mode:Scan,observer:Option<&Observer>,resume:bool,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<bool>{
         use crate::clientdb as d;
+        #[cfg(windows)]
+        let mode=if self.recover_conflict_repin()? {Scan::Full(true)} else {mode};
         self.exclusions=crate::exclusions::Rules::read(&self.w.state)?;
         let scope_changed=d::configure_rules(&self.db,&self.exclusions)?;
         let mode=if scope_changed{Scan::Full(true)}else{mode};

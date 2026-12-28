@@ -633,6 +633,7 @@ impl Server{
         .route("/v1/index/search",post(crate::document_indexer::search))
         .route("/v1/index/document",get(crate::document_indexer::document))
         .route("/v1/thumbnail",get(crate::document_indexer::thumbnail))
+        .route("/v1/thumbnail/version",get(crate::document_indexer::thumbnail_version))
         .route("/v1/wps/properties",get(crate::wps::media::properties))
         .route("/v1/events",get(events)).route("/v1/ws",get(ws))
         .route("/dav",any(dav)).route("/dav/",any(dav)).route("/dav/{*path}",any(dav))
