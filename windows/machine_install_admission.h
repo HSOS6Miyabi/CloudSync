@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <aclapi.h>
+#include <sddl.h>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -59,6 +60,50 @@ inline bool qualify_acl(HANDLE object,DWORD userAllowed,DWORD userRequired,SE_OB
         else return false;
     }
     return system&&admin&&users;
+}
+inline bool sid_equals_sddl(PSID sid,wchar_t const* sddl)noexcept{
+    PSID target=nullptr;if(!ConvertStringSidToSidW(sddl,&target)||!target)return false;
+    const bool match=EqualSid(sid,target)!=FALSE;LocalFree(target);return match;
+}
+inline bool is_trusted_installer_sid(PSID sid)noexcept{
+    return sid_equals_sddl(sid,L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
+}
+inline bool qualify_program_files_sd(PSID owner,PACL dacl,DWORD userRequired,bool isDirectory)noexcept{
+    if(!owner||!dacl||!IsValidSid(owner)||dacl->AceCount<3)return false;
+    if(!IsWellKnownSid(owner,WinLocalSystemSid)&&!IsWellKnownSid(owner,WinBuiltinAdministratorsSid)&&!is_trusted_installer_sid(owner))return false;
+    constexpr DWORD forbiddenWrite=FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|DELETE|FILE_DELETE_CHILD|WRITE_DAC|WRITE_OWNER|GENERIC_WRITE|GENERIC_ALL;
+    constexpr DWORD allowedReadExec=FILE_GENERIC_READ|FILE_GENERIC_EXECUTE|FILE_TRAVERSE|GENERIC_READ|GENERIC_EXECUTE|SYNCHRONIZE;
+    constexpr DWORD privModifyMask=FILE_GENERIC_READ|FILE_GENERIC_WRITE|FILE_GENERIC_EXECUTE|DELETE|SYNCHRONIZE;
+    bool system=false,admin=false,users=false;
+    for(DWORD i=0;i<dacl->AceCount;++i){
+        void* raw=nullptr;if(!GetAce(dacl,i,&raw)||!raw)return false;
+        auto* ace=static_cast<ACCESS_ALLOWED_ACE*>(raw);
+        if(ace->Header.AceType!=ACCESS_ALLOWED_ACE_TYPE||ace->Header.AceSize<sizeof(ACCESS_ALLOWED_ACE))return false;
+        auto sid=reinterpret_cast<PSID>(&ace->SidStart);
+        if(!IsValidSid(sid)||offsetof(ACCESS_ALLOWED_ACE,SidStart)+GetLengthSid(sid)>ace->Header.AceSize)return false;
+        const bool inheritOnly=(ace->Header.AceFlags&INHERIT_ONLY_ACE)!=0;
+        if(IsWellKnownSid(sid,WinLocalSystemSid)){if(!inheritOnly&&((ace->Mask&privModifyMask)==privModifyMask||(ace->Mask&GENERIC_ALL)))system=true;}
+        else if(IsWellKnownSid(sid,WinBuiltinAdministratorsSid)){if(!inheritOnly&&((ace->Mask&privModifyMask)==privModifyMask||(ace->Mask&GENERIC_ALL)))admin=true;}
+        else if(is_trusted_installer_sid(sid)){}
+        else if(IsWellKnownSid(sid,WinCreatorOwnerSid)){if(!isDirectory||!inheritOnly)return false;}
+        else if(IsWellKnownSid(sid,WinBuiltinUsersSid)||sid_equals_sddl(sid,L"S-1-15-2-1")||sid_equals_sddl(sid,L"S-1-15-2-2")){
+            if((ace->Mask&forbiddenWrite)||(ace->Mask&~allowedReadExec))return false;
+            if(IsWellKnownSid(sid,WinBuiltinUsersSid)&&!inheritOnly&&(ace->Mask&userRequired)==userRequired)users=true;
+        }else return false;
+    }
+    return system&&admin&&users;
+}
+inline bool qualify_program_files_acl(HANDLE object,DWORD userRequired,bool isDirectory)noexcept{
+    PSID owner=nullptr;PACL dacl=nullptr;PSECURITY_DESCRIPTOR sd=nullptr;
+    auto result=GetSecurityInfo(object,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,nullptr,&dacl,nullptr,&sd);
+    struct free_sd{PSECURITY_DESCRIPTOR p;~free_sd(){if(p)LocalFree(p);}} cleanup{sd};
+    return !result&&sd&&qualify_program_files_sd(owner,dacl,userRequired,isDirectory);
+}
+inline bool qualify_program_files_directory(fs::path const& p)noexcept{
+    handle h{CreateFileW(p.c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES|READ_CONTROL,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if(h.value==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(h.value,&info)||!(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+    return qualify_program_files_acl(h.value,FILE_LIST_DIRECTORY|FILE_TRAVERSE|FILE_READ_ATTRIBUTES|READ_CONTROL,true);
 }
 inline bool qualify_directory(fs::path const& p,bool allowChild){
     handle h{CreateFileW(p.c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES|READ_CONTROL,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
