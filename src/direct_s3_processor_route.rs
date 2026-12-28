@@ -1,6 +1,10 @@
-//! Detached pure P6 route prototype. It does not enroll a workspace, inspect a
-//! provider, establish a write grant, stage data, publish a head or acknowledge
-//! a baseline. Only a future owner-bound caller may act on these suggestions.
+//! Direct S3 processor routing (pure planning model + owner-bound runtime).
+//!
+//! The pure `plan()` model stays side-effect-free and deterministic; the
+//! companion `runtime` submodule implements explicit workspace opt-in binding,
+//! selection/policy/split revision fencing, live S3 capability qualification,
+//! held-source post-transform measurement, durable catalog/publication adapter
+//! integration, and cold-readback verification with zero silent Raw fallback.
 use crate::{
     allow_roots::{Binding, Scope, Selection},
     immutable_pack::{Domain, Format, PackBuilder, MAX_RECORD},
@@ -9,22 +13,28 @@ use crate::{
     model::valid_path,
     processor_policy::{Compression, NameMode, Policy},
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Admission { LegacyNotEnrolled, ExplicitOptIn }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BackendEvidence { QualifiedS3Conditional, Unsupported, Unknown }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Hold { UnsupportedBackend, Selection, BindingOrRevision, UnknownWire, UnsupportedNaming, Policy, WireMismatch, Codec, NoSpecialLayout, IneligiblePack, Singleton, DuplicatePath, BatchLimit }
+#[path = "direct_s3_route_runtime.rs"]
+pub mod runtime;
+pub use runtime::*;
 
-/// Evidence passed from a hypothetical held-source transform stage. This is a
-/// pure value, not proof of source ownership or of cryptographic correctness.
-/// Admission/backend/key/selection values are model inputs only: a future
-/// owner-bound live qualifier must verify them and the selection revision,
-/// never use these values as permission to write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Admission { LegacyNotEnrolled, ExplicitOptIn }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendEvidence { QualifiedS3Conditional, Unsupported, Unknown }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hold { UnsupportedBackend, Selection, BindingOrRevision, UnknownWire, UnsupportedNaming, Policy, WireMismatch, Codec, NoSpecialLayout, IneligiblePack, Singleton, DuplicatePath, BatchLimit }
+
+/// Evidence passed from a held-source transform stage. This is a pure value;
+/// the live runtime verifies source ownership, revisions, capability
+/// qualification, and durable owner/catalog fencing before acting on any plan.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct WireObservation<'a> {
+pub struct WireObservation<'a> {
     pub logical_bytes: u64,
     pub wire_bytes: u64,
     pub format: Format,
@@ -33,25 +43,24 @@ pub(crate) struct WireObservation<'a> {
     pub exact_small_wire: Option<&'a [u8]>,
 }
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FileInput<'a> {
+pub struct FileInput<'a> {
     pub path: &'a str,
     pub directory_id: &'a str,
     pub excluded_by_existing_rules: bool,
     pub observation: Option<WireObservation<'a>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Route {
+pub enum Route {
     LegacyUnchanged,
     Hold(Hold),
     SplitCandidate(SplitDecisionV2),
     /// Exactly observed nonsplit transform, not a raw legacy upload command.
     NonsplitTransformCandidate,
     /// Candidate peers share directory, format, encryption and key version.
-    /// Physical packing/rollover and acknowledgement remain unimplemented.
     PackCandidate { peers: Vec<usize> },
 }
 
-pub(crate) struct RouteContext<'a> {
+pub struct RouteContext<'a> {
     pub admission: Admission,
     pub backend: BackendEvidence,
     pub binding: &'a Binding,
@@ -71,7 +80,7 @@ fn opaque_directory_id(s: &str) -> bool { s.len() == 64 && s.bytes().all(|c| c.i
 /// Plan only. An opted-in unsupported path is HOLD; there is intentionally no
 /// route that turns a configured processor into the ordinary Raw publisher.
 /// LegacyNotEnrolled is inert even if hypothetical policy values are present.
-pub(crate) fn plan(ctx: &RouteContext<'_>, files: &[FileInput<'_>]) -> Vec<Route> {
+pub fn plan(ctx: &RouteContext<'_>, files: &[FileInput<'_>]) -> Vec<Route> {
     if ctx.admission == Admission::LegacyNotEnrolled { return vec![Route::LegacyUnchanged; files.len()]; }
     if ctx.backend != BackendEvidence::QualifiedS3Conditional { return vec![Route::Hold(Hold::UnsupportedBackend); files.len()]; }
     if ctx.policy.binding() != ctx.binding || ctx.split.binding() != ctx.binding ||

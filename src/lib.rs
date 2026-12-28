@@ -123,8 +123,8 @@ mod direct_gap_native;
 #[cfg(test)]
 mod native_progress_mailbox_model;
 
-#[cfg(test)]
-mod direct_s3_processor_route;
+pub mod direct_s3_processor_route;
+pub mod direct_s3_route_cli;
 pub mod direct_s3_host_catalog_contract;
 pub mod direct_s3_host_catalog_sqlite;
 pub mod direct_s3_namespace_cas;
