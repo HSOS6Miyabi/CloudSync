@@ -8685,7 +8685,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             localHost.stop_connecting=[]{};
             auto wizard=std::make_shared<setup_ui::WizardUi>(std::move(localHost));wizard->build(fixture);
             setup_ui::Initial initial;initial.configured=true;initial.server_url=L"http://127.0.0.1:1";
-            initial.token=L"0123456789abcdef"; // fixed synthetic value, never sentinitial.root=rootPath.wstring();initial.state=statePath.wstring();
+            initial.token=L"0123456789abcdef";initial.root=rootPath.wstring();initial.state=statePath.wstring(); // fixed synthetic value, never sent
             wizard->open(initial);for(int i=0;i<5;++i)wizard->next();
             if(!wizard->waiting_for_reconnect()||wizard->step()!=setup_ui::Step::Review||child)
                 throw std::runtime_error("retry notice fixture did not reach isolated connecting Review");
