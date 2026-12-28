@@ -154,7 +154,7 @@ enum ManagedFreshRawPartProfile{
     Standard4MiB,
 }
 #[cfg(windows)]
-#[derive(Clone,Copy,ValueEnum)]
+#[derive(Clone,Copy,clap::ValueEnum)]
 enum ManagedSplitV3PartProfile {
     #[value(name="standard-4-mib")]
     Standard4MiB,
