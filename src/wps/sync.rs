@@ -15,6 +15,8 @@
 mod remote_delete;
 mod remote_original_receipt;
 mod remote_namespace;
+#[cfg(windows)]
+mod local_replace;
 use wps365_sdk::client::{TransferProgress, WpsClient, WpsFile, WpsIdentity, WpsSpace};
 use super::explorer_progress::{Direction,ExplorerPlan};
 use crate::cloud::{self, wps_placeholder_at, WpsCloud};
@@ -4163,6 +4165,35 @@ impl WpsSync {
                 now.size==node.size&&now.fsha==node.fsha,"saved-seed remote download identity changed");
         }else if let Some(base)=self.baseline.get(path){self.preserve_upload_revision(path,base,remote,Some(&download.hash))?;}
         self.ensure_local_unchanged(path, expected_local)?;
+        // On Windows, an existing ordinary file requires a recoverable
+        // handle-bound no-replace transaction rather than pathname overwrite.
+        // The old and stage remain held until exact baseline commit.
+        #[cfg(windows)]
+        if !seed_only {
+            if let Some(expected)=expected_local {
+                let client=self.client.clone();
+                let authority=||client.check_bound_sync_session();
+                let remote_revision=local_replace::RemoteRevision{group:node.group_id,file:node.id,parent:node.parent_id,
+                    version:node.fver,stored_size:node.size,stored_sha1:node.fsha.clone(),name:node.remote_name.clone(),mtime:node.mtime};
+                let downloaded_size=download.size;
+                let mut replacement=local_replace::publish(&self.w,&mut self.db,&self.baseline,path,expected,
+                    download.file,&download.hash,downloaded_size,remote_revision,&authority,|_|Ok(()))?;
+                let result=(||->Result<()>{
+                    let local=replacement.entry(&self.w,&authority)?;
+                    let mut base=Baseline::from_parts(&local,&node.as_file(),node.parent_id);
+                    if let Some(old)=self.baseline.get(path){
+                        if old.remote_id==node.id&&old.group_id==node.group_id&&old.upload_revision.as_ref().is_some_and(|r|r.hash==local.hash&&r.size==local.size){
+                            base.upload_revision=old.upload_revision.clone();
+                        }
+                    }
+                    if base.upload_revision.is_none(){base.upload_revision=self.adopt_observed_upload_revision(path,&local,&node)?;}
+                    replacement.commit(&self.w,&mut self.db,&mut self.baseline,base,&authority)?;
+                    Self::activity(path,"downloaded",downloaded_size);
+                    Ok(())
+                })();
+                return result.map_err(local_replace::retained_error);
+            }
+        }
         let expected_hash = download.hash.clone();
         let downloaded_size = download.size;
         let mut created_stage_id=None;
@@ -4182,9 +4213,14 @@ impl WpsSync {
             // placeholder by pathname to recover from a failed/unsupported
             // provider update. Ordinary replacement retains its former atomic
             // publication semantics; this readback is not filesystem CAS.
-            require_ordinary_download_destination(&dest,expected_local.context("WPS ordinary download destination expectation unavailable")?)?;
-            download.file.persist(&dest).map_err(|e| anyhow!("replace local file {path}: {}", e.error))?;
-            None
+            #[cfg(windows)]
+            {bail!("Windows ordinary replacement requires held no-replace transaction")}
+            #[cfg(not(windows))]
+            {
+                require_ordinary_download_destination(&dest,expected_local.context("WPS ordinary download destination expectation unavailable")?)?;
+                download.file.persist(&dest).map_err(|e| anyhow!("replace local file {path}: {}", e.error))?;
+                None
+            }
         };
         let local = if let Some(held)=held_download.as_mut(){held.entry(&dest,&expected_hash,downloaded_size)?}
             else{self.w.inspect(path, None, true)?};

@@ -1,15 +1,15 @@
-//! Read-only admission for the reserved future WPS ordinary-replace journal.
-//! No writer, migration, recovery, or cleanup is enabled in this revision.
+//! Conservative admission for the WPS ordinary-replace journal.
+//! This guard never recovers, migrates or cleans an unresolved operation.
 //! A row of either type (even a purported completion) requires a future
 //! explicitly qualified recovery reader. Never interpret opaque row bytes.
 use anyhow::{ensure,Result};
 use rusqlite::Connection;
 const PENDING:&str="wps_local_replace_pending_v1";
 const RECEIPT:&str="wps_local_replace_receipt_v1";
-// Guard-only exact schema anchor; creation is deliberately NOT provided.
-// A later writer requires separate review of the bounded opaque record fields.
-const PENDING_DDL:&str="CREATE TABLE wps_local_replace_pending_v1(op TEXT PRIMARY KEY,path TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>0),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 65536)) WITHOUT ROWID";
-const RECEIPT_DDL:&str="CREATE TABLE wps_local_replace_receipt_v1(op TEXT PRIMARY KEY,epoch INTEGER NOT NULL CHECK(epoch>0),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 65536)) WITHOUT ROWID";
+// Exact schema anchor; only the separately qualified writer may create it.
+// Occupied rows remain opaque to admission and always stop ordinary sync.
+pub(super) const PENDING_DDL:&str="CREATE TABLE wps_local_replace_pending_v1(op TEXT PRIMARY KEY,path TEXT NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>0),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 65536)) WITHOUT ROWID";
+pub(super) const RECEIPT_DDL:&str="CREATE TABLE wps_local_replace_receipt_v1(op TEXT PRIMARY KEY,epoch INTEGER NOT NULL CHECK(epoch>0),record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 65536)) WITHOUT ROWID";
 
 #[derive(Debug)]
 struct Occupied;
@@ -35,6 +35,16 @@ pub(super) fn require_sync_clear(db:&Connection)->Result<()>{
 // observational read guard, not a SQLite or filesystem CAS against an
 // unrelated external writer. It does not create or activate any schema.
 pub(super) fn require_clear(db:&Connection)->Result<()>{
+    if !qualified_schema(db)?{return Ok(())}
+    let occupied:bool=db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.wps_local_replace_pending_v1)
+           OR EXISTS(SELECT 1 FROM main.wps_local_replace_receipt_v1)",[],|r|r.get(0))?;
+    if occupied{return Err(Occupied.into())}
+    Ok(())
+}
+// Reuse exactly the same shape/trigger/shadow qualification while one
+// admitted operation is active; this does NOT qualify the record itself.
+pub(super) fn qualified_schema(db:&Connection)->Result<bool>{
     // Query only the reserved versioned namespace; no row data/credentials.
     // A temp shadow, alternate version, view, trigger or secondary index in
     // that namespace is not an empty journal. Always qualify exact main.
@@ -64,7 +74,7 @@ pub(super) fn require_clear(db:&Connection)->Result<()>{
         }
     }
     // Neither table exists: preserve original legacy behavior and data.
-    if !pending&&!receipt{return Ok(())}
+    if !pending&&!receipt{return Ok(false)}
     ensure!(pending&&receipt,"WPS local replacement journal incomplete; retained");
     // Existing baseline/meta triggers or temporary shadows would make a
     // future receipt unsafe. Only apply this extra guard when the reserved
@@ -76,11 +86,7 @@ pub(super) fn require_clear(db:&Connection)->Result<()>{
             WHERE lower(name) IN ('wps_base','wps_meta') OR lower(tbl_name) IN ('wps_base','wps_meta'))",
         [],|r|r.get(0))?;
     ensure!(!shadow,"WPS local replacement journal baseline shadow or trigger; retained");
-    let occupied:bool=db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.wps_local_replace_pending_v1)
-           OR EXISTS(SELECT 1 FROM main.wps_local_replace_receipt_v1)",[],|r|r.get(0))?;
-    if occupied{return Err(Occupied.into())}
-    Ok(())
+    Ok(true)
 }
 #[cfg(test)]
 mod tests{

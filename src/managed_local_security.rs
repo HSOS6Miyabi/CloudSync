@@ -839,6 +839,36 @@
    }
   }
   pub fn acl_fingerprint(p:&Path)->Result<String>{ordinary(p,false)?;acl_fingerprint_handle(&handle(p)?)}
+  // Separate ordinary directory observation for WPS held replacement.
+  // Do not weaken file-only locked_id or assume ordinary ancestors are
+  // current-user private: read their exact ACL, not modify it.
+  pub(crate) fn wps_replace_directory_attrs(attributes:u32)->bool{attributes&0x410==0x10}
+  pub(crate) fn wps_replace_directory_lease(p:&Path)->Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY,FILE_SHARE_READ,FILE_SHARE_WRITE};
+   ordinary(p,true)?;
+   let f=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY|READ_CONTROL)
+    .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+   ensure!(wps_replace_directory_attrs(f.metadata()?.file_attributes()),"unsafe WPS replacement directory");
+   Ok(f)
+  }
+  pub(crate) fn wps_replace_directory_acl(f:&File)->Result<String>{
+   use windows_sys::Win32::Security::GROUP_SECURITY_INFORMATION;
+   use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+   ensure!(wps_replace_directory_attrs(f.metadata()?.file_attributes()),"unsafe WPS replacement directory ACL");
+   unsafe{
+    let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());
+    let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
+    let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut owner,&mut group,&mut acl,null_mut(),&mut sd);
+    let _descriptor=Local(sd);
+    ensure!(err==0&&!sd.is_null()&&!owner.is_null()&&!group.is_null()&&!acl.is_null()
+     &&IsValidSid(owner)!=0&&IsValidSid(group)!=0,"WPS replacement directory ACL unavailable");
+    let mut text=null_mut();let mut len=0;
+    ensure!(ConvertSecurityDescriptorToStringSecurityDescriptorW(sd,SDDL_REVISION_1,flags,&mut text,&mut len)!=0&&!text.is_null(),"WPS replacement directory ACL cannot be identified");
+    let _text=Local(text.cast());ensure!(len>0&&len<=65536,"WPS replacement directory ACL bound");
+    let mut hash=blake3::Hasher::new();for c in std::slice::from_raw_parts(text,len as usize){hash.update(&c.to_le_bytes());}
+    Ok(hash.finalize().to_hex().to_string())
+   }
+  }
    pub fn rename_locked(f:&File,to:&Path)->Result<()>{
     use windows_sys::Win32::Storage::FileSystem::{SetFileInformationByHandle,FileRenameInfo,FILE_RENAME_INFO};
     // Win32 FILE_RENAME_INFO: the counted name excludes a terminator, while

@@ -255,6 +255,14 @@ fn seed_only_safe_api_error(status:u16,result:&str)->ApiError{
     };
     ApiError{status,result:safe,message:String::new()}
 }
+// A provider-signed history URL contains authorization in its query. The
+// blocking reqwest transport attaches the full URL to failures. Keep the
+// original typed error, cause/status and useful scheme/host/path; only
+// remove the query and fragment from the error-owned URL, not the request.
+fn history_signed_transport_error(mut error:reqwest::Error)->reqwest::Error{
+    if let Some(url)=error.url_mut(){url.set_query(None);url.set_fragment(None);}
+    error
+}
 fn read_seed_only_metadata_body(reader:impl Read,advertised:Option<u64>)->Result<Vec<u8>>{
     ensure!(advertised.is_none_or(|n|n<=SEED_ONLY_MAX_METADATA_BYTES),"saved-seed metadata response exceeds bound");
     let mut body=Vec::with_capacity(advertised.unwrap_or(8192).min(SEED_ONLY_MAX_METADATA_BYTES) as usize);
@@ -4415,7 +4423,7 @@ impl WpsClient {
             let url=info.get("url").and_then(Value::as_str).context("WPS history download response has no URL")?;
             self.enforce_owned_fixture_url(url)?;
             let response=self.http.get(url).header(USER_AGENT,&self.user_agent)
-                .timeout(Duration::from_secs(300)).send().context("download WPS historical revision")?;
+                .timeout(Duration::from_secs(300)).send().map_err(history_signed_transport_error).context("download WPS historical revision")?;
             let status=response.status();
             let can_retry = attempt + 1 < attempts;
             if status == reqwest::StatusCode::OK {
@@ -5845,6 +5853,34 @@ mod tests {
         assert!(client.upload_file_for_path_with_stats(1, 1, "Vault/../absent.bin", "absent.bin", &source, None).is_err());
         assert!(root.path().read_dir().unwrap().next().is_none());
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn history_signed_transport_error_redacts_query_and_fragment_only()->Result<()>{
+        use super::*;
+        // reqwest's explicit HTTPS-only policy rejects this synthetic HTTP
+        // URL before the connector/DNS/socket is used. Its blocking error
+        // still carries the original query and fragment. No real URL,
+        // account, saved session or credential is involved.
+        let client=Client::builder().no_proxy().https_only(true)
+            .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(1)).build()?;
+        let error=match client.get("http://fixture.invalid/history/exact?sig=synthetic-history-only#synthetic-fragment").send(){
+            Err(e)=>e,Ok(_)=>panic!("HTTPS-only synthetic fixture accepted HTTP")
+        };
+        ensure!(error.is_builder()&&error.url().and_then(|u|u.query())==Some("sig=synthetic-history-only"),
+            "fixture must exercise the actual reqwest error URL");
+        assert!(error.to_string().contains("synthetic-history-only"));
+        let status=error.status();let source=std::error::Error::source(&error).map(ToString::to_string);
+        let error=history_signed_transport_error(error);
+        assert!(error.is_builder());assert_eq!(error.status(),status);
+        assert_eq!(std::error::Error::source(&error).map(ToString::to_string),source);
+        let url=error.url().context("retained transport error URL")?;
+        assert_eq!(url.as_str(),"http://fixture.invalid/history/exact");
+        let rendered=error.to_string();assert!(rendered.contains("http://fixture.invalid/history/exact"));
+        assert!(!rendered.contains("synthetic-history-only")&&!rendered.contains("synthetic-fragment"));
+        assert!(url.query().is_none()&&url.fragment().is_none());
+        Ok(())
     }
 
     #[test]
