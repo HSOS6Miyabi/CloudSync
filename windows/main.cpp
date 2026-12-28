@@ -172,7 +172,7 @@ std::wstring baseSettings=L"Software\\CloudSync\\Desktop";
 std::wstring startupKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 fs::path smokeDirectory;
 std::wstring smokeRetiredName;
-bool smokeCleanup=false;
+bool smokeCleanup=false,smokeRetryNoticeOnly=false;
 std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
@@ -8662,6 +8662,92 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #include "managed_local_native_test.h"
 #include "managed_product_native_test.h"
 #endif
+    // Narrow UI-only smoke: the normal Desktop builds the real WizardUi in
+    // its existing fresh SmokeIsolation namespace. No actual sync agent,
+    // provider, credentials, registration, screenshots or broad smoke cases.
+    winrt::fire_and_forget smoke_retry_notice_only(){
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        bool passed=false;
+        try{
+            if(!smoke||!smokeRetryNoticeOnly||smokeDirectory.empty()||!profileId.starts_with(L"smoke-")||
+               !smokeRetiredName.empty()||smokeCleanup||child||workspace_configured())
+                throw std::runtime_error("retry notice smoke isolation missing");
+            smokeRetainDirectory=true;
+            auto rootPath=smokeDirectory/L"retry-notice-root",statePath=smokeDirectory/L"retry-notice-index";
+            if(!fs::create_directory(rootPath)||!fs::create_directory(statePath))
+                throw std::runtime_error("retry notice fixture directories occupied");
+            auto owner=settings.Content().as<Grid>();auto fixture=Grid();
+            fixture.Width(420);fixture.MaxWidth(420);fixture.MaxHeight(540);
+            owner.Children().Append(fixture);
+            struct RemoveFixture{Grid owner,fixture;~RemoveFixture(){uint32_t i{};if(owner.Children().IndexOf(fixture,i))owner.Children().RemoveAt(i);}} removeFixture{owner,fixture};
+            setup_ui::Host localHost;localHost.theme=[&]{return owner.ActualTheme();};
+            localHost.connect=[](setup_ui::Final const&,std::wstring&){return setup_ui::ConnectResult::Starting;};
+            localHost.stop_connecting=[]{};
+            auto wizard=std::make_shared<setup_ui::WizardUi>(std::move(localHost));wizard->build(fixture);
+            setup_ui::Initial initial;initial.configured=true;initial.server_url=L"http://127.0.0.1:1";
+            initial.token=L"synthetic-fixture-not-credentials";initial.root=rootPath.wstring();initial.state=statePath.wstring();
+            wizard->open(initial);for(int i=0;i<5;++i)wizard->next();
+            if(!wizard->waiting_for_reconnect()||wizard->step()!=setup_ui::Step::Review||child)
+                throw std::runtime_error("retry notice fixture did not reach isolated connecting Review");
+            auto countId=[](auto&& self,DependencyObject const& node,std::wstring_view id)->int{
+                if(!node)return 0;int count=0;
+                if(auto element=node.try_as<FrameworkElement>())count=std::wstring_view(AutomationProperties::GetAutomationId(element))==id?1:0;
+                for(int i=0;i<VisualTreeHelper::GetChildrenCount(node);++i)count+=self(self,VisualTreeHelper::GetChild(node,i),id);
+                return count;
+            };
+            auto findId=[](auto&& self,DependencyObject const& node,std::wstring_view id)->FrameworkElement{
+                if(!node)return nullptr;
+                if(auto element=node.try_as<FrameworkElement>();element&&std::wstring_view(AutomationProperties::GetAutomationId(element))==id)return element;
+                for(int i=0;i<VisualTreeHelper::GetChildrenCount(node);++i)if(auto found=self(self,VisualTreeHelper::GetChild(node,i),id))return found;
+                return nullptr;
+            };
+            auto verifyNotice=[&]{
+                fixture.UpdateLayout();auto error=wizard->error_block();auto cancel=wizard->cancel_button();
+                auto body=findId(findId,fixture,L"WizardBodyScroll").try_as<ScrollViewer>();
+                if(!body||!error||!cancel||countId(countId,fixture,L"WizardError")!=1||
+                   error.Visibility()!=Visibility::Visible||error.Text().empty()||!cancel.IsEnabled()||
+                   !Peers::FrameworkElementAutomationPeer::CreatePeerForElement(error))
+                    throw std::runtime_error("retry notice or Cancel peer unavailable");
+                auto ep=error.TransformToVisual(fixture).TransformPoint({0,0});
+                auto bp=body.TransformToVisual(fixture).TransformPoint({0,0});
+                auto cp=cancel.TransformToVisual(fixture).TransformPoint({0,0});
+                if(error.ActualHeight()<=0||cancel.ActualHeight()<=0||ep.Y+1<bp.Y+body.ActualHeight()||
+                   ep.Y>=cp.Y||cp.Y+cancel.ActualHeight()>fixture.ActualHeight()+1)
+                    throw std::runtime_error("retry notice geometry or Cancel unavailable");
+            };
+            co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
+            wizard->first_sync_retry();verifyNotice();
+            auto prior=wizard->error_block();auto text=prior.Text();
+            wizard->first_sync_started(true);verifyNotice();
+            if(wizard->error_block()!=prior||prior.Text()!=text)throw std::runtime_error("automatic retry lost the same error peer");
+            wizard->first_sync_retry();verifyNotice();
+            if(wizard->error_block()!=prior)throw std::runtime_error("automatic retry recreated the error peer");
+            wizard->first_sync_resume_requested();fixture.UpdateLayout();
+            if(wizard->error_block().Visibility()!=Visibility::Collapsed)throw std::runtime_error("explicit resume kept the obsolete notice");
+            wizard->first_sync_retry();verifyNotice();wizard->first_sync_started(true);verifyNotice();
+            wizard->mark_connected();fixture.UpdateLayout();
+            if(countId(countId,fixture,L"WizardError")!=0||wizard->step()!=setup_ui::Step::Result||child)
+                throw std::runtime_error("success did not clear retry notice or launched an agent");
+            // A real WinUI visual-tree/layout/peer observation, not a live
+            // provider first-use result and not a screenshot/pixel witness.
+            passed=true;
+        }catch(...){trace("retry notice smoke: fixed failure");}
+        // Fixed own smoke-directory leaf, CreateNew only. Retain evidence
+        // even on failure; caller must independently bind the fresh fixture.
+        if(!smokeDirectory.empty()&&profileId.starts_with(L"smoke-")){
+            smokeRetainDirectory=true;
+            auto path=smokeDirectory/L"retry-notice-result.json";
+            auto file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(file!=INVALID_HANDLE_VALUE){
+                std::string_view data=passed?
+                    R"({"scope":"owned_retry_notice_ui_fixture","passed":true,"real_winui_layout_peer":true,"actual_sync_agent":false,"provider_tested":false,"pixel_tested":false})":
+                    R"({"scope":"owned_retry_notice_ui_fixture","passed":false,"actual_sync_agent":false,"provider_tested":false,"pixel_tested":false})";
+                DWORD written{};auto saved=WriteFile(file,data.data(),static_cast<DWORD>(data.size()),&written,nullptr)&&written==data.size()&&FlushFileBuffers(file);
+                CloseHandle(file);passed=passed&&saved;
+            }else passed=false;
+        }else passed=false;
+        smokePassed=passed;trace(passed?"retry notice smoke: PASS":"retry notice smoke: HOLD/RED");quit();
+    }
     winrt::fire_and_forget smoke_test(){
         auto lifetime=get_strong();winrt::apartment_context ui;
         auto report=[](std::string const& value){
@@ -10643,6 +10729,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(firstUseTest||firstUseFailure||firstUseResume||firstUseWps||firstUseWpsDiagnostic||firstUsePause||firstUseWebdav||firstUseFtps||firstUseSftp){show_settings(0);first_use_local_test(firstUseFailure,firstUseResume,firstUseWps,firstUseWpsDiagnostic,firstUsePause,firstUseWebdav,firstUseRetained,firstUseCapability,firstUseFtps,firstUseSftp,firstUseDirectSelection);return;}
         if(pauseRestartRequested){fs::path local,index,remote;if(!pause_restart_fixture(local,index,remote)){first_use_pause_restart_test();return;}}
 #endif
+        if(smokeRetryNoticeOnly){show_settings(0);smoke_retry_notice_only();return;}
         if(!smokeDirectory.empty()&&smokeRetiredName.empty()&&!pauseRestartRequested){trace("smoke: activate settings");show_settings(0);trace("smoke: settings active");smoke_test();return;}
         auto directStartup=review_unfinished_direct_startup();
         if(directStartup!=DirectPendingStartup::Legacy){
@@ -10813,12 +10900,14 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                 return cs_notice::handle_activation_launch()?0:1;
             }catch(...){return 1;}
         }
-        smoke=has(L"--smoke-test");
+        smokeRetryNoticeOnly=has(L"--smoke-wizard-retry-notice");
+        smoke=has(L"--smoke-test")||smokeRetryNoticeOnly;
         if(smoke){
             if(args.size()!=1)return 64;
             isolation.initialize();
             wchar_t census[16]{};
             auto length=GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16);
+            if(smokeRetryNoticeOnly&&length)return 64; // never combine distinct smoke scopes
             smokeCleanup=length==7&&std::wstring_view(census)==L"cleanup";
             if(smokeCleanup||(length==5&&std::wstring_view(census)==L"reuse")){
                 try{isolation.seed_retired_workspace();}catch(...){trace("smoke: replacement fixture failed");return 1;}
