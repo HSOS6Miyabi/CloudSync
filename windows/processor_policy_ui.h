@@ -101,13 +101,15 @@ inline std::wstring safe_cli_error(std::string const& raw, DWORD exitCode) {
 }
 
 inline std::wstring friendly_error(std::wstring const& code) {
-    if(code==L"ordinary-preview-only")return tr_text(L"Read-only policy preview. This workspace has no verified transfer integration.",L"仅可预览策略：此工作区尚未验证传输集成。");
+    if (code == L"ordinary-preview-only")
+        return tr_text(L"Read-only policy preview. This workspace has no verified transfer integration.",
+                       L"仅可预览策略：此工作区尚未验证传输集成。");
     if (code == L"master-required")
         return tr_text(L"The protected shared master key is unavailable. Enter the shared master key in the Managed Local window first.",
                        L"未找到本机受保护的共享主密钥，请先在受管理本地仓库窗口输入共享主密钥。");
     if (code == L"revision-conflict")
-        return tr_text(L"Policy revision changed concurrently. Refresh latest rules before saving again.",
-                       L"预处理策略版本已并发变更，请刷新最新规则后重新保存。");
+        return tr_text(L"Policy revision changed concurrently. Select 'Refresh policy' above to load the latest rules before saving again.",
+                       L"预处理策略版本已并发变更，请点击上方“刷新策略”加载最新规则后再重新保存。");
     if (code == L"outside-workspace")
         return tr_text(L"The selected folder or file must be inside the current workspace root.",
                        L"所选子文件夹或文件必须位于当前工作区根目录之内。");
@@ -123,11 +125,26 @@ inline std::wstring friendly_error(std::wstring const& code) {
     if (code == L"invalid-path-or-rule")
         return tr_text(L"Enter a valid relative workspace path (for example: archive/2026 or docs/report.pdf).",
                        L"请输入有效的工作区相对路径（例如 archive/2026 或 docs/report.pdf）。");
+    if (code == L"invalid-local-path")
+        return tr_text(L"The workspace or state directory path is unavailable. Reopen this workspace and try again.",
+                       L"工作区或状态目录路径无效，请重新打开此工作区后重试。");
     if (code == L"companion-unavailable")
         return tr_text(L"Paired cloudsync.exe companion was not found next to CloudSyncDesktop.exe.",
                        L"未在桌面程序同目录找到配套的 cloudsync.exe。");
-    return tr_text(L"Preprocessor policy command did not complete. Diagnostic code: ",
-                   L"透明预处理策略操作未完成。诊断代码：") + code;
+    if (code == L"operation-interrupted")
+        return tr_text(L"The policy query timed out and was stopped. Select 'Refresh policy' to try again.",
+                       L"策略查询超时并已中止，请点击“刷新策略”重试。");
+    if (code == L"mutation-uncertain")
+        return tr_text(L"The save operation timed out and its outcome is uncertain. Select 'Refresh policy' or close and reopen to verify the saved rules.",
+                       L"保存操作超时，无法确认是否已写入。请点击“刷新策略”或关闭后重新打开，以核对当前策略。");
+    if (code == L"child-read-failed" || code == L"invalid-receipt")
+        return tr_text(L"Could not read a valid response from the companion process. Select 'Refresh policy' to retry.",
+                       L"无法读取配套程序返回的有效策略结果，请点击“刷新策略”重试。");
+    if (code == L"result-too-large")
+        return tr_text(L"The policy response exceeded the display size limit. Select 'Refresh policy' or inspect the workspace configuration.",
+                       L"策略响应超出显示大小限制，请点击“刷新策略”或检查工作区配置。");
+    return tr_text(L"Preprocessor policy command did not complete. Select 'Refresh policy' to retry. Diagnostic code: ",
+                   L"透明预处理策略操作未完成，请点击“刷新策略”重试。诊断代码：") + code;
 }
 
 inline EffectiveView parse_effective(JsonObj const& eff) {
@@ -311,7 +328,10 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
     std::string raw;
     bool readFailed = false, tooLarge = false, timedOut = false;
     for (;;) {
-        if (GetTickCount64() >= deadline) timedOut = true; // Keep the original child until natural terminal; mutation may have committed.
+        if (GetTickCount64() >= deadline) {
+            timedOut = true;
+            break;
+        }
         DWORD available = 0;
         if (PeekNamedPipe(reader.value, nullptr, 0, nullptr, &available, nullptr) && available) {
             char chunk[4096]{};
@@ -328,17 +348,25 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
         if (WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0) break;
         Sleep(12);
     }
+    bool mutationUncertain = false;
     if (readFailed || timedOut) {
-        // Never force-kill a possibly committed policy operation or allow a second one while live.
-        WaitForSingleObject(child.value, INFINITE);
+        if (req.verb == CliVerb::Get) {
+            TerminateProcess(child.value, 1);
+            WaitForSingleObject(child.value, 2000);
+        } else {
+            // Bound wait so Closing is never trapped forever; report uncertain outcome.
+            WaitForSingleObject(child.value, 2000);
+            mutationUncertain = true;
+        }
     }
     DWORD exitCode = 1;
-    if (!GetExitCodeProcess(child.value, &exitCode)) readFailed = true;
+    if (!mutationUncertain && !GetExitCodeProcess(child.value, &exitCode)) readFailed = true;
     struct RawWipe {
         std::string& value;
         ~RawWipe() { if (!value.empty()) SecureZeroMemory(value.data(), value.size()); }
     } rawWipe{raw};
 
+    if (mutationUncertain) return fail_snapshot(L"mutation-uncertain");
     if (timedOut) return fail_snapshot(L"operation-interrupted");
     if (readFailed) return fail_snapshot(L"child-read-failed");
     if (tooLarge) return fail_snapshot(L"result-too-large");
@@ -464,6 +492,21 @@ inline std::wstring format_tri_label(std::wstring const& v) {
     return tr_text(L"inherit", L"继承");
 }
 
+inline std::wstring format_preview_route(std::wstring const& route) {
+    if (route == L"provider") return tr_text(L"Provider", L"存储服务提供方");
+    if (route == L"self_hosted" || route == L"self-hosted") return tr_text(L"Self-hosted", L"自托管缩略图");
+    if (route == L"local") return tr_text(L"Local", L"本地");
+    if (route == L"none" || route == L"off" || route == L"disabled") return tr_text(L"Off", L"关闭");
+    return route;
+}
+
+inline std::wstring format_defaults_summary(EffectiveView const& e) {
+    return tr_text(L"Compression: ", L"默认压缩：") + format_comp_label(e.compression) +
+        tr_text(L" · Content encryption: ", L" · 内容加密：") + (e.contentCrypt ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
+        tr_text(L" · Thumbnail route: ", L" · 缩略图路由：") + format_preview_route(e.previewRoute) +
+        tr_text(L" · Large-file split: ", L" · 大文件切块：") + format_split_label(e.splitMode);
+}
+
 inline std::wstring format_effective_summary(TargetView const& t) {
     if (!t.present) {
         return tr_text(
@@ -477,17 +520,48 @@ inline std::wstring format_effective_summary(TargetView const& t) {
     return subject +
         tr_text(L"Resolved compression policy: ", L"解析后的压缩策略：") + format_comp_label(e.compression) +
         tr_text(L" · Content encryption: ", L" · 内容加密：") + (e.contentCrypt ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
-        tr_text(L" · Thumbnail route: ", L" · 缩略图路由：") + e.previewRoute +
+        tr_text(L" · Thumbnail route: ", L" · 缩略图路由：") + format_preview_route(e.previewRoute) +
         tr_text(L" · Large-file split: ", L" · 大文件切块：") + format_split_label(e.splitMode);
 }
 
-inline std::wstring format_rule_row(RuleItem const& r) {
+inline std::wstring format_rule_title(RuleItem const& r) {
     std::wstring kindTag = r.kind == L"file" ? tr_text(L"[File] ", L"[文件] ") : tr_text(L"[Folder] ", L"[目录] ");
-    return kindTag + r.path + L"  →  " +
-        tr_text(L"compress=", L"压缩=") + format_comp_label(r.compression) +
-        tr_text(L", crypt=", L", 加密=") + format_tri_label(r.contentCrypt) +
-        tr_text(L", preview=", L", 加密缩略图=") + format_tri_label(r.selfPreview) +
-        tr_text(L", split=", L", 切块=") + format_split_label(r.splitMode);
+    return kindTag + r.path;
+}
+
+inline std::wstring format_rule_detail(RuleItem const& r) {
+    return tr_text(L"Compression: ", L"压缩：") + format_comp_label(r.compression) +
+        tr_text(L" · Crypt: ", L" · 加密：") + format_tri_label(r.contentCrypt) +
+        tr_text(L" · Thumbnail: ", L" · 缩略图：") + format_tri_label(r.selfPreview) +
+        tr_text(L" · Split: ", L" · 切块：") + format_split_label(r.splitMode);
+}
+
+inline std::wstring format_rule_row(RuleItem const& r) {
+    return format_rule_title(r) + L"  →  " + format_rule_detail(r);
+}
+
+inline void apply_accent_style(Button const& target) noexcept {
+    try {
+        if (auto app = Application::Current()) {
+            if (auto found = app.Resources().TryLookup(box_value(L"AccentButtonStyle"))) {
+                if (auto style = found.try_as<Style>()) target.Style(style);
+            }
+        }
+    } catch (...) {}
+}
+
+inline void apply_secondary_foreground(TextBlock const& target) noexcept {
+    try {
+        if (auto app = Application::Current()) {
+            if (auto found = app.Resources().TryLookup(box_value(L"TextFillColorSecondaryBrush"))) {
+                if (auto b = found.try_as<Media::Brush>()) {
+                    target.Foreground(b);
+                    return;
+                }
+            }
+        }
+    } catch (...) {}
+    target.Opacity(0.75);
 }
 
 struct DialogState : std::enable_shared_from_this<DialogState> {
@@ -508,8 +582,11 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
 
     ContentDialog dialog{nullptr};
     ProgressBar progress{nullptr};
+    InfoBar statusBar{nullptr};
+    Button refreshBtn{nullptr};
     TextBlock surfaceSummary{nullptr};
     TextBlock statusText{nullptr};
+    TextBlock readonlyDefaultsSummary{nullptr};
 
     ComboBox defaultCompression{nullptr};
     ToggleSwitch defaultCrypt{nullptr};
@@ -534,6 +611,36 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
     ListBox ruleList{nullptr};
     Button removeSelectedBtn{nullptr};
 
+    void clear_controls() noexcept {
+        dialog = nullptr;
+        progress = nullptr;
+        statusBar = nullptr;
+        refreshBtn = nullptr;
+        surfaceSummary = nullptr;
+        statusText = nullptr;
+        readonlyDefaultsSummary = nullptr;
+        defaultCompression = nullptr;
+        defaultCrypt = nullptr;
+        defaultPreview = nullptr;
+        defaultSplit = nullptr;
+        saveDefaultBtn = nullptr;
+        ruleKind = nullptr;
+        rulePath = nullptr;
+        browseFolderBtn = nullptr;
+        browseFileBtn = nullptr;
+        previewTargetBtn = nullptr;
+        ruleCompression = nullptr;
+        ruleCrypt = nullptr;
+        rulePreview = nullptr;
+        ruleSplit = nullptr;
+        resolvedSummary = nullptr;
+        saveRuleBtn = nullptr;
+        resetRuleBtn = nullptr;
+        ruleList = nullptr;
+        removeSelectedBtn = nullptr;
+        onSavedCallback = nullptr;
+    }
+
     void wipe_master() noexcept {
         if (!master.empty()) {
             SecureZeroMemory(master.data(), master.size() * sizeof(wchar_t));
@@ -542,28 +649,36 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
     }
     ~DialogState() { wipe_master(); }
 
-    void set_status(std::wstring const& msg) {
+    void set_status(std::wstring const& msg, InfoBarSeverity severity = InfoBarSeverity::Informational) {
         if (statusText) statusText.Text(hstring(msg));
+        if (statusBar) {
+            statusBar.Severity(severity);
+            statusBar.IsOpen(!msg.empty());
+        }
     }
 
     void set_busy(bool value) {
         busy = value;
         if (progress) progress.Visibility(value ? Visibility::Visible : Visibility::Collapsed);
+        if (refreshBtn) refreshBtn.IsEnabled(!value);
         for (auto const& btn : {browseFolderBtn, browseFileBtn, previewTargetBtn}) {
             if (btn) btn.IsEnabled(!value);
         }
-        for(auto const& btn:{saveDefaultBtn,saveRuleBtn,resetRuleBtn})if(btn)btn.IsEnabled(!value&&qualifiedSnapshot&&surface==Surface::ManagedLocal);
-        if (removeSelectedBtn) removeSelectedBtn.IsEnabled(!value && qualifiedSnapshot && surface==Surface::ManagedLocal && ruleList && ruleList.SelectedIndex() >= 0);
-        if (defaultCompression) defaultCompression.IsEnabled(!value&&qualifiedSnapshot&&surface==Surface::ManagedLocal);
-        if (defaultCrypt) defaultCrypt.IsEnabled(!value&&qualifiedSnapshot&&surface==Surface::ManagedLocal);
-        if (defaultPreview) defaultPreview.IsEnabled(!value&&qualifiedSnapshot&&surface==Surface::ManagedLocal);
-        if (defaultSplit) defaultSplit.IsEnabled(!value&&qualifiedSnapshot&&surface==Surface::ManagedLocal);
+        bool canMutate = !value && qualifiedSnapshot && surface == Surface::ManagedLocal;
+        for (auto const& btn : {saveDefaultBtn, saveRuleBtn, resetRuleBtn}) {
+            if (btn) btn.IsEnabled(canMutate);
+        }
+        if (removeSelectedBtn) removeSelectedBtn.IsEnabled(canMutate && ruleList && ruleList.SelectedIndex() >= 0);
+        if (defaultCompression) defaultCompression.IsEnabled(canMutate);
+        if (defaultCrypt) defaultCrypt.IsEnabled(canMutate);
+        if (defaultPreview) defaultPreview.IsEnabled(canMutate);
+        if (defaultSplit) defaultSplit.IsEnabled(canMutate);
         if (ruleKind) ruleKind.IsEnabled(!value);
         if (rulePath) rulePath.IsEnabled(!value);
-        if (ruleCompression) ruleCompression.IsEnabled(!value&&qualifiedSnapshot&&surface==Surface::ManagedLocal);
-        if (ruleCrypt) ruleCrypt.IsEnabled(!value&&qualifiedSnapshot&&surface==Surface::ManagedLocal);
-        if (rulePreview) rulePreview.IsEnabled(!value&&qualifiedSnapshot&&surface==Surface::ManagedLocal);
-        if (ruleSplit) ruleSplit.IsEnabled(!value&&qualifiedSnapshot&&surface==Surface::ManagedLocal);
+        if (ruleCompression) ruleCompression.IsEnabled(canMutate);
+        if (ruleCrypt) ruleCrypt.IsEnabled(canMutate);
+        if (rulePreview) rulePreview.IsEnabled(canMutate);
+        if (ruleSplit) ruleSplit.IsEnabled(canMutate);
         if (ruleList) ruleList.IsEnabled(!value);
     }
 
@@ -590,6 +705,7 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
                      tr_text(L", Split rev ", L"，切块策略版本 ") + std::to_wstring(snap.splitRevision) +
                      tr_text(L" · Root: ", L" · 根目录：") + snap.workspaceRoot;
         if (surfaceSummary) surfaceSummary.Text(hstring(scopeText));
+        if (readonlyDefaultsSummary) readonlyDefaultsSummary.Text(hstring(format_defaults_summary(snap.defaults)));
 
         if (defaultCompression) defaultCompression.SelectedIndex(compression_default_index(snap.defaults.compression));
         if (defaultCrypt) defaultCrypt.IsOn(snap.defaults.contentCrypt);
@@ -603,17 +719,43 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
             int matchIdx = -1;
             ruleList.Items().Clear();
             for (size_t i = 0; i < currentRules.size(); ++i) {
+                auto const& item = currentRules[i];
+                auto titleStr = format_rule_title(item);
+                auto detailStr = format_rule_detail(item);
+                auto fullStr = format_rule_row(item);
+
+                StackPanel rowBody;
+                rowBody.Spacing(2);
+                rowBody.Padding({0, 4, 0, 4});
+                TextBlock titleBlock;
+                titleBlock.Text(hstring(titleStr));
+                titleBlock.FontSize(13);
+                titleBlock.FontWeight(Microsoft::UI::Text::FontWeights::SemiBold());
+                titleBlock.TextWrapping(TextWrapping::NoWrap);
+                titleBlock.TextTrimming(TextTrimming::CharacterEllipsis);
+                titleBlock.MaxLines(1);
+                rowBody.Children().Append(titleBlock);
+
+                TextBlock detailBlock;
+                detailBlock.Text(hstring(detailStr));
+                detailBlock.FontSize(12);
+                detailBlock.TextWrapping(TextWrapping::Wrap);
+                apply_secondary_foreground(detailBlock);
+                rowBody.Children().Append(detailBlock);
+
                 ListBoxItem row;
-                row.Content(box_value(hstring(format_rule_row(currentRules[i]))));
+                row.Content(rowBody);
                 row.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+                ToolTipService::SetToolTip(row, box_value(hstring(fullStr)));
+                Automation::AutomationProperties::SetName(row, hstring(fullStr));
                 ruleList.Items().Append(row);
-                if (!currentTyped.empty() && _wcsicmp(currentRules[i].path.c_str(), currentTyped.c_str()) == 0) {
+                if (!currentTyped.empty() && _wcsicmp(item.path.c_str(), currentTyped.c_str()) == 0) {
                     matchIdx = static_cast<int>(i);
                 }
             }
             if (matchIdx >= 0) ruleList.SelectedIndex(matchIdx);
             suppressRuleSelection = false;
-            if (removeSelectedBtn) removeSelectedBtn.IsEnabled(!busy && qualifiedSnapshot && surface==Surface::ManagedLocal && ruleList.SelectedIndex() >= 0);
+            if (removeSelectedBtn) removeSelectedBtn.IsEnabled(!busy && qualifiedSnapshot && surface == Surface::ManagedLocal && ruleList.SelectedIndex() >= 0);
         }
 
         if (snap.target.present && syncFormToTarget) {
@@ -648,8 +790,14 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
         auto self = shared_from_this();
         winrt::apartment_context ui_thread;
         if (self->busy || self->closed) co_return;
-        if(req.verb!=CliVerb::Get&&self->surface==Surface::OrdinaryWorkspace){self->set_status(friendly_error(L"ordinary-preview-only"));co_return;}
-        if(req.verb!=CliVerb::Get&&!self->qualifiedSnapshot){self->set_status(tr_text(L"Refresh current policy before saving.",L"请先刷新当前策略再保存。"));co_return;}
+        if (req.verb != CliVerb::Get && self->surface == Surface::OrdinaryWorkspace) {
+            self->set_status(friendly_error(L"ordinary-preview-only"), InfoBarSeverity::Warning);
+            co_return;
+        }
+        if (req.verb != CliVerb::Get && !self->qualifiedSnapshot) {
+            self->set_status(tr_text(L"Select 'Refresh policy' above before saving.", L"请先点击上方“刷新策略”后再保存。"), InfoBarSeverity::Warning);
+            co_return;
+        }
         req.surface = self->surface;
         req.workspace = self->workspace;
         req.state = self->stateDir;
@@ -659,7 +807,11 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
         managed_master_cache::Wipe copyWipe{masterCopy};
 
         self->set_busy(true);
-        self->set_status(tr_text(L"Applying verified preprocessor policy operation…", L"正在执行经校验的透明预处理策略操作…"));
+        self->set_status(
+            req.verb == CliVerb::Get
+                ? tr_text(L"Loading verified preprocessor policy…", L"正在读取经校验的透明预处理策略…")
+                : tr_text(L"Applying verified preprocessor policy operation…", L"正在执行经校验的透明预处理策略操作…"),
+            InfoBarSeverity::Informational);
         PolicySnapshot snap;
         co_await winrt::resume_background();
         try {
@@ -669,19 +821,47 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
         }
         co_await ui_thread;
         if (self->closed) co_return;
-        self->qualifiedSnapshot=false;
-        if (!snap.success || snap.workspaceRoot.empty() || !setup_ui::path_within(snap.workspaceRoot,self->workspace.wstring()) || !setup_ui::path_within(self->workspace.wstring(),snap.workspaceRoot)) {
+        bool benignTargetError = (req.verb == CliVerb::Get) &&
+            (snap.failure == L"outside-workspace" || snap.failure == L"invalid-path-or-rule" ||
+             snap.failure == L"kind-mismatch" || snap.failure == L"reparse-point");
+        if (!snap.success) {
+            if (!benignTargetError) self->qualifiedSnapshot = false;
             self->set_busy(false);
-            self->set_status(snap.success?tr_text(L"Current root identity did not match. Reopen this workspace.",L"当前工作区根目录不匹配，请重新打开。"):friendly_error(snap.failure));
+            self->set_status(
+                friendly_error(snap.failure),
+                benignTargetError || snap.failure == L"revision-conflict" || snap.failure == L"mutation-uncertain"
+                    ? InfoBarSeverity::Warning
+                    : InfoBarSeverity::Error);
             co_return;
         }
-        self->qualifiedSnapshot=true;
+        if (snap.workspaceRoot.empty() || !setup_ui::path_within(snap.workspaceRoot, self->workspace.wstring()) || !setup_ui::path_within(self->workspace.wstring(), snap.workspaceRoot)) {
+            self->qualifiedSnapshot = false;
+            self->set_busy(false);
+            self->set_status(tr_text(L"Current root identity did not match. Reopen this workspace.", L"当前工作区根目录不匹配，请重新打开。"), InfoBarSeverity::Error);
+            co_return;
+        }
+        self->qualifiedSnapshot = true;
         self->apply_snapshot(snap, syncFormToTarget);
         self->set_busy(false);
-        self->set_status(okMessage);
+        self->set_status(okMessage, req.verb == CliVerb::Get ? InfoBarSeverity::Informational : InfoBarSeverity::Success);
         if (req.verb != CliVerb::Get && self->onSavedCallback) {
             try { self->onSavedCallback(); } catch (...) {}
         }
+    }
+
+    void trigger_preview_target() {
+        if (busy || closed) return;
+        auto typed = rulePath ? std::wstring(rulePath.Text()) : std::wstring{};
+        if (typed.empty()) {
+            set_status(friendly_error(L"invalid-path-or-rule"), InfoBarSeverity::Warning);
+            return;
+        }
+        CliRequest req;
+        req.verb = CliVerb::Get;
+        req.target = typed;
+        execute_async(std::move(req), false,
+                      tr_text(L"Resolved effective preprocessor pipeline for target path.",
+                              L"已解析目标路径的最终生效预处理流水线。"));
     }
 
     void browse_workspace_item(bool pickFolder) {
@@ -714,12 +894,12 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
             auto rootCanon = fs::canonical(workspace);
             auto chosenCanon = fs::canonical(chosen);
             if (chosenCanon == rootCanon) {
-                set_status(friendly_error(L"root-needs-default"));
+                set_status(friendly_error(L"root-needs-default"), InfoBarSeverity::Warning);
                 return;
             }
             auto rel = chosenCanon.lexically_relative(rootCanon).generic_wstring();
             if (rel.empty() || rel.starts_with(L"..")) {
-                set_status(friendly_error(L"outside-workspace"));
+                set_status(friendly_error(L"outside-workspace"), InfoBarSeverity::Warning);
                 return;
             }
             if (ruleKind) ruleKind.SelectedIndex(pickFolder ? 0 : 1);
@@ -731,7 +911,7 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
                           tr_text(L"Loaded effective preprocessor state for selected path.",
                                   L"已加载所选路径的当前生效预处理状态。"));
         } catch (...) {
-            set_status(tr_text(L"Could not inspect the selected local path.", L"无法读取所选本地路径。"));
+            set_status(tr_text(L"Could not inspect the selected local path.", L"无法读取所选本地路径。"), InfoBarSeverity::Error);
         }
     }
 };
@@ -780,61 +960,141 @@ inline winrt::fire_and_forget show_dialog(
     ContentDialog dialog;
     dialog.XamlRoot(rootElement.XamlRoot());
     dialog.RequestedTheme(rootElement.ActualTheme());
+    dialog.Resources().Insert(box_value(L"ContentDialogMaxWidth"), box_value(720.0));
     dialog.Title(box_value(hstring(tr_text(
         L"Transparent preprocessor policy (per-subfolder & per-file)",
         L"透明预处理策略（工作区默认 / 子文件夹 / 单文件）"))));
     dialog.CloseButtonText(hstring(tr_text(L"Close", L"关闭")));
-    dialog.DefaultButton(ContentDialogButton::Close);
+    dialog.DefaultButton(ContentDialogButton::None);
     Automation::AutomationProperties::SetAutomationId(dialog, L"PreprocessorPolicyDialog");
     state->dialog = dialog;
-    dialog.Closing([weak=std::weak_ptr<DialogState>(state)](auto&&,auto const& args){if(auto live=weak.lock();live&&live->busy)args.Cancel(true);});
+    auto weakState = std::weak_ptr<DialogState>(state);
+    dialog.Closing([weak = weakState](auto&&, auto const& args) {
+        if (auto live = weak.lock(); live && live->busy) args.Cancel(true);
+    });
 
-    StackPanel container;
-    container.Spacing(12);
-    container.MinWidth(560);
-    container.MaxWidth(680);
+    bool editableSurface = (surface == Surface::ManagedLocal);
 
-    state->surfaceSummary = raw_subdued(hstring(tr_text(L"Loading workspace preprocessor policy…", L"正在读取工作区透明预处理策略…")), 12);
+    // Pinned top header (outside ScrollViewer) so status, progress, and Refresh stay above the fold.
+    Grid outer;
+    outer.RowSpacing(10);
+    outer.HorizontalAlignment(HorizontalAlignment::Stretch);
+    outer.MaxWidth(640);
+    row_def(outer, GridUnitType::Auto);
+    row_def(outer, GridUnitType::Star);
+
+    StackPanel topHeader;
+    topHeader.Spacing(8);
+
+    Grid summaryRow;
+    summaryRow.ColumnSpacing(8);
+    col_def(summaryRow, GridUnitType::Star);
+    col_def(summaryRow, GridUnitType::Auto);
+
+    state->surfaceSummary = raw_text(hstring(tr_text(L"Loading workspace preprocessor policy…", L"正在读取工作区透明预处理策略…")), 12);
     state->surfaceSummary.TextWrapping(TextWrapping::Wrap);
+    state->surfaceSummary.IsTextSelectionEnabled(true);
+    apply_secondary_foreground(state->surfaceSummary);
     Automation::AutomationProperties::SetAutomationId(state->surfaceSummary, L"PreprocessorPolicySurfaceSummary");
-    container.Children().Append(state->surfaceSummary);
+    Grid::SetColumn(state->surfaceSummary, 0);
+    summaryRow.Children().Append(state->surfaceSummary);
+
+    state->refreshBtn = button(hstring(tr_text(L"Refresh policy", L"刷新策略")));
+    state->refreshBtn.VerticalAlignment(VerticalAlignment::Top);
+    Automation::AutomationProperties::SetAutomationId(state->refreshBtn, L"RefreshProcessorPolicyButton");
+    Automation::AutomationProperties::SetName(state->refreshBtn, hstring(tr_text(L"Refresh policy", L"刷新策略")));
+    state->refreshBtn.Click([weak = weakState](auto&&, auto&&) {
+        if (auto live = weak.lock(); live && !live->closed) {
+            CliRequest req;
+            req.verb = CliVerb::Get;
+            if (live->rulePath) req.target = std::wstring(live->rulePath.Text());
+            live->execute_async(std::move(req), false,
+                                tr_text(L"Workspace preprocessor policy refreshed.",
+                                        L"已刷新工作区透明预处理策略。"));
+        }
+    });
+    Grid::SetColumn(state->refreshBtn, 1);
+    summaryRow.Children().Append(state->refreshBtn);
+    topHeader.Children().Append(summaryRow);
 
     state->progress = ProgressBar();
     state->progress.IsIndeterminate(true);
     state->progress.Visibility(Visibility::Collapsed);
-    container.Children().Append(state->progress);
+    topHeader.Children().Append(state->progress);
 
-    // 1. Workspace Default Card
+    state->statusText = raw_text(L"", 13);
+    state->statusText.TextWrapping(TextWrapping::Wrap);
+    state->statusText.IsTextSelectionEnabled(true);
+    Automation::AutomationProperties::SetAutomationId(state->statusText, L"PreprocessorPolicyStatusText");
+    Automation::AutomationProperties::SetLiveSetting(state->statusText, Automation::Peers::AutomationLiveSetting::Polite);
+
+    state->statusBar = InfoBar();
+    state->statusBar.IsClosable(false);
+    state->statusBar.IsOpen(false);
+    state->statusBar.Severity(InfoBarSeverity::Informational);
+    state->statusBar.Content(state->statusText);
+    topHeader.Children().Append(state->statusBar);
+
+    Grid::SetRow(topHeader, 0);
+    outer.Children().Append(topHeader);
+
+    StackPanel container;
+    container.Spacing(12);
+    container.HorizontalAlignment(HorizontalAlignment::Stretch);
+    container.Padding({0, 0, 12, 4});
+
+    // 1. Workspace Default Card (Editable for ManagedLocal; clean read-only summary for OrdinaryWorkspace)
+    if (!editableSurface) {
+        StackPanel roDefaultSection;
+        roDefaultSection.Spacing(6);
+        roDefaultSection.Children().Append(raw_text(hstring(tr_text(L"1. Workspace default preprocessors (read-only)", L"1. 工作区默认预处理器（只读）")), 15, true));
+        state->readonlyDefaultsSummary = raw_text(hstring(tr_text(L"Loading workspace defaults…", L"正在读取工作区默认策略…")), 13);
+        state->readonlyDefaultsSummary.TextWrapping(TextWrapping::Wrap);
+        state->readonlyDefaultsSummary.IsTextSelectionEnabled(true);
+        roDefaultSection.Children().Append(state->readonlyDefaultsSummary);
+        container.Children().Append(card(roDefaultSection));
+    }
+
     StackPanel defaultSection;
     defaultSection.Spacing(8);
     defaultSection.Children().Append(raw_text(hstring(tr_text(L"1. Workspace default preprocessors", L"1. 工作区默认预处理器（全局基线）")), 15, true));
-    defaultSection.Children().Append(raw_subdued(hstring(tr_text(
+    auto defaultHint = raw_text(hstring(tr_text(
         L"Subfolders and files inherit these defaults unless overridden by a more specific directory or file rule below.",
-        L"未单独配置规则的子文件夹与文件默认继承此处设置；下方更具体的子目录或单文件规则可单独开启或关闭任意阶段。")), 12));
+        L"未单独配置规则的子文件夹与文件默认继承此处设置；下方更具体的子目录或单文件规则可单独开启或关闭任意阶段。")), 12);
+    apply_secondary_foreground(defaultHint);
+    defaultSection.Children().Append(defaultHint);
 
+    auto defaultCompHeader = tr_text(L"Default compression", L"默认透明压缩");
     state->defaultCompression = ComboBox();
-    state->defaultCompression.Header(box_value(hstring(tr_text(L"Default compression", L"默认透明压缩"))));
+    state->defaultCompression.Header(box_value(hstring(defaultCompHeader)));
     state->defaultCompression.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(state->defaultCompression, L"DefaultCompression");
+    Automation::AutomationProperties::SetName(state->defaultCompression, hstring(defaultCompHeader));
     for (auto const& item : {tr_text(L"Off (raw)", L"关闭（原始直传）"), std::wstring(L"Gzip"), std::wstring(L"Zstd")})
         state->defaultCompression.Items().Append(box_value(hstring(item)));
     state->defaultCompression.SelectedIndex(0);
     defaultSection.Children().Append(state->defaultCompression);
 
+    auto defaultCryptHeader = tr_text(L"Default content encryption (rclone / OpenList crypt)", L"默认内容透明加密（rclone / OpenList crypt）");
     state->defaultCrypt = ToggleSwitch();
-    state->defaultCrypt.Header(box_value(hstring(tr_text(L"Default content encryption (rclone / OpenList crypt)", L"默认内容透明加密（rclone / OpenList crypt）"))));
+    state->defaultCrypt.Header(box_value(hstring(defaultCryptHeader)));
     Automation::AutomationProperties::SetAutomationId(state->defaultCrypt, L"DefaultContentCrypt");
+    Automation::AutomationProperties::SetName(state->defaultCrypt, hstring(defaultCryptHeader));
     defaultSection.Children().Append(state->defaultCrypt);
 
+    auto defaultPreviewHeader = tr_text(L"Default encrypted self-hosted thumbnail setting", L"默认自托管加密缩略图配置");
     state->defaultPreview = ToggleSwitch();
-    state->defaultPreview.Header(box_value(hstring(tr_text(L"Default encrypted self-hosted thumbnail setting", L"默认自托管加密缩略图配置"))));
+    state->defaultPreview.Header(box_value(hstring(defaultPreviewHeader)));
     Automation::AutomationProperties::SetAutomationId(state->defaultPreview, L"DefaultSelfPreview");
+    Automation::AutomationProperties::SetName(state->defaultPreview, hstring(defaultPreviewHeader));
     defaultSection.Children().Append(state->defaultPreview);
 
+    auto defaultSplitHeader = tr_text(L"Default large-file chunking setting only (≥ 1 GiB, 256 MiB parts)", L"默认大文件切块配置（仅配置，阈值 1 GiB，分片 256 MiB）");
     state->defaultSplit = ComboBox();
-    state->defaultSplit.Header(box_value(hstring(tr_text(L"Default large-file chunking setting only (≥ 1 GiB, 256 MiB parts)", L"默认大文件切块配置（仅配置，阈值 1 GiB，分片 256 MiB）"))));
+    state->defaultSplit.Header(box_value(hstring(defaultSplitHeader)));
     state->defaultSplit.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(state->defaultSplit, L"DefaultSplitMode");
+    Automation::AutomationProperties::SetName(state->defaultSplit, hstring(defaultSplitHeader));
     for (auto const& item : {
              tr_text(L"Off", L"关闭大文件切块"),
              tr_text(L"rclone chunker (simple JSON)", L"开启 rclone 兼容切块 (simple JSON)"),
@@ -843,81 +1103,113 @@ inline winrt::fire_and_forget show_dialog(
     state->defaultSplit.SelectedIndex(0);
     defaultSection.Children().Append(state->defaultSplit);
 
-    state->saveDefaultBtn = button(hstring(tr_text(L"Save workspace defaults", L"保存工作区默认策略")));
+    auto saveDefaultLabel = tr_text(L"Save workspace defaults", L"保存工作区默认策略");
+    state->saveDefaultBtn = button(hstring(saveDefaultLabel));
+    apply_accent_style(state->saveDefaultBtn);
     Automation::AutomationProperties::SetAutomationId(state->saveDefaultBtn, L"SaveDefaultPreprocessorPolicy");
-    state->saveDefaultBtn.Click([state](auto&&, auto&&) {
-        CliRequest req;
-        req.verb = CliVerb::SetDefault;
-        req.compression = compression_default_token(state->defaultCompression.SelectedIndex());
-        req.contentCrypt = state->defaultCrypt.IsOn() ? L"on" : L"off";
-        req.selfPreview = state->defaultPreview.IsOn() ? L"on" : L"off";
-        req.splitMode = split_default_token(state->defaultSplit.SelectedIndex());
-        req.target = std::wstring(state->rulePath.Text());
-        state->execute_async(std::move(req), false,
-                             tr_text(L"Workspace default preprocessor policy saved.",
-                                     L"工作区默认透明预处理策略已保存。"));
+    Automation::AutomationProperties::SetName(state->saveDefaultBtn, hstring(saveDefaultLabel));
+    state->saveDefaultBtn.Click([weak = weakState](auto&&, auto&&) {
+        if (auto live = weak.lock(); live && !live->closed) {
+            CliRequest req;
+            req.verb = CliVerb::SetDefault;
+            req.compression = compression_default_token(live->defaultCompression.SelectedIndex());
+            req.contentCrypt = live->defaultCrypt.IsOn() ? L"on" : L"off";
+            req.selfPreview = live->defaultPreview.IsOn() ? L"on" : L"off";
+            req.splitMode = split_default_token(live->defaultSplit.SelectedIndex());
+            req.target = std::wstring(live->rulePath.Text());
+            live->execute_async(std::move(req), false,
+                                tr_text(L"Workspace default preprocessor policy saved.",
+                                        L"工作区默认透明预处理策略已保存。"));
+        }
     });
     defaultSection.Children().Append(state->saveDefaultBtn);
-    container.Children().Append(card(defaultSection));
+    auto defaultCard = card(defaultSection);
+    if (!editableSurface) defaultCard.Visibility(Visibility::Collapsed);
+    container.Children().Append(defaultCard);
 
-    // 2. Per-Subfolder / Per-File Override Card
+    // 2. Per-Subfolder / Per-File Effective Policy Checker & Override Card
     StackPanel ruleSection;
     ruleSection.Spacing(8);
-    ruleSection.Children().Append(raw_text(hstring(tr_text(
-        L"2. Subfolder or single-file independent switch",
-        L"2. 子文件夹 / 单文件独立开关")), 15, true));
-    ruleSection.Children().Append(raw_subdued(hstring(tr_text(
-        L"Precedence: Workspace default → shallowest subfolder → deepest subfolder → exact file. Choose 'Inherit' to keep parent settings or 'On' / 'Off' to override independently.",
-        L"优先级：工作区默认 → 上级子目录 → 最深子目录 → 精确单文件。选择“继承”保留上级设置，或单独指定“开启 / 关闭”。")), 12));
+    ruleSection.Children().Append(raw_text(hstring(editableSurface
+        ? tr_text(L"2. Subfolder or single-file independent switch", L"2. 子文件夹 / 单文件独立开关")
+        : tr_text(L"2. Check effective policy by subfolder or file", L"2. 查询子文件夹 / 单文件生效策略")), 15, true));
+    auto ruleHint = raw_text(hstring(editableSurface
+        ? tr_text(L"Precedence: Workspace default → shallowest subfolder → deepest subfolder → exact file. Choose 'Inherit' to keep parent settings or 'On' / 'Off' to override independently.",
+                  L"优先级：工作区默认 → 上级子目录 → 最深子目录 → 精确单文件。选择“继承”保留上级设置，或单独指定“开启 / 关闭”。")
+        : tr_text(L"Enter or browse a subfolder or file inside this workspace to inspect its inherited preprocessor pipeline.",
+                  L"输入或浏览此工作区内的子文件夹或单文件，即可查询继承合并后的最终生效预处理策略。")), 12);
+    apply_secondary_foreground(ruleHint);
+    ruleSection.Children().Append(ruleHint);
 
+    auto ruleKindHeader = tr_text(L"Rule scope", L"规则作用范围");
     state->ruleKind = ComboBox();
-    state->ruleKind.Header(box_value(hstring(tr_text(L"Rule scope", L"规则作用范围"))));
+    state->ruleKind.Header(box_value(hstring(ruleKindHeader)));
     state->ruleKind.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(state->ruleKind, L"RuleTargetKind");
+    Automation::AutomationProperties::SetName(state->ruleKind, hstring(ruleKindHeader));
     state->ruleKind.Items().Append(box_value(hstring(tr_text(L"Subfolder (applies to directory subtree)", L"子文件夹（对整个子目录树递归生效）"))));
     state->ruleKind.Items().Append(box_value(hstring(tr_text(L"Single file (exact file override)", L"单文件（仅对该文件精确覆盖）"))));
     state->ruleKind.SelectedIndex(0);
+    if (!editableSurface) state->ruleKind.Visibility(Visibility::Collapsed);
     ruleSection.Children().Append(state->ruleKind);
 
+    auto rulePathHeader = tr_text(L"Workspace-relative subfolder or file path", L"工作区相对路径（子文件夹或文件路径）");
     state->rulePath = TextBox();
-    state->rulePath.Header(box_value(hstring(tr_text(L"Workspace-relative subfolder or file path", L"工作区相对路径（子文件夹或文件路径）"))));
+    state->rulePath.Header(box_value(hstring(rulePathHeader)));
     state->rulePath.PlaceholderText(hstring(tr_text(L"e.g. archive/encrypted or media/public/demo.mp4", L"例如 archive/encrypted 或 media/public/demo.mp4")));
     Automation::AutomationProperties::SetAutomationId(state->rulePath, L"RuleRelativePath");
+    Automation::AutomationProperties::SetName(state->rulePath, hstring(rulePathHeader));
+    state->rulePath.KeyDown([weak = weakState](auto&&, Input::KeyRoutedEventArgs const& e) {
+        if (e.Key() == Windows::System::VirtualKey::Enter) {
+            if (auto live = weak.lock(); live && !live->closed) live->trigger_preview_target();
+            e.Handled(true);
+        }
+    });
     ruleSection.Children().Append(state->rulePath);
 
     Grid pickerRow;
     pickerRow.ColumnSpacing(8);
+    pickerRow.RowSpacing(8);
     col_def(pickerRow, GridUnitType::Star);
     col_def(pickerRow, GridUnitType::Star);
-    col_def(pickerRow, GridUnitType::Star);
-    state->browseFolderBtn = button(hstring(tr_text(L"Pick subfolder…", L"选择子文件夹…")));
+    row_def(pickerRow, GridUnitType::Auto);
+    row_def(pickerRow, GridUnitType::Auto);
+
+    auto browseFolderLabel = tr_text(L"Pick subfolder…", L"选择子文件夹…");
+    state->browseFolderBtn = button(hstring(browseFolderLabel));
+    state->browseFolderBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(state->browseFolderBtn, L"BrowseSubfolderButton");
-    state->browseFolderBtn.Click([state](auto&&, auto&&) { state->browse_workspace_item(true); });
+    Automation::AutomationProperties::SetName(state->browseFolderBtn, hstring(browseFolderLabel));
+    state->browseFolderBtn.Click([weak = weakState](auto&&, auto&&) {
+        if (auto live = weak.lock(); live && !live->closed) live->browse_workspace_item(true);
+    });
+    Grid::SetRow(state->browseFolderBtn, 0);
     Grid::SetColumn(state->browseFolderBtn, 0);
     pickerRow.Children().Append(state->browseFolderBtn);
 
-    state->browseFileBtn = button(hstring(tr_text(L"Pick file…", L"选择单文件…")));
+    auto browseFileLabel = tr_text(L"Pick file…", L"选择单文件…");
+    state->browseFileBtn = button(hstring(browseFileLabel));
+    state->browseFileBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(state->browseFileBtn, L"BrowseFileButton");
-    state->browseFileBtn.Click([state](auto&&, auto&&) { state->browse_workspace_item(false); });
+    Automation::AutomationProperties::SetName(state->browseFileBtn, hstring(browseFileLabel));
+    state->browseFileBtn.Click([weak = weakState](auto&&, auto&&) {
+        if (auto live = weak.lock(); live && !live->closed) live->browse_workspace_item(false);
+    });
+    Grid::SetRow(state->browseFileBtn, 0);
     Grid::SetColumn(state->browseFileBtn, 1);
     pickerRow.Children().Append(state->browseFileBtn);
 
-    state->previewTargetBtn = button(hstring(tr_text(L"Check effective policy", L"查询当前生效策略")));
+    auto previewTargetLabel = tr_text(L"Check effective policy", L"查询当前生效策略");
+    state->previewTargetBtn = button(hstring(previewTargetLabel));
+    state->previewTargetBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(state->previewTargetBtn, L"PreviewEffectivePolicyButton");
-    state->previewTargetBtn.Click([state](auto&&, auto&&) {
-        auto typed = std::wstring(state->rulePath.Text());
-        if (typed.empty()) {
-            state->set_status(friendly_error(L"invalid-path-or-rule"));
-            return;
-        }
-        CliRequest req;
-        req.verb = CliVerb::Get;
-        req.target = typed;
-        state->execute_async(std::move(req), false,
-                             tr_text(L"Resolved effective preprocessor pipeline for target path.",
-                                     L"已解析目标路径的最终生效预处理流水线。"));
+    Automation::AutomationProperties::SetName(state->previewTargetBtn, hstring(previewTargetLabel));
+    state->previewTargetBtn.Click([weak = weakState](auto&&, auto&&) {
+        if (auto live = weak.lock(); live && !live->closed) live->trigger_preview_target();
     });
-    Grid::SetColumn(state->previewTargetBtn, 2);
+    Grid::SetRow(state->previewTargetBtn, 1);
+    Grid::SetColumn(state->previewTargetBtn, 0);
+    Grid::SetColumnSpan(state->previewTargetBtn, 2);
     pickerRow.Children().Append(state->previewTargetBtn);
     ruleSection.Children().Append(pickerRow);
 
@@ -929,10 +1221,12 @@ inline winrt::fire_and_forget show_dialog(
     row_def(stageGrid, GridUnitType::Auto);
     row_def(stageGrid, GridUnitType::Auto);
 
+    auto ruleCompHeader = tr_text(L"Compression override", L"透明压缩开关");
     state->ruleCompression = ComboBox();
-    state->ruleCompression.Header(box_value(hstring(tr_text(L"Compression override", L"透明压缩开关"))));
+    state->ruleCompression.Header(box_value(hstring(ruleCompHeader)));
     state->ruleCompression.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(state->ruleCompression, L"RuleCompression");
+    Automation::AutomationProperties::SetName(state->ruleCompression, hstring(ruleCompHeader));
     for (auto const& item : {
              tr_text(L"Inherit parent / workspace", L"继承上级 / 工作区默认"),
              tr_text(L"Off (raw)", L"单独关闭压缩（原始）"),
@@ -944,10 +1238,12 @@ inline winrt::fire_and_forget show_dialog(
     Grid::SetColumn(state->ruleCompression, 0);
     stageGrid.Children().Append(state->ruleCompression);
 
+    auto ruleCryptHeader = tr_text(L"Content encryption override", L"内容透明加密开关");
     state->ruleCrypt = ComboBox();
-    state->ruleCrypt.Header(box_value(hstring(tr_text(L"Content encryption override", L"内容透明加密开关"))));
+    state->ruleCrypt.Header(box_value(hstring(ruleCryptHeader)));
     state->ruleCrypt.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(state->ruleCrypt, L"RuleContentCrypt");
+    Automation::AutomationProperties::SetName(state->ruleCrypt, hstring(ruleCryptHeader));
     for (auto const& item : {
              tr_text(L"Inherit parent / workspace", L"继承上级 / 工作区默认"),
              tr_text(L"On (encrypt)", L"单独开启加密"),
@@ -958,10 +1254,12 @@ inline winrt::fire_and_forget show_dialog(
     Grid::SetColumn(state->ruleCrypt, 1);
     stageGrid.Children().Append(state->ruleCrypt);
 
+    auto rulePreviewHeader = tr_text(L"Encrypted thumbnail override", L"自托管加密缩略图开关");
     state->rulePreview = ComboBox();
-    state->rulePreview.Header(box_value(hstring(tr_text(L"Encrypted thumbnail override", L"自托管加密缩略图开关"))));
+    state->rulePreview.Header(box_value(hstring(rulePreviewHeader)));
     state->rulePreview.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(state->rulePreview, L"RuleSelfPreview");
+    Automation::AutomationProperties::SetName(state->rulePreview, hstring(rulePreviewHeader));
     for (auto const& item : {
              tr_text(L"Inherit parent / workspace", L"继承上级 / 工作区默认"),
              tr_text(L"On", L"单独开启"),
@@ -972,10 +1270,12 @@ inline winrt::fire_and_forget show_dialog(
     Grid::SetColumn(state->rulePreview, 0);
     stageGrid.Children().Append(state->rulePreview);
 
+    auto ruleSplitHeader = tr_text(L"Large-file chunking override", L"大文件透明切块开关");
     state->ruleSplit = ComboBox();
-    state->ruleSplit.Header(box_value(hstring(tr_text(L"Large-file chunking override", L"大文件透明切块开关"))));
+    state->ruleSplit.Header(box_value(hstring(ruleSplitHeader)));
     state->ruleSplit.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(state->ruleSplit, L"RuleSplitMode");
+    Automation::AutomationProperties::SetName(state->ruleSplit, hstring(ruleSplitHeader));
     for (auto const& item : {
              tr_text(L"Inherit parent / workspace", L"继承上级 / 工作区默认"),
              tr_text(L"Off", L"单独关闭切块"),
@@ -986,11 +1286,14 @@ inline winrt::fire_and_forget show_dialog(
     Grid::SetRow(state->ruleSplit, 1);
     Grid::SetColumn(state->ruleSplit, 1);
     stageGrid.Children().Append(state->ruleSplit);
+    if (!editableSurface) stageGrid.Visibility(Visibility::Collapsed);
     ruleSection.Children().Append(stageGrid);
 
     state->resolvedSummary = raw_text(hstring(format_effective_summary(TargetView{})), 12);
     state->resolvedSummary.TextWrapping(TextWrapping::Wrap);
+    state->resolvedSummary.IsTextSelectionEnabled(true);
     Automation::AutomationProperties::SetAutomationId(state->resolvedSummary, L"ResolvedEffectiveSummary");
+    Automation::AutomationProperties::SetLiveSetting(state->resolvedSummary, Automation::Peers::AutomationLiveSetting::Polite);
     ruleSection.Children().Append(state->resolvedSummary);
 
     Grid ruleActions;
@@ -998,49 +1301,61 @@ inline winrt::fire_and_forget show_dialog(
     col_def(ruleActions, GridUnitType::Star);
     col_def(ruleActions, GridUnitType::Star);
 
-    state->saveRuleBtn = button(hstring(tr_text(L"Save subfolder / file rule", L"保存子文件夹 / 单文件规则")));
+    auto saveRuleLabel = tr_text(L"Save subfolder / file rule", L"保存子文件夹 / 单文件规则");
+    state->saveRuleBtn = button(hstring(saveRuleLabel));
+    state->saveRuleBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
+    apply_accent_style(state->saveRuleBtn);
     Automation::AutomationProperties::SetAutomationId(state->saveRuleBtn, L"SavePreprocessorRuleButton");
-    state->saveRuleBtn.Click([state](auto&&, auto&&) {
-        auto typed = std::wstring(state->rulePath.Text());
-        if (typed.empty()) {
-            state->set_status(friendly_error(L"invalid-path-or-rule"));
-            return;
+    Automation::AutomationProperties::SetName(state->saveRuleBtn, hstring(saveRuleLabel));
+    state->saveRuleBtn.Click([weak = weakState](auto&&, auto&&) {
+        if (auto live = weak.lock(); live && !live->closed) {
+            auto typed = std::wstring(live->rulePath.Text());
+            if (typed.empty()) {
+                live->set_status(friendly_error(L"invalid-path-or-rule"), InfoBarSeverity::Warning);
+                return;
+            }
+            CliRequest req;
+            req.verb = CliVerb::SetRule;
+            req.kind = live->ruleKind.SelectedIndex() == 1 ? L"file" : L"directory";
+            req.path = typed;
+            req.compression = compression_rule_token(live->ruleCompression.SelectedIndex());
+            req.contentCrypt = tri_bool_token(live->ruleCrypt.SelectedIndex());
+            req.selfPreview = tri_bool_token(live->rulePreview.SelectedIndex());
+            req.splitMode = split_rule_token(live->ruleSplit.SelectedIndex());
+            req.target = typed;
+            live->execute_async(std::move(req), true,
+                                tr_text(L"Subfolder / file preprocessor rule saved.",
+                                        L"子文件夹 / 单文件独立预处理规则已保存。"));
         }
-        CliRequest req;
-        req.verb = CliVerb::SetRule;
-        req.kind = state->ruleKind.SelectedIndex() == 1 ? L"file" : L"directory";
-        req.path = typed;
-        req.compression = compression_rule_token(state->ruleCompression.SelectedIndex());
-        req.contentCrypt = tri_bool_token(state->ruleCrypt.SelectedIndex());
-        req.selfPreview = tri_bool_token(state->rulePreview.SelectedIndex());
-        req.splitMode = split_rule_token(state->ruleSplit.SelectedIndex());
-        req.target = typed;
-        state->execute_async(std::move(req), true,
-                             tr_text(L"Subfolder / file preprocessor rule saved.",
-                                     L"子文件夹 / 单文件独立预处理规则已保存。"));
     });
     Grid::SetColumn(state->saveRuleBtn, 0);
     ruleActions.Children().Append(state->saveRuleBtn);
 
-    state->resetRuleBtn = button(hstring(tr_text(L"Reset path to inherit", L"恢复继承（移除该路径规则）")));
+    auto resetRuleLabel = tr_text(L"Reset path to inherit", L"恢复继承（移除该路径规则）");
+    state->resetRuleBtn = button(hstring(resetRuleLabel));
+    state->resetRuleBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(state->resetRuleBtn, L"ResetPathToInheritButton");
-    state->resetRuleBtn.Click([state](auto&&, auto&&) {
-        auto typed = std::wstring(state->rulePath.Text());
-        if (typed.empty()) {
-            state->set_status(friendly_error(L"invalid-path-or-rule"));
-            return;
+    Automation::AutomationProperties::SetName(state->resetRuleBtn, hstring(resetRuleLabel));
+    state->resetRuleBtn.Click([weak = weakState](auto&&, auto&&) {
+        if (auto live = weak.lock(); live && !live->closed) {
+            auto typed = std::wstring(live->rulePath.Text());
+            if (typed.empty()) {
+                live->set_status(friendly_error(L"invalid-path-or-rule"), InfoBarSeverity::Warning);
+                return;
+            }
+            CliRequest req;
+            req.verb = CliVerb::RemoveRule;
+            req.kind = live->ruleKind.SelectedIndex() == 1 ? L"file" : L"directory";
+            req.path = typed;
+            req.target = typed;
+            live->execute_async(std::move(req), true,
+                                tr_text(L"Override removed; path now inherits parent / workspace settings.",
+                                        L"已移除单独覆盖规则，该路径已恢复继承上级 / 工作区设置。"));
         }
-        CliRequest req;
-        req.verb = CliVerb::RemoveRule;
-        req.kind = state->ruleKind.SelectedIndex() == 1 ? L"file" : L"directory";
-        req.path = typed;
-        req.target = typed;
-        state->execute_async(std::move(req), true,
-                             tr_text(L"Override removed; path now inherits parent / workspace settings.",
-                                     L"已移除单独覆盖规则，该路径已恢复继承上级 / 工作区设置。"));
     });
     Grid::SetColumn(state->resetRuleBtn, 1);
     ruleActions.Children().Append(state->resetRuleBtn);
+    if (!editableSurface) ruleActions.Visibility(Visibility::Collapsed);
     ruleSection.Children().Append(ruleActions);
     container.Children().Append(card(ruleSection));
 
@@ -1051,56 +1366,67 @@ inline winrt::fire_and_forget show_dialog(
         L"3. Configured subfolder and file rules",
         L"3. 已配置的子文件夹与单文件规则列表")), 15, true));
     state->ruleList = ListBox();
-    state->ruleList.MaxHeight(170);
+    state->ruleList.MaxHeight(190);
     state->ruleList.HorizontalContentAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(state->ruleList, L"ProcessorPolicyRuleList");
-    state->ruleList.SelectionChanged([state](auto&&, auto&&) {
-        if (state->suppressRuleSelection || state->busy || state->closed) return;
-        int idx = state->ruleList.SelectedIndex();
-        if (state->removeSelectedBtn) state->removeSelectedBtn.IsEnabled(state->qualifiedSnapshot && state->surface==Surface::ManagedLocal && idx >= 0);
-        if (idx >= 0 && static_cast<size_t>(idx) < state->currentRules.size()) {
-            auto chosen = state->currentRules[static_cast<size_t>(idx)];
-            state->load_rule_into_form(chosen);
-            CliRequest req;
-            req.verb = CliVerb::Get;
-            req.target = chosen.path;
-            state->execute_async(std::move(req), false,
-                                 tr_text(L"Selected rule loaded into editor.",
-                                         L"已将选中规则载入上方编辑器。"));
+    Automation::AutomationProperties::SetName(state->ruleList, hstring(tr_text(
+        L"Configured subfolder and file rules",
+        L"已配置的子文件夹与单文件规则列表")));
+    state->ruleList.SelectionChanged([weak = weakState](auto&&, auto&&) {
+        if (auto live = weak.lock(); live && !live->closed) {
+            if (live->suppressRuleSelection || live->busy) return;
+            int idx = live->ruleList.SelectedIndex();
+            if (live->removeSelectedBtn) {
+                live->removeSelectedBtn.IsEnabled(live->qualifiedSnapshot && live->surface == Surface::ManagedLocal && idx >= 0);
+            }
+            if (idx >= 0 && static_cast<size_t>(idx) < live->currentRules.size()) {
+                auto const& chosen = live->currentRules[static_cast<size_t>(idx)];
+                live->load_rule_into_form(chosen);
+                live->set_status(
+                    tr_text(L"Selected rule loaded into editor. Select 'Check effective policy' to inspect resolved pipeline.",
+                            L"已将选中规则载入上方路径框；点击“查询当前生效策略”可查看解析后的流水线。"),
+                    InfoBarSeverity::Informational);
+            }
         }
     });
     listSection.Children().Append(state->ruleList);
 
-    state->removeSelectedBtn = button(hstring(tr_text(L"Remove selected rule", L"移除列表中选中的规则")));
+    auto removeSelectedLabel = tr_text(L"Remove selected rule", L"移除列表中选中的规则");
+    state->removeSelectedBtn = button(hstring(removeSelectedLabel));
     state->removeSelectedBtn.IsEnabled(false);
     Automation::AutomationProperties::SetAutomationId(state->removeSelectedBtn, L"RemoveSelectedProcessorRuleButton");
-    state->removeSelectedBtn.Click([state](auto&&, auto&&) {
-        int idx = state->ruleList.SelectedIndex();
-        if (idx < 0 || static_cast<size_t>(idx) >= state->currentRules.size()) return;
-        auto chosen = state->currentRules[static_cast<size_t>(idx)];
-        CliRequest req;
-        req.verb = CliVerb::RemoveRule;
-        req.kind = chosen.kind;
-        req.path = chosen.path;
-        req.target = chosen.path;
-        state->execute_async(std::move(req), true,
-                             tr_text(L"Selected preprocessor rule removed.",
-                                     L"已移除选中的预处理规则。"));
+    Automation::AutomationProperties::SetName(state->removeSelectedBtn, hstring(removeSelectedLabel));
+    state->removeSelectedBtn.Click([weak = weakState](auto&&, auto&&) {
+        if (auto live = weak.lock(); live && !live->closed) {
+            int idx = live->ruleList.SelectedIndex();
+            if (idx < 0 || static_cast<size_t>(idx) >= live->currentRules.size()) return;
+            auto chosen = live->currentRules[static_cast<size_t>(idx)];
+            CliRequest req;
+            req.verb = CliVerb::RemoveRule;
+            req.kind = chosen.kind;
+            req.path = chosen.path;
+            req.target = chosen.path;
+            live->execute_async(std::move(req), true,
+                                tr_text(L"Selected preprocessor rule removed.",
+                                        L"已移除选中的预处理规则。"));
+        }
     });
+    if (!editableSurface) state->removeSelectedBtn.Visibility(Visibility::Collapsed);
     listSection.Children().Append(state->removeSelectedBtn);
     container.Children().Append(card(listSection));
 
-    state->statusText = raw_text(L"", 13);
-    state->statusText.TextWrapping(TextWrapping::Wrap);
-    Automation::AutomationProperties::SetAutomationId(state->statusText, L"PreprocessorPolicyStatusText");
-    container.Children().Append(state->statusText);
-
+    double ownerHeight = rootElement.ActualHeight();
+    double maxScrollHeight = ownerHeight > 0.0
+        ? std::clamp(ownerHeight * 0.68, 220.0, 560.0)
+        : 460.0;
     ScrollViewer scroll;
-    scroll.MaxHeight(540);
+    scroll.MaxHeight(maxScrollHeight);
     scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
     scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
     scroll.Content(container);
-    dialog.Content(scroll);
+    Grid::SetRow(scroll, 1);
+    outer.Children().Append(scroll);
+    dialog.Content(outer);
 
     state->set_busy(false); // No mutation controls before a qualified readback.
     CliRequest initialReq;
@@ -1118,6 +1444,7 @@ inline winrt::fire_and_forget show_dialog(
     } catch (...) {}
     state->closed = true;
     state->wipe_master();
+    state->clear_controls();
 }
 
 } // namespace processor_policy_ui
