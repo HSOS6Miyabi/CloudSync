@@ -42,7 +42,9 @@ Set-Location CloudSync-takeover
 git merge-base --is-ancestor 4e715c65f2907e4bc267a60f880e6fade8aa49cb HEAD
 if ($LASTEXITCODE) { throw 'missing handoff baseline' }
 git status --short
-$out = Join-Path $env:LOCALAPPDATA ("CS-build-" + [guid]::NewGuid().ToString('N'))
+# 先按本节下方账本约定选定本席位的独立构建目录。
+if ([string]::IsNullOrWhiteSpace($env:CS_BUILD_ROOT) -or -not [IO.Path]::IsPathFullyQualified($env:CS_BUILD_ROOT)) { throw '请先设置本席位的绝对构建路径 CS_BUILD_ROOT' }
+$out = [IO.Path]::GetFullPath($env:CS_BUILD_ROOT)
 $env:CARGO_TARGET_DIR = "$out/rust"
 $env:CARGO_PROFILE_DEV_OPT_LEVEL = '0'
 cargo build --locked -j 96 -p cloudsync -p wps365-sdk --bin cloudsync --bin nwafu-captcha
@@ -54,6 +56,14 @@ if ($LASTEXITCODE) { throw 'desktop build failed' }
 ```
 
 这是默认功能的开发构建入口，未在空白机器完整重演。Rust 代理位于 `$out/rust/debug`，桌面程序位于 `$out/gui/Debug`。运行桌面工作区测试时应使用含同版代理、辅助程序及运行库的完整目录。单独生成的 GUI 文件不能代替整套程序。安装包依赖见下文“Windows 安装包依赖验收”。
+
+### 隔离构建目录与收尾账本
+
+- 每个席位先指定独立的绝对目录；按任务/席位命名，不要每次构建无记录地新增 GUID 目录。需要新隔离时记录原因。已有目录只有在源码提交、树和构建配置一致、责任人确认且目标锁空闲时才复用，不把不同工作树的验收编译混用。
+- 每次启动前，在独立验收记录目录（不在待清理的 target 内）建立 `build-location.json`。记录责任人、源码提交与树、构建配置和命令、规范化源码/target/build/TEMP 路径及所在卷、开始时间；启动后立即补记进程 PID/创建时间，结束时补记自然退出码/时间、冻结产物和验收记录的绝对路径、SHA-256、大小。尚未自然结束的构建不得标记为可清理。
+- 交付件、冻结的验收程序和原始记录单独保存。收尾时逐项检查旧 target／临时文件是否还有进程、控制器、其他席位或验收依赖；只删除已确认可再生、明确列出的中间文件，不用通配符或强制递归删除，不移动或删除正式产物和用户文件。
+- 退役 worktree 先核对 Git 干净状态（包括未跟踪和忽略文件）、无活跃引用及 HEAD 仍由主线或明确保留的分支引用；只用正常 `git worktree remove -- <绝对路径>` 移除已确认不用的物理副本，不强制、不删分支。未合并但有保留引用的候选仍是归档候选，不记成已合并。
+- 账本最后记录清理的具体路径、文件数、逻辑字节数及同一卷清理前后实际空闲字节变化；有其他并行写入或清理时两者不等，不把卷净变化全部算到本批。
 
 ### 首轮验收顺序
 
