@@ -1059,14 +1059,17 @@ impl ManagedSession{
  )->Result<crate::preview_pack::PublishedPreview>{
   use crate::preview_pack::{self,AuthorizedPreviewIndex,PreviewWorkerAuthority as A};
   use crate::immutable_pack::{RecordCodec,Domain};
+  #[cfg(test)] managed_preview_sync::fixture_scope_preview_phase("publication_session");
   let facts=self.current_preview_session_facts()?;
   ensure!(matching_preview_scope(&facts,scope)&&
     crate::desktop_preview::valid_path(path),"managed publication session scope mismatch");
   let p=&self.profile;let repo=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;
   let idx=crate::local_managed_repository::ManagedPreviewIndex::new(&repo,&self.keys.catalog,scope.clone(),owner)?;
+  #[cfg(test)] managed_preview_sync::fixture_scope_preview_phase("publication_witness");
   let w=owner.current_witness(scope,path).context("managed publication item unavailable")?;
   ensure!(w.scope==*scope&&w.repo_id==facts.repo_id&&w.catalog_generation==facts.catalog_generation&&
     idx.current(&scope.profile,path).as_ref()==Some(&w.current),"managed publication item scope mismatch");
+  #[cfg(test)] managed_preview_sync::fixture_scope_preview_phase("publication_grant");
   let grant=owner.current_publication_grant(&w).context("managed publication grant unavailable")?;
   ensure!(grant.witness==w&&opaque(&grant.grant_id)&&opaque(&grant.active_policy_digest)&&
    self.keys.manifest.authenticated(Domain::Preview,scope.key_version)&&repo.latest_pack()?==grant.expected_pack_generation,
@@ -1087,13 +1090,17 @@ impl ManagedSession{
   let guarded=SessionPublicationIndex{
    #[cfg(feature="resident-preview-worker")]renderer:&renderer,
    session:self,inner:&idx,owner,grant,native_grant};guarded.check(&scope.profile,path)?;
+  #[cfg(test)] managed_preview_sync::fixture_scope_preview_phase("publication_ticket");
   let ticket=preview_pack::capture(&guarded,&scope.profile,path)?;
   let expected=guarded.grant.expected_pack_generation;
+  #[cfg(test)] managed_preview_sync::fixture_scope_preview_phase("private_stage");
   let stage=stage_dir(&self.state)?;
+  #[cfg(test)] managed_preview_sync::fixture_scope_preview_phase("render_verified");
   let rendered=preview_pack::render_verified(&guarded,&ticket,source,&renderer,max_source_bytes,stage.path())?;
   guarded.check(&scope.profile,path)?;ensure!(repo.latest_pack()?==expected,"pack head changed before publication");
   // Existing append_generation creates immutable, authenticates footer and
   // record readback, then CAS publishes the next manifest.
+  #[cfg(test)] managed_preview_sync::fixture_scope_preview_phase("pack_publish");
   let mut published=preview_pack::publish_preview(&repo,&guarded,&ticket,&rendered,expected,&self.keys.manifest,stage.path())?;
   published.still_current=published.still_current&&guarded.check(&scope.profile,path).is_ok()&&repo.latest_pack().ok()==Some(published.manifest.generation);
   Ok(published)
