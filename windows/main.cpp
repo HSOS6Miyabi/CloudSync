@@ -4541,18 +4541,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto copy=wps_watch_ui::attention_copy(wpsAttention);
                 auto title=std::wstring(ui::chinese()?copy.title.zh:copy.title.en);
                 auto detail=std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);
-                if(wpsAttention==wps_watch_ui::Attention::Reconcile){
-                    auto it=std::find_if(events.begin(),events.end(),[](auto const& a){return a.action==L"wps-pending-upload";});
-                    if(it!=events.end()){
-                        detail=(ui::chinese()?L"上传待核对：":L"Upload unconfirmed: ")+it->path;
-                        show_wps_pass_error(detail);
-                    }
-                }
+                // Activity is historical; a typed reconciliation fault may
+                // concern a rename, local replacement or another item.
+                // Never substitute an unrelated pending upload path.
+                show_wps_pass_error(detail);
                 if((!wasError||panelStatusTitle!=title)&&notifyError.IsOn())balloon(title,std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en),NIIF_WARNING);
                 wasError=true;update_status(hstring(title),hstring(detail),false,state_error);
                 flush_transfer_render();
                 emit_f1_metrics_trace("sync-error");
-                if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_retry(detail);
+                if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_attention(detail);
                 return;
             }
             if((!wasError||panelStatusState!=errorState)&&notifyError.IsOn())

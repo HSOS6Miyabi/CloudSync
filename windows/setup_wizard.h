@@ -807,6 +807,15 @@ public:
         if(error_==note)return;
         error_=std::move(note);status_.clear();status_kind_=2;render();
     }
+    // A typed attention category is not proof of a retryable interruption.
+    // Keep Cancel and a later actual SYNC OK available; do not display a
+    // promise of automatic recovery or manufacture a permanent state.
+    void first_sync_attention(std::wstring const& detail){
+        if(!active_||!connecting_||stopping_connection_||first_sync_identity_hold_||detail.empty())return;
+        auto note=capped_text(detail,500);
+        if(error_==note)return;
+        error_=std::move(note);status_.clear();status_kind_=2;render();
+    }
     void first_sync_protective_hold(std::wstring const& detail){
         if(!active_||!connecting_||stopping_connection_||first_sync_identity_hold_)return;
         first_sync_identity_hold_=true;error_=capped_text(detail,500);status_.clear();status_kind_=2;render();
