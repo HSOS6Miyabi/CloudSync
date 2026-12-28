@@ -55,10 +55,23 @@ using namespace winrt;
 using namespace Windows::Storage;
 using namespace Windows::Storage::Provider;
 using namespace Windows::Security::Cryptography;
-constexpr winrt::guid provider{0x47fd9afa,0x242a,0x4437,{0x91,0xf3,0x9a,0x5b,0x89,0x56,0x82,0x1c}};
+constexpr winrt::guid kProviderId{0x47fd9afa,0x242a,0x4437,{0x91,0xf3,0x9a,0x5b,0x89,0x56,0x82,0x1c}};
 struct Handle {
-    HANDLE h;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    Handle() = default;
+    explicit Handle(HANDLE handle) noexcept : h(handle) {}
     ~Handle(){if(h&&h!=INVALID_HANDLE_VALUE)CloseHandle(h);}
+    Handle(const Handle&)=delete;
+    Handle& operator=(const Handle&)=delete;
+    Handle(Handle&& other) noexcept : h(other.h){other.h=INVALID_HANDLE_VALUE;}
+    Handle& operator=(Handle&& other) noexcept {
+        if(this!=&other){
+            if(h&&h!=INVALID_HANDLE_VALUE)CloseHandle(h);
+            h=other.h;
+            other.h=INVALID_HANDLE_VALUE;
+        }
+        return *this;
+    }
 };
 void process_apartment(){
     // Shell activation factories and asynchronous notifications share the
@@ -135,17 +148,17 @@ constexpr UINT32 feedback_flags(UINT32 prior,int state){
     }
 }
 static_assert(progress_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED,true)
-              ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
-static_assert(feedback_flags(STS_TRANSFERRING,2)==STS_HASERROR);
-static_assert(feedback_flags(STS_TRANSFERRING,3)==STS_HASWARNING);
-static_assert(feedback_flags(STS_TRANSFERRING,4)==STS_HASWARNING);
-static_assert(feedback_flags(STS_TRANSFERRING|STS_HASERROR,1)==(STS_EXCLUDED|STS_HASERROR));
+              ==static_cast<UINT32>(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
+static_assert(feedback_flags(STS_TRANSFERRING,2)==static_cast<UINT32>(STS_HASERROR));
+static_assert(feedback_flags(STS_TRANSFERRING,3)==static_cast<UINT32>(STS_HASWARNING));
+static_assert(feedback_flags(STS_TRANSFERRING,4)==static_cast<UINT32>(STS_HASWARNING));
+static_assert(feedback_flags(STS_TRANSFERRING|STS_HASERROR,1)==static_cast<UINT32>(STS_EXCLUDED|STS_HASERROR));
 static_assert(progress_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING,false)
-              ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
+              ==static_cast<UINT32>(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
 static_assert(feedback_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSFERRING,0)
-              ==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
-static_assert(feedback_flags(STS_HASERROR|STS_EXCLUDED,4)==(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
-static_assert(feedback_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED,5)==(STS_HASERROR|STS_HASWARNING));
+              ==static_cast<UINT32>(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
+static_assert(feedback_flags(STS_HASERROR|STS_EXCLUDED,4)==static_cast<UINT32>(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
+static_assert(feedback_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED,5)==static_cast<UINT32>(STS_HASERROR|STS_HASWARNING));
 UINT32 existing_sync_flags(IPropertyStore* store){
     PropertyValue prior;
     check_hresult(store->GetValue(PKEY_SyncTransferStatus,&prior.value));
@@ -759,7 +772,7 @@ extern "C" int32_t cs_shell_read_sync_flags(const wchar_t* path,uint32_t* value)
 }
 extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t* completed,uint64_t* total,int* active){
     try{
-        if(!path||!completed||!total||!active)return E_INVALIDARG;
+        if(!path||!*path||!completed||!total||!active)return E_INVALIDARG;
         *completed=0;*total=0;*active=0;
         PropertyApartment apartment;
         winrt::com_ptr<IShellItem2> item;
@@ -898,7 +911,7 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
         StorageProviderSyncRootInfo info;
         info.Id(id);
         info.Path(folder);
-        info.ProviderId(provider);
+        info.ProviderId(kProviderId);
         info.DisplayNameResource(L"CloudSync");
         info.IconResource(icon());
         info.Version(L"0.1.0");

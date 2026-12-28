@@ -333,7 +333,7 @@ extern "C" int32_t cs_shell_register_fresh_joint_v3(const wchar_t* root,const ui
         StorageProviderSyncRootInfo info;
         info.Id(id);
         info.Path(folder);
-        info.ProviderId(provider);
+        info.ProviderId(kProviderId);
         info.DisplayNameResource(L"CloudSync");
         info.IconResource(icon());
         info.Version(L"0.1.0");
@@ -692,18 +692,10 @@ extern "C" int32_t cs_shell_read_joint_v3_custom_states(
         }else if(hr==S_OK&&blob.value.vt==VT_BLOB){
             bytes=blob.value.blob.pBlobData;length=blob.value.blob.cbSize;
         }
-        const bool empty_bag=(hr==S_OK)&&(blob.value.vt==VT_EMPTY||blob.value.vt==VT_NULL||(supported&&length==0));
-        if(empty_bag){
-            ScopeIcons icons_after;
-            FILE_ID_INFO module_id_after{};
-            if(!verify_handles()||!joint_v3_schema_icons(icons_after)||
-               !same_path(icons_after.module,icons_before.module)||
-               !GetFileInformationByHandleEx(icons_after.file.h,FileIdInfo,&module_id_after,sizeof module_id_after)||
-               module_id_before.VolumeSerialNumber!=module_id_after.VolumeSerialNumber||
-               memcmp(module_id_before.FileId.Identifier,module_id_after.FileId.Identifier,16)!=0)
-                return S_FALSE;
-            return write_json_buffer("[]",out,cap,written);
-        }
+        // Outer PKEY 120 VT_EMPTY/VT_NULL/0-length is untouched or not-ready
+        // (ERROR_NOT_READY -> UnreadableOrUnknown), never ConfirmedEmpty.
+        // Only a real serialized inner store with exact FQID and empty 121..123
+        // classifies as V3StoreShape::ConfirmedEmpty below.
         const auto shape=classify_blob(hr,blob.value.vt==VT_EMPTY||blob.value.vt==VT_NULL,supported,bytes!=nullptr,length);
         if(shape==BlobState::Unavailable)return FAILED(hr)?hr:HRESULT_FROM_WIN32(ERROR_NOT_READY);
         if(shape!=BlobState::Readable)return S_FALSE;
@@ -903,7 +895,7 @@ extern "C" int32_t cs_shell_rejoin_retired_joint_v3(
         StorageProviderSyncRootInfo info;
         info.Id(id);
         info.Path(folder);
-        info.ProviderId(provider);
+        info.ProviderId(kProviderId);
         info.DisplayNameResource(L"CloudSync");
         info.IconResource(icon());
         info.Version(L"0.1.0");
