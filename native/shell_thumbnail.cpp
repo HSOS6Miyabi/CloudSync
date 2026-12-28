@@ -29,6 +29,8 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <shlwapi.h>
+#include <shellapi.h>
+#include <commoncontrols.h>
 #include <thumbcache.h>
 #include <winternl.h>
 #include <cfapi.h>
@@ -738,9 +740,7 @@ bool clsid_from_string(const std::wstring& text, CLSID& out) {
 template<class Allow>
 bool try_previous_provider(const CLSID& clsid, const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha, Allow allow) {
     if (IsEqualCLSID(clsid, kThumbnailClsid)||!allow()) return false;
-    ComPtr<IThumbnailProvider> provider;
-    if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&provider)))) return false;
-    auto get = [&]() -> bool {
+    auto run_initialized = [&](IThumbnailProvider* provider) -> bool {
         if(!allow())return false;
         HBITMAP bitmap = nullptr;
         WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
@@ -752,37 +752,78 @@ bool try_previous_provider(const CLSID& clsid, const std::wstring& path, UINT cx
         if (bitmap) DeleteObject(bitmap);
         return false;
     };
-    ComPtr<IInitializeWithItem> with_item;
-    if (SUCCEEDED(provider.As(&with_item))) {
-        ComPtr<IShellItem> item;
-        if (allow() && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) && allow() && SUCCEEDED(with_item->Initialize(item.Get(), STGM_READ))) {
-            if (get()) return true;
+    // Each initialization strategy uses a fresh COM instance so single-init
+    // IInitializeWith* handlers are never re-initialized in-place. Once a
+    // handler accepts initialization, do not re-run it via fallback init paths.
+    {
+        ComPtr<IThumbnailProvider> provider;
+        ComPtr<IInitializeWithItem> with_item;
+        if (SUCCEEDED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&provider))) &&
+            SUCCEEDED(provider.As(&with_item))) {
+            ComPtr<IShellItem> item;
+            if (allow() && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+                allow() && SUCCEEDED(with_item->Initialize(item.Get(), STGM_READ))) {
+                return run_initialized(provider.Get());
+            }
         }
     }
-    ComPtr<IInitializeWithStream> with_stream;
-    if (SUCCEEDED(provider.As(&with_stream))) {
-        ComPtr<IStream> stream;
-        if (allow() && SUCCEEDED(SHCreateStreamOnFileEx(path.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL, FALSE, nullptr, &stream)) && allow() && SUCCEEDED(with_stream->Initialize(stream.Get(), STGM_READ))) {
-            if (get()) return true;
+    {
+        ComPtr<IThumbnailProvider> provider;
+        ComPtr<IInitializeWithStream> with_stream;
+        if (SUCCEEDED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&provider))) &&
+            SUCCEEDED(provider.As(&with_stream))) {
+            ComPtr<IStream> stream;
+            if (allow() && SUCCEEDED(SHCreateStreamOnFileEx(path.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL, FALSE, nullptr, &stream)) &&
+                allow() && SUCCEEDED(with_stream->Initialize(stream.Get(), STGM_READ))) {
+                return run_initialized(provider.Get());
+            }
         }
     }
-    ComPtr<IInitializeWithFile> with_file;
-    if (SUCCEEDED(provider.As(&with_file))) {
-        if (allow() && SUCCEEDED(with_file->Initialize(path.c_str(), STGM_READ)) && get()) return true;
+    {
+        ComPtr<IThumbnailProvider> provider;
+        ComPtr<IInitializeWithFile> with_file;
+        if (SUCCEEDED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&provider))) &&
+            SUCCEEDED(provider.As(&with_file))) {
+            if (allow() && SUCCEEDED(with_file->Initialize(path.c_str(), STGM_READ))) {
+                return run_initialized(provider.Get());
+            }
+        }
     }
     return false;
 }
 
 // Office installs IExtractImage handlers (registered under BB2E617C...) rather
-// than IThumbnailProvider handlers. Try them for local Office documents so the
-// previous Explorer thumbnails keep working outside the WPS workspace.
+// than IThumbnailProvider handlers. Initialize via IPersistFile::Load (or
+// IInitializeWithFile/Item) before GetLocation so handlers never dereference
+// an uninitialized path pointer.
 template<class Allow>
 bool try_extract_image(const std::wstring& clsid_text, const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha, Allow allow) {
-    (void)path;
     CLSID clsid{};
     if (!clsid_from_string(clsid_text, clsid) || IsEqualCLSID(clsid, kThumbnailClsid)||!allow()) return false;
     ComPtr<IExtractImage> extractor;
     if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&extractor)))) return false;
+    bool initialized = false;
+    ComPtr<IPersistFile> persist_file;
+    if (SUCCEEDED(extractor.As(&persist_file))) {
+        if (!allow()) return false;
+        if (SUCCEEDED(persist_file->Load(path.c_str(), STGM_READ))) initialized = true;
+    }
+    if (!initialized) {
+        ComPtr<IInitializeWithFile> with_file;
+        if (SUCCEEDED(extractor.As(&with_file)) && allow() && SUCCEEDED(with_file->Initialize(path.c_str(), STGM_READ))) {
+            initialized = true;
+        }
+    }
+    if (!initialized) {
+        ComPtr<IInitializeWithItem> with_item;
+        ComPtr<IShellItem> item;
+        if (SUCCEEDED(extractor.As(&with_item)) && allow() &&
+            SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+            allow() && SUCCEEDED(with_item->Initialize(item.Get(), STGM_READ))) {
+            initialized = true;
+        }
+    }
+    if (!initialized) return false;
     SIZE size{static_cast<LONG>(cx), static_cast<LONG>(cx)};
     DWORD priority = 0;
     DWORD flags = IEIFLAG_ASPECT | IEIFLAG_QUALITY;
@@ -865,8 +906,211 @@ bool needs_recall(const std::wstring& path,DWORD attributes){
     CloseHandle(h);
     return !resident;
 }
+// ---- authenticity & anti-default-icon guards ------------------------------
+bool read_hbitmap_bgra(HBITMAP bitmap, std::vector<BYTE>& out_pixels, UINT& out_w, UINT& out_h) {
+    out_pixels.clear();
+    out_w = 0;
+    out_h = 0;
+    if (!bitmap) return false;
+    BITMAP info{};
+    if (GetObjectW(bitmap, sizeof(info), &info) != sizeof(info) || info.bmWidth <= 0 || info.bmHeight <= 0 ||
+        info.bmWidth > 16384 || info.bmHeight > 16384) return false;
+    const UINT w = static_cast<UINT>(info.bmWidth);
+    const UINT h = static_cast<UINT>(info.bmHeight);
+    if (static_cast<uint64_t>(w) * h * 4u > 64u * 1024u * 1024u) return false;
+    BITMAPINFO dib{};
+    dib.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    dib.bmiHeader.biWidth = static_cast<LONG>(w);
+    dib.bmiHeader.biHeight = -static_cast<LONG>(h);
+    dib.bmiHeader.biPlanes = 1;
+    dib.bmiHeader.biBitCount = 32;
+    dib.bmiHeader.biCompression = BI_RGB;
+    out_pixels.resize(static_cast<size_t>(w) * h * 4u);
+    HDC dc = GetDC(nullptr);
+    if (!dc) { out_pixels.clear(); return false; }
+    int lines = GetDIBits(dc, bitmap, 0, h, out_pixels.data(), &dib, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, dc);
+    if (lines != static_cast<int>(h)) { out_pixels.clear(); return false; }
+    // Ensure opaque 24/32bpp bitmaps without an alpha channel don't read as
+    // alpha==0 everywhere (GDI 32bpp DDBs from legacy IExtractImage/providers
+    // sometimes leave the alpha byte 0 on opaque RGB bitmaps).
+    bool any_alpha = false;
+    bool any_rgb = false;
+    for (size_t i = 0; i < out_pixels.size(); i += 4) {
+        if (out_pixels[i + 3] != 0) { any_alpha = true; break; }
+        if (out_pixels[i] != 0 || out_pixels[i + 1] != 0 || out_pixels[i + 2] != 0) any_rgb = true;
+    }
+    if (!any_alpha && any_rgb) {
+        for (size_t i = 3; i < out_pixels.size(); i += 4) out_pixels[i] = 255;
+    }
+    out_w = w;
+    out_h = h;
+    return true;
+}
+
+bool render_icon_to_bgra(HICON icon, UINT size, std::vector<BYTE>& out_pixels, UINT& out_w, UINT& out_h) {
+    out_pixels.clear();
+    out_w = 0;
+    out_h = 0;
+    if (!icon || !size || size > 512) return false;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = static_cast<LONG>(size);
+    info.bmiHeader.biHeight = -static_cast<LONG>(size);
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib || !bits) { if (dib) DeleteObject(dib); return false; }
+    const size_t total_bytes = static_cast<size_t>(size) * size * 4u;
+    std::memset(bits, 0, total_bytes);
+    HDC screen = GetDC(nullptr);
+    HDC mem = screen ? CreateCompatibleDC(screen) : nullptr;
+    if (screen) ReleaseDC(nullptr, screen);
+    if (!mem) { DeleteObject(dib); return false; }
+    HGDIOBJ old = SelectObject(mem, dib);
+    BOOL drawn = DrawIconEx(mem, 0, 0, icon, static_cast<int>(size), static_cast<int>(size), 0, nullptr, DI_NORMAL);
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    if (!drawn) { DeleteObject(dib); return false; }
+    out_pixels.assign(static_cast<const BYTE*>(bits), static_cast<const BYTE*>(bits) + total_bytes);
+    DeleteObject(dib);
+    bool any_alpha = false, any_rgb = false;
+    for (size_t i = 0; i < out_pixels.size(); i += 4) {
+        if (out_pixels[i + 3] != 0) { any_alpha = true; break; }
+        if (out_pixels[i] != 0 || out_pixels[i + 1] != 0 || out_pixels[i + 2] != 0) any_rgb = true;
+    }
+    if (!any_alpha && any_rgb) {
+        for (size_t i = 3; i < out_pixels.size(); i += 4) out_pixels[i] = 255;
+    }
+    out_w = size;
+    out_h = size;
+    return true;
+}
+
+// Read-only Shell default icon lookup by extension only (SHGFI_USEFILEATTRIBUTES):
+// never opens the target file, never triggers hydration, never mutates ProgIDs.
+struct DefaultIconReference {
+    std::vector<BYTE> pixels;
+    UINT width = 0;
+    UINT height = 0;
+};
+
+std::vector<DefaultIconReference> capture_default_extension_icons(const std::wstring& ext) {
+    std::vector<DefaultIconReference> refs;
+    if (ext.empty()) return refs;
+    std::wstring synthetic_name = L"cloudsync_probe" + ext;
+    SHFILEINFOW sfi{};
+    if (SHGetFileInfoW(synthetic_name.c_str(), FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                       SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES) && sfi.hIcon) {
+        DefaultIconReference ref;
+        if (render_icon_to_bgra(sfi.hIcon, 32, ref.pixels, ref.width, ref.height)) refs.push_back(std::move(ref));
+        DestroyIcon(sfi.hIcon);
+    }
+    SHFILEINFOW idx_info{};
+    if (SHGetFileInfoW(synthetic_name.c_str(), FILE_ATTRIBUTE_NORMAL, &idx_info, sizeof(idx_info),
+                       SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES)) {
+        for (int list_kind : {SHIL_EXTRALARGE, SHIL_JUMBO}) {
+            ComPtr<IImageList> image_list;
+            if (SUCCEEDED(SHGetImageList(list_kind, IID_PPV_ARGS(&image_list))) && image_list) {
+                HICON icon = nullptr;
+                if (SUCCEEDED(image_list->GetIcon(idx_info.iIcon, ILD_TRANSPARENT, &icon)) && icon) {
+                    DefaultIconReference ref;
+                    const UINT icon_px = (list_kind == SHIL_JUMBO) ? 256u : 48u;
+                    if (render_icon_to_bgra(icon, icon_px, ref.pixels, ref.width, ref.height)) refs.push_back(std::move(ref));
+                    DestroyIcon(icon);
+                }
+            }
+        }
+    }
+    return refs;
+}
+
+const wchar_t* authenticity_label(cloudsync::shell_thumbnail_dispatch::BitmapAuthenticity a) noexcept {
+    using cloudsync::shell_thumbnail_dispatch::BitmapAuthenticity;
+    switch (a) {
+        case BitmapAuthenticity::Authentic: return L"authentic";
+        case BitmapAuthenticity::InvalidDimensions: return L"invalid_dimensions";
+        case BitmapAuthenticity::UnsupportedMedia: return L"unsupported_media";
+        case BitmapAuthenticity::BlankOrTransparent: return L"blank_or_transparent";
+        case BitmapAuthenticity::UniformColor: return L"uniform_color";
+        case BitmapAuthenticity::MatchesDefaultIcon: return L"matches_default_icon";
+    }
+    return L"unknown";
+}
+
+bool verify_bitmap_authenticity(HBITMAP bitmap, const std::wstring& ext) {
+    using namespace cloudsync::shell_thumbnail_dispatch;
+    const auto kind = classify_extension(ext);
+    if (kind == MediaKind::Unsupported) {
+        diag(L"authenticity rejected: unsupported extension " + ext);
+        trace(L"authenticity: unsupported extension rejected");
+        return false;
+    }
+    std::vector<BYTE> pixels;
+    UINT w = 0, h = 0;
+    if (!read_hbitmap_bgra(bitmap, pixels, w, h)) {
+        diag(L"authenticity rejected: failed to read DIB pixels for " + ext);
+        return false;
+    }
+    auto base_result = assess_bgra_bitmap(pixels.data(), w, h, kind);
+    if (base_result != BitmapAuthenticity::Authentic) {
+        diag(std::wstring(L"authenticity rejected (") + authenticity_label(base_result) + L") for " + ext);
+        trace(L"authenticity: blank/uniform bitmap rejected");
+        return false;
+    }
+    if (kind == MediaKind::Video || kind == MediaKind::Document) {
+        auto icons = capture_default_extension_icons(ext);
+        for (const auto& ref : icons) {
+            auto cmp = assess_bgra_bitmap(pixels.data(), w, h, kind, ref.pixels.data(), ref.width, ref.height);
+            if (cmp != BitmapAuthenticity::Authentic) {
+                diag(std::wstring(L"authenticity rejected (") + authenticity_label(cmp) + L") for " + ext);
+                trace(L"authenticity: default-icon fallback masquerading as thumbnail rejected");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Read-only lookup of a non-CloudSync machine/ProgID thumbnail handler when
+// CloudSync's saved Original/Fallback registry cache is empty. Never writes
+// any registry key or alters user default file associations.
+std::optional<CLSID> discover_readonly_system_provider(const std::wstring& ext) {
+    constexpr wchar_t kThumbIface[] = L"{e357fccd-a995-4576-b01f-234630154e96}";
+    auto try_key = [&](HKEY root, const std::wstring& subkey) -> std::optional<CLSID> {
+        auto text = read_reg_string(root, subkey, L"");
+        CLSID clsid{};
+        if (clsid_from_string(text, clsid) && !IsEqualCLSID(clsid, kThumbnailClsid)) return clsid;
+        return std::nullopt;
+    };
+    if (auto c = try_key(HKEY_LOCAL_MACHINE, L"Software\\Classes\\" + ext + L"\\ShellEx\\" + kThumbIface)) return c;
+    if (auto c = try_key(HKEY_LOCAL_MACHINE, L"Software\\Classes\\SystemFileAssociations\\" + ext + L"\\ShellEx\\" + kThumbIface)) return c;
+    auto user_progid = read_reg_string(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\" + ext + L"\\UserChoice", L"ProgId");
+    if (!user_progid.empty()) {
+        if (auto c = try_key(HKEY_CLASSES_ROOT, user_progid + L"\\ShellEx\\" + kThumbIface)) return c;
+    }
+    auto ext_progid = read_reg_string(HKEY_CLASSES_ROOT, ext, L"");
+    if (!ext_progid.empty() && !same_ci(ext_progid, user_progid)) {
+        if (auto c = try_key(HKEY_CLASSES_ROOT, ext_progid + L"\\ShellEx\\" + kThumbIface)) return c;
+    }
+    auto kind = cloudsync::shell_thumbnail_dispatch::classify_extension(ext);
+    if (kind == cloudsync::shell_thumbnail_dispatch::MediaKind::Image) {
+        if (auto c = try_key(HKEY_LOCAL_MACHINE, std::wstring(L"Software\\Classes\\SystemFileAssociations\\image\\ShellEx\\") + kThumbIface)) return c;
+    } else if (kind == cloudsync::shell_thumbnail_dispatch::MediaKind::Video) {
+        if (auto c = try_key(HKEY_LOCAL_MACHINE, std::wstring(L"Software\\Classes\\SystemFileAssociations\\video\\ShellEx\\") + kThumbIface)) return c;
+    }
+    return std::nullopt;
+}
+
 bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha, bool initially_resident) {
     auto ext = ext_key(path);
+    const auto kind = cloudsync::shell_thumbnail_dispatch::classify_extension(ext);
+    if (kind == cloudsync::shell_thumbnail_dispatch::MediaKind::Unsupported) {
+        diag(L"local fallback skipped: unsupported extension " + ext);
+        return false;
+    }
     auto read_clsid = [&](const wchar_t* name) {
         return read_reg_string(HKEY_CURRENT_USER, std::wstring(kThumbSettings) + L"\\" + name, ext.c_str());
     };
@@ -888,14 +1132,48 @@ bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, 
         if(!clsid_from_string(text,clsid)||IsEqualCLSID(clsid,kThumbnailClsid))return {};
         return clsid;
     };
+    auto original_id = saved_clsid(original);
+    auto fallback_id = saved_clsid(fallback);
+    if (!original_id && !fallback_id && initially_resident) {
+        fallback_id = discover_readonly_system_provider(ext);
+    }
     auto allow=[&](){return fence.allow(observe_resident);};
     auto attempt=[&](const CLSID& clsid){
-        return try_previous_provider(clsid,path,cx,out_bitmap,out_alpha,allow);
+        HBITMAP candidate = nullptr;
+        WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+        if (!try_previous_provider(clsid, path, cx, &candidate, &alpha, allow) || !candidate) return false;
+        if (!verify_bitmap_authenticity(candidate, ext)) {
+            DeleteObject(candidate);
+            return false;
+        }
+        *out_bitmap = candidate;
+        *out_alpha = alpha;
+        return true;
     };
     auto same=[](const CLSID& a,const CLSID& b){return IsEqualCLSID(a,b)!=FALSE;};
     auto resident=[&](){return fence.still_resident(observe_resident);};
-    if(cloudsync::shell_thumbnail_dispatch::try_saved_handlers(saved_clsid(original),saved_clsid(fallback),attempt,same,resident))return true;
-    if (!extractor.empty() && try_extract_image(extractor, path, cx, out_bitmap, out_alpha,allow)) return true;
+    if(cloudsync::shell_thumbnail_dispatch::try_saved_handlers(original_id,fallback_id,attempt,same,resident))return true;
+    if (extractor.empty() && initially_resident) {
+        extractor = read_reg_string(HKEY_CLASSES_ROOT, ext + L"\\ShellEx\\{BB2E617C-0920-11d1-9A0B-00C04FC2D6C1}", L"");
+    }
+    if (!extractor.empty()) {
+        CLSID ext_clsid{};
+        const bool same_as_tried = clsid_from_string(extractor, ext_clsid) &&
+            ((original_id && IsEqualCLSID(ext_clsid, *original_id)) ||
+             (fallback_id && IsEqualCLSID(ext_clsid, *fallback_id)));
+        if (!same_as_tried) {
+            HBITMAP candidate = nullptr;
+            WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+            if (try_extract_image(extractor, path, cx, &candidate, &alpha, allow) && candidate) {
+                if (verify_bitmap_authenticity(candidate, ext)) {
+                    *out_bitmap = candidate;
+                    *out_alpha = alpha;
+                    return true;
+                }
+                DeleteObject(candidate);
+            }
+        }
+    }
     return false;
 }
 
@@ -929,16 +1207,35 @@ bool fetch_cloud_thumbnail(CloudEndpoint& endpoint, const std::wstring& path, UI
         trace(L"cloud: thumbnail unavailable");
         return false;
     }
+    auto ext = ext_key(path);
+    const auto media_kind = cloudsync::shell_thumbnail_dispatch::classify_extension(ext);
+    const auto source_kind = cloudsync::shell_thumbnail_dispatch::classify_cloud_source(response.source);
+    if (!cloudsync::shell_thumbnail_dispatch::accept_cloud_source(source_kind, media_kind)) {
+        trace(L"cloud: rejected fallback/unverified thumbnail source or unsupported media");
+        diag(L"cloud: rejected source='" + response.source + L"' ext=" + ext);
+        return false;
+    }
     auto content_type = lower_copy(response.contentType);
     if (content_type.rfind(L"image/", 0) != 0) {
         trace(L"cloud: response was not an image");
         return false;
     }
-    if (FAILED(decode_memory_to_hbitmap(response.body, cx, out_bitmap, out_alpha)) || !*out_bitmap) {
+    HBITMAP candidate = nullptr;
+    WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+    if (FAILED(decode_memory_to_hbitmap(response.body, cx, &candidate, &alpha)) || !candidate) {
         trace(L"cloud: thumbnail decode failed");
         return false;
     }
-    trace(response.source == L"cloud" ? L"cloud: WPS thumbnail returned" : L"cloud: thumbnail returned by local server");
+    if (!verify_bitmap_authenticity(candidate, ext)) {
+        DeleteObject(candidate);
+        trace(L"cloud: rejected blank or default-icon thumbnail bitmap");
+        return false;
+    }
+    *out_bitmap = candidate;
+    *out_alpha = alpha;
+    trace(source_kind == cloudsync::shell_thumbnail_dispatch::CloudThumbnailSource::Cloud ? L"cloud: WPS thumbnail returned" :
+          source_kind == cloudsync::shell_thumbnail_dispatch::CloudThumbnailSource::Managed ? L"cloud: managed encrypted pack thumbnail returned" :
+          L"cloud: thumbnail returned by local server");
     return true;
 }
 

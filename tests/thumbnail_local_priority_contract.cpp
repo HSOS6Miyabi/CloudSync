@@ -82,5 +82,73 @@ int main(){
     require(wps_policy_from_options(L"",L"off")==L"local");
     require(wps_policy_from_options(L"invalid",L"true")==L"invalid");
     require(wps_policy_from_options(L"",L"invalid")==L"invalid");
-    std::cout<<"THUMBNAIL_LOCAL_PRIORITY_CONTRACT_PASS dispatch_cases=8 residency_fence_cases=6 extraction_dispose_cases=6 inner_fence_cases=4 policy_cases=9\n";
+    {
+        using namespace cloudsync::shell_thumbnail_dispatch;
+        require(classify_extension(L".png")==MediaKind::Image);
+        require(classify_extension(L"JPG")==MediaKind::Image);
+        require(classify_extension(L".mp4")==MediaKind::Video);
+        require(classify_extension(L"MP4")==MediaKind::Video);
+        require(classify_extension(L".pdf")==MediaKind::Document);
+        require(classify_extension(L".DOCX")==MediaKind::Document);
+        require(classify_extension(L".txt")==MediaKind::Unsupported);
+        require(classify_extension(L".exe")==MediaKind::Unsupported);
+        require(classify_extension(L"")==MediaKind::Unsupported);
+
+        require(classify_cloud_source(L"cloud")==CloudThumbnailSource::Cloud);
+        require(classify_cloud_source(L" Local ")==CloudThumbnailSource::Local);
+        require(classify_cloud_source(L"MANAGED")==CloudThumbnailSource::Managed);
+        require(classify_cloud_source(L"")==CloudThumbnailSource::InvalidOrFallback);
+        require(classify_cloud_source(L"default_icon")==CloudThumbnailSource::InvalidOrFallback);
+        require(classify_cloud_source(L"fallback")==CloudThumbnailSource::InvalidOrFallback);
+        require(accept_cloud_source(CloudThumbnailSource::Managed,MediaKind::Video));
+        require(accept_cloud_source(CloudThumbnailSource::Cloud,MediaKind::Document));
+        require(!accept_cloud_source(CloudThumbnailSource::InvalidOrFallback,MediaKind::Video));
+        require(!accept_cloud_source(CloudThumbnailSource::Cloud,MediaKind::Unsupported));
+
+        // Blank, uniform solid, default-icon, and scaled default-icon rejections.
+        std::vector<std::uint8_t> transparent(64u*36u*4u,0);
+        require(assess_bgra_bitmap(transparent.data(),64,36,MediaKind::Video)==BitmapAuthenticity::BlankOrTransparent);
+        std::vector<std::uint8_t> solid_black(64u*36u*4u,0);
+        for(size_t i=3;i<solid_black.size();i+=4)solid_black[i]=255;
+        require(assess_bgra_bitmap(solid_black.data(),64,36,MediaKind::Video)==BitmapAuthenticity::UniformColor);
+        require(assess_bgra_bitmap(solid_black.data(),64,36,MediaKind::Document)==BitmapAuthenticity::UniformColor);
+        // Solid-color images remain valid for ordinary image fixtures.
+        require(assess_bgra_bitmap(solid_black.data(),64,36,MediaKind::Image)==BitmapAuthenticity::Authentic);
+        require(assess_bgra_bitmap(solid_black.data(),64,36,MediaKind::Unsupported)==BitmapAuthenticity::UnsupportedMedia);
+
+        // Synthetic default icon (32x32 colored emblem on transparent canvas).
+        std::vector<std::uint8_t> icon32(32u*32u*4u,0);
+        for(std::uint32_t y=4;y<28;++y){
+            for(std::uint32_t x=4;x<28;++x){
+                auto* p=icon32.data()+(size_t(y)*32u+x)*4u;
+                p[0]=220;p[1]=120;p[2]=20;p[3]=255;
+                if(x>=12&&x<22&&y>=10&&y<22){p[0]=255;p[1]=255;p[2]=255;p[3]=255;}
+            }
+        }
+        // Exact same bitmap masquerading as an MP4 thumbnail -> rejected.
+        require(assess_bgra_bitmap(icon32.data(),32,32,MediaKind::Video,icon32.data(),32,32)==BitmapAuthenticity::MatchesDefaultIcon);
+        // Scaled 256x256 version of the same icon -> also rejected.
+        std::vector<std::uint8_t> icon256(256u*256u*4u,0);
+        for(std::uint32_t y=0;y<256;++y){
+            for(std::uint32_t x=0;x<256;++x){
+                auto* src=icon32.data()+(size_t(y/8u)*32u+(x/8u))*4u;
+                auto* dst=icon256.data()+(size_t(y)*256u+x)*4u;
+                dst[0]=src[0];dst[1]=src[1];dst[2]=src[2];dst[3]=src[3];
+            }
+        }
+        require(assess_bgra_bitmap(icon256.data(),256,256,MediaKind::Video,icon32.data(),32,32)==BitmapAuthenticity::MatchesDefaultIcon);
+        // Real colorful video frame (quadrant bars) -> accepted!
+        std::vector<std::uint8_t> real_frame(64u*36u*4u,0);
+        for(std::uint32_t y=0;y<36;++y){
+            for(std::uint32_t x=0;x<64;++x){
+                auto* p=real_frame.data()+(size_t(y)*64u+x)*4u;
+                if(x<32&&y<18){p[0]=30;p[1]=40;p[2]=220;p[3]=255;}
+                else if(x>=32&&y<18){p[0]=40;p[1]=200;p[2]=50;p[3]=255;}
+                else if(x<32&&y>=18){p[0]=210;p[1]=180;p[2]=30;p[3]=255;}
+                else{p[0]=20;p[1]=20;p[2]=20;p[3]=255;}
+            }
+        }
+        require(assess_bgra_bitmap(real_frame.data(),64,36,MediaKind::Video,icon32.data(),32,32)==BitmapAuthenticity::Authentic);
+    }
+    std::cout<<"THUMBNAIL_LOCAL_PRIORITY_CONTRACT_PASS dispatch_cases=8 residency_fence_cases=6 extraction_dispose_cases=6 inner_fence_cases=4 policy_cases=9 media_authenticity_cases=16\n";
 }

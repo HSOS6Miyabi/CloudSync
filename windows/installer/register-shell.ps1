@@ -74,6 +74,18 @@ function Get-SystemThumbnailFallback([string]$Extension) {
         $value = Get-DefaultValue $hklm $candidate
         if ($value) { return $value }
     }
+    # Read-only ProgID inspection (UserChoice then HKCR default). Never modify
+    # user default file associations or ProgID keys.
+    $userProgId = Get-RegValue $registry "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$Extension\UserChoice" 'ProgId'
+    if ($userProgId) {
+        $value = Get-DefaultValue $hkcr "$userProgId\ShellEx\$thumbInterface"
+        if ($value) { return $value }
+    }
+    $extProgId = Get-DefaultValue $hkcr $Extension
+    if ($extProgId -and $extProgId -ine $userProgId) {
+        $value = Get-DefaultValue $hkcr "$extProgId\ShellEx\$thumbInterface"
+        if ($value) { return $value }
+    }
     if ($imageExts -contains $Extension) {
         $value = Get-DefaultValue $hklm "Software\Classes\SystemFileAssociations\image\ShellEx\$thumbInterface"
         if (-not $value) { $value = Get-DefaultValue $hkcr "SystemFileAssociations\image\ShellEx\$thumbInterface" }
