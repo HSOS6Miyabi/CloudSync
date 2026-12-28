@@ -809,7 +809,7 @@ bool try_extract_image(const std::wstring& clsid_text, const std::wstring& path,
 }
 
 // Metadata-only query: never open data access on an unavailable placeholder.
-bool needs_recall(const std::wstring& path,DWORD attributes){
+bool needs_recall(const std::wstring& path,DWORD attributes,cloudsync::shell_thumbnail_dispatch::ResidentWitness* witness=nullptr){
     constexpr DWORD recall=FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS|FILE_ATTRIBUTE_RECALL_ON_OPEN|FILE_ATTRIBUTE_OFFLINE;
     // Metadata handle only; process compatibility can hide reparse/recall
     // attributes. Never invoke a decoder on an unknown or partial cloud file.
@@ -862,23 +862,53 @@ bool needs_recall(const std::wstring& path,DWORD attributes){
             }
         }
     }
+    if(resident&&witness){
+        BY_HANDLE_FILE_INFORMATION identity{};
+        if(!GetFileInformationByHandle(h,&identity))resident=false;
+        else{
+            auto hi_lo=[](DWORD hi,DWORD lo){return (static_cast<std::uint64_t>(hi)<<32)|lo;};
+            *witness={identity.dwVolumeSerialNumber,hi_lo(identity.nFileIndexHigh,identity.nFileIndexLow),
+                hi_lo(identity.nFileSizeHigh,identity.nFileSizeLow),
+                hi_lo(identity.ftLastWriteTime.dwHighDateTime,identity.ftLastWriteTime.dwLowDateTime)};
+            if(!witness->file_index)resident=false;
+        }
+    }
     CloseHandle(h);
     return !resident;
 }
-bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha, bool initially_resident) {
+bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha,
+                        bool initially_resident,bool strict_cloud_identity=false,bool* changed=nullptr) {
+    if(changed)*changed=false;
     auto ext = ext_key(path);
     auto read_clsid = [&](const wchar_t* name) {
         return read_reg_string(HKEY_CURRENT_USER, std::wstring(kThumbSettings) + L"\\" + name, ext.c_str());
     };
     cloudsync::shell_thumbnail_dispatch::LocalAttemptFence fence(initially_resident);
+    using cloudsync::shell_thumbnail_dispatch::ResidentWitness;
+    std::optional<ResidentWitness> initial;
     auto observe_resident=[&](){
         const DWORD attributes=GetFileAttributesW(path.c_str());
-        return attributes!=INVALID_FILE_ATTRIBUTES&&!(attributes&FILE_ATTRIBUTE_DIRECTORY)&&!needs_recall(path,attributes);
+        ResidentWitness current{};
+        if(attributes==INVALID_FILE_ATTRIBUTES||(attributes&FILE_ATTRIBUTE_DIRECTORY)||
+           needs_recall(path,attributes,strict_cloud_identity?&current:nullptr))return false;
+        if(!strict_cloud_identity)return true;
+        if(!initial)initial=current;
+        return *initial==current;
+    };
+    auto finish_local=[&](){
+        const bool accepted=cloudsync::shell_thumbnail_dispatch::accept_local_bitmap(
+            strict_cloud_identity,*out_bitmap,[&]{return fence.still_resident(observe_resident);},
+            [](HBITMAP discarded){DeleteObject(discarded);});
+        if(!accepted){
+            *out_alpha=WTSAT_UNKNOWN;
+            if(changed&&fence.blocked())*changed=true;
+        }
+        return accepted;
     };
     // Built-in WIC decoding avoids readback of a stale cloud thumbnail for
     // common local image formats. Keep the prior provider for other formats.
     if (is_image_ext(ext)) {
-        if (fence.attempt(observe_resident,[&](){return SUCCEEDED(decode_file_to_hbitmap(path, cx, out_bitmap, out_alpha)) && *out_bitmap;})) return true;
+        if (fence.attempt(observe_resident,[&](){return SUCCEEDED(decode_file_to_hbitmap(path, cx, out_bitmap, out_alpha)) && *out_bitmap;})) return finish_local();
     }
     auto original = read_clsid(L"Original");
     auto fallback = read_clsid(L"Fallback");
@@ -894,8 +924,10 @@ bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, 
     };
     auto same=[](const CLSID& a,const CLSID& b){return IsEqualCLSID(a,b)!=FALSE;};
     auto resident=[&](){return fence.still_resident(observe_resident);};
-    if(cloudsync::shell_thumbnail_dispatch::try_saved_handlers(saved_clsid(original),saved_clsid(fallback),attempt,same,resident))return true;
-    if (!extractor.empty() && try_extract_image(extractor, path, cx, out_bitmap, out_alpha,allow)) return true;
+    if(cloudsync::shell_thumbnail_dispatch::try_saved_handlers(saved_clsid(original),saved_clsid(fallback),attempt,same,resident))return finish_local();
+    if (!extractor.empty() && try_extract_image(extractor, path, cx, out_bitmap, out_alpha,allow)) return finish_local();
+    // Known drift must not fall through to a stale cloud thumbnail.
+    if(strict_cloud_identity&&!fence.still_resident(observe_resident)&&changed)*changed=true;
     return false;
 }
 
@@ -1002,7 +1034,13 @@ public:
             const bool recall=needs_recall(file,attributes);
             // No endpoint lookup (including its protected token) is needed
             // when the actual on-disk image/document already has a thumbnail.
-            if(!recall&&try_local_fallback(file,cx,out_bitmap,out_alpha,true))return S_OK;
+            if(!recall){
+                // Registered-root metadata only: no endpoint or token lookup.
+                const bool strict=registered_root_match(file);
+                bool changed=false;
+                if(try_local_fallback(file,cx,out_bitmap,out_alpha,true,strict,&changed))return S_OK;
+                if(changed){trace(L"local: current item changed; discard thumbnail");return E_FAIL;}
+            }
 
             CloudEndpoint endpoint;
             bool cloud_scoped = false;
