@@ -27,7 +27,14 @@ pub struct Config{
     #[serde(default)]
     pub credentials:BTreeMap<String,String>,
 }
+// No installed SFTP provider issues a trusted server-enforced confinement
+// witness for ordinary Direct sync. Protocol metadata alone is insufficient.
+const DIRECT_SFTP_CONFINEMENT_HOLD:&str="SFTP_DIRECT_CONFINEMENT_UNAVAILABLE: remote endpoint cannot prove safe path confinement for Direct sync; no data transfer or state change";
 impl Config{
+    pub(crate) fn require_ordinary_direct_admission(&self)->Result<()>{
+        ensure!(self.backend!="sftp","{DIRECT_SFTP_CONFINEMENT_HOLD}");
+        Ok(())
+    }
     pub fn read(p:&Path)->Result<Self>{
         ensure!(fs::metadata(p)?.len()<=1024*1024,"storage configuration is too large");
         Ok(serde_json::from_reader(File::open(p)?)?)
@@ -64,6 +71,7 @@ impl Config{
         self.open_for_report(true,false,Some(previous.as_ref()))
     }
     fn open_for_report(&self,direct:bool,report:bool,previous:Option<&Sftp>)->Result<Store>{
+        if direct{self.require_ordinary_direct_admission()?;}
         // Strict lexical mapping validation precedes credential resolution and
         // connection. The mapping is saved only; ordinary SFTP stays in use.
         let mapping=sftp_path_mapping::LexicalMapping::from_options(&self.backend,&self.options,&self.credentials)?;
@@ -990,6 +998,8 @@ impl Sftp{
         drop(known);Ok((session,control))
     }
     fn connect(opts:&HashMap<String,String>,direct:bool,report:bool,previous:Option<&Self>,mapping:Option<sftp_path_mapping::LexicalMapping>)->Result<Self>{
+        // A private alternate caller must not bypass Direct admission.
+        ensure!(!direct,"{DIRECT_SFTP_CONFINEMENT_HOLD}");
         let (session,_control)=Self::connect_verified_session(opts,previous.map(|old|old.host_binding.as_str()))?;
         let host_binding=crate::model::digest(session.host_key().context("missing verified SSH host key")?.0);
         let sftp=session.sftp()?;

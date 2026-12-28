@@ -279,6 +279,8 @@ impl Direct{
         Ok(d)
     }
     fn open_mode(root:&Path,state:&Path,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight,mode:DirectMode)->Result<Self>{
+        // Preserve local workspace/index and remote state on unsupported Direct scope.
+        config.require_ordinary_direct_admission()?;
         let mut at=(config.backend=="local"&&direct_gap_timing_requested()).then(std::time::Instant::now);
         let w=Workspace::open(root,state)?;
         preflight.verify_locked(&w)?;
@@ -1213,6 +1215,29 @@ mod tests{
         assert!(!Direct::sftp_reconnect_transport(&anyhow::anyhow!("authentication failed")));
         assert!(Direct::sftp_reconnect_transport(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into()));
     }
+    #[test]
+    fn direct_sftp_unqualified_confinement_holds_before_workspace_or_transport()->Result<()>{
+        // Both ordinary POSIX-looking and Windows namespaces are unqualified.
+        // No endpoint or credentials: an unintended network path cannot connect.
+        let t=tempfile::tempdir()?;
+        for (label,remote_root) in [("posix","/owned/posix-scope"),("windows","/D:/owned-scope")]{
+            let root=t.path().join(label);let state=t.path().join(format!("state-{label}"));
+            fs::create_dir(&root)?;fs::write(root.join("safe.txt"),b"SAFE_BASELINE")?;
+            let cfg=Config{backend:"sftp".to_owned(),options:std::collections::BTreeMap::from([("root".to_owned(),remote_root.to_owned())]),credentials:std::collections::BTreeMap::new()};
+            let error=cfg.open_direct().err().context("Direct transport admission unexpectedly succeeded")?;
+            ensure!(error.to_string().contains("SFTP_DIRECT_CONFINEMENT_UNAVAILABLE"),"wrong transport HOLD");
+            let error=Direct::open(&root,&state,&cfg,true,false,false).err().context("ordinary Direct admission unexpectedly succeeded")?;
+            ensure!(error.to_string().contains("SFTP_DIRECT_CONFINEMENT_UNAVAILABLE"),"wrong ordinary Direct HOLD");
+            let preflight=Direct::preflight_index(&root,&state,true)?;
+            let error=Direct::open_bidirectional(&root,&state,&cfg,true,BidirectionalOptions{delete_local:false,delete_remote:false,conflict_copy:false},preflight)
+                .err().context("bidirectional Direct admission unexpectedly succeeded")?;
+            ensure!(error.to_string().contains("SFTP_DIRECT_CONFINEMENT_UNAVAILABLE"),"wrong bidirectional Direct HOLD");
+            ensure!(!state.exists()&&fs::read(root.join("safe.txt"))?==b"SAFE_BASELINE"&&fs::read_dir(&root)?.count()==1,
+                "Direct confinement HOLD changed local workspace/state");
+        }
+        Ok(())
+    }
+
     #[test]
     fn direct_destination_owner_marker_bounded_mismatch_retains_prior_state()->Result<()>{
         let t=tempfile::tempdir()?;
