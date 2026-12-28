@@ -837,7 +837,7 @@ impl Server{
             self.require_no_upload_publish_candidate(id)?;
         }
         let c=u.manifest.chunks.get(index).ok_or_else(||anyhow::anyhow!("invalid chunk index"))?;
-        let data=if compressed{zstd::bulk::decompress(body,c.len as usize)?}else{body.to_vec()};
+        let data:std::borrow::Cow<'_,[u8]>=if compressed{std::borrow::Cow::Owned(zstd::bulk::decompress(body,c.len as usize)?)}else{std::borrow::Cow::Borrowed(body)};
         let mut stage=ScopedUploadStage::open(&self.w,&self.upload_path(id)?,false,false)?;
         ensure!(stage.file.metadata()?.len()==u.manifest.size,"upload stage length changed; retain");
         stage.verify(&self.w)?;

@@ -129,7 +129,7 @@ fn append_checkpoint(t:&Transaction,n:u64,p:&str,entry:&Entry)->Result<()>{
     let mut hash=blake3::Hasher::new_derive_key("CloudSync history checkpoint v1");
     hash.update(previous.as_bytes());hash.update(&n.to_le_bytes());
     hash.update(&(p.len() as u64).to_le_bytes());hash.update(p.as_bytes());
-    hash.update(json(&entry.wire())?.as_bytes());
+    serde_json::to_writer(&mut hash,&entry.wire())?;
     t.prepare_cached("INSERT INTO history_checkpoints VALUES(?1,?2)")?.execute(params![n as i64,hash.finalize().to_hex().to_string()])?;
     Ok(())
 }
@@ -163,23 +163,26 @@ fn prune_changes(t:&Transaction)->Result<()>{
     Ok(())
 }
 fn flush_groups(t:&Transaction)->Result<()>{
-    let groups:Vec<i64>={let mut s=t.prepare("SELECT bucket FROM dirty_groups")?;let v=s.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;v};
+    let groups:Vec<i64>={let mut s=t.prepare_cached("SELECT bucket FROM dirty_groups")?;let v=s.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;v};
+    if groups.is_empty(){return Ok(());}
+    let mut sel=t.prepare_cached("SELECT path,entry FROM entries WHERE bucket=?1 ORDER BY path")?;
+    let mut put=t.prepare_cached("INSERT INTO groups VALUES (?1,?2) ON CONFLICT(bucket) DO UPDATE SET hash=excluded.hash")?;
+    let mut del=t.prepare_cached("DELETE FROM groups WHERE bucket=?1")?;
     for g in groups{
-        let mut s=t.prepare("SELECT path,entry FROM entries WHERE bucket=?1 ORDER BY path")?;
-        let mut rows=s.query([g])?;let mut h=blake3::Hasher::new();let mut any=false;
+        let mut rows=sel.query([g])?;let mut h=blake3::Hasher::new();let mut any=false;
         while let Some(r)=rows.next()?{
             let p:String=r.get(0)?;let x:String=r.get(1)?;let e:Entry=serde_json::from_str(&x)?;
             let mut e=e.wire();e.modified=0;
-            h.update(&(p.len() as u64).to_le_bytes());h.update(p.as_bytes());h.update(&serde_json::to_vec(&e)?);any=true;
+            h.update(&(p.len() as u64).to_le_bytes());h.update(p.as_bytes());serde_json::to_writer(&mut h,&e)?;any=true;
         }
-        if any{t.execute("INSERT INTO groups VALUES (?1,?2) ON CONFLICT(bucket) DO UPDATE SET hash=excluded.hash",params![g,h.finalize().to_hex().to_string()])?;}
-        else {t.execute("DELETE FROM groups WHERE bucket=?1",[g])?;}
+        if any{put.execute(params![g,h.finalize().to_hex().to_string()])?;}
+        else {del.execute([g])?;}
     }
-    t.execute("DELETE FROM dirty_groups",[])?;Ok(())
+    t.prepare_cached("DELETE FROM dirty_groups")?.execute([])?;Ok(())
 }
 impl Index{
     pub fn open(path:&Path,root:&Path)->Result<Self>{
-        let db=Connection::open(path)?;db.set_prepared_statement_cache_capacity(128);
+        let db=Connection::open(path)?;db.busy_timeout(std::time::Duration::from_secs(10))?;db.set_prepared_statement_cache_capacity(128);
         // This is a read before any normal bootstrap DDL, not a database-file age or size guess.
         let initially_empty_schema:bool=db.query_row("SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_schema)",[],|r|r.get(0))?;
         crate::clientdb::register(&db)?;
@@ -325,6 +328,7 @@ impl Index{
             }
         }
         let mut after=String::new();
+        let mut writes_since_prune=0usize;
         loop{
             let removed={
                 let sql=if partial{
@@ -336,8 +340,8 @@ impl Index{
             };
             if removed.is_empty(){break;}
             after=removed.last().unwrap().clone();
-            for p in removed{update(&t,&p,Entry::default())?;}
-            prune_changes(&t)?;
+            for p in removed{update(&t,&p,Entry::default())?;writes_since_prune+=1;}
+            if writes_since_prune>=8192{prune_changes(&t)?;writes_since_prune=0;}
         }
         after.clear();
         loop{
@@ -355,9 +359,9 @@ impl Index{
                     if old.same(&e)&&old.modified==e.modified&&old.file_key==e.file_key&&!old.object_id.is_empty(){continue;}
                 }
                 if let Some(id)=moved{e.object_id=id;}
-                update(&t,&p,e)?;
+                update(&t,&p,e)?;writes_since_prune+=1;
             }
-            prune_changes(&t)?;
+            if writes_since_prune>=8192{prune_changes(&t)?;writes_since_prune=0;}
         }
         t.execute_batch("DROP TABLE scan_stage;DROP TABLE scan_remove;")?;
         prune_changes(&t)?;t.commit()?;

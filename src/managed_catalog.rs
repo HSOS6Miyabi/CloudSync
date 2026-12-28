@@ -77,7 +77,9 @@ impl Coordinator{
       }
    }
    ensure!(authority.permits(scope,session,None,None,"catalog")&&authority.policy_revision(scope,session)==Some(revision)&&visible.iter().all(|v|authority.permits(scope,session,Some(&v.logical),Some(&v.path),"read")),"catalog policy changed during snapshot");
-   let id=hash(&serde_json::to_vec(&(scope,session,revision,&visible))?);
+   let mut hasher=blake3::Hasher::new();
+   serde_json::to_writer(&mut hasher,&(scope,session,revision,&visible))?;
+   let id=hasher.finalize().to_hex().to_string();
    Ok(Snapshot{revision,id,entries:visible})
  }
  fn catalog_snapshot(&self,scope:&str,session:&str,authority:&impl CatalogAuthority)->Result<Snapshot>{
@@ -97,7 +99,9 @@ impl Coordinator{
    ensure!(authority.permits(scope,session,None,None,"catalog")&&authority.policy_revision(scope,session)==Some(revision)&&visible.iter().all(|v|authority.permits(scope,session,Some(&v.logical),Some(&v.path),"read")),"catalog policy changed during snapshot");
    // The authorized view only. Never expose provider object IDs or counts of
    // hidden/disallowed entries. This hash is not an access capability.
-   let identifier=hash(&serde_json::to_vec(&(scope,session,revision,&visible))?);
+   let mut hasher=blake3::Hasher::new();
+   serde_json::to_writer(&mut hasher,&(scope,session,revision,&visible))?;
+   let identifier=hasher.finalize().to_hex().to_string();
    Ok(Snapshot{revision,id:identifier,entries:visible})
  }
  pub fn catalog_page(&self,scope:&str,session:&str,authority:&impl CatalogAuthority,expected_snapshot:Option<&str>,offset:usize,limit:usize)->Result<CatalogPage>{
