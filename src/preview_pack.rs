@@ -13,6 +13,77 @@
  }
  #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum PreviewWorkerAuthority{Ordinary,NativeRequired(Option<[u8;32]>),NotAuthorized}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PreviewMediaSupport{
+ OrdinaryImage,
+ NativeWorkerRequired{extension:&'static str},
+ Unsupported{reason:&'static str},
+}
+/// Explicit media support classification for self-hosted preview packs.
+/// Keeps unsupported document types (such as `.txt` or legacy binary Office)
+/// explicitly separated from native-rendered types so default OS icons are
+/// never mistaken for real thumbnails.
+pub fn classify_preview_media_support(path:&str)->PreviewMediaSupport{
+ match renderer_extension(path).ok().map(str::to_ascii_lowercase).as_deref(){
+  Some("png"|"jpg"|"jpeg")=>PreviewMediaSupport::OrdinaryImage,
+  Some("pdf")=>PreviewMediaSupport::NativeWorkerRequired{extension:"pdf"},
+  Some("mp4")=>PreviewMediaSupport::NativeWorkerRequired{extension:"mp4"},
+  Some("docx")=>PreviewMediaSupport::NativeWorkerRequired{extension:"docx"},
+  Some("xlsx")=>PreviewMediaSupport::NativeWorkerRequired{extension:"xlsx"},
+  Some("pptx")=>PreviewMediaSupport::NativeWorkerRequired{extension:"pptx"},
+  Some("txt")=>PreviewMediaSupport::Unsupported{reason:"plain_text_no_native_renderer"},
+  Some("doc"|"xls"|"ppt")=>PreviewMediaSupport::Unsupported{reason:"legacy_binary_office_unsupported"},
+  _=>PreviewMediaSupport::Unsupported{reason:"extension_not_authorized_for_preview_pack"},
+ }
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct RenderedPreviewMetrics{
+ pub width:u32,
+ pub height:u32,
+ pub visible_pixels:u64,
+ pub luma_min:u8,
+ pub luma_max:u8,
+ pub luma_spread:u8,
+ pub luma_stddev:f64,
+}
+/// Decode and validate a rendered native document/video thumbnail so blank,
+/// all-transparent, or uniform solid-color frames (such as a failed black
+/// video decode or blank placeholder) cannot be published as real thumbnails.
+pub fn validate_native_rendered_preview(bytes:&[u8],mime:&str,max_edge:u32,extension:&str)->Result<RenderedPreviewMetrics>{
+ let (w,h)=image_size(bytes,mime,max_edge)?;
+ let format=match mime.to_ascii_lowercase().as_str(){
+  "image/png"=>image::ImageFormat::Png,
+  "image/jpeg"=>image::ImageFormat::Jpeg,
+  _=>anyhow::bail!("unsupported rendered preview mime"),
+ };
+ let rgba=image::load_from_memory_with_format(bytes,format)?.to_rgba8();
+ ensure!(rgba.width()==w&&rgba.height()==h,"decoded preview dimensions disagree with header");
+ let mut visible=0u64;
+ let mut min_luma=255u8;
+ let mut max_luma=0u8;
+ let mut sum=0.0f64;
+ let mut sum_sq=0.0f64;
+ for p in rgba.pixels(){
+  if p[3]==0{continue}
+  visible+=1;
+  let luma=((u32::from(p[0])*299+u32::from(p[1])*587+u32::from(p[2])*114)/1000) as u8;
+  if luma<min_luma{min_luma=luma;}
+  if luma>max_luma{max_luma=luma;}
+  let lf=f64::from(luma);
+  sum+=lf;
+  sum_sq+=lf*lf;
+ }
+ ensure!(visible>0,"rendered preview is blank or fully transparent");
+ let spread=max_luma.saturating_sub(min_luma);
+ let mean=sum/(visible as f64);
+ let variance=((sum_sq/(visible as f64))-(mean*mean)).max(0.0);
+ let stddev=variance.sqrt();
+ let ext=extension.trim_start_matches('.').to_ascii_lowercase();
+ if matches!(ext.as_str(),"mp4"|"pdf"|"docx"|"xlsx"|"pptx"){
+  ensure!(spread>2,"rendered native preview is uniform solid color; refusing blank or fallback frame");
+ }
+ Ok(RenderedPreviewMetrics{width:w,height:h,visible_pixels:visible,luma_min:min_luma,luma_max:max_luma,luma_spread:spread,luma_stddev:stddev})
+}
 pub trait AuthorizedPreviewIndex{
   /// Must enforce current profile/root/path authorization and supply stable
   /// source content identity. No default authority is granted.
@@ -1389,6 +1460,37 @@ mod qualified_native_fixture_owner {
 #[cfg(all(test,windows,feature="resident-preview-worker"))]
 pub(crate) fn verify_managed_native_fixture_pixels(bytes:&[u8],pdf:bool)->Result<()>{
  real_local_preview_batch_tests::verify_fixture_render_pixels(bytes,pdf)
+}
+#[cfg(test)]
+#[test]
+fn preview_media_support_and_native_frame_authenticity_contract()->Result<()>{
+ use std::io::Cursor;
+ assert_eq!(classify_preview_media_support("a/photo.png"),PreviewMediaSupport::OrdinaryImage);
+ assert_eq!(classify_preview_media_support("a/doc.PDF"),PreviewMediaSupport::NativeWorkerRequired{extension:"pdf"});
+ assert_eq!(classify_preview_media_support("a/clip.mp4"),PreviewMediaSupport::NativeWorkerRequired{extension:"mp4"});
+ assert_eq!(classify_preview_media_support("a/book.docx"),PreviewMediaSupport::NativeWorkerRequired{extension:"docx"});
+ assert_eq!(classify_preview_media_support("a/notes.txt"),PreviewMediaSupport::Unsupported{reason:"plain_text_no_native_renderer"});
+ assert_eq!(classify_preview_media_support("a/old.doc"),PreviewMediaSupport::Unsupported{reason:"legacy_binary_office_unsupported"});
+ assert_eq!(classify_preview_media_support("a/tool.exe"),PreviewMediaSupport::Unsupported{reason:"extension_not_authorized_for_preview_pack"});
+ let encode=|img:&image::RgbaImage|->Result<Vec<u8>>{
+  let mut out=Vec::new();
+  img.write_to(&mut Cursor::new(&mut out),image::ImageFormat::Png)?;
+  Ok(out)
+ };
+ let black_mp4=encode(&image::RgbaImage::from_pixel(64,36,image::Rgba([0,0,0,255])))?;
+ assert!(validate_native_rendered_preview(&black_mp4,"image/png",256,"mp4").is_err());
+ let blank_pdf=encode(&image::RgbaImage::from_pixel(64,84,image::Rgba([255,255,255,255])))?;
+ assert!(validate_native_rendered_preview(&blank_pdf,"image/png",256,"pdf").is_err());
+ let transparent=encode(&image::RgbaImage::from_pixel(64,36,image::Rgba([0,0,0,0])))?;
+ assert!(validate_native_rendered_preview(&transparent,"image/png",256,"mp4").is_err());
+ let solid_png=encode(&image::RgbaImage::from_pixel(64,32,image::Rgba([200,30,30,255])))?;
+ let solid_metrics=validate_native_rendered_preview(&solid_png,"image/png",256,"png")?;
+ assert_eq!((solid_metrics.width,solid_metrics.height),(64,32));
+ let real_mp4=encode(&image::RgbaImage::from_fn(64,36,|x,y|if x<32{image::Rgba([220,40,40,255])}else if y<18{image::Rgba([30,180,60,255])}else{image::Rgba([30,60,220,255])}))?;
+ let metrics=validate_native_rendered_preview(&real_mp4,"image/png",256,"mp4")?;
+ assert_eq!((metrics.width,metrics.height),(64,36));
+ assert!(metrics.luma_spread>40&&metrics.luma_stddev>10.0);
+ Ok(())
 }
 #[cfg(all(test,windows))]
 #[path="preview_http_viewport_fixture.rs"]

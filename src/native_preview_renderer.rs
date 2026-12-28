@@ -297,7 +297,7 @@ impl TrustedRenderer for NativeRenderer<'_>{
   self.verify_current_reference()?;
   bytes.truncate(n as usize);
   input.verify()?;
-  image_size(&bytes,"image/png",max_edge)?;
+  validate_native_rendered_preview(&bytes,"image/png",max_edge,&input.extension)?;
   Ok(RenderedBytes{bytes,mime:"image/png".into()})
  }
 }

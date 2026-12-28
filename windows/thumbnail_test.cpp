@@ -18,7 +18,10 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <shellapi.h>
+#include <commoncontrols.h>
 #include <thumbcache.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 #include <wincrypt.h>
 #include <atomic>
@@ -98,6 +101,9 @@ struct MockCloudMedia {
     unsigned short port = 0;
     std::thread worker;
     std::vector<BYTE> png;
+    std::vector<BYTE> mp4_authentic_png;
+    std::vector<BYTE> mp4_default_icon_png;
+    std::vector<BYTE> mp4_black_png;
     std::atomic<int> snapshot_hits{0};
     std::atomic<int> thumbnail_hits{0};
     std::atomic<int> auth_failures{0};
@@ -188,7 +194,12 @@ struct MockCloudMedia {
         return std::string("{\"epoch\":\"test\",\"seq\":1,\"entries\":{") +
             "\"photo.jpg\":" + file_entry(123) + "," +
             "\"broken.jpg\":" + file_entry(124) + "," +
-            "\"localonly.jpg\":" + file_entry(125) + "}}";
+            "\"localonly.jpg\":" + file_entry(125) + "," +
+            "\"clip.mp4\":" + file_entry(2048) + "," +
+            "\"forged-icon.mp4\":" + file_entry(2049) + "," +
+            "\"forged-black.mp4\":" + file_entry(2050) + "," +
+            "\"forged-fallback.mp4\":" + file_entry(2051) + "," +
+            "\"notes.txt\":" + file_entry(64) + "}}";
     }
     void handle(SOCKET client) {
         std::string request;
@@ -228,6 +239,21 @@ struct MockCloudMedia {
                 auto image=std::string(reinterpret_cast<const char*>(png.data()),png.size());int mode=body_mode.load();
                 if(mode>=2&&mode<=9)respond_framed(client,"image/png",image,"cloud",mode);
                 else respond(client, 200, "OK", "image/png", image, "cloud");
+            } else if (path.find("path=clip.mp4") != std::string::npos && !mp4_authentic_png.empty()) {
+                auto image = std::string(reinterpret_cast<const char*>(mp4_authentic_png.data()), mp4_authentic_png.size());
+                respond(client, 200, "OK", "image/png", image, "managed");
+            } else if (path.find("path=forged-icon.mp4") != std::string::npos && !mp4_default_icon_png.empty()) {
+                auto image = std::string(reinterpret_cast<const char*>(mp4_default_icon_png.data()), mp4_default_icon_png.size());
+                respond(client, 200, "OK", "image/png", image, "cloud");
+            } else if (path.find("path=forged-black.mp4") != std::string::npos && !mp4_black_png.empty()) {
+                auto image = std::string(reinterpret_cast<const char*>(mp4_black_png.data()), mp4_black_png.size());
+                respond(client, 200, "OK", "image/png", image, "cloud");
+            } else if (path.find("path=forged-fallback.mp4") != std::string::npos && !mp4_authentic_png.empty()) {
+                auto image = std::string(reinterpret_cast<const char*>(mp4_authentic_png.data()), mp4_authentic_png.size());
+                respond(client, 200, "OK", "image/png", image, "default_icon");
+            } else if (path.find("path=notes.txt") != std::string::npos && !mp4_authentic_png.empty()) {
+                auto image = std::string(reinterpret_cast<const char*>(mp4_authentic_png.data()), mp4_authentic_png.size());
+                respond(client, 200, "OK", "image/png", image, "cloud");
             } else {
                 respond(client, 404, "Not Found", "text/plain", "no local or cloud thumbnail");
             }
@@ -291,6 +317,64 @@ struct ProviderHandle {
         return init->Initialize(path.c_str(), STGM_READ);
     }
 };
+
+std::vector<BYTE> encode_test_png(const std::vector<BYTE>& bgra, UINT w, UINT h) {
+    ComPtr<IWICImagingFactory> factory;
+    check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
+    ComPtr<IStream> mem;
+    check(CreateStreamOnHGlobal(nullptr, TRUE, &mem));
+    ComPtr<IWICBitmapEncoder> encoder;
+    check(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder));
+    check(encoder->Initialize(mem.Get(), WICBitmapEncoderNoCache));
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> props;
+    check(encoder->CreateNewFrame(&frame, &props));
+    check(frame->Initialize(props.Get()));
+    check(frame->SetSize(w, h));
+    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+    check(frame->SetPixelFormat(&fmt));
+    check(frame->WritePixels(h, w * 4u, static_cast<UINT>(bgra.size()), const_cast<BYTE*>(bgra.data())));
+    check(frame->Commit());
+    check(encoder->Commit());
+    HGLOBAL hg = nullptr;
+    check(GetHGlobalFromStream(mem.Get(), &hg));
+    STATSTG st{};
+    check(mem->Stat(&st, STATFLAG_NONAME));
+    auto* ptr = static_cast<const BYTE*>(GlobalLock(hg));
+    require(ptr != nullptr, "GlobalLock failed");
+    std::vector<BYTE> out(ptr, ptr + static_cast<size_t>(st.cbSize.QuadPart));
+    GlobalUnlock(hg);
+    return out;
+}
+
+std::vector<BYTE> capture_os_default_mp4_icon_png() {
+    SHFILEINFOW sfi{};
+    require(SHGetFileInfoW(L"probe.mp4", FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                           SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES) && sfi.hIcon,
+            "failed to fetch default OS .mp4 icon");
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = 32;
+    info.bmiHeader.biHeight = -32;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    require(dib && bits, "CreateDIBSection failed");
+    std::memset(bits, 0, 32u * 32u * 4u);
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    ReleaseDC(nullptr, screen);
+    HGDIOBJ old = SelectObject(mem, dib);
+    DrawIconEx(mem, 0, 0, sfi.hIcon, 32, 32, 0, nullptr, DI_NORMAL);
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    DestroyIcon(sfi.hIcon);
+    std::vector<BYTE> bgra(static_cast<const BYTE*>(bits), static_cast<const BYTE*>(bits) + 32u * 32u * 4u);
+    DeleteObject(dib);
+    return encode_test_png(bgra, 32, 32);
+}
 
 ProviderHandle make_provider(void* factory) {
     using GetClassObject = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, void**);
@@ -448,7 +532,55 @@ int wmain(int argc, wchar_t** argv) {
             require(mock.auth_failures.load()==0,"framing fixture authorization changed");
         }
         std::cout << "THUMBNAIL_HTTP_COMPLETION_PASS bad_snapshot=1 denied_thumbnail=7 valid_chunked=1 denied_no_bitmap=8 duplicate_conflicting_length=1 malformed_length=1 empty_length=1 overcap_chunked=1\n";
-        std::cout << "PASS: cloud thumbnail fetch (snapshot + version-bound 256px request), bearer auth, offline-placeholder no-hydration failure, local WIC fallback, local-first inside WPS root\n";
+
+        // 4c. R2-6 anti-default-icon & media authenticity tests for MP4 & TXT:
+        // authentic multi-color managed MP4 passes; OS default MP4 icon,
+        // uniform black frame, fallback source header, and unsupported .txt fail.
+        {
+            std::vector<BYTE> real_mp4_bgra(64u * 36u * 4u, 0);
+            for (UINT y = 0; y < 36; ++y) {
+                for (UINT x = 0; x < 64; ++x) {
+                    auto* p = real_mp4_bgra.data() + (size_t(y) * 64u + x) * 4u;
+                    p[0] = (x < 32) ? 40 : 210; p[1] = (y < 18) ? 200 : 50; p[2] = (x < 32) ? 220 : 30; p[3] = 255;
+                }
+            }
+            mock.mp4_authentic_png = encode_test_png(real_mp4_bgra, 64, 36);
+            mock.mp4_default_icon_png = capture_os_default_mp4_icon_png();
+            std::vector<BYTE> black_bgra(64u * 36u * 4u, 0);
+            for (size_t i = 3; i < black_bgra.size(); i += 4) black_bgra[i] = 255;
+            mock.mp4_black_png = encode_test_png(black_bgra, 64, 36);
+
+            auto make_offline = [&](const wchar_t* leaf) {
+                auto p = canonical_root / leaf;
+                std::ofstream(p, std::ios::binary | std::ios::trunc).put('\0');
+                SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_OFFLINE);
+                return p;
+            };
+            {
+                auto clip = make_offline(L"clip.mp4");
+                auto provider = make_provider(get_class);
+                ComPtr<IShellItem> item;
+                check(SHCreateItemFromParsingName(clip.c_str(), nullptr, IID_PPV_ARGS(&item)));
+                check(provider.initialize(item.Get()));
+                HBITMAP bmp = nullptr; WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+                check(provider.provider->GetThumbnail(256, &bmp, &alpha));
+                require(bmp != nullptr, "authentic managed MP4 thumbnail missing");
+                DeleteObject(bmp);
+            }
+            for (const wchar_t* bad : {L"forged-icon.mp4", L"forged-black.mp4", L"forged-fallback.mp4", L"notes.txt"}) {
+                auto p = make_offline(bad);
+                auto provider = make_provider(get_class);
+                ComPtr<IShellItem> item;
+                check(SHCreateItemFromParsingName(p.c_str(), nullptr, IID_PPV_ARGS(&item)));
+                check(provider.initialize(item.Get()));
+                HBITMAP bmp = nullptr; WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+                auto hr = provider.provider->GetThumbnail(256, &bmp, &alpha);
+                if (bmp) DeleteObject(bmp);
+                require(FAILED(hr) && bmp == nullptr, "default-icon/uniform/fallback/unsupported media was not rejected");
+            }
+            std::cout << "THUMBNAIL_MEDIA_AUTHENTICITY_PASS authentic_managed_mp4=1 rejected_default_icon=1 rejected_uniform_black=1 rejected_fallback_header=1 rejected_unsupported_txt=1\n";
+        }
+        std::cout << "PASS: cloud thumbnail fetch (snapshot + version-bound 256px request), bearer auth, offline-placeholder no-hydration failure, local WIC fallback, local-first inside WPS root, anti-default-icon media authenticity\n";
 
         // 5. Live Shell path: IShellItemImageFactory resolves the registered
         // per-extension thumbnail handler for the same placeholder.
