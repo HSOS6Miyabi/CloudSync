@@ -311,7 +311,7 @@ struct StorageEditor{
                     main.Children().Append(subdued(L"Enter the SFTP server address and optional port only. Put the absolute folder path shown after SFTP login in Existing remote folder. The SFTP path can differ from the SSH host filesystem path."));
                     field(pane,advanced,L"sftp_mapping_root",L"SFTP mapping root (optional)");
                     field(pane,advanced,L"ssh_mapping_root",L"SSH host mapping root (optional)");
-                    advanced.Children().Append(subdued(L"Both absolute roots are saved for future verified path mapping. No SSH command or additional offload is enabled."));
+                    advanced.Children().Append(subdued(L"Configure both absolute roots or leave both empty. The SSH path is derived from these names; it is not proof of the same file on the host. File operations use SFTP. These fields do not enable SSH commands or extra offload."));
                     field(pane,auth,L"user",L"SSH username");
                     credential(pane,auth,env,L"password",L"SSH password");
                     browse_field(pane,auth,L"private_key",L"Private key file (optional)",owner,false);

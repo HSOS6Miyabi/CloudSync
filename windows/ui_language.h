@@ -612,7 +612,7 @@ inline std::wstring const& lookup(std::wstring const& english){
         {L"Existing remote folder",L"现有远程文件夹"},
     {L"SFTP mapping root (optional)",L"SFTP 映射根目录（可选）"},
     {L"SSH host mapping root (optional)",L"SSH 主机映射根目录（可选）"},
-    {L"Both absolute roots are saved for future verified path mapping. No SSH command or additional offload is enabled.",L"保存两个绝对根目录供后续可靠映射使用；当前不会执行 SSH 命令，也不会启用额外的服务端代执行。"},
+    {L"Configure both absolute roots or leave both empty. The SSH path is derived from these names; it is not proof of the same file on the host. File operations use SFTP. These fields do not enable SSH commands or extra offload.",L"请同时填写两个绝对根目录，或同时留空。SSH 路径仅按目录文本换算，并不代表已核实主机文件系统中的同一对象。文件操作仍通过 SFTP；这两个选项不会启用 SSH 命令或额外的服务端代执行。"},
     {L"Invalid SFTP mapping path",L"SFTP 映射路径无效"},
     {L"Enter the existing remote folder",L"请输入现有远程文件夹"},
     {L"SFTP root must be absolute",L"SFTP 远程文件夹必须使用绝对路径"},
