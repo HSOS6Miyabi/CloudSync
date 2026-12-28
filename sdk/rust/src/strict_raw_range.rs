@@ -38,7 +38,14 @@ impl ExpectedRawObjectV2{
 /// Exact approved HTTPS DNS authority and already independently qualified
 /// public addresses. Caller owns DNS/approval/timeout validation; this
 /// adapter pins those addresses and never dynamically resolves a ticket host.
-pub struct ApprovedRawStorageV2{host:String,addresses:Vec<SocketAddr>,deadline:Instant,storage_client:Client}
+pub struct ApprovedRawStorageV2{
+    host:String,
+    addresses:Vec<SocketAddr>,
+    deadline:Instant,
+    storage_client:Client,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    loopback_origin:Option<String>,
+}
 impl ApprovedRawStorageV2{
     pub fn new(host:&str,mut addresses:Vec<SocketAddr>,valid_for:Duration)->Result<Self>{
         ensure!(!valid_for.is_zero()&&valid_for<=Duration::from_secs(300),"WPS raw storage approval duration invalid");
@@ -55,7 +62,33 @@ impl ApprovedRawStorageV2{
             .timeout(valid_for.min(Duration::from_secs(45)))
             .build().map_err(|_|anyhow!("WPS raw storage transport unavailable"))?;
         let deadline=Instant::now().checked_add(valid_for).context("WPS raw storage approval deadline overflow")?;
-        Ok(Self{host:host.into(),addresses,deadline,storage_client})
+        Ok(Self{
+            host:host.into(),addresses,deadline,storage_client,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            loopback_origin:None,
+        })
+    }
+    /// Debug-only loopback fixture storage authority bound to an already-held
+    /// IPv4 `127.0.0.1` listener. Never compiled in release builds.
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[doc(hidden)]
+    pub fn from_owned_loopback_fixture(listener:&std::net::TcpListener,valid_for:Duration)->Result<Self>{
+        ensure!(!valid_for.is_zero()&&valid_for<=Duration::from_secs(300),"WPS loopback storage approval duration invalid");
+        let addr=listener.local_addr().context("WPS loopback storage listener address unavailable")?;
+        ensure!(addr.is_ipv4()&&addr.ip().is_loopback()&&addr.port()!=0,"WPS loopback storage must bind IPv4 loopback");
+        let storage_client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+            .no_gzip().no_brotli().no_deflate().no_zstd()
+            .connect_timeout(valid_for.min(Duration::from_secs(15)))
+            .timeout(valid_for.min(Duration::from_secs(45)))
+            .build().map_err(|_|anyhow!("WPS loopback storage transport unavailable"))?;
+        let deadline=Instant::now().checked_add(valid_for).context("WPS loopback storage deadline overflow")?;
+        Ok(Self{
+            host:format!("{}:{}",addr.ip(),addr.port()),
+            addresses:vec![addr],
+            deadline,
+            storage_client,
+            loopback_origin:Some(format!("http://{addr}")),
+        })
     }
     pub fn host(&self)->&str{&self.host}
     pub fn addresses(&self)->&[SocketAddr]{&self.addresses}
@@ -66,7 +99,16 @@ impl ApprovedRawStorageV2{
     fn require_live_at(&self,now:Instant)->Result<()>{self.remaining_at(now).map(|_|())}
     fn qualify_ticket(&self,raw:&str)->Result<reqwest::Url>{
         self.require_live_at(Instant::now())?;
-        ensure!(raw.len()<=16384&&seed_only_storage_host(raw)?==self.host,"WPS raw storage ticket authority changed");
+        ensure!(raw.len()<=16384,"WPS raw storage ticket exceeds length bound");
+        #[cfg(feature="owned-wps-loopback-fixture")]
+        if let Some(origin)=&self.loopback_origin{
+            let url=reqwest::Url::parse(raw).map_err(|_|anyhow!("WPS loopback storage ticket invalid"))?;
+            ensure!(url.scheme()=="http"&&url.username().is_empty()&&url.password().is_none()&&url.fragment().is_none()
+                &&format!("http://{}:{}",url.host_str().unwrap_or(""),url.port().unwrap_or(0))==*origin,
+                "WPS loopback storage ticket authority changed");
+            return Ok(url);
+        }
+        ensure!(seed_only_storage_host(raw)?==self.host,"WPS raw storage ticket authority changed");
         reqwest::Url::parse(raw).map_err(|_|anyhow!("WPS raw storage ticket invalid"))
     }
 }
@@ -123,14 +165,20 @@ fn strict_raw_object(raw:&Value,expected:&ExpectedRawObjectV2)->Result<()>{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum RawControl{Login,Metadata(i64),ParentList{group:i64,parent:i64,offset:i64},Ticket{group:i64,file:i64}}
 impl RawControl{
+    #[allow(dead_code)]
     fn fixed_request(self)->(String,Vec<(String,String)>){
+        self.fixed_request_with_base(None)
+    }
+    fn fixed_request_with_base(self, base: Option<&str>)->(String,Vec<(String,String)>){
+        let account = base.unwrap_or(DEFAULT_ACCOUNT);
+        let drive = base.unwrap_or(DEFAULT_DRIVE);
         match self{
-            Self::Login=>(format!("{DEFAULT_ACCOUNT}/api/v3/islogin"),vec![]),
-            Self::Metadata(file)=>(format!("{DEFAULT_DRIVE}/api/v5/files/{file}/metadata"),
+            Self::Login=>(format!("{account}/api/v3/islogin"),vec![]),
+            Self::Metadata(file)=>(format!("{drive}/api/v5/files/{file}/metadata"),
                 vec![("include".into(),"group".into())]),
-            Self::ParentList{group,parent,offset}=>(format!("{DEFAULT_DRIVE}/api/v5/groups/{group}/files"),
+            Self::ParentList{group,parent,offset}=>(format!("{drive}/api/v5/groups/{group}/files"),
                 vec![("parentid".into(),parent.to_string()),("offset".into(),offset.to_string()),("count".into(),"200".into())]),
-            Self::Ticket{group,file}=>(format!("{DEFAULT_DRIVE}/api/v5/groups/{group}/files/{file}/download"),
+            Self::Ticket{group,file}=>(format!("{drive}/api/v5/groups/{group}/files/{file}/download"),
                 vec![("support_checksums".into(),"sha1".into())]),
         }
     }
@@ -268,7 +316,31 @@ fn qualified_read(grant:&StrictRawRangeGrantV2,authority:&ApprovedRawStorageV2,
 }
 
 impl FreshCodecReadOnlyOwnerV2{
+    /// Debug-only loopback fixture read-only owner bound to an already-held
+    /// IPv4 `127.0.0.1` listener. Never compiled in release builds.
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[doc(hidden)]
+    pub fn from_owned_loopback_fixture(listener:&std::net::TcpListener,saved_cookie:&str)->Result<Self>{
+        let addr=listener.local_addr().context("WPS loopback readonly listener address unavailable")?;
+        ensure!(addr.is_ipv4()&&addr.ip().is_loopback()&&addr.port()!=0,"WPS loopback readonly must bind IPv4 loopback");
+        ensure!(!saved_cookie.is_empty()&&saved_cookie.len()<=32768,"WPS loopback cookie invalid");
+        let mut cookie=reqwest::header::HeaderValue::from_str(saved_cookie).map_err(|_|anyhow!("WPS loopback cookie header invalid"))?;
+        cookie.set_sensitive(true);
+        let http=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+            .no_gzip().no_brotli().no_deflate().no_zstd()
+            .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(45)).user_agent(DEFAULT_UA)
+            .build().map_err(|_|anyhow!("WPS loopback readonly transport unavailable"))?;
+        Ok(Self{
+            http,
+            cookie,
+            loopback_base:Some(format!("http://{addr}")),
+            owned_fixture_listener:Some(listener.try_clone()?),
+        })
+    }
     fn raw_control(&self,step:RawControl,authority:&ApprovedRawStorageV2)->Result<Value>{
+        #[cfg(feature="owned-wps-loopback-fixture")]
+        let (url,query)=step.fixed_request_with_base(self.loopback_base.as_deref());
+        #[cfg(not(feature="owned-wps-loopback-fixture"))]
         let (url,query)=step.fixed_request();
         let timeout=authority.remaining_at(Instant::now())?.min(Duration::from_secs(45));
         let response=self.http.get(url).header(COOKIE,self.cookie.clone())

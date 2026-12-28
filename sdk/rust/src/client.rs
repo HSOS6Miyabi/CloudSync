@@ -636,6 +636,11 @@ pub use strict_raw_range::{ApprovedRawStorageV2,ExpectedRawObjectV2,StrictRawRan
 pub struct FreshCodecReadOnlyOwnerV2 {
     http: Client,
     cookie: reqwest::header::HeaderValue,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    loopback_base: Option<String>,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[allow(dead_code)]
+    owned_fixture_listener: Option<std::net::TcpListener>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -647,16 +652,22 @@ enum FreshCodecRead {
     DownloadTicket{group:i64,file:i64},
 }
 impl FreshCodecRead {
+    #[allow(dead_code)]
     fn fixed_request(self)->(String,Vec<(String,String)>){
+        self.fixed_request_with_base(None)
+    }
+    fn fixed_request_with_base(self, base: Option<&str>)->(String,Vec<(String,String)>){
+        let account = base.unwrap_or(DEFAULT_ACCOUNT);
+        let drive = base.unwrap_or(DEFAULT_DRIVE);
         match self{
-            Self::Login=>(format!("{DEFAULT_ACCOUNT}/api/v3/islogin"),vec![]),
-            Self::FolderMetadata(folder)=>(format!("{DEFAULT_DRIVE}/api/v5/files/{folder}/metadata"),
+            Self::Login=>(format!("{account}/api/v3/islogin"),vec![]),
+            Self::FolderMetadata(folder)=>(format!("{drive}/api/v5/files/{folder}/metadata"),
                 vec![("include".into(),"group".into())]),
-            Self::EmptyList{group,folder}=>(format!("{DEFAULT_DRIVE}/api/v5/groups/{group}/files"),
+            Self::EmptyList{group,folder}=>(format!("{drive}/api/v5/groups/{group}/files"),
                 vec![("parentid".into(),folder.to_string()),("offset".into(),"0".into()),("count".into(),"200".into())]),
-            Self::ListPage{group,folder,offset}=>(format!("{DEFAULT_DRIVE}/api/v5/groups/{group}/files"),
+            Self::ListPage{group,folder,offset}=>(format!("{drive}/api/v5/groups/{group}/files"),
                 vec![("parentid".into(),folder.to_string()),("offset".into(),offset.to_string()),("count".into(),"200".into())]),
-            Self::DownloadTicket{group,file}=>(format!("{DEFAULT_DRIVE}/api/v5/groups/{group}/files/{file}/download"),
+            Self::DownloadTicket{group,file}=>(format!("{drive}/api/v5/groups/{group}/files/{file}/download"),
                 vec![("support_checksums".into(),"sha1".into())]),
         }
     }
@@ -761,9 +772,19 @@ impl FreshCodecReadOnlyOwnerV2 {
             .no_gzip().no_brotli().no_deflate().no_zstd()
             .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(45)).user_agent(DEFAULT_UA)
             .build().map_err(|_|anyhow!("fresh codec readonly transport unavailable"))?;
-        Ok(Self{http,cookie})
+        Ok(Self{
+            http,
+            cookie,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            loopback_base: None,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            owned_fixture_listener: None,
+        })
     }
     fn get(&self,request:FreshCodecRead)->Result<Value>{
+        #[cfg(feature="owned-wps-loopback-fixture")]
+        let (url,query)=request.fixed_request_with_base(self.loopback_base.as_deref());
+        #[cfg(not(feature="owned-wps-loopback-fixture"))]
         let (url,query)=request.fixed_request();
         let response=self.http.get(url).header(COOKIE,self.cookie.clone())
             .header(ACCEPT,"application/json").header(reqwest::header::ACCEPT_ENCODING,"identity")
