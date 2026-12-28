@@ -127,6 +127,9 @@ enum Command{
     /// Explicit fresh selected V4 streaming repository. No automatic sync or old profile adoption.
     #[cfg(windows)]
     ManagedStreamingV4{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedStreamingV4Command},
+    /// Explicit Joint V3 (7-definition) Explorer SyncRoot lifecycle: create, status, join, stop, rearm, retire, rejoin.
+    #[cfg(windows)]
+    JointV3{#[arg(long)]state:PathBuf,#[arg(long)]root:PathBuf,#[command(subcommand)]command:JointV3Command},
     /// Mirror local files directly to a client-owned storage destination.
     Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long,requires="once",conflicts_with_all=["check_remote_mtime","delete_remote"],help="Permanently bind this index to two-way additions only (Windows Local/S3/WebDAV). Edits and deletes stop sync.")]sync_additions:bool,#[arg(long,requires="once",conflicts_with_all=["sync_additions","check_remote_mtime","delete_remote"],help="Guarded two-way Local file updates on Windows. Dedicated index, retain prior versions and stop on conflicts or removals.")]sync_local_updates:bool,#[arg(long,requires="once",conflicts_with_all=["initialize","sync_additions","sync_local_updates","check_remote_mtime","delete_remote"],help="Recover one interrupted Windows Local update by exact receipt. No ordinary sync.")]recover_local_update:bool,#[arg(long,conflicts_with_all=["check_remote_mtime","sync_additions","sync_local_updates","recover_local_update"],help="Opt-in general Direct bidirectional synchronization (Local, S3, WebDAV, SFTP) with verified versions, conflict protection, and durable journal recovery.")]sync_bidirectional:bool,#[arg(long,requires="sync_bidirectional",help="Propagate verified remote deletions to local files and empty directories.")]delete_local:bool,#[arg(long,requires="sync_bidirectional",help="Converge two-way concurrent file edits by keeping the remote version alongside as a conflict copy.")]conflict_copy:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
     /// Browse, search, paginate, preview, or commit Direct selective-sync folder policies across Local, S3, WebDAV, and SFTP.
@@ -285,6 +288,46 @@ enum ManagedStreamingV4Command{
     /// Explicitly rearm a terminal Stopped/Finished ordinary marker4 workspace into a new Ready epoch without overwriting retained history.
     OrdinaryRearm{#[arg(long)]expected_generation:u64,#[arg(long)]terminal_event_digest:String,#[arg(long)]catalog_digest:String,
         #[arg(long)]baseline_digest:String,#[arg(long)]source_digest:String,#[arg(long,required=true)]execute:bool},
+}
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum JointV3Command{
+    /// Register a brand-new empty private NTFS directory as a 7-definition Joint V3 SyncRoot (never upgrades V1/V2).
+    Create{#[arg(long)]execute:bool},
+    /// Strictly read-only inspection of Joint V3 durable lifecycle state, FQID, generation, and live OS registration.
+    Status,
+    /// Explicitly join a disjoint managed workspace and optionally publish Explorer status strictly from a live marker2/marker4 proof or final base vector.
+    Join{
+        #[arg(long)]workspace:PathBuf,
+        #[arg(long,value_parser=["marker2-manual","marker2-folder","marker2-replaced","marker4-streaming","policy-unpacked"])]proof_kind:String,
+        #[arg(long)]proof_state:Option<PathBuf>,
+        #[arg(long)]path:Option<String>,
+        #[arg(long)]generation:Option<u64>,
+        #[arg(long)]require_split:bool,
+        #[arg(long,default_value="")]base_vector:String,
+        #[arg(long)]execute:bool,
+    },
+    /// Cleanly disconnect Cloud Filter and mark the active Joint V3 root Stopped (rearm requires credentials and prior epoch).
+    Stop{#[arg(long)]execute:bool},
+    /// Rearm a stopped/reopened Joint V3 root after verifying credential commitment, prior epoch, generation, and FQID.
+    Rearm{
+        #[arg(long)]expected_previous_epoch:String,
+        #[arg(long)]expected_generation:String,
+        #[arg(long)]connect_check:bool,
+        #[arg(long)]execute:bool,
+    },
+    /// Cleanly disconnect, revert placeholders preserving content, unregister WinRT+CF, and verify 4-way absence.
+    Retire{
+        #[arg(long)]expected_previous_epoch:Option<String>,
+        #[arg(long)]expected_generation:Option<String>,
+        #[arg(long)]execute:bool,
+    },
+    /// Explicitly rejoin a cleanly retired Joint V3 root under a fresh generation while preserving plain local files.
+    Rejoin{
+        #[arg(long)]expected_previous_generation:String,
+        #[arg(long)]expected_previous_epoch:String,
+        #[arg(long)]execute:bool,
+    },
 }
 #[cfg(windows)]
 #[derive(Subcommand)]
@@ -880,6 +923,25 @@ fn run()->Result<()>{
         println!("{}",serde_json::to_string(&out)?);
         ensure!(out["status"]!="held_after_attempt"&&out["terminal_hold"].as_bool()!=Some(true),
             "V4 retained attempt or selected watch HOLD; inspect, do not replay");
+        return Ok(())
+    }
+    #[cfg(windows)]
+    if let Command::JointV3{state,root,command}=&a.command{
+        let out=match command{
+            JointV3Command::Create{execute}=>cloudsync::explorer_joint_v3_cli::cli_create(state,root,*execute)?,
+            JointV3Command::Status=>cloudsync::explorer_joint_v3_cli::cli_status(state,root)?,
+            JointV3Command::Join{workspace,proof_kind,proof_state,path,generation,require_split,base_vector,execute}=>
+                cloudsync::explorer_joint_v3_cli::cli_join(state,root,workspace,proof_kind,proof_state.as_deref(),path.as_deref(),*generation,*require_split,base_vector,*execute)?,
+            JointV3Command::Stop{execute}=>cloudsync::explorer_joint_v3_cli::cli_stop(state,root,*execute)?,
+            JointV3Command::Rearm{expected_previous_epoch,expected_generation,connect_check,execute}=>
+                cloudsync::explorer_joint_v3_cli::cli_rearm(state,root,expected_previous_epoch,expected_generation,*connect_check,*execute)?,
+            JointV3Command::Retire{expected_previous_epoch,expected_generation,execute}=>
+                cloudsync::explorer_joint_v3_cli::cli_retire(state,root,expected_previous_epoch.as_deref(),expected_generation.as_deref(),*execute)?,
+            JointV3Command::Rejoin{expected_previous_generation,expected_previous_epoch,execute}=>
+                cloudsync::explorer_joint_v3_cli::cli_rejoin(state,root,expected_previous_generation,expected_previous_epoch,*execute)?,
+        };
+        println!("{}",serde_json::to_string(&out)?);
+        ensure!(out["status"]!="held","Joint V3 operation held; inspect status, do not replay");
         return Ok(())
     }
     #[cfg(windows)]
@@ -1504,6 +1566,8 @@ fn run()->Result<()>{
         }
         #[cfg(windows)]
         Command::ProcessorPolicy{..}=>unreachable!("handled before primary lease"),
+        #[cfg(windows)]
+        Command::JointV3{..}=>unreachable!("handled before primary lease"),
     }
 }
 
