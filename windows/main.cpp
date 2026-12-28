@@ -13,6 +13,18 @@
 #include <utility>
 #include <map>
 #include <iterator>
+// The selection-launch helper is included in the internal implementation
+// namespace below. Load its standalone standard/SDK dependencies here so
+// they never declare a nested std or Win32 implementation namespace.
+#include <cstddef>
+#include <memory>
+#include <mutex>
+#include <string_view>
+#include <thread>
+#include <type_traits>
+#include <variant>
+#include <aclapi.h>
+#include <shlobj.h>
 #include <cwctype>
 #ifdef GetCurrentTime
 #undef GetCurrentTime
