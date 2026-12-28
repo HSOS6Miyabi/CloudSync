@@ -41,4 +41,45 @@ static_assert(classify_blob(0,false,false,false,1)==BlobState::Malformed);
 static_assert(classify_blob(0,false,true,true,1024*1024+1)==BlobState::Malformed);
 static_assert(vector_counts(1,1,1)&&vector_counts(6,6,6)&&!vector_counts(0,0,0));
 static_assert(canonical_id(L"1",0)==1&&canonical_id(L"2",1)==2&&canonical_id(L"1junk",0)==0);
+
+// Joint V3 display projection omits ONLY Included ID1 (resource 202) while
+// preserving logical scope/ID1 registration, Excluded ID1 (resource 231),
+// ID2 failures/conflicts, and ID3..ID7 in exact ascending order.
+constexpr bool omit_from_v3_display_projection(uint8_t prop_id,uint16_t icon_id) noexcept {
+    return prop_id==1&&icon_id==202;
+}
+static_assert(omit_from_v3_display_projection(1,202));
+static_assert(!omit_from_v3_display_projection(1,231));
+static_assert(!omit_from_v3_display_projection(2,232)&&!omit_from_v3_display_projection(2,233));
+static_assert(!omit_from_v3_display_projection(3,241)&&!omit_from_v3_display_projection(4,242));
+static_assert(!omit_from_v3_display_projection(5,243)&&!omit_from_v3_display_projection(6,244));
+static_assert(!omit_from_v3_display_projection(7,245));
+
+// Strict inner serialized property store classifier for Joint V3 readback.
+// Windows SetAsync with an empty vector commits a serialized store carrying
+// exactly 1 property (exact SyncRoot FQID, PKEY 119) and VT_EMPTY 121/122/123,
+// distinct from an untouched/unreadable item whose outer PKEY 120 is VT_EMPTY.
+enum class V3StoreShape { ConfirmedEmpty, NonEmpty, Malformed };
+constexpr V3StoreShape classify_v3_inner_store(
+    bool outer_fqid_exact,bool inner_fqid_exact,uint32_t prop_count,
+    bool ids_empty,bool vals_empty,bool icons_empty,
+    bool ids_readable,bool vals_readable,bool icons_readable) noexcept {
+    if(!outer_fqid_exact||!inner_fqid_exact)return V3StoreShape::Malformed;
+    if(prop_count==1&&ids_empty&&vals_empty&&icons_empty&&!ids_readable&&!vals_readable&&!icons_readable){
+        return V3StoreShape::ConfirmedEmpty;
+    }
+    if(prop_count==4&&!ids_empty&&!vals_empty&&!icons_empty&&ids_readable&&vals_readable&&icons_readable){
+        return V3StoreShape::NonEmpty;
+    }
+    return V3StoreShape::Malformed;
+}
+static_assert(classify_v3_inner_store(true,true,1,true,true,true,false,false,false)==V3StoreShape::ConfirmedEmpty);
+static_assert(classify_v3_inner_store(true,true,4,false,false,false,true,true,true)==V3StoreShape::NonEmpty);
+static_assert(classify_v3_inner_store(false,true,1,true,true,true,false,false,false)==V3StoreShape::Malformed);
+static_assert(classify_v3_inner_store(true,false,1,true,true,true,false,false,false)==V3StoreShape::Malformed);
+static_assert(classify_v3_inner_store(true,true,0,true,true,true,false,false,false)==V3StoreShape::Malformed);
+static_assert(classify_v3_inner_store(true,true,2,true,true,true,false,false,false)==V3StoreShape::Malformed);
+static_assert(classify_v3_inner_store(true,true,3,false,false,false,true,true,true)==V3StoreShape::Malformed);
+static_assert(classify_v3_inner_store(true,true,5,false,false,false,true,true,true)==V3StoreShape::Malformed);
+static_assert(classify_v3_inner_store(true,true,1,false,true,true,true,false,false)==V3StoreShape::Malformed);
 }
