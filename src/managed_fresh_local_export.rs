@@ -45,6 +45,9 @@ fn profile_token(profile: &Profile) -> Result<[u8; 32]> {
     ensure!(bytes.len() <= CONFIG_LIMIT, "fresh export profile extent");
     Ok(*blake3::hash(&bytes).as_bytes())
 }
+fn unused_historical_id(catalog: &crate::local_managed_repository::Catalog, id: &str) -> bool {
+    !catalog.deleted(id) && !catalog.directory_deleted(id)
+}
 struct HeldSource {
     path: PathBuf,
     file: fs::File,
@@ -349,8 +352,7 @@ impl<'a> FreshAuthority<'a> {
                     .all(|d| d.id != self.ctx.logical_id && !collides(&d.path))
                 // Never reuse even a tombstoned logical ID; current absent
                 // name is sufficient for a detached export, not a resurrection.
-                && !catalog.deleted(&self.ctx.logical_id)
-                && !catalog.directory_deleted(&self.ctx.logical_id)
+                && unused_historical_id(&catalog, &self.ctx.logical_id)
                 && repo.catalog_latest(&self.session.keys.catalog)? == g,
             "fresh export catalog name/id occupied or changed"
         );
@@ -791,6 +793,30 @@ mod tests {
     #[test]
     fn fresh_managed_export_stale_catalog_and_occupied_root_hold_before_write() -> Result<()> {
         let f = Fixture::new()?;
+        // Pure history admission only: no fabricated catalog is accepted by
+        // the live authority, which still reads the authenticated repository.
+        let file_id = "a".repeat(64);
+        let dir_id = "b".repeat(64);
+        let proposal = "c".repeat(64);
+        let storage = blake3::hash(format!("CS/local-catalog-v1/{file_id}/{proposal}").as_bytes())
+            .to_hex()
+            .to_string();
+        let mut synthetic = serde_json::json!({
+            "version":2, "binding":f.session.profile.public.binding, "repo_id":f.session.profile.public.repo_id,
+            "generation":2, "files":{}, "tombstones":{}, "dirs":{}, "deleted_dirs":{}
+        });
+        synthetic["tombstones"][file_id.as_str()] = serde_json::json!({
+            "last":{"path":"old.bin","anchor":{"logical_id":file_id,"proposal_id":proposal,"storage_id":storage,
+            "origin_path":"old.bin","logical_size":3,"logical_digest":blake3::hash(b"old").to_hex().to_string(),
+            "manifest_digest":"d".repeat(64)}},"generation":2
+        });
+        synthetic["deleted_dirs"][dir_id.as_str()] =
+            serde_json::json!({"last":{"path":"old-dir"},"generation":2});
+        let historical: crate::local_managed_repository::Catalog =
+            serde_json::from_value(synthetic)?;
+        assert!(!unused_historical_id(&historical, &file_id));
+        assert!(!unused_historical_id(&historical, &dir_id));
+        assert!(unused_historical_id(&historical, &"e".repeat(64)));
         let before = f.session.execute(Action::List)?;
         assert!(f.run(f.generation + 1).is_err());
         assert!(fs::read_dir(&f.root)?.next().is_none());
