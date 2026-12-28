@@ -132,7 +132,9 @@ impl ProtocolPlan{
     pub(super) async fn isolated_request(&self,method:reqwest013::Method,url:reqwest013::Url)->Result<reqwest013::RequestBuilder>{
         self.check_origin(&url)?;
         let mode=self.mode().await?;
-        let client=self.isolated.get_or_try_init(||async{make_client(mode,true,self.prefs.http3,&self.extra_ca)}).await?;
+        // The isolated empty-collection transport also carries a custom mutation.
+        // Never replay it automatically, including H1/H2.
+        let client=self.isolated.get_or_try_init(||async{make_client(mode,true,true,&self.extra_ca)}).await?;
         Ok(mode.request_version(client.request(method,url)))
     }
     // Large ordinary PUTs must never use the potentially retryable transport

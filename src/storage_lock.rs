@@ -13,6 +13,30 @@ fn ticket(name: &str) -> Option<(u64, &str)> {
 fn choosing(name: &str) -> bool { name.strip_prefix("choosing-").is_some_and(claim_id) }
 fn staging(name: &str) -> bool { name.strip_prefix(".cloudsync-upload-").is_some_and(claim_id) }
 
+// A lock owner token must be the whole observed object. A ranged read of a
+// declared length can match a prefix without proving actual EOF or retaining
+// the observation metadata. This remains observation, not a delete CAS.
+fn verify_remote_owner(store:&Store,record:&str,owner:&[u8])->Result<()>{
+    verify_remote_owner_with_http_budget(store,record,owner,Duration::from_secs(30))
+}
+fn verify_remote_owner_with_http_budget(store:&Store,record:&str,owner:&[u8],http_budget:Duration)->Result<()>{
+    let mut actual=Vec::with_capacity(owner.len());
+    if let Store::Remote{op,runtime,..}=store{
+        checked_relative(record)?;
+        // Tiny HTTP owner observations need a whole-operation deadline,
+        // including metadata, body EOF and final stat. Cancelling this read
+        // cannot acknowledge ownership or authorize deletion. No retry here.
+        runtime.block_on(async{
+            tokio::time::timeout(http_budget,remote_full_read::copy(op,record,owner.len() as u64,&mut actual)).await
+                .context("storage lock owner observation deadline")?
+        })?;
+    }else{
+        // Preserve the existing native SFTP/FTP transport timeouts.
+        store.copy_full_checked(record,owner.len() as u64,&mut actual)?;
+    }
+    ensure!(actual.as_slice()==owner,"storage lock ownership changed: {record}");
+    Ok(())
+}
 pub struct StorageLock {
     store: Store,
     record: String,
@@ -24,9 +48,7 @@ impl StorageLock {
     pub fn verify(&self) -> Result<()> {
         ensure!(self.active, "storage lock already released");
         if self.local.is_none() {
-            let stat = self.store.stat(&self.record)?.context("storage lock disappeared")?;
-            ensure!(stat.file && stat.size == self.owner.len() as u64 && self.store.read_all(&self.record)? == self.owner,
-                "storage lock ownership changed: {}", self.record);
+            verify_remote_owner(&self.store,&self.record,&self.owner)?;
         }
         Ok(())
     }
@@ -143,6 +165,61 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_owner_observation_requires_whole_object_not_ranged_prefix() {
+        use axum::{body::Body,extract::Request,http::{Response,StatusCode},Router};
+        use std::sync::{atomic::{AtomicBool,Ordering},mpsc};
+        const OWNER:&[u8]=b"synthetic-owner";
+        let changed=Arc::new(AtomicBool::new(false));let state=changed.clone();let delayed=Arc::new(AtomicBool::new(false));let wait=delayed.clone();
+        let log=Arc::new(std::sync::Mutex::new(Vec::<(String,Option<String>)>::new()));let seen=log.clone();
+        let (ready,addr)=mpsc::channel();let (stop,done)=tokio::sync::oneshot::channel();
+        let server=std::thread::spawn(move||tokio::runtime::Runtime::new().unwrap().block_on(async{
+            let router=Router::new().fallback(move|req:Request|{
+                let state=state.clone();let seen=seen.clone();let wait=wait.clone();async move{
+                    let method=req.method().as_str().to_owned();let range=req.headers().get("range").and_then(|h|h.to_str().ok()).map(str::to_owned);
+                    seen.lock().unwrap().push((method.clone(),range.clone()));
+                    let reply=Response::builder();
+                    if req.uri().path()!="/fixture.lock"{return reply.status(404).body(Body::empty()).unwrap()}
+                    if method=="PROPFIND"{
+                        let xml=format!(r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/fixture.lock</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>{}</D:getcontentlength><D:getlastmodified>Sat, 26 Dec 2026 12:00:00 GMT</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#,OWNER.len());
+                        return reply.status(207).header("content-type","application/xml").body(Body::from(xml)).unwrap()
+                    }
+                    if method=="HEAD"{return reply.status(200).header("content-length",OWNER.len()).body(Body::empty()).unwrap()}
+                    if method=="GET"{
+                        let mut body=OWNER.to_vec();if state.load(Ordering::SeqCst){body.push(b'!');}
+                        if range.as_deref()==Some(format!("bytes=0-{}",OWNER.len()-1).as_str()){
+                            return reply.status(206).header("content-range",format!("bytes 0-{}/{}",OWNER.len()-1,body.len())).header("content-length",OWNER.len()).body(Body::from(OWNER.to_vec())).unwrap()
+                        }
+                        if range.is_some(){return reply.status(416).body(Body::empty()).unwrap()}
+                        if wait.load(Ordering::SeqCst){tokio::time::sleep(Duration::from_secs(3)).await;}
+                        return reply.status(200).header("content-length",body.len()).body(Body::from(body)).unwrap()
+                    }
+                    reply.status(StatusCode::METHOD_NOT_ALLOWED).body(Body::empty()).unwrap()
+                }
+            });
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();ready.send(listener.local_addr().unwrap()).unwrap();
+            axum::serve(listener,router).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+        }));
+        let endpoint=format!("http://{}",addr.recv().unwrap());
+        crate::remote_store::initialize_tls();
+        let op=Operator::from_iter::<opendal::services::Webdav>([("endpoint".to_owned(),endpoint)]).unwrap();
+        let client=reqwest013::Client::builder().http1_only().no_proxy().redirect(reqwest013::redirect::Policy::none()).retry(reqwest013::retry::never()).timeout(Duration::from_secs(10)).build().unwrap();
+        let op=op.with_context(opendal::OperationContext::new().with_http_transport(opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client))));
+        let store=Store::Remote{op,runtime:Arc::new(tokio::runtime::Runtime::new().unwrap()),multipart:None,webdav_empty:None,webdav_trust:None,s3_condition_qualification:Arc::new(std::sync::Mutex::new(S3ConditionQualification::default()))};
+        let positive=verify_remote_owner(&store,"fixture.lock",OWNER);
+        changed.store(true,Ordering::SeqCst);
+        // The earlier ranged observation can see just the expected prefix.
+        let prefix=store.read("fixture.lock",0,OWNER.len() as u64);
+        let refused=verify_remote_owner(&store,"fixture.lock",OWNER);
+        changed.store(false,Ordering::SeqCst);delayed.store(true,Ordering::SeqCst);
+        let timeout=verify_remote_owner_with_http_budget(&store,"fixture.lock",OWNER,Duration::from_secs(1));
+        drop(store);stop.send(()).unwrap();server.join().unwrap();
+        assert!(positive.is_ok());assert_eq!(prefix.unwrap(),OWNER);assert!(refused.is_err());
+        assert!(timeout.is_err_and(|e|e.downcast_ref::<tokio::time::error::Elapsed>().is_some()),"whole owner read must expire, not accept or replay");
+        let log=log.lock().unwrap();let gets=log.iter().filter(|(method,_)|method=="GET").map(|(_,range)|range.clone()).collect::<Vec<_>>();
+        assert_eq!(gets,vec![None,Some(format!("bytes=0-{}",OWNER.len()-1)),None,None]);
+        assert!(log.iter().all(|(method,_)|matches!(method.as_str(),"HEAD"|"PROPFIND"|"GET")));
+    }
     #[test]
     fn local_mutex_and_ticket_ordering() {
         let t=tempfile::tempdir().unwrap();let store=Store::Local(t.path().into());let path="locks/test";

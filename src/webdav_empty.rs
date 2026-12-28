@@ -93,13 +93,14 @@ impl EmptyCollection{
         }
         Ok(())
     }
-    fn capability(response:&reqwest013::Response)->bool{
-        response.status().is_success()&&response.headers().get(CAP).is_some_and(|v|v=="1")
+    fn capability(&self,expected:&reqwest013::Url,response:&reqwest013::Response,action:bool)->bool{
+        qualified_empty_reply(expected,response.url(),self.plan.staged_put_response_version_ok(response.version()),
+            response.status(),response.headers().get(CAP).is_some_and(|v|v=="1"),action)
     }
     pub(super) fn supported(&self,runtime:&tokio::runtime::Runtime)->bool{
         *self.cap.get_or_init(||runtime.block_on(async{
                         let Ok(request)=self.request(reqwest013::Method::OPTIONS,self.base.clone()).await else{return false};
-            request.send().await.ok().is_some_and(|r|{self.plan.observe(r.version());Self::capability(&r)})
+            request.send().await.ok().is_some_and(|r|{self.plan.observe(r.version());self.capability(&self.base,&r,false)})
         }))
     }
     pub(super) fn remove_empty(&self,runtime:&tokio::runtime::Runtime,p:&str)->Result<()>{
@@ -111,19 +112,40 @@ impl EmptyCollection{
         }
         let method=reqwest013::Method::from_bytes(b"CLOUDSYNC-REMOVE-EMPTY-COLLECTION")?;
                 let reply=runtime.block_on(async{
-            let request=self.request(method,target).await?;
+            let request=self.request(method,target.clone()).await?;
             let reply=request.send().await.map_err(|_|anyhow::anyhow!("WebDAV empty-only request failed"))?;
             self.plan.observe(reply.version());
             Ok::<_,anyhow::Error>(reply)
         })?;
-        ensure!(reply.status()==reqwest013::StatusCode::NO_CONTENT&&Self::capability(&reply),"WebDAV empty-only request refused or could not remove directory");
+        ensure!(self.capability(&target,&reply,true),"WebDAV empty-only request refused or could not remove directory");
         Ok(())
     }
 }
 
+// The capability and mutation acknowledgement must describe the exact request
+// URL and already selected protocol, not merely an HTTP success/header pair.
+fn qualified_empty_reply(expected:&reqwest013::Url,actual:&reqwest013::Url,version_ok:bool,
+    status:reqwest013::StatusCode,capability:bool,action:bool)->bool{
+    expected==actual&&version_ok&&capability&&
+        (if action{status==reqwest013::StatusCode::NO_CONTENT}else{status.is_success()})
+}
 #[cfg(test)]mod tests{
  use super::*;
  use std::sync::{Arc,Mutex,mpsc};
+ #[test]fn empty_collection_reply_requires_exact_url_selected_protocol_and_action_status(){
+  let target=reqwest013::Url::parse("https://fixture.invalid/dav/owned").unwrap();
+  let wrong=reqwest013::Url::parse("https://fixture.invalid/dav/neighbor").unwrap();
+  use reqwest013::StatusCode;
+  for action in [false,true]{
+   let status=if action{StatusCode::NO_CONTENT}else{StatusCode::OK};
+   assert!(qualified_empty_reply(&target,&target,true,status,true,action));
+   assert!(!qualified_empty_reply(&target,&wrong,true,status,true,action));
+   assert!(!qualified_empty_reply(&target,&target,false,status,true,action));
+   assert!(!qualified_empty_reply(&target,&target,true,status,false,action));
+   assert!(!qualified_empty_reply(&target,&target,true,StatusCode::TEMPORARY_REDIRECT,true,action));
+  }
+  assert!(!qualified_empty_reply(&target,&target,true,StatusCode::OK,true,true));
+ }
  #[test]fn conditional_direct_webdav_delete_uses_one_strong_authenticated_request(){
   use axum::response::IntoResponse;
   let (tx,rx)=mpsc::channel();let (stop,done)=tokio::sync::oneshot::channel();
