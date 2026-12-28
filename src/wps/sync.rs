@@ -65,6 +65,11 @@ const MAX_DEPTH: usize = 96;
 
 // A missing workspace fingerprint cannot establish the transform provenance
 // of an existing upload journal, whether pending or previously confirmed.
+// The old pathless raw shortcuts remain for legacy clients only. Even a
+// currently all-Off explicit rule set requires the path-aware SDK contract.
+fn pathless_ordinary_transfer_shortcut(transform_active:bool,explicit_rules:bool)->bool{
+ !transform_active&&!explicit_rules
+}
 fn missing_transform_fingerprint_has_history(db:&Connection)->Result<bool>{
     let kind:Option<String>=db.query_row("SELECT type FROM sqlite_master WHERE name='wps_upload_revision' COLLATE NOCASE",[],|r|r.get(0)).optional()?;
     Ok(match kind.as_deref(){
@@ -193,6 +198,15 @@ fn explicit_delete_mode(config:&Config,key:&str,legacy_key:&str)->Result<Option<
 
 impl Options {
     pub fn from_config(config: &Config) -> Result<Self> {
+        // Explicit path rules need a per-object codec provenance fence:
+        // an empty local index does not establish the remote representation,
+        // and ordinary namespace moves do not rewrite stored bodies. Keep the
+        // host route closed until those proofs are implemented and qualified.
+        // Omitted/empty rules and legacy workspace-global transforms are unchanged.
+        ensure!(
+            wps365_sdk::TransformPolicyV2::parse_rules_json(config.options.get("transform_rules").map(String::as_str))?.is_empty(),
+            "WPS workspace per-path transform rules require verified remote codec provenance; this route is not enabled"
+        );
         let explicit_remote=explicit_delete_mode(config,"delete_remote_mode","delete_remote")?;
         let explicit_local=explicit_delete_mode(config,"delete_local_mode","delete_local")?;
         if explicit_remote.is_some()||explicit_local.is_some(){
@@ -3828,7 +3842,7 @@ impl WpsSync {
     /// logical bytes, and reobserve the exact same remote file/version before
     /// the local journal can confirm. This is evidence of observed content,
     /// NOT proof of CAS/ownership; external writers remain uncoordinated.
-    fn verify_ambiguous_upload(&self,group:i64,parent:i64,name:&str,file:&WpsFile,logical_hash:&str,logical_size:u64,stored_size:u64,stored_sha1:&str)->Result<()>{
+    fn verify_ambiguous_upload(&self,group:i64,parent:i64,path:&str,name:&str,file:&WpsFile,logical_hash:&str,logical_size:u64,stored_size:u64,stored_sha1:&str)->Result<()>{
         let sha_valid=|s:&str|s.len()==40&&s.bytes().all(|b|b.is_ascii_hexdigit());
         ensure!(file.id>0&&file.fver>0&&file.fsize>=0&&(file.fsize as u64)==stored_size,"invalid observed upload revision");
         if sha_valid(&file.fsha)&&sha_valid(stored_sha1){
@@ -3837,7 +3851,7 @@ impl WpsSync {
         }
         // Full verification is needed only without the normal provider
         // checksum; avoid doubling every ordinary upload's network transfer.
-        let downloaded=self.client.download_to(group,file.id,&self.w.work)?;
+        let downloaded=self.client.download_to_for_path(group,file.id,path,&self.w.work)?;
         ensure!(downloaded.hash==logical_hash&&downloaded.size==logical_size&&downloaded.stored_size==stored_size,"unconfirmed upload content differs");
         if sha_valid(stored_sha1){ensure!(downloaded.stored_sha1.eq_ignore_ascii_case(stored_sha1),"unconfirmed stored upload checksum differs");}
         let candidates=self.client.list_children(group,parent)?;
@@ -3955,8 +3969,8 @@ impl WpsSync {
         let download=if seed_only{
             self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadRequest;self.seed_only_diag_revision=SeedOnlyRevisionObservation::ExistingConfirmed;
             self.client.download_seed_only_exact(node.group_id,node.id,&self.w.work,node.size,progress)?
-        }else if !self.client.transform_active()&&Self::placeholder_eligible(path){self.client.download_ordinary_with_listing_progress(node.group_id,node.id,&self.w.work,node.size,progress)?}
-        else{self.client.download_to_with_progress(node.group_id,node.id,&self.w.work,progress)?};
+        }else if pathless_ordinary_transfer_shortcut(self.client.transform_active(),self.client.transform_policy().is_some())&&Self::placeholder_eligible(path){self.client.download_ordinary_with_listing_progress(node.group_id,node.id,&self.w.work,node.size,progress)?}
+        else{self.client.download_to_for_path_with_progress(node.group_id,node.id,path,&self.w.work,progress)?};
         Self::verify_listed_download(path, &node, &download)?;
         // The local file may have changed while the download was in flight.
         self.ensure_local_unchanged(path, expected_local)?;
@@ -4161,7 +4175,7 @@ impl WpsSync {
         }
         self.ensure_local_unchanged(path, Some(&le))?;
         if le.kind == "file" && re.kind == "file" {
-            let download = self.client.download_to(re.group_id, re.id, &self.w.work)?;
+            let download = self.client.download_to_for_path(re.group_id, re.id, path, &self.w.work)?;
             Self::verify_listed_download(path, &re, &download)?;
             // Preserve edits made while the remote version was downloading.
             self.ensure_local_unchanged(path, Some(&le))?;
@@ -4403,18 +4417,18 @@ impl WpsSync {
                     self.seed_only_snapshot()?;
                     self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::UploadRequest;
                     self.client.upload_seed_only_observed_exact(group_id,parent_id,&remote_name,temp.as_file_mut(),actual_size,&actual_hash,progress)?
-                }else if existing.is_none()&&!self.client.transform_active()&&actual_size>=20*1024*1024&&progress.is_some(){
+                }else if existing.is_none()&&pathless_ordinary_transfer_shortcut(self.client.transform_active(),self.client.transform_policy().is_some())&&actual_size>=20*1024*1024&&progress.is_some(){
                     self.client.upload_ordinary_new_block_with_transport_progress(group_id,parent_id,&remote_name,temp.as_file(),actual_size,&actual_hash,&actual_sha1,progress)
                         .with_context(||format!("upload {path} to WPS"))?
                 }else{
-                    self.client.upload_ordinary_held_stage_observed_with_stats_progress(group_id,parent_id,&remote_name,temp.as_file(),actual_size,&actual_hash,&actual_sha1,existing.as_ref().map(|n| n.as_file()).as_ref(),progress)
+                    self.client.upload_ordinary_held_stage_for_path_observed_with_stats_progress(group_id,parent_id,&path,&remote_name,temp.as_file(),actual_size,&actual_hash,&actual_sha1,existing.as_ref().map(|n| n.as_file()).as_ref(),progress)
                         .with_context(||format!("upload {path} to WPS"))?
                 };
                 // WPS listings and the baseline describe the stored bytes
                 // (compressed/encrypted when transforms are on). The local
                 // entry stays plaintext: hash/size below are of the local file.
                 let stored_size = outcome.stored_size;
-                let stored_sha1 = if outcome.stored_sha1.is_empty() && !self.client.transform_active() { actual_sha1.clone() } else { outcome.stored_sha1.clone() };
+                let stored_sha1 = if outcome.stored_sha1.is_empty() && !self.client.resolve_transform_for_path(&path)?.active() { actual_sha1.clone() } else { outcome.stored_sha1.clone() };
                 let mut ordinary_commit_hold=None;
                 let uploaded=if self.seed_only_scope.is_some(){
                     self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::UploadRemoteConfirm;
@@ -6256,6 +6270,31 @@ fn safe_segment(name: &str, id: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_wps_path_rules_hold_before_workspace_or_account_legacy_unchanged() {
+        let make = |rule: Option<&str>| {
+            let mut options = BTreeMap::from([
+                ("scope".into(), "folders".into()),
+                ("folders".into(), "21:99".into()),
+                ("transform_compress".into(), "gzip".into()),
+            ]);
+            if let Some(rule) = rule { options.insert("transform_rules".into(), rule.into()); }
+            Config { backend:"wps".into(), options, credentials:BTreeMap::new() }
+        };
+        let legacy = serde_json::to_value(Options::from_config(&make(None)).unwrap()).unwrap();
+        for empty in ["", "   ", "[]"] {
+            assert_eq!(serde_json::to_value(Options::from_config(&make(Some(empty))).unwrap()).unwrap(), legacy);
+        }
+        for nonempty in [
+            r#"[{"kind":"directory","path":"Folder/Vault","patch":{"encrypt":true}}]"#,
+            r#"[{"kind":"file","path":"Folder/public.bin","patch":{"compress":"off"}}]"#,
+        ] {
+            let error = Options::from_config(&make(Some(nonempty))).err().expect("unqualified explicit rules must hold");
+            assert!(error.to_string().contains("verified remote codec provenance"));
+        }
+        assert!(Options::from_config(&make(Some("not-json"))).is_err());
+    }
+
     use super::*;
 
     #[test]
@@ -6279,6 +6318,14 @@ mod tests {
         assert!(missing_transform_fingerprint_has_history(&db).unwrap());
         db.execute_batch("DROP TABLE wps_upload_revision; CREATE VIEW wps_upload_revision AS SELECT 1 AS id;").unwrap();
         assert!(missing_transform_fingerprint_has_history(&db).unwrap());
+    }
+
+    #[test]
+    fn explicit_wps_path_rules_never_use_legacy_pathless_raw_shortcut(){
+        assert!(pathless_ordinary_transfer_shortcut(false,false));
+        assert!(!pathless_ordinary_transfer_shortcut(true,false));
+        assert!(!pathless_ordinary_transfer_shortcut(false,true));
+        assert!(!pathless_ordinary_transfer_shortcut(true,true));
     }
 
     #[test]

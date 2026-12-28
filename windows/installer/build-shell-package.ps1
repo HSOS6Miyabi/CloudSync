@@ -49,6 +49,7 @@ $manifest = @"
       <com:Class Id="c41ee697-c171-4b53-bc66-d48830897a45" Path="CloudSyncShell.dll" ThreadingModel="STA"/>
       <com:Class Id="c41ee697-c171-4b53-bc66-d48830897a46" Path="CloudSyncShell.dll" ThreadingModel="STA"/>
       <com:Class Id="c41ee697-c171-4b53-bc66-d48830897a47" Path="CloudSyncShell.dll" ThreadingModel="STA"/>
+      <com:Class Id="c41ee697-c171-4b53-bc66-d48830897a48" Path="CloudSyncShell.dll" ThreadingModel="STA"/>
      </com:SurrogateServer></com:ComServer>
     </com:Extension>
     <desktop4:Extension Category="windows.fileExplorerContextMenus">

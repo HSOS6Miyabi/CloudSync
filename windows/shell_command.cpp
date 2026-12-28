@@ -27,22 +27,23 @@ constexpr CLSID ids[]={
     {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x44}},
     {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x45}},
     {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x46}},
-    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x47}}
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x47}},
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x48}}
 };
 const wchar_t* titles[]={
     L"Exclude from synchronization",L"Remove manual sync exclusion",L"File version history",
-    L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access"
+    L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access",L"Preprocessor policy…"
 };
 const wchar_t* titles_zh[]={
     L"排除同步",L"移除手工同步排除",L"文件版本历史",
-    L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问"
+    L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问",L"透明预处理策略…"
 };
 const wchar_t* args[]={
     L"--shell-exclude",L"--shell-include",L"--shell-history",
-    L"--shell-mount",L"--shell-unmount",L"--shell-open",L"--shell-pin"
+    L"--shell-mount",L"--shell-unmount",L"--shell-open",L"--shell-pin",L"--shell-processor-policy"
 };
-constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6,rootMenuAction=7;
-constexpr unsigned subMenuOrder[]={historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,openAction};
+constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6,processorPolicyAction=7,rootMenuAction=8;
+constexpr unsigned subMenuOrder[]={historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,openAction};
 
 // Cache theme foreground polarity briefly so opening a 7-item submenu does not
 // activate WinRT UISettings 7 times in the same millisecond.
@@ -125,9 +126,33 @@ bool history_mode(std::wstring const& key){
     auto mode=read(key,L"Mode");return mode==L"2"||mode==L"3";
 }
 
+bool read_wide_json_string(std::wstring const& text,const wchar_t* key,std::wstring& out){
+    std::wstring marker=std::wstring(L"\"")+key+L"\"";
+    auto pos=text.find(marker);if(pos==std::wstring::npos)return false;
+    auto colon=text.find(L':',pos+marker.size());if(colon==std::wstring::npos)return false;
+    auto first=text.find(L'"',colon+1);if(first==std::wstring::npos)return false;
+    std::wstring value;
+    for(size_t i=first+1;i<text.size();++i){
+        if(text[i]==L'"'){out=std::move(value);return true;}
+        if(text[i]==L'\\'&&i+1<text.size()){
+            auto c=text[++i];
+            if(c==L'\\'||c==L'"'||c==L'/')value.push_back(c);
+            else if(c==L'n')value.push_back(L'\n');
+            else if(c==L'r')value.push_back(L'\r');
+            else if(c==L't')value.push_back(L'\t');
+            else if(c==L'u'&&i+4<text.size()){
+                try{value.push_back(static_cast<wchar_t>(std::stoul(text.substr(i+1,4),nullptr,16)));i+=4;}catch(...){return false;}
+            }
+            continue;
+        }
+        value.push_back(text[i]);
+    }
+    return false;
+}
 struct WorkspaceProfileEntry{
     std::wstring profile;
     std::wstring shellRoot;
+    std::wstring managedRoot;
     std::wstring rawRoot;
     std::wstring storageConfigLower;
     bool historyCapable{false};
@@ -152,6 +177,10 @@ class WorkspaceSnapshotCache{
         e.rawRoot=normal(read(regKey,L"Root"));
         e.storageConfigLower=lower_copy(normal(read(regKey,L"StorageConfig")));
         e.historyCapable=history_mode(regKey);
+        auto managed=read(regKey,L"ManagedLocalManualV1");
+        std::wstring mode,ws;
+        if(read_wide_json_string(managed,L"mode",mode)&&mode==L"managed_local_manual_v1"&&read_wide_json_string(managed,L"workspace",ws))
+            e.managedRoot=normal(ws);
         return e;
     }
     static std::vector<WorkspaceProfileEntry> load_all(){
@@ -240,6 +269,18 @@ bool workspace_normalized(std::wstring const& p,bool history,std::wstring* profi
 }
 bool workspace(std::wstring const& path,bool history,std::wstring* profile=nullptr,bool includeRoot=false){
     return workspace_normalized(normal(path),history,profile,includeRoot);
+}
+bool managed_workspace_normalized(std::wstring const& p,std::wstring* profile=nullptr){
+    auto snap=workspace_cache().snapshot();
+    for(auto const& entry:*snap){
+        if(!under_root(p,entry.managedRoot))continue;
+        if(profile)*profile=entry.profile;
+        return true;
+    }
+    return false;
+}
+bool managed_workspace(std::wstring const& p,std::wstring* profile=nullptr){
+    return managed_workspace_normalized(normal(p),profile);
 }
 bool is_root_drive_normalized(std::wstring const& p) noexcept {
     return p.size()==2&&iswalpha(p[0])&&p[1]==L':';
@@ -520,6 +561,9 @@ public:
                     if(workspace(p,false,nullptr,true)||mounted_root(p))*out=ECS_ENABLED;
                     break;
                 }
+                case processorPolicyAction:
+                    if(workspace(p,false,nullptr,true)||managed_workspace(p))*out=ECS_ENABLED;
+                    break;
                 case pinAction:
                     if((workspace(p,false,nullptr,true)||mounted_root(p))&&is_directory(p))*out=ECS_ENABLED;
                     break;
@@ -530,6 +574,8 @@ public:
         try{EXPCMDSTATE state{};GetState(items,TRUE,&state);if(state!=ECS_ENABLED)return E_ACCESSDENIED;
             std::wstring p;auto hr=selection(items,p);if(FAILED(hr))return hr;auto exe=desktop();if(exe.empty())return E_FAIL;
             std::wstring profile;bool inWorkspace=workspace(p,action==historyAction,&profile,true);
+            if(!inWorkspace&&action==processorPolicyAction)inWorkspace=managed_workspace(p,&profile);
+            if(action==processorPolicyAction&&!inWorkspace)return E_ACCESSDENIED;
             if(action==openAction&&mounted_root(p)){auto owner=mount_owner_profile(p);if(!owner.empty())profile=owner;}
             std::wstring cmd=quote(exe.wstring());
             if(action==unmountAction){
@@ -642,12 +688,12 @@ public:
             if(!fOkToBeSlow){
                 std::wstring fastPath;
                 if(!try_normalize_fast_local(rawPath,fastPath))return E_PENDING;
-                if(workspace_normalized(fastPath,false,nullptr,true)||active_mount_contains_normalized(fastPath)){
+                if(workspace_normalized(fastPath,false,nullptr,true)||managed_workspace_normalized(fastPath)||active_mount_contains_normalized(fastPath)){
                     *out=ECS_ENABLED;
                 }
                 return S_OK;
             }
-            if(workspace(rawPath,false,nullptr,true)||mounted_root(rawPath)){
+            if(workspace(rawPath,false,nullptr,true)||managed_workspace(rawPath)||mounted_root(rawPath)){
                 *out=ECS_ENABLED;
             }
         }catch(...){}

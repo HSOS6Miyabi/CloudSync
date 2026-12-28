@@ -64,12 +64,12 @@ function Read-Machine([string]$key,[string]$name){$k=$machine.OpenSubKey($key,$f
 function Exists-Machine([string]$key){$k=$machine.OpenSubKey($key,$false);if(!$k){return $false};$k.Dispose();return $true}
 try{
  $marker='Software\CloudSync\MachineInstallV1';$rootMenuId='{c41ee697-c171-4b53-bc66-d48830897a40}'
- $allIds=@('40','41','42','43','44','45','46','47','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
- $legacyIds=@('41','42','43','44','45','46','47','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
+ $allIds=@('40','41','42','43','44','45','46','47','48','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
+ $legacyIds=@('41','42','43','44','45','46','47','48','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
  $com=[ordered]@{};foreach($id in $allIds){$key="Software\Classes\CLSID\$id";$com[$id]=[ordered]@{exists=(Exists-Machine $key);path=(Read-Machine "$key\InprocServer32" '')}}
  $rootTypes=@('*','Directory','Drive')
  $rootVerbState=[ordered]@{};foreach($rt in $rootTypes){$key="Software\Classes\$rt\shell\CloudSync";$rootVerbState[$key]=[ordered]@{exists=(Exists-Machine $key);value=(Read-Machine $key 'ExplorerCommandHandler');expected=$rootMenuId}}
- $verbs=[ordered]@{Exclude=@('*','Directory');Include=@('*','Directory');History=@('*');Mount=@('*','Directory');Unmount=@('Drive','Directory');Open=@('*','Directory','Drive');Pin=@('Directory','Drive')}
+ $verbs=[ordered]@{Exclude=@('*','Directory');Include=@('*','Directory');History=@('*');Mount=@('*','Directory');Unmount=@('Drive','Directory');Open=@('*','Directory','Drive');Pin=@('Directory','Drive');ProcessorPolicy=@('*','Directory')}
  $legacyVerbState=[ordered]@{};$index=0
  foreach($verb in $verbs.Keys){$id=$legacyIds[$index++];foreach($kind in $verbs[$verb]){$key="Software\Classes\$kind\shell\CloudSync.$verb";$legacyVerbState[$key]=[ordered]@{exists=(Exists-Machine $key);value=(Read-Machine $key 'ExplorerCommandHandler');expected=$id}}}
  $arp='Software\Microsoft\Windows\CurrentVersion\Uninstall\{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}_is1'

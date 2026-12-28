@@ -47,8 +47,8 @@ function Assert-Manifest([string]$Directory, [string]$Architecture, [string]$Pub
     $expectedClasses = @('c41ee697-c171-4b53-bc66-d48830897a40','c41ee697-c171-4b53-bc66-d48830897a41',
         'c41ee697-c171-4b53-bc66-d48830897a42','c41ee697-c171-4b53-bc66-d48830897a43',
         'c41ee697-c171-4b53-bc66-d48830897a44','c41ee697-c171-4b53-bc66-d48830897a45',
-        'c41ee697-c171-4b53-bc66-d48830897a46','c41ee697-c171-4b53-bc66-d48830897a47')
-    Assert-Equal $classes.Count 8 "$Architecture has exactly eight COM classes"
+        'c41ee697-c171-4b53-bc66-d48830897a46','c41ee697-c171-4b53-bc66-d48830897a47','c41ee697-c171-4b53-bc66-d48830897a48')
+    Assert-Equal $classes.Count 9 "$Architecture has exactly nine COM classes"
     Assert-Sequence @($classes | ForEach-Object { $_.GetAttribute('Id') }) $expectedClasses "$Architecture CLSID set"
 
     $verbs = @($doc.SelectNodes('//desktop5:Verb', $ns))

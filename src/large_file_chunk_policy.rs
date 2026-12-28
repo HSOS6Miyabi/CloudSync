@@ -136,6 +136,9 @@
       Self{schema:SCHEMA,binding,revision,default,rules}.checked()
    }
    pub fn revision(&self)->u64{self.revision}
+   pub fn binding(&self)->&Binding{&self.binding}
+   pub fn default_setting(&self)->SplitSettingV2{self.default}
+   pub fn rules(&self)->&[SplitRuleV2]{&self.rules}
    fn checked(mut self)->Result<Self>{
       ensure!(self.schema==SCHEMA&&self.rules.len()<=RULE_COUNT_MAX,"unsupported split policy schema/bound");
       self.default.checked()?;

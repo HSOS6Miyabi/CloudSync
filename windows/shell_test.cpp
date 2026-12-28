@@ -42,7 +42,7 @@ bool remove_fixture_path(fs::path const& path,bool directory){
     std::error_code ec;fs::remove(path,ec);return !ec;
 }
 int wmain(int argc,wchar_t** argv){
-    if(argc!=2)return 2;
+    const bool processorOnly=argc==3&&std::wstring(argv[2])==L"--processor-policy-only";if(argc!=2&&!processorOnly)return 2;
     check(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED));
     GUID guid{};wchar_t nonce[39]{};
     if(FAILED(CoCreateGuid(&guid))||StringFromGUID2(guid,nonce,39)!=39){CoUninitialize();return 1;}
@@ -50,8 +50,9 @@ int wmain(int argc,wchar_t** argv){
     auto root=fs::temp_directory_path()/(L"cloudsync-shell-test-"+id);
     auto stateDir=root/L"mount-state";
     auto key=L"Software\\CloudSync\\Desktop\\Profiles\\shell-test-"+id;
-    HKEY registry=nullptr;HMODULE dll=nullptr;int result=0;
-    bool ownRoot=false,ownKey=false;
+    auto managedKey=L"Software\\CloudSync\\Desktop\\Profiles\\shell-managed-"+id;
+    HKEY registry=nullptr,managedRegistry=nullptr;HMODULE dll=nullptr;int result=0;
+    bool ownRoot=false,ownKey=false,ownManagedKey=false;
     try{
         // Neither a reused PID nor a pre-existing fixture is ownership.
         require(GetFileAttributesW(root.c_str())==INVALID_FILE_ATTRIBUTES&&missing_path(GetLastError()),"fixture directory already exists or cannot be inspected");
@@ -59,17 +60,31 @@ int wmain(int argc,wchar_t** argv){
         ownRoot=true;
         fs::create_directories(root/L"workspace"/L"folder");
         std::ofstream(root/L"workspace"/L"file.txt")<<"payload";
+        fs::create_directories(root/L"managed-workspace"/L"subfolder");
+        std::ofstream(root/L"managed-workspace"/L"managed-file.txt")<<"managed";
         std::ofstream(root/L"outside.txt")<<"outside";
         HKEY prior=nullptr;
         const auto priorStatus=RegOpenKeyExW(HKEY_CURRENT_USER,key.c_str(),0,KEY_READ,&prior);
         if(prior)RegCloseKey(prior);
         require(priorStatus==ERROR_FILE_NOT_FOUND||priorStatus==ERROR_PATH_NOT_FOUND,"fixture profile already exists or cannot be inspected");
+        HKEY priorManaged=nullptr;
+        const auto priorManagedStatus=RegOpenKeyExW(HKEY_CURRENT_USER,managedKey.c_str(),0,KEY_READ,&priorManaged);
+        if(priorManaged)RegCloseKey(priorManaged);
+        require(priorManagedStatus==ERROR_FILE_NOT_FOUND||priorManagedStatus==ERROR_PATH_NOT_FOUND,"managed fixture profile already exists or cannot be inspected");
         DWORD disposition=0;
         require(RegCreateKeyExW(HKEY_CURRENT_USER,key.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&registry,&disposition)==ERROR_SUCCESS,"profile registry creation failed");
         require(disposition==REG_CREATED_NEW_KEY,"fixture profile was not newly created");
         ownKey=true;
+        DWORD managedDisposition=0;
+        require(RegCreateKeyExW(HKEY_CURRENT_USER,managedKey.c_str(),0,nullptr,0,KEY_SET_VALUE,nullptr,&managedRegistry,&managedDisposition)==ERROR_SUCCESS,"managed profile registry creation failed");
+        require(managedDisposition==REG_CREATED_NEW_KEY,"managed fixture profile was not newly created");
+        ownManagedKey=true;
         const auto canonicalRoot=fs::canonical(root/L"workspace");
         const auto canonicalOutside=fs::canonical(root/L"outside.txt");
+        const auto canonicalManagedRoot=fs::canonical(root/L"managed-workspace");
+        std::wstring escapedManaged;
+        for(wchar_t c:canonicalManagedRoot.wstring()){if(c==L'\\')escapedManaged+=L"\\\\";else if(c==L'"')escapedManaged+=L"\\\"";else escapedManaged.push_back(c);}
+        set(managedRegistry,L"ManagedLocalManualV1",L"{\"schema\":1,\"mode\":\"managed_local_manual_v1\",\"workspace\":\""+escapedManaged+L"\"}");
         set(registry,L"ShellRoot",canonicalRoot.wstring());set(registry,L"Mode",L"2");
         require(SetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",stateDir.c_str())!=FALSE,"fixture mount-state override failed");
         std::wcout<<L"Synthetic workspace root: "<<canonicalRoot.wstring()<<L"\n";
@@ -86,18 +101,49 @@ int wmain(int argc,wchar_t** argv){
             {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x44}},
             {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x45}},
             {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x46}},
-            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x47}}
+            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x47}},
+            {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x48}}
         };
         const wchar_t* expectedTitles[]={
             L"Exclude from synchronization",L"Remove manual sync exclusion",L"File version history",
-            L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access"
+            L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access",
+            L"Preprocessor policy…"
         };
-        const wchar_t* expectedTitlesZh[]={L"排除同步",L"移除手工同步排除",L"文件版本历史",L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问"};
+        const wchar_t* expectedTitlesZh[]={L"排除同步",L"移除手工同步排除",L"文件版本历史",L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问",L"透明预处理策略…"};
         auto file=items(canonicalRoot/L"file.txt"),folder=items(canonicalRoot/L"folder"),rootFolder=items(canonicalRoot),outside=items(canonicalOutside);
+        auto managedFile=items(canonicalManagedRoot/L"managed-file.txt"),managedFolder=items(canonicalManagedRoot/L"subfolder"),managedRootFolder=items(canonicalManagedRoot);
         ComPtr<IShellItem> selected;check(file->GetItemAt(0,&selected));
         PWSTR selectedPath=nullptr;check(selected->GetDisplayName(SIGDN_FILESYSPATH,&selectedPath));
         std::wcout<<L"Shell selection: "<<selectedPath<<L"\n";CoTaskMemFree(selectedPath);
 
+        auto expectState=[](ComPtr<IExplorerCommand>& cmd,IShellItemArray* target,EXPCMDSTATE expected,const char* message){
+            EXPCMDSTATE state=ECS_ENABLED;
+            require(cmd->GetState(target,FALSE,&state)==E_PENDING&&state==ECS_HIDDEN,"fast command query must defer without enabling a verb");
+            require(cmd->GetState(target,FALSE,nullptr)==E_POINTER,"fast command query must validate its output pointer");
+            check(cmd->GetState(target,TRUE,&state));
+            if(state!=expected)throw std::runtime_error(message);
+        };
+        if(processorOnly){
+            ComPtr<IClassFactory> rootFactory,leafFactory;
+            check(factory(rootMenuId,IID_PPV_ARGS(&rootFactory)));check(factory(ids[7],IID_PPV_ARGS(&leafFactory)));
+            ComPtr<IExplorerCommand> rootCmd,leaf;check(rootFactory->CreateInstance(nullptr,IID_PPV_ARGS(&rootCmd)));check(leafFactory->CreateInstance(nullptr,IID_PPV_ARGS(&leaf)));
+            for(auto target:{managedFile.Get(),managedFolder.Get(),managedRootFolder.Get(),file.Get(),folder.Get(),rootFolder.Get()}){
+                EXPCMDSTATE state=ECS_HIDDEN;check(rootCmd->GetState(target,FALSE,&state));require(state==ECS_ENABLED,"new policy context root not visible on fast path");
+                expectState(leaf,target,ECS_ENABLED,"policy leaf missing");
+            }
+            expectState(leaf,outside.Get(),ECS_HIDDEN,"policy leaf visible outside");
+            PWSTR icon=nullptr;check(leaf->GetIcon(file.Get(),&icon));require(icon!=nullptr,"missing policy icon");std::wstring loc(icon);CoTaskMemFree(icon);
+            auto comma=loc.rfind(L',');require(comma!=std::wstring::npos&&(loc.substr(comma)==L",-208"||loc.substr(comma)==L",-218"),"wrong policy icon");
+            HICON largeIcon=nullptr,smallIcon=nullptr;auto count=ExtractIconExW(loc.substr(0,comma).c_str(),std::stoi(loc.substr(comma+1)),&largeIcon,&smallIcon,1);
+            bool readable=count>=1&&largeIcon&&smallIcon;if(largeIcon)DestroyIcon(largeIcon);if(smallIcon)DestroyIcon(smallIcon);require(readable,"policy icon missing in Desktop resource module");
+            ComPtr<IEnumExplorerCommand> enumerator;check(rootCmd->EnumSubCommands(&enumerator));
+            unsigned seen=0,enabledManaged=0;for(;;){ComPtr<IExplorerCommand> cmd;ULONG fetched=0;auto hr=enumerator->Next(1,&cmd,&fetched);if(hr==S_FALSE||!fetched)break;check(hr);
+                GUID id{};check(cmd->GetCanonicalName(&id));EXPCMDSTATE state=ECS_HIDDEN;check(cmd->GetState(managedFile.Get(),FALSE,&state));if(state==ECS_ENABLED){++enabledManaged;require(id==ids[7],"unexpected managed contextual leaf");}
+                if(id==ids[7]){require(seen==6,"policy leaf order changed");}++seen;
+            }
+            require(seen==8&&enabledManaged==1,"new policy cascade count mismatch");
+            std::cout<<"PASS: new processor policy leaf / managed cached root / cascade placement / icon only\n";
+        }else{
         // 1. Verify root cascading secondary-menu command ({...7a40}).
         {
             ComPtr<IClassFactory> rf;check(factory(rootMenuId,IID_PPV_ARGS(&rf)));
@@ -158,13 +204,13 @@ int wmain(int argc,wchar_t** argv){
                 check(hr);
                 subCmds.push_back(sub);
             }
-            require(subCmds.size()==7,"root menu must enumerate all 7 subcommands");
+            require(subCmds.size()==8,"root menu must enumerate all 8 subcommands");
             check(enumerator->Reset());
             require(enumerator->Skip(5)==S_OK,"Skip(5) failed");
             ComPtr<IEnumExplorerCommand> cloned;
             check(enumerator->Clone(&cloned));
             ComPtr<IExplorerCommand> tail[3];ULONG tailFetched=0;
-            require(cloned->Next(3,&tail[0],&tailFetched)==S_FALSE&&tailFetched==2,"cloned enumerator must yield remaining 2 items");
+            require(cloned->Next(3,&tail[0],&tailFetched)==S_OK&&tailFetched==3,"cloned enumerator must yield remaining 3 items");
             for(ULONG k=0;k<tailFetched;++k)tail[k].Reset();
 
             auto countEnabled=[&](IShellItemArray* target){
@@ -180,10 +226,13 @@ int wmain(int argc,wchar_t** argv){
                 }
                 return enabled;
             };
+            require(countEnabled(managedFile.Get())==1,"managed file must enable only preprocessor policy");
+            require(countEnabled(managedFolder.Get())==1,"managed folder must enable only preprocessor policy");
+            require(countEnabled(managedRootFolder.Get())==1,"managed root must enable only preprocessor policy");
             require(countEnabled(outside.Get())==0,"no subcommand may be enabled outside workspace");
-            require(countEnabled(file.Get())==5,"workspace file in Mode 2 should enable History, Exclude, Include, Mount, Open");
-            require(countEnabled(folder.Get())==5,"workspace folder should enable Exclude, Include, Mount, Pin, Open");
-            require(countEnabled(rootFolder.Get())==3,"workspace root should enable Mount, Pin, Open");
+            require(countEnabled(file.Get())==6,"workspace file in Mode 2 should enable History, Exclude, Include, Mount, Open");
+            require(countEnabled(folder.Get())==6,"workspace folder should enable Exclude, Include, Mount, Pin, Open");
+            require(countEnabled(rootFolder.Get())==4,"workspace root should enable Mount, Pin, Open");
 
             // Benchmark 10,000 non-CloudSync synchronous fast-path queries:
             constexpr int iterations=10000;
@@ -201,8 +250,8 @@ int wmain(int argc,wchar_t** argv){
         require(canUnload()==S_OK,"DllCanUnloadNow must return S_OK after releasing root menu objects");
 
         // 2. Existing 7 individual leaf commands keep their exact behaviour & CLSID compatibility.
-        ComPtr<IExplorerCommand> commands[7];
-        for(unsigned i=0;i<7;++i){
+        ComPtr<IExplorerCommand> commands[8];
+        for(unsigned i=0;i<8;++i){
             ComPtr<IClassFactory> f;check(factory(ids[i],IID_PPV_ARGS(&f)));
             check(f->CreateInstance(nullptr,IID_PPV_ARGS(&commands[i])));
             PWSTR title=nullptr;check(commands[i]->GetTitle(file.Get(),&title));
@@ -219,13 +268,6 @@ int wmain(int argc,wchar_t** argv){
             require(location.substr(comma)==L",-"+std::to_wstring(201+i)||location.substr(comma)==L",-"+std::to_wstring(211+i),"icon resource ID must have no stray whitespace");
             for(int base:{201,211}){HICON largeIcon=nullptr,smallIcon=nullptr;auto count=ExtractIconExW(location.substr(0,comma).c_str(),-static_cast<int>(base+i),&largeIcon,&smallIcon,1);auto readable=count>=1&&largeIcon&&smallIcon;if(largeIcon)DestroyIcon(largeIcon);if(smallIcon)DestroyIcon(smallIcon);require(readable,"themed command icon resource cannot be loaded");}
         }
-        auto expectState=[](ComPtr<IExplorerCommand>& cmd,IShellItemArray* target,EXPCMDSTATE expected,const char* message){
-            EXPCMDSTATE state=ECS_ENABLED;
-            require(cmd->GetState(target,FALSE,&state)==E_PENDING&&state==ECS_HIDDEN,"fast command query must defer without enabling a verb");
-            require(cmd->GetState(target,FALSE,nullptr)==E_POINTER,"fast command query must validate its output pointer");
-            check(cmd->GetState(target,TRUE,&state));
-            if(state!=expected)throw std::runtime_error(message);
-        };
         for(unsigned i=0;i<3;++i){
             expectState(commands[i],file.Get(),ECS_ENABLED,"command not enabled for workspace file");
             expectState(commands[i],folder.Get(),i==2?ECS_HIDDEN:ECS_ENABLED,"incorrect folder command visibility");
@@ -255,22 +297,45 @@ int wmain(int argc,wchar_t** argv){
         std::error_code ec;fs::remove(stateDir/L"state.json",ec);
         expectState(commands[4],file.Get(),ECS_HIDDEN,"Unmount was visible without mount state");
         expectState(commands[3],file.Get(),ECS_ENABLED,"Mount was not enabled without mount state");
-        std::cout<<"PASS: Cascading CloudSync submenu (7a40), synchronous non-workspace fast-path, live cache invalidation, and all 7 subcommands verified\n";
+        // Preprocessor policy verb (7a48) is enabled for ordinary and managed workspaces, and hidden outside.
+        expectState(commands[7],file.Get(),ECS_ENABLED,"Preprocessor policy was not enabled for an ordinary workspace file");
+        expectState(commands[7],folder.Get(),ECS_ENABLED,"Preprocessor policy was not enabled for an ordinary workspace folder");
+        expectState(commands[7],rootFolder.Get(),ECS_ENABLED,"Preprocessor policy was not enabled for the ordinary workspace root");
+        expectState(commands[7],outside.Get(),ECS_HIDDEN,"Preprocessor policy was visible outside workspaces");
+        expectState(commands[7],managedFile.Get(),ECS_ENABLED,"Preprocessor policy was not enabled for a managed workspace file");
+        expectState(commands[7],managedFolder.Get(),ECS_ENABLED,"Preprocessor policy was not enabled for a managed workspace subfolder");
+        expectState(commands[7],managedRootFolder.Get(),ECS_ENABLED,"Preprocessor policy was not enabled for a managed workspace root");
+        for(unsigned i=0;i<7;++i){
+            expectState(commands[i],managedFile.Get(),ECS_HIDDEN,"ordinary command unexpectedly enabled in managed-local workspace");
+        }
+        std::cout<<"PASS: Explorer command factory (8 verbs), workspace/folder filtering, managed-local preprocessor policy verb, Restic history visibility, mount/unmount/Open/Pin state and active-drive unmount\n";
+        }
     }catch(std::exception const& e){std::cerr<<e.what()<<"\n";result=1;}
     SetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",nullptr);
     if(registry)RegCloseKey(registry);
+    if(managedRegistry)RegCloseKey(managedRegistry);
+    // The test creates only values, never subkeys. Refuse recursive cleanup
+    // if unexpected contents exist, and never delete an unowned profile.
     if(ownKey&&RegDeleteKeyW(HKEY_CURRENT_USER,key.c_str())!=ERROR_SUCCESS){
         std::cerr<<"Owned fixture profile cleanup not confirmed\n";result=1;
     }
+    if(ownManagedKey&&RegDeleteKeyW(HKEY_CURRENT_USER,managedKey.c_str())!=ERROR_SUCCESS){
+        std::cerr<<"Owned managed fixture profile cleanup not confirmed\n";result=1;
+    }
     if(dll)FreeLibrary(dll);
     if(ownRoot){
-        bool clean=fixture_path_type(root,true)&&fixture_path_type(root/L"workspace",true)&&fixture_path_type(stateDir,true);
+        // Check every known parent before touching a descendant. No recursive
+        // delete: an unexpected node or extra file means retain and report.
+        bool clean=fixture_path_type(root,true)&&fixture_path_type(root/L"workspace",true)&&fixture_path_type(root/L"managed-workspace",true)&&fixture_path_type(stateDir,true);
         if(clean){
             clean=remove_fixture_path(root/L"workspace"/L"file.txt",false)&&clean;
+            clean=remove_fixture_path(root/L"managed-workspace"/L"managed-file.txt",false)&&clean;
             clean=remove_fixture_path(root/L"outside.txt",false)&&clean;
             clean=remove_fixture_path(stateDir/L"state.json",false)&&clean;
             clean=remove_fixture_path(root/L"workspace"/L"folder",true)&&clean;
             clean=remove_fixture_path(root/L"workspace",true)&&clean;
+            clean=remove_fixture_path(root/L"managed-workspace"/L"subfolder",true)&&clean;
+            clean=remove_fixture_path(root/L"managed-workspace",true)&&clean;
             clean=remove_fixture_path(stateDir,true)&&clean;
             clean=remove_fixture_path(root,true)&&clean;
         }

@@ -178,4 +178,4 @@ pub use cloud_media::{CloudFileProperties, CloudGroupInfo, CloudMedia, CloudMedi
 pub use cloudpush::CloudPushAuthProbe;
 pub use config::{Config, WpsConfig};
 pub use sync::{ConflictPolicy, SyncOptions, SyncReport, SyncScope, Syncer};
-pub use transform::{BoundedDecodeBudget, CompressMode, NameEncoding, NameEncryptionMode, RcloneCompressedParts, RcloneCrypt, RcloneNameCipher, RcloneObjectMetadata, Transform, TransformConfig, CompressModeV2, TransformConfigV2, TransformV2};
+pub use transform::{BoundedDecodeBudget, CompressMode, NameEncoding, NameEncryptionMode, RcloneCompressedParts, RcloneCrypt, RcloneNameCipher, RcloneObjectMetadata, Transform, TransformConfig, CompressModeV2, TransformConfigV2, TransformV2, TransformEffectiveV2, TransformPathRuleV2, TransformPolicyV2, TransformRuleKindV2, TransformRulePatchV2};

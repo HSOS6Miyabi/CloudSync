@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="360" height="112" viewBox="0 0 360 112" role="img" aria-label="Design preview of split-file glyph in light and dark, at 16, 20 and 24 pixels">
   <defs>
-    <g id="split" fill="none" stroke="#627FAD" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M5 10V4.5Q5 3 6.5 3H14L19 8V10Z"/>
-      <path d="M14 3V8H19"/>
-      <path d="M5 14H19V19.5Q19 21 17.5 21H6.5Q5 21 5 19.5Z"/>
+    <g id="split" fill="none" stroke="#627FAD" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.5 16V1.5H15.5L22.5 8.5Z"/>
+      <path d="M15.5 1.5V8.5H22.5"/>
+      <path d="M1.5 21L22.5 13.5V22.5H1.5Z"/>
     </g>
   </defs>
   <rect width="180" height="112" rx="8" fill="#F7F7F7"/>

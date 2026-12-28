@@ -523,3 +523,16 @@ cargo test --test wps_mock
 ## License
 
 [MITNC-1.0](../../LICENSE) (same as CloudSync).
+
+### Explicit per-path content policy (V2)
+
+Optional `transform_rules` JSON array: [{"kind":"directory","path":"Vault","patch":{"encrypt":true}},{"kind":"file","path":"Vault/public.bin","patch":{"encrypt":false}}].
+Absent patch fields inherit; directory ancestors apply shallow-to-deep and exact
+file overrides win. Paths use forward slashes and case-insensitive matching.
+The SDK Syncer uses path-aware transfer calls. Active rules require explicit
+workspace-relative paths; pathless content operations refuse rather than
+assuming the default or exposing raw bytes. Use additive
+upload_file_for_path_with_stats and download_to_for_path. With no rules the old
+methods, defaults, binding fingerprint and wire format remain unchanged.
+Policy changes require a separately qualified workspace binding, not migration
+of existing objects. NameCipher is independent.

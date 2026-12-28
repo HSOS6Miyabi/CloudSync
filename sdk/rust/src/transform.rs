@@ -414,6 +414,7 @@ fn increment_nonce(nonce: &mut [u8; 24]) {
 }
 
 /// rclone crypt content cipher (XSalsa20-Poly1305, 64 KiB blocks).
+#[derive(Clone)]
 pub struct RcloneCrypt {
     cipher: XSalsa20Poly1305,
 }
@@ -1801,6 +1802,7 @@ fn bounded_one_object_decode_rejects_wrong_key_checksum_trailing_and_zero_pub(){
 }
 
 include!("transform_streaming_large.rs");
+include!("transform_policy.rs");
 
 #[path = "transform_name_crypt.rs"]
 pub mod name_crypt;

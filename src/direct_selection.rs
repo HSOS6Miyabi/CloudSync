@@ -109,6 +109,18 @@ impl Session{
     fn recheck(&self)->Result<File>{let (r,guard)=registration(&self.registry,&self.reg.profile)?;ensure!(same(&r,&self.reg)&&metadata_binding(&r)?==self.binding,"profile binding changed");Ok(guard)}
     fn dispatch(&mut self,request:Request)->Result<(Value,bool)>{
         if let Request::Cancel{}=request{self.tree.cancel();return Ok((json!({"result":"cancelled"}),true))}
+        // Wrap key material before any fallible registration recheck.
+        let request=match request{
+            Request::SetNameCipher{binding,password,password2,mode}=>{
+                let password=zeroize::Zeroizing::new(password);
+                let password2=zeroize::Zeroizing::new(password2);
+                let _registration_guard=self.recheck()?;
+                let active=self.tree.set_name_decryption(&binding,&password,Some(password2.as_str()),&mode)
+                    .map_err(|_|anyhow::anyhow!("selection transaction refused; reopen and review the current selection"))?;
+                return Ok((json!({"active":active}),false))
+            },
+            other=>other,
+        };
         let _registration_guard=self.recheck()?;
         let error=|_:crate::selection_tree::Error|anyhow::anyhow!("selection transaction refused; reopen and review the current selection");
         match request{
@@ -116,14 +128,14 @@ impl Session{
             Request::Load{binding,query}=>Ok((serde_json::to_value(self.tree.load(&binding,query).map_err(error)?)?,false)),
             Request::Preview{binding,expected_revision,selection}=>{let p=self.tree.preview(&self.store,&binding,expected_revision.parse()?,selection).map_err(error)?;Ok((json!({"expected_revision":p.expected_revision.to_string(),"default_include":p.default_include,"added_or_changed":p.added_or_changed,"removed":p.removed}),false))},
             Request::Commit{binding,expected_revision,selection}=>{let outcome=self.tree.commit(&self.store,&binding,expected_revision.parse()?,selection).map_err(error)?;let (result,revision)=match outcome{crate::allow_roots::Outcome::Committed(r)=>("committed",r),crate::allow_roots::Outcome::Unchanged(r)=>("unchanged",r),crate::allow_roots::Outcome::Cancelled=>anyhow::bail!("unexpected cancellation")};Ok((json!({"result":result,"revision":revision.to_string()}),true))},
-            Request::Cancel{}=>unreachable!(),
+            Request::Cancel{}|Request::SetNameCipher{..}=>unreachable!(),
         }
     }
 }
 #[derive(Deserialize)]#[serde(tag="op",rename_all="snake_case",deny_unknown_fields)]
-enum Request{Hello{},Load{binding:Binding,query:Query},Preview{binding:Binding,expected_revision:String,selection:Selection},Commit{binding:Binding,expected_revision:String,selection:Selection},Cancel{}}
+enum Request{Hello{},Load{binding:Binding,query:Query},Preview{binding:Binding,expected_revision:String,selection:Selection},Commit{binding:Binding,expected_revision:String,selection:Selection},SetNameCipher{binding:Binding,password:String,#[serde(default)]password2:String,#[serde(default)]mode:String},Cancel{}}
 fn serve_session(mut session:Session,mut input:impl BufRead,mut output:impl Write)->Result<()> {
-    loop{let mut line=Vec::new();let n=(&mut input).take(MAX_MESSAGE+1).read_until(b'\n',&mut line)?;if n==0{break}ensure!(n as u64<=MAX_MESSAGE&&line.last()==Some(&b'\n'),"invalid selector frame");
+    loop{let mut line=zeroize::Zeroizing::new(Vec::new());let n=(&mut input).take(MAX_MESSAGE+1).read_until(b'\n',&mut line)?;if n==0{break}ensure!(n as u64<=MAX_MESSAGE&&line.last()==Some(&b'\n'),"invalid selector frame");
         let answer=serde_json::from_slice::<Request>(&line).map_err(anyhow::Error::from).and_then(|r|session.dispatch(r));
         let (message,finish)=match answer{Ok((v,done))=>(json!({"ok":true,"value":v}),done),Err(_)=>(json!({"ok":false,"error":"Selection request refused. Reopen the editor and review the current selection."}),false)};
         serde_json::to_writer(&mut output,&message)?;output.write_all(b"\n")?;output.flush()?;if finish{break}
@@ -155,6 +167,34 @@ pub fn serve(profile:&str)->Result<()> {
             Self{_temp:temp,root,state,registry}
         }
         fn inventory(&self)->Vec<(String,Vec<u8>)>{let mut entries=fs::read_dir(&self.state).unwrap().map(|e|{let e=e.unwrap();let name=e.file_name().into_string().unwrap();let bytes=if name=="instance.lock"{assert_eq!(e.metadata().unwrap().len(),0);Vec::new()}else{fs::read(e.path()).unwrap()};(name,bytes)}).collect::<Vec<_>>();entries.sort();entries}
+    }
+    #[test]fn local_bound_name_cipher_request_searches_exact_raw_leaves_without_policy_change(){
+        let f=Fixture::new();
+        let parent="b7aj3sgo13h86boudtasgfeamvas1qlao2ptr4qe85furnqbnprg";let child="74.kMJEzxON";
+        fs::create_dir(f.root.join(parent)).unwrap();fs::create_dir(f.root.join(parent).join(child)).unwrap();
+        let before=f.inventory();let mut s=Session::open(f.registry.clone(),"test-profile").unwrap();
+        let binding=s.binding.clone();let root=s.tree.root().cursor.clone();
+        let query_all=|s:&mut Session,needle:&str|{
+            let mut next=String::new();let mut rows=Vec::new();
+            for _ in 0..40{
+                let (v,done)=s.dispatch(Request::Load{binding:binding.clone(),query:Query{parent_cursor:root.clone(),continuation:next,search:needle.into()}}).unwrap();
+                assert!(!done);rows.extend(v["entries"].as_array().unwrap().iter().cloned());
+                next=v["continuation"].as_str().unwrap().to_owned();if next.is_empty(){return rows}
+            }
+            panic!("bounded search did not finish")
+        };
+        assert!(query_all(&mut s,"projects").is_empty());
+        let req:Request=serde_json::from_value(json!({"op":"set_name_cipher","binding":binding,"password":"my-secret-key-2026","password2":"","mode":"auto"})).unwrap();
+        assert_eq!(s.dispatch(req).unwrap().0["active"],true);
+        let rows=query_all(&mut s,"projects");assert_eq!(rows.len(),1);
+        let canonical=format!("{parent}/{}",child.to_lowercase());
+        assert_eq!(rows[0]["relative"],canonical);assert_eq!(rows[0]["label"],child);
+        let sel=Selection::Only(vec![canonical]);
+        s.dispatch(Request::Preview{binding:binding.clone(),expected_revision:"0".into(),selection:sel.clone()}).unwrap();
+        assert_eq!(s.dispatch(Request::SetNameCipher{binding:binding.clone(),password:String::new(),password2:String::new(),mode:"auto".into()}).unwrap().0["active"],false);
+        assert!(query_all(&mut s,"projects").is_empty());
+        assert!(s.dispatch(Request::Commit{binding:binding.clone(),expected_revision:"0".into(),selection:sel}).is_err());
+        s.dispatch(Request::Cancel{}).unwrap();drop(s);assert_eq!(f.inventory(),before);
     }
     #[test]fn bound_cancel_review_revision_and_lock(){
         let f=Fixture::new();let before=f.inventory();let mut s=Session::open(f.registry.clone(),"test-profile").unwrap();

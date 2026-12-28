@@ -373,6 +373,13 @@ impl Syncer {
     /// the signed-in account so a wrong or inaccessible folder fails before any
     /// local action.
     pub fn open(root: &Path, state: &Path, client: Arc<WpsClient>, scope: SyncScope, options: SyncOptions) -> Result<Self> {
+        // The automatic planner cannot qualify an externally introduced
+        // object's codec or a namespace move across a transform-rule boundary.
+        // Explicit per-object APIs remain available to caller-qualified paths.
+        // Reject only the new active rules before any state/root I/O or
+        // account request by Syncer; legacy global transforms are unchanged.
+        ensure!(client.transform_policy().is_none(),
+            "WPS SDK automatic Syncer requires verified remote codec provenance for per-path transform rules");
         ensure!(scope.group_id > 0 && scope.folder_id >= 0, "invalid WPS sync scope");
         if !root.try_exists()? {
             ensure!(!state.join("wps-sdk-sync.db").try_exists()?,
@@ -724,7 +731,7 @@ impl Syncer {
                     let (group_id, parent_id) = self.remote_parent_id(&path, remote, &created_dirs)?;
                     let name = path.rsplit('/').next().unwrap_or(&path);
                     let existing = remote.get(&path).map(RemoteNode::as_file);
-                    let outcome = self.client.upload_file_with_stats(group_id, parent_id, name, &source, existing.as_ref()).with_context(|| format!("upload {path} to WPS"))?;
+                    let outcome = self.client.upload_file_for_path_with_stats(group_id, parent_id, &path, name, &source, existing.as_ref()).with_context(|| format!("upload {path} to WPS"))?;
                     let stored_size = outcome.stored_size;
                     let stored_sha1 = outcome.stored_sha1;
                     let committed = match outcome.file {
@@ -755,7 +762,7 @@ impl Syncer {
                 Action::Download { path } => {
                     let node = remote.get(&path).with_context(|| format!("remote file disappeared before download: {path}"))?;
                     ensure!(node.kind == "file", "only regular files can be downloaded: {path}");
-                    let download = self.client.download_to(node.group_id, node.id, &self.work).with_context(|| format!("download {path} from WPS"))?;
+                    let download = self.client.download_to_for_path(node.group_id, node.id, &path, &self.work).with_context(|| format!("download {path} from WPS"))?;
                     ensure!(download.stored_size == node.size, "WPS download size mismatch for {path}: expected {}, got {}", node.size, download.stored_size);
                     if !node.fsha.is_empty() {
                         ensure!(download.stored_sha1.eq_ignore_ascii_case(&node.fsha), "WPS download SHA-1 mismatch for {path}");

@@ -13,7 +13,8 @@ $legacyVerbs=@(
     @{Name='Mount';Id='c41ee697-c171-4b53-bc66-d48830897a44';Types=@('*','Directory')},
     @{Name='Unmount';Id='c41ee697-c171-4b53-bc66-d48830897a45';Types=@('Drive','Directory')},
     @{Name='Open';Id='c41ee697-c171-4b53-bc66-d48830897a46';Types=@('*','Directory','Drive')},
-    @{Name='Pin';Id='c41ee697-c171-4b53-bc66-d48830897a47';Types=@('Directory','Drive')}
+    @{Name='Pin';Id='c41ee697-c171-4b53-bc66-d48830897a47';Types=@('Directory','Drive')},
+    @{Name='ProcessorPolicy';Id='c41ee697-c171-4b53-bc66-d48830897a48';Types=@('*','Directory')}
 )
 $shellClassIds=@($rootVerb.Id)+@($legacyVerbs|ForEach-Object{$_.Id})
 function Invoke-Registration([switch]$Remove) {

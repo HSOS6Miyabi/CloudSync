@@ -12,7 +12,7 @@ use crate::auth::nwafu::{self, NwafuLoginRequest};
 use crate::auth::wps_email::{self, WpsEmailLoginRequest};
 use crate::config::WpsConfig;
 use crate::model::{valid_path, Entry};
-use crate::transform::{BoundedDecodeBudget, Transform, TransformV2, TransformConfigV2, TransformEngine};
+use crate::transform::{BoundedDecodeBudget, Transform, TransformV2, TransformConfigV2, TransformEngine, TransformEffectiveV2, TransformPolicyV2};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ORIGIN, RANGE, REFERER, SET_COOKIE, USER_AGENT};
@@ -2162,6 +2162,7 @@ pub struct WpsClient {
     /// credentials when both are configured; an explicit cookie still wins.
     wps_email: Option<WpsEmailLoginRequest>,
     transform: Option<TransformV2>,
+    transform_policy: Option<TransformPolicyV2>,
     /// True when a fresh credential login (NWAFU or email/password) was just
     /// performed, so callers do not immediately spend another login on a
     /// proactive grant refresh.
@@ -2217,7 +2218,7 @@ impl WpsClient {
             seed_only_ephemeral:false,enable_rapid_upload,seed_only_storage_hosts:Vec::new(),seed_only_provider_signed_storage:false,
             next_refresh:Mutex::new(SystemTime::now()+ttl_or_default(cookie)),
             retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock:Mutex::new(()),failures:AtomicU32::new(0),
-            nwafu:None,wps_email:None,transform:None,just_logged_in:AtomicBool::new(false),
+            nwafu:None,wps_email:None,transform:None,transform_policy:None,just_logged_in:AtomicBool::new(false),
             last_refresh_failed:AtomicBool::new(false),refresh_serial:AtomicU64::new(0),
             sync_account:Mutex::new(None),sync_account_unverified:AtomicBool::new(false),
         })
@@ -2226,7 +2227,7 @@ impl WpsClient {
     #[doc(hidden)]
     pub fn from_owned_transformed_fixture<C: WpsConfig + ?Sized>(listener:&std::net::TcpListener,config:&C)->Result<Self>{
         let mut client=Self::from_owned_loopback_fixture(listener)?;
-        client.transform=resolve_transform(config)?;
+        (client.transform, client.transform_policy) = resolve_transform_and_policy(config)?;
         Ok(client)
     }
     pub(crate) fn is_owned_loopback_fixture(&self)->bool{
@@ -2414,7 +2415,11 @@ impl WpsClient {
         let builder=if seed_only_ephemeral{builder.no_proxy().redirect(reqwest::redirect::Policy::none())}else{builder};
         let http = builder.build()
             .context("build WPS HTTP client")?;
-        let transform=if seed_only_ephemeral{None}else{resolve_transform(config).context("initialize WPS transparent transform pipeline")?};
+        let (transform, transform_policy) = if seed_only_ephemeral {
+            (None, None)
+        } else {
+            resolve_transform_and_policy(config).context("initialize WPS transparent transform pipeline")?
+        };
         let mut client = Self {
             http,
             #[cfg(feature="owned-wps-loopback-fixture")]
@@ -2437,6 +2442,7 @@ impl WpsClient {
             nwafu,
             wps_email,
             transform,
+            transform_policy,
             just_logged_in: AtomicBool::new(fresh_login),
             last_refresh_failed: AtomicBool::new(false),
             refresh_serial: AtomicU64::new(0),
@@ -2452,14 +2458,42 @@ impl WpsClient {
     }
 
     /// Whether transparent compression and/or encryption is active for this
-    /// client (configured through `transform_*` options).
+    /// client (configured through `transform_*` options or `transform_rules`).
     pub fn transform_active(&self) -> bool {
-        self.transform.is_some()
+        self.transform.is_some() || self.transform_policy.as_ref().is_some_and(TransformPolicyV2::any_active)
     }
 
     /// Non-secret fingerprint of the active transparent transform settings.
     pub fn transform_fingerprint(&self) -> Option<String> {
+        if let Some(policy) = &self.transform_policy {
+            return policy.fingerprint();
+        }
         self.transform.as_ref().map(|transform| transform.config().fingerprint())
+    }
+
+    /// Active per-subfolder / per-file transform policy, if configured.
+    pub fn transform_policy(&self) -> Option<&TransformPolicyV2> {
+        self.transform_policy.as_ref()
+    }
+
+    /// Resolve effective transparent transform stages for a workspace-relative path.
+    pub fn resolve_transform_for_path(&self, relative_path: &str) -> Result<TransformEffectiveV2> {
+        if let Some(policy) = &self.transform_policy {
+            return policy.resolve(relative_path);
+        }
+        Ok(match &self.transform {
+            Some(t) => TransformEffectiveV2 { encrypt: t.config().encrypt, compress: t.config().compress },
+            None => TransformEffectiveV2::default(),
+        })
+    }
+
+    /// Whether a specific workspace-relative path has any active transform stage.
+    pub fn transform_active_for_path(&self, relative_path: &str) -> bool {
+        self.resolve_transform_for_path(relative_path).map(|e| e.active()).unwrap_or_else(|_| self.transform_active())
+    }
+
+    fn select_transform_for_path(&self, relative_path: Option<&str>) -> Result<Option<&TransformV2>> {
+        select_path_transform(self.transform.as_ref(), self.transform_policy.as_ref(), relative_path)
     }
 
     /// Configured WPS drive API base, used by `cloud_media` endpoints.
@@ -3114,7 +3148,7 @@ impl WpsClient {
     // refresh/re-login, use configured alternate endpoints, or forward the
     // session to a storage address.
     pub fn ordinary_commit_metadata_supported(&self)->bool{
-        !self.seed_only_ephemeral&&self.transform.is_none()&&self.ordinary_control_origin().is_ok()
+        !self.seed_only_ephemeral&&!self.transform_active()&&self.ordinary_control_origin().is_ok()
     }
     fn commit_readonly_json(&self,path:&str,query:&[(String,String)],timeout:Duration)->Result<Value>{
         ensure!(self.ordinary_commit_metadata_supported(),"WPS ordinary direct readback policy unavailable");
@@ -3252,9 +3286,19 @@ impl WpsClient {
     pub fn download_to(&self, group_id: i64, file_id: i64, work: &Path) -> Result<Download> {
         self.download_to_with_progress(group_id,file_id,work,None)
     }
+    pub fn download_to_for_path(&self, group_id: i64, file_id: i64, relative_path: &str, work: &Path) -> Result<Download> {
+        self.download_to_for_path_with_progress(group_id, file_id, relative_path, work, None)
+    }
     pub fn download_to_with_progress(&self, group_id:i64,file_id:i64,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
+        self.download_to_inner(group_id, file_id, None, work, progress)
+    }
+    pub fn download_to_for_path_with_progress(&self, group_id:i64,file_id:i64,relative_path:&str,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
+        self.download_to_inner(group_id, file_id, Some(relative_path), work, progress)
+    }
+    fn download_to_inner(&self, group_id:i64,file_id:i64,relative_path:Option<&str>,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
+        let transform = self.select_transform_for_path(relative_path)?;
         let stored = self.download_stored(group_id, file_id, work, progress,None,None)?;
-        let Some(transform) = &self.transform else { return Ok(stored) };
+        let Some(transform) = transform else { return Ok(stored) };
         let mut plain = tempfile::NamedTempFile::new_in(work).context("create decoded download staging file")?;
         {
             let input = File::open(stored.file.path()).context("open stored download for decoding")?;
@@ -3272,12 +3316,12 @@ impl WpsClient {
     /// It is not framing, a download limit, or successful publication evidence.
     #[doc(hidden)]
     pub fn download_ordinary_with_listing_progress(&self,group_id:i64,file_id:i64,work:&Path,listing_size:u64,progress:Option<&TransferProgress>)->Result<Download>{
-        ensure!(!self.seed_only_ephemeral&&self.transform.is_none(),"ordinary listing progress requires an untransformed download");
+        ensure!(!self.seed_only_ephemeral&&!self.transform_active(),"ordinary listing progress requires an untransformed download");
         self.download_stored(group_id,file_id,work,progress,None,Some(listing_size))
     }
     /// Exact bounded complete ordinary download for the qualified test only.
     pub fn download_seed_only_exact(&self,group_id:i64,file_id:i64,work:&Path,expected_size:u64,progress:Option<&TransferProgress>)->Result<Download>{
-        ensure!(self.seed_only_ephemeral&&self.transform.is_none()&&expected_size<=SEED_ONLY_MAX_TRANSFER_BYTES,
+        ensure!(self.seed_only_ephemeral&&!self.transform_active()&&expected_size<=SEED_ONLY_MAX_TRANSFER_BYTES,
             "saved-seed exact download size or policy unavailable");
         self.download_stored(group_id,file_id,work,progress,Some(expected_size),None)
     }
@@ -3460,6 +3504,7 @@ impl WpsClient {
     /// fallback must have exactly that length; a truncated or unexpected object
     /// is never copied into the placeholder cache.
     pub fn read_range_with_size(&self, group_id: i64, file_id: i64, offset: u64, len: usize, expected_size: Option<u64>) -> Result<Vec<u8>> {
+        self.select_transform_for_path(None)?;
         ensure!(len <= 4 * 1024 * 1024, "WPS range read exceeds 4 MiB");
         let end = offset.checked_add(len as u64).ok_or_else(|| anyhow!("WPS range overflow"))?;
         if len == 0 {
@@ -4147,6 +4192,7 @@ impl WpsClient {
     /// Download a historical revision to a new local path, verifying its size
     /// and SHA-1 against the signed ticket/history metadata.
     pub fn download_history_to(&self, group_id: i64, file_id: i64, history_id: i64, output: &Path) -> Result<WpsHistoryEntry> {
+        self.select_transform_for_path(None)?;
         match fs::symlink_metadata(output) {
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
             Err(e)=>return Err(e.into()),
@@ -4175,7 +4221,7 @@ impl WpsClient {
         let actual = hex(&sha1::Sha1::digest(&bytes));
         ensure!(!entry.fsha.is_empty() && actual.eq_ignore_ascii_case(&entry.fsha), "WPS historical revision SHA-1 mismatch: expected {}, got {actual}", entry.fsha);
         if let Some(parent) = output.parent() { fs::create_dir_all(parent)?; }
-        if let Some(transform) = &self.transform {
+        if let Some(transform) = self.select_transform_for_path(None)? {
             // History entries store the same transformed object bytes as the
             // current revision. Verify stored size/SHA-1 above, then expose the
             // historical version as plaintext just like a normal download.
@@ -4196,7 +4242,7 @@ impl WpsClient {
         &self,group_id:i64,file_id:i64,history_id:i64,output:&Path,budget:HistoryDownloadBudget,
         validate_parent:impl Fn(&Path,u64)->Result<()>,
     )->Result<WpsHistoryEntry>{
-        ensure!(self.transform.is_none(),"bounded historical copy is unavailable for transformed WPS workspaces");
+        ensure!(!self.transform_active(),"bounded historical copy is unavailable for transformed WPS workspaces");
         ensure!(group_id>0&&file_id>0&&history_id>0,"invalid WPS historical revision identity");
         let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).context("choose an existing historical-copy parent")?;
         ensure!(parent.is_absolute()&&parent.is_dir()&&parent.canonicalize()?==parent,"historical-copy destination must use an existing canonical parent");
@@ -4235,6 +4281,7 @@ impl WpsClient {
         &self,group_id:i64,file_id:i64,history_id:i64,output:&Path,budget:HistoryDownloadBudget,stage:&S,
     )->Result<WpsHistoryEntry>{
         ensure!(group_id>0&&file_id>0&&history_id>0,"invalid WPS historical revision identity");
+        self.select_transform_for_path(None)?;
         stage.checkpoint(output,0)?;
         match fs::symlink_metadata(output){
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
@@ -4568,7 +4615,7 @@ impl WpsClient {
     /// Unknown transport/business/shape outcomes never start a second path.
     #[doc(hidden)]
     pub fn plain_block_recovery_enabled(&self)->bool{
-        !self.enable_rapid_upload && !self.seed_only_ephemeral && self.transform.is_none() && self.drive_base==DEFAULT_DRIVE
+        !self.enable_rapid_upload && !self.seed_only_ephemeral && !self.transform_active() && self.drive_base==DEFAULT_DRIVE
     }
 
     fn rapid_upload_lookup(&self, size: u64, md5: &str, sha1: &str, sha256: &str) -> Result<RapidUploadLookup> {
@@ -5038,7 +5085,7 @@ impl WpsClient {
         self.upload_seed_only_observed_exact(group_id,parent_id,name,source,expected_size,expected_hash,progress)
     }
     pub fn upload_seed_only_observed_exact(&self,group_id:i64,parent_id:i64,name:&str,source:&mut File,expected_size:u64,expected_hash:&str,progress:Option<&TransferProgress>)->Result<ObservedUploadOutcome>{
-        ensure!(self.seed_only_ephemeral&&self.transform.is_none()&&group_id>0&&parent_id>0&&!name.is_empty()&&!name.starts_with('.'),"saved-seed held upload unavailable");
+        ensure!(self.seed_only_ephemeral&&!self.transform_active()&&group_id>0&&parent_id>0&&!name.is_empty()&&!name.starts_with('.'),"saved-seed held upload unavailable");
         let meta=source.metadata()?;ensure!(meta.is_file()&&meta.len()==expected_size,"saved-seed held upload metadata differs");
         source.seek(SeekFrom::Start(0))?;
         let payload=read_seed_only_upload_payload(source,expected_size,expected_hash)?;
@@ -5049,15 +5096,25 @@ impl WpsClient {
     pub fn upload_file_with_stats_progress(&self, group_id:i64,parent_id:i64,name:&str,source:&Path,existing:Option<&WpsFile>,progress:Option<&TransferProgress>)->Result<UploadOutcome>{
         Ok(self.upload_file_observed_with_stats_progress(group_id,parent_id,name,source,existing,progress)?.into_legacy())
     }
+    pub fn upload_file_for_path_with_stats(&self, group_id:i64,parent_id:i64,relative_path:&str,name:&str,source:&Path,existing:Option<&WpsFile>)->Result<UploadOutcome>{
+        Ok(self.upload_file_for_path_observed_with_stats_progress(group_id,parent_id,relative_path,name,source,existing,None)?.into_legacy())
+    }
     pub fn upload_file_observed_with_stats(&self,group_id:i64,parent_id:i64,name:&str,source:&Path,existing:Option<&WpsFile>)->Result<ObservedUploadOutcome>{
         self.upload_file_observed_with_stats_progress(group_id,parent_id,name,source,existing,None)
     }
     pub fn upload_file_observed_with_stats_progress(&self, group_id:i64,parent_id:i64,name:&str,source:&Path,existing:Option<&WpsFile>,progress:Option<&TransferProgress>)->Result<ObservedUploadOutcome>{
+        self.upload_file_observed_inner(group_id, parent_id, None, name, source, existing, progress)
+    }
+    pub fn upload_file_for_path_observed_with_stats_progress(&self, group_id:i64,parent_id:i64,relative_path:&str,name:&str,source:&Path,existing:Option<&WpsFile>,progress:Option<&TransferProgress>)->Result<ObservedUploadOutcome>{
+        self.upload_file_observed_inner(group_id, parent_id, Some(relative_path), name, source, existing, progress)
+    }
+    fn upload_file_observed_inner(&self, group_id:i64,parent_id:i64,relative_path:Option<&str>,name:&str,source:&Path,existing:Option<&WpsFile>,progress:Option<&TransferProgress>)->Result<ObservedUploadOutcome>{
         ensure!(!name.starts_with('.') && !name.is_empty(), "WPS cannot store names beginning with a dot");
         require_upload_identity(group_id,parent_id,existing)?;
+        let transform = self.select_transform_for_path(relative_path)?;
         let metadata = fs::metadata(source)?;
         ensure!(metadata.is_file(), "WPS upload source is not a regular file");
-        let Some(transform) = &self.transform else {
+        let Some(transform) = transform else {
             let (file,hint,stored_sha1) = self.upload_data_with_hint(group_id, parent_id, name, source, metadata.len(), existing,progress)?;
             return Ok(upload_outcome_from_held_digest(file,hint,metadata.len(),stored_sha1,false));
         };
@@ -5075,21 +5132,25 @@ impl WpsClient {
         self.upload_ordinary_held_stage_observed_with_stats_progress(group_id,parent_id,name,source,expected_size,expected_hash,expected_sha1,existing,progress)
     }
     pub fn upload_ordinary_held_stage_observed_with_stats_progress(&self,group_id:i64,parent_id:i64,name:&str,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,progress:Option<&TransferProgress>)->Result<ObservedUploadOutcome>{
-        self.upload_ordinary_held_stage_observed_mode(group_id,parent_id,name,source,expected_size,expected_hash,expected_sha1,existing,progress,false)
+        self.upload_ordinary_held_stage_observed_mode(group_id,parent_id,None,name,source,expected_size,expected_hash,expected_sha1,existing,progress,false)
+    }
+    pub fn upload_ordinary_held_stage_for_path_observed_with_stats_progress(&self,group_id:i64,parent_id:i64,relative_path:&str,name:&str,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,progress:Option<&TransferProgress>)->Result<ObservedUploadOutcome>{
+        self.upload_ordinary_held_stage_observed_mode(group_id,parent_id,Some(relative_path),name,source,expected_size,expected_hash,expected_sha1,existing,progress,false)
     }
     /// Host-only advisory transport progress for an ordinary new block upload.
     /// These bytes are consumed by the storage request, not remote ACK or
     /// verified commit. The legacy SDK callback retains its prior semantics.
     #[doc(hidden)]
     pub fn upload_ordinary_new_block_with_transport_progress(&self,group_id:i64,parent_id:i64,name:&str,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:&str,progress:Option<&TransferProgress>)->Result<ObservedUploadOutcome>{
-        ensure!(!self.seed_only_ephemeral&&self.transform.is_none()&&expected_size>=20*1024*1024,"WPS host block display requires a new untransformed block upload");
-        self.upload_ordinary_held_stage_observed_mode(group_id,parent_id,name,source,expected_size,expected_hash,expected_sha1,None,progress,true)
+        ensure!(!self.seed_only_ephemeral&&!self.transform_active()&&expected_size>=20*1024*1024,"WPS host block display requires a new untransformed block upload");
+        self.upload_ordinary_held_stage_observed_mode(group_id,parent_id,None,name,source,expected_size,expected_hash,expected_sha1,None,progress,true)
     }
-    fn upload_ordinary_held_stage_observed_mode(&self,group_id:i64,parent_id:i64,name:&str,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,block_transport_display:bool)->Result<ObservedUploadOutcome>{
+    fn upload_ordinary_held_stage_observed_mode(&self,group_id:i64,parent_id:i64,relative_path:Option<&str>,name:&str,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,block_transport_display:bool)->Result<ObservedUploadOutcome>{
         ensure!(!self.seed_only_ephemeral&&!name.is_empty()&&!name.starts_with('.'),"WPS ordinary held stage unavailable");
         require_upload_identity(group_id,parent_id,existing)?;
         ordinary_expected_plain_identity(expected_hash,expected_sha1)?;
-        if let Some(transform)=&self.transform{
+        let transform = self.select_transform_for_path(relative_path)?;
+        if let Some(transform)=transform{
             let work=self.state_path.as_ref().and_then(|path|path.parent().map(Path::to_path_buf)).unwrap_or_else(std::env::temp_dir);
             let (stage,stored_size)=stage_qualified_held_transform(transform,source,expected_size,expected_hash,expected_sha1,&work)?;
             let (file,hint,stored_sha1)=self.upload_held_data_with_hint(group_id,parent_id,name,stage.as_file(),stored_size,existing,progress)?;
@@ -5106,7 +5167,7 @@ impl WpsClient {
         ensure!(!name.starts_with('.')&&!name.is_empty(),"WPS upload test name is invalid");
         require_group_parent(group_id,parent_id)?;
         ensure!(!self.seed_only_ephemeral,"WPS ordinary connection test unavailable");
-        let transformed=self.transform.as_ref().map(|t|t.encode_bytes(bytes)).transpose().context("transform WPS connection-test content")?;
+        let transformed=self.select_transform_for_path(None)?.map(|t|t.encode_bytes(bytes)).transpose().context("transform WPS connection-test content")?;
         let stored=transformed.as_deref().unwrap_or(bytes);
         let stored_size=stored.len() as u64;
         ensure!(stored_size>0&&stored_size<20*1024*1024,"WPS connection test content outside ordinary upload scope");
@@ -5128,7 +5189,7 @@ impl WpsClient {
     pub fn upload_bytes(&self, group_id: i64, parent_id: i64, name: &str, bytes: &[u8]) -> Result<()> {
         ensure!(!name.starts_with('.') && !name.is_empty(), "WPS upload test name is invalid");
         require_group_parent(group_id,parent_id)?;
-        if let Some(transform) = &self.transform {
+        if let Some(transform) = self.select_transform_for_path(None)? {
             let stored = transform.encode_bytes(bytes).context("transform WPS connection-test content")?;
             let mut staged = tempfile::NamedTempFile::new()?;
             staged.write_all(&stored)?;
@@ -5238,6 +5299,7 @@ fn ensure_seed_only_transform_disabled<C:WpsConfig+?Sized>(config:&C)->Result<()
     // The general parser also resolves dormant optional crypt credentials.
     // Supply only nonsecret mode/level settings and never ask the host for
     // any transform credential or inline key in this explicit test policy.
+    ensure!(config.option("transform_rules").map(str::trim).unwrap_or("").is_empty(),"saved-seed test requires disabled transparent transforms");
     let parsed=TransformConfigV2::from_sources(|key|if matches!(key,"transform_encrypt"|"transform_compress"|"transform_compress_level"){
         config.option(key).map(str::to_owned)
     }else{None},|_|None)?;
@@ -5292,13 +5354,29 @@ fn resolve_auth_sources<C: WpsConfig + ?Sized>(config: &C) -> Result<AuthSources
 /// Resolve the optional transparent transform pipeline from WPS options.
 /// Both stages default to off; an enabled encrypt stage without a password is
 /// rejected instead of silently storing plaintext.
-fn resolve_transform<C: WpsConfig + ?Sized>(config: &C) -> Result<Option<TransformV2>> {
-    let parsed = TransformConfigV2::from_sources(|key| config.option(key).map(str::to_owned), |key| config.credential(key).map(str::to_owned))?;
-    if parsed.active() {
-        Ok(Some(TransformV2::new(parsed)?))
-    } else {
-        Ok(None)
+fn resolve_transform_and_policy<C: WpsConfig + ?Sized>(config: &C) -> Result<(Option<TransformV2>, Option<TransformPolicyV2>)> {
+    let rules = TransformPolicyV2::parse_rules_json(config.option("transform_rules"))?;
+    let base = TransformConfigV2::from_sources(
+        |key| config.option(key).map(str::to_owned),
+        |key| config.credential(key).map(str::to_owned),
+    )?;
+    if rules.is_empty() {
+        return Ok((if base.active() { Some(TransformV2::new(base)?) } else { None }, None));
     }
+    let policy = TransformPolicyV2::new(base, rules)?;
+    // The policy owns the cached engines, with one key derivation.
+    Ok((None, policy.any_active().then_some(policy)))
+}
+fn select_path_transform<'a>(
+    legacy: Option<&'a TransformV2>,
+    policy: Option<&'a TransformPolicyV2>,
+    relative_path: Option<&str>,
+) -> Result<Option<&'a TransformV2>> {
+    if let Some(policy) = policy {
+        let path = relative_path.context("active transform_rules requires an explicit workspace-relative file path")?;
+        return policy.transform_for_path(path);
+    }
+    Ok(legacy)
 }
 
 /// Stream a file once to compute `(size, BLAKE3 hex, SHA-1 hex)`.
@@ -5408,6 +5486,125 @@ pub fn parse_folders(value: &str) -> Result<Vec<(i64, i64)>> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn automatic_syncer_holds_active_path_rules_before_state_or_request() {
+        let legacy_cfg = crate::config::Config::wps().with_option("transform_compress", "gzip");
+        let (legacy, policy) = super::resolve_transform_and_policy(&legacy_cfg).unwrap();
+        assert!(legacy.is_some() && policy.is_none());
+        let inactive = crate::config::Config::wps().with_option("transform_rules",
+            r#"[{"kind":"file","path":"public.bin","patch":{"compress":"off"}}]"#);
+        let (legacy, policy) = super::resolve_transform_and_policy(&inactive).unwrap();
+        assert!(legacy.is_none() && policy.is_none());
+
+        let config = crate::config::Config::wps().with_option("transform_rules",
+            r#"[{"kind":"directory","path":"Vault","patch":{"compress":"gzip"}}]"#);
+        let (transform, transform_policy) = super::resolve_transform_and_policy(&config).unwrap();
+        assert!(transform.is_none() && transform_policy.is_some());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let cookie = "wps_sid=test-auto-policy-fixture";
+        let client = super::WpsClient {
+            http: reqwest::blocking::Client::builder().no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never()).timeout(std::time::Duration::from_secs(2)).build().unwrap(),
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            owned_fixture_listener: None,
+            drive_base:origin.clone(), account_base:origin.clone(), plus_base:origin,
+            user_agent:super::DEFAULT_UA.into(), cookie:std::sync::Mutex::new(cookie.into()),
+            source_hash:blake3::hash(cookie.as_bytes()).to_hex().to_string(), state_path:None,
+            seed_only_ephemeral:false, enable_rapid_upload:false,
+            seed_only_storage_hosts:Vec::new(), seed_only_provider_signed_storage:false,
+            next_refresh:std::sync::Mutex::new(std::time::SystemTime::now()+std::time::Duration::from_secs(120)),
+            retry_delay:std::sync::Mutex::new(super::DEFAULT_RETRY),
+            refresh_lock:std::sync::Mutex::new(()), failures:std::sync::atomic::AtomicU32::new(0),
+            nwafu:None, wps_email:None, transform, transform_policy,
+            just_logged_in:std::sync::atomic::AtomicBool::new(false),
+            last_refresh_failed:std::sync::atomic::AtomicBool::new(false),
+            refresh_serial:std::sync::atomic::AtomicU64::new(0),
+            sync_account:std::sync::Mutex::new(None),
+            sync_account_unverified:std::sync::atomic::AtomicBool::new(false),
+        };
+        // These exact object-level path APIs remain available. No transfer is
+        // attempted because this test qualifies only automatic Syncer admission.
+        assert!(client.resolve_transform_for_path("Vault/test.bin").unwrap().active());
+        assert!(!client.resolve_transform_for_path("readme.bin").unwrap().active());
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("not-created-root");
+        let state = temp.path().join("not-created-index");
+        let error = crate::Syncer::open(&root, &state, std::sync::Arc::new(client),
+            crate::SyncScope::folder(21, 99), crate::SyncOptions::default())
+            .err().expect("automatic mixed-codec sync must hold before mutation");
+        assert!(error.to_string().contains("verified remote codec provenance"));
+        assert!(!root.exists() && !state.exists());
+        assert!(temp.path().read_dir().unwrap().next().is_none());
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn explicit_path_policy_refuses_pathless_and_preserves_legacy_defaults() {
+        let config = crate::config::Config::wps().with_option("transform_compress", "gzip");
+        let (legacy, policy) = super::resolve_transform_and_policy(&config).unwrap();
+        assert!(policy.is_none());
+        let old = legacy.as_ref().unwrap();
+        assert!(std::ptr::eq(super::select_path_transform(Some(old), None, None).unwrap().unwrap(), old));
+        let config = config.with_option("transform_rules",
+            r#"[{"kind":"directory","path":"Vault","patch":{"compress":"zstd"}},{"kind":"file","path":"Vault/public.bin","patch":{"compress":"off"}}]"#);
+        let (legacy, policy) = super::resolve_transform_and_policy(&config).unwrap();
+        assert!(legacy.is_none());
+        let policy = policy.as_ref().unwrap();
+        assert!(super::select_path_transform(None, Some(policy), None).is_err());
+        let one = super::select_path_transform(None, Some(policy), Some("vault/one.bin")).unwrap().unwrap();
+        let two = super::select_path_transform(None, Some(policy), Some("Vault/two.bin")).unwrap().unwrap();
+        assert!(std::ptr::eq(one, two));
+        assert!(super::select_path_transform(None, Some(policy), Some("Vault/public.bin")).unwrap().is_none());
+        assert!(super::select_path_transform(None, Some(policy), Some("VaultOther/public.bin")).unwrap().is_some());
+        assert!(super::select_path_transform(None, Some(policy), Some("Vault/../public.bin")).is_err());
+        // Exact client instance with inert synthetic credentials and an owned
+        // nonblocking listener; all refused content operations must fail before
+        // a request, staging, or any real account interaction.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let cookie = "wps_sid=test-policy-fixture";
+        let (transform, transform_policy) = super::resolve_transform_and_policy(&config).unwrap();
+        let client = super::WpsClient {
+            http: reqwest::blocking::Client::builder().no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never()).build().unwrap(),
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            owned_fixture_listener: None,
+            drive_base:origin.clone(), account_base:origin.clone(), plus_base:origin,
+            user_agent:super::DEFAULT_UA.into(), cookie:std::sync::Mutex::new(cookie.into()),
+            source_hash:blake3::hash(cookie.as_bytes()).to_hex().to_string(), state_path:None,
+            seed_only_ephemeral:false, enable_rapid_upload:false,
+            seed_only_storage_hosts:Vec::new(), seed_only_provider_signed_storage:false,
+            next_refresh:std::sync::Mutex::new(std::time::SystemTime::now()+std::time::Duration::from_secs(120)),
+            retry_delay:std::sync::Mutex::new(super::DEFAULT_RETRY),
+            refresh_lock:std::sync::Mutex::new(()), failures:std::sync::atomic::AtomicU32::new(0),
+            nwafu:None, wps_email:None, transform, transform_policy,
+            just_logged_in:std::sync::atomic::AtomicBool::new(false),
+            last_refresh_failed:std::sync::atomic::AtomicBool::new(false),
+            refresh_serial:std::sync::atomic::AtomicU64::new(0),
+            sync_account:std::sync::Mutex::new(None),
+            sync_account_unverified:std::sync::atomic::AtomicBool::new(false),
+        };
+        assert!(client.transform_active());
+        assert!(client.transform_active_for_path("Vault/private.bin"));
+        assert!(!client.transform_active_for_path("Vault/public.bin"));
+        assert!(!client.plain_block_recovery_enabled());
+        assert!(!client.ordinary_commit_metadata_supported());
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("absent.bin");
+        assert!(client.download_to(1, 1, root.path()).err().unwrap().to_string().contains("explicit workspace-relative"));
+        assert!(client.download_to_for_path(1, 1, "Vault/../public.bin", root.path()).is_err());
+        assert!(client.upload_file_with_stats(1, 1, "absent.bin", &source, None).err().unwrap().to_string().contains("explicit workspace-relative"));
+        assert!(client.read_range(1, 1, 0, 1).unwrap_err().to_string().contains("explicit workspace-relative"));
+        assert!(client.upload_file_for_path_with_stats(1, 1, "Vault/../absent.bin", "absent.bin", &source, None).is_err());
+        assert!(root.path().read_dir().unwrap().next().is_none());
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
     fn recycle_wire_file_ids_refuse_cross_group_numeric_duplicates() {
         use super::recycle_request_file_ids;
         let (ids, allowed) = recycle_request_file_ids(&[(10, 42), (20, 43)]).unwrap();
@@ -5454,7 +5651,7 @@ mod tests {
                 seed_only_provider_signed_storage:false,
                 next_refresh:Mutex::new(SystemTime::now()+Duration::from_secs(120)),
                 retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock:Mutex::new(()),failures:AtomicU32::new(0),
-                nwafu:None,wps_email:None,transform:None,just_logged_in:AtomicBool::new(false),
+                nwafu:None,wps_email:None,transform:None,transform_policy:None,just_logged_in:AtomicBool::new(false),
                 last_refresh_failed:AtomicBool::new(false),refresh_serial:AtomicU64::new(0),
                 sync_account:Mutex::new(None),sync_account_unverified:AtomicBool::new(false),
             };

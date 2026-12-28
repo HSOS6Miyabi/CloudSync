@@ -1103,6 +1103,42 @@ impl Client{
         Ok(())
     }
     #[cfg(windows)]
+    fn recover_joint_readbacks_on_idle(&mut self,epoch:&str){
+        let Some(joint)=self.joint.as_mut() else{return};
+        let paths=joint.idle_readback_paths();
+        if paths.is_empty(){return;}
+        let owner_epoch=if epoch.is_empty(){self.id.as_str()}else{epoch};
+        let Some(diag_snapshot)=joint_diagnostic_snapshot(self.joint_diagnostics.lock()) else{
+            for rel in paths{joint.discard_idle_readback(&rel);}
+            return;
+        };
+        for rel in paths{
+            // Reuse the verified workspace path and exactly the same source,
+            // scope, badge and physical-ID observation as the full pass.
+            // Unknown observations retire this volatile witness, not the
+            // durable pending row, and never synthesize a healthy badge.
+            let observed=(||{
+                let path=self.w.path(&rel).ok()?;
+                let meta=fs::symlink_metadata(&path).ok()?;
+                if meta.file_type().is_symlink(){return None;}
+                let excluded=joint_scope_observation(self.exclusions.excludes(&rel),
+                    ||crate::cloud::joint_scope_pin_observation(&path))?;
+                let current_id=crate::cloud::file_id(&path).ok()?;
+                let badge=joint_badge_for_observation(diag_snapshot.get(&rel),Some(&current_id))?;
+                let source_tag=joint_index_source(crate::clientdb::entry(&self.db.db,0,&rel),
+                    meta.is_dir(),meta.len())?;
+                Some((excluded,current_id,badge,source_tag))
+            })();
+            let Some((excluded,id,badge,source_tag))=observed else{
+                joint.discard_idle_readback(&rel);continue;
+            };
+            if joint.recover_idle_item_for_observed_id(&self.w.root,&self.w.state,owner_epoch,
+                &rel,&source_tag,excluded,&badge,&id).is_err(){
+                eprintln!("Explorer idle readback recovery held; original durable attempt retained");
+            }
+        }
+    }
+    #[cfg(windows)]
     fn publish_joint_workspace_items(&mut self,epoch:&str){
         let Some(joint)=self.joint.as_mut() else{return};
         let owner_epoch=if epoch.is_empty(){self.id.as_str()}else{epoch};
@@ -1218,7 +1254,12 @@ impl Client{
                 self.w.verify()?;
                 let p:Page=self.get("/v1/changes",&[("epoch",epoch.clone()),("after",seq.to_string())])?;
                 if !p.reset&&p.epoch==*epoch&&p.seq==*seq&&p.changes.is_empty()&&d::checkpoint(&self.db)?==p.anchor{
-                    println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));return Ok(true);
+                    let (idle_epoch,idle_count,idle_bytes)=(epoch.clone(),*count,*bytes);
+                    #[cfg(windows)]
+                    self.recover_joint_readbacks_on_idle(&idle_epoch);
+                    #[cfg(not(windows))]
+                    let _=idle_epoch;
+                    println!("SYNC SUMMARY {}",serde_json::json!({"files":idle_count,"bytes":idle_bytes}));return Ok(true);
                 }
             }
         }

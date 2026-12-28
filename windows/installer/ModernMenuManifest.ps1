@@ -55,7 +55,7 @@ function Get-MenuTemplate([string]$Name, [string]$Digest) {
         Replace('__TRUSTED_PUBLISHER_XML_ESCAPED__', [Security.SecurityElement]::Escape($Publisher))
 }
 $expected = [ordered]@{
-    'AppxManifest.xml' = Get-MenuTemplate 'AppxManifest-template.xml' '7D2E6A0764CBBB7FB3CF74D6A885D5EBE4F22663DFE68A47725F02759E5EC557'
+    'AppxManifest.xml' = Get-MenuTemplate 'AppxManifest-template.xml' '67C39B4633DF2757437132438676332F9E6CB74C5170947FC3E67C1B9AE6BA48'
     'ShellHost-identity-fragment.xml' = Get-MenuTemplate 'ShellHost-identity-fragment.xml' '3673245CEB1DD0B258E835804BBA6588A048BAC29D82BF1F854991B28BBF0B71'
 }
 if (-not $ValidateOnly) {

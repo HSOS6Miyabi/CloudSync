@@ -9,8 +9,8 @@ std::shared_ptr<managed_selection_settings_installed::Verified const> managedPic
 std::shared_ptr<managed_selection_settings_launch::OwnedProcess> managedSettingsProcess;
 Microsoft::UI::Dispatching::DispatcherQueueTimer managedSettingsTimer{nullptr};
 Button managedSelectionButton{nullptr};
-TransportCapabilities managedCapabilities{};
-TextBlock managedStatus{nullptr},managedGeneration{nullptr};PasswordBox managedReplacementKey{nullptr};Button managedListButton{nullptr},managedSyncButton{nullptr},managedPreviewSyncButton{nullptr},managedNativePreviewStatusButton{nullptr};
+TransportCapabilities managedCapabilities{};bool managedProcessorPolicySupported=false;
+TextBlock managedStatus{nullptr},managedGeneration{nullptr};PasswordBox managedReplacementKey{nullptr};Button managedListButton{nullptr},managedSyncButton{nullptr},managedPreviewSyncButton{nullptr},managedNativePreviewStatusButton{nullptr},managedProcessorPolicyButton{nullptr};
 ProgressBar managedProgress{nullptr};bool managedBusy=false,managedFormEvents=false;
 Button managedAddButton{nullptr};TextBox managedNewProfileName{nullptr};TextBlock managedEntryHint{nullptr};bool managedEntryChecking=false,managedEntryChecked=false;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
@@ -140,6 +140,11 @@ void managed_render_summary(){
         managedSelectionButton=button(hstring(managed_text(L"Choose sync folders and confirm scope",L"选择同步文件夹并确认范围")));Automation::AutomationProperties::SetAutomationId(managedSelectionButton,L"ManagedOpenActiveSelection");managedSelectionButton.Click([this](auto&&,auto&&){managed_open_active_picker();});body.Children().Append(managedSelectionButton);
     }else body.Children().Append(raw_text(hstring(managed_text(L"Selection settings are unavailable until the protected matching companion and dedicated helper are verified. Existing ordinary sync behavior is unchanged.",L"配套程序与独立选择设置程序尚未通过保护性验证时，选择同步设置不可用；既有普通同步行为保持不变。")),13));
     managedListButton=button(hstring(managed_text(L"Refresh authenticated repository status",L"刷新认证仓库状态")));Automation::AutomationProperties::SetAutomationId(managedListButton,L"ManagedManualList");managedListButton.Click([this](auto&&,auto&&){managed_operation(managed_local_manual::Action::List);});body.Children().Append(managedListButton);
+    managedProcessorPolicyButton=button(hstring(managed_text(L"Configure per-folder / per-file preprocessors…",L"配置子文件夹 / 单文件透明预处理开关…")));
+    Automation::AutomationProperties::SetAutomationId(managedProcessorPolicyButton,L"ManagedProcessorPolicyButton");
+    managedProcessorPolicyButton.IsEnabled(managedProcessorPolicySupported);
+    managedProcessorPolicyButton.Click([this](auto&&,auto&&){open_managed_processor_policy(L"");});
+    body.Children().Append(managedProcessorPolicyButton);
     managedSyncButton=button(hstring(managed_text(L"Synchronize once",L"立即同步一次")));Automation::AutomationProperties::SetAutomationId(managedSyncButton,L"ManagedManualSyncOnce");managedSyncButton.IsEnabled(managedCapabilities.managedSyncOnce);managedSyncButton.Click([this](auto&&,auto&&){managed_operation(managed_local_manual::Action::SyncOnce);});body.Children().Append(managedSyncButton);
     if(managedCapabilities.managedPackedPreviews){
         managedPreviewSyncButton=button(hstring(managed_text(L"Synchronize once and publish encrypted thumbnails",L"同步一次并生成加密缩略图")));
@@ -161,6 +166,7 @@ void managed_busy(bool value){
     managedBusy=value;if(managedProgress)managedProgress.Visibility(value?Visibility::Visible:Visibility::Collapsed);
     if(managedForm)managedForm->set_running(value);
     if(managedListButton)managedListButton.IsEnabled(!value&&managedCapabilities.managedManual);
+    if(managedProcessorPolicyButton)managedProcessorPolicyButton.IsEnabled(!value&&managedCapabilities.managedManual&&managedProcessorPolicySupported);
     if(managedSyncButton)managedSyncButton.IsEnabled(!value&&managedCapabilities.managedManual&&managedCapabilities.managedSyncOnce);
     if(managedPreviewSyncButton)managedPreviewSyncButton.IsEnabled(!value&&managedCapabilities.managedManual&&managedCapabilities.managedSyncOnce&&managedCapabilities.managedPackedPreviews);
     if(managedNativePreviewStatusButton)managedNativePreviewStatusButton.IsEnabled(!value&&managedCapabilities.managedManual&&managedCapabilities.managedPackedPreviews);
@@ -239,7 +245,7 @@ winrt::fire_and_forget managed_operation(managed_local_manual::Action verb){
     if(!cacheSaved)status+=managed_text(L". Local key or status cache could not be saved.",L"。本机密钥或状态记录未能保存。");managed_message(status);
 }
 winrt::fire_and_forget initialize_managed_window(){
-    auto lifetime=get_strong();winrt::apartment_context ui;managedBusy=true;co_await winrt::resume_background();auto capabilities=parse_transport_capabilities(probe_transport_capabilities());auto picker=managed_selection_settings_installed::read(managed_selection_settings_installed::Role::DesktopParent);co_await ui;managedPickerInstalled=std::move(picker);managedBusy=false;managedCapabilities=capabilities;
+    auto lifetime=get_strong();winrt::apartment_context ui;managedBusy=true;co_await winrt::resume_background();auto capabilities=parse_transport_capabilities(probe_transport_capabilities());bool processorPolicySupported=parse_processor_policy_capability(probe_transport_capabilities(false,false,true));auto picker=managed_selection_settings_installed::read(managed_selection_settings_installed::Role::DesktopParent);co_await ui;managedPickerInstalled=std::move(picker);managedBusy=false;managedCapabilities=capabilities;managedProcessorPolicySupported=processorPolicySupported;
     if(!capabilities.confirmed||!capabilities.managedManual){managed_render_unavailable(managed_text(L"This companion has not confirmed managed Local manual setup support. Existing configuration is unchanged.",L"当前配套程序未确认支持受管理本地仓库手动设置，既有配置不变。"));
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
         if(managedProductTestRequested)managed_product_native_test();
@@ -247,13 +253,43 @@ winrt::fire_and_forget initialize_managed_window(){
         co_return;}
     if(!managed_master_cache::valid_profile(profileId)){managed_render_unavailable(managed_text(L"Use a separate new named profile.",L"请使用一个新的独立命名配置。"));co_return;}
     if(profile_is_managed_manual(profileId)){
-        try{auto record=managed_local_manual::parse_record(load_setting(managedRecordName));if(!managed_state_matches(record))throw std::runtime_error("Managed state identity unavailable");managedRecord=std::move(record);managed_render_summary();}
+        try{auto record=managed_local_manual::parse_record(load_setting(managedRecordName));if(!managed_state_matches(record))throw std::runtime_error("Managed state identity unavailable");managedRecord=std::move(record);managed_render_summary();
+            if(!shellProcessorPolicyPath.empty()&&managedProcessorPolicySupported){
+                auto pendingTarget=std::exchange(shellProcessorPolicyPath,std::wstring{});
+                settings.DispatcherQueue().TryEnqueue([this,pendingTarget]{open_managed_processor_policy(pendingTarget);});
+            }
+        }
         catch(...){managed_render_unavailable(managed_text(L"The saved managed configuration or state is invalid. It has been retained without opening a connection.",L"已保存的受管理配置或状态无效。已保留原配置，未建立连接。"));}
     }else if(managedLocalSetupRequested&&!profile_exists(profileId))managed_render_setup();
     else managed_render_unavailable(managed_text(L"The profile name is already in use. Create a separate new managed profile.",L"该配置名称已被占用，请创建新的独立受管理配置。"));
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
     if(managedProductTestRequested)managed_product_native_test();
 #endif
+}
+void open_managed_processor_policy(std::wstring const& initialTarget){
+    if(managedBusy||!managedCapabilities.managedManual||!managedProcessorPolicySupported||!managedRecord)return;
+    if(!initialTarget.empty()&&!setup_ui::path_within(initialTarget,managedRecord->workspace.wstring()))return;
+    if(!managed_state_matches(*managedRecord)){managed_message(managed_error(L"binding-mismatch"));return;}
+    std::wstring master;
+    if(managedReplacementKey&&!managedReplacementKey.Password().empty()){
+        master=std::wstring(managedReplacementKey.Password());
+        managedReplacementKey.Password(L"");
+    }else if(auto cached=managed_cached_master(*managedRecord)){
+        master=std::move(*cached);
+    }
+    managed_master_cache::Wipe wipe{master};
+    if(master.empty()){
+        managed_message(managed_text(L"The local protected key is unavailable. Enter the original shared key and refresh.",L"本机保护的密钥不可用，请输入原共享密钥后刷新。"));
+        return;
+    }
+    processor_policy_ui::show_dialog(
+        settings,
+        processor_policy_ui::Surface::ManagedLocal,
+        managedRecord->workspace,
+        managedRecord->state,
+        initialTarget,
+        std::move(master),
+        [this]{managed_message(managed_text(L"Transparent preprocessor policy updated for this repository.",L"当前受管理仓库的透明预处理策略已更新。"));});
 }
 void open_managed_window(){
     settings=Window();settings.Title(hstring(managed_window_title()));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);

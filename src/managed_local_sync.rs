@@ -423,7 +423,9 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
   }
   fn try_upload(&self,r:&Upload,fence:Option<&dyn Fn()->Result<()>>)->Result<Option<PutOutcome>>{
    if let Some(check)=fence{check()?;}
-   validate_upload(r)?;let recipe=self.legacy_write_recipe(&r.path,&r.logical_id)?;ensure!(r.recipe.as_ref().is_none_or(|v|v==&recipe),"frozen recipe not current; retain pending upload");let p=&self.profile;let content_key=self.keys.legacy_content_for_recipe(&p.public,&recipe)?;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let stage=stage_dir(&self.state)?;
+   validate_upload(r)?;let (recipe,active_rev)=self.active_write_recipe(&r.path,&r.logical_id)?;
+   if active_rev.is_some(){ensure!(r.recipe.is_some(),"legacy pending upload has no frozen recipe while per-path processor policy is active; retain outbox");}
+   ensure!(r.recipe.as_ref().is_none_or(|v|v==&recipe),"frozen recipe not current; retain pending upload");let p=&self.profile;let content_key=self.keys.content_for_write_recipe(&p.public,&recipe,active_rev)?;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let stage=stage_dir(&self.state)?;
    let content=ExpectedLogical{len:r.content.size,blake3:*blake3::Hash::from_hex(&r.content.digest)?.as_bytes()};
    if let Some(check)=fence{check()?;}
    if let Some(result)=object.recover_catalog_candidate(r.expected,&r.logical_id,&r.path,&r.proposal,&content,&recipe,content_key,&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?{return Ok(Some(result))}
@@ -533,6 +535,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    use active_selection_store::SelectedPassWitness;
    ensure!(expected_revision>0&&valid_path(path)&&!reserved(path),"selected fresh target or revision invalid");
    path.rsplit_once('/').context("selected fresh target requires existing typed parent")?;
+   self.ensure_selected_processor_legacy()?;
    let mut db=IndexDb::open(self)?;
    let witness=SelectedPassWitness::begin(self,&mut db)?.context("no active selected revision; ordinary sync not invoked")?;
    ensure!(witness.revision()==expected_revision,"selected revision changed; review required");
@@ -549,6 +552,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
   fn selected_sync_fresh_batch_inner(&self,expected_revision:u64,expected_generation:u64,#[cfg(test)]after_item:Option<&dyn Fn(&str)->Result<()>>)->Result<serde_json::Value>{
    use active_selection_store::SelectedPassWitness;
    ensure!(expected_revision>0,"selected fresh batch explicit revision required");
+   self.ensure_selected_processor_legacy()?;
    let mut db=IndexDb::open(self)?;
    let witness=SelectedPassWitness::begin(self,&mut db)?.context("no active selected revision; ordinary sync not invoked")?;
    ensure!(witness.revision()==expected_revision,"selected revision changed; review required");
@@ -589,6 +593,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    }
   }
   fn selected_fresh_step(&self,db:&mut IndexDb,witness:&active_selection_store::SelectedPassWitness,expected_generation:u64,path:Option<&str>,expected_batch:Option<&SelectedFreshBatchSnapshot>,first:bool)->Result<SelectedFreshStep>{
+   self.ensure_selected_processor_legacy()?;
    use crate::managed_scope_gate::DirectoryAdmission;
    let parent=path.map(|p|p.rsplit_once('/').map(|v|v.0).context("selected fresh target requires existing typed parent")).transpose()?;
    if first{witness.verify_initial(self,db)?;}else{witness.verify_current(self,db)?;}
@@ -688,13 +693,14 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
      let candidate=Upload{path:path.to_owned(),logical_id:id.clone(),proposal:random_id()?,expected:expected_generation,content:content.clone().into(),local_id:Some(local_id.clone()),recipe:Some(recipe)};
      let committed=std::cell::Cell::new(false);
      let fence=|index:&IndexDb|->Result<()>{
+       self.ensure_selected_processor_legacy()?;
        ensure!(witness.file(self,index,path,false)?&&witness.directory(self,index,parent,false)?==DirectoryAdmission::Admitted,"selected upload admission changed");
        let cat=self.sync_catalog()?;check_parents(&cat)?;check_peers(&cat,index)?;ensure!(local_id_for(self,path,false)?==local_id&&workspace_target(&self.authority,path,false)?==target,"selected source identity changed");
        if committed.get(){let r=cat.file_by_path(path).context("selected committed target missing")?;ensure!(cat.generation()==next_generation&&r.id==id&&r.path==path&&remote_identity(&r)==content,"selected committed target changed; retain outbox");}
        else{ensure!(cat.generation()==expected_generation&&cat.file_by_path(path).is_none(),"selected fresh remote target changed");}
        Ok(())
      };
-     fence(&db)?;db.save_upload(&candidate)?;
+     fence(&db)?;self.ensure_selected_processor_legacy()?;db.save_upload(&candidate)?;
      let outcome={let check=||fence(&db);self.try_upload(&candidate,Some(&check))?};
      ensure!(matches!(outcome,Some(PutOutcome::Committed{..})),"selected upload not committed; retain outbox, no replay");
      committed.set(true);fence(&db)?;
@@ -704,6 +710,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    }else if let Some(admitted)=target_remote{
      let published=std::cell::RefCell::new(None::<String>);
      let fence=|index:&IndexDb|->Result<()>{
+       self.ensure_selected_processor_legacy()?;
        ensure!(witness.file(self,index,path,false)?&&witness.directory(self,index,parent,false)?==DirectoryAdmission::Admitted,"selected download admission changed");
        let cat=self.sync_catalog()?;check_parents(&cat)?;check_peers(&cat,index)?;let r=cat.file_by_path(path).context("selected download item missing")?;
        ensure!(cat.generation()==expected_generation&&r.id==admitted.id&&r.path==admitted.path&&remote_identity(&r)==remote_identity(&admitted)&&workspace_target(&self.authority,path,false)?==target,"selected download version or path changed");
@@ -773,6 +780,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    self.sync_once_inner(Some(&gate),scope_dirs,preview)
   }
   fn sync_once_inner(&self,#[cfg(test)] gate:Option<&crate::managed_scope_gate::ManagedScopeGate>,#[cfg(test)] scope_dirs:bool,#[cfg(test)] preview:Option<(crate::allow_roots::Selection,&mut Option<serde_json::Value>)>)->Result<SyncReport>{
+   self.ensure_processor_pair_ready()?;
    let initial=self.sync_catalog()?;ensure!(!initial.files().iter().any(|f|reserved(&f.path))&&!initial.directories().iter().any(|d|reserved(&d.path)),"repository contains reserved workspace index name; rename it before automatic sync");
    let mut db=IndexDb::open(self)?;let mut report=SyncReport::default();let mut blocked=BTreeSet::new();
    // An active selected revision may never fall through to an unrestricted
@@ -920,7 +928,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
     let f=cat.file_by_path(&path);let canonical=f.as_ref().map_or(path.as_str(),|f|f.path.as_str());let local=read_seen(&self.authority,canonical);let remote=to_seen(f.as_ref());let base=db.base(canonical)?;
     match ordinary_reconcile::plan(base.as_ref(),&local,&remote,&deletes){
      Plan::Adopt(_)=>{if self.finish_sync(&mut db,canonical)?{report.adopted+=1}else{report.deferred.push(path.clone())}},
-     Plan::Copy{from:Side::Local,content,..}=>{let logical_id=f.as_ref().map(|f|f.id.clone()).map_or_else(random_id,Ok)?;let recipe=self.legacy_write_recipe(canonical,&logical_id)?;let r=Upload{path:canonical.to_owned(),logical_id,proposal:random_id()?,expected:cat.generation(),content:content.into(),local_id:Some(local_id_for(self,canonical,false)?),recipe:Some(recipe)};db.save_upload(&r)?;if self.process_upload(&mut db,&r,&mut report).is_err(){report.deferred.push(path.clone());}},
+     Plan::Copy{from:Side::Local,content,..}=>{let logical_id=f.as_ref().map(|f|f.id.clone()).map_or_else(random_id,Ok)?;let (recipe,_)=self.active_write_recipe(canonical,&logical_id)?;let r=Upload{path:canonical.to_owned(),logical_id,proposal:random_id()?,expected:cat.generation(),content:content.into(),local_id:Some(local_id_for(self,canonical,false)?),recipe:Some(recipe)};db.save_upload(&r)?;if self.process_upload(&mut db,&r,&mut report).is_err(){report.deferred.push(path.clone());}},
      Plan::Copy{from:Side::Remote,expected:None,..}=>{match self.execute(Action::Get{path:canonical.to_owned()}){Ok(_)=>{if self.finish_sync(&mut db,canonical)?{report.downloaded+=1}else{report.deferred.push(path.clone())}},Err(_)=>report.conflicts.push(path.clone())}},
      Plan::Copy{from:Side::Remote,expected:Some(old),content}=>{if let Some(f)=f.as_ref(){let replacement=self.remote_replace(&mut db,canonical,&old,&content,&f.id);
       #[cfg(test)]
@@ -944,6 +952,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
     #[cfg(test)] if scope_dirs&&id.is_none(){report.deferred.push(path.clone());continue}
     let actual=actual_dirs.get(&k).context("directory disappeared")?;let local_id=local_id_for(self,actual,true)?;db.save_dir(&path,id,&local_id)?;}}
    report.conflicts.sort();report.conflicts.dedup();report.deferred.sort();report.deferred.dedup();
+   self.refresh_active_processor_pointer()?;
    #[cfg(test)]
    if let Some((selection,output))=preview{
      let expected=preview_revision.as_ref().context("scoped preview revision missing")?;

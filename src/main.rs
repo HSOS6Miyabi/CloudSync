@@ -23,6 +23,9 @@ enum Command{
     },
     /// Report the transport protocols implemented by this binary, with no connections or profile access.
     TransportCapabilities,
+    /// Report the additive processor-rule capability without opening a profile.
+    #[command(hide=true)]
+    ProcessorPolicyCapabilities,
     /// Report implemented disconnected local folder-selection editors without accessing any profile.
     SelectionCapabilities,
     /// Report implemented pause hydration policy without accessing a profile.
@@ -51,6 +54,9 @@ enum Command{
     ShellExclude{#[arg(long)]path:PathBuf,#[arg(long)]include:bool,#[arg(long)]report_refresh:bool},
     /// Request synchronization after a committed exclusion edit without changing rules.
     ShellRefreshExclusions{#[arg(long)]path:PathBuf},
+    /// Inspect or modify per-subfolder and per-file transparent preprocessor policy for an ordinary desktop workspace.
+    #[cfg(windows)]
+    ProcessorPolicy{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[command(subcommand)]command:WorkspaceProcessorPolicyCommand},
     /// Discover updates and optionally download a verified installer.
     CheckUpdate{#[arg(long)]desktop:PathBuf,#[arg(long)]download:bool},
     /// Verify that the installed Windows agent is not in use.
@@ -271,6 +277,78 @@ enum ManagedLocalCommand{
     History{#[arg(long)]generation:u64,#[arg(long)]id:String,#[arg(long)]output:String},
     /// Materialize a retained conflicting proposal to a new local relative path.
     Proposal{#[arg(long)]id:String,#[arg(long)]output:String},
+    /// Inspect per-subfolder and per-file preprocessor rules and optional resolved target preview.
+    ProcessorPolicyGet{#[arg(long)]target:Option<String>},
+    /// Create or update one per-subfolder or per-file preprocessor rule with revision CAS.
+    ProcessorPolicySetRule{
+        #[arg(long)]expected_revision:u64,
+        #[arg(long,default_value_t=0)]expected_split_revision:u64,
+        #[arg(long)]kind:String,
+        #[arg(long)]path:String,
+        #[arg(long,default_value="inherit")]compression:String,
+        #[arg(long,default_value="inherit")]content_crypt:String,
+        #[arg(long,default_value="inherit")]self_preview:String,
+        #[arg(long,default_value="inherit")]split:String,
+        #[arg(long)]threshold_bytes:Option<u64>,
+        #[arg(long)]part_bytes:Option<u64>,
+        #[arg(long)]target:Option<String>,
+    },
+    /// Remove one per-subfolder or per-file preprocessor rule with revision CAS.
+    ProcessorPolicyRemoveRule{
+        #[arg(long)]expected_revision:u64,
+        #[arg(long,default_value_t=0)]expected_split_revision:u64,
+        #[arg(long)]kind:String,
+        #[arg(long)]path:String,
+        #[arg(long)]target:Option<String>,
+    },
+    /// Update workspace default preprocessor settings with revision CAS.
+    ProcessorPolicySetDefault{
+        #[arg(long)]expected_revision:u64,
+        #[arg(long,default_value_t=0)]expected_split_revision:u64,
+        #[arg(long)]compression:String,
+        #[arg(long)]content_crypt:String,
+        #[arg(long,default_value="off")]self_preview:String,
+        #[arg(long,default_value="off")]split:String,
+        #[arg(long)]threshold_bytes:Option<u64>,
+        #[arg(long)]part_bytes:Option<u64>,
+        #[arg(long)]target:Option<String>,
+    },
+}
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum WorkspaceProcessorPolicyCommand{
+    Get{#[arg(long)]target:Option<String>},
+    SetRule{
+        #[arg(long)]expected_revision:u64,
+        #[arg(long,default_value_t=0)]expected_split_revision:u64,
+        #[arg(long)]kind:String,
+        #[arg(long)]path:String,
+        #[arg(long,default_value="inherit")]compression:String,
+        #[arg(long,default_value="inherit")]content_crypt:String,
+        #[arg(long,default_value="inherit")]self_preview:String,
+        #[arg(long,default_value="inherit")]split:String,
+        #[arg(long)]threshold_bytes:Option<u64>,
+        #[arg(long)]part_bytes:Option<u64>,
+        #[arg(long)]target:Option<String>,
+    },
+    RemoveRule{
+        #[arg(long)]expected_revision:u64,
+        #[arg(long,default_value_t=0)]expected_split_revision:u64,
+        #[arg(long)]kind:String,
+        #[arg(long)]path:String,
+        #[arg(long)]target:Option<String>,
+    },
+    SetDefault{
+        #[arg(long)]expected_revision:u64,
+        #[arg(long,default_value_t=0)]expected_split_revision:u64,
+        #[arg(long)]compression:String,
+        #[arg(long)]content_crypt:String,
+        #[arg(long,default_value="off")]self_preview:String,
+        #[arg(long,default_value="off")]split:String,
+        #[arg(long)]threshold_bytes:Option<u64>,
+        #[arg(long)]part_bytes:Option<u64>,
+        #[arg(long)]target:Option<String>,
+    },
 }
 #[cfg(windows)]
 impl ManagedLocalCommand{
@@ -295,6 +373,7 @@ impl ManagedLocalCommand{
             Self::Delete{path,expected}=>Action::Delete{path:path.clone(),expected:*expected},
             Self::History{generation,id,output}=>Action::History{generation:*generation,id:id.clone(),output:output.clone()},
             Self::Proposal{id,output}=>Action::Proposal{id:id.clone(),output:output.clone()},
+            Self::ProcessorPolicyGet{..}|Self::ProcessorPolicySetRule{..}|Self::ProcessorPolicyRemoveRule{..}|Self::ProcessorPolicySetDefault{..}=>unreachable!("handled by processor_policy_control"),
         }
     }
 }
@@ -596,6 +675,9 @@ fn run()->Result<()>{
         println!("{}",serde_json::json!({"schema":1,"profile":profile,"status":"retired","local_files_preserved":true,"remote_mutations":false}));
         return Ok(())
     }
+    if matches!(&a.command,Command::ProcessorPolicyCapabilities){
+        println!("{{\"processor_policy_rules_v1\":{}}}",cfg!(windows));return Ok(());
+    }
     if matches!(&a.command,Command::TransportCapabilities){
         println!("{{\"webdav_http2\":true,\"webdav_http3\":{},\"webdav_tls_ca\":true,\"managed_local_manual\":{},\"managed_local_sync_once\":{},\"managed_local_continuous_auto\":false,\"managed_local_packed_previews\":{},\"workspace_retirement_v1\":{},\"workspace_remove_local_recovery_v1\":{},\"workspace_remove_local_cloud_partial_v1\":{},\"workspace_finish_retired_keep_local_v1\":{}}}",cfg!(feature="webdav-http3"),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows),cfg!(windows));
         return Ok(())
@@ -610,6 +692,44 @@ fn run()->Result<()>{
         println!("{}",serde_json::to_string(&out)?);
         ensure!(out["status"]!="held_after_attempt"&&out["status"]!="held_retained_state"&&out["status"]!="held_output_attempt","V3 selected state unresolved; inspect retained state, do not replay");
         return Ok(())
+    }
+    #[cfg(windows)]
+    if let Command::ProcessorPolicy{root,state,command}=&a.command{
+        use cloudsync::managed_local_profile::processor_policy_control as ppc;
+        let out=match command{
+            WorkspaceProcessorPolicyCommand::Get{target}=>ppc::workspace_explorer_policy_get(root,state,target.as_deref())?,
+            WorkspaceProcessorPolicyCommand::SetRule{expected_revision,expected_split_revision,kind,path,compression,content_crypt,self_preview,split,threshold_bytes,part_bytes,target}=>{
+                ppc::workspace_explorer_policy_set_rule(root,state,ppc::ProcessorRuleEditInput{
+                    expected_revision:*expected_revision,
+                    expected_split_revision:*expected_split_revision,
+                    kind:ppc::parse_rule_kind(kind)?,
+                    path:path.clone(),
+                    compression:ppc::CompressionChoice::parse(compression)?,
+                    content_crypt:ppc::TriBoolChoice::parse(content_crypt)?,
+                    self_preview:ppc::TriBoolChoice::parse(self_preview)?,
+                    split:ppc::SplitChoice::parse(split,*threshold_bytes,*part_bytes)?,
+                },target.as_deref())?
+            }
+            WorkspaceProcessorPolicyCommand::RemoveRule{expected_revision,expected_split_revision,kind,path,target}=>{
+                ppc::workspace_explorer_policy_remove_rule(root,state,*expected_revision,*expected_split_revision,ppc::parse_rule_kind(kind)?,path,target.as_deref())?
+            }
+            WorkspaceProcessorPolicyCommand::SetDefault{expected_revision,expected_split_revision,compression,content_crypt,self_preview,split,threshold_bytes,part_bytes,target}=>{
+                let comp=match ppc::CompressionChoice::parse(compression)?{ppc::CompressionChoice::Set(c)=>c,ppc::CompressionChoice::Inherit=>anyhow::bail!("default compression cannot be inherit")};
+                let crypt=ppc::TriBoolChoice::parse(content_crypt)?.into_option().ok_or_else(||anyhow::anyhow!("default content_crypt cannot be inherit"))?;
+                let prev=ppc::TriBoolChoice::parse(self_preview)?.into_option().ok_or_else(||anyhow::anyhow!("default self_preview cannot be inherit"))?;
+                let sp=match ppc::SplitChoice::parse(split,*threshold_bytes,*part_bytes)?{ppc::SplitChoice::Set(s)=>s,ppc::SplitChoice::Inherit=>anyhow::bail!("default split cannot be inherit")};
+                ppc::workspace_explorer_policy_set_default(root,state,ppc::ProcessorDefaultEditInput{
+                    expected_revision:*expected_revision,
+                    expected_split_revision:*expected_split_revision,
+                    compression:comp,
+                    content_crypt:crypt,
+                    self_preview:prev,
+                    split:sp,
+                },target.as_deref())?
+            }
+        };
+        println!("{}",serde_json::to_string(&out)?);
+        return Ok(());
     }
     #[cfg(windows)]
     if let Command::ManagedLocal{state,command}=&a.command{
@@ -661,6 +781,39 @@ fn run()->Result<()>{
             ManagedLocalCommand::Preview{path}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.read_packed_preview_json(path)?,
             ManagedLocalCommand::PreviewCapabilities=>cloudsync::managed_local_profile::ManagedSession::open(state)?.packed_preview_capabilities()?,
             ManagedLocalCommand::NativePreviewDeploymentStatus=>cloudsync::managed_local_profile::ManagedSession::open(state)?.native_preview_deployment_status()?,
+            ManagedLocalCommand::ProcessorPolicyGet{target}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_get(target.as_deref())?,
+            ManagedLocalCommand::ProcessorPolicySetRule{expected_revision,expected_split_revision,kind,path,compression,content_crypt,self_preview,split,threshold_bytes,part_bytes,target}=>{
+                use cloudsync::managed_local_profile::processor_policy_control as ppc;
+                cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_set_rule(ppc::ProcessorRuleEditInput{
+                    expected_revision:*expected_revision,
+                    expected_split_revision:*expected_split_revision,
+                    kind:ppc::parse_rule_kind(kind)?,
+                    path:path.clone(),
+                    compression:ppc::CompressionChoice::parse(compression)?,
+                    content_crypt:ppc::TriBoolChoice::parse(content_crypt)?,
+                    self_preview:ppc::TriBoolChoice::parse(self_preview)?,
+                    split:ppc::SplitChoice::parse(split,*threshold_bytes,*part_bytes)?,
+                },target.as_deref())?
+            },
+            ManagedLocalCommand::ProcessorPolicyRemoveRule{expected_revision,expected_split_revision,kind,path,target}=>{
+                use cloudsync::managed_local_profile::processor_policy_control as ppc;
+                cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_remove_rule(*expected_revision,*expected_split_revision,ppc::parse_rule_kind(kind)?,path,target.as_deref())?
+            },
+            ManagedLocalCommand::ProcessorPolicySetDefault{expected_revision,expected_split_revision,compression,content_crypt,self_preview,split,threshold_bytes,part_bytes,target}=>{
+                use cloudsync::managed_local_profile::processor_policy_control as ppc;
+                let comp=match ppc::CompressionChoice::parse(compression)?{ppc::CompressionChoice::Set(c)=>c,ppc::CompressionChoice::Inherit=>anyhow::bail!("default compression cannot be inherit")};
+                let crypt=ppc::TriBoolChoice::parse(content_crypt)?.into_option().ok_or_else(||anyhow::anyhow!("default content_crypt cannot be inherit"))?;
+                let prev=ppc::TriBoolChoice::parse(self_preview)?.into_option().ok_or_else(||anyhow::anyhow!("default self_preview cannot be inherit"))?;
+                let sp=match ppc::SplitChoice::parse(split,*threshold_bytes,*part_bytes)?{ppc::SplitChoice::Set(s)=>s,ppc::SplitChoice::Inherit=>anyhow::bail!("default split cannot be inherit")};
+                cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_set_default(ppc::ProcessorDefaultEditInput{
+                    expected_revision:*expected_revision,
+                    expected_split_revision:*expected_split_revision,
+                    compression:comp,
+                    content_crypt:crypt,
+                    self_preview:prev,
+                    split:sp,
+                },target.as_deref())?
+            },
             ManagedLocalCommand::FreshRawExport{path,expected,root,journal,part_profile,max_operation_bytes,execute}=>{
                 use cloudsync::managed_local_profile::FreshRawExportPartProfile as P;
                 let selected=match part_profile{
@@ -727,6 +880,7 @@ fn run()->Result<()>{
     };
     match a.command{
         Command::TransportCapabilities=>unreachable!("reported before backend initialization"),
+        Command::ProcessorPolicyCapabilities=>unreachable!("reported before backend initialization"),
         Command::SelectionCapabilities=>unreachable!("reported before backend initialization"),
         Command::PauseHydrationCapabilities=>unreachable!("reported before backend initialization"),
         Command::WpsStartupStopCapabilities=>unreachable!("reported before backend initialization"),
@@ -1118,6 +1272,8 @@ fn run()->Result<()>{
             if cloud_files&&!cloudsync::cloud::owned_root(&root)?{detached()?;}
             Ok(())
         }
+        #[cfg(windows)]
+        Command::ProcessorPolicy{..}=>unreachable!("handled before primary lease"),
     }
 }
 
@@ -1257,4 +1413,26 @@ fn managed_split_v3_explicit_cli_is_distinct_and_requires_execute(){
  assert!(Args::try_parse_from(["cloudsync","managed-local","--state","state","sync-first","--path","fresh.bin","--execute"]).is_err());
  assert!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","read-first","--path","fresh.bin","--output","new.bin"]).is_err());
  assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","read-first","--path","fresh.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::ReadFirst{path,execute:true,..},..} if path=="fresh.bin"));
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_processor_rule_cli_is_additive_explicit_and_cas_bound(){
+ // The production Clap parser runs on a fixed 32 MiB stack; the test
+ // harness default is smaller. Match the real parser context, no skipped checks.
+ std::thread::Builder::new().name("processor-cli-parser-fixture".into()).stack_size(32*1024*1024)
+  .spawn(||{
+ let cap=Args::try_parse_from(["cloudsync","processor-policy-capabilities"]).unwrap();
+ assert!(matches!(cap.command,Command::ProcessorPolicyCapabilities));
+ let old=Args::try_parse_from(["cloudsync","transport-capabilities"]).unwrap();
+ assert!(matches!(old.command,Command::TransportCapabilities));
+ let get=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","processor-policy-get","--target","Docs/item.bin"]).unwrap();
+ assert!(matches!(get.command,Command::ManagedLocal{command:ManagedLocalCommand::ProcessorPolicyGet{target:Some(path)},..}if path=="Docs/item.bin"));
+ let set=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","processor-policy-set-rule","--expected-revision","3","--expected-split-revision","1","--kind","file","--path","Docs/item.bin","--compression","zstd","--content-crypt","on","--split","inherit"]).unwrap();
+ assert!(matches!(set.command,Command::ManagedLocal{command:ManagedLocalCommand::ProcessorPolicySetRule{expected_revision:3,expected_split_revision:1,kind,path,compression,content_crypt,split,..},..} if kind=="file"&&path=="Docs/item.bin"&&compression=="zstd"&&content_crypt=="on"&&split=="inherit"));
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","processor-policy-set-rule","--kind","file","--path","Docs/item.bin"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","processor-policy-capabilities","--root","fixture"]).is_err());
+ let ordinary=Args::try_parse_from(["cloudsync","processor-policy","--root","fixture-root","--state","fixture-state","get"]).unwrap();
+ assert!(matches!(ordinary.command,Command::ProcessorPolicy{command:WorkspaceProcessorPolicyCommand::Get{target:None},..}));
+  }).expect("start processor CLI parser fixture").join().expect("processor CLI parser fixture panicked");
 }

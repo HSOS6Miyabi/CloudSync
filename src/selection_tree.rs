@@ -117,6 +117,7 @@ struct Reviewed {expected:u64,selection:Selection}
 pub struct TreeSession {
     binding:Binding,root:PathBuf,root_cursor:String,nodes:BTreeMap<String,Record>,by_path:BTreeMap<String,String>,
     pending:BTreeMap<String,Pending>,reviewed:Option<Reviewed>,closed:bool,
+    name_cipher:Option<(wps365_sdk::RcloneNameCipher,wps365_sdk::NameEncryptionMode,wps365_sdk::NameEncoding)>,
 }
 fn token()->Result<String>{
     let mut bytes=[0u8;16];getrandom::fill(&mut bytes).map_err(|_|Error::Unsupported)?;
@@ -147,10 +148,37 @@ impl TreeSession{
         let node=Node{cursor:root_cursor.clone(),relative:String::new(),label:display_label.into(),has_children:true};
         let mut nodes=BTreeMap::new();nodes.insert(root_cursor.clone(),Record{node,parent:None,leaf:String::new(),id:first,depth:0});
         let by_path=BTreeMap::from([(String::new(),root_cursor.clone())]);
-        Ok(Self{binding,root,root_cursor,nodes,by_path,pending:BTreeMap::new(),reviewed:None,closed:false})
+        Ok(Self{binding,root,root_cursor,nodes,by_path,pending:BTreeMap::new(),reviewed:None,closed:false,name_cipher:None})
     }
     pub fn root(&self)->&Node{&self.nodes[&self.root_cursor].node}
     pub fn binding(&self)->&Binding{&self.binding}
+    // Optional transient search projection; never change issued canonical policy paths.
+    pub(crate) fn set_name_decryption(&mut self,binding:&Binding,password:&str,password2:Option<&str>,mode_spec:&str)->Result<bool>{
+        self.active(binding)?;self.open_chain(&self.root_cursor)?;
+        self.pending.retain(|_,p|p.query.search.is_empty());
+        self.reviewed=None;self.name_cipher=None;
+        if password.is_empty(){return Ok(false)}
+        if password.encode_utf16().count()>4096||password2.is_some_and(|p|p.encode_utf16().count()>4096)||mode_spec.len()>64{return Err(Error::TooLarge)}
+        let (mode,encoding)=wps365_sdk::NameEncryptionMode::parse_mode_and_encoding(mode_spec).map_err(|_|Error::Invalid)?;
+        if mode==wps365_sdk::NameEncryptionMode::Off{return Ok(false)}
+        let cipher=wps365_sdk::RcloneNameCipher::new(password,password2.filter(|s|!s.is_empty())).map_err(|_|Error::Invalid)?;
+        self.name_cipher=Some((cipher,mode,encoding));Ok(true)
+    }
+    fn matches_search(&self,key:&str,needle:&str)->Result<bool>{
+        let record=self.nodes.get(key).ok_or(Error::Stale)?;
+        if record.node.relative.contains(needle){return Ok(true)}
+        let Some((cipher,mode,encoding))=&self.name_cipher else{return Ok(false)};
+        // Decrypt exact raw leaf spelling, not the folded canonical path.
+        let mut segments=Vec::new();let mut current=key;
+        loop{
+            let r=self.nodes.get(current).ok_or(Error::Stale)?;
+            let Some(parent)=r.parent.as_deref() else{if current!=self.root_cursor{return Err(Error::WrongScope)}break};
+            if segments.len()>=MAX_DEPTH{return Err(Error::TooLarge)}
+            segments.push(r.leaf.as_str());current=parent;
+        }
+        segments.reverse();
+        Ok(cipher.decrypt_path_lossy(&segments.join("/"),*mode,*encoding).to_lowercase().contains(needle))
+    }
     fn active(&self,binding:&Binding)->Result<()>{
         if self.closed{return Err(Error::Stale)}if binding!=&self.binding{return Err(Error::WrongScope)}Ok(())
     }
@@ -240,8 +268,7 @@ impl TreeSession{
                     let Some(parent)=search.queue.pop_front()else{break};
                     let children=self.direct_children(&parent)?;
                     for key in children{
-                        let node=&self.nodes[&key].node;
-                        if node.relative.contains(&needle){search.matches.push_back(key.clone());}
+                        if self.matches_search(&key,&needle)?{search.matches.push_back(key.clone());}
                         search.queue.push_back(key);
                     }
                     iterations+=1;
@@ -298,7 +325,7 @@ impl TreeSession{
     /// Cancel never reads or writes policy storage; discard session cursors
     /// and review authority. The caller must explicitly create a new session.
     pub fn cancel(&mut self)->Outcome{
-        self.closed=true;self.pending.clear();self.reviewed=None;Outcome::Cancelled
+        self.closed=true;self.pending.clear();self.reviewed=None;self.name_cipher=None;Outcome::Cancelled
     }
 }
 

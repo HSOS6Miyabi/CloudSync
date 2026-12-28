@@ -35,6 +35,8 @@ fn below(root:&str,p:&str)->bool{root==p||p.strip_prefix(root).is_some_and(|r|r.
 impl Policy{
  pub fn revision(&self)->u64{self.revision}
  pub fn binding(&self)->&Binding{&self.binding}
+ pub fn default_effective(&self)->Effective{self.default}
+ pub fn rules(&self)->&[Rule]{&self.rules}
  pub fn new(binding:Binding,default:Effective,rules:Vec<Rule>)->Result<Self>{Self{binding,revision:0,default,rules}.checked()}
  pub fn checked(mut self)->Result<Self>{
   if self.rules.len()>4096{return Err(Error::Invalid)}

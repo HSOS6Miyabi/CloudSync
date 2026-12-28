@@ -174,6 +174,20 @@ function New-VerbIcon([int]$Size,[string]$Kind,[string]$Theme){
                     if($Style -eq 'A'){$g.DrawPath($pen,$pin)}else{$g.FillPath($fill,$pin)}
                     $g.DrawLine($pen,128,164,128,213);$pin.Dispose()
                 }
+                'preprocessor' {
+                    $g.ResetTransform()
+                    $g.ScaleTransform([single]($canvas/24.0),[single]($canvas/24.0))
+                    $pStroke=if($Size -le 20){2.15}else{1.85}
+                    $pPen=Pen $ink $pStroke
+                    try {
+                        $g.DrawLine($pPen,[single]4.2,[single]7,[single]19.8,[single]7)
+                        $g.FillEllipse($fill,[single]8.2,[single]4.8,[single]4.4,[single]4.4)
+                        $g.DrawLine($pPen,[single]4.2,[single]12,[single]19.8,[single]12)
+                        $g.FillEllipse($fill,[single]13.2,[single]9.8,[single]4.4,[single]4.4)
+                        $g.DrawLine($pPen,[single]4.2,[single]17,[single]19.8,[single]17)
+                        $g.FillEllipse($fill,[single]6.8,[single]14.8,[single]4.4,[single]4.4)
+                    } finally { $pPen.Dispose() }
+                }
                 default{throw 'Unknown Fluent glyph'}
             }
         }finally{$pen.Dispose();$fill.Dispose()}
@@ -273,7 +287,7 @@ function New-ProcessorIcon([string]$Kind,[int]$Size) {
         switch($Kind){
             'crypt'    {Set-ExplorerBounds $g $canvas 5 2 14 19}
             'compress' {Set-ExplorerBounds $g $canvas 3 3 18 18}
-            'pack'     {Set-ExplorerBounds $g $canvas 4 3 16 18}
+            'pack'     {Set-ExplorerBounds $g $canvas 3.98 3.46 16.04 17.56}
             'preview'  {Set-ExplorerBounds $g $canvas 3 4 18 16}
         }
         $pen=Pen ([Drawing.ColorTranslator]::FromHtml($ExplorerInk[$Kind])) 2
@@ -290,8 +304,21 @@ function New-ProcessorIcon([string]$Kind,[int]$Size) {
                 $g.DrawLine($pen,17,12,14,12);$g.DrawLines($pen,[Drawing.PointF[]]@((Pt 16 10),(Pt 14 12),(Pt 16 14)))
             }
             'pack' {
-                & $box $g $pen 5 11 14 9 2;$g.DrawLine($pen,5,14,19,14);$g.DrawLine($pen,12,11,12,20)
-                & $box $g $pen 6 4 5 4 1;& $box $g $pen 13 4 5 4 1
+                # Gift box: one closed lid/body and a tied bow touching the lid.
+                & $box $g $pen 5 10 14 4 1
+                & $box $g $pen 6 14 12 6 1
+                $g.DrawLine($pen,12,10,12,20)
+                $bow=[Drawing.Drawing2D.GraphicsPath]::new()
+                try{
+                    $bow.AddBezier([single]12,[single]10,[single]8,[single]9.5,[single]5.5,[single]8,[single]6,[single]5.5)
+                    $bow.AddBezier([single]6,[single]5.5,[single]6.3,[single]4,[single]8.5,[single]4,[single]10,[single]6.5)
+                    $bow.AddLine([single]10,[single]6.5,[single]12,[single]10)
+                    $bow.StartFigure()
+                    $bow.AddBezier([single]12,[single]10,[single]16,[single]9.5,[single]18.5,[single]8,[single]18,[single]5.5)
+                    $bow.AddBezier([single]18,[single]5.5,[single]17.7,[single]4,[single]15.5,[single]4,[single]14,[single]6.5)
+                    $bow.AddLine([single]14,[single]6.5,[single]12,[single]10)
+                    $g.DrawPath($pen,$bow)
+                }finally{$bow.Dispose()}
             }
             'preview' {
                 & $box $g $pen 4 5 16 14 2
@@ -351,7 +378,7 @@ function Write-IconSet([string]$Name,[string]$Kind) {
     }finally{$writer.Dispose();$stream.Dispose()}
 }
 Write-IconSet 'cloudsync.ico' 'app'
-foreach($kind in @('exclude','include','history','mount','unmount','open','pin')){
+foreach($kind in @('exclude','include','history','mount','unmount','open','pin','preprocessor')){
     foreach($theme in @('light','dark')){
         Write-IconSet "verb-$kind-$theme.ico" "$($kind):$theme"
     }

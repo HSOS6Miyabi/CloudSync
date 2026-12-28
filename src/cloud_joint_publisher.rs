@@ -447,6 +447,30 @@ impl JointWorkspacePublisher {
         self.publish_item_bound(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,excluded,badge_evidence,expected_file_id,true)
     }
 
+    // Only volatile successful-native witnesses are eligible on idle. Never
+    // scan durable pending rows or treat a restarted process as having success.
+    pub(crate) fn idle_readback_paths(&self)->Vec<String>{
+        let mut paths:Vec<_>=self.native_readback_recovery.keys().cloned().collect();
+        paths.sort_unstable();
+        paths
+    }
+
+    pub(crate) fn discard_idle_readback(&mut self,rel_path:&str){
+        self.native_readback_recovery.remove(rel_path);
+    }
+
+    pub(crate) fn recover_idle_item_for_observed_id(
+        &mut self,root:&Path,state_dir:&Path,owner_epoch_label:&str,rel_path:&str,
+        source_identity_tag:&str,excluded:bool,badge_evidence:&JointBadgeEvidence,expected_file_id:&str,
+    )->Result<bool>{
+        // A previous path can clear all witnesses on registration/owner drift.
+        // Do not fall through to the ordinary publisher for the remainder of a
+        // now-stale snapshot, even if those durable queue rows are ready.
+        if !self.native_readback_recovery.contains_key(rel_path){return Ok(false);}
+        self.publish_item_bound(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,
+            excluded,badge_evidence,Some(expected_file_id),true)
+    }
+
     fn publish_item_bound(
         &mut self,root:&Path,state_dir:&Path,owner_epoch_label:&str,rel_path:&str,
         source_identity_tag:&str,excluded:bool,badge_evidence:&JointBadgeEvidence,
@@ -1030,6 +1054,38 @@ mod joint_queue_workspace_tests {
         let db=rusqlite::Connection::open_with_flags(state.path().join(EXPLORER_JOINT_QUEUE_DB),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let pending:i64=db.query_row("SELECT count(*) FROM explorer_joint_policy_item_v1 WHERE attempt=1 AND ack IS NOT NULL",[],|r|r.get(0))?;
         assert_eq!(pending,1);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_readback_snapshot_only_contains_volatile_witness_and_stale_keys_never_publish() -> Result<()> {
+        let root=tempfile::tempdir()?;
+        let state=tempfile::tempdir()?;
+        set_policy(state.path(),1)?;
+        let mut publisher=JointWorkspacePublisher::open_owned_queue(root.path(),state.path())?;
+        let badge=JointBadgeEvidence::KnownAbsent;
+        for name in ["witness","no-terminal"]{
+            let path=root.path().join(name);fs::write(&path,b"sample")?;
+            let id=super::super::file_id(&path)?;
+            assert!(publisher.publish_with_native_terminal_for_id(root.path(),state.path(),
+                "epoch",name,"v1",false,&badge,Some(&id),|_,_,_,_,_,terminal|{
+                    terminal.set(name=="witness");anyhow::bail!("synthetic read error")
+                }, |_|panic!("no initial readback")).is_err());
+        }
+        let paths=publisher.idle_readback_paths();
+        assert_eq!(paths,vec!["witness".to_owned()]);
+        publisher.discard_idle_readback("witness");
+        assert!(publisher.idle_readback_paths().is_empty());
+        for name in ["witness","no-terminal","never-observed"]{
+            // No native registration query or publication may happen here.
+            assert!(!publisher.recover_idle_item_for_observed_id(root.path(),state.path(),
+                "epoch",name,"v1",false,&badge,"unqualified")?);
+        }
+        drop(publisher);
+        let mut reopened=JointWorkspacePublisher::open_owned_queue(root.path(),state.path())?;
+        assert!(reopened.idle_readback_paths().is_empty());
+        assert!(!reopened.recover_idle_item_for_observed_id(root.path(),state.path(),"epoch","witness",
+            "v1",false,&badge,"unqualified")?);
         Ok(())
     }
 

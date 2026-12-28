@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" role="img" aria-labelledby="title">
-  <title id="title">Large-file splitting — one document divided into ordered parts</title>
-  <!-- Design-only. Flat outline with no background, two separate horizontal pieces
-       and a folded document corner. Not the small-file pack box or compression arrows. -->
-  <g stroke="#627FAD" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M5 10V4.5Q5 3 6.5 3H14L19 8V10Z"/>
-    <path d="M14 3V8H19"/>
-    <path d="M5 14H19V19.5Q19 21 17.5 21H6.5Q5 21 5 19.5Z"/>
+  <title id="title">Large-file splitting — one document sliced diagonally into separate parts</title>
+  <!-- Design-only. Near-full transparent outline, folded document corner and
+       an oblique cut; not the small-file pack box or compression arrows. -->
+  <g stroke="#627FAD" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M1.5 16V1.5H15.5L22.5 8.5Z"/>
+    <path d="M15.5 1.5V8.5H22.5"/>
+    <path d="M1.5 21L22.5 13.5V22.5H1.5Z"/>
   </g>
 </svg>

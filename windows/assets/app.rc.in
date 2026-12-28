@@ -14,6 +14,8 @@
 216 ICON "@ASSET_DIR@/verb-open-dark.ico"
 207 ICON "@ASSET_DIR@/verb-pin-light.ico"
 217 ICON "@ASSET_DIR@/verb-pin-dark.ico"
+208 ICON "@ASSET_DIR@/verb-preprocessor-light.ico"
+218 ICON "@ASSET_DIR@/verb-preprocessor-dark.ico"
 221 ICON "@ASSET_DIR@/state-excluded.ico"
 222 ICON "@ASSET_DIR@/state-permanent-error.ico"
 223 ICON "@ASSET_DIR@/state-conflict.ico"

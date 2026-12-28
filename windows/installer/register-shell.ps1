@@ -15,7 +15,8 @@ $verbs = @(
     @{ Name='Mount'; Id='c41ee697-c171-4b53-bc66-d48830897a44'; Types=@('*','Directory') },
     @{ Name='Unmount'; Id='c41ee697-c171-4b53-bc66-d48830897a45'; Types=@('Drive','Directory') },
     @{ Name='Open'; Id='c41ee697-c171-4b53-bc66-d48830897a46'; Types=@('*','Directory','Drive') },
-    @{ Name='Pin'; Id='c41ee697-c171-4b53-bc66-d48830897a47'; Types=@('Directory','Drive') }
+    @{ Name='Pin'; Id='c41ee697-c171-4b53-bc66-d48830897a47'; Types=@('Directory','Drive') },
+    @{ Name='ProcessorPolicy'; Id='c41ee697-c171-4b53-bc66-d48830897a48'; Types=@('*','Directory') }
 )
 $shellClassIds = @($rootVerb.Id) + @($verbs | ForEach-Object { $_.Id })
 # The Windows 11 sparse package supports * and Directory, but not Drive.

@@ -16,25 +16,25 @@ function New-SplitGlyph([int]$Size){
         $graphics.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias
         $graphics.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
         $graphics.ScaleTransform([single]($scale/24.0),[single]($scale/24.0))
-        $pen=[Drawing.Pen]::new([Drawing.ColorTranslator]::FromHtml('#627FAD'),[single]1.8)
+        $pen=[Drawing.Pen]::new([Drawing.ColorTranslator]::FromHtml('#627FAD'),[single]2.0)
         $pen.StartCap=[Drawing.Drawing2D.LineCap]::Round
         $pen.EndCap=[Drawing.Drawing2D.LineCap]::Round
         $pen.LineJoin=[Drawing.Drawing2D.LineJoin]::Round
-        # SVG Q curves converted exactly to cubic Bezier segments; explicitly
-        # select the float overload so PowerShell cannot round half units.
+        # One document sliced diagonally: two separate closed outlines.
+        # Path extrema 1.5..22.5 and radius 1.0 leave a positive 0.5-unit vector margin.
         $upper=[Drawing.Drawing2D.GraphicsPath]::new()
-        $upper.AddLine([single]5,[single]10,[single]5,[single]4.5)
-        $upper.AddBezier([single]5,[single]4.5,[single]5,[single]3.5,[single]5.5,[single]3,[single]6.5,[single]3)
-        $upper.AddLine([single]6.5,[single]3,[single]14,[single]3);$upper.AddLine(14,3,19,8);$upper.AddLine(19,8,19,10)
-        $upper.CloseFigure();$graphics.DrawPath($pen,$upper)
+        $upper.AddPolygon([Drawing.PointF[]]@(
+            [Drawing.PointF]::new(1.5,16),[Drawing.PointF]::new(1.5,1.5),
+            [Drawing.PointF]::new(15.5,1.5),[Drawing.PointF]::new(22.5,8.5)))
+        $graphics.DrawPath($pen,$upper)
         $graphics.DrawLines($pen,[Drawing.PointF[]]@(
-            [Drawing.PointF]::new(14,3),[Drawing.PointF]::new(14,8),[Drawing.PointF]::new(19,8)))
+            [Drawing.PointF]::new(15.5,1.5),[Drawing.PointF]::new(15.5,8.5),
+            [Drawing.PointF]::new(22.5,8.5)))
         $lower=[Drawing.Drawing2D.GraphicsPath]::new()
-        $lower.AddLine(5,14,19,14);$lower.AddLine([single]19,[single]14,[single]19,[single]19.5)
-        $lower.AddBezier([single]19,[single]19.5,[single]19,[single]20.5,[single]18.5,[single]21,[single]17.5,[single]21)
-        $lower.AddLine([single]17.5,[single]21,[single]6.5,[single]21)
-        $lower.AddBezier([single]6.5,[single]21,[single]5.5,[single]21,[single]5,[single]20.5,[single]5,[single]19.5)
-        $lower.CloseFigure();$graphics.DrawPath($pen,$lower)
+        $lower.AddPolygon([Drawing.PointF[]]@(
+            [Drawing.PointF]::new(1.5,21),[Drawing.PointF]::new(22.5,13.5),
+            [Drawing.PointF]::new(22.5,22.5),[Drawing.PointF]::new(1.5,22.5)))
+        $graphics.DrawPath($pen,$lower)
         $image=[Drawing.Bitmap]::new($Size,$Size,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
         $target=[Drawing.Graphics]::FromImage($image);$target.Clear([Drawing.Color]::Transparent)
         $target.InterpolationMode=[Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
@@ -60,14 +60,46 @@ function Assert-SplitFrame([Drawing.Bitmap]$Image,[int]$Size){
             }
         }
     }
-    foreach($corner in @(@(0,0),@(($Size-1),0),@(0,($Size-1)),@(($Size-1),($Size-1)))){
-        if($Image.GetPixel($corner[0],$corner[1]).A-ne0){throw "Split icon background is not transparent at $Size"}
+    # Strong-ink bounds occupy the canvas without a blank surrounding band.
+    # Geometry itself has positive 0.5-unit margin: edge antialias coverage
+    # at 16px is intended, but fully opaque edge pixels would suggest clipping.
+    $limit=[Math]::Max(1,[int][Math]::Ceiling($Size*0.06))
+    $edgeAlpha=0
+    for($i=0;$i-lt$Size;$i++){
+        foreach($a in @($Image.GetPixel($i,0).A,$Image.GetPixel($i,$Size-1).A,
+                       $Image.GetPixel(0,$i).A,$Image.GetPixel($Size-1,$i).A)){
+            $edgeAlpha=[Math]::Max($edgeAlpha,$a)
+        }
     }
-    $middle=[int][Math]::Floor($Size/2)
-    if($upper-eq0-or$lower-eq0-or$ink-gt($Size*$Size*0.6)-or$minX-le0-or$minY-le0-or$maxX-ge($Size-1)-or$maxY-ge($Size-1) -or
-       [Math]::Abs($minX+$maxX-($Size-1))-gt2-or[Math]::Abs($minY+$maxY-($Size-1))-gt2-or
-       $Image.GetPixel($middle,$middle).A-gt64){
-        throw "Split icon geometry size=$Size; ink=$ink upper=$upper lower=$lower bounds=$minX,$minY,$maxX,$maxY gap=$($Image.GetPixel($middle,$middle).A)"
+    $gapX=[int][Math]::Floor($Size*0.5)
+    $gapY=[int][Math]::Floor($Size*14.5/24)
+    if($upper-eq0-or$lower-eq0-or$ink-gt($Size*$Size*0.72)-or
+       $minX-gt$limit-or$minY-gt$limit-or(($Size-1)-$maxX)-gt$limit-or(($Size-1)-$maxY)-gt$limit-or
+       $edgeAlpha-gt224-or$Image.GetPixel($Size-1,0).A-ne0-or$Image.GetPixel($gapX,$gapY).A-gt32){
+        throw "Split tight geometry size=$Size; ink=$ink bounds=$minX,$minY,$maxX,$maxY edgeAlpha=$edgeAlpha"
+    }
+    # Real decoded PNG must retain exactly two distinct strong-ink components
+    # at all eight sizes (including 16px). No joined seam or floating speckles.
+    $seen=[bool[]]::new($Size*$Size);$components=@()
+    for($y=0;$y-lt$Size;$y++){
+        for($x=0;$x-lt$Size;$x++){
+            $i=$y*$Size+$x
+            if($seen[$i]-or$Image.GetPixel($x,$y).A-lt128){continue}
+            $queue=[Collections.Generic.Queue[int]]::new();$queue.Enqueue($i);$seen[$i]=$true;$count=0
+            while($queue.Count){
+                $at=$queue.Dequeue();$count++;$py=[int][Math]::Floor($at/$Size);$px=$at%$Size
+                foreach($neighbor in @(@(($px-1),$py),@(($px+1),$py),@($px,($py-1)),@($px,($py+1)))){
+                    $nx=$neighbor[0];$ny=$neighbor[1]
+                    if($nx-lt0-or$nx-ge$Size-or$ny-lt0-or$ny-ge$Size){continue}
+                    $ni=$ny*$Size+$nx
+                    if(!$seen[$ni]-and$Image.GetPixel($nx,$ny).A-ge128){$seen[$ni]=$true;$queue.Enqueue($ni)}
+                }
+            }
+            $components+=,$count
+        }
+    }
+    if($components.Count-ne2-or$components[0]-lt8-or$components[1]-lt8){
+        throw "Split distinct pieces lost at $Size px: $($components -join ',')"
     }
 }
 # Decode actual finished ICO bytes, not only pre-encode bitmap objects.

@@ -233,12 +233,12 @@ impl<A:Authority> PackStore for LocalManagedRepository<'_,A>{
    let domain=format!("CloudSync/internal-kdf/v1/salt/{salt}/repository/{b}/local-repository/{repo_id}/key/{}/purpose/manifest/catalog",p.key_version);
    Ok(Self{binding:binding.clone(),repo_id:repo_id.to_owned(),key:RcloneCrypt::new(master,Some(&domain))?})
   }
-  fn seal<T:Serialize>(&self,purpose:&str,context:&str,value:&T)->Result<Vec<u8>>{
+  pub(crate) fn seal<T:Serialize>(&self,purpose:&str,context:&str,value:&T)->Result<Vec<u8>>{
    let body=serde_json::to_vec(value)?;ensure!(body.len()<=CATALOG_MAX/5,"catalog body exceeds bound");
    let e=Envelope{version:1,binding:self.binding.clone(),repo_id:self.repo_id.clone(),purpose:purpose.to_owned(),context:context.to_owned(),body};
    let encoded=serde_json::to_vec(&e)?;ensure!(encoded.len()<=CATALOG_MAX,"catalog envelope exceeds bound");let mut wire=vec![];self.key.encrypt(&encoded[..],&mut wire)?;ensure!(wire.len()<=CATALOG_MAX+65536,"catalog sealed exceeds bound");Ok(wire)
   }
-  fn open<T:serde::de::DeserializeOwned>(&self,purpose:&str,context:&str,wire:&[u8])->Result<T>{
+  pub(crate) fn open<T:serde::de::DeserializeOwned>(&self,purpose:&str,context:&str,wire:&[u8])->Result<T>{
    ensure!(wire.len()<=CATALOG_MAX+65536,"catalog sealed exceeds bound");
    struct Limited(Vec<u8>);impl Write for Limited{fn write(&mut self,b:&[u8])->std::io::Result<usize>{if self.0.len().checked_add(b.len()).is_none_or(|n|n>CATALOG_MAX){return Err(std::io::Error::other("catalog size"))}self.0.extend_from_slice(b);Ok(b.len())}fn flush(&mut self)->std::io::Result<()>{Ok(())}}
    let mut out=Limited(vec![]);self.key.decrypt(wire,&mut out)?;let e:Envelope=serde_json::from_slice(&out.0)?;
@@ -2209,6 +2209,37 @@ pub(crate) struct ProcessorActivationPointer{
  control_generation:u64,catalog_generation:u64,catalog_digest:String,
  policy_revision:u64,policy_digest:String,policy_bytes:u64
 }
+impl ProcessorActivationPointer{
+ pub(crate) fn new(
+  binding:Binding,repo_id:String,owner_scope:String,owner_epoch:String,
+  control_generation:u64,catalog_generation:u64,catalog_digest:String,
+  policy_revision:u64,policy_digest:String,policy_bytes:u64,
+ )->Self{
+  Self{schema:1,binding,repo_id,owner_scope,owner_epoch,control_generation,catalog_generation,catalog_digest,policy_revision,policy_digest,policy_bytes}
+ }
+ pub(crate) fn binding(&self)->&Binding{&self.binding}
+ pub(crate) fn repo_id(&self)->&str{&self.repo_id}
+ pub(crate) fn owner_scope(&self)->&str{&self.owner_scope}
+ pub(crate) fn owner_epoch(&self)->&str{&self.owner_epoch}
+ pub(crate) fn control_generation(&self)->u64{self.control_generation}
+ pub(crate) fn catalog_generation(&self)->u64{self.catalog_generation}
+ pub(crate) fn catalog_digest(&self)->&str{&self.catalog_digest}
+ pub(crate) fn policy_revision(&self)->u64{self.policy_revision}
+ pub(crate) fn policy_digest(&self)->&str{&self.policy_digest}
+ pub(crate) fn policy_bytes(&self)->u64{self.policy_bytes}
+}
+pub(crate) fn catalog_canonical_digest(catalog:&Catalog)->Result<String>{
+ Ok(blake3::hash(&serde_json::to_vec(catalog)?).to_hex().to_string())
+}
+pub(crate) fn latest_control_generation(dir:&Path)->Result<u64>{
+ latest(dir)
+}
+pub(crate) fn read_control_generation(dir:&Path,n:u64)->Result<Vec<u8>>{
+ read_bytes(&gen(dir,n),CATALOG_MAX+65536)
+}
+pub(crate) fn publish_control_generation(dir:&Path,expected:u64,sealed:&[u8],guard:impl Fn()->Result<()>)->Result<()>{
+ publish(dir,expected,sealed,CATALOG_MAX+65536,guard)
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(crate) struct ProcessorConfigWitness{
  pub current:ProcessorCurrentOutcome,pub config:crate::processor_policy::Effective,
@@ -2313,7 +2344,10 @@ impl<'a,G:ProcessorControlGrant> ProcessorControlReader<'a,G>{
   // the same qualified owner; reject aliases instead of normalizing to them.
   ordinary(&dir,true)?;ensure!(dir.canonicalize()?==dir,"processor control not canonical");
   crate::managed_local_security::private_dir(&dir)?;
-  let physical=id(&dir)?;
+  // ProcessorControlGrant uses the canonical managed security FileID
+  // representation. The repository-wide legacy `id()` is a different
+  // persisted representation; do not change it or accept both spellings.
+  let physical=crate::managed_local_security::identity(&dir,true)?;
   let reader=Self{dir,physical,key,policy,grant};
   let p=reader.current_activation().context("processor control floor unavailable")?;
   ensure!(reader.guard(&p).is_ok(),"processor control grant unavailable");Ok(reader)
@@ -2324,7 +2358,7 @@ impl<'a,G:ProcessorControlGrant> ProcessorControlReader<'a,G>{
      p.repo_id==self.key.repo_id&&opaque(&p.owner_scope)&&opaque(&p.owner_epoch)&&
      self.grant.permits_control(&self.dir,&self.physical,p),"processor control owner mismatch");
   ordinary(&self.dir,true)?;crate::managed_local_security::private_dir(&self.dir)?;
-  ensure!(self.dir.canonicalize()?==self.dir&&id(&self.dir)?==self.physical&&
+  ensure!(self.dir.canonicalize()?==self.dir&&crate::managed_local_security::identity(&self.dir,true)?==self.physical&&
      latest(&self.dir)?==p.control_generation,"processor control floor changed");Ok(())
  }
 }
@@ -2447,7 +2481,7 @@ mod processor_observation_control_fixture{
     self.live.get()&&dir==self.dir&&physical==self.physical&&p==&self.p
    }
   }
-  let grant=Grant{p:p.clone(),dir:owner.dir.clone(),physical:owner.physical.clone(),live:Cell::new(true)};
+  let grant=Grant{p:p.clone(),dir:owner.dir.clone(),physical:crate::managed_local_security::identity(&owner.dir,true)?,live:Cell::new(true)};
   let reader=ProcessorControlReader::open(owner.dir.clone(),&key,&store,&grant)?;
   let observed=repo.current_processor_config(&logical,path,&mk,&key,&reader,true)?;
   assert_eq!(observed.config.compress,Compression::Zstd);

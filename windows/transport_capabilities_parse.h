@@ -32,3 +32,11 @@ inline TransportCapabilities parse_transport_capabilities(std::string const& raw
         return result;
     }catch(...){return {};}
 }
+
+inline bool parse_processor_policy_capability(std::string const& raw){
+    if(raw.empty()||raw.size()>4096)return false;
+    try{
+        auto obj=winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(raw));
+        return obj.Size()==1&&obj.HasKey(L"processor_policy_rules_v1")&&obj.GetNamedBoolean(L"processor_policy_rules_v1");
+    }catch(...){return false;}
+}

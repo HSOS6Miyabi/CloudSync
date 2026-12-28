@@ -61,9 +61,9 @@ $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
 $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry64')
 
 $user = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser','Registry64')
-$ids=@('40','41','42','43','44','45','46','47','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
+$ids=@('40','41','42','43','44','45','46','47','48','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
 $rootVerbTypes=@('*','Directory','Drive')
-$verbs=[ordered]@{Exclude=@('*','Directory');Include=@('*','Directory');History=@('*');Mount=@('*','Directory');Unmount=@('Drive','Directory');Open=@('*','Directory','Drive');Pin=@('Directory','Drive')}
+$verbs=[ordered]@{Exclude=@('*','Directory');Include=@('*','Directory');History=@('*');Mount=@('*','Directory');Unmount=@('Drive','Directory');Open=@('*','Directory','Drive');Pin=@('Directory','Drive');ProcessorPolicy=@('*','Directory')}
 $comKeys=@($ids|ForEach-Object {'Software\Classes\CLSID\'+$_})
 foreach($rt in $rootVerbTypes){$comKeys+="Software\Classes\$rt\shell\CloudSync"}
 foreach($v in $verbs.Keys){foreach($t in $verbs[$v]){$comKeys+="Software\Classes\$t\shell\CloudSync.$v"}}

@@ -71,6 +71,19 @@ impl Keys{
   else{ensure!(r.key_version.is_none()&&r.naming==PlainNaming::RcloneNoSuffix,"legacy clear recipe key or naming mismatch");}
   Ok(self.write_content(p))
  }
+ fn content_for_write_recipe(&self,p:&PublicProfile,r:&crate::processor_policy::ManagedWriteRecipe,active_policy_revision:Option<u64>)->Result<Option<&RcloneCrypt>>{
+  let Some(rev)=active_policy_revision else{
+   return self.legacy_content_for_recipe(p,r);
+  };
+  ensure!(rev>0&&p.binding==self.binding&&p.parameters==self.parameters&&r.binding==p.binding&&r.policy_revision==rev.checked_add(1).context("recipe revision overflow")?,"active recipe/profile mismatch");
+  if r.content_crypt{
+   ensure!(self.parameters.key_version==1&&r.key_version==Some(self.parameters.key_version)&&r.naming==PlainNaming::RcloneBinSuffix,"active encrypted recipe key version or naming mismatch");
+   Ok(Some(&self.content))
+  }else{
+   ensure!(r.key_version.is_none()&&r.naming==PlainNaming::RcloneNoSuffix,"active clear recipe key or naming mismatch");
+   Ok(None)
+  }
+ }
  fn read_content(&self)->Option<&RcloneCrypt>{Some(&self.content)}
 }
  fn keys(p:&PublicProfile,master:&str)->Result<Keys>{public_valid(p)?;Ok(Keys{catalog:CatalogKey::new(master,&p.parameters,&p.binding,&p.repo_id)?,manifest:KeySuite::new(master,&p.parameters,&p.binding)?,content:RcloneCrypt::new(master,None)?,binding:p.binding.clone(),parameters:p.parameters.clone()})}
@@ -399,6 +412,7 @@ impl Keys{
  pub fn execute(&self,other:Action)->Result<serde_json::Value>{
    let(state,current_profile)=existing_profile(&self.state)?;ensure!(state==self.state&&current_profile==self.profile,"managed profile changed; reopen session");
    let(p,k,a)=(&self.profile,&self.keys,&self.authority);let state=&self.state;
+   if matches!(&other,Action::Put{..}|Action::MakeDirectory{..}|Action::Rename{..}|Action::Delete{..}){self.ensure_processor_pair_ready()?;}
    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a)?;
    let g=object.catalog_latest(&k.catalog)?;ensure!(g>0,"repository has no authenticated genesis");let current=object.read_catalog(g,&k.catalog)?;
    match other{
@@ -409,10 +423,11 @@ impl Keys{
       ensure!(valid_path(&path)&&expected>0,"invalid managed put path/generation");let source=workspace_target(&a,&path,false)?;security::ordinary(&source,false)?;
       let old=object.read_catalog(expected,&k.catalog)?;let id=old.file_by_path(&path).map(|x|x.id).map_or_else(random_id,Ok)?;
       let canonical=old.path(&id).unwrap_or(&path);
-      let recipe=self.legacy_write_recipe(canonical,&id)?;let content_key=k.legacy_content_for_recipe(&p.public,&recipe)?;
+      let (recipe,active_rev)=self.active_write_recipe(canonical,&id)?;let content_key=k.content_for_write_recipe(&p.public,&recipe,active_rev)?;
       let bytes=digest_file(&source,DATA_LIMIT)?;let stage=stage_dir(&state)?;
       let prep=streaming_object::prepare_stream(p.public.binding.clone(),canonical,security::open_regular_read(&source)?,bytes,recipe.requested,recipe.naming,recipe.content_crypt,content_key,recipe.key_version,recipe.policy_revision,limits(),stage.path())?;
       let proposal=random_id()?;let result=object.put_catalog(expected,&id,canonical,&proposal,&prep,content_key,&k.manifest,&k.catalog,limits(),stage.path())?;
+      if matches!(result,PutOutcome::Committed{..}){self.refresh_active_processor_pointer()?;}
       Ok(match result{PutOutcome::Committed{catalog_generation,proposal_id}=>serde_json::json!({"status":"committed","id":id,"proposal":proposal_id,"generation":catalog_generation}),PutOutcome::ConflictRetained{proposal_id,current_generation}=>serde_json::json!({"status":"conflict_retained","id":id,"proposal":proposal_id,"generation":current_generation})})
      },
      Action::Get{path}=>{
@@ -432,14 +447,17 @@ impl Keys{
      },
      Action::MakeDirectory{path,expected}=>{
       ensure!(valid_path(&path)&&!reserved_index(&path)&&expected>0,"invalid or reserved directory request");let id=random_id()?;let next=object.create_directory(expected,&id,&path,&k.catalog)?;
+      self.refresh_active_processor_pointer()?;
       Ok(serde_json::json!({"status":"repository_directory_created","id":id,"path":path,"generation":next.generation(),"current_generation":object.catalog_latest(&k.catalog)?}))
      },
      Action::Rename{from,to,expected}=>{
       ensure!(expected>0&&!reserved_index(&to),"invalid rename generation or reserved destination");let next=object.rename_catalog(expected,&from,&to,&k.catalog)?;
+      self.refresh_active_processor_pointer()?;
       Ok(serde_json::json!({"status":"repository_renamed","generation":next.generation(),"current_generation":object.catalog_latest(&k.catalog)?}))
      },
      Action::Delete{path,expected}=>{
       ensure!(expected>0,"invalid delete generation");let next=object.delete_catalog(expected,&path,&k.catalog)?;
+      self.refresh_active_processor_pointer()?;
       Ok(serde_json::json!({"status":"repository_tombstoned","generation":next.generation(),"current_generation":object.catalog_latest(&k.catalog)?}))
      },
      _=>anyhow::bail!("unsupported managed session action"),
@@ -542,6 +560,7 @@ impl Keys{
 pub use managed_preview_sync::ManagedNativePreviewActivation;
 #[path="managed_local_sync.rs"] mod managed_sync;
 pub use managed_sync::SyncReport;
+#[path="managed_processor_policy_control.rs"] pub mod processor_policy_control;
 #[cfg(test)] #[path="managed_local_sync_tests.rs"] mod managed_sync_tests;
 #[cfg(test)]
 #[test]

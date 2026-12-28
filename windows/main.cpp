@@ -192,7 +192,7 @@ bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeAccountFieldsOnly=false;
 std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
-std::wstring shellMountPath,shellPinPath;
+std::wstring shellMountPath,shellPinPath,shellProcessorPolicyPath;
 bool shellOpenRequested=false,managedLocalSetupRequested=false,workspaceChooserRequested=false,workspaceBackgroundRequested=false,workspacePendingRecoveryRequested=false,freshWorkspaceSetupRequested=false,newWorkspaceNameRequested=false;std::wstring freshWorkspaceRoot,freshWorkspaceIndex;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 bool managedProductTestRequested=false,managedLauncherTestRequested=false;
@@ -719,7 +719,7 @@ HWND hwnd(Window const& w){HWND h{};check_hresult(w.as<::IWindowNative>()->get_W
 #include "provider_recycle_capability_row_r2.h"
 // Query only the companion executable at the normal installation location.
 // No profile, storage config, credentials or user environment are passed.
-std::string probe_transport_capabilities(bool selection=false,bool pauseHydration=false){
+std::string probe_transport_capabilities(bool selection=false,bool pauseHydration=false,bool processorPolicy=false){
     struct Guard{HANDLE value=nullptr;~Guard(){if(value)CloseHandle(value);}};
     try{
         auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe))return {};
@@ -738,7 +738,7 @@ std::string probe_transport_capabilities(bool selection=false,bool pauseHydratio
         struct Attributes{LPPROC_THREAD_ATTRIBUTE_LIST value;~Attributes(){DeleteProcThreadAttributeList(value);}} attributes{startup.lpAttributeList};
         HANDLE inherited[]={writer.value};
         if(!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,sizeof(inherited),nullptr,nullptr))return {};
-        PROCESS_INFORMATION info{};auto command=quote(exe.wstring())+(pauseHydration?L" pause-hydration-capabilities":selection?L" selection-capabilities":L" transport-capabilities");
+        PROCESS_INFORMATION info{};auto command=quote(exe.wstring())+(processorPolicy?L" processor-policy-capabilities":pauseHydration?L" pause-hydration-capabilities":selection?L" selection-capabilities":L" transport-capabilities");
         if(!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,
                            env.data(),exe.parent_path().c_str(),&startup.StartupInfo,&info))return {};
         process.value=info.hProcess;thread.value=info.hThread;CloseHandle(writer.value);writer.value=nullptr;
@@ -810,6 +810,20 @@ std::optional<int> read_checked_profile_mode(){
 #include "managed_selection_settings_launch.h"
 #include "direct_selection_ui.h"
 #include "manual_exclusions_editor.h"
+#include "processor_policy_ui.h"
+std::wstring find_managed_profile_for_path(std::wstring const& rawPath){
+    if(rawPath.empty())return {};
+    for(auto const& candidate:profile_ids()){
+        if(!profile_is_managed_manual(candidate))continue;
+        try{
+            wchar_t buf[32768]{};DWORD bytes=sizeof(buf);
+            if(RegGetValueW(HKEY_CURRENT_USER,profile_key(candidate).c_str(),L"ManagedLocalManualV1",RRF_RT_REG_SZ,nullptr,buf,&bytes)!=ERROR_SUCCESS)continue;
+            auto rec=managed_local_manual::parse_record(std::wstring(buf));
+            if(setup_ui::path_within(rawPath,rec.workspace.wstring()))return candidate;
+        }catch(...){}
+    }
+    return {};
+}
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 #include "managed_master_setup_fixture.h"
 #endif
@@ -1705,7 +1719,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     StackPanel pauseHydrationRow{nullptr};Button pauseHydrationSave{nullptr};TextBlock pauseHydrationHint{nullptr},panelHydrationState{nullptr};
     TextBlock explorerSchemaStatus{nullptr};Button explorerSchemaCheck{nullptr};bool explorerSchemaBusy=false;
     uint64_t explorerSchemaEditGeneration=0;
-    std::optional<bool> pauseHydrationCapability;std::optional<PauseHydrationActual> pauseHydrationActual;bool pauseHydrationProbeBusy=false;std::wstring savedPauseHydration=L"allow";
+    std::optional<bool> pauseHydrationCapability;std::optional<PauseHydrationActual> pauseHydrationActual;bool pauseHydrationProbeBusy=false;Button processorPolicyButton{nullptr};bool processorPolicyProbeBusy=false,processorPolicySupported=false;std::wstring savedPauseHydration=L"allow";
     ComboBox languagePicker{nullptr};
     UIElement syncWelcomeCard{nullptr},syncOverviewCard{nullptr};StackPanel syncConfiguredContent{nullptr};TextBlock syncPageState{nullptr},syncPageDetail{nullptr};Button syncPageNow{nullptr},syncPagePause{nullptr},syncPageFolder{nullptr};
     bool notificationSaving=false,notifyErrorSaved=true,notifyCompleteSaved=false;
@@ -4801,7 +4815,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(reopening&&panelBodyScroll)panelBodyScroll.ChangeView(nullptr,box_value(0.0).as<Windows::Foundation::IReference<double>>(),nullptr,true);
     }
     void show_settings(int page=0){
-        if(quitting)return;nextMountPoll=0;hide_panel();navigation.SelectedIndex(page);settingsVisible=true;settings.Activate();safe([this]{refresh_workspace_list();});refresh_direct_selection_controls(true);refresh_pause_hydration_capability();refresh_wps_startup_stop_pipe_capability();apply_taskbar_overlay(panelStatusState);render_current_transfers();
+        if(quitting)return;nextMountPoll=0;hide_panel();navigation.SelectedIndex(page);settingsVisible=true;settings.Activate();safe([this]{refresh_workspace_list();});refresh_direct_selection_controls(true);refresh_pause_hydration_capability();refresh_processor_policy_capability();refresh_wps_startup_stop_pipe_capability();apply_taskbar_overlay(panelStatusState);render_current_transfers();
     }
     void show_drive_settings(){
         if(quitting)return;
@@ -4860,11 +4874,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(msg==WM_COPYDATA){
                 auto data=reinterpret_cast<COPYDATASTRUCT*>(l);
                 if(data&&data->dwData==0x43534834){self->safe([self]{self->show_settings(0);});return TRUE;}
-                if(data&&(data->dwData==0x43534831||data->dwData==0x43534832)&&data->cbData>=sizeof(wchar_t)&&data->cbData<=65536&&data->cbData%sizeof(wchar_t)==0){
+                if(data&&(data->dwData==0x43534831||data->dwData==0x43534832||data->dwData==0x43534835)&&data->cbData>=sizeof(wchar_t)&&data->cbData<=65536&&data->cbData%sizeof(wchar_t)==0){
                     auto b=static_cast<const wchar_t*>(data->lpData);auto n=data->cbData/sizeof(wchar_t);
                     if(b&&b[n-1]==0){
                         if(data->dwData==0x43534831)self->show_history(std::wstring(b,n-1));
-                        else{
+                        else if(data->dwData==0x43534835){
+                            std::wstring target(b,n-1);
+                            self->safe([self,target]{self->show_settings(0);self->open_workspace_processor_policy_editor(target);});
+                        }else{
                             self->mountPoint.Text(hstring(next_free_drive_letter()));self->show_settings(0);
                             self->safe([self]{self->mount_drive();});
                         }
@@ -8314,6 +8331,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         directSelectionHint=raw_text(hstring(ui::chinese()?L"请选择已配置的工作区。":L"Choose a configured workspace."),12);selectionActions.Children().Append(directSelectionButton);selectionActions.Children().Append(directSelectionHint);auto rules=Expander();rules.Header(box_value(ui::htr(L"Advanced exclusion rules")));rules.HorizontalAlignment(HorizontalAlignment::Stretch);rules.HorizontalContentAlignment(HorizontalAlignment::Stretch);rules.IsExpanded(false);rules.Content(editExclusions);selectionActions.Children().Append(rules);
         directSelectionButton.Click([this](auto&&,auto&&){open_direct_selection();});
         syncConfiguredContent.Children().Append(setting_card(L"Selective synchronization",L"Choose scope where supported, or edit the manual exclusion list (one relative file or folder path per line). Exclusion is not a download or deletion action. Remove an exclusion to allow that path to sync again, subject to the selected workspace scope.",selectionActions));
+        StackPanel processorActions;processorActions.Spacing(8);
+        processorPolicyButton=button(L"Preview per-folder / per-file preprocessor policy…");auto editProcessorRules=processorPolicyButton;editProcessorRules.IsEnabled(false);
+        Automation::AutomationProperties::SetAutomationId(editProcessorRules,L"EditPreprocessorPolicyRules");
+        editProcessorRules.Click([this](auto&&,auto&&){open_workspace_processor_policy_editor();});
+        processorActions.Children().Append(editProcessorRules);
+        syncConfiguredContent.Children().Append(setting_card(L"Transparent preprocessors",L"Read existing compression, encryption, thumbnail and large-file chunking rules by file or folder. Editing and transfer integration are not yet available for ordinary workspaces.",processorActions));
         transport=ComboBox();transport.Header(box_value(ui::htr(L"Server change notifications")));transport.HorizontalAlignment(HorizontalAlignment::Stretch);for(auto v:{L"Server-Sent Events",L"WebSocket",L"HTTP polling"})transport.Items().Append(box_value(ui::htr(v)));int selected=0;try{selected=std::stoi(load_setting(L"Transport",L"0"));}catch(...){}transport.SelectedIndex(std::clamp(selected,0,2));
         auto advanced=StackPanel();advanced.Spacing(12);advanced.Children().Append(transport);
         parallelism=TextBox();parallelism.Header(box_value(ui::htr(L"Simultaneous data transfers (1–32)")));parallelism.Text(hstring(load_setting(L"Parallelism",L"8")));
@@ -8878,6 +8901,38 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         show_settings(0);fit_settings(settings,940,740);
     }
 #include "managed_local_app.h"
+    winrt::fire_and_forget refresh_processor_policy_capability(){
+        if(processorPolicyProbeBusy||quitting)co_return;
+        processorPolicyProbeBusy=true;processorPolicySupported=false;
+        if(processorPolicyButton)processorPolicyButton.IsEnabled(false);
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        co_await winrt::resume_background();bool supported=parse_processor_policy_capability(probe_transport_capabilities(false,false,true));co_await ui;
+        processorPolicyProbeBusy=false;if(quitting)co_return;processorPolicySupported=supported;
+        if(processorPolicyButton)processorPolicyButton.IsEnabled(supported);
+    }
+    winrt::fire_and_forget open_workspace_processor_policy_editor(std::wstring initialTarget=L""){
+        auto lifetime=get_strong();winrt::apartment_context editorUi;co_await winrt::resume_background();
+        bool supported=parse_processor_policy_capability(probe_transport_capabilities(false,false,true));co_await editorUi;
+        if(!supported){if(!quitting)settings_message(ui::chinese()?L"配套程序尚未确认支持透明预处理策略。":L"The companion has not confirmed preprocessor policy support.",2);co_return;}
+        if(quitting||wizardActive||detaching||detachOnly||!settingsVisible||!state||!root)co_return;
+        bool connected=child!=nullptr;
+        auto savedState=load_setting(L"State"),typedState=std::wstring(state.Text()),activeSt=activeState.wstring();
+        auto boundState=manual_exclusions_ui::bound_index_text(connected,savedState,typedState,activeSt);
+        auto boundRoot=connected?activeRoot.wstring():load_setting(L"Root");
+        if(!boundState||boundRoot.empty()||(!connected&&!savedWorkspaceConfigured)){
+            settings_message(ui::chinese()?L"请先完成并保存工作区设置，再配置子文件夹或单文件的透明预处理策略。":L"Complete and save workspace settings first before configuring subfolder or file preprocessor rules.",2);
+            co_return;
+        }
+        if(!initialTarget.empty()&&!setup_ui::path_within(initialTarget,boundRoot))co_return;
+        processor_policy_ui::show_dialog(
+            settings,
+            processor_policy_ui::Surface::OrdinaryWorkspace,
+            fs::path(boundRoot),
+            fs::path(*boundState),
+            initialTarget,
+            L"",
+            [this]{settings_message(ui::chinese()?L"透明预处理策略规则已保存。":L"Transparent preprocessor policy saved.",1);});
+    }
     // Common manual rule editor (all backends). This does not replace the
     // Direct scope picker or WPS cloud selection, and never creates a draft path.
     bool manualExclusionEditorBusy=false;
@@ -11329,6 +11384,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto point=next_free_drive_letter();if(!point.empty())mountPoint.Text(hstring(point));
             show_settings(0);trace("shell: mount requested");safe([this]{mount_drive();});return;
         }
+        if(!shellProcessorPolicyPath.empty()){
+            auto pendingTarget=std::exchange(shellProcessorPolicyPath,std::wstring{});
+            show_settings(0);trace("shell: processor policy requested");
+            settings.DispatcherQueue().TryEnqueue([this,pendingTarget]{open_workspace_processor_policy_editor(pendingTarget);});
+            return;
+        }
         if(shellOpenRequested){show_settings(0);trace("shell: settings requested");return;}
         // An explicitly skipped or still unfinished setup must never silently
         // connect merely because the first attempt persisted its form fields.
@@ -11495,7 +11556,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         newWorkspaceNameRequested=has(L"--fresh-workspace-name");if(newWorkspaceNameRequested&&(args.size()!=3||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-name"))return 1;
         freshWorkspaceSetupRequested=has(L"--fresh-workspace-root")||has(L"--fresh-workspace-index");
         if(freshWorkspaceSetupRequested&&(args.size()!=6||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-root"||args[4]!=L"--fresh-workspace-index"))return 1;
-        shellMountPath=value(L"--shell-mount");shellPinPath=value(L"--shell-pin");shellOpenRequested=has(L"--shell-open");
+        shellMountPath=value(L"--shell-mount");shellPinPath=value(L"--shell-pin");shellProcessorPolicyPath=value(L"--shell-processor-policy");shellOpenRequested=has(L"--shell-open");
         auto shellUnmountPoint=value(L"--shell-unmount");
         if(has(L"--shutdown")){EnumWindows([](HWND h,LPARAM)->BOOL{wchar_t cls[128]{};if(GetClassNameW(h,cls,128)&&wcscmp(cls,L"CloudSync.NotificationHost")==0)PostMessageW(h,WM_APP+44,0,0);return TRUE;},0);return 0;}
         if(has(L"--cleanup-storage-secrets")){
@@ -11552,6 +11613,10 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             auto layout=workspace_fresh_layout::qualify(args[3],args[5]);if(!layout)return 1;freshWorkspaceRoot=layout->root;freshWorkspaceIndex=layout->index;
         }
         if(!id.empty())choose_profile(id);
+        else if(!shellProcessorPolicyPath.empty()){
+            if(auto managedOwner=find_managed_profile_for_path(shellProcessorPolicyPath);!managedOwner.empty())choose_profile(managedOwner);
+            else try{auto sel=lookup_shell_selection(shellProcessorPolicyPath);if(!sel.profile.empty())choose_profile(sel.profile);}catch(...){}
+        }
         if(probe||statusTest||readonly){
             auto name=readonly?std::wstring{}:args[3];
             try{
@@ -11715,6 +11780,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         else if(auto h=FindWindowW(L"CloudSync.NotificationHost",profile_title().c_str())){
             if(!historySelection.empty()){COPYDATASTRUCT data{0x43534831,static_cast<DWORD>((historySelection.size()+1)*sizeof(wchar_t)),historySelection.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
             else if(!shellMountPath.empty()){COPYDATASTRUCT data{0x43534832,static_cast<DWORD>((shellMountPath.size()+1)*sizeof(wchar_t)),shellMountPath.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
+            else if(!shellProcessorPolicyPath.empty()){COPYDATASTRUCT data{0x43534835,static_cast<DWORD>((shellProcessorPolicyPath.size()+1)*sizeof(wchar_t)),shellProcessorPolicyPath.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
             else if(shellOpenRequested){COPYDATASTRUCT data{0x43534834,0,nullptr};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
             else PostMessageW(h,WM_APP+43,0,0);
         }CloseHandle(instance);if(presence)CloseHandle(presence);return smoke?1:0;
