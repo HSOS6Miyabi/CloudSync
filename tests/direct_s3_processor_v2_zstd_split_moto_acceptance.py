@@ -261,10 +261,80 @@ def official_plaintext(exe,scratch,env,sid,wire,sidecar,recipe,logical,expected)
     need(exit==0 and read_ok and err_len==0 and count==len(expected) and h.hexdigest()==hashlib.sha256(expected).hexdigest(),"independent official rclone Zstd plaintext HOLD")
     return terminal
 
+def verify_prior_partial(prior):
+    """Exact old actual partial: retain all prior named evidence, no replay."""
+    pins = {
+        "moto-driver.start.json": ("268586AD104BCAC2BE5F014468D6AC1988F961DD5BF129BD98894234AC5FB76C", 875),
+        "moto-driver.terminal.json": ("B4AEC0D6E460A077974802ADBC839CEEF39FC236AFE2B2AF064A5D0D03D7E807", 690),
+        "moto-driver.stdout.raw": ("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855", 0),
+        "moto-driver.stderr.raw": ("E789803C95C42CA32560DD069EF6FB47AF8F9057F9A595ABA2755AC7F1BEBDFF", 1266),
+        "owned-fixture/wire-events.json": ("44830C4B1AB76017A124CF9FE4E4F91CF4634ACDABC43197A932F5D45E038133", 135399),
+        "owned-fixture/positive/stage/ordinary-processor-zstd-primary-v2.bin": ("4D35F67A528B5E056D376413AE3DB548862C8485C5B8AC80658FBBCBDD393B5C", 6292733),
+        "owned-fixture/positive/catalog/ordinary-processor-catalog-v2.sqlite": ("D4631424F85AF9F06C02314D1A07B4179813E440CBDB514C71B1251857A940A7", 28672),
+        "owned-fixture/positive/physical/ordinary-processor-physical-v2.intent": ("6EAE9ED1D53AE8C82BD1F12EBA03612E8FAB0F045A3AF1F2D041967F76DDF3C2", 7923),
+        "owned-fixture/below_threshold/enroll.start.json": ("508994D18CF927058B4EE4AF11CC1BEF34C1B4D8A90BE26CA333268C92345DAF", 412),
+        "owned-fixture/below_threshold/enroll.terminal.json": ("0B9F2544C8C4DEC8B05B0B4481BB4C1F1A6C115B838660462FD1A4C07EFDA28E", 477),
+        "owned-fixture/below_threshold/enroll.stdout": ("CA772CB5AD6288445F41D1C47C70042D499FCBEB2BB4F6233AB9D214BD1B5AE5", 255),
+        "owned-fixture/below_threshold/enroll.stderr": ("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855", 0),
+        "owned-fixture/below_threshold/negative.start.json": ("6AACA62618903A8ABFB474ACDAD02038843BDF36EC6F8DE7E90A0B5B15C52F24", 1162),
+        "owned-fixture/below_threshold/negative.terminal.json": ("E93CF545916AD46BBFD812585F7D049E2074A57E8969E7BB418288D9F3D7ADAC", 475),
+        "owned-fixture/below_threshold/negative.stdout": ("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855", 0),
+        "owned-fixture/below_threshold/negative.stderr": ("E1738E7C6B8988E569A78CC1E8730FE41723D36CEE01A33523618875EA53E326", 71),
+        "owned-fixture/below_threshold/before.json": ("39ADE4AE6E1044431156D1B9FEDCEB3CF128539F9E96BFDA6F2AD94EC695FB6C", 2621),
+        "owned-fixture/below_threshold/after.json": ("39ADE4AE6E1044431156D1B9FEDCEB3CF128539F9E96BFDA6F2AD94EC695FB6C", 2621),
+        "owned-fixture/raw_refusal/enroll.start.json": ("2277227471C8558677D8501EBA79466AC96E0CC85C57484AC5BB1AE7BEA5DEAA", 400),
+        "owned-fixture/raw_refusal/enroll.terminal.json": ("931BF333F7C73DC122BD43D9B97454CD3D9D00CB4C08E48808DE247527DECC0A", 479),
+        "owned-fixture/raw_refusal/enroll.stdout": ("79CD195567ADCCF103AC041D657D8BF12FBBD1AE3E708DE16CB21FF4874A10AC", 255),
+        "owned-fixture/raw_refusal/enroll.stderr": ("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855", 0),
+        "owned-fixture/raw_refusal/negative.start.json": ("D5323B71AE9F7376537F421AFDE36D229A58A685E18BD4451B851B256FEF090E", 1130),
+        "owned-fixture/raw_refusal/negative.terminal.json": ("29238C7361F656FE63EB5E65900A296BB6539AC5805F69B954C651452F9E408A", 475),
+        "owned-fixture/raw_refusal/negative.stdout": ("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855", 0),
+        "owned-fixture/raw_refusal/negative.stderr": ("0423E80C7D453638358702D73D7EDCC636BA866C7BEAE22F802D907AB7780E55", 72),
+        "owned-fixture/raw_refusal/before.json": ("128032B70491CD6856ABD8D5EC129CC71FEC3EC2F5F98EBE770599B9F27318F0", 2619),
+        "owned-fixture/raw_refusal/after.json": ("128032B70491CD6856ABD8D5EC129CC71FEC3EC2F5F98EBE770599B9F27318F0", 2619),
+        "owned-fixture/positive/enroll.start.json": ("9A6B05CDC5A9BD53432E3AE796B5AEE438161C07D03F9EBA79BA0C3A9412DAED", 391),
+        "owned-fixture/positive/enroll.terminal.json": ("B0BF683683769AADAC250410C229464F22086493659B1AD5EFBA123F2D61676E", 478),
+        "owned-fixture/positive/enroll.stdout": ("C3847CD64D74646CFB7BDBB2B159ACB3F5613AAEDCFBFF9A8D156DB9BC8A6E41", 255),
+        "owned-fixture/positive/enroll.stderr": ("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855", 0),
+        "owned-fixture/positive/positive-processor.start.json": ("B6A54E7431CF9B84601566A790D350ECDDC7871B941E3AC4DF7CCCE53317BAAC", 1106),
+        "owned-fixture/positive/positive-processor.terminal.json": ("541A881B882FC0B07558ED9BCF4B0E0133ADC993D41893179912E903C3AAE960", 477),
+        "owned-fixture/positive/positive-processor.stdout": ("9001DF00140786C6916209D938C5031D52B6B0BF17DFA0F94A3DC53885C44C2E", 469),
+        "owned-fixture/positive/positive-processor.stderr": ("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855", 0),
+    }
+    ordinary_ancestors(prior)
+    for relative,(digest,extent) in pins.items():
+        path=prior/relative
+        ordinary_ancestors(path)
+        need(path.is_file() and path.stat().st_size==extent and file_sha(path)==digest,
+             "prior Zstd actual evidence drift")
+    old=prior/"owned-fixture"
+    driver=json.loads((prior/"moto-driver.terminal.json").read_text(encoding="utf-8"))
+    need(driver["natural"] and driver["exit"]==1 and driver["pid"]==34932
+         and not driver["controllerIssues"],"prior actual wrapper RED identity")
+    wire=json.loads((old/"wire-events.json").read_text(encoding="utf-8"))
+    need(not wire["overflow"] and len(wire["events"])==412,"prior actual wire retained")
+    for label,reason,pid in (("below_threshold","v2 Zstd measured compressed primary below Split threshold; HOLD",11840),
+                             ("raw_refusal","v2 Zstd encoder selected uncompressed mode; HOLD no raw fallback",22848)):
+        base=old/label
+        terminal=json.loads((base/"negative.terminal.json").read_text(encoding="utf-8"))
+        need(terminal["natural"] and terminal["exit"]==1 and terminal["pid"]==pid and not terminal["issues"]
+             and reason in (base/"negative.stderr").read_text(encoding="utf-8")
+             and file_sha(base/"before.json")==file_sha(base/"after.json")
+             and all(not list((base/n).iterdir()) for n in ("stage","journal","catalog","physical"))
+             and not any(e["phase"] in (label+"-enroll",label+"-negative") for e in wire["events"]),
+             "prior actual negative receipt and retained empty state")
+    terminal=json.loads((old/"positive/positive-processor.terminal.json").read_text(encoding="utf-8"))
+    need(terminal["natural"] and terminal["exit"]==0 and terminal["pid"]==28596 and not terminal["issues"]
+         and not (old/"positive/zstd-cold-inspect.start.json").exists()
+         and not (old/"positive/official-rclone").exists() and not (old/"result.json").exists(),
+         "prior actual positive scope/no further oracle or inspect")
+    return {k:{"sha256":v[0],"bytes":v[1]} for k,v in pins.items()}
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--exe",type=Path,required=True);parser.add_argument("--exe-sha256",required=True)
     parser.add_argument("--fixture-dir",type=Path,required=True);parser.add_argument("--rclone",type=Path,required=True);parser.add_argument("--root-go",required=True)
+    parser.add_argument("--positive-only-after-verified-negatives",type=Path)
     args=parser.parse_args();need(os.name=="nt" and args.root_go==ROOT_GO,"explicit owned Zstd fixture GO required")
     exe=args.exe.resolve(strict=True);rclone=args.rclone.resolve(strict=True)
     ordinary_ancestors(exe);ordinary_ancestors(rclone)
@@ -272,6 +342,14 @@ def main():
     sid=next(csv.reader(subprocess.check_output(["whoami","/user","/fo","csv","/nh"],text=True).splitlines()))[-1]
     need(re.fullmatch(r"S-1-(?:[0-9]+-)*[0-9]+",sid) is not None,"owned fixture SID")
     fixture=args.fixture_dir.absolute();need(fixture.parent.resolve(strict=True)==fixture.parent and not fixture.exists(),"fresh canonical fixture path");private_dir(fixture,sid)
+    prior=args.positive_only_after_verified_negatives
+    prior_pins=None
+    if prior is not None:
+        prior=prior.absolute()
+        need(prior.resolve(strict=True)==prior and prior!=fixture and
+             not prior.is_relative_to(fixture) and not fixture.is_relative_to(prior),
+             "fresh continuation overlaps prior actual evidence")
+        prior_pins=verify_prior_partial(prior)
     nonce=secrets.token_hex(8);bucket="cs-owned-zstd-"+nonce
     phase=["setup"];events=[];lock=threading.Lock();overflow=[False];backend=create_backend_app("s3")
     def audited(environ,start_response):
@@ -295,23 +373,25 @@ def main():
         master=secrets.token_hex(32)
         obs={"ordinary_ancestors":ordinary_ancestors,"file_id":physical_id,"directory_id":fresh.dir_fid,"file_sha":file_sha}
         negatives=[]
-        for label,diagnostic in (("below_threshold","v2 Zstd measured compressed primary below Split threshold; HOLD"),
-                                 ("raw_refusal","v2 Zstd encoder selected uncompressed mode; HOLD no raw fallback")):
-            base=fixture/label; scoped=label.replace("_","-")+"-"+nonce+"/"
-            nr,ns,nn,nc,np,ne=setup_scope(base,sid,endpoint,bucket,scoped,logical,data[label])
-            phase[0]=label+"-enroll";nd=enroll(base,exe,nc,ne)
-            before=cold.observe_local(nr,**obs);new_json(base/"before.json",before)
-            stage=base/"stage";stage_fid=fresh.dir_fid(stage)
-            phase[0]=label+"-negative";ne["CLOUDSYNC_DIRECT_PROCESSOR_FIXTURE_MASTER"]=master
-            out=run_owned("negative",exe,zstd_command(nc,nd,nr,np,stage),base,ne,False)
-            ne.pop("CLOUDSYNC_DIRECT_PROCESSOR_FIXTURE_MASTER",None)
-            need(out=="" and diagnostic in (base/"negative.stderr").read_text(encoding="utf-8"),"exact Zstd prequalification HOLD reason")
-            after=cold.observe_local(nr,**obs);new_json(base/"after.json",after);cold.require_unchanged_local(before,after)
-            need(fresh.dir_fid(stage)==stage_fid and not list(stage.iterdir())
-                 and all(not list(nr[n].iterdir()) for n in ("journal","catalog","physical"))
-                 and not any(e["phase"] in (label+"-enroll",label+"-negative") for e in events),"negative no provider, state, or retained stage")
-            phase[0]=label+"-readback";need(remote_read(s3,bucket,scoped)=={},"Zstd negative exact remote empty")
-            negatives.append({"case":label,"logical_bytes":len(data[label]),"provider_events":0,"new_processor_state":False,"stage_empty":True})
+        if prior_pins is None:
+            for label,diagnostic in (("below_threshold","v2 Zstd measured compressed primary below Split threshold; HOLD"),
+                                     ("raw_refusal","v2 Zstd encoder selected uncompressed mode; HOLD no raw fallback")):
+                base=fixture/label; scoped=label.replace("_","-")+"-"+nonce+"/"
+                nr,ns,nn,nc,np,ne=setup_scope(base,sid,endpoint,bucket,scoped,logical,data[label])
+                phase[0]=label+"-enroll";nd=enroll(base,exe,nc,ne)
+                before=cold.observe_local(nr,**obs);new_json(base/"before.json",before)
+                stage=base/"stage";stage_fid=fresh.dir_fid(stage)
+                phase[0]=label+"-negative";ne["CLOUDSYNC_DIRECT_PROCESSOR_FIXTURE_MASTER"]=master
+                out=run_owned("negative",exe,zstd_command(nc,nd,nr,np,stage),base,ne,False)
+                ne.pop("CLOUDSYNC_DIRECT_PROCESSOR_FIXTURE_MASTER",None)
+                need(out=="" and diagnostic in (base/"negative.stderr").read_text(encoding="utf-8"),"exact Zstd prequalification HOLD reason")
+                after=cold.observe_local(nr,**obs);new_json(base/"after.json",after);cold.require_unchanged_local(before,after)
+                need(fresh.dir_fid(stage)==stage_fid and not list(stage.iterdir())
+                     and all(not list(nr[n].iterdir()) for n in ("journal","catalog","physical"))
+                     and not any(e["phase"] in (label+"-enroll",label+"-negative") for e in events),"negative no provider, state, or retained stage")
+                phase[0]=label+"-readback";need(remote_read(s3,bucket,scoped)=={},"Zstd negative exact remote empty")
+                negatives.append({"case":label,"logical_bytes":len(data[label]),"provider_events":0,"new_processor_state":False,"stage_empty":True})
+
         pos_data=data["positive"]
         pr,ps,pn,pc,pp,pe=setup_scope(positive,sid,endpoint,bucket,pos_prefix,logical,pos_data)
         source_fid=physical_id(ps);neighbor_fid=physical_id(pn);neighbor_sha=file_sha(pn)
@@ -351,7 +431,11 @@ def main():
         tags={pos_prefix+k:v[0] for k,v in remote.items()};cold_wire=cold.require_read_only_wire(events,phase="zstd-cold-inspect",bucket=bucket,prefix=pos_prefix,observed_etags=tags,require_positive_body_keys=tags)
         need(physical_id(ps)==source_fid and file_sha(ps)==sha(pos_data) and physical_id(pn)==neighbor_fid and file_sha(pn)==neighbor_sha,"Zstd source/excluded neighbor untouched")
         need(not overflow[0] and file_sha(exe)==args.exe_sha256.upper() and file_sha(rclone)==RCLONE_SHA,"Zstd fixture audit/producer drift")
-        outcome={"actual":True,"scope":summary,"negatives":negatives,"positive_compression":proof,"retained_stage":{"fid":stage_pin[0],"bytes":stage_pin[1],"sha256":stage_pin[2],"mtime_ns":stage_pin[3],"stage_dir_mtime_ns":stage_pin[4]},"first_head_if_none_match":True,"official_rclone_content_oracle":oracle,"cold_receipt":result,"cold_wire":cold_wire,"remote_objects":len(remote),"no_remote_mutation_observed_cold":True,
+        if prior_pins is not None:
+            need(verify_prior_partial(prior)==prior_pins,"prior partial actual evidence changed")
+            need(not negatives and not any(e["phase"] in ("below_threshold-enroll","below_threshold-negative","raw_refusal-enroll","raw_refusal-negative") for e in events),
+                 "prior negative replay")
+        outcome={"actual":True,"scope":summary,"negatives":negatives,"prior_negatives_verified":prior_pins is not None,"prior_partial_receipts":prior_pins,"fresh_positive_prerequisite_only":prior_pins is not None,"positive_compression":proof,"retained_stage":{"fid":stage_pin[0],"bytes":stage_pin[1],"sha256":stage_pin[2],"mtime_ns":stage_pin[3],"stage_dir_mtime_ns":stage_pin[4]},"first_head_if_none_match":True,"official_rclone_content_oracle":oracle,"cold_receipt":result,"cold_wire":cold_wire,"remote_objects":len(remote),"no_remote_mutation_observed_cold":True,
             "no_local_mutation_observed_cold":True,"old_raw_crypt_cases_repeated":False,"real_provider":False,"ordinary_automatic":False,"full_OpenList_mount_claim":False,"wire_events":len(events)}
     finally:
         server.shutdown();worker.join();server.server_close();new_json(fixture/"wire-events.json",{"overflow":overflow[0],"events":events})
