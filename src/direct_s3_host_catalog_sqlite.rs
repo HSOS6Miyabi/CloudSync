@@ -289,7 +289,7 @@ pub fn checkpoint_wal(db: &mut Connection) -> Result<(i32, i32, i32)> {
 }
 
 fn no_attach_or_temp_objects(db: &Connection) -> Result<()> {
-    let mut s = db.prepare("PRAGMA database_list")?;
+    let mut s = db.prepare_cached("PRAGMA database_list")?;
     let rows = s
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -301,7 +301,9 @@ fn no_attach_or_temp_objects(db: &Connection) -> Result<()> {
             "dedicated catalog connection has attached database",
         ),
     )?;
-    let temp: i64 = db.query_row("SELECT count(*) FROM sqlite_temp_master", [], |r| r.get(0))?;
+    let temp: i64 = db
+        .prepare_cached("SELECT count(*) FROM sqlite_temp_master")?
+        .query_row([], |r| r.get(0))?;
     hold_ensure(
         temp == 0,
         CatalogHold::hold_no_replay(
@@ -331,7 +333,8 @@ enum SchemaKind {
 
 fn verify_schema(db: &Connection, expected_kind: SchemaKind) -> Result<()> {
     no_attach_or_temp_objects(db)?;
-    let mut s = db.prepare("SELECT type,name,tbl_name,sql FROM main.sqlite_master ORDER BY name")?;
+    let mut s =
+        db.prepare_cached("SELECT type,name,tbl_name,sql FROM main.sqlite_master ORDER BY name")?;
     let rows = s
         .query_map([], |r| {
             Ok((
@@ -555,9 +558,15 @@ struct CatalogValue {
 }
 
 fn catalog_value(host: &HostSnapshot, catalog: &Catalog) -> Result<CatalogValue> {
-    let seal = catalog.sealed_digest(host)?;
-    let raw = bytes(catalog)?;
-    checked_raw(&raw, &seal)?;
+    let (raw, seal) = catalog.serialize_verified(host)?;
+    hold_ensure(
+        !raw.is_empty() && raw.len() <= MAX_RECORD && is_valid_digest_hex(&seal),
+        CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            None,
+            "dedicated catalog value extent out of bounds",
+        ),
+    )?;
     let generation = i64::try_from(catalog.generation()).map_err(|_| {
         CatalogHold::hold_no_replay(
             HoldKind::StorageIntegrityDrift,
@@ -580,40 +589,18 @@ fn owner_value(host: &HostSnapshot) -> Result<(Vec<u8>, String)> {
     Ok((raw, seal))
 }
 
-fn read_stored_baseline(db: &Connection, host: &HostSnapshot) -> Result<(Vec<u8>, String, Catalog, CatalogValue)> {
-    let (owner_raw, owner_digest) = owner_value(host)?;
-    let count: i64 = db.query_row("SELECT count(*) FROM main.cs_s3_catalog_v1", [], |r| r.get(0))?;
-    hold_ensure(
-        count == 1,
-        CatalogHold::hold_no_replay(
-            HoldKind::StorageIntegrityDrift,
-            None,
-            "dedicated catalog singleton missing",
-        ),
-    )?;
-    let lengths: (i64, i64) = db.query_row(
-        "SELECT length(owner_raw),length(catalog_raw) FROM main.cs_s3_catalog_v1 WHERE slot=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    hold_ensure(
-        [lengths.0, lengths.1]
-            .into_iter()
-            .all(|n| n > 0 && n <= MAX_RECORD as i64),
-        CatalogHold::hold_no_replay(
-            HoldKind::StorageIntegrityDrift,
-            None,
-            "dedicated catalog stored extent out of bounds",
-        ),
-    )?;
-    let row: (Vec<u8>, String, Vec<u8>, String, i64) = db.query_row(
-        "SELECT owner_raw,owner_digest,catalog_raw,catalog_digest,generation FROM main.cs_s3_catalog_v1 WHERE slot=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
-    checked_raw(&row.0, &row.1)?;
-    checked_raw(&row.2, &row.3)?;
-    let stored_owner: HostSnapshot = serde_json::from_slice(&row.0).map_err(|e| {
+fn verify_stored_owner_matches(
+    stored_raw: &[u8],
+    stored_digest: &str,
+    host: &HostSnapshot,
+    expected_owner_raw: &[u8],
+    expected_owner_digest: &str,
+) -> Result<()> {
+    if stored_raw == expected_owner_raw && stored_digest == expected_owner_digest {
+        return Ok(());
+    }
+    checked_raw(stored_raw, stored_digest)?;
+    let stored_owner: HostSnapshot = serde_json::from_slice(stored_raw).map_err(|e| {
         CatalogHold::hold_no_replay(
             HoldKind::StorageIntegrityDrift,
             None,
@@ -622,7 +609,7 @@ fn read_stored_baseline(db: &Connection, host: &HostSnapshot) -> Result<(Vec<u8>
         .into_error()
     })?;
     hold_ensure(
-        bytes(&stored_owner)? == row.0,
+        bytes(&stored_owner)? == stored_raw,
         CatalogHold::hold_no_replay(
             HoldKind::StorageIntegrityDrift,
             None,
@@ -630,13 +617,49 @@ fn read_stored_baseline(db: &Connection, host: &HostSnapshot) -> Result<(Vec<u8>
         ),
     )?;
     stored_owner.verify_matches(host)?;
+    Err(CatalogHold::reject(
+        HoldKind::OwnerBindingMismatch,
+        "dedicated catalog stored owner raw/digest mismatch",
+    )
+    .into_error())
+}
+
+fn fetch_singleton_catalog_row(db: &Connection) -> Result<(Vec<u8>, String, Vec<u8>, String, i64)> {
+    let (count, owner_len, catalog_len): (i64, i64, i64) = db
+        .prepare_cached(
+            "SELECT count(*), coalesce(max(length(owner_raw)),0), coalesce(max(length(catalog_raw)),0) FROM main.cs_s3_catalog_v1",
+        )?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     hold_ensure(
-        row.0 == owner_raw && row.1 == owner_digest,
-        CatalogHold::reject(
-            HoldKind::OwnerBindingMismatch,
-            "dedicated catalog stored owner raw/digest mismatch",
+        count == 1,
+        CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            None,
+            "dedicated catalog singleton missing",
         ),
     )?;
+    hold_ensure(
+        [owner_len, catalog_len]
+            .into_iter()
+            .all(|n| n > 0 && n <= MAX_RECORD as i64),
+        CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            None,
+            "dedicated catalog stored extent out of bounds",
+        ),
+    )?;
+    let row: (Vec<u8>, String, Vec<u8>, String, i64) = db
+        .prepare_cached(
+            "SELECT owner_raw,owner_digest,catalog_raw,catalog_digest,generation FROM main.cs_s3_catalog_v1 WHERE slot=1",
+        )?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+    Ok(row)
+}
+
+fn read_stored_baseline(db: &Connection, host: &HostSnapshot) -> Result<(Vec<u8>, String, Catalog, CatalogValue)> {
+    let (owner_raw, owner_digest) = owner_value(host)?;
+    let row = fetch_singleton_catalog_row(db)?;
+    verify_stored_owner_matches(&row.0, &row.1, host, &owner_raw, &owner_digest)?;
     let catalog = Catalog::decode_verified(host, &row.2, &row.3)?;
     let expected_gen = i64::try_from(catalog.generation()).map_err(|_| {
         CatalogHold::hold_no_replay(
@@ -667,15 +690,37 @@ fn exact_baseline(
     host: &HostSnapshot,
     expected: &CatalogValue,
 ) -> Result<(Vec<u8>, String)> {
-    let (owner_raw, owner_digest, _catalog, actual) = read_stored_baseline(db, host)?;
+    let (owner_raw, owner_digest) = owner_value(host)?;
+    let row = fetch_singleton_catalog_row(db)?;
+    verify_stored_owner_matches(&row.0, &row.1, host, &owner_raw, &owner_digest)?;
+    // Fast path: `expected` is already validated and sealed in memory; exact byte-for-byte
+    // equality proves stored baseline integrity without re-parsing/re-serializing the catalog JSON.
+    if row.2 == expected.raw && row.3 == expected.seal && row.4 == expected.generation {
+        return Ok((owner_raw, owner_digest));
+    }
+    // Slow path on mismatch: still verify storage integrity before classifying CAS conflict.
+    let catalog = Catalog::decode_verified(host, &row.2, &row.3)?;
+    let expected_gen = i64::try_from(catalog.generation()).map_err(|_| {
+        CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            None,
+            "stored catalog generation exceeds SQLite integer",
+        )
+        .into_error()
+    })?;
     hold_ensure(
-        actual == *expected,
-        CatalogHold::reject(
-            HoldKind::CatalogCasConflict,
-            "dedicated catalog prior generation or digest changed",
+        row.4 == expected_gen,
+        CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            None,
+            "stored catalog generation column drifted from sealed catalog",
         ),
     )?;
-    Ok((owner_raw, owner_digest))
+    Err(CatalogHold::reject(
+        HoldKind::CatalogCasConflict,
+        "dedicated catalog prior generation or digest changed",
+    )
+    .into_error())
 }
 
 /// Persisted pending intent record (exact fields inherited from `ba36e7e`).
@@ -1088,68 +1133,169 @@ fn append_evidence(
     Ok((record, seal))
 }
 
-fn verify_evidence_chain(db: &Connection, expected_owner_digest: &str) -> Result<Vec<EvidenceRecord>> {
-    let mut stmt = db.prepare(
-        "SELECT seq,operation,kind,catalog_generation,catalog_digest,length(record_raw),record_raw,record_digest FROM main.cs_s3_evidence_v1 ORDER BY seq ASC",
-    )?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, Vec<u8>>(6)?,
-                r.get::<_, String>(7)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+fn verify_evidence_row(
+    seq: i64,
+    op: &str,
+    kind_str: &str,
+    cat_gen: i64,
+    cat_digest: &str,
+    len: i64,
+    raw: &[u8],
+    seal: &str,
+    expected_owner_digest: &str,
+    expected_prev: &str,
+) -> Result<EvidenceRecord> {
     hold_ensure(
-        !rows.is_empty(),
+        len > 0 && len <= MAX_RECORD as i64,
         CatalogHold::hold_no_replay(
             HoldKind::StorageIntegrityDrift,
             None,
-            "evidence index unexpectedly empty",
+            format!("evidence extent mismatch at seq={seq}"),
         ),
     )?;
+    checked_raw(raw, seal)?;
+    let rec: EvidenceRecord = serde_json::from_slice(raw).map_err(|e| {
+        CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            None,
+            format!("evidence record JSON corrupted at seq={seq}: {e}"),
+        )
+        .into_error()
+    })?;
+    hold_ensure(
+        bytes(&rec)? == raw
+            && rec.seq == seq
+            && rec.operation == op
+            && rec.kind.as_str() == kind_str
+            && rec.catalog_generation == cat_gen
+            && rec.catalog_digest == cat_digest
+            && rec.owner_digest == expected_owner_digest
+            && rec.prev_evidence_digest == expected_prev
+            && is_valid_digest_hex(&rec.detail_digest),
+        CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            Some(op.to_owned()),
+            format!("evidence hash chain or column integrity drifted at seq={seq}"),
+        ),
+    )?;
+    Ok(rec)
+}
+
+/// O(1) tip integrity check for hot-path writes and point lookups: verifies
+/// contiguous count (`count(*) == max(seq)`), tip seal/canonical JSON/owner,
+/// and exact hash-chain linkage to `seq - 1` (or genesis when `seq == 1`).
+/// Full-chain audit remains enforced in `verify_evidence_chain` (used by
+/// `initialize`, `migrate_v1_to_v2`, `inspect_evidence_index`, `reconcile_readonly`).
+fn verify_evidence_tip(db: &Connection, expected_owner_digest: &str) -> Result<()> {
+    let (count, max_seq): (i64, Option<i64>) = db
+        .prepare_cached("SELECT count(*), max(seq) FROM main.cs_s3_evidence_v1")?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let Some(tip_seq) = max_seq else {
+        return Err(CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            None,
+            "evidence index unexpectedly empty",
+        )
+        .into_error());
+    };
+    hold_ensure(
+        count >= 1 && tip_seq == count,
+        CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            None,
+            format!("evidence sequence count mismatch (count={count}, max_seq={tip_seq})"),
+        ),
+    )?;
+    let (seq, op, kind_str, cat_gen, cat_digest, len, raw, seal): (
+        i64,
+        String,
+        String,
+        i64,
+        String,
+        i64,
+        Vec<u8>,
+        String,
+    ) = db
+        .prepare_cached(
+            "SELECT seq,operation,kind,catalog_generation,catalog_digest,length(record_raw),record_raw,record_digest FROM main.cs_s3_evidence_v1 WHERE seq=?1",
+        )?
+        .query_row([tip_seq], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        })?;
+    let expected_prev = if tip_seq == 1 {
+        GENESIS_PREV_EVIDENCE.to_owned()
+    } else {
+        db.prepare_cached("SELECT record_digest FROM main.cs_s3_evidence_v1 WHERE seq=?1")?
+            .query_row([tip_seq - 1], |r| r.get::<_, String>(0))
+            .map_err(|_| {
+                CatalogHold::hold_no_replay(
+                    HoldKind::StorageIntegrityDrift,
+                    None,
+                    format!("missing predecessor evidence row at seq={}", tip_seq - 1),
+                )
+                .into_error()
+            })?
+    };
+    let _ = verify_evidence_row(
+        seq,
+        &op,
+        &kind_str,
+        cat_gen,
+        &cat_digest,
+        len,
+        &raw,
+        &seal,
+        expected_owner_digest,
+        &expected_prev,
+    )?;
+    Ok(())
+}
+
+fn verify_evidence_chain(db: &Connection, expected_owner_digest: &str) -> Result<Vec<EvidenceRecord>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT seq,operation,kind,catalog_generation,catalog_digest,length(record_raw),record_raw,record_digest FROM main.cs_s3_evidence_v1 ORDER BY seq ASC",
+    )?;
+    let mut rows = stmt.query([])?;
     let mut expected_seq = 1i64;
     let mut expected_prev = GENESIS_PREV_EVIDENCE.to_owned();
-    let mut out = Vec::with_capacity(rows.len());
-    for (seq, op, kind_str, cat_gen, cat_digest, len, raw, seal) in rows {
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let seq: i64 = r.get(0)?;
+        let op: String = r.get(1)?;
+        let kind_str: String = r.get(2)?;
+        let cat_gen: i64 = r.get(3)?;
+        let cat_digest: String = r.get(4)?;
+        let len: i64 = r.get(5)?;
+        let raw: Vec<u8> = r.get(6)?;
+        let seal: String = r.get(7)?;
         hold_ensure(
-            seq == expected_seq && len > 0 && len <= MAX_RECORD as i64,
+            seq == expected_seq,
             CatalogHold::hold_no_replay(
                 HoldKind::StorageIntegrityDrift,
                 None,
-                format!("evidence sequence gap or extent mismatch at seq={seq}"),
+                format!("evidence sequence gap at seq={seq} (expected {expected_seq})"),
             ),
         )?;
-        checked_raw(&raw, &seal)?;
-        let rec: EvidenceRecord = serde_json::from_slice(&raw).map_err(|e| {
-            CatalogHold::hold_no_replay(
-                HoldKind::StorageIntegrityDrift,
-                None,
-                format!("evidence record JSON corrupted at seq={seq}: {e}"),
-            )
-            .into_error()
-        })?;
-        hold_ensure(
-            bytes(&rec)? == raw
-                && rec.seq == seq
-                && rec.operation == op
-                && rec.kind.as_str() == kind_str
-                && rec.catalog_generation == cat_gen
-                && rec.catalog_digest == cat_digest
-                && rec.owner_digest == expected_owner_digest
-                && rec.prev_evidence_digest == expected_prev
-                && is_valid_digest_hex(&rec.detail_digest),
-            CatalogHold::hold_no_replay(
-                HoldKind::StorageIntegrityDrift,
-                Some(op),
-                format!("evidence hash chain or column integrity drifted at seq={seq}"),
-            ),
+        let rec = verify_evidence_row(
+            seq,
+            &op,
+            &kind_str,
+            cat_gen,
+            &cat_digest,
+            len,
+            &raw,
+            &seal,
+            expected_owner_digest,
+            &expected_prev,
         )?;
         expected_prev = seal;
         expected_seq = expected_seq
@@ -1157,6 +1303,14 @@ fn verify_evidence_chain(db: &Connection, expected_owner_digest: &str) -> Result
             .context("evidence seq overflow")?;
         out.push(rec);
     }
+    hold_ensure(
+        !out.is_empty(),
+        CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            None,
+            "evidence index unexpectedly empty",
+        ),
+    )?;
     Ok(out)
 }
 
@@ -1177,6 +1331,24 @@ fn insert_history_snapshot(
         ),
     )?;
     Ok(())
+}
+
+fn verify_history_snapshot_exact(
+    db: &Connection,
+    expected_owner_digest: &str,
+    expected: &CatalogValue,
+) -> Result<bool> {
+    let row: Option<(String, Vec<u8>, String)> = db
+        .prepare_cached(
+            "SELECT owner_digest,catalog_raw,catalog_digest FROM main.cs_s3_history_v1 WHERE generation=?1",
+        )?
+        .query_row([expected.generation], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    Ok(matches!(
+        row,
+        Some((owner_d, raw, seal))
+            if owner_d == expected_owner_digest && raw == expected.raw && seal == expected.seal
+    ))
 }
 
 fn read_history_snapshot(
@@ -1387,10 +1559,11 @@ pub fn begin(
     operation: &str,
 ) -> Result<Review> {
     let value = catalog_value(current, catalog)?;
-    FreshDraft::plan(
+    FreshDraft::plan_with_verified_prior(
         expected,
         current,
         catalog,
+        &value.seal,
         expected_digest,
         selected.clone(),
         prior_head,
@@ -1460,10 +1633,11 @@ pub fn begin_update(
     operation: &str,
 ) -> Result<Review> {
     let value = catalog_value(current, catalog)?;
-    UpdateDraft::plan(
+    UpdateDraft::plan_with_verified_prior(
         expected,
         current,
         catalog,
+        &value.seal,
         expected_digest,
         selected.clone(),
         observed_prior_head,
@@ -1623,9 +1797,9 @@ fn commit_delta_single_tx(
             summary,
         )?;
         exact_baseline(tx, current, next)?;
-        let hist = read_history_snapshot(tx, current, &owner_digest, next.generation)?;
+        let hist_ok = verify_history_snapshot_exact(tx, &owner_digest, next)?;
         hold_ensure(
-            hist.as_ref().map(|(_, v)| v) == Some(next)
+            hist_ok
                 && pending(tx)?.is_none()
                 && read_receipt(tx, &reviewed.operation)?.as_ref() == Some(&receipt),
             CatalogHold::hold_no_replay(
@@ -1634,7 +1808,7 @@ fn commit_delta_single_tx(
                 "settlement readback mismatch",
             ),
         )?;
-        verify_evidence_chain(tx, &owner_digest)?;
+        verify_evidence_tip(tx, &owner_digest)?;
         before_commit()?;
         Ok(receipt)
     })?;
@@ -1664,37 +1838,64 @@ pub fn settle(
     after_commit: impl FnOnce() -> Result<()>,
 ) -> Result<(Catalog, Receipt)> {
     let prior = catalog_value(current, catalog)?;
-    if let Ok(CatalogCandidate::Fresh(persisted)) =
-        decode_pending_candidate(reviewed, current, &prior)
-    {
-        hold_ensure(
-            &persisted == selected,
-            CatalogHold::hold_no_replay(
-                HoldKind::SourceLateDrift,
-                Some(reviewed.operation.clone()),
-                "held physical source identity or prepared digest drifted after pending intent",
-            ),
-        )?;
+    let wanted = draft_review_fresh(current, &prior, selected, &reviewed.operation)?;
+    if &wanted != reviewed {
+        if let Ok(CatalogCandidate::Fresh(persisted)) =
+            decode_pending_candidate(reviewed, current, &prior)
+        {
+            hold_ensure(
+                &persisted == selected,
+                CatalogHold::hold_no_replay(
+                    HoldKind::SourceLateDrift,
+                    Some(reviewed.operation.clone()),
+                    "held physical source identity or prepared digest drifted after pending intent",
+                ),
+            )?;
+        }
+        return Err(CatalogHold::reject_op(
+            HoldKind::PendingConflictNoReplay,
+            &reviewed.operation,
+            "reviewed operation/owner/selection mismatch",
+        )
+        .into_error());
     }
-    let draft = FreshDraft::plan(
+    let draft = FreshDraft::plan_with_verified_prior(
         current,
         current,
         catalog,
+        &prior.seal,
         &reviewed.prior_digest,
         selected.clone(),
         None,
     )?;
-    let wanted = draft_review_fresh(current, &prior, selected, &reviewed.operation)?;
+    let (delta, next_raw) = draft.commit_delta_with_verified_prior(
+        current,
+        catalog,
+        &prior.seal,
+        selected,
+        observed,
+    )?;
     hold_ensure(
-        &wanted == reviewed,
-        CatalogHold::reject_op(
-            HoldKind::PendingConflictNoReplay,
-            &reviewed.operation,
-            "reviewed operation/owner/selection mismatch",
+        !next_raw.is_empty() && next_raw.len() <= MAX_RECORD,
+        CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            Some(reviewed.operation.clone()),
+            "dedicated catalog value extent out of bounds",
         ),
     )?;
-    let delta = draft.observed_commit_delta(current, catalog, selected, observed)?;
-    let next = catalog_value(current, &delta.next)?;
+    let next_gen = i64::try_from(delta.next.generation()).map_err(|_| {
+        CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            Some(reviewed.operation.clone()),
+            "catalog generation exceeds SQLite integer",
+        )
+        .into_error()
+    })?;
+    let next = CatalogValue {
+        raw: next_raw,
+        seal: delta.next_digest.clone(),
+        generation: next_gen,
+    };
     hold_ensure(
         delta.expected_catalog_digest == prior.seal
             && delta.next_digest == next.seal
@@ -1732,45 +1933,72 @@ pub fn settle_update(
     after_commit: impl FnOnce() -> Result<()>,
 ) -> Result<(Catalog, Receipt)> {
     let prior = catalog_value(current, catalog)?;
-    if let Ok(CatalogCandidate::Update(persisted)) =
-        decode_pending_candidate(reviewed, current, &prior)
-    {
-        if persisted.recipe != selected.recipe {
-            return Err(CatalogHold::hold_no_replay(
-                HoldKind::PolicyOrSelectionDrift,
-                Some(reviewed.operation.clone()),
-                "policy/recipe binding drifted after pending update intent",
-            )
-            .into_error());
+    let wanted = draft_review_update(current, &prior, selected, &reviewed.operation)?;
+    if &wanted != reviewed {
+        if let Ok(CatalogCandidate::Update(persisted)) =
+            decode_pending_candidate(reviewed, current, &prior)
+        {
+            if persisted.recipe != selected.recipe {
+                return Err(CatalogHold::hold_no_replay(
+                    HoldKind::PolicyOrSelectionDrift,
+                    Some(reviewed.operation.clone()),
+                    "policy/recipe binding drifted after pending update intent",
+                )
+                .into_error());
+            }
+            hold_ensure(
+                &persisted == selected,
+                CatalogHold::hold_no_replay(
+                    HoldKind::SourceLateDrift,
+                    Some(reviewed.operation.clone()),
+                    "held physical source or prior head binding drifted after pending update intent",
+                ),
+            )?;
         }
-        hold_ensure(
-            &persisted == selected,
-            CatalogHold::hold_no_replay(
-                HoldKind::SourceLateDrift,
-                Some(reviewed.operation.clone()),
-                "held physical source or prior head binding drifted after pending update intent",
-            ),
-        )?;
+        return Err(CatalogHold::reject_op(
+            HoldKind::PendingConflictNoReplay,
+            &reviewed.operation,
+            "reviewed update operation/owner/selection/recipe mismatch",
+        )
+        .into_error());
     }
-    let draft = UpdateDraft::plan(
+    let draft = UpdateDraft::plan_with_verified_prior(
         current,
         current,
         catalog,
+        &prior.seal,
         &reviewed.prior_digest,
         selected.clone(),
         &selected.prior_head,
     )?;
-    let wanted = draft_review_update(current, &prior, selected, &reviewed.operation)?;
+    let (delta, next_raw) = draft.commit_delta_with_verified_prior(
+        current,
+        catalog,
+        &prior.seal,
+        selected,
+        observed,
+    )?;
     hold_ensure(
-        &wanted == reviewed,
-        CatalogHold::reject_op(
-            HoldKind::PendingConflictNoReplay,
-            &reviewed.operation,
-            "reviewed update operation/owner/selection/recipe mismatch",
+        !next_raw.is_empty() && next_raw.len() <= MAX_RECORD,
+        CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            Some(reviewed.operation.clone()),
+            "dedicated catalog value extent out of bounds",
         ),
     )?;
-    let delta = draft.observed_commit_delta(current, catalog, selected, observed)?;
-    let next = catalog_value(current, &delta.next)?;
+    let next_gen = i64::try_from(delta.next.generation()).map_err(|_| {
+        CatalogHold::hold_no_replay(
+            HoldKind::StorageIntegrityDrift,
+            Some(reviewed.operation.clone()),
+            "catalog generation exceeds SQLite integer",
+        )
+        .into_error()
+    })?;
+    let next = CatalogValue {
+        raw: next_raw,
+        seal: delta.next_digest.clone(),
+        generation: next_gen,
+    };
     hold_ensure(
         delta.expected_catalog_digest == prior.seal
             && delta.next_digest == next.seal
@@ -1878,7 +2106,7 @@ pub fn record_hold(
             &detail_digest,
             format!("{:?}/{:?}: {}", hold.kind, hold.disposition, hold.message),
         )?;
-        verify_evidence_chain(tx, &owner_digest)?;
+        verify_evidence_tip(tx, &owner_digest)?;
         Ok(rec)
     })
 }
@@ -1889,16 +2117,16 @@ pub fn inspect_current_catalog(db: &Connection, current: &HostSnapshot) -> Resul
     read_tx(db, |tx| {
         verify_schema(tx, SchemaKind::V2)?;
         let (_, owner_digest, catalog, baseline) = read_stored_baseline(tx, current)?;
-        let hist = read_history_snapshot(tx, current, &owner_digest, baseline.generation)?;
+        let hist_ok = verify_history_snapshot_exact(tx, &owner_digest, &baseline)?;
         hold_ensure(
-            hist.as_ref().map(|(_, v)| v) == Some(&baseline),
+            hist_ok,
             CatalogHold::hold_no_replay(
                 HoldKind::StorageIntegrityDrift,
                 None,
                 "current catalog does not match history table snapshot",
             ),
         )?;
-        verify_evidence_chain(tx, &owner_digest)?;
+        verify_evidence_tip(tx, &owner_digest)?;
         Ok(catalog)
     })
 }
@@ -1927,7 +2155,7 @@ pub fn inspect_catalog_generation(
                 "requested catalog generation exceeds current committed generation",
             ),
         )?;
-        verify_evidence_chain(tx, &owner_digest)?;
+        verify_evidence_tip(tx, &owner_digest)?;
         Ok(read_history_snapshot(tx, current, &owner_digest, gen_i64)?.map(|(c, _)| c))
     })
 }
@@ -1943,7 +2171,7 @@ pub fn inspect_pending(
     read_tx(db, |tx| {
         verify_schema(tx, SchemaKind::V2)?;
         let (_, owner_digest) = exact_baseline(tx, current, &value)?;
-        verify_evidence_chain(tx, &owner_digest)?;
+        verify_evidence_tip(tx, &owner_digest)?;
         let p = pending(tx)?;
         if let Some(v) = &p {
             hold_ensure(
@@ -1968,7 +2196,7 @@ pub fn inspect_pending_cold(
     read_tx(db, |tx| {
         verify_schema(tx, SchemaKind::V2)?;
         let (_, owner_digest, catalog, value) = read_stored_baseline(tx, current)?;
-        verify_evidence_chain(tx, &owner_digest)?;
+        verify_evidence_tip(tx, &owner_digest)?;
         let p = pending(tx)?;
         if let Some(v) = &p {
             hold_ensure(
@@ -2009,7 +2237,7 @@ pub fn inspect_committed(
     read_tx(db, |tx| {
         verify_schema(tx, SchemaKind::V2)?;
         let (_, owner_digest) = exact_baseline(tx, current, &value)?;
-        verify_evidence_chain(tx, &owner_digest)?;
+        verify_evidence_tip(tx, &owner_digest)?;
         let Some(r) = read_receipt(tx, &reviewed.operation)? else {
             return Ok(None);
         };

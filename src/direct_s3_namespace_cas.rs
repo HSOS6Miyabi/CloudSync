@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub const MAX_HEAD_POINTER_BYTES: u64 = 65_536;
@@ -645,6 +645,28 @@ pub trait RemoteS3PublicationPort: Send + Sync {
         expected_digest: Option<&str>,
     ) -> Result<Vec<u8>>;
 
+    /// Verify a remote object's full bytes against an exact length and BLAKE3
+    /// digest without retaining the full payload in memory.
+    fn verify_full_readonly_once(
+        &self,
+        domain: LogicalHeadDomain,
+        relative_key: &str,
+        if_match: &str,
+        max_len: u64,
+        expected_len: u64,
+        expected_digest: &str,
+    ) -> Result<()> {
+        let _ = self.get_full_verified_once(
+            domain,
+            relative_key,
+            if_match,
+            max_len,
+            Some(expected_len),
+            Some(expected_digest),
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn get_range_206_verified_once(
         &self,
@@ -688,10 +710,27 @@ fn build_no_retry_http_client() -> Result<reqwest013::Client> {
         .no_proxy()
         .redirect(reqwest013::redirect::Policy::none())
         .retry(reqwest013::retry::never())
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
         .http1_only()
         .build()?)
+}
+
+fn shared_no_retry_http_client() -> Result<reqwest013::Client> {
+    static CLIENT: OnceLock<reqwest013::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let built = build_no_retry_http_client()?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
+fn buffer_into_vec(buf: Buffer) -> Vec<u8> {
+    let bytes = buf.to_bytes();
+    drop(buf);
+    Vec::from(bytes)
 }
 
 fn verify_domain_request_target(
@@ -833,9 +872,11 @@ struct OneShotCasGetGate<T: HttpTransport> {
     relative_key: String,
     if_match: String,
     shape: ExpectedGetShape,
+    verify_only: bool,
     attempts: Arc<AtomicUsize>,
     sent: Arc<AtomicUsize>,
     observed_status: Arc<AtomicUsize>,
+    observed_digest: Arc<Mutex<Option<String>>>,
 }
 
 impl<T: HttpTransport> HttpTransport for OneShotCasGetGate<T> {
@@ -888,7 +929,7 @@ impl<T: HttpTransport> HttpTransport for OneShotCasGetGate<T> {
         {
             return Err(transport_err("S3 conditional GET response ETag mismatch"));
         }
-        let (cap_len, exact_len, want_digest) = match &self.shape {
+        let (cap_len, exact_len, want_digest, parsed_cl) = match &self.shape {
             ExpectedGetShape::Full {
                 max_len,
                 expected_len,
@@ -897,15 +938,18 @@ impl<T: HttpTransport> HttpTransport for OneShotCasGetGate<T> {
                 if status != 200 || unique_header(rh, header::CONTENT_RANGE)?.is_some() {
                     return Err(transport_err("S3 full GET expected HTTP 200 without Content-Range"));
                 }
-                if let Some(cl) = unique_header(rh, header::CONTENT_LENGTH)? {
+                let parsed_cl = if let Some(cl) = unique_header(rh, header::CONTENT_LENGTH)? {
                     let parsed = cl
                         .parse::<u64>()
                         .map_err(|_| transport_err("invalid Content-Length"))?;
                     if parsed > *max_len || expected_len.is_some_and(|w| parsed != w) {
                         return Err(transport_err("S3 full GET Content-Length mismatch"));
                     }
-                }
-                (*max_len, *expected_len, expected_digest.as_deref())
+                    Some(parsed)
+                } else {
+                    None
+                };
+                (*max_len, *expected_len, expected_digest.as_deref(), parsed_cl)
             }
             ExpectedGetShape::Range206 {
                 content_range_header,
@@ -924,7 +968,12 @@ impl<T: HttpTransport> HttpTransport for OneShotCasGetGate<T> {
                         return Err(transport_err("S3 range GET Content-Length mismatch"));
                     }
                 }
-                (*expected_len, Some(*expected_len), expected_digest.as_deref())
+                (
+                    *expected_len,
+                    Some(*expected_len),
+                    expected_digest.as_deref(),
+                    Some(*expected_len),
+                )
             }
         };
 
@@ -933,7 +982,13 @@ impl<T: HttpTransport> HttpTransport for OneShotCasGetGate<T> {
                 futures_util::future::ready(v.as_ref().map_or(true, |b| !b.is_empty()))
             }))
         });
-        let mut out = Vec::new();
+        let initial_cap = if self.verify_only {
+            0
+        } else {
+            exact_len.or(parsed_cl).unwrap_or(0).min(cap_len) as usize
+        };
+        let mut out = Vec::with_capacity(initial_cap);
+        let mut total_read = 0u64;
         let mut hasher = blake3::Hasher::new();
         loop {
             let chunk_buf = body
@@ -943,27 +998,38 @@ impl<T: HttpTransport> HttpTransport for OneShotCasGetGate<T> {
             if chunk_buf.is_empty() {
                 break;
             }
-            if out
-                .len()
-                .checked_add(chunk_buf.len())
-                .is_none_or(|n| n as u64 > cap_len)
-            {
+            total_read = total_read
+                .checked_add(chunk_buf.len() as u64)
+                .ok_or_else(|| transport_err("S3 conditional GET body exceeded bound"))?;
+            if total_read > cap_len {
                 return Err(transport_err("S3 conditional GET body exceeded bound"));
             }
             for slice in chunk_buf {
                 hasher.update(&slice);
-                out.extend_from_slice(&slice);
+                if !self.verify_only {
+                    out.extend_from_slice(&slice);
+                }
             }
         }
         if let Some(w) = exact_len {
-            if out.len() as u64 != w {
+            if total_read != w {
                 return Err(transport_err("S3 conditional GET body length mismatch"));
             }
         }
+        let got_digest = hasher.finalize().to_hex().to_string();
         if let Some(want) = want_digest {
-            if hasher.finalize().to_hex().as_str() != want {
+            if got_digest != want {
                 return Err(transport_err("S3 conditional GET BLAKE3 digest mismatch"));
             }
+        }
+        *self.observed_digest.lock().unwrap() = Some(got_digest);
+        if self.verify_only {
+            let mut parts = parts;
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, header::HeaderValue::from_static("0"));
+            let stream = futures_util::stream::empty();
+            return Ok(http::Response::from_parts(parts, HttpBody::new(stream, Some(0))));
         }
         let len = out.len() as u64;
         let stream = futures_util::stream::iter(vec![Ok(Buffer::from(out))]);
@@ -976,6 +1042,7 @@ impl<T: HttpTransport> HttpTransport for OneShotCasGetGate<T> {
 pub struct OpenDalS3PublicationAdapter {
     op: Operator,
     runtime: Arc<tokio::runtime::Runtime>,
+    http_client: reqwest013::Client,
 }
 
 impl OpenDalS3PublicationAdapter {
@@ -984,7 +1051,12 @@ impl OpenDalS3PublicationAdapter {
             op.info().scheme() == "s3",
             "OpenDalS3PublicationAdapter requires an 's3' Operator"
         );
-        Ok(Self { op, runtime })
+        let http_client = shared_no_retry_http_client()?;
+        Ok(Self {
+            op,
+            runtime,
+            http_client,
+        })
     }
 
     pub fn from_store(store: &Store) -> Result<Self> {
@@ -1028,7 +1100,7 @@ impl RemoteS3PublicationPort for OpenDalS3PublicationAdapter {
         let sent = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(Mutex::new(None));
         let gate = OneShotCasPutGate {
-            inner: ReqwestTransport::new(build_no_retry_http_client()?),
+            inner: ReqwestTransport::new(self.http_client.clone()),
             op_meta: self.op.clone(),
             domain,
             relative_key: relative_key.to_owned(),
@@ -1131,8 +1203,9 @@ impl RemoteS3PublicationPort for OpenDalS3PublicationAdapter {
         let attempts = Arc::new(AtomicUsize::new(0));
         let sent = Arc::new(AtomicUsize::new(0));
         let observed_status = Arc::new(AtomicUsize::new(0));
+        let observed_digest = Arc::new(Mutex::new(None));
         let gate = OneShotCasGetGate {
-            inner: ReqwestTransport::new(build_no_retry_http_client()?),
+            inner: ReqwestTransport::new(self.http_client.clone()),
             op_meta: self.op.clone(),
             domain,
             relative_key: relative_key.to_owned(),
@@ -1142,9 +1215,11 @@ impl RemoteS3PublicationPort for OpenDalS3PublicationAdapter {
                 expected_len,
                 expected_digest: expected_digest.map(str::to_owned),
             },
+            verify_only: false,
             attempts: attempts.clone(),
             sent: sent.clone(),
             observed_status: observed_status.clone(),
+            observed_digest: observed_digest.clone(),
         };
         let isolated = self
             .op
@@ -1158,14 +1233,72 @@ impl RemoteS3PublicationPort for OpenDalS3PublicationAdapter {
             attempts.load(Ordering::SeqCst) == 1 && sent.load(Ordering::SeqCst) == 1,
             "unexpected GET dispatch count"
         );
-        let bytes = buf.to_vec();
+        let bytes = buffer_into_vec(buf);
         if let Some(w) = expected_len {
             ensure!(bytes.len() as u64 == w, "full GET byte count mismatch");
         }
         if let Some(d) = expected_digest {
-            ensure!(blake3_hex(&bytes) == d, "full GET BLAKE3 digest mismatch");
+            let got = observed_digest
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| blake3_hex(&bytes));
+            ensure!(got == d, "full GET BLAKE3 digest mismatch");
         }
         Ok(bytes)
+    }
+
+    fn verify_full_readonly_once(
+        &self,
+        domain: LogicalHeadDomain,
+        relative_key: &str,
+        if_match: &str,
+        max_len: u64,
+        expected_len: u64,
+        expected_digest: &str,
+    ) -> Result<()> {
+        domain.assert_key_strictly_owned(relative_key)?;
+        ensure!(is_strong_etag(if_match), "strong ETag required for full GET verify");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let observed_status = Arc::new(AtomicUsize::new(0));
+        let observed_digest = Arc::new(Mutex::new(None));
+        let gate = OneShotCasGetGate {
+            inner: ReqwestTransport::new(self.http_client.clone()),
+            op_meta: self.op.clone(),
+            domain,
+            relative_key: relative_key.to_owned(),
+            if_match: if_match.to_owned(),
+            shape: ExpectedGetShape::Full {
+                max_len,
+                expected_len: Some(expected_len),
+                expected_digest: Some(expected_digest.to_owned()),
+            },
+            verify_only: true,
+            attempts: attempts.clone(),
+            sent: sent.clone(),
+            observed_status: observed_status.clone(),
+            observed_digest: observed_digest.clone(),
+        };
+        let isolated = self
+            .op
+            .clone()
+            .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
+        let _ = self
+            .runtime
+            .block_on(async { isolated.read_with(relative_key).if_match(if_match).await })
+            .with_context(|| format!("conditional full GET verify failed for '{relative_key}'"))?;
+        ensure!(
+            attempts.load(Ordering::SeqCst) == 1 && sent.load(Ordering::SeqCst) == 1,
+            "unexpected GET verify dispatch count"
+        );
+        let got = observed_digest
+            .lock()
+            .unwrap()
+            .clone()
+            .context("missing verified digest on full GET verify")?;
+        ensure!(got == expected_digest, "full GET verify BLAKE3 digest mismatch");
+        Ok(())
     }
 
     fn get_range_206_verified_once(
@@ -1190,8 +1323,9 @@ impl RemoteS3PublicationPort for OpenDalS3PublicationAdapter {
         let attempts = Arc::new(AtomicUsize::new(0));
         let sent = Arc::new(AtomicUsize::new(0));
         let observed_status = Arc::new(AtomicUsize::new(0));
+        let observed_digest = Arc::new(Mutex::new(None));
         let gate = OneShotCasGetGate {
-            inner: ReqwestTransport::new(build_no_retry_http_client()?),
+            inner: ReqwestTransport::new(self.http_client.clone()),
             op_meta: self.op.clone(),
             domain,
             relative_key: relative_key.to_owned(),
@@ -1202,9 +1336,11 @@ impl RemoteS3PublicationPort for OpenDalS3PublicationAdapter {
                 expected_len: len,
                 expected_digest: expected_digest.map(str::to_owned),
             },
+            verify_only: false,
             attempts: attempts.clone(),
             sent: sent.clone(),
             observed_status: observed_status.clone(),
+            observed_digest: observed_digest.clone(),
         };
         let isolated = self
             .op
@@ -1226,9 +1362,13 @@ impl RemoteS3PublicationPort for OpenDalS3PublicationAdapter {
                 && observed_status.load(Ordering::SeqCst) == 206,
             "range GET did not complete with single HTTP 206 Partial Content"
         );
-        let bytes = buf.to_vec();
+        let bytes = buffer_into_vec(buf);
         ensure!(bytes.len() as u64 == len, "range GET byte length mismatch");
-        let got_digest = blake3_hex(&bytes);
+        let got_digest = observed_digest
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| blake3_hex(&bytes));
         if let Some(d) = expected_digest {
             ensure!(got_digest == d, "range GET BLAKE3 digest mismatch");
         }

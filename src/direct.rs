@@ -419,7 +419,7 @@ impl Direct{
         let cfg=request.build_config(&self.selection_binding,&dest)?;
         cfg.save_atomic(&self.w.state)?;
         let resolved_key=resolve_master_key(&cfg,request.master_key_override);
-        let adapter=std::sync::Arc::new(P6SessionCatalogAdapter::new(self.store.clone(),cfg.clone(),&self.w.state,resolved_key.clone())?);
+        let adapter=std::sync::Arc::new(P6SessionCatalogAdapter::new_with_qualified(self.store.clone(),cfg.clone(),&self.w.state,resolved_key.clone(),true)?);
         let committed=adapter.list_committed().unwrap_or_default();
         let status=DirectS3RouteRuntimeStatus{
             schema:1,
@@ -479,8 +479,9 @@ impl Direct{
         let att=self.s3_processor_route.as_ref().context("Direct S3 Pack/Split route is not enabled on this workspace")?;
         let record=att.adapter.lookup_committed(&canonical)?.with_context(||format!("no committed Direct S3 Pack/Split record for '{relative_path}'"))?;
         if let Some(override_key)=master_key_override{
-            let adapter=crate::direct_s3_processor_route::P6SessionCatalogAdapter::new(
-                self.store.clone(),att.config.clone(),&self.w.state,Some(override_key.to_owned())
+            let prequalified=att.cached_qualification.as_ref().is_some_and(|q|q.support.remote_pack_split_enabled());
+            let adapter=crate::direct_s3_processor_route::P6SessionCatalogAdapter::new_with_qualified(
+                self.store.clone(),att.config.clone(),&self.w.state,Some(override_key.to_owned()),prequalified
             )?;
             return crate::direct_s3_processor_route::DirectS3DurableCatalogAdapter::cold_read_committed(&adapter,&record,output_path);
         }

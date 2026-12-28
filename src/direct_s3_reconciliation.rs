@@ -766,14 +766,14 @@ impl<'a> DirectS3PublicationCoordinator<'a> {
             )?;
             let verified_etag = match put_res {
                 RemotePutOutcome::Committed { etag, .. } => {
-                    // Independent readback proof of object existence & exact bytes.
-                    if let Err(e) = self.remote.get_full_verified_once(
+                    // Independent readback proof of object existence & exact bytes (O(1) streaming verify).
+                    if let Err(e) = self.remote.verify_full_readonly_once(
                         req.identity.domain,
                         &spec.object_key,
                         &etag,
                         MAX_IMMUTABLE_OBJECT_BYTES,
-                        Some(spec.bytes),
-                        Some(&spec.object_digest),
+                        spec.bytes,
+                        &spec.object_digest,
                     ) {
                         let reason = format!("immutable object readback proof failed: {e}");
                         let _ = self.local.mark_intent_outcome(
@@ -846,13 +846,13 @@ impl<'a> DirectS3PublicationCoordinator<'a> {
                             historical_objects_preserved: true,
                         });
                     };
-                    if let Err(e) = self.remote.get_full_verified_once(
+                    if let Err(e) = self.remote.verify_full_readonly_once(
                         req.identity.domain,
                         &spec.object_key,
                         &meta.etag,
                         MAX_IMMUTABLE_OBJECT_BYTES,
-                        Some(spec.bytes),
-                        Some(&spec.object_digest),
+                        spec.bytes,
+                        &spec.object_digest,
                     ) {
                         let reason = format!("existing immutable object proof failed: {e}");
                         let _ = self.local.mark_intent_outcome(
@@ -969,13 +969,13 @@ impl<'a> DirectS3PublicationCoordinator<'a> {
         )?;
         let manifest_etag = match manifest_put {
             RemotePutOutcome::Committed { etag, .. } => {
-                if let Err(e) = self.remote.get_full_verified_once(
+                if let Err(e) = self.remote.verify_full_readonly_once(
                     req.identity.domain,
                     &manifest_key,
                     &etag,
                     MAX_MANIFEST_BYTES,
-                    Some(manifest_bytes.len() as u64),
-                    Some(&manifest_digest),
+                    manifest_bytes.len() as u64,
+                    &manifest_digest,
                 ) {
                     let reason = format!("immutable manifest readback proof failed: {e}");
                     let _ = self.local.mark_intent_outcome(
@@ -1248,13 +1248,13 @@ impl<'a> DirectS3PublicationCoordinator<'a> {
         };
 
         // Independent read-back verification of committed conditional head.
-        if let Err(e) = self.remote.get_full_verified_once(
+        if let Err(e) = self.remote.verify_full_readonly_once(
             req.identity.domain,
             &head_key,
             &head_etag,
             MAX_HEAD_POINTER_BYTES,
-            Some(head_bytes.len() as u64),
-            Some(&head_pointer_digest),
+            head_bytes.len() as u64,
+            &head_pointer_digest,
         ) {
             let reason = format!("post-PUT head readback verification failed: {e}");
             let _ = self.local.mark_intent_outcome(
@@ -1560,6 +1560,32 @@ impl<'a> DirectS3Reconciler<'a> {
                     });
                 }
             }
+            // Fail closed: receipt or committed phase exists without matching catalog generation;
+            // never fall through to re-commit an already-consumed operation identity.
+            let reason = "committed receipt or phase disagrees with local catalog generation; retained unknown without replay".to_owned();
+            return Ok(ReconcileInspection {
+                attempt_id: intent.attempt_id.clone(),
+                proposal_id: intent.proposal_id,
+                domain: intent.identity.domain,
+                logical_head_id: intent.identity.logical_head_id,
+                logical_path: intent.identity.logical_path,
+                generation: intent.generation,
+                verdict: ReconcileVerdict::UnknownRetained,
+                network_conclusion: NetworkSideConclusion::NotDispatched,
+                local_conclusion: LocalSideConclusion::UnknownRetained {
+                    attempt_id: intent.attempt_id,
+                    catalog_generation: catalog.catalog_generation,
+                    catalog_digest: catalog.catalog_digest,
+                    reason,
+                },
+                observed_head: None,
+                proven_committed_record: None,
+                manifest_verified: false,
+                objects_verified: 0,
+                objects_expected: expected_objects,
+                downgraded_to_raw: false,
+                historical_objects_preserved: true,
+            });
         }
 
         // Verify local owner & revisions haven't drifted.
@@ -1776,6 +1802,12 @@ impl<'a> DirectS3Reconciler<'a> {
             && ptr.manifest_key == intent.manifest_key
             && ptr.manifest_digest == intent.manifest_digest
             && ptr.manifest_bytes == intent.manifest_bytes
+            && intent
+                .manifest_etag
+                .as_deref()
+                .is_none_or(|e| e == ptr.manifest_etag)
+            && ptr.predecessor_head_etag == intent.expected_predecessor_head_etag
+            && ptr.predecessor_manifest_digest == intent.expected_predecessor_manifest_digest
             && intent
                 .head_pointer_digest
                 .as_deref()
@@ -2027,13 +2059,13 @@ impl<'a> DirectS3Reconciler<'a> {
                     historical_objects_preserved: true,
                 });
             }
-            if let Err(e) = self.remote.get_full_verified_once(
+            if let Err(e) = self.remote.verify_full_readonly_once(
                 intent.identity.domain,
                 &m_obj.object_key,
                 &m_obj.etag,
                 MAX_IMMUTABLE_OBJECT_BYTES,
-                Some(m_obj.bytes),
-                Some(&m_obj.object_digest),
+                m_obj.bytes,
+                &m_obj.object_digest,
             ) {
                 let reason = format!(
                     "immutable object '{}' existence/integrity proof failed: {e}",
@@ -2365,8 +2397,12 @@ impl<'a> DirectS3ColdReader<'a> {
 
         let mut payload = Vec::with_capacity(record.logical_bytes as usize);
         let mut range_proofs = Vec::new();
+        let mut total_b3 = blake3::Hasher::new();
+        let mut total_sha = Sha256::new();
         for obj in &manifest.objects {
-            let mut obj_buf = Vec::with_capacity(obj.bytes as usize);
+            let mut obj_b3 = blake3::Hasher::new();
+            let mut obj_sha = Sha256::new();
+            let mut obj_read = 0u64;
             let mut offset = 0u64;
             while offset < obj.bytes {
                 let take = (obj.bytes - offset).min(COLD_READ_RANGE_CHUNK_BYTES);
@@ -2385,22 +2421,26 @@ impl<'a> DirectS3ColdReader<'a> {
                     expected_slice_digest,
                 )?;
                 ensure!(proof.http_status == 206, "cold read requires HTTP 206");
-                obj_buf.extend_from_slice(&slice);
+                obj_b3.update(&slice);
+                obj_sha.update(&slice);
+                total_b3.update(&slice);
+                total_sha.update(&slice);
+                payload.extend_from_slice(&slice);
+                obj_read += slice.len() as u64;
                 range_proofs.push(proof);
                 offset += take;
             }
             ensure!(
-                obj_buf.len() as u64 == obj.bytes
-                    && blake3_hex(&obj_buf) == obj.object_digest
-                    && sha256_hex(&obj_buf) == obj.sha256_digest,
+                obj_read == obj.bytes
+                    && obj_b3.finalize().to_hex().as_str() == obj.object_digest
+                    && format!("{:x}", obj_sha.finalize()) == obj.sha256_digest,
                 "cold read object '{}' integrity check failed",
                 obj.object_key
             );
-            payload.extend_from_slice(&obj_buf);
         }
 
-        let got_b3 = blake3_hex(&payload);
-        let got_sha = sha256_hex(&payload);
+        let got_b3 = total_b3.finalize().to_hex().to_string();
+        let got_sha = format!("{:x}", total_sha.finalize());
         ensure!(
             payload.len() as u64 == record.logical_bytes
                 && got_b3 == record.logical_blake3

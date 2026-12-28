@@ -45,6 +45,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use wps365_sdk::transform::{
     self, CompressModeV2, DecodeStageLimits, ExpectedLogical, RcloneCrypt,
@@ -831,6 +832,11 @@ struct PersistedAdapterCatalog {
     pack_revisions: BTreeMap<String, u64>,
 }
 
+struct CachedAdapterCatalog {
+    stamp: Option<(u64, std::time::SystemTime)>,
+    catalog: PersistedAdapterCatalog,
+}
+
 /// Default R2-3 adapter backed strictly by P6 `DirectS3DataPackSession`
 /// (`data-pack/{binding_id}/{repo_id}/...`) and `DirectS3SplitV4Session`
 /// (`data-split/{binding_id}/{repo_id}/...`).
@@ -841,7 +847,8 @@ pub struct P6SessionCatalogAdapter {
     config: DirectS3RouteConfig,
     state_root: PathBuf,
     master_key: Option<String>,
-    lock: Mutex<()>,
+    qualified: AtomicBool,
+    catalog_cache: Mutex<Option<CachedAdapterCatalog>>,
 }
 
 impl P6SessionCatalogAdapter {
@@ -851,6 +858,16 @@ impl P6SessionCatalogAdapter {
         workspace_state_dir: &Path,
         master_key: Option<String>,
     ) -> Result<Self> {
+        Self::new_with_qualified(store, config, workspace_state_dir, master_key, false)
+    }
+
+    pub(crate) fn new_with_qualified(
+        store: Store,
+        config: DirectS3RouteConfig,
+        workspace_state_dir: &Path,
+        master_key: Option<String>,
+        prequalified: bool,
+    ) -> Result<Self> {
         config.validate()?;
         let state_root = workspace_state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
         fs::create_dir_all(&state_root)?;
@@ -859,7 +876,8 @@ impl P6SessionCatalogAdapter {
             config,
             state_root,
             master_key,
-            lock: Mutex::new(()),
+            qualified: AtomicBool::new(prequalified),
+            catalog_cache: Mutex::new(None),
         })
     }
 
@@ -880,18 +898,37 @@ impl P6SessionCatalogAdapter {
         self.state_root.join("split-session")
     }
 
-    fn load_catalog_locked(&self) -> Result<PersistedAdapterCatalog> {
+    fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+        let meta = fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?;
+        Some((meta.len(), modified))
+    }
+
+    fn with_catalog_locked<T>(
+        &self,
+        f: impl FnOnce(&PersistedAdapterCatalog) -> T,
+    ) -> Result<T> {
+        let mut cache_guard = self.catalog_cache.lock().unwrap();
         let p = self.catalog_path();
-        let bind_digest = pack_binding(&self.config.binding)?;
         if !p.exists() {
-            return Ok(PersistedAdapterCatalog {
+            let bind_digest = pack_binding(&self.config.binding)?;
+            let empty = PersistedAdapterCatalog {
                 schema: ROUTE_CATALOG_SCHEMA,
                 binding_digest: bind_digest,
                 repo_id: self.config.repo_id.clone(),
                 records: BTreeMap::new(),
                 pack_revisions: BTreeMap::new(),
-            });
+            };
+            *cache_guard = None;
+            return Ok(f(&empty));
         }
+        let stamp = Self::file_stamp(&p);
+        if let Some(cached) = cache_guard.as_ref() {
+            if stamp.is_some() && cached.stamp == stamp {
+                return Ok(f(&cached.catalog));
+            }
+        }
+        let bind_digest = pack_binding(&self.config.binding)?;
         let cat: PersistedAdapterCatalog = read_json_bounded(&p)?;
         ensure!(
             cat.schema == ROUTE_CATALOG_SCHEMA
@@ -899,12 +936,63 @@ impl P6SessionCatalogAdapter {
                 && cat.repo_id == self.config.repo_id,
             "Direct S3 route persisted catalog owner mismatch"
         );
-        Ok(cat)
+        let out = f(&cat);
+        *cache_guard = Some(CachedAdapterCatalog {
+            stamp,
+            catalog: cat,
+        });
+        Ok(out)
     }
 
-    fn save_catalog_locked(&self, cat: &PersistedAdapterCatalog) -> Result<()> {
-        write_json_atomic_replace(&self.catalog_path(), cat)?;
-        Ok(())
+    fn mutate_catalog_locked<T>(
+        &self,
+        f: impl FnOnce(&mut PersistedAdapterCatalog) -> Result<T>,
+    ) -> Result<T> {
+        let mut cache_guard = self.catalog_cache.lock().unwrap();
+        let p = self.catalog_path();
+        let bind_digest = pack_binding(&self.config.binding)?;
+        let mut cat = if !p.exists() {
+            PersistedAdapterCatalog {
+                schema: ROUTE_CATALOG_SCHEMA,
+                binding_digest: bind_digest,
+                repo_id: self.config.repo_id.clone(),
+                records: BTreeMap::new(),
+                pack_revisions: BTreeMap::new(),
+            }
+        } else {
+            let stamp = Self::file_stamp(&p);
+            if let Some(cached) = cache_guard.as_ref() {
+                if stamp.is_some() && cached.stamp == stamp {
+                    cached.catalog.clone()
+                } else {
+                    let loaded: PersistedAdapterCatalog = read_json_bounded(&p)?;
+                    ensure!(
+                        loaded.schema == ROUTE_CATALOG_SCHEMA
+                            && loaded.binding_digest == bind_digest
+                            && loaded.repo_id == self.config.repo_id,
+                        "Direct S3 route persisted catalog owner mismatch"
+                    );
+                    loaded
+                }
+            } else {
+                let loaded: PersistedAdapterCatalog = read_json_bounded(&p)?;
+                ensure!(
+                    loaded.schema == ROUTE_CATALOG_SCHEMA
+                        && loaded.binding_digest == bind_digest
+                        && loaded.repo_id == self.config.repo_id,
+                    "Direct S3 route persisted catalog owner mismatch"
+                );
+                loaded
+            }
+        };
+        let res = f(&mut cat)?;
+        write_json_atomic_replace(&p, &cat)?;
+        let new_stamp = Self::file_stamp(&p);
+        *cache_guard = Some(CachedAdapterCatalog {
+            stamp: new_stamp,
+            catalog: cat,
+        });
+        Ok(res)
     }
 
     fn require_key_material(&self) -> Result<(&str, &PublicParameters)> {
@@ -928,8 +1016,24 @@ impl P6SessionCatalogAdapter {
         DataPackKeySuite::new(master, params, &self.config.binding, true)
     }
 
+    fn ensure_qualified_once(&self) -> Result<()> {
+        if self.qualified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let row = qualify_direct_pack_split_store(&self.store, "p6-adapter-open");
+        ensure!(
+            row.support.remote_pack_split_enabled(),
+            "Direct Pack/Split disabled for backend '{}': {:?}",
+            row.backend_scheme,
+            row.support
+        );
+        self.qualified.store(true, Ordering::Release);
+        Ok(())
+    }
+
     fn open_pack_session(&self) -> Result<DirectS3DataPackSession> {
-        DirectS3DataPackSession::open_qualified(
+        self.ensure_qualified_once()?;
+        DirectS3DataPackSession::open_prequalified(
             self.store.clone(),
             self.config.binding.clone(),
             &self.config.repo_id,
@@ -941,13 +1045,36 @@ impl P6SessionCatalogAdapter {
 
     #[cfg(windows)]
     fn open_split_session(&self) -> Result<DirectS3SplitV4Session> {
-        DirectS3SplitV4Session::open_qualified(
+        self.ensure_qualified_once()?;
+        DirectS3SplitV4Session::open_prequalified(
             self.store.clone(),
             self.config.binding.clone(),
             &self.config.repo_id,
             &self.split_state_dir(),
         )
     }
+}
+
+fn active_journal_files_present(state_root: &Path) -> Vec<&'static str> {
+    let mut active = Vec::new();
+    if state_root
+        .join("pack-session")
+        .join("s3-data-pack-journal")
+        .join("active-intent.json")
+        .exists()
+    {
+        active.push("pack-session/s3-data-pack-journal/active-intent.json");
+    }
+    #[cfg(windows)]
+    if state_root
+        .join("split-session")
+        .join("s3-data-split-journal")
+        .join("active-split-intent.json")
+        .exists()
+    {
+        active.push("split-session/s3-data-split-journal/active-split-intent.json");
+    }
+    active
 }
 
 impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
@@ -964,14 +1091,25 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                 && owner.split_revision == self.config.expected_split_revision,
             "Direct S3 durable catalog owner snapshot mismatch"
         );
-        let _guard = self.lock.lock().unwrap();
-        let _ = self.load_catalog_locked()?;
+        // Caller already proved live S3 qualification and bound `qualification_digest`
+        // into the validated `RouteOwnerSnapshot`.
+        if self.store.is_s3() {
+            self.qualified.store(true, Ordering::Release);
+        }
+        self.with_catalog_locked(|_| ())?;
         Ok(())
     }
 
     fn inspect_unresolved_hold(&self) -> Result<Option<String>> {
-        if !self.store.is_s3() {
+        let active_journals = active_journal_files_present(&self.state_root);
+        if active_journals.is_empty() {
             return Ok(None);
+        }
+        if !self.store.is_s3() {
+            return Ok(Some(format!(
+                "unresolved local Direct S3 journal ({}) present on non-S3 store",
+                active_journals.join(", ")
+            )));
         }
         let pack_intent = self
             .pack_state_dir()
@@ -1007,28 +1145,18 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
     }
 
     fn lookup_committed(&self, canonical_path: &str) -> Result<Option<CommittedRouteRecord>> {
-        let _guard = self.lock.lock().unwrap();
-        let cat = self.load_catalog_locked()?;
-        Ok(cat.records.get(canonical_path).cloned())
+        self.with_catalog_locked(|cat| cat.records.get(canonical_path).cloned())
     }
 
     fn list_committed(&self) -> Result<Vec<CommittedRouteRecord>> {
-        let _guard = self.lock.lock().unwrap();
-        let cat = self.load_catalog_locked()?;
-        Ok(cat.records.values().cloned().collect())
+        self.with_catalog_locked(|cat| cat.records.values().cloned().collect())
     }
 
     fn next_pack_logical_revision(&self, logical_id: &str) -> Result<u64> {
-        let _guard = self.lock.lock().unwrap();
-        let cat = self.load_catalog_locked()?;
-        let local_next = cat
-            .pack_revisions
-            .get(logical_id)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .context("pack logical_revision overflow")?;
-        Ok(local_next)
+        let cur = self.with_catalog_locked(|cat| {
+            cat.pack_revisions.get(logical_id).copied().unwrap_or(0)
+        })?;
+        cur.checked_add(1).context("pack logical_revision overflow")
     }
 
     fn publish_pack_group(
@@ -1111,56 +1239,55 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                     .map(|p| p.to_lowercase())
                     .collect();
                 let mut committed = Vec::new();
-                let _guard = self.lock.lock().unwrap();
-                let mut cat = self.load_catalog_locked()?;
-
-                for m in &group.members {
-                    if held_set.contains(&m.canonical_path) {
-                        continue;
-                    }
-                    let entry = manifest
-                        .entries
-                        .get(&format!("data:{}", m.logical_id))
-                        .with_context(|| {
-                            format!(
-                                "committed Data Pack manifest missing logical_id {}",
-                                m.logical_id
-                            )
-                        })?;
-                    let record = CommittedRouteRecord {
-                        relative_path: m.relative_path.clone(),
-                        canonical_path: m.canonical_path.clone(),
-                        directory_id: m.directory_id.clone(),
-                        logical_id: m.logical_id.clone(),
-                        source_identity_digest: m.source_identity_digest.clone(),
-                        logical_bytes: m.logical_bytes,
-                        logical_blake3: m.logical_blake3.clone(),
-                        logical_sha256: m.logical_sha256.clone(),
-                        wire_bytes: m.wire_bytes,
-                        selection_revision: owner.selection_revision,
-                        policy_revision: owner.policy_revision,
-                        split_revision: owner.split_revision,
-                        layout: CommittedLayoutPointer::DataPack {
+                self.mutate_catalog_locked(|cat| {
+                    for m in &group.members {
+                        if held_set.contains(&m.canonical_path) {
+                            continue;
+                        }
+                        let entry = manifest
+                            .entries
+                            .get(&format!("data:{}", m.logical_id))
+                            .with_context(|| {
+                                format!(
+                                    "committed Data Pack manifest missing logical_id {}",
+                                    m.logical_id
+                                )
+                            })?;
+                        let record = CommittedRouteRecord {
+                            relative_path: m.relative_path.clone(),
+                            canonical_path: m.canonical_path.clone(),
+                            directory_id: m.directory_id.clone(),
                             logical_id: m.logical_id.clone(),
-                            logical_revision: m.logical_revision,
-                            generation: receipt.generation,
-                            pack_id: entry.pack_id.clone(),
-                            offset: entry.offset,
-                            stored_len: entry.stored_len,
-                            head_etag: receipt.head.etag.clone(),
-                            manifest_seal: receipt.head.manifest.clone(),
-                            pack_etags: receipt.pack_etags.clone(),
-                            format: entry.identity.format,
-                            encrypted: entry.identity.encrypted,
-                            key_version: entry.identity.key_version,
-                        },
-                    };
-                    cat.pack_revisions
-                        .insert(m.logical_id.clone(), m.logical_revision);
-                    cat.records.insert(m.canonical_path.clone(), record.clone());
-                    committed.push(record);
-                }
-                self.save_catalog_locked(&cat)?;
+                            source_identity_digest: m.source_identity_digest.clone(),
+                            logical_bytes: m.logical_bytes,
+                            logical_blake3: m.logical_blake3.clone(),
+                            logical_sha256: m.logical_sha256.clone(),
+                            wire_bytes: m.wire_bytes,
+                            selection_revision: owner.selection_revision,
+                            policy_revision: owner.policy_revision,
+                            split_revision: owner.split_revision,
+                            layout: CommittedLayoutPointer::DataPack {
+                                logical_id: m.logical_id.clone(),
+                                logical_revision: m.logical_revision,
+                                generation: receipt.generation,
+                                pack_id: entry.pack_id.clone(),
+                                offset: entry.offset,
+                                stored_len: entry.stored_len,
+                                head_etag: receipt.head.etag.clone(),
+                                manifest_seal: receipt.head.manifest.clone(),
+                                pack_etags: receipt.pack_etags.clone(),
+                                format: entry.identity.format,
+                                encrypted: entry.identity.encrypted,
+                                key_version: entry.identity.key_version,
+                            },
+                        };
+                        cat.pack_revisions
+                            .insert(m.logical_id.clone(), m.logical_revision);
+                        cat.records.insert(m.canonical_path.clone(), record.clone());
+                        committed.push(record);
+                    }
+                    Ok(())
+                })?;
                 Ok(PackGroupCommitOutcome::Committed {
                     generation: receipt.generation,
                     pack_count: receipt.pack_count,
@@ -1305,11 +1432,11 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                             key_version: file.key_version,
                         },
                     };
-                    let _guard = self.lock.lock().unwrap();
-                    let mut cat = self.load_catalog_locked()?;
-                    cat.records
-                        .insert(file.canonical_path.clone(), record.clone());
-                    self.save_catalog_locked(&cat)?;
+                    self.mutate_catalog_locked(|cat| {
+                        cat.records
+                            .insert(file.canonical_path.clone(), record.clone());
+                        Ok(())
+                    })?;
                     Ok(SplitFileCommitOutcome::Committed { record })
                 }
             }
@@ -1317,13 +1444,13 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
     }
 
     fn record_runtime_status(&self, status: &DirectS3RouteRuntimeStatus) -> Result<()> {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = self.catalog_cache.lock().unwrap();
         write_json_atomic_replace(&self.status_path(), status)?;
         Ok(())
     }
 
     fn load_runtime_status(&self) -> Result<Option<DirectS3RouteRuntimeStatus>> {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = self.catalog_cache.lock().unwrap();
         let p = self.status_path();
         if !p.exists() {
             return Ok(None);
@@ -1524,6 +1651,61 @@ fn open_held_source_file(full_path: &Path) -> Result<(File, String)> {
         let phys_id = format!("posix:{}:{}", full_path.display(), meta.len());
         Ok((file, phys_id))
     }
+}
+
+/// Fast-path verification for an already-committed file: holds the source open
+/// (with `FILE_SHARE_READ` on Windows), verifies exact byte length, physical
+/// identity, and streaming BLAKE3 without creating or fsyncing a temp stage copy.
+fn verify_unchanged_committed_without_staging(
+    workspace_root: &Path,
+    relative_path: &str,
+    existing: &CommittedRouteRecord,
+    max_logical_bytes: u64,
+    selection_revision: u64,
+    policy_revision: u64,
+    split_revision: u64,
+) -> Result<bool> {
+    if existing.selection_revision != selection_revision
+        || existing.policy_revision != policy_revision
+        || existing.split_revision != split_revision
+    {
+        return Ok(false);
+    }
+    let full_path = workspace_root.join(relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let (mut source_file, phys_id_before) = open_held_source_file(&full_path)?;
+    let expected_len = source_file.metadata()?.len();
+    if expected_len != existing.logical_bytes || expected_len > max_logical_bytes {
+        return Ok(false);
+    }
+    let mut b3 = blake3::Hasher::new();
+    let mut buf = vec![0u8; STREAM_IO_BUF];
+    let mut total = 0u64;
+    loop {
+        let n = source_file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .context("source size overflow")?;
+        if total > expected_len {
+            return Ok(false);
+        }
+        b3.update(&buf[..n]);
+    }
+    if total != expected_len || source_file.metadata()?.len() != expected_len {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        let phys_id_after = crate::managed_local_security::identity(&full_path, false)?;
+        if phys_id_after != phys_id_before {
+            return Ok(false);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = phys_id_before;
+    Ok(b3.finalize().to_hex().as_str() == existing.logical_blake3)
 }
 
 fn hold_and_stage_local_source(
@@ -2091,6 +2273,34 @@ pub fn execute_opted_in_direct_s3_pass(
             // Unselected / excluded neighbor: never touched or published.
             continue;
         }
+        // Fast path: check durable catalog BEFORE copying/fsyncing a temp staged file.
+        if let Ok(canonical_path) = canonical_logical_path(rel_path) {
+            if let Some(existing) = attachment.adapter.lookup_committed(&canonical_path)? {
+                if verify_unchanged_committed_without_staging(
+                    inputs.workspace_root,
+                    rel_path,
+                    &existing,
+                    cfg.limits.max_logical_bytes,
+                    owner_snapshot.selection_revision,
+                    owner_snapshot.policy_revision,
+                    owner_snapshot.split_revision,
+                )
+                .unwrap_or(false)
+                {
+                    already_committed_files += 1;
+                    let layout_label = match existing.layout {
+                        CommittedLayoutPointer::DataPack { .. } => "data_pack",
+                        CommittedLayoutPointer::DataSplitV4 { .. } => "data_split_v4",
+                    };
+                    outcomes.push(FileRouteOutcome::AlreadyCommitted {
+                        relative_path: rel_path.clone(),
+                        layout: layout_label.into(),
+                        logical_sha256: existing.logical_sha256,
+                    });
+                    continue;
+                }
+            }
+        }
         let held = match hold_and_stage_local_source(
             inputs.workspace_root,
             stage_tmp.path(),
@@ -2182,7 +2392,22 @@ pub fn execute_opted_in_direct_s3_pass(
             if !cur_batch.is_empty() {
                 batches.push(std::mem::take(&mut cur_batch));
             }
-            batches.push(indices);
+            // Chunk large directories into <= 128 sub-batches so `plan()` never
+            // permanently holds them with `Hold::BatchLimit`. If the remainder
+            // would be 1 (e.g. 129 files), rebalance the tail into 127 + 2 so we
+            // never manufacture an artificial trailing `Hold::Singleton`.
+            let total = indices.len();
+            let mut pos = 0usize;
+            while pos < total {
+                let rem = total - pos;
+                let take = if rem > 128 && rem - 128 == 1 {
+                    127
+                } else {
+                    rem.min(128)
+                };
+                batches.push(indices[pos..pos + take].to_vec());
+                pos += take;
+            }
             continue;
         }
         if cur_batch.len() + indices.len() > 128 {
@@ -2579,15 +2804,29 @@ pub fn inspect_workspace_route_status(
         Vec::new()
     };
 
+    let active_journals = active_journal_files_present(&state_root);
     let mut unresolved_hold = saved_status
         .as_ref()
         .and_then(|s| s.unresolved_hold.clone());
     if let Some(s) = store {
         let resolved_key = resolve_master_key(&cfg, master_key_override);
         let adapter = P6SessionCatalogAdapter::new(s.clone(), cfg.clone(), state_dir, resolved_key)?;
-        if let Ok(Some(live_hold)) = adapter.inspect_unresolved_hold() {
-            unresolved_hold = Some(live_hold);
+        match adapter.inspect_unresolved_hold() {
+            Ok(Some(live_hold)) => unresolved_hold = Some(live_hold),
+            Ok(None) => {}
+            Err(err) if !active_journals.is_empty() => {
+                unresolved_hold = Some(format!(
+                    "unresolved local Direct S3 journal ({}) could not be verified clean (fail-closed): {err}",
+                    active_journals.join(", ")
+                ));
+            }
+            Err(_) => {}
         }
+    } else if !active_journals.is_empty() && unresolved_hold.is_none() {
+        unresolved_hold = Some(format!(
+            "unresolved local Direct S3 journal ({}) on disk; requires live S3 inspection before disabling",
+            active_journals.join(", ")
+        ));
     }
 
     Ok(DirectS3RouteRuntimeStatus {

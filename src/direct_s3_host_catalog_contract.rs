@@ -553,6 +553,36 @@ impl ObservedSplitHead {
         canonical_path(&self.path)
     }
 
+    /// Zero-allocation host-prefix validation used inside `Catalog::validate`
+    /// after `host` has already been validated once.
+    fn validate_with_prefix(&self, split_key_prefix: &str) -> Result<String> {
+        let key_ok = self
+            .key
+            .strip_prefix(split_key_prefix)
+            .and_then(|rest| rest.strip_suffix("/head"))
+            == Some(self.logical_id.as_str());
+        hold_ensure(
+            self.generation > 0
+                && self.logical_bytes > 0
+                && is_strong_etag(&self.etag)
+                && [
+                    &self.logical_id,
+                    &self.source_identity_digest,
+                    &self.logical_digest,
+                    &self.manifest_digest,
+                    &self.head_digest,
+                ]
+                .iter()
+                .all(|v| is_valid_digest_hex(v))
+                && key_ok,
+            CatalogHold::reject(
+                HoldKind::RemoteEvidenceMismatch,
+                "invalid split head observation",
+            ),
+        )?;
+        canonical_path(&self.path)
+    }
+
     fn validate(&self, host: &HostSnapshot) -> Result<String> {
         self.validate_for_host(host)
     }
@@ -692,10 +722,14 @@ impl Catalog {
                 "invalid empty catalog generation",
             ),
         )?;
+        let split_key_prefix = format!(
+            "{SPLIT_NAMESPACE}/{}/{}/",
+            host.binding_digest, host.repo_id
+        );
         let mut ids = BTreeSet::new();
         let mut sources = BTreeSet::new();
         for (path, row) in &self.rows {
-            let canonical = row.validate(host)?;
+            let canonical = row.validate_with_prefix(&split_key_prefix)?;
             hold_ensure(
                 canonical == *path
                     && ids.insert(&row.logical_id)
@@ -712,6 +746,14 @@ impl Catalog {
     pub fn sealed_digest(&self, host: &HostSnapshot) -> Result<String> {
         self.validate(host)?;
         digest(self)
+    }
+
+    /// Validate, canonical-serialize once, and compute the BLAKE3 seal in a single pass.
+    pub(crate) fn serialize_verified(&self, host: &HostSnapshot) -> Result<(Vec<u8>, String)> {
+        self.validate(host)?;
+        let raw = serde_json::to_vec(self)?;
+        let seal = blake3::hash(&raw).to_hex().to_string();
+        Ok((raw, seal))
     }
 
     /// Cold-reconstruct and cryptographically verify a `Catalog` from persisted
@@ -744,15 +786,9 @@ impl Catalog {
                 "stored catalog bytes are non-canonical",
             ),
         )?;
-        let seal = decoded.sealed_digest(host)?;
-        hold_ensure(
-            seal == expected_seal,
-            CatalogHold::hold_no_replay(
-                HoldKind::StorageIntegrityDrift,
-                None,
-                "reconstructed catalog digest mismatch",
-            ),
-        )?;
+        // `reencoded == raw` and `blake3(raw) == expected_seal` are already verified above;
+        // validating invariants avoids a redundant second JSON serialization + hash.
+        decoded.validate(host)?;
         Ok(decoded)
     }
 }
@@ -786,6 +822,117 @@ impl FreshDraft {
     }
     pub fn head_key(&self) -> &str {
         &self.head_key
+    }
+
+    pub(crate) fn plan_with_verified_prior(
+        expected: &HostSnapshot,
+        current: &HostSnapshot,
+        catalog: &Catalog,
+        verified_prior_digest: &str,
+        expected_catalog_digest: &str,
+        selected: FreshSplit,
+        observed_head: Option<&ObservedSplitHead>,
+    ) -> Result<Self> {
+        expected.verify_matches(current)?;
+        let path_key = selected.validate()?;
+        hold_ensure(
+            verified_prior_digest == expected_catalog_digest,
+            CatalogHold::reject(HoldKind::CatalogCasConflict, "catalog predecessor changed"),
+        )?;
+        hold_ensure(
+            observed_head.is_none(),
+            CatalogHold::reject(
+                HoldKind::RemoteEvidenceMismatch,
+                "remote head not absent for fresh generation-1 plan",
+            ),
+        )?;
+        hold_ensure(
+            catalog.rows.len() < MAX_CATALOG_ROWS
+                && !catalog.rows.contains_key(&path_key)
+                && !catalog.rows.values().any(|x| {
+                    x.logical_id == selected.logical_id
+                        || x.source_identity_digest == selected.source_identity_digest
+                }),
+            CatalogHold::reject(
+                HoldKind::PathOrIdentityConflict,
+                "fresh path or logical/source identity already has history",
+            ),
+        )?;
+        let head_key = current.split_head_key(&selected.logical_id)?;
+        Ok(Self {
+            host: current.clone(),
+            prior_catalog_digest: verified_prior_digest.to_owned(),
+            prior_catalog_generation: catalog.generation,
+            selected,
+            path_key,
+            head_key,
+        })
+    }
+
+    pub(crate) fn commit_delta_with_verified_prior(
+        &self,
+        current: &HostSnapshot,
+        catalog: &Catalog,
+        verified_prior_digest: &str,
+        current_selected: &FreshSplit,
+        observed: &ObservedSplitHead,
+    ) -> Result<(CatalogDelta, Vec<u8>)> {
+        self.host.verify_matches(current)?;
+        hold_ensure(
+            &self.selected == current_selected,
+            CatalogHold::hold_no_replay(
+                HoldKind::SourceLateDrift,
+                None,
+                "held source changed between preparation and commit",
+            ),
+        )?;
+        hold_ensure(
+            catalog.generation == self.prior_catalog_generation
+                && verified_prior_digest == self.prior_catalog_digest,
+            CatalogHold::reject(
+                HoldKind::CatalogCasConflict,
+                "catalog CAS predecessor changed",
+            ),
+        )?;
+        hold_ensure(
+            observed.validate(current)? == self.path_key
+                && observed.key == self.head_key
+                && observed.path == self.selected.path
+                && observed.generation == 1
+                && observed.logical_id == self.selected.logical_id
+                && observed.source_identity_digest == self.selected.source_identity_digest
+                && observed.logical_digest == self.selected.logical_digest
+                && observed.logical_bytes == self.selected.logical_bytes
+                && observed.manifest_digest == self.selected.prepared_manifest_digest
+                && observed.head_digest == self.selected.prepared_head_digest
+                && observed.policy_revision == current.policy_revision
+                && observed.split_revision == current.split_revision,
+            CatalogHold::hold_no_replay(
+                HoldKind::RemoteEvidenceMismatch,
+                None,
+                "observed head does not prove the exact prepared generation",
+            ),
+        )?;
+        let mut next = catalog.clone();
+        hold_ensure(
+            next.rows
+                .insert(self.path_key.clone(), observed.clone())
+                .is_none(),
+            CatalogHold::reject(HoldKind::PathOrIdentityConflict, "fresh path already exists"),
+        )?;
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .context("catalog generation overflow")?;
+        let (next_raw, next_digest) = next.serialize_verified(current)?;
+        Ok((
+            CatalogDelta {
+                expected_catalog_digest: self.prior_catalog_digest.clone(),
+                next_digest,
+                next,
+            },
+            next_raw,
+        ))
     }
 
     // Neither an absent head observation nor an empty catalog is authority:
@@ -931,6 +1078,141 @@ impl UpdateDraft {
     }
     pub fn head_key(&self) -> &str {
         &self.head_key
+    }
+
+    pub(crate) fn plan_with_verified_prior(
+        expected: &HostSnapshot,
+        current: &HostSnapshot,
+        catalog: &Catalog,
+        verified_prior_digest: &str,
+        expected_catalog_digest: &str,
+        selected: UpdateSplit,
+        observed_prior_head: &ObservedSplitHead,
+    ) -> Result<Self> {
+        expected.verify_matches(current)?;
+        let path_key = selected.validate(current)?;
+        hold_ensure(
+            verified_prior_digest == expected_catalog_digest,
+            CatalogHold::reject(HoldKind::CatalogCasConflict, "catalog predecessor changed"),
+        )?;
+        let stored_prior = catalog.rows.get(&path_key).ok_or_else(|| {
+            CatalogHold::reject(
+                HoldKind::PathOrIdentityConflict,
+                "update path missing from current catalog",
+            )
+            .into_error()
+        })?;
+        hold_ensure(
+            stored_prior == &selected.prior_head && observed_prior_head == &selected.prior_head,
+            CatalogHold::reject(
+                HoldKind::RemoteEvidenceMismatch,
+                "observed or catalog prior head/manifest/seal does not match expected predecessor",
+            ),
+        )?;
+        hold_ensure(
+            !catalog.rows.iter().any(|(k, row)| {
+                k != &path_key
+                    && (row.logical_id == selected.logical_id
+                        || row.source_identity_digest == selected.source_identity_digest)
+            }),
+            CatalogHold::reject(
+                HoldKind::PathOrIdentityConflict,
+                "update logical or source identity collides with another catalog row",
+            ),
+        )?;
+        let head_key = current.split_head_key(&selected.logical_id)?;
+        Ok(Self {
+            host: current.clone(),
+            prior_catalog_digest: verified_prior_digest.to_owned(),
+            prior_catalog_generation: catalog.generation,
+            selected,
+            path_key,
+            head_key,
+        })
+    }
+
+    pub(crate) fn commit_delta_with_verified_prior(
+        &self,
+        current: &HostSnapshot,
+        catalog: &Catalog,
+        verified_prior_digest: &str,
+        current_selected: &UpdateSplit,
+        observed: &ObservedSplitHead,
+    ) -> Result<(CatalogDelta, Vec<u8>)> {
+        self.host.verify_matches(current)?;
+        if self.selected.recipe != current_selected.recipe {
+            return Err(CatalogHold::hold_no_replay(
+                HoldKind::PolicyOrSelectionDrift,
+                None,
+                "policy/recipe binding changed between preparation and commit",
+            )
+            .into_error());
+        }
+        hold_ensure(
+            &self.selected == current_selected,
+            CatalogHold::hold_no_replay(
+                HoldKind::SourceLateDrift,
+                None,
+                "held source or prior head binding changed between preparation and commit",
+            ),
+        )?;
+        hold_ensure(
+            catalog.generation == self.prior_catalog_generation
+                && verified_prior_digest == self.prior_catalog_digest,
+            CatalogHold::reject(
+                HoldKind::CatalogCasConflict,
+                "catalog CAS predecessor changed",
+            ),
+        )?;
+        hold_ensure(
+            catalog.rows.get(&self.path_key) == Some(&self.selected.prior_head),
+            CatalogHold::reject(
+                HoldKind::CatalogCasConflict,
+                "catalog prior row changed before update CAS",
+            ),
+        )?;
+        let expected_gen = self.selected.next_generation()?;
+        hold_ensure(
+            observed.validate(current)? == self.path_key
+                && observed.key == self.head_key
+                && observed.path == self.selected.path
+                && observed.generation == expected_gen
+                && observed.logical_id == self.selected.logical_id
+                && observed.source_identity_digest == self.selected.source_identity_digest
+                && observed.logical_digest == self.selected.logical_digest
+                && observed.logical_bytes == self.selected.logical_bytes
+                && observed.manifest_digest == self.selected.prepared_manifest_digest
+                && observed.head_digest == self.selected.prepared_head_digest
+                && observed.policy_revision == current.policy_revision
+                && observed.split_revision == current.split_revision,
+            CatalogHold::hold_no_replay(
+                HoldKind::RemoteEvidenceMismatch,
+                None,
+                "observed update head does not prove exact next generation",
+            ),
+        )?;
+        let mut next = catalog.clone();
+        let replaced = next.rows.insert(self.path_key.clone(), observed.clone());
+        hold_ensure(
+            replaced.as_ref() == Some(&self.selected.prior_head),
+            CatalogHold::reject(
+                HoldKind::CatalogCasConflict,
+                "replaced catalog row did not match prior head",
+            ),
+        )?;
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .context("catalog generation overflow")?;
+        let (next_raw, next_digest) = next.serialize_verified(current)?;
+        Ok((
+            CatalogDelta {
+                expected_catalog_digest: self.prior_catalog_digest.clone(),
+                next_digest,
+                next,
+            },
+            next_raw,
+        ))
     }
 
     pub fn plan(
