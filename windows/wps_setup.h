@@ -388,6 +388,10 @@ struct WpsSetup{
     TextBlock cloudNote{nullptr};
     ToggleSwitch conflictCopies{nullptr};
     CheckBox rapidUpload{nullptr};
+    ToggleSwitch trackOriginal{nullptr},restoreOriginal{nullptr};
+    TextBlock originalRecoveryNote{nullptr};
+    cloudsync::wps_existing_edit::RecoveryOptions openedOriginalRecovery;
+    bool originalRecoveryUntransformed=true,originalRecoveryCloudKnown=true,suppressOriginalRecovery=false;
     std::optional<std::wstring> savedRapidUpload;
     std::optional<cloudsync::wps_existing_edit::Scope> openedEditScope;
     std::optional<std::wstring> openedCookieReference;

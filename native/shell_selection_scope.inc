@@ -275,7 +275,8 @@ bool registry_provider_admitted(std::wstring const& id){
 }
 // Do not infer ownership from GUID_NULL. Require an exact, versioned provider
 // and generation in both WinRT lookups and the kernel's root identity.
-bool joint_registration(StorageProviderSyncRootInfo const& info,const wchar_t* root,cs_registration::Identity& binding){
+bool joint_schema_definition(StorageProviderSyncRootInfo const& info);
+bool joint_registration(StorageProviderSyncRootInfo const& info,const wchar_t* root,cs_registration::Identity& binding,bool require_schema=false){
     const auto id=root_id(root);
     if(!matching_registration_fields(info,root,nullptr)||!registry_root(id,root)||!registry_provider_admitted(id))return false;
     if(info.ProviderId()!=provider&&info.ProviderId()!=winrt::guid{})return false;
@@ -289,6 +290,7 @@ bool joint_registration(StorageProviderSyncRootInfo const& info,const wchar_t* r
     winrt::com_array<uint8_t> other;
     CryptographicBuffer::CopyToByteArray(by_folder.Context(),other);
     if(other.size()!=sizeof binding||memcmp(other.data(),&binding,sizeof binding)!=0)return false;
+    if(require_schema&&!cs_registration::complete_joint_schema_pair(joint_schema_definition(info),joint_schema_definition(by_folder)))return false;
     std::vector<uint8_t> storage(8192);DWORD used=0;
     auto hr=CfGetSyncRootInfoByPath(root,CF_SYNC_ROOT_INFO_STANDARD,storage.data(),static_cast<DWORD>(storage.size()),&used);
     if(FAILED(hr)||used>storage.size()||used<offsetof(CF_SYNC_ROOT_STANDARD_INFO,SyncRootIdentity)+sizeof binding)return false;
@@ -334,6 +336,55 @@ bool joint_schema_definition(StorageProviderSyncRootInfo const& info){
         ++count;
     }
     return count==std::size(joint_property_definitions);
+}
+bool joint_schema_definition_v3(StorageProviderSyncRootInfo const& info);
+// Configure an unregistered in-memory object only; no Register, CF connect,
+// SetAsync or existing-root route. The future owner must acquire the actual
+// current evidence and pass the fresh preparation before calling Register.
+[[maybe_unused]] bool prepare_fresh_joint_v3_definition(
+    StorageProviderSyncRootInfo const& info,cs_registration::FreshV3Admission const& admission,GUID const& generation){
+    cs_registration::IdentityV3 identity{};
+    if(!info||!cs_registration::prepare_fresh_v3_identity(admission,generation,identity)||
+       (info.Context()&&info.Context().Length()!=0)||info.StorageProviderItemPropertyDefinitions().Size()!=0)return false;
+    static_assert(std::size(joint_property_definitions)+1==cs_registration::joint_v3_definition_count);
+    const auto bytes=reinterpret_cast<const uint8_t*>(&identity);
+    info.Context(CryptographicBuffer::CreateFromByteArray(array_view<const uint8_t>(bytes,bytes+sizeof identity)));
+    for(auto const& def:joint_property_definitions){
+        StorageProviderItemPropertyDefinition p;
+        p.Id(def.id);p.DisplayNameResource(def.name);
+        info.StorageProviderItemPropertyDefinitions().Append(p);
+    }
+    StorageProviderItemPropertyDefinition split;
+    split.Id(cs_registration::joint_v3_split_property_id);
+    split.DisplayNameResource(cs_registration::joint_v3_split_property_name);
+    info.StorageProviderItemPropertyDefinitions().Append(split);
+    winrt::com_array<uint8_t> actual;
+    CryptographicBuffer::CopyToByteArray(info.Context(),actual);
+    return actual.size()==sizeof identity&&memcmp(actual.data(),&identity,sizeof identity)==0&&joint_schema_definition_v3(info);
+}
+// Strict V3 observation only; do not change V2 schema or lifecycle admission.
+bool joint_schema_definition_v3(StorageProviderSyncRootInfo const& info){
+    size_t count=0;
+    for(auto const& d:info.StorageProviderItemPropertyDefinitions()){
+        if(count<std::size(joint_property_definitions)){
+            if(d.Id()!=joint_property_definitions[count].id||
+               d.DisplayNameResource()!=joint_property_definitions[count].name)return false;
+        }else if(count==std::size(joint_property_definitions)){
+            if(d.Id()!=cs_registration::joint_v3_split_property_id||d.DisplayNameResource()!=cs_registration::joint_v3_split_property_name)return false;
+        }else return false;
+        ++count;
+    }
+    return count==cs_registration::joint_v3_definition_count;
+}
+bool joint_v3_view(StorageProviderSyncRootInfo const& info,const wchar_t* root,
+    BY_HANDLE_FILE_INFORMATION const& physical,cs_registration::IdentityV3& binding){
+    if(!info||info.Id()!=root_id(root)||!info.Path()||
+       !same_path(info.Path().Path().c_str(),shell_path(root))||
+       !info.Context()||(info.ProviderId()!=provider&&info.ProviderId()!=winrt::guid{})||
+       !joint_schema_definition_v3(info))return false;
+    winrt::com_array<uint8_t> context;
+    CryptographicBuffer::CopyToByteArray(info.Context(),context);
+    return cs_registration::decode_v3(context.data(),context.size(),physical,binding);
 }
 bool cloud_placeholder_or_plain_dir_tag(FILE_ATTRIBUTE_TAG_INFO const& tag){
     if(!(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return true;
@@ -617,8 +668,119 @@ extern "C" int32_t cs_shell_joint_generation(const wchar_t* root,uint8_t* genera
         if(!joint_schema_icons(icons))return S_FALSE;
         auto info=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
         cs_registration::Identity binding{};
-        if(!generation||!joint_registration(info,root,binding)||!joint_schema_definition(info))return S_FALSE;
+        if(!generation||!joint_registration(info,root,binding,true))return S_FALSE;
         memcpy(generation,&binding.generation,sizeof(GUID));
+        return S_OK;
+    }catch(...){return winrt::to_hresult();}
+}
+// Read-only observation of an already qualified V3 registration. Never
+// register, reconnect, unregister, change properties or imply policy authority.
+extern "C" int32_t cs_shell_observe_joint_v3_registration(const wchar_t* root,uint8_t* generation,uint64_t* volume,uint64_t* file){
+    try{
+        if(!root||!*root||!generation||!volume||!file)return E_INVALIDARG;
+        memset(generation,0,sizeof(GUID));*volume=0;*file=0;
+        ScopeApartment apartment;
+        ScopeIcons icons;
+        if(!joint_schema_icons(icons)||!FindResourceW(icons.image.value,MAKEINTRESOURCEW(cs_registration::joint_v3_split_resource_id),MAKEINTRESOURCEW(14)))return S_FALSE;
+        Handle held{CreateFileW(root,FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        if(held.h==INVALID_HANDLE_VALUE)return S_FALSE;
+        BY_HANDLE_FILE_INFORMATION physical{};
+        FILE_ATTRIBUTE_TAG_INFO tag{};
+        if(!GetFileInformationByHandle(held.h,&physical)||!physical.dwVolumeSerialNumber||
+           !(physical.nFileIndexHigh||physical.nFileIndexLow)||
+           !GetFileInformationByHandleEx(held.h,FileAttributeTagInfo,&tag,sizeof tag)||
+           !(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||!cloud_placeholder_or_plain_dir_tag(tag))return S_FALSE;
+        const auto initial_name=final_name(held.h);
+        const uint64_t root_file=(uint64_t(physical.nFileIndexHigh)<<32)|physical.nFileIndexLow;
+        const auto id=root_id(root);
+        auto observe=[&](cs_registration::IdentityV3& binding){
+            if(!registry_root(id,root)||!registry_provider_admitted(id)||
+               !identity(held.h,physical.dwVolumeSerialNumber,root_file)||!same_path(final_name(held.h),initial_name))return false;
+            const auto named=folder_id(root);
+            if(named.dwVolumeSerialNumber!=physical.dwVolumeSerialNumber||
+               named.nFileIndexHigh!=physical.nFileIndexHigh||named.nFileIndexLow!=physical.nFileIndexLow)return false;
+            auto by_id=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+            if(!joint_v3_view(by_id,root,physical,binding))return false;
+            auto by_folder=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(by_id.Path());
+            cs_registration::IdentityV3 other{};
+            if(!joint_v3_view(by_folder,root,physical,other)||memcmp(&binding,&other,sizeof binding)!=0)return false;
+            std::vector<uint8_t> storage(8192);DWORD used=0;
+            const auto hr=CfGetSyncRootInfoByHandle(held.h,CF_SYNC_ROOT_INFO_STANDARD,storage.data(),static_cast<DWORD>(storage.size()),&used);
+            if(FAILED(hr)||used>storage.size()||used<offsetof(CF_SYNC_ROOT_STANDARD_INFO,SyncRootIdentity)+sizeof binding)return false;
+            const auto* cf=reinterpret_cast<CF_SYNC_ROOT_STANDARD_INFO const*>(storage.data());
+            return cf->SyncRootIdentityLength==sizeof binding&&memcmp(cf->SyncRootIdentity,&binding,sizeof binding)==0&&
+                uint64_t(cf->SyncRootFileId.QuadPart)==root_file;
+        };
+        cs_registration::IdentityV3 first{},last{};
+        if(!observe(first)||!observe(last)||memcmp(&first,&last,sizeof first)!=0||
+           !identity(held.h,physical.dwVolumeSerialNumber,root_file)||!same_path(final_name(held.h),initial_name))return S_FALSE;
+        memcpy(generation,&last.generation,sizeof(GUID));*volume=physical.dwVolumeSerialNumber;*file=root_file;
+        return S_OK;
+    }catch(...){return winrt::to_hresult();}
+}
+// Explicit diagnostic only: two complete, matching observations of the exact
+// existing root under a non-deletable physical lease. Never mutate a root.
+extern "C" int32_t cs_shell_explorer_schema_status(const wchar_t* root,uint32_t* status){
+    using namespace cs_registration;
+    try{
+        if(!root||!*root||!status)return E_INVALIDARG;
+        *status=0;
+        if(!std::filesystem::path(root).is_absolute())return E_INVALIDARG;
+        ScopeApartment apartment;
+        Handle held{CreateFileW(root,FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        if(held.h==INVALID_HANDLE_VALUE)return S_FALSE;
+        BY_HANDLE_FILE_INFORMATION physical{};
+        FILE_ATTRIBUTE_TAG_INFO tag{};
+        if(!GetFileInformationByHandle(held.h,&physical)||!physical.dwVolumeSerialNumber||
+           !(physical.nFileIndexHigh||physical.nFileIndexLow)||
+           !GetFileInformationByHandleEx(held.h,FileAttributeTagInfo,&tag,sizeof tag)||
+           !(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||!cloud_placeholder_or_plain_dir_tag(tag))return S_FALSE;
+        const auto initial_name=final_name(held.h);
+        if(initial_name.empty())return S_FALSE;
+        const uint64_t root_file=(uint64_t(physical.nFileIndexHigh)<<32)|physical.nFileIndexLow;
+        const auto id=root_id(root);
+        auto view=[](StorageProviderSyncRootInfo const& info){
+            if(info.StorageProviderItemPropertyDefinitions().Size()==0)return SchemaView::Empty;
+            if(scope_definition(info))return SchemaView::ScopeOnly;
+            if(joint_schema_definition(info))return SchemaView::CompleteJointV2;
+            return SchemaView::Other;
+        };
+        struct Snapshot { ExistingSchema schema{ExistingSchema::Unknown};std::vector<uint8_t> context; };
+        auto observe=[&](Snapshot& result){
+            if(!registry_root(id,root)||!registry_provider_admitted(id)||
+               !identity(held.h,physical.dwVolumeSerialNumber,root_file)||!same_path(final_name(held.h),initial_name))return false;
+            const auto named=folder_id(root);
+            if(named.dwVolumeSerialNumber!=physical.dwVolumeSerialNumber||
+               named.nFileIndexHigh!=physical.nFileIndexHigh||named.nFileIndexLow!=physical.nFileIndexLow)return false;
+            auto by_id=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+            if(!matching_registration_fields(by_id,root,nullptr)||
+               (by_id.ProviderId()!=provider&&by_id.ProviderId()!=winrt::guid{}))return false;
+            auto by_folder=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(by_id.Path());
+            if(!matching_registration_fields(by_folder,root,nullptr)||
+               (by_folder.ProviderId()!=provider&&by_folder.ProviderId()!=winrt::guid{}))return false;
+            winrt::com_array<uint8_t> a,b;
+            CryptographicBuffer::CopyToByteArray(by_id.Context(),a);
+            CryptographicBuffer::CopyToByteArray(by_folder.Context(),b);
+            if(a.size()==0||a.size()!=b.size()||memcmp(a.data(),b.data(),a.size()))return false;
+            const bool legacy=is_legacy(a.data(),a.size());
+            Identity v2{};
+            const bool joint=decode(a.data(),a.size(),physical,v2);
+            if(legacy==joint||!root_witness(held.h,root_file,joint?&v2:nullptr))return false;
+            auto first=view(by_id),second=view(by_folder);
+            bool resource_qualified=false;
+            if(joint&&first==SchemaView::CompleteJointV2&&second==first){
+                ScopeIcons icons;resource_qualified=joint_schema_icons(icons);
+            }
+            result.schema=classify_existing_schema(legacy,joint,first,second,resource_qualified);
+            result.context.assign(a.begin(),a.end());
+            return result.schema!=ExistingSchema::Unknown;
+        };
+        Snapshot first,last;
+        if(!observe(first)||!observe(last)||first.schema!=last.schema||first.context!=last.context||
+           !identity(held.h,physical.dwVolumeSerialNumber,root_file)||!same_path(final_name(held.h),initial_name))return S_FALSE;
+        *status=static_cast<uint32_t>(last.schema);
         return S_OK;
     }catch(...){return winrt::to_hresult();}
 }
@@ -633,7 +795,7 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
         if(!joint_schema_icons(icons))return S_FALSE;
         auto registered=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
         cs_registration::Identity binding{};
-        if(!generation||!joint_registration(registered,root,binding)||!joint_schema_definition(registered)||
+        if(!generation||!joint_registration(registered,root,binding,true)||
            memcmp(generation,&binding.generation,sizeof(GUID))!=0)return S_FALSE;
         const auto rp=std::filesystem::path(root),ip=std::filesystem::path(path);
         if(!rp.is_absolute()||!ip.is_absolute())return S_FALSE;
@@ -717,7 +879,7 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
             StorageFile::GetFileFromPathAsync(shell_path(path)).get().as<IStorageItem>();
         if(!same_path(item.Path().c_str(),shell_path(path))||!verify())return S_FALSE;
         auto latest=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
-        cs_registration::Identity current{};if(!joint_registration(latest,root,current)||memcmp(&binding,&current,sizeof binding)!=0||!joint_schema_definition(latest)||!verify())return S_FALSE;
+        cs_registration::Identity current{};if(!joint_registration(latest,root,current,true)||memcmp(&binding,&current,sizeof binding)!=0||!verify())return S_FALSE;
         attempted=true;
         StorageProviderItemProperties::SetAsync(item,properties).get();
         if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);

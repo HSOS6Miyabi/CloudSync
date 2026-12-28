@@ -192,6 +192,26 @@ set(CLOUDSYNC_TEST_DISPOSABLE_SID "" CACHE STRING "Verified disposable Windows t
 if(NOT CLOUDSYNC_TEST_DISPOSABLE_SID STREQUAL "" AND NOT CLOUDSYNC_TEST_DISPOSABLE_SID MATCHES "^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$")
     message(FATAL_ERROR "Invalid disposable first-use test principal SID")
 endif()
+# Separate normal selection settings helper candidate. It is not a fixture and
+# is not a dependency of the existing default Desktop/package. A future
+# approved normal install includes it only with its exact protected receipt.
+add_executable(CloudSyncSelectionSettings WIN32 EXCLUDE_FROM_ALL managed_selection_settings_main.cpp app.manifest)
+target_compile_definitions(CloudSyncSelectionSettings PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_features(CloudSyncSelectionSettings PRIVATE cxx_std_20)
+target_compile_options(CloudSyncSelectionSettings PRIVATE /bigobj /utf-8 /W4)
+target_include_directories(CloudSyncSelectionSettings PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/.winapp/include")
+target_link_directories(CloudSyncSelectionSettings PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/.winapp/lib/${APP_ARCH}")
+target_link_libraries(CloudSyncSelectionSettings PRIVATE WindowsApp OneCoreUap Microsoft.WindowsAppRuntime.Bootstrap ole32 shell32 advapi32 crypt32 gdi32 user32 wintrust bcrypt dwmapi winhttp ws2_32)
+add_custom_command(TARGET CloudSyncSelectionSettings POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${BOOTSTRAP_DLL}" "$<TARGET_FILE_DIR:CloudSyncSelectionSettings>")
+
+# Pure typed settings/batch receipt contract; no helper launch, runtime
+# admission or default/package dependency. Keep assertions in Release too.
+add_executable(CloudSyncManagedActiveContractTest EXCLUDE_FROM_ALL managed_workspace_picker_active_contract_test.cpp)
+target_compile_definitions(CloudSyncManagedActiveContractTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_features(CloudSyncManagedActiveContractTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncManagedActiveContractTest PRIVATE /utf-8 /W4 /UNDEBUG)
+target_link_libraries(CloudSyncManagedActiveContractTest PRIVATE WindowsApp ole32 bcrypt)
+
 add_executable(CloudSyncDesktopFirstUseTest WIN32 EXCLUDE_FROM_ALL main.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
 set_target_properties(CloudSyncDesktopFirstUseTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/developer-first-use/$<CONFIG>")
 get_target_property(FIRST_USE_DEFS CloudSyncDesktop COMPILE_DEFINITIONS)

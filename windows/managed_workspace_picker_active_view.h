@@ -1,0 +1,65 @@
+#pragma once
+#include "managed_workspace_picker_active_model.h"
+#include <winrt/Microsoft.UI.Xaml.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <functional>
+namespace managed_workspace_picker::active::ui {
+namespace ux=winrt::Microsoft::UI::Xaml;namespace controls=ux::Controls;namespace automation=ux::Automation;
+struct Actions{std::function<void()> status,reviewSelected,reviewRestore,confirm,cancel,batch;};
+inline std::wstring t(bool zh,wchar_t const* en,wchar_t const* cn){return zh?cn:en;}
+inline controls::TextBlock text(std::wstring const& value,double size=14){controls::TextBlock b;b.Text(winrt::hstring(value));b.TextWrapping(ux::TextWrapping::Wrap);b.FontSize(size);return b;}
+inline controls::Button action(std::wstring const& label,wchar_t const* id,bool enabled,std::function<void()> callback){controls::Button b;auto tb=text(label);b.Content(tb);b.IsEnabled(enabled&&!!callback);automation::AutomationProperties::SetAutomationId(b,id);automation::AutomationProperties::SetName(b,winrt::hstring(label));b.Click([callback=std::move(callback)](auto&&,auto&&){if(callback)callback();});return b;}
+inline controls::TextBox complete_roots(Selection const& selection,bool zh){
+    controls::TextBox box;box.IsReadOnly(true);box.AcceptsReturn(true);box.TextWrapping(ux::TextWrapping::Wrap);box.MaxHeight(180);box.MinHeight(48);controls::ScrollViewer::SetVerticalScrollBarVisibility(box,controls::ScrollBarVisibility::Auto);std::wstring value;
+    if(selection.all)value=t(zh,L"All folders (ordinary scope)",L"全部文件夹（普通同步范围）");else for(auto const& root:selection.roots){if(!value.empty())value+=L"\r\n";value+=root;}
+    box.Text(winrt::hstring(value));automation::AutomationProperties::SetName(box,winrt::hstring(t(zh,L"Complete canonical scope roots",L"完整规范化同步范围目录")));return box;
+}
+inline std::wstring counts(Counts const& c,bool zh){return t(zh,L"Included ",L"纳入 ")+std::to_wstring(c.included)+t(zh,L"; transit ",L"；仅通行 ")+std::to_wstring(c.traverseOnly)+t(zh,L"; excluded ",L"；排除 ")+std::to_wstring(c.excluded);}
+inline void presence(controls::StackPanel const& p,PresenceCounts const& c,bool zh){p.Children().Append(text(t(zh,L"Local only: ",L"仅本地：")+counts(c.local,zh)));p.Children().Append(text(t(zh,L"Remote only: ",L"仅远端：")+counts(c.remote,zh)));p.Children().Append(text(t(zh,L"Both: ",L"两端都有：")+counts(c.both,zh)));}
+inline controls::ScrollViewer render(Model const& model,bool hasDraft,bool hasContext,bool chinese,Actions actions){
+    auto v=model.view();controls::StackPanel body;body.Spacing(10);body.Padding({16,12,16,12});
+    body.Children().Append(text(t(chinese,L"Active sync scope",L"当前同步范围"),20));
+    body.Children().Append(text(t(chinese,L"Reviewing does not change settings. Confirming changes only the local scope record; it does not start sync, download excluded files or delete anything.",L"预览不会修改设置。确认只修改本地同步范围记录，不会立即同步、下载排除的文件或删除文件。")));
+    body.Children().Append(text(t(chinese,L"Folder selection uses the authenticated managed catalog's logical names. Content encryption and compression are not changed by choosing folders. External encrypted filename namespaces are not interpreted here.",L"选择文件夹使用已验证托管目录中的逻辑名称，不改变内容加密或压缩配置。此处不会解释外部加密文件名命名空间。")));
+    if(v.contentConfiguration){auto const& c=*v.contentConfiguration;
+        body.Children().Append(text(t(chinese,L"Verified configured content encryption: ",L"已验证的内容加密配置：")+(c.contentCrypt?t(chinese,L"enabled",L"开启"):t(chinese,L"disabled",L"关闭"))+t(chinese,L"; compression: ",L"；压缩：")+c.compression));
+        body.Children().Append(text(t(chinese,L"This is the profile configuration, not a claim that every existing file uses the same format.",L"此为配置，不表示每个历史文件均使用同一格式。")));
+    }
+    if(v.lastConfirmed)body.Children().Append(text(t(chinese,L"Scope confirmed and independently read back. No synchronization was started.",L"范围已确认，并已独立读取核验。未启动同步。")));
+    if(v.state==ModelState::Unavailable){body.Children().Append(text(t(chinese,L"Unavailable: a verified matching app/companion and launch gate are required.",L"暂不可用：需要已验证的匹配应用、命令行组件及进程启动授权。")));}
+    else if(v.status){auto const& s=*v.status;body.Children().Append(text(t(chinese,L"Verified active revision: ",L"已验证当前版本：")+std::to_wstring(s.revision)));
+        if(s.selection){body.Children().Append(text(s.selection->all?t(chinese,L"Ordinary All scope",L"普通全部同步范围"):t(chinese,L"Selected folders (canonical roots)",L"已选文件夹（规范化目录）")+L" ("+std::to_wstring(s.selection->roots.size())+L")"));body.Children().Append(complete_roots(*s.selection,chinese));}
+        if(s.uncertain)body.Children().Append(text(t(chinese,L"Publication is uncertain. Inspect current status; no further confirmation is allowed.",L"上次范围写入状态不明确。请检查当前状态；暂不允许再次确认。")));
+        else if(s.ordinaryHeld)body.Children().Append(text(t(chinese,L"Ordinary unrestricted sync is held. The separate fresh-only action handles at most 128 currently qualified new files under selected existing typed directories; continuous sync, replacements, moves, deletions and preview publication are not enabled.",L"普通全量同步已暂停。独立的新增文件操作最多处理所选实际目录下当前已核验的 128 个新文件；不启用持续同步、替换、移动、删除或预览发布。")));
+    }else body.Children().Append(text(v.state==ModelState::Unknown?t(chinese,L"Previous scope or content operation is uncertain. Refresh verified status before a new explicit request; never assume rollback.",L"上次范围或内容操作状态不明。请刷新已验证状态后再明确发起新请求，不能假定已回滚。"):t(chinese,L"Load current verified scope before reviewing changes.",L"请先读取当前已验证的同步范围。")));
+    body.Children().Append(action(t(chinese,L"Refresh active status",L"刷新当前范围"),L"ManagedActiveRefresh",v.canStatus,std::move(actions.status)));
+    if(v.generation)body.Children().Append(text(t(chinese,L"Verified catalog generation: ",L"已验证目录代数：")+std::to_wstring(*v.generation)));
+    body.Children().Append(action(t(chinese,L"Sync new files in currently active selected folders",L"同步当前生效的已选目录中的新增文件"),L"ManagedActiveSyncFreshBatch",v.canBatch,std::move(actions.batch)));
+    body.Children().Append(text(t(chinese,L"Explicit one-time action for the confirmed active roots above, not an unconfirmed draft. Existing files and excluded files are not transferred; unsupported changes stop the batch. A held operation may have completed some files; inspect the result rather than retry automatically.",L"仅在明确点击后执行一次，使用上方已确认生效的目录，不使用尚未确认的草稿。已有文件与排除文件不传输；遇到不支持的变化即停止批次。若中止，部分文件可能已处理；请检查结果，不会自动重试。")));
+    if(v.batch){auto const& b=*v.batch;auto complete=b.status==BatchStatus::CompleteFreshOnly&&v.batchReadbackVerified;
+        body.Children().Append(text(complete?t(chinese,L"Initial fresh files completed (not a full sync).",L"初始新增文件已完成（非完整同步）。"):
+            v.batchReadbackVerified?t(chinese,L"Held: partial/uncertain content; current scope and catalog independently read back.",L"已暂停：部分完成或状态不明；已独立读取当前范围与目录。"):
+            t(chinese,L"Historical child report; independent current readback not qualified. Do not assume success or rollback.",L"子进程历史报告；当前独立读取未通过。不能假定成功或回滚。"),16));
+        body.Children().Append(text(t(chinese,L"Reported completed: ",L"报告已完成：")+std::to_wstring(b.completed.size())+L"/"+std::to_wstring(b.initialCount)+t(chinese,L"; uploaded ",L"；上传 ")+std::to_wstring(b.uploaded)+t(chinese,L"; downloaded ",L"；下载 ")+std::to_wstring(b.downloaded)));
+        body.Children().Append(text(t(chinese,L"Reported last verified generation: ",L"报告最后已验证代数：")+std::to_wstring(b.lastVerifiedGeneration)));
+        if(v.batchObservedGeneration)body.Children().Append(text(t(chinese,L"Independent post-operation generation: ",L"操作后独立读取代数：")+std::to_wstring(*v.batchObservedGeneration)));
+        if(!b.completed.empty()){controls::TextBox paths;paths.IsReadOnly(true);paths.AcceptsReturn(true);paths.TextWrapping(ux::TextWrapping::Wrap);paths.MaxHeight(180);controls::ScrollViewer::SetVerticalScrollBarVisibility(paths,controls::ScrollBarVisibility::Auto);
+            std::wstring display;for(auto const& item:b.completed){if(!display.empty())display+=L"\r\n";display+=item.display;}paths.Text(winrt::hstring(display));
+            automation::AutomationProperties::SetAutomationId(paths,L"ManagedActiveBatchCompleted");automation::AutomationProperties::SetName(paths,winrt::hstring(t(chinese,L"Reported completed file paths",L"报告已完成文件路径")));body.Children().Append(paths);}
+        if(b.uncertain)body.Children().Append(text(t(chinese,L"Uncertain target (inspect, no automatic replay): ",L"状态不明的目标（请检查，不自动重放）：")+b.uncertain->display));
+    }
+    if(!hasContext)body.Children().Append(text(t(chinese,L"Refresh the folder tree before reviewing a draft or restoring All.",L"请先刷新文件夹树，再审核草稿或恢复全部范围。")));
+    body.Children().Append(action(t(chinese,L"Review selected-folder draft",L"审核所选文件夹草稿"),L"ManagedActiveReviewSelected",v.canReview&&hasDraft,std::move(actions.reviewSelected)));
+    body.Children().Append(action(t(chinese,L"Review restoring All",L"审核恢复全部范围"),L"ManagedActiveReviewRestore",v.canRestore&&hasContext,std::move(actions.reviewRestore)));
+    if(v.review){auto const& r=*v.review;body.Children().Append(text(r.draft.selection.all?t(chinese,L"Restore All — reviewed, not applied",L"恢复全部范围——已审核，尚未生效"):t(chinese,L"Selected folders — reviewed, not applied",L"选择的文件夹——已审核，尚未生效"),18));
+        body.Children().Append(complete_roots(r.draft.selection,chinese));body.Children().Append(text(t(chinese,L"Files",L"文件"),16));presence(body,r.files,chinese);body.Children().Append(text(t(chinese,L"Explicit directories",L"实际目录"),16));presence(body,r.directories,chinese);
+        body.Children().Append(text(r.draft.selection.all?t(chinese,L"Restoring All does not retrieve or delete files now. A later explicitly requested ordinary sync may reconcile previously excluded files.",L"恢复全部范围不会立即下载或删除文件；之后明确执行普通同步时，可能处理此前排除的文件。"):t(chinese,L"Only the listed canonical folders will become active. Excluded content remains in place. This does not start a synchronization.",L"仅列表中的规范化目录会成为有效范围。排除内容原样保留，此操作不会启动同步。")));
+        if(!r.typedDirsReady)body.Children().Append(text(t(chinese,L"This draft cannot be confirmed in the first version: selected directories must already exist as typed directories on both sides.",L"此草稿暂不能确认：首版要求选中的目录已在本地和远端作为实际目录存在。")));
+        body.Children().Append(action(r.draft.selection.all?t(chinese,L"Confirm restore All (no sync)",L"确认恢复全部范围（不立即同步）"):t(chinese,L"Confirm selected folders (no sync)",L"确认所选文件夹（不立即同步）"),L"ManagedActiveConfirm",v.canConfirm,std::move(actions.confirm)));
+    }
+    if(v.state==ModelState::Busy)body.Children().Append(text(t(chinese,L"Waiting for the owned operation to finish. A confirmation or content batch cannot be canceled or retried while its outcome is unresolved.",L"正在等待操作自然结束。确认或批量内容操作的结果未明确前，不能取消或重试。")));
+    if(v.canCancel)body.Children().Append(action(t(chinese,L"Cancel review/status observation",L"取消审核或状态查询"),L"ManagedActiveCancelObservation",true,std::move(actions.cancel)));
+    controls::ScrollViewer scroll;scroll.Content(body);scroll.VerticalScrollBarVisibility(controls::ScrollBarVisibility::Auto);return scroll;
+}
+}

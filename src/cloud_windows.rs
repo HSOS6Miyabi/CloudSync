@@ -37,8 +37,11 @@ extern "C"{
     fn cs_shell_registered(p:*const u16)->i32;
     fn cs_shell_notification_stats(item_updates:*mut u64,dir_refreshes:*mut u64,reset:i32)->i32;
     fn cs_shell_query_sync_root(root:*const u16,out:*mut u8,cap:u32,written:*mut u32)->i32;
+    fn cs_shell_explorer_schema_status(root:*const u16,status:*mut u32)->i32;
     fn cs_shell_read_item_properties(p:*const u16,out:*mut u8,cap:u32,written:*mut u32)->i32;
+    fn cs_shell_read_joint_custom_states(root:*const u16,path:*const u16,out:*mut u8,cap:u32,written:*mut u32)->i32;
     fn cs_shell_joint_generation(root:*const u16,generation:*mut u8)->i32;
+    fn cs_shell_observe_joint_v3_registration(root:*const u16,generation:*mut u8,volume:*mut u64,file:*mut u64)->i32;
     fn cs_shell_publish_joint_vector(root:*const u16,path:*const u16,generation:*const u8,root_volume:u64,root_file:u64,
         volume:u64,file:u64,is_directory:i32,prop_ids:*const u8,icon_ids:*const u16,count:u32)->i32;
     fn cs_machine_witness_context(base:*mut u16,base_cap:u32,sid:*mut u16,sid_cap:u32)->i32;
@@ -133,6 +136,25 @@ pub fn local_thumbnail_available(p:&Path)->Result<bool>{
 pub fn placeholder_is_pinned(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pin==1))}
 pub fn explorer_registered(p:&Path)->Result<bool>{Ok(hr(unsafe{cs_shell_registered(wide(p).as_ptr())})?==0)}
 pub fn placeholder_is_excluded(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pin==3))}
+// ID1 requires both the pin and the original exclusion marker to be gone.
+// A non-placeholder result must identify an ordinary non-reparse item, not
+// an unavailable or ambiguous Cloud Filter observation.
+pub(crate) fn joint_scope_pin_observation(p:&Path)->Result<Option<bool>>{
+    use std::os::windows::fs::MetadataExt;
+    match details(p)?{
+        Some(d)=>{
+            ensure!((0..=4).contains(&d.pin),"unknown Cloud Filter pin state");
+            Ok(Some(d.pin==3||d.identity==EXCLUDED_ID))
+        }
+        None=>{
+            let m=std::fs::symlink_metadata(p)?;
+            ensure!((m.is_file()||m.is_dir())&&!m.file_type().is_symlink()&&
+                m.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0,
+                "joint scope ordinary item cannot be confirmed");
+            Ok(None)
+        }
+    }
+}
 // Explorer feedback is advisory: report one fixed diagnostic per failure
 // class in this process, without a path, raw error, or sync-result change.
 fn shell_feedback_first_failure(status:i32,reported:&std::sync::atomic::AtomicBool)->bool{
@@ -248,6 +270,63 @@ pub fn shell_query_sync_root(root:&Path)->Result<SyncRootQueryReport>{
     buf.truncate(written as usize);
     Ok(serde_json::from_slice(&buf)?)
 }
+/// Explicit read-only diagnosis of the exact existing legacy or V2 root.
+/// Unknown is not proven absence; no status permits migration or deletion.
+#[derive(Clone,Copy,Debug,Serialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+pub enum ExplorerSchemaStatus {
+    Unknown, LegacyNoDefinitions, LegacyScopeOnly, JointV2Empty,
+    JointV2Complete, JointV2ResourceUnavailable,
+}
+fn explorer_schema_result(hr:i32,status:u32)->ExplorerSchemaStatus {
+    if hr!=0{return ExplorerSchemaStatus::Unknown;}
+    match status{
+        1=>ExplorerSchemaStatus::LegacyNoDefinitions,
+        2=>ExplorerSchemaStatus::LegacyScopeOnly,
+        3=>ExplorerSchemaStatus::JointV2Empty,
+        4=>ExplorerSchemaStatus::JointV2Complete,
+        5=>ExplorerSchemaStatus::JointV2ResourceUnavailable,
+        _=>ExplorerSchemaStatus::Unknown,
+    }
+}
+#[derive(Debug,Serialize)]
+pub struct ExplorerSchemaReport {
+    pub status:ExplorerSchemaStatus,
+    pub native_hresult:String,
+    pub registration_changed:bool,
+    pub local_files_changed:bool,
+    pub badge_publication_confirmed:bool,
+    pub next_action:&'static str,
+}
+pub fn shell_explorer_schema_status(root:&Path)->Result<ExplorerSchemaReport>{
+    ensure!(root.is_absolute(),"Explorer schema inspection requires an absolute existing root path");
+    let mut code=0u32;
+    let result=unsafe{cs_shell_explorer_schema_status(wide(root).as_ptr(),&mut code)};
+    let status=explorer_schema_result(result,code);
+    let next_action=match status{
+        ExplorerSchemaStatus::JointV2Complete=>"schema_verified_only",
+        ExplorerSchemaStatus::JointV2ResourceUnavailable=>"check_current_installed_resources",
+        ExplorerSchemaStatus::LegacyNoDefinitions|ExplorerSchemaStatus::LegacyScopeOnly|ExplorerSchemaStatus::JointV2Empty=>"preserve_root_verified_upgrade_required",
+        ExplorerSchemaStatus::Unknown=>"preserve_root_inspect_registration",
+    };
+    Ok(ExplorerSchemaReport{status,native_hresult:format!("0x{:08X}",result as u32),
+        registration_changed:false,local_files_changed:false,badge_publication_confirmed:false,next_action})
+}
+#[cfg(test)]
+#[test]
+fn explorer_schema_status_never_infers_legacy_or_v2_from_failed_read(){
+    use ExplorerSchemaStatus as S;
+    assert_eq!(explorer_schema_result(0,1),S::LegacyNoDefinitions);
+    assert_eq!(explorer_schema_result(0,2),S::LegacyScopeOnly);
+    assert_eq!(explorer_schema_result(0,3),S::JointV2Empty);
+    assert_eq!(explorer_schema_result(0,4),S::JointV2Complete);
+    assert_eq!(explorer_schema_result(0,5),S::JointV2ResourceUnavailable);
+    assert_eq!(explorer_schema_result(0,6),S::Unknown);
+    for status in 0..=5 {
+        assert_eq!(explorer_schema_result(1,status),S::Unknown);
+        assert_eq!(explorer_schema_result(0x80070490u32 as i32,status),S::Unknown);
+    }
+}
 pub fn shell_read_item_properties(p:&Path)->Result<ShellItemProperties>{
     let w=wide(p);
     let mut buf=vec![0u8;65536];
@@ -255,6 +334,39 @@ pub fn shell_read_item_properties(p:&Path)->Result<ShellItemProperties>{
     hr(unsafe{cs_shell_read_item_properties(w.as_ptr(),buf.as_mut_ptr(),buf.len() as u32,&mut written)})?;
     buf.truncate(written as usize);
     Ok(serde_json::from_slice(&buf)?)
+}
+// Strict ACK-only observer. S_FALSE is a malformed/unknown vector, never
+// absence or an eligible transient recovery; native read errors propagate.
+fn shell_read_joint_custom_states(root:&Path,path:&Path)->Result<Vec<CustomStateEntry>>{
+    let r=wide(root);let w=wide(path);
+    let mut bytes=vec![0u8;65536];let mut written=0u32;
+    let result=unsafe{cs_shell_read_joint_custom_states(r.as_ptr(),w.as_ptr(),bytes.as_mut_ptr(),bytes.len() as u32,&mut written)};
+    decode_joint_custom_states(result,written,&bytes)
+}
+fn decode_joint_custom_states(result:i32,written:u32,bytes:&[u8])->Result<Vec<CustomStateEntry>>{
+    if hr(result)?!=0{return Ok(Vec::new())}
+    if written==0||written as usize>bytes.len(){return Ok(Vec::new())}
+    // A malformed transport shape is not a temporary property-store read.
+    Ok(serde_json::from_slice::<Vec<CustomStateEntry>>(&bytes[..written as usize]).unwrap_or_default())
+}
+#[cfg(test)]
+#[test]
+fn strict_ack_readback_unavailable_is_error_and_malformed_is_not_a_recovery(){
+    let valid=br#"[{"id":1,"id_raw":"1","value":"shape fixture","icon_reference":"fixture,-202"}]"#;
+    let exact=decode_joint_custom_states(0,valid.len() as u32,valid).unwrap();
+    assert_eq!(exact.len(),1);assert_eq!(exact[0].id_raw,"1");
+    // ERROR_NOT_READY (native explicit missing property blob) and genuine
+    // failed HRESULT remain errors for the same-process one-use recovery.
+    for h in [0x80070015u32,0x80004005u32]{
+        assert!(decode_joint_custom_states(h as i32,valid.len() as u32,valid).is_err());
+    }
+    // S_FALSE, wrong successful code, missing/invalid/truncated shape cannot
+    // produce an ACK vector or a terminal recovery witness.
+    assert!(decode_joint_custom_states(1,valid.len() as u32,valid).unwrap().is_empty());
+    assert!(decode_joint_custom_states(2,valid.len() as u32,valid).unwrap().is_empty());
+    assert!(decode_joint_custom_states(0,0,valid).unwrap().is_empty());
+    assert!(decode_joint_custom_states(0,valid.len() as u32+1,valid).unwrap().is_empty());
+    assert!(decode_joint_custom_states(0,4,b"junk").unwrap().is_empty());
 }
 pub fn shell_joint_schema_qualified(root:&Path)->Result<bool>{
     Ok(joint_generation(root)?.is_some())
@@ -267,6 +379,22 @@ fn joint_generation(root:&Path)->Result<Option<[u8;16]>>{
     if result as u32==0x80070490{return Ok(None);}
     let code=hr(result)?;
     Ok((code==0 && generation!=[0;16]).then_some(generation))
+}
+/// Read-only observed V3 wire/schema/root tuple, not a registration or native
+/// write grant. None is unknown/unqualified; never a proof of absence.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct JointV3RegistrationObservation{
+    pub(crate) generation:[u8;16],
+    pub(crate) root_volume:u64,
+    pub(crate) root_file:u64,
+}
+pub(crate) fn shell_observe_joint_v3_registration(root:&Path)->Result<Option<JointV3RegistrationObservation>>{
+    let(mut generation,mut root_volume,mut root_file)=([0u8;16],0u64,0u64);
+    let result=unsafe{cs_shell_observe_joint_v3_registration(wide(root).as_ptr(),generation.as_mut_ptr(),&mut root_volume,&mut root_file)};
+    if result as u32==0x80070490{return Ok(None);}
+    let code=hr(result)?;
+    Ok((code==0&&generation!=[0;16]&&root_volume!=0&&root_file!=0)
+        .then_some(JointV3RegistrationObservation{generation,root_volume,root_file}))
 }
 pub fn shell_publish_joint_vector(root:&Path,path:&Path,root_volume:u64,root_file:u64,volume:u64,file:u64,is_directory:bool,resources:&[(u8,u16)])->Result<()>{
     let generation=joint_generation(root)?.context("missing joint registration")?;

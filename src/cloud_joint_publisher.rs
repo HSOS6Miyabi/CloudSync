@@ -192,12 +192,67 @@ impl QueueGrant {
     }
 }
 
+// Separate live ID1 proof. The real menu writer serializes changes with
+// exclusions.lock and leaves the manual file even when the last rule is
+// removed. Never create missing proof files.
+struct ScopeFileLease { path:PathBuf, held:File, id:String }
+impl ScopeFileLease {
+    fn open(path:PathBuf,share:u32)->Result<Self>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let held=fs::OpenOptions::new().read(true).share_mode(share)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+        let id=ordinary_id(&held)?;
+        ensure!(split_hex_identity(&id).is_some_and(|(vol,fid)|vol!=0&&fid!=0),"scope input physical identity unavailable");
+        let out=Self{path,held,id};ensure!(out.current(),"scope input identity changed");Ok(out)
+    }
+    fn current(&self)->bool{
+        fs::symlink_metadata(&self.path).is_ok_and(|m|m.file_type().is_file())&&
+        ordinary_id(&self.held).ok().as_deref()==Some(self.id.as_str())&&
+        super::file_id(&self.path).ok().as_deref()==Some(self.id.as_str())
+    }
+}
+struct LiveScopeReinclude<'a> {
+    state:&'a Path,target:&'a Path,relative:&'a str,item_id:(u64,u64),
+    lock:ScopeFileLease,manual:ScopeFileLease,custom_path:PathBuf,custom:Option<ScopeFileLease>,
+}
+impl<'a> LiveScopeReinclude<'a>{
+    fn acquire(state:&'a Path,target:&'a Path,relative:&'a str,item_id:(u64,u64))->Result<Self>{
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE};
+        let lock=ScopeFileLease::open(state.join("exclusions.lock"),FILE_SHARE_READ|FILE_SHARE_WRITE)?;
+        fs2::FileExt::try_lock_shared(&lock.held)?;
+        let manual=ScopeFileLease::open(state.join("exclusions.manual.txt"),FILE_SHARE_READ)?;
+        let custom_path=state.join("exclusions.txt");
+        let custom=match fs::symlink_metadata(&custom_path){
+            Ok(_)=>Some(ScopeFileLease::open(custom_path.clone(),FILE_SHARE_READ)?),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+            Err(e)=>return Err(e.into()),
+        };
+        let guard=Self{state,target,relative,item_id,lock,manual,custom_path,custom};
+        ensure!(guard.current(),"current explicit scope inclusion unavailable");Ok(guard)
+    }
+    fn inputs_current(&self)->bool{
+        self.lock.current()&&self.manual.current()&&match &self.custom{
+            Some(f)=>f.current(),
+            None=>fs::symlink_metadata(&self.custom_path).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+        }
+    }
+    fn current(&self)->bool{
+        use crate::allow_roots::Scope;
+        let same=||super::file_id(self.target).ok().and_then(|s|split_hex_identity(&s))==Some(self.item_id);
+        let included=||crate::exclusions::Rules::read(self.state).is_ok_and(|r|r.scope(self.relative)==Scope::Include);
+        self.inputs_current()&&same()&&included()&&
+            super::joint_scope_pin_observation(self.target).is_ok_and(|pin|!pin.unwrap_or(false))&&
+            included()&&same()&&self.inputs_current()
+    }
+}
 struct ScopedJointOwner<'a> {
     grant: &'a QueueGrant,
     lease: [u8; 32],
     db_path: PathBuf,
     item: Option<JointItem>,
     policy: Option<VerifiedPolicyGlyphState>,
+    live_reinclude: Option<LiveScopeReinclude<'a>>,
 }
 
 impl JointOwner for ScopedJointOwner<'_> {
@@ -215,7 +270,13 @@ impl JointOwner for ScopedJointOwner<'_> {
         self.grant.expected.is_some() && self.owns_database(path, held)
     }
     fn current(&self) -> Option<JointItem> {
+        if self.live_reinclude.as_ref().is_some_and(|guard|!guard.current()){return None;}
         self.item
+    }
+    fn scope_reinclude_current(&self,old:joint::FullVector,next:joint::FullVector)->bool{
+        old.item.excluded&&!next.item.excluded&&next.item.key==old.item.key&&
+            next.item.scope_epoch>old.item.scope_epoch&&self.item==Some(next.item)&&
+            self.live_reinclude.as_ref().is_some_and(|guard|guard.current())
     }
     fn current_policy(&self) -> Option<VerifiedPolicyGlyphState> {
         self.policy
@@ -335,6 +396,7 @@ impl JointWorkspacePublisher {
             db_path: db_path.clone(),
             item: None,
             policy: None,
+            live_reinclude: None,
         };
         let queue = if grant.expected.is_some() {
             JointQueue::reopen_existing(&db_path, &bootstrap)?
@@ -370,7 +432,7 @@ impl JointWorkspacePublisher {
     ) -> Result<bool> {
         // Preserve the existing public API. The sync Client uses the checked
         // internal route below for diagnostics bound to its observed FileID.
-        self.publish_item_bound(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,excluded,badge_evidence,None)
+        self.publish_item_bound(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,excluded,badge_evidence,None,false)
     }
 
     pub(crate) fn publish_item_for_observed_id(
@@ -382,13 +444,13 @@ impl JointWorkspacePublisher {
             self.native_readback_recovery.remove(rel_path);
             return Ok(false);
         }
-        self.publish_item_bound(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,excluded,badge_evidence,expected_file_id)
+        self.publish_item_bound(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,excluded,badge_evidence,expected_file_id,true)
     }
 
     fn publish_item_bound(
         &mut self,root:&Path,state_dir:&Path,owner_epoch_label:&str,rel_path:&str,
         source_identity_tag:&str,excluded:bool,badge_evidence:&JointBadgeEvidence,
-        expected_file_id:Option<&str>,
+        expected_file_id:Option<&str>, live_client_scope:bool,
     )->Result<bool>{
         let generation = self.grant.generation;
         match super::joint_generation(root) {
@@ -404,11 +466,11 @@ impl JointWorkspacePublisher {
                 Err(err) => { registration_drift.set(true); Err(err) }
             }
         };
-        let result = self.publish_with_native_terminal_for_id(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
-            excluded, badge_evidence, expected_file_id, |target, (rv, rf), (iv, file), is_dir, resources, terminal| {
+        let result = self.publish_with_native_terminal_bound(root, state_dir, owner_epoch_label, rel_path, source_identity_tag,
+            excluded, badge_evidence, expected_file_id, live_client_scope, |target, (rv, rf), (iv, file), is_dir, resources, terminal| {
                 super::publish_in_generation(root, target, &generation, rv, rf, iv, file, is_dir, resources)?;
                 check_generation()?;
-                let readback = super::shell_read_item_properties(target).map(|p| p.custom_states);
+                let readback = super::shell_read_joint_custom_states(root,target);
                 // Retain only an actual successful native terminal with exact
                 // registration on both sides of the initial failed read.
                 check_generation()?;
@@ -416,7 +478,7 @@ impl JointWorkspacePublisher {
                 readback
             }, |target| {
                 check_generation()?;
-                let states = super::shell_read_item_properties(target).map(|p| p.custom_states);
+                let states = super::shell_read_joint_custom_states(root,target);
                 check_generation()?;
                 states
             });
@@ -486,7 +548,16 @@ impl JointWorkspacePublisher {
             |target,rv,iv,is_dir,resources,_| publish(target,rv,iv,is_dir,resources),observe_again)
     }
 
-    fn publish_with_native_terminal_for_id(
+    #[cfg(test)]
+    fn publish_with_native_terminal_for_id(&mut self,root:&Path,state_dir:&Path,owner_epoch_label:&str,rel_path:&str,
+        source_identity_tag:&str,excluded:bool,badge_evidence:&JointBadgeEvidence,
+        expected_file_id:Option<&str>,
+        publish:impl FnOnce(&Path,(u64,u64),(u64,u64),bool,&[(u8,u16)],&std::cell::Cell<bool>)->Result<Vec<super::CustomStateEntry>>,
+        observe_again:impl Fn(&Path)->Result<Vec<super::CustomStateEntry>>,
+    )->Result<bool>{
+        self.publish_with_native_terminal_bound(root,state_dir,owner_epoch_label,rel_path,source_identity_tag,excluded,badge_evidence,expected_file_id,false,publish,observe_again)
+    }
+    fn publish_with_native_terminal_bound(
         &mut self,
         root: &Path,
         state_dir: &Path,
@@ -495,7 +566,7 @@ impl JointWorkspacePublisher {
         source_identity_tag: &str,
         excluded: bool,
         badge_evidence: &JointBadgeEvidence,
-        expected_file_id: Option<&str>,
+        expected_file_id: Option<&str>, live_client_scope:bool,
         publish: impl FnOnce(&Path, (u64, u64), (u64, u64), bool, &[(u8, u16)], &std::cell::Cell<bool>)
             -> Result<Vec<super::CustomStateEntry>>,
         observe_again: impl Fn(&Path) -> Result<Vec<super::CustomStateEntry>>,
@@ -550,7 +621,7 @@ impl JointWorkspacePublisher {
         if !self.tracked.contains_key(&track_key) {
             let owner = ScopedJointOwner {
                 grant: &self.grant, lease: self.lease, db_path: self.db_path.clone(),
-                item: None, policy: None,
+                item: None, policy: None, live_reinclude: None,
             };
             let previous = self.queue.prior(&owner, ItemKey {
                 root: root_digest, item: item_digest, physical: phys_digest,
@@ -641,12 +712,24 @@ impl JointWorkspacePublisher {
                 state.valid().then_some(state)
             });
 
+        let key=joint_item.key;
+        let probe=ScopedJointOwner{grant:&self.grant,lease:self.lease,db_path:self.db_path.clone(),
+            item:None,policy:None,live_reinclude:None};
+        let needs_reinclude=live_client_scope&&!excluded&&self.queue.scope_reinclude_pending(&probe,key)?;
+        let live_reinclude=if needs_reinclude{
+            if expected_file_id.is_none(){return Ok(false);}
+            match LiveScopeReinclude::acquire(state_dir,&target,rel_path,(item_vol,item_fid)){
+                Ok(guard)=>Some(guard),
+                Err(_)=>return Ok(false),
+            }
+        }else{None};
         let owner = ScopedJointOwner {
             grant: &self.grant,
             lease: self.lease,
             db_path: self.db_path.clone(),
             item: Some(joint_item),
             policy: policy_state,
+            live_reinclude,
         };
 
         // Only the exact current original job can recover. The recovery call
@@ -667,6 +750,7 @@ impl JointWorkspacePublisher {
             if !joint::begin_attempt(&mut self.queue, &owner, policy_state, job)? {
                 return Ok(false);
             }
+            if owner.current()!=Some(joint_item){return Ok(false);}
             let Some(resources) = job.vector.resources() else { return Ok(false); };
             let terminal = std::cell::Cell::new(false);
             match publish(&target, (root_vol, root_fid), (item_vol, item_fid), is_dir, &resources, &terminal) {
@@ -905,6 +989,47 @@ mod joint_queue_workspace_tests {
             "SELECT count(*) FROM explorer_joint_policy_item_v1 WHERE attempt=1 AND ack IS NULL AND receipt IS NULL",
             [], |r| r.get(0))?;
         assert_eq!(pending, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn actual_manual_scope_reinclude_rejects_wrong_object_and_drift_before_ack() -> Result<()> {
+        let root=tempfile::tempdir()?;let state=tempfile::tempdir()?;
+        set_policy(state.path(),1)?;
+        let mut publisher=JointWorkspacePublisher::open_owned_queue(root.path(),state.path())?;
+        let badge=JointBadgeEvidence::Conflict("same-conflict".into());
+        for name in ["first","stale"] {
+            fs::write(root.path().join(name),b"ordinary data")?;
+            crate::exclusions::set_manual(state.path(),name,true)?;
+            let id=super::super::file_id(&root.path().join(name))?;
+            let readback=std::cell::RefCell::new(Vec::new());
+            assert!(publisher.publish_with_native_terminal_bound(root.path(),state.path(),"epoch",name,"v1",true,&badge,Some(&id),true,
+                |_,_,_,_,icons,_|{assert_eq!(icons[0],(1,231));assert_eq!(icons[1],(2,233));let states=fake_readback(icons);readback.replace(states.clone());Ok(states)},
+                |_|Ok(readback.borrow().clone()))?);
+        }
+        crate::exclusions::set_manual(state.path(),"first",false)?;
+        let first=super::super::file_id(&root.path().join("first"))?;
+        let other=super::super::file_id(&root.path().join("stale"))?;
+        assert!(!publisher.publish_with_native_terminal_bound(root.path(),state.path(),"epoch","first","v1",false,&badge,Some(&other),true,
+            |_,_,_,_,_,_|panic!("wrong physical item must not publish"), |_|panic!("wrong item readback"))?);
+        let readback=std::cell::RefCell::new(Vec::new());
+        assert!(!publisher.publish_with_native_terminal_bound(root.path(),state.path(),"epoch","first","v1",false,&badge,None,true,
+            |_,_,_,_,_,_|panic!("missing physical item must not publish"), |_|panic!("missing item readback"))?);
+        assert!(publisher.publish_with_native_terminal_bound(root.path(),state.path(),"epoch","first","v1",false,&badge,Some(&first),true,
+            |_,_,_,_,icons,_|{assert_eq!(icons[0],(1,202));assert_eq!(icons[1],(2,233));let states=fake_readback(icons);readback.replace(states.clone());Ok(states)},
+            |_|Ok(readback.borrow().clone()))?);
+        crate::exclusions::set_manual(state.path(),"stale",false)?;
+        assert!(!publisher.publish_with_native_terminal_bound(root.path(),state.path(),"epoch","stale","v1",false,&badge,Some(&other),true,
+            |_,_,_,_,icons,_|{
+                // An external optional rules file appeared during the native
+                // call. The held manual input is not authority for this drift.
+                fs::write(state.path().join("exclusions.txt"),b"path:stale")?;
+                let states=fake_readback(icons);readback.replace(states.clone());Ok(states)
+            }, |_|Ok(readback.borrow().clone()))?);
+        drop(publisher);
+        let db=rusqlite::Connection::open_with_flags(state.path().join(EXPLORER_JOINT_QUEUE_DB),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let pending:i64=db.query_row("SELECT count(*) FROM explorer_joint_policy_item_v1 WHERE attempt=1 AND ack IS NOT NULL",[],|r|r.get(0))?;
+        assert_eq!(pending,1);
         Ok(())
     }
 

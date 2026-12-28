@@ -71,6 +71,9 @@ pub(crate) trait JointOwner{
  fn current(&self)->Option<JointItem>{None}
  // Re-run the authenticated repository reader under the current grant; no cached snapshot is authority.
  fn current_policy(&self)->Option<VerifiedPolicyGlyphState>{None}
+ // Separate live proof for ID1 re-inclusion only. Historical vectors, test
+ // owners, and public callers must not imply authorization by default.
+ fn scope_reinclude_current(&self,_old:FullVector,_next:FullVector)->bool{false}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub(crate) struct FullVector{pub item:JointItem,pub policy:VerifiedPolicyGlyphState}
@@ -195,7 +198,7 @@ impl JointQueue{
     let digest=|index:usize|->Result<Digest>{let bytes:Vec<u8>=key.get(index)?;bytes.try_into().map_err(|_|anyhow::anyhow!("joint DB key length"))};
     let k=ItemKey{root:digest(0)?,item:digest(1)?,physical:digest(2)?};
     let r=row(&c,k)?.ok_or_else(||anyhow::anyhow!("joint DB row absent"))?;
-    ensure!(r.generation>0&&r.ack.is_none_or(|ack|r.desired.monotonic(ack)&&positive(r.desired,ack))
+    ensure!(r.generation>0&&r.ack.is_none_or(|ack|r.desired.monotonic(ack)&&structural_positive(r.desired,ack))
       &&!(r.attempt&&r.ack==Some(r.desired)),"joint DB row state invalid; retain");
    }
   }
@@ -214,9 +217,17 @@ impl JointQueue{
  pub(crate) fn pending_exact(&self,owner:&impl JointOwner,p:Option<VerifiedPolicyGlyphState>,job:Job)->Result<bool>{
   self.verify(owner)?;
   let matching=current(owner,self.lease,p)==Some(job.vector)&&row(&self.c,job.vector.item.key)?
-   .is_some_and(|r|r.attempt&&r.generation==job.generation&&r.desired==job.vector);
+   .is_some_and(|r|r.attempt&&r.generation==job.generation&&r.desired==job.vector&&pending_scope_permitted(owner,r,job.vector));
   self.verify(owner)?;
   Ok(matching&&current(owner,self.lease,p)==Some(job.vector))
+ }
+ // Determine whether the exact existing row needs its separate live ID1
+ // clearance proof, including a restart between desired and ACK.
+ pub(crate) fn scope_reinclude_pending(&self,owner:&impl JointOwner,key:ItemKey)->Result<bool>{
+  self.verify(owner)?;
+  let needed=row(&self.c,key)?.is_some_and(|r|r.desired.item.excluded||r.ack.is_some_and(|a|a.item.excluded));
+  self.verify(owner)?;
+  Ok(needed)
  }
  pub(crate) fn database_file(&self)->&File{&self.held}
  fn verify(&self,owner:&impl JointOwner)->Result<()>{
@@ -249,11 +260,23 @@ fn current(owner:&impl JointOwner,lease:Digest,p:Option<VerifiedPolicyGlyphState
  let v=FullVector{item,policy};
  (v.valid()&&owner.current_policy()==Some(policy)&&owner.current()==Some(item)&&owner.current_policy()==Some(policy)&&owner.current()==Some(item)&&owner.lease_id()==Some(lease)).then_some(v)
 }
-fn positive(next:FullVector,old:FullVector)->bool{
+fn structural_positive(next:FullVector,old:FullVector)->bool{
  old.policy.mask&!next.policy.mask==0&&next.item.badge.can_follow(old.item.badge)
- // Scope ID1 exclusion is independent of ID2; removal has its own future
- // qualification, so also refuse an excluded -> re-included clear here.
- &&(!old.item.excluded||next.item.excluded)
+ // Persisted V1 bytes retain their original format. A pending ID1-only
+ // re-inclusion is structurally valid solely at a newer scope epoch. This
+ // is not authorization to dispatch or acknowledge it after reopen.
+ &&(!old.item.excluded||next.item.excluded||next.item.scope_epoch>old.item.scope_epoch)
+}
+#[cfg(test)]
+fn positive(next:FullVector,old:FullVector)->bool{
+ structural_positive(next,old)&&(!old.item.excluded||next.item.excluded)
+}
+fn permitted(owner:&impl JointOwner,next:FullVector,old:FullVector)->bool{
+ structural_positive(next,old)&&next.monotonic(old)&&
+ (!old.item.excluded||next.item.excluded||owner.scope_reinclude_current(old,next))
+}
+fn pending_scope_permitted(owner:&impl JointOwner,row:Row,next:FullVector)->bool{
+ permitted(owner,next,row.desired)&&row.ack.is_none_or(|ack|permitted(owner,next,ack))
 }
 /// Store only complete current authenticated positive vectors. Unknown, stale,
 /// unsupported clear and uncertain attempts leave durable prior bytes untouched.
@@ -274,15 +297,15 @@ pub(crate) fn observe(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Verified
  };
  if old.attempt{return Ok(Decision::AttemptUncertain)}
  if !v.monotonic(old.desired){return Ok(Decision::UnknownRetained)}
- if !positive(v,old.desired)||old.ack.is_some_and(|a|!positive(v,a)){return Ok(Decision::ClearHeld)}
+ if !pending_scope_permitted(owner,old,v){return Ok(Decision::ClearHeld)}
  if v==old.desired{
   return Ok(if old.ack==Some(v){Decision::NoChange}else{Decision::Ready(Job{vector:v,generation:old.generation})})
  }
- if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(v.policy))!=Some(v){return Ok(Decision::UnknownRetained)}
+ if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(v.policy))!=Some(v)||!pending_scope_permitted(owner,old,v){return Ok(Decision::UnknownRetained)}
  let next=old.generation.checked_add(1).ok_or_else(||anyhow::anyhow!("joint generation exhausted"))?;
  ensure!(t.execute("UPDATE explorer_joint_policy_item_v1 SET desired=?4,generation=?5 WHERE root=?1 AND item=?2 AND witness=?3 AND generation=?6 AND attempt=0",
   params![v.item.key.root.as_slice(),v.item.key.item.as_slice(),v.item.key.physical.as_slice(),serde_json::to_vec(&v)?,next,old.generation])?==1,"joint CAS");
- if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(v.policy))!=Some(v){return Ok(Decision::UnknownRetained)}
+ if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(v.policy))!=Some(v)||!pending_scope_permitted(owner,old,v){return Ok(Decision::UnknownRetained)}
  t.commit()?;Ok(Decision::Ready(Job{vector:v,generation:next}))
 }
 /// Persist the exact pending full-vector attempt *before* any eventual native
@@ -292,11 +315,11 @@ pub(crate) fn begin_attempt(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Ve
  if current(owner,lease,p)!=Some(wanted.vector){return Ok(false)}
  let k=wanted.vector.item.key;let t=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
  let Some(r)=row(&t,k)?else{return Ok(false)};
- if r.attempt||r.generation!=wanted.generation||r.desired!=wanted.vector||r.ack==Some(wanted.vector)||r.ack.is_some_and(|a|!positive(wanted.vector,a)){return Ok(false)}
+ if r.attempt||r.generation!=wanted.generation||r.desired!=wanted.vector||r.ack==Some(wanted.vector)||!pending_scope_permitted(owner,r,wanted.vector){return Ok(false)}
  if (!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
  let n=t.execute("UPDATE explorer_joint_policy_item_v1 SET attempt=1 WHERE root=?1 AND item=?2 AND witness=?3 AND generation=?4 AND attempt=0",
   params![k.root.as_slice(),k.item.as_slice(),k.physical.as_slice(),wanted.generation])?;
- if n!=1||(!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
+ if n!=1||(!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector)||!pending_scope_permitted(owner,r,wanted.vector){return Ok(false)}
  t.commit()?;Ok(true)
 }
 /// The publisher rechecks the exact job, item and policy before accepting
@@ -309,13 +332,13 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
  if receipt==[0;32]||current(owner,lease,p)!=Some(wanted.vector)||!proof.verified(lease,wanted,receipt){return Ok(false)}
  let k=wanted.vector.item.key;let t=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
  let Some(r)=row(&t,k)?else{return Ok(false)};
- if !r.attempt||r.generation!=wanted.generation||r.desired!=wanted.vector||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
+ if !r.attempt||r.generation!=wanted.generation||r.desired!=wanted.vector||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector)||!pending_scope_permitted(owner,r,wanted.vector){return Ok(false)}
  if owner.lease_id()!=Some(lease)||(!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||!proof.verified(lease,wanted,receipt)||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
  let n=t.execute("UPDATE explorer_joint_policy_item_v1 SET ack=desired,attempt=0,receipt=?5 WHERE root=?1 AND item=?2 AND witness=?3 AND generation=?4 AND attempt=1",
   params![k.root.as_slice(),k.item.as_slice(),k.physical.as_slice(),wanted.generation,receipt.as_slice()])?;
  // Failed final verification drops and rolls back this immediate transaction,
  // retaining the sticky attempt; a successful native call alone is not ACK.
- if n!=1||!proof.verified(lease,wanted,receipt)||owner.lease_id()!=Some(lease)||(!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector){return Ok(false)}
+ if n!=1||!proof.verified(lease,wanted,receipt)||owner.lease_id()!=Some(lease)||(!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector)||!pending_scope_permitted(owner,r,wanted.vector){return Ok(false)}
  t.commit()?;Ok(true)
 }
 #[cfg(test)]mod tests{
@@ -334,6 +357,49 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
   fn lease_id(&self)->Option<Digest>{self.owner.lease_id()}
   fn owns_database(&self,p:&Path,f:&File)->bool{self.owner.owns_database(p,f)}
   fn may_reopen_database(&self,p:&Path,f:&File)->bool{self.granted.get()&&self.owner.owns_database(p,f)}
+ }
+ struct ScopeOwner<'a>{base:&'a Owner,allow:Cell<bool>}
+ impl JointOwner for ScopeOwner<'_>{
+  fn current(&self)->Option<JointItem>{self.base.current()}
+  fn current_policy(&self)->Option<VerifiedPolicyGlyphState>{self.base.current_policy()}
+  fn lease_id(&self)->Option<Digest>{self.base.lease_id()}
+  fn may_create_database(&self,p:&Path)->bool{self.base.may_create_database(p)}
+  fn owns_database(&self,p:&Path,f:&File)->bool{self.base.owns_database(p,f)}
+  fn may_reopen_database(&self,p:&Path,f:&File)->bool{self.owns_database(p,f)}
+  fn scope_reinclude_current(&self,_:FullVector,_:FullVector)->bool{self.allow.get()}
+ }
+ #[test]fn exact_scope_reinclude_requires_live_owner_before_dispatch_and_ack_after_reopen()->Result<()>{
+  let temp=tempfile::tempdir()?;let path=temp.path().join("joint.db");
+  let(i,p)=fixture();let excluded=JointItem{excluded:true,..i};
+  let base=Owner(Cell::new(Some(excluded)),Cell::new(Some(p)),path.clone(),Cell::new(true));
+  let owner=ScopeOwner{base:&base,allow:Cell::new(false)};
+  let mut q=JointQueue::initialize_fresh(&path,&owner)?;
+  let Decision::Ready(first)=observe(&mut q,&owner,Some(p))? else{panic!("excluded ready")};
+  assert!(begin_attempt(&mut q,&owner,Some(p),first)?);
+  assert!(acknowledge(&mut q,&owner,Some(p),first,[1;32],&Proof(true))?);
+  let included=JointItem{excluded:false,scope_epoch:excluded.scope_epoch+1,..excluded};
+  base.0.set(Some(included));
+  assert_eq!(observe(&mut q,&owner,Some(p))?,Decision::ClearHeld);
+  owner.allow.set(true);
+  let Decision::Ready(next)=observe(&mut q,&owner,Some(p))? else{panic!("qualified ID1 ready")};
+  assert_eq!(next.vector.resources().unwrap()[0],(1,202));
+  assert_eq!(next.vector.resources().unwrap()[1],(2,233)); // retain same conflict
+  drop(q);
+  owner.allow.set(false);
+  let mut q=JointQueue::reopen_existing(&path,&owner)?;
+  assert_eq!(observe(&mut q,&owner,Some(p))?,Decision::ClearHeld);
+  assert!(!begin_attempt(&mut q,&owner,Some(p),next)?);
+  owner.allow.set(true);assert!(begin_attempt(&mut q,&owner,Some(p),next)?);
+  owner.allow.set(false);
+  assert!(!q.pending_exact(&owner,Some(p),next)?);
+  assert!(!acknowledge(&mut q,&owner,Some(p),next,[2;32],&Proof(true))?);
+  owner.allow.set(true);
+  assert!(q.pending_exact(&owner,Some(p),next)?);
+  assert!(acknowledge(&mut q,&owner,Some(p),next,[2;32],&Proof(true))?);
+  assert_eq!(observe(&mut q,&owner,Some(p))?,Decision::NoChange);
+  base.0.set(Some(JointItem{badge:PositiveBadge::KnownAbsent{proof:[51;32]},..included}));
+  assert_eq!(observe(&mut q,&owner,Some(p))?,Decision::ClearHeld);
+  Ok(())
  }
  struct Proof(bool);impl JointPublicationProof for Proof{fn verified(&self,lease:Digest,_:Job,_:Digest)->bool{lease==[21;32]&&self.0}}
  fn fixture()->(JointItem,VerifiedPolicyGlyphState){

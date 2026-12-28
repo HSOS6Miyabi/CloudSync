@@ -126,18 +126,30 @@ impl Intent {
     pub(super) fn load(db: &Connection) -> Result<Option<Self>> {
         qualified_schema(db)?;
         qualified_table(db, "wps_meta", "key", "value")?;
-        let Some(raw) = pending(db)? else { return Ok(None) };
+        let Some(raw) = pending(db)? else { super::remote_original_receipt::validate_pending(db,None)?;return Ok(None) };
         let intent: Self =
             serde_json::from_str(&raw).context("decode pending WPS file deletion")?;
         qualified_table(db, "wps_base", "path", "data")?;
         intent.check(db)?;
+        super::remote_original_receipt::validate_pending(db,Some(&intent.path))?;
         Ok(Some(intent))
     }
 
     pub(super) fn arm(
+        db:&mut Connection,path:&str,b:&Baseline,
+        #[cfg(feature = "owned-wps-loopback-fixture")] fail_before_commit:bool,
+    )->Result<Self>{
+        #[cfg(feature = "owned-wps-loopback-fixture")]
+        {Self::arm_with_tracking(db,path,b,false,fail_before_commit)}
+        #[cfg(not(feature = "owned-wps-loopback-fixture"))]
+        {Self::arm_with_tracking(db,path,b,false)}
+    }
+
+    pub(super) fn arm_with_tracking(
         db: &mut Connection,
         path: &str,
         b: &Baseline,
+        tracking_required:bool,
         #[cfg(feature = "owned-wps-loopback-fixture")] fail_before_commit: bool,
     ) -> Result<Self> {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -150,6 +162,7 @@ impl Intent {
             transform: meta(&tx, "transform_fingerprint")?,
         };
         intent.check(&tx)?;
+        super::remote_original_receipt::arm_if_witnessed(&tx,path,b,tracking_required)?;
         // A single in-flight deletion. Explicitly ABORT even if a legacy
         // primary-key conflict policy would otherwise replace the row.
         let raw=serde_json::to_string(&intent)?;
@@ -170,6 +183,10 @@ impl Intent {
 
     pub(super) fn settle(&self, sync: &mut WpsSync) -> Result<()> {
         sync.w.verify()?;
+        #[cfg(windows)]
+        if sync.track_original_recovery||super::remote_original_receipt::has_receipts(&sync.db)?{
+            sync.original_tracking_lease.as_ref().context("WPS original terminal receipt owner unavailable")?.verify(sync)?;
+        }
         sync.ensure_local_unchanged(&self.path, None)?;
         ensure!(
             sync.baseline.get(&self.path) == Some(&self.baseline),
@@ -181,6 +198,7 @@ impl Intent {
         let tx = sync.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         qualified_mutation(&tx)?;
         self.check(&tx)?;
+        super::remote_original_receipt::settle_if_armed(&tx,&self.path,&self.baseline)?;
         let raw=serde_json::to_string(self)?;
         ensure!(pending(&tx)?.as_deref()==Some(raw.as_str()), "pending WPS deletion changed");
         ensure!(

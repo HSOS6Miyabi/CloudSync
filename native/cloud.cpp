@@ -726,6 +726,10 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,int32_t reject_
         // Retry Shell integration without unregistering any existing files.
         if(shell_retry_safe==1)shell=cs_shell_register_with_outcome(root,static_cast<const uint8_t*>(reg.SyncRootIdentity),reg.SyncRootIdentityLength,new_scope_registration,&shell_fallback_safe,&shell_retry_safe);
     }
+    // A fresh explicitly requested V2 schema is not qualified merely by CF
+    // ownership after a possibly mutating WinRT attempt. Preserve the root
+    // and return the actual failure rather than connect a partial schema.
+    if(!cs_registration::fresh_scope_terminal_allowed(new_scope_registration,shell))return FAILED(shell)?shell:E_ACCESSDENIED;
     if(FAILED(shell))std::fprintf(stderr,"CloudSync: Explorer registration unavailable (0x%08lx); using Cloud Filter registration.\n",static_cast<unsigned long>(shell));
     static const CF_CALLBACK_REGISTRATION callbacks[]={
         {CF_CALLBACK_TYPE_FETCH_DATA,fetch},

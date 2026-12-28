@@ -10,6 +10,38 @@
  #[path="managed_active_selection_preflight.rs"] mod active_selection_preflight;
  const INDEX_NAME:&str=".cloudsync-managed-state";
  const ENTRY_LIMIT:usize=8192;
+ const SELECTED_FRESH_BATCH_MAX:usize=128;
+ // Reserve fixed report fields and stdout framing within the native 1 MiB cap.
+ const SELECTED_FRESH_BATCH_PATH_BYTES:usize=1024*1024-4096;
+ fn selected_fresh_batch_charge(current:usize,p:&str)->Result<usize>{
+  let canonical=key(p);
+  let wire_cost=serde_json::to_vec(p)?.len().checked_add(serde_json::to_vec(&canonical)?.len()).and_then(|n|n.checked_add(2)).context("selected batch path cost overflow")?;
+  let total=current.checked_add(wire_cost).context("selected batch path budget overflow")?;
+  ensure!(total<=SELECTED_FRESH_BATCH_PATH_BYTES,"selected batch report byte bound exceeded; no partial plan");
+  Ok(total)
+ }
+ #[cfg(test)]
+ #[test]
+ fn selected_fresh_batch_report_wire_budget(){
+  let p="Included/\u{0130} quote\" slash\\ sample";
+  let cost=serde_json::to_vec(p).unwrap().len()+serde_json::to_vec(&key(p)).unwrap().len()+2;
+  assert!(cost>p.len()+key(p).len()+2);
+  assert_eq!(selected_fresh_batch_charge(SELECTED_FRESH_BATCH_PATH_BYTES-cost,p).unwrap(),SELECTED_FRESH_BATCH_PATH_BYTES);
+  assert!(selected_fresh_batch_charge(SELECTED_FRESH_BATCH_PATH_BYTES-cost+1,p).is_err());
+  assert!(selected_fresh_batch_charge(usize::MAX,p).is_err());
+ }
+ #[derive(Clone,Debug,PartialEq,Eq)]
+ enum SelectedFreshCandidate{Local(String,Identity),Remote(String,Identity)}
+ type SelectedFreshPeer=(String,String,Identity); // local FileID, logical ID, content
+ #[derive(Clone,Debug,PartialEq,Eq)]
+ struct SelectedFreshBatchSnapshot{
+  fresh:BTreeMap<String,SelectedFreshCandidate>,
+  parents:BTreeMap<String,(String,String)>,
+  peers:BTreeMap<String,SelectedFreshPeer>,
+ }
+ struct SelectedFreshApplied{uploaded:u64,downloaded:u64,remaining_fresh:usize,peer:SelectedFreshPeer}
+ enum SelectedFreshStep{Plan(SelectedFreshBatchSnapshot),Applied(SelectedFreshApplied)}
+
  // Test-only opt-in operation counts for the ordinary synthetic no-op fixture.
  // No path, identifier, file contents, key, or timing/logging in production.
  #[cfg(test)]
@@ -499,17 +531,75 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
   /// No activation, deletion, move, replacement, recovery or unrestricted fallback.
   pub fn selected_sync_fresh_once(&self,path:&str,expected_revision:u64,expected_generation:u64)->Result<serde_json::Value>{
    use active_selection_store::SelectedPassWitness;
-   use crate::managed_scope_gate::DirectoryAdmission;
    ensure!(expected_revision>0&&valid_path(path)&&!reserved(path),"selected fresh target or revision invalid");
-   let (parent,_)=path.rsplit_once('/').context("selected fresh target requires existing typed parent")?;
+   path.rsplit_once('/').context("selected fresh target requires existing typed parent")?;
    let mut db=IndexDb::open(self)?;
    let witness=SelectedPassWitness::begin(self,&mut db)?.context("no active selected revision; ordinary sync not invoked")?;
    ensure!(witness.revision()==expected_revision,"selected revision changed; review required");
-   witness.verify_initial(self,&db)?;
+   let SelectedFreshStep::Applied(result)=self.selected_fresh_step(&mut db,&witness,expected_generation,Some(path),None,true)? else{anyhow::bail!("selected fresh target not applied")};
+   Ok(serde_json::json!({"revision":expected_revision,"uploaded":result.uploaded,"downloaded":result.downloaded,"remaining_fresh_observed":result.remaining_fresh,"fresh_only":true,"unrestricted_sync":false,"preview_published":false}))
+  }
+  /// Explicit bounded fresh-only batch. All initial admitted one-sided
+  /// candidates must be qualified before any mutation; same actual sync lock
+  /// and revision epoch retained through each item and final observation.
+  pub fn selected_sync_fresh_batch(&self,expected_revision:u64,expected_generation:u64)->Result<serde_json::Value>{
+   #[cfg(test)] {self.selected_sync_fresh_batch_inner(expected_revision,expected_generation,None)}
+   #[cfg(not(test))] {self.selected_sync_fresh_batch_inner(expected_revision,expected_generation)}
+  }
+  fn selected_sync_fresh_batch_inner(&self,expected_revision:u64,expected_generation:u64,#[cfg(test)]after_item:Option<&dyn Fn(&str)->Result<()>>)->Result<serde_json::Value>{
+   use active_selection_store::SelectedPassWitness;
+   ensure!(expected_revision>0,"selected fresh batch explicit revision required");
+   let mut db=IndexDb::open(self)?;
+   let witness=SelectedPassWitness::begin(self,&mut db)?.context("no active selected revision; ordinary sync not invoked")?;
+   ensure!(witness.revision()==expected_revision,"selected revision changed; review required");
+   let SelectedFreshStep::Plan(mut expected)=self.selected_fresh_step(&mut db,&witness,expected_generation,None,None,true)? else{anyhow::bail!("selected fresh batch plan unavailable")};
+   // Deterministic canonical order, no new candidates admitted mid-batch.
+   let mut targets:Vec<String>=expected.fresh.keys().cloned().collect();
+   targets.sort_by_key(|p|key(p));
+   let total=targets.len();let mut completed=Vec::with_capacity(total);let mut uploaded=0u64;let mut downloaded=0u64;let mut generation=expected_generation;
+   let result=|status:&str,completed:&[String],uploaded:u64,downloaded:u64,generation:u64,uncertain:Option<&str>|serde_json::json!({
+     "status":status,"revision":expected_revision,"initial_generation":expected_generation,"last_verified_generation":generation,
+     "initial_fresh_count":total,"completed_paths":completed,"completed_canonical_paths":completed.iter().map(|p|key(p)).collect::<Vec<_>>(),"uploaded":uploaded,"downloaded":downloaded,
+     "uncertain_target":uncertain,"uncertain_canonical_target":uncertain.map(key),"fresh_only":true,"unrestricted_sync":false,"preview_published":false,
+     "all_initial_fresh_verified":status=="complete_fresh_only","ordinary_full_sync_complete":false
+   });
+   for path in targets{
+    // Generation must only advance by the verified upload's exact mutation.
+    // Check overflow before any item where that outcome is possible.
+    let next=if matches!(expected.fresh.get(&path),Some(SelectedFreshCandidate::Local(..))){
+        generation.checked_add(1).context("selected batch generation overflow")
+    }else{Ok(generation)};
+    let Ok(next)=next else{return Ok(result("held_after_attempt_or_drift",&completed,uploaded,downloaded,generation,Some(&path)))};
+    let applied=match self.selected_fresh_step(&mut db,&witness,generation,Some(&path),Some(&expected),completed.is_empty()){
+      Ok(SelectedFreshStep::Applied(applied))=>applied,
+      _=>return Ok(result("held_after_attempt_or_drift",&completed,uploaded,downloaded,generation,Some(&path)))
+    };
+    // The item has positively verified terminal publication + exact baseline.
+    // A later failure cannot make that prior receipt an unattempted item.
+    if (applied.uploaded,applied.downloaded)!=(if next==generation{(0,1)}else{(1,0)}){
+      return Ok(result("held_after_attempt_or_drift",&completed,uploaded,downloaded,generation,Some(&path)))
+    }
+    generation=next;uploaded+=applied.uploaded;downloaded+=applied.downloaded;completed.push(path.clone());
+    expected.fresh.remove(&path);expected.peers.insert(path.clone(),applied.peer);
+    #[cfg(test)] if let Some(hook)=after_item{if hook(&path).is_err(){return Ok(result("held_after_final_observation",&completed,uploaded,downloaded,generation,None));}}
+   }
+   match self.selected_fresh_step(&mut db,&witness,generation,None,Some(&expected),false){
+     Ok(SelectedFreshStep::Plan(_))=>Ok(result("complete_fresh_only",&completed,uploaded,downloaded,generation,None)),
+     _=>Ok(result("held_after_final_observation",&completed,uploaded,downloaded,generation,None))
+   }
+  }
+  fn selected_fresh_step(&self,db:&mut IndexDb,witness:&active_selection_store::SelectedPassWitness,expected_generation:u64,path:Option<&str>,expected_batch:Option<&SelectedFreshBatchSnapshot>,first:bool)->Result<SelectedFreshStep>{
+   use crate::managed_scope_gate::DirectoryAdmission;
+   let parent=path.map(|p|p.rsplit_once('/').map(|v|v.0).context("selected fresh target requires existing typed parent")).transpose()?;
+   if first{witness.verify_initial(self,db)?;}else{witness.verify_current(self,db)?;}
+   let collect_batch=path.is_none()||expected_batch.is_some();
+   ensure!(db.uploads()?.is_empty()&&db.pendings()?.is_empty(),"selected unresolved upload or pending reconciliation; no fresh operation");
    let initial=self.sync_catalog()?;ensure!(initial.generation()==expected_generation,"selected catalog generation changed; review required");
    let (files,dirs)=scan(self)?;let remote_files=initial.files();let remote_dirs=remote_directory_paths(&initial);let explicit=initial.directories();
    ensure!(!remote_files.iter().any(|f|reserved(&f.path))&&!explicit.iter().any(|d|reserved(&d.path)),"selected reserved catalog path");
-   ensure!(witness.file(self,&db,path,false)?&&witness.directory(self,&db,parent,false)?==DirectoryAdmission::Admitted,"selected fresh target outside active scope");
+   if let (Some(path),Some(parent))=(path,parent){
+     ensure!(witness.file(self,db,path,false)?&&witness.directory(self,db,parent,false)?==DirectoryAdmission::Admitted,"selected fresh target outside active scope");
+   }
    // Never filter maps into Missing. Validate all admitted/transit directories
    // and all selected peer files before creating an outbox or materializing.
    let mut directory_keys=BTreeSet::new();directory_keys.extend(dirs.keys().cloned());directory_keys.extend(remote_dirs.keys().cloned());
@@ -521,47 +611,77 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
     let remote=explicit.iter().find(|d|d.path==*observed).context("selected explicit typed parent missing")?;
     parents.insert(observed.clone(),(local_id_for(self,observed,true)?,remote.id.clone()));
    }
-   ensure!(parents.contains_key(parent),"selected actual parent not observed");
+   if let Some(parent)=parent{ensure!(parents.contains_key(parent),"selected actual parent not observed");}
    let known=db.file_anchors()?;let mut paths=BTreeMap::new();
    for (k,p) in &files{paths.insert(k.clone(),p.clone());}
    for f in &remote_files{if let Some(p)=paths.get(&key(&f.path)){ensure!(p==&f.path,"selected file spelling differs");}else{paths.insert(key(&f.path),f.path.clone());}}
    // Defense in depth: existing anchors are part of the full union even if
    // omitted from both observed sides; a selected anchor is never Missing.
    for a in &known{if let Some(p)=paths.get(&key(&a.path)){ensure!(p==&a.path,"selected anchor spelling differs");}else{paths.insert(key(&a.path),a.path.clone());}}
-   ensure!(paths.get(&key(path)).is_some_and(|p|p==path),"selected target missing or noncanonical");
-   let mut target_local=None;let mut target_remote=None;let mut unchanged_peers=Vec::new();let mut remaining_fresh=0usize;
+   if let Some(path)=path{ensure!(paths.get(&key(path)).is_some_and(|p|p==path),"selected target missing or noncanonical");}
+   let mut target_local=None;let mut target_remote=None;let mut unchanged_peers=BTreeMap::new();let mut remaining_fresh=0usize;
+   let mut fresh=BTreeMap::new();let mut path_bytes=0usize;
    for (k,p) in &paths{
-    if !witness.file(self,&db,p,false)?{continue}
+    if !witness.file(self,db,p,false)?{continue}
     let local=files.contains_key(k);let remote=initial.file_by_path(p);let anchor=known.iter().find(|a|a.path==*p);
-    if p==path{
-      ensure!(anchor.is_none()&&local!=remote.is_some(),"selected fresh target must be unanchored and one-sided");
-      if local{let Seen::File(content)=read_seen(&self.authority,p)else{anyhow::bail!("selected fresh source unavailable")};target_local=Some((local_id_for(self,p,false)?,content));}else{target_remote=remote;}
-    }else{
-      if anchor.is_none()&&local!=remote.is_some(){
-       let(p_parent,_)=p.rsplit_once('/').context("selected fresh peer requires typed parent")?;
-       ensure!(parents.contains_key(p_parent)&&witness.directory(self,&db,p_parent,false)?==DirectoryAdmission::Admitted,"selected fresh peer parent unsupported");
-       remaining_fresh=remaining_fresh.checked_add(1).context("selected fresh peer count overflow")?;continue;
+    let is_target=path==Some(p.as_str());
+    if is_target{ensure!(anchor.is_none()&&local!=remote.is_some(),"selected fresh target must be unanchored and one-sided");}
+    if anchor.is_none()&&local!=remote.is_some(){
+      let(p_parent,_)=p.rsplit_once('/').context("selected fresh peer requires typed parent")?;
+      ensure!(parents.contains_key(p_parent)&&witness.directory(self,db,p_parent,false)?==DirectoryAdmission::Admitted,"selected fresh peer parent unsupported");
+      if !is_target{remaining_fresh=remaining_fresh.checked_add(1).context("selected fresh peer count overflow")?;}
+      if collect_batch||is_target{
+       if collect_batch{
+        // Each path appears at most once in completed_paths or uncertain_target,
+        // with its Rust canonical key. Charge both exact JSON spellings and
+        // separators; keep fixed envelope/framing reserve.
+        path_bytes=selected_fresh_batch_charge(path_bytes,p)?;
+        ensure!(fresh.len()<SELECTED_FRESH_BATCH_MAX,"selected batch candidate bound exceeded; no partial plan");
+       }
+       let candidate=if local{
+        let Seen::File(content)=read_seen(&self.authority,p)else{anyhow::bail!("selected fresh source unavailable")};
+        let id=local_id_for(self,p,false)?;
+        if is_target{target_local=Some((id.clone(),content.clone()));}
+        SelectedFreshCandidate::Local(id,content)
+       }else{
+        let r=remote.context("selected fresh remote item unavailable")?;
+        let candidate=SelectedFreshCandidate::Remote(r.id.clone(),remote_identity(&r));
+        if is_target{target_remote=Some(r);}
+        candidate
+       };
+       if collect_batch{fresh.insert(p.clone(),candidate);}
       }
-      let a=anchor.context("selected peer unanchored collision held")?;let r=remote.context("selected peer remote baseline missing")?;
-      let id=local_id_for(self,p,false)?;let expected=Identity{size:a.size,digest:a.digest.clone()};
-      ensure!(local&&a.local_id.as_deref()==Some(id.as_str())&&r.id==a.logical_id&&r.path==*p&&remote_identity(&r)==expected&&read_seen(&self.authority,p)==Seen::File(expected.clone()),"selected peer changed or unsupported reconciliation held");
-      unchanged_peers.push((p.clone(),id,r.id.clone(),expected));
+      continue;
     }
+    let a=anchor.context("selected peer unanchored collision held")?;let r=remote.context("selected peer remote baseline missing")?;
+    let id=local_id_for(self,p,false)?;let expected=Identity{size:a.size,digest:a.digest.clone()};
+    ensure!(local&&a.local_id.as_deref()==Some(id.as_str())&&r.id==a.logical_id&&r.path==*p&&remote_identity(&r)==expected&&read_seen(&self.authority,p)==Seen::File(expected.clone()),"selected peer changed or unsupported reconciliation held");
+    unchanged_peers.insert(p.clone(),(id,r.id.clone(),expected));
    }
+   if collect_batch{
+     let snapshot=SelectedFreshBatchSnapshot{fresh,parents:parents.clone(),peers:unchanged_peers.clone()};
+     if let Some(expected)=expected_batch{ensure!(&snapshot==expected,"selected batch exact candidates, peers or parents changed; stop without replay");}
+     if path.is_none(){
+       if first{witness.verify_initial(self,db)?;}else{witness.verify_current(self,db)?;}
+       ensure!(self.sync_catalog()?.generation()==expected_generation,"selected batch catalog generation changed");
+       return Ok(SelectedFreshStep::Plan(snapshot))
+     }
+   }
+   let path=path.context("selected target unavailable")?;let parent=parent.context("selected target parent unavailable")?;
    ensure!(target_local.is_some()!=target_remote.is_some(),"selected fresh target qualification missing");
-   witness.verify_initial(self,&db)?;
+   if first{witness.verify_initial(self,db)?;}else{witness.verify_current(self,db)?;}
    let target=workspace_target(&self.authority,path,false)?;
    let check_parents=|cat:&crate::local_managed_repository::Catalog|->Result<()>{
       let current=cat.directories();for (p,(local,remote)) in &parents{ensure!(local_id_for(self,p,true)?==*local&&current.iter().any(|d|d.path==*p&&d.id==*remote),"selected typed directory identity changed");}Ok(())
    };
    let check_peers=|cat:&crate::local_managed_repository::Catalog,index:&IndexDb|->Result<()>{
-     for (p,id,logical,expected) in &unchanged_peers{
+     for (p,(id,logical,expected)) in &unchanged_peers{
        ensure!(witness.file(self,index,p,false)?,"selected peer admission changed");
        let remote=cat.file_by_path(p).context("selected peer disappeared")?;
        ensure!(remote.path==*p&&remote.id==*logical&&remote_identity(&remote)==*expected&&local_id_for(self,p,false)?==*id&&read_seen(&self.authority,p)==Seen::File(expected.clone()),"selected peer changed before mutation; hold");
      }Ok(())
    };
-   let mut uploaded=0;let mut downloaded=0;
+   let mut uploaded=0;let mut downloaded=0;let applied_peer;
    if let Some((local_id,content))=target_local{
      let next_generation=expected_generation.checked_add(1).context("selected generation overflow")?;
      let id=random_id()?;let recipe=self.legacy_write_recipe(path,&id)?;
@@ -580,7 +700,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
      committed.set(true);fence(&db)?;
      ensure!(read_seen(&self.authority,path)==Seen::File(content.clone())&&local_id_for(self,path,false)?==local_id,"selected upload published source changed; retain outbox");fence(&db)?;
      db.commit_selected_fresh_anchor(path,&id,&content,&local_id,Some(&candidate),&fence)?;
-     fence(&db).context("selected upload baseline/outbox transaction may be complete; inspect, no replay")?;uploaded=1;
+     fence(db).context("selected upload baseline/outbox transaction may be complete; inspect, no replay")?;uploaded=1;applied_peer=(local_id,id,content);
    }else if let Some(admitted)=target_remote{
      let published=std::cell::RefCell::new(None::<String>);
      let fence=|index:&IndexDb|->Result<()>{
@@ -598,10 +718,10 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
      *published.borrow_mut()=Some(held.clone());fence(&db)?;
      let expected=remote_identity(&admitted);ensure!(read_seen(&self.authority,path)==Seen::File(expected.clone())&&local_id_for(self,path,false)?==held,"selected download published identity/content changed; retain file, no replay");fence(&db)?;
      db.commit_selected_fresh_anchor(path,&admitted.id,&expected,&held,None,&fence)?;
-     fence(&db).context("selected download baseline may be committed; inspect, no replay")?;downloaded=1;
-   }
-   witness.verify_current(self,&db)?;
-   Ok(serde_json::json!({"revision":expected_revision,"uploaded":uploaded,"downloaded":downloaded,"remaining_fresh_observed":remaining_fresh,"fresh_only":true,"unrestricted_sync":false,"preview_published":false}))
+     fence(db).context("selected download baseline may be committed; inspect, no replay")?;downloaded=1;applied_peer=(held,admitted.id,expected);
+   }else{anyhow::bail!("selected target qualification lost");}
+   witness.verify_current(self,db)?;
+   Ok(SelectedFreshStep::Applied(SelectedFreshApplied{uploaded,downloaded,remaining_fresh,peer:applied_peer}))
   }
   // Acquire again after the ordinary content pass, and hold through its
   // separate preview pass. A future scope commit takes the same lock; an
@@ -1025,6 +1145,46 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    let restored=self.confirm_active_selection(&restore,1,submitted,proof,true)?;ensure!(restored["active_revision"]==2&&restored["ordinary_sync_held"]==false&&restored["synced_or_deleted"]==false,"restore after missing selected anchor held incorrectly");
    ensure!(self.sync_catalog()?.generation()==after.generation(),"restoration changed catalog");let db=IndexDb::open(self)?;ensure!(db.file_anchors()?.len()==1&&db.file_anchors()?[0].logical_id==anchors[0].logical_id&&db.uploads()?.is_empty(),"restoration changed stale baseline");
    Ok(serde_json::json!({"held":true,"baseline_retained":true,"target_published":false,"restored_after_missing_anchor":true}))
+  }
+  #[cfg(test)]
+  pub(super) fn fixture_selected_batch(&self)->Result<serde_json::Value>{
+   use active_selection_store::ActiveStore;
+   use crate::managed_active_selection_contract::ActivationConfirmation;
+   ensure!(std::thread::current().name()==Some("managed_local_profile::managed_sync_tests::sync_worker"),"selected batch fixture worker mismatch");
+   let root=PathBuf::from(std::env::var_os("CS_OWN_SYNC_ROOT").context("fixture root missing")?).canonicalize()?;
+   ensure!(root.parent()==Some(std::env::temp_dir().canonicalize()?.as_path())&&root.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-"))&&self.state==root.join("state-a")&&self.profile.workspace==root.join("workspace-a")&&self.profile.repository==root.join("repo"),"selected batch fixture profile escaped scope");
+   let generation=self.sync_catalog()?.generation();
+   ensure!(self.selected_sync_fresh_batch(1,generation).is_err(),"selected batch without active record ran");
+   let db=IndexDb::open(self)?;
+   let page=self.workspace_selection_tree_json("",None,0,128)?;let context:ManagedWorkspaceContext=serde_json::from_value(page["context"].clone())?;
+   let raw=serde_json::to_vec(&ManagedWorkspaceSelectionDraft{context,selection:crate::allow_roots::Selection::Only(vec!["Included".into()])})?;
+   {let mut store=ActiveStore::open(self,&db)?;ensure!(store.latest()?.is_none(),"batch fixture history occupied");let receipt=store.review(&raw)?;store.append(&raw,&ActivationConfirmation{expected_revision:0,receipt})?;}drop(db);
+   ensure!(self.selected_sync_fresh_batch(2,generation).is_err()&&self.selected_sync_fresh_batch(1,generation.wrapping_add(1)).is_err()&&self.sync_once().is_err(),"selected batch stale or ordinary route unexpectedly ran");
+   let full=self.selected_sync_fresh_batch(1,generation)?;
+   ensure!(full["status"]=="complete_fresh_only"&&full["uploaded"]==1&&full["downloaded"]==1&&full["completed_paths"]==serde_json::json!(["Included/local.txt","Included/remote.txt"])&&full["completed_canonical_paths"]==serde_json::json!(["included/local.txt","included/remote.txt"]),"fresh mixed batch terminal differs");
+   let after=self.sync_catalog()?;ensure!(after.generation()==generation+1,"batch mixed generation differs");
+   let source=workspace_target(&self.authority,"Included/partial-a.txt",false)?;
+   let drift=workspace_target(&self.authority,"Included/partial-z.txt",false)?;
+   security::fixture_write_owned_file(&source,b"batch partial first")?;
+   security::fixture_write_owned_file(&drift,b"batch partial next")?;
+   let stable=workspace_target(&self.authority,"Included/local.txt",false)?;let stable_id=local_id_for(self,"Included/local.txt",false)?;
+   security::fixture_write_owned_file(&stable,b"unsupported baseline edit")?;
+   ensure!(self.selected_sync_fresh_batch(1,after.generation()).is_err()&&self.sync_catalog()?.generation()==after.generation(),"batch unsupported admitted peer performed mutation");
+   security::fixture_write_owned_file(&stable,b"batch admitted local")?;
+   ensure!(local_id_for(self,"Included/local.txt",false)?==stable_id,"fixture peer physical identity changed");
+   let drift_id=local_id_for(self,"Included/partial-z.txt",false)?;
+   let hook=|p:&str|->Result<()>{
+     ensure!(p=="Included/partial-a.txt","fixture unexpected partial sequence");
+     security::fixture_write_owned_file(&drift,b"batch changed after first")?;
+     ensure!(local_id_for(self,"Included/partial-z.txt",false)?==drift_id,"fixture drift physical identity changed");
+     Ok(())
+   };
+   let partial=self.selected_sync_fresh_batch_inner(1,after.generation(),Some(&hook))?;
+   ensure!(partial["status"]=="held_after_attempt_or_drift"&&partial["uploaded"]==1&&partial["downloaded"]==0&&partial["completed_paths"]==serde_json::json!(["Included/partial-a.txt"])&&partial["uncertain_target"]=="Included/partial-z.txt"&&partial["uncertain_canonical_target"]=="included/partial-z.txt"&&partial["all_initial_fresh_verified"]==false,"batch partial terminal differs");
+   let final_catalog=self.sync_catalog()?;ensure!(final_catalog.generation()==after.generation()+1&&final_catalog.file_by_path("Included/partial-a.txt").is_some()&&final_catalog.file_by_path("Included/partial-z.txt").is_none(),"partial batch publication differs");
+   let db=IndexDb::open(self)?;let anchors=db.file_anchors()?;
+   ensure!(anchors.len()==3&&anchors.iter().any(|a|a.path=="Included/partial-a.txt")&&!anchors.iter().any(|a|a.path=="Included/partial-z.txt")&&db.uploads()?.is_empty()&&db.pendings()?.is_empty(),"batch partial baseline differs");
+   Ok(serde_json::json!({"full":full,"partial":partial,"unsupported_peer_held":true}))
   }
   #[cfg(test)]
   pub(super) fn fixture_selected_explicit_route(&self,path:&str)->Result<serde_json::Value>{

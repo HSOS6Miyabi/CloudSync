@@ -1111,11 +1111,11 @@ impl Client{
             if !valid_path(&rel){continue;}
             let Ok(meta)=fs::symlink_metadata(path) else{incomplete=true;continue};
             if meta.file_type().is_symlink(){continue;}
-            let Some(excluded)=joint_scope_observation(self.exclusions.excludes(&rel),||crate::cloud::placeholder_is_excluded(path)) else{
+            let Some(excluded)=joint_scope_observation(self.exclusions.excludes(&rel),||crate::cloud::joint_scope_pin_observation(path)) else{
                 incomplete=true;continue;
             };
             let record=diag_snapshot.get(&rel);
-            let current_id=record.and_then(|_|crate::cloud::file_id(path).ok());
+            let current_id=crate::cloud::file_id(path).ok();
             let Some(badge)=joint_badge_for_observation(record,current_id.as_deref()) else{
                 incomplete=true;continue;
             };

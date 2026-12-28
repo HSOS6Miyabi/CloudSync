@@ -41,6 +41,14 @@
 #endif
 #define MachineLicenseHash GetSHA256OfFile(SourcePath + "..\..\LICENSE")
 #define MachineProvisionHash GetSHA256OfFile(SourcePath + "Initialize-MachineRegistration.ps1")
+#define MachineSelectionGuardHash GetSHA256OfFile(SourcePath + "selection-settings-package-guard.ps1")
+#ifdef SelectionSettingsAvailable
+#ifndef SelectionSettingsPairReceipt
+#error Exact externally qualified selection settings receipt required
+#endif
+#define MachineSelectionReceiptHash GetSHA256OfFile(SelectionSettingsPairReceipt)
+#define MachineSelectionHelperHash GetSHA256OfFile(StageDir + "\CloudSyncSelectionSettings.exe")
+#endif
 #define MachineRegistrationHash GetSHA256OfFile(SourcePath + "register-shell-machine.ps1")
 
 [Setup]
@@ -165,6 +173,10 @@ Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; Flags: unchecked
 [Files]
 Source: "{#StageDir}\CloudSyncDesktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\cloudsync.exe"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef SelectionSettingsAvailable
+Source: "{#StageDir}\CloudSyncSelectionSettings.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SelectionSettingsPairReceipt}"; DestDir: "{tmp}"; DestName: "selection-settings-pair.txt"; Flags: dontcopy
+#endif
 Source: "{#StageDir}\cloudsync-mount-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
 #ifdef ResidentWorkerAvailable
 Source: "{#StageDir}\CloudSyncResidentWorker.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -196,6 +208,8 @@ Source: "register-shell-machine.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "register-shell-machine.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "Initialize-MachineRegistration.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "Initialize-MachineRegistration.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "selection-settings-package-guard.ps1"; DestDir: "{tmp}"; Flags: dontcopy
+Source: "selection-settings-package-guard.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\unmount-drives.ps1"; DestDir: "{app}"; Flags: ignoreversion
 #ifdef ShellPackage
@@ -404,7 +418,7 @@ end;
 
 function ConfigureMachineAdmission(Mode: String): Boolean;
 var
-  Script, Args: String;
+  Script, Args, Guard: String;
   ExitCode: Integer;
 begin
   if IsUninstaller then begin
@@ -415,6 +429,21 @@ begin
     if not FileExists(Script) then ExtractTemporaryFile('Initialize-MachineRegistration.ps1');
   end;
   Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '" -InstallDirectory "' + ExpandConstant('{app}') + '" -Generation "{#ShellGeneration}" -Mode ' + Mode;
+  if IsUninstaller then Guard := ExpandConstant('{app}\selection-settings-package-guard.ps1') else begin
+    Guard := ExpandConstant('{tmp}\selection-settings-package-guard.ps1');
+    if not FileExists(Guard) then ExtractTemporaryFile('selection-settings-package-guard.ps1');
+  end;
+  if (Mode <> 'FinishRemove') and (not FileExists(Guard) or (CompareText(GetSHA256OfFile(Guard), '{#MachineSelectionGuardHash}') <> 0)) then begin
+    Result := False;
+    exit;
+  end;
+  Args := Args + ' -SelectionSettingsGuardSHA "{#MachineSelectionGuardHash}" -SelectionSettingsArchitecture "{#AppArch}"';
+#ifdef SelectionSettingsAvailable
+  if not IsUninstaller and (Mode = 'Complete') then begin
+    ExtractTemporaryFile('selection-settings-pair.txt');
+    Args := Args + ' -SelectionSettingsReceiptPath "' + ExpandConstant('{tmp}\selection-settings-pair.txt') + '" -SelectionSettingsReceiptSHA "{#MachineSelectionReceiptHash}"';
+  end;
+#endif
   if IsUninstaller then Result := RunUninstallHelper(Args, 'admission-' + Mode) else
     Result := RunSetupHelper(Args, 'admission');
 end;
@@ -441,6 +470,9 @@ begin
     VerifyMachineFile('WebView2Loader.dll', '{#MachineRootHash4}') and
     VerifyMachineFile('LICENSE', '{#MachineLicenseHash}') and
     VerifyMachineFile('Microsoft.Web.WebView2.Core.dll', '{#MachineRootHash5}');
+#ifdef SelectionSettingsAvailable
+  Result := Result and VerifyMachineFile('CloudSyncSelectionSettings.exe', '{#MachineSelectionHelperHash}');
+#endif
 #ifdef ResidentWorkerAvailable
   Result := Result and VerifyMachineFile('CloudSyncResidentWorker.exe', '{#MachineRootHash6}');
 #endif
@@ -651,6 +683,7 @@ begin
 #endif
   if not VerifyMachineFile('Initialize-MachineRegistration.ps1', '{#MachineProvisionHash}') or
      not VerifyMachineFile('register-shell-machine.ps1', '{#MachineRegistrationHash}') or
+     not VerifyMachineFile('selection-settings-package-guard.ps1', '{#MachineSelectionGuardHash}') or
      not VerifyMachineFile('cloudsync.exe', '{#MachineRootHash1}') then begin
     MachineRemovalBlocked('maintenance-files', CustomMessage('MaintenanceFiles')); exit;
   end;

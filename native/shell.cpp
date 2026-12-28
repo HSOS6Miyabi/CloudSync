@@ -869,19 +869,29 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
                 return hr;
             }
         }
+        // Fresh explicit V2 must not create a V2 context with no matching
+        // property definitions. Existing roots have already taken their
+        // unchanged lifecycle path, and no fallback admission is issued here.
+        if(!cs_registration::fresh_scope_schema_allowed(new_scope_registration,existing,qualified_joint)){
+            std::fprintf(stderr,"CloudSync Explorer fresh joint schema resource qualification unavailable; registration not attempted\n");
+            return HRESULT_FROM_WIN32(ERROR_NOT_READY);
+        }
         if(is_appdata_descendant(root)){
             // Windows 11 StorageProviderSyncRootManager writes SyncRootManager
             // under AppData yet omits AppData roots from GetSyncRootInformationForId
             // and GetSyncRootInformationForFolder (0x80070490). Refuse before
             // Register so we never leave an un-queryable ghost registration.
             std::fprintf(stderr,"CloudSync Explorer sync root under AppData is unsupported by Windows StorageProviderSyncRootManager\n");
-            *fallback_safe=1;
+            *fallback_safe=cs_registration::fresh_scope_fallback_allowed(new_scope_registration)?1:0;
             return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
         }
         // Only an established absent mapping and a failure before Register may
         // justify the caller's second attempt after the Cloud Filter attaches.
-        *fallback_safe=1;
-        *retry_safe=1;
+        // An explicit V2 context cannot be established by a CF-only fallback
+        // after a pre-Register WinRT failure. Legacy capability 0/1 retains
+        // the historical retry/fallback behavior.
+        *fallback_safe=cs_registration::fresh_scope_fallback_allowed(new_scope_registration)?1:0;
+        *retry_safe=*fallback_safe;
         operation="open storage folder";
         auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
         operation="configure registration";
@@ -934,6 +944,18 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
         if(!same_lifecycle_registration(by_folder,root,&stage)){
             std::fprintf(stderr,"CloudSync Explorer new WinRT folder registration mismatch (%s)\n",stage);
             return E_ACCESSDENIED;
+        }
+        if(new_scope_registration==2){
+            winrt::com_array<uint8_t> id_context,folder_context;
+            CryptographicBuffer::CopyToByteArray(by_id.Context(),id_context);
+            CryptographicBuffer::CopyToByteArray(by_folder.Context(),folder_context);
+            if(!identity||len!=sizeof(cs_registration::Identity)||
+               id_context.size()!=len||folder_context.size()!=len||
+               memcmp(id_context.data(),identity,len)||memcmp(folder_context.data(),identity,len)||
+               !joint_schema_definition(by_id)||!joint_schema_definition(by_folder)){
+                std::fprintf(stderr,"CloudSync Explorer fresh joint registration schema readback mismatch; preserve evidence\n");
+                return E_ACCESSDENIED;
+            }
         }
         return S_OK;
     }catch(hresult_error const& e){shell_error(operation,e);return e.code();}
@@ -1111,6 +1133,84 @@ extern "C" int32_t cs_shell_query_sync_root(const wchar_t* root,uint8_t* out,uin
         json+="\"by_folder_path\":"+json_string(by_folder_path)+",";
         json+="\"by_folder_property_ids\":"+format_int_list(by_folder_props);
         json+="}";
+        return write_json_buffer(json,out,cap,written);
+    }catch(...){return winrt::to_hresult();}
+}
+#include "joint_readback_shape.h"
+
+// Separate strict production ACK observer. The public property diagnostic
+// reader below remains best effort and backward compatible. S_FALSE means
+// malformed/unqualified (not absent); a failed/not-ready property read is an
+// error and may use only the already-successful same-process one-shot recovery.
+extern "C" int32_t cs_shell_read_joint_custom_states(const wchar_t* root,const wchar_t* path,uint8_t* out,uint32_t cap,uint32_t* written){
+    using namespace cs_joint_readback;
+    try{
+        if(!root||!*root||!path||!*path||!written||!out||!cap)return E_INVALIDARG;
+        *written=0;
+        PropertyApartment apartment;
+        winrt::com_ptr<IShellItem2> item;
+        check_hresult(SHCreateItemFromParsingName(shell_path(path).c_str(),nullptr,__uuidof(IShellItem2),item.put_void()));
+        constexpr PROPERTYKEY states_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},120};
+        constexpr PROPERTYKEY fqid_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},119};
+        constexpr PROPERTYKEY ids_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},121};
+        constexpr PROPERTYKEY vals_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},122};
+        constexpr PROPERTYKEY icons_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},123};
+        PropertyValue blob;
+        const auto hr=item->GetProperty(states_key,&blob.value);
+        const BYTE* bytes=nullptr;ULONG length=0;
+        const bool supported=blob.value.vt==(VT_VECTOR|VT_UI1)||blob.value.vt==VT_BLOB;
+        if(hr==S_OK&&blob.value.vt==(VT_VECTOR|VT_UI1)){
+            bytes=blob.value.caub.pElems;length=blob.value.caub.cElems;
+        }else if(hr==S_OK&&blob.value.vt==VT_BLOB){
+            bytes=blob.value.blob.pBlobData;length=blob.value.blob.cbSize;
+        }
+        const auto shape=classify_blob(hr,blob.value.vt==VT_EMPTY||blob.value.vt==VT_NULL,supported,bytes!=nullptr,length);
+        if(shape==BlobState::Unavailable)return FAILED(hr)?hr:HRESULT_FROM_WIN32(ERROR_NOT_READY);
+        if(shape!=BlobState::Readable)return S_FALSE;
+        winrt::com_ptr<IPropertyStore> store;
+        check_hresult(PSCreateMemoryPropertyStore(__uuidof(IPropertyStore),store.put_void()));
+        auto persist=store.try_as<IPersistSerializedPropStorage>();
+        if(!persist||persist->SetPropertyStorage(reinterpret_cast<PCUSERIALIZEDPROPSTORAGE>(bytes),length)!=S_OK)return S_FALSE;
+        PropertyValue fqid,ids,vals,icons;
+        if(store->GetValue(fqid_key,&fqid.value)!=S_OK||store->GetValue(ids_key,&ids.value)!=S_OK||
+           store->GetValue(vals_key,&vals.value)!=S_OK||store->GetValue(icons_key,&icons.value)!=S_OK)return S_FALSE;
+        auto nonempty=[](const wchar_t* p,size_t cap,std::wstring& result){
+            if(!p)return false;
+            const auto n=wcsnlen_s(p,cap+1);
+            if(!n||n>cap)return false;
+            result.assign(p,n);return true;
+        };
+        std::wstring provider_fqid;
+        // The actual registered FQID includes the current SID and physical
+        // root ID, not a generic CloudSync prefix. The publisher independently
+        // verifies the registration generation around every observation.
+        if(fqid.value.vt!=VT_LPWSTR||!nonempty(fqid.value.pwszVal,4096,provider_fqid)||
+           !same_provider(provider_fqid,root_id(root)))return S_FALSE;
+        auto vector=[&](PROPVARIANT const& v,size_t cap,std::vector<std::wstring>& result){
+            if(v.vt==VT_LPWSTR){std::wstring value;if(!nonempty(v.pwszVal,cap,value))return false;result.push_back(std::move(value));return true;}
+            if(v.vt!=(VT_VECTOR|VT_LPWSTR)||!v.calpwstr.pElems||v.calpwstr.cElems==0||v.calpwstr.cElems>6)return false;
+            for(ULONG i=0;i<v.calpwstr.cElems;++i){std::wstring value;if(!nonempty(v.calpwstr.pElems[i],cap,value))return false;result.push_back(std::move(value));}
+            return true;
+        };
+        std::vector<std::wstring> raw_ids,values,references;
+        if(!vector(ids.value,1,raw_ids)||!vector(vals.value,1024,values)||!vector(icons.value,8192,references)||
+           !vector_counts(raw_ids.size(),values.size(),references.size()))return S_FALSE;
+        // Qualify exactly the same current resource module as publication.
+        // Retired/foreign module references with identical numeric suffixes
+        // are malformed evidence, not a transient readback recovery grant.
+        ScopeIcons qualified_icons;
+        if(!joint_schema_icons(qualified_icons))return S_FALSE;
+        for(auto const& reference:references)
+            if(!same_icon_module(reference,qualified_icons.module))return S_FALSE;
+        std::string json="[";int prior=0;
+        for(size_t i=0;i<raw_ids.size();++i){
+            const auto id=canonical_id(raw_ids[i],prior);if(!id)return S_FALSE;prior=id;
+            if(i)json+=",";
+            json+="{\"id\":"+std::to_string(id)+",\"id_raw\":"+json_string(raw_ids[i])+
+                ",\"value\":"+json_string(values[i])+",\"icon_reference\":"+json_string(references[i])+"}";
+        }
+        json+="]";
+        if(json.size()>cap)return S_FALSE; // malformed/oversized, not a transient read
         return write_json_buffer(json,out,cap,written);
     }catch(...){return winrt::to_hresult();}
 }

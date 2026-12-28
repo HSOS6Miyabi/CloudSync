@@ -25,6 +25,7 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "selected-ack-rollback-a"=>ManagedSession::open(&a).unwrap().fixture_selected_ack_rollback().unwrap(),
  "active-user-confirm-roundtrip-a"=>ManagedSession::open(&a).unwrap().fixture_active_user_confirmation_roundtrip().unwrap(),
  "selected-explicit-upload-a"=>ManagedSession::open(&a).unwrap().fixture_selected_explicit_route("Included/local.txt").unwrap(),
+ "selected-batch-a"=>ManagedSession::open(&a).unwrap().fixture_selected_batch().unwrap(),
  "selected-explicit-download-a"=>ManagedSession::open(&a).unwrap().fixture_selected_explicit_route("Included/remote.txt").unwrap(),
  "selected-fresh-download-a"=>ManagedSession::open(&a).unwrap().fixture_selected_fresh_remote_download().unwrap(),
  "selected-fresh-upload-a"=>ManagedSession::open(&a).unwrap().fixture_selected_fresh_local_upload().unwrap(),
@@ -526,6 +527,32 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
    write_owned(wa.join("Included").join("old.txt"),b"retained previous anchor").unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
    write_owned(wa.join("Included").join("new.txt"),b"fresh target held").unwrap();let got=worker(&r,"selected-explicit-missing-anchor-a");
    assert_eq!(got["held"],true);assert_eq!(got["baseline_retained"],true);assert_eq!(got["target_published"],false);assert_eq!(got["restored_after_missing_anchor"],true);assert_eq!(fs::read(wa.join("Included").join("new.txt")).unwrap(),b"fresh target held");assert!(!wa.join("Included").join("old.txt").exists());
+ }
+ #[test]fn managed_selected_fresh_batch_same_scope_and_partial_hold(){
+   let r=fixture_root(true);worker(&r,"init-a");worker(&r,"attach-b");let wa=r.join("workspace-a");let wb=r.join("workspace-b");
+   for folder in ["Included","Excluded"]{fs::create_dir(wa.join(folder)).unwrap();fs::create_dir(wb.join(folder)).unwrap();}
+   write_owned(wa.join("Included").join("local.txt"),b"batch admitted local").unwrap();
+   write_owned(wb.join("Included").join("remote.txt"),b"batch admitted remote").unwrap();
+   write_owned(wa.join("Excluded").join("local.txt"),b"batch excluded local").unwrap();
+   write_owned(wb.join("Excluded").join("remote.txt"),b"batch excluded remote").unwrap();
+   assert_eq!(worker(&r,"sync-b")["uploaded"],2);
+   let before=worker(&r,"list-a");let peer=own_inventory(&wb);let peer_state=own_inventory(&r.join("state-b"));
+   let got=worker(&r,"selected-batch-a");
+   assert_eq!(got["unsupported_peer_held"],true);
+   assert_eq!(got["full"]["all_initial_fresh_verified"],true);assert_eq!(got["full"]["ordinary_full_sync_complete"],false);
+   assert_eq!(got["partial"]["all_initial_fresh_verified"],false);
+   assert_eq!(own_inventory(&wb),peer);assert_eq!(own_inventory(&r.join("state-b")),peer_state);
+   assert_eq!(fs::read(wa.join("Included").join("local.txt")).unwrap(),b"batch admitted local");
+   assert_eq!(fs::read(wa.join("Included").join("remote.txt")).unwrap(),b"batch admitted remote");
+   assert_eq!(fs::read(wa.join("Included").join("partial-a.txt")).unwrap(),b"batch partial first");
+   assert_eq!(fs::read(wa.join("Included").join("partial-z.txt")).unwrap(),b"batch changed after first");
+   assert_eq!(fs::read(wa.join("Excluded").join("local.txt")).unwrap(),b"batch excluded local");assert!(!wa.join("Excluded").join("remote.txt").exists());
+   let after=worker(&r,"list-a");assert_eq!(after["directories"],before["directories"]);
+   let files=after["files"].as_array().unwrap();assert_eq!(files.len(),4);
+   for (path,body) in [("Included/local.txt",b"batch admitted local".as_slice()),("Included/partial-a.txt",b"batch partial first".as_slice())]{
+     let item=files.iter().find(|f|f["path"]==path).unwrap();assert_eq!(item["digest"],blake3::hash(body).to_hex().as_str());assert_eq!(item["size"],body.len());
+   }
+   assert!(!files.iter().any(|f|f["path"]=="Excluded/local.txt"||f["path"]=="Included/partial-z.txt"));
  }
  #[test]fn managed_selected_explicit_route_fresh_only_and_ordinary_guard(){
    for download in [false,true]{

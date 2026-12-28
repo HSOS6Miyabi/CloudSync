@@ -13,6 +13,7 @@
 //!   a destructive operation. Root containers are never renamed or deleted.
 
 mod remote_delete;
+mod remote_original_receipt;
 mod remote_namespace;
 use wps365_sdk::client::{TransferProgress, WpsClient, WpsFile, WpsIdentity, WpsSpace};
 use super::explorer_progress::{Direction,ExplorerPlan};
@@ -1327,6 +1328,10 @@ pub struct WpsSync {
     client: Arc<WpsClient>,
     options: Options,
     explicit_local_recycle_requested:bool,
+    track_original_recovery:bool,
+    restore_returned_original:bool,
+    #[cfg(windows)] original_restore_lease:Option<recycle_restore::OriginalRestoreLease>,
+    #[cfg(windows)] original_tracking_lease:Option<recycle_restore::OriginalRestoreLease>,
     #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))]
     local_recycle_capability:Option<crate::wps_local_recycle_host_adapter::QualifiedLocalRecycle>,
     roots: Vec<Root>,
@@ -1403,7 +1408,7 @@ impl LocalRecycleShield{
         ensure!(!unsafe_schema,"WPS recycle journal shadow or trigger");
         let history=recycle_restore::check_history(db)?;
         let schema:Option<(String,String)>=db.query_row("SELECT type,sql FROM main.sqlite_master WHERE name='wps_local_recycle_intent_v1' COLLATE NOCASE",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        let Some((kind,sql))=schema else{ensure!(!history,"orphan WPS restore history");return Ok(result)};
+        let Some((kind,sql))=schema else{ensure!(!history,"orphan WPS restore history");recycle_restore::check_attempt(db,false)?;return Ok(result)};
         ensure!(kind=="table"&&sql==LOCAL_RECYCLE_SHIELD_DDL,"WPS recycle journal exact schema differs; refusing reconciliation");
         let scope:String=db.query_row("SELECT value FROM main.wps_meta WHERE key='binding'",[],|r|r.get(0))?;
         ensure!(crate::ordinary_file::valid_digest(&scope),"WPS recycle journal binding unavailable");
@@ -1448,6 +1453,7 @@ impl LocalRecycleShield{
                 "ambiguous WPS recycle journal identity");
             if parent>0{result.parents.insert((group,parent));}
         }
+        recycle_restore::check_attempt(db,true)?;
         Ok(result)
     }
     fn active(&self)->bool{!self.direct.is_empty()}
@@ -2268,7 +2274,7 @@ impl WpsSync {
             "host_qualified":false,"actual_sync":false}))
     }
     fn open_staged(root:&Path,state:&Path,config:&Config,reporting:bool,pause_hydration:crate::pause_hydration::Policy,seed_only_scope:Option<SeedOnlyScope>)->Result<Self>{
-        Self::open_staged_inner(root,state,config,reporting,pause_hydration,seed_only_scope,None)
+        Self::open_staged_inner(root,state,config,reporting,pause_hydration,seed_only_scope,None,false)
     }
     // The integration fixture uses only its own TempDir and retained
     // listener. No user-supplied config, existing profile, or session cache.
@@ -2304,7 +2310,7 @@ impl WpsSync {
         let config=Config{backend:"wps".into(),options:BTreeMap::from([
             ("scope".into(),"drive".into()),("cloud_files".into(),"true".into())]),credentials:BTreeMap::new()};
         let client=WpsClient::from_owned_loopback_fixture_with_rapid(listener,false)?;
-        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client))
+        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client),false)
     }
 
     #[cfg(feature="owned-wps-loopback-fixture")]
@@ -2316,7 +2322,7 @@ impl WpsSync {
             ("scope".into(),"drive".into()),("cloud_files".into(),cloud.to_string()),("conflict_policy".into(),policy.into()),
             ("delete_remote".into(),"true".into()),("delete_local".into(),"true".into())]),credentials:BTreeMap::new()};
         let client=WpsClient::from_owned_loopback_fixture_with_rapid(listener,false)?;
-        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client))
+        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client),false)
     }
 
     #[cfg(feature="owned-wps-loopback-fixture")]
@@ -2345,7 +2351,7 @@ impl WpsSync {
         if reporting {
             for key in ["delete_remote","delete_local","cloud_files"] {config.options.insert(key.into(),"false".into());}
         }
-        let mut sync=Self::open_staged_inner(&root,&state,&config,reporting,crate::pause_hydration::Policy::Allow,None,Some(client))?;
+        let mut sync=Self::open_staged_inner(&root,&state,&config,reporting,crate::pause_hydration::Policy::Allow,None,Some(client),false)?;
         sync.namespace_fixture_fault=namespace_fixture_fault;
         Ok(sync)
     }
@@ -2385,9 +2391,9 @@ impl WpsSync {
         let config=Config{backend:"wps".into(),options:BTreeMap::from([
             ("scope".into(),"folders".into()),("folders".into(),format!("100:{folder}")),
             ("delete_remote".into(),"false".into()),("delete_local".into(),"false".into()),("cloud_files".into(),"false".into())]),credentials:BTreeMap::new()};
-        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client))
+        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client),false)
     }
-    fn open_staged_inner(root:&Path,state:&Path,config:&Config,reporting:bool,pause_hydration:crate::pause_hydration::Policy,seed_only_scope:Option<SeedOnlyScope>,fixture_client:Option<WpsClient>)->Result<Self>{
+    fn open_staged_inner(root:&Path,state:&Path,config:&Config,reporting:bool,pause_hydration:crate::pause_hydration::Policy,seed_only_scope:Option<SeedOnlyScope>,fixture_client:Option<WpsClient>,original_restore_only:bool)->Result<Self>{
         let seed_only_ephemeral=seed_only_scope.is_some();
         ensure!(fixture_client.is_none()||!seed_only_ephemeral,"WPS fixture cannot use saved-seed mode");
         use super::startup::{self,Stage,Code};
@@ -2400,6 +2406,11 @@ impl WpsSync {
         // Explicit active mode is presently rejected by the parser before
         // auth. Never manufacture capability from this requested string.
         let explicit_local_recycle_requested=config.options.get("delete_local_mode").is_some_and(|v|v=="recycle");
+        let track_original_recovery=match config.options.get("track_original_recovery").map(String::as_str){
+            None|Some("false")=>false,Some("true")=>true,_=>bail!("WPS track_original_recovery must be true or false")};
+        let restore_returned_original=remote_original_receipt::automatic_restore_option(config.options.get("restore_returned_original").map(String::as_str),track_original_recovery)?;
+        ensure!(!track_original_recovery||cfg!(windows)&&!options.cloud_files&&!seed_only_ephemeral,
+            "WPS original tracking requires an ordinary Windows workspace");
         #[cfg(not(windows))]
         ensure!(!options.cloud_files, "WPS option cloud_files (Files On-Demand) requires Windows");
         #[cfg(not(windows))]
@@ -2417,12 +2428,21 @@ impl WpsSync {
         }else{(Workspace::open(root,state)?,None)};
         #[cfg(not(windows))]
         let w=Workspace::open(root,state)?;
+        if original_restore_only{
+            ensure!(!seed_only_ephemeral&&!options.cloud_files&&fixture_client.is_none(),"invalid original restore opening mode");
+            let db=w.state.join("wps-sync.db");
+            let ro=Connection::open_with_flags(&db,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            ensure!(LocalRecycleShield::load(&ro)?.active()||remote_original_receipt::has_terminal(&ro)?,"existing observed WPS recycle or terminal original receipt unavailable");
+            let required:i64=ro.query_row("SELECT COUNT(*) FROM main.sqlite_master WHERE type='table' AND name IN ('wps_meta','wps_base','wps_upload_revision')",[],|r|r.get(0))?;
+            ensure!(required==3,"existing WPS index schema incomplete; no restore initialization");
+        }
         enter(Stage::SessionConfiguration)?;
         let client = Arc::new(if let Some(client)=fixture_client{client}else if seed_only_ephemeral{
             let scope=seed_only_scope.as_ref().expect("checked saved-seed scope");
             WpsClient::from_config_seed_only_ephemeral_with_storage_policy(config,&w.state,&scope.approved_authorities,scope.allow_provider_signed_storage)?
         }else{WpsClient::from_config(config,Some(&w.state))?});
         let transforms_active = client.transform_active();
+        ensure!(!track_original_recovery||!transforms_active,"WPS first original tracking requires ordinary untransformed content");
         ensure!(!seed_only_ephemeral||!transforms_active,"saved-seed test requires ordinary untransformed bytes");
         enter(Stage::SignIn)?;
         #[cfg(debug_assertions)]
@@ -2465,7 +2485,21 @@ impl WpsSync {
                 "saved-seed metadata or exact local mapping scope digest changed or absent");
         }
         enter(Stage::Index)?;
-        let db = Connection::open(w.state.join("wps-sync.db")).context("open WPS sync state")?;
+        #[cfg(windows)]
+        let original_tracking_db_prelease=if track_original_recovery{
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,FILE_SHARE_WRITE};
+            let p=w.state.join("wps-sync.db");
+            match fs::symlink_metadata(&p){
+                Ok(_)=>{crate::managed_local_security::ordinary(&p,false)?;
+                    let f=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&p)?;
+                    let identity=seed_only_source_identity(&f)?;seed_only_held_path_matches(&f,&p)?;Some((f,identity))},
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+                Err(e)=>return Err(e.into()),
+            }
+        }else{None};
+        let db=if original_restore_only{Connection::open_with_flags(w.state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)}else{Connection::open(w.state.join("wps-sync.db"))}.context("open WPS sync state")?;
+        ensure!(!original_restore_only||LocalRecycleShield::load(&db)?.active()||remote_original_receipt::has_terminal(&db)?,"existing WPS original restore index changed before open");
         super::local_replace_guard::require_sync_clear(&db)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -2480,15 +2514,20 @@ impl WpsSync {
             if reporting&&previous!=binding{return Err(startup::explicit(Stage::Binding,Code::StateBindingMismatch))}
             ensure!(previous == binding, "WPS sync state belongs to a different account or folder selection; use a new index directory or the original selection");
         } else {
+            ensure!(!original_restore_only,"original restore requires existing authenticated binding");
             let recycle_table_exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE lower(name) IN ('wps_local_recycle_intent_v1','wps_local_restore_verified_v1'))",[],|r|r.get(0))?;
             ensure!(!recycle_table_exists,"WPS recycle journal lacks original authenticated binding; refusing to initialize it");
             db.execute("INSERT INTO wps_meta VALUES('binding',?1)", [&binding])?;
         }
         let startup_recycle_active=LocalRecycleShield::load(&db)?.active();
+        let startup_original_deleted=remote_original_receipt::has_deleted(&db)?;
+        let startup_original_receipts=remote_original_receipt::has_receipts(&db)?;
+        ensure!(!startup_original_receipts||!options.cloud_files&&!transforms_active&&!seed_only_ephemeral,"existing WPS original receipts require original ordinary workspace");
+        ensure!(!original_restore_only||startup_recycle_active||remote_original_receipt::has_terminal(&db)?,"existing observed WPS original journal changed");
         // The ordinary scoped planner is reached later. An options change
         // must not connect/hydrate/revert/unregister an existing Cloud Filter
         // root before pending original-object recovery is qualified.
-        if startup_recycle_active{
+        if startup_recycle_active||startup_original_deleted||startup_original_receipts||track_original_recovery{
             let owned=cloud::owned_root(&w.root)?;
             ensure!(!seed_only_ephemeral&&ordinary_recycle_startup_allowed(true,options.cloud_files,owned),
                 "WPS local recycle journal requires ordinary non-placeholder startup; retained");
@@ -2506,6 +2545,7 @@ impl WpsSync {
                 "WPS transparent transform configuration changed for this workspace; restore the original transform settings or use a new index directory"
             );
         } else {
+            ensure!(!original_restore_only,"original restore requires existing transform binding");
             let history_present=missing_transform_fingerprint_has_history(&db)?||startup_recycle_active;
             if reporting&&history_present{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
             ensure!(!history_present,"WPS transform provenance is missing for existing upload history; retain the original index");
@@ -2567,7 +2607,19 @@ impl WpsSync {
             cloud::ensure_plain_tree(&w.root)?;
             cloud::unregister(&w.root)?;
         }
-        Ok(Self { w, db, client, options, explicit_local_recycle_requested, #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))] local_recycle_capability:None, roots, baseline, provider, pin_errors_active: false, pause_hydration, #[cfg(windows)] seed_only_owner, seed_only_scope, seed_only_pass_started:false, seed_only_diag_phase:SeedOnlyDiagnosticPhase::Admission,seed_only_diag_revision:SeedOnlyRevisionObservation::NotObserved,seed_only_download_witness:None,seed_only_download_held:None,seed_only_upload_original:None,seed_only_upload_archive:None,#[cfg(feature="owned-wps-loopback-fixture")] namespace_fixture_fault:None })
+        let mut out=Self { w, db, client, options, explicit_local_recycle_requested, track_original_recovery, restore_returned_original, #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))] local_recycle_capability:None, #[cfg(windows)] original_restore_lease:None, #[cfg(windows)] original_tracking_lease:None, roots, baseline, provider, pin_errors_active: false, pause_hydration, #[cfg(windows)] seed_only_owner, seed_only_scope, seed_only_pass_started:false, seed_only_diag_phase:SeedOnlyDiagnosticPhase::Admission,seed_only_diag_revision:SeedOnlyRevisionObservation::NotObserved,seed_only_download_witness:None,seed_only_download_held:None,seed_only_upload_original:None,seed_only_upload_archive:None,#[cfg(feature="owned-wps-loopback-fixture")] namespace_fixture_fault:None };
+        #[cfg(windows)]
+        if track_original_recovery||startup_original_receipts{
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,FILE_SHARE_WRITE};
+            let p=out.w.state.join("wps-sync.db");crate::managed_local_security::ordinary(&p,false)?;
+            let (file,identity)=if let Some(preheld)=original_tracking_db_prelease{preheld}else{
+                let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&p)?;
+                let identity=seed_only_source_identity(&file)?;(file,identity)
+            };
+            out.original_tracking_lease=Some(recycle_restore::OriginalRestoreLease::retain(&out,file,identity)?);
+        }
+        Ok(out)
         })();
         drop(enter);
         if reporting{result.map_err(|error|startup::tag(phase,error))}else{result}
@@ -4244,12 +4296,28 @@ impl WpsSync {
                 verify_remote_delete(self.options.delete_remote,&base,
                     &RemoteNode::from_file(path.clone(),&current,current.parentid,false))?;
                 self.ensure_local_unchanged(&path,None)?;
+                #[cfg(windows)]
+                if self.track_original_recovery||remote_original_receipt::has_receipts(&self.db)?{
+                    self.original_tracking_lease.as_ref().context("WPS original tracking exact index owner unavailable")?.verify(self)?;
+                }
                 #[cfg(feature="owned-wps-loopback-fixture")]
                 let fail_arm=self.take_namespace_fixture_fault(NamespaceFixtureFault::RemoteDeleteArm);
                 #[cfg(feature="owned-wps-loopback-fixture")]
-                let intent=remote_delete::Intent::arm(&mut self.db,&path,&base,fail_arm)?;
+                let intent=remote_delete::Intent::arm_with_tracking(&mut self.db,&path,&base,self.track_original_recovery,fail_arm)?;
                 #[cfg(not(feature="owned-wps-loopback-fixture"))]
-                let intent=remote_delete::Intent::arm(&mut self.db,&path,&base)?;
+                let intent=remote_delete::Intent::arm_with_tracking(&mut self.db,&path,&base,self.track_original_recovery)?;
+                // The tracked arm may have required extra local database work.
+                // Re-observe exact prior remote and local absence immediately
+                // before the one mutation; drift leaves the already durable
+                // intent for ordinary read-only reconciliation, never replay.
+                #[cfg(windows)]
+                if remote_original_receipt::is_armed(&self.db,&path)?{
+                    self.original_tracking_lease.as_ref().context("WPS original tracking exact index owner unavailable")?.verify(self)?;
+                    let now=self.client.observe_delete_target(base.group_id,base.parent_id,base.remote_id,&base.remote_name)?
+                        .context("WPS tracked original absent after arm; preserve pending observation")?;
+                    verify_remote_delete(self.options.delete_remote,&base,&RemoteNode::from_file(path.clone(),&now,now.parentid,false))?;
+                    self.ensure_local_unchanged(&path,None)?;
+                }
                 self.client.delete_node_once_acknowledged(base.group_id,base.remote_id)
                     .with_context(||format!("delete WPS item {path}"))?;
                 self.confirm_remote_deleted(&base,&path)?;
@@ -4601,6 +4669,42 @@ impl WpsSync {
 
     /// Run one reconciliation pass and report provider activity to the Shell.
     pub fn seed_only_failure_payload(&self,error:&anyhow::Error)->serde_json::Value{seed_only_failure_json(error,self.seed_only_diag_phase,self.seed_only_diag_revision)}
+    /// Existing-only ordinary workspace admission for explicit observed-original
+    /// recovery. No register/attach or Files-On-Demand connection is started.
+    #[cfg(windows)]
+    pub fn open_existing_original_restore(root:&Path,state:&Path,config:&Config)->Result<Self>{
+        ensure!(root.is_absolute()&&state.is_absolute()&&!Options::from_config(config)?.cloud_files,
+            "WPS original restore requires existing ordinary absolute workspace");
+        for p in [root,state]{crate::managed_local_security::ordinary(p,true)?;crate::managed_local_security::local_ntfs(p)?;}
+        let work=root.join(model::WORK);crate::managed_local_security::ordinary(&work,true)?;
+        // Hold all ordinary ancestors and require existing lock/index leaves
+        // before the normal exclusive Workspace opener. No new profile path.
+        let mut leases=Vec::new();for p in [root,state,work.as_path()]{for a in p.ancestors().filter(|a|a.is_absolute()){leases.push(crate::model::ordinary_directory_lease(a)?);}}
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_READ_DATA,FILE_SHARE_READ,FILE_SHARE_WRITE};
+        let db_path=state.join("wps-sync.db");crate::managed_local_security::ordinary(&db_path,false)?;
+        let db_file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&db_path)?;
+        let db_key=seed_only_source_identity(&db_file)?;seed_only_held_path_matches(&db_file,&db_path.canonicalize()?)?;
+        for p in [work.join("instance.lock"),state.join("instance.lock")]{
+            crate::managed_local_security::ordinary(&p,false)?;
+            let held=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_READ_DATA).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&p)?;
+            let _=seed_only_source_identity(&held)?;seed_only_held_path_matches(&held,&p.canonicalize()?)?;leases.push(held);
+        }
+        ensure!(!cloud::owned_root(root)?,"WPS original restore cannot open Cloud Filter workspace");
+        let mut sync=Self::open_staged_inner(root,state,config,true,crate::pause_hydration::Policy::Allow,None,None,true)?;
+        // The actual Workspace's original two exclusive lock handles are
+        // independently qualified against their names; retain this owner
+        // plus the DB's earlier genuine read lease for the whole operation.
+        sync.original_restore_lease=Some(recycle_restore::OriginalRestoreLease::retain(&sync,db_file,db_key)?);
+        Ok(sync)
+    }
+    /// Explicit qualified original recovery, never part of normal sync planning.
+    #[cfg(windows)]
+    pub fn restore_observed_original(&mut self,path:&str,nonce:&str,receipt_digest:&str,execute:bool)->Result<serde_json::Value>{
+        recycle_restore::restore_observed_once(self,path,nonce,receipt_digest,execute)
+    }
     pub fn sync(&mut self, _force: bool) -> Result<()> {
         if self.seed_only_scope.is_some(){
             ensure!(!self.seed_only_pass_started,"saved-seed test permits only one attempted pass");
@@ -4640,6 +4744,7 @@ impl WpsSync {
         self.w.verify()?;
         remote_namespace::require_clear(&self.db)?;
         let delete_intent=remote_delete::Intent::load(&self.db)?;
+        let original_tombstones=remote_original_receipt::has_deleted(&self.db)?;
         ensure!(delete_intent.is_none()||self.seed_only_scope.is_none(),"pending WPS deletion requires ordinary reconciliation");
         let mut recycle=LocalRecycleShield::load(&self.db)?;
         recycle.project_baseline(&self.baseline)?;
@@ -4660,7 +4765,7 @@ impl WpsSync {
         if self.seed_only_scope.is_some(){
             self.seed_only_local_admission()?;
             self.seed_only_snapshot()?;
-        }else if delete_intent.is_none()&&!recycle.active(){self.prune_unsynced_baseline(&rules,&recycle)?;}
+        }else if delete_intent.is_none()&&!original_tombstones&&!recycle.active(){self.prune_unsynced_baseline(&rules,&recycle)?;}
         // Always finish a full, consistent snapshot before planning. Paginated
         // listings are terminal-only, so a truncated listing can never be
         // interpreted as remote deletions.
@@ -4671,12 +4776,20 @@ impl WpsSync {
         let delete_pending=if let Some(intent)=&delete_intent{
             intent.reconcile(self,&rules,&remote,&mut recycle)?
         }else{false};
+        // Explicit automatic recovery is separate from ordinary planning: no
+        // UploadNew fallback and no use of the snapshot after a restore.
+        #[cfg(windows)] if self.restore_returned_original&&original_tombstones&&delete_intent.is_none()&&!recycle.active(){
+            if recycle_restore::restore_detected_tombstone_once(self,&local,&remote)?{
+                return Err(super::startup::reconciliation_required("WPS returned original verified and baseline restored; start a fresh observation before ordinary sync"));
+            }
+        }
+        remote_original_receipt::protect_returned(&self.db,&self.baseline,&local,&remote,&mut recycle)?;
         recycle.project_current(&local,&remote)?;
         recycle.seal_topology(&self.baseline,&local,&remote,&self.roots)?;
         // Active intent must first protect current aliases and unproved parent
         // topology; no excluded old baseline may be pruned before this seal.
         // Absent/empty exact journal retains original earlier pruning order.
-        if delete_intent.is_some()||recycle.active(){self.prune_unsynced_baseline(&rules,&recycle)?;}
+        if delete_intent.is_some()||original_tombstones||recycle.active(){self.prune_unsynced_baseline(&rules,&recycle)?;}
         if self.seed_only_scope.is_none(){self.reconcile_file_renames(&mut local,&mut remote,&mut recycle).context("reconcile WPS renames")?;}
         let (actions,pending_bookkeeping)=if let Some(scope)=self.seed_only_scope.as_ref(){
             let path=format!("{}/{}",self.roots[0].display,scope.name);
@@ -4781,6 +4894,7 @@ impl WpsSync {
         if delete_pending{return Err(super::startup::reconciliation_required("Unconfirmed WPS deletion requires reconciliation; original retained and request not repeated"));}
         if pending_bookkeeping{return Err(super::startup::reconciliation_required("Unconfirmed WPS upload requires reconciliation; related baseline bookkeeping retained"));}
         if recycle.active(){return Err(super::startup::reconciliation_required("WPS local recycle intent requires qualified recovery; related targets retained"));}
+        #[cfg(windows)] if self.track_original_recovery{remote_original_receipt::capture_pass(self,&rules)?;}
         if self.seed_only_scope.is_some(){
             self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::FinalVerify;
             let scope=self.seed_only_scope.as_ref().expect("checked seed-only scope");

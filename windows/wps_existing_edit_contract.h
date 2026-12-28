@@ -33,6 +33,39 @@ inline bool controlled_option(std::wstring const& key){
 inline std::optional<std::wstring> option_value(Map const& options,std::wstring const& key){
     auto it=options.find(key);if(it==options.end())return {};return it->second;
 }
+struct RecoveryOptions {
+    std::optional<std::wstring> tracking,automatic;
+    bool operator==(RecoveryOptions const&) const=default;
+    static RecoveryOptions read(Map const& o){
+        return {option_value(o,L"track_original_recovery"),option_value(o,L"restore_returned_original")};
+    }
+    bool track() const{return tracking==L"true";}
+    bool restore() const{return automatic==L"true";}
+    bool valid() const{
+        auto known=[](auto const& v){return !v||v==L"true"||v==L"false";};
+        return known(tracking)&&known(automatic)&&(!restore()||track());
+    }
+};
+inline bool recovery_untransformed(Map const& options,Map const& credentials){
+    for(auto const& [key,value]:options){
+        if(key.starts_with(L"transform_")){
+            if(key==L"transform_encrypt"){if(value!=L"false"&&value!=L"off")return false;}
+            else if(key==L"transform_compress"){if(value!=L"off")return false;}
+            else return false; // Unknown or advanced transform settings are not qualified here.
+        }
+    }
+    for(auto const& [key,value]:credentials)if(key.starts_with(L"transform_"))return false;
+    return true;
+}
+// Call after normal advanced-option preservation; existing recovery flags
+// remain identity/scope-bound advanced options, never dropped or migrated.
+inline void set_recovery(Map& options,Map const& credentials,RecoveryOptions const& opened,bool track,bool restore,bool ordinary){
+    if(RecoveryOptions::read(options)!=opened||!opened.valid()||(!track&&restore)||
+       (track&&(!ordinary||!recovery_untransformed(options,credentials))))
+        throw std::runtime_error("WPS original recovery settings changed, unsupported or incompatible; review original configuration");
+    if(opened.tracking||track)options[L"track_original_recovery"]=track?L"true":L"false";
+    if(opened.automatic||restore)options[L"restore_returned_original"]=restore?L"true":L"false";
+}
 inline bool has_advanced(Map const& options,Map const& credentials){
     for(auto const& [key,value]:options)if(!controlled_option(key))return true;
     for(auto const& [key,value]:credentials)if(key!=L"cookie")return true;

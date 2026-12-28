@@ -2903,21 +2903,79 @@ mod windows_cloud {
             panic!("timed out waiting for WPS agent stdout containing {needle:?}");
         };
 
-        let third_party_read = |target: &Path| -> Result<String, String> {
+        // Only this owned reader may be terminated on a fixture timeout.
+        // Use private ordinary files so pipe backpressure cannot conceal a hang.
+        let third_party_read = |target: &Path, expected: Option<&str>, budget: Duration| {
+            use std::io::Read;
+            let probe = tempfile::tempdir_in(temp.path()).unwrap();
+            let stdout_path = probe.path().join("stdout.raw");
+            let stderr_path = probe.path().join("stderr.raw");
+            let create = |path: &Path| {
+                fs::OpenOptions::new().write(true).create_new(true).open(path).unwrap()
+            };
             let plain = target.to_string_lossy().strip_prefix(r"\\?\").unwrap_or(&target.to_string_lossy()).to_owned();
-            let out = Command::new("pwsh")
+            let began = Instant::now();
+            let mut reader = Command::new("pwsh")
                 .env("CS_READ_TARGET", &plain)
                 .args([
-                    "-NoProfile",
+                    "-NoLogo", "-NoProfile", "-NonInteractive",
                     "-Command",
-                    "$b=[IO.File]::ReadAllBytes($env:CS_READ_TARGET); [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($b)).Replace('-','').ToLowerInvariant()",
+                    r#"$ErrorActionPreference='Stop'; try { $b=[IO.File]::ReadAllBytes($env:CS_READ_TARGET) } catch { $e=$_.Exception; while ($null -ne $e.InnerException) { $e=$e.InnerException }; if ($e.HResult -eq -2147024503) { [Console]::Error.WriteLine('CLOUD_READ_ABORTED:80070189'); exit 23 }; [Console]::Error.WriteLine(('CLOUD_READ_OTHER:{0:X8}' -f $e.HResult)); exit 24 }; [Console]::WriteLine([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($b)).Replace('-','').ToLowerInvariant()); exit 0"#,
                 ])
-                .output()
-                .expect("spawn external third-party reader");
-            if out.status.success() {
-                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(create(&stdout_path)))
+                .stderr(Stdio::from(create(&stderr_path)))
+                .spawn().expect("spawn external third-party reader");
+            let pid = reader.id();
+            let deadline = began + budget;
+            let mut observed = None;
+            let mut observation_error = None;
+            loop {
+                match reader.try_wait() {
+                    Ok(Some(status)) => { observed = Some(status); break; }
+                    Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                    Ok(None) => break,
+                    Err(error) => { observation_error = Some(error); break; }
+                }
+            }
+            let elapsed = began.elapsed();
+            let natural = observed.is_some() && observation_error.is_none();
+            if observed.is_none() {
+                // A timeout is a failed observation, never a rejection PASS.
+                // Use the retained Child handle only, never PID enumeration.
+                let kill = reader.kill();
+                let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < cleanup_deadline {
+                    match reader.try_wait() {
+                        Ok(Some(status)) => { observed = Some(status); break; }
+                        Ok(None) => thread::sleep(Duration::from_millis(20)),
+                        Err(_) => break,
+                    }
+                }
+                eprintln!("owned third-party reader incomplete observation pid={pid}, error={observation_error:?}, kill={kill:?}, terminal={observed:?}");
+            }
+            let raw = |path: &Path| {
+                let mut bytes = Vec::new();
+                fs::File::open(path).unwrap().take(4097).read_to_end(&mut bytes).unwrap();
+                bytes
+            };
+            let stdout = raw(&stdout_path);
+            let stderr = raw(&stderr_path);
+            eprintln!("third-party reader pid={pid} natural={natural} elapsed={elapsed:?} budget={budget:?} terminal={observed:?} stdout={stdout:?} stderr={stderr:?}");
+            assert!(natural && elapsed <= budget, "third-party read did not naturally finish within {budget:?}");
+            assert!(stdout.len() <= 4096 && stderr.len() <= 4096, "third-party reader output exceeded bound");
+            let code = observed.unwrap().code();
+            if let Some(digest) = expected {
+                assert_eq!(code, Some(0), "expected successful third-party read");
+                assert!(stderr.is_empty(), "unexpected successful reader diagnostic");
+                assert_eq!(std::str::from_utf8(&stdout).unwrap().trim_end_matches(['\r','\n']), digest);
             } else {
-                Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+                // ERROR_CLOUD_FILE_REQUEST_ABORTED (WinError.h 393),
+                // HRESULT_FROM_WIN32=0x80070189. Wrong path, tool failure,
+                // unrelated exceptions and timeouts are not accepted.
+                assert_eq!(code, Some(23), "expected exact native cloud request abortion");
+                assert!(stdout.is_empty(), "aborted read unexpectedly produced bytes");
+                assert_eq!(std::str::from_utf8(&stderr).unwrap().trim_end_matches(['\r','\n']), "CLOUD_READ_ABORTED:80070189");
             }
         };
 
@@ -2934,7 +2992,7 @@ mod windows_cloud {
             assert!(cloudsync::cloud::is_placeholder(p));
             assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(p).unwrap(), Some(0));
         }
-        assert_eq!(third_party_read(&resident).unwrap(), sha256_hex(&resident_bytes));
+        third_party_read(&resident, Some(&sha256_hex(&resident_bytes)), Duration::from_secs(30));
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&resident).unwrap(), Some(resident_bytes.len() as u64));
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cold_reject).unwrap(), Some(0));
 
@@ -2945,11 +3003,11 @@ mod windows_cloud {
         mock.add_file(0, "while-paused.bin", &paused_remote_bytes);
 
         // Resident placeholder stays readable by a third-party process with zero network traffic.
-        assert_eq!(third_party_read(&resident).unwrap(), sha256_hex(&resident_bytes));
+        third_party_read(&resident, Some(&sha256_hex(&resident_bytes)), Duration::from_secs(30));
         assert_eq!(mock.blob_requests().len(), blobs_at_pause);
 
         // Unhydrated online-only placeholder is rejected cleanly while paused under Policy::Reject.
-        assert!(third_party_read(&cold_reject).is_err(), "online-only read must be rejected while pause_hydration=reject");
+        third_party_read(&cold_reject, None, Duration::from_secs(10));
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cold_reject).unwrap(), Some(0));
         assert_eq!(mock.blob_requests().len(), blobs_at_pause);
         assert!(!while_paused.exists(), "background sync must not pull new remote items while paused");
@@ -2959,7 +3017,7 @@ mod windows_cloud {
         wait_stdout(&rx, "SYNC RESUMED", Duration::from_secs(15));
         wait_stdout(&rx, "SYNC OK", Duration::from_secs(30));
         assert!(while_paused.exists() && cloudsync::cloud::is_placeholder(&while_paused));
-        assert_eq!(third_party_read(&cold_reject).unwrap(), sha256_hex(&cold_reject_bytes));
+        third_party_read(&cold_reject, Some(&sha256_hex(&cold_reject_bytes)), Duration::from_secs(30));
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cold_reject).unwrap(), Some(cold_reject_bytes.len() as u64));
 
         fs::write(state.join("stop.request"), b"1").unwrap();
@@ -2972,7 +3030,7 @@ mod windows_cloud {
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cold_allow).unwrap(), Some(0));
         fs::write(&pause_marker, b"0\n").unwrap();
         wait_stdout(&rx, "SYNC PAUSED", Duration::from_secs(15));
-        assert_eq!(third_party_read(&cold_allow).unwrap(), sha256_hex(&cold_allow_bytes));
+        third_party_read(&cold_allow, Some(&sha256_hex(&cold_allow_bytes)), Duration::from_secs(30));
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cold_allow).unwrap(), Some(cold_allow_bytes.len() as u64));
 
         fs::remove_file(&pause_marker).unwrap();

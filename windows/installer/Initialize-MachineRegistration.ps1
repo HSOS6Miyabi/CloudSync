@@ -1,5 +1,6 @@
-param([Parameter(Mandatory=$true)][string]$InstallDirectory,[Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{64}$')][string]$Generation,[ValidateSet('Probe','BeginUpgrade','RetireFinalizerResidue','Complete','ProbeRemove','PrepareRemove','BeginRemove','CleanEmptyOwners','FinishRemove')][string]$Mode='Probe')
+param([Parameter(Mandatory=$true)][string]$InstallDirectory,[Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{64}$')][string]$Generation,[ValidateSet('Probe','BeginUpgrade','RetireFinalizerResidue','Complete','ProbeRemove','PrepareRemove','BeginRemove','CleanEmptyOwners','FinishRemove')][string]$Mode='Probe',[string]$SelectionSettingsReceiptPath,[string]$SelectionSettingsReceiptSHA,[string]$SelectionSettingsGuardSHA,[ValidateSet('x64','arm64')][string]$SelectionSettingsArchitecture='x64')
 $ErrorActionPreference='Stop'
+if ([bool]$SelectionSettingsReceiptPath -ne [bool]$SelectionSettingsReceiptSHA -or ($SelectionSettingsReceiptPath -and $Mode -ne 'Complete')){throw 'Invalid selection settings publication intent'}
 $admin=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 $system=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $users=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
@@ -66,6 +67,85 @@ function Set-FileAcl([IO.FileInfo]$Item,[Security.AccessControl.FileSecurity]$Ac
   [IO.FileSystemAclExtensions]::SetAccessControl($Item,$Acl)
  }else{throw 'Unsupported PowerShell edition for machine registration ACL write'}
 }
+# The new receipt is independent of the legacy registry and owner store.
+# Only an exact externally qualified package may supply it. Existing protected
+# receipt retirement affects only this optional owned directory, never payloads.
+function Get-SelectionReceiptDirectory { return (Join-Path $install 'CompanionSettingsHostV1') }
+function Load-SelectionReceiptGuard {
+ $p=Join-Path $PSScriptRoot 'selection-settings-package-guard.ps1'
+ if($SelectionSettingsGuardSHA -cnotmatch '^[0-9a-fA-F]{64}$'){throw 'Selection receipt guard must be pinned by the installer'}
+ $null=Assert-Ordinary $p $false
+ if((Get-MachineRegistrationFileSha256 $p)-ine$SelectionSettingsGuardSHA){throw 'Selection receipt guard changed'}
+ return $p
+}
+function Open-SelectionOrdinary([string]$Path,[int]$Mask){
+ $null=Assert-Ordinary $Path $false
+ $f=[IO.File]::Open($Path,'Open','Read','Read')
+ try{Ensure-MachineWitnessNative;[CSMachineEmptyWitness]::SelectionFile($f.SafeFileHandle,$Path);Assert-FileAcl $Path $Mask;return $f}catch{$f.Dispose();throw}
+}
+function Open-SelectionInstalledBinaries($Claims){
+ $held=[Collections.Generic.List[IO.FileStream]]::new();$ok=$false
+ try{
+  $names=@{Desktop='CloudSyncDesktop.exe';Companion='cloudsync.exe';SettingsHost='CloudSyncSelectionSettings.exe';Bootstrap='Microsoft.WindowsAppRuntime.Bootstrap.dll'}
+  foreach($k in 'Desktop','Companion','SettingsHost','Bootstrap'){
+   $f=Open-SelectionOrdinary (Join-Path $install $names[$k]) 0x1200a9;$held.Add($f)
+   Assert-SelectionSettingsBinary $f $Claims[$k+'Sha256'] ([long]$Claims[$k+'Bytes']) $Claims.Architecture ($k-ceq'Bootstrap')
+  }
+  $ok=$true;return $held.ToArray()
+ }finally{if(!$ok){foreach($f in $held){$f.Dispose()}}}
+}
+function Assert-SelectionInstallRoot{
+ # No ACL rewrite of the legacy installation. A normal protected layout must
+ # independently qualify before the new optional host receipt can be published.
+ for($p=$install;$p;$p=[IO.Path]::GetDirectoryName($p)){$null=Assert-Ordinary $p $true}
+ Assert-FileAcl $install 0x1200a9
+}
+function Get-SelectionReceiptFile([string]$Dir){
+ $null=Assert-Ordinary $Dir $true;Assert-FileAcl $Dir 0x1200a9
+ $entries=@(Get-ChildItem -LiteralPath $Dir -Force)
+ if($entries.Count-ne1-or$entries[0].Name-cne'pair.txt'){throw 'Unknown selection receipt directory content; preserve it'}
+ return $entries[0].FullName
+}
+function Retire-SelectionSettingsReceipt {
+ $dir=Get-SelectionReceiptDirectory
+ try{$null=Get-Item -LiteralPath $dir -Force -ErrorAction Stop}catch [System.Management.Automation.ItemNotFoundException]{return}
+ Assert-ExclusiveAdmissionLock;Assert-SelectionInstallRoot
+ . (Load-SelectionReceiptGuard)
+ $path=Get-SelectionReceiptFile $dir
+ $f=Open-SelectionOrdinary $path 0x120089;$held=@()
+ try{
+  $h=[Security.Cryptography.SHA256]::Create();try{$pin=[BitConverter]::ToString($h.ComputeHash($f)).Replace('-','')}finally{$h.Dispose()}
+  $f.Position=0;$arch=$SelectionSettingsArchitecture
+  $claims=Read-SelectionSettingsPair $f $pin $arch
+  $held=@(Open-SelectionInstalledBinaries $claims)
+  Assert-ExclusiveAdmissionLock;$null=Get-SelectionReceiptFile $dir
+ }finally{$f.Dispose();foreach($b in $held){$b.Dispose()}}
+ # Protected root, same retained exclusive maintenance and exact prior bytes.
+ # No recursive deletion, arbitrary path or unknown entry is allowed.
+ if((Get-MachineRegistrationFileSha256 $path)-ine$pin){throw 'Selection receipt changed before retirement'}
+ [IO.File]::Delete($path);[IO.Directory]::Delete($dir,$false)
+}
+function Publish-SelectionSettingsReceipt {
+ if(!$SelectionSettingsReceiptPath){return}
+ Assert-SelectionInstallRoot
+ . (Load-SelectionReceiptGuard)
+ $arch=$SelectionSettingsArchitecture
+ $null=Assert-Ordinary $SelectionSettingsReceiptPath $false
+ $src=[IO.File]::Open($SelectionSettingsReceiptPath,'Open','Read','Read');$held=@()
+ try{
+  $claims=Read-SelectionSettingsPair $src $SelectionSettingsReceiptSHA $arch
+  $held=@(Open-SelectionInstalledBinaries $claims)
+  $dir=Get-SelectionReceiptDirectory;Assert-Absent $dir
+  $null=[IO.Directory]::CreateDirectory($dir,(New-FileAcl $true 0x1200a9))
+  $null=Assert-Ordinary $dir $true;Assert-FileAcl $dir 0x1200a9
+  if(@(Get-ChildItem -LiteralPath $dir -Force).Count){throw 'Selection receipt directory unexpectedly occupied'}
+  $path=Join-Path $dir 'pair.txt'
+  $out=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::FullControl,[IO.FileShare]::None,4096,[IO.FileOptions]::WriteThrough,(New-FileAcl $false 0x120089))
+  try{$src.Position=0;$src.CopyTo($out);$out.Flush($true)}finally{$out.Dispose()}
+  $readback=Open-SelectionOrdinary $path 0x120089
+  try{$null=Read-SelectionSettingsPair $readback $SelectionSettingsReceiptSHA $arch;$null=Get-SelectionReceiptFile $dir}finally{$readback.Dispose()}
+ }finally{$src.Dispose();foreach($b in $held){$b.Dispose()}}
+}
 function Protect-OwnedMachineShortcuts {
  $targetExe=Join-Path $install 'CloudSyncDesktop.exe'
  $null=Assert-Ordinary $targetExe $false
@@ -113,6 +193,8 @@ public static class CSMachineEmptyWitness {
  static void Physical(SafeFileHandle h,string p,bool directory){uint attr=BitConverter.ToUInt32(Info(h,9,8),0);if(((attr&16)!=0)!=directory||(attr&(0x400u|0x1000u|0x40000u|0x400000u))!=0)throw Hold();var s=new StringBuilder(32768);uint n=GetFinalPathNameByHandleW(h,s,(uint)s.Capacity,0);if(n==0||n>=s.Capacity||!String.Equals(s.ToString(),@"\\?\"+Path.GetFullPath(p),StringComparison.OrdinalIgnoreCase))throw Hold();}
  static byte[] ACL(SafeFileHandle h,SecurityIdentifier expected){IntPtr owner,group,dacl,sacl,sd;uint rc=GetSecurityInfo(h,1,5,out owner,out group,out dacl,out sacl,out sd);if(rc!=0||sd==IntPtr.Zero)throw Hold();try{uint n=GetSecurityDescriptorLength(sd);if(n<20||n>65536)throw Hold();var raw=new byte[(int)n];Marshal.Copy(sd,raw,0,(int)n);var r=new RawSecurityDescriptor(raw,0);if(r.Owner==null||!r.Owner.Equals(expected)||(r.ControlFlags&ControlFlags.DiscretionaryAclProtected)==0||r.DiscretionaryAcl==null||r.DiscretionaryAcl.Count!=3)throw Hold();bool own=false,sys=false,adm=false;foreach(GenericAce ga in r.DiscretionaryAcl){var a=ga as CommonAce;if(a==null||a.IsCallback||a.AceQualifier!=AceQualifier.AccessAllowed||a.AceFlags!=(AceFlags.ObjectInherit|AceFlags.ContainerInherit)||a.AccessMask!=0x1f01ff)throw Hold();var v=a.SecurityIdentifier.Value;if(a.SecurityIdentifier.Equals(expected)){if(own)throw Hold();own=true;}else if(v=="S-1-5-18"){if(sys)throw Hold();sys=true;}else if(v=="S-1-5-32-544"){if(adm)throw Hold();adm=true;}else throw Hold();}if(!own||!sys||!adm)throw Hold();return raw;}finally{LocalFree(sd);}}
  static void Empty(string p){using(var e=Directory.EnumerateFileSystemEntries(p).GetEnumerator()){if(e.MoveNext())throw Hold();}}
+ public static void SelectionFile(SafeFileHandle h,string p){Physical(h,p,false);var a=Info(h,1,24);if(BitConverter.ToUInt32(a,16)!=1||a[21]!=0)throw Hold();Identity(h);}
+ public static SafeFileHandle HoldFreshSelectionLock(string p){var h=Open(p,0xc0000000u,0x200000u);try{Physical(h,p,false);var a=Identity(h);var o=new Overlapped();if(!LockFileEx(h,3,0,1,0,ref o))throw Hold();Same(a,Identity(h));return h;}catch{h.Dispose();throw;}}
  public static void RequireExclusive(string p){using(var h=Open(p,0xc0000000u,0x200000u)){Physical(h,p,false);var a=Identity(h);var o=new Overlapped();if(LockFileEx(h,1,0,1,0,ref o)){UnlockFileEx(h,0,1,0,ref o);throw Hold();}if(Marshal.GetLastWin32Error()!=33)throw Hold();Same(a,Identity(h));}}
  public static void RequireUnlocked(string p){using(var h=Open(p,0xc0000000u,0x200000u)){Physical(h,p,false);var a=Identity(h);var o=new Overlapped();if(!LockFileEx(h,3,0,1,0,ref o))throw Hold();UnlockFileEx(h,0,1,0,ref o);Same(a,Identity(h));}}
  public static string QualifyOrDelete(string p,string sid,bool remove,string expectedId){var expected=new SecurityIdentifier(sid);if(!String.Equals(Path.GetFileName(p),expected.Value,StringComparison.Ordinal)||sid=="S-1-5-18"||sid=="S-1-5-32-544")throw Hold();using(var h=Open(p,0x00030081u,0x02200000u)){Physical(h,p,true);var id=Identity(h);string idText=Convert.ToBase64String(id);if(remove&&!String.Equals(idText,expectedId,StringComparison.Ordinal))throw Hold();var acl=ACL(h,expected);Empty(p);Physical(h,p,true);Same(id,Identity(h));Same(acl,ACL(h,expected));if(remove){byte yes=1;if(!SetFileInformationByHandle(h,4,ref yes,1))throw Hold();}return idText;}}
@@ -194,6 +276,7 @@ function Get-FinalizerRegistrationTreeState([bool]$AllowLock,[string]$LockRequir
  return 'LOCK_ONLY'
 }
 $null=Assert-Ordinary $data $true
+$freshSelectionLock=$null
 $reg=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
 try{
  $existing=$reg.OpenSubKey('Software\CloudSync',$false)
@@ -310,6 +393,7 @@ try{
     }
     # BeginUpgrade/PrepareRemove/BeginRemove/CleanEmptyOwners require caller-retained exclusive admission lock.
     if($Mode -eq 'BeginUpgrade'){
+      Retire-SelectionSettingsReceipt
       $marker.SetValue('PendingGeneration',$Generation,[Microsoft.Win32.RegistryValueKind]::String)
       if($active){$marker.DeleteValue('InstallDirectory',$false)}
       $marker.Flush();Write-Output 'MACHINE_MAINTENANCE_HOLD';return
@@ -332,6 +416,7 @@ try{
     if($Mode -eq 'CleanEmptyOwners'){
       if($hasActive -or $hasPending -or -not $hasRemoval -or $removal -cne $Generation -or $current -cne $Generation){throw 'Machine empty witness cleanup requires closed removal intent'}
       Assert-ExclusiveAdmissionLock
+      Retire-SelectionSettingsReceipt
       $removed=Remove-QualifiedEmptyMachineOwners
       Write-Output ('MACHINE_EMPTY_OWNER_DIRS_REMOVED '+$removed);return
     }
@@ -340,6 +425,7 @@ try{
     $newManifest=Get-Item -LiteralPath (Join-Path $new 'shell-generation.manifest') -Force
     if($newManifest.PSIsContainer -or ($newManifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-MachineRegistrationFileSha256 $newManifest.FullName)-ne$Generation){throw 'Target generation manifest mismatch'}
     Protect-OwnedMachineShortcuts
+    if($SelectionSettingsReceiptPath){Assert-ExclusiveAdmissionLock;Publish-SelectionSettingsReceipt}
     $marker.SetValue('ShellGeneration',$Generation,[Microsoft.Win32.RegistryValueKind]::String)
     $marker.DeleteValue('PendingGeneration',$false)
     $marker.SetValue('InstallDirectory',$install,[Microsoft.Win32.RegistryValueKind]::String)
@@ -353,6 +439,7 @@ try{
  if($Mode -ne 'Complete'){throw 'No existing complete machine install'}
  $null=Assert-Ordinary $install $true
  Protect-OwnedMachineShortcuts
+ if($SelectionSettingsReceiptPath){Assert-SelectionInstallRoot}
  # Create directly with protected ACL, never create then broaden an inherited DACL.
  $null=[IO.Directory]::CreateDirectory($parent,(New-FileAcl $true 0x1200a9))
  $null=Assert-Ordinary $parent $true;Assert-FileAcl $parent 0x1200a9
@@ -364,6 +451,7 @@ try{
  try{$f.Flush($true)}finally{$f.Dispose()}
  $i=Assert-Ordinary $lock $false;if($i.Length-ne0){throw 'Admission lock is not empty'};Assert-FileAcl $lock 0x12019f
  if(@(Get-ChildItem -LiteralPath $base -Force).Count-ne1){throw 'Unexpected machine registration base content'}
+ if($SelectionSettingsReceiptPath){Ensure-MachineWitnessNative;$freshSelectionLock=[CSMachineEmptyWitness]::HoldFreshSelectionLock($lock);Assert-ExclusiveAdmissionLock;Publish-SelectionSettingsReceipt}
  $owner=$reg.CreateSubKey('Software\CloudSync',[Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,[Microsoft.Win32.RegistryOptions]::None,(New-RegAcl))
  try{
   Assert-RegAcl $owner
@@ -380,4 +468,4 @@ try{
   }finally{$marker.Dispose()}
  }finally{$owner.Dispose()}
  Write-Output 'MACHINE_REGISTRATION_ADMISSION_READY'
-}finally{$reg.Dispose()}
+}finally{if($freshSelectionLock){$freshSelectionLock.Dispose()};$reg.Dispose()}

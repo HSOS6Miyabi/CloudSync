@@ -8,6 +8,7 @@
 #pragma once
 #include "folder_path_input.h"
 #include "wizard_footer_layout.h"
+#include "wizard_close_gate.h"
 #include "direct_deletion_notice.h"
 #include <cstddef>
 #include <cwctype>
@@ -550,7 +551,7 @@ struct Host{
     std::function<ElementTheme()> theme;
     std::function<void()> admit_profile;
     std::function<Initial()> snapshot;
-    std::function<void(TextBox const&,bool)> browse;
+    std::function<bool(TextBox const&,bool)> browse;
     std::function<void()> open_wps;
     std::function<bool(std::wstring const&,std::wstring const&,std::wstring const&)> remember_wps_selection;
     std::function<void()> edit_storage;
@@ -591,6 +592,7 @@ public:
     bool active() const{return active_;}
     bool waiting_for_reconnect() const{return active_&&connecting_&&!connected_;}
     bool stopping_connection() const{return stopping_connection_;}
+    bool first_sync_protective_held() const{return first_sync_identity_hold_;}
     Mode mode() const{return mode_;}
     Step step() const{return step_;}
     bool mode_chosen() const{return mode_chosen_;}
@@ -739,13 +741,13 @@ public:
         step_=static_cast<Step>(value-1);error_.clear();status_.clear();status_kind_=0;test_message_.clear();render(true);
     }
     void skip(){
-        if(!active_||connecting_||connected_)return;
+        if(!wizard_close_gate::skip_allowed(active_,testing_,connecting_,connected_))return;
         close_and_notify(true,false);
     }
     void cancel(){
-        if(!active_||connected_)return;
-        if(connecting_){
-            if(stopping_connection_||!host_.stop_connecting)return;
+        const auto action=wizard_close_gate::cancel_action(active_,testing_,connecting_,connected_,stopping_connection_,static_cast<bool>(host_.stop_connecting));
+        if(action==wizard_close_gate::CancelAction::Refuse)return;
+        if(action==wizard_close_gate::CancelAction::StopConnection){
             stopping_connection_=true;error_.clear();status_=ui::tr(L"Stopping the first synchronization…");status_kind_=0;
             render();
             try{host_.stop_connecting();}
@@ -780,6 +782,14 @@ public:
     // Keep actual sync success distinct from durable setup/reconnect recording.
     void set_completion_recording_warning(std::wstring const& warning){
         if(active_&&connected_&&step_==Step::Result)completion_recording_warning_=capped_text(warning,500);
+    }
+    void connection_canceled(bool guarded_incomplete){
+        if(!waiting_for_reconnect()||!stopping_connection_||first_sync_identity_hold_)return;
+        connecting_=false;stopping_connection_=false;error_.clear();test_message_.clear();status_kind_=0;
+        status_=ui::chinese()?L"已取消连接，首次同步尚未完成。准备好后请选择连接重试。":
+            L"Connection canceled before the first sync completed. Choose Connect to try again when ready.";
+        if(guarded_incomplete)status_+=ui::chinese()?L" 重新打开应用不会自动连接。":L" Reopening the app will not reconnect automatically.";
+        render();
     }
     void connect_failed(std::wstring const& message,bool protective_hold=false){
         if(!active_)return;
@@ -1277,7 +1287,7 @@ private:
                 body_.Children().Append(storagePathBox_);
                 auto actions=StackPanel();actions.Orientation(Orientation::Vertical);actions.Spacing(8);
                 chooseConfigBtn_=action_button(L"Choose existing configuration…",L"WizardChooseConfig");chooseConfigBtn_.IsEnabled(!testing_&&!connecting_);
-                chooseConfigBtn_.Click([this](auto&&,auto&&){if(!active_||testing_||connecting_||connected_)return;capture_controls();if(storagePathBox_&&host_.browse){host_.browse(storagePathBox_,false);storage_config_=trim_copy(std::wstring(storagePathBox_.Text()));invalidate_test();error_.clear();status_.clear();render();}});
+                chooseConfigBtn_.Click([this](auto&&,auto&&){browse_current_configuration();});
                 editConfigBtn_=action_button(L"Configure storage…",L"WizardConfigureStorage",storage_config_.empty()&&!connectedNote);
                 editConfigBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);chooseConfigBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);
                 editConfigBtn_.IsEnabled(!connectedNote&&!testing_&&!connecting_);
@@ -1302,11 +1312,7 @@ private:
                 storagePathBox_.TextChanged([this](auto&&,auto&&){invalidate_test();error_.clear();status_.clear();if(errorText_){errorText_.Text(L"");errorText_.Visibility(Visibility::Collapsed);}});
                 chooseConfigBtn_=action_button(L"Choose existing configuration…",L"WizardChooseWpsConfig");
                 chooseConfigBtn_.IsEnabled(!connectedNote&&!testing_&&!connecting_);
-                chooseConfigBtn_.Click([this](auto&&,auto&&){
-                    if(!active_||testing_||connecting_||connected_||!storagePathBox_||!host_.browse)return;
-                    capture_controls();host_.browse(storagePathBox_,false);
-                    accept_wps_configuration_path(std::wstring(storagePathBox_.Text()));
-                });
+                chooseConfigBtn_.Click([this](auto&&,auto&&){browse_current_configuration();});
                 auto applyPath=action_button(L"Confirm entered configuration path",L"WizardApplyWpsConfigPath");
                 applyPath.IsEnabled(!connectedNote&&!testing_&&!connecting_);
                 applyPath.Click([this](auto&&,auto&&){if(storagePathBox_)accept_wps_configuration_path(std::wstring(storagePathBox_.Text()));});
@@ -1325,7 +1331,7 @@ private:
                 body_.Children().Append(storagePathBox_);
                 auto actions=StackPanel();actions.Orientation(Orientation::Vertical);actions.Spacing(8);
                 chooseConfigBtn_=action_button(L"Choose existing configuration…",L"WizardChooseConfig");chooseConfigBtn_.IsEnabled(!testing_&&!connecting_);
-                chooseConfigBtn_.Click([this](auto&&,auto&&){if(!active_||testing_||connecting_||connected_)return;capture_controls();if(storagePathBox_&&host_.browse){host_.browse(storagePathBox_,false);storage_config_=trim_copy(std::wstring(storagePathBox_.Text()));invalidate_test();error_.clear();status_.clear();render();}});
+                chooseConfigBtn_.Click([this](auto&&,auto&&){browse_current_configuration();});
                 editConfigBtn_=action_button(L"Configure storage…",L"WizardConfigureStorage",storage_config_.empty()&&!connectedNote);
                 editConfigBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);chooseConfigBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);editConfigBtn_.IsEnabled(!connectedNote&&!testing_&&!connecting_);
                 editConfigBtn_.Click([this](auto&&,auto&&){if(!active_||testing_||connecting_||connected_)return;capture_controls();if(host_.edit_storage)host_.edit_storage();});
@@ -1348,35 +1354,96 @@ private:
         }
         append_error(body_);append_status(body_);
     }
+    void browse_current_configuration(){
+        if(!active_||step_!=Step::Configure||mode_==Mode::Server||testing_||connecting_||connected_||
+           (mode_==Mode::Wps&&initial_.connected)||!storagePathBox_||!host_.browse)return;
+        auto lifetime=shared_from_this();auto field=storagePathBox_;const auto before=field.Text();const auto rendered=render_generation_;
+        const auto selectedMode=mode_;
+        // Explicit modal outcome is essential: a WPS path may have been typed
+        // but not confirmed. Cancel never confirms it or persists a selection.
+        if(!host_.browse(field,false)||!active_||step_!=Step::Configure||mode_!=selectedMode||
+           render_generation_!=rendered||field!=storagePathBox_||testing_||connecting_||connected_)return;
+        if(selectedMode==Mode::Wps){capture_controls();accept_wps_configuration_path(std::wstring(field.Text()));return;}
+        if(field.Text()==before)return;
+        capture_controls();storage_config_=trim_copy(std::wstring(field.Text()));
+        invalidate_test();error_.clear();status_.clear();render();
+    }
+    void qualify_folder_box(TextBox const& box){
+        // Enable visual wrapping without permitting pasted path lists or an
+        // accidental newline to become the synchronization path.
+        box.AcceptsReturn(true);box.TextWrapping(TextWrapping::Wrap);box.MinHeight(44);box.MaxHeight(96);
+        box.BeforeTextChanging([](TextBox const&,TextBoxBeforeTextChangingEventArgs const& args){
+            if(!folder_path_input::normalize_single_folder_edit(std::wstring(args.NewText())))args.Cancel(true);
+        });
+    }
     void refresh_automatic_state(){
         if(!automatic_state_)return;
         state_folder_=default_index_directory(local_folder_);
         if(stateBox_){updating_state_=true;stateBox_.Text(hstring(state_folder_));updating_state_=false;}
+    }
+    void browse_current_folder(bool local){
+        if(!active_||step_!=Step::Folder||!host_.browse)return;
+        auto lifetime=shared_from_this();
+        auto field=local?rootBox_:stateBox_;
+        if(!field)return;
+        const auto rendered=render_generation_;
+        const auto before=field.Text();
+        if(!host_.browse(field,true))return;
+        // Native folder dialog is modal and may pump UI events. Cancel (or
+        // selecting the identical path) must not clear a current validation
+        // error, invalidate an existing test, or recompute the index. Ignore
+        // results from an old page if a new render took ownership meanwhile.
+        if(!active_||step_!=Step::Folder||render_generation_!=rendered||
+           field!=(local?rootBox_:stateBox_)||field.Text()==before)return;
+        const auto value=folder_path_input::wizard_folder_value(std::wstring(field.Text()));
+        if(local){local_folder_=value;refresh_automatic_state();}
+        else state_folder_=value;
+        on_edit();
     }
     void render_folder(){
         refresh_automatic_state();
         body_.Children().Append(subdued(L"Pick an existing local folder CloudSync may synchronize. The recommended index is hidden inside that folder and never synchronized. You can choose an external index if needed."));
         auto folderLabel=StackPanel();folderLabel.Spacing(6);
         rootBox_=path_box(local_folder_,L"WizardLocalFolder",false);rootBox_.Header(box_value(ui::tr(L"Local sync folder")));rootBox_.PlaceholderText(L"C:\\Users\\You\\Documents\\CloudSync");
+        qualify_folder_box(rootBox_);
         Automation::AutomationProperties::SetName(rootBox_,ui::htr(L"Local sync folder"));
-        rootBox_.TextChanging([this](TextBox const& sender,auto&&){if(sender!=rootBox_)return;local_folder_=folder_path_input::unwrap_explorer_copy(trim_copy(std::wstring(sender.Text())));refresh_automatic_state();});
+        auto sanitizingRoot=std::make_shared<bool>(false);
+        auto acceptedRoot=std::make_shared<std::wstring>(std::wstring(rootBox_.Text()));
+        rootBox_.TextChanging([this,sanitizingRoot,acceptedRoot](TextBox const& sender,auto&&){
+            if(sender!=rootBox_||*sanitizingRoot)return;
+            auto raw=std::wstring(sender.Text());auto normalized=folder_path_input::normalize_single_folder_edit(raw);
+            auto display=normalized?*normalized:*acceptedRoot;
+            if(display!=raw){*sanitizingRoot=true;try{sender.Text(hstring(display));}catch(...){*sanitizingRoot=false;throw;}*sanitizingRoot=false;}
+            if(!normalized)return;
+            *acceptedRoot=display;local_folder_=folder_path_input::wizard_folder_value(display);refresh_automatic_state();
+        });
         rootBox_.TextChanged([this](auto&& sender,auto&&){if(sender==rootBox_)on_edit();});
         auto folderRow=Grid();folderRow.ColumnSpacing(8);col_def(folderRow,GridUnitType::Star);col_def(folderRow,GridUnitType::Auto);
         folderRow.Children().Append(rootBox_);
         auto folderBrowse=action_button(L"Browse…",L"WizardBrowseLocalFolder");folderBrowse.VerticalAlignment(VerticalAlignment::Bottom);
         Automation::AutomationProperties::SetName(folderBrowse,ui::htr(L"Browse for the local sync folder"));
-        folderBrowse.Click([this](auto&&,auto&&){if(rootBox_&&host_.browse)host_.browse(rootBox_,true);if(rootBox_)local_folder_=folder_path_input::unwrap_explorer_copy(trim_copy(std::wstring(rootBox_.Text())));refresh_automatic_state();on_edit();});
+        folderBrowse.Click([this](auto&&,auto&&){browse_current_folder(true);});
         Grid::SetColumn(folderBrowse,1);folderRow.Children().Append(folderBrowse);body_.Children().Append(folderRow);
         stateBox_=path_box(state_folder_,L"WizardIndexFolder",false);stateBox_.Header(box_value(ui::tr(L"Index directory (synchronization state)")));
         stateBox_.PlaceholderText(L"C:\\Users\\You\\AppData\\Local\\CloudSync\\Workspace");
+        qualify_folder_box(stateBox_);
         Automation::AutomationProperties::SetName(stateBox_,ui::htr(L"Index directory (synchronization state)"));
-        stateBox_.TextChanging([this](TextBox const& sender,auto&&){if(sender!=stateBox_)return;state_folder_=folder_path_input::unwrap_explorer_copy(trim_copy(std::wstring(sender.Text())));if(!updating_state_)automatic_state_=default_index_selected(local_folder_,state_folder_);});
+        auto sanitizingState=std::make_shared<bool>(false);
+        auto acceptedState=std::make_shared<std::wstring>(std::wstring(stateBox_.Text()));
+        stateBox_.TextChanging([this,sanitizingState,acceptedState](TextBox const& sender,auto&&){
+            if(sender!=stateBox_||*sanitizingState)return;
+            auto raw=std::wstring(sender.Text());auto normalized=folder_path_input::normalize_single_folder_edit(raw);
+            auto display=normalized?*normalized:*acceptedState;
+            if(display!=raw){*sanitizingState=true;try{sender.Text(hstring(display));}catch(...){*sanitizingState=false;throw;}*sanitizingState=false;}
+            if(!normalized)return;
+            *acceptedState=display;state_folder_=folder_path_input::wizard_folder_value(display);if(!updating_state_)automatic_state_=default_index_selected(local_folder_,state_folder_);
+        });
         stateBox_.TextChanged([this](auto&& sender,auto&&){if(sender==stateBox_)on_edit();});
         auto stateRow=Grid();stateRow.ColumnSpacing(8);col_def(stateRow,GridUnitType::Star);col_def(stateRow,GridUnitType::Auto);
         stateRow.Children().Append(stateBox_);
         auto stateBrowse=action_button(L"Browse…",L"WizardBrowseIndexFolder");stateBrowse.VerticalAlignment(VerticalAlignment::Bottom);
         Automation::AutomationProperties::SetName(stateBrowse,ui::htr(L"Browse for the index directory"));
-        stateBrowse.Click([this](auto&&,auto&&){if(stateBox_&&host_.browse)host_.browse(stateBox_,true);if(stateBox_)state_folder_=folder_path_input::unwrap_explorer_copy(trim_copy(std::wstring(stateBox_.Text())));on_edit();});
+        stateBrowse.Click([this](auto&&,auto&&){browse_current_folder(false);});
         Grid::SetColumn(stateBrowse,1);stateRow.Children().Append(stateBrowse);body_.Children().Append(stateRow);
         auto recommended=action_button(L"Use recommended index directory",L"WizardUseDefaultIndex");
         recommended.Click([this](auto&&,auto&&){automatic_state_=true;refresh_automatic_state();on_edit();});
@@ -1627,9 +1694,9 @@ private:
             mountBtn_.Click([this](auto&&,auto&&){mount_now();});right.Children().Append(mountBtn_);
             doneBtn_=action_button(L"Done",L"WizardDone",true);doneBtn_.Click([this](auto&&,auto&&){finish();});right.Children().Append(doneBtn_);
         }else{
-            skipBtn_=action_button(step_==Step::Welcome?L"Skip for now":L"Skip setup",L"WizardSkip");skipBtn_.IsEnabled(!connecting_&&!testing_);
+            skipBtn_=action_button(step_==Step::Welcome?L"Skip for now":L"Skip setup",L"WizardSkip");skipBtn_.IsEnabled(wizard_close_gate::skip_allowed(active_,testing_,connecting_,connected_));
             skipBtn_.Click([this](auto&&,auto&&){skip();});left.Children().Append(skipBtn_);
-            cancelBtn_=action_button(connecting_?L"Cancel connection":L"Cancel",L"WizardCancel");cancelBtn_.IsEnabled(!testing_&&(!connecting_||(!stopping_connection_&&static_cast<bool>(host_.stop_connecting))));
+            cancelBtn_=action_button(connecting_?L"Cancel connection":L"Cancel",L"WizardCancel");cancelBtn_.IsEnabled(wizard_close_gate::cancel_action(active_,testing_,connecting_,connected_,stopping_connection_,static_cast<bool>(host_.stop_connecting))!=wizard_close_gate::CancelAction::Refuse);
             cancelBtn_.Click([this](auto&&,auto&&){cancel();});left.Children().Append(cancelBtn_);
             backBtn_=action_button(L"Back",L"WizardBack");backBtn_.IsEnabled(step_!=Step::Welcome&&!connecting_&&!testing_);
             backBtn_.Click([this](auto&&,auto&&){back();});right.Children().Append(backBtn_);

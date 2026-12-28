@@ -14,6 +14,13 @@ struct Args{
 }
 #[derive(Subcommand)]
 enum Command{
+    /// Review or explicitly restore one already observed exact WPS recycled original. Never re-upload or retry a submitted restore.
+    #[cfg(windows)]
+    WpsRestoreObservedOriginal{
+        #[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,
+        #[arg(long)]path:String,#[arg(long)]nonce:Option<String>,#[arg(long)]receipt_digest:Option<String>,
+        #[arg(long)]execute:bool,
+    },
     /// Report the transport protocols implemented by this binary, with no connections or profile access.
     TransportCapabilities,
     /// Report implemented disconnected local folder-selection editors without accessing any profile.
@@ -22,6 +29,8 @@ enum Command{
     PauseHydrationCapabilities,
     #[command(hide=true)]
     WpsStartupStopCapabilities,
+    #[command(hide=true)]
+    WpsOriginalRecoveryCapabilities,
     #[command(hide=true)]
     NativeTransferAdvisoryCapabilities,
     /// Edit an already registered disconnected Direct profile through a local bounded stdin/stdout session.
@@ -54,6 +63,9 @@ enum Command{
     /// Validate a desktop directory pair before saving settings or clearing markers.
     #[cfg(windows)]
     WorkspaceCheckReconnect{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf},
+    /// Diagnose existing Explorer schema without changing the registration or local files.
+    #[cfg(windows)]
+    ExplorerSchemaStatus{#[arg(long)]root:PathBuf},
     /// Query local workspace retirement without loading credentials.
     #[cfg(windows)]
     WorkspaceRetirementStatus{#[arg(long)]profile:String},
@@ -218,6 +230,8 @@ enum ManagedLocalCommand{
     },
     /// Run one explicitly named fresh file in an existing confirmed selected scope. No ordinary fallback.
     SelectedSyncFreshOnce{#[arg(long)]path:String,#[arg(long)]expected_revision:u64,#[arg(long)]expected_generation:u64,#[arg(long)]execute:bool},
+    /// Explicit bounded fresh-only batch in an already confirmed selected scope. No ordinary fallback.
+    SelectedSyncFreshBatch{#[arg(long)]expected_revision:u64,#[arg(long)]expected_generation:u64,#[arg(long)]execute:bool},
     /// Read an already published encrypted thumbnail, never hydrate or render a source.
     Preview{#[arg(long)]path:String},
     /// Report packed preview capabilities for this authenticated session.
@@ -270,7 +284,7 @@ impl ManagedLocalCommand{
             Self::NativePreviewDeploymentStatus=>unreachable!("handled as read-only deployment status"),
             Self::SyncOnce{publish_previews}=>if *publish_previews{Action::SyncOnceWithPreviews}else{Action::SyncOnce},
             Self::WorkspaceSelectionActiveStatus|Self::WorkspaceSelectionActiveReview|Self::WorkspaceSelectionActiveConfirm{..}=>unreachable!("handled as explicit active selection state operation"),
-            Self::SelectedSyncFreshOnce{..}=>unreachable!("handled as separate explicit selected fresh sync"),
+            Self::SelectedSyncFreshOnce{..}|Self::SelectedSyncFreshBatch{..}=>unreachable!("handled as separate explicit selected fresh sync"),
             Self::Put{path,expected}=>Action::Put{path:path.clone(),expected:*expected},
             Self::FreshRawExport{..}=>unreachable!("handled as separate explicit detached raw export"),
             Self::Get{path}=>Action::Get{path:path.clone()},
@@ -453,6 +467,9 @@ fn run()->Result<()>{
             return cloudsync::wps::ops::saved_card_readonly_connection_test(&config);
         }
     }
+    if matches!(&a.command,Command::WpsOriginalRecoveryCapabilities){
+        println!("{{\"wps_original_recovery_v1\":{}}}",cfg!(windows));return Ok(());
+    }
     if matches!(&a.command,Command::WpsStartupStopCapabilities){
         println!("{{\"wps_startup_stop_pipe_v1\":{}}}",cfg!(windows));return Ok(());
     }
@@ -479,6 +496,11 @@ fn run()->Result<()>{
     if let Command::WorkspaceCheckReconnect{profile,root,state}=&a.command{
         cloudsync::workspaces::Registry::user()?.check_reconnect(profile,root,state)?;
         print!("workspace-reconnect-ok-v1");return Ok(())
+    }
+    #[cfg(windows)]
+    if let Command::ExplorerSchemaStatus{root}=&a.command{
+        println!("{}",serde_json::to_string(&cloudsync::cloud::shell_explorer_schema_status(root)?)?);
+        return Ok(())
     }
     #[cfg(windows)]
     if let Command::WorkspaceRetirementStatus{profile}=&a.command{
@@ -589,6 +611,10 @@ fn run()->Result<()>{
                 ensure!(*execute&&*expected_revision>0,"explicit selected fresh sync execution and revision required");
                 cloudsync::managed_local_profile::ManagedSession::open(state)?.selected_sync_fresh_once(path,*expected_revision,*expected_generation)?
             },
+            ManagedLocalCommand::SelectedSyncFreshBatch{expected_revision,expected_generation,execute}=>{
+                ensure!(*execute&&*expected_revision>0,"explicit selected fresh batch execution and revision required");
+                cloudsync::managed_local_profile::ManagedSession::open(state)?.selected_sync_fresh_batch(*expected_revision,*expected_generation)?
+            },
             ManagedLocalCommand::Preview{path}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.read_packed_preview_json(path)?,
             ManagedLocalCommand::PreviewCapabilities=>cloudsync::managed_local_profile::ManagedSession::open(state)?.packed_preview_capabilities()?,
             ManagedLocalCommand::NativePreviewDeploymentStatus=>cloudsync::managed_local_profile::ManagedSession::open(state)?.native_preview_deployment_status()?,
@@ -607,6 +633,9 @@ fn run()->Result<()>{
             other=>cloudsync::managed_local_profile::run(state,other.action())?,
         };
         println!("{}",serde_json::to_string(&out)?);
+        if matches!(command,ManagedLocalCommand::SelectedSyncFreshBatch{..}){
+            ensure!(out["status"]=="complete_fresh_only","selected fresh batch held; inspect reported completed/uncertain items, no automatic replay");
+        }
         return Ok(());
     }
     // Qualified desktop primary agent lifetime, not shared cloud-media or
@@ -658,13 +687,14 @@ fn run()->Result<()>{
         Command::SelectionCapabilities=>unreachable!("reported before backend initialization"),
         Command::PauseHydrationCapabilities=>unreachable!("reported before backend initialization"),
         Command::WpsStartupStopCapabilities=>unreachable!("reported before backend initialization"),
+        Command::WpsOriginalRecoveryCapabilities=>unreachable!("reported before backend initialization"),
         Command::NativeTransferAdvisoryCapabilities=>unreachable!("reported before backend initialization"),
         #[cfg(windows)]
         Command::DirectSelection{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
         Command::MachineUninstallCensus{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
-        Command::WorkspaceCheckReconnect{..}|Command::WorkspaceRetirementStatus{..}|Command::WorkspaceRetire{..}|Command::WorkspaceRemoveLocal{..}|Command::WorkspaceFinishRetiredKeepLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
+        Command::ExplorerSchemaStatus{..}|Command::WorkspaceCheckReconnect{..}|Command::WorkspaceRetirementStatus{..}|Command::WorkspaceRetire{..}|Command::WorkspaceRemoveLocal{..}|Command::WorkspaceFinishRetiredKeepLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
         Command::ManagedLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
@@ -869,6 +899,17 @@ fn run()->Result<()>{
                 }
             }
         }
+        #[cfg(windows)]
+        Command::WpsRestoreObservedOriginal{root,state,storage,path,nonce,receipt_digest,execute}=>{
+            ensure!(execute==(nonce.is_some()&&receipt_digest.is_some())&&(execute||nonce.is_none()&&receipt_digest.is_none()),
+                "explicit restore requires both exact reviewed nonce and receipt digest; review supplies neither");
+            let config=cloudsync::remote_store::Config::read(&storage)?;
+            ensure!(config.backend=="wps"&&!cloudsync::wps::WpsSyncOptions::from_config(&config)?.cloud_files,
+                "original restore requires existing ordinary WPS workspace");
+            let mut sync=cloudsync::wps::WpsSync::open_existing_original_restore(&root,&state,&config)?;
+            let result=sync.restore_observed_original(&path,nonce.as_deref().unwrap_or(""),receipt_digest.as_deref().unwrap_or(""),execute)?;
+            println!("{}",result);Ok(())
+        }
         Command::Wps{root,state,storage,desktop_startup_stop_pipe_handle:_,once,interval,pause_hydration,seed_only_ephemeral,seed_only_metadata_only,seed_only_file,seed_only_remote_id,seed_only_remote_version,seed_only_scope_digest,seed_only_storage_authority,seed_only_provider_signed_storage}=>{
             use cloudsync::wps::startup::{self,Stage};
             let mut seed_only_failure_reported=false;
@@ -1032,6 +1073,10 @@ fn managed_selected_fresh_cli_requires_exact_revision_generation_and_no_full_fal
  assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::SelectedSyncFreshOnce{path,expected_revision:1,expected_generation:2,execute:true},..}if path=="Included/file.txt"));
  assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-once","--path","Included/file.txt","--expected-generation","2","--execute"]).is_err());
  assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-once","--path","Included/file.txt","--expected-revision","1","--expected-generation","2","--publish-previews"]).is_err());
+ let batch=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-batch","--expected-revision","1","--expected-generation","2","--execute"]).unwrap();
+ assert!(matches!(batch.command,Command::ManagedLocal{command:ManagedLocalCommand::SelectedSyncFreshBatch{expected_revision:1,expected_generation:2,execute:true},..}));
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-batch","--expected-revision","1","--execute"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-batch","--expected-revision","1","--expected-generation","2","--path","Excluded/file"]).is_err());
 }
 
 #[cfg(all(test,windows))]

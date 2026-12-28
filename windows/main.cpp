@@ -45,6 +45,7 @@
 #include "native_advisory_launch_admission.h"
 #include "wps_thumbnail_policy.h"
 #include "explorer_processing_notice.h"
+#include "explorer_schema_status_view.h"
 #include "cloud_media_http.h"
 #include "agent_exit_drain_contract.h"
 #include "local_build_identity_label.h"
@@ -173,7 +174,7 @@ std::wstring baseSettings=L"Software\\CloudSync\\Desktop";
 std::wstring startupKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 fs::path smokeDirectory;
 std::wstring smokeRetiredName;
-bool smokeCleanup=false,smokeRetryNoticeOnly=false;
+bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeAccountFieldsOnly=false;
 std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
@@ -423,11 +424,20 @@ bool review_interrupted_removal(std::wstring const& id){
 struct RetirementCommandResult{std::string output;bool terminal=false;workspace_retirement_failure::Kind failure=workspace_retirement_failure::Kind::Unknown;};
 // Local-only metadata process, no provider environment or credentials. A
 // read-only deadline is UNKNOWN; mutation retains the child to natural exit.
-RetirementCommandResult retirement_command(std::wstring const& arguments,bool mutation,std::wstring const& recoveryCredential={},HANDLE lifetimeGuard=nullptr,bool classifyOrdinaryRetireFailure=false) noexcept {
+RetirementCommandResult retirement_command(std::wstring const& arguments,bool mutation,std::wstring const& recoveryCredential={},HANDLE lifetimeGuard=nullptr,bool classifyOrdinaryRetireFailure=false,bool retainSchemaInspection=false) noexcept {
     struct Guard{HANDLE value=nullptr;~Guard(){if(value)CloseHandle(value);}};
     RetirementCommandResult result;
     try{
         auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe)){result.terminal=true;return result;}
+        Guard inspectionImage;
+        if(retainSchemaInspection){
+            if(mutation||!recoveryCredential.empty()||!arguments.starts_with(L"explorer-schema-status --root ")){result.terminal=true;return result;}
+            auto held=CreateFileW(exe.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+            if(held==INVALID_HANDLE_VALUE){result.terminal=true;return result;}
+            inspectionImage.value=held;BY_HANDLE_FILE_INFORMATION info{};
+            if(!GetFileInformationByHandle(held,&info)||info.nNumberOfLinks!=1||
+               (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))){result.terminal=true;return result;}
+        }
         wchar_t windows[32768]{},local[32768]{};auto n=GetSystemWindowsDirectoryW(windows,32768);auto ln=GetEnvironmentVariableW(L"LOCALAPPDATA",local,32768);
         if(!n||n>=32768||!ln||ln>=32768||!fs::path(local).is_absolute()){result.terminal=true;return result;}
         std::wstring system(windows,n);std::vector<wchar_t> env;
@@ -463,10 +473,10 @@ RetirementCommandResult retirement_command(std::wstring const& arguments,bool mu
         if(!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,env.data(),exe.parent_path().c_str(),&startup.StartupInfo,&info)){result.terminal=true;return result;}
         SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));process.value=info.hProcess;thread.value=info.hThread;CloseHandle(writer.value);writer.value=nullptr;auto deadline=GetTickCount64()+(!recoveryCredential.empty()?300000:(mutation?20000:3500));bool bad=false,pipeFailed=false;
         for(;;){
-            if(GetTickCount64()>=deadline){bad=true;if(!mutation)return {};}
+            if(GetTickCount64()>=deadline){bad=true;if(!mutation&&!retainSchemaInspection)return {};}
             DWORD available=0;if(!pipeFailed&&PeekNamedPipe(reader.value,nullptr,0,nullptr,&available,nullptr)&&available){
                 char bytes[512];DWORD count=0;if(!ReadFile(reader.value,bytes,std::min<DWORD>(available,sizeof bytes),&count,nullptr)){bad=true;pipeFailed=true;CloseHandle(reader.value);reader.value=nullptr;}
-                else if(result.output.size()+count>4096){bad=true;if(!mutation)return {};}
+                else if(result.output.size()+count>4096){bad=true;if(!mutation&&!retainSchemaInspection)return {};}
                 else if(!bad)result.output.append(bytes,count);
                 if(!pipeFailed)continue;
             }
@@ -477,7 +487,7 @@ RetirementCommandResult retirement_command(std::wstring const& arguments,bool mu
                     else diagnosticEof=GetLastError()==ERROR_BROKEN_PIPE;
                 }
                 result.terminal=true;DWORD code=1;
-                if(bad||!GetExitCodeProcess(process.value,&code))result.output.clear();
+                if(bad||(retainSchemaInspection&&!diagnosticEof)||!GetExitCodeProcess(process.value,&code))result.output.clear();
                 else if(code){
                     if(classifyOrdinaryRetireFailure&&mutation&&recoveryCredential.empty()&&diagnosticEof)result.failure=workspace_retirement_failure::classify(result.output);
                     result.output.clear();
@@ -487,12 +497,37 @@ RetirementCommandResult retirement_command(std::wstring const& arguments,bool mu
         }
     }catch(...){result.output.clear();return result;}
 }
+struct ExplorerSchemaUiResult{explorer_schema_status_view::State state=explorer_schema_status_view::State::Unknown;bool terminal=false;};
+ExplorerSchemaUiResult query_explorer_schema(std::wstring const& savedRoot) noexcept{
+    ExplorerSchemaUiResult result;
+    try{
+        if(savedRoot.empty()||savedRoot.size()>32700||savedRoot.find_first_of(L"\"\r\n")!=savedRoot.npos||
+           savedRoot.find(L'\0')!=savedRoot.npos||!fs::path(savedRoot).is_absolute()){result.terminal=true;return result;}
+        // No provider credential, no generic command dispatch from user text.
+        // The retained child is read-only and its output is bounded.
+        auto response=retirement_command(L"explorer-schema-status --root "+quote(savedRoot),false,{},nullptr,false,true);
+        result.terminal=response.terminal;
+        if(!result.terminal||response.output.empty()||response.output.size()>4096)return result;
+        auto reply=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));
+        if(reply.Size()!=6)return result;
+        result.state=explorer_schema_status_view::classify(
+            std::wstring(reply.GetNamedString(L"status")),std::wstring(reply.GetNamedString(L"native_hresult")),
+            std::wstring(reply.GetNamedString(L"next_action")),reply.GetNamedBoolean(L"registration_changed"),
+            reply.GetNamedBoolean(L"local_files_changed"),reply.GetNamedBoolean(L"badge_publication_confirmed"));
+        return result;
+    }catch(...){return result;}
+}
 bool query_workspace_capability(wchar_t const* name) noexcept{
     try{auto response=retirement_command(L"transport-capabilities",false);if(!response.terminal||response.output.empty())return false;
         auto r=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));return r.GetNamedBoolean(L"workspace_retirement_v1")&&r.GetNamedBoolean(name);
     }catch(...){return false;}
 }
 bool query_workspace_recovery_capability() noexcept{return query_workspace_capability(L"workspace_remove_local_recovery_v1");}
+bool query_wps_original_recovery_capability() noexcept{
+    try{auto result=retirement_command(L"wps-original-recovery-capabilities",false);if(!result.terminal||result.output.empty()||result.output.size()>4096)return false;
+        auto value=Windows::Data::Json::JsonObject::Parse(to_hstring(result.output));return value.Size()==1&&value.GetNamedBoolean(L"wps_original_recovery_v1");
+    }catch(...){return false;}
+}
 bool query_wps_startup_stop_pipe_capability() noexcept{
     try{auto result=retirement_command(L"wps-startup-stop-capabilities",false);if(!result.terminal||result.output.empty()||result.output.size()>4096)return false;
         auto value=Windows::Data::Json::JsonObject::Parse(to_hstring(result.output));return value.Size()==1&&value.GetNamedBoolean(L"wps_startup_stop_pipe_v1");
@@ -758,6 +793,7 @@ std::optional<int> read_checked_profile_mode(){
 }
 #include "managed_local_setup_dialog.h"
 #include "managed_local_manual.h"
+#include "managed_selection_settings_launch.h"
 #include "direct_selection_ui.h"
 #include "manual_exclusions_editor.h"
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
@@ -1653,6 +1689,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr},automaticUpdates{nullptr};
     ComboBox transport{nullptr},pauseHydrationPicker{nullptr};
     StackPanel pauseHydrationRow{nullptr};Button pauseHydrationSave{nullptr};TextBlock pauseHydrationHint{nullptr},panelHydrationState{nullptr};
+    TextBlock explorerSchemaStatus{nullptr};Button explorerSchemaCheck{nullptr};bool explorerSchemaBusy=false;
+    uint64_t explorerSchemaEditGeneration=0;
     std::optional<bool> pauseHydrationCapability;std::optional<PauseHydrationActual> pauseHydrationActual;bool pauseHydrationProbeBusy=false;std::wstring savedPauseHydration=L"allow";
     ComboBox languagePicker{nullptr};
     UIElement syncWelcomeCard{nullptr},syncOverviewCard{nullptr};StackPanel syncConfiguredContent{nullptr};TextBlock syncPageState{nullptr},syncPageDetail{nullptr};Button syncPageNow{nullptr},syncPagePause{nullptr},syncPageFolder{nullptr};
@@ -2262,12 +2300,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         try{f();}catch(hresult_error const& e){report_operation_error(std::wstring(e.message()),synchronizationStartup);}
         catch(std::exception const& e){report_operation_error(std::wstring(to_hstring(e.what())),synchronizationStartup);}
     }
-    void browse(TextBox const& target,bool directory=true){
+    bool browse(TextBox const& target,bool directory=true){
         auto dialog=create_instance<IFileOpenDialog>(CLSID_FileOpenDialog);
         DWORD options{};check_hresult(dialog->GetOptions(&options));check_hresult(dialog->SetOptions(options|(directory?FOS_PICKFOLDERS:FOS_FILEMUSTEXIST)|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST));
-        auto hr=dialog->Show(hwnd(settings));if(hr==HRESULT_FROM_WIN32(ERROR_CANCELLED))return;check_hresult(hr);
+        auto hr=dialog->Show(hwnd(settings));if(hr==HRESULT_FROM_WIN32(ERROR_CANCELLED))return false;check_hresult(hr);
         com_ptr<IShellItem> item;check_hresult(dialog->GetResult(item.put()));
-        PWSTR name=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&name));target.Text(hstring(name));CoTaskMemFree(name);
+        PWSTR name=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&name));target.Text(hstring(name));CoTaskMemFree(name);return true;
     }
     void request(wchar_t const* name,uint64_t value=1){
         if(!child)return;
@@ -2555,6 +2593,28 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         co_await winrt::resume_background();auto supported=query_wps_startup_stop_pipe_capability();co_await ui;
         wpsStartupStopPipeProbeBusy=false;if(!quitting&&!wpsStartupStopPipeCapability.has_value())wpsStartupStopPipeCapability=supported;
     }
+    winrt::fire_and_forget inspect_saved_explorer_schema(){
+        if(explorerSchemaBusy||quitting||!explorerSchemaStatus||!explorerSchemaCheck||!settings)co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        auto saved=load_setting(L"Root"),id=profileId;auto shown=explorerSchemaStatus;auto check=explorerSchemaCheck;
+        auto window=settings;auto editGeneration=explorerSchemaEditGeneration;auto content=window.Content();
+        if(saved.empty()){shown.Text(hstring(ui::chinese()?L"尚未保存同步目录。":L"No sync folder has been saved."));co_return;}
+        explorerSchemaBusy=true;check.IsEnabled(false);
+        shown.Text(hstring(ui::chinese()?L"正在只读检查保存的目录，等待配套程序自然结束。":L"Checking the saved folder, waiting for the companion to finish."));
+        co_await winrt::resume_background();auto result=query_explorer_schema(saved);co_await ui;
+        // A failed process wait is unknown; leave the control disabled rather
+        // than running duplicate queries against a potentially still-live child.
+        if(result.terminal)explorerSchemaBusy=false;
+        if(quitting)co_return;
+        if(explorerSchemaCheck&&result.terminal)explorerSchemaCheck.IsEnabled(true);
+        if(!settings||settings!=window||settings.Content()!=content||explorerSchemaStatus!=shown||
+           profileId!=id||load_setting(L"Root")!=saved||explorerSchemaEditGeneration!=editGeneration)co_return;
+        if(!result.terminal){
+            shown.Text(hstring(ui::chinese()?L"检查未确认结束，不会重复启动。现有注册和文件未由此检查修改。":L"The check did not confirm completion and will not be repeated. This check does not change registration or files."));
+            co_return;
+        }
+        shown.Text(hstring(explorer_schema_status_view::message(result.state,ui::chinese())));
+    }
     winrt::fire_and_forget refresh_pause_hydration_capability(){
         if(pauseHydrationProbeBusy||quitting)co_return;pauseHydrationProbeBusy=true;auto lifetime=get_strong();winrt::apartment_context ui;
         co_await winrt::resume_background();auto capabilityRaw=probe_transport_capabilities(false,true);co_await ui;pauseHydrationProbeBusy=false;if(quitting)co_return;pauseHydrationCapability=parse_pause_hydration_capability(capabilityRaw);render_pause_hydration();
@@ -2693,6 +2753,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         save_setting(L"RepositoryLabel",std::wstring(repositoryLabel.Text()));save_setting(L"RemoteCheck",std::to_wstring(validatedRemoteCheck));
         save_setting(L"DirectInitialize",initializeDirect.IsOn()?L"1":L"0");save_setting(L"DirectMtime",checkMtime.IsOn()?L"1":L"0");save_setting(L"DirectDelete",deleteRemote.IsOn()?L"1":L"0");
         save_setting(L"Server",std::wstring(server.Text()));save_setting(L"Root",std::wstring(root.Text()));save_setting(L"State",std::wstring(state.Text()));
+        ++explorerSchemaEditGeneration;
+        if(explorerSchemaStatus)explorerSchemaStatus.Text(hstring(ui::chinese()?L"设置已保存；需要新的只读检查。":L"Settings saved; a new read-only check is required."));
         auto wpsCloud=mode()==3&&wps_config_cloud_files();
         save_setting(L"Cloud",(mode()==2||(mode()==0&&cloud.IsOn())||wpsCloud)?L"1":L"0");save_setting(L"Transport",std::to_wstring(transport.SelectedIndex()));save_setting(L"Parallelism",std::to_wstring(validatedParallelism));
         if(selectedMode==3)save_setting(L"WpsInterval",std::to_wstring(validatedInterval));
@@ -3422,6 +3484,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto json=read_storage_json(fs::path(config));
             if(std::wstring(json.GetNamedString(L"backend"))!=L"wps")throw std::runtime_error("Choose a WPS 365 storage configuration, or finish WPS 365 setup first.");
             auto options=storage_map(json,L"options");auto configuredCloud=setup_ui::wps_cloud_config(options);if(!configuredCloud)throw std::runtime_error("WPS option cloud_files must be true or false");wpsCloud=*configuredCloud;
+            auto original=cloudsync::wps_existing_edit::RecoveryOptions::read(options);
+            if(!original.valid()||(original.track()&&(wpsCloud||!cloudsync::wps_existing_edit::recovery_untransformed(options,storage_map(json,L"credentials"))||!fresh_wps_local_ntfs(folder,volume_filesystem(folder)))))
+                throw std::runtime_error("WPS original recovery requires valid ordinary local NTFS, non-Files On-Demand, untransformed settings.");
+            if((original.tracking||original.automatic)&&!query_wps_original_recovery_capability())
+                throw std::runtime_error("The paired WPS synchronization agent does not report original recovery support; no connection was started.");
         }
         bool wantsHydration=selectedMode==2||(selectedMode==0&&cloud.IsOn())||wpsCloud;
         auto policy=pause_hydration_preference();savedPauseHydration=policy;bool sendHydration=false;
@@ -3910,6 +3977,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             );}catch(...){}
     }
     void quit(){
+        if(!managed_close_active_picker_for_quit())return;
         if(freshRecoveryBusy){settings_message(fresh_recovery_wait_message(),2);return;}
         if(workspaceRetireBusy||desktop_ipc::retirement_waiting()){settings_message(ui::chinese()?L"请等待移除状态或本地通信进程自然结束。":L"Wait for removal status or natural desktop IPC exit.",2);return;}
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
@@ -3923,6 +3991,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         finish_quit();
     }
     void finish_quit(){
+        if(!managed_close_active_picker_for_quit())return;
         if(cloudServer)stop_cloud_media_server_now();
         if(timer)timer.Stop();
         if(setupWizard)setupWizard->abandon();wizardActive=false;
@@ -4595,6 +4664,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto drain=decide_agent_exit_drain(true,pipeState,std::chrono::duration_cast<std::chrono::milliseconds>(now-*exitObserved),
                 evidence.incomplete_row||evidence.discarding_record||evidence.dropped_record_seen,evidence.callback_failed_seen);
             if(drain==AgentDrainDecision::Await)return;
+            const bool wizardRequestedStop=setupWizard&&setupWizard->waiting_for_reconnect()&&setupWizard->stopping_connection();
+            const bool stopWasPending=agentStopPending;
+            const bool ordinaryNoRestart=!restart&&!detaching&&!detachOnly&&!detachSucceeded;
             exitObserved.reset();agentStopPending=false;
             DWORD code=1;
             if(!GetExitCodeProcess(child,&code)||(drain!=AgentDrainDecision::Drained&&(detaching||detachOnly||detachSucceeded)))code=1;
@@ -4629,6 +4701,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(quitting){finish_quit();return;}
             directFirstUseFailure.clear();const bool moveStartupHold=directMoveStartupHold;directMoveStartupHold=false;
             if(!restart&&setupWizard&&setupWizard->waiting_for_reconnect()){
+                const bool canceled=wizard_close_gate::confirmed_cancel_stop(wizardRequestedStop,stopWasPending,
+                    drain==AgentDrainDecision::Drained,code==0,ordinaryNoRestart,exitDetail.empty()&&!moveStartupHold&&!setupWizard->first_sync_protective_held());
+                if(canceled)setupWizard->connection_canceled(guardedWizardExit);
+                else {
                 auto detail=exitDetail;
                 if(guardedWizardExit){
                     const std::wstring retry=ui::chinese()?L"首次同步尚未完成，重新打开应用不会自动连接。请检查活动中的错误，并手动选择连接重试。":
@@ -4637,6 +4713,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
                 setupWizard->connect_failed(ui::tr(L"Synchronization agent stopped before the first sync completed. Exit code: ")+std::to_wstring(code)+
                     (detail.empty()?ui::tr(L". Review the activity log."):L".\n"+detail),moveStartupHold);
+                }
             }
             if(restart){
                 restart=false;safe([this]{launch();},true);
@@ -5934,7 +6011,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         unsigned interval=0;
         bool foldersScope=false,deleteBoth=true,cloudFiles=false,enableRapidUpload=true;
         std::wstring conflictPolicy=L"copy";
+        bool trackOriginal=false,restoreOriginal=false;
     };
+    bool wps_original_ordinary_preference(std::shared_ptr<wps_ui::WpsSetup> const& s) const{
+        if(!s||!s->root||!s->cloudFiles||!s->originalRecoveryCloudKnown||!s->originalRecoveryUntransformed||
+           s->cloudPreferred||s->cloudFiles.IsOn())return false;
+        auto root=wps_ui::trim_copy(std::wstring(s->root.Text()));
+        return !root.empty()&&!folder_path_has_line_break(s->root.Text())&&fresh_wps_local_ntfs(root,volume_filesystem(root));
+    }
     static bool wps_busy(std::shared_ptr<wps_ui::WpsSetup> const& s){
         return s&&(s->verifying||s->testing||s->saving||!s->expandingKey.empty());
     }
@@ -5999,6 +6083,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(s->savedDeletion&&s->savedDeletion->unsupported)return wps_ui::legacy_deletion_hold;
         if(s->rapidUploadUnsupported||!s->rapidUpload||!s->rapidUpload.IsChecked())return ui::chinese()?L"已保存的秒传设置无法识别，请保留原配置并复核。":L"The saved rapid-upload setting is unsupported. Review the original configuration without changing it.";
         data.enableRapidUpload=s->rapidUpload.IsChecked().Value();
+        if(!s->openedOriginalRecovery.valid()||!s->trackOriginal||!s->restoreOriginal)
+            return ui::chinese()?L"已保存的原对象恢复设置无效，请保留原配置并复核。":L"The saved original-recovery settings are invalid; retain and review the original configuration.";
+        data.trackOriginal=s->trackOriginal.IsOn();data.restoreOriginal=s->restoreOriginal.IsOn();
+        if((data.restoreOriginal&&!data.trackOriginal)||(data.trackOriginal&&!wps_original_ordinary_preference(s)))
+            return ui::chinese()?L"原对象恢复仅支持已确认普通本地 NTFS、非按需且未转换的配置；自动恢复需要先开启记录。":L"Original recovery requires a known ordinary local NTFS, non-Files On-Demand, untransformed configuration; automatic recovery requires tracking.";
         data.deleteBoth=s->deleteBoth.IsOn();
         data.cloudFiles=s->cloudFiles.IsOn()&&s->cloudAvailable;
         data.conflictPolicy=(s->conflictCopies&&s->conflictCopies.IsOn())?L"copy":L"latest";
@@ -6057,6 +6146,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             s->deleteBothOff.IsEnabled(idle&&available);
         }
         if(s->cloudFiles)s->cloudFiles.IsEnabled(idle&&s->cloudAvailable);
+        if(s->trackOriginal&&s->restoreOriginal){
+            bool valid=s->openedOriginalRecovery.valid(),ordinary=wps_original_ordinary_preference(s);
+            // An incompatible saved/requested On can be explicitly turned Off,
+            // but a disabled FoD control is never itself ordinary qualification.
+            s->trackOriginal.IsEnabled(idle&&valid&&(ordinary||s->trackOriginal.IsOn()));
+            s->restoreOriginal.IsEnabled(idle&&valid&&s->trackOriginal.IsOn()&&(ordinary||s->restoreOriginal.IsOn()));
+            if(s->originalRecoveryNote)s->originalRecoveryNote.Text(hstring(!valid?
+                (ui::chinese()?L"原设置未知或无效；不允许保存，请复核原配置。":L"Saved settings unknown or invalid; review the original configuration before saving."):
+                !ordinary?(ui::chinese()?L"普通本地 NTFS、非按需且无转换才可请求开启。原有记录不会自动清除。":L"Only known ordinary local NTFS without Files On-Demand or transforms can request recovery; existing records are not cleared."):
+                (ui::chinese()?L"仅对已记录并确切识别的返回原对象尝试恢复；不是恢复所有删除，也不保证回收站仍有该对象。":L"Only an exactly identified, previously tracked returned original may be recovered; not all deletes or recycle entries are recoverable.")));
+        }
         if(s->conflictCopies)s->conflictCopies.IsEnabled(idle);
         for(auto& row:s->rows){
             if(row.check)row.check.IsEnabled(idle&&s->scopeFolders&&toggle_checked(s->scopeFolders));
@@ -6281,6 +6381,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         add_row(L"Files On-Demand",cloudReview,!s->cloudAvailable?warning_brush(theme):nullptr,false);
         auto rapidReview=s->rapidUploadUnsupported?(ui::chinese()?L"原设置无法识别":L"Saved setting unsupported"):(s->rapidUpload&&s->rapidUpload.IsChecked()&&s->rapidUpload.IsChecked().Value()?(ui::chinese()?L"开启":L"On"):(ui::chinese()?L"关闭":L"Off"));
         add_row(ui::chinese()?L"启用秒传":L"Enable rapid upload",rapidReview,s->rapidUploadUnsupported?warning_brush(theme):nullptr,false);
+        auto recoveryReview=[&](ToggleSwitch const& control)->std::wstring{
+            if(!s->openedOriginalRecovery.valid())return ui::chinese()?L"原设置无效":L"Saved setting invalid";
+            return control&&control.IsOn()?(ui::chinese()?L"请求开启（未验收）":L"On requested (not yet verified)"):(ui::chinese()?L"关闭":L"Off");
+        };
+        add_row(ui::chinese()?L"记录可恢复原对象":L"Track original objects",recoveryReview(s->trackOriginal),nullptr,false);
+        add_row(ui::chinese()?L"自动恢复返回原对象":L"Recover returned originals",recoveryReview(s->restoreOriginal),nullptr,false);
         auto preserveConflicts=!s->conflictCopies||s->conflictCopies.IsOn();
         add_row(L"Conflicts",preserveConflicts
             ?L"Copies — the WPS original stays canonical, and your local edit is saved as “name (conflict copy <unix time>).ext” and uploaded on the next pass"
@@ -6306,6 +6412,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             cloudPreferred=setup_ui::wps_cloud_config(options).value_or(false);
             conflictCopies=!(options.contains(L"conflict_policy")&&options.at(L"conflict_policy")==L"latest");
             s->savedRapidUpload=wps_ui::rapid_upload_value(options);
+            s->openedOriginalRecovery=cloudsync::wps_existing_edit::RecoveryOptions::read(options);
+            s->originalRecoveryUntransformed=cloudsync::wps_existing_edit::recovery_untransformed(options,credentials);
+            s->originalRecoveryCloudKnown=setup_ui::wps_cloud_config(options).has_value();
             s->openedEditScope=cloudsync::wps_existing_edit::scope(options);
             s->openedCookieReference=cloudsync::wps_existing_edit::cookie_reference(credentials);
             s->openedCloudFiles=cloudsync::wps_existing_edit::option_value(options,L"cloud_files");
@@ -6432,6 +6541,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         note(hstring(cloudsync::wps_deletion_display::recovery_limits(ui::chinese())));
         s->cloudFiles=toggle(L"Files On-Demand",cloudPreferred);s->form.Children().Append(s->cloudFiles);
         s->cloudNote=subdued(L"");s->cloudNote.TextWrapping(TextWrapping::Wrap);s->form.Children().Append(s->cloudNote);
+        s->trackOriginal=toggle(ui::chinese()?L"记录可恢复的 WPS 原对象":L"Track recoverable WPS originals",s->openedOriginalRecovery.track());
+        s->restoreOriginal=toggle(ui::chinese()?L"自动恢复返回的原对象（需开启记录）":L"Automatically recover returned originals (requires tracking)",s->openedOriginalRecovery.restore());
+        Automation::AutomationProperties::SetAutomationId(s->trackOriginal,L"WpsTrackOriginalRecovery");
+        Automation::AutomationProperties::SetAutomationId(s->restoreOriginal,L"WpsRestoreReturnedOriginal");
+        s->form.Children().Append(s->trackOriginal);s->form.Children().Append(s->restoreOriginal);
+        s->originalRecoveryNote=subdued(L"");s->originalRecoveryNote.TextWrapping(TextWrapping::Wrap);s->form.Children().Append(s->originalRecoveryNote);
+        note(ui::chinese()?L"默认均关闭。先完整同步并记录原对象，之后才可能恢复；无法确认时不会按原对象恢复。关闭记录也会关闭本次自动恢复请求。已保存的历史记录不会自动删除。":L"Both are Off by default. Complete a tracked sync first; only qualified originals can be recovered later. Turning tracking Off also turns this automatic recovery request Off. Existing history is not automatically deleted.");
         note(L"CloudSync checks changes on this interval; supported change notifications may trigger an earlier check. Dot-prefixed or hidden local files are skipped. File renames and moves may be optimized. Recursive folder removal or relocation may be retained pending safe verification; folder rename completion is not guaranteed.");
         s->conflictCopies=toggle(L"Preserve conflict copies",conflictCopies);s->form.Children().Append(s->conflictCopies);
         s->rapidUpload=CheckBox();s->rapidUpload.Content(box_value(hstring(ui::chinese()?L"启用秒传":L"Enable rapid upload")));
@@ -6504,13 +6620,24 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             refresh_wps_controls(s);update_wps_review(s);
         });
         s->conflictCopies.Toggled([this,s](auto&&,auto&&){update_wps_review(s);});s->rapidUpload.Checked([this,s](auto&&,auto&&){update_wps_review(s);});s->rapidUpload.Unchecked([this,s](auto&&,auto&&){update_wps_review(s);});
+        s->trackOriginal.Toggled([this,s](auto const& sender,auto&&){
+            if(!s||s->closed||wps_busy(s)||s->suppressOriginalRecovery||sender!=s->trackOriginal)return;
+            if(!s->trackOriginal.IsOn()){
+                s->suppressOriginalRecovery=true;s->restoreOriginal.IsOn(false);s->suppressOriginalRecovery=false;
+            }
+            refresh_wps_controls(s);update_wps_review(s);
+        });
+        s->restoreOriginal.Toggled([this,s](auto const& sender,auto&&){
+            if(!s||s->closed||wps_busy(s)||s->suppressOriginalRecovery||sender!=s->restoreOriginal)return;
+            refresh_wps_controls(s);update_wps_review(s);
+        });
         s->cloudFiles.Toggled([this,s](auto&&,auto&&){
             if(!s||s->suppressCloud||s->closed)return;
-            s->cloudPreferred=s->cloudFiles.IsOn()&&s->cloudAvailable;update_wps_review(s);
+            s->cloudPreferred=s->cloudFiles.IsOn()&&s->cloudAvailable;refresh_wps_controls(s);update_wps_review(s);
         });
         s->cookie.PasswordChanged([this,s](auto&&,auto&&){update_wps_review(s);});
         s->root.TextChanging([refreshIndex](auto&&,auto&&){refreshIndex();});
-        s->root.TextChanged([this,s](auto&&,auto&&){update_wps_cloud_availability(s);update_wps_review(s);});
+        s->root.TextChanged([this,s](auto&&,auto&&){update_wps_cloud_availability(s);refresh_wps_controls(s);update_wps_review(s);});
         s->state.TextChanging([s,autoIndex,updatingIndex](auto&&,auto&&){
             if(!*updatingIndex&&!folder_path_has_line_break(s->root.Text())&&!folder_path_has_line_break(s->state.Text()))*autoIndex=setup_ui::default_index_selected(std::wstring(s->root.Text()),std::wstring(s->state.Text()));
         });
@@ -6575,6 +6702,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             auto oldOptions=storage_map(existingDisk,L"options");
             auto oldCredentials=storage_map(existingDisk,L"credentials");
+            if(cloudsync::wps_existing_edit::RecoveryOptions::read(oldOptions)!=s->openedOriginalRecovery)
+                throw std::runtime_error("Saved WPS original recovery settings changed after opening; reopen configuration");
             auto diskScope=cloudsync::wps_existing_edit::scope(oldOptions);
             auto diskReference=cloudsync::wps_existing_edit::cookie_reference(oldCredentials);
             if(!s->openedEditScope||*s->openedEditScope!=diskScope||s->openedCookieReference!=diskReference)
@@ -6624,6 +6753,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             json.Insert(L"options",storage_object(merged.options));
             json.Insert(L"credentials",storage_object(merged.credentials));
         }
+        auto finalOptions=storage_map(json,L"options");
+        cloudsync::wps_existing_edit::set_recovery(finalOptions,storage_map(json,L"credentials"),s->openedOriginalRecovery,
+            data.trackOriginal,data.restoreOriginal,wps_original_ordinary_preference(s)&&!data.cloudFiles);
+        auto original=cloudsync::wps_existing_edit::RecoveryOptions::read(finalOptions);
+        if((original.tracking||original.automatic)&&!query_wps_original_recovery_capability())
+            throw std::runtime_error("The paired WPS synchronization agent does not report original recovery support; original configuration retained.");
+        json.Insert(L"options",storage_object(finalOptions));
         if(!reuse)secrets.emplace(managed,data.cookie);
         if(!registered_root().empty()){
             auto registeredMode=load_setting(L"RegisteredMode",L"0");
@@ -7537,7 +7673,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         host.theme=[this]{return settings_theme();};
         host.admit_profile=[](){require_known_profile_mode();};
         host.snapshot=[this]{return wizard_snapshot();};
-        host.browse=[this](TextBox const& target,bool directory){browse(target,directory);};
+        host.browse=[this](TextBox const& target,bool directory){return browse(target,directory);};
         host.open_wps=[this]{wizard_open_wps();};
         host.remember_wps_selection=[this](std::wstring const& config,std::wstring const& local,std::wstring const& index){return remember_pending_wps_setup(config,local,index);};
         host.edit_storage=[this]{wizard_edit_storage();};
@@ -7975,6 +8111,29 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         update_cloud_preview_controls();apply_cloud_preview_result();
         if(!pendingCloudPath.empty()&&mode()==3){if(cloudPreview.path)cloudPreview.path.Text(hstring(pendingCloudPath));load_wps_cloud_preview();}
     }
+    UIElement build_account_folder_card(std::wstring const& savedRoot,std::wstring const& savedIndex){
+        auto folders=StackPanel();folders.Spacing(12);root=TextBox();root.Header(box_value(ui::htr(L"CloudSync folder")));root.Text(hstring(savedRoot));Automation::AutomationProperties::SetAutomationId(root,L"SettingsLocalFolder");Automation::AutomationProperties::SetName(root,ui::htr(L"CloudSync folder"));folders.Children().Append(folder_field(root,L"SettingsBrowseLocalFolder",L"Browse for the local sync folder"));root.MinHeight(44);
+        state=TextBox();state.Header(box_value(ui::htr(L"Index directory")));
+        auto autoAccountIndex=std::make_shared<bool>(setup_ui::default_index_selected(std::wstring(root.Text()),savedIndex));
+        auto updatingAccountIndex=std::make_shared<bool>(false);
+        state.Text(hstring(*autoAccountIndex?setup_ui::default_index_directory(std::wstring(root.Text())):savedIndex));
+        Automation::AutomationProperties::SetAutomationId(state,L"SettingsIndexFolder");Automation::AutomationProperties::SetName(state,ui::htr(L"Index directory"));folders.Children().Append(folder_field(state,L"SettingsBrowseIndexFolder",L"Browse for the index directory"));state.MinHeight(44);
+        auto refreshAccountIndex=[this,autoAccountIndex,updatingAccountIndex]{
+            if(!*autoAccountIndex||folder_path_has_line_break(root.Text()))return;
+            *updatingAccountIndex=true;state.Text(hstring(setup_ui::default_index_directory(std::wstring(root.Text()))));*updatingAccountIndex=false;
+        };
+        root.TextChanging([refreshAccountIndex](auto&&,auto&&){refreshAccountIndex();});
+        state.TextChanging([this,autoAccountIndex,updatingAccountIndex](auto&&,auto&&){
+            if(!*updatingAccountIndex&&!folder_path_has_line_break(root.Text())&&!folder_path_has_line_break(state.Text()))*autoAccountIndex=setup_ui::default_index_selected(std::wstring(root.Text()),std::wstring(state.Text()));
+        });
+        auto recommendedAccountIndex=button(L"Use recommended index directory");
+        recommendedAccountIndex.Click([autoAccountIndex,refreshAccountIndex](auto&&,auto&&){*autoAccountIndex=true;refreshAccountIndex();});
+        folders.Children().Append(recommendedAccountIndex);
+        return setting_card(L"Your folders",L"Choose any existing directory. The recommended index is hidden and excluded from synchronization; an external custom index remains supported.",folders);
+    }
+    Expander build_workspace_details_expander(StackPanel const& detailsHost){
+        workspaceDetailsExpander=Expander();workspaceDetailsExpander.Header(box_value(ui::htr(L"Edit current workspace connection")));workspaceDetailsExpander.HorizontalAlignment(HorizontalAlignment::Stretch);workspaceDetailsExpander.HorizontalContentAlignment(HorizontalAlignment::Stretch);workspaceDetailsExpander.IsExpanded(false);workspaceDetailsExpander.Content(detailsHost);Automation::AutomationProperties::SetAutomationId(workspaceDetailsExpander,L"WorkspaceConnectionDetails");return workspaceDetailsExpander;
+    }
     void build_settings(){
         workspaceConnectReady=false;
         trace("settings: create window");settings=Window();settings.Title(hstring((smoke?std::wstring(ui::chinese()?L"【自动测试，请勿操作】":L"[Automated test - no action needed] "):std::wstring{})+workspace_caption()+ui::tr(L" Settings")));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);
@@ -8187,33 +8346,27 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto explorerLegend=StackPanel();explorerLegend.Spacing(6);
         explorerLegend.Children().Append(raw_subdued(hstring(explorer_processing_notice::scope_and_status(ui::chinese()))));
         explorerLegend.Children().Append(raw_subdued(hstring(explorer_processing_notice::policy_and_split(ui::chinese()))));
+        explorerSchemaStatus=raw_subdued(hstring(explorerSchemaBusy?
+            (ui::chinese()?L"上一次只读检查仍未确认结束；不会重复启动。":L"The prior read-only check has not confirmed completion; it will not be repeated."):
+            (ui::chinese()?L"可只读检查已保存同步目录的注册定义（不检查未保存的路径）。":L"Check the saved sync folder's registration definitions. Unsaved paths are not checked.")));
+        explorerSchemaStatus.TextWrapping(TextWrapping::Wrap);
+        Automation::AutomationProperties::SetAutomationId(explorerSchemaStatus,L"ExplorerSchemaStatusReadOnly");
+        Automation::AutomationProperties::SetLiveSetting(explorerSchemaStatus,Automation::Peers::AutomationLiveSetting::Polite);
+        explorerSchemaCheck=button(hstring(ui::chinese()?L"检查已保存目录的状态注册":L"Check saved folder's status registration"));
+        Automation::AutomationProperties::SetAutomationId(explorerSchemaCheck,L"ExplorerSchemaCheckSavedRoot");
+        explorerSchemaCheck.IsEnabled(!explorerSchemaBusy);
+        explorerSchemaCheck.Click([this](auto&&,auto&&){inspect_saved_explorer_schema();});
+        explorerLegend.Children().Append(explorerSchemaStatus);
+        explorerLegend.Children().Append(explorerSchemaCheck);
         auto explorerLegendCard=setting_card(hstring(explorer_processing_notice::title(ui::chinese())),L"",explorerLegend);
         Automation::AutomationProperties::SetAutomationId(explorerLegendCard,L"ExplorerStatusLegendReadOnly");
         detailsHost.Children().Append(explorerLegendCard);
-        auto folders=StackPanel();folders.Spacing(12);root=TextBox();root.Header(box_value(ui::htr(L"CloudSync folder")));root.Text(hstring(load_setting(L"Root")));Automation::AutomationProperties::SetAutomationId(root,L"SettingsLocalFolder");Automation::AutomationProperties::SetName(root,ui::htr(L"CloudSync folder"));folders.Children().Append(folder_field(root,L"SettingsBrowseLocalFolder",L"Browse for the local sync folder"));root.MinHeight(44);
-        state=TextBox();state.Header(box_value(ui::htr(L"Index directory")));
-        auto savedIndex=load_setting(L"State");
-        auto autoAccountIndex=std::make_shared<bool>(setup_ui::default_index_selected(std::wstring(root.Text()),savedIndex));
-        auto updatingAccountIndex=std::make_shared<bool>(false);
-        state.Text(hstring(*autoAccountIndex?setup_ui::default_index_directory(std::wstring(root.Text())):savedIndex));
-        Automation::AutomationProperties::SetAutomationId(state,L"SettingsIndexFolder");Automation::AutomationProperties::SetName(state,ui::htr(L"Index directory"));folders.Children().Append(folder_field(state,L"SettingsBrowseIndexFolder",L"Browse for the index directory"));state.MinHeight(44);
-        auto refreshAccountIndex=[this,autoAccountIndex,updatingAccountIndex]{
-            if(!*autoAccountIndex||folder_path_has_line_break(root.Text()))return;
-            *updatingAccountIndex=true;state.Text(hstring(setup_ui::default_index_directory(std::wstring(root.Text()))));*updatingAccountIndex=false;
-        };
-        root.TextChanging([refreshAccountIndex](auto&&,auto&&){refreshAccountIndex();});
-        state.TextChanging([this,autoAccountIndex,updatingAccountIndex](auto&&,auto&&){
-            if(!*updatingAccountIndex&&!folder_path_has_line_break(root.Text())&&!folder_path_has_line_break(state.Text()))*autoAccountIndex=setup_ui::default_index_selected(std::wstring(root.Text()),std::wstring(state.Text()));
-        });
-        auto recommendedAccountIndex=button(L"Use recommended index directory");
-        recommendedAccountIndex.Click([autoAccountIndex,refreshAccountIndex](auto&&,auto&&){*autoAccountIndex=true;refreshAccountIndex();});
-        folders.Children().Append(recommendedAccountIndex);
-        detailsHost.Children().Append(setting_card(L"Your folders",L"Choose any existing directory. The recommended index is hidden and excluded from synchronization; an external custom index remains supported.",folders));
+        detailsHost.Children().Append(build_account_folder_card(load_setting(L"Root"),load_setting(L"State")));
         detachButton=button(L"Keep files locally and disconnect");detachButton.IsEnabled(!registered_root().empty());
         detachButton.Click([this](auto&&,auto&&){confirm_detach();});
         detachCard=setting_card(L"Disconnect Files On-Demand",L"Quitting or disconnecting stops syncing without downloading online-only files. Reconnect to access them. Use this action to restore every placeholder before moving the workspace, switching servers or uninstalling CloudSync.",detachButton);detailsHost.Children().Append(detachCard);update_mode_cards();
         auto saveNote=subdued(L"Save settings when disconnected. If connected, Save and reconnect restarts this workspace connection; the saved pause remains in effect.");saveNote.TextWrapping(TextWrapping::Wrap);detailsHost.Children().Append(saveNote);
-        workspaceDetailsExpander=Expander();workspaceDetailsExpander.Header(box_value(ui::htr(L"Edit current workspace connection")));workspaceDetailsExpander.HorizontalAlignment(HorizontalAlignment::Stretch);workspaceDetailsExpander.HorizontalContentAlignment(HorizontalAlignment::Stretch);workspaceDetailsExpander.IsExpanded(false);workspaceDetailsExpander.Content(detailsHost);Automation::AutomationProperties::SetAutomationId(workspaceDetailsExpander,L"WorkspaceConnectionDetails");accountPage.Children().Append(workspaceDetailsExpander);
+        accountPage.Children().Append(build_workspace_details_expander(detailsHost));
         auto showSelected=[this,switchProfile,selectionHint,workspaceActionCard]{bool current=selected_workspace_id()==profileId;switchProfile.Visibility(current?Visibility::Collapsed:Visibility::Visible);switchProfile.IsEnabled(!current&&!selected_workspace_id().empty());workspaceActionCard.Visibility(current?Visibility::Visible:Visibility::Collapsed);workspaceDetailsExpander.Visibility(current?Visibility::Visible:Visibility::Collapsed);if(!current)workspaceDetailsExpander.IsExpanded(false);selectionHint.Text(ui::htr(current?L"These actions affect only the current workspace.":L"Open the selected workspace in its own window. This workspace remains unchanged."));if(apply&&navigation.SelectedIndex()==1)apply.Visibility(current?Visibility::Visible:Visibility::Collapsed);refresh_workspace_connect_action();};
         workspaceList.SelectionChanged([showSelected](auto&&,auto&&){showSelected();});showSelected();pages.push_back(accountPage);
         trace("settings: notifications page");auto notificationsPage=page(L"Notifications",L"Choose which CloudSync notifications appear in Windows.");
@@ -8825,6 +8978,62 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // Dedicated window only: no normal tray/agent/timer teardown path.
         try{settings.Close();}catch(...){smokePassed=false;}
         Application::Current().Exit();
+    }
+    // Isolated actual production folder card and expander; not complete Account
+    // navigation, a paired companion test, or an external provider operation.
+    winrt::fire_and_forget smoke_account_fields_only(){
+        using namespace Microsoft::UI::Xaml::Automation;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        bool passed=false;
+        try{
+            if(!smoke||!smokeAccountFieldsOnly||smokeDirectory.empty()||!profileId.starts_with(L"smoke-")||child||
+               !load_setting(L"Root").empty()||!load_setting(L"State").empty())throw std::runtime_error("isolated account fixture missing");
+            smokeRetainDirectory=true;
+            auto local=smokeDirectory/L"owned-account-root",index=smokeDirectory/L"owned-account-index";
+            if(!fs::create_directory(local)||!fs::create_directory(index))throw std::runtime_error("owned account seed occupied");
+            auto outer=StackPanel();outer.Spacing(12);
+            outer.Children().Append(build_account_folder_card(local.wstring(),index.wstring()));
+            auto details=build_workspace_details_expander(outer);
+            auto scroll=ScrollViewer();scroll.Content(details);settings.Content(scroll);
+            details.IsExpanded(true);
+            auto check=[&](TextBox const& field,wchar_t const* fid,wchar_t const* bid,wchar_t const* name,fs::path const& expected){
+                auto row=field.Parent().try_as<Grid>();
+                if(!row||row.Children().Size()!=3||row.Children().GetAt(0).try_as<TextBox>()!=field||
+                   field.TextWrapping()!=TextWrapping::Wrap||AutomationProperties::GetAutomationId(field)!=hstring(fid)||
+                   std::wstring(field.Text())!=expected.wstring()||field.ActualWidth()<=0||field.ActualHeight()<=0||
+                   !Peers::FrameworkElementAutomationPeer::CreatePeerForElement(field))throw std::runtime_error("account field semantics/layout");
+                auto browse=row.Children().GetAt(1).try_as<Button>();auto label=browse?browse.Content().try_as<TextBlock>():TextBlock{nullptr};
+                if(!browse||!label||std::wstring(label.Text())!=ui::tr(L"Browse…")||
+                   AutomationProperties::GetAutomationId(browse)!=hstring(bid)||AutomationProperties::GetName(browse)!=ui::htr(name)||
+                   browse.ActualWidth()<=0||browse.ActualHeight()<=0||
+                   !Peers::FrameworkElementAutomationPeer::CreatePeerForElement(browse))throw std::runtime_error("account browse semantics/layout");
+                auto fp=field.TransformToVisual(row).TransformPoint({0,0}),bp=browse.TransformToVisual(row).TransformPoint({0,0});
+                if(fp.X+field.ActualWidth()>bp.X+1||bp.X+browse.ActualWidth()>row.ActualWidth()+1)throw std::runtime_error("account browse overlap");
+            };
+            for(int width:{940,700}){
+                fit_settings(settings,width,740);
+                co_await winrt::resume_after(std::chrono::milliseconds(300));co_await ui;
+                outer.UpdateLayout();
+                if(!details.IsExpanded()||!root||!state||!details.Content()||details.Content().try_as<StackPanel>()!=outer)
+                    throw std::runtime_error("account details unavailable");
+                check(root,L"SettingsLocalFolder",L"SettingsBrowseLocalFolder",L"Browse for the local sync folder",local);
+                check(state,L"SettingsIndexFolder",L"SettingsBrowseIndexFolder",L"Browse for the index directory",index);
+            }
+            passed=true;
+        }catch(...){trace("account folder fixture: fixed failure");}
+        if(!smokeDirectory.empty()&&profileId.starts_with(L"smoke-")){
+            smokeRetainDirectory=true;
+            auto path=smokeDirectory/L"account-fields-result.json";
+            auto file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(file!=INVALID_HANDLE_VALUE){
+                std::string_view data=passed?
+                    R"({"scope":"owned_production_account_folder_card","passed":true,"real_winui_layout_peer":true,"viewport_count":2,"full_account_navigation":false,"paired_cli":false,"provider_tested":false,"pixel_tested":false})":
+                    R"({"scope":"owned_production_account_folder_card","passed":false,"full_account_navigation":false,"paired_cli":false,"provider_tested":false,"pixel_tested":false})";
+                DWORD written{};auto saved=WriteFile(file,data.data(),static_cast<DWORD>(data.size()),&written,nullptr)&&written==data.size()&&FlushFileBuffers(file);
+                CloseHandle(file);passed=passed&&saved;
+            }else passed=false;
+        }else passed=false;
+        smokePassed=passed;try{settings.Close();}catch(...){smokePassed=false;}Application::Current().Exit();
     }
     winrt::fire_and_forget smoke_test(){
         auto lifetime=get_strong();winrt::apartment_context ui;
@@ -10011,16 +10220,116 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     struct RemoveFixture{Grid owner,fixture;~RemoveFixture(){uint32_t i{};if(owner.Children().IndexOf(fixture,i))owner.Children().RemoveAt(i);}} removeFixture{owner,fixture};
                     setup_ui::Host localHost;
                     localHost.theme=[&]{return owner.ActualTheme();};
-                    localHost.connect=[](setup_ui::Final const&,std::wstring&){return setup_ui::ConnectResult::Starting;};
-                    localHost.stop_connecting=[]{};
+                    int syntheticConnectStarts=0,syntheticStopRequests=0;
+                    localHost.connect=[&](setup_ui::Final const&,std::wstring&){++syntheticConnectStarts;return setup_ui::ConnectResult::Starting;};
+                    localHost.stop_connecting=[&]{++syntheticStopRequests;};
+                    int folderBrowseCalls=0,fileBrowseCalls=0,rememberWpsCalls=0;
+                    std::optional<std::wstring> folderBrowseResult,fileBrowseResult;
+                    std::wstring rememberedWpsPath;
+                    localHost.browse=[&](TextBox const& field,bool directory){
+                        auto const& result=directory?folderBrowseResult:fileBrowseResult;
+                        if(directory)++folderBrowseCalls;else ++fileBrowseCalls;
+                        if(!result)return false;field.Text(hstring(*result));return true;
+                    };
+                    localHost.remember_wps_selection=[&](std::wstring const& path,std::wstring const&,std::wstring const&){++rememberWpsCalls;rememberedWpsPath=path;return true;};
                     auto layoutWizard=std::make_shared<setup_ui::WizardUi>(std::move(localHost));
                     layoutWizard->build(fixture);
                     setup_ui::Initial initial;initial.configured=true;initial.server_url=L"http://127.0.0.1:8080";
                     initial.token=L"0123456789abcdef";initial.root=clientRoot.wstring();initial.state=clientState.wstring();
+                    // Production native Browse returns unchanged text on Cancel.
+                    // Use the actual WinUI event with a local stub; no shell picker,
+                    // real profile, or synchronization agent is involved.
+                    auto missing=tempRoot/L"wizard-browse-cancel-missing";
+                    if(fs::exists(missing))throw std::runtime_error("folder Browse test missing-path fixture occupied");
+                    auto cancelInitial=initial;cancelInitial.root=missing.wstring();
+                    layoutWizard->open(cancelInitial);layoutWizard->next();layoutWizard->next();
+                    if(layoutWizard->step()!=setup_ui::Step::Folder)throw std::runtime_error("folder Browse fixture did not reach Folder");
+                    layoutWizard->next();fixture.UpdateLayout();
+                    auto priorError=layoutWizard->error_block();auto priorRoot=layoutWizard->root_box();auto priorState=layoutWizard->state_box();
+                    if(layoutWizard->step()!=setup_ui::Step::Folder||!priorError||priorError.Text().empty()||priorError.Visibility()!=Visibility::Visible||!priorRoot||!priorState)
+                        throw std::runtime_error("folder Browse fixture did not retain invalid-root validation");
+                    auto priorErrorText=priorError.Text(),priorRootText=priorRoot.Text(),priorStateText=priorState.Text();
+                    for(auto id:{L"WizardBrowseLocalFolder",L"WizardBrowseIndexFolder"}){
+                        auto browse=findById(findById,fixture,id).try_as<Button>();if(!browse)throw std::runtime_error("folder Browse fixture control absent");
+                        auto expectedCalls=folderBrowseCalls+1;invoke(browse);
+                        for(int i=0;i<40&&folderBrowseCalls<expectedCalls;++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
+                        if(folderBrowseCalls!=expectedCalls)throw std::runtime_error("folder Browse event not observed exactly once");fixture.UpdateLayout();
+                        if(layoutWizard->step()!=setup_ui::Step::Folder||layoutWizard->error_block()!=priorError||
+                           priorError.Visibility()!=Visibility::Visible||priorError.Text()!=priorErrorText||
+                           layoutWizard->root_box()!=priorRoot||layoutWizard->state_box()!=priorState||
+                           priorRoot.Text()!=priorRootText||priorState.Text()!=priorStateText)
+                            throw std::runtime_error("folder Browse Cancel changed validation or path");
+                    }
+                    if(folderBrowseCalls!=2)throw std::runtime_error("folder Browse Cancel fixture call count");
+                    folderBrowseResult=clientRoot.wstring();
+                    auto selectRoot=findById(findById,fixture,L"WizardBrowseLocalFolder").try_as<Button>();
+                    if(!selectRoot)throw std::runtime_error("folder Browse fixture selection control absent");
+                    invoke(selectRoot);
+                    for(int i=0;i<40&&(folderBrowseCalls<3||layoutWizard->error_block().Visibility()!=Visibility::Collapsed);++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
+                    fixture.UpdateLayout();folderBrowseResult.reset();
+                    if(folderBrowseCalls!=3||layoutWizard->local_folder()!=clientRoot.wstring()||
+                       layoutWizard->state_folder()!=clientState.wstring()||
+                       layoutWizard->error_block().Visibility()!=Visibility::Collapsed)
+                        throw std::runtime_error("actual folder change did not clear error or preserve external index");
+                    layoutWizard->abandon();
+                    // File Browse cancellation has an explicit false result
+                    // even if the user typed an unconfirmed configuration.
+                    for(auto selectedMode:{1,2}){
+                        auto invalidConfig=initial;invalidConfig.mode_index=selectedMode;invalidConfig.storage_config=missing.wstring();
+                        invalidConfig.restic_label=L"fixture";invalidConfig.restic_password=L"synthetic";
+                        layoutWizard->open(invalidConfig);layoutWizard->next();co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;layoutWizard->next();fixture.UpdateLayout();
+                        auto error=layoutWizard->error_block();auto field=layoutWizard->storage_path_box();auto chooser=layoutWizard->choose_config_button();
+                        if(layoutWizard->step()!=setup_ui::Step::Configure||!error||error.Text().empty()||!field||!chooser)
+                            throw std::runtime_error("storage Browse Cancel fixture invalid configuration");
+                        auto prior=error.Text(),before=field.Text();auto expected=fileBrowseCalls+1;
+                        invoke(chooser);for(int i=0;i<40&&fileBrowseCalls<expected;++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
+                        if(fileBrowseCalls!=expected||layoutWizard->error_block()!=error||error.Text()!=prior||
+                           error.Visibility()!=Visibility::Visible||layoutWizard->storage_path_box()!=field||field.Text()!=before)
+                            throw std::runtime_error("storage Browse Cancel changed validation or path");
+                        layoutWizard->abandon();
+                    }
+                    auto fakeWps=tempRoot/L"wizard-browse-unconfirmed-wps.json";
+                    if(fs::exists(fakeWps))throw std::runtime_error("synthetic WPS config occupied");
+                    {std::ofstream out(fakeWps,std::ios::binary|std::ios::trunc);out<<R"({"backend":"wps","options":{}})";out.close();if(!out)throw std::runtime_error("synthetic WPS config write failed");}
+                    auto wpsInitial=initial;wpsInitial.mode_index=3;wpsInitial.storage_config.clear();
+                    layoutWizard->open(wpsInitial);layoutWizard->next();
+                    auto typed=layoutWizard->storage_path_box();if(!typed||layoutWizard->step()!=setup_ui::Step::Configure)throw std::runtime_error("WPS Browse fixture missing Configure");
+                    typed.Text(hstring(fakeWps.wstring()));co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;layoutWizard->next();fixture.UpdateLayout();
+                    auto warning=layoutWizard->error_block();auto choose=layoutWizard->choose_config_button();
+                    if(!warning||warning.Text().empty()||!choose||!layoutWizard->storage_config().empty())throw std::runtime_error("WPS unconfirmed path fixture missing");
+                    auto warningText=warning.Text();auto expected=fileBrowseCalls+1;
+                    invoke(choose);for(int i=0;i<40&&fileBrowseCalls<expected;++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
+                    if(fileBrowseCalls!=expected||rememberWpsCalls!=0||!layoutWizard->storage_config().empty()||
+                       layoutWizard->storage_path_box()!=typed||typed.Text()!=hstring(fakeWps.wstring())||
+                       layoutWizard->error_block()!=warning||warning.Text()!=warningText)
+                        throw std::runtime_error("WPS Browse Cancel confirmed typed configuration");
+                    // A genuine selection of the same typed filename is distinct
+                    // from Cancel and may expressly confirm it exactly once.
+                    fileBrowseResult=fakeWps.wstring();expected=fileBrowseCalls+1;invoke(choose);
+                    for(int i=0;i<40&&rememberWpsCalls<1;++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
+                    fileBrowseResult.reset();
+                    if(fileBrowseCalls!=expected||rememberWpsCalls!=1||rememberedWpsPath!=fakeWps.wstring()||
+                       layoutWizard->storage_config()!=fakeWps.wstring())
+                        throw std::runtime_error("explicit selected WPS path did not confirm exactly once");
+                    layoutWizard->abandon();
                     layoutWizard->open(initial);
                     for(int i=0;i<5;++i)layoutWizard->next();
                     if(!layoutWizard->waiting_for_reconnect()||layoutWizard->step()!=setup_ui::Step::Review)
                         throw std::runtime_error("wizard notice layout fixture did not reach connecting Review");
+                    // Local Host models only stop admission; production polls
+                    // actual drained terminal/exit0 via the pure gate above.
+                    auto startsBeforeCancel=syntheticConnectStarts;
+                    layoutWizard->cancel();layoutWizard->cancel();fixture.UpdateLayout();
+                    if(syntheticStopRequests!=1||!layoutWizard->stopping_connection())throw std::runtime_error("wizard explicit stop not retained exactly once");
+                    layoutWizard->connection_canceled(true);fixture.UpdateLayout();
+                    if(layoutWizard->waiting_for_reconnect()||layoutWizard->connected()||!layoutWizard->active()||
+                       layoutWizard->step()!=setup_ui::Step::Review||layoutWizard->error_block().Visibility()!=Visibility::Collapsed||
+                       layoutWizard->status_block().Visibility()!=Visibility::Visible||layoutWizard->status_block().Text().empty()||
+                       syntheticConnectStarts!=startsBeforeCancel)
+                        throw std::runtime_error("wizard canceled terminal displayed failure or restarted");
+                    layoutWizard->next();
+                    if(!layoutWizard->waiting_for_reconnect()||syntheticConnectStarts!=startsBeforeCancel+1)
+                        throw std::runtime_error("wizard explicit retry did not request new connection");
                     auto countId=[](auto&& self,DependencyObject const& node,std::wstring_view id)->int{
                         if(!node)return 0;
                         int count=0;if(auto element=node.try_as<FrameworkElement>())count=std::wstring_view(AutomationProperties::GetAutomationId(element))==id?1:0;
@@ -10814,6 +11123,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         trace("OnLaunched: initialize resources");
         UnhandledException([](auto&&,UnhandledExceptionEventArgs const& e){trace("Unhandled XAML: "+to_string(e.Message()));});
         Resources().MergedDictionaries().Append(XamlControlsResources());trace("OnLaunched: resources ready");
+        if(smokeAccountFieldsOnly){
+            smoke=!smokeDirectory.empty();
+            if(!smoke||!profileId.starts_with(L"smoke-"))throw std::runtime_error("account folder smoke admission missing");
+            settings=Window();settings.Title(L"CloudSync isolated account folder fixture");fit_settings(settings,940,740);
+            settings.Content(Grid());settings.Closed([](auto&&,auto&&){Application::Current().Exit();});
+            settings.Activate();smoke_account_fields_only();return;
+        }
         if(smokeRetryNoticeOnly){
             // No settings/panel/tray/periodic update or companion CLI startup.
             // Build only a real test-owned WinUI window and the actual WizardUi.
@@ -11046,13 +11362,14 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             }catch(...){return 1;}
         }
         smokeRetryNoticeOnly=has(L"--smoke-wizard-retry-notice");
-        smoke=has(L"--smoke-test")||smokeRetryNoticeOnly;
+        smokeAccountFieldsOnly=has(L"--smoke-account-fields");
+        smoke=has(L"--smoke-test")||smokeRetryNoticeOnly||smokeAccountFieldsOnly;
         if(smoke){
             if(args.size()!=1)return 64;
             isolation.initialize();
             wchar_t census[16]{};
             auto length=GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16);
-            if(smokeRetryNoticeOnly){
+            if(smokeRetryNoticeOnly||smokeAccountFieldsOnly){
                 if(length||smokeDirectory.empty()||!profileId.starts_with(L"smoke-"))return 64;
                 // No profile loading, retirement query, global presence mutex,
                 // shell forwarding, ordinary agent, tray or network setup.

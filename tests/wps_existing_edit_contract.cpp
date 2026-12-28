@@ -75,6 +75,34 @@ int main(){
     // legacy configuration has no extras to merge in.
     auto fresh=preserve({}, {},next,next_creds,false);
     require(fresh.options==next&&fresh.credentials==next_creds);
+    // Explicit original recovery settings preserve absent/false compatibility
+    // and the existing advanced identity/scope merge before assigning flags.
+    Map recovery=next;
+    auto emptyRecovery=RecoveryOptions::read(recovery);
+    require(emptyRecovery.valid()&&!emptyRecovery.track()&&!emptyRecovery.restore());
+    set_recovery(recovery,next_creds,emptyRecovery,false,false,true);require(recovery==next);
+    must_hold([&]{set_recovery(recovery,next_creds,emptyRecovery,false,true,true);});
+    must_hold([&]{set_recovery(recovery,next_creds,emptyRecovery,true,true,false);});
+    set_recovery(recovery,next_creds,emptyRecovery,true,true,true);
+    auto active=RecoveryOptions::read(recovery);require(active.valid()&&active.track()&&active.restore());
+    must_hold([&]{(void)preserve(recovery,next_creds,next,next_creds,false);});
+    auto scopedChanged=next;scopedChanged[L"folders"]=L"7:9";
+    must_hold([&]{(void)preserve(recovery,next_creds,scopedChanged,next_creds,true);});
+    auto remerged=preserve(recovery,next_creds,next,next_creds,true);
+    require(RecoveryOptions::read(remerged.options)==active);
+    must_hold([&]{set_recovery(remerged.options,remerged.credentials,emptyRecovery,false,false,true);});
+    set_recovery(remerged.options,remerged.credentials,active,false,false,false);
+    require(RecoveryOptions::read(remerged.options)==RecoveryOptions{L"false",L"false"});
+    Map badRecovery{{L"track_original_recovery",L"false"},{L"restore_returned_original",L"true"}};
+    require(!RecoveryOptions::read(badRecovery).valid());
+    badRecovery[L"restore_returned_original"]=L"TRUE";require(!RecoveryOptions::read(badRecovery).valid());
+    Map transformed=next;transformed[L"transform_encrypt"]=L"true";
+    require(!recovery_untransformed(transformed,next_creds));
+    must_hold([&]{set_recovery(transformed,next_creds,emptyRecovery,true,false,true);});
+    transformed[L"transform_encrypt"]=L"false";transformed[L"transform_compress"]=L"off";
+    require(recovery_untransformed(transformed,next_creds));
+    transformed[L"transform_compress"]=L"unknown";require(!recovery_untransformed(transformed,next_creds));
+    require(!recovery_untransformed(next,Map{{L"transform_crypt_password",L"SYNTHETIC_REF"}}));
     // Review reflects proposed or preserved directions only, in both languages.
     // This pure matrix cannot change the configuration or qualify recycle.
     using cloudsync::wps_deletion_display::review;

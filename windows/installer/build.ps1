@@ -14,12 +14,17 @@ param(
     [string]$AgentIdentityContextSHA,
     [string]$ResidentWorkerReceiptPath,
     [string]$ResidentWorkerReceiptSHA,
-    [string]$StageDirectory
+    [string]$StageDirectory,
+    [string]$SelectionSettingsReceiptPath,
+    [string]$SelectionSettingsReceiptSHA
 )
 if ([bool]$IsolatedPackageStage -ne [bool]$AgentIdentityTest) { throw 'Isolated package staging and agent identity must be explicitly opted in together' }
 if ($AgentIdentityTest -and (!$TestSigning -or $RequireSigning -or !$AgentIdentityContextPath -or !$AgentIdentityContextSHA -or !$GuiArtifactDirectory)) { throw 'Agent identity experiment requires explicit isolated GUI, owner context and TestSigning only' }
 if (!$AgentIdentityTest -and ($AgentIdentityContextPath -or $AgentIdentityContextSHA)) { throw 'Unexpected identity context without explicit opt-in' }
 if($StageDirectory -and ($AgentIdentityTest -or $ResidentWorkerReceiptPath -or $ResidentWorkerReceiptSHA)){throw 'StageDirectory is only available for ordinary machine packaging'}
+if ([bool]$SelectionSettingsReceiptPath -ne [bool]$SelectionSettingsReceiptSHA) { throw 'Selection settings receipt and exact external SHA are required together' }
+if ($SelectionSettingsReceiptPath -and ($AgentIdentityTest -or $IsolatedPackageStage -or $ResidentWorkerReceiptPath -or $TestSigning -or $RequireSigning -or (Test-Path Env:CLOUDSYNC_SIGNING_PFX_BASE64) -or (Test-Path Env:CLOUDSYNC_SIGNING_PASSWORD))) { throw 'Initial qualified selection helper requires ordinary unsigned exact-artifact packaging; no identity fixture, Worker or resigning' }
+$selectionLeases=@()
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 Push-Location $root
@@ -61,6 +66,12 @@ try {
         $residentWorker=Get-QualifiedResidentWorker $ResidentWorkerReceiptPath $ResidentWorkerReceiptSHA $root $Architecture $agent $gui
     }
     $guiBinaries = @('CloudSyncDesktop.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll','WebView2Loader.dll','Microsoft.Web.WebView2.Core.dll')
+    $selectionReceipt=$null
+    if($SelectionSettingsReceiptPath){
+        . (Join-Path $PSScriptRoot 'selection-settings-package-guard.ps1')
+        $selectionReceipt=Get-QualifiedSelectionSettingsReceipt $SelectionSettingsReceiptPath $SelectionSettingsReceiptSHA $root $Architecture $agent $gui
+        $guiBinaries += 'CloudSyncSelectionSettings.exe'
+    }
     foreach ($file in $guiBinaries) {
         if (-not (Test-Path -LiteralPath (Join-Path $gui $file) -PathType Leaf)) { throw "Required GUI artifact missing: $file" }
     }
@@ -121,6 +132,7 @@ try {
     $captchaHelper = Join-Path $agentDirectory 'nwafu-captcha.exe'
     if (-not (Test-Path -LiteralPath $captchaHelper -PathType Leaf)) {
         if($residentWorker){throw 'Worker normal pair captcha missing; no fallback build'}
+        if($selectionReceipt){throw 'Qualified selection settings normal pair captcha missing; no fallback build'}
         if($AgentIdentityTest){throw 'No helper auto-build in isolated identity packaging'}
         $triple = $null
         if ((Split-Path $agentDirectory -Leaf) -eq 'release') {
@@ -315,6 +327,7 @@ try {
         Assert-ResidentWorkerStageImportCoverage $residentWorker $stage
         $architectureBinaries += 'CloudSyncResidentWorker.exe'
     }
+    if($selectionReceipt){$architectureBinaries += 'CloudSyncSelectionSettings.exe'}
     if ($captchaAvailable) { $architectureBinaries += 'nwafu-captcha.exe' }
     foreach ($binary in $architectureBinaries) {
         if ($binary -eq 'cloudsync-mount-helper.exe') { Assert-PEArchitecture (Join-Path $stage $binary) -AllowX64Emulation }
@@ -452,6 +465,13 @@ try {
             Assert-NormalPackageAbsent (Join-Path $out "CloudSync-Setup-$version-$Architecture.exe")
             Assert-NormalPackageAbsent (Join-Path $out "CloudSync-Setup-$version-$Architecture.exe.sha256")
         }
+        if($selectionReceipt){
+            if($cert-or$IsolatedPackageStage-or$installerScript-ne"$PSScriptRoot/CloudSyncMachine.iss"){throw 'Qualified selection settings only support the ordinary exact unsigned installer'}
+            $selectionStageReceipt=Join-Path $stage 'selection-settings-pair.txt'
+            Copy-NormalPackageFile $selectionReceipt.path $selectionStageReceipt 2048
+            $selectionLeases=@(Hold-SelectionSettingsStage $selectionReceipt $stage $selectionStageReceipt)
+            $args += @('/DSelectionSettingsAvailable=1',"/DSelectionSettingsPairReceipt=$selectionStageReceipt")
+        }
         Write-Host "Compiling $Architecture installer, version $version"
         & $InnoCompiler @args $installerScript
         if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed: $LASTEXITCODE" }
@@ -509,4 +529,4 @@ try {
     }
     Write-Host "Installer: $setup"
     Write-Host "SHA256: $hash"
-} finally { if($workerStageLease){Close-WorkerStage $workerStageLease}; Pop-Location }
+} finally { foreach($selectionFile in $selectionLeases){$selectionFile.Dispose()}; if($workerStageLease){Close-WorkerStage $workerStageLease}; Pop-Location }

@@ -3,6 +3,12 @@
 std::shared_ptr<managed_setup_ui::Form> managedForm;
 std::optional<managed_local_manual::Record> managedRecord;
 std::optional<managed_local_manual::Result> managedLastResult;
+// Ordinary Desktop has no in-process picker launch or master handoff. The
+// optional verified dedicated helper process is retained to natural exit.
+std::shared_ptr<managed_selection_settings_installed::Verified const> managedPickerInstalled;
+std::shared_ptr<managed_selection_settings_launch::OwnedProcess> managedSettingsProcess;
+Microsoft::UI::Dispatching::DispatcherQueueTimer managedSettingsTimer{nullptr};
+Button managedSelectionButton{nullptr};
 TransportCapabilities managedCapabilities{};
 TextBlock managedStatus{nullptr},managedGeneration{nullptr};PasswordBox managedReplacementKey{nullptr};Button managedListButton{nullptr},managedSyncButton{nullptr},managedPreviewSyncButton{nullptr},managedNativePreviewStatusButton{nullptr};
 ProgressBar managedProgress{nullptr};bool managedBusy=false,managedFormEvents=false;
@@ -69,6 +75,34 @@ void managed_browse(TextBox const& target,bool existing){
     auto hr=dialog->Show(hwnd(settings));if(hr==HRESULT_FROM_WIN32(ERROR_CANCELLED))return;check_hresult(hr);com_ptr<IShellItem> item;check_hresult(dialog->GetResult(item.put()));PWSTR name=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&name));
     fs::path path(name);CoTaskMemFree(name);if(!existing)path/=L"CloudSync-managed-"+profileId;target.Text(hstring(path.wstring()));
 }
+bool managed_picker_available()const{return managedPickerInstalled&&managedPickerInstalled->recheck()&&baseSettings==L"Software\\CloudSync\\Desktop";}
+void managed_poll_active_picker(){
+    auto owner=managedSettingsProcess;if(!owner)return;
+    if(auto terminal=owner->poll()){
+        if(managedSettingsTimer)managedSettingsTimer.Stop();managedSettingsProcess.reset();managed_busy(false);
+        managed_message(*terminal==0?managed_text(L"Selection settings closed. Refresh its verified scope on reopening; no sync was started by the helper.",L"选择同步设置已关闭。再次打开时请刷新已验证范围；设置程序不会启动同步。"):managed_text(L"Selection settings was unavailable or did not complete. Inspect current scope before another confirmation.",L"选择同步设置不可用或未完成。再次确认前请核对当前同步范围。"));
+    }
+}
+bool managed_close_active_picker_for_quit(){
+    if(!managedSettingsProcess)return true;managed_poll_active_picker();if(!managedSettingsProcess)return true;
+    managed_message(managed_text(L"Wait for the separate selection settings window to close naturally. Confirmation is not canceled or retried.",L"请等待独立选择同步设置窗口自然关闭。不会取消或重试已提交确认。"));return false;
+}
+void managed_open_active_picker(){
+    if(managedBusy||managedSettingsProcess||!managed_picker_available()||!managedRecord||!managed_state_matches(*managedRecord))return;
+    // No master retrieval or registry/key write in the Desktop parent. The
+    // qualified installed helper receives only this normal profile ID, via
+    // exact held image launch with bInheritHandles=FALSE and sterile env.
+    try{
+        // Prepare observation before launch; after CreateProcess assignment
+        // retains the exact owner even if starting the timer is refused.
+        auto weak=get_weak();auto watch=settings.DispatcherQueue().CreateTimer();watch.Interval(std::chrono::milliseconds(100));watch.Tick([weak](auto&&,auto&&){if(auto self=weak.get())self->managed_poll_active_picker();});
+        auto owner=managed_selection_settings_launch::OwnedProcess::launch(managedPickerInstalled,profileId);
+        if(!owner){managed_message(managed_text(L"The verified selection settings helper could not be started.",L"无法启动已验证的选择同步设置程序。"));return;}
+        managedSettingsProcess=owner;managedSettingsTimer=watch;managed_busy(true);managedSettingsTimer.Start();
+        if(owner->unknown())managed_message(managed_text(L"Selection helper launch identity is uncertain; retained process PID ",L"选择同步设置程序启动身份未确认；已保留进程 PID ")+std::to_wstring(owner->pid()));
+        else managed_message(managed_text(L"Selection settings opened in a separate qualified window. No automatic sync.",L"已打开独立选择同步设置窗口，不会自动同步。"));
+    }catch(...){if(managedSettingsProcess){managed_message(managed_text(L"Selection settings lifecycle is held; wait for natural exit.",L"选择同步设置程序生命周期待确认；请等待自然退出。"));return;}managed_message(managed_text(L"Could not open selection settings; existing configuration is unchanged.",L"无法打开选择同步设置；既有配置不变。"));}
+}
 void managed_release_form(){
     if(managedFormEvents&&managedForm){managedForm->submit.Click(managedSubmitToken);managedForm->cancel.Click(managedCancelToken);managedFormEvents=false;}
     if(managedForm)managedForm->clear_master();managedForm.reset();
@@ -101,6 +135,10 @@ void managed_render_summary(){
     auto processingNotice=raw_text(hstring(explorer_processing_notice::managed(ui::chinese())),13);Automation::AutomationProperties::SetAutomationId(processingNotice,L"ManagedProcessingNoticeReadOnly");body.Children().Append(processingNotice);
     managedGeneration=raw_text(hstring(managed_text(L"Authenticated generation: ",L"认证代次：")+std::to_wstring(record.generation)),13);body.Children().Append(managedGeneration);
     managedReplacementKey=PasswordBox();managedReplacementKey.Header(box_value(hstring(managed_text(L"Shared master key (only if the saved local key is unavailable)",L"共享密钥（仅在本机已保存密钥不可用时输入）"))));managedReplacementKey.PasswordRevealMode(PasswordRevealMode::Hidden);Automation::AutomationProperties::SetAutomationId(managedReplacementKey,L"ManagedManualReplacementKey");body.Children().Append(managedReplacementKey);
+    managedSelectionButton=nullptr;
+    if(managed_picker_available()){
+        managedSelectionButton=button(hstring(managed_text(L"Choose sync folders and confirm scope",L"选择同步文件夹并确认范围")));Automation::AutomationProperties::SetAutomationId(managedSelectionButton,L"ManagedOpenActiveSelection");managedSelectionButton.Click([this](auto&&,auto&&){managed_open_active_picker();});body.Children().Append(managedSelectionButton);
+    }else body.Children().Append(raw_text(hstring(managed_text(L"Selection settings are unavailable until the protected matching companion and dedicated helper are verified. Existing ordinary sync behavior is unchanged.",L"配套程序与独立选择设置程序尚未通过保护性验证时，选择同步设置不可用；既有普通同步行为保持不变。")),13));
     managedListButton=button(hstring(managed_text(L"Refresh authenticated repository status",L"刷新认证仓库状态")));Automation::AutomationProperties::SetAutomationId(managedListButton,L"ManagedManualList");managedListButton.Click([this](auto&&,auto&&){managed_operation(managed_local_manual::Action::List);});body.Children().Append(managedListButton);
     managedSyncButton=button(hstring(managed_text(L"Synchronize once",L"立即同步一次")));Automation::AutomationProperties::SetAutomationId(managedSyncButton,L"ManagedManualSyncOnce");managedSyncButton.IsEnabled(managedCapabilities.managedSyncOnce);managedSyncButton.Click([this](auto&&,auto&&){managed_operation(managed_local_manual::Action::SyncOnce);});body.Children().Append(managedSyncButton);
     if(managedCapabilities.managedPackedPreviews){
@@ -126,6 +164,7 @@ void managed_busy(bool value){
     if(managedSyncButton)managedSyncButton.IsEnabled(!value&&managedCapabilities.managedManual&&managedCapabilities.managedSyncOnce);
     if(managedPreviewSyncButton)managedPreviewSyncButton.IsEnabled(!value&&managedCapabilities.managedManual&&managedCapabilities.managedSyncOnce&&managedCapabilities.managedPackedPreviews);
     if(managedNativePreviewStatusButton)managedNativePreviewStatusButton.IsEnabled(!value&&managedCapabilities.managedManual&&managedCapabilities.managedPackedPreviews);
+    if(managedSelectionButton)managedSelectionButton.IsEnabled(!value&&managed_picker_available());
     if(managedReplacementKey)managedReplacementKey.IsEnabled(!value);
 }
 winrt::fire_and_forget managed_submit(){
@@ -200,7 +239,7 @@ winrt::fire_and_forget managed_operation(managed_local_manual::Action verb){
     if(!cacheSaved)status+=managed_text(L". Local key or status cache could not be saved.",L"。本机密钥或状态记录未能保存。");managed_message(status);
 }
 winrt::fire_and_forget initialize_managed_window(){
-    auto lifetime=get_strong();winrt::apartment_context ui;managedBusy=true;co_await winrt::resume_background();auto capabilities=parse_transport_capabilities(probe_transport_capabilities());co_await ui;managedBusy=false;managedCapabilities=capabilities;
+    auto lifetime=get_strong();winrt::apartment_context ui;managedBusy=true;co_await winrt::resume_background();auto capabilities=parse_transport_capabilities(probe_transport_capabilities());auto picker=managed_selection_settings_installed::read(managed_selection_settings_installed::Role::DesktopParent);co_await ui;managedPickerInstalled=std::move(picker);managedBusy=false;managedCapabilities=capabilities;
     if(!capabilities.confirmed||!capabilities.managedManual){managed_render_unavailable(managed_text(L"This companion has not confirmed managed Local manual setup support. Existing configuration is unchanged.",L"当前配套程序未确认支持受管理本地仓库手动设置，既有配置不变。"));
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
         if(managedProductTestRequested)managed_product_native_test();
