@@ -5,7 +5,8 @@ $directory=(Resolve-Path $InstallDirectory).Path
 $script=(Resolve-Path 'windows/installer/register-shell.ps1').Path
 $ps=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $registry=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser,[Microsoft.Win32.RegistryView]::Registry64)
-$verbs=@(
+$rootVerb=@{Key='CloudSync';Id='c41ee697-c171-4b53-bc66-d48830897a40';Types=@('*','Directory','Drive')}
+$legacyVerbs=@(
     @{Name='Exclude';Id='c41ee697-c171-4b53-bc66-d48830897a41';Types=@('*','Directory')},
     @{Name='Include';Id='c41ee697-c171-4b53-bc66-d48830897a42';Types=@('*','Directory')},
     @{Name='History';Id='c41ee697-c171-4b53-bc66-d48830897a43';Types=@('*')},
@@ -14,6 +15,7 @@ $verbs=@(
     @{Name='Open';Id='c41ee697-c171-4b53-bc66-d48830897a46';Types=@('*','Directory','Drive')},
     @{Name='Pin';Id='c41ee697-c171-4b53-bc66-d48830897a47';Types=@('Directory','Drive')}
 )
+$shellClassIds=@($rootVerb.Id)+@($legacyVerbs|ForEach-Object{$_.Id})
 function Invoke-Registration([switch]$Remove) {
     $arguments=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$script,'-InstallDirectory',$directory)
     if ($Remove) { $arguments+='-Remove' }
@@ -21,19 +23,26 @@ function Invoke-Registration([switch]$Remove) {
     if ($LASTEXITCODE -ne 0) { throw "Explorer registration exited $LASTEXITCODE" }
 }
 function Assert-Registration([bool]$Present) {
-    foreach ($verb in $verbs) {
-        $id='{'+$verb.Id+'}'
+    foreach ($cid in $shellClassIds) {
+        $id='{'+$cid+'}'
         $clsid=$registry.OpenSubKey("Software\Classes\CLSID\$id\InprocServer32")
         if ($Present) {
             if (-not $clsid -or $clsid.GetValue('') -ne (Join-Path $directory 'CloudSyncShell.dll') -or $clsid.GetValue('ThreadingModel') -ne 'Apartment') { throw "Invalid registered class $id" }
         } elseif ($clsid) { throw "Class remained after removal: $id" }
         if ($clsid) { $clsid.Dispose() }
+    }
+    $rootId='{'+$rootVerb.Id+'}'
+    foreach ($type in $rootVerb.Types) {
+        $key=$registry.OpenSubKey("Software\Classes\$type\shell\$($rootVerb.Key)")
+        if ($Present) {
+            if (-not $key -or $key.GetValue('ExplorerCommandHandler') -ne $rootId) { throw "Incorrect $type cascading verb $($rootVerb.Key)" }
+        } elseif ($key) { throw "Verb remained after removal: $type $($rootVerb.Key)" }
+        if ($key) { $key.Dispose() }
+    }
+    foreach ($verb in $legacyVerbs) {
         foreach ($type in $verb.Types) {
             $key=$registry.OpenSubKey("Software\Classes\$type\shell\CloudSync.$($verb.Name)")
-            if ($Present) {
-                if (-not $key -or $key.GetValue('ExplorerCommandHandler') -ne $id) { throw "Incorrect $type verb $($verb.Name)" }
-            } elseif ($key) { throw "Verb remained after removal: $type $($verb.Name)" }
-            if ($key) { $key.Dispose() }
+            if ($key) { $key.Dispose(); throw "Legacy flat verb should not exist: $type CloudSync.$($verb.Name)" }
         }
     }
 }

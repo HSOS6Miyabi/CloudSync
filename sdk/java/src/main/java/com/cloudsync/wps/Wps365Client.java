@@ -850,7 +850,7 @@ public final class Wps365Client {
     }
 
     private static void checkBatchFailures(Map<String, Object> v, String operation, String ids) {
-        for (String key : new String[]{"failed", "failures", "failed_files", "failed_list"}) {
+        for (String key : new String[]{"failed", "failures", "failed_files", "failed_list", "faillist"}) {
             if (!v.containsKey(key) || v.get(key) == null) continue;
             Object rawField = v.get(key);
             if (!(rawField instanceof List<?> items)) {
@@ -1312,9 +1312,13 @@ public final class Wps365Client {
             fids.add(fid);
             allowedFileIds.add(fid);
         }
+        // Live drive.wps.cn reserves `groupids` in /api/v3/recycles/batch/recover
+        // for deleted teams/groups (`delGroup`); passing an active parent space
+        // groupId causes a silent HTTP 200 no-op. File/folder (`delfile`/`delfolder`)
+        // recovery must send `"groupids": []`.
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("fileids", fids);
-        body.put("groupids", gids);
+        body.put("groupids", List.of());
         Map<String, Object> v = sendJson("POST",
                 config.driveBase() + "/api/v3/recycles/batch/recover",
                 Map.of(), body, Map.of(), true, true, "recycleRecoverOutcomeUnverified");

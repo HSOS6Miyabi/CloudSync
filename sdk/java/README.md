@@ -253,8 +253,11 @@ WpsRecycleEntry recycleEntry = recycleScan.findUniqueRecoverable(new WpsRecycleT
         group, second.id(), sub.id(), "renamed.txt", "file",
         second.fver(), second.size(), second.sha1()));
 var recoverAck = client.recoverRecycleEntryOnce(recycleEntry);
-// Always independently read back client.getMetadata(second.id()) and parent listing
-// afterwards; native /api/v3/recycles/batch/recover has no server-side version CAS guard.
+// Live GET /api/v5/recycles reports ftype "delfile" / "delfolder" (matched canonically against
+// "file" / "folder"), and recover sends {"fileids":[...],"groupids":[]} while rejecting HTTP 200
+// "faillist" item errors. Because native /api/v3/recycles/batch/recover has no server-side CAS
+// guard and silently renames on target conflict (e.g. "renamed(1).txt"), verify parent conflict
+// before submission and independently read back client.getMetadata(second.id()) + parent listing.
 ```
 
 `uploadFile(group, parentId, name, bytes|Path)` looks up an existing child with

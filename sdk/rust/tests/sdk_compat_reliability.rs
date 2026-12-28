@@ -634,6 +634,69 @@ fn recycle_scan_pagination_expiry_duplicates_raw_retention_and_target_qualificat
 }
 
 #[test]
+fn recycle_qualification_accepts_live_delfile_and_delfolder_ftypes_without_cross_kind_confusion() {
+    let now = 1_700_000_000i64;
+    let sha_v2 = "2c174b27b7df2351ae7508fc692092d25064b10e";
+    let sha_v1 = "ad2d3fd4442a9ae7012df9ff841b70fca02c1408";
+    let srv = TestServer::spawn(move |line, _| match line.split_whitespace().take(2).collect::<Vec<_>>().as_slice() {
+        ["GET", "/api/v5/recycles?offset=0&count=20&withgroup=true"] => http_json(
+            r#"{"result":"ok","expire":7776000,"recycles":[
+                {"fileid":601,"groupid":100,"parentid":300,"fname":"same.txt","ftype":"delfile","fver":2,"fsize":65,"fsha":"2c174b27b7df2351ae7508fc692092d25064b10e","mtime":1699999900,"deleted":true},
+                {"fileid":602,"groupid":100,"parentid":300,"fname":"same.txt","ftype":"delfile","fver":1,"fsize":66,"fsha":"ad2d3fd4442a9ae7012df9ff841b70fca02c1408","mtime":1699999910,"deleted":true},
+                {"fileid":701,"groupid":100,"parentid":300,"fname":"same-dir","ftype":"delfolder","fver":1,"fsize":0,"fsha":"","mtime":1699999920,"deleted":true},
+                {"fileid":702,"groupid":100,"parentid":300,"fname":"same-dir","ftype":"delfolder","fver":1,"fsize":0,"fsha":"","mtime":1699999930,"deleted":true}
+            ]}"#,
+        ),
+        _ => http_json(r#"{"result":"unexpected"}"#),
+    });
+
+    let client = make_client(&srv.base);
+    let scan = client.scan_recycles(None, 20, 5, Some(now)).unwrap();
+    assert_eq!(scan.same_path_candidate_count(100, 300, "same.txt"), 2);
+    assert_eq!(scan.same_path_candidate_count(100, 300, "same-dir"), 2);
+
+    let f_gen1 = scan
+        .find_unique_recoverable(
+            &WpsRecycleTarget::new(100, 601, 300, "same.txt", "file", 2, 65, Some(sha_v2.into())).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(f_gen1.file_id, Some(601));
+    assert_eq!(f_gen1.version, Some(2));
+
+    let f_gen2 = scan
+        .find_unique_recoverable(
+            &WpsRecycleTarget::new(100, 602, 300, "same.txt", "delfile", 1, 66, Some(sha_v1.into())).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(f_gen2.file_id, Some(602));
+
+    // Cross-generation attribute mix (id=601 with gen2 version/sha) and cross-kind ("folder" for delfile) must fail closed.
+    assert!(scan
+        .find_unique_recoverable(
+            &WpsRecycleTarget::new(100, 601, 300, "same.txt", "file", 1, 66, Some(sha_v1.into())).unwrap(),
+        )
+        .is_err());
+    assert!(scan
+        .find_unique_recoverable(
+            &WpsRecycleTarget::new(100, 601, 300, "same.txt", "folder", 2, 65, None).unwrap(),
+        )
+        .is_err());
+
+    // Both fver=0 (from create_folder listing) and fver=1 (from live metadata/recycles) qualify exact folder ID.
+    let d_gen1_from_zero = scan
+        .find_unique_recoverable(&WpsRecycleTarget::new(100, 701, 300, "same-dir", "folder", 0, 0, None).unwrap())
+        .unwrap();
+    assert_eq!(d_gen1_from_zero.file_id, Some(701));
+    let d_gen1_from_one = scan
+        .find_unique_recoverable(&WpsRecycleTarget::new(100, 701, 300, "same-dir", "delfolder", 1, 0, None).unwrap())
+        .unwrap();
+    assert_eq!(d_gen1_from_one.file_id, Some(701));
+    assert!(scan
+        .find_unique_recoverable(&WpsRecycleTarget::new(100, 701, 300, "same-dir", "file", 1, 0, Some(sha_v1.into())).unwrap())
+        .is_err());
+}
+
+#[test]
 fn recycle_listing_rejects_duplicate_keys_oversized_pages_and_bad_envelopes() {
     let bad_pages = [
         r#"{"result":"error","result":"ok","recycles":[]}"#,
@@ -704,7 +767,7 @@ fn recycle_recover_once_verifies_native_payload_retains_raw_and_never_replays() 
     assert_eq!(post_calls.load(Ordering::SeqCst), 1);
     assert_eq!(raw_ack["recover_trace"], "trace-001");
     let sent_json: serde_json::Value = serde_json::from_str(&captured_body.lock().unwrap()).unwrap();
-    assert_eq!(sent_json, serde_json::json!({"fileids":[9_007_199_254_740_991i64],"groupids":[1_000_000_000_001i64]}));
+    assert_eq!(sent_json, serde_json::json!({"fileids":[9_007_199_254_740_991i64],"groupids":[]}));
 
     // Expired or duplicate entries and duplicate batch pairs must fail locally with 0 network calls.
     let mut expired_clone = entry.clone();
@@ -728,6 +791,8 @@ fn recycle_recover_once_verifies_native_payload_retains_raw_and_never_replays() 
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 60\r\nConnection: close\r\n\r\n{\"result\":\"ok\"".to_vec(),
         http_json(r#"{"result":"fileTaskDuplicated","result":"ok"}"#),
         http_json(r#"{"result":"ok","failed":[200]}"#),
+        http_json(r#"{"result":"ok","faillist":[{"fileid":200,"fname":"","msg":"文件(夹)不存在","result":"fileNotExists"}]}"#),
+        http_json(r#"{"result":"ok","faillist":{}}"#),
         http_json(r#"{"result":"ok","failed":{}}"#),
         http_json(r#"{"result":"ok","failed_count":1}"#),
         http_json(r#"{"result":"ok","failed_count":-1}"#),

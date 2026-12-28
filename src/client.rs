@@ -287,6 +287,16 @@ fn joint_diagnostic_cause_never_follows_a_same_path_replacement(){
 }
 #[cfg(all(test,windows))]
 #[test]
+fn joint_conflict_binds_post_pull_resident_identity_and_still_rejects_later_replacement(){
+    use crate::cloud::JointBadgeEvidence as Badge;
+    // Before pull: pre_pull_id ("50a529f8:0001"). After apply_fresh_client_download: post_pull_id ("50a529f8:000a").
+    let post_pull_id="50a529f8:000a0000004d556e";
+    let diag=JointDiagnostic::at_event(JointDiagKind::Conflict("a.txt.conflict-1".into()),post_pull_id,Some(post_pull_id.into()));
+    assert_eq!(joint_badge_for_observation(Some(&diag),Some(post_pull_id)),Some(Badge::Conflict("a.txt.conflict-1".into())));
+    assert_eq!(joint_badge_for_observation(Some(&diag),Some("50a529f8:000b0000004d5599")),None);
+}
+#[cfg(all(test,windows))]
+#[test]
 fn joint_walk_retains_independent_items_after_error_and_reports_incomplete(){
     let mut it=[Ok("before"),Err(()),Ok("after"),Err(())].into_iter();
     let mut incomplete=false;
@@ -1000,6 +1010,7 @@ impl Client{
             e
         }else{
             ensure!(l.kind!="dir"&&r.kind!="dir"&&b.kind!="dir","directory conflict");
+            let mut preserved_conflict=None;
             if l.kind=="file"{
                 let (parent,name)=p.rsplit_once('/').map_or(("",p),|(a,b)|(a,b));
                 let cp=format!("{}{}.conflict-{}-{}",if parent.is_empty(){String::new()}else{format!("{parent}/")},if name.len()<80{name.to_string()}else{digest(name.as_bytes())[..16].to_string()},&self.id[..8],&l.hash[..12]);
@@ -1008,11 +1019,7 @@ impl Client{
                 if !prior.same(&l){self.push(s,&cp,p,&l,&prior,None,interrupt)?;}
                 self.activity(&cp,"conflict",l.size);
                 eprintln!("Preserved concurrent version: {cp}");
-                if self.cloud.is_some(){
-                    if let Ok(mut map)=self.joint_diagnostics.lock(){
-                        map.insert(p.to_string(),JointDiagnostic::at_event(JointDiagKind::Conflict(cp.clone()),&l.file_key,current_joint_file_id(&self.w,p)));
-                    }
-                }
+                preserved_conflict=Some(cp);
             }
             // The local version is now preserved. History accepts ordinary
             // files only, so detach the resident CF identity before pulling.
@@ -1026,6 +1033,12 @@ impl Client{
             if self.cloud.is_some()&&l.kind=="file"{
                 if let Ok(fp)=self.w.path(p){
                     if fp.exists(){
+                        if let Some(cp)=preserved_conflict{
+                            let post_key=fs::symlink_metadata(&fp).ok().map(|m|file_key(&fp,&m)).unwrap_or_default();
+                            if let Ok(mut map)=self.joint_diagnostics.lock(){
+                                map.insert(p.to_string(),JointDiagnostic::at_event(JointDiagKind::Conflict(cp),&post_key,current_joint_file_id(&self.w,p)));
+                            }
+                        }
                         crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::Conflict);
                         crate::cloud::notify_sync_result(&fp);
                     }

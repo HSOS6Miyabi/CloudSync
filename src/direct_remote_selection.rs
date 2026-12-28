@@ -176,7 +176,7 @@ impl DirectRemoteSelectionSession {
             let s = cfg.open_direct()?;
             s.check_disjoint(&w.root, &w.state)?;
             ensure!(
-                s.read_all(".cloudsync-direct/owner.json")? == owner,
+                s.direct_owner_marker_matches(".cloudsync-direct/owner.json", &owner)?,
                 "remote storage owner does not match Direct workspace"
             );
             Some(s)
@@ -804,6 +804,45 @@ mod tests {
             options,
             credentials: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn remote_selection_owner_marker_mismatch_refuses_before_remote_folder_load() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        for path in [&root, &state, &peer] { fs::create_dir_all(path)?; }
+        fs::write(root.join("sentinel"), b"ordinary selected fixture")?;
+        let cfg = local_cfg(&peer);
+        {
+            let pre = Direct::preflight_index(&root, &state, true)?;
+            let mut d = Direct::open_bidirectional(&root, &state, &cfg, true, BidirectionalOptions::default(), pre)?;
+            d.sync(true)?;
+        }
+        let marker = peer.join(".cloudsync-direct/owner.json");
+        let original = fs::read(&marker)?;
+        assert!(!original.is_empty());
+        // Owner mismatch occurs before the policy store and first folder load.
+        let mut wrong = original.clone(); wrong[0] ^= 1;
+        let mut large = original.clone(); large.resize(original.len() + 1024*1024, 0x35);
+        for value in [wrong, large] {
+            fs::write(&marker, &value)?;
+            let e = DirectRemoteSelectionSession::open(&root, &state, Some(&cfg)).err()
+                .context("wrong Direct remote owner admitted")?;
+            assert!(e.to_string().contains("remote storage owner does not match Direct workspace"));
+            assert_eq!(fs::read(&marker)?, value);
+            assert_eq!(fs::read(root.join("sentinel"))?, b"ordinary selected fixture");
+            // No remote configuration: local-only picker keeps its old route.
+            drop(DirectRemoteSelectionSession::open(&root, &state, None)?);
+        }
+        fs::write(&marker, &original)?;
+        let session = DirectRemoteSelectionSession::open(&root, &state, Some(&cfg))?;
+        assert!(!session.root_node().cursor.is_empty());
+        drop(session);
+        assert_eq!(fs::read(&marker)?, original);
+        assert_eq!(fs::read(root.join("sentinel"))?, b"ordinary selected fixture");
+        Ok(())
     }
 
     #[test]

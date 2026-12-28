@@ -44,27 +44,18 @@ function Assert-Manifest([string]$Directory, [string]$Architecture, [string]$Pub
     Assert-Equal $identity.GetAttribute('ProcessorArchitecture') $Architecture "$Architecture identity architecture"
 
     $classes = @($doc.SelectNodes('//com:Class', $ns))
-    $expectedClasses = @('c41ee697-c171-4b53-bc66-d48830897a41','c41ee697-c171-4b53-bc66-d48830897a42',
-        'c41ee697-c171-4b53-bc66-d48830897a43','c41ee697-c171-4b53-bc66-d48830897a44',
-        'c41ee697-c171-4b53-bc66-d48830897a45','c41ee697-c171-4b53-bc66-d48830897a46',
-        'c41ee697-c171-4b53-bc66-d48830897a47')
-    Assert-Equal $classes.Count 7 "$Architecture has exactly seven COM classes"
+    $expectedClasses = @('c41ee697-c171-4b53-bc66-d48830897a40','c41ee697-c171-4b53-bc66-d48830897a41',
+        'c41ee697-c171-4b53-bc66-d48830897a42','c41ee697-c171-4b53-bc66-d48830897a43',
+        'c41ee697-c171-4b53-bc66-d48830897a44','c41ee697-c171-4b53-bc66-d48830897a45',
+        'c41ee697-c171-4b53-bc66-d48830897a46','c41ee697-c171-4b53-bc66-d48830897a47')
+    Assert-Equal $classes.Count 8 "$Architecture has exactly eight COM classes"
     Assert-Sequence @($classes | ForEach-Object { $_.GetAttribute('Id') }) $expectedClasses "$Architecture CLSID set"
 
     $verbs = @($doc.SelectNodes('//desktop5:Verb', $ns))
     $expectedVerbs = @(
-        'CloudSyncExclude|c41ee697-c171-4b53-bc66-d48830897a41',
-        'CloudSyncInclude|c41ee697-c171-4b53-bc66-d48830897a42',
-        'CloudSyncHistory|c41ee697-c171-4b53-bc66-d48830897a43',
-        'CloudSyncMount|c41ee697-c171-4b53-bc66-d48830897a44',
-        'CloudSyncOpen|c41ee697-c171-4b53-bc66-d48830897a46',
-        'CloudSyncExcludeFolder|c41ee697-c171-4b53-bc66-d48830897a41',
-        'CloudSyncIncludeFolder|c41ee697-c171-4b53-bc66-d48830897a42',
-        'CloudSyncMountFolder|c41ee697-c171-4b53-bc66-d48830897a44',
-        'CloudSyncUnmountFolder|c41ee697-c171-4b53-bc66-d48830897a45',
-        'CloudSyncOpenFolder|c41ee697-c171-4b53-bc66-d48830897a46',
-        'CloudSyncPinFolder|c41ee697-c171-4b53-bc66-d48830897a47')
-    Assert-Equal $verbs.Count 11 "$Architecture has exactly eleven verbs"
+        'CloudSyncMenu|c41ee697-c171-4b53-bc66-d48830897a40',
+        'CloudSyncFolderMenu|c41ee697-c171-4b53-bc66-d48830897a40')
+    Assert-Equal $verbs.Count 2 "$Architecture has exactly two cascading root verbs"
     Assert-Sequence @($verbs | ForEach-Object { '{0}|{1}' -f $_.GetAttribute('Id'), $_.GetAttribute('Clsid') }) `
         $expectedVerbs "$Architecture verb to CLSID map"
     Assert-Sequence @($doc.SelectNodes('//desktop4:FileExplorerContextMenus/desktop5:ItemType', $ns) | ForEach-Object { $_.GetAttribute('Type') }) `

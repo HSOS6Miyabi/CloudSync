@@ -74,6 +74,36 @@ impl Drop for StorageLock {
     }
 }
 impl Store {
+    /// Direct's destination owner is an ordinary exact token. Never allocate
+    /// from untrusted remote length; a definite wrong ordinary extent/content
+    /// is false, while missing/type/transport/drift remain errors as before.
+    /// This is only a current observation, not an atomic remote CAS.
+    pub(crate) fn direct_owner_marker_matches(&self, record:&str, expected:&[u8])->Result<bool>{
+        checked_relative(record)?;
+        let size=expected.len() as u64;
+        if let Store::Remote{op,runtime,..}=self{
+            return runtime.block_on(async{
+                tokio::time::timeout(Duration::from_secs(30),async{
+                    let initial=match op.stat(record).await{
+                        Ok(m)=>m,
+                        Err(e) if e.kind()==ErrorKind::NotFound=>anyhow::bail!("storage file missing"),
+                        Err(e)=>return Err(e.into()),
+                    };
+                    ensure!(initial.is_file(),"storage entry is not a file");
+                    if initial.content_length()!=size{return Ok(false)}
+                    let mut actual=Vec::with_capacity(expected.len());
+                    remote_full_read::copy(op,record,size,&mut actual).await?;
+                    Ok(actual.as_slice()==expected)
+                }).await.context("Direct owner marker observation deadline")?
+            });
+        }
+        let initial=self.stat(record)?.context("storage file missing")?;
+        ensure!(initial.file,"storage entry is not a file");
+        if initial.size!=size{return Ok(false)}
+        let mut actual=Vec::with_capacity(expected.len());
+        self.copy_full_checked(record,size,&mut actual)?;
+        Ok(actual.as_slice()==expected)
+    }
     fn object_mutex(&self) -> bool { matches!(self, Self::Remote{op,..} if op.info().scheme()=="s3") }
     fn claim_names(&self, dir: &str) -> Result<Vec<String>> {
         let prefix = format!("{dir}/");

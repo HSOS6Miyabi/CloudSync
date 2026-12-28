@@ -41,6 +41,7 @@ $manifest = @"
    <Extensions>
     <com:Extension Category="windows.comServer">
      <com:ComServer><com:SurrogateServer DisplayName="CloudSync Explorer">
+      <com:Class Id="c41ee697-c171-4b53-bc66-d48830897a40" Path="CloudSyncShell.dll" ThreadingModel="STA"/>
       <com:Class Id="c41ee697-c171-4b53-bc66-d48830897a41" Path="CloudSyncShell.dll" ThreadingModel="STA"/>
       <com:Class Id="c41ee697-c171-4b53-bc66-d48830897a42" Path="CloudSyncShell.dll" ThreadingModel="STA"/>
       <com:Class Id="c41ee697-c171-4b53-bc66-d48830897a43" Path="CloudSyncShell.dll" ThreadingModel="STA"/>
@@ -53,24 +54,13 @@ $manifest = @"
     <desktop4:Extension Category="windows.fileExplorerContextMenus">
      <desktop4:FileExplorerContextMenus>
       <desktop5:ItemType Type="*">
-       <desktop5:Verb Id="CloudSyncExclude" Clsid="c41ee697-c171-4b53-bc66-d48830897a41"/>
-       <desktop5:Verb Id="CloudSyncInclude" Clsid="c41ee697-c171-4b53-bc66-d48830897a42"/>
-       <desktop5:Verb Id="CloudSyncHistory" Clsid="c41ee697-c171-4b53-bc66-d48830897a43"/>
-       <desktop5:Verb Id="CloudSyncMount" Clsid="c41ee697-c171-4b53-bc66-d48830897a44"/>
-       <desktop5:Verb Id="CloudSyncOpen" Clsid="c41ee697-c171-4b53-bc66-d48830897a46"/>
+       <desktop5:Verb Id="CloudSyncMenu" Clsid="c41ee697-c171-4b53-bc66-d48830897a40"/>
       </desktop5:ItemType>
       <desktop5:ItemType Type="Directory">
-       <desktop5:Verb Id="CloudSyncExcludeFolder" Clsid="c41ee697-c171-4b53-bc66-d48830897a41"/>
-       <desktop5:Verb Id="CloudSyncIncludeFolder" Clsid="c41ee697-c171-4b53-bc66-d48830897a42"/>
-       <desktop5:Verb Id="CloudSyncMountFolder" Clsid="c41ee697-c171-4b53-bc66-d48830897a44"/>
-       <desktop5:Verb Id="CloudSyncUnmountFolder" Clsid="c41ee697-c171-4b53-bc66-d48830897a45"/>
-       <desktop5:Verb Id="CloudSyncOpenFolder" Clsid="c41ee697-c171-4b53-bc66-d48830897a46"/>
-       <desktop5:Verb Id="CloudSyncPinFolder" Clsid="c41ee697-c171-4b53-bc66-d48830897a47"/>
+       <desktop5:Verb Id="CloudSyncFolderMenu" Clsid="c41ee697-c171-4b53-bc66-d48830897a40"/>
       </desktop5:ItemType>
       <desktop5:ItemType Type="Drive">
-       <desktop5:Verb Id="CloudSyncUnmountDrive" Clsid="c41ee697-c171-4b53-bc66-d48830897a45"/>
-       <desktop5:Verb Id="CloudSyncOpenDrive" Clsid="c41ee697-c171-4b53-bc66-d48830897a46"/>
-       <desktop5:Verb Id="CloudSyncPinDrive" Clsid="c41ee697-c171-4b53-bc66-d48830897a47"/>
+       <desktop5:Verb Id="CloudSyncDriveMenu" Clsid="c41ee697-c171-4b53-bc66-d48830897a40"/>
       </desktop5:ItemType>
      </desktop4:FileExplorerContextMenus>
     </desktop4:Extension>

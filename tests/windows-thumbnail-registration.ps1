@@ -106,14 +106,15 @@ try {
         Assert ((Get-Value $hkcr $pptxExtract) -ieq $extractExpected) 'registration changed the native .pptx extractor'
         Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\Original' '.bmp') -eq $bmpExpected) 'pre-existing .bmp thumbnail handler was not preserved'
         Assert ((Get-Value $hkcu $bmpIface) -eq $clsid) '.bmp handler was not overridden'
-        Assert ((Get-Value $hkcu 'Software\Classes\*\shell\CloudSync.Exclude' 'ExplorerCommandHandler') -eq '{c41ee697-c171-4b53-bc66-d48830897a41}') 'existing Exclude context verb was not registered'
-        Assert ((Get-Value $hkcu 'Software\Classes\Directory\shell\CloudSync.Pin' 'ExplorerCommandHandler') -eq '{c41ee697-c171-4b53-bc66-d48830897a47}') 'existing Pin context verb was not registered'
+        Assert ((Get-Value $hkcu 'Software\Classes\*\shell\CloudSync' 'ExplorerCommandHandler') -eq '{c41ee697-c171-4b53-bc66-d48830897a40}') 'cascading CloudSync file menu verb was not registered'
+        Assert ((Get-Value $hkcu 'Software\Classes\Directory\shell\CloudSync' 'ExplorerCommandHandler') -eq '{c41ee697-c171-4b53-bc66-d48830897a40}') 'cascading CloudSync directory menu verb was not registered'
+        Assert (-not (Get-Value $hkcu 'Software\Classes\*\shell\CloudSync.Exclude' 'ExplorerCommandHandler')) 'legacy flat Exclude verb should not be registered'
         Run-Register
         Assert ((Get-Value $hkcu "Software\Classes\.jpg\ShellEx\$iface") -eq $clsid) 'repeat registration lost the thumbnail handler'
         Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\Original' '.bmp') -eq $bmpExpected) 'repeat registration overwrote the saved previous handler'
         Assert ((Get-Value $hkcu 'Software\CloudSync\Thumbnail\ExtractImage' '.pptx') -ieq $extractExpected) 'repeat registration overwrote the saved .pptx extractor'
         Assert ((Get-Value $hkcr $pptxExtract) -ieq $extractExpected) 'repeat registration changed the native .pptx extractor'
-        Assert ((Get-Value $hkcu 'Software\Classes\*\shell\CloudSync.Exclude' 'ExplorerCommandHandler') -eq '{c41ee697-c171-4b53-bc66-d48830897a41}') 'repeat registration lost context verbs'
+        Assert ((Get-Value $hkcu 'Software\Classes\*\shell\CloudSync' 'ExplorerCommandHandler') -eq '{c41ee697-c171-4b53-bc66-d48830897a40}') 'repeat registration lost cascading CloudSync verb'
         Run-Register -Remove
         $registerAttempted = $false
         Assert ((Get-Value $hkcr $pptxExtract) -ieq $extractExpected) 'uninstall changed the native .pptx extractor'
@@ -125,7 +126,7 @@ try {
         Assert (-not (Get-Value $hkcu "Software\Classes\CLSID\$clsid\InprocServer32")) 'uninstall left HKCU thumbnail class'
         Assert (-not (Get-Value $hklm "Software\Classes\CLSID\$clsid\InprocServer32")) 'uninstall left HKLM thumbnail class'
         Assert (-not (Test-Path 'HKCU:\Software\CloudSync\Thumbnail')) 'uninstall left saved thumbnail fallback state'
-        Assert (-not (Get-Value $hkcu 'Software\Classes\*\shell\CloudSync.Exclude' 'ExplorerCommandHandler')) 'uninstall left the Exclude verb'
+        Assert (-not (Get-Value $hkcu 'Software\Classes\*\shell\CloudSync' 'ExplorerCommandHandler')) 'uninstall left the cascading CloudSync verb'
         Write-Host 'PASS: thumbnail handler registration (18 types), machine class + in-proc isolation, saved previous/effective .pptx/image/video fallback, existing verbs preserved, repeat registration idempotent, uninstall restored previous handler and removed CloudSync keys'
     } finally {
         # A failed assertion must not leave our registration or synthetic

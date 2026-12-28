@@ -166,7 +166,8 @@ function Assert-InstalledFiles([string]$Role = 'candidate') {
 }
 function Assert-ActiveComAndCensus([string]$Role = 'candidate') {
   $ev=Get-RoleEvidence $Role
-  foreach($id in $ids){
+  $roleIds=if($Role -ceq 'baseline'){@($ids|Where-Object{!$_.EndsWith('40}')})}else{$ids}
+  foreach($id in $roleIds){
     $leaf=if($id.EndsWith('50}')){'CloudSyncThumbnail.dll'}else{'CloudSyncShell.dll'}
     $expectedTarget=Join-Path $install ('shell-generations\'+$ev.Generation+'\'+$leaf)
     $actualTarget=Key-Value "Software\Classes\CLSID\$id\InprocServer32" ''
@@ -174,10 +175,22 @@ function Assert-ActiveComAndCensus([string]$Role = 'candidate') {
       throw "COM InprocServer32 mismatch for $id ($Role)"
     }
   }
-  foreach($v in $verbs.Keys){
-    foreach($t in $verbs[$v]){
-      $handler=Key-Value "Software\Classes\$t\shell\CloudSync.$v" 'ExplorerCommandHandler'
-      if(!$handler){throw "Missing Explorer verb handler CloudSync.$v on $t"}
+  if($Role -ceq 'baseline'){
+    $hasRoot=Key-Value 'Software\Classes\*\shell\CloudSync' 'ExplorerCommandHandler'
+    if($hasRoot){
+      foreach($rt in $rootVerbTypes){if((Key-Value "Software\Classes\$rt\shell\CloudSync" 'ExplorerCommandHandler') -ine '{c41ee697-c171-4b53-bc66-d48830897a40}'){throw "Baseline cascading verb mismatch on $rt"}}
+    }else{
+      foreach($v in $verbs.Keys){foreach($t in $verbs[$v]){if(!(Key-Value "Software\Classes\$t\shell\CloudSync.$v" 'ExplorerCommandHandler')){throw "Missing baseline Explorer verb handler CloudSync.$v on $t"}}}
+    }
+  }else{
+    foreach($rt in $rootVerbTypes){
+      $handler=Key-Value "Software\Classes\$rt\shell\CloudSync" 'ExplorerCommandHandler'
+      if($handler -ine '{c41ee697-c171-4b53-bc66-d48830897a40}'){throw "Missing cascading Explorer verb handler CloudSync on $rt"}
+    }
+    foreach($v in $verbs.Keys){
+      foreach($t in $verbs[$v]){
+        if($null -ne (Key-Value "Software\Classes\$t\shell\CloudSync.$v" 'ExplorerCommandHandler')){throw "Legacy flat verb CloudSync.$v remained on $t"}
+      }
     }
   }
   $cliExe=Join-Path $install 'cloudsync.exe'

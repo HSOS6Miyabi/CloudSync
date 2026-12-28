@@ -9829,7 +9829,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(capacityPanel.bar.Visibility()!=Visibility::Collapsed||capacitySettings.bar.Visibility()!=Visibility::Collapsed||
                    capacityPanel.summary.Text()!=capacitySettings.summary.Text()||std::wstring(capacityPanel.summary.Text()).find(size_text(sftpVolume.total))==std::wstring::npos||
                    std::wstring(capacityPanel.summary.Text()).find(size_text(sftpVolume.free))==std::wstring::npos||
-                   std::wstring(capacitySettings.detail.Text()).find(ui::chinese()?L"不是账户配额":L"not account quota")==std::wstring::npos)
+                   std::wstring(capacitySettings.detail.Text()).find(ui::chinese()?L"不代表账户配额":L"not an account quota")==std::wstring::npos)
                     throw std::runtime_error("SFTP volume display guessed usage or lost its source distinction");
                 capacity=usedOnly;apply_capacity();
                 auto checkQuotaBoundary=[&](std::string const& payload,uint64_t excess){

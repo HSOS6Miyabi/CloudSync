@@ -2,6 +2,7 @@
 #include "managed_workspace_picker_active_model.h"
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <functional>
 namespace managed_workspace_picker::active::ui {

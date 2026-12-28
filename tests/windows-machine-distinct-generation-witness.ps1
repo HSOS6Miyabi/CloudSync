@@ -63,15 +63,19 @@ $machine=[Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry64')
 function Read-Machine([string]$key,[string]$name){$k=$machine.OpenSubKey($key,$false);if(!$k){return $null};try{return $k.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}finally{$k.Dispose()}}
 function Exists-Machine([string]$key){$k=$machine.OpenSubKey($key,$false);if(!$k){return $false};$k.Dispose();return $true}
 try{
- $marker='Software\CloudSync\MachineInstallV1';$ids=@('41','42','43','44','45','46','47','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
- $com=[ordered]@{};foreach($id in $ids){$key="Software\Classes\CLSID\$id";$com[$id]=[ordered]@{exists=(Exists-Machine $key);path=(Read-Machine "$key\InprocServer32" '')}}
+ $marker='Software\CloudSync\MachineInstallV1';$rootMenuId='{c41ee697-c171-4b53-bc66-d48830897a40}'
+ $allIds=@('40','41','42','43','44','45','46','47','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
+ $legacyIds=@('41','42','43','44','45','46','47','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
+ $com=[ordered]@{};foreach($id in $allIds){$key="Software\Classes\CLSID\$id";$com[$id]=[ordered]@{exists=(Exists-Machine $key);path=(Read-Machine "$key\InprocServer32" '')}}
+ $rootTypes=@('*','Directory','Drive')
+ $rootVerbState=[ordered]@{};foreach($rt in $rootTypes){$key="Software\Classes\$rt\shell\CloudSync";$rootVerbState[$key]=[ordered]@{exists=(Exists-Machine $key);value=(Read-Machine $key 'ExplorerCommandHandler');expected=$rootMenuId}}
  $verbs=[ordered]@{Exclude=@('*','Directory');Include=@('*','Directory');History=@('*');Mount=@('*','Directory');Unmount=@('Drive','Directory');Open=@('*','Directory','Drive');Pin=@('Directory','Drive')}
- $verbState=[ordered]@{};$index=0
- foreach($verb in $verbs.Keys){$id=$ids[$index++];foreach($kind in $verbs[$verb]){$key="Software\Classes\$kind\shell\CloudSync.$verb";$verbState[$key]=[ordered]@{exists=(Exists-Machine $key);value=(Read-Machine $key 'ExplorerCommandHandler');expected=$id}}}
+ $legacyVerbState=[ordered]@{};$index=0
+ foreach($verb in $verbs.Keys){$id=$legacyIds[$index++];foreach($kind in $verbs[$verb]){$key="Software\Classes\$kind\shell\CloudSync.$verb";$legacyVerbState[$key]=[ordered]@{exists=(Exists-Machine $key);value=(Read-Machine $key 'ExplorerCommandHandler');expected=$id}}}
  $arp='Software\Microsoft\Windows\CurrentVersion\Uninstall\{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}_is1'
  if($Phase-eq'AfterUninstall'){
   if(Exists-Machine $arp){throw 'Machine uninstall entry still present'}
-  if((Exists-Machine $marker) -or @($com.Values|Where-Object {$_.exists -or $_.path}).Count -or @($verbState.Values|Where-Object {$_.exists -or $_.value}).Count){throw 'Machine marker/COM still present; HOLD'}
+  if((Exists-Machine $marker) -or @($com.Values|Where-Object {$_.exists -or $_.path}).Count -or @($rootVerbState.Values|Where-Object {$_.exists -or $_.value}).Count -or @($legacyVerbState.Values|Where-Object {$_.exists -or $_.value}).Count){throw 'Machine marker/COM still present; HOLD'}
   # A retained old owned loaded DLL may await a natural restart. Do not delete or force.
   [ordered]@{phase=$Phase;markerAbsent=$true;machineComAbsent=$true;machineVerbsAbsent=$true;oldGenerationDirectoryPresent=(Test-Path -LiteralPath (Join-Path $install "shell-generations\$old"));newGenerationDirectoryPresent=(Test-Path -LiteralPath (Join-Path $install "shell-generations\$new"));notProofOfUserRootRemoval=$true;noMutation=$true}|ConvertTo-Json -Depth 5;return
  }
@@ -83,8 +87,15 @@ try{
  $active=Read-Machine $marker 'InstallDirectory';$generation=Read-Machine $marker 'ShellGeneration';$pending=Read-Machine $marker 'PendingGeneration'
  if($active-ine$install -or $generation-cne$current -or $pending){throw 'Machine ownership state mismatch'}
  $dir=Verify-Generation $current $currentRows
- foreach($id in $ids){$name=if($id.EndsWith('50}')){'CloudSyncThumbnail.dll'}else{'CloudSyncShell.dll'};if(!$com[$id].exists -or $com[$id].path-ine(Join-Path $dir $name)){throw 'COM generation mismatch'}}
- foreach($row in $verbState.Values){if(!$row.exists -or $row.value-ine$row.expected){throw 'Machine verb generation mismatch'}}
+ $oldUsesLegacyFlat=$Phase-eq'OldLoaded' -and !$com[$rootMenuId].exists
+ $activeIds=if($oldUsesLegacyFlat){$legacyIds}else{$allIds}
+ foreach($id in $activeIds){$name=if($id.EndsWith('50}')){'CloudSyncThumbnail.dll'}else{'CloudSyncShell.dll'};if(!$com[$id].exists -or $com[$id].path-ine(Join-Path $dir $name)){throw 'COM generation mismatch'}}
+ if($oldUsesLegacyFlat){
+  foreach($row in $legacyVerbState.Values){if(!$row.exists -or $row.value-ine$row.expected){throw 'Machine legacy verb generation mismatch'}}
+ }else{
+  foreach($row in $rootVerbState.Values){if(!$row.exists -or $row.value-ine$row.expected){throw 'Machine cascading verb generation mismatch'}}
+  if(@($legacyVerbState.Values|Where-Object {$_.exists -or $_.value}).Count){throw 'Legacy flat verbs remained alongside cascading menu'}
+ }
  $core=[ordered]@{}
  foreach($leaf in 'cloudsync.exe','CloudSyncDesktop.exe','unins000.exe','unins000.dat','register-shell-machine.ps1','Initialize-MachineRegistration.ps1'){
   $file=Ordinary (Join-Path $install $leaf) $false;$core[$leaf]=[ordered]@{bytes=$file.Length;sha=(Get-FileHash -LiteralPath $file.FullName).Hash}

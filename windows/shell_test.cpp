@@ -2,11 +2,13 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <iostream>
 #include <string>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 namespace fs=std::filesystem;
@@ -25,10 +27,6 @@ void write_mount_state(fs::path const& directory,std::wstring const& mountpoint)
         json+=L"{\"mountpoint\":\""+escaped+L"\",\"state\":\"mounted\",\"network_mode\":true,\"drive_type\":4,\"cache_mode\":\"auto\"}";
     }
     json+=L"],\"stale\":[]}";
-    std::ofstream out(directory/L"state.json",std::ios::binary|std::ios::trunc);
-    out.write(reinterpret_cast<const char*>(json.data()),static_cast<std::streamsize>(json.size()*sizeof(wchar_t)));
-    // JSON is expected to be UTF-8; rewrite as narrow ASCII for this test.
-    out.close();
     std::ofstream narrow(directory/L"state.json",std::ios::binary|std::ios::trunc);
     std::string ascii;for(wchar_t c:json)ascii.push_back(static_cast<char>(c));
     narrow<<ascii;
@@ -71,12 +69,16 @@ int wmain(int argc,wchar_t** argv){
         require(disposition==REG_CREATED_NEW_KEY,"fixture profile was not newly created");
         ownKey=true;
         const auto canonicalRoot=fs::canonical(root/L"workspace");
+        const auto canonicalOutside=fs::canonical(root/L"outside.txt");
         set(registry,L"ShellRoot",canonicalRoot.wstring());set(registry,L"Mode",L"2");
         require(SetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",stateDir.c_str())!=FALSE,"fixture mount-state override failed");
         std::wcout<<L"Synthetic workspace root: "<<canonicalRoot.wstring()<<L"\n";
         dll=LoadLibraryW(argv[1]);require(dll!=nullptr,"shell DLL could not load");
         using GetFactory=HRESULT(__stdcall*)(REFCLSID,REFIID,void**);
+        using CanUnload=HRESULT(__stdcall*)();
         auto factory=reinterpret_cast<GetFactory>(GetProcAddress(dll,"DllGetClassObject"));require(factory!=nullptr,"missing COM entry point");
+        auto canUnload=reinterpret_cast<CanUnload>(GetProcAddress(dll,"DllCanUnloadNow"));require(canUnload!=nullptr,"missing DllCanUnloadNow");
+        constexpr CLSID rootMenuId={0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x40}};
         constexpr CLSID ids[]={
             {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x41}},
             {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x42}},
@@ -91,10 +93,114 @@ int wmain(int argc,wchar_t** argv){
             L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access"
         };
         const wchar_t* expectedTitlesZh[]={L"排除同步",L"移除手工同步排除",L"文件版本历史",L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问"};
-        auto file=items(canonicalRoot/L"file.txt"),folder=items(canonicalRoot/L"folder"),rootFolder=items(canonicalRoot),outside=items(fs::canonical(root/L"outside.txt"));
+        auto file=items(canonicalRoot/L"file.txt"),folder=items(canonicalRoot/L"folder"),rootFolder=items(canonicalRoot),outside=items(canonicalOutside);
         ComPtr<IShellItem> selected;check(file->GetItemAt(0,&selected));
         PWSTR selectedPath=nullptr;check(selected->GetDisplayName(SIGDN_FILESYSPATH,&selectedPath));
         std::wcout<<L"Shell selection: "<<selectedPath<<L"\n";CoTaskMemFree(selectedPath);
+
+        // 1. Verify root cascading secondary-menu command ({...7a40}).
+        {
+            ComPtr<IClassFactory> rf;check(factory(rootMenuId,IID_PPV_ARGS(&rf)));
+            ComPtr<IExplorerCommand> rootCmd;check(rf->CreateInstance(nullptr,IID_PPV_ARGS(&rootCmd)));
+            require(canUnload()==S_FALSE,"DllCanUnloadNow must report S_FALSE while root command is alive");
+            PWSTR rTitle=nullptr;check(rootCmd->GetTitle(file.Get(),&rTitle));
+            require(rTitle&&std::wstring(rTitle)==L"CloudSync","root cascading menu title must be CloudSync");
+            CoTaskMemFree(rTitle);
+            GUID canon{};check(rootCmd->GetCanonicalName(&canon));
+            require(canon==rootMenuId,"root canonical GUID mismatch");
+            EXPCMDFLAGS flags=ECF_DEFAULT;check(rootCmd->GetFlags(&flags));
+            require((flags&ECF_HASSUBCOMMANDS)!=0,"root menu must advertise ECF_HASSUBCOMMANDS");
+            require(rootCmd->Invoke(file.Get(),nullptr)==E_NOTIMPL,"root menu container must not directly invoke");
+            PWSTR rTip=nullptr;require(rootCmd->GetToolTip(file.Get(),&rTip)==E_NOTIMPL&&rTip==nullptr,"root menu should not return a tooltip");
+            require(rootCmd->GetIcon(file.Get(),nullptr)==E_POINTER,"root icon query must validate pointer");
+            PWSTR rIcon=nullptr;check(rootCmd->GetIcon(file.Get(),&rIcon));
+            require(rIcon!=nullptr,"missing root menu icon");
+            std::wstring rLoc(rIcon);CoTaskMemFree(rIcon);
+            auto rComma=rLoc.rfind(L',');
+            require(rComma!=std::wstring::npos&&fs::path(rLoc.substr(0,rComma)).is_absolute()&&rLoc.substr(rComma)==L",-101","root menu icon must reference CloudSyncDesktop.exe,-101");
+            HICON rLarge=nullptr,rSmall=nullptr;
+            auto rCount=ExtractIconExW(rLoc.substr(0,rComma).c_str(),-101,&rLarge,&rSmall,1);
+            bool rReadable=rCount>=1&&rLarge&&rSmall;
+            if(rLarge)DestroyIcon(rLarge);if(rSmall)DestroyIcon(rSmall);
+            require(rReadable,"root menu icon resource -101 cannot be loaded");
+
+            // Fast synchronous evaluation (fOkToBeSlow == FALSE) for local drives:
+            // Non-CloudSync directories return S_OK + ECS_HIDDEN immediately without E_PENDING worker dispatch!
+            write_mount_state(stateDir,L"");
+            EXPCMDSTATE fastState=ECS_ENABLED;
+            require(rootCmd->GetState(outside.Get(),FALSE,nullptr)==E_POINTER,"root GetState must validate output pointer");
+            require(rootCmd->GetState(nullptr,FALSE,&fastState)==S_OK&&fastState==ECS_HIDDEN,"null selection must hide root menu synchronously");
+            check(rootCmd->GetState(outside.Get(),FALSE,&fastState));
+            require(fastState==ECS_HIDDEN,"non-CloudSync path must hide root menu synchronously on fast pass");
+            check(rootCmd->GetState(file.Get(),FALSE,&fastState));
+            require(fastState==ECS_ENABLED,"workspace file must enable root menu synchronously on fast pass");
+            check(rootCmd->GetState(folder.Get(),FALSE,&fastState));
+            require(fastState==ECS_ENABLED,"workspace folder must enable root menu synchronously on fast pass");
+            check(rootCmd->GetState(rootFolder.Get(),FALSE,&fastState));
+            require(fastState==ECS_ENABLED,"workspace root must enable root menu synchronously on fast pass");
+
+            // Live RegNotifyChangeKeyValue cache invalidation proof:
+            set(registry,L"ShellRoot",(canonicalRoot/L"nonexistent-subdir").wstring());
+            check(rootCmd->GetState(file.Get(),FALSE,&fastState));
+            require(fastState==ECS_HIDDEN,"workspace cache did not invalidate immediately after ShellRoot change");
+            set(registry,L"ShellRoot",canonicalRoot.wstring());
+            check(rootCmd->GetState(file.Get(),FALSE,&fastState));
+            require(fastState==ECS_ENABLED,"workspace cache did not observe restored ShellRoot immediately");
+
+            // EnumSubCommands verification (Next, Skip, Reset, Clone, and enabled counts):
+            ComPtr<IEnumExplorerCommand> enumerator;
+            check(rootCmd->EnumSubCommands(&enumerator));
+            std::vector<ComPtr<IExplorerCommand>> subCmds;
+            while(true){
+                ComPtr<IExplorerCommand> sub;ULONG fetched=0;
+                auto hr=enumerator->Next(1,&sub,&fetched);
+                if(hr==S_FALSE||fetched==0)break;
+                check(hr);
+                subCmds.push_back(sub);
+            }
+            require(subCmds.size()==7,"root menu must enumerate all 7 subcommands");
+            check(enumerator->Reset());
+            require(enumerator->Skip(5)==S_OK,"Skip(5) failed");
+            ComPtr<IEnumExplorerCommand> cloned;
+            check(enumerator->Clone(&cloned));
+            ComPtr<IExplorerCommand> tail[3];ULONG tailFetched=0;
+            require(cloned->Next(3,&tail[0],&tailFetched)==S_FALSE&&tailFetched==2,"cloned enumerator must yield remaining 2 items");
+            for(ULONG k=0;k<tailFetched;++k)tail[k].Reset();
+
+            auto countEnabled=[&](IShellItemArray* target){
+                unsigned enabled=0;
+                for(auto& sub:subCmds){
+                    EXPCMDSTATE fastSt=ECS_HIDDEN,slowSt=ECS_HIDDEN;
+                    // shell32 WM_INITMENUPOPUP queries submenu children with fOkToBeSlow == FALSE;
+                    // verify synchronous S_OK (never E_PENDING) matching slow evaluation.
+                    require(sub->GetState(target,FALSE,&fastSt)==S_OK,"submenu child must answer synchronously during WM_INITMENUPOPUP");
+                    check(sub->GetState(target,TRUE,&slowSt));
+                    require(fastSt==slowSt,"submenu child fast and slow state must match");
+                    if(fastSt==ECS_ENABLED)++enabled;
+                }
+                return enabled;
+            };
+            require(countEnabled(outside.Get())==0,"no subcommand may be enabled outside workspace");
+            require(countEnabled(file.Get())==5,"workspace file in Mode 2 should enable History, Exclude, Include, Mount, Open");
+            require(countEnabled(folder.Get())==5,"workspace folder should enable Exclude, Include, Mount, Pin, Open");
+            require(countEnabled(rootFolder.Get())==3,"workspace root should enable Mount, Pin, Open");
+
+            // Benchmark 10,000 non-CloudSync synchronous fast-path queries:
+            constexpr int iterations=10000;
+            auto t0=std::chrono::steady_clock::now();
+            for(int iter=0;iter<iterations;++iter){
+                EXPCMDSTATE st=ECS_ENABLED;
+                if(rootCmd->GetState(outside.Get(),FALSE,&st)!=S_OK||st!=ECS_HIDDEN){
+                    throw std::runtime_error("fast-path benchmark iteration failed");
+                }
+            }
+            auto elapsedUs=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-t0).count();
+            double avgUs=static_cast<double>(elapsedUs)/iterations;
+            std::cout<<"Non-CloudSync fast-path benchmark: "<<iterations<<" queries in "<<elapsedUs<<" us ("<<avgUs<<" us/query)\n";
+        }
+        require(canUnload()==S_OK,"DllCanUnloadNow must return S_OK after releasing root menu objects");
+
+        // 2. Existing 7 individual leaf commands keep their exact behaviour & CLSID compatibility.
         ComPtr<IExplorerCommand> commands[7];
         for(unsigned i=0;i<7;++i){
             ComPtr<IClassFactory> f;check(factory(ids[i],IID_PPV_ARGS(&f)));
@@ -109,7 +215,9 @@ int wmain(int argc,wchar_t** argv){
                 require(tip&&std::wstring(tip)==(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"查看历史版本并另存为副本":L"View previous versions and save a separate copy"),"history must explain that it saves a separate copy");
                 CoTaskMemFree(tip);
             }else require(tipResult==E_NOTIMPL&&tip==nullptr,"unrelated command unexpectedly returned a tooltip");
-            PWSTR icon=nullptr;check(commands[i]->GetIcon(file.Get(),&icon));require(icon!=nullptr,"missing command icon");std::wstring location(icon);CoTaskMemFree(icon);auto comma=location.rfind(L',');require(comma!=std::wstring::npos&&fs::path(location.substr(0,comma)).is_absolute(),"icon location must use an absolute module path");require(comma!=std::wstring::npos&&(location.substr(comma)==L",-"+std::to_wstring(201+i)||location.substr(comma)==L",-"+std::to_wstring(211+i)),"wrong themed command icon resource ID");for(int base:{201,211}){HICON largeIcon=nullptr,smallIcon=nullptr;auto count=ExtractIconExW(location.substr(0,comma).c_str(),-static_cast<int>(base+i),&largeIcon,&smallIcon,1);auto readable=count>=1&&largeIcon&&smallIcon;if(largeIcon)DestroyIcon(largeIcon);if(smallIcon)DestroyIcon(smallIcon);require(readable,"themed command icon resource cannot be loaded");}
+            PWSTR icon=nullptr;check(commands[i]->GetIcon(file.Get(),&icon));require(icon!=nullptr,"missing command icon");std::wstring location(icon);CoTaskMemFree(icon);auto comma=location.rfind(L',');require(comma!=std::wstring::npos&&fs::path(location.substr(0,comma)).is_absolute(),"icon location must use an absolute module path");require(comma!=std::wstring::npos&&(location.substr(comma)==L",- "+std::to_wstring(201+i)||location.substr(comma)==L",-"+std::to_wstring(201+i)||location.substr(comma)==L",-"+std::to_wstring(211+i)),"wrong themed command icon resource ID");
+            require(location.substr(comma)==L",-"+std::to_wstring(201+i)||location.substr(comma)==L",-"+std::to_wstring(211+i),"icon resource ID must have no stray whitespace");
+            for(int base:{201,211}){HICON largeIcon=nullptr,smallIcon=nullptr;auto count=ExtractIconExW(location.substr(0,comma).c_str(),-static_cast<int>(base+i),&largeIcon,&smallIcon,1);auto readable=count>=1&&largeIcon&&smallIcon;if(largeIcon)DestroyIcon(largeIcon);if(smallIcon)DestroyIcon(smallIcon);require(readable,"themed command icon resource cannot be loaded");}
         }
         auto expectState=[](ComPtr<IExplorerCommand>& cmd,IShellItemArray* target,EXPCMDSTATE expected,const char* message){
             EXPCMDSTATE state=ECS_ENABLED;
@@ -118,7 +226,6 @@ int wmain(int argc,wchar_t** argv){
             check(cmd->GetState(target,TRUE,&state));
             if(state!=expected)throw std::runtime_error(message);
         };
-        // Existing workspace commands keep their behaviour.
         for(unsigned i=0;i<3;++i){
             expectState(commands[i],file.Get(),ECS_ENABLED,"command not enabled for workspace file");
             expectState(commands[i],folder.Get(),i==2?ECS_HIDDEN:ECS_ENABLED,"incorrect folder command visibility");
@@ -127,7 +234,6 @@ int wmain(int argc,wchar_t** argv){
             expectState(commands[i],file.Get(),i==2?ECS_HIDDEN:ECS_ENABLED,"incorrect native command visibility");set(registry,L"Mode",L"3");expectState(commands[i],file.Get(),ECS_ENABLED,"WPS workspace command was not enabled");expectState(commands[i],folder.Get(),i==2?ECS_HIDDEN:ECS_ENABLED,"incorrect WPS folder command visibility");expectState(commands[i],outside.Get(),ECS_HIDDEN,"WPS command visible outside workspace");
             set(registry,L"Mode",L"2");
         }
-        // No mount state: Mount, Open and Pin (folder only) are available in the workspace; Unmount is hidden.
         write_mount_state(stateDir,L"");
         expectState(commands[3],file.Get(),ECS_ENABLED,"Mount was not enabled for a workspace file");
         expectState(commands[3],folder.Get(),ECS_ENABLED,"Mount was not enabled for a workspace folder");
@@ -138,7 +244,6 @@ int wmain(int argc,wchar_t** argv){
         expectState(commands[6],folder.Get(),ECS_ENABLED,"Pin to Quick Access was not enabled for a workspace folder");
         expectState(commands[6],file.Get(),ECS_HIDDEN,"Pin to Quick Access was visible for a file");
         for(unsigned i=3;i<7;++i)expectState(commands[i],outside.Get(),ECS_HIDDEN,"Cloud drive command visible outside workspace");
-        // Active mount state: Unmount is enabled for the mount root and items within; Mount is hidden.
         write_mount_state(stateDir,canonicalRoot.wstring());
         expectState(commands[4],file.Get(),ECS_ENABLED,"Unmount was not enabled for a file inside a Cloud drive");
         expectState(commands[4],folder.Get(),ECS_ENABLED,"Unmount was not enabled for a folder inside a Cloud drive");
@@ -147,23 +252,18 @@ int wmain(int argc,wchar_t** argv){
         expectState(commands[3],file.Get(),ECS_HIDDEN,"Mount was visible inside an already mounted Cloud drive");
         expectState(commands[5],folder.Get(),ECS_ENABLED,"Open CloudSync was not enabled inside a Cloud drive");
         expectState(commands[6],folder.Get(),ECS_ENABLED,"Pin was not enabled for a folder inside a Cloud drive");
-        // A missing state file falls back to the workspace rules without enabling Unmount.
         std::error_code ec;fs::remove(stateDir/L"state.json",ec);
         expectState(commands[4],file.Get(),ECS_HIDDEN,"Unmount was visible without mount state");
         expectState(commands[3],file.Get(),ECS_ENABLED,"Mount was not enabled without mount state");
-        std::cout<<"PASS: Explorer command factory, workspace/folder filtering, Restic history visibility, mount/unmount/Open/Pin state and active-drive unmount\n";
+        std::cout<<"PASS: Cascading CloudSync submenu (7a40), synchronous non-workspace fast-path, live cache invalidation, and all 7 subcommands verified\n";
     }catch(std::exception const& e){std::cerr<<e.what()<<"\n";result=1;}
     SetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",nullptr);
     if(registry)RegCloseKey(registry);
-    // The test creates only values, never subkeys. Refuse recursive cleanup
-    // if unexpected contents exist, and never delete an unowned profile.
     if(ownKey&&RegDeleteKeyW(HKEY_CURRENT_USER,key.c_str())!=ERROR_SUCCESS){
         std::cerr<<"Owned fixture profile cleanup not confirmed\n";result=1;
     }
     if(dll)FreeLibrary(dll);
     if(ownRoot){
-        // Check every known parent before touching a descendant. No recursive
-        // delete: an unexpected node or extra file means retain and report.
         bool clean=fixture_path_type(root,true)&&fixture_path_type(root/L"workspace",true)&&fixture_path_type(stateDir,true);
         if(clean){
             clean=remove_fixture_path(root/L"workspace"/L"file.txt",false)&&clean;

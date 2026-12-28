@@ -403,9 +403,11 @@ $machine=[Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry64')
 $user=[Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser','Registry64')
 $markerKey='Software\CloudSync\MachineInstallV1'
 $uninstallKey='Software\Microsoft\Windows\CurrentVersion\Uninstall\{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}_is1'
-$ids=@('41','42','43','44','45','46','47','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
+$ids=@('40','41','42','43','44','45','46','47','50')|ForEach-Object {'{c41ee697-c171-4b53-bc66-d48830897a'+$_+'}'}
+$rootVerbTypes=@('*','Directory','Drive')
 $verbs=[ordered]@{Exclude=@('*','Directory');Include=@('*','Directory');History=@('*');Mount=@('*','Directory');Unmount=@('Drive','Directory');Open=@('*','Directory','Drive');Pin=@('Directory','Drive')}
 $comKeys=@($ids|ForEach-Object {'Software\Classes\CLSID\'+$_})
+foreach($rt in $rootVerbTypes){$comKeys+="Software\Classes\$rt\shell\CloudSync"}
 foreach($v in $verbs.Keys){foreach($t in $verbs[$v]){$comKeys+="Software\Classes\$t\shell\CloudSync.$v"}}
 function Key-Present($Base,[string]$Name){$k=$Base.OpenSubKey($Name,$false);if(!$k){return $false};$k.Dispose();return $true}
 function Key-Value([string]$Key,[string]$Name){$k=$machine.OpenSubKey($Key,$false);if(!$k){return $null};try{return $k.GetValue($Name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}finally{$k.Dispose()}}
@@ -426,7 +428,9 @@ function Snapshot {
  if($generation -and $generation -cnotmatch '^[0-9a-f]{64}$'){throw 'Unexpected generation marker'}
  $files=[ordered]@{};foreach($leaf in 'cloudsync.exe','CloudSyncDesktop.exe','unins000.exe','unins000.dat','register-shell-machine.ps1','Initialize-MachineRegistration.ps1'){$files[$leaf]=File-Pin (Join-Path $install $leaf)}
  $com=[ordered]@{};foreach($id in $ids){$com[$id]=Key-Value "Software\Classes\CLSID\$id\InprocServer32" ''}
- $verbValues=[ordered]@{};foreach($v in $verbs.Keys){foreach($t in $verbs[$v]){$key="Software\Classes\$t\shell\CloudSync.$v";$verbValues[$key]=Key-Value $key 'ExplorerCommandHandler'}}
+ $verbValues=[ordered]@{}
+ foreach($rt in $rootVerbTypes){$key="Software\Classes\$rt\shell\CloudSync";$verbValues[$key]=Key-Value $key 'ExplorerCommandHandler'}
+ foreach($v in $verbs.Keys){foreach($t in $verbs[$v]){$key="Software\Classes\$t\shell\CloudSync.$v";$verbValues[$key]=Key-Value $key 'ExplorerCommandHandler'}}
  return [ordered]@{displayVersion=(Key-Value $uninstallKey 'DisplayVersion');setupLanguage=(Key-Value $uninstallKey 'Inno Setup: Language');marker=(Key-Present $machine $markerKey);installDirectory=(Key-Value $markerKey 'InstallDirectory');generation=$generation;pending=(Key-Value $markerKey 'PendingGeneration');removal=(Key-Value $markerKey 'RemovalGeneration');uninstallEntry=(Key-Present $machine $uninstallKey);installTreePresent=(Test-Path -LiteralPath $install);machineStorePresent=(Test-Path -LiteralPath $data);currentUserSettingsPresent=(Key-Present $user 'Software\CloudSync');files=$files;com=$com;verbs=$verbValues;shortcut=(File-Pin $shortcut);desktopShortcut=(File-Pin $desktopShortcut);admissionLock=(File-Pin (Join-Path $data 'MachineRegistrationV1\admission.lock'));generationManifest=$(if($generation){File-Pin (Join-Path $install "shell-generations\$generation\shell-generation.manifest")})}
 }
 function Invoke-OwnedSetup([string]$File,[string[]]$Arguments,[string]$Stage){
@@ -536,6 +540,8 @@ $setupItem=Assert-Ordinary $Setup $false
  if(!$installed.marker -or $installed.installDirectory -ine $install -or !$installed.generation -or $installed.pending -or $installed.removal -or !$installed.uninstallEntry -or !$installed.shortcut -or !$installed.desktopShortcut -or !$installed.admissionLock -or $installed.currentUserSettingsPresent){throw 'Machine ownership contract not satisfied'}
  if(!$installed.generationManifest -or $installed.generationManifest.sha256 -ine $installed.generation){throw 'Generation marker/manifest mismatch'}
  foreach($id in $ids){$leaf=if($id.EndsWith('50}')){'CloudSyncThumbnail.dll'}else{'CloudSyncShell.dll'};$expected=Join-Path $install "shell-generations\$($installed.generation)\$leaf";if($installed.com[$id] -ine $expected -or !(File-Pin $expected)){throw 'COM generation mismatch'}}
+ foreach($rt in $rootVerbTypes){if($installed.verbs["Software\Classes\$rt\shell\CloudSync"] -ine '{c41ee697-c171-4b53-bc66-d48830897a40}'){throw 'Cascading CloudSync verb missing or wrong CLSID'}}
+ foreach($v in $verbs.Keys){foreach($t in $verbs[$v]){if($null -ne $installed.verbs["Software\Classes\$t\shell\CloudSync.$v"]){throw 'Legacy flat CloudSync verb remained after install/upgrade'}}}
  if($publisher){
   foreach($leaf in 'CloudSyncDesktop.exe','cloudsync.exe','unins000.exe',"shell-generations\$($installed.generation)\CloudSyncShell.dll","shell-generations\$($installed.generation)\CloudSyncShellHost.exe","shell-generations\$($installed.generation)\CloudSyncThumbnail.dll"){
    $sig=Get-AuthenticodeSignature -LiteralPath (Join-Path $install $leaf)

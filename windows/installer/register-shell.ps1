@@ -7,6 +7,7 @@ if ($modern) {
     if ($package) { $package | Remove-AppxPackage }
 }
 $classes = 'Software\Classes'
+$rootVerb = @{ Key='CloudSync'; Id='c41ee697-c171-4b53-bc66-d48830897a40'; Types=@('*','Directory','Drive') }
 $verbs = @(
     @{ Name='Exclude'; Id='c41ee697-c171-4b53-bc66-d48830897a41'; Types=@('*','Directory') },
     @{ Name='Include'; Id='c41ee697-c171-4b53-bc66-d48830897a42'; Types=@('*','Directory') },
@@ -16,11 +17,12 @@ $verbs = @(
     @{ Name='Open'; Id='c41ee697-c171-4b53-bc66-d48830897a46'; Types=@('*','Directory','Drive') },
     @{ Name='Pin'; Id='c41ee697-c171-4b53-bc66-d48830897a47'; Types=@('Directory','Drive') }
 )
+$shellClassIds = @($rootVerb.Id) + @($verbs | ForEach-Object { $_.Id })
 # The Windows 11 sparse package supports * and Directory, but not Drive.
-# Retain the original three Drive-only classic verbs beside modern menus.
-function Get-ClassicVerbTypes($Verb,[bool]$ModernInstalled) {
-    if ($ModernInstalled) { return @($Verb.Types | Where-Object { $_ -eq 'Drive' }) }
-    return @($Verb.Types)
+# Retain the Drive classic cascading verb beside modern menus.
+function Get-ClassicMenuTypes([bool]$ModernInstalled) {
+    if ($ModernInstalled) { return @('Drive') }
+    return @($rootVerb.Types)
 }
 # Cloud thumbnail handler (IThumbnailProvider). It is registered per user for
 # the common WPS cloud-preview types and preserves whatever handler was
@@ -182,8 +184,13 @@ function Unregister-ThumbnailProvider {
     }
 }
 try {
+    foreach ($cid in $shellClassIds) {
+        $registry.DeleteSubKeyTree("$classes\CLSID\{$cid}",$false)
+    }
+    foreach ($type in $rootVerb.Types) {
+        $registry.DeleteSubKeyTree("$classes\$type\shell\$($rootVerb.Key)",$false)
+    }
     foreach ($verb in $verbs) {
-        $registry.DeleteSubKeyTree("$classes\CLSID\{$($verb.Id)}",$false)
         foreach ($type in $verb.Types) {
             $registry.DeleteSubKeyTree("$classes\$type\shell\CloudSync.$($verb.Name)",$false)
         }
@@ -198,20 +205,19 @@ try {
             if (-not (Get-AppxPackage -Name 'CloudSync.Shell')) { throw 'Explorer package was not registered' }
             $modernInstalled = $true
         }
-        foreach ($verb in $verbs) {
-            $types = @(Get-ClassicVerbTypes $verb $modernInstalled)
-            if ($types.Count -eq 0) { continue }
-            $id = '{' + $verb.Id + '}'
+        foreach ($cid in $shellClassIds) {
+            $id = '{' + $cid + '}'
             $key = $registry.CreateSubKey("$classes\CLSID\$id\InprocServer32",$true)
             try {
                 $key.SetValue('',$dll,[Microsoft.Win32.RegistryValueKind]::String)
                 $key.SetValue('ThreadingModel','Apartment',[Microsoft.Win32.RegistryValueKind]::String)
             } finally { $key.Dispose() }
-            foreach ($type in $types) {
-                $key = $registry.CreateSubKey("$classes\$type\shell\CloudSync.$($verb.Name)",$true)
-                try { $key.SetValue('ExplorerCommandHandler',$id,[Microsoft.Win32.RegistryValueKind]::String) }
-                finally { $key.Dispose() }
-            }
+        }
+        $rootId = '{' + $rootVerb.Id + '}'
+        foreach ($type in @(Get-ClassicMenuTypes $modernInstalled)) {
+            $key = $registry.CreateSubKey("$classes\$type\shell\$($rootVerb.Key)",$true)
+            try { $key.SetValue('ExplorerCommandHandler',$rootId,[Microsoft.Win32.RegistryValueKind]::String) }
+            finally { $key.Dispose() }
         }
         Register-ThumbnailProvider
     } else {

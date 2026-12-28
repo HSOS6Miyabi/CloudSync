@@ -287,7 +287,8 @@ function Assert-NoCompletedUninstallResidue([Microsoft.Win32.RegistryKey]$Hive){
  Assert-Absent $install
  foreach($sp in @((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)) 'CloudSync.lnk'),(Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonDesktopDirectory)) 'CloudSync.lnk'))){Assert-Absent $sp}
  $rk=@('Software\Microsoft\Windows\CurrentVersion\Uninstall\{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}_is1')
- foreach($s in @('41','42','43','44','45','46','47','50')){$rk+=('Software\Classes\CLSID\{c41ee697-c171-4b53-bc66-d48830897a'+$s+'}')}
+ foreach($s in @('40','41','42','43','44','45','46','47','50')){$rk+=('Software\Classes\CLSID\{c41ee697-c171-4b53-bc66-d48830897a'+$s+'}')}
+ foreach($rt in @('*','Directory','Drive')){$rk+="Software\Classes\$rt\shell\CloudSync"}
  $vmap=@{Exclude=@('*','Directory');Include=@('*','Directory');History=@('*');Mount=@('*','Directory');Unmount=@('Drive','Directory');Open=@('*','Directory','Drive');Pin=@('Directory','Drive')}
  foreach($vn in $vmap.Keys){foreach($vt in $vmap[$vn]){$rk+="Software\Classes\$vt\shell\CloudSync.$vn"}}
  foreach($sub in $rk){$k=$Hive.OpenSubKey($sub,$false);if($k){$k.Dispose();throw 'Machine uninstall or COM registration still present'}}

@@ -11,10 +11,14 @@
 //! standalone two-way sync engine (`wps365_sdk::Syncer`) for other consumers.
 
 pub use wps365_sdk::{client, cloudpush, cookie, ops};
-pub use wps365_sdk::client::{parse_folders, ApiError, Download, LoginInfo, WpsClient, WpsFile, WpsHistoryEntry, WpsIdentity, WpsSpace};
+pub use wps365_sdk::client::{
+    parse_folders, ApiError, Download, LoginInfo, WpsClient, WpsFile, WpsHistoryEntry,
+    WpsIdentity, WpsRecycleEntry, WpsRecycleScan, WpsRecycleTarget, WpsSpace,
+};
 
 mod explorer_progress;
 mod local_replace_guard;
+pub mod recycle;
 pub mod sync;
 pub mod startup;
 pub mod media;

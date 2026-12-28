@@ -121,6 +121,8 @@ enum Command{
     },
     /// Inspect or restore WPS native file history (remote versions).
     WpsHistory{#[arg(long)]storage:PathBuf,#[arg(long)]state:Option<PathBuf>,#[command(subcommand)]command:WpsHistoryCommand},
+    /// Inspect, qualify, or restore original WPS objects from the v5 recycle bin with pre-flight conflict refusal and post-flight readback.
+    WpsRecycle{#[arg(long)]storage:PathBuf,#[arg(long)]state:Option<PathBuf>,#[command(subcommand)]command:WpsRecycleCommand},
     /// List or download history for a verified synchronized WPS workspace file.
     WpsPathHistory{#[arg(long)]storage:PathBuf,#[arg(long)]profile:String,#[arg(long)]path:PathBuf,#[command(subcommand)]command:WpsPathHistoryCommand},
     /// Probe the native CloudPush connector and unencrypted Auth handshake.
@@ -354,6 +356,47 @@ enum WpsHistoryCommand{
     Download{#[arg(long)]group:i64,#[arg(long)]file:i64,#[arg(long)]version:i64,#[arg(long)]output:PathBuf,#[arg(long,default_value_t=5)]reserve_percent:u32,#[arg(long,default_value_t=0)]reserve_bytes:u64},
     /// Restore a historical revision as a new current version in WPS.
     Restore{#[arg(long)]group:i64,#[arg(long)]file:i64,#[arg(long)]version:i64},
+}
+#[derive(Subcommand)]
+enum WpsRecycleCommand{
+    /// List WPS v5 recycle-bin entries (optionally filtered to a group and parent folder), with principals redacted.
+    List{
+        #[arg(long)]corp_id:Option<i64>,
+        #[arg(long)]group:Option<i64>,
+        #[arg(long)]parent:Option<i64>,
+        #[arg(long,default_value_t=100)]page_size:u32,
+        #[arg(long,default_value_t=20)]max_pages:usize,
+    },
+    /// Run read-only pre-flight original-object qualification and active target-conflict check without mutating.
+    Qualify{
+        #[arg(long)]group:i64,
+        #[arg(long)]file:i64,
+        #[arg(long)]parent:i64,
+        #[arg(long)]name:String,
+        #[arg(long,default_value="file")]kind:String,
+        #[arg(long)]version:i64,
+        #[arg(long,default_value_t=0)]size:i64,
+        #[arg(long)]sha1:Option<String>,
+        #[arg(long)]corp_id:Option<i64>,
+        #[arg(long,default_value_t=100)]page_size:u32,
+        #[arg(long,default_value_t=20)]max_pages:usize,
+    },
+    /// Execute at most one guarded original-object restore with a single-use durable intent journal and mandatory post-flight readback.
+    Restore{
+        #[arg(long)]group:i64,
+        #[arg(long)]file:i64,
+        #[arg(long)]parent:i64,
+        #[arg(long)]name:String,
+        #[arg(long,default_value="file")]kind:String,
+        #[arg(long)]version:i64,
+        #[arg(long,default_value_t=0)]size:i64,
+        #[arg(long)]sha1:Option<String>,
+        #[arg(long)]intent_journal:PathBuf,
+        #[arg(long,default_value_t=true,action=clap::ArgAction::Set)]verify_bytes:bool,
+        #[arg(long)]corp_id:Option<i64>,
+        #[arg(long,default_value_t=100)]page_size:u32,
+        #[arg(long,default_value_t=20)]max_pages:usize,
+    },
 }
 #[derive(Subcommand)]
 enum ResticCommand{
@@ -1024,6 +1067,30 @@ fn run()->Result<()>{
   WpsHistoryCommand::Restore{group,file,version}=>{
   let value=client.recover_history(group,file,version)?;
   println!("{}",serde_json::to_string(&value)?);
+  }
+  }
+  Ok(())
+  }
+  Command::WpsRecycle{storage,state,command}=>{
+  let config=cloudsync::remote_store::Config::read(&storage)?;
+  let client=cloudsync::wps::WpsClient::from_config(&config,state.as_deref())?;
+  match command{
+  WpsRecycleCommand::List{corp_id,group,parent,page_size,max_pages}=>{
+      let view=cloudsync::wps::recycle::list_scoped_recycles(&client,corp_id,group,parent,page_size,max_pages,true)?;
+      println!("{}",serde_json::to_string(&view)?);
+  }
+  WpsRecycleCommand::Qualify{group,file,parent,name,kind,version,size,sha1,corp_id,page_size,max_pages}=>{
+      let target=cloudsync::wps::WpsRecycleTarget::new(group,file,parent,name,kind,version,size,sha1)?;
+      let report=cloudsync::wps::recycle::qualify_restore_target(&client,&target,corp_id,page_size,max_pages)?;
+      println!("{}",serde_json::to_string(&report)?);
+      ensure!(report.result.is_qualified(),"WPS recycle target did not pass pre-flight qualification");
+  }
+  WpsRecycleCommand::Restore{group,file,parent,name,kind,version,size,sha1,intent_journal,verify_bytes,corp_id,page_size,max_pages}=>{
+      let target=cloudsync::wps::WpsRecycleTarget::new(group,file,parent,name,kind,version,size,sha1)?;
+      let opts=cloudsync::wps::recycle::RestoreOptions{corp_id,page_size,max_pages,verify_bytes,..Default::default()};
+      let outcome=cloudsync::wps::recycle::restore_original_once(&client,&target,&intent_journal,&opts)?;
+      println!("{}",serde_json::to_string(&outcome)?);
+      ensure!(matches!(outcome,cloudsync::wps::recycle::RestoreOutcome::Verified(_)),"WPS recycle restore refused at pre-flight without mutation");
   }
   }
   Ok(())

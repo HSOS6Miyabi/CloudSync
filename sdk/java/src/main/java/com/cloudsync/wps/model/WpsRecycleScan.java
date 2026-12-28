@@ -90,10 +90,14 @@ public record WpsRecycleScan(
             throw new WpsApiException(409, "recycleTargetMismatch",
                     "WPS recycle target (" + target.groupId() + "/" + target.fileId() + ") explicitly reports deleted=false");
         }
+        String expectedKind = canonicalRecycleFtype(target.ftype());
+        boolean versionMatches = candidate.version() != null
+                && (candidate.version() == target.version()
+                || ("folder".equals(expectedKind) && target.version() == 0L && candidate.version() == 1L));
         if (candidate.parentId() == null || candidate.parentId() != target.parentId()
                 || !target.name().equals(candidate.name())
-                || candidate.ftype() == null || !candidate.ftype().equalsIgnoreCase(target.ftype())
-                || candidate.version() == null || candidate.version() != target.version()
+                || candidate.ftype() == null || !canonicalRecycleFtype(candidate.ftype()).equalsIgnoreCase(expectedKind)
+                || !versionMatches
                 || candidate.size() == null || candidate.size() != target.size()) {
             throw new WpsApiException(409, "recycleTargetMismatch",
                     "WPS recycle entry attributes do not match expected original object ("
@@ -107,5 +111,11 @@ public record WpsRecycleScan(
             }
         }
         return candidate;
+    }
+
+    private static String canonicalRecycleFtype(String raw) {
+        if ("file".equalsIgnoreCase(raw) || "delfile".equalsIgnoreCase(raw)) return "file";
+        if ("folder".equalsIgnoreCase(raw) || "delfolder".equalsIgnoreCase(raw)) return "folder";
+        return raw;
     }
 }

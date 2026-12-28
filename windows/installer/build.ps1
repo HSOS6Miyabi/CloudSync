@@ -16,7 +16,12 @@ param(
     [string]$ResidentWorkerReceiptSHA,
     [string]$StageDirectory,
     [string]$SelectionSettingsReceiptPath,
-    [string]$SelectionSettingsReceiptSHA
+    [string]$SelectionSettingsReceiptSHA,
+    [string]$OfficialEmailModulesDirectory,
+    [string]$OfficialEmailModulesManifestPath,
+    [string]$OfficialEmailModulesManifestSHA,
+    [string]$OfficialEmailModulesRestoreReceiptPath,
+    [string]$OfficialEmailModulesRestoreReceiptSHA
 )
 if ([bool]$IsolatedPackageStage -ne [bool]$AgentIdentityTest) { throw 'Isolated package staging and agent identity must be explicitly opted in together' }
 if ($AgentIdentityTest -and (!$TestSigning -or $RequireSigning -or !$AgentIdentityContextPath -or !$AgentIdentityContextSHA -or !$GuiArtifactDirectory)) { throw 'Agent identity experiment requires explicit isolated GUI, owner context and TestSigning only' }
@@ -24,6 +29,10 @@ if (!$AgentIdentityTest -and ($AgentIdentityContextPath -or $AgentIdentityContex
 if($StageDirectory -and ($AgentIdentityTest -or $ResidentWorkerReceiptPath -or $ResidentWorkerReceiptSHA)){throw 'StageDirectory is only available for ordinary machine packaging'}
 if ([bool]$SelectionSettingsReceiptPath -ne [bool]$SelectionSettingsReceiptSHA) { throw 'Selection settings receipt and exact external SHA are required together' }
 if ($SelectionSettingsReceiptPath -and ($AgentIdentityTest -or $IsolatedPackageStage -or $ResidentWorkerReceiptPath -or $TestSigning -or $RequireSigning -or (Test-Path Env:CLOUDSYNC_SIGNING_PFX_BASE64) -or (Test-Path Env:CLOUDSYNC_SIGNING_PASSWORD))) { throw 'Initial qualified selection helper requires ordinary unsigned exact-artifact packaging; no identity fixture, Worker or resigning' }
+$officialEmailValues=@($OfficialEmailModulesDirectory,$OfficialEmailModulesManifestPath,$OfficialEmailModulesManifestSHA,$OfficialEmailModulesRestoreReceiptPath,$OfficialEmailModulesRestoreReceiptSHA|Where-Object {$_})
+if($officialEmailValues.Count-ne0-and$officialEmailValues.Count-ne5){throw 'External official email module directory and both exact receipts are required together'}
+if($officialEmailValues.Count-and($AgentIdentityTest-or$IsolatedPackageStage-or$ResidentWorkerReceiptPath)){throw 'Explicit official email module source requires ordinary machine packaging'}
+$officialEmailModules=$null
 $selectionLeases=@()
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
@@ -46,6 +55,10 @@ try {
     if($normalMachinePackaging){
         . (Join-Path $PSScriptRoot 'normal-machine-package-stage-guard.ps1')
         $stage = Resolve-NormalPackageStage $build $StageDirectory
+        if($officialEmailValues.Count){
+            . (Join-Path $PSScriptRoot 'official-email-modules-package-guard.ps1')
+            $officialEmailModules=Open-QualifiedOfficialEmailModules $OfficialEmailModulesDirectory $OfficialEmailModulesManifestPath $OfficialEmailModulesManifestSHA $OfficialEmailModulesRestoreReceiptPath $OfficialEmailModulesRestoreReceiptSHA (Join-Path $root 'tools/wps-email-login')
+        }
     }
     $gui = if ($GuiArtifactDirectory) { (Resolve-Path -LiteralPath $GuiArtifactDirectory).Path } else { Join-Path $build 'Release' }
     $residentWorker = $null
@@ -173,7 +186,10 @@ try {
             else{Copy-Item $emailModel (Join-Path $emailStage 'model') -Recurse -Force}
         }
         $modules = Join-Path $emailHelper 'node_modules'
-        if (Test-Path -LiteralPath $modules -PathType Container) {
+        if ($officialEmailModules) {
+            $dropWin = if ($Architecture -eq 'arm64') { 'x64' } else { 'arm64' }
+            Copy-QualifiedOfficialEmailModules $officialEmailModules (Join-Path $emailStage 'node_modules') @('onnxruntime-node/bin/napi-v6/darwin','onnxruntime-node/bin/napi-v6/linux',"onnxruntime-node/bin/napi-v6/win32/$dropWin")
+        } elseif (Test-Path -LiteralPath $modules -PathType Container) {
             if($normalMachinePackaging){
                 $dropWin = if ($Architecture -eq 'arm64') { 'x64' } else { 'arm64' }
                 Copy-NormalPackageTree $modules (Join-Path $emailStage 'node_modules') @('onnxruntime-node/bin/napi-v6/darwin','onnxruntime-node/bin/napi-v6/linux',"onnxruntime-node/bin/napi-v6/win32/$dropWin")
@@ -529,4 +545,4 @@ try {
     }
     Write-Host "Installer: $setup"
     Write-Host "SHA256: $hash"
-} finally { foreach($selectionFile in $selectionLeases){$selectionFile.Dispose()}; if($workerStageLease){Close-WorkerStage $workerStageLease}; Pop-Location }
+} finally { if($officialEmailModules){Close-QualifiedOfficialEmailModules $officialEmailModules}; foreach($selectionFile in $selectionLeases){$selectionFile.Dispose()}; if($workerStageLease){Close-WorkerStage $workerStageLease}; Pop-Location }

@@ -48,6 +48,7 @@ let config = Config::wps()
 | `wps_email_helper` | auto-discovered | Optional path to `wps-email-login.exe` / `.mjs` (or its directory); env fallback `CLOUDSYNC_WPS_EMAIL_HELPER` |
 | `wps_email_headless` | `true` | `false` passes `--headed` to the helper; env fallback `CLOUDSYNC_WPS_EMAIL_HEADLESS` |
 | `wps_email_timeout_secs` | `240` | Helper process timeout, 5–900 s; env fallback `CLOUDSYNC_WPS_EMAIL_TIMEOUT_SECS` |
+| `enable_rapid_upload` | `true` | `"true"` attempts `GET /api/v5/files/rapidupload` before new-file uploads; `"false"` bypasses rapid lookup and forces ordinary direct (`< 20 MiB`) or multipart block (`>= 20 MiB`, including `bigks3` empty-`Content-MD5` signed `CompleteMultipartUpload` merge tickets) upload; any value other than exact `"true"` / `"false"` is rejected |
 | `scope`, `folders` | `drive`, empty | Used by inspection/connection-test helpers |
 
 `credentials.cookie` names an environment variable; the SDK reads it when constructing the client, so secrets need not be stored in configuration files. The `CLOUDSYNC_WPS_COOKIE` environment variable is also accepted as a fallback.
@@ -237,9 +238,14 @@ let target = WpsRecycleTarget::new(
 )?;
 let qualified = scan.find_unique_recoverable(&target)?;
 let raw_ack = client.recover_recycle_entry_once(qualified)?;
-// Native POST /api/v3/recycles/batch/recover carries no server-side version/SHA-1 CAS guard.
-// Always independently read back live metadata & parent listing after submission before
-// treating the original object as restored at its original revision/path.
+// Live GET /api/v5/recycles reports `ftype: "delfile"` / `"delfolder"`, which
+// `WpsRecycleTarget` and `find_unique_recoverable` match canonically against `"file"` / `"folder"`.
+// `recover_recycle_entry_once` sends `{"fileids":[...],"groupids":[]}` (`groupids` is reserved
+// for deleted teams `delGroup`) and rejects HTTP 200 `"faillist"` partial failures.
+// Because native POST /api/v3/recycles/batch/recover carries no server-side version/SHA-1 CAS
+// guard and silently auto-renames on target-name conflict (e.g. `name(1).ext`), always check
+// parent-directory conflict before submission and independently read back live metadata &
+// parent listing afterwards before treating the original object as restored at its original path.
 ```
 
 ### Two-way sync

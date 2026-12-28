@@ -50,28 +50,29 @@ cloudsync storage-usage --root <dir> [--state <dir>] --json          # 无 stora
 
 ## 2. OneDrive 风格资源管理器集成
 
-`CloudSyncShell.dll`（`IExplorerCommand`，CLSID 前缀 `c41ee697-c171-4b53-bc66-d48830897a4*`）在现有
-排除/包含/版本历史之外新增：
+`CloudSyncShell.dll`（`IExplorerCommand`，CLSID 前缀 `c41ee697-c171-4b53-bc66-d48830897a4*`）将全部资源管理器右键动作收纳到单一顶层二级菜单 **`CloudSync >`**（根容器 CLSID `...40`，`ECF_HASSUBCOMMANDS` + `EnumSubCommands`）下，避免在顶层经典/现代菜单平铺多条动词，并对非 CloudSync 目录执行零磁盘/零卷查询同步快速隐藏：
 
 > Explorer 默认云端缩略图（WPS FOD 云独占 JPG/PDF/Office 等无需下载即显示 WPS 云缩略图）由
 > `CloudSyncThumbnail.dll`（`IThumbnailProvider`）提供，注册与回退细节见
 > [windows-cloud-thumbnails.md](windows-cloud-thumbnails.md)。
 
-| Verb | CLSID 尾号 | 显示条件 | 动作 |
+| 菜单层级 / Verb | CLSID 尾号 | 显示条件 | 动作 |
 | --- | --- | --- | --- |
-| Mount as CloudSync drive | `...44` | 选中项位于 CloudSync 工作区根/其下，且不在已挂载云盘内 | `CloudSyncDesktop.exe --profile <p> --shell-mount <path>`，桌面端打开设置 → 同步页并挂载到下一空闲盘符 |
-| Unmount CloudSync drive | `...45` | 选中项在当前活动 CloudSync 挂载点内（盘符或文件夹），或回退检测到卷标为 `CloudSync` 的网络盘 | `--shell-unmount <mountpoint>`，直接调用核心 `unmount`（不要求 UI 已打开） |
-| Open CloudSync | `...46` | 工作区内或已挂载云盘内 | `--profile <p> --shell-open`，已运行时通过 `WM_COPYDATA` 打开设置同步页 |
-| Pin CloudSync to Quick Access | `...47` | 工作区或已挂载云盘内的文件夹/盘符根 | `--shell-pin <path>`，调用 Shell `pintohome` 固定到快速访问（导航窗格） |
+| **CloudSync**（顶层二级菜单容器） | `...40` | 选中单个文件系统对象且位于 CloudSync 工作区根/其下或活动挂载点内；非 CloudSync 本地路径在快速查询阶段直接内存判定 `ECS_HIDDEN`（不触发 `E_PENDING` 后台线程与子命令枚举） | 展开二级子菜单（图标 `CloudSyncDesktop.exe,-101`） |
+| File version history / 文件版本历史 | `...43` | 二级菜单项：Restic/WPS 工作区内的文件 | `--profile <p> --shell-history <path>` |
+| Exclude from synchronization / 排除同步 | `...41` | 二级菜单项：工作区内的文件或子文件夹 | `--profile <p> --shell-exclude <path>` |
+| Remove manual sync exclusion / 移除手工同步排除 | `...42` | 二级菜单项：工作区内的文件或子文件夹 | `--profile <p> --shell-include <path>` |
+| Mount as CloudSync drive / 挂载为 CloudSync 驱动器 | `...44` | 二级菜单项：选中项位于 CloudSync 工作区根/其下，且不在已挂载云盘内 | `CloudSyncDesktop.exe --profile <p> --shell-mount <path>`，桌面端打开设置 → 同步页并挂载到下一空闲盘符 |
+| Unmount CloudSync drive / 卸载 CloudSync 驱动器 | `...45` | 二级菜单项：选中项在当前活动 CloudSync 挂载点内（盘符或文件夹），或回退检测到卷标为 `CloudSync` 的网络盘 | `--shell-unmount <mountpoint>`，直接调用核心 `unmount`（不要求 UI 已打开） |
+| Pin CloudSync to Quick Access / 将 CloudSync 固定到快速访问 | `...47` | 二级菜单项：工作区或已挂载云盘内的文件夹/盘符根 | `--shell-pin <path>`，调用 Shell `pintohome` 固定到快速访问（导航窗格） |
+| Open CloudSync / 打开 CloudSync | `...46` | 二级菜单项：工作区内或已挂载云盘内 | `--profile <p> --shell-open`，已运行时通过 `WM_COPYDATA` 打开设置同步页 |
 
-- 现有排除/包含/历史命令完全保留（文件、文件夹过滤、Restic 历史可见性等语义不变）。
+- 全部 7 个子命令的原有可见性语义与独立 CLSID（`...41`–`...47`）保持兼容。
 - 已挂载的 Cloud drive 会作为网络驱动器出现在资源管理器导航窗格“此电脑”下；工作区的
   Files On-Demand（`StorageProviderSyncRootManager` 同步根，见 `native/shell.cpp`）仍按原机制出现在导航窗格。
-  新增 `Pin CloudSync to Quick Access` 可把工作区/已挂载驱动器固定到快速访问，接近 OneDrive 的导航入口。
-- `register-shell.ps1` 与 MSIX 清单（`build-shell-package.ps1`）均已注册 7 个 CLSID、对应 `*`/`Directory`/`Drive`
-  上下文菜单与 COM surrogate 条目；`--Remove` 会清理全部条目。Windows 11 主菜单通过 MSIX 包显示，
-  旧式注册作为回退。
-- 菜单标题保持英文（Shell DLL 无本地化运行时）；界面内所有新增字符串均有 `en-US` / `zh-CN` 映射。
+  `Pin CloudSync to Quick Access` 可把工作区/已挂载驱动器固定到快速访问，接近 OneDrive 的导航入口。
+- `register-shell-machine.ps1`、`register-shell.ps1` 与 MSIX 清单（`build-shell-package.ps1` / `AppxManifest-template.xml`）仅在 `*`/`Directory`/`Drive` 下注册单一顶层 `CloudSync`（`...40`）二级菜单入口，并在升级或重注册时自动清理历史平铺的 `CloudSync.<Verb>` 顶层键；`-Remove` 清理全部条目。
+- 子菜单标题按系统 UI 语言自适应 `zh-CN` / `en-US`；非 CloudSync 目录借助 `RegNotifyChangeKeyValue` 驱动的进程内工作区快照缓存、`mounts/state.json` 元数据时间戳缓存及 `GetDriveTypeW == DRIVE_REMOTE` 前置守卫，彻底消除常规目录右键时的多配置注册表全表扫描与本地卷 `GetVolumeInformationW` 开销。
 
 ### 安全/健壮性
 
@@ -101,8 +102,7 @@ cloudsync storage-usage --root <dir> [--state <dir>] --json          # 无 stora
 
 ## 4. 测试与验证
 
-- `windows/shell_test.cpp`（`CloudSyncShellTest.exe`）：7 个 COM 类工厂/标题、原工作区/文件夹/Restic 过滤、
-  挂载/卸载/打开/固定可见性、活动挂载状态、缺失状态回退、目录边界。
+- `windows/shell_test.cpp`（`CloudSyncShellTest.exe`）：根二级菜单容器 `...40`（`ECF_HASSUBCOMMANDS`、`EnumSubCommands`、非工作区同步 `S_OK + ECS_HIDDEN` 快速路径、`RegNotifyChangeKeyValue` 实时缓存失效）以及 7 个子命令 COM 类工厂/标题、原工作区/文件夹/Restic 过滤、挂载/卸载/打开/固定可见性、活动挂载状态、缺失状态回退、目录边界。
 - `windows/main.cpp` `--smoke-test` 新增：容量 `ok/unknown/error/loading` 解析与两处 UI 同步、
   无假进度条、可访问性 ID/名称、百分比与 free 文本、挂载状态解析、盘符/目录边界、默认网络盘参数、
   手动缓存/只读/本地盘覆盖、direct storage 参数、缓存大小校验、卸载按钮状态、zh-CN 映射存在性。

@@ -308,6 +308,7 @@ impl Direct{
         direct_mode_gate(&db.db,mode)?; // never legacy-write with pending or required reverse state
         direct_webdav_move::gate(&db.db)?; // unresolved file MOVE must precede remote owner/lock
         direct_s3_publication::gate(&db.db)?; // checked earlier by qualified snapshot too
+        if mode==DirectMode::Bidirectional{direct_bidirectional::validate_bidir_persisted_shape(&db.db)?;}
         db.db.execute_batch("
             CREATE TABLE IF NOT EXISTS direct_files(path TEXT PRIMARY KEY,shard INTEGER NOT NULL,entry TEXT NOT NULL,stamp TEXT NOT NULL) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS direct_shard ON direct_files(shard,path);
@@ -361,7 +362,7 @@ impl Direct{
             ensure!(store.list("")?.iter().all(|p|p==".cloudsync-direct")&&store.list(".cloudsync-direct")?.iter().all(|p|p==".cloudsync-direct/write.lock"),StartupIssue::DestinationNotEmpty);
             store.put_bytes(OWNER,&owner)?;
         }
-        ensure!(store.read_all(OWNER)?==owner,StartupIssue::DestinationOwnedElsewhere);
+        ensure!(store.direct_owner_marker_matches(OWNER,&owner)?,StartupIssue::DestinationOwnedElsewhere);
         #[cfg(windows)]
         let local_update_owner=if matches!(mode,DirectMode::LocalUpdates|DirectMode::LocalRecovery){
             Some(direct_local_updates::LocalUpdateOwnerLease::open(&store,&owner)?)
@@ -743,9 +744,10 @@ impl Direct{
         }
         direct_webdav_move::gate(&self.db.db)?; // before pre-shards and pending observation
         direct_s3_publication::gate(&self.db.db)?; // before lock, rules, pending or provider I/O
+        if self.mode==DirectMode::Bidirectional{direct_bidirectional::validate_bidir_persisted_shape(&self.db.db)?;}
         let writer=self.store.lock(".cloudsync-direct/write.lock")?;
         let writer_lock_us=gap_lap(&mut at);
-        ensure!(self.store.read_all(OWNER)?==self.owner,"remote destination changed");
+        ensure!(self.store.direct_owner_marker_matches(OWNER,&self.owner)?,"remote destination changed");
         let owner_read_us=gap_lap(&mut at);
         let timing=matches!(&self.store,Store::Local(_))
             &&std::env::var_os("CLOUDSYNC_DIRECT_TIMING").and_then(|x|x.into_string().ok()).as_deref()==Some("1");
@@ -893,7 +895,7 @@ impl Direct{
         ensure!(original==config.fingerprint()?&&destination==config.destination_fingerprint()?,"SFTP reconnect configuration binding changed");
         let candidate=config.reopen_sftp_direct(&self.store)?;
         ensure!(self.store.same_sftp_binding(&candidate),"SFTP reconnect identity or capabilities changed; reconnect explicitly");
-        ensure!(candidate.read_all(OWNER)?==self.owner,"remote destination changed");
+        ensure!(candidate.direct_owner_marker_matches(OWNER,&self.owner)?,"remote destination changed");
         self.store=candidate;
         Ok(())
     }
@@ -1203,6 +1205,48 @@ mod tests{
         assert!(marked.downcast_ref::<crate::remote_store::SftpLockParentDisconnected>().is_some());
         assert!(!Direct::sftp_reconnect_transport(&anyhow::anyhow!("authentication failed")));
         assert!(Direct::sftp_reconnect_transport(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into()));
+    }
+    #[test]
+    fn direct_destination_owner_marker_bounded_mismatch_retains_prior_state()->Result<()>{
+        let t=tempfile::tempdir()?;
+        let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+        for path in [&root,&remote]{fs::create_dir(path)?;}
+        fs::write(root.join("sample.bin"),b"prior synthetic content")?;
+        let cfg=local_config(&remote);
+        let mut d=Direct::open(&root,&state,&cfg,true,false,false)?;
+        d.sync(true)?;
+        let owner_path=remote.join(OWNER);let owner=fs::read(&owner_path)?;
+        let old_rows=local_delete_baseline_rows(&d);let old_indexes=local_delete_index_bytes(&remote);
+        assert!(!owner.is_empty()&&!old_rows.is_empty()&&!old_indexes.is_empty());
+        assert_eq!(d.store.direct_owner_marker_matches("no-such-synthetic-marker",&owner).unwrap_err().to_string(),"storage file missing");
+        assert_eq!(d.store.direct_owner_marker_matches("files",&owner).unwrap_err().to_string(),"storage entry is not a file");
+        let mut divergent=owner.clone();divergent[0]^=1;
+        let mut oversized=owner.clone();oversized.resize(owner.len()+1024*1024,0x5a);
+        let mut shorter=owner.clone();shorter.pop();
+        for wrong in [divergent,oversized,shorter]{
+            fs::write(&owner_path,&wrong)?;
+            assert!(!d.store.direct_owner_marker_matches(OWNER,&owner)?);
+            let e=d.sync(true).unwrap_err();
+            assert!(e.to_string().contains("remote destination changed"));
+            assert_eq!(local_delete_baseline_rows(&d),old_rows);
+            assert_eq!(local_delete_index_bytes(&remote),old_indexes);
+            assert_eq!(fs::read(&owner_path)?,wrong);
+            assert_eq!(fs::read(remote.join("files/sample.bin"))?,b"prior synthetic content");
+            assert_eq!(pending_count(&d),0);
+            drop(d);
+            let e=Direct::open(&root,&state,&cfg,false,false,false).err().context("wrong destination owner admitted")?;
+            assert!(matches!(e.downcast_ref::<StartupIssue>(),Some(StartupIssue::DestinationOwnedElsewhere)));
+            assert_eq!(fs::read(&owner_path)?,wrong);
+            fs::write(&owner_path,&owner)?;
+            d=Direct::open(&root,&state,&cfg,false,false,false)?;
+            assert!(d.store.direct_owner_marker_matches(OWNER,&owner)?);
+            assert_eq!(local_delete_baseline_rows(&d),old_rows);
+        }
+        d.sync(true)?;
+        assert_eq!(local_delete_baseline_rows(&d),old_rows);
+        assert_eq!(local_delete_index_bytes(&remote),old_indexes);
+        assert_eq!(fs::read(&owner_path)?,owner);
+        Ok(())
     }
     #[test]
     fn direct_small_local_shard_compacts_new_publication_preserves_owner_and_clean_bytes(){

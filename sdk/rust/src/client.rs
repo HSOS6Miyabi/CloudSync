@@ -774,6 +774,37 @@ pub struct WpsRecycleTarget {
     pub sha1: Option<String>,
 }
 
+/// The file/folder recover wire has no per-entry group component. Refuse
+/// repeated numeric IDs across groups before the caller can make any request.
+fn recycle_request_file_ids(items: &[(i64, i64)]) -> Result<(Vec<i64>, BTreeSet<i64>)> {
+    ensure!(!items.is_empty(), "WPS recycle recovery items must not be empty");
+    let mut file_ids = Vec::with_capacity(items.len());
+    let mut seen_pairs = BTreeSet::new();
+    let mut allowed_file_ids = BTreeSet::new();
+    for &(group_id, file_id) in items {
+        ensure!(group_id > 0 && file_id > 0, "WPS recycle recovery requires positive (group_id, file_id)");
+        ensure!(
+            seen_pairs.insert((group_id, file_id)),
+            "duplicate (group_id, file_id) pair in WPS recycle recovery request: {group_id}/{file_id}"
+        );
+        ensure!(
+            allowed_file_ids.insert(file_id),
+            "duplicate numeric file_id in WPS recycle recovery request: {file_id}; fileids wire cannot distinguish groups"
+        );
+        file_ids.push(file_id);
+    }
+    Ok((file_ids, allowed_file_ids))
+}
+fn canonical_recycle_ftype(raw: &str) -> &str {
+    if raw.eq_ignore_ascii_case("file") || raw.eq_ignore_ascii_case("delfile") {
+        "file"
+    } else if raw.eq_ignore_ascii_case("folder") || raw.eq_ignore_ascii_case("delfolder") {
+        "folder"
+    } else {
+        raw
+    }
+}
+
 impl WpsRecycleTarget {
     pub fn new(
         group_id: i64,
@@ -806,7 +837,7 @@ impl WpsRecycleTarget {
         ensure!(!self.name.is_empty(), "WPS recycle target name must not be empty");
         ensure!(!self.ftype.is_empty(), "WPS recycle target ftype must not be empty");
         ensure!(self.size >= 0, "WPS recycle target size must be >= 0");
-        let is_file = self.ftype.eq_ignore_ascii_case("file");
+        let is_file = canonical_recycle_ftype(&self.ftype) == "file";
         if is_file {
             ensure!(self.version > 0, "WPS recycle file target version must be positive");
         } else {
@@ -926,11 +957,17 @@ impl WpsRecycleScan {
             target.group_id,
             target.file_id
         );
+        let expected_kind = canonical_recycle_ftype(&target.ftype);
+        let version_matches = candidate.version == Some(target.version)
+            || (expected_kind == "folder" && target.version == 0 && candidate.version == Some(1));
         ensure!(
             candidate.parent_id == Some(target.parent_id)
                 && candidate.name.as_deref() == Some(target.name.as_str())
-                && candidate.ftype.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&target.ftype))
-                && candidate.version == Some(target.version)
+                && candidate
+                    .ftype
+                    .as_deref()
+                    .is_some_and(|t| canonical_recycle_ftype(t).eq_ignore_ascii_case(expected_kind))
+                && version_matches
                 && candidate.size == Some(target.size),
             "WPS recycle entry attributes do not match expected original object ({}/{})",
             target.group_id,
@@ -1752,10 +1789,16 @@ impl StorageTicketHeaderPhase{
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 enum StorageTicketStore{Ks3,BigKs3,Obscn,Other,Unspecified}
 impl StorageTicketStore{
-    fn from_ticket(ticket:&Value)->Self{match ticket.get("store").and_then(Value::as_str){
+    fn from_name(name:Option<&str>)->Self{match name{
         Some("ks3")=>Self::Ks3,Some("bigks3")=>Self::BigKs3,Some("obscn")=>Self::Obscn,
         None|Some("")=>Self::Unspecified,Some(_)=>Self::Other,
     }}
+    fn from_ticket_or_session(ticket:&Value,session_store:Option<&str>)->Self{
+        match ticket.get("store").and_then(Value::as_str){
+            Some(s) if !s.is_empty()=>Self::from_name(Some(s)),
+            _=>Self::from_name(session_store),
+        }
+    }
     fn label(self)->&'static str{match self{
         Self::Ks3=>"ks3",Self::BigKs3=>"bigks3",Self::Obscn=>"obscn",Self::Other=>"other",Self::Unspecified=>"unspecified",
     }}
@@ -1879,9 +1922,12 @@ fn direct_ticket_content_type(headers:&[(String,String)])->&str{
     headers.iter().find(|(name,_)|name=="content-type").map(|(_,value)|value.as_str()).unwrap_or("application/octet-stream")
 }
 fn block_ticket_headers(ticket:&Value,size:u64,md5_b64:&str,merge:bool,require_md5_with_kss:bool)->Result<Vec<(String,String)>>{
+    block_ticket_headers_with_store(ticket,None,size,md5_b64,merge,require_md5_with_kss)
+}
+fn block_ticket_headers_with_store(ticket:&Value,session_store:Option<&str>,size:u64,md5_b64:&str,merge:bool,require_md5_with_kss:bool)->Result<Vec<(String,String)>>{
     use StorageTicketHeaderReason as Reason;
     let phase=if merge{StorageTicketHeaderPhase::BlockMerge}else if require_md5_with_kss{StorageTicketHeaderPhase::BlockPart}else{StorageTicketHeaderPhase::DirectPut};
-    let store=StorageTicketStore::from_ticket(ticket);
+    let store=StorageTicketStore::from_ticket_or_session(ticket,session_store);
     let fault=|reason|StorageTicketHeaderFault{phase,store,reason};
     let mut seen=BTreeSet::new();let mut result=Vec::new();
     if let Some(headers)=ticket.pointer("/request/headers"){
@@ -1899,7 +1945,9 @@ fn block_ticket_headers(ticket:&Value,size:u64,md5_b64:&str,merge:bool,require_m
                            ("x-kss-server-side-encryption", "AES256")) => None,
                 "authorization"=> (!canonical_kss_authorization(value)).then_some(Reason::AuthorizationSignature),
                 "x-kss-date"=> (!canonical_kss_date(value)).then_some(Reason::KssDate),
-                "content-md5"=> (value!=md5_b64).then_some(Reason::ContentMd5),
+                // Live WPS bigks3 CompleteMultipartUpload tickets sign an empty Content-MD5
+                // slot while emitting `"Content-MD5": ""` in request.headers.
+                "content-md5"=> (value!=md5_b64 && !(merge && value.is_empty())).then_some(Reason::ContentMd5),
                 "content-length"=> (value!=size.to_string()).then_some(Reason::ContentLength),
                 "content-type"=> (!if merge{matches!(value,"application/octet-stream"|"application/xml"|"text/xml")}
                     else if phase==StorageTicketHeaderPhase::DirectPut{direct_raw_content_type(value)}
@@ -1957,9 +2005,15 @@ fn block_ticket_shape(ticket:&Value,method:&str,merge:bool)->Result<()>{
     }
     Ok(())
 }
-fn block_storage_request(ticket:&Value,method:&str,size:u64,md5_b64:&str,merge:bool)->Result<reqwest::blocking::RequestBuilder>{
+fn block_storage_request(ticket:&Value,session_store:Option<&str>,method:&str,size:u64,md5_b64:&str,merge:bool)->Result<reqwest::blocking::RequestBuilder>{
+    if let (Some(ts),Some(ss))=(
+        ticket.get("store").and_then(Value::as_str).filter(|s|!s.is_empty()),
+        session_store.filter(|s|!s.is_empty()),
+    ){
+        ensure!(ts==ss,"WPS block ticket store differs from session store");
+    }
     block_ticket_shape(ticket,method,merge)?;
-    let headers=block_ticket_headers(ticket,size,md5_b64,merge,!merge)?;
+    let headers=block_ticket_headers_with_store(ticket,session_store,size,md5_b64,merge,!merge)?;
     let raw=ticket.get("url").and_then(Value::as_str).context("WPS block signed address unavailable")?;
     let client=seed_only_provider_storage_client(raw)?;
     let mut req=client.request(if merge{Method::POST}else{Method::PUT},raw);
@@ -3735,28 +3789,16 @@ impl WpsClient {
         self.recover_recycle_entries_once(&[(group_id, file_id)])
     }
 
-    /// Submit at most one non-replaying restore request to
-    /// `POST /api/v3/recycles/batch/recover` with parallel 64-bit integer
-    /// `fileids` and `groupids` arrays (matching native `qingbangong.dll`
-    /// `batchRecoverRecycleFile`). Never retries on transport errors, 5xx, 429,
-    /// auth refresh, or `fileTaskDuplicated`.
+    /// Submit at most one non-replaying file/folder restore request to
+    /// `POST /api/v3/recycles/batch/recover` with distinct 64-bit `fileids`
+    /// and an empty `groupids` array (reserved for deleted groups/teams).
+    /// The supplied group remains part of caller-side identity validation;
+    /// duplicate numeric file IDs across groups are refused before submission.
+    /// Never retries on transport errors, 5xx, 429, auth refresh, or
+    /// `fileTaskDuplicated`.
     pub fn recover_recycle_entries_once(&self, items: &[(i64, i64)]) -> Result<Value> {
         ensure!(!self.seed_only_ephemeral, "WPS recycle recovery requires an ordinary session");
-        ensure!(!items.is_empty(), "WPS recycle recovery items must not be empty");
-        let mut file_ids = Vec::with_capacity(items.len());
-        let mut group_ids = Vec::with_capacity(items.len());
-        let mut seen_pairs = BTreeSet::new();
-        let mut allowed_file_ids = BTreeSet::new();
-        for &(group_id, file_id) in items {
-            ensure!(group_id > 0 && file_id > 0, "WPS recycle recovery requires positive (group_id, file_id)");
-            ensure!(
-                seen_pairs.insert((group_id, file_id)),
-                "duplicate (group_id, file_id) pair in WPS recycle recovery request: {group_id}/{file_id}"
-            );
-            group_ids.push(group_id);
-            file_ids.push(file_id);
-            allowed_file_ids.insert(file_id);
-        }
+        let (file_ids, allowed_file_ids) = recycle_request_file_ids(items)?;
         let url = self.drive("/api/v3/recycles/batch/recover");
         self.enforce_owned_fixture_url(&url)?;
         let parsed = reqwest::Url::parse(&url).context("invalid WPS recycle recovery endpoint URL")?;
@@ -3776,9 +3818,14 @@ impl WpsClient {
             .timeout(Duration::from_secs(90))
             .build()
             .context("build single-shot WPS recycle recovery client")?;
+        // Live WPS 365 `/api/v3/recycles/batch/recover` reserves `groupids` for
+        // deleted groups/teams (`delGroup`); passing an active parent space
+        // `group_id` causes `drive.wps.cn` to ignore `fileids` with a silent
+        // HTTP 200 `{"result":"ok"}` no-op. File and folder (`delfile` /
+        // `delfolder`) recovery must send `"groupids": []`.
         let body = json!({
             "fileids": file_ids,
-            "groupids": group_ids,
+            "groupids": [],
         });
         let response = client
             .post(&url)
@@ -4273,7 +4320,7 @@ impl WpsClient {
         let UniqueEnvelope(value)=serde_json::from_slice(bytes).map_err(|_|anyhow!("WPS namespace acknowledgement invalid or ambiguous"))?;
         ensure!(value.get("result").and_then(Value::as_str)==Some("ok"),"WPS namespace acknowledgement unverified");
         if let Some(v)=value.get("msg"){ensure!(v.is_string(),"WPS namespace acknowledgement message malformed");}
-        for key in ["failed","failures","failed_files","failed_list"]{
+        for key in ["failed","failures","failed_files","failed_list","faillist"]{
             if let Some(v)=value.get(key){ensure!(v.as_array().is_some_and(Vec::is_empty),"WPS namespace acknowledgement failure or malformed list");}
         }
         if let Some(v)=value.get("failed_count"){ensure!(json_i64(v)==Some(0),"WPS namespace acknowledgement failure count unverified");}
@@ -4359,7 +4406,7 @@ impl WpsClient {
     }
     fn validate_single_delete_ack(value:&Value,file_id:i64)->Result<()>{
         ensure!(value.is_object()&&value.get("result").and_then(Value::as_str)==Some("ok"),"WPS delete acknowledgement unverified");
-        for key in ["failed","failures","failed_files","failed_list"]{
+        for key in ["failed","failures","failed_files","failed_list","faillist"]{
             if let Some(v)=value.get(key){ensure!(v.as_array().is_some_and(Vec::is_empty),"WPS delete acknowledgement failure or malformed list");}
         }
         if let Some(v)=value.get("failed_count"){ensure!(json_i64(v)==Some(0),"WPS delete acknowledgement failure count unverified");}
@@ -4385,7 +4432,7 @@ impl WpsClient {
     fn validate_batch_ack(value:&Value,action:&str,file_id:i64)->Result<()>{
         // Batch endpoints may report `result:"ok"` while listing per-item
         // failures. Never treat those as a successful mutation.
-        for key in ["failed", "failures", "failed_files", "failed_list"] {
+        for key in ["failed", "failures", "failed_files", "failed_list", "faillist"] {
             if let Some(raw_field) = value.get(key).filter(|v| !v.is_null()) {
                 let items = raw_field
                     .as_array()
@@ -4890,7 +4937,7 @@ impl WpsClient {
             let ticket=self.upload_control_once(Method::PUT,"/api/v5/files/upload/block",&json!({
                 "key":key,"store":store,"upload_id":upload_id,"part_number":part,"md5":md5_hex,"part_size":len}),Some(&md5_hex))?;
             let ticket=block_payload(&ticket,&["url","method","request","response"])?;
-            let request=block_storage_request(ticket,"PUT",len,&md5_b64,false)?;
+            let request=block_storage_request(ticket,Some(&store),"PUT",len,&md5_b64,false)?;
             file.seek(SeekFrom::Start(offset))?;
             let proof=Arc::new(Mutex::new(BlockPartProof{bytes:0,md5:md5::Md5::new(),failed:false}));
             let reader=BlockPartReader{inner:file.try_clone()?.take(len),proof:proof.clone()};
@@ -4923,7 +4970,7 @@ impl WpsClient {
         let body=merge.pointer("/request/body_data").and_then(Value::as_str).context("WPS block merge body absent")?;
         ensure!(!body.is_empty()&&body.len()<=4*1024*1024,"WPS block merge body unavailable");
         let md5=base64::Engine::encode(&base64::engine::general_purpose::STANDARD,md5::Md5::digest(body.as_bytes()));
-        let request=block_storage_request(merge,"POST",body.len() as u64,&md5,true)?;
+        let request=block_storage_request(merge,Some(&store),"POST",body.len() as u64,&md5,true)?;
         save(&mut receipt,"merge-send-armed",&key,&store,&upload_id,&part_infos,None)?;
         let response=request.body(body.to_owned()).send().map_err(seed_only_dynamic_transport_error)?;
         block_response_status(merge,response.status().as_u16())?;
@@ -5360,6 +5407,18 @@ pub fn parse_folders(value: &str) -> Result<Vec<(i64, i64)>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recycle_wire_file_ids_refuse_cross_group_numeric_duplicates() {
+        use super::recycle_request_file_ids;
+        let (ids, allowed) = recycle_request_file_ids(&[(10, 42), (20, 43)]).unwrap();
+        assert_eq!(ids, vec![42, 43]);
+        assert_eq!(allowed.into_iter().collect::<Vec<_>>(), vec![42, 43]);
+        let (ids, allowed) = recycle_request_file_ids(&[(10, 42)]).unwrap();
+        assert_eq!(ids, vec![42]);
+        assert_eq!(allowed.into_iter().collect::<Vec<_>>(), vec![42]);
+        let error = recycle_request_file_ids(&[(10, 42), (20, 42)]).unwrap_err();
+        assert!(error.to_string().contains("duplicate numeric file_id"));
+    }
     // Explicit physical fixture: runner must qualify a fresh ordinary private
     // parent and use a sterile environment before selecting this ignored test.
     #[test]
@@ -6412,6 +6471,22 @@ mod tests {
             let merge=json!({"store":"bigks3","request":{"headers":{
                 "Authorization":signature,"x-kss-date":"synthetic-date","Content-Type":"application/xml"}}});
             assert!(block_ticket_headers(&merge,3,&md5,true,false).is_ok());
+            let live_bigks3_merge=json!({"request":{"headers":{
+                "Authorization":signature,"Content-MD5":"","Content-Type":"application/octet-stream","x-kss-date":"synthetic-date"}}});
+            let merged_headers=block_ticket_headers_with_store(&live_bigks3_merge,Some("bigks3"),219,&md5,true,false).unwrap();
+            assert!(merged_headers.iter().any(|(k,v)|k=="content-md5"&&v.is_empty()));
+            let bad_merge_md5=json!({"request":{"headers":{
+                "Authorization":signature,"Content-MD5":private,"Content-Type":"application/octet-stream","x-kss-date":"synthetic-date"}}});
+            let bad_merge_err=block_ticket_headers_with_store(&bad_merge_md5,Some("bigks3"),219,&md5,true,false).unwrap_err();
+            assert_eq!(bad_merge_err.downcast_ref::<StorageTicketHeaderFault>(),Some(&StorageTicketHeaderFault{
+                phase:Phase::BlockMerge,store:Store::BigKs3,reason:Reason::ContentMd5,
+            }));
+            let bad_part_empty_md5=json!({"request":{"headers":{
+                "Authorization":signature,"Content-MD5":"","Content-Type":"application/octet-stream","x-kss-date":"synthetic-date"}}});
+            let bad_part_err=block_ticket_headers_with_store(&bad_part_empty_md5,Some("bigks3"),3,&md5,false,true).unwrap_err();
+            assert_eq!(bad_part_err.downcast_ref::<StorageTicketHeaderFault>(),Some(&StorageTicketHeaderFault{
+                phase:Phase::BlockPart,store:Store::BigKs3,reason:Reason::ContentMd5,
+            }));
             for (ticket,merge,require_md5,phase,store,reason) in [
                 (json!({"store":"obscn","request":{"headers":{"Authorization":format!("AWS4-HMAC-SHA256 {private}")}}}),false,false,Phase::DirectPut,Store::Obscn,Reason::AuthorizationSignature),
                 (json!({"store":private,"request":{"headers":{"x-obs-synthetic":private}}}),false,false,Phase::DirectPut,Store::Other,Reason::OtherStorageSignatureHeader),

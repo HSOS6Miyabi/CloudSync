@@ -110,6 +110,77 @@ fn is_guarded(prefixes: &BTreeSet<String>, path: &str) -> bool {
 const BIDIR_PENDING_READ: &str = "SELECT op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path
              FROM direct_bidirectional_journal_v1 WHERE state='PENDING' ORDER BY op_id";
 
+fn read_pending_row(r:&rusqlite::Row<'_>)->rusqlite::Result<JournalRow>{
+    Ok(JournalRow {
+        op_id:r.get(0)?,path:r.get(1)?,action:r.get(2)?,
+        // rusqlite checked unsigned conversion rejects negative INTEGER.
+        base_size:r.get(3)?,base_digest:r.get(4)?,
+        target_size:r.get(5)?,target_digest:r.get(6)?,aux_path:r.get(7)?,
+    })
+}
+fn read_baseline_row(r:&rusqlite::Row<'_>)->rusqlite::Result<(String,BaselineRow)>{
+    Ok((r.get(0)?,BaselineRow {kind:r.get(1)?,size:r.get(2)?,digest:r.get(3)?,
+        strong_etag:r.get(4)?,local_file_id:r.get(5)?}))
+}
+fn complete_identity(size:Option<u64>,digest:Option<&str>)->bool{
+    match (size,digest){
+        (None,None)=>true,
+        (Some(_),Some(value))=>model::valid_hash(value),
+        _=>false,
+    }
+}
+fn validate_pending_row(row:&JournalRow)->Result<()>{
+    ensure!(model::valid_path(&row.path)&&model::valid_path(&row.op_id)&&!row.op_id.contains('/') &&
+        complete_identity(row.base_size,row.base_digest.as_deref()) &&
+        complete_identity(row.target_size,row.target_digest.as_deref()),
+        "malformed Direct bidirectional pending identity");
+    let (base,target)=(row.base_size.is_some(),row.target_size.is_some());
+    let shape=match row.action.as_str(){
+        "PULL_CREATE"|"PUSH_CREATE"=>!base&&target,
+        "PULL_UPDATE"|"PUSH_UPDATE"=>base&&target,
+        "RENAME_TO_LOCAL"|"RENAME_TO_REMOTE"|"CONFLICT_COPY_PULL"=>target,
+        "DELETE_LOCAL"|"DELETE_REMOTE"=>base&&!target,
+        _=>false,
+    };
+    ensure!(shape,"malformed Direct bidirectional pending action/identity");
+    Ok(())
+}
+fn validate_baseline_row(path:&str,row:&BaselineRow)->Result<()>{
+    ensure!(model::valid_path(path)&&match row.kind.as_str(){
+        "file"=>model::valid_hash(&row.digest),
+        "dir"=>row.size==0&&row.digest.is_empty(),
+        _=>false,
+    },"malformed Direct bidirectional baseline identity");
+    Ok(())
+}
+// Validate existing tables only (fresh pre-sync index has neither table).
+// Stream rows before any provider lock/publication/recovery. Do not repair,
+// remove, create or migrate tables, nor allocate a second full baseline map.
+pub(super) fn validate_bidir_persisted_shape(db:&Connection)->Result<()>{
+    let exists=|name:&str|->Result<bool>{
+        let kind:Option<String>=db.query_row("SELECT type FROM main.sqlite_schema WHERE name=?1 COLLATE NOCASE",[name],|r|r.get(0)).optional()?;
+        ensure!(kind.as_deref().is_none_or(|k|k=="table"),"malformed Direct bidirectional table identity");
+        Ok(kind.is_some())
+    };
+    if exists("direct_bidirectional_journal_v1")?{
+        let mut stmt=db.prepare(BIDIR_PENDING_READ)?;
+        let mut rows=stmt.query([])?;
+        while let Some(row)=rows.next()?{
+            let pending=read_pending_row(row).context("malformed Direct bidirectional pending row")?;
+            validate_pending_row(&pending)?;
+        }
+    }
+    if exists("direct_bidirectional_baseline_v1")?{
+        let mut stmt=db.prepare("SELECT path,kind,size,digest,strong_etag,local_file_id FROM direct_bidirectional_baseline_v1 ORDER BY path")?;
+        let mut rows=stmt.query([])?;
+        while let Some(row)=rows.next()?{
+            let (path,baseline)=read_baseline_row(row).context("malformed Direct bidirectional baseline row")?;
+            validate_baseline_row(&path,&baseline)?;
+        }
+    }
+    Ok(())
+}
+
 fn ensure_bidir_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS direct_bidirectional_baseline_v1(
@@ -385,6 +456,8 @@ impl Direct {
         target: Option<&Identity>,
         aux_path: Option<&str>,
     ) -> Result<String> {
+        let base_size=base.map(|b|i64::try_from(b.size)).transpose().context("Direct pending base size exceeds SQLite INTEGER")?;
+        let target_size=target.map(|t|i64::try_from(t.size)).transpose().context("Direct pending target size exceeds SQLite INTEGER")?;
         let op_id = model::new_id();
         let tx = rusqlite::Transaction::new_unchecked(&self.db.db, TransactionBehavior::Immediate)?;
         tx.execute(
@@ -395,9 +468,9 @@ impl Direct {
                 op_id,
                 path,
                 action,
-                base.map(|b| b.size as i64),
+                base_size,
                 base.map(|b| b.digest.as_str()),
-                target.map(|t| t.size as i64),
+                target_size,
                 target.map(|t| t.digest.as_str()),
                 aux_path,
             ],
@@ -416,6 +489,7 @@ impl Direct {
         op_id: Option<&str>,
         webdav_attempt: Option<&direct_webdav_move::Attempt>,
     ) -> Result<()> {
+        let sqlite_size=i64::try_from(identity.size).context("Direct baseline size exceeds SQLite INTEGER")?;
         let shard = model::prefix(path) as i64;
         let entry = Entry {
             kind: "file".into(),
@@ -445,7 +519,7 @@ impl Direct {
                 strong_etag=excluded.strong_etag,local_file_id=excluded.local_file_id",
             params![
                 path,
-                identity.size as i64,
+                sqlite_size,
                 identity.digest,
                 strong_etag,
                 local_file_id
@@ -544,20 +618,10 @@ impl Direct {
     fn recover_bidirectional_journal(&self) -> Result<(usize, BTreeSet<String>)> {
         let mut q = self.db.db.prepare(BIDIR_PENDING_READ)?;
         let pending = q
-            .query_map([], |r| {
-                Ok(JournalRow {
-                    op_id: r.get(0)?,
-                    path: r.get(1)?,
-                    action: r.get(2)?,
-                    base_size: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
-                    base_digest: r.get(4)?,
-                    target_size: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
-                    target_digest: r.get(6)?,
-                    aux_path: r.get(7)?,
-                })
-            })?
+            .query_map([], read_pending_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(q);
+        for row in &pending { validate_pending_row(row)?; }
 
         let mut recovered = 0usize;
         let mut held_conflicts = BTreeSet::new();
@@ -1612,19 +1676,9 @@ impl Direct {
                 "SELECT path,kind,size,digest,strong_etag,local_file_id
                  FROM direct_bidirectional_baseline_v1 ORDER BY path",
             )?;
-            for row in q.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    BaselineRow {
-                        kind: r.get(1)?,
-                        size: r.get::<_, i64>(2)? as u64,
-                        digest: r.get(3)?,
-                        strong_etag: r.get(4)?,
-                        local_file_id: r.get(5)?,
-                    },
-                ))
-            })? {
+            for row in q.query_map([], read_baseline_row)? {
                 let (p, b) = row?;
+                validate_baseline_row(&p,&b)?;
                 if b.kind == "dir" {
                     base_dirs.insert(p);
                 } else {
@@ -2177,6 +2231,37 @@ impl Direct {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bidirectional_persisted_shape_rejects_negative_and_partial_without_repair()->Result<()>{
+        let db=Connection::open_in_memory()?;
+        validate_bidir_persisted_shape(&db)?; // missing tables, no bootstrap
+        ensure_bidir_schema(&db)?;
+        let digest=model::digest(b"synthetic");
+        db.execute("INSERT INTO direct_bidirectional_baseline_v1 VALUES('valid','file',0,?1,NULL,NULL)",[&digest])?;
+        db.execute("INSERT INTO direct_bidirectional_baseline_v1 VALUES('empty-dir','dir',0,'',NULL,NULL)",[])?;
+        db.execute("INSERT INTO direct_bidirectional_journal_v1 VALUES('valid','valid','PUSH_UPDATE',0,?1,9,?1,NULL,'PENDING')",[&digest])?;
+        validate_bidir_persisted_shape(&db)?;
+        let cases=[
+            "UPDATE direct_bidirectional_journal_v1 SET base_size=-1 WHERE op_id='valid'",
+            "UPDATE direct_bidirectional_journal_v1 SET base_digest=NULL WHERE op_id='valid'",
+            "UPDATE direct_bidirectional_journal_v1 SET target_size=NULL WHERE op_id='valid'",
+            "UPDATE direct_bidirectional_journal_v1 SET target_digest='' WHERE op_id='valid'",
+            "UPDATE direct_bidirectional_baseline_v1 SET size=-1 WHERE path='valid'",
+            "UPDATE direct_bidirectional_baseline_v1 SET kind='unknown' WHERE path='valid'",
+            "UPDATE direct_bidirectional_baseline_v1 SET size=1 WHERE path='empty-dir'",
+        ];
+        for sql in cases{
+            db.execute_batch("SAVEPOINT malformed")?;
+            db.execute_batch(sql)?;
+            let before=db.total_changes();
+            assert!(validate_bidir_persisted_shape(&db).is_err());
+            assert_eq!(db.total_changes(),before);
+            assert_eq!(db.query_row("SELECT state FROM direct_bidirectional_journal_v1 WHERE op_id='valid'",[],|r|r.get::<_,String>(0))?,"PENDING");
+            db.execute_batch("ROLLBACK TO malformed; RELEASE malformed")?;
+            validate_bidir_persisted_shape(&db)?;
+        }
+        Ok(())
+    }
     use std::collections::BTreeMap;
 
     #[test]
@@ -2368,6 +2453,44 @@ mod tests {
         db.execute_batch("BEGIN; UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id='pending-b'; ROLLBACK;")?;
         assert_eq!(pending()?,after);
         assert_eq!(db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0))?,"ok");
+        Ok(())
+    }
+
+    #[test]
+    fn bidirectional_malformed_owned_pending_stops_before_shard_and_recovery()->Result<()>{
+        let fixture=tempfile::tempdir()?;
+        let root=fixture.path().join("root");let state=fixture.path().join("state");let peer=fixture.path().join("peer");
+        for p in [&root,&state,&peer]{fs::create_dir(p)?;}
+        fs::write(root.join("item"),b"owned predecessor")?;
+        let cfg=local_cfg(&peer);
+        let mut d=open_bidir(&root,&state,&cfg,true,BidirectionalOptions::default())?;
+        d.sync(true)?;
+        let prior=inspect_local_file_exact(&root.join("item"))?.context("fixture predecessor")?.identity;
+        fs::write(root.join("item"),b"owned desired local")?;
+        let desired=inspect_local_file_exact(&root.join("item"))?.context("fixture desired")?.identity;
+        let op=d.record_journal_begin("item","PUSH_UPDATE",Some(&prior),Some(&desired),None)?;
+        d.db.db.execute("UPDATE direct_bidirectional_journal_v1 SET target_digest=NULL WHERE op_id=?1",[&op])?;
+        let shard=model::prefix("item") as i64;
+        d.db.db.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)",[shard])?;
+        let shard_path=peer.join(format!(".cloudsync-direct/index/{shard:02x}.sqlite"));
+        let original_shard=fs::read(&shard_path)?;
+        let owner_path=peer.join(".cloudsync-direct/owner.json");let owner=fs::read(&owner_path)?;
+        let before=d.db.db.total_changes();
+        let error=d.sync(true).unwrap_err();
+        assert!(format!("{error:#}").contains("malformed Direct bidirectional pending"));
+        assert_eq!(d.db.db.total_changes(),before);
+        assert_eq!(d.db.db.query_row("SELECT state FROM direct_bidirectional_journal_v1 WHERE op_id=?1",[&op],|r|r.get::<_,String>(0))?,"PENDING");
+        assert_eq!(d.db.db.query_row("SELECT EXISTS(SELECT 1 FROM direct_dirty WHERE shard=?1)",[shard],|r|r.get::<_,bool>(0))?,true);
+        assert_eq!(d.db.db.query_row("SELECT digest FROM direct_bidirectional_baseline_v1 WHERE path='item'",[],|r|r.get::<_,String>(0))?,prior.digest);
+        assert_eq!(fs::read(&shard_path)?,original_shard);
+        assert_eq!(fs::read(&owner_path)?,owner);
+        assert_eq!(fs::read(root.join("item"))?,b"owned desired local");
+        assert_eq!(fs::read(peer.join("files/item"))?,b"owned predecessor");
+        drop(d);
+        let error=open_bidir(&root,&state,&cfg,false,BidirectionalOptions::default()).err().context("malformed pending reopened")?;
+        assert!(format!("{error:#}").contains("malformed Direct bidirectional pending"));
+        assert_eq!(fs::read(&shard_path)?,original_shard);
+        assert_eq!(fs::read(peer.join("files/item"))?,b"owned predecessor");
         Ok(())
     }
 

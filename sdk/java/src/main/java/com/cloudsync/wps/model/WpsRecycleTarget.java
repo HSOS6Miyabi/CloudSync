@@ -27,7 +27,7 @@ public record WpsRecycleTarget(
         if (name == null || name.isEmpty()) throw new IllegalArgumentException("name must not be empty");
         if (ftype == null || ftype.isEmpty()) throw new IllegalArgumentException("ftype must not be empty");
         if (size < 0) throw new IllegalArgumentException("size must be >= 0");
-        boolean isFile = "file".equalsIgnoreCase(ftype);
+        boolean isFile = "file".equalsIgnoreCase(ftype) || "delfile".equalsIgnoreCase(ftype);
         if (isFile && version <= 0) throw new IllegalArgumentException("file version must be positive");
         if (!isFile && version < 0) throw new IllegalArgumentException("version must be >= 0");
         if (sha1 != null && !sha1.isEmpty()) {

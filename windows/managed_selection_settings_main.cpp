@@ -35,7 +35,7 @@ struct SettingsApp:ux::ApplicationT<SettingsApp,ux::Markup::IXamlMetadataProvide
     }
 };
 }
-int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int)noexcept{try{
+int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){try{
     winrt::init_apartment(winrt::apartment_type::single_threaded);int argc{};auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);if(!argv)return ERROR_NOT_READY;
     struct Free{LPWSTR* value;~Free(){LocalFree(value);}} free{argv};if(argc!=3||std::wstring_view(argv[1])!=L"--profile"||!managed_master_cache::valid_profile(argv[2]))return ERROR_NOT_READY;
     auto verified=installed::read(installed::Role::SettingsHost);if(!verified)return ERROR_NOT_READY;

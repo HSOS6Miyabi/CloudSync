@@ -6,6 +6,7 @@
 #include "managed_workspace_picker_panel_layout_spec.h"
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
@@ -43,7 +44,7 @@ static controls::Grid render_snapshot(View const& v,Actions actions,bool chinese
     auto spec=layout_spec(viewportWidth,viewportHeight,textScale);
     controls::Grid page;page.Padding({spec.horizontalPadding,16,spec.horizontalPadding,16});page.RowSpacing(12);
     controls::StackPanel compact;compact.Spacing(12);
-    auto place=[&](ux::UIElement const& element,int row){if(spec.wholeScroll)compact.Children().Append(element);else{controls::Grid::SetRow(element,row);page.Children().Append(element);}};
+    auto place=[&](ux::FrameworkElement const& element,int row){if(spec.wholeScroll)compact.Children().Append(element);else{controls::Grid::SetRow(element,row);page.Children().Append(element);}};
     for(auto type:{ux::GridUnitType::Auto,ux::GridUnitType::Auto,ux::GridUnitType::Star,ux::GridUnitType::Auto,ux::GridUnitType::Auto}){controls::RowDefinition row;row.Height({1,type});page.RowDefinitions().Append(row);}
     controls::StackPanel header;header.Spacing(4);header.Children().Append(text(v.title,24));header.Children().Append(text(v.notice));header.Children().Append(text(t(L"Managed logical names; choosing folders does not change content encryption.",L"使用托管逻辑名称；选择文件夹不会改变内容加密。")));auto status=text(v.status);automation::AutomationProperties::SetLiveSetting(status,automation::Peers::AutomationLiveSetting::Polite);header.Children().Append(status);auto selected=text(v.selectionLabel);automation::AutomationProperties::SetLiveSetting(selected,automation::Peers::AutomationLiveSetting::Polite);header.Children().Append(selected);if(!v.pageLabel.empty()){auto pageLabel=text(v.pageLabel);automation::AutomationProperties::SetLiveSetting(pageLabel,automation::Peers::AutomationLiveSetting::Polite);header.Children().Append(pageLabel);}
     if(spec.wholeScroll&&v.canCancel)header.Children().Append(button(t(L"Cancel query",L"取消查询"),L"ManagedReviewCancel",true,actions.cancel));

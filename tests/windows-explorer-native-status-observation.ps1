@@ -1,4 +1,4 @@
-﻿# Opt-in helper for Windows Explorer Cloud Files status observation and A3 four-view matrix verification.
+# Opt-in helper for Windows Explorer Cloud Files status observation and A3 four-view matrix verification.
 # Supports both isolated GitHub-hosted runners and explicitly authorized controlled Windows 11 desktops.
 # Strictly performs zero F5 / manual refresh operations.
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -and $env:CLOUDSYNC_ALLOW_CONTROLLED_EXPLORER_TEST -ne '1') {
@@ -639,16 +639,22 @@ function Get-NativeStatusObservation($Window,[IntPtr]$ExpectedHwnd,[uint32]$Expe
     $file=$Window.Document.Folder.ParseName($FileName)
     if (!$file -or $file.Path -ine (Join-Path $Directory $FileName)) { throw 'HOLD: native status file identity changed' }
     $displayNames = @([string]$file.Name, $FileName, [IO.Path]::GetFileNameWithoutExtension($FileName)) | Select-Object -Unique
-    $rows=@()
+    $rowKeys=@{}
     foreach ($dn in $displayNames) {
         $condition=New-Object System.Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty),$dn
-        $rows=@($root.FindAll([Windows.Automation.TreeScope]::Descendants,$condition)|Where-Object {
-            $_.Current.ControlType -eq [Windows.Automation.ControlType]::DataItem -or
-            $_.Current.ControlType -eq [Windows.Automation.ControlType]::ListItem
-        })
-        if ($rows.Count -eq 1) { break }
+        foreach ($match in @($root.FindAll([Windows.Automation.TreeScope]::Descendants,$condition)|Where-Object {
+            !$_.Current.IsOffscreen -and $_.Current.ProcessId -eq $ExpectedPid -and
+            $_.Current.ControlType -in @([Windows.Automation.ControlType]::DataItem,[Windows.Automation.ControlType]::ListItem)
+        })) {
+            $id=@($match.GetRuntimeId())
+            if (!$id.Count) { return $null }
+            $rowKeys[($id -join ',')]=$match
+        }
     }
-    if ($rows.Count -ne 1) {
+    $rows=@($rowKeys.Values)
+    # Never use selection to override ambiguous actual rows.
+    if ($rows.Count -gt 1) { return $null }
+    if ($rows.Count -eq 0) {
         $selection = $Window.Document.SelectedItems()
         if ($selection.Count -eq 1 -and $selection.Item(0).Path -ieq $file.Path) {
             $selectedCondition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.SelectionItemPattern]::IsSelectedProperty,$true)
@@ -659,12 +665,18 @@ function Get-NativeStatusObservation($Window,[IntPtr]$ExpectedHwnd,[uint32]$Expe
         }
     }
     if ($rows.Count -ne 1) { Write-Host "HOLD: matching Explorer rows = $($rows.Count)"; return $null }
+    $row=$rows[0]
+    $rowId=@($row.GetRuntimeId())
+    if (!$rowId.Count -or $row.Current.IsOffscreen -or $row.Current.ProcessId -ne $ExpectedPid) { return $null }
+    $rowBounds=$row.Current.BoundingRectangle
     $candidates=@()
-    foreach ($cell in $rows[0].FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)) {
+    foreach ($cell in $row.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)) {
         try {
-            if ($cell.Current.IsOffscreen) { continue }
+            if ($cell.Current.IsOffscreen -or $cell.Current.ProcessId -ne $ExpectedPid) { continue }
             $rect=$cell.Current.BoundingRectangle
-            if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
+            if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0 -or
+                $rect.Left -lt $rowBounds.Left -or $rect.Top -lt $rowBounds.Top -or
+                $rect.Right -gt $rowBounds.Right -or $rect.Bottom -gt $rowBounds.Bottom) { continue }
             $headerName = $null
             $pattern=$null
             if ($cell.TryGetCurrentPattern([Windows.Automation.TableItemPattern]::Pattern,[ref]$pattern)) {
@@ -687,12 +699,28 @@ function Get-NativeStatusObservation($Window,[IntPtr]$ExpectedHwnd,[uint32]$Expe
                 if ($nm -notin $script:ExplorerStatusHeaders -and $nm -notin $displayNames) { $text=$nm }
             }
             if ([string]::IsNullOrWhiteSpace($text)) { continue }
-            $candidates+= [pscustomobject]@{text=$text;source='table';tick=[Diagnostics.Stopwatch]::GetTimestamp();header=$headerName;bounds=$rect}
+            $cellId=@($cell.GetRuntimeId())
+            if (!$cellId.Count) { return $null }
+            $candidates+= [pscustomobject]@{text=$text;source='table';tick=[Diagnostics.Stopwatch]::GetTimestamp();header=$headerName;bounds=$rect;identity=($rowId -join ',')+'|'+($cellId -join ',')}
         } catch [Windows.Automation.ElementNotAvailableException] {}
     }
-    if (!$candidates.Count) { return Get-HostedStatusCell $root $rows[0] $Window $file $ExpectedHwnd }
-    if ($candidates.Count -ne 1) { return $candidates[0] }
+    if (!$candidates.Count) {
+        $pixel=Get-HostedStatusCell $root $row $Window $file $ExpectedHwnd
+        if ($pixel) { $pixel | Add-Member -NotePropertyName identity -NotePropertyValue (($rowId -join ',')+'|pixels') }
+        return $pixel
+    }
+    if ($candidates.Count -ne 1) { return $null }
     return $candidates[0]
+}
+function Test-StatusObservationMatches($Expected,$Current) {
+    if (!$Expected -or !$Current -or [string]::IsNullOrWhiteSpace($Expected.identity) -or
+        $Expected.identity -cne $Current.identity -or $Expected.source -cne $Current.source -or
+        $Expected.header -cne $Current.header -or $Expected.text -cne $Current.text) { return $false }
+    foreach ($edge in 'Left','Top','Right','Bottom') {
+        $a=[double]$Expected.bounds.$edge;$b=[double]$Current.bounds.$edge
+        if ([double]::IsNaN($a) -or [double]::IsInfinity($a) -or $a -ne $b) { return $false }
+    }
+    return ($Expected.bounds.Right -gt $Expected.bounds.Left -and $Expected.bounds.Bottom -gt $Expected.bounds.Top)
 }
 
 function Wait-NativeStatusObservation($Window,[IntPtr]$Hwnd,[uint32]$ExpectedPid,[string]$Directory,[string]$FileName,[scriptblock]$Accept) {
@@ -701,10 +729,10 @@ function Wait-NativeStatusObservation($Window,[IntPtr]$Hwnd,[uint32]$ExpectedPid
     do {
         $value=Get-NativeStatusObservation $Window $Hwnd $ExpectedPid $Directory $FileName
         if ($null -ne $value -and (& $Accept $value)) {
-            if ($null -ne $prior -and $prior.source -ceq $value.source -and $prior.header -ceq $value.header -and $prior.text -ceq $value.text) {
+            if (Test-StatusObservationMatches $prior $value) {
                 $spacing=($value.tick-$prior.tick)*1000.0/[Diagnostics.Stopwatch]::Frequency
                 if ($spacing -ge 200) {
-                    return [pscustomobject]@{text=$value.text;source=$value.source;header=$value.header;tick=$value.tick;firstConsistentTick=$prior.tick;observationSpacingMs=$spacing;bounds=$value.bounds}
+                    return [pscustomobject]@{text=$value.text;source=$value.source;header=$value.header;tick=$value.tick;firstConsistentTick=$prior.tick;observationSpacingMs=$spacing;bounds=$value.bounds;identity=$value.identity}
                 }
             }
             $prior=$value
@@ -798,13 +826,15 @@ function Save-NativeStatusFrame($Window,[IntPtr]$Hwnd,[uint32]$ExpectedPid,[stri
     $r=$Expected.bounds
     $left=[int][Math]::Floor([double]$r.Left)
     $top=[int][Math]::Floor([double]$r.Top)
-    $width=[Math]::Max(4, [int][Math]::Ceiling([double]$r.Right)-$left)
-    $height=[Math]::Max(4, [int][Math]::Ceiling([double]$r.Bottom)-$top)
+    $width=[int][Math]::Ceiling([double]$r.Right)-$left
+    $height=[int][Math]::Ceiling([double]$r.Bottom)-$top
     $current=Get-NativeStatusObservation $Window $Hwnd $ExpectedPid $Directory $TargetFileName
-    if (!$current -or $current.source -cne $Expected.source -or $current.text -cne $Expected.text) {
+    if (!(Test-StatusObservationMatches $Expected $current)) {
         throw 'HOLD: visible Status cell changed before frame capture'
     }
     $saved = Save-ExplorerWindowAndCrop $Hwnd $r $null $Path
+    $after=Get-NativeStatusObservation $Window $Hwnd $ExpectedPid $Directory $TargetFileName
+    if (!(Test-StatusObservationMatches $current $after)) { throw 'HOLD: visible Status cell changed during frame capture' }
     return [ordered]@{
         file=[IO.Path]::GetFileName($Path);sha256=$saved.cropSha256
         text=$Expected.text;left=$left;top=$top;width=$width;height=$height

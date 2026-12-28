@@ -444,7 +444,7 @@ public final class WpsDownloadReliabilityTest {
             if (recoverCalls.get() != 1 || !"trace-java-001".equals(ack.get("recover_trace"))) {
                 throw new AssertionError("unexpected recover acknowledgement: " + ack);
             }
-            if (!"{\"fileids\":[9007199254740991],\"groupids\":[1000000000001]}".equals(capturedRecoverBody.get())) {
+            if (!"{\"fileids\":[9007199254740991],\"groupids\":[]}".equals(capturedRecoverBody.get())) {
                 throw new AssertionError("unexpected native recover request body: " + capturedRecoverBody.get());
             }
 
@@ -467,7 +467,7 @@ public final class WpsDownloadReliabilityTest {
 
             // Single-shot no-replay verification on 403 fileTaskDuplicated, 503, duplicate JSON keys, and partial failures.
             int[][] statusAndBodies = new int[][]{
-                    {403, 0}, {503, 1}, {200, 2}, {200, 3}, {200, 4}, {200, 5}, {200, 6}
+                    {403, 0}, {503, 1}, {200, 2}, {200, 3}, {200, 4}, {200, 5}, {200, 6}, {200, 7}
             };
             String[] bodies = new String[]{
                     "{\"result\":\"fileTaskDuplicated\",\"msg\":\"busy\"}",
@@ -476,7 +476,8 @@ public final class WpsDownloadReliabilityTest {
                     "{\"result\":\"ok\",\"failed\":[200]}",
                     "{\"result\":\"ok\",\"failed\":{}}",
                     "{\"result\":\"ok\",\"fileinfo\":[{\"id\":200,\"status\":\"failed\"}]}",
-                    "{\"result\":\"ok\",\"fileinfo\":[{\"id\":999,\"status\":\"recovered\"}]}"
+                    "{\"result\":\"ok\",\"fileinfo\":[{\"id\":999,\"status\":\"recovered\"}]}",
+                    "{\"result\":\"ok\",\"faillist\":[{\"fileid\":200,\"fname\":\"\",\"msg\":\"文件(夹)不存在\",\"result\":\"fileNotExists\"}]}"
             };
             for (int[] pair : statusAndBodies) {
                 recoverCalls.set(0);

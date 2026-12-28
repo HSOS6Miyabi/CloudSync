@@ -4,7 +4,10 @@
 - **证据等级**：
   - **L3 二进制静态权威取证**：WPS Office 原生客户端 `12.1.0.20784`（`qingbangong.dll`，`30,448,000` 字节，与 `wps-native-openapi.yaml` 同版，`imageBase=0x10000000`）`.text` / `.rdata` 反汇编核实；
   - **L2 回环与契约一致性实测**：Rust SDK（`sdk/rust/tests/sdk_compat_reliability.rs`）与 Java SDK（`sdk/java/src/test/java/com/cloudsync/wps/WpsDownloadReliabilityTest.java`）双端对称覆盖分页、过期、跨页重复项、异常包络、重复 JSON 键、唯一目标资格化及单次无重放恢复请求；
-  - **L5 真实线上账号边界（诚实披露）**：当前机器未配置真实 WPS 账号凭据，**未对线上 `POST /api/v3/recycles/batch/recover` 执行写流量实测**。严格遵循协作铁律：**回收站列表能跑通不等于原对象恢复已打通**；宿主侧（C 工作包 `src/wps/*`）不得仅凭 SDK 恢复接口返回 HTTP 200 `result:"ok"` 即释放 `LocalRecycleShield` 或推进同步基线。
+  - **L5 真实线上账号实测补齐（P3 工作包 `drive.wps.cn` 实盘验证）**：在隔离测试目录 `CloudSync-Acceptance-<32hex>` 对真实 `drive.wps.cn` 完成同名多代文件/目录回收、原对象恢复、重复恢复与目标冲突写流量核实，修正了三项线上真实线协议细节：
+    1. `GET /api/v5/recycles` 线上真实返回 `"ftype": "delfile"`（文件，保留精确 `fver/fsize/fsha`）与 `"ftype": "delfolder"`（目录，`fver: 1, fsize: 0, fsha: ""`）；SDK `WpsRecycleTarget` 与 `find_unique_recoverable` 已支持 `"file" <-> "delfile"`、`"folder" <-> "delfolder"` 规范等价匹配并阻断跨类型混淆；
+    2. `POST /api/v3/recycles/batch/recover` 的 `groupids` 字段**仅用于已删除团队/群组（`delGroup`）恢复**；对文件/目录（`delfile`/`delfolder`）若传入活动父空间 `group_id`，线上 `drive.wps.cn` 会返回 HTTP 200 `{"msg":"操作成功","result":"ok"}` 却**静默不恢复任何 `fileids`**。文件/目录原对象恢复必须发送 `{"fileids":[...],"groupids":[]}`；
+    3. 线上 `POST /api/v3/recycles/batch/recover` 对已恢复/不存在对象的重复恢复返回 HTTP 200 `{"result":"ok","faillist":[{"fileid":...,"result":"fileNotExists","msg":"文件(夹)不存在"}]}`（SDK 已将 `"faillist"` 纳入失败列表闭锁拦截）；对**活动目录同名目标冲突**不报错、不覆盖，而是**静默将恢复对象改名为 `<stem>(1).<ext>` / `<dir>(1)` 并返回 HTTP 200 `result:"ok"`**。因此宿主侧 `cloudsync::wps::recycle` 必须在 Pre-flight 阶段校验终态父目录拒绝同名占用，并在 Post-flight 阶段独立校验 `observe_directory_readonly` + `observe_commit_metadata_exact` 的精确 `fname == expected_name`（若发生 TOCTOU 并发冲突被服务端静默改名，立即进入 `HOLD`）。
 
 ---
 
@@ -29,16 +32,16 @@
 - **核心核实结论（删除记录标识与请求体）**：
   1. 原生 `drive.wps.cn` 回收站恢复**不使用**开放平台 v7 KSO-1 的独立 `recycle_id`；其删除记录定位标识即为回收站条目中的 **`(groupid, fileid)` 64 位正整数对**（与永久销毁 `POST /api/v3/recycles/batch/destory` 的 `batchDestroyRecycleFiles` @ `VA 0x10E4D1D0` 完全同构）。
   2. 请求方法与路径：**`POST {drive_base}/api/v3/recycles/batch/recover`**（`Content-Type: application/json`，`Origin: https://365.kdocs.cn`，`Referer: https://365.kdocs.cn/`）。
-  3. 请求 JSON 体（严格平行数组，按下标一一对应）：
+  3. 请求 JSON 体（文件/目录 `delfile`/`delfolder` 恢复时 `groupids` 必须为空数组 `[]`；`groupids` 仅用于 `delGroup` 群组回收恢复）：
      ```json
      {
        "fileids": [9007199254740991],
-       "groupids": [1000000000001]
+       "groupids": []
      }
      ```
-  4. **协议先天局限（C 工作包接入必读）**：
+  4. **协议先天局限（C/P3 宿主 `src/wps/recycle.rs` 强制门禁依据）**：
      - 请求体**不携带** `fver`、`fsha`、`parentid`、`fname` 等服务端条件 CAS 断言；
-     - 原生响应处理器 `KBatchRecoverRecycleFilesCompleteHandler` 仅检查 HTTP 200 与 `"result" == "ok"`（部分响应可能携带 `failed*`、`failed_count` 或 `fileinfo` 单项状态）。
+     - 线上响应在部分/单项失败时仍返回 HTTP 200 `"result": "ok"` 并附带 `"faillist": [{"fileid": ..., "result": "...", "msg": "..."}]`（或 `failed*`、`failed_count`、`fileinfo`）；在目标父目录已存在活动同名对象时，服务端静默改名为 `<name>(1)` 并返回 HTTP 200 `"result": "ok"`。
 
 ---
 

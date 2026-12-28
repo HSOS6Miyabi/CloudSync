@@ -53,7 +53,8 @@ if(-not $Preflight -and -not $Remove){
     if($line.StartsWith('crt/')){$parts=$line.Split([char]9);if($parts.Count-ne4){throw 'Invalid CRT manifest row'};Assert-MachineProtected (Join-Path $base $parts[1]) $false}
   }
 }
-$verbs=@(
+$rootVerb=@{Key='CloudSync';Id='c41ee697-c171-4b53-bc66-d48830897a40';Types=@('*','Directory','Drive')}
+$legacyVerbs=@(
 @{Name='Exclude';Id='c41ee697-c171-4b53-bc66-d48830897a41';Types=@('*','Directory')},
 @{Name='Include';Id='c41ee697-c171-4b53-bc66-d48830897a42';Types=@('*','Directory')},
 @{Name='History';Id='c41ee697-c171-4b53-bc66-d48830897a43';Types=@('*')},
@@ -61,6 +62,7 @@ $verbs=@(
 @{Name='Unmount';Id='c41ee697-c171-4b53-bc66-d48830897a45';Types=@('Drive','Directory')},
 @{Name='Open';Id='c41ee697-c171-4b53-bc66-d48830897a46';Types=@('*','Directory','Drive')},
 @{Name='Pin';Id='c41ee697-c171-4b53-bc66-d48830897a47';Types=@('Directory','Drive')})
+$shellClasses=@(@{Id=$rootVerb.Id})+$legacyVerbs
 $thumb='{c41ee697-c171-4b53-bc66-d48830897a50}'
 $machine=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
 $classes='Software\Classes'
@@ -147,12 +149,21 @@ function Set-Value([string]$Key,[string]$Name,$Value,[Microsoft.Win32.RegistryVa
   $k=$machine.CreateSubKey($Key,$true);try{$k.SetValue($Name,$Value,$Kind)}finally{$k.Dispose()}
 }
 try{
-  foreach($v in $verbs){
-    $id='{'+$v.Id+'}';$class="$classes\CLSID\$id";$inproc="$class\InprocServer32"
+  $rootId='{'+$rootVerb.Id+'}'
+  foreach($sc in $shellClasses){
+    $id='{'+$sc.Id+'}';$class="$classes\CLSID\$id";$inproc="$class\InprocServer32"
     Assert-Shape $class @() @('InprocServer32')
     Assert-Shape $inproc @('','ThreadingModel') @()
     Assert-Owned (Get-Value $inproc '') 'CloudSyncShell.dll'
     $thread=Get-Value $inproc 'ThreadingModel';if($thread -and $thread -ine 'Apartment'){throw 'Unknown threading model'}
+  }
+  foreach($type in $rootVerb.Types){
+    $key="$classes\$type\shell\$($rootVerb.Key)"
+    Assert-Shape $key @('ExplorerCommandHandler') @()
+    $current=Get-Value $key 'ExplorerCommandHandler';if($current -and $current -ine $rootId){throw 'Unknown machine verb'}
+  }
+  foreach($v in $legacyVerbs){
+    $id='{'+$v.Id+'}'
     foreach($type in $v.Types){
       $key="$classes\$type\shell\CloudSync.$($v.Name)"
       Assert-Shape $key @('ExplorerCommandHandler') @()
@@ -165,7 +176,9 @@ try{
   Assert-Owned (Get-Value $inproc '') 'CloudSyncThumbnail.dll'
   if($Preflight){return}
   if($Remove){
-    foreach($v in $verbs){$id='{'+$v.Id+'}';foreach($type in $v.Types){$machine.DeleteSubKeyTree("$classes\$type\shell\CloudSync.$($v.Name)",$false)};$machine.DeleteSubKeyTree("$classes\CLSID\$id",$false)}
+    foreach($type in $rootVerb.Types){$machine.DeleteSubKeyTree("$classes\$type\shell\$($rootVerb.Key)",$false)}
+    foreach($v in $legacyVerbs){foreach($type in $v.Types){$machine.DeleteSubKeyTree("$classes\$type\shell\CloudSync.$($v.Name)",$false)}}
+    foreach($sc in $shellClasses){$id='{'+$sc.Id+'}';$machine.DeleteSubKeyTree("$classes\CLSID\$id",$false)}
     $machine.DeleteSubKeyTree("$classes\CLSID\$thumb",$false)
     foreach($path in $ownedShortcuts){
       Assert-MachineProtected $path $false
@@ -175,12 +188,13 @@ try{
     }
     return
   }
-  foreach($v in $verbs){
-    $id='{'+$v.Id+'}';$inproc="$classes\CLSID\$id\InprocServer32"
+  foreach($sc in $shellClasses){
+    $id='{'+$sc.Id+'}';$inproc="$classes\CLSID\$id\InprocServer32"
     Set-Value $inproc '' (Join-Path $dir 'CloudSyncShell.dll') String
     Set-Value $inproc 'ThreadingModel' 'Apartment' String
-    foreach($type in $v.Types){Set-Value "$classes\$type\shell\CloudSync.$($v.Name)" 'ExplorerCommandHandler' $id String}
   }
+  foreach($v in $legacyVerbs){foreach($type in $v.Types){$machine.DeleteSubKeyTree("$classes\$type\shell\CloudSync.$($v.Name)",$false)}}
+  foreach($type in $rootVerb.Types){Set-Value "$classes\$type\shell\$($rootVerb.Key)" 'ExplorerCommandHandler' $rootId String}
   Set-Value "$classes\CLSID\$thumb" '' 'CloudSync Cloud Thumbnail Provider' String
   Set-Value "$classes\CLSID\$thumb\InprocServer32" '' (Join-Path $dir 'CloudSyncThumbnail.dll') String
   Set-Value "$classes\CLSID\$thumb\InprocServer32" 'ThreadingModel' 'Apartment' String
