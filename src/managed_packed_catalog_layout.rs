@@ -61,7 +61,6 @@ pub(super) fn with_proof<T,A:Authority>(session:&FreshPackedCatalog<'_,A>,owner:
     let proof=CurrentPackedLayoutProof{observation:&observed,source,workspace_id,profile_digest,binding:&b,siblings};let result=use_proof(&proof,&recheck)?;recheck()?;Ok(result)
 }
 
-#[allow(dead_code)]
 pub(super) fn with_live_proof<T,A:Authority>(
     session:&FreshPackedCatalog<'_,A>,
     owner:&impl PackedCatalogReadOwner,

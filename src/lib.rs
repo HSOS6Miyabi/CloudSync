@@ -96,6 +96,7 @@ mod indexer_pipe;
 mod indexer_shared_memory;
 pub mod ordinary_file;
 pub mod ordinary_reconcile;
+#[cfg(test)] mod managed_packed_sync_admission;
 pub(crate) mod ordinary_local_pair;
 pub use ordinary_local_pair::{run_ordinary_local,OrdinaryLocalOptions};
 pub(crate) mod ordinary_visible;

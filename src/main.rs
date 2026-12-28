@@ -374,6 +374,28 @@ enum ManagedPackedDataCommand{
     QueueOrdinary{#[arg(long)]changed:Option<String>,#[arg(long)]sibling:Option<String>,#[arg(long)]prior_catalog:Option<String>,#[arg(long)]prior_baseline:Option<String>,#[arg(long,required=true)]execute:bool},
     /// Run one marker2 ordinary pass; other ordinary workspaces are unchanged.
     RunOrdinary{#[arg(long,required=true)]execute:bool},
+    /// Read authenticated marker2 idle status; no legacy workspace adoption.
+    OrdinaryStatus,
+    /// Review exact existing marker2 profile for explicit protected enrollment; read only.
+    EnrollmentReview,
+    /// Explicit idle boundary control; active pass owner is not interrupted.
+    OrdinaryControl{#[arg(long,value_parser=["pause","resume","stop"])]action:String,#[arg(long,required=true)]execute:bool},
+    /// Report marker2 Desktop persistent owner and Data Pack capabilities.
+    DesktopCapabilities,
+    /// Initialize a fresh marker2 Desktop workspace, repository, and separate persistent control boundary.
+    DesktopInit{#[arg(long)]workspace:PathBuf,#[arg(long)]repository:PathBuf,#[arg(long,value_enum,default_value="16-mib")]target:ManagedPackedDataTarget,#[arg(long,value_enum,default_value="zstd")]compression:ManagedCompression,#[arg(long)]content_crypt:bool,#[arg(long)]folder_rules:Option<String>,#[arg(long,default_value_t=5000)]interval_ms:u64,#[arg(long,required=true)]execute:bool},
+    /// Inspect authenticated marker2 Desktop control boundary, confirmed pause/stop, next wake, packs, singletons, and conflicts.
+    DesktopStatus,
+    /// Issue non-blocking control (enable, wake, pause, resume, stop) to the marker2 persistent control boundary.
+    DesktopControl{#[arg(long,value_parser=["enable","wake","pause","resume","stop"])]action:String,#[arg(long,required=true)]execute:bool},
+    /// Execute one bounded marker2 Desktop directory-pack census and commit pass.
+    DesktopRunOnce{#[arg(long,required=true)]execute:bool},
+    /// Run the single-owner background marker2 Desktop scheduler daemon for this profile.
+    DesktopDaemon{#[arg(long)]interval_ms:Option<u64>,#[arg(long)]max_cycles:Option<u32>,#[arg(long,required=true)]execute:bool},
+    /// Resolve an explicit marker2 Desktop delete hold, cross-rule move, tombstone restore, or retained head.
+    DesktopResolve{#[arg(long,value_parser=["recover-missing","confirm-delete","restore-tombstone","approve-cross-move","reconcile-committed-head"])]action:String,#[arg(long)]target:String,#[arg(long,required=true)]execute:bool},
+    /// Independently cold-read and verify (BLAKE3 + SHA-256) a live or tombstoned record from Data Pack storage.
+    DesktopRead{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long)]generation:Option<u64>,#[arg(long)]from_tombstone:bool,#[arg(long,required=true)]execute:bool},
     /// Explicitly replace one changed selected file with one unchanged packed sibling.
     ReplacePair{#[arg(long)]changed:String,#[arg(long)]sibling:String,#[arg(long)]prior_catalog:String,#[arg(long)]prior_baseline:String,#[arg(long,required=true)]execute:bool},
     ReadReplaced{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
@@ -1025,11 +1047,25 @@ fn run()->Result<()>{
             ManagedPackedDataCommand::RunScheduler{execute}=>cloudsync::local_managed_repository::managed_packed_data_run_scheduler(state,*execute)?,
             ManagedPackedDataCommand::QueueOrdinary{changed,sibling,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_queue_ordinary(state,changed.as_deref(),sibling.as_deref(),prior_catalog.as_deref(),prior_baseline.as_deref(),*execute)?,
             ManagedPackedDataCommand::RunOrdinary{execute}=>cloudsync::local_managed_repository::managed_packed_data_run_ordinary(state,*execute)?,
+            ManagedPackedDataCommand::OrdinaryStatus=>cloudsync::local_managed_repository::managed_packed_data_ordinary_status(state)?,
+            ManagedPackedDataCommand::EnrollmentReview=>cloudsync::local_managed_repository::managed_packed_data_enrollment_review(state)?,
+            ManagedPackedDataCommand::OrdinaryControl{action,execute}=>cloudsync::local_managed_repository::managed_packed_data_ordinary_control(state,action,*execute)?,
+            ManagedPackedDataCommand::DesktopCapabilities=>cloudsync::local_managed_repository::managed_packed_data_desktop_capabilities(),
+            ManagedPackedDataCommand::DesktopInit{workspace,repository,target,compression,content_crypt,folder_rules,interval_ms,execute}=>{
+                let format=match compression{ManagedCompression::Raw=>cloudsync::immutable_pack::Format::Raw,ManagedCompression::Gzip=>cloudsync::immutable_pack::Format::Gzip,ManagedCompression::Zstd=>cloudsync::immutable_pack::Format::Zstd};
+                cloudsync::local_managed_repository::managed_packed_data_desktop_init(state,workspace,repository,target.bytes(),format,*content_crypt,folder_rules.as_deref(),*interval_ms,*execute)?
+            },
+            ManagedPackedDataCommand::DesktopStatus=>cloudsync::local_managed_repository::managed_packed_data_desktop_status(state)?,
+            ManagedPackedDataCommand::DesktopControl{action,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_control(state,action,*execute)?,
+            ManagedPackedDataCommand::DesktopRunOnce{execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_run_once(state,*execute)?,
+            ManagedPackedDataCommand::DesktopDaemon{interval_ms,max_cycles,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_daemon(state,*interval_ms,*max_cycles,*execute)?,
+            ManagedPackedDataCommand::DesktopResolve{action,target,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_resolve(state,action,target,*execute)?,
+            ManagedPackedDataCommand::DesktopRead{path,output,generation,from_tombstone,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_read(state,path,output,*generation,*from_tombstone,*execute)?,
             ManagedPackedDataCommand::ReplacePair{changed,sibling,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_replace(state,changed,sibling,prior_catalog,prior_baseline,*execute)?,
             ManagedPackedDataCommand::ReadReplaced{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_replaced(state,path,output,*execute)?,
             ManagedPackedDataCommand::ReadNext{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_next(state,path,output,*execute)?,
         };
-        println!("{}",serde_json::to_string(&out)?);ensure!(out["status"]!="held_retained_state"&&out["status"]!="held_singleton_requires_separate_scope","packed state unresolved or singleton; inspect retained state, do not replay");ensure!(out["status"]!="held_existing_source_changed","packed scheduler previously selected source changed/missing; replacement not supported, no mutation");ensure!(out["status"]!="held_before_attempt","marker2 ordinary owner/control changed before submission; stage may remain, inspect");ensure!(out["status"]!="held_wake_receipt_unknown","marker2 ordinary wake receipt unknown; inspect, do not replay");ensure!(out["status"]!="held_committed_receipt_unknown","packed replacement historical commit observed but current receipt unqualified; inspect, do not replay");return Ok(())
+        println!("{}",serde_json::to_string(&out)?);ensure!(out["status"]!="held_retained_state"&&out["status"]!="held_singleton_requires_separate_scope","packed state unresolved or singleton; inspect retained state, do not replay");ensure!(out["status"]!="held_existing_source_changed","packed scheduler previously selected source changed/missing; replacement not supported, no mutation");ensure!(out["status"]!="held_before_attempt","marker2 ordinary owner/control changed before submission; stage may remain, inspect");ensure!(out["status"]!="held_control_receipt_unknown","marker2 ordinary control receipt unknown; inspect current status");ensure!(out["status"]!="held_wake_receipt_unknown","marker2 ordinary wake receipt unknown; inspect, do not replay");ensure!(out["status"]!="held_committed_receipt_unknown","packed replacement historical commit observed but current receipt unqualified; inspect, do not replay");return Ok(())
     }
     #[cfg(windows)]
     if let Command::ManagedLocal{state,command}=&a.command{
