@@ -2861,12 +2861,28 @@ impl DirectS3SplitV4Session {
 
     pub(crate) fn publish_large_file_split_v4_v2<'a,'w,'s>(armed:ArmedV2<'a,'w,'s>,source_path:&Path,logical_name:&str,split_mode:&LargeSplitMode,manifest_codec:&LargeChunkManifestCodecV4)
         ->Result<(Self,CommittedSplitV4Receipt,DispatchArmedV2<'a,'w,'s>,P6V2RetainedReceipts)>{
+        ensure!(armed.crypt_split_recipe().is_none(),"v2 raw Split requires raw durable recipe");
         armed.verify_split_input(source_path,logical_name,split_mode)?;let session=Self::open_v2(armed.created_witness())?;
         let mut mutation=P6Mutation::v2(armed);
         let result=session.publish_large_file_split_v4_inner(source_path,logical_name,CombinedTransformSpec::raw(),None,split_mode,
             LargeScaleLimits::standard_large(),manifest_codec,SplitFaultBoundary::None,&mut mutation)?;
         let SplitPublishOutcome::Committed(receipt)=result else{bail!("v2 Split not committed; HOLD")};
         let(gate,retained)=mutation.finish_v2()?;Ok((session,receipt,gate,retained))
+    }
+
+    pub(crate) fn publish_crypt_split_v4_v2<'a,'w,'s>(armed:ArmedV2<'a,'w,'s>,source_path:&Path,logical_name:&str,split_mode:&LargeSplitMode,
+        manifest_codec:&LargeChunkManifestCodecV4,master:&str)
+        ->Result<(Self,CommittedSplitV4Receipt,DispatchArmedV2<'a,'w,'s>,P6V2RetainedReceipts,crate::direct::direct_processor_dispatch::CryptSplitContentKeyV2)>{
+        use crate::direct::direct_processor_dispatch::CryptSplitContentKeyV2;
+        armed.verify_split_input(source_path,logical_name,split_mode)?;
+        let recipe=armed.crypt_split_recipe().context("v2 explicit crypt Split durable recipe required")?;
+        let key=CryptSplitContentKeyV2::derive(master,armed.content_key_parameters(),armed.content_binding(),recipe)?;
+        let key_version=recipe.key_version();let session=Self::open_v2(armed.created_witness())?;
+        let mut mutation=P6Mutation::v2(armed);let material=key.material();
+        let result=session.publish_large_file_split_v4_inner(source_path,logical_name,CombinedTransformSpec::crypt_only(key_version),Some(&material),split_mode,
+            LargeScaleLimits::standard_large(),manifest_codec,SplitFaultBoundary::None,&mut mutation)?;
+        let SplitPublishOutcome::Committed(receipt)=result else{bail!("v2 crypt Split not committed; HOLD")};
+        drop(material);let(gate,retained)=mutation.finish_v2()?;Ok((session,receipt,gate,retained,key))
     }
 
     #[allow(clippy::too_many_arguments)]

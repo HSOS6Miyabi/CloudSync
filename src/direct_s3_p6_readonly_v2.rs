@@ -6,7 +6,7 @@ use crate::direct::direct_processor_catalog::catalog_v2::cold::{
 use crate::direct::direct_processor_dispatch::ColdV2HeldSource;
 use crate::direct_s3_catalog_enrollment::ReadonlySessionWitness;
 use crate::repository_key_codec::DataPackKeySuite;
-use super::split_readonly_digest_v2::verify_raw_split_readonly_digest;
+use super::split_readonly_digest_v2::{verify_raw_split_readonly_digest,verify_crypt_split_readonly_digest};
 
 enum ObservedHead {
     Pack(Head, RemoteDataPackHeadWire),
@@ -149,7 +149,7 @@ pub(crate) fn verify_v2_current_group_on_store(
             ensure!(group.layout_kind()=="split" && held.len()==1 && receipt.generation==1
                 && group.logical_scope()==held[0].relative()
                 && group.logical_scope().rsplit('/').next()==Some(receipt.logical_name.as_str()) && receipt.logical_bytes==held[0].size()
-                && receipt.logical_blake3==held[0].hash() && receipt.wire_bytes==receipt.logical_bytes
+                && receipt.logical_blake3==held[0].hash() && receipt.wire_bytes==group.crypt_split_recipe().map_or(receipt.logical_bytes,|r|r.wire_bytes())
                 && receipt.data_parts_count>=2 && !receipt.sidecar_present,
                 "v2 cold raw Split receipt shape");
             let p=split_session(store,session)?;
@@ -177,7 +177,9 @@ pub(crate) fn verify_v2_current_group_on_store(
                 "v2 cold Split authenticated manifest binding mismatch");
             keys.push(p.head_key());
             keys.push(env_key);
-            let readback=verify_raw_split_readonly_digest(op,rt,chain.binding(),&env,group,&held[0],&codec,&receipt)?;
+            let readback=if group.crypt_split_recipe().is_some(){
+                verify_crypt_split_readonly_digest(op,rt,chain.binding(),&env,group,&held[0],&codec,&receipt,master,chain.key_parameters())?
+            }else{verify_raw_split_readonly_digest(op,rt,chain.binding(),&env,group,&held[0],&codec,&receipt)?};
             ensure!(readback.data_parts==receipt.data_parts_count && readback.range_receipts>=readback.data_parts,
                 "v2 cold Split complete range proof mismatch");
             keys.extend(readback.member_keys);

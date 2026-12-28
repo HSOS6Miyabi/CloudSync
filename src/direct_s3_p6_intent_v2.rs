@@ -38,7 +38,26 @@ impl P6V2PreparedIntent{
         ensure!(created.kind()=="split"&&intent.schema==1&&intent.generation==1
             &&created.logical().rsplit('/').next()==Some(intent.logical_name.as_str())&&intent.logical_bytes>0&&valid_hex64(&intent.logical_blake3)
             &&intent.envelope_digest.is_empty()&&intent.envelope_bytes==0
-            &&(2..=256).contains(&intent.members.len()),"v2 P6 Split first-generation intent shape refused");
+            &&(armed.crypt_split_recipe().is_some()||intent.members.len()<=256),"v2 P6 Split first-generation intent shape refused");
+        let(wire_name,wire_bytes,primary_parts)=armed.split_wire_geometry()?;
+        let Some(crate::large_file_chunk_policy::SplitSettingV2::Configured{part_bytes,..})=armed.split_setting() else{bail!("v2 Split exact planned part extent absent")};
+        let limits=LargeScaleLimits::standard_large();
+        let shape=crate::large_file_chunk::plan_rclone(&wire_name,wire_bytes,part_bytes,&crate::large_file_chunk::RcloneFormat::default(),true,false,None,
+            crate::large_file_chunk::WireHashes{md5:Some("0".repeat(32)),..Default::default()},crate::large_file_chunk::Limits{
+                max_object_bytes:limits.max_wire_bytes,max_part_bytes:limits.max_part_bytes,max_parts:limits.max_data_parts,max_name_bytes:limits.max_name_bytes})?;
+        ensure!(shape.parts().len()==primary_parts as usize&&shape.markers().len()==1&&intent.members.len()==primary_parts as usize+1,
+            "v2 actual P6 Split primary/marker census mismatch");
+        let mut parts=intent.members.iter().filter(|p|p.role==PhysicalMemberRole::DataChunk).collect::<Vec<_>>();
+        parts.sort_by_key(|p|(p.offset_in_wire,p.index));ensure!(parts.len()==primary_parts as usize,"v2 actual primary Split count mismatch");
+        for(i,(p,expect))in parts.iter().zip(shape.parts()).enumerate(){
+            ensure!(p.index==Some(i as u32)&&p.relative_path==expect.path&&p.offset_in_wire==expect.offset&&p.bytes==expect.size
+                &&valid_hex64(&p.blake3)&&valid_hex64(&p.sha256)&&p.etag.is_empty(),"v2 actual staged primary Split geometry mismatch");
+        }
+        let markers=intent.members.iter().filter(|p|p.role==PhysicalMemberRole::CommitMarker).collect::<Vec<_>>();
+        ensure!(markers.len()==1&&markers[0].relative_path==shape.markers()[0].path&&markers[0].relative_path==wire_name
+            &&markers[0].index.is_none()&&markers[0].offset_in_wire==wire_bytes
+            &&markers[0].bytes==shape.markers()[0].bytes.len() as u64&&markers[0].bytes>0&&markers[0].bytes<=64*1024&&valid_hex64(&markers[0].blake3)&&valid_hex64(&markers[0].sha256)&&markers[0].etag.is_empty(),
+            "v2 actual staged Split commit marker mismatch");
         Self::create(armed,"s3-data-split-journal",serde_json::to_vec_pretty(intent)?)
     }
     fn create(armed:&ArmedV2<'_, '_, '_>,role:&str,raw:Vec<u8>)->Result<Self>{
