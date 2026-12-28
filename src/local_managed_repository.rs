@@ -28,6 +28,10 @@ use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},
  pub fn managed_packed_data_configure_scheduler(state:&Path,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_configure_scheduler(state,leaves,prior_catalog,prior_baseline,execute)}
  #[cfg(windows)]
  pub fn managed_packed_data_run_scheduler(state:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_run_scheduler(state,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_queue_ordinary(state:&Path,changed:Option<&str>,sibling:Option<&str>,ch:Option<&str>,bh:Option<&str>,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_queue_ordinary(state,changed,sibling,ch,bh,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_run_ordinary(state:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_run_ordinary(state,execute)}
  #[cfg(windows)]
  pub fn managed_packed_data_replace(state:&Path,changed:&str,sibling:&str,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::cli_replace(state,changed,sibling,prior_catalog,prior_baseline,execute)}
  #[cfg(windows)]
@@ -60,8 +64,24 @@ use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},
  pub fn managed_streaming_v4_sync_next(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::sync_next(state,path,expected,execute)}
  #[cfg(windows)]
  pub fn managed_streaming_v4_read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_next(state,path,output,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_sync_third(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::sync_third(state,path,expected,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_read_third(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_third(state,path,output,execute)}
    #[cfg(windows)]
  pub fn managed_streaming_v4_watch(state:&Path,path:&str,interval_seconds:u64,max_polls:u32,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_watch(state,path,interval_seconds,max_polls,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_watch_with_limit(state:&Path,path:&str,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_watch_with_limit(state,path,interval_seconds,max_polls,generation_limit,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_watch_control_init(state:&Path,control:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_init(state,control,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_watch_control_path(state:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_path(state)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_watch_control_request(state:&Path,control:&Path,action:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_request(state,control,action,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_watch_control_status(state:&Path,control:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_status(state,control)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_watch_controlled(state:&Path,path:&str,control:&Path,interval:u64,max_polls:u32,limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_watch_controlled(state,path,control,interval,max_polls,limit,execute)}
  #[cfg(windows)]
  pub fn managed_split_v3_init(state:&Path,workspace:&Path,repository:&Path,selected:Vec<String>,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_init(state,workspace,repository,selected,execute)}
  #[cfg(windows)]

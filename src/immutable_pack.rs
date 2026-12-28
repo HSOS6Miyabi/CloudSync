@@ -1332,5 +1332,6 @@ fn managed_data_pack_fault_and_legacy_catalog_fence_fixture() -> Result<()> {
  Ok(())
 }
 #[path="remote_preview_http.rs"] pub(crate) mod remote_preview_http;
+#[path="wps_preview_read_bridge.rs"] pub(crate) mod wps_preview_read_bridge;
 
 #[path="full_preview_fallback.rs"] pub(crate) mod full_preview_fallback;

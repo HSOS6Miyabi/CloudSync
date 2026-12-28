@@ -198,6 +198,8 @@ fn explicit_delete_mode(config:&Config,key:&str,legacy_key:&str)->Result<Option<
 
 impl Options {
     pub fn from_config(config: &Config) -> Result<Self> {
+        ensure!(!config.options.contains_key("wps_fresh_path_policy_readonly_v1"),
+            "WPS fresh path-policy proof uses its explicit read-only admission route, not ordinary sync");
         // Explicit path rules need a per-object codec provenance fence:
         // an empty local index does not establish the remote representation,
         // and ordinary namespace moves do not rewrite stored bodies. Keep the
@@ -1530,6 +1532,175 @@ fn scope_binding(info: &wps365_sdk::client::LoginInfo, options: &Options, roots:
     }))?))
 }
 
+
+// Future read-only fresh per-path admission; not ordinary Workspace open,
+// not a mutation/activation permit. Explicit opt-in and exact positive
+// singleton folder only; old Options contract remains closed for this key
+// and for any active transform_rules.
+#[derive(Debug)]
+struct FreshCodecRequest {
+    group: i64, folder: i64, raw_selection: String,
+    rules: Vec<wps365_sdk::TransformPathRuleV2>,
+}
+impl FreshCodecRequest {
+    fn from_config(config:&Config)->Result<Self>{
+        let option=|key:&str|config.options.get(key).map(String::as_str);
+        ensure!(config.backend=="wps"&&option("wps_fresh_path_policy_readonly_v1")==Some("true")
+            &&option("scope")==Some("folders")&&option("delete_remote")==Some("false")
+            &&option("delete_local")==Some("false")&&option("cloud_files")==Some("false")
+            &&!config.options.contains_key("delete_remote_mode")&&!config.options.contains_key("delete_local_mode"),
+            "WPS fresh codec proof requires explicit ordinary singleton scope and both deletion directions off");
+        let raw=option("folders").context("fresh WPS folder selection missing")?;
+        let (g,f)=raw.split_once(':').context("fresh WPS folder selection not exact")?;
+        let decimal=|v:&str|->Result<i64>{
+            let n=v.parse::<i64>().context("fresh WPS identity not decimal")?;
+            ensure!(n>0&&n.to_string()==v,"fresh WPS identity must be canonical positive decimal");Ok(n)
+        };
+        let group=decimal(g)?;let folder=decimal(f)?;
+        let rules=wps365_sdk::TransformPolicyV2::parse_rules_json(option("transform_rules"))?;
+        ensure!(!rules.is_empty(),"fresh WPS explicit path rules required");
+        Ok(Self{group,folder,raw_selection:raw.into(),rules})
+    }
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn observe_fresh_path_policy_admission(config:&Config,state:&Path)
+    ->Result<(super::path_policy_provenance::FreshScopeProjection,super::path_policy_provenance::FreshEmptyAdmission)>
+{
+    // Explicit new-state path only; never open/migrate/adopt a prior index.
+    use crate::managed_local_security as security;
+    let request=FreshCodecRequest::from_config(config)?;
+    let parent=state.parent().context("fresh WPS state parent absent")?;
+    ensure!(state.is_absolute()&&parent.canonicalize()?==parent&&state.file_name().is_some(),
+        "fresh WPS index path must be explicit canonical");
+    security::ordinary(parent,true)?;security::local_ntfs(parent)?;security::private_dir(parent)?;
+    let held=model::ordinary_directory_lease(parent)?;
+    let identity=model::ordinary_handle_identity(&held,true)?;
+    let require_absent=||->Result<()>{
+        match fs::symlink_metadata(state){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
+            Err(e)=>Err(e.into()),
+            Ok(_)=>bail!("existing WPS index/state cannot be activated by fresh admission"),
+        }
+    };
+    require_absent()?;
+    // Resolve codec policy separately from the distinct saved-session-only
+    // readonly transport. No WpsClient login/renew/cache/override path.
+    // No actual caller/CLI activation in this source proposal.
+    let policy=wps365_sdk::TransformPolicyV2::from_sources(
+        |key|config.options.get(key).cloned(),|key|config.credentials.get(key).cloned())?;
+    ensure!(policy.rules()==request.rules.as_slice()&&policy.fingerprint().is_some(),
+        "fresh WPS rules need exact canonical resolved policy");
+    let owner=wps365_sdk::client::FreshCodecReadOnlyOwnerV2::from_config_saved_session_only(config,
+        |reference|std::env::var(reference).map_err(|_|anyhow!("managed fresh WPS saved session unavailable")))?;
+    let evidence=owner.observe(request.group,request.folder)?;
+    ensure!(evidence.numeric_scope()==(request.group,request.folder),"fresh WPS SDK scope changed");
+    let (before,page,after)=evidence.exact_observations();
+    let name=before.get("fname").and_then(serde_json::Value::as_str).context("fresh WPS folder name absent")?;
+    let mut roots=vec![Root{display:safe_segment(name,request.folder),group_id:request.group,folder_id:request.folder}];
+    prepare_active_root_displays(&mut roots)?;
+    ensure!(roots[0].display==name,"fresh WPS initial proof requires unaliased canonical display");
+    // Use old binding implementation unchanged with the exact selection.
+    let options=Options{scope:"folders".into(),folders:request.raw_selection,delete_remote:false,delete_local:false,
+        check_seconds:default_interval(),cloud_files:false,conflict_policy:default_conflict_policy(),
+        thumbnail_policy:default_thumbnail_policy()};
+    let digest=scope_binding(evidence.login(),&options,&roots)?;
+    let scope=super::path_policy_provenance::FreshScopeProjection::from_observed_root(
+        &digest,request.group,request.folder,&roots[0].display)?;
+    let admission=super::path_policy_provenance::FreshEmptyAdmission::qualify(
+        &scope,&policy,before,request.group,request.folder,0,page,after)?;
+    // Still no created state or remote content modification; historical
+    // census cannot establish atomic provider create/no-replace semantics.
+    require_absent()?;
+    security::private_dir(parent)?;
+    ensure!(parent.canonicalize()?==parent&&model::ordinary_handle_identity(&held,true)?==identity
+        &&model::ordinary_handle_identity(&model::ordinary_directory_lease(parent)?,true)?==identity,
+        "fresh WPS state parent changed during observation");
+    Ok((scope,admission))
+}
+
+/// Safe local stdout contract for the explicit fresh WPS read-only command.
+/// Never include raw account/cookie/config, provider error text, path-policy
+/// fingerprint, original response body or credentials.
+#[cfg(windows)]
+#[derive(Serialize)]
+pub struct FreshWpsPathPolicyInspectionV1 {
+    schema:u8,status:&'static str,group_id:String,folder_id:String,
+    exact_account_reobserved:bool,exact_projected_root:bool,terminal_empty_observed:bool,
+    private_config_unchanged:bool,fresh_state_absent:bool,
+    atomic_provider_absence:bool,ordinary_sync_enabled:bool,provider_mutation_authorized:bool,
+    provider_mutations:bool,credential_cache_written:bool,
+}
+
+/// Explicit hidden CLI owner only. The exact private config is held
+/// deny-write/delete across the read-only proof; any failure is sanitized
+/// before crossing the CLI boundary. There is no workspace/registry/index
+/// initialization and no alternate login or account endpoint.
+#[cfg(windows)]
+pub fn inspect_fresh_wps_path_policy(storage:&Path,state:&Path,inspect:bool)->Result<FreshWpsPathPolicyInspectionV1>{
+    ensure!(inspect,"explicit fresh WPS read-only inspect required");
+    let operation=||->Result<FreshWpsPathPolicyInspectionV1>{
+        use std::io::{Seek,SeekFrom};
+        ensure!(storage.is_absolute()&&state.is_absolute(),"fresh WPS inspect paths must be explicit");
+        let config_path=recovery_ordinary_canonical(storage,false)?;
+        let mut held=recovery_read_held(&config_path)?;
+        let config_id=recovery_full_id(&held)?;
+        let config_bytes=recovery_bytes(&mut held,1024*1024)?;
+        held.seek(SeekFrom::Start(0))?;
+        let config:Config=serde_json::from_reader(&mut held)?;
+        let request=FreshCodecRequest::from_config(&config)?;
+        let state_parent=recovery_ordinary_canonical(state.parent().context("fresh WPS state parent absent")?,true)?;
+        let leaf=state.file_name().and_then(|v|v.to_str()).context("fresh WPS state leaf unavailable")?;
+        ensure!(model::valid_path(leaf)&&!leaf.contains('/'),"fresh WPS state leaf not an exact ordinary name");
+        let canonical_state=state_parent.join(leaf);
+        // This returns historical verified observation only; deliberately
+        // discard the temporary admission value, never create the index.
+        let _observation=observe_fresh_path_policy_admission(&config,&canonical_state)?;
+        seed_only_held_path_matches(&held,&config_path)?;
+        ensure!(recovery_full_id(&held)?==config_id&&recovery_bytes(&mut held,1024*1024)?==config_bytes,
+            "fresh WPS private config changed");
+        ensure!(fs::symlink_metadata(&canonical_state).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+            "fresh WPS state no longer absent");
+        Ok(FreshWpsPathPolicyInspectionV1{schema:1,status:"observed_empty_readonly",
+            group_id:request.group.to_string(),folder_id:request.folder.to_string(),
+            exact_account_reobserved:true,exact_projected_root:true,terminal_empty_observed:true,
+            private_config_unchanged:true,fresh_state_absent:true,atomic_provider_absence:false,
+            ordinary_sync_enabled:false,provider_mutation_authorized:false,provider_mutations:false,
+            credential_cache_written:false})
+    };
+    // Do not include provider-controlled messages or any config parse/auth
+    // error chain in ordinary terminal output.
+    operation().map_err(|_|anyhow!("WPS fresh path-policy read-only inspection held; no activation or provider mutation authorized"))
+}
+
+#[cfg(test)]
+#[test]
+fn fresh_wps_codec_opt_in_is_distinct_and_old_route_holds()->Result<()>{
+    let mut config=Config{backend:"wps".into(),options:BTreeMap::new(),credentials:BTreeMap::new()};
+    assert!(FreshCodecRequest::from_config(&config).is_err());
+    #[cfg(windows)]
+    assert!(inspect_fresh_wps_path_policy(Path::new("not-opened"),Path::new("not-created"),false).is_err());
+    config.options.extend([
+        ("scope".into(),"folders".into()),("folders".into(),"7:6".into()),
+        ("delete_remote".into(),"false".into()),("delete_local".into(),"false".into()),
+        ("cloud_files".into(),"false".into()),("wps_fresh_path_policy_readonly_v1".into(),"true".into()),
+        ("transform_rules".into(),r#"[{"kind":"file","path":"root/a.bin","patch":{"compress":"gzip"}}]"#.into()),
+    ]);
+    let request=FreshCodecRequest::from_config(&config)?;
+    assert_eq!((request.group,request.folder),(7,6));
+    assert!(Options::from_config(&config).is_err());
+    config.options.insert("folders".into(),"7:6,7:7".into());
+    assert!(FreshCodecRequest::from_config(&config).is_err());
+    config.options.insert("folders".into(),"07:6".into());
+    assert!(FreshCodecRequest::from_config(&config).is_err());
+    config.options.insert("folders".into(),"7:6".into());
+    config.options.insert("delete_remote".into(),"true".into());
+    assert!(FreshCodecRequest::from_config(&config).is_err());
+    config.options.remove("transform_rules");
+    assert!(Options::from_config(&config).is_err());
+    Ok(())
+}
 
 // Separate dedicated read-only pending reconciliation. No Workspace open,
 // state-schema writes, upload ticket, commit, adoption, or provider deletion.

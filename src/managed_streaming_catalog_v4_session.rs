@@ -73,7 +73,7 @@ impl Owner{
                 p.repository_id==security::identity(&self.repository,true)?&&p.selected==self.selected&&p.logical_id==self.logical_id&&
                 p.journal_id==security::identity(&self.state.join(JOURNAL),true)?&&p.scratch_id==security::identity(&self.state.join(SCRATCH),true)?,
                 "V4 authenticated profile scope changed");
-            exact_names(&self.state,&[PUBLIC,PROFILE,JOURNAL,SCRATCH])?;
+            exact_profile_state_names(&self.state)?;
         }else{ensure!(self.allow_init,"V4 owner has no authenticated profile");}
         Ok(())
     }
@@ -88,9 +88,21 @@ impl Authority for Owner{
     fn object(&self,b:&Binding,id:&str,path:&str)->bool{b==&self.public.binding&&id==self.logical_id&&path==self.selected&&path_allowed(path)&&self.current().is_ok()}
     fn catalog(&self,b:&Binding)->bool{b==&self.public.binding&&self.current().is_ok()}
 }
+// Additive opt-in marker only; no legacy file, schema or profile migration.
+// Read-only opens accept the ordinary marker's name, but all mutations must
+// independently enforce its authenticated fixed profile admission.
+const WATCH_ADMISSION:&str="watch-control-admission.v1";
+fn exact_profile_state_names(state:&Path)->Result<()>{
+    let marker=state.join(WATCH_ADMISSION);
+    match fs::symlink_metadata(&marker){
+        Ok(_)=>{security::ordinary(&marker,false)?;exact_names(state,&[PUBLIC,PROFILE,JOURNAL,SCRATCH,WATCH_ADMISSION])},
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>exact_names(state,&[PUBLIC,PROFILE,JOURNAL,SCRATCH]),
+        Err(e)=>Err(e.into()),
+    }
+}
 fn open_owner(state:&Path,secret:&str)->Result<(Owner,CatalogKey,LargeChunkManifestCodecV4)>{
     let state=security::existing_dir(state)?;let state_lease=RootLease::open(&state)?;
-    exact_names(&state,&[PUBLIC,PROFILE,JOURNAL,SCRATCH])?;
+    exact_profile_state_names(&state)?;
     let(public_blob,bytes)=Blob::open(state.join(PUBLIC),&state_lease,8192)?;
     let public:PublicV4=serde_json::from_slice(&bytes)?;
     ensure!(public.version==4&&opaque(&public.repo_id)&&public.parameters.scheme==1&&public.parameters.key_version==1&&
@@ -98,6 +110,22 @@ fn open_owner(state:&Path,secret:&str)->Result<(Owner,CatalogKey,LargeChunkManif
             .map_err(|_|anyhow::anyhow!("V4 binding"))?,"V4 public identity");
     let key=CatalogKey::new(secret,&public.parameters,&public.binding,&public.repo_id)?;
     let codec=LargeChunkManifestCodecV4::new(secret,&public.parameters,&public.binding,&public.repo_id)?;
+    let owner=finish_open_owner(state,state_lease,public_blob,public,&key)?;
+    Ok((owner,key,codec))
+}
+// Controlled watcher reopens ordinary held profile handles at poll/control
+// boundaries without deriving unchanged keys every tick. Raw public identity
+// and exact authenticated profile are pinned by its original owner first.
+fn reopen_owner_pinned(state:&Path,key:&CatalogKey,public_expected:&PublicV4,public_id:&str,public_digest:&str)->Result<Owner>{
+    let state=security::existing_dir(state)?;let state_lease=RootLease::open(&state)?;
+    exact_profile_state_names(&state)?;
+    let(public_blob,bytes)=Blob::open(state.join(PUBLIC),&state_lease,8192)?;
+    let public:PublicV4=serde_json::from_slice(&bytes)?;
+    ensure!(&public==public_expected&&public_blob.id==public_id&&public_blob.digest==public_digest&&
+        key.binding==public.binding&&key.repo_id==public.repo_id,"V4 controlled watch pinned public identity changed");
+    finish_open_owner(state,state_lease,public_blob,public,key)
+}
+fn finish_open_owner(state:PathBuf,state_lease:RootLease,public_blob:Blob,public:PublicV4,key:&CatalogKey)->Result<Owner>{
     let(blob,wire)=Blob::open(state.join(PROFILE),&state_lease,META_CAP)?;
     let profile:ProfileV4=key.open(PROFILE_DOMAIN,&public.repo_id,&wire)?;
     ensure!(profile.version==4&&profile.public==public&&profile.state==state&&path_allowed(&profile.selected)&&
@@ -114,7 +142,7 @@ fn open_owner(state:&Path,secret:&str)->Result<(Owner,CatalogKey,LargeChunkManif
     let owner=Owner{public,workspace:profile.workspace.clone(),state,repository:profile.repository.clone(),selected:profile.selected.clone(),
         logical_id:profile.logical_id.clone(),workspace_id:profile.workspace_id.clone(),state_id:profile.state_id.clone(),
         workspace_lease,state_lease,public_blob,profile:Some((profile,blob)),allow_init:false};
-    owner.current()?;Ok((owner,key,codec))
+    owner.current()?;Ok(owner)
 }
 pub(crate) fn init(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{
     ensure!(execute&&path_allowed(selected)&&matches!(part,4194304|8388608),"V4 explicit first profile selection/part required");
@@ -170,7 +198,7 @@ pub(crate) fn put_first(state:&Path,path:&str,execute:bool)->Result<serde_json::
 }
 fn put_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,material:Option<&ContentKeyMaterial<'_>>)->Result<serde_json::Value>{
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
-    ensure!(path==p.selected,"V4 path not selected");material_matches(p,material)?;
+    ensure!(path==p.selected,"V4 path not selected");material_matches(p,material)?;watch::ensure_uncontrolled_mutation(owner)?;
     let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,owner,&p.route,REVISION)?;
     let result=store.export_attach_selected_first(key,p.route.clone(),REVISION,&p.workspace,path,&p.logical_id,
         &p.state.join(JOURNAL),&p.state.join(SCRATCH),p.transform.clone(),material,codec,||owner.current(),0)?;
@@ -293,7 +321,7 @@ fn sync_next_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4
     material:Option<&ContentKeyMaterial<'_>>,fault:u8)->Result<serde_json::Value>{
     use super::successor::SecondOutcome;
     let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;
-    ensure!(expected==1&&p.selected==path,"V4 second expected generation/selection differs");material_matches(p,material)?;
+    ensure!(expected==1&&p.selected==path,"V4 second expected generation/selection differs");material_matches(p,material)?;watch::ensure_uncontrolled_mutation(owner)?;
     let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,owner,&p.route,REVISION)?;
     let outcome=store.sync_second_selected(key,&p.route,REVISION,&p.workspace,&p.workspace_id,path,&p.logical_id,
         &p.state.join(JOURNAL),&p.state.join(SCRATCH),&blob.digest,material,codec,||owner.current(),fault)?;
@@ -595,3 +623,149 @@ fn managed_streaming_v4_chain_seed_and_prepare_third_from_actual_history()->Resu
     assert_eq!(read_next_owned(&owner,&key,&codec,"a.bin",&out,None)?["generation"],2);
     assert_eq!(fs::read(&out)?,expected);lease.verify()?;Ok(())
 }
+
+pub(crate) fn sync_third(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{
+    ensure!(execute&&expected==2&&path_allowed(path),"V4 explicit third selected sync requires expected generation2");
+    let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(p.selected==path,"V4 third path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    sync_third_owned(&owner,&key,&codec,path,expected,material.as_ref(),0)
+}
+fn sync_third_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,expected:u64,
+    material:Option<&ContentKeyMaterial<'_>>,fault:u8)->Result<serde_json::Value>{
+    use super::successor::chain::ThirdOutcome;
+    let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(expected==2&&p.selected==path,"V4 third expected generation/selection differs");material_matches(p,material)?;watch::ensure_uncontrolled_mutation(owner)?;
+    let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,owner,&p.route,REVISION)?;
+    let outcome=store.sync_third_selected(key,&p.route,REVISION,path,&p.logical_id,&p.workspace,&p.workspace_id,&p.state.join(JOURNAL),
+        &p.state.join(SCRATCH),&blob.digest,material,codec,||owner.current(),fault)?;
+    let(status,generation,observed)=match outcome{
+        ThirdOutcome::NoChange=>("no_change",Some(2),true),
+        ThirdOutcome::CommittedGeneration3=>("committed_baseline_observed",Some(3),true),
+        ThirdOutcome::UncertainAfterAttempt=>("held_after_attempt",None,false),
+    };
+    Ok(serde_json::json!({"mode":"managed_streaming_v4","status":status,"generation":generation,"baseline_observed":observed,
+        "automatic_sync":false,"explorer_badge_published":false}))
+}
+pub(crate) fn read_third(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
+    ensure!(execute&&path_allowed(path),"V4 explicit third cold read required");
+    let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(p.selected==path,"V4 third read path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    read_third_owned(&owner,&key,&codec,path,output,material.as_ref())
+}
+fn read_third_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,output:&Path,
+    material:Option<&ContentKeyMaterial<'_>>)->Result<serde_json::Value>{
+    let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(p.selected==path,"V4 third read path not selected");material_matches(p,material)?;
+    let output=security::new_path(output)?;let parent=output.parent().context("V4 third output parent")?;
+    disjoint(&[parent,&p.workspace,&p.state,&p.repository])?;
+    let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,owner,&p.route,REVISION)?;
+    store.read_third_selected(key,&p.route,REVISION,path,&p.logical_id,&p.workspace,&p.workspace_id,&p.state,&p.state.join(JOURNAL),
+        &output,&blob.digest,material,codec,||owner.current())?;
+    Ok(serde_json::json!({"mode":"managed_streaming_v4","status":"cold_read_verified","generation":3,
+        "automatic_sync":false,"explorer_badge_published":false}))
+}
+#[cfg(test)]
+fn third_transaction_fixture(fault:u8)->Result<()>{
+    fn snapshot(root:&Path,held_owner:Option<&Owner>)->Result<std::collections::BTreeMap<PathBuf,String>>{
+        // Owner's actual public/profile files are read from exclusive private
+        // archive handles (share_mode(0)); a second path read is a Windows
+        // sharing violation. Reuse only the exact held, independently hashed
+        // Blob witnesses during this lease. After owner release, repeat the
+        // raw file snapshot with no exception and compare the same digest.
+        if let Some(owner)=held_owner{ensure!(root==owner.state&&owner.profile.is_some(),"fixture held state snapshot scope");owner.current()?;}
+        fn walk(root:&Path,p:&Path,held_owner:Option<&Owner>,out:&mut std::collections::BTreeMap<PathBuf,String>)->Result<()>{
+            for entry in fs::read_dir(p)?{let entry=entry?;let path=entry.path();let meta=entry.file_type()?;
+                ensure!(!meta.is_symlink(),"synthetic V4 third snapshot symlink");
+                if meta.is_dir(){out.insert(path.strip_prefix(root)?.to_owned(),String::from("directory"));walk(root,&path,held_owner,out)?;}
+                else{
+                    ensure!(meta.is_file(),"synthetic V4 third ordinary entry");
+                    let held=held_owner.and_then(|owner|{
+                        if path==owner.public_blob.path{Some((&owner.public_blob,&owner.state_lease))}
+                        else{owner.profile.as_ref().and_then(|(_,blob)|(path==blob.path).then_some((blob,&owner.state_lease)))}
+                    });
+                    let digest=if let Some((blob,lease))=held{blob.check(lease)?;blob.digest.clone()}else{hash(&fs::read(&path)?)};
+                    out.insert(path.strip_prefix(root)?.to_owned(),digest);
+                }
+            }Ok(())
+        }
+        let mut out=std::collections::BTreeMap::new();walk(root,root,held_owner,&mut out)?;
+        if let Some(owner)=held_owner{owner.current()?;let(_,blob)=owner.profile.as_ref().context("fixture held profile")?;
+            ensure!(out.get(Path::new(PUBLIC))==Some(&owner.public_blob.digest)&&out.get(Path::new(PROFILE))==Some(&blob.digest),
+                "fixture exact held public/profile snapshot missing");}
+        Ok(out)
+    }
+    let base=std::env::temp_dir().canonicalize()?;
+    let owned=base.join(format!("v4c3tx-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+    security::create_private(&owned)?;let lease=RootLease::open(&owned)?;
+    let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
+    for dir in [&w,&s,&o]{security::create_private(dir)?;}
+    let source=w.join("a.bin");let mut expected=vec![0x9du8;4*1024*1024+11];
+    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;f.write_all(&expected)?;f.sync_all()?;drop(f);
+    let secret="synthetic-v4-third-transaction";init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
+    let(owner,key,codec)=open_owner(&s,secret)?;
+    assert_eq!(put_owned(&owner,&key,&codec,"a.bin",None)?["generation"],1);
+    let mut f=fs::OpenOptions::new().write(true).open(&source)?;f.write_all(&[0xab])?;f.sync_all()?;drop(f);expected[0]=0xab;
+    assert_eq!(sync_next_owned(&owner,&key,&codec,"a.bin",1,None,0)?["generation"],2);
+    let(p,_)=owner.profile.as_ref().context("third fixture profile")?;
+    let journal=p.state.join(JOURNAL);
+    let old_repo=snapshot(&r,None)?;let old_state=snapshot(&s,Some(&owner))?;
+    let sync=|fault|sync_third_owned(&owner,&key,&codec,"a.bin",2,None,fault);
+    let noop=sync(0)?;assert_eq!(noop["status"],"no_change");assert_eq!(noop["generation"],2);
+    assert_eq!(snapshot(&r,None)?,old_repo);assert_eq!(snapshot(&s,Some(&owner))?,old_state);
+    let original_id=security::identity(&source,false)?;
+    let mut f=fs::OpenOptions::new().write(true).open(&source)?;f.write_all(&[0xbc])?;f.sync_all()?;drop(f);expected[0]=0xbc;
+    let result=sync(fault)?;
+    if fault==0{assert_eq!(result["status"],"committed_baseline_observed");assert_eq!(result["generation"],3);}
+    else{assert_eq!(result["status"],"held_after_attempt");assert!(result["generation"].is_null());}
+    assert_eq!(result["automatic_sync"],false);assert_eq!(result["explorer_badge_published"],false);
+    assert_eq!(security::identity(&source,false)?,original_id);assert_eq!(fs::read(&source)?,expected);
+    drop(sync);drop(owner);drop(key);drop(codec);
+    let after_repo=snapshot(&r,None)?;let after_state=snapshot(&s,None)?;
+    for (path,digest) in &old_repo{assert_eq!(after_repo.get(path),Some(digest),"prior repository byte changed: {path:?}");}
+    for (path,digest) in &old_state{assert_eq!(after_state.get(path),Some(digest),"prior state byte changed: {path:?}");}
+    let next=gen(&journal.join("chain"),3);let catalog=gen(&r.join(DIRS[1]),3);
+    assert_eq!(catalog.exists(),fault!=1);assert_eq!(next.join("baseline.v4").exists(),fault==0);
+    assert!(r.join(DIRS[2]).join("chain-00000000000000000003.attempt").exists());
+    let(owner,key,codec)=open_owner(&s,secret)?;
+    assert!(sync_third_owned(&owner,&key,&codec,"a.bin",2,None,0).is_err());
+    assert!(sync_third_owned(&owner,&key,&codec,"a.bin",1,None,0).is_err());
+    assert!(read_third_owned(&owner,&key,&codec,"other.bin",&o.join("unselected.bin"),None).is_err());
+    let invalid=w.join("must-not-write-in-workspace.bin");
+    assert!(read_third_owned(&owner,&key,&codec,"a.bin",&invalid,None).is_err());assert!(absent(&invalid).is_ok());
+    let invalid_state=s.join("must-not-write-in-state.bin");
+    assert!(read_third_owned(&owner,&key,&codec,"a.bin",&invalid_state,None).is_err());assert!(absent(&invalid_state).is_ok());
+    if fault==0{
+        let member=old_repo.keys().find(|p|p.starts_with(DIRS[0])&&r.join(p).is_file()&&fs::metadata(r.join(p)).is_ok_and(|m|m.len()>0))
+            .context("retained prior physical member")?;
+        let member=r.join(member);let member_id=security::identity(&member,false)?;
+        let original=fs::read(&member)?;let mut changed=original[0]^1;
+        let mut f=fs::OpenOptions::new().write(true).open(&member)?;f.write_all(&[changed])?;f.sync_all()?;drop(f);
+        assert_eq!(security::identity(&member,false)?,member_id);
+        let tampered=o.join("must-not-read-tampered-history.bin");
+        assert!(read_third_owned(&owner,&key,&codec,"a.bin",&tampered,None).is_err());assert!(absent(&tampered).is_ok());
+        changed=original[0];let mut f=fs::OpenOptions::new().write(true).open(&member)?;f.write_all(&[changed])?;f.sync_all()?;drop(f);
+        assert_eq!(fs::read(&member)?,original);assert_eq!(security::identity(&member,false)?,member_id);
+        assert_eq!(snapshot(&r,None)?,after_repo);
+    }
+    let wrong=o.join("never-fallback-second.bin");
+    assert!(read_next_owned(&owner,&key,&codec,"a.bin",&wrong,None).is_err());assert!(absent(&wrong).is_ok());
+    let output=o.join("third-cold.bin");
+    // The independently authenticated cold read is valid with the original
+    // local source absent, but an interrupted transaction cannot fall back.
+    fs::remove_file(&source)?;
+    let read=read_third_owned(&owner,&key,&codec,"a.bin",&output,None);
+    if fault==0{let result=read?;assert_eq!(result["generation"],3);assert_eq!(result["status"],"cold_read_verified");assert_eq!(fs::read(&output)?,expected);}else{assert!(read.is_err());assert!(absent(&output).is_ok());}
+    assert_eq!(snapshot(&r,None)?,after_repo);assert_eq!(snapshot(&s,Some(&owner))?,after_state);
+    drop(owner);drop(key);drop(codec);
+    assert_eq!(snapshot(&s,None)?,after_state);lease.verify()?;Ok(())
+}
+#[cfg(test)]
+#[test] fn managed_streaming_v4_third_actual_commit_cold_and_no_fallback()->Result<()>{third_transaction_fixture(0)}
+#[cfg(test)]
+#[test] fn managed_streaming_v4_third_actual_interrupted_no_replay_or_fallback()->Result<()>{third_transaction_fixture(1)}
+#[cfg(test)]
+#[test] fn managed_streaming_v4_third_actual_lost_result_no_replay_or_fallback()->Result<()>{third_transaction_fixture(2)}

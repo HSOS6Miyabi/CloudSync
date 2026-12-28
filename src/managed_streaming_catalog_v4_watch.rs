@@ -1,19 +1,22 @@
 //! Explicit foreground bounded automatic selected-file watch for the fresh
 //! marker4 profile only. No OS background service, existing V1/V3 migration,
-//! deletion propagation, replay, rename/adoption, generation3 or ID7 caller.
+//! deletion propagation, replay, rename/adoption, generation>3 or ID7 caller.
 use super::*;
+#[path="managed_streaming_catalog_v4_watch_control.rs"] mod control;
 use super::super::successor::SecondOutcome;
+use super::super::successor::chain::ThirdOutcome;
 const MAX_POLLS:u32=120;
-const MAX_GENERATION:u64=2;
+const DEFAULT_GENERATION:u64=2;
+const MAX_GENERATION:u64=3;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
 #[serde(rename_all="snake_case")]
 enum PollStatus{
-    CommittedFirst,CommittedSecond,NoChange,
+    CommittedFirst,CommittedSecond,CommittedThird,NoChange,
     SourceMissingHold,SourceIdentityConflict,SourceUnqualifiedHold,GenerationLimitHold,
     UnknownRetainedHold,ProfileChangedHold,
 }
 impl PollStatus{
-    fn terminal(self)->bool{!matches!(self,Self::CommittedFirst|Self::CommittedSecond|Self::NoChange)}
+    fn terminal(self)->bool{!matches!(self,Self::CommittedFirst|Self::CommittedSecond|Self::CommittedThird|Self::NoChange)}
 }
 #[derive(Debug,Serialize)]
 struct WatchEvent{poll:u32,status:PollStatus,generation:Option<u64>}
@@ -28,14 +31,21 @@ impl ProfilePin{
     }
 }
 fn event(poll:u32,status:PollStatus,generation:Option<u64>)->WatchEvent{WatchEvent{poll,status,generation}}
-fn poll_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,selected:&str,material:Option<&ContentKeyMaterial<'_>>,poll:u32)->Result<WatchEvent>{
+fn poll_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,selected:&str,material:Option<&ContentKeyMaterial<'_>>,poll:u32,limit:u64,admission:Option<&control::Claim>)->Result<WatchEvent>{
     let(p,blob)=owner.profile.as_ref().context("V4 watch authenticated profile")?;
     ensure!(path_allowed(selected)&&selected==p.selected,"V4 watch selected path differs");material_matches(p,material)?;
+    match admission{Some(claim)=>control::ensure_controlled_mutation(owner,key,claim)?,None=>control::ensure_uncontrolled_mutation(owner)?,}
     // Same held repository writer for authentication, local observation and
     // any actual mutation. Never inspect/import an alternative profile.
     let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,owner,&p.route,REVISION)?;
-    let head=match store.inspect_watch_head(key,&p.route,REVISION,selected,&p.logical_id,&p.workspace_id,
-        &p.state.join(JOURNAL),&p.state.join(SCRATCH),&blob.digest,material,||owner.current()){
+    let inspected=if limit==3&&exact_names(&p.repository.join(DIRS[1]),&["generation-00000000000000000001","generation-00000000000000000002","generation-00000000000000000003"]).is_ok(){
+        store.inspect_third_watch_head(key,&p.route,REVISION,selected,&p.logical_id,&p.workspace_id,&p.state.join(JOURNAL),
+            &blob.digest,material,codec,||owner.current())
+    }else{
+        store.inspect_watch_head(key,&p.route,REVISION,selected,&p.logical_id,&p.workspace_id,
+            &p.state.join(JOURNAL),&p.state.join(SCRATCH),&blob.digest,material,||owner.current())
+    };
+    let head=match inspected{
         Ok(value)=>value,Err(_)=>return Ok(event(poll,PollStatus::UnknownRetainedHold,None))
     };
     let source=p.workspace.join(selected);
@@ -64,8 +74,8 @@ fn poll_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,sele
     // First/second put routes independently full-hash the same held source;
     // do not repeat that whole read merely for scheduling. At the current
     // generation bound, differing extent is already a terminal limit; only
-    // same-extent gen2 requires a content comparison before latest no-op.
-    let digest=if head.generation==2&&head.logical_bytes==bytes{
+    // same-extent terminal generation requires content comparison for no-op.
+    let digest=if head.generation==limit&&head.logical_bytes==bytes{
         let mut h=blake3::Hasher::new();let mut buf=vec![0;64*1024];let mut left=bytes;
         while left>0{let n=left.min(buf.len() as u64) as usize;file.read_exact(&mut buf[..n])?;h.update(&buf[..n]);left-=n as u64;}
         ensure!(file.read(&mut [0])?==0,"V4 watch source EOF");check(&file)?;Some(h.finalize().to_hex().to_string())
@@ -89,10 +99,18 @@ fn poll_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,sele
                 SecondOutcome::UncertainAfterAttempt=>event(poll,PollStatus::UnknownRetainedHold,None),
             }
         },
+        2 if limit==3=>{
+            match store.sync_third_selected(key,&p.route,REVISION,selected,&p.logical_id,&p.workspace,&p.workspace_id,
+                &p.state.join(JOURNAL),&p.state.join(SCRATCH),&blob.digest,material,codec,||check(&file),0)?{
+                ThirdOutcome::NoChange=>event(poll,PollStatus::NoChange,Some(2)),
+                ThirdOutcome::CommittedGeneration3=>event(poll,PollStatus::CommittedThird,Some(3)),
+                ThirdOutcome::UncertainAfterAttempt=>event(poll,PollStatus::UnknownRetainedHold,None),
+            }
+        },
         2=>{
             if head.logical_bytes!=bytes||head.logical_digest.as_deref()!=digest.as_deref(){
-                // Current typed successor implementation is exactly bounded
-                // 1→2. No implicit generation3 or stale first proof fallback;
+                // Legacy/default watch is explicitly bounded at generation2.
+                // No implicit opt-in or stale first proof fallback;
                 // retain the verified metadata and report a limit, not sync.
                 event(poll,PollStatus::GenerationLimitHold,Some(2))
             }else{
@@ -105,14 +123,31 @@ fn poll_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,sele
                 event(poll,PollStatus::NoChange,Some(2))
             }
         },
+        3 if limit==3=>{
+            if head.logical_bytes!=bytes||head.logical_digest.as_deref()!=digest.as_deref(){
+                event(poll,PollStatus::GenerationLimitHold,Some(3))
+            }else{
+                // Reopen all three metadata/member proofs while the same
+                // exact current source is held; no output or fourth attempt.
+                let exact=store.inspect_third_watch_head(key,&p.route,REVISION,selected,&p.logical_id,&p.workspace_id,
+                    &p.state.join(JOURNAL),&blob.digest,material,codec,||check(&file))?;
+                ensure!(exact.generation==3&&exact.source_id.as_deref()==Some(id.as_str())&&exact.logical_bytes==bytes&&
+                    exact.logical_digest.as_deref()==digest.as_deref(),"V4 third watcher latest proof differs");
+                event(poll,PollStatus::NoChange,Some(3))
+            }
+        },
         _=>event(poll,PollStatus::UnknownRetainedHold,None),
     };
     if check(&file).is_err(){return Ok(event(poll,PollStatus::UnknownRetainedHold,None))}
     Ok(result)
 }
 fn watch_owned(state:&Path,selected:&str,secret:&str,content:Option<&ContentSecret>,interval_seconds:u64,max_polls:u32,
+    initial_pin:Option<ProfilePin>,between_polls:impl FnMut(u32)->Result<()>)->Result<serde_json::Value>{
+    watch_owned_with_limit(state,selected,secret,content,interval_seconds,max_polls,DEFAULT_GENERATION,initial_pin,between_polls)
+}
+fn watch_owned_with_limit(state:&Path,selected:&str,secret:&str,content:Option<&ContentSecret>,interval_seconds:u64,max_polls:u32,limit:u64,
     initial_pin:Option<ProfilePin>,mut between_polls:impl FnMut(u32)->Result<()>)->Result<serde_json::Value>{
-    ensure!(path_allowed(selected)&&(2..=300).contains(&interval_seconds)&&(1..=MAX_POLLS).contains(&max_polls),
+    ensure!(path_allowed(selected)&&(DEFAULT_GENERATION..=MAX_GENERATION).contains(&limit)&&(2..=300).contains(&interval_seconds)&&(1..=MAX_POLLS).contains(&max_polls),
         "V4 watch explicit selected interval/poll budget");
     let mut pinned=initial_pin;let mut events=Vec::new();
     for poll in 1..=max_polls{
@@ -124,7 +159,7 @@ fn watch_owned(state:&Path,selected:&str,secret:&str,content:Option<&ContentSecr
             if pinned.as_ref().is_some_and(|old|old!=&pin){return Ok(event(poll,PollStatus::ProfileChangedHold,None))}
             if pinned.is_none(){pinned=Some(pin);}
             let material=content.map(ContentSecret::material);material_matches(p,material.as_ref())?;
-            poll_owned(&owner,&key,&codec,selected,material.as_ref(),poll)
+            poll_owned(&owner,&key,&codec,selected,material.as_ref(),poll,limit,None)
         })();
         let observed=match observed{
             Ok(value)=>value,
@@ -140,12 +175,15 @@ fn watch_owned(state:&Path,selected:&str,secret:&str,content:Option<&ContentSecr
     let observed=events.iter().any(|event|!event.status.terminal());
     Ok(serde_json::json!({"mode":"managed_streaming_v4","status":status,"terminal_hold":terminal_hold,
         "generation":last.generation,"automatic_watch_requested":true,"automatic_sync":observed,
-        "automatic_background":false,"watch_active":false,"generation_limit":MAX_GENERATION,
+        "automatic_background":false,"watch_active":false,"generation_limit":limit,
         "interval_seconds":interval_seconds,"max_polls":max_polls,"polls":events.len(),"events":events,
         "explorer_badge_published":false}))
 }
 pub(crate) fn cli_watch(state:&Path,selected:&str,interval_seconds:u64,max_polls:u32,execute:bool)->Result<serde_json::Value>{
-    ensure!(execute&&path_allowed(selected)&&(2..=300).contains(&interval_seconds)&&(1..=MAX_POLLS).contains(&max_polls),
+    cli_watch_with_limit(state,selected,interval_seconds,max_polls,DEFAULT_GENERATION,execute)
+}
+pub(crate) fn cli_watch_with_limit(state:&Path,selected:&str,interval_seconds:u64,max_polls:u32,limit:u64,execute:bool)->Result<serde_json::Value>{
+    ensure!(execute&&path_allowed(selected)&&(DEFAULT_GENERATION..=MAX_GENERATION).contains(&limit)&&(2..=300).contains(&interval_seconds)&&(1..=MAX_POLLS).contains(&max_polls),
         "V4 watch requires explicit execute and bounded interval/polls");
     let secret=master()?;
     // Only the authorized sealed profile decides whether a content key is
@@ -158,10 +196,18 @@ pub(crate) fn cli_watch(state:&Path,selected:&str,interval_seconds:u64,max_polls
     drop(owner);drop(key);drop(codec);
     // Pin before releasing profile from CLI secret discovery; the first
     // poll must reopen this exact authority before touching selected source.
-    watch_owned(state,selected,&secret,content.as_ref(),interval_seconds,max_polls,Some(initial_pin),
+    watch_owned_with_limit(state,selected,&secret,content.as_ref(),interval_seconds,max_polls,limit,Some(initial_pin),
         |_|{std::thread::sleep(std::time::Duration::from_secs(interval_seconds));Ok(())})
 }
 
+pub(super) fn ensure_uncontrolled_mutation(owner:&Owner)->Result<()>{control::ensure_uncontrolled_mutation(owner)}
+pub(crate) fn cli_control_path(state:&Path)->Result<serde_json::Value>{control::cli_control_path(state)}
+pub(crate) fn cli_control_init(state:&Path,path:&Path,execute:bool)->Result<serde_json::Value>{control::cli_control_init(state,path,execute)}
+pub(crate) fn cli_control_request(state:&Path,path:&Path,action:&str,execute:bool)->Result<serde_json::Value>{control::cli_control_request(state,path,action,execute)}
+pub(crate) fn cli_control_status(state:&Path,path:&Path)->Result<serde_json::Value>{control::cli_control_status(state,path)}
+pub(crate) fn cli_watch_controlled(state:&Path,selected:&str,path:&Path,interval:u64,max_polls:u32,limit:u64,execute:bool)->Result<serde_json::Value>{
+    control::cli_watch_controlled(state,selected,path,interval,max_polls,limit,execute)
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -286,6 +332,73 @@ mod tests{
         assert_eq!((snapshot(&f.r.join(DIRS[0]))?,snapshot(&f.r.join(DIRS[1]))?,snapshot(&f.r.join(DIRS[2]))?,snapshot(&journal)?),before);
         assert_eq!(fs::read(journal.join("selected.pending"))?,pending);
         assert!(absent(&gen(&f.r.join(DIRS[1]),2)).is_ok());assert!(absent(&journal.join("baseline.v4")).is_ok());
+        f._root.verify()?;Ok(())
+    }
+
+    #[test]
+    fn managed_streaming_v4_watch_opt_in_third_automatic_noop_and_limit()->Result<()>{
+        let f=fixture()?;let id=file_id(&f.source)?;let pinned=pin(&f)?;
+        let mut waits=Vec::new();let mut old1=None;let mut old2=None;
+        let result=watch_owned_with_limit(&f.s,"a.bin",SECRET,None,2,7,3,Some(pinned.clone()),|after|{
+            waits.push(after);
+            match after{
+                1=>{old1=Some(fs::read(gen(&f.r.join(DIRS[1]),1))?);},
+                2=>change_first_byte(&f.source,0x7a,&id)?,
+                3=>{old2=Some(fs::read(gen(&f.r.join(DIRS[1]),2))?);},
+                4=>change_first_byte(&f.source,0x91,&id)?,
+                5=>{}, // exact current gen3 no-op
+                6=>change_first_byte(&f.source,0xa3,&id)?,
+                _=>anyhow::bail!("unexpected V4 third fixture poll"),
+            }Ok(())
+        })?;
+        assert_eq!(waits,vec![1,2,3,4,5,6]);
+        assert_eq!(statuses(&result)?,vec!["committed_first","no_change","committed_second","no_change","committed_third","no_change","generation_limit_hold"]);
+        assert_eq!(result["generation_limit"],3);assert_eq!(result["generation"],3);assert_eq!(result["terminal_hold"],true);
+        assert_eq!(result["automatic_sync"],true);assert_eq!(result["automatic_background"],false);assert_eq!(result["explorer_badge_published"],false);
+        assert_eq!(result["events"].as_array().context("third watch events")?.iter().map(|e|e["generation"].as_u64()).collect::<Vec<_>>(),
+            vec![Some(1),Some(1),Some(2),Some(2),Some(3),Some(3),Some(3)]);
+        exact_names(&f.r.join(DIRS[1]),&["generation-00000000000000000001","generation-00000000000000000002","generation-00000000000000000003"])?;
+        assert_eq!(fs::read(gen(&f.r.join(DIRS[1]),1))?,old1.context("first retained head")?);
+        assert_eq!(fs::read(gen(&f.r.join(DIRS[1]),2))?,old2.context("second retained head")?);
+        assert_eq!(file_id(&f.source)?,id);assert_eq!(pin(&f)?,pinned);
+        // Legacy/default callers never adopt a later format or use a stale
+        // generation2 proof. Opt-in generation4 is not implemented.
+        let old=watch_owned(&f.s,"a.bin",SECRET,None,2,1,Some(pinned.clone()),|_|anyhow::bail!("no wait"))?;
+        assert_eq!(statuses(&old)?,vec!["unknown_retained_hold"]);
+        assert!(watch_owned_with_limit(&f.s,"a.bin",SECRET,None,2,1,4,Some(pinned),|_|anyhow::bail!("no wait")).is_err());
+        let mut expected=f.initial.clone();expected[0]=0x91;fs::remove_file(&f.source)?;
+        let(owner,key,codec)=open_owner(&f.s,SECRET)?;let out=f.o.join("latest-third.bin");
+        assert_eq!(read_third_owned(&owner,&key,&codec,"a.bin",&out,None)?["generation"],3);
+        assert_eq!(fs::read(&out)?,expected);f._root.verify()?;Ok(())
+    }
+    #[test]
+    fn managed_streaming_v4_watch_opt_in_retained_third_attempt_no_replay()->Result<()>{
+        let f=fixture()?;let id=file_id(&f.source)?;let pinned=pin(&f)?;
+        let result=watch_owned_with_limit(&f.s,"a.bin",SECRET,None,2,2,3,Some(pinned.clone()),|after|{
+            ensure!(after==1,"fixture second poll");change_first_byte(&f.source,0x6a,&id)
+        })?;
+        assert_eq!(statuses(&result)?,vec!["committed_first","committed_second"]);change_first_byte(&f.source,0x7b,&id)?;
+        // One synthetic lost result after the third catalog rename. The
+        // watcher must never retry it or reinterpret generation2 as latest.
+        let(owner,key,codec)=open_owner(&f.s,SECRET)?;
+        assert_eq!(sync_third_owned(&owner,&key,&codec,"a.bin",2,None,2)?["status"],"held_after_attempt");
+        drop(owner);drop(key);drop(codec);
+        let journal=gen(&f.s.join(JOURNAL).join("chain"),3);
+        let snapshot=|p:&Path|->Result<Vec<String>>{
+            let mut v=fs::read_dir(p)?.map(|e|e?.file_name().into_string().map_err(|_|anyhow::anyhow!("fixture census"))).collect::<Result<Vec<_>>>()?;
+            v.sort();Ok(v)
+        };
+        let old=(snapshot(&f.r.join(DIRS[0]))?,snapshot(&f.r.join(DIRS[1]))?,snapshot(&f.r.join(DIRS[2]))?,snapshot(&journal)?);
+        let pending=fs::read(journal.join("selected.pending"))?;
+        let catalog=fs::read(gen(&f.r.join(DIRS[1]),3))?;
+        assert!(absent(&journal.join("baseline.v4")).is_ok());
+        let held=watch_owned_with_limit(&f.s,"a.bin",SECRET,None,2,5,3,Some(pinned),|_|anyhow::bail!("must not wait"))?;
+        assert_eq!(statuses(&held)?,vec!["unknown_retained_hold"]);assert!(held["generation"].is_null());assert_eq!(held["automatic_sync"],false);
+        assert_eq!((snapshot(&f.r.join(DIRS[0]))?,snapshot(&f.r.join(DIRS[1]))?,snapshot(&f.r.join(DIRS[2]))?,snapshot(&journal)?),old);
+        assert_eq!(fs::read(journal.join("selected.pending"))?,pending);assert_eq!(fs::read(gen(&f.r.join(DIRS[1]),3))?,catalog);
+        assert!(absent(&journal.join("baseline.v4")).is_ok());
+        let(owner,key,codec)=open_owner(&f.s,SECRET)?;let out=f.o.join("not-fallback.bin");
+        assert!(read_third_owned(&owner,&key,&codec,"a.bin",&out,None).is_err());assert!(absent(&out).is_ok());
         f._root.verify()?;Ok(())
     }
 }

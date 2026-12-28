@@ -1,0 +1,304 @@
+//! Additive strict raw stored-range adapter for future managed WPS packs.
+//! No caller or ordinary hydration change. An expected object/range and
+//! approved storage authority must come from a separately authorized
+//! managed catalog/owner, not untrusted URL or a path selected by a user
+//! entry. A successful read is historical evidence, not remote CAS.
+use super::*;
+use reqwest::header::{HeaderMap,HeaderName,ACCEPT_ENCODING,CONTENT_ENCODING,TRANSFER_ENCODING};
+use std::{net::SocketAddr,time::Instant};
+
+fn lower_hex(s:&str,n:usize)->bool{
+    s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+}
+#[derive(Clone,PartialEq,Eq)]
+pub struct ExpectedRawObjectV2{
+    pub userid:i64,pub companyid:i64,pub is_company_account:bool,
+    pub group:i64,pub parent:i64,pub file:i64,pub version:i64,
+    pub name:String,pub stored_bytes:u64,pub stored_sha1:String,
+}
+impl ExpectedRawObjectV2{
+    fn validate(&self)->Result<()>{
+        ensure!(self.userid>0&&(if self.is_company_account{self.companyid>0}else{self.companyid>=0})
+            &&self.group>0&&self.parent>0&&self.file>0&&self.file!=self.parent&&self.version>0
+            &&self.stored_bytes>0&&valid_path(&self.name)&&!self.name.contains('/')
+            &&lower_hex(&self.stored_sha1,40),"WPS raw immutable object expectation invalid");
+        Ok(())
+    }
+    fn require_login(&self,login:&LoginInfo)->Result<()>{
+        ensure!(self.userid==login.userid&&self.companyid==login.companyid&&self.is_company_account==login.is_company_account,
+            "WPS raw immutable object account changed");Ok(())
+    }
+}
+/// Exact approved HTTPS DNS authority and already independently qualified
+/// public addresses. Caller owns DNS/approval/timeout validation; this
+/// adapter pins those addresses and never dynamically resolves a ticket host.
+pub struct ApprovedRawStorageV2{host:String,addresses:Vec<SocketAddr>,deadline:Instant}
+impl ApprovedRawStorageV2{
+    pub fn new(host:&str,mut addresses:Vec<SocketAddr>,valid_for:Duration)->Result<Self>{
+        ensure!(!valid_for.is_zero()&&valid_for<=Duration::from_secs(300),"WPS raw storage approval duration invalid");
+        ensure!(seed_only_approved_authorities(&[host.to_owned()])?==vec![host.to_owned()]
+            &&!matches!(host,"account.wps.cn"|"drive.wps.cn"|"365.kdocs.cn"),
+            "WPS raw storage authority unqualified");
+        ensure!(!addresses.is_empty()&&addresses.len()<=32&&addresses.iter().all(|v|v.port()==443&&seed_only_public_address(v.ip())),
+            "WPS raw storage approved addresses unqualified");
+        addresses.sort();addresses.dedup();
+        let deadline=Instant::now().checked_add(valid_for).context("WPS raw storage approval deadline overflow")?;
+        Ok(Self{host:host.into(),addresses,deadline})
+    }
+    fn remaining_at(&self,now:Instant)->Result<Duration>{
+        self.deadline.checked_duration_since(now).filter(|v|!v.is_zero()).context("WPS raw storage approval expired")
+    }
+    fn require_live_at(&self,now:Instant)->Result<()>{self.remaining_at(now).map(|_|())}
+    fn qualify_ticket(&self,raw:&str)->Result<reqwest::Url>{
+        self.require_live_at(Instant::now())?;
+        ensure!(raw.len()<=16384&&seed_only_storage_host(raw)?==self.host,"WPS raw storage ticket authority changed");
+        reqwest::Url::parse(raw).map_err(|_|anyhow!("WPS raw storage ticket invalid"))
+    }
+}
+/// Expected range from the authenticated immutable pack manifest, not the
+/// storage server. Merely constructing a value does not create authority.
+pub struct StrictRawRangeGrantV2{object:ExpectedRawObjectV2,offset:u64,len:usize,digest:String,used:std::sync::atomic::AtomicBool}
+impl StrictRawRangeGrantV2{
+    pub fn new(object:ExpectedRawObjectV2,offset:u64,len:usize,expected_blake3:&str)->Result<Self>{
+        object.validate()?;
+        ensure!(len>0&&len<=4*1024*1024&&offset.checked_add(len as u64).is_some_and(|end|end<=object.stored_bytes)
+            &&lower_hex(expected_blake3,64),"WPS exact bounded raw range invalid");
+        Ok(Self{object,offset,len,digest:expected_blake3.into(),used:std::sync::atomic::AtomicBool::new(false)})
+    }
+    fn end(&self)->u64{self.offset+self.len as u64}
+    fn verify_bytes(&self,body:&[u8])->Result<()>{
+        ensure!(body.len()==self.len&&blake3::hash(body).to_hex().as_str()==self.digest,"WPS raw range digest/extent differs");
+        Ok(())
+    }
+}
+
+/// Deliberately exact one-layer canonical metadata only. No WpsFile
+/// serde defaults, aliases/wrapper conflict or provider-derived path guess.
+fn strict_raw_object(raw:&Value,expected:&ExpectedRawObjectV2)->Result<()>{
+    ensure!(raw.get("result").is_none_or(|v|v.as_str()==Some("ok")),"WPS raw object metadata result unqualified");
+    let body=match(raw.get("fileinfo"),raw.get("data")){
+        (Some(one),None)=>one,
+        (None,Some(one)) if one.get("fileinfo").is_none()&&one.get("data").is_none()=>one,
+        (None,None)=>raw,
+        _=>bail!("WPS raw object metadata wrapper ambiguous"),
+    };
+    let canonical=["id","groupid","parentid","fver","fname","ftype","deleted","fsize","fsha"];
+    let aliases=["Id","fileid","fileId","FileId","file_id","groupId","GroupId","group_id",
+        "parentId","ParentId","parent_id","version","Version","filetype","type","Type","name","Name",
+        "file_name","Deleted","size","Size","sha1","hex_sha1","HexSha1","file_sha1"];
+    if !std::ptr::eq(raw,body){
+        ensure!(!canonical.iter().chain(aliases.iter()).any(|key|raw.get(*key).is_some()),
+            "WPS raw object competing envelope identity");
+    }
+    let map=body.as_object().context("WPS raw object metadata body absent")?;
+    ensure!(!aliases.iter().any(|key|map.contains_key(*key))&&!map.contains_key("fileinfo")&&!map.contains_key("data")
+        &&body.get("result").is_none_or(|v|v.as_str()==Some("ok")),"WPS raw object metadata aliases held");
+    ensure!(body.get("id").and_then(Value::as_i64)==Some(expected.file)
+        &&body.get("groupid").and_then(Value::as_i64)==Some(expected.group)
+        &&body.get("parentid").and_then(Value::as_i64)==Some(expected.parent)
+        &&body.get("fver").and_then(Value::as_i64)==Some(expected.version)
+        &&body.get("fname").and_then(Value::as_str)==Some(expected.name.as_str())
+        &&body.get("ftype").and_then(Value::as_str)==Some("file")
+        &&body.get("deleted").and_then(Value::as_bool)==Some(false)
+        &&body.get("fsize").and_then(Value::as_u64)==Some(expected.stored_bytes)
+        &&body.get("fsha").and_then(Value::as_str)==Some(expected.stored_sha1.as_str()),
+        "WPS raw immutable object identity/extent/version differs");
+    Ok(())
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RawControl{Login,Metadata(i64),Ticket{group:i64,file:i64}}
+impl RawControl{
+    fn fixed_request(self)->(String,Vec<(String,String)>){
+        match self{
+            Self::Login=>(format!("{DEFAULT_ACCOUNT}/api/v3/islogin"),vec![]),
+            Self::Metadata(file)=>(format!("{DEFAULT_DRIVE}/api/v5/files/{file}/metadata"),
+                vec![("include".into(),"group".into())]),
+            Self::Ticket{group,file}=>(format!("{DEFAULT_DRIVE}/api/v5/groups/{group}/files/{file}/download"),
+                vec![("support_checksums".into(),"sha1".into())]),
+        }
+    }
+}
+fn one<'h>(headers:&'h HeaderMap,name:HeaderName)->Result<Option<&'h str>>{
+    let all=headers.get_all(name);let mut values=all.iter();
+    let first=values.next().map(|v|v.to_str().map_err(|_|anyhow!("WPS raw range response header invalid"))).transpose()?;
+    ensure!(values.next().is_none(),"WPS raw range response header duplicate");Ok(first)
+}
+/// 206 only, exact unique Content-Range/Length, no content/transfer
+/// transformation and bounded exact+1 body. No 200/full-file fallback.
+fn verify_range(grant:&StrictRawRangeGrantV2,status:reqwest::StatusCode,headers:&HeaderMap,body:impl Read)->Result<Vec<u8>>{
+    ensure!(status==reqwest::StatusCode::PARTIAL_CONTENT,"WPS raw range requires exact 206");
+    let range=format!("bytes {}-{}/{}",grant.offset,grant.end()-1,grant.object.stored_bytes);
+    ensure!(one(headers,CONTENT_RANGE)?==Some(range.as_str()),"WPS raw range Content-Range differs");
+    let len=grant.len.to_string();
+    ensure!(one(headers,CONTENT_LENGTH)?==Some(len.as_str()),"WPS raw range Content-Length differs");
+    ensure!(one(headers,CONTENT_TYPE)?.is_none_or(|v|v=="application/octet-stream")
+        &&one(headers,CONTENT_ENCODING)?.is_none_or(|v|v=="identity")&&one(headers,TRANSFER_ENCODING)?.is_none(),
+        "WPS raw range representation/transfer encoding unqualified");
+    let mut bytes=Vec::with_capacity(grant.len);
+    body.take(grant.len as u64+1).read_to_end(&mut bytes).map_err(|_|anyhow!("WPS raw range bounded body unavailable"))?;
+    grant.verify_bytes(&bytes)?;Ok(bytes)
+}
+fn qualified_read(grant:&StrictRawRangeGrantV2,authority:&ApprovedRawStorageV2,
+    mut control:impl FnMut(RawControl)->Result<Value>,
+    storage:impl FnOnce(reqwest::Url,&StrictRawRangeGrantV2)->Result<Vec<u8>>)->Result<Vec<u8>>{
+    grant.object.validate()?;authority.require_live_at(Instant::now())?;
+    ensure!(grant.used.compare_exchange(false,true,std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire).is_ok(),"WPS raw range grant already consumed; no replay");
+    grant.object.require_login(&fresh_codec_login(&control(RawControl::Login)?)?)?;
+    strict_raw_object(&control(RawControl::Metadata(grant.object.file))?,&grant.object)?;
+    let ticket=control(RawControl::Ticket{group:grant.object.group,file:grant.object.file})?;
+    ensure!(ticket.get("result").is_none_or(|v|v.as_str()==Some("ok"))&&ticket.get("data").is_none()
+        &&ticket.get("fileinfo").is_none(),"WPS raw ticket envelope unqualified");
+    // The ordinary ticket may contain only a URL; any supplied identity or
+    // checksum evidence must not contradict the exact requested object.
+    for (key,want) in [("groupid",grant.object.group),("group_id",grant.object.group),
+        ("id",grant.object.file),("fileid",grant.object.file),("file_id",grant.object.file),
+        ("parentid",grant.object.parent),("parent_id",grant.object.parent),("fver",grant.object.version)]{
+        ensure!(ticket.get(key).is_none_or(|v|v.as_i64()==Some(want)),"WPS raw ticket identity differs");
+    }
+    for key in ["fsha","sha1"]{
+        ensure!(ticket.get(key).is_none_or(|v|v.as_str()==Some(grant.object.stored_sha1.as_str())),
+            "WPS raw ticket checksum differs");
+    }
+    for key in ["fsize","size"]{
+        ensure!(ticket.get(key).is_none_or(|v|v.as_u64()==Some(grant.object.stored_bytes)),
+            "WPS raw ticket extent differs");
+    }
+    for key in ["fname","name"]{
+        ensure!(ticket.get(key).is_none_or(|v|v.as_str()==Some(grant.object.name.as_str())),
+            "WPS raw ticket name differs");
+    }
+    ensure!(ticket.get("ftype").is_none_or(|v|v.as_str()==Some("file"))
+        &&ticket.get("deleted").is_none_or(|v|v.as_bool()==Some(false)),"WPS raw ticket type/live state differs");
+    ensure!(!["Id","fileId","FileId","groupId","GroupId","parentId","ParentId","version","Version","Size","HexSha1","hex_sha1","file_sha1","file_name","Name","type","Type","Deleted","filetype"]
+        .iter().any(|key|ticket.get(*key).is_some()),"WPS raw ticket aliases held");
+    let raw=ticket.get("url").and_then(Value::as_str).context("WPS raw object ticket absent")?;
+    let url=authority.qualify_ticket(raw)?;
+    let bytes=storage(url,grant)?;
+    grant.verify_bytes(&bytes)?;
+    strict_raw_object(&control(RawControl::Metadata(grant.object.file))?,&grant.object)?;
+    grant.object.require_login(&fresh_codec_login(&control(RawControl::Login)?)?)?;
+    authority.require_live_at(Instant::now())?;
+    // Only now may the bounded encrypted range leave this owner.
+    Ok(bytes)
+}
+
+impl FreshCodecReadOnlyOwnerV2{
+    fn raw_control(&self,step:RawControl,authority:&ApprovedRawStorageV2)->Result<Value>{
+        let (url,query)=step.fixed_request();
+        let timeout=authority.remaining_at(Instant::now())?.min(Duration::from_secs(45));
+        let response=self.http.get(url).header(COOKIE,self.cookie.clone()).header(ACCEPT,"application/json")
+            .query(&query).timeout(timeout).send().map_err(|_|anyhow!("WPS raw readonly control unavailable"))?;
+        ensure!(response.status().is_success(),"WPS raw readonly control not accepted");
+        let advertised=WpsClient::parse_single_content_length(response.headers(),"WPS raw control")
+            .map_err(|_|anyhow!("WPS raw control length unqualified"))?;
+        let body=read_seed_only_metadata_body(response,advertised).map_err(|_|anyhow!("WPS raw bounded control unavailable"))?;
+        let raw=parse_strict_unique_json(&body).map_err(|_|anyhow!("WPS raw control evidence unqualified"))?;
+        ensure!(raw.get("result").is_none_or(|v|v.as_str()==Some("ok")),"WPS raw control not accepted");
+        Ok(raw)
+    }
+    /// Independent opt-in raw pack range using the managed saved-session
+    /// owner. Never use legacy hydration, transparent decode, automatic
+    /// fallback/retry, arbitrary URL, ambient proxy or credentials at storage.
+    /// Caller must separately hold/requalify current catalog and key grant.
+    pub fn read_strict_raw_range_v2(&self,grant:&StrictRawRangeGrantV2,authority:&ApprovedRawStorageV2)->Result<Vec<u8>>{
+        qualified_read(grant,authority,|step|self.raw_control(step,authority),|url,grant|{
+            let remaining=authority.remaining_at(Instant::now())?;
+            let storage=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+                .no_gzip().no_brotli().no_deflate().no_zstd()
+                .resolve_to_addrs(&authority.host,&authority.addresses)
+                .connect_timeout(remaining.min(Duration::from_secs(15))).timeout(remaining.min(Duration::from_secs(45)))
+                .build().map_err(|_|anyhow!("WPS raw storage transport unavailable"))?;
+            let timeout=authority.remaining_at(Instant::now())?.min(Duration::from_secs(45));
+            let response=storage.get(url).timeout(timeout).header(RANGE,format!("bytes={}-{}",grant.offset,grant.end()-1))
+                .header(ACCEPT,"application/octet-stream").header(ACCEPT_ENCODING,"identity")
+                .send().map_err(|_|anyhow!("WPS raw storage read failed"))?;
+            let status=response.status();let headers=response.headers().clone();
+            verify_range(grant,status,&headers,response)
+        })
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use reqwest::header::HeaderValue;
+    fn headers(range:&str,len:&str)->HeaderMap{
+        let mut h=HeaderMap::new();h.insert(CONTENT_RANGE,HeaderValue::from_str(range).unwrap());
+        h.insert(CONTENT_LENGTH,HeaderValue::from_str(len).unwrap());h
+    }
+    #[test]
+    fn strict_raw_range_verifies_identity_headers_digest_and_no_fallback()->Result<()>{
+        let payload=b"synthetic-range";
+        let expected=ExpectedRawObjectV2{userid:9,companyid:0,is_company_account:false,group:7,parent:6,file:8,
+            version:3,name:"immutable.pack".into(),stored_bytes:1024,stored_sha1:"a".repeat(40)};
+        let make_grant=||StrictRawRangeGrantV2::new(expected.clone(),10,payload.len(),blake3::hash(payload).to_hex().as_str());
+        let grant=make_grant()?;
+        let approval=ApprovedRawStorageV2::new("storage.example.test",vec!["93.184.216.34:443".parse()?],Duration::from_secs(60))?;
+        assert!(ApprovedRawStorageV2::new("storage.example.test",vec!["127.0.0.1:443".parse()?],Duration::from_secs(60)).is_err());
+        assert!(approval.require_live_at(approval.deadline).is_err());
+        assert!(approval.qualify_ticket("https://storage.example.test.evil.test/object?sig=x").is_err());
+        assert!(approval.qualify_ticket("https://user@storage.example.test/object").is_err());
+        let h=headers(&format!("bytes 10-{}/1024",grant.end()-1),&payload.len().to_string());
+        assert_eq!(verify_range(&grant,reqwest::StatusCode::PARTIAL_CONTENT,&h,&payload[..])?,payload);
+        assert!(verify_range(&grant,reqwest::StatusCode::OK,&h,&payload[..]).is_err());
+        assert!(verify_range(&grant,reqwest::StatusCode::RANGE_NOT_SATISFIABLE,&h,&payload[..]).is_err());
+        assert!(verify_range(&grant,reqwest::StatusCode::FOUND,&h,&payload[..]).is_err());
+        let mut duplicate=h.clone();duplicate.append(CONTENT_RANGE,HeaderValue::from_static("bytes 10-24/1024"));
+        assert!(verify_range(&grant,reqwest::StatusCode::PARTIAL_CONTENT,&duplicate,&payload[..]).is_err());
+        let mut duplicate_len=h.clone();duplicate_len.append(CONTENT_LENGTH,HeaderValue::from_str(&payload.len().to_string())?);
+        assert!(verify_range(&grant,reqwest::StatusCode::PARTIAL_CONTENT,&duplicate_len,&payload[..]).is_err());
+        let wrong=headers("bytes 10-24/1025",&payload.len().to_string());
+        assert!(verify_range(&grant,reqwest::StatusCode::PARTIAL_CONTENT,&wrong,&payload[..]).is_err());
+        let mut encoding=h.clone();encoding.insert(CONTENT_ENCODING,HeaderValue::from_static("gzip"));
+        assert!(verify_range(&grant,reqwest::StatusCode::PARTIAL_CONTENT,&encoding,&payload[..]).is_err());
+        let mut multipart=h.clone();multipart.insert(CONTENT_TYPE,HeaderValue::from_static("multipart/byteranges"));
+        assert!(verify_range(&grant,reqwest::StatusCode::PARTIAL_CONTENT,&multipart,&payload[..]).is_err());
+        let mut extra=payload.to_vec();extra.push(0);
+        assert!(verify_range(&grant,reqwest::StatusCode::PARTIAL_CONTENT,&h,&extra[..]).is_err());
+        assert!(verify_range(&grant,reqwest::StatusCode::PARTIAL_CONTENT,&h,&payload[..payload.len()-1]).is_err());
+        let mut corrupt=payload.to_vec();corrupt[0]^=1;
+        assert!(verify_range(&grant,reqwest::StatusCode::PARTIAL_CONTENT,&h,&corrupt[..]).is_err());
+        let login=json!({"result":"ok","userid":9,"companyid":0,"is_company_account":false});
+        let meta=json!({"result":"ok","fileinfo":{"id":8,"groupid":7,"parentid":6,"fver":3,"fname":"immutable.pack","ftype":"file","deleted":false,"fsize":1024,"fsha":"a".repeat(40)}});
+        let ticket=json!({"result":"ok","url":"https://storage.example.test/object?sig=synthetic"});
+        let mut steps=Vec::new();
+        let observed=qualified_read(&grant,&approval,|step|{
+            steps.push(step);Ok(match step{RawControl::Login=>login.clone(),RawControl::Metadata(_)=>meta.clone(),RawControl::Ticket{..}=>ticket.clone()})
+        },|url,grant|{
+            assert_eq!(url.host_str(),Some("storage.example.test"));
+            verify_range(grant,reqwest::StatusCode::PARTIAL_CONTENT,&h,&payload[..])
+        })?;
+        assert_eq!(observed.as_slice(),payload);
+        assert_eq!(steps,vec![RawControl::Login,RawControl::Metadata(8),RawControl::Ticket{group:7,file:8},RawControl::Metadata(8),RawControl::Login]);
+        assert!(qualified_read(&grant,&approval,|_|panic!("no control on consumed range"),|_,_|panic!("no replay")).is_err());
+        let mut stale=meta.clone();stale["fileinfo"]["fver"]=json!(4);
+        assert!(qualified_read(&make_grant()?,&approval,|step|Ok(match step{RawControl::Login=>login.clone(),_=>stale.clone()}),
+            |_,_|panic!("no storage read on stale identity")).is_err());
+        let wrong_ticket=json!({"result":"ok","url":"https://storage.example.test/object","fileid":9});
+        assert!(qualified_read(&make_grant()?,&approval,|step|Ok(match step{RawControl::Login=>login.clone(),
+            RawControl::Metadata(_)=>meta.clone(),RawControl::Ticket{..}=>wrong_ticket.clone()}),
+            |_,_|panic!("no storage on contradictory ticket metadata")).is_err());
+        for contradiction in [json!({"parent_id":9}),json!({"type":"folder"})]{
+            let mut hostile=ticket.clone();
+            for (key,value) in contradiction.as_object().unwrap(){hostile[key]=value.clone();}
+            assert!(qualified_read(&make_grant()?,&approval,|step|Ok(match step{RawControl::Login=>login.clone(),
+                RawControl::Metadata(_)=>meta.clone(),RawControl::Ticket{..}=>hostile.clone()}),
+                |_,_|panic!("no storage on contradictory ticket alias")).is_err());
+        }
+        let bad_ticket=json!({"result":"ok","url":"https://storage.example.test.evil.test/object"});
+        assert!(qualified_read(&make_grant()?,&approval,|step|Ok(match step{RawControl::Login=>login.clone(),
+            RawControl::Metadata(_)=>meta.clone(),RawControl::Ticket{..}=>bad_ticket.clone()}),
+            |_,_|panic!("no storage request on unapproved ticket")).is_err());
+        let mut reads=0;
+        assert!(qualified_read(&make_grant()?,&approval,|step|{
+            reads+=1;Ok(match step{RawControl::Login=>login.clone(),RawControl::Metadata(_) if reads==4=>stale.clone(),
+                RawControl::Metadata(_)=>meta.clone(),RawControl::Ticket{..}=>ticket.clone()})
+        },|_,grant|verify_range(grant,reqwest::StatusCode::PARTIAL_CONTENT,&h,&payload[..])).is_err());
+        let mut reads=0;
+        assert!(qualified_read(&make_grant()?,&approval,|step|{
+            reads+=1;Ok(match step{RawControl::Login if reads==5=>json!({"result":"ok","userid":10,"companyid":0,"is_company_account":false}),
+                RawControl::Login=>login.clone(),RawControl::Metadata(_)=>meta.clone(),RawControl::Ticket{..}=>ticket.clone()})
+        },|_,grant|verify_range(grant,reqwest::StatusCode::PARTIAL_CONTENT,&h,&payload[..])).is_err());
+        Ok(())
+    }
+}

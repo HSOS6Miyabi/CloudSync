@@ -31,6 +31,7 @@ pub trait AuthorizedPreviewIndex{
  }
  pub struct PreviewTicket{current:CurrentPreview}
  impl PreviewTicket{
+  pub(crate) fn current_context(&self)->&CurrentPreview{&self.current}
   pub fn request(&self)->desktop_preview::Request{desktop_preview::Request{profile:self.current.profile.profile.clone(),path:self.current.relative_path.clone(),version:self.current.source.clone(),max_edge:self.current.max_edge}}
  }
  fn opaque(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())}

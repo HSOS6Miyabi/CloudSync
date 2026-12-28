@@ -26,6 +26,14 @@ enum Command{
     /// Report the additive processor-rule capability without opening a profile.
     #[command(hide=true)]
     ProcessorPolicyCapabilities,
+    /// Explicit read-only fresh WPS path-policy admission observation.
+    #[cfg(windows)]
+    #[command(hide=true)]
+    WpsPathPolicyInspect{
+        #[arg(long)]storage:PathBuf,
+        #[arg(long)]state:PathBuf,
+        #[arg(long,required=true)]inspect:bool,
+    },
     /// Report implemented disconnected local folder-selection editors without accessing any profile.
     SelectionCapabilities,
     /// Report implemented pause hydration policy without accessing a profile.
@@ -205,9 +213,24 @@ enum ManagedStreamingV4Command{
     SyncNext{#[arg(long)]path:String,#[arg(long)]expected:u64,#[arg(long,required=true)]execute:bool},
     /// Cold read only an authenticated committed generation2, no replay.
     ReadNext{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
-    /// Foreground bounded automatic sync of the one selected fresh-profile file (at most generation2).
+    /// Explicit generation2 to generation3 update of the same selected physical file.
+    SyncThird{#[arg(long)]path:String,#[arg(long)]expected:u64,#[arg(long,required=true)]execute:bool},
+    /// Cold read only a fully authenticated committed generation3, no fallback.
+    ReadThird{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
+    /// Foreground bounded automatic sync of the one selected fresh-profile file (default generation2, explicitly generation3).
     WatchSelected{#[arg(long)]path:String,#[arg(long,default_value_t=10)]interval_seconds:u64,
-        #[arg(long,default_value_t=60)]max_polls:u32,#[arg(long,required=true)]execute:bool},
+        #[arg(long,default_value_t=60)]max_polls:u32,#[arg(long,default_value_t=2)]generation_limit:u64,#[arg(long,required=true)]execute:bool},
+    /// Discover the sole fixed private control admission path for this authenticated profile.
+    WatchControlPath,
+    /// Explicit fresh one-run private control root, separate from the selected profile.
+    WatchControlInit{#[arg(long)]control:PathBuf,#[arg(long,required=true)]execute:bool},
+    /// Request pause, wake or stop; a request is not a scheduler observation.
+    WatchControlRequest{#[arg(long)]control:PathBuf,#[arg(long,value_parser=["pause","wake","stop"])]action:String,#[arg(long,required=true)]execute:bool},
+    /// Read authenticated retained control history; not a process-liveness claim.
+    WatchControlStatus{#[arg(long)]control:PathBuf},
+    /// Explicit one-run foreground watch with durable claim and safe-boundary controls.
+    WatchSelectedControlled{#[arg(long)]path:String,#[arg(long)]control:PathBuf,#[arg(long,default_value_t=10)]interval_seconds:u64,
+        #[arg(long,default_value_t=60)]max_polls:u32,#[arg(long,default_value_t=2)]generation_limit:u64,#[arg(long,required=true)]execute:bool},
 }
 #[cfg(windows)]
 #[derive(Subcommand)]
@@ -241,6 +264,10 @@ enum ManagedPackedDataCommand{
     ConfigureScheduler{#[arg(long,required=true,num_args=2..=32)]approve:Vec<String>,#[arg(long)]prior_catalog:String,#[arg(long)]prior_baseline:String,#[arg(long,required=true)]execute:bool},
     /// Run one bounded approved marker2 pass; no ordinary workspace discovery or retry.
     RunScheduler{#[arg(long,required=true)]execute:bool},
+    /// Queue one authenticated marker2 selected wake.
+    QueueOrdinary{#[arg(long)]changed:Option<String>,#[arg(long)]sibling:Option<String>,#[arg(long)]prior_catalog:Option<String>,#[arg(long)]prior_baseline:Option<String>,#[arg(long,required=true)]execute:bool},
+    /// Run one marker2 ordinary pass; other ordinary workspaces are unchanged.
+    RunOrdinary{#[arg(long,required=true)]execute:bool},
     /// Explicitly replace one changed selected file with one unchanged packed sibling.
     ReplacePair{#[arg(long)]changed:String,#[arg(long)]sibling:String,#[arg(long)]prior_catalog:String,#[arg(long)]prior_baseline:String,#[arg(long,required=true)]execute:bool},
     ReadReplaced{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
@@ -603,6 +630,16 @@ mod saved_card_test_guard_tests{
 fn run()->Result<()>{
     cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
+    // Explicit isolated read-only probe; never obtain a machine runtime or
+    // desktop profile lease, initialize state or select ordinary backend.
+    #[cfg(windows)]
+    if let Command::WpsPathPolicyInspect{storage,state,inspect}=&a.command{
+        ensure!(*inspect&&a.desktop_profile.is_none()&&a.token.is_none(),
+            "WPS fresh path-policy inspect requires isolated explicit saved-session scope");
+        let out=cloudsync::wps::sync::inspect_fresh_wps_path_policy(storage,state,*inspect)?;
+        println!("{}",serde_json::to_string(&out)?);
+        return Ok(());
+    }
     #[cfg(windows)]
     let _machine_runtime=if matches!(&a.command,Command::MachineUninstallCensus{..}){None}
         else{cloudsync::cloud::machine_runtime_admission()?};
@@ -743,7 +780,14 @@ fn run()->Result<()>{
             ManagedStreamingV4Command::ReadFirst{path,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_first(state,path,output,*execute)?,
             ManagedStreamingV4Command::SyncNext{path,expected,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_sync_next(state,path,*expected,*execute)?,
             ManagedStreamingV4Command::ReadNext{path,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_next(state,path,output,*execute)?,
-            ManagedStreamingV4Command::WatchSelected{path,interval_seconds,max_polls,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch(state,path,*interval_seconds,*max_polls,*execute)?,
+            ManagedStreamingV4Command::SyncThird{path,expected,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_sync_third(state,path,*expected,*execute)?,
+            ManagedStreamingV4Command::ReadThird{path,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_third(state,path,output,*execute)?,
+            ManagedStreamingV4Command::WatchSelected{path,interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_with_limit(state,path,*interval_seconds,*max_polls,*generation_limit,*execute)?,
+            ManagedStreamingV4Command::WatchControlPath=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_path(state)?,
+            ManagedStreamingV4Command::WatchControlInit{control,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_init(state,control,*execute)?,
+            ManagedStreamingV4Command::WatchControlRequest{control,action,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_request(state,control,action,*execute)?,
+            ManagedStreamingV4Command::WatchControlStatus{control}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_status(state,control)?,
+            ManagedStreamingV4Command::WatchSelectedControlled{path,control,interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_controlled(state,path,control,*interval_seconds,*max_polls,*generation_limit,*execute)?,
         };
         println!("{}",serde_json::to_string(&out)?);
         ensure!(out["status"]!="held_after_attempt"&&out["terminal_hold"].as_bool()!=Some(true),
@@ -815,11 +859,13 @@ fn run()->Result<()>{
             ManagedPackedDataCommand::PutNext{select,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_put_next(state,select.clone(),prior_catalog,prior_baseline,*execute)?,
             ManagedPackedDataCommand::ConfigureScheduler{approve,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_configure_scheduler(state,approve.clone(),prior_catalog,prior_baseline,*execute)?,
             ManagedPackedDataCommand::RunScheduler{execute}=>cloudsync::local_managed_repository::managed_packed_data_run_scheduler(state,*execute)?,
+            ManagedPackedDataCommand::QueueOrdinary{changed,sibling,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_queue_ordinary(state,changed.as_deref(),sibling.as_deref(),prior_catalog.as_deref(),prior_baseline.as_deref(),*execute)?,
+            ManagedPackedDataCommand::RunOrdinary{execute}=>cloudsync::local_managed_repository::managed_packed_data_run_ordinary(state,*execute)?,
             ManagedPackedDataCommand::ReplacePair{changed,sibling,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_replace(state,changed,sibling,prior_catalog,prior_baseline,*execute)?,
             ManagedPackedDataCommand::ReadReplaced{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_replaced(state,path,output,*execute)?,
             ManagedPackedDataCommand::ReadNext{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_next(state,path,output,*execute)?,
         };
-        println!("{}",serde_json::to_string(&out)?);ensure!(out["status"]!="held_retained_state"&&out["status"]!="held_singleton_requires_separate_scope","packed state unresolved or singleton; inspect retained state, do not replay");ensure!(out["status"]!="held_existing_source_changed","packed scheduler previously selected source changed/missing; replacement not supported, no mutation");ensure!(out["status"]!="held_committed_receipt_unknown","packed replacement historical commit observed but current receipt unqualified; inspect, do not replay");return Ok(())
+        println!("{}",serde_json::to_string(&out)?);ensure!(out["status"]!="held_retained_state"&&out["status"]!="held_singleton_requires_separate_scope","packed state unresolved or singleton; inspect retained state, do not replay");ensure!(out["status"]!="held_existing_source_changed","packed scheduler previously selected source changed/missing; replacement not supported, no mutation");ensure!(out["status"]!="held_before_attempt","marker2 ordinary owner/control changed before submission; stage may remain, inspect");ensure!(out["status"]!="held_wake_receipt_unknown","marker2 ordinary wake receipt unknown; inspect, do not replay");ensure!(out["status"]!="held_committed_receipt_unknown","packed replacement historical commit observed but current receipt unqualified; inspect, do not replay");return Ok(())
     }
     #[cfg(windows)]
     if let Command::ManagedLocal{state,command}=&a.command{
@@ -971,6 +1017,8 @@ fn run()->Result<()>{
     match a.command{
         Command::TransportCapabilities=>unreachable!("reported before backend initialization"),
         Command::ProcessorPolicyCapabilities=>unreachable!("reported before backend initialization"),
+        #[cfg(windows)]
+        Command::WpsPathPolicyInspect{..}=>unreachable!("handled before machine/profile initialization"),
         Command::SelectionCapabilities=>unreachable!("reported before backend initialization"),
         Command::PauseHydrationCapabilities=>unreachable!("reported before backend initialization"),
         Command::WpsStartupStopCapabilities=>unreachable!("reported before backend initialization"),
@@ -1553,6 +1601,19 @@ fn managed_split_v3_explicit_cli_is_distinct_and_requires_execute(){
 
 #[cfg(all(test,windows))]
 #[test]
+fn wps_path_policy_inspect_cli_requires_explicit_readonly_flag(){
+ std::thread::Builder::new().name("wps-fresh-inspect-parser-fixture".into()).stack_size(32*1024*1024)
+  .spawn(||{
+    let missing=Args::try_parse_from(["cloudsync","wps-path-policy-inspect","--storage","fixture","--state","fresh"]);
+    assert!(missing.is_err());
+    let parsed=Args::try_parse_from(["cloudsync","wps-path-policy-inspect","--storage","fixture","--state","fresh","--inspect"]).unwrap();
+    assert!(matches!(parsed.command,Command::WpsPathPolicyInspect{inspect:true,..}));
+    assert!(Args::try_parse_from(["cloudsync","wps-path-policy-inspect","--storage","fixture","--state","fresh","--execute"]).is_err());
+  }).expect("start WPS fresh inspect parser fixture").join().expect("WPS fresh inspect parser fixture panicked");
+}
+
+#[cfg(all(test,windows))]
+#[test]
 fn managed_processor_rule_cli_is_additive_explicit_and_cas_bound(){
  // The production Clap parser runs on a fixed 32 MiB stack; the test
  // harness default is smaller. Match the real parser context, no skipped checks.
@@ -1641,4 +1702,45 @@ fn managed_packed_replacement_cli_requires_explicit_pair_prior_seals_and_execute
         assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","read-replaced","--path","Docs/a.bin","--output","new.bin"]).is_err());
         assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","read-replaced","--path","Docs/a.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReadReplaced{execute:true,..},..}));
     }).unwrap().join().unwrap();
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_streaming_v4_third_cli_requires_explicit_generation_and_execute(){
+ std::thread::Builder::new().name("v4-third-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-third","--path","a.bin","--execute"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-third","--path","a.bin","--expected","2"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-third","--path","a.bin","--expected","2","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::SyncThird{expected:2,execute:true,..},..}));
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-third","--path","a.bin","--output","new.bin"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-third","--path","a.bin","--output","new.bin","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::ReadThird{execute:true,..},..}));
+ }).expect("V4 third parser fixture spawn").join().expect("V4 third parser assertions");
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_streaming_v4_watch_third_requires_explicit_generation_limit(){
+ std::thread::Builder::new().name("v4-third-watch-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected","--path","a.bin","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::WatchSelected{generation_limit:2,..},..}));
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected","--path","a.bin","--generation-limit","3","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::WatchSelected{generation_limit:3,execute:true,..},..}));
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected","--path","a.bin","--generation-limit","3"]).is_err());
+ }).expect("V4 third watch parser fixture spawn").join().expect("V4 third watch parser assertions");
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_streaming_v4_watch_control_cli_explicit_request_and_start(){
+ std::thread::Builder::new().name("v4-watch-control-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-control-init","--control","control"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-control-request","--control","control","--action","stop"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-control-request","--control","control","--action","other","--execute"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-control-request","--control","control","--action","stop","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::WatchControlRequest{execute:true,..},..}));
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected-controlled","--path","a.bin","--execute"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected-controlled","--path","a.bin","--control","control","--generation-limit","3","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::WatchSelectedControlled{generation_limit:3,execute:true,..},..}));
+ }).expect("V4 watch control CLI fixture spawn").join().expect("V4 watch control CLI fixture assertions");
 }

@@ -13,7 +13,8 @@ const NEXT_PROFILE:&str="packed-next-profile-sealed";
 const NEXT_PROFILE_DOMAIN:&str="packed-data-explicit-folder-next-v1";
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]#[serde(deny_unknown_fields)]
 struct NextProfile{schema:u32,prior_profile_digest:String,scope:NextScope,sources:Vec<SourceWitness>,#[serde(default,skip_serializing_if="Option::is_none")]scheduler_pin:Option<scheduler::SchedulerPin>,#[serde(default,skip_serializing_if="Vec::is_empty")]scheduler_pending:Vec<SourceWitness>}
-fn open_prior(state:&Path,m:&str)->Result<(Public,CatalogKey,BatchProfile,BatchAuthority,String)>{
+type OpenedPrior=(Public,CatalogKey,BatchProfile,BatchAuthority,String);
+fn open_prior(state:&Path,m:&str)->Result<OpenedPrior>{
     let state=security::existing_dir(state)?;let _lease=RootLease::open(&state)?;let(lock,lock_id)=state_lock(&state,false)?;
     let wire=read_held(&state.join(PUBLIC))?;let public:Public=serde_json::from_slice(&wire)?;ensure!(public.schema==1&&digest(&public.repo_id)&&public.parameters.key_version==1,"packed next public profile invalid");
     let key=CatalogKey::new(m,&public.parameters,&public.binding,&public.repo_id)?;let sealed=read_held(&state.join(SEALED))?;let p:BatchProfile=key.open(BATCH_DOMAIN,"first",&sealed)?;
@@ -43,21 +44,21 @@ impl FreshSourceOwner for Owner<'_>{
 impl NextSourceOwner for Owner<'_>{fn current_scope(&self)->Result<Option<NextScope>>{ensure!(self.a.granted(),"packed next scope unqualified");Ok(Some(self.a.profile.scope.clone()))}}
 fn put_with_master(state:&Path,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool,m:&str)->Result<serde_json::Value>{
     ensure!(execute&&digest(prior_catalog)&&digest(prior_baseline),"packed next explicit execute/prior receipts required");
-    put_internal(state,Some((leaves,prior_catalog.to_owned(),prior_baseline.to_owned())),execute,m)
+    put_internal(state,Some((leaves,prior_catalog.to_owned(),prior_baseline.to_owned())),execute,m,false,None,None)
 }
-fn put_internal(state:&Path,manual:Option<(Vec<String>,String,String)>,execute:bool,m:&str)->Result<serde_json::Value>{
+fn put_internal(state:&Path,manual:Option<(Vec<String>,String,String)>,execute:bool,m:&str,ordinary:bool,expected_wake:Option<&(String,String)>,opened:Option<OpenedPrior>)->Result<serde_json::Value>{
     ensure!(execute,"packed next/scheduler explicit execute required");
-    let(public,key,p,base,prior_profile_digest)=open_prior(state,m)?;absent(&base.state.join(NEXT_PROFILE))?;absent(&base.state.join(replacement_cli::PROFILE))?;
+    let(public,key,p,base,prior_profile_digest)=match opened{Some(o)=>o,None=>open_prior(state,m)?};base.current()?;ensure!(base.state==security::existing_dir(state)?,"packed pass held owner state differs");absent(&base.state.join(NEXT_PROFILE))?;absent(&base.state.join(replacement_cli::PROFILE))?;
     let(leaves,prior_catalog,prior_baseline,scheduler_pin,scheduler)=match manual{
-        Some((l,c,b))=>{absent(&base.state.join(scheduler::SCHEDULER_PROFILE))?;(l,c,b,None,None)},
-        None=>match scheduler::prepare(&base,&public,&key,&prior_profile_digest)?{
+        Some((l,c,b))=>{absent(&base.state.join(scheduler::WAKE)).context("ordinary wake already queued; no manual append bypass")?;absent(&base.state.join(scheduler::SCHEDULER_PROFILE))?;(l,c,b,None,None)},
+        None=>match scheduler::prepare(&base,&public,&key,&prior_profile_digest,ordinary,expected_wake)?{
             scheduler::Prepared::Deferred(out)=>return Ok(out),
             scheduler::Prepared::Ready(r)=>(r.leaves,r.prior_catalog,r.prior_baseline,Some(r.pin),Some(r.fence)),
         }
     };
     let paths=exact_paths(&base.folder,&leaves)?;ensure!(!paths.iter().any(|p|base.selected.iter().any(|(old,_)|old.eq_ignore_ascii_case(p))),"packed next existing selection collision");
     let selected=paths.into_iter().map(|p|Ok((p,fresh_id()?))).collect::<Result<Vec<_>>>()?;let held=open_sources(&base.workspace,&selected)?;
-    let binding=crate::repository_key_codec::pack_binding(&public.binding)?;let all_sources=held.iter().map(|f|f.witness.clone()).collect::<Vec<_>>();validate_new(&base,&all_sources)?;
+    let binding=crate::repository_key_codec::pack_binding(&public.binding)?;let all_sources=held.iter().map(|f|f.witness.clone()).collect::<Vec<_>>();validate_new(&base,&all_sources)?;if let Some(s)=&scheduler{s.reject_aliases(&all_sources)?;}
     // Authenticate prior scope before deriving Data keys or projecting any
     // encoded record. State lock remains held while preparing; no stage writes.
     {let session=FreshPackedCatalog::open(&base.repository,public.binding.clone(),&public.repo_id,&base,&key)?;ensure!(session.inspect_next()?==FirstStatus::Empty,"packed next previous attempt retained; inspect/no replay");let(_,ch,bh)=session.prior_for_next()?;ensure!(ch==prior_catalog&&bh==prior_baseline,"packed next prior receipt stale");}
@@ -78,16 +79,18 @@ fn put_internal(state:&Path,manual:Option<(Vec<String>,String,String)>,execute:b
     if counts.values().any(|n|*n<2){ensure!(session.inspect_next()?==FirstStatus::Empty,"packed next singleton unexpectedly committed");return Ok(serde_json::json!({"schema":1,"mode":"managed_packed_data_next","status":"held_singleton_requires_separate_scope","catalog_mutated":false,"files":0,"automatic_sync":false}));}
     let held=committed_held;
     // Only explicit reviewed revision2 is persisted, never replace old profile.
-    let wire=key.seal(NEXT_PROFILE_DOMAIN,"2",&a.profile)?;write_once(&a.base.state.join(NEXT_PROFILE),&wire)?;a.set_pin(&wire)?;
-    let owner=Owner{a:&a,files:RefCell::new(held)};let proposal=fresh_id()?;
-    #[cfg(test)] let status=session.attach_next(&owner,&codec,&proposal,&stages,entries,true,false)?;
-    #[cfg(not(test))] let status=session.attach_next(&owner,&codec,&proposal,&stages,entries,true)?;
+    let proposal=fresh_id()?;let wire=key.seal(NEXT_PROFILE_DOMAIN,"2",&a.profile)?;if ordinary&&a.current().is_err(){return Ok(serde_json::json!({"schema":1,"status":"held_before_attempt","reason":"owner_or_control_changed","catalog_mutated":false,"stage_files_may_exist":true,"files":0,"ordinary_catalog_activated":false}));}let pinned_result=write_once(&a.base.state.join(NEXT_PROFILE),&wire).and_then(|_|a.set_pin(&wire));if ordinary&&pinned_result.is_err(){return Ok(serde_json::json!({"schema":1,"status":"held_retained_state","files":0,"ordinary_catalog_activated":false}));}pinned_result?;
+    let owner=Owner{a:&a,files:RefCell::new(held)};
+    #[cfg(test)] let status=session.attach_next(&owner,&codec,&proposal,&stages,entries,true,false);
+    #[cfg(not(test))] let status=session.attach_next(&owner,&codec,&proposal,&stages,entries,true);
+    let status=match status{Ok(s)=>s,Err(_) if ordinary=>return Ok(serde_json::json!({"schema":1,"status":"held_retained_state","files":0,"ordinary_catalog_activated":false})),Err(e)=>return Err(e)};
     if status!=FirstStatus::VerifiedBaseline{return Ok(serde_json::json!({"schema":1,"mode":"managed_packed_data_next","status":"held_retained_state","files":0,"automatic_sync":false}));}
-    session.verify_next_scope(&a.profile.scope,&a.profile.sources)?;let mut rows=Vec::new();
+    let receipt=(||->Result<serde_json::Value>{session.verify_next_scope(&a.profile.scope,&a.profile.sources)?;let mut rows=Vec::new();
     for source in &a.profile.sources{let selected=NextSelectedOwner{session:&session,path:source.path.clone(),id:source.logical_id.clone()};let observed=selected.current_selected()?.context("packed next readback absent")?;rows.push(serde_json::json!({"path":source.path,"logical_id":source.logical_id,"bytes":source.bytes,"logical_digest":source.digest,"pack_id":observed.anchor.pack.id,"pack_manifest_generation":observed.anchor.pack_manifest_generation,"sealed_manifest_digest":observed.anchor.sealed_manifest_digest}));}
     let first=&a.profile.sources[0];let selected=NextSelectedOwner{session:&session,path:first.path.clone(),id:first.logical_id.clone()};let current=selected.current_selected()?.context("packed next current absent")?;
     let mut result=serde_json::json!({"schema":1,"mode":"managed_packed_data_next","status":"committed_baseline_observed","repository_id":public.repo_id,"prior_catalog_seal_digest":a.profile.scope.prior_catalog_digest,"prior_baseline_seal_digest":a.profile.scope.prior_baseline_digest,"ordinary_catalog_activated":false,"catalog_generation":current.catalog_generation,"catalog_seal_digest":current.catalog_seal_digest,"baseline_seal_digest":current.baseline_seal_digest,"files":rows.len(),"selected":rows,"automatic_sync":false});
-    if a.profile.scheduler_pin.is_some(){result["pending_current"]=serde_json::json!(pending_held.iter().all(|f|f.check().is_ok()));result["pending_paths"]=serde_json::json!(a.profile.scheduler_pending.iter().map(|s|&s.path).collect::<Vec<_>>());result["pending_not_committed"]=serde_json::json!(!a.profile.scheduler_pending.is_empty());}Ok(result)
+    if a.profile.scheduler_pin.is_some(){result["pending_current"]=serde_json::json!(pending_held.iter().all(|f|f.check().is_ok()));result["pending_paths"]=serde_json::json!(a.profile.scheduler_pending.iter().map(|s|&s.path).collect::<Vec<_>>());result["pending_not_committed"]=serde_json::json!(!a.profile.scheduler_pending.is_empty());}
+    if ordinary{let terminal=a.current().and_then(|_|a.scheduler.as_ref().context("ordinary fence missing")?.finish(&key,current.catalog_generation,&current.catalog_seal_digest,&current.baseline_seal_digest)).and_then(|_|a.base.current());if terminal.is_err(){return Ok(serde_json::json!({"schema":1,"status":"held_committed_receipt_unknown","historical_commit_observed":true,"files":0,"ordinary_catalog_activated":false}));}result["ordinary_wake_acknowledged"]=serde_json::json!(true);}Ok(result)})();if ordinary&&receipt.is_err(){return Ok(serde_json::json!({"schema":1,"status":"held_committed_receipt_unknown","historical_commit_observed":true,"files":0,"ordinary_catalog_activated":false}));}receipt
 }
 fn read_with_master(state:&Path,path:&str,output:&Path,execute:bool,m:&str)->Result<serde_json::Value>{
     ensure!(execute&&valid_batch_path(path),"packed next explicit read requires path/execute");let(public,key,p,base,prior_profile_digest)=open_prior(state,m)?;let wire=read_held(&base.state.join(NEXT_PROFILE))?;let profile:NextProfile=key.open(NEXT_PROFILE_DOMAIN,"2",&wire)?;let a=NextAuthority::new(base,profile,&prior_profile_digest)?;a.set_pin(&wire)?;
@@ -101,7 +104,7 @@ fn read_with_master(state:&Path,path:&str,output:&Path,execute:bool,m:&str)->Res
 pub(crate) fn cli_put_next(state:&Path,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{ensure!(execute,"packed next explicit execute required");let m=master()?;put_with_master(state,leaves,prior_catalog,prior_baseline,execute,&m)}
 pub(crate) fn cli_read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{ensure!(execute,"packed next explicit execute required");let m=master()?;read_with_master(state,path,output,execute,&m)}
 pub(crate) fn cli_configure_scheduler(state:&Path,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{ensure!(execute,"packed scheduler explicit opt-in required");let m=master()?;scheduler::configure_with_master(state,leaves,prior_catalog,prior_baseline,execute,&m)}
-fn run_scheduler_with_master(state:&Path,execute:bool,m:&str)->Result<serde_json::Value>{let mut out=put_internal(state,None,execute,m)?;out["automatic_grouping"]=serde_json::json!(true);out["background_service"]=serde_json::json!(false);out["ordinary_catalog_activated"]=serde_json::json!(false);Ok(out)}
+fn run_scheduler_with_master(state:&Path,execute:bool,m:&str)->Result<serde_json::Value>{let mut out=put_internal(state,None,execute,m,false,None,None)?;out["automatic_grouping"]=serde_json::json!(true);out["background_service"]=serde_json::json!(false);out["ordinary_catalog_activated"]=serde_json::json!(false);Ok(out)}
 pub(crate) fn cli_run_scheduler(state:&Path,execute:bool)->Result<serde_json::Value>{ensure!(execute,"packed scheduler explicit run required");let m=master()?;run_scheduler_with_master(state,execute,&m)}
 #[cfg(test)]
 #[test]
@@ -173,4 +176,30 @@ fn explicit_scheduler_complete_pairs_commit_only_and_singletons_never_create_sta
     let after=stage_names()?;assert_eq!(after.len(),before.len()+1);assert!(before.iter().all(|n|after.contains(n)));assert_eq!(repository::latest(&repo.join("pack-generations"))?,2);assert!(run_scheduler_with_master(&state,true,master).is_err());assert_eq!(stage_names()?,after);
     assert!(read_with_master(&state,"Docs/new3.bin",&out.join("new3.bin"),true,master).is_err());assert!(with_current_folder_layout(&state,"Docs/new3.bin",master,|_,_|Ok(())).is_err());assert!(absent(&out.join("new3.bin")).is_ok());assert_eq!(fs::read(folder.join("new3.bin"))?,vec![5u8;3*1024*1024]);assert_eq!(fs::read(folder.join("excluded.bin"))?,b"excluded");
     let read=read_with_master(&state,"Docs/new2.bin",&out.join("new2.bin"),true,master)?;assert_eq!(read["status"],"verified_readback");assert_eq!(fs::read(out.join("new2.bin"))?,vec![4u8;3*1024*1024]);Ok(())
+}
+fn ordinary_with_master(state:&Path,execute:bool,m:&str)->Result<serde_json::Value>{ensure!(execute,"marker2 ordinary explicit execute required");ordinary_with_opened(state,execute,m,open_prior(state,m)?)}
+fn ordinary_with_opened(state:&Path,execute:bool,m:&str,opened:OpenedPrior)->Result<serde_json::Value>{ensure!(execute,"marker2 ordinary explicit execute required");let mut out=match scheduler::queued_route(&opened.3,&opened.1)?{None=>serde_json::json!({"schema":1,"status":"waiting_for_durable_wake","files":0,"catalog_mutated":false}),Some((scheduler::WakeRoute::Append,pin))=>put_internal(state,None,execute,m,true,Some(&pin),Some(opened))?,Some((scheduler::WakeRoute::Replacement{changed,sibling,prior_catalog,prior_baseline},pin))=>replacement_cli::run_ordinary_replacement_pinned(state,&changed,&sibling,&prior_catalog,&prior_baseline,execute,m,Some(&pin),Some(opened))?};out["marker2_ordinary_pass"]=serde_json::json!(true);out["background_service"]=serde_json::json!(false);out["ordinary_catalog_activated"]=serde_json::json!(false);Ok(out)}
+fn queue_ordinary_with_master(state:&Path,changed:Option<&str>,sibling:Option<&str>,ch:Option<&str>,bh:Option<&str>,execute:bool,m:&str)->Result<serde_json::Value>{match(changed,sibling,ch,bh){(None,None,None,None)=>scheduler::queue_ordinary(state,execute,m),(Some(c),Some(s),Some(ch),Some(bh))=>replacement_cli::queue_replacement(state,c,s,ch,bh,execute,m),_=>anyhow::bail!("ordinary replacement requires complete explicit reviewed pair and prior seals")}}
+pub(crate) fn cli_queue_ordinary(state:&Path,changed:Option<&str>,sibling:Option<&str>,ch:Option<&str>,bh:Option<&str>,execute:bool)->Result<serde_json::Value>{ensure!(execute,"marker2 ordinary wake execute required");let m=master()?;queue_ordinary_with_master(state,changed,sibling,ch,bh,execute,&m)}
+pub(crate) fn cli_run_ordinary(state:&Path,execute:bool)->Result<serde_json::Value>{ensure!(execute,"marker2 ordinary pass execute required");let m=master()?;ordinary_with_master(state,execute,&m)}
+#[cfg(test)]
+#[test]
+fn marker2_ordinary_wake_pause_stop_then_real_selected_append()->Result<()>{
+    let root=tempfile::tempdir()?.keep().canonicalize()?;let w=root.join("w");let folder=w.join("Docs");let state=root.join("s");let parent=root.join("p");for p in [&w,&folder,&state,&parent]{security::create_private(p)?;}
+    for n in 1u8..=4{write_once(&folder.join(format!("{n}.bin")),&vec![n;8192])?;}write_once(&folder.join("excluded.bin"),b"excluded")?;
+    let repo=parent.join("r");let m="synthetic marker2 ordinary wake";let first=put_batch_with_master(&state,&w,&repo,"Docs".into(),vec!["1.bin".into(),"2.bin".into()],8*1024*1024,Format::Raw,false,true,m)?;
+    let ch=first["verified"]["catalog_seal_digest"].as_str().context("catalog")?;let bh=first["verified"]["baseline_seal_digest"].as_str().context("baseline")?;
+    scheduler::configure_with_master(&state,vec!["3.bin".into(),"4.bin".into()],ch,bh,true,m)?;
+    assert_eq!(ordinary_with_master(&state,true,m)?["status"],"waiting_for_durable_wake");assert!(queue_ordinary_with_master(&state,Some("1.bin"),None,None,None,true,m).is_err());queue_ordinary_with_master(&state,None,None,None,None,true,m)?;
+    let wake=read_held(&state.join("sync.request"))?;assert!(run_scheduler_with_master(&state,true,m).is_err());
+    for flag in ["pause.request","stop.request"]{write_once(&state.join(flag),b"hold")?;assert_eq!(ordinary_with_master(&state,true,m)?["status"],"held_paused_or_stopped");assert_eq!(read_held(&state.join("sync.request"))?,wake);assert!(absent(&state.join(NEXT_PROFILE)).is_ok());fs::remove_file(state.join(flag))?;}
+    let done=ordinary_with_master(&state,true,m)?;assert_eq!(done["status"],"committed_baseline_observed");assert_eq!(done["ordinary_wake_acknowledged"],true);assert_eq!(done["files"],2);assert_eq!(read_held(&state.join("sync.request"))?,wake);assert!(state.join("packed-ordinary-wake-ack").is_file());assert!(ordinary_with_master(&state,true,m).is_err());assert_eq!(fs::read(folder.join("excluded.bin"))?,b"excluded");Ok(())
+}
+#[cfg(test)]
+#[test]
+fn marker2_ordinary_dispatch_moves_exact_held_owner_without_reopen()->Result<()>{
+    let root=tempfile::tempdir()?.keep().canonicalize()?;let w=root.join("w");let folder=w.join("Docs");let state=root.join("s");let parent=root.join("p");for p in [&w,&folder,&state,&parent]{security::create_private(p)?;}
+    for n in 1u8..=4{write_once(&folder.join(format!("{n}.bin")),&vec![n;8192])?;}let repo=parent.join("r");let m="synthetic held owner dispatch";let first=put_batch_with_master(&state,&w,&repo,"Docs".into(),vec!["1.bin".into(),"2.bin".into()],8*1024*1024,Format::Raw,false,true,m)?;let ch=first["verified"]["catalog_seal_digest"].as_str().context("catalog")?;let bh=first["verified"]["baseline_seal_digest"].as_str().context("baseline")?;scheduler::configure_with_master(&state,vec!["3.bin".into(),"4.bin".into()],ch,bh,true,m)?;queue_ordinary_with_master(&state,None,None,None,None,true,m)?;
+    let opened=open_prior(&state,m)?;assert!(state_lock(&state,false).is_err());let pin=pinned(&state.join(scheduler::WAKE))?;assert_eq!(scheduler::queued_route(&opened.3,&opened.1)?.context("queued route")?.1,pin);
+    let result=ordinary_with_opened(&state,true,m,opened)?;assert_eq!(result["status"],"committed_baseline_observed");assert_eq!(result["ordinary_wake_acknowledged"],true);assert_eq!(result["files"],2);assert_eq!(pinned(&state.join(scheduler::WAKE))?,pin);assert!(state_lock(&state,false).is_ok());assert!(ordinary_with_master(&state,true,m).is_err());Ok(())
 }

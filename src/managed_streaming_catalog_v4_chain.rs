@@ -272,8 +272,10 @@ fn actual_anchor(scope:&ChainScope,generation:u64,row:&FirstRowV4,selected:&Sele
 // A prepared proposal is not a durable pending (next journal's physical ID
 // does not exist yet). No serialization, move-out constructor, or permission
 // to create a new group. The full actual writer must requalify on later use.
+#[derive(Debug,PartialEq,Eq)]
+pub(in super::super) enum ThirdOutcome{NoChange,CommittedGeneration3,UncertainAfterAttempt}
 pub(in super::super) struct PreparedThirdSelection<'a>{
-    previous:&'a ChainAnchor,proposal:PreparedStreamingProposal,storage_id:String,source_bytes:u64,source_digest:String,
+    previous:&'a ChainAnchor,history:&'a BoundedHistory,proposal:PreparedStreamingProposal,storage_id:String,source_bytes:u64,source_digest:String,
 }
 impl PreparedThirdSelection<'_>{
     pub(in super::super) fn expected_generation(&self)->u64{self.previous.core.generation}
@@ -292,8 +294,15 @@ impl<A:Authority> FirstStore<'_,A>{
         workspace_id:&str,journal_root:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,
         codec:&LargeChunkManifestCodecV4,current:impl Fn()->Result<()>,
         use_history:impl FnOnce(&BoundedHistory,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
-        self.with_second_committed_context(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,
-            current,|ctx,verify|{
+        self.with_actual_chain_seed_extended(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,
+            content_key,codec,current,&std::cell::RefCell::new(ChainCensus::default()),use_history)
+    }
+    fn with_actual_chain_seed_extended<T>(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
+        workspace_id:&str,journal_root:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,
+        codec:&LargeChunkManifestCodecV4,current:impl Fn()->Result<()>,extra:&std::cell::RefCell<ChainCensus>,
+        use_history:impl FnOnce(&BoundedHistory,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+        self.with_second_history_context(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,
+            current,extra,|ctx,verify|{
                 let scope=ChainScope{binding:self.binding.clone(),repo_id:self.repo_id.clone(),selection_revision:revision,
                     logical_id:logical_id.to_owned(),logical_path:logical_path.to_owned(),source_file_id:ctx.selected.source_id.clone(),
                     workspace_id:workspace_id.to_owned(),repository_id:self.root_id.clone(),marker_id:self.marker.id.clone(),
@@ -319,6 +328,13 @@ impl<A:Authority> FirstStore<'_,A>{
         logical_path:&str,logical_id:&str,workspace:&Path,workspace_id:&str,journal_root:&Path,scratch_root:&Path,profile_digest:&str,
         content_key:Option<&ContentKeyMaterial<'_>>,codec:&LargeChunkManifestCodecV4,current:impl Fn()->Result<()>,
         use_selection:impl FnOnce(&PreparedThirdSelection<'_>,&dyn Fn()->Result<()>)->Result<T>)->Result<PreparedThirdOutcome<T>>{
+        self.with_prepared_third_selection_extended(key,route,revision,logical_path,logical_id,workspace,workspace_id,journal_root,
+            scratch_root,profile_digest,content_key,codec,current,&std::cell::RefCell::new(ChainCensus::default()),|selection,verify|use_selection(&selection,verify))
+    }
+    fn with_prepared_third_selection_extended<T>(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,
+        logical_path:&str,logical_id:&str,workspace:&Path,workspace_id:&str,journal_root:&Path,scratch_root:&Path,profile_digest:&str,
+        content_key:Option<&ContentKeyMaterial<'_>>,codec:&LargeChunkManifestCodecV4,current:impl Fn()->Result<()>,extra:&std::cell::RefCell<ChainCensus>,
+        use_selection:impl FnOnce(PreparedThirdSelection<'_>,&dyn Fn()->Result<()>)->Result<T>)->Result<PreparedThirdOutcome<T>>{
         ensure!(workspace.canonicalize()?==workspace&&security::identity(workspace,true)?==workspace_id&&
             scratch_root.canonicalize()?==scratch_root&&!workspace.starts_with(&self.path)&&!self.path.starts_with(workspace)&&
             !workspace.starts_with(journal_root)&&!journal_root.starts_with(workspace)&&
@@ -330,15 +346,15 @@ impl<A:Authority> FirstStore<'_,A>{
         let projected_journal=chain.join("generation-00000000000000000003");
         v4_first_path_budget(workspace,&self.path,&projected_journal,scratch_root,logical_path)?;
         v4_cold_output_budget(&scratch_root.join("chain-readback-00000000000000000003.bin"))?;
-        self.with_actual_chain_seed(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,codec,current,
+        self.with_actual_chain_seed_extended(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,codec,current,extra,
             |history,verify|{
-                let old=history.current()?;ensure!(old.core.generation==2&&history.member_count<MAX_HELD_HISTORY_MEMBERS,"V4 chain third history budget");
+                let old=history.current()?;ensure!(old.core.generation==2&&history.member_count.checked_add(MAX_GROUP_MEMBERS).is_some_and(|n|n<=MAX_HELD_HISTORY_MEMBERS),"V4 chain third history budget");
                 let source=workspace.join(logical_path);v4_resident_metadata(&security::ordinary(&source,false)?)?;
                 ensure!(source.canonicalize()?==source,"V4 chain third selected source canonical");
                 let mut source_file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
                 let bytes=source_file.metadata()?.len();ensure!(bytes<=LargeScaleLimits::standard_large().max_logical_bytes,"V4 chain third source bound");
                 let check=|file:&File|->Result<()>{
-                    ws.verify()?;scratch.verify()?;verify()?;absent(&chain)?;
+                    ws.verify()?;scratch.verify()?;verify()?;
                     security::private_file_locked(file)?;security::locked_path_matches(file,&source)?;
                     v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=file.metadata()?;v4_resident_metadata(&meta)?;
                     ensure!(security::locked_id(file)?==old.core.scope.source_file_id&&meta.len()==bytes&&
@@ -354,9 +370,189 @@ impl<A:Authority> FirstStore<'_,A>{
                 let proposal=PreparedStreamingProposal::reserve()?;let storage_id=storage_id(logical_id,proposal.id());
                 ensure!(!history.proposals.contains(proposal.id())&&!history.storages.contains(&storage_id),"V4 chain third historical proposal collision");
                 absent(&self.path.join(DIRS[0]).join(&storage_id))?;
-                let prepared=PreparedThirdSelection{previous:old,proposal,storage_id,source_bytes:bytes,source_digest:digest};
-                let qualify=||check(&source_file);qualify()?;let result=use_selection(&prepared,&qualify)?;qualify()?;
+                let prepared=PreparedThirdSelection{previous:old,history,proposal,storage_id,source_bytes:bytes,source_digest:digest};
+                let qualify=||check(&source_file);qualify()?;let result=use_selection(prepared,&qualify)?;qualify()?;
                 Ok(PreparedThirdOutcome::Prepared(result))
+            })
+    }
+    // Explicit third generation transaction; old generation1/2 records and
+    // held members never move or disappear. No retry/cleanup after any create.
+    pub(in super::super) fn sync_third_selected(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,
+        logical_path:&str,logical_id:&str,workspace:&Path,workspace_id:&str,journal_root:&Path,scratch_root:&Path,profile_digest:&str,
+        content_key:Option<&ContentKeyMaterial<'_>>,codec:&LargeChunkManifestCodecV4,current:impl Fn()->Result<()>,fault:u8)->Result<ThirdOutcome>{
+        ensure!(fault<=2&&(fault==0||cfg!(test)),"V4 third explicit fault scope");
+        let extra=std::cell::RefCell::new(ChainCensus::default());
+        let attempted=std::cell::Cell::new(false);
+        let output=scratch_root.join("chain-readback-00000000000000000003.bin");absent(&output)?;
+        let result=self.with_prepared_third_selection_extended(key,route,revision,logical_path,logical_id,workspace,workspace_id,
+            journal_root,scratch_root,profile_digest,content_key,codec,current,&extra,|prepared,verify|{
+                let PreparedThirdSelection{previous,history,proposal,storage_id,source_bytes,source_digest}=prepared;
+                let scope=&previous.core.scope;let chain=journal_root.join("chain");let journal=gen(&chain,3);
+                let group=self.path.join(DIRS[0]).join(&storage_id);
+                let catdir=self.path.join(DIRS[1]);let propdir=self.path.join(DIRS[2]);
+                let stage_name=".staging-chain-00000000000000000003";let intent_name="chain-00000000000000000003.intent";
+                let attempt_name="chain-00000000000000000003.attempt";let gen_name="generation-00000000000000000003";
+                for p in [&chain,&group,&catdir.join(stage_name),&catdir.join(gen_name),&propdir.join(intent_name),&propdir.join(attempt_name)]{absent(p)?;}
+                verify()?;attempted.set(true);
+                security::create_private(&chain)?;extra.borrow_mut().journal.push("chain".into());
+                let chain_lease=RootLease::open(&chain)?;exact_names(&chain,&[])?;verify()?;
+                security::create_private(&journal)?;let jlease=RootLease::open(&journal)?;exact_names(&chain,&[gen_name])?;
+                let pending=ChainPending{schema:4,expected:2,generation:3,previous:previous.clone(),proposal_id:proposal.id().to_owned(),
+                    storage_id:storage_id.clone(),source_bytes,source_digest:source_digest.clone(),next_journal_id:security::identity(&journal,true)?};
+                pending.check(previous)?;
+                let pw=key.seal(CHAIN_PENDING,"3",&pending)?;ensure!(pw.len()<=META_CAP,"V4 third pending bound");
+                let mut p=Blob::create(journal.join("selected.pending"),&jlease,&pw)?;
+                ensure!(p.read(&jlease)?==pw&&key.open::<ChainPending>(CHAIN_PENDING,"3",&pw)?==pending,"V4 third pending readback");
+                verify()?;exact_names(&journal,&["selected.pending"])?;
+                security::create_private(&group)?;extra.borrow_mut().logical.push(storage_id.clone());
+                let group_lease=RootLease::open(&group)?;let p5=journal.join("p5");security::create_private(&p5)?;
+                let p5lease=RootLease::open(&p5)?;exact_names(&group,&[])?;exact_names(&p5,&[])?;
+                exact_names(&journal,&["selected.pending","p5"])?;verify()?;
+                let mut limits=LargeScaleLimits::standard_large();limits.max_data_parts=60;
+                let split=LargeSplitMode::Explicit(route.explicit()?.clone());
+                let outcome=export_large_streaming_prepared(&workspace.join(logical_path),logical_path,&group,&p5,scope.transform.clone(),
+                    content_key,&split,limits,Some((&self.binding,&self.repo_id,codec)),FaultInjection::None,proposal)?;
+                let ExportOutcome::Committed(receipt)=&outcome else{anyhow::bail!("V4 third streaming outcome uncertain");};
+                ensure!(receipt.proposal_id==pending.proposal_id&&receipt.logical_bytes==source_bytes&&receipt.logical_blake3==source_digest,
+                    "V4 third streaming result differs from exact selected pending");
+                let sealed=receipt.sealed_manifest_v4.as_deref().context("V4 third sealed manifest absent")?;
+                let manifest=codec.open(sealed,limits)?;
+                let member_count=manifest.data_group.members.len().checked_add(manifest.sidecar_group.as_ref().map_or(0,|g|g.members.len()))
+                    .context("V4 third member count overflow")?;
+                ensure!((1..=MAX_GROUP_MEMBERS).contains(&member_count),"V4 third member limit");
+                let m=Blob::create(journal.join("manifest.v4"),&jlease,sealed)?;
+                with_observed_first_candidate(&group,route,&self.binding,&self.repo_id,logical_path,logical_id,revision,source_bytes,&source_digest,
+                    &scope.transform,&outcome,codec,&output,content_key,|candidate,held|{
+                        let catalog=ChainCatalog{schema:4,expected:2,generation:3,previous:previous.clone(),pending:FileSeal::of(&p),observed:candidate.clone()};
+                        let row=catalog.check(previous,&pending,&FileSeal::of(&p))?;
+                        ensure!(row.sealed_manifest_digest==m.digest&&row.storage_id==storage_id&&
+                            !history.manifest_digests.contains(&row.sealed_manifest_digest)&&!history.census_digests.contains(&row.physical_census_digest)&&
+                            !history.receipt_digests.contains(&row.terminal_receipt_digest)&&
+                            !history.physical_ids.contains(&security::identity(&group,true)?)&&!history.physical_ids.contains(&pending.next_journal_id)&&
+                            !history.physical_ids.contains(&p.id)&&!history.physical_ids.contains(&m.id),"V4 third exact new candidate/history");
+
+                        let cw=key.seal(CHAIN_CATALOG,"3",&catalog)?;ensure!(cw.len()<=META_CAP,"V4 third catalog bound");
+                        let fence=||->Result<()>{verify()?;held()?;chain_lease.verify()?;jlease.verify()?;group_lease.verify()?;p5lease.verify()?;
+                            p.check(&jlease)?;m.check(&jlease)?;exact_names(&chain,&[gen_name])};
+                        fence()?;exact_names(&journal,&["selected.pending","p5","manifest.v4"])?;
+                        let mut c=Blob::create(catdir.join(stage_name),&self.catalog,&cw)?;extra.borrow_mut().catalog.push(stage_name.into());
+                        let intent=ChainIntent{schema:4,expected:2,generation:3,previous:previous.clone(),row:row.clone(),
+                            group_id:security::identity(&group,true)?,generation_journal_id:pending.next_journal_id.clone(),member_count,
+                            pending:FileSeal::of(&p),manifest:FileSeal::of(&m),catalog_stage:FileSeal::of(&c)};
+                        let iw=key.seal(CHAIN_INTENT,"3",&intent)?;ensure!(iw.len()<=META_CAP,"V4 third intent bound");
+                        let mut i=Blob::create(propdir.join(intent_name),&self.journal,&iw)?;extra.borrow_mut().proposal.push(intent_name.into());
+                        ensure!(i.read(&self.journal)?==iw&&key.open::<ChainIntent>(CHAIN_INTENT,"3",&iw)?==intent,"V4 third intent readback");
+                        fence()?;c.check(&self.catalog)?;i.check(&self.journal)?;
+                        let attempt=ChainAttempt{schema:4,expected:2,generation:3,proposal_id:pending.proposal_id.clone(),
+                            previous_catalog:previous.core.catalog.clone(),intent:FileSeal::of(&i)};
+                        let aw=key.seal(CHAIN_ATTEMPT,"3",&attempt)?;ensure!(aw.len()<=META_CAP,"V4 third attempt bound");
+                        let mut a=Blob::create(propdir.join(attempt_name),&self.journal,&aw)?;extra.borrow_mut().proposal.push(attempt_name.into());
+                        ensure!(a.read(&self.journal)?==aw&&key.open::<ChainAttempt>(CHAIN_ATTEMPT,"3",&aw)?==attempt,"V4 third attempt readback");
+                        fence()?;c.check(&self.catalog)?;i.check(&self.journal)?;a.check(&self.journal)?;
+                        ensure!(fault!=1,"V4 third fixture interrupted before catalog publication");
+                        let dest=catdir.join(gen_name);absent(&dest)?;security::rename_locked(&c.file,&dest)?;c.path=dest;
+                        extra.borrow_mut().catalog=vec![gen_name.into()];
+                        ensure!(fault!=2,"V4 third fixture lost result after generation publication");
+                        fence()?;ensure!(c.read(&self.catalog)?==cw&&key.open::<ChainCatalog>(CHAIN_CATALOG,"3",&cw)?==catalog,"V4 third exact catalog readback");
+                        let core=AnchorCore{generation:3,scope:scope.clone(),row,group_id:intent.group_id.clone(),
+                            generation_journal_id:pending.next_journal_id.clone(),member_count,catalog:FileSeal::of(&c),
+                            pending:FileSeal::of(&p),manifest:FileSeal::of(&m),intent:FileSeal::of(&i),attempt:FileSeal::of(&a)};
+                        let baseline=ChainBaseline{schema:4,previous_catalog:previous.core.catalog.clone(),previous_baseline:previous.baseline.clone(),
+                            current:core,requires_current_requalification:true};
+                        let bw=key.seal(CHAIN_BASELINE,"3",&baseline)?;ensure!(bw.len()<=META_CAP,"V4 third baseline bound");
+                        let mut b=Blob::create(journal.join("baseline.v4"),&jlease,&bw)?;
+                        ensure!(b.read(&jlease)?==bw,"V4 third baseline readback");
+                        let held_meta=[(&p,&jlease,pw.as_slice()),(&m,&jlease,sealed),(&i,&self.journal,iw.as_slice()),
+                            (&a,&self.journal,aw.as_slice()),(&c,&self.catalog,cw.as_slice()),(&b,&jlease,bw.as_slice())];
+                        let link=verify_metadata_link(key,previous,3,&held_meta,&group,&group_lease,member_count)?;
+                        let mut checked=BoundedHistory::seed(history.anchors[0].clone(),history.anchors[1].clone())?;
+                        checked.append(link)?;ensure!(checked.generation()?==3,"V4 third exact committed history");
+                        fence()?;exact_names(&journal,&["selected.pending","p5","manifest.v4","baseline.v4"])?;
+                        Ok(())
+                    })
+            });
+        match result{
+            Ok(PreparedThirdOutcome::NoChange)=>Ok(ThirdOutcome::NoChange),
+            Ok(PreparedThirdOutcome::Prepared(()))=>Ok(ThirdOutcome::CommittedGeneration3),
+            Err(_) if attempted.get()=>Ok(ThirdOutcome::UncertainAfterAttempt),
+            Err(e)=>Err(e),
+        }
+    }
+
+    // Independent exact third cold read. No repair, resume, rollback, previous
+    // generation fallback, or creation if any retained record is incomplete.
+    pub(in super::super) fn read_third_selected(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
+        workspace:&Path,workspace_id:&str,state:&Path,journal_root:&Path,output:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,
+        codec:&LargeChunkManifestCodecV4,current:impl Fn()->Result<()>)->Result<()>{
+        self.guard()?;current()?;v4_cold_output_budget(output)?;absent(output)?;
+        let parent=output.parent().context("V4 third output parent")?;
+        ensure!(parent.canonicalize()?==parent&&workspace.canonicalize()?==workspace&&state.canonicalize()?==state&&
+            security::identity(workspace,true)?==workspace_id&&journal_root.parent()==Some(state)&&
+            !parent.starts_with(&self.path)&&!self.path.starts_with(parent)&&!parent.starts_with(workspace)&&!workspace.starts_with(parent)&&
+            !parent.starts_with(state)&&!state.starts_with(parent),"V4 third cold output scope");
+        let ws=RootLease::open(workspace)?;let state_lease=RootLease::open(state)?;
+        let out=RootLease::open(parent)?;
+        self.with_third_committed_history(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,
+            codec,||{current()?;ws.verify()?;state_lease.verify()?;out.verify()},|anchor,group,manifest,recheck|{
+                with_cold_verified_read(group,route,&self.binding,&self.repo_id,&anchor.core.row,&anchor.core.scope.transform,manifest,codec,output,
+                    content_key,|_,members_held|{recheck()?;members_held()?;Ok(())})
+            })
+    }
+    // No output/write; used by the bounded watcher to independently qualify
+    // the actual retained third head and all three immutable member groups.
+    pub(in super::super) fn inspect_third_watch_head(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
+        workspace_id:&str,journal_root:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,
+        codec:&LargeChunkManifestCodecV4,current:impl Fn()->Result<()>)->Result<WatchHead>{
+        self.with_third_committed_history(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,
+            codec,current,|anchor,group,manifest,recheck|{
+                with_current_manifest_proof(group,route,&self.binding,&self.repo_id,&anchor.core.row,&anchor.core.scope.transform,manifest,codec,
+                    |_,members_held|{recheck()?;members_held()?;Ok(WatchHead{generation:3,source_id:Some(anchor.core.scope.source_file_id.clone()),
+                        logical_bytes:anchor.core.row.logical_bytes,logical_digest:Some(anchor.core.row.logical_digest.clone())})})
+            })
+    }
+    fn with_third_committed_history<T>(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
+        workspace_id:&str,journal_root:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,codec:&LargeChunkManifestCodecV4,
+        current:impl Fn()->Result<()>,use_history:impl FnOnce(&ChainAnchor,&Path,&[u8],&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+        self.guard()?;current()?;
+        let chain=journal_root.join("chain");let chain_lease=RootLease::open(&chain)?;
+        let journal=gen(&chain,3);let jlease=RootLease::open(&journal)?;
+        exact_names(&chain,&["generation-00000000000000000003"])?;
+        exact_names(&journal,&["selected.pending","p5","manifest.v4","baseline.v4"])?;
+        let catdir=self.path.join(DIRS[1]);let propdir=self.path.join(DIRS[2]);
+        let(c,cw)=Blob::open(gen(&catdir,3),&self.catalog,META_CAP)?;
+        // The sealed catalog is only a bounded name hint until the actual
+        // retained gen1/2 anchor and all third metadata are jointly qualified.
+        let catalog:ChainCatalog=key.open(CHAIN_CATALOG,"3",&cw)?;
+        ensure!(catalog.schema==4&&catalog.expected==2&&catalog.generation==3,"V4 third catalog shape");
+        let row=catalog.observed.first_row_scope()?;ensure!(hash_shape(&row.storage_id),"V4 third group name");
+        let group=self.path.join(DIRS[0]).join(&row.storage_id);let group_lease=RootLease::open(&group)?;
+        let(p,pw)=Blob::open(journal.join("selected.pending"),&jlease,META_CAP)?;
+        let(m,mw)=Blob::open(journal.join("manifest.v4"),&jlease,META_CAP)?;
+        let(b,bw)=Blob::open(journal.join("baseline.v4"),&jlease,META_CAP)?;
+        let(i,iw)=Blob::open(propdir.join("chain-00000000000000000003.intent"),&self.journal,META_CAP)?;
+        let(a,aw)=Blob::open(propdir.join("chain-00000000000000000003.attempt"),&self.journal,META_CAP)?;
+        let manifest=codec.open(&mw,LargeScaleLimits::standard_large())?;
+        let members=manifest.data_group.members.len().checked_add(manifest.sidecar_group.as_ref().map_or(0,|g|g.members.len()))
+            .context("V4 third actual member count")?;
+        let extra=std::cell::RefCell::new(ChainCensus{journal:vec!["chain".into()],logical:vec![row.storage_id.clone()],
+            catalog:vec!["generation-00000000000000000003".into()],proposal:vec!["chain-00000000000000000003.intent".into(),"chain-00000000000000000003.attempt".into()]});
+        self.with_actual_chain_seed_extended(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,
+            codec,current,&extra,|history,verify|{
+                let previous=history.current()?;
+                let held=[(&p,&jlease,pw.as_slice()),(&m,&jlease,mw.as_slice()),(&i,&self.journal,iw.as_slice()),
+                    (&a,&self.journal,aw.as_slice()),(&c,&self.catalog,cw.as_slice()),(&b,&jlease,bw.as_slice())];
+                let link=verify_metadata_link(key,previous,3,&held,&group,&group_lease,members)?;
+                ensure!(link.current.core.row==row&&history.member_count.checked_add(members).is_some_and(|n|n<=MAX_HELD_HISTORY_MEMBERS),
+                    "V4 third retained member bound/row");
+                // Reapply full history alias and gap rules before output.
+                let mut checked=BoundedHistory::seed(history.anchors[0].clone(),history.anchors[1].clone())?;
+                checked.append(link)?;ensure!(checked.generation()?==3,"V4 third exact current chain");
+                let recheck=||->Result<()>{verify()?;chain_lease.verify()?;jlease.verify()?;group_lease.verify()?;
+                    exact_names(&chain,&["generation-00000000000000000003"])?;
+                    exact_names(&journal,&["selected.pending","p5","manifest.v4","baseline.v4"])?;
+                    for (blob,lease,_) in held{blob.check(lease)?;}Ok(())};
+                recheck()?;
+                let result=use_history(checked.current()?,&group,&mw,&recheck)?;recheck()?;Ok(result)
             })
     }
 }

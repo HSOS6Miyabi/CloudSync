@@ -21,6 +21,9 @@ mod local_replace_guard;
 // Prospective proof model only; no active sync route or index migration.
 #[allow(dead_code)]
 mod path_policy_provenance;
+// Detached append-only remote head model; no provider mutation caller.
+#[allow(dead_code)]
+mod append_only_heads;
 pub mod recycle;
 pub mod sync;
 pub mod startup;

@@ -62,6 +62,14 @@ struct NextBaseline{
 struct FirstCapture{row:FirstRowV4,selected:SelectedPendingV4,baseline:SelectedBaselineV4,group:PathBuf,manifest:Vec<u8>,baseline_digest:String}
 // Borrowed only while exact immutable history objects, root and writer lock
 // remain held. No serialization/clone or persistent authority token.
+// Private exact extra census for authorized retained chain stages. Ordinary
+// gen2 callers use an empty census and keep their original no-fallback gate.
+#[derive(Default)]
+struct ChainCensus{journal:Vec<String>,logical:Vec<String>,catalog:Vec<String>,proposal:Vec<String>}
+fn exact_extra_names(path:&Path,base:&[&str],extra:&[String])->Result<()>{
+    let mut names=base.to_vec();names.extend(extra.iter().map(String::as_str));
+    exact_names(path,&names)
+}
 struct SecondContext<'a>{
     old:&'a FirstRowV4,row:&'a FirstRowV4,prior:&'a SelectedPendingV4,selected:&'a SelectedPendingV4,
     old_group:&'a Path,group:&'a Path,old_manifest:&'a [u8],manifest:&'a [u8],
@@ -268,16 +276,22 @@ impl<A:Authority> FirstStore<'_,A>{
     fn with_second_committed_context<T>(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
         workspace_id:&str,journal_root:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,
         current:impl Fn()->Result<()>,use_context:impl FnOnce(&SecondContext<'_>,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+        self.with_second_history_context(key,route,revision,logical_path,logical_id,workspace_id,journal_root,profile_digest,content_key,
+            current,&std::cell::RefCell::new(ChainCensus::default()),use_context)
+    }
+    fn with_second_history_context<T>(&self,key:&CatalogKey,route:&StreamingRouteV4,revision:u64,logical_path:&str,logical_id:&str,
+        workspace_id:&str,journal_root:&Path,profile_digest:&str,content_key:Option<&ContentKeyMaterial<'_>>,
+        current:impl Fn()->Result<()>,extra:&std::cell::RefCell<ChainCensus>,use_context:impl FnOnce(&SecondContext<'_>,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
         self.guard()?;current()?;
         ensure!(key.binding==self.binding&&key.repo_id==self.repo_id&&opaque(profile_digest)&&
             self.authority.object(&self.binding,logical_id,logical_path),"V4 successor current owner denied");
         ensure!(journal_root.canonicalize()?==journal_root&&!journal_root.starts_with(&self.path)&&!self.path.starts_with(journal_root),
             "V4 successor current journal scope");
         let first_journal=RootLease::open(journal_root)?;
-        exact_names(journal_root,&["selected.pending","manifest.v4","baseline.v4","p5","next"])?;
+        exact_extra_names(journal_root,&["selected.pending","manifest.v4","baseline.v4","p5","next"],&extra.borrow().journal)?;
         let next_journal=journal_root.join("next");let next_lease=RootLease::open(&next_journal)?;
         exact_names(&next_journal,&["selected.pending","manifest.v4","baseline.v4","p5"])?;
-        exact_names(&self.path.join(DIRS[1]),&["generation-00000000000000000001","generation-00000000000000000002"])?;
+        exact_extra_names(&self.path.join(DIRS[1]),&["generation-00000000000000000001","generation-00000000000000000002"],&extra.borrow().catalog)?;
         let(head1,hw1)=Blob::open(gen(&self.path.join(DIRS[1]),1),&self.catalog,META_CAP)?;
         let(head2,hw2)=Blob::open(gen(&self.path.join(DIRS[1]),2),&self.catalog,META_CAP)?;
         let first:StreamingCatalogWireV4=key.open(CATALOG_DOMAIN,"1",&hw1)?;
@@ -302,10 +316,10 @@ impl<A:Authority> FirstStore<'_,A>{
             wire.prior_baseline_digest==b1.digest,"V4 successor cold first baseline");
         let old_group=self.path.join(DIRS[0]).join(&old.storage_id);let group=self.path.join(DIRS[0]).join(&row.storage_id);
         let old_group_lease=RootLease::open(&old_group)?;let group_lease=RootLease::open(&group)?;
-        exact_names(&self.path.join(DIRS[0]),&[&old.storage_id,&row.storage_id])?;
+        exact_extra_names(&self.path.join(DIRS[0]),&[&old.storage_id,&row.storage_id],&extra.borrow().logical)?;
         let old_i=format!("{}.v4-intent",old.proposal_id);let old_a=format!("{}.v4-attempt",old.proposal_id);
         let new_i=format!("{}.v4-intent",row.proposal_id);let new_a=format!("{}.v4-attempt",row.proposal_id);
-        exact_names(&self.path.join(DIRS[2]),&[&old_i,&old_a,&new_i,&new_a])?;
+        exact_extra_names(&self.path.join(DIRS[2]),&[&old_i,&old_a,&new_i,&new_a],&extra.borrow().proposal)?;
         let(i1,iw1)=Blob::open(self.path.join(DIRS[2]).join(&old_i),&self.journal,META_CAP)?;
         let(a1,aw1)=Blob::open(self.path.join(DIRS[2]).join(&old_a),&self.journal,META_CAP)?;
         let old_scope=ScopeV4{row:old.clone(),selected_pending_digest:p1.digest.clone(),source_file_id:selected.source_id.clone(),
@@ -351,11 +365,11 @@ impl<A:Authority> FirstStore<'_,A>{
             for b in [&i1,&a1,&i2,&a2]{b.check(&self.journal)?;}
             for b in [&p1,&m1,&b1]{b.check(&first_journal)?;}
             for b in [&p2,&m2,&b2]{b.check(&next_lease)?;}
-            exact_names(journal_root,&["selected.pending","manifest.v4","baseline.v4","p5","next"])?;
+            exact_extra_names(journal_root,&["selected.pending","manifest.v4","baseline.v4","p5","next"],&extra.borrow().journal)?;
             exact_names(&next_journal,&["selected.pending","manifest.v4","baseline.v4","p5"])?;
-            exact_names(&self.path.join(DIRS[0]),&[&old.storage_id,&row.storage_id])?;
-            exact_names(&self.path.join(DIRS[1]),&["generation-00000000000000000001","generation-00000000000000000002"])?;
-            exact_names(&self.path.join(DIRS[2]),&[&old_i,&old_a,&new_i,&new_a])
+            exact_extra_names(&self.path.join(DIRS[0]),&[&old.storage_id,&row.storage_id],&extra.borrow().logical)?;
+            exact_extra_names(&self.path.join(DIRS[1]),&["generation-00000000000000000001","generation-00000000000000000002"],&extra.borrow().catalog)?;
+            exact_extra_names(&self.path.join(DIRS[2]),&[&old_i,&old_a,&new_i,&new_a],&extra.borrow().proposal)
         };
         let ctx=SecondContext{old:&old,row:&row,prior:&selected,selected:ns,old_group:&old_group,group:&group,
             old_manifest:&mw1,manifest:&mw2,prior_catalog_digest:&head1.digest,prior_baseline_digest:&b1.digest,

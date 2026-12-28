@@ -602,6 +602,222 @@ pub(crate) struct StrictDirectoryObservation {
     pub(crate) parent_id:i64,
     pub(crate) files:Vec<WpsFile>,
 }
+/// Explicit read-only observation of one fresh positive folder using the
+/// actual authenticated SDK transport. Not a provider absence/CAS permit.
+/// Private construction; callers cannot synthesize it from stored JSON.
+pub struct FreshCodecFolderObservationV2 {
+    login: LoginInfo, group_id: i64, folder_id: i64,
+    before: Value, terminal_page: Value, after: Value,
+}
+impl FreshCodecFolderObservationV2 {
+    pub fn login(&self) -> &LoginInfo { &self.login }
+    pub fn numeric_scope(&self) -> (i64,i64) { (self.group_id,self.folder_id) }
+    pub fn exact_observations(&self) -> (&Value,&Value,&Value) {
+        (&self.before,&self.terminal_page,&self.after)
+    }
+}
+
+#[path="strict_raw_range.rs"]
+mod strict_raw_range;
+pub use strict_raw_range::{ApprovedRawStorageV2,ExpectedRawObjectV2,StrictRawRangeGrantV2};
+
+/// Distinct saved-session-only owner for this read-only proof. It has no
+/// WpsClient session machinery, credential fallback, renewal, mutable cookie
+/// jar, configurable authority, generic request method, or persistent path.
+/// The managed cookie is retained only as a sensitive in-memory header.
+pub struct FreshCodecReadOnlyOwnerV2 {
+    http: Client,
+    cookie: reqwest::header::HeaderValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreshCodecRead {
+    Login,
+    FolderMetadata(i64),
+    EmptyList{group:i64,folder:i64},
+}
+impl FreshCodecRead {
+    fn fixed_request(self)->(String,Vec<(String,String)>){
+        match self{
+            Self::Login=>(format!("{DEFAULT_ACCOUNT}/api/v3/islogin"),vec![]),
+            Self::FolderMetadata(folder)=>(format!("{DEFAULT_DRIVE}/api/v5/files/{folder}/metadata"),
+                vec![("include".into(),"group".into())]),
+            Self::EmptyList{group,folder}=>(format!("{DEFAULT_DRIVE}/api/v5/groups/{group}/files"),
+                vec![("parentid".into(),folder.to_string()),("offset".into(),"0".into()),("count".into(),"200".into())]),
+        }
+    }
+}
+fn fresh_codec_login(raw:&Value)->Result<LoginInfo>{
+    let user=raw.get("userid").and_then(json_i64).context("fresh codec account identity unavailable")?;
+    let company=raw.get("companyid").and_then(json_i64).context("fresh codec company identity unavailable")?;
+    let corporate=raw.get("is_company_account").and_then(Value::as_bool).context("fresh codec account class unavailable")?;
+    ensure!(raw.get("result").and_then(Value::as_str)==Some("ok")&&user>0
+        &&if corporate{company>0}else{company>=0},"fresh codec saved session identity unqualified");
+    Ok(LoginInfo{result:"ok".into(),userid:user,companyid:company,is_company_account:corporate,..LoginInfo::default()})
+}
+fn observe_fresh_codec_readonly(group_id:i64,folder_id:i64,
+    mut read:impl FnMut(FreshCodecRead)->Result<Value>)->Result<FreshCodecFolderObservationV2>{
+    ensure!(group_id>0&&folder_id>0,"fresh codec positive selected folder required");
+    let login=fresh_codec_login(&read(FreshCodecRead::Login)?)?;
+    let before=strict_fresh_codec_folder_body(&read(FreshCodecRead::FolderMetadata(folder_id))?,group_id,folder_id)?;
+    let raw=read(FreshCodecRead::EmptyList{group:group_id,folder:folder_id})?;
+    qualify_fresh_codec_empty_page(group_id,folder_id,&raw)?;
+    let after=strict_fresh_codec_folder_body(&read(FreshCodecRead::FolderMetadata(folder_id))?,group_id,folder_id)?;
+    ensure!(before==after,"fresh codec folder changed during read-only observation");
+    let ended=fresh_codec_login(&read(FreshCodecRead::Login)?)?;
+    ensure!(login.userid==ended.userid&&login.companyid==ended.companyid
+        &&login.is_company_account==ended.is_company_account,"fresh codec account changed");
+    Ok(FreshCodecFolderObservationV2{login,group_id,folder_id,before,terminal_page:raw,after})
+}
+impl FreshCodecReadOnlyOwnerV2 {
+    /// Explicit managed saved-session reference only. No ambient fallback,
+    /// password login or automatic renewal. Existing WpsClient and saved-
+    /// seed constructor contracts are untouched.
+    pub fn from_config_saved_session_only<C:WpsConfig+?Sized>(config:&C,
+        seed_reader:impl FnOnce(&str)->Result<String>)->Result<Self>{
+        ensure!(config.backend()=="wps"&&config.option("wps_fresh_path_policy_readonly_v1")==Some("true"),
+            "explicit fresh codec readonly mode required");
+        let auth=resolve_seed_only_auth(config,seed_reader).map_err(|_|anyhow!("fresh codec managed saved session unavailable"))?;
+        let saved=auth.configured_cookie.context("fresh codec managed saved session unavailable")?;
+        ensure!(!saved.is_empty()&&saved.len()<=32768,"fresh codec saved session extent invalid");
+        let mut cookie=reqwest::header::HeaderValue::from_str(&saved).map_err(|_|anyhow!("fresh codec saved session header invalid"))?;
+        cookie.set_sensitive(true);
+        let http=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(45)).user_agent(DEFAULT_UA)
+            .build().map_err(|_|anyhow!("fresh codec readonly transport unavailable"))?;
+        Ok(Self{http,cookie})
+    }
+    fn get(&self,request:FreshCodecRead)->Result<Value>{
+        let (url,query)=request.fixed_request();
+        let response=self.http.get(url).header(COOKIE,self.cookie.clone()).header(ACCEPT,"application/json")
+            .query(&query).send().map_err(|_|anyhow!("fresh codec readonly request failed"))?;
+        ensure!(response.status().is_success(),"fresh codec readonly request not accepted");
+        let advertised=WpsClient::parse_single_content_length(response.headers(),"fresh codec response")
+            .map_err(|_|anyhow!("fresh codec response length unqualified"))?;
+        let body=read_seed_only_metadata_body(response,advertised).map_err(|_|anyhow!("fresh codec bounded response unavailable"))?;
+        let raw=parse_strict_unique_json(&body).map_err(|_|anyhow!("fresh codec response evidence unqualified"))?;
+        ensure!(raw.get("result").is_none_or(|v|v.as_str()==Some("ok")),"fresh codec readonly response not accepted");
+        Ok(raw)
+    }
+    /// Authenticated GET login→metadata→empty page→metadata→login only.
+    /// No storage mutation, account renewal, retry or provider CAS permit.
+    pub fn observe(&self,group_id:i64,folder_id:i64)->Result<FreshCodecFolderObservationV2>{
+        observe_fresh_codec_readonly(group_id,folder_id,|step|self.get(step))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fresh_codec_readonly_owner_fixed_saved_session_and_read_sequence()->Result<()>{
+    use crate::config::Config;
+    let mut config=Config::wps().with_option("wps_fresh_path_policy_readonly_v1","true")
+        .with_cookie_env("CLOUDSYNC_UI_STORAGE_0123456789abcdef0123456789abcdef");
+    let mut resolved=0;
+    let owner=FreshCodecReadOnlyOwnerV2::from_config_saved_session_only(&config,|name|{
+        assert_eq!(name,"CLOUDSYNC_UI_STORAGE_0123456789abcdef0123456789abcdef");resolved+=1;
+        Ok("wps_sid=synthetic-readonly-fixture".into())
+    })?;
+    assert_eq!(resolved,1);assert!(owner.cookie.is_sensitive());
+    config=config.with_option("drive_base","https://invalid.example");
+    assert!(FreshCodecReadOnlyOwnerV2::from_config_saved_session_only(&config,|_|panic!("override must refuse before credential resolution")).is_err());
+    let login=json!({"result":"ok","userid":9,"companyid":0,"is_company_account":false});
+    let folder=json!({"result":"ok","fileinfo":{"id":6,"groupid":7,"parentid":0,"fver":3,"fname":"Root","ftype":"folder","deleted":false}});
+    let empty=json!({"result":"ok","files":[],"next_offset":-1});
+    let mut steps=Vec::new();
+    let proof=observe_fresh_codec_readonly(7,6,|step|{
+        steps.push(step);
+        let (url,_)=step.fixed_request();
+        assert!(url.starts_with("https://account.wps.cn/")||url.starts_with("https://drive.wps.cn/"));
+        Ok(match step{FreshCodecRead::Login=>login.clone(),FreshCodecRead::FolderMetadata(_)=>folder.clone(),
+            FreshCodecRead::EmptyList{..}=>empty.clone()})
+    })?;
+    assert_eq!(steps,vec![FreshCodecRead::Login,FreshCodecRead::FolderMetadata(6),
+        FreshCodecRead::EmptyList{group:7,folder:6},FreshCodecRead::FolderMetadata(6),FreshCodecRead::Login]);
+    assert_eq!(proof.numeric_scope(),(7,6));
+    let mut reads=0;
+    assert!(observe_fresh_codec_readonly(7,6,|step|{
+        reads+=1;
+        Ok(match step{FreshCodecRead::Login if reads==5=>json!({"result":"ok","userid":10,"companyid":0,"is_company_account":false}),
+            FreshCodecRead::Login=>login.clone(),FreshCodecRead::FolderMetadata(_)=>folder.clone(),FreshCodecRead::EmptyList{..}=>empty.clone()})
+    }).is_err());
+    Ok(())
+}
+
+// First prospective issuer deliberately requires explicit canonical raw
+// fields, not WpsFile serde defaults. Accept a single canonical metadata
+// wrapper, but not conflicting wrappers or mixed identity aliases.
+fn strict_fresh_codec_folder_body(raw: &Value, group: i64, folder: i64) -> Result<Value> {
+    ensure!(group>0&&folder>0&&raw.get("result").is_none_or(|v|v.as_str()==Some("ok")),"unqualified fresh codec folder wrapper or scope");
+    let wrapper=match (raw.get("fileinfo"),raw.get("data")) {
+        (Some(one),None)=>one,
+        (None,Some(data))=>{
+            // This first exact issuer permits only a simple one-level
+            // canonical body inside data; nested data.fileinfo has a second
+            // identity envelope and is held until an explicit strict issuer
+            // can normalize every layer without discarding evidence.
+            ensure!(data.get("fileinfo").is_none()&&data.get("data").is_none()
+                &&data.get("result").is_none_or(|v|v.as_str()==Some("ok")),
+                "mixed nested fresh codec metadata envelope");
+            data
+        },
+        (None,None)=>raw,
+        _=>bail!("conflicting fresh codec folder wrappers"),
+    };
+    if !std::ptr::eq(raw,wrapper) {
+        ensure!(!["id","groupid","parentid","fver","fname","ftype","deleted","Id","fileid","fileId",
+            "FileId","file_id","groupId","GroupId","group_id","parentId","ParentId","parent_id",
+            "version","Version","filetype","type","Type","name","Name","file_name","Deleted"]
+            .iter().any(|key|raw.get(*key).is_some()), "mixed fresh codec envelope identity");
+    }
+    let object=wrapper.as_object().context("unqualified fresh codec folder body")?;
+    ensure!(wrapper.get("result").is_none_or(|v|v.as_str()==Some("ok")),"mixed fresh codec body result");
+    ensure!(!["fileinfo","data","Id","fileid","fileId","FileId","file_id",
+        "groupId","GroupId","group_id","parentId","ParentId","parent_id",
+        "version","Version","filetype","type","Type","name","Name","file_name","Deleted"]
+        .iter().any(|key|object.contains_key(*key)), "mixed fresh codec folder aliases");
+    let number=|key:&str|wrapper.get(key).and_then(Value::as_i64).context("missing exact fresh codec folder number");
+    let id=number("id")?;let group_id=number("groupid")?;let parent_id=number("parentid")?;let version=number("fver")?;
+    let name=wrapper.get("fname").and_then(Value::as_str).context("missing fresh codec folder name")?;
+    ensure!(id==folder&&group_id==group&&parent_id>=0&&parent_id!=id&&version>=0&&!name.is_empty()
+        &&wrapper.get("ftype").and_then(Value::as_str)==Some("folder")
+        &&wrapper.get("deleted").and_then(Value::as_bool)==Some(false),"fresh codec folder exact identity unqualified");
+    Ok(json!({"id":id,"groupid":group_id,"parentid":parent_id,"fver":version,"fname":name,"ftype":"folder","deleted":false}))
+}
+
+fn qualify_fresh_codec_empty_page(group:i64,folder:i64,raw:&Value)->Result<()> {
+    ensure!(raw.get("next_offset").and_then(Value::as_i64)==Some(-1)
+        &&raw.get("files").and_then(Value::as_array).is_some_and(|v|v.is_empty()),
+        "fresh codec folder is populated or not a terminal empty page");
+    let mut collector=StrictDirectoryCollector::new(group,folder)?;
+    ensure!(collector.ingest(0,raw)?.is_none(),"fresh codec folder listing was not terminal");
+    let actual=collector.finish()?;
+    ensure!(actual.group_id==group&&actual.parent_id==folder&&actual.files.is_empty(),
+        "fresh codec folder strict observation differs");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn fresh_codec_folder_issuer_rejects_missing_alias_or_partial_evidence()->Result<()> {
+    let raw=json!({"result":"ok","fileinfo":{"id":6,"groupid":7,"parentid":0,"fver":3,"fname":"Root","ftype":"folder","deleted":false}});
+    let body=strict_fresh_codec_folder_body(&raw,7,6)?;
+    assert_eq!(body["id"],json!(6));
+    let mut missing=raw.clone();missing["fileinfo"].as_object_mut().unwrap().remove("deleted");
+    assert!(strict_fresh_codec_folder_body(&missing,7,6).is_err());
+    let mut alias=raw.clone();alias["fileinfo"]["groupId"]=json!(8);
+    assert!(strict_fresh_codec_folder_body(&alias,7,6).is_err());
+    let mut envelope=raw.clone();envelope["groupid"]=json!(8);
+    assert!(strict_fresh_codec_folder_body(&envelope,7,6).is_err());
+    assert!(strict_fresh_codec_folder_body(&json!({"data":{"groupid":8,"fileinfo":body.clone()}}),7,6).is_err());
+    assert!(strict_fresh_codec_folder_body(&json!({"data":{"result":"failed","fileinfo":body.clone()}}),7,6).is_err());
+    assert_eq!(strict_fresh_codec_folder_body(&json!({"data":body.clone()}),7,6)?,body);
+    assert!(strict_fresh_codec_folder_body(&raw,7,8).is_err());
+    qualify_fresh_codec_empty_page(7,6,&json!({"files":[],"next_offset":-1}))?;
+    assert!(qualify_fresh_codec_empty_page(7,6,&json!({"files":[],"next_offset":1})).is_err());
+    assert!(qualify_fresh_codec_empty_page(7,6,&json!({"files":[{}],"next_offset":-1})).is_err());
+    Ok(())
+}
+
 struct StrictDirectoryCollector {
     group:i64,parent:i64,expected:i64,pages:usize,terminal:bool,failed:bool,
     ids:BTreeSet<i64>,files:Vec<WpsFile>,
@@ -2562,7 +2778,18 @@ impl WpsClient {
         if !due {
             return Ok(());
         }
-        match self.refresh_session_observed(observed) {
+        // The scheduled result (including failure backoff) is published
+        // under the same refresh lock as the attempt and its serial.
+        // Only pre-attempt lock errors or a terminal account failure can
+        // reach this outer handler; keep the historical nonterminal policy.
+        match self.refresh_session_observed_inner(observed,true,||self.refresh_session_locked()) {
+            Ok(())=>Ok(()),
+            Err(error)=>self.complete_scheduled_refresh(Err(error)),
+        }
+    }
+
+    fn complete_scheduled_refresh(&self,result:Result<()>)->Result<()>{
+        match result {
             Ok(()) => Ok(()),
             Err(error) => {
                 if self.sync_account_unverified.load(Ordering::Acquire) {
@@ -2599,6 +2826,10 @@ impl WpsClient {
     /// observed before its due check, so N threads that observed an expired
     /// session at the same time produce one grant/helper login, not N.
     fn refresh_session_observed(&self, observed: u64) -> Result<()> {
+        self.refresh_session_observed_inner(observed,false,||self.refresh_session_locked())
+    }
+
+    fn refresh_session_observed_inner(&self,observed:u64,scheduled:bool,attempt:impl FnOnce()->Result<()>)->Result<()>{
         ensure!(!self.is_owned_loopback_fixture(),"WPS fixture does not renew");
         ensure!(!self.seed_only_ephemeral,"saved WPS seed-only mode does not renew or re-login");
         // Cloud Filter callbacks and the synchronization thread share one
@@ -2611,7 +2842,19 @@ impl WpsClient {
         if self.refresh_serial.load(Ordering::Acquire) != observed {
             return Ok(());
         }
-        let result = self.refresh_session_locked();
+        // A scheduled caller may have observed a stale deadline while the
+        // previous attempt was completing. Under the same lock, the
+        // current deadline always wins. Explicit manual refresh retains
+        // its original immediate-attempt contract (no deadline gate).
+        if scheduled&&!self.next_refresh.lock().map(|t|*t<=SystemTime::now()).unwrap_or(false){
+            return Ok(())
+        }
+        let result = attempt();
+        // Install scheduled failure backoff and terminal classification
+        // BEFORE publishing the completed attempt generation. No newer
+        // scheduled caller can see a new serial and the previous deadline,
+        // and an older completion cannot overwrite a newer success.
+        let result=if scheduled{self.complete_scheduled_refresh(result)}else{result};
         // Count completed attempts (success or failure): concurrent callers
         // that started before this attempt skip; a later caller starts a new
         // attempt. This also avoids N sequential helper logins after a failure.
@@ -5602,6 +5845,80 @@ mod tests {
         assert!(client.upload_file_for_path_with_stats(1, 1, "Vault/../absent.bin", "absent.bin", &source, None).is_err());
         assert!(root.path().read_dir().unwrap().next().is_none());
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn scheduled_refresh_failure_publishes_backoff_before_serial_and_skips_waiters(){
+        use super::*;
+        use std::sync::mpsc;
+        // No network, no account, no configured or ambient secret. The
+        // production scheduling helper receives only injected completion
+        // closures here. A request would be a fixture bug.
+        let origin="http://127.0.0.1:1".to_owned();
+        let client=WpsClient{
+            http:Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never()).timeout(Duration::from_secs(1)).build().unwrap(),
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            owned_fixture_listener:None,
+            drive_base:origin.clone(),account_base:origin.clone(),plus_base:origin,
+            user_agent:DEFAULT_UA.into(),cookie:Mutex::new(String::new()),source_hash:String::new(),state_path:None,
+            seed_only_ephemeral:false,enable_rapid_upload:false,seed_only_storage_hosts:Vec::new(),
+            seed_only_provider_signed_storage:false,
+            next_refresh:Mutex::new(SystemTime::now()-Duration::from_secs(1)),
+            retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock:Mutex::new(()),failures:AtomicU32::new(0),
+            nwafu:None,wps_email:None,transform:None,transform_policy:None,just_logged_in:AtomicBool::new(false),
+            last_refresh_failed:AtomicBool::new(false),refresh_serial:AtomicU64::new(0),
+            sync_account:Mutex::new(None),sync_account_unverified:AtomicBool::new(false),
+        };
+        let attempts=AtomicU32::new(0);
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (release_tx,release_rx)=mpsc::channel();
+        let (waiter_tx,waiter_rx)=mpsc::channel();
+        std::thread::scope(|scope|{
+            let first_client=&client;let first_attempts=&attempts;
+            let first=scope.spawn(move ||first_client.refresh_session_observed_inner(0,true,||{
+                first_attempts.fetch_add(1,Ordering::AcqRel);
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Err(anyhow!("synthetic scheduled renewal failure"))
+            }));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let waiter=scope.spawn(||{
+                let observed=client.refresh_serial.load(Ordering::Acquire);
+                assert_eq!(observed,0);
+                waiter_tx.send(()).unwrap();
+                client.refresh_session_observed_inner(observed,true,||{
+                    attempts.fetch_add(1,Ordering::AcqRel);
+                    panic!("old scheduled waiter must not execute")
+                })
+            });
+            waiter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            release_tx.send(()).unwrap();
+            first.join().unwrap().unwrap();
+            waiter.join().unwrap().unwrap();
+        });
+        assert_eq!(attempts.load(Ordering::Acquire),1);
+        assert_eq!(client.refresh_serial.load(Ordering::Acquire),1);
+        assert_eq!(client.failures.load(Ordering::Acquire),1);
+        assert_eq!(*client.retry_delay.lock().unwrap(),DEFAULT_RETRY*2);
+        let backoff=*client.next_refresh.lock().unwrap();
+        assert!(backoff>SystemTime::now());
+        // A caller that sees the new serial but has an old due observation
+        // must recheck the now-current deadline inside the lock.
+        client.refresh_session_observed_inner(1,true,||panic!("backoff not honored")).unwrap();
+        let later=SystemTime::now()+Duration::from_secs(600);
+        // Explicit manual renewal may still attempt immediately, and its
+        // successful deadline must not be overwritten by stale scheduled work.
+        client.refresh_session_observed_inner(1,false,||{
+            attempts.fetch_add(1,Ordering::AcqRel);
+            *client.next_refresh.lock().unwrap()=later;
+            Ok(())
+        }).unwrap();
+        client.refresh_session_observed_inner(0,true,||panic!("old scheduled failure replay")).unwrap();
+        client.refresh_session_observed_inner(2,true,||panic!("current successful deadline ignored")).unwrap();
+        assert_eq!(*client.next_refresh.lock().unwrap(),later);
+        assert_eq!(client.refresh_serial.load(Ordering::Acquire),2);
+        assert_eq!(attempts.load(Ordering::Acquire),2);
     }
 
     #[test]
