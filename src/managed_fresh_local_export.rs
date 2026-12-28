@@ -347,6 +347,10 @@ impl<'a> FreshAuthority<'a> {
                     .directories()
                     .iter()
                     .all(|d| d.id != self.ctx.logical_id && !collides(&d.path))
+                // Never reuse even a tombstoned logical ID; current absent
+                // name is sufficient for a detached export, not a resurrection.
+                && !catalog.deleted(&self.ctx.logical_id)
+                && !catalog.directory_deleted(&self.ctx.logical_id)
                 && repo.catalog_latest(&self.session.keys.catalog)? == g,
             "fresh export catalog name/id occupied or changed"
         );
