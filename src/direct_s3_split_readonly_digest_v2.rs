@@ -45,7 +45,7 @@ pub(super) struct RawSplitV2Readback{
 pub(super) fn verify_raw_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtime>,binding:&Binding,
     env:&RemoteSplitGenerationEnvelope,group:&LocalV2ColdGroup,source:&ColdV2HeldSource,codec:&LargeChunkManifestCodecV4,
     receipt:&CommittedSplitV4Receipt)->Result<RawSplitV2Readback>{
-    ensure!(group.crypt_split_recipe().is_none(),"v2 cold raw Split recipe mismatch");
+    ensure!(group.crypt_split_recipe().is_none()&&group.zstd_split_recipe().is_none(),"v2 cold raw Split recipe mismatch");
     verify_split_readonly_digest(op,runtime,binding,env,group,source,codec,receipt,None)
 }
 #[allow(clippy::too_many_arguments)]
@@ -55,6 +55,13 @@ pub(super) fn verify_crypt_split_readonly_digest(op:&Operator,runtime:&Arc<tokio
     let recipe=group.crypt_split_recipe().context("v2 cold explicit crypt recipe required")?;
     let key=CryptSplitContentKeyV2::derive(master,params,binding,recipe)?;
     verify_split_readonly_digest(op,runtime,binding,env,group,source,codec,receipt,Some(&key))
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_zstd_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtime>,binding:&Binding,
+    env:&RemoteSplitGenerationEnvelope,group:&LocalV2ColdGroup,source:&ColdV2HeldSource,codec:&LargeChunkManifestCodecV4,
+    receipt:&CommittedSplitV4Receipt)->Result<RawSplitV2Readback>{
+    ensure!(group.zstd_split_recipe().is_some()&&group.crypt_split_recipe().is_none(),"v2 cold explicit Zstd recipe required");
+    verify_split_readonly_digest(op,runtime,binding,env,group,source,codec,receipt,None)
 }
 #[allow(clippy::too_many_arguments)]
 fn verify_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtime>,binding:&Binding,
@@ -70,9 +77,12 @@ fn verify_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtim
     let name=source.relative().rsplit('/').next().context("v2 Split leaf")?;
     let Some(SplitSettingV2::Configured{format:SplitFormatV2::RcloneSimpleJson,threshold_bytes,part_bytes})=group.split_setting() else{bail!("v2 cold raw Rclone split setting required")};
     let limits=LargeScaleLimits::standard_large();
-    let recipe=group.crypt_split_recipe();ensure!(recipe.is_some()==key.is_some(),"v2 cold Split key/recipe mismatch");
+    let recipe=group.crypt_split_recipe();let zstd=group.zstd_split_recipe();ensure!(recipe.is_some()==key.is_some()&&!(recipe.is_some()&&zstd.is_some()),"v2 cold Split key/recipe mismatch");
     let(config,wire_name,wire_bytes,transform)=if let Some(r)=recipe{
         (r.validate_for(group.split_setting().context("v2 Split setting")?,source.size(),name)?,r.wire_name().to_owned(),r.wire_bytes(),CombinedTransformSpec::crypt_only(r.key_version()))
+    }else if let Some(r)=zstd{
+        (r.validate_for(group.split_setting().context("v2 Zstd Split setting")?,source.size(),name)?,r.wire_name().to_owned(),r.wire_bytes(),
+            CombinedTransformSpec::combined(wps365_sdk::transform::CompressModeV2::Zstd,6,false,None))
     }else{let c=LargeSplitConfig{format:ExternalChunkFormat::rclone_default(None),threshold_bytes,part_bytes};c.validate(limits)?;
         (c,name.to_owned(),source.size(),CombinedTransformSpec::raw())};
     ensure!((4*1024*1024..=64*1024*1024).contains(&part_bytes)&&wire_bytes>threshold_bytes&&wire_bytes>part_bytes,
@@ -84,37 +94,50 @@ fn verify_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtim
         &&env.logical_name==name&&env.logical_bytes==source.size()&&env.logical_blake3==source.hash()
         &&env.wire_bytes==wire_bytes&&env.outcome==(WireSplitOutcome::Split{data_parts:expected_parts as u32})
         &&receipt.generation==1&&receipt.logical_name==name&&receipt.logical_bytes==source.size()&&receipt.logical_blake3==source.hash()
-        &&receipt.wire_bytes==wire_bytes&&receipt.data_parts_count==expected_count&&!receipt.sidecar_present&&receipt.outcome==env.outcome,
+        &&receipt.wire_bytes==wire_bytes&&receipt.data_parts_count==expected_count&&receipt.sidecar_present==zstd.is_some()&&receipt.outcome==env.outcome,
         "v2 cold actual raw Split envelope/receipt geometry mismatch");
     let m=codec.open(&env.sealed_manifest_v4,limits)?;
     let data=&m.data_group;
     ensure!(&m.binding==binding&&m.repo_id==env.repo_id&&m.proposal_id==env.proposal_id&&m.logical_name==name
         &&m.logical_bytes==source.size()&&m.logical_blake3==source.hash()&&m.logical_sha256==receipt.logical_sha256&&m.logical_md5==receipt.logical_md5
-        &&m.transform==transform&&m.actual_compress_mode.is_none()&&m.split_mode==LargeSplitMode::Explicit(config)
-        &&m.sidecar_group.is_none()&&data.wire_name==wire_name&&data.wire_bytes==wire_bytes&&data.outcome==env.outcome
-        &&(recipe.is_some()||data.wire_blake3==source.hash()&&data.wire_sha256==m.logical_sha256&&data.wire_md5==m.logical_md5),
+        &&m.transform==transform&&m.actual_compress_mode==zstd.map(|_|wps365_sdk::transform::RCLONE_COMPRESS_MODE_ZSTD)&&m.split_mode==LargeSplitMode::Explicit(config)
+        &&m.sidecar_group.is_some()==zstd.is_some()&&data.wire_name==wire_name&&data.wire_bytes==wire_bytes&&data.outcome==env.outcome
+        &&(recipe.is_some()||zstd.is_some()||data.wire_blake3==source.hash()&&data.wire_sha256==m.logical_sha256&&data.wire_md5==m.logical_md5),
         "v2 cold authenticated raw Split manifest mismatch");
     // Actual raw Split has exactly N primary chunks and one rclone metadata
     // commit marker. Sidecar/one-part/pass-through does not satisfy this proof.
-    ensure!(env.members.len()==expected_count+1&&data.members.len()==env.members.len(),"v2 cold Split exact member census");
+    let side=m.sidecar_group.as_ref();
+    if let Some(r)=zstd{
+        let g=side.context("v2 cold Zstd sidecar missing")?;
+        ensure!(data.wire_blake3==r.wire_blake3()&&g.wire_name==r.sidecar_name()&&g.wire_bytes==r.sidecar_bytes()
+            &&g.wire_blake3==r.sidecar_blake3()&&matches!(g.outcome,WireSplitOutcome::PassThrough)&&g.members.len()==1,
+            "v2 cold Zstd authenticated primary/sidecar recipe mismatch");
+    }
+    ensure!(env.members.len()==expected_count+1+usize::from(zstd.is_some())&&data.members.len()==expected_count+1,
+        "v2 cold Split exact member census");
     let cl=ChunkLimits{max_object_bytes:limits.max_wire_bytes,max_part_bytes:limits.max_part_bytes,max_parts:limits.max_data_parts,max_name_bytes:limits.max_name_bytes};
     let shape=chunks::plan_rclone(&wire_name,wire_bytes,part_bytes,&RcloneFormat::default(),true,false,None,
         WireHashes{md5:Some(data.wire_md5.clone()),..Default::default()},cl)?;
     ensure!(shape.parts().len()==expected_count&&shape.markers().len()==1&&shape.total()==wire_bytes,"v2 cold exact rclone primary plan");
     let mut keys=BTreeSet::new();let mut paths=BTreeSet::new();let mut parts=Vec::new();let mut marker=None;
-    let mut members=Vec::new();
-    for (i,(remote,sealed)) in env.members.iter().zip(&data.members).enumerate(){
+    let mut members=Vec::new();let mut sidecar=None;
+    let sealed_members=data.members.iter().chain(side.into_iter().flat_map(|g|g.members.iter()));
+    for (i,(remote,sealed)) in env.members.iter().zip(sealed_members).enumerate(){
         ensure!(remote.role==sealed.role&&remote.index==sealed.index&&remote.offset_in_wire==sealed.offset_in_wire
             &&remote.relative_path==sealed.relative_path&&remote.bytes==sealed.bytes&&remote.blake3==sealed.blake3&&remote.sha256==sealed.sha256
             &&remote.bytes>0&&valid_hex64(&remote.blake3)&&valid_hex64(&remote.sha256)&&s3_preview_strong_etag(&remote.etag)
             &&remote.s3_key==format!("data-split/{}/{}/proposals/{}/members/{i:06}-{}",binding_id,env.repo_id,env.proposal_id,remote.blake3)
             &&keys.insert(remote.s3_key.clone())&&paths.insert(remote.relative_path.to_lowercase()),"v2 cold Split actual/authenticated member mismatch");
-        members.push(ChunkMember{path:remote.relative_path.clone(),size:remote.bytes,is_file:true});
+        if remote.role!=PhysicalMemberRole::SidecarPlain{members.push(ChunkMember{path:remote.relative_path.clone(),size:remote.bytes,is_file:true});}
         match remote.role{
             PhysicalMemberRole::DataChunk=>{ensure!(remote.bytes<=part_bytes&&remote.index.is_some(),"v2 cold primary chunk extent/index");parts.push(remote.clone());},
             PhysicalMemberRole::CommitMarker=>{ensure!(remote.index.is_none()&&remote.offset_in_wire==wire_bytes&&remote.bytes<=MAX_MARKER_V2
                 &&marker.replace(remote).is_none(),"v2 cold Split commit marker role");},
-            _=>bail!("v2 cold raw Split nonprimary/sidecar member")
+            PhysicalMemberRole::SidecarPlain=>{let r=zstd.context("unexpected v2 cold sidecar")?;
+                ensure!(remote.index==Some(0)&&remote.offset_in_wire==0&&remote.relative_path==r.sidecar_name()
+                    &&remote.bytes==r.sidecar_bytes()&&remote.blake3==r.sidecar_blake3()&&sidecar.replace(remote).is_none(),
+                    "v2 cold Zstd exact sidecar member mismatch");},
+            _=>bail!("v2 cold Split unexpected nonprimary member")
         }
     }
     parts.sort_by_key(|p|(p.offset_in_wire,p.index));
@@ -131,6 +154,18 @@ fn verify_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtim
     let decoded=chunks::read_rclone(&wire_name,part_bytes,&RcloneFormat::default(),&raw_marker,&members,cl)?;
     ensure!(decoded.total()==wire_bytes&&decoded.parts()==shape.parts()&&decoded.markers()==shape.markers()&&decoded.hashes()==shape.hashes(),
         "v2 cold actual rclone metadata/part census mismatch");
+    let sidecar_bytes=if let Some(r)=zstd{
+        let member=sidecar.context("v2 cold Zstd sidecar member absent")?;let descriptor=side.context("v2 cold Zstd sidecar descriptor absent")?;
+        let raw=s3_conditional_get_full_once(op,runtime,&member.s3_key,&member.etag,limits.max_sidecar_bytes as u64,Some(member.bytes),Some(&member.blake3))
+            .map_err(|e|anyhow::anyhow!("v2 cold Zstd sidecar conditional GET: {e}"))?;
+        let mut acc=DigestAccumulator::new(r.sidecar_bytes());acc.update(&raw)?;let got=acc.finish()?;
+        ensure!(got.blake3==descriptor.wire_blake3&&got.sha256==descriptor.wire_sha256&&got.md5==descriptor.wire_md5
+            &&got.sha1==descriptor.wire_sha1&&got.sha256==member.sha256,"v2 cold Zstd sidecar exact wire digest mismatch");
+        let meta:wps365_sdk::transform::RcloneObjectMetadata=serde_json::from_slice(&raw)?;
+        ensure!(meta.mode==wps365_sdk::transform::RCLONE_COMPRESS_MODE_ZSTD&&u64::try_from(meta.size)?==source.size()
+            &&meta.md5==m.logical_md5&&serde_json::to_vec(&meta)?==raw,"v2 cold actual canonical Zstd sidecar mismatch");
+        Some(raw)
+    }else{ensure!(sidecar.is_none(),"v2 cold unexpected sidecar");None};
     source.verify()?;let local=source.digests()?;
     let range_receipts=Arc::new(Mutex::new(Vec::new()));
     let mut remote=S3SplitRangeStreamReader{op:op.clone(),runtime:runtime.clone(),parts:parts.clone(),part_idx:0,offset_in_part:0,
@@ -139,6 +174,12 @@ fn verify_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtim
     let mut plain=DigestSink{acc:DigestAccumulator::new(source.size())};
     if let Some(key)=key{
         let n=key.crypt().decrypt(&mut wire,&mut plain)?;ensure!(n==source.size(),"v2 crypt cold decrypted logical extent");
+    }else if let Some(metadata)=sidecar_bytes.as_ref(){
+        let expected=wps365_sdk::transform::ExpectedLogical{len:source.size(),blake3:*blake3::Hash::from_hex(source.hash())?.as_bytes()};
+        let n=wps365_sdk::transform::decode_rclone_pair_streaming(&wire_name,&mut wire,wire_bytes,metadata,expected,
+            wps365_sdk::transform::DecodeStageLimits{max_plain:MAX_RAW_V2_SOURCE,max_stored:MAX_RAW_V2_SOURCE+32*1024*1024,
+                max_metadata:limits.max_sidecar_bytes},&mut plain)?;
+        ensure!(n==source.size(),"v2 Zstd cold decoded logical extent");
     }else{ensure!(io::copy(&mut wire,&mut plain)?==source.size(),"v2 raw cold logical extent");}
     let mut extra=[0u8;1];ensure!(wire.read(&mut extra)?==0,"v2 cold trailing transformed wire bytes");
     let DigestRead{inner:_,acc:wire_acc}=wire;let wire_digests=wire_acc.finish()?;let digests=plain.acc.finish()?;

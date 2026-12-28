@@ -152,7 +152,9 @@ enum Command{
         #[arg(long,requires="processor_scope")]processor_catalog_state:Option<PathBuf>,
         #[arg(long,requires="processor_scope")]processor_plan:Option<PathBuf>,
         #[arg(long,requires="processor_scope",help="Explicit separate fresh physical-v2 journal directory; no migration, restart or ordinary auto-sync.")]processor_physical_state:Option<PathBuf>,
-        #[arg(long,requires_all=["processor_scope","processor_physical_state"],help="Explicit fresh v2 content-only crypt then primary Split (one selected file, no filename encryption/compression).")]processor_content_crypt_split:bool},
+        #[arg(long,requires_all=["processor_scope","processor_physical_state"],help="Explicit fresh v2 content-only crypt then primary Split (one selected file, no filename encryption/compression).")]processor_content_crypt_split:bool,
+        #[arg(long,requires_all=["processor_scope","processor_physical_state","processor_compression_stage"],conflicts_with="processor_content_crypt_split",help="Explicit fresh v2 Zstd-only primary Split from measured bounded compressed pair. No raw fallback.")]processor_compression_split_zstd:bool,
+        #[arg(long,requires="processor_compression_split_zstd",help="Fresh canonical private disjoint empty NTFS staging directory.")]processor_compression_stage:Option<PathBuf>},
     /// Browse, search, paginate, preview, or commit Direct selective-sync folder policies across Local, S3, WebDAV, and SFTP.
     DirectSelect{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:Option<PathBuf>,#[command(subcommand)]command:DirectSelectCommand},
     /// Synchronize WPS 365 spaces or selected folders bidirectionally.
@@ -720,10 +722,17 @@ fn run()->Result<()>{
         let out=cloudsync::direct_s3_catalog_enrollment::run(root,state,storage,*execute,*inspect)?;
         println!("{}",serde_json::to_string(&out)?);return Ok(());
     }
-    if let Command::Direct{root,state,storage,processor_scope:Some(scope),processor_journal_state,processor_catalog_state,processor_plan,processor_physical_state,processor_content_crypt_split,once,..}=&a.command{
+    if let Command::Direct{root,state,storage,processor_scope:Some(scope),processor_journal_state,processor_catalog_state,processor_plan,processor_physical_state,processor_content_crypt_split,processor_compression_split_zstd,processor_compression_stage,once,..}=&a.command{
         ensure!(*once&&a.desktop_profile.is_none()&&a.token.is_none(),"explicit processor scope requires isolated once-only CLI");
         #[cfg(windows)]
         if let Some(physical)=processor_physical_state.as_deref(){
+            if *processor_compression_split_zstd{
+                return cloudsync::direct::run_processor_physical_v2_zstd_split(root,state,storage,
+                    processor_journal_state.as_deref().ok_or_else(||anyhow::anyhow!("processor journal state required"))?,
+                    processor_catalog_state.as_deref().ok_or_else(||anyhow::anyhow!("processor catalog state required"))?,physical,
+                    processor_compression_stage.as_deref().ok_or_else(||anyhow::anyhow!("processor compression stage required"))?,scope,
+                    processor_plan.as_deref().ok_or_else(||anyhow::anyhow!("processor plan required"))?);
+            }
             if *processor_content_crypt_split{
                 return cloudsync::direct::run_processor_physical_v2_crypt_split(root,state,storage,
                     processor_journal_state.as_deref().ok_or_else(||anyhow::anyhow!("processor journal state required"))?,

@@ -45,7 +45,7 @@ impl P6V2PreparedIntent{
         let shape=crate::large_file_chunk::plan_rclone(&wire_name,wire_bytes,part_bytes,&crate::large_file_chunk::RcloneFormat::default(),true,false,None,
             crate::large_file_chunk::WireHashes{md5:Some("0".repeat(32)),..Default::default()},crate::large_file_chunk::Limits{
                 max_object_bytes:limits.max_wire_bytes,max_part_bytes:limits.max_part_bytes,max_parts:limits.max_data_parts,max_name_bytes:limits.max_name_bytes})?;
-        ensure!(shape.parts().len()==primary_parts as usize&&shape.markers().len()==1&&intent.members.len()==primary_parts as usize+1,
+        ensure!(shape.parts().len()==primary_parts as usize&&shape.markers().len()==1&&intent.members.len()==primary_parts as usize+1+usize::from(armed.zstd_split_recipe().is_some()),
             "v2 actual P6 Split primary/marker census mismatch");
         let mut parts=intent.members.iter().filter(|p|p.role==PhysicalMemberRole::DataChunk).collect::<Vec<_>>();
         parts.sort_by_key(|p|(p.offset_in_wire,p.index));ensure!(parts.len()==primary_parts as usize,"v2 actual primary Split count mismatch");
@@ -58,6 +58,13 @@ impl P6V2PreparedIntent{
             &&markers[0].index.is_none()&&markers[0].offset_in_wire==wire_bytes
             &&markers[0].bytes==shape.markers()[0].bytes.len() as u64&&markers[0].bytes>0&&markers[0].bytes<=64*1024&&valid_hex64(&markers[0].blake3)&&valid_hex64(&markers[0].sha256)&&markers[0].etag.is_empty(),
             "v2 actual staged Split commit marker mismatch");
+        if let Some(recipe)=armed.zstd_split_recipe(){
+            let side=intent.members.iter().filter(|m|m.role==PhysicalMemberRole::SidecarPlain).collect::<Vec<_>>();
+            ensure!(side.len()==1&&side[0].relative_path==recipe.sidecar_name()&&side[0].index==Some(0)
+                &&side[0].offset_in_wire==0&&side[0].bytes==recipe.sidecar_bytes()
+                &&side[0].blake3==recipe.sidecar_blake3()&&valid_hex64(&side[0].sha256)&&side[0].etag.is_empty(),
+                "v2 Zstd actual staged sidecar seal/geometry mismatch");
+        }
         Self::create(armed,"s3-data-split-journal",serde_json::to_vec_pretty(intent)?)
     }
     fn create(armed:&ArmedV2<'_, '_, '_>,role:&str,raw:Vec<u8>)->Result<Self>{

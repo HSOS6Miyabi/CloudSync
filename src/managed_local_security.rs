@@ -441,6 +441,15 @@
     }
     create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
    }
+   // Explicit owned Direct Zstd prequalification stage, never a source or
+   // remote/catalog/qualification state. Existing leaf is always HOLD.
+   pub(crate) fn create_direct_processor_zstd_stage_child(p:&Path)->std::io::Result<File>{
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_FLAG_WRITE_THROUGH};
+    if p.file_name().and_then(|s|s.to_str())!=Some("ordinary-processor-zstd-primary-v2.bin"){
+     return Err(std::io::Error::other("Direct S3 Zstd stage leaf refused"));
+    }
+    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,0,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
+   }
    pub(crate) fn create_direct_processor_catalog_v2_child(p:&Path)->std::io::Result<File>{
     use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_SHARE_WRITE};
     if p.file_name().and_then(|s|s.to_str())!=Some("ordinary-processor-catalog-v2.sqlite"){

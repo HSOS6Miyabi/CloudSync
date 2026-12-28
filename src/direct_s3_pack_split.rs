@@ -2856,16 +2856,16 @@ impl DirectS3SplitV4Session {
         fault: SplitFaultBoundary,
     ) -> Result<SplitPublishOutcome> {
         ensure!(!self.v2_only,"v2 Split requires the typed SQL dispatch path");
-        self.publish_large_file_split_v4_inner(source_path,logical_name,transform,content_key,split_mode,limits,manifest_codec,fault,&mut P6Mutation::legacy())
+        self.publish_large_file_split_v4_inner(source_path,logical_name,transform,content_key,split_mode,limits,manifest_codec,fault,&mut P6Mutation::legacy(),None)
     }
 
     pub(crate) fn publish_large_file_split_v4_v2<'a,'w,'s>(armed:ArmedV2<'a,'w,'s>,source_path:&Path,logical_name:&str,split_mode:&LargeSplitMode,manifest_codec:&LargeChunkManifestCodecV4)
         ->Result<(Self,CommittedSplitV4Receipt,DispatchArmedV2<'a,'w,'s>,P6V2RetainedReceipts)>{
-        ensure!(armed.crypt_split_recipe().is_none(),"v2 raw Split requires raw durable recipe");
+        ensure!(armed.crypt_split_recipe().is_none()&&armed.zstd_split_recipe().is_none(),"v2 raw Split requires raw durable recipe");
         armed.verify_split_input(source_path,logical_name,split_mode)?;let session=Self::open_v2(armed.created_witness())?;
         let mut mutation=P6Mutation::v2(armed);
         let result=session.publish_large_file_split_v4_inner(source_path,logical_name,CombinedTransformSpec::raw(),None,split_mode,
-            LargeScaleLimits::standard_large(),manifest_codec,SplitFaultBoundary::None,&mut mutation)?;
+            LargeScaleLimits::standard_large(),manifest_codec,SplitFaultBoundary::None,&mut mutation,None)?;
         let SplitPublishOutcome::Committed(receipt)=result else{bail!("v2 Split not committed; HOLD")};
         let(gate,retained)=mutation.finish_v2()?;Ok((session,receipt,gate,retained))
     }
@@ -2875,14 +2875,30 @@ impl DirectS3SplitV4Session {
         ->Result<(Self,CommittedSplitV4Receipt,DispatchArmedV2<'a,'w,'s>,P6V2RetainedReceipts,crate::direct::direct_processor_dispatch::CryptSplitContentKeyV2)>{
         use crate::direct::direct_processor_dispatch::CryptSplitContentKeyV2;
         armed.verify_split_input(source_path,logical_name,split_mode)?;
+        ensure!(armed.zstd_split_recipe().is_none(),"v2 crypt does not admit Zstd");
         let recipe=armed.crypt_split_recipe().context("v2 explicit crypt Split durable recipe required")?;
         let key=CryptSplitContentKeyV2::derive(master,armed.content_key_parameters(),armed.content_binding(),recipe)?;
         let key_version=recipe.key_version();let session=Self::open_v2(armed.created_witness())?;
         let mut mutation=P6Mutation::v2(armed);let material=key.material();
         let result=session.publish_large_file_split_v4_inner(source_path,logical_name,CombinedTransformSpec::crypt_only(key_version),Some(&material),split_mode,
-            LargeScaleLimits::standard_large(),manifest_codec,SplitFaultBoundary::None,&mut mutation)?;
+            LargeScaleLimits::standard_large(),manifest_codec,SplitFaultBoundary::None,&mut mutation,None)?;
         let SplitPublishOutcome::Committed(receipt)=result else{bail!("v2 crypt Split not committed; HOLD")};
         drop(material);let(gate,retained)=mutation.finish_v2()?;Ok((session,receipt,gate,retained,key))
+    }
+
+    pub(crate) fn publish_zstd_split_v4_v2<'a,'w,'s>(armed:ArmedV2<'a,'w,'s>,source_path:&Path,logical_name:&str,split_mode:&LargeSplitMode,
+        manifest_codec:&LargeChunkManifestCodecV4,stage:&crate::direct::direct_processor_dispatch::HeldZstdSplitStageV2<'_>)
+        ->Result<(Self,CommittedSplitV4Receipt,DispatchArmedV2<'a,'w,'s>,P6V2RetainedReceipts)>{
+        armed.verify_split_input(source_path,logical_name,split_mode)?;
+        ensure!(armed.crypt_split_recipe().is_none()&&armed.zstd_split_recipe()==Some(stage.recipe()),
+            "v2 Zstd exact staged durable recipe required");
+        stage.verify()?;let session=Self::open_v2(armed.created_witness())?;
+        let mut mutation=P6Mutation::v2(armed);
+        let result=session.publish_large_file_split_v4_inner(source_path,logical_name,
+            CombinedTransformSpec::combined(wps365_sdk::transform::CompressModeV2::Zstd,6,false,None),None,split_mode,
+            LargeScaleLimits::standard_large(),manifest_codec,SplitFaultBoundary::None,&mut mutation,Some(stage))?;
+        let SplitPublishOutcome::Committed(receipt)=result else{bail!("v2 Zstd Split not committed; HOLD")};
+        stage.verify()?;let(gate,retained)=mutation.finish_v2()?;Ok((session,receipt,gate,retained))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2897,6 +2913,7 @@ impl DirectS3SplitV4Session {
         manifest_codec: &LargeChunkManifestCodecV4,
         fault: SplitFaultBoundary,
         mutation:&mut P6Mutation<'_,'_,'_>,
+        zstd_stage:Option<&crate::direct::direct_processor_dispatch::HeldZstdSplitStageV2<'_>>,
     ) -> Result<SplitPublishOutcome> {
         self.verify_active()?;
         ensure!(
@@ -2916,7 +2933,11 @@ impl DirectS3SplitV4Session {
         let dest_dir = dest_dir.canonicalize()?;
         let journal_dir = journal_dir.canonicalize()?;
 
-        let export_out = large_file_streaming_chunk::export_large_streaming_recoverable(
+        let export_out = if let Some(stage)=zstd_stage{
+            ensure!(mutation.is_v2(),"v2 Zstd stage cannot be published by legacy path");
+            large_file_streaming_chunk::export_large_streaming_zstd_staged(&canonical_source,logical_name,&dest_dir,&journal_dir,
+                split_mode,limits,(&self.binding,&self.repo_id,manifest_codec),stage)?
+        }else{large_file_streaming_chunk::export_large_streaming_recoverable(
             &canonical_source,
             logical_name,
             &dest_dir,
@@ -2927,7 +2948,7 @@ impl DirectS3SplitV4Session {
             limits,
             Some((&self.binding, &self.repo_id, manifest_codec)),
             FaultInjection::None,
-        )?;
+        )?};
         let ExportOutcome::Committed(export_receipt) = export_out else {
             bail!("local post-transform Split V4 staging did not commit: {export_out:?}");
         };
@@ -2942,6 +2963,16 @@ impl DirectS3SplitV4Session {
             "opened V4 manifest mismatch"
         );
 
+        if let Some(stage)=zstd_stage{
+            let recipe=stage.recipe();let side=opened_v4.sidecar_group.as_ref().context("v2 Zstd actual sealed sidecar missing")?;
+            ensure!(opened_v4.data_group.wire_name==recipe.wire_name()&&opened_v4.data_group.wire_bytes==recipe.wire_bytes()
+                &&opened_v4.data_group.wire_blake3==recipe.wire_blake3()
+                &&matches!(opened_v4.data_group.outcome,WireSplitOutcome::Split{data_parts} if data_parts==recipe.primary_parts())
+                &&side.wire_name==recipe.sidecar_name()&&side.wire_bytes==recipe.sidecar_bytes()
+                &&side.wire_blake3==recipe.sidecar_blake3()&&matches!(side.outcome,WireSplitOutcome::PassThrough),
+                "v2 Zstd sealed actual layout differs from durable measured recipe");
+            stage.verify()?;
+        }
         let prior = self.observe_remote_split_head_readonly()?;
         if self.active.is_some()||mutation.is_v2(){ensure!(prior.is_none(),"active fresh Split publication observed an existing head; HOLD without successor");}
         let next_gen = prior.as_ref().map_or(1, |(_, w)| w.generation + 1);

@@ -353,20 +353,28 @@ pub(in crate::direct) fn publish_pack_v2_after_armed<'a,'w,'g,'s>(armed:ArmedV2<
 
 pub(in crate::direct) fn publish_split_v2_after_armed<'a,'w,'g,'s>(armed:ArmedV2<'a,'w,'g>,source:&'s HeldProcessorSource,manifest:&LargeChunkManifestCodecV4)
     ->Result<(DispatchArmedV2<'a,'w,'g>,CurrentV2PublicationProof<'s>)>{
-    publish_split_v2_scoped(armed,source,manifest,None)
+    publish_split_v2_scoped(armed,source,manifest,None,None)
 }
 pub(in crate::direct) fn publish_crypt_split_v2_after_armed<'a,'w,'g,'s>(armed:ArmedV2<'a,'w,'g>,source:&'s HeldProcessorSource,manifest:&LargeChunkManifestCodecV4,master:&str)
     ->Result<(DispatchArmedV2<'a,'w,'g>,CurrentV2PublicationProof<'s>)>{
-    publish_split_v2_scoped(armed,source,manifest,Some(master))
+    publish_split_v2_scoped(armed,source,manifest,Some(master),None)
 }
-fn publish_split_v2_scoped<'a,'w,'g,'s>(armed:ArmedV2<'a,'w,'g>,source:&'s HeldProcessorSource,manifest:&LargeChunkManifestCodecV4,master:Option<&str>)
+pub(in crate::direct) fn publish_zstd_split_v2_after_armed<'a,'w,'g,'s>(armed:ArmedV2<'a,'w,'g>,source:&'s HeldProcessorSource,
+    manifest:&LargeChunkManifestCodecV4,stage:&HeldZstdSplitStageV2<'_>)
     ->Result<(DispatchArmedV2<'a,'w,'g>,CurrentV2PublicationProof<'s>)>{
-    armed.verify_held_sources(&[source])?;ensure!(armed.crypt_split_recipe().is_some()==master.is_some(),"v2 Split exact explicit crypt mode mismatch");
+    stage.verify_held_source(source)?;publish_split_v2_scoped(armed,source,manifest,None,Some(stage))
+}
+fn publish_split_v2_scoped<'a,'w,'g,'s>(armed:ArmedV2<'a,'w,'g>,source:&'s HeldProcessorSource,manifest:&LargeChunkManifestCodecV4,master:Option<&str>,zstd:Option<&HeldZstdSplitStageV2<'_>>)
+    ->Result<(DispatchArmedV2<'a,'w,'g>,CurrentV2PublicationProof<'s>)>{
+    armed.verify_held_sources(&[source])?;ensure!(armed.crypt_split_recipe().is_some()==master.is_some()
+        &&armed.zstd_split_recipe()==zstd.map(|s|s.recipe())&&!(master.is_some()&&zstd.is_some()),"v2 Split exact explicit transform mode mismatch");
     let name=source.full.file_name().and_then(|s|s.to_str()).context("v2 Split source leaf")?;
     let setting=armed.split_setting().context("v2 explicit split policy required")?;
     let(recipe_wire,primary_parts)=if let Some(recipe)=armed.crypt_split_recipe(){(recipe.wire_bytes(),recipe.primary_parts())}
+        else if let Some(recipe)=armed.zstd_split_recipe(){(recipe.wire_bytes(),recipe.primary_parts())}
         else{let cfg=supported_raw_split_config(setting,source.size(),name)?.context("v2 unsupported raw primary split")?;(source.size(),(1+(source.size()-1)/cfg.part_bytes).try_into()?)};
     let config=if let Some(recipe)=armed.crypt_split_recipe(){recipe.validate_for(setting,source.size(),name)?}
+        else if let Some(recipe)=armed.zstd_split_recipe(){recipe.validate_for(setting,source.size(),name)?}
         else{supported_raw_split_config(setting,source.size(),name)?.context("v2 unsupported raw primary split")?};
     let mode=LargeSplitMode::Explicit(config);let limits=LargeScaleLimits::standard_large();
     let sink_parent=armed.created_witness().session_path().to_owned();let sink_lease=RootLease::open(&sink_parent)?;
@@ -376,15 +384,18 @@ fn publish_split_v2_scoped<'a,'w,'g,'s>(armed:ArmedV2<'a,'w,'g>,source:&'s HeldP
     armed.verify_held_sources(&[source])?;
     let(session,receipt,gate,retained,key)=if let Some(master)=master{
         let(s,r,g,p,k)=DirectS3SplitV4Session::publish_crypt_split_v4_v2(armed,&source.full,name,&mode,manifest,master)?;(s,r,g,p,Some(k))
+    }else if let Some(stage)=zstd{
+        let(s,r,g,p)=DirectS3SplitV4Session::publish_zstd_split_v4_v2(armed,&source.full,name,&mode,manifest,stage)?;(s,r,g,p,None)
     }else{let(s,r,g,p)=DirectS3SplitV4Session::publish_large_file_split_v4_v2(armed,&source.full,name,&mode,manifest)?;(s,r,g,p,None)};
     ensure!(receipt.generation==1&&receipt.logical_name==name&&receipt.logical_bytes==source.size&&receipt.logical_blake3==source.hash
-        &&receipt.wire_bytes==recipe_wire&&!receipt.sidecar_present&&matches!(receipt.outcome,WireSplitOutcome::Split{data_parts} if data_parts==primary_parts&&data_parts>=2&&data_parts as usize==receipt.data_parts_count),
+        &&receipt.wire_bytes==recipe_wire&&receipt.sidecar_present==zstd.is_some()&&matches!(receipt.outcome,WireSplitOutcome::Split{data_parts} if data_parts==primary_parts&&data_parts>=2&&data_parts as usize==receipt.data_parts_count),
         "v2 Split exact primary receipt mismatch; HOLD");
     gate.verify_for_dispatch()?;retained.verify_session_census(false)?;source.verify()?;
     let content=key.as_ref().map(|k|k.material());
     let(cold,_)=session.cold_read_split_v4_to_path(None,content.as_ref(),manifest,&cold_output,limits)?;
     ensure!(cold.output_path==cold_output&&cold.logical_name==name&&cold.logical_bytes==source.size&&cold.logical_blake3==source.hash
-        &&cold.logical_sha256==receipt.logical_sha256&&cold.logical_md5==receipt.logical_md5&&cold.data_parts_count==receipt.data_parts_count,
+        &&cold.logical_sha256==receipt.logical_sha256&&cold.logical_md5==receipt.logical_md5&&cold.data_parts_count==receipt.data_parts_count
+        &&(zstd.is_none()||cold.sidecar_members_count==1),
         "v2 Split exact cold content mismatch; HOLD");
     let held_cold=HeldProcessorSource::open(&sink_parent,"ordinary-processor-cold.bin",source.size,&source.hash,&Selection::All,false)?;
     ensure!(held_cold.physical_id()==cold.output_win32_file_id,"v2 Split cold output identity mismatch");sink_lease.verify()?;
@@ -400,3 +411,7 @@ pub(crate) use cold_source_v2::{ColdV2HeldSelection,ColdV2HeldSource,ColdV2HeldG
 #[path="direct_processor_crypt_split_v2.rs"]
 mod crypt_split_v2;
 pub(crate) use crypt_split_v2::{SplitWireRecipeV2,CryptSplitContentKeyV2,supported_crypt_split_config};
+
+#[path="direct_processor_zstd_split_v2.rs"]
+mod zstd_split_v2;
+pub(crate) use zstd_split_v2::{HeldZstdSplitStageV2,ZstdSplitWireRecipeV2};

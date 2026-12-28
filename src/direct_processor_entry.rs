@@ -122,15 +122,28 @@ fn route(policy:&Policy,split:&LargeFileSplitPolicyV2,binding:&Binding,f:&FileOb
 /// fixture-limited and fresh-only; this function does not enter the legacy
 /// Direct engine, reuse old state, read real account credentials or register UI.
 pub fn run(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,reviewed:&str,plan_path:&Path)->Result<()> {
-    run_scoped(root,state,storage,journal_state,catalog_state,None,false,reviewed,plan_path)
+    run_scoped(root,state,storage,journal_state,catalog_state,None,false,None,reviewed,plan_path)
 }
 /// Explicit fresh physical v2 only. Existing v1 state is never upgraded and
 /// data-bearing read-only reopen remains a separately qualified future entry.
 pub fn run_v2(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,physical_state:&Path,reviewed:&str,plan_path:&Path)->Result<()> {
-    run_scoped(root,state,storage,journal_state,catalog_state,Some(physical_state),false,reviewed,plan_path)
+    run_scoped(root,state,storage,journal_state,catalog_state,Some(physical_state),false,None,reviewed,plan_path)
 }
 pub fn run_crypt_split_v2(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,physical_state:&Path,reviewed:&str,plan_path:&Path)->Result<()> {
-    run_scoped(root,state,storage,journal_state,catalog_state,Some(physical_state),true,reviewed,plan_path)
+    run_scoped(root,state,storage,journal_state,catalog_state,Some(physical_state),true,None,reviewed,plan_path)
+}
+pub fn run_zstd_split_v2(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,physical_state:&Path,
+    compression_stage:&Path,reviewed:&str,plan_path:&Path)->Result<()>{
+    run_scoped(root,state,storage,journal_state,catalog_state,Some(physical_state),false,Some(compression_stage),reviewed,plan_path)
+}
+fn route_zstd_split(policy:&Policy,split:&LargeFileSplitPolicyV2,binding:&Binding,f:&FileObservation)->Result<Option<Layout>>{
+    use crate::large_file_chunk_policy::SplitFormatV2;
+    let e=policy.resolve(binding,&f.relative,true,false)?;
+    if e.name!=NameMode::Plain||e.compress!=Compression::Zstd||e.content_crypt||e.pack||e.self_preview||f.size==0||f.size>MAX_SOURCE{return Ok(None)}
+    let setting=split.resolve(binding,&f.relative)?;
+    let SplitSettingV2::Configured{format:SplitFormatV2::RcloneSimpleJson,threshold_bytes,part_bytes}=setting else{return Ok(None)};
+    if part_bytes<4*1024*1024||part_bytes>64*1024*1024||threshold_bytes<part_bytes{return Ok(None)}
+    Ok(Some(Layout::Split))
 }
 fn route_crypt_split(policy:&Policy,split:&LargeFileSplitPolicyV2,binding:&Binding,f:&FileObservation)->Result<Option<Layout>>{
     use super::direct_processor_dispatch::supported_crypt_split_config;
@@ -139,11 +152,13 @@ fn route_crypt_split(policy:&Policy,split:&LargeFileSplitPolicyV2,binding:&Bindi
     let setting=split.resolve(binding,&f.relative)?;let leaf=f.relative.rsplit('/').next().context("v2 crypt logical leaf")?;
     Ok(supported_crypt_split_config(setting,f.size,leaf)?.map(|_|Layout::Split))
 }
-fn run_scoped(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,physical_state:Option<&Path>,crypt:bool,reviewed:&str,plan_path:&Path)->Result<()> {
+fn run_scoped(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,physical_state:Option<&Path>,crypt:bool,zstd:Option<&Path>,reviewed:&str,plan_path:&Path)->Result<()> {
+    ensure!(!(crypt&&zstd.is_some())&&(zstd.is_none()||physical_state.is_some()),"explicit Zstd physical-v2 only");
     ensure!(reviewed.len()==64&&reviewed.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"processor reviewed scope digest required");
     let root=root.canonicalize()?;let root_lease=RootLease::open(&root)?;
     let mut excluded=vec![root.as_path(),state,journal_state,catalog_state];
     if let Some(physical)=physical_state{excluded.push(physical);}
+    if let Some(stage)=zstd{excluded.push(stage);}
     let (plan_lease,input)=PlanLease::open(plan_path,&excluded)?;
     let secret=master()?;
     // Local planning only, before any provider qualification. The provisional
@@ -154,7 +169,7 @@ fn run_scoped(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_s
     let observed=census(&root,&selection)?;
     let mut pack:BTreeMap<String,Vec<HeldProcessorSource>>=BTreeMap::new();let mut split=Vec::new();let mut held=Vec::new();let mut total=0u64;
     for f in &observed {
-        let selected=if crypt{route_crypt_split(&local_policy,&local_split,&local_binding,f)?}else{route(&local_policy,&local_split,&local_binding,f)?};
+        let selected=if crypt{route_crypt_split(&local_policy,&local_split,&local_binding,f)?}else if zstd.is_some(){route_zstd_split(&local_policy,&local_split,&local_binding,f)?}else{route(&local_policy,&local_split,&local_binding,f)?};
         let Some(layout)=selected else{held.push(f.relative.clone());continue};
         total=total.checked_add(f.size).context("processor pass size overflow")?;ensure!(total<=2*MAX_SOURCE,"processor first-pass byte limit");
         let source=HeldProcessorSource::capture(&root,&f.relative,&selection,false)?;
@@ -165,10 +180,28 @@ fn run_scoped(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_s
     ensure!(pack.len()+split.len()<=16,"processor first-pass operation limit");
     ensure!(!pack.is_empty()||!split.is_empty(),"no eligible processor layout; HOLD without provider qualification");
     ensure!(!crypt||physical_state.is_some()&&pack.is_empty()&&split.len()==1,"explicit v2 first crypt Split requires one eligible primary and no Pack; HOLD without provider qualification");
+    ensure!(zstd.is_none()||physical_state.is_some()&&pack.is_empty()&&split.len()==1,"explicit v2 first Zstd Split requires one eligible source and no Pack; HOLD without provider qualification");
     ensure!(census(&root,&selection)?==observed,"processor selected census changed before qualification");
     plan_lease.verify()?;root_lease.verify()?;
     if let Some(physical)=physical_state{
-        return run_fresh_v2(&root,state,storage,journal_state,catalog_state,physical,reviewed,&input,&plan_lease,&root_lease,&secret,&observed,&pack,&split,held,crypt);
+        let stage_root=if let Some(requested)=zstd{
+            ensure!(requested.is_absolute(),"v2 Zstd stage requires absolute path");
+            let meta=security::ordinary(requested,true)?;
+            ensure!(meta.file_attributes()&BAD_ATTRS==0,"v2 Zstd stage must be ordinary resident");
+            let canonical=requested.canonicalize()?;
+            ensure!(security::identity(requested,true)?==security::identity(&canonical,true)?,
+                "v2 Zstd stage canonical physical identity drift");
+            Some(canonical)
+        }else{None};
+        let zstd_stage=if let Some(stage_root)=stage_root.as_deref(){
+            let source=&split[0];let setting=local_split.resolve(&local_binding,source.relative())?;
+            let stage=super::direct_processor_dispatch::HeldZstdSplitStageV2::prepare(source,stage_root,
+                &[state,storage,journal_state,catalog_state,physical,plan_path],setting)?;
+            plan_lease.verify()?;root_lease.verify()?;
+            ensure!(census(&root,&selection)?==observed,"v2 Zstd selected census changed after staging");
+            stage.verify()?;Some(stage)
+        }else{None};
+        return run_fresh_v2(&root,state,storage,journal_state,catalog_state,physical,reviewed,&input,&plan_lease,&root_lease,&secret,&observed,&pack,&split,held,crypt,zstd_stage.as_ref());
     }
     let fresh=qualify_owned_loopback_draft(&root,state,storage,journal_state,catalog_state,reviewed,true)?;
     // Real read-only prepublication reopen. Only the complete qualified
@@ -205,10 +238,11 @@ fn run_scoped(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_s
 #[allow(clippy::too_many_arguments)]
 fn run_fresh_v2(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,physical_state:&Path,reviewed:&str,input:&InputPlan,
     plan_lease:&PlanLease,root_lease:&RootLease,secret:&str,observed:&[FileObservation],pack:&BTreeMap<String,Vec<HeldProcessorSource>>,
-    split:&[HeldProcessorSource],held:Vec<String>,crypt:bool)->Result<()>{
+    split:&[HeldProcessorSource],held:Vec<String>,crypt:bool,zstd:Option<&super::direct_processor_dispatch::HeldZstdSplitStageV2<'_>>)->Result<()>{
     use super::direct_processor_catalog::catalog_v2::CatalogV2;
-    use super::direct_processor_dispatch::{publish_pack_v2_after_armed,publish_split_v2_after_armed,publish_crypt_split_v2_after_armed};
+    use super::direct_processor_dispatch::{publish_pack_v2_after_armed,publish_split_v2_after_armed,publish_crypt_split_v2_after_armed,publish_zstd_split_v2_after_armed};
     use crate::direct_s3_catalog_enrollment::qualify_owned_loopback_v2;
+    if let Some(stage)=zstd{stage.verify()?;}
     let grant=qualify_owned_loopback_v2(root,state,storage,journal_state,catalog_state,physical_state,reviewed,true)?;
     ensure!(grant.root_path()?==root,"v2 processor grant workspace mismatch");
     let(policy,split_policy,selection)=input.policies(grant.binding())?;
@@ -230,9 +264,9 @@ fn run_fresh_v2(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog
         plan_lease.verify()?;root_lease.verify()?;ensure!(census(root,&selection)?==observed,"v2 selected census changed before Split prepare");
         let repo=grant.repository_id("split",source.relative())?;
         let manifest=LargeChunkManifestCodecV4::new(secret,&params,grant.binding(),&repo)?;
-        let prepared=if crypt{catalog.prepare_crypt_split(source)?}else{catalog.prepare(Layout::Split,&[source])?};
+        let prepared=if crypt{catalog.prepare_crypt_split(source)?}else if let Some(stage)=zstd{catalog.prepare_zstd_split(source,stage)?}else{catalog.prepare(Layout::Split,&[source])?};
         let(planned,session)=grant.create_planned_session_v2(&prepared)?;let armed=prepared.arm_session(&planned,&session)?;
-        let(gate,proof)=if crypt{publish_crypt_split_v2_after_armed(armed,source,&manifest,secret)?}else{publish_split_v2_after_armed(armed,source,&manifest)?};
+        let(gate,proof)=if crypt{publish_crypt_split_v2_after_armed(armed,source,&manifest,secret)?}else if let Some(stage)=zstd{publish_zstd_split_v2_after_armed(armed,source,&manifest,stage)?}else{publish_split_v2_after_armed(armed,source,&manifest)?};
         let witness=session.issue_p6_publication(&gate,&proof)?;
         let committed=gate.settle(&witness,proof.receipt_raw())?;let last=witness.issue_host_ack(&committed)?;
         committed.complete(last)?;split_files+=1;
@@ -240,6 +274,13 @@ fn run_fresh_v2(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog
     plan_lease.verify()?;root_lease.verify()?;ensure!(census(root,&selection)?==observed,"v2 final selected census changed; durable evidence retained");
     let(generation,rows,catalog_digest)=catalog.verify_finished_pass()?;
     ensure!(generation==((pack.len()+split.len()) as u64)&&rows==packed_files+split_files,"v2 exact pass ACK census mismatch");
+    if let Some(stage)=zstd{
+        stage.verify()?;
+        println!("PROCESSOR SYNC {}",serde_json::json!({"scope":"owned_loopback_s3_fresh_once_zstd_split_physical_v2","packed_files":packed_files,
+            "split_files":split_files,"held_paths":held,"host_generation":generation,"ack_rows":rows,"catalog_digest":catalog_digest,
+            "content_crypt":false,"name_encryption":false,"compression":"zstd","physical_journal_ack_verified":true,"legacy_raw_fallback":false,
+            "ordinary_automatic":false,"prepublication_reopen_verified":false,"restart_supported":false}));return Ok(());
+    }
     if crypt{
         println!("PROCESSOR SYNC {}",serde_json::json!({"scope":"owned_loopback_s3_fresh_once_content_crypt_split_physical_v2","packed_files":packed_files,
             "split_files":split_files,"held_paths":held,"host_generation":generation,"ack_rows":rows,"catalog_digest":catalog_digest,

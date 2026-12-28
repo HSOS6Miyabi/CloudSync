@@ -18,6 +18,7 @@ pub use direct_bidirectional::BidirectionalOptions;
 #[cfg(windows)] pub use direct_processor_entry::run as run_processor_first;
 #[cfg(windows)] pub use direct_processor_entry::run_v2 as run_processor_physical_v2_first;
 #[cfg(windows)] pub use direct_processor_entry::run_crypt_split_v2 as run_processor_physical_v2_crypt_split;
+#[cfg(windows)] pub use direct_processor_entry::run_zstd_split_v2 as run_processor_physical_v2_zstd_split;
 #[cfg(windows)] pub use direct_processor_entry::inspect_physical_v2 as inspect_processor_physical_v2;
 #[cfg(test)]
 #[path="direct_shard_parallel_model.rs"] mod direct_shard_parallel_model;

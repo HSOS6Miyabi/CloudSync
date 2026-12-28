@@ -8,7 +8,7 @@
 use super::*;
 use crate::direct_s3_catalog_enrollment::{PhysicalWitnessRef,CatalogCreatedWitness,
     SessionPlannedWitness,SessionCreatedWitness,DispatchArmedWitness,PublicationVerifiedWitness,HostAckWitness};
-use super::super::direct_processor_dispatch::{HeldProcessorSource,supported_raw_split_config,SplitWireRecipeV2,supported_crypt_split_config};
+use super::super::direct_processor_dispatch::{HeldProcessorSource,supported_raw_split_config,SplitWireRecipeV2,supported_crypt_split_config,HeldZstdSplitStageV2,ZstdSplitWireRecipeV2};
 use std::path::Path;
 
 const LEAF_V2:&str="ordinary-processor-catalog-v2.sqlite";
@@ -58,6 +58,8 @@ struct PlanV2{
     // refuse this explicit new recipe, never reinterpret it as raw content.
     #[serde(default,skip_serializing_if="Option::is_none")]
     crypt_split:Option<SplitWireRecipeV2>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    zstd_split:Option<ZstdSplitWireRecipeV2>,
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,15 +116,17 @@ fn rowset_digest(db:&Connection)->Result<(usize,String)> {
 fn verify_receipt_shape(plan:&PlanV2,raw:&[u8])->Result<()> {
     match plan.layout {
         Layout::Pack=>{let r:CommittedPackGenerationReceipt=serde_json::from_slice(raw)?;
-            ensure!(plan.crypt_split.is_none()&&bytes(&r)?==raw&&r.generation==1&&r.head.valid()&&r.pack_count==1&&r.pack_etags.len()==1&&r.entry_count==plan.sources.len()&&(2..=8).contains(&r.entry_count)&&r.held_singleton_paths.is_empty(),"v2 Pack exact receipt shape");},
+            ensure!(plan.crypt_split.is_none()&&plan.zstd_split.is_none()&&bytes(&r)?==raw&&r.generation==1&&r.head.valid()&&r.pack_count==1&&r.pack_etags.len()==1&&r.entry_count==plan.sources.len()&&(2..=8).contains(&r.entry_count)&&r.held_singleton_paths.is_empty(),"v2 Pack exact receipt shape");},
         Layout::Split=>{let r:CommittedSplitV4Receipt=serde_json::from_slice(raw)?;
             let c=plan.sources.first().context("v2 Split candidate")?;
             let setting=plan.split_setting.context("v2 Split setting absent")?;
             let SplitSettingV2::Configured{part_bytes,..}=setting else{anyhow::bail!("v2 Split setting absent")};
             ensure!(part_bytes>0,"v2 Split part zero");let leaf=c.relative.rsplit('/').next().context("v2 Split leaf")?;
-            let wire_bytes=if let Some(recipe)=&plan.crypt_split{recipe.validate_for(setting,c.size,leaf)?;recipe.wire_bytes()}else{c.size};
+            ensure!(!(plan.crypt_split.is_some()&&plan.zstd_split.is_some()),"v2 mixed Split recipes refused");
+            let wire_bytes=if let Some(recipe)=&plan.crypt_split{recipe.validate_for(setting,c.size,leaf)?;recipe.wire_bytes()}
+                else if let Some(recipe)=&plan.zstd_split{recipe.validate_for(setting,c.size,leaf)?;recipe.wire_bytes()}else{c.size};
             let expected=1+(wire_bytes.checked_sub(1).context("v2 Split wire size zero")?)/part_bytes;
-            ensure!(bytes(&r)?==raw&&plan.sources.len()==1&&r.generation==1&&r.logical_bytes==c.size&&r.logical_blake3==c.hash&&r.wire_bytes==wire_bytes&&!r.sidecar_present&&r.logical_name==c.relative.rsplit('/').next().context("v2 Split leaf")?&&r.envelope_seal.valid()&&matches!(r.outcome,WireSplitOutcome::Split{data_parts} if u64::from(data_parts)==expected&&data_parts as usize==r.data_parts_count&&data_parts>=2),"v2 Split exact primary receipt shape");},
+            ensure!(bytes(&r)?==raw&&plan.sources.len()==1&&r.generation==1&&r.logical_bytes==c.size&&r.logical_blake3==c.hash&&r.wire_bytes==wire_bytes&&r.sidecar_present==plan.zstd_split.is_some()&&r.logical_name==c.relative.rsplit('/').next().context("v2 Split leaf")?&&r.envelope_seal.valid()&&matches!(r.outcome,WireSplitOutcome::Split{data_parts} if u64::from(data_parts)==expected&&data_parts as usize==r.data_parts_count&&data_parts>=2),"v2 Split exact primary receipt shape");},
     }
     Ok(())
 }
@@ -228,34 +232,39 @@ impl<'w> CatalogV2<'w>{
     /// The PREPARED row is flushed before the physical session-planned record
     /// or session CREATE_NEW. Any interruption leaves a durable HOLD.
     pub(crate) fn prepare<'a>(&'a mut self,layout:Layout,sources:&[&HeldProcessorSource])->Result<PreparedV2<'a,'w>>{
-        self.prepare_scoped(layout,sources,false)
+        self.prepare_scoped(layout,sources,false,None)
     }
     pub(in crate::direct) fn prepare_crypt_split<'a>(&'a mut self,source:&HeldProcessorSource)->Result<PreparedV2<'a,'w>>{
-        self.prepare_scoped(Layout::Split,&[source],true)
+        self.prepare_scoped(Layout::Split,&[source],true,None)
     }
-    fn prepare_scoped<'a>(&'a mut self,layout:Layout,sources:&[&HeldProcessorSource],crypt:bool)->Result<PreparedV2<'a,'w>>{
-        ensure!(!crypt||layout==Layout::Split,"v2 crypt mode is Split only");
+    pub(in crate::direct) fn prepare_zstd_split<'a>(&'a mut self,source:&HeldProcessorSource,stage:&HeldZstdSplitStageV2<'_>)->Result<PreparedV2<'a,'w>>{
+        stage.verify_held_source(source)?;self.prepare_scoped(Layout::Split,&[source],false,Some(stage))
+    }
+    fn prepare_scoped<'a>(&'a mut self,layout:Layout,sources:&[&HeldProcessorSource],crypt:bool,zstd:Option<&HeldZstdSplitStageV2<'_>>)->Result<PreparedV2<'a,'w>>{
+        ensure!(!(crypt&&zstd.is_some())&&(!crypt&&zstd.is_none()||layout==Layout::Split),"v2 explicit transform is Split only");
         let(g,seal,count)=self.verify()?;let prior_complete=self.require_complete(g,&seal)?;
         ensure!(g<16&&count+sources.len()<=MAX_ROWS&&match layout{Layout::Pack=>(2..=8).contains(&sources.len()),Layout::Split=>sources.len()==1},"v2 first-pass operation bound");
         ensure!(self.db.query_row("SELECT count(*) FROM main.cs_processor_pending_v2",[],|r|r.get::<_,i64>(0))?==0,"v2 unresolved PREPARED/ARMED; HOLD");
-        let parent=sources[0].relative().rsplit_once('/').map_or("",|(p,_)|p);let mut candidates=Vec::new();let mut paths=BTreeSet::new();let(mut fids,mut logical_ids,mut pass_total)=prior_source_census(&self.db)?;let mut total=0u64;let mut split_setting=None;let mut crypt_split=None;
+        let parent=sources[0].relative().rsplit_once('/').map_or("",|(p,_)|p);let mut candidates=Vec::new();let mut paths=BTreeSet::new();let(mut fids,mut logical_ids,mut pass_total)=prior_source_census(&self.db)?;let mut total=0u64;let mut split_setting=None;let mut crypt_split=None;let mut zstd_split=None;
         for s in sources{
             s.verify()?;ensure!(s.root()==self.created.root_path()&&s.relative().len()<=512&&paths.insert(s.relative().to_lowercase())&&fids.insert(s.physical_id().to_owned())&&physical_id(s.physical_id())&&valid_digest(s.hash())&&self.admission.selection.classify(s.relative(),false)==Ok(Scope::Include),"v2 selected held source mismatch");
             ensure!(self.db.query_row("SELECT count(*) FROM main.cs_processor_ack_v2 WHERE path=?1",[s.relative().to_lowercase()],|r|r.get::<_,i64>(0))?==0,"v2 refuses prior path ACK");
             let e=self.admission.policy.resolve(&self.admission.binding,s.relative(),true,crypt)?;let setting=self.admission.split.resolve(&self.admission.binding,s.relative())?;
-            ensure!(e.name==NameMode::Plain&&e.compress==Compression::Off&&e.content_crypt==crypt&&!e.self_preview,"v2 initial explicit content recipe policy mismatch");
+            ensure!(e.name==NameMode::Plain&&e.compress==(if zstd.is_some(){Compression::Zstd}else{Compression::Off})&&e.content_crypt==crypt&&!e.self_preview,"v2 initial explicit content recipe policy mismatch");
             total=total.checked_add(s.size()).context("v2 source total")?;pass_total=pass_total.checked_add(s.size()).context("v2 pass total")?;ensure!(pass_total<=2*1024*1024*1024,"v2 pass byte limit");
             match layout{Layout::Pack=>ensure!(e.pack&&setting==SplitSettingV2::Off&&s.relative().rsplit_once('/').map_or("",|(p,_)|p)==parent&&total<=4*1024*1024,"v2 Pack policy/group mismatch"),Layout::Split=>{ensure!(!e.pack,"v2 Split Pack overlap");let leaf=s.relative().rsplit('/').next().context("split leaf")?;
                 if crypt {let(recipe,_)=supported_crypt_split_config(setting,s.size(),leaf)?.context("v2 unsupported crypt primary split")?;crypt_split=Some(recipe);}
+                else if let Some(stage)=zstd{stage.verify_held_source(s)?;stage.recipe().validate_for(setting,s.size(),leaf)?;zstd_split=Some(stage.recipe().clone());}
                 else{ensure!(supported_raw_split_config(setting,s.size(),leaf)?.is_some(),"v2 unsupported raw primary split");}
                 split_setting=Some(setting);}}
             let logical_id=self.admission.owner_id("logical",s.relative())?;ensure!(logical_ids.insert(logical_id.clone()),"v2 duplicate logical source");candidates.push(Candidate{relative:s.relative().to_owned(),source_id:s.physical_id().to_owned(),size:s.size(),hash:s.hash().to_owned(),logical_id});
         }
         let(kind,logical,directory_id,parent_id)=match layout{Layout::Pack=>("pack",parent,Some(self.admission.owner_id("directory",parent)?),Some(self.admission.owner_id("parent",parent)?)),Layout::Split=>("split",sources[0].relative(),None,None)};
         let repo=self.admission.owner_id(kind,logical)?;let mut random=[0u8;32];getrandom::fill(&mut random).map_err(|e|anyhow::anyhow!("v2 random: {e}"))?;
-        let plan=PlanV2{operation:hash(&random),layout,logical_scope:logical.to_owned(),expected_session_name:format!("session-{kind}-{repo}"),repository_id:repo,admission_digest:self.admission_digest.clone(),catalog_created:self.admission.catalog_created.clone(),prior_complete,prior_generation:g,prior_catalog_digest:seal,policy_revision:1,split_revision:1,directory_id,parent_id,split_setting,sources:candidates,crypt_split};
+        let plan=PlanV2{operation:hash(&random),layout,logical_scope:logical.to_owned(),expected_session_name:format!("session-{kind}-{repo}"),repository_id:repo,admission_digest:self.admission_digest.clone(),catalog_created:self.admission.catalog_created.clone(),prior_complete,prior_generation:g,prior_catalog_digest:seal,policy_revision:1,split_revision:1,directory_id,parent_id,split_setting,sources:candidates,crypt_split,zstd_split};
         let raw=bytes(&plan)?;ensure!(raw.len()<=64*1024,"v2 plan extent");let digest=hash(&raw);
         let physical=&self.physical;let created=self.created;let admission=&self.admission;let admission_raw=&self.admission_raw;let admission_digest=&self.admission_digest;
+        if let Some(stage)=zstd{stage.verify()?;}
         let result=write_tx(&mut self.db,|tx|{let(current,seal,_)=meta_v2(tx,admission_raw,admission_digest)?;ensure!(current==plan.prior_generation&&seal==plan.prior_catalog_digest&&tx.query_row("SELECT count(*) FROM main.cs_processor_pending_v2",[],|r|r.get::<_,i64>(0))?==0,"v2 PREPARED CAS drift");
             ensure!(tx.execute("INSERT INTO main.cs_processor_pending_v2 VALUES(1,?1,1,?2,?3,?4,?5,NULL,NULL,NULL,NULL)",params![&plan.operation,&raw,&digest,plan.prior_generation,&plan.prior_catalog_digest])?==1,"v2 PREPARED insert");physical.verify(created,admission)?;Ok(())});
         if let Err(e)=result{self.poisoned=true;return Err(e)}
@@ -313,6 +322,7 @@ impl<'a,'w,'s> ArmedV2<'a,'w,'s>{
     }
     pub(crate) fn split_setting(&self)->Option<SplitSettingV2>{self.plan.split_setting}
     pub(crate) fn crypt_split_recipe(&self)->Option<&SplitWireRecipeV2>{self.plan.crypt_split.as_ref()}
+    pub(crate) fn zstd_split_recipe(&self)->Option<&ZstdSplitWireRecipeV2>{self.plan.zstd_split.as_ref()}
     pub(crate) fn content_key_parameters(&self)->&PublicParameters{&self.catalog.admission.key_parameters}
     pub(crate) fn content_binding(&self)->&Binding{&self.catalog.admission.binding}
     pub(crate) fn verify_pack_inputs(&self,inputs:&[crate::remote_store::direct_s3_pack_split::LogicalPackInput])->Result<()>{
@@ -329,7 +339,7 @@ impl<'a,'w,'s> ArmedV2<'a,'w,'s>{
         self.verify()?;ensure!(self.plan.layout==Layout::Split&&self.plan.sources.len()==1,"v2 exact Split input count");
         let c=&self.plan.sources[0];let expected=self.catalog.created.root_path().join(c.relative.replace('/',"\\"));
         let setting=self.plan.split_setting.context("v2 Split configuration missing")?;
-        let config=if let Some(recipe)=&self.plan.crypt_split{recipe.validate_for(setting,c.size,leaf)?}else{supported_raw_split_config(setting,c.size,leaf)?.context("v2 actual raw Split configuration refused")?};
+        let config=if let Some(recipe)=&self.plan.crypt_split{recipe.validate_for(setting,c.size,leaf)?}else if let Some(recipe)=&self.plan.zstd_split{recipe.validate_for(setting,c.size,leaf)?}else{supported_raw_split_config(setting,c.size,leaf)?.context("v2 actual raw Split configuration refused")?};
         ensure!(source==expected&&source.canonicalize()?==source&&security::identity(source,false)?==c.source_id
             &&c.relative.rsplit('/').next()==Some(leaf)&&*mode==crate::large_file_streaming_chunk::LargeSplitMode::Explicit(config),"v2 Split input path/FID/config drift");Ok(())
     }
@@ -338,6 +348,7 @@ impl<'a,'w,'s> ArmedV2<'a,'w,'s>{
         let c=&self.plan.sources[0];let leaf=c.relative.rsplit('/').next().context("v2 Split leaf")?;
         let setting=self.plan.split_setting.context("v2 Split setting")?;
         if let Some(recipe)=&self.plan.crypt_split{recipe.validate_for(setting,c.size,leaf)?;return Ok((recipe.wire_name().to_owned(),recipe.wire_bytes(),recipe.primary_parts()));}
+        if let Some(recipe)=&self.plan.zstd_split{recipe.validate_for(setting,c.size,leaf)?;return Ok((recipe.wire_name().to_owned(),recipe.wire_bytes(),recipe.primary_parts()));}
         let config=supported_raw_split_config(setting,c.size,leaf)?.context("v2 raw Split wire shape")?;
         Ok((leaf.to_owned(),c.size,(1+(c.size-1)/config.part_bytes).try_into()?))
     }

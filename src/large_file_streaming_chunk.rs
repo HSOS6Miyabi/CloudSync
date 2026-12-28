@@ -1523,7 +1523,7 @@ pub fn export_large_streaming_recoverable(
     manifest_seal: Option<(&Binding, &str, &LargeChunkManifestCodecV4)>,
     fault: FaultInjection,
 ) -> Result<ExportOutcome> {
-    export_large_streaming_impl(source_path,logical_name,destination_root,journal_root,transform,content_key,split_mode,limits,manifest_seal,fault,None)
+    export_large_streaming_impl(source_path,logical_name,destination_root,journal_root,transform,content_key,split_mode,limits,manifest_seal,fault,None,None)
 }
 
 // Crate-private single-use reservation for a fresh authenticated catalog
@@ -1552,7 +1552,22 @@ pub(crate) fn export_large_streaming_prepared(
     fault: FaultInjection,
     proposal: PreparedStreamingProposal,
 ) -> Result<ExportOutcome> {
-    export_large_streaming_impl(source_path,logical_name,destination_root,journal_root,transform,content_key,split_mode,limits,manifest_seal,fault,Some(proposal))
+    export_large_streaming_impl(source_path,logical_name,destination_root,journal_root,transform,content_key,split_mode,limits,manifest_seal,fault,Some(proposal),None)
+}
+
+// Private explicit Direct physical-v2 Zstd entry: consume the measured
+// held SDK pair instead of invoking the adaptive encoder a second time.
+pub(crate) fn export_large_streaming_zstd_staged(
+    source_path:&Path,logical_name:&str,destination_root:&Path,journal_root:&Path,
+    split_mode:&LargeSplitMode,limits:LargeScaleLimits,
+    manifest_seal:(&Binding,&str,&LargeChunkManifestCodecV4),
+    stage:&crate::direct::direct_processor_dispatch::HeldZstdSplitStageV2<'_>,
+)->Result<ExportOutcome>{
+    ensure!(matches!(split_mode,LargeSplitMode::Explicit(_)),"v2 Zstd explicit Split required");
+    stage.verify()?;
+    let transform=CombinedTransformSpec::combined(CompressModeV2::Zstd,6,false,None);
+    export_large_streaming_impl(source_path,logical_name,destination_root,journal_root,transform,None,split_mode,
+        limits,Some(manifest_seal),FaultInjection::None,None,Some(stage))
 }
 
 fn export_large_streaming_impl(
@@ -1567,6 +1582,7 @@ fn export_large_streaming_impl(
     manifest_seal: Option<(&Binding, &str, &LargeChunkManifestCodecV4)>,
     fault: FaultInjection,
     proposal: Option<PreparedStreamingProposal>,
+    zstd_stage:Option<&crate::direct::direct_processor_dispatch::HeldZstdSplitStageV2<'_>>,
 ) -> Result<ExportOutcome> {
     let started = Instant::now();
     let mem_before = ProcessMemorySnapshot::capture();
@@ -1602,7 +1618,7 @@ fn export_large_streaming_impl(
     );
 
     let (mut source_file, source_id, source_bytes) =
-        open_held_source_checked(source_path,limits.max_logical_bytes,proposal.is_some())?;
+        open_held_source_checked(source_path,limits.max_logical_bytes,proposal.is_some()||zstd_stage.is_some())?;
 
     // Conservative disk precheck: staged parts + destination parts + reserve
     let approx_wire = if transform.encrypt {
@@ -1620,7 +1636,7 @@ fn export_large_streaming_impl(
         "insufficient free disk space for recoverable streaming export"
     );
 
-    let require_resident=proposal.is_some();
+    let require_resident=proposal.is_some()||zstd_stage.is_some();
     let proposal_id = match proposal {Some(p)=>p.0,None=>random_proposal_id()?};
     let op_dir = journal_dir.join(format!("op-{}", &proposal_id[..32]));
     let staged_dir = op_dir.join("staged");
@@ -1640,7 +1656,36 @@ fn export_large_streaming_impl(
     };
 
     let mut peak_extra_stage_disk = 0u64;
-    let (actual_compress_mode, data_role, sidecar_role) = if transform.compress == CompressModeV2::Off
+    let (actual_compress_mode, data_role, sidecar_role) = if let Some(stage)=zstd_stage{
+        ensure!(transform.compress==CompressModeV2::Zstd&&transform.compression_level==6
+            &&!transform.encrypt&&content_key.is_none()&&manifest_seal.is_some(),"v2 Zstd staged transform scope");
+        stage.verify_source(source_path,&source_id,source_bytes,&source_b3)?;
+        let recipe=stage.recipe();
+        let LargeSplitMode::Explicit(cfg)=split_mode else{bail!("v2 Zstd explicit Split required")};
+        ensure!(recipe.wire_bytes()>cfg.threshold_bytes&&recipe.wire_bytes()>cfg.part_bytes
+            &&recipe.sidecar_bytes()<=cfg.threshold_bytes&&recipe.sidecar_bytes()<=cfg.part_bytes,
+            "v2 Zstd measured primary/sidecar split geometry changed");
+        let mut data_slicer=StreamingPartSlicer::new(&staged_dir,"data",recipe.wire_name().to_owned(),
+            recipe.wire_bytes(),split_mode,limits)?;
+        let mut data_reader=stage.reader()?;
+        let mut bounded=Read::by_ref(&mut data_reader).take(recipe.wire_bytes());
+        ensure!(io::copy(&mut bounded,&mut data_slicer)?==recipe.wire_bytes(),"v2 Zstd staged data short");
+        let mut eof=[0u8;1];ensure!(data_reader.read(&mut eof)?==0,"v2 Zstd staged data exceeds extent");
+        let(d_role,p_rss1)=data_slicer.finish()?;peak_rss=peak_rss.max(p_rss1);
+        ensure!(d_role.wire_name==recipe.wire_name()&&d_role.wire_bytes==recipe.wire_bytes()
+            &&d_role.wire_blake3==recipe.wire_blake3()&&matches!(d_role.outcome,WireSplitOutcome::Split{data_parts}
+                if data_parts==recipe.primary_parts())&&d_role.parts.len()==recipe.primary_parts() as usize
+            &&d_role.markers.len()==1,"v2 Zstd staged primary seal/geometry mismatch");
+        let mut side_slicer=StreamingPartSlicer::new(&staged_dir,"sidecar",recipe.sidecar_name().to_owned(),
+            recipe.sidecar_bytes(),split_mode,limits)?;
+        side_slicer.write_all(stage.metadata())?;
+        let(s_role,p_rss2)=side_slicer.finish()?;peak_rss=peak_rss.max(p_rss2);
+        ensure!(s_role.wire_name==recipe.sidecar_name()&&s_role.wire_bytes==recipe.sidecar_bytes()
+            &&s_role.wire_blake3==recipe.sidecar_blake3()&&matches!(s_role.outcome,WireSplitOutcome::PassThrough)
+            &&s_role.parts.len()==1&&s_role.markers.is_empty(),"v2 Zstd staged sidecar must be one plain member");
+        stage.verify_source(source_path,&source_id,source_bytes,&source_b3)?;
+        (Some(RCLONE_COMPRESS_MODE_ZSTD),d_role,Some(s_role))
+    }else if transform.compress == CompressModeV2::Off
     {
         let wire_name = if transform.encrypt {
             format!("{logical_name}.bin")
