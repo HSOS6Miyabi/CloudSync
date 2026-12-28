@@ -14,6 +14,10 @@ struct PrimarySplit {
     wire_bytes: u64,
 }
 
+fn fresh_first_generation(generation:u64, previous_catalog:Option<&str>,previous_baseline:Option<&str>)->bool{
+    generation==1&&previous_catalog.is_none()&&previous_baseline.is_none()
+}
+
 fn primary_split(group: &WireGroupDescriptorV4) -> Result<Option<PrimarySplit>> {
     // Sidecar splitting and one-part wrappers never establish ID7.
     let count = match group.outcome {
@@ -70,6 +74,8 @@ fn with_v4_split_issuer_observation(
     observe: impl FnOnce(&V4IssuerObservation<'_, '_>) -> Result<()>,
 ) -> Result<bool> {
     recheck_held()?;
+    ensure!(fresh_first_generation(proof.generation(),proof.previous_catalog_seal_digest(),proof.previous_baseline_digest()),
+        "fresh V4 issuer must not consume a successor proof");
     owner.verify_current_included_item_and_policy(proof)?;
     let row = proof.row();
     let manifest = proof.manifest();
@@ -115,6 +121,15 @@ mod tests {
             wire_sha256:String::new(),wire_md5:String::new(),wire_sha1:String::new(),outcome,members }
     }
     #[test]
+    fn v4_explorer_fresh_generation_rejects_successor_and_missing_history(){
+        assert!(fresh_first_generation(1,None,None));
+        assert!(!fresh_first_generation(2,Some("previous-catalog"),Some("previous-baseline")));
+        assert!(!fresh_first_generation(2,None,None));
+        assert!(!fresh_first_generation(1,Some("unexpected"),None));
+        assert!(!fresh_first_generation(1,None,Some("unexpected")));
+        assert!(!fresh_first_generation(0,None,None));
+    }
+    #[test]
     fn v4_explorer_primary_split_shape_is_not_registration_authority() {
         let a=part(PhysicalMemberRole::DataChunk,0,0,2);
         let b=part(PhysicalMemberRole::DataChunk,1,2,1);
@@ -128,3 +143,6 @@ mod tests {
         assert_eq!(primary_split(&group(WireSplitOutcome::PassThrough,vec![a,b],3)).unwrap(),None);
     }
 }
+
+#[path = "managed_streaming_catalog_v4_explorer_registration_intent.rs"]
+mod registration_intent;

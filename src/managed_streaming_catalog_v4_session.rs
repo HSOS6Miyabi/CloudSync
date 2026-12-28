@@ -229,6 +229,7 @@ fn managed_streaming_v4_explicit_owner_first_put_cold_no_replay()->Result<()>{
     // Actual authenticated owner path, not an injected synthetic profile digest.
     with_current_layout(&s,"a.bin",secret,None,|proof,recheck|{
         recheck()?;assert_eq!(proof.profile_digest(),profile_digest);assert_eq!(proof.source_file_id(),source_id);
+        assert_eq!(proof.generation(),1);assert_eq!(proof.previous_catalog_seal_digest(),None);assert_eq!(proof.previous_baseline_digest(),None);
         assert!(proof.actual_split());assert_eq!(proof.data_parts(),2);assert_eq!(proof.row().logical_digest,hash(&expected));
         recheck()
     })?;
@@ -262,4 +263,282 @@ pub(crate) fn with_current_layout<T>(state:&Path,selected:&str,master:&str,conte
     let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&owner,&p.route,REVISION)?;
     store.with_current_selected_layout(&key,&p.route,REVISION,selected,&p.logical_id,&p.workspace,&p.workspace_id,
         &p.state.join(JOURNAL),&blob.digest,content_key,&codec,||owner.current(),use_proof)
+}
+// Explicit current catalog generation gate. Do not fall back from a failed
+// or interrupted newer generation to the older proof.
+pub(crate) fn with_current_layout_at_generation<T>(state:&Path,selected:&str,expected_generation:u64,master:&str,
+    content_key:Option<&ContentKeyMaterial<'_>>,
+    use_proof:impl FnOnce(&CurrentV4LayoutProof<'_>,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+    ensure!(matches!(expected_generation,1|2),"V4 current proof expected generation unsupported");
+    if expected_generation==1{return with_current_layout(state,selected,master,content_key,use_proof)}
+    let(owner,key,codec)=open_owner(state,master)?;let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(selected==p.selected&&path_allowed(selected),"V4 generation2 layout path not selected");material_matches(p,content_key)?;
+    let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&owner,&p.route,REVISION)?;
+    store.with_current_second_layout(&key,&p.route,REVISION,selected,&p.logical_id,&p.workspace,&p.workspace_id,
+        &p.state.join(JOURNAL),&blob.digest,content_key,&codec,||owner.current(),use_proof)
+}
+
+// Explicit second selected revision only. No ordinary sync, background
+// scheduler, generation3, automatic retry, or first-history reinterpretation.
+pub(crate) fn sync_next(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{
+    ensure!(execute&&expected==1&&path_allowed(path),"V4 explicit second selected sync requires expected generation1");
+    let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(p.selected==path,"V4 next path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    sync_next_owned(&owner,&key,&codec,path,expected,material.as_ref(),0)
+}
+fn sync_next_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,expected:u64,
+    material:Option<&ContentKeyMaterial<'_>>,fault:u8)->Result<serde_json::Value>{
+    use super::successor::SecondOutcome;
+    let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(expected==1&&p.selected==path,"V4 second expected generation/selection differs");material_matches(p,material)?;
+    let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,owner,&p.route,REVISION)?;
+    let outcome=store.sync_second_selected(key,&p.route,REVISION,&p.workspace,&p.workspace_id,path,&p.logical_id,
+        &p.state.join(JOURNAL),&p.state.join(SCRATCH),&blob.digest,material,codec,||owner.current(),fault)?;
+    let(status,generation,observed)=match outcome{
+        SecondOutcome::NoChange=>("no_change",Some(1),true),
+        SecondOutcome::CommittedGeneration2=>("committed_baseline_observed",Some(2),true),
+        SecondOutcome::UncertainAfterAttempt=>("held_after_attempt",None,false),
+    };
+    Ok(serde_json::json!({"mode":"managed_streaming_v4","status":status,"generation":generation,"baseline_observed":observed,
+        "automatic_sync":false,"explorer_badge_published":false}))
+}
+pub(crate) fn read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
+    ensure!(execute&&path_allowed(path),"V4 explicit second cold read required");
+    let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;ensure!(p.selected==path,"V4 next read path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    read_next_owned(&owner,&key,&codec,path,output,material.as_ref())
+}
+fn read_next_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,output:&Path,
+    material:Option<&ContentKeyMaterial<'_>>)->Result<serde_json::Value>{
+    let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;ensure!(p.selected==path,"V4 next read path not selected");
+    material_matches(p,material)?;
+    let output=security::new_path(output)?;let parent=output.parent().context("V4 next output parent")?;
+    disjoint(&[parent,&p.workspace,&p.state,&p.repository])?;
+    let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,owner,&p.route,REVISION)?;
+    store.read_second_selected(key,&p.route,REVISION,path,&p.logical_id,&p.workspace_id,&p.state.join(JOURNAL),&output,
+        &blob.digest,material,codec,||owner.current())?;
+    Ok(serde_json::json!({"mode":"managed_streaming_v4","status":"cold_read_verified","generation":2,
+        "automatic_sync":false,"explorer_badge_published":false}))
+}
+#[cfg(test)]
+fn second_selected_fixture(fault:u8)->Result<()>{
+    if fault==2{
+        // Same later selector: deterministic classification of an actual
+        // outer post-callback recheck error vs a pre-attempt refusal.
+        use super::successor::{classify_second_result,SecondOutcome};
+        assert!(classify_second_result(false,Err(anyhow::anyhow!("before attempt"))).is_err());
+        assert_eq!(classify_second_result(true,Err(anyhow::anyhow!("late proof verification")))?,
+            SecondOutcome::UncertainAfterAttempt);
+        assert_eq!(classify_second_result(true,Ok(SecondOutcome::CommittedGeneration2))?,SecondOutcome::CommittedGeneration2);
+    }
+    let base=std::env::temp_dir().canonicalize()?;
+    let owned=base.join(format!("v4n-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+    security::create_private(&owned)?;let lease=RootLease::open(&owned)?;
+    let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
+    for p in [&w,&s,&o]{security::create_private(p)?;}
+    let source=w.join("a.bin");let mut first=vec![0x4bu8;4*1024*1024+17];
+    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;
+    f.write_all(&first)?;f.sync_all()?;drop(f);
+    let secret="synthetic-v4-next-master";init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
+    let(owner,key,codec)=open_owner(&s,secret)?;
+    assert_eq!(put_owned(&owner,&key,&codec,"a.bin",None)?["generation"],1);
+    let(p,_)=owner.profile.as_ref().context("fixture profile")?;
+    let head1=gen(&p.repository.join(DIRS[1]),1);let journal=p.state.join(JOURNAL);
+    let old_head=fs::read(&head1)?;let old_baseline=fs::read(journal.join("baseline.v4"))?;
+    let old_manifest=fs::read(journal.join("manifest.v4"))?;
+    assert_eq!(sync_next_owned(&owner,&key,&codec,"a.bin",1,None,0)?["status"],"no_change");
+    assert!(absent(&journal.join("next")).is_ok());
+    assert!(sync_next_owned(&owner,&key,&codec,"a.bin",0,None,0).is_err());
+    assert!(sync_next_owned(&owner,&key,&codec,"unselected",1,None,0).is_err());
+    // Same selected path, different physical file is not authority for a
+    // successor. Replace/restore only this synthetic fixture before any state write.
+    let saved_source=w.join("fixture-original.bin");fs::rename(&source,&saved_source)?;
+    let mut replacement=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;
+    replacement.write_all(&first)?;replacement.sync_all()?;drop(replacement);
+    assert!(sync_next_owned(&owner,&key,&codec,"a.bin",1,None,0).is_err());
+    assert!(absent(&journal.join("next")).is_ok());fs::remove_file(&source)?;fs::rename(&saved_source,&source)?;
+    // Change only this fixture's selected file in place, preserving its
+    // original physical identity and extent.
+    let f=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+    let id=security::locked_id(&f)?;drop(f);
+    let mut f=fs::OpenOptions::new().write(true).open(&source)?;f.write_all(&[0x9d])?;f.sync_all()?;drop(f);
+    let f=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+    assert_eq!(security::locked_id(&f)?,id);assert_eq!(f.metadata()?.len(),first.len() as u64);drop(f);first[0]=0x9d;
+    let result=sync_next_owned(&owner,&key,&codec,"a.bin",1,None,fault)?;
+    assert_eq!(result["status"],if fault==0{"committed_baseline_observed"}else{"held_after_attempt"});
+    let gen2=gen(&p.repository.join(DIRS[1]),2);let next_baseline=journal.join("next").join("baseline.v4");
+    if fault==1{assert!(absent(&gen2).is_ok());assert!(absent(&next_baseline).is_ok());}
+    else{security::ordinary(&gen2,false)?;if fault==0{security::ordinary(&next_baseline,false)?;}else{assert!(absent(&next_baseline).is_ok());}}
+    assert_eq!(fs::read(&head1)?,old_head);assert_eq!(fs::read(journal.join("baseline.v4"))?,old_baseline);
+    assert_eq!(fs::read(journal.join("manifest.v4"))?,old_manifest);
+    // Observe exact physical root identities and retained stage/census after
+    // either synthetic interruption, not merely the logical error status.
+    assert_eq!(security::identity(&p.workspace,true)?,p.workspace_id);
+    assert_eq!(security::identity(&p.state,true)?,p.state_id);
+    assert_eq!(security::identity(&p.repository,true)?,p.repository_id);
+    exact_names(&journal,&["selected.pending","manifest.v4","baseline.v4","p5","next"])?;
+    let next_journal=journal.join("next");
+    if fault==0{exact_names(&next_journal,&["selected.pending","p5","manifest.v4","baseline.v4"])?;}
+    else{exact_names(&next_journal,&["selected.pending","p5","manifest.v4"])?;}
+    let names=|path:&Path|->Result<Vec<String>>{
+        fs::read_dir(path)?.map(|e|e?.file_name().into_string().map_err(|_|anyhow::anyhow!("fixture nonunicode census"))).collect()
+    };
+    let groups=names(&p.repository.join(DIRS[0]))?;
+    assert_eq!(groups.len(),2);assert!(groups.iter().all(|n|opaque(n)));
+    for group in &groups{security::private_dir(&p.repository.join(DIRS[0]).join(group))?;}
+    let proposal_names=names(&p.repository.join(DIRS[2]))?;
+    let intents:std::collections::BTreeSet<_>=proposal_names.iter().filter_map(|n|n.strip_suffix(".v4-intent")).collect();
+    let attempts:std::collections::BTreeSet<_>=proposal_names.iter().filter_map(|n|n.strip_suffix(".v4-attempt")).collect();
+    assert_eq!(proposal_names.len(),4);assert_eq!(intents.len(),2);assert_eq!(intents,attempts);
+    assert!(intents.iter().all(|n|opaque(n)));
+    let old_catalog:StreamingCatalogWireV4=key.open(CATALOG_DOMAIN,"1",&old_head)?;let old=old_catalog.first_row_scope()?;
+    assert!(intents.contains(old.proposal_id.as_str()));
+    let next_id=intents.iter().copied().find(|id|*id!=old.proposal_id.as_str()).context("fixture next proposal")?;
+    let next_storage=storage_id(&old.logical_id,next_id);
+    exact_names(&p.repository.join(DIRS[0]),&[&old.storage_id,&next_storage])?;
+    if fault==1{
+        let stage=format!(".staging-v4-{next_id}");
+        exact_names(&p.repository.join(DIRS[1]),&["generation-00000000000000000001",&stage])?;
+    }else{exact_names(&p.repository.join(DIRS[1]),&["generation-00000000000000000001","generation-00000000000000000002"])?;}
+    assert_eq!(fs::read(&source)?,first);
+    assert!(sync_next_owned(&owner,&key,&codec,"a.bin",1,None,0).is_err());
+    let first_catalog_digest=hash(&old_head);let first_baseline_digest=hash(&old_baseline);
+    drop(owner);drop(key);drop(codec);
+    assert!(with_current_layout_at_generation(&s,"a.bin",1,secret,None,|_,_|Ok(())).is_err());
+    assert!(with_current_layout_at_generation(&s,"a.bin",3,secret,None,|_,_|Ok(())).is_err());
+    if fault==0{
+        with_current_layout_at_generation(&s,"a.bin",2,secret,None,|proof,verify|{
+            verify()?;assert_eq!(proof.generation(),2);
+            assert_eq!(proof.previous_catalog_seal_digest(),Some(first_catalog_digest.as_str()));
+            assert_eq!(proof.previous_baseline_digest(),Some(first_baseline_digest.as_str()));
+            assert_ne!(proof.catalog_seal_digest(),first_catalog_digest);assert_ne!(proof.baseline_digest(),first_baseline_digest);
+            assert_eq!(proof.row().logical_digest,hash(&first));assert_eq!(proof.source_file_id(),id);
+            assert!(proof.actual_split());assert_eq!(proof.data_parts(),2);verify()
+        })?;
+        // Same ID/size new drift invalidates latest live proof, never falls
+        // back to first; historical committed generation2 remains cold-readable.
+        let mut f=fs::OpenOptions::new().write(true).open(&source)?;f.write_all(&[0x8e])?;f.sync_all()?;drop(f);
+        let f=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+        assert_eq!(security::locked_id(&f)?,id);assert_eq!(f.metadata()?.len(),first.len() as u64);drop(f);
+        assert!(with_current_layout_at_generation(&s,"a.bin",2,secret,None,|_,_|Ok(())).is_err());
+    }else{
+        assert!(with_current_layout_at_generation(&s,"a.bin",2,secret,None,|_,_|Ok(())).is_err());
+    }
+    // Independent owner reopen. Cold read does not rely on original source.
+    fs::remove_file(&source)?;
+    assert!(with_current_layout_at_generation(&s,"a.bin",2,secret,None,|_,_|Ok(())).is_err());
+    let(owner,key,codec)=open_owner(&s,secret)?;let out=o.join("next.bin");
+    assert!(read_owned(&owner,&key,&codec,"a.bin",&o.join("old.bin"),None).is_err()); // old first reader fail closed after successor
+    if fault==0{
+        assert_eq!(read_next_owned(&owner,&key,&codec,"a.bin",&out,None)?["generation"],2);
+        assert_eq!(fs::read(&out)?,first);
+        assert!(read_next_owned(&owner,&key,&codec,"a.bin",&out,None).is_err());
+    }else{
+        assert!(read_next_owned(&owner,&key,&codec,"a.bin",&out,None).is_err());assert!(absent(&out).is_ok());
+    }
+    assert_eq!(fs::read(&head1)?,old_head);assert_eq!(fs::read(journal.join("baseline.v4"))?,old_baseline);
+    lease.verify()?;Ok(())
+}
+#[cfg(test)]
+#[test] fn managed_streaming_v4_selected_second_generation_cold_exact()->Result<()>{second_selected_fixture(0)}
+#[cfg(test)]
+#[test] fn managed_streaming_v4_selected_second_stopped_no_replay()->Result<()>{second_selected_fixture(1)}
+#[cfg(test)]
+#[test] fn managed_streaming_v4_selected_second_lost_reply_no_replay()->Result<()>{second_selected_fixture(2)}
+
+#[cfg(test)]
+#[test]
+fn managed_streaming_v4_second_split_to_nonsplit_current_proof()->Result<()>{
+    // Distinct actual transition on a single private synthetic file: initial
+    // committed primary split, then same physical source becomes smaller.
+    // No native registration, ID7 publication/clear or ordinary sync entry.
+    let base=std::env::temp_dir().canonicalize()?;
+    let owned=base.join(format!("v4sn-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+    security::create_private(&owned)?;let lease=RootLease::open(&owned)?;
+    let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
+    for p in [&w,&s,&o]{security::create_private(p)?;}
+    let source=w.join("a.bin");let first=vec![0x4bu8;4*1024*1024+17];
+    let smaller=vec![0xd3u8;4095];
+    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;
+    f.write_all(&first)?;f.sync_all()?;drop(f);
+    let secret="synthetic-v4-split-to-single-master";
+    let init=init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
+    assert_eq!(init["status"],"fresh_initialized");assert_eq!(init["explorer_badge_published"],false);
+    let(owner,key,codec)=open_owner(&s,secret)?;
+    let first_result=put_owned(&owner,&key,&codec,"a.bin",None)?;
+    assert_eq!(first_result["generation"],1);assert_eq!(first_result["explorer_badge_published"],false);
+    let(p,_)=owner.profile.as_ref().context("fixture profile")?;
+    let head1=gen(&p.repository.join(DIRS[1]),1);let journal=p.state.join(JOURNAL);
+    let old_head=fs::read(&head1)?;let old_baseline=fs::read(journal.join("baseline.v4"))?;
+    let old_manifest=fs::read(journal.join("manifest.v4"))?;
+    let repo_root=p.repository.clone();let repo_identity=p.repository_id.clone();
+    let state_identity=p.state_id.clone();let workspace_identity=p.workspace_id.clone();
+    drop(owner);drop(key);drop(codec);
+    // Capture historical observation only from a genuinely live generation1
+    // proof, not from configuration or a fabricated row.
+    let(old_catalog_digest,old_baseline_digest,old_source_id,old_logical_id,old_storage_id,old_manifest_digest)=
+        with_current_layout_at_generation(&s,"a.bin",1,secret,None,|proof,verify|{
+            verify()?;assert_eq!(proof.generation(),1);
+            assert!(proof.actual_split());assert_eq!(proof.data_parts(),2);
+            assert!(matches!(proof.manifest().data_group.outcome,WireSplitOutcome::Split{data_parts:2}));
+            assert_eq!(proof.row().logical_bytes,first.len() as u64);
+            assert_eq!(proof.row().logical_digest,hash(&first));
+            assert_eq!(proof.previous_catalog_seal_digest(),None);assert_eq!(proof.previous_baseline_digest(),None);
+            verify()?;
+            Ok((proof.catalog_seal_digest().to_owned(),proof.baseline_digest().to_owned(),proof.source_file_id().to_owned(),
+                proof.row().logical_id.clone(),proof.row().storage_id.clone(),proof.row().sealed_manifest_digest.clone()))
+        })?;
+    assert_eq!(old_catalog_digest,hash(&old_head));assert_eq!(old_baseline_digest,hash(&old_baseline));
+    assert_eq!(old_manifest_digest,hash(&old_manifest));
+    // Truncate in place; never replace/rename the original selected source.
+    let mut f=fs::OpenOptions::new().write(true).open(&source)?;
+    f.set_len(smaller.len() as u64)?;f.write_all(&smaller)?;f.sync_all()?;drop(f);
+    let held=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+    assert_eq!(security::locked_id(&held)?,old_source_id);assert_eq!(held.metadata()?.len(),smaller.len() as u64);drop(held);
+    assert!(with_current_layout_at_generation(&s,"a.bin",1,secret,None,|_,_|Ok(())).is_err()); // byte drift, prior proof retired
+    let(owner,key,codec)=open_owner(&s,secret)?;
+    let second_result=sync_next_owned(&owner,&key,&codec,"a.bin",1,None,0)?;
+    assert_eq!(second_result["status"],"committed_baseline_observed");assert_eq!(second_result["generation"],2);
+    assert_eq!(second_result["baseline_observed"],true);assert_eq!(second_result["explorer_badge_published"],false);
+    assert!(sync_next_owned(&owner,&key,&codec,"a.bin",1,None,0).is_err());
+    drop(owner);drop(key);drop(codec);
+    assert!(with_current_layout_at_generation(&s,"a.bin",1,secret,None,|_,_|Ok(())).is_err());
+    // A new current nonsplit observation, *not* permission to clear a badge:
+    // exact newer authenticated catalog, own same item, and old split chain.
+    let(new_storage_id,new_catalog_digest,new_baseline_digest)=with_current_layout_at_generation(&s,"a.bin",2,secret,None,|proof,verify|{
+        verify()?;assert_eq!(proof.generation(),2);
+        assert_eq!(proof.previous_catalog_seal_digest(),Some(old_catalog_digest.as_str()));
+        assert_eq!(proof.previous_baseline_digest(),Some(old_baseline_digest.as_str()));
+        assert_eq!(proof.row().logical_id,old_logical_id);
+        assert_eq!(proof.source_file_id(),old_source_id);assert_eq!(proof.row().logical_bytes,smaller.len() as u64);
+        assert_eq!(proof.row().logical_digest,hash(&smaller));
+        assert!(!proof.actual_split());assert_eq!(proof.data_parts(),1);assert_eq!(proof.data_wire_bytes(),smaller.len() as u64);
+        assert!(matches!(proof.manifest().data_group.outcome,WireSplitOutcome::PassThrough));
+        assert!(proof.manifest().sidecar_group.is_none());
+        assert_ne!(proof.row().storage_id,old_storage_id);assert_ne!(proof.row().sealed_manifest_digest,old_manifest_digest);
+        verify()?;Ok((proof.row().storage_id.clone(),proof.catalog_seal_digest().to_owned(),proof.baseline_digest().to_owned()))
+    })?;
+    assert_ne!(new_catalog_digest,old_catalog_digest);assert_ne!(new_baseline_digest,old_baseline_digest);
+    assert_eq!(fs::read(&head1)?,old_head);assert_eq!(fs::read(journal.join("baseline.v4"))?,old_baseline);
+    assert_eq!(fs::read(journal.join("manifest.v4"))?,old_manifest);
+    exact_names(&repo_root.join(DIRS[0]),&[&old_storage_id,&new_storage_id])?;
+    security::private_dir(&repo_root.join(DIRS[0]).join(&old_storage_id))?;
+    security::private_dir(&repo_root.join(DIRS[0]).join(&new_storage_id))?;
+    assert_eq!(security::identity(&repo_root,true)?,repo_identity);
+    assert_eq!(security::identity(&s,true)?,state_identity);assert_eq!(security::identity(&w,true)?,workspace_identity);
+    // Cold read has no access to original source bytes; both immutable
+    // histories are independently authenticated/read while new output is held.
+    fs::remove_file(&source)?;
+    assert!(with_current_layout_at_generation(&s,"a.bin",2,secret,None,|_,_|Ok(())).is_err());
+    let(owner,key,codec)=open_owner(&s,secret)?;let out=o.join("nonsplit.bin");
+    let cold=read_next_owned(&owner,&key,&codec,"a.bin",&out,None)?;
+    assert_eq!(cold["status"],"cold_read_verified");assert_eq!(cold["generation"],2);
+    assert_eq!(cold["explorer_badge_published"],false);assert_eq!(fs::read(&out)?,smaller);
+    assert!(read_next_owned(&owner,&key,&codec,"a.bin",&out,None).is_err());
+    assert_eq!(fs::read(&head1)?,old_head);assert_eq!(fs::read(journal.join("baseline.v4"))?,old_baseline);
+    assert_eq!(fs::read(journal.join("manifest.v4"))?,old_manifest);
+    lease.verify()?;Ok(())
 }

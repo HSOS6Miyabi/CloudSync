@@ -1,6 +1,8 @@
 //! First private fresh packed Data catalog. No ordinary profile entry point,
 //! migration, replacement, history, deletion, GC or automatic replay.
 #[path="managed_packed_catalog_cli.rs"] pub(crate) mod cli;
+#[path="managed_packed_catalog_next.rs"] pub(super) mod next;
+#[path="managed_packed_catalog_layout.rs"] pub(crate) mod layout;
 use super::*;
 use crate::{allow_roots::Binding, large_file_chunk_local::RootLease,
     local_managed_repository::{self as repository, Authority, CatalogKey, LocalManagedRepository, Marker, CHILDREN},
@@ -93,7 +95,8 @@ impl<'a,A:Authority> FreshPackedCatalog<'a,A> {
     fn baseline_path(&self)->PathBuf{self.base.root.join("proposals").join("packed-first-baseline")}
     fn catalog_dir(&self)->PathBuf{self.base.root.join("catalog-generations")}
     fn read_intent(&self)->Result<(Intent,String)>{let wire=read_held(&self.intent_path())?;let i:Intent=self.key.open(INTENT_DOMAIN,"first",&wire)?;ensure!(i.schema==1&&i.repo_id==self.base.marker.repo_id&&i.binding_id==self.base.pack_binding()?&&i.owner_incarnation==self.incarnation&&i.expected_catalog==0&&i.expected_pack==0,"packed intent identity");Ok((i,hash(&wire)))}
-    fn read_catalog(&self)->Result<(FreshCatalog,String)> {self.guard()?;ensure!(repository::latest(&self.catalog_dir())?==1,"first packed catalog not committed");let wire=read_held(&repository::gen(&self.catalog_dir(),1))?;let cat:FreshCatalog=self.key.open(CATALOG_DOMAIN,"1",&wire)?;let(i,ih)=self.read_intent()?;
+    fn read_catalog(&self)->Result<(FreshCatalog,String)> {self.guard()?;ensure!(repository::latest(&self.catalog_dir())?==1,"first packed catalog not current");self.read_first_historical()}
+    fn read_first_historical(&self)->Result<(FreshCatalog,String)> {self.guard()?;ensure!(repository::latest(&self.catalog_dir())?>=1,"first packed catalog not committed");let wire=read_held(&repository::gen(&self.catalog_dir(),1))?;let cat:FreshCatalog=self.key.open(CATALOG_DOMAIN,"1",&wire)?;let(i,ih)=self.read_intent()?;
         ensure!(cat.schema==1&&cat.repo_id==i.repo_id&&cat.binding_id==i.binding_id&&cat.generation==1&&cat.proposal==i.proposal&&cat.intent_digest==ih&&cat.anchors.len()==i.sources.len(),"packed catalog intent mismatch");
         for source in &i.sources{let a=cat.anchors.get(&source.logical_id).context("packed catalog source missing")?;a.validate()?;ensure!(a.origin_path==source.path&&a.entry.identity.logical_id==source.logical_id&&a.entry.identity.plain_digest==source.digest&&a.entry.identity.plain_len==source.bytes&&a.proposal_id==i.proposal&&a.repo_id==i.repo_id&&a.introduced_catalog_generation==1&&a.pack_manifest_generation==1&&i.entries.iter().any(|e|e==&a.entry)&&i.packs.iter().any(|p|p==&a.pack),"packed catalog source mismatch");}
         self.guard()?;Ok((cat,hash(&wire))) }

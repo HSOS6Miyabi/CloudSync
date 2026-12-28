@@ -201,6 +201,10 @@ enum ManagedStreamingV4Command{
         #[arg(long,required=true)]execute:bool},
     PutFirst{#[arg(long)]path:String,#[arg(long,required=true)]execute:bool},
     ReadFirst{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
+    /// Explicit generation1 -> generation2 update of the same selected physical file.
+    SyncNext{#[arg(long)]path:String,#[arg(long)]expected:u64,#[arg(long,required=true)]execute:bool},
+    /// Cold read only an authenticated committed generation2, no replay.
+    ReadNext{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
 }
 #[cfg(windows)]
 #[derive(Subcommand)]
@@ -228,6 +232,9 @@ enum ManagedPackedDataCommand{
     /// Pack 2–32 explicitly selected same-folder leaves in a new private profile; singleton groups remain uncommitted.
     PutFolderBatch{#[arg(long)]workspace:PathBuf,#[arg(long)]repository:PathBuf,#[arg(long)]folder:String,#[arg(long,required=true,num_args=2..=32)]select:Vec<String>,#[arg(long,value_enum,default_value="16-mib")]target:ManagedPackedDataTarget,#[arg(long,value_enum,default_value="raw")]compression:ManagedCompression,#[arg(long)]content_crypt:bool,#[arg(long,required=true)]execute:bool},
     ReadBatchFile{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
+    /// Append a reviewed second generation to an existing explicit folder-batch, never ordinary sync.
+    PutNext{#[arg(long,required=true,num_args=2..=32)]select:Vec<String>,#[arg(long)]prior_catalog:String,#[arg(long)]prior_baseline:String,#[arg(long,required=true)]execute:bool},
+    ReadNext{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
     ReadFirst{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
 }
 #[cfg(windows)]
@@ -724,6 +731,8 @@ fn run()->Result<()>{
                 cloudsync::local_managed_repository::managed_streaming_v4_init(state,workspace,repository,select,compression,*content_crypt,part_profile.bytes(),*execute)?,
             ManagedStreamingV4Command::PutFirst{path,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_put_first(state,path,*execute)?,
             ManagedStreamingV4Command::ReadFirst{path,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_first(state,path,output,*execute)?,
+            ManagedStreamingV4Command::SyncNext{path,expected,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_sync_next(state,path,*expected,*execute)?,
+            ManagedStreamingV4Command::ReadNext{path,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_next(state,path,output,*execute)?,
         };
         println!("{}",serde_json::to_string(&out)?);
         ensure!(out["status"]!="held_after_attempt","V4 retained attempt unresolved; inspect, do not replay");
@@ -791,6 +800,8 @@ fn run()->Result<()>{
                 cloudsync::local_managed_repository::managed_packed_data_put_folder_batch(state,workspace,repository,folder.clone(),select.clone(),target.bytes(),format,*content_crypt,*execute)?
             },
             ManagedPackedDataCommand::ReadBatchFile{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_batch_file(state,path,output,*execute)?,
+            ManagedPackedDataCommand::PutNext{select,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_put_next(state,select.clone(),prior_catalog,prior_baseline,*execute)?,
+            ManagedPackedDataCommand::ReadNext{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_next(state,path,output,*execute)?,
         };
         println!("{}",serde_json::to_string(&out)?);ensure!(out["status"]!="held_retained_state"&&out["status"]!="held_singleton_requires_separate_scope","packed state unresolved or singleton; inspect retained state, do not replay");return Ok(())
     }
@@ -1465,6 +1476,19 @@ fn managed_local_fresh_raw_export_cli_requires_explicit_execute_and_fixed_profil
 
 #[cfg(all(test,windows))]
 #[test]
+fn managed_streaming_v4_second_cli_explicit_generation_and_execute(){
+ std::thread::Builder::new().name("v4-next-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-next","--path","a.bin","--execute"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-next","--path","a.bin","--expected","1"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-next","--path","a.bin","--expected","1","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::SyncNext{expected:1,execute:true,..},..}));
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-next","--path","a.bin","--output","new.bin"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-next","--path","a.bin","--output","new.bin","--execute"]).unwrap().command,
+        Command::ManagedStreamingV4{command:ManagedStreamingV4Command::ReadNext{execute:true,..},..}));
+ }).expect("V4 next parser fixture spawn").join().expect("V4 next parser assertions");
+}
+#[cfg(all(test,windows))]
+#[test]
 fn managed_streaming_v4_distinct_cli_requires_execute_and_explicit_profile(){
  std::thread::Builder::new().name("v4-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
     let init=["cloudsync","managed-streaming-v4","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin"];
@@ -1546,4 +1570,18 @@ fn managed_packed_folder_batch_cli_requires_explicit_folder_target_and_selected_
     assert!(Args::try_parse_from(&args[..args.len()-1]).is_err());
     assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","read-batch-file","--path","Docs/a.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReadBatchFile{execute:true,..},..}));
     }).expect("start packed CLI parser fixture").join().expect("packed CLI parser fixture panicked");
+}
+
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_packed_next_cli_requires_explicit_prior_receipt_and_selection(){
+    use clap::Parser;
+    std::thread::Builder::new().name("managed_packed_next_cli_requires_explicit_prior_receipt_and_selection".into()).stack_size(32*1024*1024).spawn(||{
+        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","put-next","--select","a.bin","b.bin","--prior-catalog","catalog","--prior-baseline","baseline"]).is_err());
+        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","put-next","--select","a.bin","b.bin","--prior-catalog","catalog","--execute"]).is_err());
+        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","put-next","--select","a.bin","--prior-catalog","catalog","--prior-baseline","baseline","--execute"]).is_err());
+        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","put-next","--select","a.bin","b.bin","--prior-catalog","catalog","--prior-baseline","baseline","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::PutNext{select,prior_catalog,prior_baseline,execute:true},..}if select.len()==2&&prior_catalog=="catalog"&&prior_baseline=="baseline"));
+        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","read-next","--path","Docs/a.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReadNext{execute:true,..},..}));
+    }).unwrap().join().unwrap();
 }

@@ -2,6 +2,7 @@
 //! Manual two-root-leaf profile and receipt remain unchanged. Each actual pack
 //! must contain at least two same-class selected records; singleton groups are
 //! reported as uncommitted and never silently uploaded as ordinary Raw data.
+#[path="managed_packed_catalog_next_cli.rs"] pub(crate) mod next_cli;
 use super::*;
 const BATCH_DOMAIN:&str="packed-data-explicit-folder-batch-v1";
 const MAX_BATCH_LOGICAL:u64=64*1024*1024;

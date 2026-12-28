@@ -11,8 +11,8 @@ const STATE_LOCK:&str="packed-state.lock";
 fn fresh_id()->Result<String>{let mut b=[0u8;32];getrandom::fill(&mut b).map_err(|e|anyhow::anyhow!("packed identity random unavailable: {e}"))?;ensure!(b!=[0;32],"packed identity unavailable");Ok(blake3::Hash::from_bytes(b).to_hex().to_string())}
 fn master()->Result<zeroize::Zeroizing<String>>{let m=zeroize::Zeroizing::new(std::env::var("CLOUDSYNC_MANAGED_MASTER").map_err(|_|anyhow::anyhow!("managed shared master required"))?);std::env::remove_var("CLOUDSYNC_MANAGED_MASTER");ensure!(!m.is_empty()&&m.len()<=1024,"invalid shared master");Ok(m)}
 fn disjoint(a:&Path,b:&Path)->bool{!a.starts_with(b)&&!b.starts_with(a)}
-fn resident(meta:&fs::Metadata)->bool {meta.is_file()&&meta.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0}
-fn open_resident_source(path:&Path)->Result<File>{
+pub(super) fn resident(meta:&fs::Metadata)->bool {meta.is_file()&&meta.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0}
+pub(super) fn open_resident_source(path:&Path)->Result<File>{
     // Exact held ordinary source, no-recall and no-reparse even if attributes
     // drift between the initial observation and the open.
     ensure!(resident(&fs::symlink_metadata(path)?),"packed source is not resident");
@@ -122,4 +122,32 @@ fn explicit_manual_packed_profile_two_fresh_files_and_independent_readback()->Re
     let read=read_with_master(&state,"one.bin",&dst,true,master)?;assert_eq!(read["status"],"verified_readback");for field in ["repository_id","catalog_generation","catalog_seal_digest","baseline_seal_digest","pack_id","pack_manifest_generation","sealed_manifest_digest"]{assert_eq!(read[field],result["verified"][field]);}assert_eq!(read["logical_id"],result["verified"]["selected"][0]["logical_id"]);assert_eq!(fs::read(&dst)?,one);
     assert!(read_with_master(&state,"one.bin",&dst,true,master).is_err());assert_eq!(fs::read(&dst)?,one);assert_eq!(fs::read(workspace.join("excluded.bin"))?,excluded);
     Ok(())
+}
+
+
+/// Actual current manual2 layout, not a config-only or cold-read badge. No
+/// native publication caller and no ordinary profile is accepted.
+pub(crate) fn with_current_manual_layout<T>(state:&Path,path:&str,m:&str,use_proof:impl FnOnce(&layout::CurrentPackedLayoutProof<'_>,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
+    ensure!(valid_leaf(path),"packed manual layout path invalid");let state=security::existing_dir(state)?;let _lease=RootLease::open(&state)?;let(lock,lock_id)=state_lock(&state,false)?;
+    let public_wire=read_held(&state.join(PUBLIC))?;let public:Public=serde_json::from_slice(&public_wire)?;ensure!(public.schema==1&&digest(&public.repo_id)&&public.parameters.key_version==1,"packed manual layout public profile invalid");let key=CatalogKey::new(m,&public.parameters,&public.binding,&public.repo_id)?;
+    let sealed=read_held(&state.join(SEALED))?;let profile:Profile=key.open(PROFILE_DOMAIN,"first",&sealed)?;ensure!(profile.schema==1&&profile.public==public&&profile.state==state,"packed manual layout profile mismatch");
+    let a=CliAuthority::new(profile.workspace.clone(),state,profile.repository.clone(),&public,profile.selected.clone(),lock,lock_id)?;a.set_pin(&profile,&public_wire,&sealed)?;let codec=KeySuite::new(m,&public.parameters,&public.binding)?;
+    let session=FreshPackedCatalog::open(&a.repository,public.binding.clone(),&public.repo_id,&a,&key)?;ensure!(session.inspect_next()?==FirstStatus::Empty,"packed manual layout successor unresolved");
+    let(cat,ch)=session.read_catalog()?;let(ack,_)=session.baseline(&cat,&ch)?;let id=a.selected.iter().find(|(p,_)|p==path).context("packed manual layout path not selected")?.1.clone();let source=ack.sources.iter().find(|s|s.path==path&&s.logical_id==id).context("packed manual layout source absent")?;
+    let selected=SelectedOwner{session:&session,path:path.to_owned(),id};let anchors=cat.anchors.into_values().collect::<Vec<_>>();
+    layout::with_proof(&session,&selected,&codec,&a.workspace,&profile.workspace_id,&hash(&sealed),source,&anchors,use_proof)
+}
+
+
+#[cfg(test)]
+#[test]
+fn actual_manual_packed_layout_requires_current_resident_source_and_sibling_aggregate()->Result<()>{
+    let root=tempfile::Builder::new().prefix("packed-layout-").tempdir()?.keep().canonicalize()?;let w=root.join("w");let state=root.join("s");let parent=root.join("p");let out=root.join("o");for p in [&w,&state,&parent,&out]{security::create_private(p)?;}
+    let original=vec![42u8;8192];let source=w.join("a.bin");write_once(&source,&original)?;write_once(&w.join("b.bin"),b"neighbor")?;write_once(&w.join("excluded.bin"),b"excluded")?;
+    let repo=parent.join("r");let master="synthetic packed layout";let first=put_with_master(&state,&w,&repo,vec!["a.bin".into(),"b.bin".into()],Format::Gzip,true,true,master)?;ensure!(first["status"]=="committed_baseline_observed","packed layout fixture failed");
+    let physical=security::identity(&source,false)?;with_current_manual_layout(&state,"a.bin",master,|proof,recheck|{assert!(proof.actual_pack());assert_eq!(proof.pack_members(),2);assert_eq!(proof.catalog_generation(),1);assert_eq!(proof.pack_manifest_generation(),1);assert_eq!(proof.source_file_id(),physical);assert_eq!(proof.source_digest(),hash(&original));assert_eq!(proof.source_bytes(),original.len() as u64);assert_eq!(proof.pack_id(),first["verified"]["pack_id"].as_str().unwrap());assert_eq!(proof.sealed_manifest_digest(),first["verified"]["sealed_manifest_digest"].as_str().unwrap());assert_eq!(proof.catalog_seal_digest(),first["verified"]["catalog_seal_digest"].as_str().unwrap());assert_eq!(proof.baseline_seal_digest(),first["verified"]["baseline_seal_digest"].as_str().unwrap());assert!(proof.stored_range().1>0);recheck()})?;
+    assert!(with_current_manual_layout(&state,"excluded.bin",master,|_,_|Ok(())).is_err());assert!(with_current_manual_layout(&state,"a.bin","wrong synthetic master",|_,_|Ok(())).is_err());
+    let mut changed=fs::OpenOptions::new().write(true).open(&source)?;changed.write_all(&[0x77])?;changed.sync_all()?;drop(changed);assert_eq!(security::identity(&source,false)?,physical);assert_eq!(fs::metadata(&source)?.len(),original.len() as u64);
+    assert!(with_current_manual_layout(&state,"a.bin",master,|_,_|Ok(())).is_err());fs::remove_file(&source)?;assert!(with_current_manual_layout(&state,"a.bin",master,|_,_|Ok(())).is_err());
+    let read=read_with_master(&state,"a.bin",&out.join("cold.bin"),true,master)?;assert_eq!(read["status"],"verified_readback");assert_eq!(fs::read(out.join("cold.bin"))?,original);Ok(())
 }

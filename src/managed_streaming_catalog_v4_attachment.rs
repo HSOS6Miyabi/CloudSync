@@ -11,6 +11,7 @@ use std::os::windows::fs::OpenOptionsExt;
 const SELECTED_DOMAIN:&str="catalog-v4-selected-first-pending";
 const BASELINE_DOMAIN:&str="catalog-v4-selected-first-baseline";
 #[path="managed_streaming_catalog_v4_session.rs"] pub(super) mod session;
+#[path="managed_streaming_catalog_v4_successor.rs"] mod successor;
 const META_CAP: usize = CATALOG_MAX + 65536;
 const CATALOG_DOMAIN: &str = "catalog-v4-streaming-first";
 const INTENT_DOMAIN: &str = "catalog-v4-first-attach-intent";
@@ -150,7 +151,8 @@ impl Blob {
 pub(crate) struct CurrentV4LayoutProof<'a>{
     row:&'a FirstRowV4,manifest:&'a LargeChunkManifestV4,source_file_id:&'a str,workspace_file_id:&'a str,
     repository_file_id:&'a str,profile_digest:&'a str,baseline_digest:&'a str,catalog_seal_digest:&'a str,pending_digest:&'a str,
-    data_parts:u32,data_wire_bytes:u64,actual_split:bool,
+    data_parts:u32,data_wire_bytes:u64,actual_split:bool,catalog_generation:u64,
+    previous_catalog_seal_digest:Option<&'a str>,previous_baseline_digest:Option<&'a str>,
 }
 impl CurrentV4LayoutProof<'_>{
     pub(crate) fn row(&self)->&FirstRowV4{self.row}
@@ -165,6 +167,9 @@ impl CurrentV4LayoutProof<'_>{
     pub(crate) fn data_parts(&self)->u32{self.data_parts}
     pub(crate) fn data_wire_bytes(&self)->u64{self.data_wire_bytes}
     pub(crate) fn actual_split(&self)->bool{self.actual_split}
+    pub(crate) fn generation(&self)->u64{self.catalog_generation}
+    pub(crate) fn previous_catalog_seal_digest(&self)->Option<&str>{self.previous_catalog_seal_digest}
+    pub(crate) fn previous_baseline_digest(&self)->Option<&str>{self.previous_baseline_digest}
 }
 struct FirstStore<'a, A: Authority> {
     path: PathBuf, binding: Binding, repo_id: String, authority: &'a A,
@@ -445,7 +450,8 @@ impl<'a, A: Authority> FirstStore<'a, A> {
                         };
                         let proof=CurrentV4LayoutProof{row,manifest,source_file_id:&selection.source_id,workspace_file_id:workspace_id,
                             repository_file_id:&self.root_id,profile_digest,baseline_digest,catalog_seal_digest:&prior.catalog_digest,
-                            pending_digest:&prior.pending_digest,data_parts,data_wire_bytes:manifest.data_group.wire_bytes,actual_split};
+                            pending_digest:&prior.pending_digest,data_parts,data_wire_bytes:manifest.data_group.wire_bytes,actual_split,
+                            catalog_generation:1,previous_catalog_seal_digest:None,previous_baseline_digest:None};
                         let qualify=||->Result<()>{check_source(&file)?;held_verify()};
                         qualify()?;let result=use_proof(&proof,&qualify)?;qualify()?;Ok(result)
                     })

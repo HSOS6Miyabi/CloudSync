@@ -21,11 +21,23 @@ use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},
  #[cfg(windows)]
  pub fn managed_packed_data_read_batch_file(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::cli_read_batch(state,path,output,execute)}
  #[cfg(windows)]
+ pub fn managed_packed_data_put_next(state:&Path,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_put_next(state,leaves,prior_catalog,prior_baseline,execute)}
+ #[cfg(windows)]
+ pub fn managed_packed_data_read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_read_next(state,path,output,execute)}
+ #[cfg(windows)]
+ pub(crate) use packed_catalog_successor::fresh::layout::CurrentPackedLayoutProof;
+ #[cfg(windows)]
+ pub(crate) use packed_catalog_successor::fresh::cli::with_current_manual_layout as with_current_manual_packed_layout;
+ #[cfg(windows)]
+ pub(crate) use packed_catalog_successor::fresh::cli::batch::next_cli::with_current_folder_layout as with_current_folder_packed_layout;
+ #[cfg(windows)]
  #[path="managed_streaming_catalog_v4_attachment.rs"] mod streaming_catalog_v4_attachment;
  #[cfg(windows)]
  pub(crate) use streaming_catalog_v4_attachment::CurrentV4LayoutProof;
  #[cfg(windows)]
  pub(crate) use streaming_catalog_v4_attachment::session::with_current_layout as with_current_streaming_v4_layout;
+ #[cfg(windows)]
+ pub(crate) use streaming_catalog_v4_attachment::session::with_current_layout_at_generation as with_current_streaming_v4_layout_at_generation;
  #[cfg(windows)]
  pub fn managed_streaming_v4_init(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{
     streaming_catalog_v4_attachment::session::init(state,workspace,repository,selected,compression,encrypt,part,execute)
@@ -34,6 +46,10 @@ use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},
  pub fn managed_streaming_v4_put_first(state:&Path,path:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::put_first(state,path,execute)}
  #[cfg(windows)]
  pub fn managed_streaming_v4_read_first(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_first(state,path,output,execute)}
+   #[cfg(windows)]
+ pub fn managed_streaming_v4_sync_next(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::sync_next(state,path,expected,execute)}
+ #[cfg(windows)]
+ pub fn managed_streaming_v4_read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_next(state,path,output,execute)}
  #[cfg(windows)]
  pub fn managed_split_v3_init(state:&Path,workspace:&Path,repository:&Path,selected:Vec<String>,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_init(state,workspace,repository,selected,execute)}
  #[cfg(windows)]

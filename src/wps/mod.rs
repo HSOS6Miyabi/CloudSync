@@ -18,6 +18,9 @@ pub use wps365_sdk::client::{
 
 mod explorer_progress;
 mod local_replace_guard;
+// Prospective proof model only; no active sync route or index migration.
+#[allow(dead_code)]
+mod path_policy_provenance;
 pub mod recycle;
 pub mod sync;
 pub mod startup;
