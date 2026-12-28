@@ -126,3 +126,6 @@ mod native_progress_mailbox_model;
 mod direct_s3_processor_route;
 #[cfg(test)]
 mod direct_s3_host_catalog_contract;
+
+#[cfg(all(test, windows))]
+mod direct_s3_host_catalog_sqlite;
