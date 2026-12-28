@@ -120,3 +120,8 @@ mod direct_gap_native;
 // Test-only advisory mailbox, not a live writer or producer.
 #[cfg(test)]
 mod native_progress_mailbox_model;
+
+#[cfg(test)]
+mod direct_s3_processor_route;
+#[cfg(test)]
+mod direct_s3_host_catalog_contract;
