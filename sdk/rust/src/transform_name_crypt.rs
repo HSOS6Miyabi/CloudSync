@@ -139,6 +139,25 @@ pub enum NameEncoding {
     Base32768,
 }
 
+const fn build_safe_base32768_decode_map() -> [u16; 2048] {
+    let mut map = [0xFFFDu16; 2048];
+    let mut i = 0usize;
+    while i < 1024 {
+        let lead = SAFE_BASE32768_SORTED[4 + i];
+        map[(lead >> 5) as usize] = (i as u16) << 5;
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 4 {
+        let lead = SAFE_BASE32768_SORTED[j];
+        map[(lead >> 5) as usize] = (j as u16) << 5;
+        j += 1;
+    }
+    map
+}
+
+const SAFE_BASE32768_DECODE_MAP: [u16; 2048] = build_safe_base32768_decode_map();
+
 /// Derived `rclone` / `OpenList` directory-name and filename cipher.
 ///
 /// Key material is zeroized when dropped and redacted in `Debug`.
@@ -146,12 +165,17 @@ pub enum NameEncoding {
 pub struct RcloneNameCipher {
     name_key: [u8; 32],
     name_tweak: [u8; 16],
+    aes: Aes256,
+    eme_l0: [u8; 16],
+    key_sum: u32,
 }
 
 impl Drop for RcloneNameCipher {
     fn drop(&mut self) {
         self.name_key.zeroize();
         self.name_tweak.zeroize();
+        self.eme_l0.zeroize();
+        self.key_sum.zeroize();
     }
 }
 
@@ -291,13 +315,7 @@ fn decode_base32768_safe(s: &str) -> Result<Vec<u8>> {
         bail!("unexpected newline in folder name segment");
     }
     let splitter = SAFE_BASE32768_SORTED[4];
-    let mut decode_map = [0xFFFDu16; 2048];
-    for (i, &lead) in SAFE_BASE32768_SORTED[4..].iter().enumerate() {
-        decode_map[(lead >> 5) as usize] = (i as u16) << 5;
-    }
-    for (i, &lead) in SAFE_BASE32768_SORTED[..4].iter().enumerate() {
-        decode_map[(lead >> 5) as usize] = (i as u16) << 5;
-    }
+    let decode_map = &SAFE_BASE32768_DECODE_MAP;
 
     let units: Vec<u16> = s.encode_utf16().collect();
     let mut out = Vec::with_capacity(units.len() * 15 / 8 + 2);
@@ -361,21 +379,26 @@ fn aes_dir(cipher: &Aes256, block: &mut [u8; 16], encrypt: bool) {
     }
 }
 
-fn eme_transform(cipher: &Aes256, tweak: &[u8; 16], input: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+fn eme_transform(
+    cipher: &Aes256,
+    eme_l0: &[u8; 16],
+    tweak: &[u8; 16],
+    input: &[u8],
+    encrypt: bool,
+) -> Result<Vec<u8>> {
     ensure!(
         !input.is_empty() && input.len() % 16 == 0 && input.len() / 16 <= EME_MAX_BLOCKS,
         "EME input must be 1..=128 AES blocks"
     );
     let m = input.len() / 16;
-    let mut li = [0u8; 16];
-    cipher.encrypt_block(GenericArray::from_mut_slice(&mut li));
-    let mut l_table = vec![[0u8; 16]; m];
-    for slot in &mut l_table {
+    let mut li = *eme_l0;
+    let mut l_table = [[0u8; 16]; EME_MAX_BLOCKS];
+    for slot in &mut l_table[..m] {
         mult_by_two(&mut li);
         *slot = li;
     }
 
-    let mut blocks = vec![[0u8; 16]; m];
+    let mut blocks = [[0u8; 16]; EME_MAX_BLOCKS];
     for j in 0..m {
         blocks[j].copy_from_slice(&input[j * 16..(j + 1) * 16]);
         xor_block(&mut blocks[j], &l_table[j]);
@@ -384,7 +407,7 @@ fn eme_transform(cipher: &Aes256, tweak: &[u8; 16], input: &[u8], encrypt: bool)
 
     let mut mp = blocks[0];
     xor_block(&mut mp, tweak);
-    for b in blocks.iter().skip(1) {
+    for b in blocks[..m].iter().skip(1) {
         xor_block(&mut mp, b);
     }
 
@@ -393,14 +416,14 @@ fn eme_transform(cipher: &Aes256, tweak: &[u8; 16], input: &[u8], encrypt: bool)
 
     let mut m_mask = mp;
     xor_block(&mut m_mask, &mc);
-    for b in blocks.iter_mut().skip(1) {
+    for b in blocks[..m].iter_mut().skip(1) {
         mult_by_two(&mut m_mask);
         xor_block(b, &m_mask);
     }
 
     let mut ccc0 = mc;
     xor_block(&mut ccc0, tweak);
-    for b in blocks.iter().skip(1) {
+    for b in blocks[..m].iter().skip(1) {
         xor_block(&mut ccc0, b);
     }
     blocks[0] = ccc0;
@@ -455,26 +478,28 @@ impl RcloneNameCipher {
         let mut name_tweak = [0u8; 16];
         name_key.copy_from_slice(&derived[32..64]);
         name_tweak.copy_from_slice(&derived[64..80]);
+        let aes = Aes256::new_from_slice(&name_key)
+            .map_err(|_| anyhow::anyhow!("invalid AES-256 name key"))?;
+        let mut eme_l0 = [0u8; 16];
+        aes.encrypt_block(GenericArray::from_mut_slice(&mut eme_l0));
+        let key_sum = name_key.iter().map(|&b| b as u32).sum();
         Ok(Self {
             name_key,
             name_tweak,
+            aes,
+            eme_l0,
+            key_sum,
         })
     }
 
-    fn aes(&self) -> Result<Aes256> {
-        Aes256::new_from_slice(&self.name_key)
-            .map_err(|_| anyhow::anyhow!("invalid AES-256 name key"))
-    }
-
     fn key_sum(&self) -> u32 {
-        self.name_key.iter().map(|&b| b as u32).sum()
+        self.key_sum
     }
 
     fn encrypt_standard(&self, plaintext: &str, encoding: NameEncoding) -> Result<String> {
         ensure!(valid_decrypted_segment(plaintext), "invalid plaintext path segment");
         let padded = pkcs7_pad(plaintext.as_bytes())?;
-        let aes = self.aes()?;
-        let ct = eme_transform(&aes, &self.name_tweak, &padded, true)?;
+        let ct = eme_transform(&self.aes, &self.eme_l0, &self.name_tweak, &padded, true)?;
         Ok(match encoding {
             NameEncoding::Base32 => encode_base32hex_lower(&ct),
             NameEncoding::Base64 => encode_base64url_nopad(&ct),
@@ -492,8 +517,7 @@ impl RcloneNameCipher {
             !raw.is_empty() && raw.len() % 16 == 0 && raw.len() <= EME_MAX_BLOCKS * 16,
             "invalid EME ciphertext length"
         );
-        let aes = self.aes()?;
-        let mut padded = eme_transform(&aes, &self.name_tweak, &raw, false)?;
+        let mut padded = eme_transform(&self.aes, &self.eme_l0, &self.name_tweak, &raw, false)?;
         let result = (|| -> Result<String> {
             let plain_bytes = pkcs7_unpad(&padded)?;
             let plain = std::str::from_utf8(plain_bytes)

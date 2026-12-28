@@ -2499,6 +2499,8 @@ fn parse_enable_rapid_upload(value:Option<&str>)->Result<bool>{
 
 pub struct WpsClient {
     http: Client,
+    strict_control_http: std::sync::OnceLock<Client>,
+    media_http: std::sync::OnceLock<Client>,
     #[cfg(feature="owned-wps-loopback-fixture")]
     owned_fixture_listener:Option<std::net::TcpListener>,
     drive_base: String,
@@ -2572,7 +2574,10 @@ impl WpsClient {
             .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(10)).user_agent(DEFAULT_UA).build()?;
         Ok(Self{
-            http,owned_fixture_listener:Some(listener.try_clone()?),
+            http,
+            strict_control_http:std::sync::OnceLock::new(),
+            media_http:std::sync::OnceLock::new(),
+            owned_fixture_listener:Some(listener.try_clone()?),
             drive_base:origin.clone(),account_base:origin.clone(),plus_base:origin,
             user_agent:DEFAULT_UA.into(),cookie:Mutex::new(cookie.into()),
             source_hash:blake3::hash(cookie.as_bytes()).to_hex().to_string(),state_path:None,
@@ -2783,6 +2788,8 @@ impl WpsClient {
         };
         let mut client = Self {
             http,
+            strict_control_http: std::sync::OnceLock::new(),
+            media_http: std::sync::OnceLock::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
             owned_fixture_listener:None,
             drive_base: drive_base.trim_end_matches('/').to_owned(),
@@ -2865,6 +2872,38 @@ impl WpsClient {
     /// WPS client User-Agent, reused for signed thumbnail requests.
     pub(crate) fn media_user_agent(&self) -> &str {
         &self.user_agent
+    }
+
+    /// Pooled no-proxy/no-redirect/no-retry HTTP client for strict control
+    /// requests so repeated API calls reuse TLS sessions and keep-alive sockets.
+    fn strict_control_client(&self) -> Result<&Client> {
+        if let Some(client) = self.strict_control_http.get() {
+            return Ok(client);
+        }
+        let built = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .context("build WPS strict control HTTP client")?;
+        Ok(self.strict_control_http.get_or_init(|| built))
+    }
+
+    /// Pooled no-proxy/no-redirect HTTP client for signed thumbnail fetches.
+    pub(crate) fn media_http_client(&self) -> Result<Client> {
+        if let Some(client) = self.media_http.get() {
+            return Ok(client.clone());
+        }
+        let built = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .user_agent(&self.user_agent)
+            .build()
+            .context("build WPS signed-thumbnail HTTP client")?;
+        Ok(self.media_http.get_or_init(|| built).clone())
     }
 
     pub fn cookie_header(&self) -> String {
@@ -3107,10 +3146,8 @@ impl WpsClient {
         ensure!(!candidate.trim().is_empty(), "WPS sync account cookie unavailable");
         let url = format!("{}/api/v3/islogin", self.account_base);
         self.enforce_owned_fixture_url(&url)?;
-        let http = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(15)).build().map_err(|_| anyhow!("WPS sync account request unavailable"))?;
-        let response = http.get(url).header(COOKIE,candidate).header(ACCEPT,"application/json")
+        let http = self.strict_control_client().map_err(|_| anyhow!("WPS sync account request unavailable"))?;
+        let response = http.get(url).timeout(Duration::from_secs(15)).header(COOKIE,candidate).header(ACCEPT,"application/json")
             .header(USER_AGENT,&self.user_agent).header(ORIGIN,"https://365.kdocs.cn")
             .header(REFERER,"https://365.kdocs.cn/").send().map_err(|_| anyhow!("WPS sync account request failed"))?;
         ensure!(response.status()==reqwest::StatusCode::OK,"WPS sync account observation unverified");
@@ -3540,10 +3577,8 @@ impl WpsClient {
     }
     fn commit_readonly_json(&self,path:&str,query:&[(String,String)],timeout:Duration)->Result<Value>{
         ensure!(self.ordinary_commit_metadata_supported(),"WPS ordinary direct readback policy unavailable");
-        let client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15).min(timeout)).timeout(timeout)
-            .build().map_err(seed_only_dynamic_transport_error)?;
-        let response=client.get(format!("{}{path}",self.ordinary_control_origin()?)).query(query)
+        let client=self.strict_control_client().map_err(|_|anyhow!("WPS readback metadata client unavailable"))?;
+        let response=client.get(format!("{}{path}",self.ordinary_control_origin()?)).query(query).timeout(timeout)
             .header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
             .send().map_err(seed_only_dynamic_transport_error)?;
         ensure!(response.status()==reqwest::StatusCode::OK,"WPS readback metadata request unverified");
@@ -4243,13 +4278,8 @@ impl WpsClient {
         self.check_bound_sync_session()?;
         let cookie = self.cookie_header();
         ensure!(!cookie.trim().is_empty(), "WPS recycle recovery session unavailable");
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(90))
-            .build()
+        let client = self
+            .strict_control_client()
             .context("build single-shot WPS recycle recovery client")?;
         // Live WPS 365 `/api/v3/recycles/batch/recover` reserves `groupids` for
         // deleted groups/teams (`delGroup`); passing an active parent space
@@ -4262,6 +4292,7 @@ impl WpsClient {
         });
         let response = client
             .post(&url)
+            .timeout(Duration::from_secs(90))
             .header(COOKIE, cookie)
             .header(ACCEPT, "application/json")
             .header(USER_AGENT, &self.user_agent)
@@ -4768,10 +4799,8 @@ impl WpsClient {
         self.check_bound_sync_session()?;
         let cookie=self.cookie_header();
         ensure!(!cookie.trim().is_empty(),"WPS namespace session unavailable");
-        let client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(90)).build()?;
-        let response=client.request(method,format!("{}{path}",self.ordinary_control_origin()?))
+        let client=self.strict_control_client()?;
+        let response=client.request(method,format!("{}{path}",self.ordinary_control_origin()?)).timeout(Duration::from_secs(90))
             .header(COOKIE,cookie).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
             .header(ORIGIN,"https://365.kdocs.cn").header(REFERER,"https://365.kdocs.cn/")
             .json(&body).send().map_err(|_|anyhow!("WPS namespace submission outcome unverified"))?;
@@ -4814,10 +4843,8 @@ impl WpsClient {
         let cookie=self.cookie_header();
         ensure!(!cookie.trim().is_empty(),"WPS delete session unavailable");
         let path=format!("/api/v3/groups/{group_id}/files/batch/delete");
-        let client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(90)).build().context("build WPS single delete client")?;
-        let response=client.post(format!("{}{path}",self.ordinary_control_origin()?))
+        let client=self.strict_control_client().context("build WPS single delete client")?;
+        let response=client.post(format!("{}{path}",self.ordinary_control_origin()?)).timeout(Duration::from_secs(90))
             .header(COOKIE,cookie).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
             .header(ORIGIN,"https://365.kdocs.cn").header(REFERER,"https://365.kdocs.cn/")
             .json(&json!({"fileids":[file_id]})).send().map_err(|_|anyhow!("WPS delete submission outcome unverified"))?;
@@ -5020,9 +5047,8 @@ impl WpsClient {
             ("sha1".to_owned(), sha1.to_owned()),
             ("sha256".to_owned(), sha256.to_owned()),
         ];
-        let client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(90)).build().map_err(seed_only_dynamic_transport_error)?;
-        let response=client.get(format!("{origin}/api/v5/files/rapidupload")).query(&query)
+        let client=self.strict_control_client().map_err(|_|anyhow!("WPS rapid control client unavailable"))?;
+        let response=client.get(format!("{origin}/api/v5/files/rapidupload")).query(&query).timeout(Duration::from_secs(90))
             .header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
             .send().map_err(seed_only_dynamic_transport_error)?;
         let status=response.status().as_u16();let lengths=response.headers().get_all(CONTENT_LENGTH);let mut lens=lengths.iter();
@@ -5431,9 +5457,8 @@ impl WpsClient {
             ((method==Method::PUT&&matches!(path,"/api/v5/files/upload/create_update"|"/api/v5/files/upload/block"))||
              (method==Method::POST&&matches!(path,"/api/v5/files/upload/block"|"/api/v5/files/upload/block/merge"|"/api/v5/files/file"))),
             "WPS upload control endpoint unavailable");
-        let client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(90)).build().map_err(seed_only_dynamic_transport_error)?;
-        let mut request=client.request(method,format!("{}{path}",self.ordinary_control_origin()?)).header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json")
+        let client=self.strict_control_client().map_err(|_|anyhow!("WPS upload control client unavailable"))?;
+        let mut request=client.request(method,format!("{}{path}",self.ordinary_control_origin()?)).timeout(Duration::from_secs(90)).header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json")
             .header(USER_AGENT,&self.user_agent).header(ORIGIN,"https://365.kdocs.cn").header(REFERER,"https://365.kdocs.cn/").json(body);
         if let Some(md5)=md5{request=request.header("X-Content-MD5",md5);}
         let response=request.send().map_err(seed_only_dynamic_transport_error)?;
@@ -5895,6 +5920,8 @@ mod tests {
             http: reqwest::blocking::Client::builder().no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never()).timeout(std::time::Duration::from_secs(2)).build().unwrap(),
+            strict_control_http: std::sync::OnceLock::new(),
+            media_http: std::sync::OnceLock::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
             owned_fixture_listener: None,
             drive_base:origin.clone(), account_base:origin.clone(), plus_base:origin,
@@ -5959,6 +5986,8 @@ mod tests {
             http: reqwest::blocking::Client::builder().no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never()).build().unwrap(),
+            strict_control_http: std::sync::OnceLock::new(),
+            media_http: std::sync::OnceLock::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
             owned_fixture_listener: None,
             drive_base:origin.clone(), account_base:origin.clone(), plus_base:origin,
@@ -6031,6 +6060,8 @@ mod tests {
         let client=WpsClient{
             http:Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never()).timeout(Duration::from_secs(1)).build().unwrap(),
+            strict_control_http:std::sync::OnceLock::new(),
+            media_http:std::sync::OnceLock::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
             owned_fixture_listener:None,
             drive_base:origin.clone(),account_base:origin.clone(),plus_base:origin,
@@ -6132,6 +6163,8 @@ mod tests {
                 http:Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(2))
                     .timeout(Duration::from_secs(5)).build().unwrap(),
+                strict_control_http:std::sync::OnceLock::new(),
+                media_http:std::sync::OnceLock::new(),
                 #[cfg(feature="owned-wps-loopback-fixture")]
                 owned_fixture_listener:None,
                 drive_base:origin.clone(),account_base:origin.clone(),plus_base:origin.clone(),
@@ -7749,21 +7782,23 @@ mod tests {
     }
     #[test]
     fn saved_seed_only_transform_check_never_reads_dormant_key_sources(){
-        struct ModeOnly(bool);
+        struct ModeOnly{compress:bool,rules:bool}
         impl WpsConfig for ModeOnly{
             fn backend(&self)->&str{"wps"}
             fn option(&self,key:&str)->Option<&str>{
                 match key{
                     "transform_encrypt"=>Some("false"),
-                    "transform_compress"=>if self.0{Some("gzip")}else{None},
+                    "transform_compress"=>if self.compress{Some("gzip")}else{None},
                     "transform_compress_level"=>None,
-                    _=>panic!("seed-only transform check accessed unrelated option"),
+                    "transform_rules"=>if self.rules{Some(r#"[{"kind":"directory","path":"Vault","patch":{"compress":"gzip"}}]"#)}else{None},
+                    _=>panic!("seed-only transform check accessed unrelated option: {key}"),
                 }
             }
             fn credential(&self,_:&str)->Option<&str>{panic!("seed-only transform check accessed a credential getter")}
         }
-        assert!(ensure_seed_only_transform_disabled(&ModeOnly(false)).is_ok());
-        assert!(ensure_seed_only_transform_disabled(&ModeOnly(true)).is_err());
+        assert!(ensure_seed_only_transform_disabled(&ModeOnly{compress:false,rules:false}).is_ok());
+        assert!(ensure_seed_only_transform_disabled(&ModeOnly{compress:true,rules:false}).is_err());
+        assert!(ensure_seed_only_transform_disabled(&ModeOnly{compress:false,rules:true}).is_err());
     }
     #[test]
     fn saved_seed_only_storage_authority_is_closed_without_exact_approval(){

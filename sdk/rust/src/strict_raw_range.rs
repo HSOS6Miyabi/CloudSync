@@ -268,6 +268,34 @@ fn verify_range(grant:&StrictRawRangeGrantV2,status:reqwest::StatusCode,headers:
     body.take(grant.len as u64+1).read_to_end(&mut bytes).map_err(|_|anyhow!("WPS raw range bounded body unavailable"))?;
     grant.verify_bytes(&bytes)?;Ok(bytes)
 }
+fn verify_raw_ticket_envelope<'a>(ticket:&'a Value,expected:&ExpectedRawObjectV2)->Result<&'a str>{
+    ensure!(ticket.get("result").is_none_or(|v|v.as_str()==Some("ok"))&&ticket.get("data").is_none()
+        &&ticket.get("fileinfo").is_none(),"WPS raw ticket envelope unqualified");
+    // The ordinary ticket may contain only a URL; any supplied identity or
+    // checksum evidence must not contradict the exact requested object.
+    for (key,want) in [("groupid",expected.group),("group_id",expected.group),
+        ("id",expected.file),("fileid",expected.file),("file_id",expected.file),
+        ("parentid",expected.parent),("parent_id",expected.parent),("fver",expected.version)]{
+        ensure!(ticket.get(key).is_none_or(|v|wps_identity_decimal(v)==Some(want)),"WPS raw ticket identity differs");
+    }
+    for key in ["fsha","sha1"]{
+        ensure!(ticket.get(key).is_none_or(|v|v.as_str().is_some_and(|s|s.eq_ignore_ascii_case(&expected.stored_sha1))),
+            "WPS raw ticket checksum differs");
+    }
+    for key in ["fsize","size"]{
+        ensure!(ticket.get(key).is_none_or(|v|wps_identity_decimal(v).and_then(|n|u64::try_from(n).ok())==Some(expected.stored_bytes)),
+            "WPS raw ticket extent differs");
+    }
+    for key in ["fname","name"]{
+        ensure!(ticket.get(key).is_none_or(|v|v.as_str()==Some(expected.name.as_str())),
+            "WPS raw ticket name differs");
+    }
+    ensure!(ticket.get("ftype").is_none_or(|v|v.as_str()==Some("file"))
+        &&ticket.get("deleted").is_none_or(|v|v.as_bool()==Some(false)),"WPS raw ticket type/live state differs");
+    ensure!(!["Id","fileId","FileId","groupId","GroupId","parentId","ParentId","version","Version","Size","HexSha1","hex_sha1","file_sha1","file_name","Name","type","Type","Deleted","filetype"]
+        .iter().any(|key|ticket.get(*key).is_some()),"WPS raw ticket aliases held");
+    ticket.get("url").and_then(Value::as_str).context("WPS raw object ticket absent")
+}
 fn qualified_read(grant:&StrictRawRangeGrantV2,authority:&ApprovedRawStorageV2,
     mut control:impl FnMut(RawControl)->Result<Value>,
     storage:impl FnOnce(reqwest::Url,&StrictRawRangeGrantV2)->Result<Vec<u8>>)->Result<Vec<u8>>{
@@ -278,32 +306,7 @@ fn qualified_read(grant:&StrictRawRangeGrantV2,authority:&ApprovedRawStorageV2,
     let meta_before=control(RawControl::Metadata(grant.object.file))?;
     verify_raw_object_with_live_corroboration(&meta_before,&grant.object,&mut control)?;
     let ticket=control(RawControl::Ticket{group:grant.object.group,file:grant.object.file})?;
-    ensure!(ticket.get("result").is_none_or(|v|v.as_str()==Some("ok"))&&ticket.get("data").is_none()
-        &&ticket.get("fileinfo").is_none(),"WPS raw ticket envelope unqualified");
-    // The ordinary ticket may contain only a URL; any supplied identity or
-    // checksum evidence must not contradict the exact requested object.
-    for (key,want) in [("groupid",grant.object.group),("group_id",grant.object.group),
-        ("id",grant.object.file),("fileid",grant.object.file),("file_id",grant.object.file),
-        ("parentid",grant.object.parent),("parent_id",grant.object.parent),("fver",grant.object.version)]{
-        ensure!(ticket.get(key).is_none_or(|v|wps_identity_decimal(v)==Some(want)),"WPS raw ticket identity differs");
-    }
-    for key in ["fsha","sha1"]{
-        ensure!(ticket.get(key).is_none_or(|v|v.as_str().is_some_and(|s|s.eq_ignore_ascii_case(&grant.object.stored_sha1))),
-            "WPS raw ticket checksum differs");
-    }
-    for key in ["fsize","size"]{
-        ensure!(ticket.get(key).is_none_or(|v|wps_identity_decimal(v).and_then(|n|u64::try_from(n).ok())==Some(grant.object.stored_bytes)),
-            "WPS raw ticket extent differs");
-    }
-    for key in ["fname","name"]{
-        ensure!(ticket.get(key).is_none_or(|v|v.as_str()==Some(grant.object.name.as_str())),
-            "WPS raw ticket name differs");
-    }
-    ensure!(ticket.get("ftype").is_none_or(|v|v.as_str()==Some("file"))
-        &&ticket.get("deleted").is_none_or(|v|v.as_bool()==Some(false)),"WPS raw ticket type/live state differs");
-    ensure!(!["Id","fileId","FileId","groupId","GroupId","parentId","ParentId","version","Version","Size","HexSha1","hex_sha1","file_sha1","file_name","Name","type","Type","Deleted","filetype"]
-        .iter().any(|key|ticket.get(*key).is_some()),"WPS raw ticket aliases held");
-    let raw=ticket.get("url").and_then(Value::as_str).context("WPS raw object ticket absent")?;
+    let raw=verify_raw_ticket_envelope(&ticket,&grant.object)?;
     let url=authority.qualify_ticket(raw)?;
     let bytes=storage(url,grant)?;
     grant.verify_bytes(&bytes)?;
@@ -398,7 +401,7 @@ impl FreshCodecReadOnlyOwnerV2{
         let meta_before=control(RawControl::Metadata(expected.file))?;
         verify_raw_object_with_live_corroboration(&meta_before,expected,&mut control)?;
         let ticket=control(RawControl::Ticket{group:expected.group,file:expected.file})?;
-        let raw=ticket.get("url").and_then(Value::as_str).context("WPS head ticket URL absent")?;
+        let raw=verify_raw_ticket_envelope(&ticket,expected)?;
         let url=authority.qualify_ticket(raw)?;
         let timeout=authority.remaining_at(Instant::now())?.min(Duration::from_secs(45));
         let response=authority.storage_client.get(url).timeout(timeout)
@@ -458,6 +461,12 @@ mod tests{
         assert!(verify_range(&grant,reqwest::StatusCode::FOUND,&h,&payload[..]).is_err());
         let mut duplicate=h.clone();duplicate.append(CONTENT_RANGE,HeaderValue::from_static("bytes 10-24/1024"));
         assert!(verify_range(&grant,reqwest::StatusCode::PARTIAL_CONTENT,&duplicate,&payload[..]).is_err());
+        // Ticket envelope validation must reject mismatched identity, nested wrappers, and forbidden aliases.
+        assert_eq!(verify_raw_ticket_envelope(&json!({"result":"ok","url":"https://storage.example.test/x"}),&expected)?,"https://storage.example.test/x");
+        assert!(verify_raw_ticket_envelope(&json!({"result":"ok","url":"https://storage.example.test/x","id":999}),&expected).is_err());
+        assert!(verify_raw_ticket_envelope(&json!({"result":"ok","url":"https://storage.example.test/x","fileinfo":{}}),&expected).is_err());
+        assert!(verify_raw_ticket_envelope(&json!({"result":"ok","url":"https://storage.example.test/x","fileId":8}),&expected).is_err());
+        assert!(verify_raw_ticket_envelope(&json!({"result":"error","url":"https://storage.example.test/x"}),&expected).is_err());
         let mut duplicate_len=h.clone();duplicate_len.append(CONTENT_LENGTH,HeaderValue::from_str(&payload.len().to_string())?);
         assert!(verify_range(&grant,reqwest::StatusCode::PARTIAL_CONTENT,&duplicate_len,&payload[..]).is_err());
         let wrong=headers("bytes 10-24/1025",&payload.len().to_string());

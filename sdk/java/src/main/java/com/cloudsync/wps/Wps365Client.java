@@ -80,6 +80,7 @@ public final class Wps365Client {
     private final String sourceCookieHash;
     private final ReentrantLock refreshLock = new ReentrantLock();
     private final AtomicLong nextRefreshMillis = new AtomicLong();
+    private final AtomicLong refreshSerial = new AtomicLong();
     private final NwafuCredentials nwafuCredentials;
     private final NwafuLoginClient nwafuLoginClient;
     private final WpsEmailCredentials wpsEmailCredentials;
@@ -256,6 +257,37 @@ public final class Wps365Client {
     public void refreshSession() {
         refreshLock.lock();
         try {
+            refreshSessionLocked();
+        } finally {
+            refreshLock.unlock();
+        }
+    }
+
+    private void refreshSessionObserved(long observedSerial, boolean scheduled) {
+        refreshLock.lock();
+        try {
+            if (refreshSerial.get() != observedSerial) {
+                return;
+            }
+            if (scheduled && !(cookies.header().isEmpty() && credentialLoginConfigured())
+                    && System.currentTimeMillis() < nextRefreshMillis.get()) {
+                return;
+            }
+            try {
+                refreshSessionLocked();
+            } catch (Wps365Exception e) {
+                if (scheduled) {
+                    nextRefreshMillis.set(System.currentTimeMillis() + RETRY_RENEWAL_MILLIS);
+                }
+                throw e;
+            }
+        } finally {
+            refreshLock.unlock();
+        }
+    }
+
+    private void refreshSessionLocked() {
+        try {
             if (cookies.header().isEmpty() && credentialLoginConfigured()) {
                 reloginWithCredentialsLocked();
                 return;
@@ -271,7 +303,7 @@ public final class Wps365Client {
                 }
             }
         } finally {
-            refreshLock.unlock();
+            refreshSerial.incrementAndGet();
         }
     }
 
@@ -367,10 +399,11 @@ public final class Wps365Client {
     private void saveSessionFile(String cookie) {
         Path path = config.sessionFile();
         if (path == null) return;
+        Path tmp = null;
         try {
             Path parent = path.toAbsolutePath().getParent();
             if (parent != null) Files.createDirectories(parent);
-            Path tmp = path.resolveSibling(path.getFileName() + ".tmp-" + UUID.randomUUID());
+            tmp = path.resolveSibling(path.getFileName() + ".tmp-" + UUID.randomUUID());
             Files.writeString(tmp, Json.stringify(Json.obj("sourceCookieHash", sourceCookieHash,
                     "cookie", cookie, "updatedAt", Instant.now().toString())), StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
@@ -379,8 +412,17 @@ public final class Wps365Client {
             } catch (IOException e) {
                 Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
             }
+            tmp = null;
         } catch (IOException e) {
             throw new Wps365Exception("Failed to persist rotated WPS session to " + path + ": " + e.getMessage(), e);
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // best-effort cleanup of temp session file
+                }
+            }
         }
     }
 
@@ -388,14 +430,16 @@ public final class Wps365Client {
         if (cookies.header().isEmpty() && credentialLoginConfigured()) {
             // Initial auto-login: propagate failures instead of firing an
             // unauthenticated request that would attempt login a second time.
-            refreshSession();
+            long serial = refreshSerial.get();
+            refreshSessionObserved(serial, true);
             return;
         }
         if (System.currentTimeMillis() < nextRefreshMillis.get()) return;
+        long serial = refreshSerial.get();
         try {
-            refreshSession();
+            refreshSessionObserved(serial, true);
         } catch (Wps365Exception e) {
-            nextRefreshMillis.set(System.currentTimeMillis() + RETRY_RENEWAL_MILLIS);
+            // Backoff deadline already published under refreshLock by refreshSessionObserved.
         }
     }
 
@@ -455,6 +499,7 @@ public final class Wps365Client {
         int transientAttempt = 0;
         boolean authRetried = false;
         while (true) {
+            long serialBeforeRequest = refreshSerial.get();
             HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(fullUrl))
                     .timeout(config.requestTimeout())
                     .header("Cookie", cookies.header())
@@ -522,10 +567,11 @@ public final class Wps365Client {
             if (!authRetried && error.isAuthError()) {
                 authRetried = true;
                 try {
-                    refreshSession();
+                    refreshSessionObserved(serialBeforeRequest, false);
                     continue;
                 } catch (Wps365Exception refreshError) {
                     // fall through and report the original API error; attach refresh failure context.
+                    error.addSuppressed(refreshError);
                 }
             }
             if (transientError && transientAttempt < config.maxTransientRetries()) {
@@ -1004,11 +1050,93 @@ public final class Wps365Client {
         return downloadWithRetries(urlSupplier, -1L, false);
     }
 
+    private static HttpResponse.BodyHandler<byte[]> boundedDownloadHandler(
+            long expectedSize, java.util.concurrent.atomic.AtomicBoolean oversized) {
+        return info -> {
+            if (info.statusCode() != 200) {
+                return HttpResponse.BodySubscribers.replacing(new byte[0]);
+            }
+            if (expectedSize < 0) {
+                return HttpResponse.BodySubscribers.ofByteArray();
+            }
+            List<String> cl = info.headers().allValues("Content-Length");
+            if (cl.size() == 1) {
+                try {
+                    long declared = Long.parseLong(cl.get(0).trim());
+                    if (declared > expectedSize) {
+                        // Avoid buffering oversized declared responses; caller checks declared != expectedSize.
+                        return HttpResponse.BodySubscribers.replacing(new byte[0]);
+                    }
+                } catch (NumberFormatException ignored) {
+                    // Caller validates invalid Content-Length via parseSingleContentLength.
+                }
+            }
+            return new HttpResponse.BodySubscriber<>() {
+                private final HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
+                private java.util.concurrent.Flow.Subscription subscription;
+                private long received;
+                private boolean terminal;
+
+                @Override
+                public java.util.concurrent.CompletionStage<byte[]> getBody() {
+                    return delegate.getBody();
+                }
+
+                @Override
+                public void onSubscribe(java.util.concurrent.Flow.Subscription s) {
+                    if (subscription != null) {
+                        s.cancel();
+                        return;
+                    }
+                    subscription = s;
+                    delegate.onSubscribe(s);
+                }
+
+                @Override
+                public void onNext(List<java.nio.ByteBuffer> buffers) {
+                    if (terminal) return;
+                    for (java.nio.ByteBuffer b : buffers) {
+                        int n = b.remaining();
+                        if (n > expectedSize - received) {
+                            terminal = true;
+                            oversized.set(true);
+                            subscription.cancel();
+                            delegate.onError(new IOException("WPS download exceeded expected size " + expectedSize));
+                            return;
+                        }
+                        received += n;
+                    }
+                    delegate.onNext(buffers);
+                }
+
+                @Override
+                public void onError(Throwable throwable) {
+                    if (!terminal) {
+                        terminal = true;
+                        delegate.onError(throwable);
+                    }
+                }
+
+                @Override
+                public void onComplete() {
+                    if (!terminal) {
+                        terminal = true;
+                        delegate.onComplete();
+                    }
+                }
+            };
+        };
+    }
+
     private byte[] downloadWithRetries(java.util.function.Supplier<String> urlSupplier,
                                        long expectedSize, boolean historyMode) {
+        if (expectedSize > Integer.MAX_VALUE - 8) {
+            throw new WpsIntegrityException("WPS download expected size exceeds in-memory byte[] bound: " + expectedSize);
+        }
         Wps365Exception last = null;
         for (int attempt = 0; attempt < 3; attempt++) {
             boolean fatal = false;
+            java.util.concurrent.atomic.AtomicBoolean oversized = new java.util.concurrent.atomic.AtomicBoolean();
             try {
                 String url = urlSupplier.get();
                 if (url == null || url.isBlank()) {
@@ -1020,7 +1148,7 @@ public final class Wps365Client {
                         .header("Referer", config.driveBase() + "/")
                         .header("Accept", "application/octet-stream")
                         .GET().build();
-                HttpResponse<byte[]> response = sendRaw(request, HttpResponse.BodyHandlers.ofByteArray());
+                HttpResponse<byte[]> response = sendRaw(request, boundedDownloadHandler(expectedSize, oversized));
                 if (response.statusCode() != 200) {
                     last = new WpsApiException(response.statusCode(), "downloadFailed",
                             "WPS object storage returned HTTP " + response.statusCode());
@@ -1048,7 +1176,13 @@ public final class Wps365Client {
                     }
                 }
             } catch (WpsApiException | WpsIntegrityException e) {
-                last = e;
+                if (oversized.get()) {
+                    last = new WpsIntegrityException((historyMode ? "WPS history size mismatch: expected " : "WPS download size mismatch: expected ")
+                            + expectedSize + ", received more than " + expectedSize + " bytes");
+                    fatal = true;
+                } else {
+                    last = e;
+                }
             } catch (IllegalArgumentException e) {
                 if (e instanceof NumberFormatException || e.getCause() instanceof NumberFormatException) {
                     last = new WpsIntegrityException("WPS download returned invalid Content-Length: " + e.getMessage());

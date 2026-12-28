@@ -3,7 +3,20 @@
 // original downloader, public interface, or automatic activation.
 use super::*;
 use reqwest::{blocking::{Client,Request,Response},header::{HeaderMap,HeaderName,ACCEPT_ENCODING,CONTENT_ENCODING,CONTENT_LENGTH,CONTENT_RANGE,HOST,RANGE,TRANSFER_ENCODING},Method,Url};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static PREVIEW_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+
+fn shared_preview_http_client()->Result<Client>{
+ if let Some(client)=PREVIEW_HTTP_CLIENT.get(){return Ok(client.clone())}
+ // Do not use ambient proxy/auth/cookies/redirects or transparent decoders.
+ let built=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+  .no_gzip().no_brotli().no_deflate().no_zstd()
+  .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30))
+  .build().map_err(|_|anyhow::anyhow!("preview HTTP client unavailable"))?;
+ Ok(PREVIEW_HTTP_CLIENT.get_or_init(||built).clone())
+}
 
 #[derive(Clone,PartialEq,Eq)]
 pub(crate) struct VerifiedPreviewHttpGrant {
@@ -57,11 +70,7 @@ impl<'a,P:AuthenticatedPreviewHttpProvider> ProviderPreviewHttpTransport<'a,P>{
  pub(crate) fn open(provider:&'a P)->Result<Self>{
   let grant=provider.current_verified_grant().map_err(|_|anyhow::anyhow!("preview HTTP authority unavailable"))?.context("no authenticated preview HTTP grant")?;
   ensure!(grant.valid(),"unqualified preview HTTP grant");
-  // Do not use ambient proxy/auth/cookies/redirects or transparent decoders.
-  let client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
-   .no_gzip().no_brotli().no_deflate().no_zstd()
-   .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30))
-   .build().map_err(|_|anyhow::anyhow!("preview HTTP client unavailable"))?;
+  let client=shared_preview_http_client()?;
   let this=Self{provider,grant,client,authority:ObservedPreviewAuthority::default()};this.check()?;Ok(this)
  }
  fn check(&self)->Result<()>{
@@ -107,6 +116,7 @@ impl<'a,P:AuthenticatedPreviewHttpProvider> ProviderPreviewHttpTransport<'a,P>{
  fn check_headers(response:&Response,expected_content_range:Option<&str>,len:u64)->Result<()>{
   let h=response.headers();
   ensure!(Self::single(h,CONTENT_ENCODING)?.is_none_or(|v|v=="identity")&&
+    Self::single(h,TRANSFER_ENCODING)?.is_none()&&
     Self::single(h,CONTENT_RANGE)?==expected_content_range,"preview HTTP response range/encoding mismatch");
   if let Some(n)=Self::single(h,CONTENT_LENGTH)?{
    ensure!(n.parse::<u64>().ok()==Some(len),"preview HTTP declared length mismatch");
@@ -199,6 +209,11 @@ mod tests{
   write!(stream,"HTTP/1.1 {status} Fixture\r\n")?;
   if let Some(cr)=cr{write!(stream,"Content-Range: {cr}\r\n")?;}
   if status==302{write!(stream,"Location: /wrong-owner/object\r\n")?;}
+  if mode==7{
+   write!(stream,"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
+   write!(stream,"{:x}\r\n",body.len())?;let _=stream.write_all(&body);let _=stream.write_all(b"\r\n0\r\n\r\n");
+   return Ok(());
+  }
   if mode!=2&&mode!=3{write!(stream,"Content-Length: {}\r\n",body.len())?;}
   write!(stream,"Connection: close\r\n\r\n")?;let _=stream.write_all(&body);Ok(())
  }
@@ -274,8 +289,11 @@ mod tests{
   ensure!(key_read.read_manifest(1).is_err()&&key_http.current().is_err()&&server.no_requests()?,"old key lease resurrected");
   let http=ProviderPreviewHttpTransport::open(&provider)?;let read=RemotePreviewReadStore::open(&http)?;
   ensure!(read.read_range(&p,view.offset,view.range_len+1).is_err()&&server.no_requests()?,"ungranted range sent");
-  for mode in [1,2,3,4,5,6]{server.clear(mode)?;
+  for mode in [1,2,3,4,5,6,7]{server.clear(mode)?;
    let err=read.read_range(&p,view.offset,view.range_len).err().context("bad response accepted")?;
+   if mode==7{
+    ensure!(err.to_string()=="preview HTTP response range/encoding mismatch","chunked transfer-encoding must be rejected at header check");
+   }
    let stage=match err.to_string().as_str(){
     "preview HTTP request failed"=>1,"preview HTTP status/origin mismatch"=>2,"preview HTTP response range/encoding mismatch"=>3,
     "preview HTTP declared length mismatch"=>4,"preview HTTP body read failed"=>5,"preview HTTP body identity mismatch"=>6,

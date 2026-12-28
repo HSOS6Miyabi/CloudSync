@@ -66,6 +66,12 @@ const MAX_PREVIEW_MANIFEST_PLAIN: usize = 16 * 1024 * 1024;
 const MAX_PREVIEW_MANIFEST_WIRE: usize = MAX_PREVIEW_MANIFEST_PLAIN + 65536;
 const MAX_PREVIEW_FOOTER_PLAIN: usize = 1024 * 1024 + 4096;
 const MAX_HEAD_WIRE_BYTES: usize = 1024 * 1024;
+const MAX_LOOPBACK_HEADER_BYTES: usize = 16 * 1024;
+const MAX_LOOPBACK_HEADER_LINES: usize = 64;
+const MAX_PREVIEW_CODEC_CACHE_ENTRIES: usize = 16;
+
+static PREVIEW_CODEC_CACHE: std::sync::OnceLock<Mutex<Vec<([u8; 32], WpsPreviewPackCodec)>>> =
+    std::sync::OnceLock::new();
 const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
@@ -111,6 +117,7 @@ impl Write for BoundedVecWriter {
 
 /// Strictly `Domain::Preview`-isolated authenticated record, footer, manifest,
 /// and append-head MAC key suite. Never authenticates `Domain::Data`.
+#[derive(Clone)]
 pub struct WpsPreviewPackCodec {
     key_version: u32,
     binding_id: String,
@@ -134,35 +141,64 @@ impl WpsPreviewPackCodec {
                 && key_version > 0,
             "invalid WPS preview pack key derivation inputs"
         );
-        let material = format!(
+        let material = zeroize::Zeroizing::new(format!(
             "binding={binding_id};salt={preview_salt_hex};kv={key_version};secret={master_secret}"
+        ));
+        let cache_key = blake3::derive_key(
+            "CloudSync/WPS/preview-codec-cache-key/v1",
+            material.as_bytes(),
         );
-        let subkey_hex = |context: &str| -> String {
+        let cache = PREVIEW_CODEC_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
+                let entry = guard.remove(pos);
+                let cloned = entry.1.clone();
+                guard.push(entry);
+                return Ok(cloned);
+            }
+        }
+        let subkey_hex = |context: &str| -> zeroize::Zeroizing<String> {
             let raw = blake3::derive_key(context, material.as_bytes());
-            raw.iter().map(|b| format!("{b:02x}")).collect()
+            let mut hex = String::with_capacity(64);
+            for b in raw {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            zeroize::Zeroizing::new(hex)
         };
-        let record_crypt = RcloneCrypt::new(
-            &subkey_hex("CloudSync/WPS/preview-pack-record/v1"),
-            Some(preview_salt_hex),
-        )?;
-        let footer_crypt = RcloneCrypt::new(
-            &subkey_hex("CloudSync/WPS/preview-pack-footer/v1"),
-            Some(preview_salt_hex),
-        )?;
-        let manifest_crypt = RcloneCrypt::new(
-            &subkey_hex("CloudSync/WPS/preview-pack-manifest/v1"),
-            Some(preview_salt_hex),
-        )?;
+        let record_pw = subkey_hex("CloudSync/WPS/preview-pack-record/v1");
+        let footer_pw = subkey_hex("CloudSync/WPS/preview-pack-footer/v1");
+        let manifest_pw = subkey_hex("CloudSync/WPS/preview-pack-manifest/v1");
         let head_mac_key =
             blake3::derive_key("CloudSync/WPS/preview-append-head-mac/v1", material.as_bytes());
-        Ok(Self {
+        // Derive the three independent scrypt sub-ciphers concurrently so cold
+        // startup pays ~1 scrypt latency instead of 3x sequential scrypt.
+        let (record_crypt, footer_crypt, manifest_crypt) = std::thread::scope(|scope| {
+            let h_rec = scope.spawn(|| RcloneCrypt::new(&record_pw, Some(preview_salt_hex)));
+            let h_foot = scope.spawn(|| RcloneCrypt::new(&footer_pw, Some(preview_salt_hex)));
+            let man = RcloneCrypt::new(&manifest_pw, Some(preview_salt_hex));
+            let rec = h_rec.join().map_err(|_| anyhow!("preview record key derivation panicked"))?;
+            let foot = h_foot.join().map_err(|_| anyhow!("preview footer key derivation panicked"))?;
+            Ok::<_, anyhow::Error>((rec?, foot?, man?))
+        })?;
+        let codec = Self {
             key_version,
             binding_id: binding_id.to_owned(),
             record_crypt,
             footer_crypt,
             manifest_crypt,
             head_mac_key,
-        })
+        };
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
+                guard.remove(pos);
+            }
+            if guard.len() >= MAX_PREVIEW_CODEC_CACHE_ENTRIES {
+                guard.remove(0);
+            }
+            guard.push((cache_key, codec.clone()));
+        }
+        Ok(codec)
     }
 
     pub fn head_mac_key(&self) -> &[u8; 32] {
@@ -199,7 +235,7 @@ impl RecordCodec for WpsPreviewPackCodec {
         framed.extend_from_slice(&(aad.len() as u32).to_le_bytes());
         framed.extend_from_slice(&aad);
         framed.extend_from_slice(bytes);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(RcloneCrypt::encrypted_size(framed.len() as u64) as usize);
         self.record_crypt.encrypt(&framed[..], &mut out)?;
         Ok(out)
     }
@@ -212,12 +248,16 @@ impl RecordCodec for WpsPreviewPackCodec {
                 && identity.binding_id == self.binding_id,
             "WPS preview codec refuses non-Preview domain or mismatched binding/key"
         );
+        let limit = immutable_pack::MAX_RECORD + 65536;
+        let expected_cap = RcloneCrypt::plaintext_size(bytes.len() as u64)
+            .unwrap_or(0)
+            .min(limit as u64) as usize;
         let mut raw = BoundedVecWriter {
-            bytes: Vec::new(),
-            limit: immutable_pack::MAX_RECORD + 65536,
+            bytes: Vec::with_capacity(expected_cap),
+            limit,
         };
         self.record_crypt.decrypt(bytes, &mut raw)?;
-        let buf = raw.bytes;
+        let mut buf = raw.bytes;
         ensure!(buf.len() >= 4, "truncated preview record AAD");
         let aad_len = u32::from_le_bytes(buf[..4].try_into()?) as usize;
         let end = aad_len.checked_add(4).context("preview AAD overflow")?;
@@ -225,7 +265,9 @@ impl RecordCodec for WpsPreviewPackCodec {
             end <= buf.len() && buf[4..end] == serde_json::to_vec(identity)?,
             "preview record authenticated identity mismatch"
         );
-        Ok(buf[end..].to_vec())
+        buf.copy_within(end.., 0);
+        buf.truncate(buf.len() - end);
+        Ok(buf)
     }
 
     fn seal_footer(&self, class: &PackClass, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -238,7 +280,7 @@ impl RecordCodec for WpsPreviewPackCodec {
         framed.extend_from_slice(&(aad.len() as u32).to_le_bytes());
         framed.extend_from_slice(&aad);
         framed.extend_from_slice(bytes);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(RcloneCrypt::encrypted_size(framed.len() as u64) as usize);
         self.footer_crypt.encrypt(&framed[..], &mut out)?;
         Ok(out)
     }
@@ -248,12 +290,16 @@ impl RecordCodec for WpsPreviewPackCodec {
             self.authenticated_index(class),
             "WPS preview footer codec refuses non-Preview or unauthenticated PackClass"
         );
+        let limit = MAX_PREVIEW_FOOTER_PLAIN + 65536;
+        let expected_cap = RcloneCrypt::plaintext_size(bytes.len() as u64)
+            .unwrap_or(0)
+            .min(limit as u64) as usize;
         let mut raw = BoundedVecWriter {
-            bytes: Vec::new(),
-            limit: MAX_PREVIEW_FOOTER_PLAIN + 65536,
+            bytes: Vec::with_capacity(expected_cap),
+            limit,
         };
         self.footer_crypt.decrypt(bytes, &mut raw)?;
-        let buf = raw.bytes;
+        let mut buf = raw.bytes;
         ensure!(buf.len() >= 4, "truncated preview footer AAD");
         let aad_len = u32::from_le_bytes(buf[..4].try_into()?) as usize;
         let end = aad_len.checked_add(4).context("preview footer AAD overflow")?;
@@ -261,7 +307,9 @@ impl RecordCodec for WpsPreviewPackCodec {
             end <= buf.len() && buf[4..end] == serde_json::to_vec(class)?,
             "preview footer PackClass AAD mismatch"
         );
-        Ok(buf[end..].to_vec())
+        buf.copy_within(end.., 0);
+        buf.truncate(buf.len() - end);
+        Ok(buf)
     }
 
     fn seal_manifest(&self, m: &Manifest) -> Result<Vec<u8>> {
@@ -275,7 +323,7 @@ impl RecordCodec for WpsPreviewPackCodec {
         );
         let raw = serde_json::to_vec(m)?;
         ensure!(raw.len() <= MAX_PREVIEW_MANIFEST_PLAIN, "preview manifest too large");
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(RcloneCrypt::encrypted_size(raw.len() as u64) as usize);
         self.manifest_crypt.encrypt(&raw[..], &mut out)?;
         Ok(out)
     }
@@ -285,8 +333,11 @@ impl RecordCodec for WpsPreviewPackCodec {
             bytes.len() <= MAX_PREVIEW_MANIFEST_WIRE,
             "preview wire manifest exceeds bound"
         );
+        let expected_cap = RcloneCrypt::plaintext_size(bytes.len() as u64)
+            .unwrap_or(0)
+            .min(MAX_PREVIEW_MANIFEST_PLAIN as u64) as usize;
         let mut clear = BoundedVecWriter {
-            bytes: Vec::new(),
+            bytes: Vec::with_capacity(expected_cap),
             limit: MAX_PREVIEW_MANIFEST_PLAIN,
         };
         self.manifest_crypt.decrypt(bytes, &mut clear)?;
@@ -689,18 +740,23 @@ struct RawSealedHeadEnvelope {
 }
 
 fn verify_sealed_head_mac(key: &[u8; 32], scope: &HeadScope, name: &str, bytes: &[u8]) -> Result<(String, HeadBody)> {
+    ensure!(
+        bytes.len() <= MAX_HEAD_WIRE_BYTES,
+        "head wire payload exceeds bound"
+    );
     let env: RawSealedHeadEnvelope = serde_json::from_slice(bytes).context("parse head JSON")?;
     ensure!(
         name == env.body.proposed_name() && lower_hex(&env.tag, 64),
         "head name or tag shape invalid"
     );
+    ensure!(env.body.scope() == scope, "head scope mismatch");
     let expected_sealed = append_only_heads::seal_proposal(key, env.body.clone())?;
     ensure!(
         expected_sealed == bytes,
         "head keyed BLAKE3 MAC or canonical envelope mismatch"
     );
     let recreated: RawSealedHeadEnvelope = serde_json::from_slice(&expected_sealed)?;
-    let _ = scope;
+    ensure!(recreated.body.scope() == scope, "recreated head scope mismatch");
     Ok((blake3_hex(bytes), recreated.body))
 }
 
@@ -1775,8 +1831,11 @@ pub fn read_preview_on_instance_b(
     } else {
         Duration::from_secs(60)
     };
-    let manifest_storage =
-        owner.resolve_approved_storage_v2(group_id, tip.manifest_ref.id, grant_ttl)?;
+    let manifest_storage = if fault == PreviewReadFaultCheck::ExpiredGrant {
+        owner.resolve_approved_storage_v2(group_id, tip.manifest_ref.id, grant_ttl)?
+    } else {
+        manifest_discovery_storage
+    };
     let pack_storage = owner.resolve_approved_storage_v2(group_id, tip.pack_ref.id, grant_ttl)?;
     if fault == PreviewReadFaultCheck::ExpiredGrant {
         std::thread::sleep(Duration::from_millis(10));
@@ -1909,8 +1968,8 @@ struct CachedTipContext {
     tip: ColdObservedTip,
     sealed_manifest: Vec<u8>,
     manifest: Manifest,
-    manifest_storage: ApprovedRawStorageV2,
-    pack_storage: ApprovedRawStorageV2,
+    manifest_storage: Arc<ApprovedRawStorageV2>,
+    pack_storage: Arc<ApprovedRawStorageV2>,
 }
 
 /// Serve Instance B's profile-bound loopback `/v1/snapshot` and `/v1/thumbnail`
@@ -1964,8 +2023,8 @@ pub fn serve_instance_b_explorer_loopback(
             ColdObservedTip,
             Vec<u8>,
             Manifest,
-            ApprovedRawStorageV2,
-            ApprovedRawStorageV2,
+            Arc<ApprovedRawStorageV2>,
+            Arc<ApprovedRawStorageV2>,
         ),
     >> {
         {
@@ -1975,23 +2034,13 @@ pub fn serve_instance_b_explorer_loopback(
                     && c.manifest_storage.is_live()
                     && c.pack_storage.is_live()
                 {
-                    let m_store = owner.resolve_approved_storage_v2(
-                        group_id,
-                        c.tip.manifest_ref.id,
-                        Duration::from_secs(60),
-                    )?;
-                    let p_store = owner.resolve_approved_storage_v2(
-                        group_id,
-                        c.tip.pack_ref.id,
-                        Duration::from_secs(60),
-                    )?;
                     return Ok(Some((
                         c.login.clone(),
                         c.tip.clone(),
                         c.sealed_manifest.clone(),
                         c.manifest.clone(),
-                        m_store,
-                        p_store,
+                        Arc::clone(&c.manifest_storage),
+                        Arc::clone(&c.pack_storage),
                     )));
                 }
             }
@@ -2006,13 +2055,16 @@ pub fn serve_instance_b_explorer_loopback(
         let ColdHeadCensus::SingleTip(tip) = census else {
             return Ok(None);
         };
-        let m_store = owner.resolve_approved_storage_v2(
+        let m_store = Arc::new(owner.resolve_approved_storage_v2(
             group_id,
             tip.manifest_ref.id,
             Duration::from_secs(60),
-        )?;
-        let p_store =
-            owner.resolve_approved_storage_v2(group_id, tip.pack_ref.id, Duration::from_secs(60))?;
+        )?);
+        let p_store = Arc::new(owner.resolve_approved_storage_v2(
+            group_id,
+            tip.pack_ref.id,
+            Duration::from_secs(60),
+        )?);
         let m_obj = ExpectedRawObjectV2 {
             userid: login.userid,
             companyid: login.companyid,
@@ -2044,13 +2096,6 @@ pub fn serve_instance_b_explorer_loopback(
                 "original_bytes_read": 0,
             }),
         );
-        let m_store2 = owner.resolve_approved_storage_v2(
-            group_id,
-            tip.manifest_ref.id,
-            Duration::from_secs(60),
-        )?;
-        let p_store2 =
-            owner.resolve_approved_storage_v2(group_id, tip.pack_ref.id, Duration::from_secs(60))?;
         let mut guard = cache.lock().unwrap();
         *guard = Some(CachedTipContext {
             expires_at: Instant::now() + Duration::from_secs(12),
@@ -2058,16 +2103,16 @@ pub fn serve_instance_b_explorer_loopback(
             tip: tip.clone(),
             sealed_manifest: sealed_bytes.clone(),
             manifest: opened.clone(),
-            manifest_storage: m_store,
-            pack_storage: p_store,
+            manifest_storage: Arc::clone(&m_store),
+            pack_storage: Arc::clone(&p_store),
         });
         Ok(Some((
             login,
             tip,
             sealed_bytes,
             opened,
-            m_store2,
-            p_store2,
+            m_store,
+            p_store,
         )))
     };
 
@@ -2146,8 +2191,8 @@ fn handle_loopback_client(
             ColdObservedTip,
             Vec<u8>,
             Manifest,
-            ApprovedRawStorageV2,
-            ApprovedRawStorageV2,
+            Arc<ApprovedRawStorageV2>,
+            Arc<ApprovedRawStorageV2>,
         )>,
     >,
     instance_b_root: &Path,
@@ -2160,19 +2205,37 @@ fn handle_loopback_client(
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut reader = BufReader::new(stream.try_clone()?.take((MAX_LOOPBACK_HEADER_BYTES + 1) as u64));
+    let mut total_header_bytes = 0usize;
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
+    let req_bytes = reader.read_line(&mut req_line)?;
+    if req_bytes == 0 {
+        return Ok(());
+    }
+    total_header_bytes += req_bytes;
+    if total_header_bytes > MAX_LOOPBACK_HEADER_BYTES || !req_line.ends_with('\n') {
+        write_http_reply(&mut stream, 400, "text/plain", None, b"request line too large")?;
         return Ok(());
     }
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     let mut bearer = None;
+    let mut header_lines = 0usize;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        total_header_bytes += n;
+        header_lines += 1;
+        if total_header_bytes > MAX_LOOPBACK_HEADER_BYTES
+            || header_lines > MAX_LOOPBACK_HEADER_LINES
+            || !line.ends_with('\n')
+        {
+            write_http_reply(&mut stream, 400, "text/plain", None, b"headers exceed bound")?;
+            return Ok(());
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("authorization") {
@@ -3041,6 +3104,46 @@ mod tests {
         assert_eq!(codec.open_manifest(&sealed_manifest, 1)?, manifest);
         assert!(codec.open_manifest(&sealed_manifest, 2).is_err());
         assert!(other_codec.open_manifest(&sealed_manifest, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_sealed_head_mac_rejects_mismatched_scope_even_with_valid_key() -> Result<()> {
+        let salt = "11".repeat(32);
+        let binding_a = "22".repeat(32);
+        let binding_b = "33".repeat(32);
+        let codec = WpsPreviewPackCodec::derive("unit-test-scope-secret", &salt, &binding_a, 1)?;
+        let scope_a = HeadScope {
+            namespace: Namespace::Preview,
+            binding: binding_a,
+            group: 100,
+            root: 150,
+            head_folder: 200,
+            object_folder: 300,
+        };
+        let scope_b = HeadScope {
+            namespace: Namespace::Preview,
+            binding: binding_b,
+            group: 100,
+            root: 150,
+            head_folder: 200,
+            object_folder: 300,
+        };
+        let scope_other_folder = HeadScope {
+            head_folder: 201,
+            ..scope_a.clone()
+        };
+        let body = HeadBody::proposal(scope_a.clone(), &"aa".repeat(16), 1, None, Vec::new())?;
+        let name = body.proposed_name();
+        let sealed = append_only_heads::seal_proposal(codec.head_mac_key(), body)?;
+        // Matching scope must pass.
+        assert!(verify_sealed_head_mac(codec.head_mac_key(), &scope_a, &name, &sealed).is_ok());
+        // Different binding or head_folder MUST be rejected even with the exact same MAC key!
+        assert!(verify_sealed_head_mac(codec.head_mac_key(), &scope_b, &name, &sealed).is_err());
+        assert!(
+            verify_sealed_head_mac(codec.head_mac_key(), &scope_other_folder, &name, &sealed)
+                .is_err()
+        );
         Ok(())
     }
 }
