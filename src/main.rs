@@ -1762,7 +1762,9 @@ fn managed_streaming_v4_watch_control_cli_explicit_request_and_start(){
 #[cfg(all(test,windows))]
 #[test]
 fn wps_local_replace_inspect_cli_requires_explicit_inspect(){
-    assert!(Args::try_parse_from(["cloudsync","wps-local-replace-inspect","--root","root","--state","state"]).is_err());
-    let parsed=Args::try_parse_from(["cloudsync","wps-local-replace-inspect","--root","root","--state","state","--inspect"]).unwrap();
-    assert!(matches!(parsed.command,Command::WpsLocalReplaceInspect{inspect:true,max_bytes:1073741824,..}));
+    std::thread::Builder::new().name("wps-local-replace-inspect-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
+        assert!(Args::try_parse_from(["cloudsync","wps-local-replace-inspect","--root","root","--state","state"]).is_err());
+        let parsed=Args::try_parse_from(["cloudsync","wps-local-replace-inspect","--root","root","--state","state","--inspect"]).unwrap();
+        assert!(matches!(parsed.command,Command::WpsLocalReplaceInspect{inspect:true,max_bytes:1073741824,..}));
+    }).unwrap().join().unwrap();
 }

@@ -3,16 +3,30 @@
 //! A cold database with WAL/SHM/journal absent is required; never inspect an
 //! incomplete live database through immutable mode and accidentally hide WAL.
 use super::*;
-use std::os::windows::fs::OpenOptionsExt;
-use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ};
+use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL,FILE_SHARE_READ};
 
 const MAX_READ:u64=1u64<<40;
+const NONRESIDENT:u32=0x400|0x1000|0x40000|0x400000;
+pub(super) fn resident_attrs(attrs:u32)->bool{attrs&(NONRESIDENT|0x40)==0}
+fn resident_ancestors(path:&Path)->Result<()>{
+    for p in path.ancestors().filter(|p|p.is_absolute()){
+        let m=fs::symlink_metadata(p)?;
+        ensure!(m.is_dir()&&resident_attrs(m.file_attributes()),"WPS replacement ancestor is not ordinary resident");
+    }
+    Ok(())
+}
 fn read_only(path:&Path)->Result<fs::File>{
-    security::ordinary(path,false)?;
+    let named=security::ordinary(path,false)?;
+    ensure!(resident_attrs(named.file_attributes()),"WPS replacement leaf is not ordinary resident");
     let f=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(path)?;
+    let held=f.metadata()?;
+    ensure!(held.is_file()&&resident_attrs(held.file_attributes()),"WPS replacement held leaf is not ordinary resident");
     seed_only_source_identity(&f)?;
     seed_only_held_path_matches(&f,path)?;
+    let named=security::ordinary(path,false)?;
+    ensure!(resident_attrs(named.file_attributes()),"WPS replacement named leaf changed residency");
     Ok(f)
 }
 fn cold(state:&Path)->Result<()>{
@@ -77,7 +91,7 @@ fn observe(path:&Path,known:&[(&Fact,&'static str)],remaining:&mut u64)->Result<
 }
 impl Observed{
     fn verify(&mut self,path:&Path)->Result<()>{
-        if let Some((f,want))=&mut self.held{check_fact(f,path,want)?}
+        if let Some((f,want))=&mut self.held{ensure!(resident_attrs(f.metadata()?.file_attributes()),"WPS replacement held residency changed");check_fact(f,path,want)?}
         else if self.status=="absent"{ensure!(absent(path),"WPS replacement observation changed")}
         Ok(())
     }
@@ -87,7 +101,8 @@ pub(in super::super) fn inspect_pending(root:&Path,state:&Path,inspect:bool,max_
     ensure!(root.is_absolute()&&state.is_absolute(),"explicit existing WPS root and index required");
     verify_history_local_path(root,false)?;verify_history_local_path(state,false)?;
     let root=security::existing_dir(root)?;let state=security::existing_dir(state)?;
-    let work=root.join(model::WORK);
+    resident_ancestors(&root)?;resident_ancestors(&state)?;
+    let work=root.join(model::WORK);resident_ancestors(&work)?;
     ensure!(root!=state&&work!=state,"WPS replacement index scope invalid");
     for lock in [work.join("instance.lock"),state.join("instance.lock")]{security::ordinary(&lock,false)?;}
     let locks=crate::workspaces::Registry::lock_detach_pair(&root,&state)?;
@@ -108,13 +123,14 @@ pub(in super::super) fn inspect_pending(root:&Path,state:&Path,inspect:bool,max_
     let parent=active.parent().context("WPS replacement parent missing")?;
     let names=Names{active:active.clone(),stage:parent.join(format!(".cloudsync-localapply-stage-{}.tmp",r.op)),
         dir:work.join(format!("wps-replace-{}",r.op)),old:work.join(format!("wps-replace-{}/original",r.op))};
+    resident_ancestors(parent)?;
     let parents=HeldDirs::open(&[parent,&work,&root,&state])?;
     ensure!(parents.identities()==r.parent_chain,"WPS replacement recorded parent owner changed");
     let baseline_current=prior(&db,&r.path)?==r.prior&&meta(&db,"binding")?==r.scope
         &&meta(&db,"transform_fingerprint")?==r.transform;
     let quarantine=if let Some(expected)=&r.quarantine_directory{
         if absent(&names.dir){None}else{
-            security::private_dir(&names.dir)?;
+            resident_ancestors(&names.dir)?;security::private_dir(&names.dir)?;
             let dir=HeldDirs::open(&[&names.dir])?;
             let f=security::wps_replace_directory_lease(&names.dir)?;
             ensure!(directory_full_id(&f)?==*expected,"WPS replacement quarantine owner changed");Some(dir)

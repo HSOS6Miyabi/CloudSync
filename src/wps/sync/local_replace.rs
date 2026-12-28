@@ -427,6 +427,8 @@ mod tests{
 
     #[test]
     fn wps_existing_replacement_cold_pending_inspection_preserves_late_and_published_states()->Result<()>{
+        assert!(recovery::resident_attrs(0x80));
+        for flag in [0x40,0x400,0x1000,0x40000,0x400000]{assert!(!recovery::resident_attrs(flag));}
         // A new dedicated inspection fixture intentionally creates retained
         // state using the real product writer, then stops/reopens read-only.
         let mut late=Fixture::open()?;
