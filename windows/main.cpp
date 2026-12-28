@@ -63,6 +63,8 @@
 #include "local_build_identity_label.h"
 #include "wps_login_action_grid.h"
 #include "machine_install_admission.h"
+#include "managed_packed_desktop_route.h"
+#include "managed_packed_master_grant.h"
 #include <variant>
 #include "transparent_name_crypt.h"
 #ifndef CLOUDSYNC_LOCAL_BUILD_ID
@@ -193,7 +195,7 @@ std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
 std::wstring shellMountPath,shellPinPath,shellProcessorPolicyPath;
-bool shellOpenRequested=false,managedLocalSetupRequested=false,workspaceChooserRequested=false,workspaceBackgroundRequested=false,workspacePendingRecoveryRequested=false,freshWorkspaceSetupRequested=false,newWorkspaceNameRequested=false;std::wstring freshWorkspaceRoot,freshWorkspaceIndex;
+bool shellOpenRequested=false,managedLocalSetupRequested=false,managedPackedSetupRequested=false,workspaceChooserRequested=false,workspaceBackgroundRequested=false,workspacePendingRecoveryRequested=false,freshWorkspaceSetupRequested=false,newWorkspaceNameRequested=false;std::wstring freshWorkspaceRoot,freshWorkspaceIndex;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 bool managedProductTestRequested=false,managedLauncherTestRequested=false;
 #endif
@@ -245,6 +247,27 @@ bool profile_is_managed_manual(std::wstring const& id){
     if(id==L"default")return false;HKEY key{};if(RegOpenKeyExW(HKEY_CURRENT_USER,profile_key(id).c_str(),0,KEY_QUERY_VALUE,&key)!=ERROR_SUCCESS)return false;
     DWORD bytes=0;auto status=RegQueryValueExW(key,L"ManagedLocalManualV1",nullptr,nullptr,nullptr,&bytes);RegCloseKey(key);return status==ERROR_SUCCESS;
 }
+managed_packed_desktop_route::RecordPresence packed_marker2_presence(std::wstring const& id){
+    using P=managed_packed_desktop_route::RecordPresence;
+    if(id==L"default")return P::absent;
+    HKEY key{};auto opened=RegOpenKeyExW(HKEY_CURRENT_USER,profile_key(id).c_str(),0,KEY_QUERY_VALUE,&key);
+    if(opened==ERROR_FILE_NOT_FOUND||opened==ERROR_PATH_NOT_FOUND)return P::absent;
+    if(opened!=ERROR_SUCCESS)return P::uncertain;
+    DWORD bytes=0;auto result=RegQueryValueExW(key,L"ManagedPackedMarker2V1",nullptr,nullptr,nullptr,&bytes);RegCloseKey(key);
+    if(result==ERROR_FILE_NOT_FOUND)return P::absent;
+    return result==ERROR_SUCCESS?P::present:P::uncertain;
+}
+bool packed_marker2_blocks_ordinary(std::wstring const& id){
+    return packed_marker2_presence(id)!=managed_packed_desktop_route::RecordPresence::absent;
+}
+void packed_marker2_owner_required_message(){
+    MessageBoxW(nullptr,ui::chinese()?L"这个工作区标记为独立的 Data Pack（marker2）配置，或其配置尚无法确认。当前桌面没有取得该配置的受保护认证 owner；不会将它当作普通工作区连接、写入旧同步请求或显示已同步。":L"This workspace is marked as a separate Data Pack (marker2) profile, or its configuration is unconfirmed. Desktop has not obtained its protected authenticated owner. It will not connect as an ordinary workspace, write legacy sync requests or display a synchronized state.",L"CloudSync",MB_ICONINFORMATION|MB_OK);
+}
+void open_packed_marker2_profile(std::wstring const& id,bool setup){
+    auto exe=executable_dir()/L"CloudSyncDesktop.exe";
+    auto args=L"--profile "+quote(id)+(setup?L" --managed-packed-setup":L"");
+    if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",exe.c_str(),args.c_str(),nullptr,SW_SHOWNORMAL))<=32)throw std::runtime_error("Cannot open marker2 workspace profile");
+}
 bool profile_exists(std::wstring const& id){HKEY key{};auto status=RegOpenKeyExW(HKEY_CURRENT_USER,profile_key(id).c_str(),0,KEY_READ,&key);if(status==ERROR_SUCCESS)RegCloseKey(key);return status==ERROR_SUCCESS;}
 // These auxiliary windows are activated by exact caption. Keep the immutable
 // ID for disambiguation, but put the recognizable display name first.
@@ -257,13 +280,18 @@ std::wstring pending_window_title(){
 }
 std::wstring managed_window_title(){return auxiliary_workspace_caption()+L" — "+(ui::chinese()?L"受管理本地仓库":L"Managed Local repository");}
 bool profile_autostart(std::wstring const& id){
-    if(profile_is_managed_manual(id)||profile_retired_marker(id)||profile_retirement_pending(id))return false;
+    if(packed_marker2_blocks_ordinary(id)||profile_is_managed_manual(id)||profile_retired_marker(id)||profile_retirement_pending(id))return false;
     wchar_t b[8]{};DWORD bytes=sizeof b;return RegGetValueW(HKEY_CURRENT_USER,profile_key(id).c_str(),L"Autostart",RRF_RT_REG_SZ,nullptr,b,&bytes)==ERROR_SUCCESS&&wcscmp(b,L"1")==0;
 }
 void open_profile(std::wstring const& id,bool background=false,bool managedSetup=false){
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
     throw std::runtime_error("Profile launch is unavailable in the isolated first-use runner");
 #endif
+    if(packed_marker2_blocks_ordinary(id)){
+        if(background)return;
+        if(managed_packed_desktop_route::classify(packed_marker2_presence(id),profile_is_managed_manual(id))==managed_packed_desktop_route::Route::incompatible){packed_marker2_owner_required_message();return;}
+        open_packed_marker2_profile(id,false);return;
+    }
     auto retirement=query_workspace_retirement(id);
     if(profile_retired_marker(id)||profile_retirement_pending(id)||retirement==WorkspaceRetireStatus::retired||retirement==WorkspaceRetireStatus::retired_pending)throw std::runtime_error("Workspace has been removed; choose a new workspace name");
     if(retirement==WorkspaceRetireStatus::unknown)throw std::runtime_error("Cannot confirm workspace retirement status with the paired CLI");
@@ -8372,7 +8400,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         });
         addProfile.IsEnabled(workspace_name_ui::valid_syntax(std::wstring(newProfile.Text())));
         managedNewProfileName=newProfile;managedEntryChecking=false;managedEntryChecked=false;managedAddButton=button(hstring(ui::chinese()?L"添加受管理本地仓库（手动）":L"Add managed Local repository (manual)"));Automation::AutomationProperties::SetAutomationId(managedAddButton,L"AddManagedLocalProfile");managedAddButton.IsEnabled(false);managedAddButton.Visibility(Visibility::Collapsed);managedEntryHint=raw_text(hstring(ui::chinese()?L"进入此页面时检查配套能力。":L"Companion support is checked when this page opens."),12);
-        managedAddButton.Click([this,newProfile,action=managedAddButton](auto&&,auto&&){open_new_managed_profile(std::wstring(newProfile.Text()),action);});addBody.Children().Append(managedAddButton);managedEntryHint.TextWrapping(TextWrapping::Wrap);addBody.Children().Append(managedEntryHint);workspaceAddExpander.Content(addBody);profiles.Children().Append(workspaceAddExpander);
+        managedAddButton.Click([this,newProfile,action=managedAddButton](auto&&,auto&&){open_new_managed_profile(std::wstring(newProfile.Text()),action);});addBody.Children().Append(managedAddButton);managedEntryHint.TextWrapping(TextWrapping::Wrap);addBody.Children().Append(managedEntryHint);
+        packedM2EntryChecking=false;packedM2AddButton=button(hstring(ui::chinese()?L"添加受管理 Data Pack 工作区（marker2 持续聚合）":L"Add Data Pack workspace (marker2 continuous)"));Automation::AutomationProperties::SetAutomationId(packedM2AddButton,L"AddManagedPackedProfile");packedM2AddButton.IsEnabled(false);packedM2AddButton.Visibility(Visibility::Collapsed);packedM2EntryHint=raw_text(hstring(ui::chinese()?L"进入此页面时检查 marker2 持续聚合能力。":L"Marker2 Data Pack support is checked when this page opens."),12);packedM2EntryHint.TextWrapping(TextWrapping::Wrap);packedM2AddButton.Click([this,newProfile,action=packedM2AddButton](auto&&,auto&&){open_new_packed_m2_profile(std::wstring(newProfile.Text()),action);});addBody.Children().Append(packedM2AddButton);addBody.Children().Append(packedM2EntryHint);
+        workspaceAddExpander.Content(addBody);profiles.Children().Append(workspaceAddExpander);
         accountPage.Children().Append(setting_card(L"Workspaces",L"Each workspace has its own connection and settings.",profiles));
         auto connection=StackPanel();connection.Spacing(12);
         storageMode=ComboBox();storageMode.Header(box_value(ui::htr(L"Synchronization mode")));storageMode.HorizontalAlignment(HorizontalAlignment::Stretch);
@@ -8541,7 +8571,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         aboutPage.Children().Append(setting_card(L"Updates",L"Automatic installation is available for signed releases from the current trusted publisher.",updates));aboutPage.Children().Append(languageCard);
         activity=TextBox();activity.IsReadOnly(true);activity.AcceptsReturn(true);activity.TextWrapping(TextWrapping::Wrap);activity.Height(220);activity.PlaceholderText(ui::htr(L"Synchronization messages appear here."));activity.Text(hstring(ui::tr_multiline(log)));
         auto diagnostics=Expander();activityExpander=diagnostics;diagnostics.Header(box_value(ui::htr(L"Diagnostics and activity log")));diagnostics.HorizontalAlignment(HorizontalAlignment::Stretch);diagnostics.HorizontalContentAlignment(HorizontalAlignment::Stretch);diagnostics.IsExpanded(false);diagnostics.Content(setting_card(L"Activity log",L"Details about synchronization, connection and recovery.",activity));syncPage.Children().Append(diagnostics);pages.push_back(aboutPage);
-        navigation.SelectionChanged([this](auto&&,auto&&){int i=navigation.SelectedIndex();if(apply)apply.Visibility(i==0||(i==1&&selected_workspace_id()==profileId)?Visibility::Visible:Visibility::Collapsed);if(i==1){refresh_managed_entry();refresh_workspace_retire_action();}if(i==0){refresh_direct_selection_controls();refresh_sync_page_controls();}if(i>=0&&static_cast<size_t>(i)<pages.size()){auto scroll=ScrollViewer();scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);if(auto old=pageHost.Content().try_as<ScrollViewer>())old.Content(nullptr);scroll.Content(pages[i]);pageHost.Content(scroll);}});
+        navigation.SelectionChanged([this](auto&&,auto&&){int i=navigation.SelectedIndex();if(apply)apply.Visibility(i==0||(i==1&&selected_workspace_id()==profileId)?Visibility::Visible:Visibility::Collapsed);if(i==1){refresh_managed_entry();refresh_packed_m2_entry();refresh_workspace_retire_action();}if(i==0){refresh_direct_selection_controls();refresh_sync_page_controls();}if(i>=0&&static_cast<size_t>(i)<pages.size()){auto scroll=ScrollViewer();scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);if(auto old=pageHost.Content().try_as<ScrollViewer>())old.Content(nullptr);scroll.Content(pages[i]);pageHost.Content(scroll);}});
         auto bottom=Grid();bottom.Padding({18,12,18,12});bottom.ColumnSpacing(12);bottom.Background(brush(128,128,128,10));col_def(bottom,GridUnitType::Star);col_def(bottom,GridUnitType::Auto);col_def(bottom,GridUnitType::Auto);
         auto statusArea=Grid();statusArea.ColumnSpacing(8);col_def(statusArea,GridUnitType::Auto);col_def(statusArea,GridUnitType::Star);statusArea.VerticalAlignment(VerticalAlignment::Center);
         storageProgress=ProgressRing();storageProgress.Width(16);storageProgress.Height(16);storageProgress.IsActive(false);storageProgress.Visibility(Visibility::Collapsed);storageProgress.VerticalAlignment(VerticalAlignment::Center);statusArea.Children().Append(storageProgress);
@@ -8901,6 +8931,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         show_settings(0);fit_settings(settings,940,740);
     }
 #include "managed_local_app.h"
+#include "managed_packed_desktop_app.h"
     winrt::fire_and_forget refresh_processor_policy_capability(){
         if(processorPolicyProbeBusy||quitting)co_return;
         processorPolicyProbeBusy=true;processorPolicySupported=false;
@@ -11223,6 +11254,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto add=button(hstring(ui::chinese()?L"创建新工作区":L"Create new workspace"));Automation::AutomationProperties::SetAutomationId(add,L"WorkspaceChooserCreate");add.IsEnabled(false);
         chooser->name=winrt::make_weak(name);chooser->add=winrt::make_weak(add);name.TextChanged([chooser](auto&&,auto&&){refresh_chooser_actions(chooser);});
         add.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto name=chooser->name.get())self->perform_chooser_action(ChooserAction::create,std::wstring(name.Text()),chooser);}catch(...){}});body.Children().Append(add);
+        auto addM2=button(hstring(ui::chinese()?L"创建新 Data Pack 工作区（marker2）":L"Create Data Pack workspace (marker2)"));Automation::AutomationProperties::SetAutomationId(addM2,L"WorkspaceChooserCreateMarker2");
+        addM2.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto n=chooser->name.get()){auto id=std::wstring(n.Text());if(managed_master_cache::valid_profile(id)&&!profile_exists(id))open_packed_marker2_profile(id,true);}}catch(...){}});body.Children().Append(addM2);
         Expander cleanup;cleanup.Header(box_value(hstring(ui::chinese()?L"已移除工作区的设置":L"Removed workspace settings")));
         cleanup.HorizontalAlignment(HorizontalAlignment::Stretch);cleanup.HorizontalContentAlignment(HorizontalAlignment::Stretch);
         StackPanel retired;retired.Spacing(8);
@@ -11300,6 +11333,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             settings.Activate();smoke_retry_notice_only();return;
         }
         if(workspacePendingRecoveryRequested){open_pending_recovery_window();return;}if(workspaceChooserRequested){open_workspace_chooser();return;}
+        if(managedPackedSetupRequested||packed_marker2_blocks_ordinary(profileId)){open_managed_packed_window();return;}
         if(managedLocalSetupRequested||profile_is_managed_manual(profileId)){open_managed_window();return;}
         require_known_profile_mode();
         smoke=!smokeDirectory.empty();
@@ -11603,7 +11637,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         }
         if(has(L"--all-profiles")||has(L"--restart-profiles")){
             bool restartProfiles=has(L"--restart-profiles");
-            for(auto const& id:profile_ids())if(!profile_is_managed_manual(id)&&(restartProfiles||profile_autostart(id))){try{open_profile(id,true);}catch(...){/* One uncertain workspace must not start or prevent unrelated profiles. */}}
+            for(auto const& id:profile_ids())if(!packed_marker2_blocks_ordinary(id)&&!profile_is_managed_manual(id)&&(restartProfiles||profile_autostart(id))){try{open_profile(id,true);}catch(...){/* One uncertain workspace must not start or prevent unrelated profiles. */}}
             return 0;
         }
         auto id=value(L"--profile");
@@ -11617,6 +11651,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             if(auto managedOwner=find_managed_profile_for_path(shellProcessorPolicyPath);!managedOwner.empty())choose_profile(managedOwner);
             else try{auto sel=lookup_shell_selection(shellProcessorPolicyPath);if(!sel.profile.empty())choose_profile(sel.profile);}catch(...){}
         }
+        if(packed_marker2_blocks_ordinary(profileId)&&(probe||statusTest||readonly))return ERROR_NOT_READY;
         if(probe||statusTest||readonly){
             auto name=readonly?std::wstring{}:args[3];
             try{
@@ -11705,14 +11740,20 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             }catch(...){return 67;}
         }
         managedLocalSetupRequested=has(L"--managed-local-setup");
+        managedPackedSetupRequested=has(L"--managed-packed-setup");
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
         managedProductTestRequested=has(L"--first-use-managed-product-test");managedLauncherTestRequested=has(L"--first-use-managed-launcher-test");if(managedProductTestRequested)managedLocalSetupRequested=true;
 #endif
-        if(profile_is_managed_manual(profileId)&&has(L"--background"))return 0;
+        if((packed_marker2_blocks_ordinary(profileId)||profile_is_managed_manual(profileId))&&has(L"--background"))return 0;
         auto language=load_setting(L"UiLanguage");
         wchar_t forcedLanguage[32]{};auto forcedLength=GetEnvironmentVariableW(L"CLOUDSYNC_UI_LANGUAGE",forcedLanguage,32);
         if(forcedLength&&forcedLength<32&&forcedLanguage[0])language=forcedLanguage;
         ui::set_language(language.empty()?ui::system_language_code():language);
+        if(packed_marker2_blocks_ordinary(profileId)){
+            if(managed_packed_desktop_route::classify(packed_marker2_presence(profileId),profile_is_managed_manual(profileId))==managed_packed_desktop_route::Route::incompatible||!shellUnmountPoint.empty()||!shellPinPath.empty()||!shellMountPath.empty()){
+                packed_marker2_owner_required_message();return ERROR_NOT_READY;
+            }
+        }
         if(!shellUnmountPoint.empty()){
             try{run_agent(L"unmount "+quote(shellUnmountPoint)+L" --json");return 0;}
             catch(std::exception const& e){auto message=ui::tr(L"Could not unmount the Cloud drive: ")+widen_text(e.what());MessageBoxW(nullptr,message.c_str(),L"CloudSync",MB_ICONERROR);return 1;}
@@ -11766,7 +11807,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         }catch(...){return 1;}
     }
 #endif
-    if(!workspaceChooserRequested&&!workspacePendingRecoveryRequested&&!managedLocalSetupRequested&&!profile_is_managed_manual(profileId)&&!read_checked_profile_mode()){
+    if(!workspaceChooserRequested&&!workspacePendingRecoveryRequested&&!managedLocalSetupRequested&&!managedPackedSetupRequested&&!packed_marker2_blocks_ordinary(profileId)&&!profile_is_managed_manual(profileId)&&!read_checked_profile_mode()){
         auto message=unsupported_profile_mode_message();
         MessageBoxW(nullptr,message.c_str(),L"CloudSync",MB_ICONERROR);
         return 1;
@@ -11776,6 +11817,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
     if(!instance){if(presence)CloseHandle(presence);return 1;}
     if(GetLastError()==ERROR_ALREADY_EXISTS){
         if(workspacePendingRecoveryRequested){auto title=pending_window_title();if(auto window=FindWindowW(nullptr,title.c_str())){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}else if(workspaceChooserRequested){auto window=FindWindowW(nullptr,L"CloudSync 工作区");if(!window)window=FindWindowW(nullptr,L"CloudSync workspaces");if(window){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}
+        else if(managedPackedSetupRequested||packed_marker2_blocks_ordinary(profileId)){auto title=auxiliary_workspace_caption()+L" — "+(ui::chinese()?L"Data Pack (marker2) 持续聚合同步":L"Data Pack (marker2) Continuous Sync");if(auto window=FindWindowW(nullptr,title.c_str())){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}
         else if(managedLocalSetupRequested||profile_is_managed_manual(profileId)){if(auto window=FindWindowW(nullptr,managed_window_title().c_str())){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}
         else if(auto h=FindWindowW(L"CloudSync.NotificationHost",profile_title().c_str())){
             if(!historySelection.empty()){COPYDATASTRUCT data{0x43534831,static_cast<DWORD>((historySelection.size()+1)*sizeof(wchar_t)),historySelection.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}

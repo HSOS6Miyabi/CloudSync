@@ -214,3 +214,9 @@ fn marker2_same_owner_batch_layout_and_cold_record_equivalence_and_rejection()->
     let duplicate=[BatchReadRequest{path:"Docs/1.bin",kind:BatchReadKind::ColdRecord},BatchReadRequest{path:"docs/1.bin",kind:BatchReadKind::ColdRecord}];assert!(with_current_replacement_batch(&state,&duplicate,master,|_,_|{observed+=1;Ok(())}).is_err());assert_eq!(observed,0);assert!(with_current_replacement_batch(&state,&req,"wrong synthetic master",|_,_|{observed+=1;Ok(())}).is_err());assert_eq!(observed,0);
     assert!(with_current_replacement_batch(&state,&req,master,|_,_|anyhow::bail!("fixture abort callback")).is_err());assert_eq!(repository::latest(&repo.join("catalog-generations"))?,2);Ok(())
 }
+pub(super) fn verify_idle_wake_scope(base:&BatchAuthority,prior_digest:&str,changed:&str,sibling:&str,ch:&str,bh:&str,expected:&str)->Result<()>{
+    ensure!(leaf_pair(changed,sibling)&&digest(ch)&&digest(bh),"marker2 idle replacement scope");
+    let id=|leaf:&str|->Result<String>{let path=format!("{}/{}",base.folder,leaf);Ok(base.selected.iter().find(|(p,_)|p==&path).context("marker2 idle exact selected leaf")?.1.clone())};
+    let scope=ReplacementScope{repo_id:base.repo.clone(),binding_id:crate::repository_key_codec::pack_binding(&base.binding)?,prior_catalog:ch.into(),prior_baseline:bh.into(),changed_id:id(changed)?,sibling_id:id(sibling)?};
+    ensure!(ordinary_scope_digest(prior_digest,&scope)?==expected,"marker2 idle replacement grant digest drift");Ok(())
+}
