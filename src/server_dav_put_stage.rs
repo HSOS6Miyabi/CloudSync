@@ -9,6 +9,13 @@ use std::io::{Read,Seek,SeekFrom,Write};
 use std::path::PathBuf;
 
 struct StageInner{stage:Option<ScopedUploadStage>,flushed:bool,failed:bool,body_bytes:u64}
+fn verify_private_stage(w:&Workspace,stage:&ScopedUploadStage)->Result<()>{
+    stage.verify(w)?;
+    #[cfg(windows)] crate::managed_local_security::private_file_locked(&stage.file)?;
+    #[cfg(unix)] {use std::os::unix::fs::MetadataExt;
+        ensure!(stage.file.metadata()?.mode()&0o077==0,"DAV stage private mode unavailable");}
+    Ok(())
+}
 struct DavPutScope{
     w:Workspace,policy:Arc<crate::storage::Policy>,gate:Arc<Mutex<()>>,
     name:String,old:Entry,id:String,path:PathBuf,inner:Mutex<StageInner>,
@@ -28,7 +35,7 @@ pub(super) struct CompletedDavPutStage{
 impl DavPutScope{
     fn verify_old(&self)->Result<()>{
         self.w.verify()?;let now=self.w.inspect(&self.name,None,true)?;
-        ensure!(now.same(&self.old)&&(self.old.kind!="file"||(!self.old.file_key.is_empty()&&now.file_key==self.old.file_key)),
+        ensure!(now.same(&self.old)&&(self.old.kind!="file"||(!self.old.file_key.is_empty()&&now.file_key==self.old.file_key&&now.modified==self.old.modified)),
             "DAV PUT predecessor drift; retain stage");Ok(())
     }
     fn check_growth(&self,previous:u64,requested:u64)->Result<()>{
@@ -70,16 +77,18 @@ impl DavPutStage{
                 let parent=p.parent().ok_or(FsError::NotFound)?;
                 if !parent.is_dir(){return Err(FsError::NotFound);}
                 let _reserve=s.gate.lock().map_err(|_|FsError::GeneralFailure)?;
-                let predecessor=if !o.truncate&&s.old.exists(){s.old.size}else{0};
+                let predecessor=if s.old.exists(){s.old.size}else{0};
                 s.check_growth(0,predecessor.max(o.size.unwrap_or(0))).map_err(|_|FsError::InsufficientStorage)?;
                 // Partial update reuses the existing exact held source copy.
                 // Private independent copy is never the named live file.
                 let result=(||->Result<ScopedUploadStage>{
-                    let stage=if predecessor!=0||(!o.truncate&&s.old.exists()){
+                    let stage=if s.old.exists(){
                         s.w.independent_history_copy(&p,&s.path,&s.old,true,false)?;
                         ScopedUploadStage::open(&s.w,&s.path,true,false)?
                     }else{ScopedUploadStage::open(&s.w,&s.path,true,true)?};
-                    stage.verify(&s.w)?;ensure!(stage.file.metadata()?.len()==predecessor,"DAV stage predecessor extent");
+                    #[cfg(unix)] if !s.old.exists(){use std::os::unix::fs::PermissionsExt;stage.file.set_permissions(fs::Permissions::from_mode(0o600))?;}
+                    verify_private_stage(&s.w,&stage)?;ensure!(stage.file.metadata()?.len()==predecessor,"DAV stage predecessor extent");
+                    if o.truncate{stage.file.set_len(0)?;}verify_private_stage(&s.w,&stage)?;
                     s.verify_old()?;Ok(stage)
                 })();
                 match result{Ok(stage)=>{i.stage=Some(stage);Ok(())},Err(_)=>{i.failed=true;Err(FsError::GeneralFailure)}}
@@ -94,13 +103,13 @@ impl DavPutStage{
         ensure!(matches!(status,StatusCode::CREATED|StatusCode::NO_CONTENT),"DAV handler did not accept the request; retain stage");
         let s=Arc::try_unwrap(self.scope).map_err(|_|anyhow::anyhow!("DAV handler still holds stage"))?;
         s.verify_old()?;
-        let mut i=s.inner.into_inner().map_err(|_|anyhow::anyhow!("DAV stage lock poisoned"))?;
+        let mut i=s.inner.lock().map_err(|_|anyhow::anyhow!("DAV stage lock poisoned"))?;
         ensure!(i.flushed&&!i.failed,"DAV stage not completely flushed");
-        let mut stage=i.stage.take().context("DAV stage absent")?;
-        stage.verify(&s.w)?;stage.file.sync_all()?;
+        let mut stage=i.stage.take().context("DAV stage absent")?;drop(i);
+        verify_private_stage(&s.w,&stage)?;stage.file.sync_all()?;
         stage.file.seek(SeekFrom::Start(0))?;let manifest=manifest(&mut stage.file)?;
         ensure!(manifest.valid()&&manifest.size==stage.file.metadata()?.len(),"DAV stage manifest extent differs");
-        stage.verify(&s.w)?;sync_dir(&s.w.work)?;
+        verify_private_stage(&s.w,&stage)?;sync_dir(&s.w.work)?;s.verify_old()?;
         // No protocol response/ETag may be derived from this private file.
         // Caller must perform exact existing durable publication+receipt first.
         Ok(CompletedDavPutStage{id:s.id,name:s.name,old:s.old,manifest,stage})
@@ -115,7 +124,7 @@ impl DavStagedFile{
         let s=self.scope.clone();Box::pin(async move{
             tokio::task::spawn_blocking(move||s.mutation(|stage,body_bytes|{
                 let _reserve=s.gate.lock().map_err(|_|FsError::GeneralFailure)?;
-                stage.verify(&s.w).map_err(|_|FsError::Forbidden)?;
+                verify_private_stage(&s.w,stage).map_err(|_|FsError::Forbidden)?;
                 let previous=stage.file.metadata().map_err(FsError::from)?.len();
                 let count:u64=data.remaining().try_into().map_err(|_|FsError::TooLarge)?;
                 let end=stage.file.stream_position().map_err(FsError::from)?.checked_add(count).ok_or(FsError::TooLarge)?;
@@ -124,7 +133,7 @@ impl DavStagedFile{
                 while data.has_remaining(){let chunk=data.chunk();if chunk.is_empty(){return Err(FsError::GeneralFailure);}
                     let n=chunk.len();stage.file.write_all(chunk).map_err(FsError::from)?;data.advance(n);}
                 *body_bytes=body_bytes.checked_add(count).ok_or(FsError::TooLarge)?;
-                stage.verify(&s.w).map_err(|_|FsError::Forbidden)?;Ok(())
+                verify_private_stage(&s.w,stage).map_err(|_|FsError::Forbidden)?;Ok(())
             })).await.map_err(|_|FsError::GeneralFailure)?
         })
     }
@@ -146,7 +155,7 @@ impl DavFile for DavStagedFile{
             let mut i=s.inner.lock().map_err(|_|FsError::GeneralFailure)?;
             if i.failed||i.flushed{return Err(FsError::GeneralFailure);}
             let result=(||->Result<()>{let stage=i.stage.as_mut().context("DAV stage absent")?;
-                stage.verify(&s.w)?;stage.file.sync_all()?;stage.verify(&s.w)?;Ok(())})();
+                verify_private_stage(&s.w,&stage)?;stage.file.sync_all()?;verify_private_stage(&s.w,stage)?;Ok(())})();
             if result.is_err(){i.failed=true;return Err(FsError::GeneralFailure);}i.flushed=true;Ok(())
         }).await.map_err(|_|FsError::GeneralFailure)?})
     }
