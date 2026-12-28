@@ -26,6 +26,37 @@ impl CurrentV2ReadOnlySourceProof {
         Self{logical_id:logical_id.to_owned(),bytes:d.bytes,blake3:d.blake3,sha256:d.sha256,md5:d.md5,sha1:d.sha1}
     }
 }
+/// Actual authenticated layout shape, not independently usable publication
+/// authority. Constructors/fields remain private to the verified P6 reader.
+/// The grant must retain its physical witnesses and recheck the same current
+/// head before any downstream use. This type is deliberately not Clone/Serialize.
+pub(crate) enum CurrentV2ReadOnlyLayoutFact {
+    Pack(CurrentV2PackLayoutFact),
+    Split(CurrentV2SplitLayoutFact),
+}
+pub(crate) struct CurrentV2PackLayoutFact {
+    member_count:usize,
+    pack_id:String,
+    manifest_digest:String,
+}
+impl CurrentV2PackLayoutFact {
+    pub(crate) fn member_count(&self)->usize { self.member_count }
+    pub(crate) fn pack_id(&self)->&str { &self.pack_id }
+    pub(crate) fn manifest_digest(&self)->&str { &self.manifest_digest }
+}
+pub(crate) struct CurrentV2SplitLayoutFact {
+    primary_parts:usize,
+    wire_bytes:u64,
+    envelope_digest:String,
+    sidecar_present:bool,
+}
+impl CurrentV2SplitLayoutFact {
+    pub(crate) fn primary_parts(&self)->usize { self.primary_parts }
+    pub(crate) fn wire_bytes(&self)->u64 { self.wire_bytes }
+    pub(crate) fn envelope_digest(&self)->&str { &self.envelope_digest }
+    pub(crate) fn sidecar_present(&self)->bool { self.sidecar_present }
+}
+
 pub(crate) struct CurrentV2ReadOnlyGroupProof {
     operation: String,
     repository_id: String,
@@ -33,6 +64,7 @@ pub(crate) struct CurrentV2ReadOnlyGroupProof {
     expected_remote_keys: Vec<String>,
     rows:Vec<CurrentV2ReadOnlySourceProof>,
     observed: ObservedHead,
+    layout: CurrentV2ReadOnlyLayoutFact,
 }
 impl CurrentV2ReadOnlyGroupProof {
     pub(crate) fn operation(&self)->&str { &self.operation }
@@ -41,6 +73,13 @@ impl CurrentV2ReadOnlyGroupProof {
     pub(crate) fn expected_remote_keys(&self)->&[String] { &self.expected_remote_keys }
     pub(crate) fn verified_sources(&self)->usize { self.rows.len() }
     pub(crate) fn sources(&self)->&[CurrentV2ReadOnlySourceProof] { &self.rows }
+    pub(crate) fn layout(&self)->&CurrentV2ReadOnlyLayoutFact { &self.layout }
+    pub(crate) fn head_etag(&self)->&str {
+        match &self.observed {
+            ObservedHead::Pack(head,_)=>&head.etag,
+            ObservedHead::Split(etag,_)=>etag,
+        }
+    }
 }
 
 fn verify_binding(session:&ReadonlySessionWitness<'_>,group:&LocalV2ColdGroup,
@@ -85,7 +124,7 @@ pub(crate) fn verify_v2_current_group_on_store(
         && session.remote_epoch()==chain.remote_epoch(),"v2 cold owner mismatch");
     let mut keys=Vec::new();
     let mut rows=Vec::new();
-    let observed=match group.typed_receipt()? {
+    let (observed,layout)=match group.typed_receipt()? {
         LocalV2ReceiptView::Pack(receipt)=>{
             ensure!(group.layout_kind()=="pack" && (2..=8).contains(&held.len())
                 && receipt.generation==1 && receipt.entry_count==held.len() && receipt.pack_count==1
@@ -143,7 +182,12 @@ pub(crate) fn verify_v2_current_group_on_store(
                     "v2 cold Pack full logical content mismatch");
                 rows.push(CurrentV2ReadOnlySourceProof::from_digests(source.logical_id(),source.digests()?));
             }
-            ObservedHead::Pack(head,wire)
+            let layout=CurrentV2ReadOnlyLayoutFact::Pack(CurrentV2PackLayoutFact{
+                member_count:manifest.entries.len(),
+                pack_id:manifest.packs.keys().next().context("v2 cold verified Pack absent")?.clone(),
+                manifest_digest:head.manifest.digest.clone(),
+            });
+            (ObservedHead::Pack(head,wire),layout)
         },
         LocalV2ReceiptView::Split(receipt)=>{
             ensure!(group.layout_kind()=="split" && held.len()==1 && receipt.generation==1
@@ -185,14 +229,20 @@ pub(crate) fn verify_v2_current_group_on_store(
                 "v2 cold Split complete range proof mismatch");
             keys.extend(readback.member_keys);
             rows.push(CurrentV2ReadOnlySourceProof::from_digests(held[0].logical_id(),readback.digests));
-            ObservedHead::Split(etag,wire)
+            let layout=CurrentV2ReadOnlyLayoutFact::Split(CurrentV2SplitLayoutFact{
+                primary_parts:readback.data_parts,
+                wire_bytes:env.wire_bytes,
+                envelope_digest:wire.envelope_seal.digest.clone(),
+                sidecar_present:receipt.sidecar_present,
+            });
+            (ObservedHead::Split(etag,wire),layout)
         },
     };
     ensure!(!keys.is_empty() && keys.iter().collect::<BTreeSet<_>>().len()==keys.len(),
         "v2 cold duplicate remote key");
     let proof=CurrentV2ReadOnlyGroupProof{operation:group.operation().to_owned(),
         repository_id:group.repository_id().to_owned(),receipt_digest:hash_bytes(group.receipt_raw()),
-        expected_remote_keys:keys,rows,observed};
+        expected_remote_keys:keys,rows,observed,layout};
     recheck_v2_current_group_on_store(store,session,group,&proof,held)?;
     Ok(proof)
 }
