@@ -376,7 +376,7 @@ pub(crate) fn publish_fresh_raw_v2(
     let intent = Held::record(
         journal.join("intent-v2.json"),
         &j,
-        serde_json::json!({"context":ctx,"profile_token":profile_token,"root_id":root_id,"journal_id":journal_id,"sealed_blake3":blake3::hash(&sealed).to_hex().to_string(),"members":g.parts,"marker":marker_ref,"part_profile":part_profile,"raw_only":true}),
+        serde_json::json!({"context":ctx,"profile_token":profile_token,"root_id":root_id,"journal_id":journal_id,"sealed_blake3":blake3::hash(&sealed).to_hex().to_string(),"members":g.parts,"marker":marker_ref,"part_profile":part_profile.part_bytes(),"raw_only":true}),
     )?;
     let mut parts = Vec::with_capacity(g.parts.len());
     for (i, p) in g.parts.iter().enumerate() {

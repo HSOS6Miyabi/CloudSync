@@ -368,6 +368,10 @@ mod tests {
         assert_eq!(a.part_bytes(), 65536);
         assert_eq!(a.max_data_extent(), 8_323_072);
         assert_eq!(b.part_bytes(), 4*1024*1024);
+        assert_eq!(serde_json::json!({"part_profile": a.part_bytes()}), serde_json::json!({"part_profile": 65536u64}));
+        assert_eq!(serde_json::json!({"part_profile": a.part_bytes()})["part_profile"].as_u64(), Some(65536));
+        assert_eq!(serde_json::json!({"part_profile": b.part_bytes()}), serde_json::json!({"part_profile": 4194304u64}));
+        assert_eq!(serde_json::json!({"part_profile": b.part_bytes()})["part_profile"].as_u64(), Some(4194304));
         assert_eq!(b.max_data_extent(), 532_676_608);
         b.qualify_extent(128*1024*1024 + 17, 33)?;
         b.qualify_extent(b.max_data_extent(), 127)?;
