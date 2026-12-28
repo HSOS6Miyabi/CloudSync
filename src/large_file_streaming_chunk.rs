@@ -3092,6 +3092,391 @@ pub fn import_large_streaming_logical(
     })
 }
 
+/// Zero-spill streaming inverse pipeline (`Reassemble -> Decrypt -> Decompress`)
+/// from verified remote V4 wire streams (e.g., S3 `206 Partial Content` range streams)
+/// into `output_path` (`CREATE_NEW`) without materializing intermediate part files.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_verified_v4_stream_to_path(
+    sealed_manifest_v4: &[u8],
+    manifest_codec: &LargeChunkManifestCodecV4,
+    content_key: Option<&ContentKeyMaterial<'_>>,
+    sidecar_wire_reader: Option<&mut dyn Read>,
+    data_wire_reader: &mut dyn Read,
+    verified_members: Vec<PhysicalMemberRecord>,
+    output_path: &Path,
+    limits: LargeScaleLimits,
+) -> Result<ImportReceipt> {
+    let started = Instant::now();
+    let mem_before = ProcessMemorySnapshot::capture();
+    let mut peak_rss = mem_before.peak_working_set_bytes;
+
+    limits.validate()?;
+    let m = manifest_codec.open(sealed_manifest_v4, limits)?;
+    m.transform.validate()?;
+    ensure!(
+        valid_path(&m.logical_name) && !m.logical_name.contains('/'),
+        "V4 manifest logical_name must be a single valid leaf"
+    );
+    limits.chunk_limits().leaf(&m.logical_name)?;
+    if m.transform.encrypt {
+        let ck = content_key.context("missing ContentKeyMaterial for encrypted V4 stream import")?;
+        ensure!(
+            Some(ck.key_version) == m.transform.key_version,
+            "ContentKeyMaterial key_version differs from V4 manifest transform"
+        );
+    } else {
+        ensure!(
+            content_key.is_none(),
+            "unexpected ContentKeyMaterial when V4 manifest encrypt=false"
+        );
+    }
+
+    let out_parent = ensure_ordinary_dir(
+        output_path
+            .parent()
+            .context("output_path parent directory required")?,
+    )?;
+    let out_full = out_parent.join(output_path.file_name().context("output_path filename")?);
+    ensure!(
+        fs::symlink_metadata(&out_full).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+        "output_path already exists: {}",
+        out_full.display()
+    );
+    ensure!(
+        fs2::available_space(&out_parent)?
+            >= m.logical_bytes
+                .checked_add(limits.reserve_free_disk_bytes)
+                .context("import free space overflow")?,
+        "insufficient free space for logical output + reserve"
+    );
+
+    let (actual_compress_mode, sidecar_bytes, plain_data_name) =
+        if m.transform.compress == CompressModeV2::Off {
+            ensure!(
+                m.sidecar_group.is_none() && sidecar_wire_reader.is_none(),
+                "unexpected sidecar stream when V4 compress=Off"
+            );
+            let wire_name = if m.transform.encrypt {
+                format!("{}.bin", m.logical_name)
+            } else {
+                m.logical_name.clone()
+            };
+            (None, None, wire_name)
+        } else {
+            let side_group = m
+                .sidecar_group
+                .as_ref()
+                .context("missing V4 sidecar descriptor for compressed stream")?;
+            let sr = sidecar_wire_reader.context("missing sidecar wire stream for compressed V4 import")?;
+            let max_side_wire = if m.transform.encrypt {
+                RcloneCrypt::encrypted_size(limits.max_sidecar_bytes as u64)
+            } else {
+                limits.max_sidecar_bytes as u64
+            };
+            ensure!(
+                side_group.wire_bytes > 0 && side_group.wire_bytes <= max_side_wire,
+                "V4 sidecar wire size out of bounds"
+            );
+            let mut raw_side_wire = Vec::new();
+            sr.take(max_side_wire + 1).read_to_end(&mut raw_side_wire)?;
+            ensure!(
+                raw_side_wire.len() as u64 == side_group.wire_bytes,
+                "V4 sidecar wire stream length mismatch"
+            );
+            let side_b3 = blake3::hash(&raw_side_wire).to_hex().to_string();
+            let mut side_s256_h = Sha256::new();
+            side_s256_h.update(&raw_side_wire);
+            let side_s256 = format!("{:x}", side_s256_h.finalize());
+            ensure!(
+                side_b3 == side_group.wire_blake3 && side_s256 == side_group.wire_sha256,
+                "V4 sidecar wire digest mismatch"
+            );
+
+            let mut plain_sidecar = Vec::new();
+            if m.transform.encrypt {
+                let ck = content_key.unwrap();
+                let mut cursor = io::Cursor::new(&raw_side_wire);
+                let mut dec = ck.crypt.decrypt_stream(&mut cursor)?;
+                (&mut dec)
+                    .take(limits.max_sidecar_bytes as u64 + 1)
+                    .read_to_end(&mut plain_sidecar)?;
+            } else {
+                plain_sidecar = raw_side_wire;
+            }
+            ensure!(
+                plain_sidecar.len() <= limits.max_sidecar_bytes,
+                "decrypted V4 sidecar exceeds max_sidecar_bytes"
+            );
+            let parsed: RcloneObjectMetadata =
+                serde_json::from_slice(&plain_sidecar).context("parse V4 rclone compress sidecar")?;
+            let side_logical_len =
+                u64::try_from(parsed.size).context("negative V4 sidecar logical size")?;
+            ensure!(
+                side_logical_len == m.logical_bytes,
+                "V4 sidecar logical size {side_logical_len} disagrees with manifest {}",
+                m.logical_bytes
+            );
+            let expected_modes: &[u8] = match m.transform.compress {
+                CompressModeV2::Gzip => &[RCLONE_COMPRESS_MODE_UNCOMPRESSED, RCLONE_COMPRESS_MODE_GZIP],
+                CompressModeV2::Zstd => &[RCLONE_COMPRESS_MODE_UNCOMPRESSED, RCLONE_COMPRESS_MODE_ZSTD],
+                CompressModeV2::Off => unreachable!(),
+            };
+            ensure!(
+                expected_modes.contains(&parsed.mode),
+                "V4 sidecar compression mode {} incompatible with {:?}",
+                parsed.mode,
+                m.transform.compress
+            );
+            let plain_name =
+                transform::rclone_compress_data_name(&m.logical_name, side_logical_len, parsed.mode)?;
+            (Some(parsed.mode), Some(plain_sidecar), plain_name)
+        };
+
+    let data_wire_bytes = m.data_group.wire_bytes;
+    let decrypted_data_bytes = if m.transform.encrypt {
+        RcloneCrypt::plaintext_size(data_wire_bytes)?
+    } else {
+        data_wire_bytes
+    };
+    if m.transform.compress == CompressModeV2::Off {
+        ensure!(
+            decrypted_data_bytes == m.logical_bytes,
+            "decrypted V4 wire length {decrypted_data_bytes} differs from manifest logical {}",
+            m.logical_bytes
+        );
+    }
+
+    struct WireCountingReader<'a> {
+        inner: &'a mut dyn Read,
+        cap: u64,
+        read_bytes: u64,
+        b3: blake3::Hasher,
+        sha256: Sha256,
+    }
+    impl Read for WireCountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            let next = self
+                .read_bytes
+                .checked_add(n as u64)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "wire byte count overflow"))?;
+            if next > self.cap {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "remote V4 data wire stream exceeded declared manifest wire_bytes",
+                ));
+            }
+            self.read_bytes = next;
+            self.b3.update(&buf[..n]);
+            self.sha256.update(&buf[..n]);
+            Ok(n)
+        }
+    }
+
+    let tmp_out = out_parent.join(format!(
+        ".cs-p6-v4-unclaimed-{}-{}",
+        std::process::id(),
+        &random_proposal_id()?[..16]
+    ));
+
+    let stream_res = (|| -> Result<(String, String, String, String, String)> {
+        let mut out_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&tmp_out)?;
+
+        struct LogicalVerifyWriter<W> {
+            inner: W,
+            b3: blake3::Hasher,
+            sha256: Sha256,
+            md5: Md5,
+            written: u64,
+            cap: u64,
+        }
+        impl<W: Write> Write for LogicalVerifyWriter<W> {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if self.written.checked_add(b.len() as u64).is_none_or(|n| n > self.cap) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "decoded logical bytes exceeded cap",
+                    ));
+                }
+                let n = self.inner.write(b)?;
+                self.b3.update(&b[..n]);
+                self.sha256.update(&b[..n]);
+                self.md5.update(&b[..n]);
+                self.written += n as u64;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        let mut wire_reader = WireCountingReader {
+            inner: data_wire_reader,
+            cap: data_wire_bytes,
+            read_bytes: 0,
+            b3: blake3::Hasher::new(),
+            sha256: Sha256::new(),
+        };
+        let mut sink = LogicalVerifyWriter {
+            inner: &mut out_file,
+            b3: blake3::Hasher::new(),
+            sha256: Sha256::new(),
+            md5: Md5::new(),
+            written: 0,
+            cap: m.logical_bytes,
+        };
+
+        if let Some(side_meta_bytes) = &sidecar_bytes {
+            let sdk_limits = DecodeStageLimits {
+                max_plain: limits.max_logical_bytes,
+                max_stored: limits.max_wire_bytes,
+                max_metadata: limits.max_sidecar_bytes,
+            };
+            let want_b3 = *blake3::Hash::from_hex(&m.logical_blake3)?.as_bytes();
+            let exp = ExpectedLogical {
+                len: m.logical_bytes,
+                blake3: want_b3,
+            };
+            if m.transform.encrypt {
+                let ck = content_key.unwrap();
+                let dec = ck.crypt.decrypt_stream(&mut wire_reader)?;
+                transform::decode_rclone_pair_streaming(
+                    &plain_data_name,
+                    dec,
+                    decrypted_data_bytes,
+                    side_meta_bytes,
+                    exp,
+                    sdk_limits,
+                    &mut sink,
+                )?;
+            } else {
+                transform::decode_rclone_pair_streaming(
+                    &plain_data_name,
+                    &mut wire_reader,
+                    decrypted_data_bytes,
+                    side_meta_bytes,
+                    exp,
+                    sdk_limits,
+                    &mut sink,
+                )?;
+            }
+        } else if m.transform.encrypt {
+            let ck = content_key.unwrap();
+            let mut dec = ck.crypt.decrypt_stream(&mut wire_reader)?;
+            io::copy(&mut dec, &mut sink)?;
+        } else {
+            io::copy(&mut wire_reader, &mut sink)?;
+        }
+
+        let mut eof_probe = [0u8; 1];
+        ensure!(
+            wire_reader.read(&mut eof_probe)? == 0 && wire_reader.read_bytes == data_wire_bytes,
+            "remote V4 data wire stream truncated or unconsumed (read {}, expected {})",
+            wire_reader.read_bytes,
+            data_wire_bytes
+        );
+        let wire_b3 = wire_reader.b3.finalize().to_hex().to_string();
+        let wire_sha256 = format!("{:x}", wire_reader.sha256.finalize());
+
+        ensure!(
+            sink.written == m.logical_bytes,
+            "decoded V4 logical size {} differs from manifest {}",
+            sink.written,
+            m.logical_bytes
+        );
+        sink.flush()?;
+        let log_b3 = sink.b3.finalize().to_hex().to_string();
+        let log_sha256 = format!("{:x}", sink.sha256.clone().finalize());
+        let log_md5 = format!("{:x}", sink.md5.clone().finalize());
+        drop(sink);
+
+        ensure!(
+            log_b3 == m.logical_blake3
+                && log_sha256 == m.logical_sha256
+                && log_md5 == m.logical_md5
+                && wire_b3 == m.data_group.wire_blake3
+                && wire_sha256 == m.data_group.wire_sha256,
+            "decoded V4 logical/wire digests differ from authenticated V4 manifest"
+        );
+        out_file.sync_all()?;
+        Ok((log_b3, log_sha256, log_md5, wire_b3, wire_sha256))
+    })();
+
+    let (log_b3, log_sha256, log_md5, wire_b3, wire_sha256) = match stream_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(err);
+        }
+    };
+
+    if let Err(e) = security::move_no_replace(&tmp_out, &out_full) {
+        let _ = fs::remove_file(&tmp_out);
+        return Err(e);
+    }
+    let out_id = security::identity(&out_full, false)?;
+
+    let data_parts_count = verified_members
+        .iter()
+        .filter(|r| matches!(r.role, PhysicalMemberRole::DataChunk | PhysicalMemberRole::DataPlain))
+        .count();
+    let marker_count = verified_members
+        .iter()
+        .filter(|r| r.role == PhysicalMemberRole::CommitMarker)
+        .count();
+    let sidecar_members_count = verified_members
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.role,
+                PhysicalMemberRole::SidecarPlain
+                    | PhysicalMemberRole::SidecarChunk
+                    | PhysicalMemberRole::SidecarCommitMarker
+            )
+        })
+        .count();
+
+    let mem_after = ProcessMemorySnapshot::capture();
+    peak_rss = peak_rss.max(mem_after.peak_working_set_bytes);
+    let telemetry = OperationTelemetry {
+        before: mem_before,
+        after: mem_after,
+        peak_working_set_bytes: peak_rss,
+        working_set_delta_bytes: mem_after.working_set_bytes as i64
+            - mem_before.working_set_bytes as i64,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        peak_extra_stage_disk_bytes: 0,
+    };
+
+    Ok(ImportReceipt {
+        output_path: out_full,
+        output_win32_file_id: out_id,
+        logical_name: m.logical_name,
+        logical_bytes: m.logical_bytes,
+        logical_blake3: log_b3,
+        logical_sha256: log_sha256,
+        logical_md5: log_md5,
+        actual_compress_mode,
+        data_wire_name: m.data_group.wire_name,
+        data_wire_bytes,
+        data_wire_blake3: wire_b3,
+        data_wire_sha256: wire_sha256,
+        data_parts_count,
+        marker_count,
+        sidecar_members_count,
+        physical_members_total: verified_members.len(),
+        physical_members: verified_members,
+        telemetry,
+    })
+}
+
 fn decode_foreign_zstd_stream<R: Read, W: Write>(
     data: &mut R,
     stored_len: u64,

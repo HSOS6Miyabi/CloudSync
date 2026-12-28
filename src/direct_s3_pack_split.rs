@@ -1,0 +1,3104 @@
+//! Direct Backend Independent Data Pack & Post-Transform Split Publication,
+//! Raw S3 Conditional Transport Gates, 4-Boundary Durable Recovery, Cold 206
+//! Range Decoding, and Live Multi-Backend Capability Qualification Matrix (P6).
+//!
+//! Invariants:
+//! - Domain isolation:
+//!   * Data Pack keys live exclusively under `data-pack/{binding_id}/{repo_id}/...`
+//!   * Split V4 keys live exclusively under `data-split/{binding_id}/{repo_id}/...`
+//!   * Never touches `preview/...` (P5/S3 preview domain) or `files/...` (ordinary Raw sync).
+//! - Capability-gated enablement:
+//!   * S3 requires live conditional wire qualification (`If-None-Match: *`, `If-Match`,
+//!     strong quoted `ETag`, `206 Partial Content` + exact `Content-Range` + `412` rejection).
+//!   * Direct WebDAV and Direct SFTP remain explicitly disabled for Pack/Split,
+//!     preserving existing ordinary sync behavior with zero implicit Raw fallback.
+//!   * Direct FTP/FTPS remain untested and explicitly disabled.
+//! - Zero blind replay:
+//!   * Every conditional PUT/GET uses a one-shot non-retrying HTTP transport gate.
+//!   * Faults across `PackBody`/`PartBody`, `Manifest`, `Head`, and `Baseline`
+//!     persist durable local intent/receipts; reopen performs read-only remote
+//!     verification without replaying uncertain writes or falling back to Raw.
+
+use super::s3_data_pack_scope::{
+    self, Condition, Head, HistoricalSeal, Owner as DataPackScopeOwner, RangePlan, Scope, Selected,
+};
+use super::{s3_preview_strong_etag, Store, S3_PREVIEW_MANIFEST_MAX, S3_PREVIEW_PACK_MAX};
+use crate::allow_roots::Binding;
+use crate::immutable_pack::{
+    self, Domain, Entry, Format, GroupMode, Manifest, PackBuilder, PackInfo, Placement, RecordCodec,
+};
+use crate::model::valid_path;
+use crate::repository_key_codec::pack_binding;
+use anyhow::{bail, ensure, Context, Result};
+use axum::http::{self, header};
+use futures_util::StreamExt;
+use opendal::raw::oio::ReadStream;
+use opendal::{
+    Buffer, ErrorKind, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator,
+};
+use opendal_http_transport_reqwest::ReqwestTransport;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::Duration;
+
+#[cfg(windows)]
+use crate::large_file_streaming_chunk::{
+    self, CombinedTransformSpec, ContentKeyMaterial, ExportOutcome, FaultInjection, ImportReceipt,
+    LargeChunkManifestCodecV4, LargeChunkManifestV4, LargeScaleLimits, LargeSplitMode,
+    PhysicalMemberRecord, PhysicalMemberRole, WireSplitOutcome,
+};
+
+const HEAD_POINTER_MAX_BYTES: u64 = 65_536;
+const SPLIT_ENVELOPE_MAX_BYTES: u64 = 16 * 1024 * 1024 + 65_536;
+const SPLIT_PART_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const SPLIT_STREAM_RANGE_CHUNK_BYTES: u64 = 1024 * 1024;
+
+fn hash_bytes(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+fn valid_hex64(s: &str) -> bool {
+    s3_data_pack_scope::digest(s)
+}
+
+fn random_hex32() -> Result<String> {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("random id failed: {e}"))?;
+    b[0] |= 1;
+    Ok(b.iter().map(|v| format!("{v:02x}")).collect())
+}
+
+fn write_json_atomic_once<T: Serialize>(path: &Path, value: &T) -> Result<String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let digest = hash_bytes(&bytes);
+    let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    Ok(digest)
+}
+
+fn read_json_bounded<T: for<'de> Deserialize<'de>>(path: &Path, max_bytes: u64) -> Result<(T, String)> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file() && !meta.file_type().is_symlink() && meta.len() > 0 && meta.len() <= max_bytes,
+        "journal file out of bounds: {}",
+        path.display()
+    );
+    let bytes = fs::read(path)?;
+    ensure!(bytes.len() as u64 == meta.len(), "journal file changed during read");
+    let digest = hash_bytes(&bytes);
+    let parsed = serde_json::from_slice(&bytes)?;
+    Ok((parsed, digest))
+}
+
+fn transport_err(msg: &'static str) -> opendal::Error {
+    opendal::Error::new(ErrorKind::Unexpected, msg).set_permanent()
+}
+
+fn unique_header<'a>(
+    headers: &'a http::HeaderMap,
+    name: http::HeaderName,
+) -> opendal::Result<Option<&'a str>> {
+    let all = headers.get_all(name);
+    let mut it = all.iter();
+    let first = it
+        .next()
+        .map(|v| v.to_str())
+        .transpose()
+        .map_err(|_| transport_err("invalid HTTP header encoding"))?;
+    if it.next().is_some() {
+        return Err(transport_err("duplicate HTTP header refused"));
+    }
+    Ok(first)
+}
+
+fn build_no_retry_http_client() -> Result<reqwest013::Client> {
+    Ok(reqwest013::Client::builder()
+        .no_proxy()
+        .redirect(reqwest013::redirect::Policy::none())
+        .retry(reqwest013::retry::never())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .http1_only()
+        .build()?)
+}
+
+fn verify_dedicated_s3_request_target(
+    op: &Operator,
+    relative_key: &str,
+    uri: &http::Uri,
+) -> bool {
+    if relative_key.is_empty()
+        || relative_key.starts_with('/')
+        || relative_key.contains("//")
+        || relative_key.contains('\\')
+        || relative_key.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    if !(relative_key.starts_with("data-pack/")
+        || relative_key.starts_with("data-split/")
+        || relative_key.starts_with(".cloudsync-direct/pack-split-probe/"))
+    {
+        return false;
+    }
+    let Some(scheme) = uri.scheme_str() else {
+        return false;
+    };
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    let scheme_ok = scheme == "https"
+        || (scheme == "http" && (host == "127.0.0.1" || host == "localhost") && uri.port_u16().is_some());
+    if !scheme_ok {
+        return false;
+    }
+    let info = op.info();
+    let bucket = info.name();
+    let root = info.root();
+    if bucket.is_empty() || !root.starts_with('/') || !root.ends_with('/') {
+        return false;
+    }
+    let raw_path = uri.path();
+    let decoded_path = percent_encoding::percent_decode_str(raw_path).decode_utf8_lossy();
+    let want_path_style = format!("/{bucket}{root}{relative_key}");
+    let want_vhost_style = format!("{root}{relative_key}");
+    decoded_path == want_path_style
+        || (host.starts_with(&format!("{bucket}.")) && decoded_path == want_vhost_style)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConditionalPutOutcome {
+    Committed { status: u16, etag: String },
+    PreconditionFailed { status: u16 },
+}
+
+#[derive(Clone)]
+struct PutWireObservation {
+    status: u16,
+    etag: Option<String>,
+}
+
+struct OneShotConditionalPutGate<T: HttpTransport> {
+    inner: T,
+    op_meta: Operator,
+    relative_key: String,
+    condition: Condition,
+    expected_len: u64,
+    expected_digest: String,
+    attempts: Arc<AtomicUsize>,
+    sent: Arc<AtomicUsize>,
+    observed: Arc<Mutex<Option<PutWireObservation>>>,
+}
+
+impl<T: HttpTransport> HttpTransport for OneShotConditionalPutGate<T> {
+    async fn fetch(&self, req: http::Request<Buffer>) -> opendal::Result<http::Response<HttpBody>> {
+        if self.attempts.fetch_add(1, Ordering::SeqCst) != 0 {
+            return Err(transport_err("S3 conditional PUT retry refused"));
+        }
+        if req.method() != http::Method::PUT
+            || !verify_dedicated_s3_request_target(&self.op_meta, &self.relative_key, req.uri())
+        {
+            return Err(transport_err("S3 conditional PUT target or method mismatch"));
+        }
+        let h = req.headers();
+        if unique_header(h, header::PROXY_AUTHORIZATION)?.is_some()
+            || unique_header(h, header::AUTHORIZATION)?
+                .is_none_or(|v| !v.starts_with("AWS4-HMAC-SHA256 "))
+        {
+            return Err(transport_err("S3 conditional PUT missing SigV4 authorization"));
+        }
+        match &self.condition {
+            Condition::IfNoneMatchStar => {
+                if unique_header(h, header::IF_NONE_MATCH)? != Some("*")
+                    || unique_header(h, header::IF_MATCH)?.is_some()
+                {
+                    return Err(transport_err("S3 conditional create missing If-None-Match: *"));
+                }
+            }
+            Condition::IfMatch(tag) => {
+                if unique_header(h, header::IF_MATCH)? != Some(tag.as_str())
+                    || unique_header(h, header::IF_NONE_MATCH)?.is_some()
+                {
+                    return Err(transport_err("S3 conditional update missing exact If-Match"));
+                }
+            }
+        }
+        if req.body().len() as u64 != self.expected_len {
+            return Err(transport_err("S3 conditional PUT body length mismatch"));
+        }
+        let mut body_hasher = blake3::Hasher::new();
+        for chunk in req.body().clone() {
+            body_hasher.update(&chunk);
+        }
+        if body_hasher.finalize().to_hex().as_str() != self.expected_digest {
+            return Err(transport_err("S3 conditional PUT body digest mismatch"));
+        }
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        let resp = self
+            .inner
+            .fetch(req)
+            .await
+            .map_err(|_| transport_err("S3 conditional PUT transport failed"))?;
+        let status = resp.status().as_u16();
+        let etag = unique_header(resp.headers(), header::ETAG)?.map(str::to_owned);
+        if matches!(status, 200 | 201) {
+            let Some(ref tag) = etag else {
+                return Err(transport_err("S3 conditional PUT 2xx missing ETag"));
+            };
+            if !s3_preview_strong_etag(tag) {
+                return Err(transport_err("S3 conditional PUT returned weak or malformed ETag"));
+            }
+        }
+        *self.observed.lock().unwrap() = Some(PutWireObservation { status, etag });
+        Ok(resp)
+    }
+}
+
+pub(crate) fn s3_conditional_put_once(
+    op: &Operator,
+    runtime: &tokio::runtime::Runtime,
+    relative_key: &str,
+    body: &[u8],
+    condition: &Condition,
+) -> Result<ConditionalPutOutcome> {
+    let info = op.info();
+    let cap = info.capability();
+    ensure!(
+        info.scheme() == "s3"
+            && cap.write
+            && match condition {
+                Condition::IfNoneMatchStar => cap.write_with_if_not_exists,
+                Condition::IfMatch(tag) => cap.write_with_if_match && s3_preview_strong_etag(tag),
+            },
+        "S3 native conditional write capability unavailable"
+    );
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(Mutex::new(None));
+    let gate = OneShotConditionalPutGate {
+        inner: ReqwestTransport::new(build_no_retry_http_client()?),
+        op_meta: op.clone(),
+        relative_key: relative_key.to_owned(),
+        condition: condition.clone(),
+        expected_len: body.len() as u64,
+        expected_digest: hash_bytes(body),
+        attempts: attempts.clone(),
+        sent: sent.clone(),
+        observed: observed.clone(),
+    };
+    let isolated = op
+        .clone()
+        .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
+    let payload = body.to_vec();
+    let res = runtime.block_on(async {
+        match condition {
+            Condition::IfNoneMatchStar => isolated.write_with(relative_key, payload).if_not_exists(true).await,
+            Condition::IfMatch(tag) => isolated.write_with(relative_key, payload).if_match(tag).await,
+        }
+    });
+    ensure!(
+        attempts.load(Ordering::SeqCst) == 1 && sent.load(Ordering::SeqCst) == 1,
+        "S3 conditional PUT dispatch count invalid"
+    );
+    let obs = observed.lock().unwrap().clone();
+    match (res, obs) {
+        (Ok(_), Some(PutWireObservation { status, etag: Some(tag) }))
+            if matches!(status, 200 | 201) && s3_preview_strong_etag(&tag) =>
+        {
+            Ok(ConditionalPutOutcome::Committed { status, etag: tag })
+        }
+        (Err(e), Some(PutWireObservation { status, .. }))
+            if e.kind() == ErrorKind::ConditionNotMatch || matches!(status, 409 | 412) =>
+        {
+            Ok(ConditionalPutOutcome::PreconditionFailed { status })
+        }
+        (Err(e), None) => Err(anyhow::anyhow!("S3 conditional PUT transport lost before response: {e}")),
+        (Err(e), Some(PutWireObservation { status, .. })) => Err(anyhow::anyhow!(
+            "S3 conditional PUT failed with HTTP {status}: {e}"
+        )),
+        (Ok(_), _) => bail!("S3 conditional PUT succeeded without verified strong ETag receipt"),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConditionalReadError {
+    PreconditionFailed412,
+    IntegrityOrTransport(String),
+}
+
+impl std::fmt::Display for ConditionalReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PreconditionFailed412 => f.write_str("S3 conditional GET 412 Precondition Failed"),
+            Self::IntegrityOrTransport(s) => f.write_str(s),
+        }
+    }
+}
+impl std::error::Error for ConditionalReadError {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedRangeWireReceipt {
+    pub http_status: u16,
+    pub etag: String,
+    pub range_header: String,
+    pub content_range_header: String,
+    pub bytes_len: u64,
+    pub blake3_digest: String,
+}
+
+enum ExpectedGetShape {
+    Full {
+        max_len: u64,
+        expected_len: Option<u64>,
+        expected_digest: Option<String>,
+    },
+    Range206 {
+        range_header: String,
+        content_range_header: String,
+        expected_len: u64,
+        expected_digest: Option<String>,
+    },
+}
+
+struct OneShotConditionalGetGate<T: HttpTransport> {
+    inner: T,
+    op_meta: Operator,
+    relative_key: String,
+    if_match: String,
+    shape: ExpectedGetShape,
+    owner_fence: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+    attempts: Arc<AtomicUsize>,
+    sent: Arc<AtomicUsize>,
+    observed_status: Arc<AtomicUsize>,
+}
+
+impl<T: HttpTransport> HttpTransport for OneShotConditionalGetGate<T> {
+    async fn fetch(&self, req: http::Request<Buffer>) -> opendal::Result<http::Response<HttpBody>> {
+        if self.attempts.fetch_add(1, Ordering::SeqCst) != 0 {
+            return Err(transport_err("S3 conditional GET retry refused"));
+        }
+        if let Some(fence) = &self.owner_fence {
+            fence().map_err(|_| transport_err("S3 Data owner changed before GET"))?;
+        }
+        if req.method() != http::Method::GET
+            || !req.body().is_empty()
+            || !verify_dedicated_s3_request_target(&self.op_meta, &self.relative_key, req.uri())
+        {
+            return Err(transport_err("S3 conditional GET target or method mismatch"));
+        }
+        let h = req.headers();
+        if unique_header(h, header::IF_MATCH)? != Some(self.if_match.as_str())
+            || unique_header(h, header::IF_NONE_MATCH)?.is_some()
+            || unique_header(h, header::IF_MODIFIED_SINCE)?.is_some()
+            || unique_header(h, header::IF_UNMODIFIED_SINCE)?.is_some()
+            || unique_header(h, header::PROXY_AUTHORIZATION)?.is_some()
+            || unique_header(h, header::ACCEPT_ENCODING)?.is_some_and(|v| v != "identity")
+            || unique_header(h, header::AUTHORIZATION)?
+                .is_none_or(|v| !v.starts_with("AWS4-HMAC-SHA256 "))
+        {
+            return Err(transport_err("S3 conditional GET signed header shape mismatch"));
+        }
+        match &self.shape {
+            ExpectedGetShape::Full { .. } => {
+                if unique_header(h, header::RANGE)?.is_some() {
+                    return Err(transport_err("S3 full conditional GET carried unexpected Range"));
+                }
+            }
+            ExpectedGetShape::Range206 { range_header, .. } => {
+                if unique_header(h, header::RANGE)? != Some(range_header.as_str()) {
+                    return Err(transport_err("S3 range conditional GET Range header mismatch"));
+                }
+            }
+        }
+        if let Some(fence) = &self.owner_fence {
+            fence().map_err(|_| transport_err("S3 Data owner changed before wire send"))?;
+        }
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        let response = self
+            .inner
+            .fetch(req)
+            .await
+            .map_err(|_| transport_err("S3 conditional GET transport failed"))?;
+        let (parts, body) = response.into_parts();
+        let status = parts.status.as_u16();
+        self.observed_status.store(status as usize, Ordering::SeqCst);
+        if status == 412 {
+            return Ok(http::Response::from_parts(parts, body));
+        }
+        let rh = &parts.headers;
+        if unique_header(rh, header::ETAG)? != Some(self.if_match.as_str())
+            || unique_header(rh, header::CONTENT_ENCODING)?.is_some_and(|v| v != "identity")
+        {
+            return Err(transport_err("S3 conditional GET response ETag mismatch or weak ETag"));
+        }
+        let (cap_len, exact_len, want_digest) = match &self.shape {
+            ExpectedGetShape::Full {
+                max_len,
+                expected_len,
+                expected_digest,
+            } => {
+                if status != 200 || unique_header(rh, header::CONTENT_RANGE)?.is_some() {
+                    return Err(transport_err("S3 conditional full GET status/Content-Range invalid"));
+                }
+                if let Some(cl) = unique_header(rh, header::CONTENT_LENGTH)? {
+                    let parsed = cl
+                        .parse::<u64>()
+                        .map_err(|_| transport_err("invalid Content-Length"))?;
+                    if parsed > *max_len || expected_len.is_some_and(|w| parsed != w) {
+                        return Err(transport_err("S3 conditional full GET Content-Length mismatch"));
+                    }
+                }
+                (*max_len, *expected_len, expected_digest.as_deref())
+            }
+            ExpectedGetShape::Range206 {
+                content_range_header,
+                expected_len,
+                expected_digest,
+                ..
+            } => {
+                if status != 206 {
+                    return Err(transport_err("S3 conditional range GET did not return 206 Partial Content"));
+                }
+                if unique_header(rh, header::CONTENT_RANGE)? != Some(content_range_header.as_str()) {
+                    return Err(transport_err("S3 conditional range GET Content-Range mismatch"));
+                }
+                if let Some(cl) = unique_header(rh, header::CONTENT_LENGTH)? {
+                    if cl.parse::<u64>().ok() != Some(*expected_len) {
+                        return Err(transport_err("S3 conditional range GET Content-Length mismatch"));
+                    }
+                }
+                (*expected_len, Some(*expected_len), expected_digest.as_deref())
+            }
+        };
+
+        if let Some(fence) = &self.owner_fence {
+            fence().map_err(|_| transport_err("S3 Data owner changed after headers"))?;
+        }
+        let mut body = body.map_inner(|stream| {
+            Box::new(stream.filter(|v| {
+                futures_util::future::ready(v.as_ref().map_or(true, |b| !b.is_empty()))
+            }))
+        });
+        let mut out = Vec::new();
+        let mut hasher = blake3::Hasher::new();
+        loop {
+            let chunk_buf = body
+                .read()
+                .await
+                .map_err(|_| transport_err("S3 conditional GET body truncated or disconnected"))?;
+            if chunk_buf.is_empty() {
+                break;
+            }
+            if out
+                .len()
+                .checked_add(chunk_buf.len())
+                .is_none_or(|n| n as u64 > cap_len)
+            {
+                return Err(transport_err("S3 conditional GET body exceeded declared bound"));
+            }
+            for slice in chunk_buf {
+                hasher.update(&slice);
+                out.extend_from_slice(&slice);
+            }
+        }
+        if let Some(want_len) = exact_len {
+            if out.len() as u64 != want_len {
+                return Err(transport_err("S3 conditional GET body truncated before expected length"));
+            }
+        }
+        let got_digest = hasher.finalize().to_hex().to_string();
+        if let Some(want_d) = want_digest {
+            if got_digest != want_d {
+                return Err(transport_err("S3 conditional GET body BLAKE3 digest mismatch"));
+            }
+        }
+        if let Some(fence) = &self.owner_fence {
+            fence().map_err(|_| transport_err("S3 Data owner changed after body verification"))?;
+        }
+        let len = out.len() as u64;
+        let stream = futures_util::stream::iter(vec![Ok(Buffer::from(out))]);
+        Ok(http::Response::from_parts(parts, HttpBody::new(stream, Some(len))))
+    }
+}
+
+pub(crate) fn s3_conditional_get_full_once(
+    op: &Operator,
+    runtime: &tokio::runtime::Runtime,
+    relative_key: &str,
+    if_match: &str,
+    max_len: u64,
+    expected_len: Option<u64>,
+    expected_digest: Option<&str>,
+) -> std::result::Result<Vec<u8>, ConditionalReadError> {
+    if !s3_preview_strong_etag(if_match) {
+        return Err(ConditionalReadError::IntegrityOrTransport(
+            "strong quoted ETag required for conditional GET".into(),
+        ));
+    }
+    let client = build_no_retry_http_client()
+        .map_err(|e| ConditionalReadError::IntegrityOrTransport(e.to_string()))?;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::new(AtomicUsize::new(0));
+    let observed_status = Arc::new(AtomicUsize::new(0));
+    let gate = OneShotConditionalGetGate {
+        inner: ReqwestTransport::new(client),
+        op_meta: op.clone(),
+        relative_key: relative_key.to_owned(),
+        if_match: if_match.to_owned(),
+        shape: ExpectedGetShape::Full {
+            max_len,
+            expected_len,
+            expected_digest: expected_digest.map(str::to_owned),
+        },
+        owner_fence: None,
+        attempts: attempts.clone(),
+        sent: sent.clone(),
+        observed_status: observed_status.clone(),
+    };
+    let isolated = op
+        .clone()
+        .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
+    let res = runtime.block_on(async { isolated.read_with(relative_key).if_match(if_match).await });
+    match res {
+        Ok(buf) => {
+            if attempts.load(Ordering::SeqCst) != 1 || sent.load(Ordering::SeqCst) != 1 {
+                return Err(ConditionalReadError::IntegrityOrTransport(
+                    "unexpected GET dispatch count".into(),
+                ));
+            }
+            let bytes = buf.to_vec();
+            if let Some(w) = expected_len {
+                if bytes.len() as u64 != w {
+                    return Err(ConditionalReadError::IntegrityOrTransport(
+                        "conditional full GET length mismatch".into(),
+                    ));
+                }
+            }
+            if let Some(d) = expected_digest {
+                if hash_bytes(&bytes) != d {
+                    return Err(ConditionalReadError::IntegrityOrTransport(
+                        "conditional full GET digest mismatch".into(),
+                    ));
+                }
+            }
+            Ok(bytes)
+        }
+        Err(e)
+            if e.kind() == ErrorKind::ConditionNotMatch
+                || observed_status.load(Ordering::SeqCst) == 412 =>
+        {
+            Err(ConditionalReadError::PreconditionFailed412)
+        }
+        Err(e) => Err(ConditionalReadError::IntegrityOrTransport(e.to_string())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn s3_conditional_get_range_206_once(
+    op: &Operator,
+    runtime: &tokio::runtime::Runtime,
+    relative_key: &str,
+    if_match: &str,
+    offset: u64,
+    len: u64,
+    total_object_len: u64,
+    expected_digest: Option<&str>,
+    owner_fence: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+) -> std::result::Result<(Vec<u8>, VerifiedRangeWireReceipt), ConditionalReadError> {
+    if !s3_preview_strong_etag(if_match) {
+        return Err(ConditionalReadError::IntegrityOrTransport(
+            "strong quoted ETag required for conditional 206 range GET".into(),
+        ));
+    }
+    let Some(end_excl) = offset.checked_add(len) else {
+        return Err(ConditionalReadError::IntegrityOrTransport(
+            "range offset overflow".into(),
+        ));
+    };
+    if len == 0 || end_excl > total_object_len {
+        return Err(ConditionalReadError::IntegrityOrTransport(
+            "range bounds exceed total object length".into(),
+        ));
+    }
+    let range_header = format!("bytes={}-{}", offset, end_excl - 1);
+    let content_range_header = format!("bytes {}-{}/{}", offset, end_excl - 1, total_object_len);
+    let client = build_no_retry_http_client()
+        .map_err(|e| ConditionalReadError::IntegrityOrTransport(e.to_string()))?;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::new(AtomicUsize::new(0));
+    let observed_status = Arc::new(AtomicUsize::new(0));
+    let gate = OneShotConditionalGetGate {
+        inner: ReqwestTransport::new(client),
+        op_meta: op.clone(),
+        relative_key: relative_key.to_owned(),
+        if_match: if_match.to_owned(),
+        shape: ExpectedGetShape::Range206 {
+            range_header: range_header.clone(),
+            content_range_header: content_range_header.clone(),
+            expected_len: len,
+            expected_digest: expected_digest.map(str::to_owned),
+        },
+        owner_fence,
+        attempts: attempts.clone(),
+        sent: sent.clone(),
+        observed_status: observed_status.clone(),
+    };
+    let isolated = op
+        .clone()
+        .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
+    let res = runtime.block_on(async {
+        isolated
+            .read_with(relative_key)
+            .if_match(if_match)
+            .range(offset..end_excl)
+            .await
+    });
+    match res {
+        Ok(buf) => {
+            if attempts.load(Ordering::SeqCst) != 1
+                || sent.load(Ordering::SeqCst) != 1
+                || observed_status.load(Ordering::SeqCst) != 206
+            {
+                return Err(ConditionalReadError::IntegrityOrTransport(
+                    "S3 range GET did not complete with single 206 Partial Content response".into(),
+                ));
+            }
+            let bytes = buf.to_vec();
+            if bytes.len() as u64 != len {
+                return Err(ConditionalReadError::IntegrityOrTransport(
+                    "S3 range GET returned wrong byte count".into(),
+                ));
+            }
+            let digest = hash_bytes(&bytes);
+            if let Some(want) = expected_digest {
+                if digest != want {
+                    return Err(ConditionalReadError::IntegrityOrTransport(
+                        "S3 range GET BLAKE3 digest mismatch".into(),
+                    ));
+                }
+            }
+            Ok((
+                bytes,
+                VerifiedRangeWireReceipt {
+                    http_status: 206,
+                    etag: if_match.to_owned(),
+                    range_header,
+                    content_range_header,
+                    bytes_len: len,
+                    blake3_digest: digest,
+                },
+            ))
+        }
+        Err(e)
+            if e.kind() == ErrorKind::ConditionNotMatch
+                || observed_status.load(Ordering::SeqCst) == 412 =>
+        {
+            Err(ConditionalReadError::PreconditionFailed412)
+        }
+        Err(e) => Err(ConditionalReadError::IntegrityOrTransport(e.to_string())),
+    }
+}
+
+/// Execute an authorized `s3_data_pack_scope::RangePlan` with strict pre/post owner
+/// checks, `206 Partial Content`, unique strong `ETag`, `Content-Range`, and bounded digest.
+pub fn execute_authorized_data_pack_range<O: DataPackScopeOwner + Send + Sync + 'static>(
+    store: &Store,
+    owner: Arc<O>,
+    plan: &RangePlan,
+) -> Result<(Vec<u8>, VerifiedRangeWireReceipt)> {
+    let Store::Remote { op, runtime, .. } = store else {
+        bail!("S3 Store required for Data pack range execution");
+    };
+    let expected_scope = plan.scope().clone();
+    let expected_selected = plan.selected().clone();
+    let op_for_fence = op.clone();
+    let owner_for_fence = owner.clone();
+    let fence: Arc<dyn Fn() -> Result<()> + Send + Sync> = Arc::new(move || {
+        let cur = s3_data_pack_scope::current(&op_for_fence, owner_for_fence.as_ref())?;
+        ensure!(
+            cur == expected_scope
+                && owner_for_fence.authorizes_selected(
+                    &op_for_fence,
+                    &expected_scope,
+                    &expected_selected
+                )?,
+            "Data pack selected owner changed during range fetch"
+        );
+        Ok(())
+    });
+    fence()?;
+    let (bytes, receipt) = s3_conditional_get_range_206_once(
+        op,
+        runtime,
+        plan.pack_key(),
+        plan.if_match(),
+        plan.selected().entry.offset,
+        plan.length(),
+        plan.selected().pack.len,
+        Some(plan.stored_digest()),
+        Some(fence.clone()),
+    )
+    .map_err(|e| anyhow::anyhow!("Data pack conditional range failed: {e}"))?;
+    ensure!(
+        receipt.range_header == plan.range()
+            && receipt.content_range_header == plan.content_range()
+            && receipt.etag == plan.if_match()
+            && receipt.bytes_len == plan.length()
+            && receipt.blake3_digest == plan.stored_digest(),
+        "Data pack range wire receipt differed from RangePlan"
+    );
+    fence()?;
+    Ok((bytes, receipt))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3ConditionalProbeEvidence {
+    pub probe_key: String,
+    pub create_status: u16,
+    pub occupied_create_rejected_status: u16,
+    pub update_if_match_status: u16,
+    pub stale_if_match_rejected_status: u16,
+    pub range_206_status: u16,
+    pub range_content_range: String,
+    pub wrong_etag_range_rejected_412: bool,
+    pub strong_etag_gen1: String,
+    pub strong_etag_gen2: String,
+    pub probe_cleaned_up: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DirectPackSplitSupport {
+    SupportedRemoteConditional {
+        evidence: S3ConditionalProbeEvidence,
+    },
+    SupportedLocalAtomicBaseline {
+        note: String,
+    },
+    ExplicitlyUnsupported {
+        reason: String,
+    },
+    UntestedExplicitlyDisabled {
+        reason: String,
+    },
+}
+
+impl DirectPackSplitSupport {
+    pub fn remote_pack_split_enabled(&self) -> bool {
+        matches!(self, Self::SupportedRemoteConditional { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectBackendMatrixRow {
+    pub backend_label: String,
+    pub backend_scheme: String,
+    pub remote_pack_enabled: bool,
+    pub remote_split_enabled: bool,
+    pub ordinary_sync_preserved: bool,
+    pub implicit_raw_fallback: bool,
+    pub support: DirectPackSplitSupport,
+}
+
+pub fn qualify_direct_pack_split_store(
+    store: &Store,
+    backend_label: &str,
+) -> DirectBackendMatrixRow {
+    match store {
+        Store::Local(_) => DirectBackendMatrixRow {
+            backend_label: backend_label.to_owned(),
+            backend_scheme: "local".into(),
+            remote_pack_enabled: false,
+            remote_split_enabled: false,
+            ordinary_sync_preserved: true,
+            implicit_raw_fallback: false,
+            support: DirectPackSplitSupport::SupportedLocalAtomicBaseline {
+                note: "Local NTFS uses dedicated LocalManagedRepository atomic PackStore/V4 baseline; remote HTTP CAS adapter not needed".into(),
+            },
+        },
+        Store::Sftp(_) => DirectBackendMatrixRow {
+            backend_label: backend_label.to_owned(),
+            backend_scheme: "sftp".into(),
+            remote_pack_enabled: false,
+            remote_split_enabled: false,
+            ordinary_sync_preserved: true,
+            implicit_raw_fallback: false,
+            support: DirectPackSplitSupport::ExplicitlyUnsupported {
+                reason: "SFTP v3/OpenSSH lacks HTTP strong-ETag If-None-Match/If-Match head CAS and conditional 206 Content-Range validators; kept explicitly disabled while preserving ordinary Direct SFTP sync".into(),
+            },
+        },
+        Store::Ftp(_) => DirectBackendMatrixRow {
+            backend_label: backend_label.to_owned(),
+            backend_scheme: "ftp_ftps".into(),
+            remote_pack_enabled: false,
+            remote_split_enabled: false,
+            ordinary_sync_preserved: true,
+            implicit_raw_fallback: false,
+            support: DirectPackSplitSupport::UntestedExplicitlyDisabled {
+                reason: "FTP/FTPS lacks conditional CAS semantics and is deferred/untested in this release baseline; kept explicitly disabled".into(),
+            },
+        },
+        Store::Remote { op, runtime, .. } => {
+            let scheme = op.info().scheme().to_owned();
+            if scheme == "webdav" {
+                return DirectBackendMatrixRow {
+                    backend_label: backend_label.to_owned(),
+                    backend_scheme: "webdav".into(),
+                    remote_pack_enabled: false,
+                    remote_split_enabled: false,
+                    ordinary_sync_preserved: true,
+                    implicit_raw_fallback: false,
+                    support: DirectPackSplitSupport::ExplicitlyUnsupported {
+                        reason: "Direct WebDAV lacks verified universal atomic If-None-Match/strong-ETag If-Match head CAS and conditional 206 range semantics across WebDAV servers; kept explicitly disabled while preserving ordinary Direct WebDAV MOVE staging sync".into(),
+                    },
+                };
+            }
+            if scheme != "s3" {
+                return DirectBackendMatrixRow {
+                    backend_label: backend_label.to_owned(),
+                    backend_scheme: scheme.clone(),
+                    remote_pack_enabled: false,
+                    remote_split_enabled: false,
+                    ordinary_sync_preserved: true,
+                    implicit_raw_fallback: false,
+                    support: DirectPackSplitSupport::ExplicitlyUnsupported {
+                        reason: format!("remote scheme '{scheme}' does not implement conditional S3 CAS"),
+                    },
+                };
+            }
+            match run_live_s3_pack_split_wire_probe(op, runtime) {
+                Ok(evidence) => DirectBackendMatrixRow {
+                    backend_label: backend_label.to_owned(),
+                    backend_scheme: "s3".into(),
+                    remote_pack_enabled: true,
+                    remote_split_enabled: true,
+                    ordinary_sync_preserved: true,
+                    implicit_raw_fallback: false,
+                    support: DirectPackSplitSupport::SupportedRemoteConditional { evidence },
+                },
+                Err(err) => DirectBackendMatrixRow {
+                    backend_label: backend_label.to_owned(),
+                    backend_scheme: "s3".into(),
+                    remote_pack_enabled: false,
+                    remote_split_enabled: false,
+                    ordinary_sync_preserved: true,
+                    implicit_raw_fallback: false,
+                    support: DirectPackSplitSupport::ExplicitlyUnsupported {
+                        reason: format!("S3 endpoint failed live conditional CAS/206 range qualification: {err}"),
+                    },
+                },
+            }
+        }
+    }
+}
+
+pub fn qualify_untested_ftp_ftps_row(backend_label: &str) -> DirectBackendMatrixRow {
+    DirectBackendMatrixRow {
+        backend_label: backend_label.to_owned(),
+        backend_scheme: "ftp_ftps".into(),
+        remote_pack_enabled: false,
+        remote_split_enabled: false,
+        ordinary_sync_preserved: true,
+        implicit_raw_fallback: false,
+        support: DirectPackSplitSupport::UntestedExplicitlyDisabled {
+            reason: "FTP/FTPS deferred per baseline acceptance scope; explicitly disabled in Direct Pack/Split".into(),
+        },
+    }
+}
+
+fn run_live_s3_pack_split_wire_probe(
+    op: &Operator,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<S3ConditionalProbeEvidence> {
+    let info = op.info();
+    ensure!(
+        info.scheme() == "s3" && info.root().len() > 1,
+        "Direct S3 Pack/Split requires a dedicated non-root S3 prefix (e.g. '/prefix/')"
+    );
+    let nonce = &random_hex32()?[..32];
+    let key = format!(".cloudsync-direct/pack-split-probe/{nonce}/object");
+    let body_v1 = b"cloudsync-p6-probe-gen1-0123456789abcdef";
+    let body_v2 = b"cloudsync-p6-probe-gen2-FEDCBA9876543210-extra";
+    let body_rival = b"cloudsync-p6-probe-rival-must-not-overwrite";
+
+    let (create_status, etag_1) = match s3_conditional_put_once(
+        op,
+        runtime,
+        &key,
+        body_v1,
+        &Condition::IfNoneMatchStar,
+    )? {
+        ConditionalPutOutcome::Committed { status, etag } => (status, etag),
+        ConditionalPutOutcome::PreconditionFailed { status } => {
+            bail!("fresh probe key unexpectedly rejected If-None-Match: * with HTTP {status}")
+        }
+    };
+
+    let occupied_status = match s3_conditional_put_once(
+        op,
+        runtime,
+        &key,
+        body_rival,
+        &Condition::IfNoneMatchStar,
+    )? {
+        ConditionalPutOutcome::PreconditionFailed { status } => status,
+        ConditionalPutOutcome::Committed { .. } => {
+            bail!("S3 service ignored If-None-Match: * and overwrote occupied probe key")
+        }
+    };
+    let check_v1 = s3_conditional_get_full_once(
+        op,
+        runtime,
+        &key,
+        &etag_1,
+        1024,
+        Some(body_v1.len() as u64),
+        Some(&hash_bytes(body_v1)),
+    )
+    .map_err(|e| anyhow::anyhow!("occupied create altered v1 object: {e}"))?;
+    ensure!(check_v1 == body_v1, "v1 probe content mutated");
+
+    let (update_status, etag_2) = match s3_conditional_put_once(
+        op,
+        runtime,
+        &key,
+        body_v2,
+        &Condition::IfMatch(etag_1.clone()),
+    )? {
+        ConditionalPutOutcome::Committed { status, etag } => (status, etag),
+        ConditionalPutOutcome::PreconditionFailed { status } => {
+            bail!("exact If-Match update unexpectedly rejected with HTTP {status}")
+        }
+    };
+    ensure!(etag_2 != etag_1, "S3 service reused identical ETag across distinct content");
+
+    let stale_status = match s3_conditional_put_once(
+        op,
+        runtime,
+        &key,
+        body_rival,
+        &Condition::IfMatch(etag_1.clone()),
+    )? {
+        ConditionalPutOutcome::PreconditionFailed { status } => status,
+        ConditionalPutOutcome::Committed { .. } => {
+            bail!("S3 service ignored stale If-Match and overwrote newer generation")
+        }
+    };
+
+    let slice = &body_v2[8..28];
+    let (got_slice, range_receipt) = s3_conditional_get_range_206_once(
+        op,
+        runtime,
+        &key,
+        &etag_2,
+        8,
+        20,
+        body_v2.len() as u64,
+        Some(&hash_bytes(slice)),
+        None,
+    )
+    .map_err(|e| anyhow::anyhow!("206 conditional range read failed: {e}"))?;
+    ensure!(got_slice == slice, "206 range slice bytes differed");
+
+    let wrong_range = s3_conditional_get_range_206_once(
+        op,
+        runtime,
+        &key,
+        &etag_1,
+        8,
+        20,
+        body_v2.len() as u64,
+        None,
+        None,
+    );
+    ensure!(
+        matches!(wrong_range, Err(ConditionalReadError::PreconditionFailed412)),
+        "S3 service did not reject stale If-Match on range GET with 412"
+    );
+
+    let cleaned = if op.info().capability().delete_with_if_match {
+        runtime
+            .block_on(async { op.delete_with(&key).if_match(&etag_2).await })
+            .is_ok()
+    } else {
+        false
+    };
+
+    Ok(S3ConditionalProbeEvidence {
+        probe_key: key,
+        create_status,
+        occupied_create_rejected_status: occupied_status,
+        update_if_match_status: update_status,
+        stale_if_match_rejected_status: stale_status,
+        range_206_status: range_receipt.http_status,
+        range_content_range: range_receipt.content_range_header,
+        wrong_etag_range_rejected_412: true,
+        strong_etag_gen1: etag_1,
+        strong_etag_gen2: etag_2,
+        probe_cleaned_up: cleaned,
+    })
+}
+
+// ============================================================================
+// Direct S3 Data Pack Publication, 4-Boundary Durable Journal & Cold 206 Reader
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalPackInput {
+    pub relative_path: String,
+    pub directory_id: String,
+    pub parent_id: String,
+    pub logical_id: String,
+    pub logical_revision: u64,
+    pub policy_revision: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PackFaultBoundary {
+    #[default]
+    None,
+    DisconnectAfterPackBody,
+    DisconnectAfterManifest,
+    DisconnectAtHeadBeforeSend,
+    DisconnectAtHeadLostResponse,
+    DisconnectBeforeBaseline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDataPackHeadWire {
+    pub schema: u32,
+    pub domain: String,
+    pub repo_id: String,
+    pub binding_id: String,
+    pub generation: u64,
+    pub manifest: HistoricalSeal,
+    pub predecessor_head_etag: Option<String>,
+    pub predecessor_manifest_digest: Option<String>,
+    pub pack_etags: BTreeMap<String, String>,
+}
+
+impl RemoteDataPackHeadWire {
+    fn validate(&self, binding_id: &str, repo_id: &str) -> Result<()> {
+        ensure!(
+            self.schema == 1
+                && self.domain == "data-pack-v1"
+                && self.binding_id == binding_id
+                && self.repo_id == repo_id
+                && self.generation == self.manifest.generation
+                && self.manifest.valid()
+                && self
+                    .predecessor_head_etag
+                    .as_ref()
+                    .is_none_or(|t| s3_preview_strong_etag(t))
+                && self
+                    .predecessor_manifest_digest
+                    .as_ref()
+                    .is_none_or(|d| valid_hex64(d))
+                && !self.pack_etags.is_empty()
+                && self
+                    .pack_etags
+                    .iter()
+                    .all(|(id, tag)| valid_hex64(id) && s3_preview_strong_etag(tag)),
+            "invalid RemoteDataPackHeadWire"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PackJournalIntent {
+    schema: u32,
+    proposal_id: String,
+    repo_id: String,
+    binding_id: String,
+    owner_incarnation: String,
+    remote_epoch: String,
+    expected_predecessor: Option<Head>,
+    next_generation: u64,
+    packs: Vec<PackInfo>,
+    entries: Vec<Entry>,
+    sealed_manifest_digest: String,
+    sealed_manifest_bytes: u64,
+    held_singleton_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PackJournalBodyReceipt {
+    proposal_id: String,
+    pack_etags: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PackJournalManifestReceipt {
+    proposal_id: String,
+    manifest_seal: HistoricalSeal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PackJournalHeadReceipt {
+    proposal_id: String,
+    head: Head,
+    pack_etags: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackBaselineRecord {
+    pub schema: u32,
+    pub proposal_id: String,
+    pub generation: u64,
+    pub head: Head,
+    pub pack_etags: BTreeMap<String, String>,
+    pub committed_logical_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedPackGenerationReceipt {
+    pub proposal_id: String,
+    pub generation: u64,
+    pub head: Head,
+    pub pack_count: usize,
+    pub entry_count: usize,
+    pub pack_etags: BTreeMap<String, String>,
+    pub held_singleton_paths: Vec<String>,
+    pub baseline_digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PackPublishOutcome {
+    Committed(CommittedPackGenerationReceipt),
+    SingletonPendingHold {
+        held_singleton_paths: Vec<String>,
+    },
+    ConflictHold {
+        proposal_id: String,
+        attempted_generation: u64,
+        http_status: u16,
+    },
+    InterruptedHold {
+        proposal_id: String,
+        boundary: String,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reopen_state", rename_all = "snake_case")]
+pub enum PackReopenStatus {
+    CleanIdle {
+        remote_head: Option<Head>,
+        local_baseline_generation: u64,
+    },
+    HeldAtPackBody {
+        proposal_id: String,
+        verified_remote_packs: usize,
+        expected_packs: usize,
+    },
+    HeldAtManifest {
+        proposal_id: String,
+        manifest_verified_on_remote: bool,
+    },
+    HeldAtHeadUncommitted {
+        proposal_id: String,
+        remote_head_generation: u64,
+    },
+    HeldMultiHeadConflict {
+        proposal_id: String,
+        local_manifest_digest: String,
+        remote_head_generation: u64,
+        remote_manifest_digest: String,
+        rival_generation_digests: Vec<String>,
+    },
+    ConfirmedRemoteHeadCommittedBaselinePending {
+        proposal_id: String,
+        confirmed_head: Head,
+        pack_etags: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColdRecordReadReceipt {
+    pub logical_id: String,
+    pub generation: u64,
+    pub pack_id: String,
+    pub pack_len: u64,
+    pub offset: u64,
+    pub stored_len: u64,
+    pub format: Format,
+    pub encrypted: bool,
+    pub wire: VerifiedRangeWireReceipt,
+    pub plaintext: Vec<u8>,
+}
+
+struct AuthenticatedPackSessionOwner {
+    scope: Mutex<Scope>,
+    authorized_next_digest: Mutex<Option<String>>,
+    authorized_selected: Mutex<Option<Selected>>,
+}
+
+impl DataPackScopeOwner for AuthenticatedPackSessionOwner {
+    fn current(&self, _op: &Operator) -> Result<Option<Scope>> {
+        Ok(Some(self.scope.lock().unwrap().clone()))
+    }
+    fn authorizes_transition(
+        &self,
+        _op: &Operator,
+        scope: &Scope,
+        next: &Manifest,
+        immutable: &HistoricalSeal,
+    ) -> Result<bool> {
+        let cur = self.scope.lock().unwrap().clone();
+        let want = self.authorized_next_digest.lock().unwrap().clone();
+        Ok(scope == &cur
+            && want.as_deref() == Some(immutable.digest.as_str())
+            && next.generation == immutable.generation
+            && next.binding_id == cur.binding_id)
+    }
+    fn authorizes_selected(
+        &self,
+        _op: &Operator,
+        scope: &Scope,
+        view: &Selected,
+    ) -> Result<bool> {
+        let cur = self.scope.lock().unwrap().clone();
+        let want = self.authorized_selected.lock().unwrap().clone();
+        Ok(scope == &cur && want.as_ref() == Some(view))
+    }
+}
+
+pub struct DirectS3DataPackSession {
+    store: Store,
+    binding: Binding,
+    binding_id: String,
+    repo_id: String,
+    owner_incarnation: String,
+    remote_epoch: String,
+    state_dir: PathBuf,
+    head_race_barrier: Option<Arc<Barrier>>,
+}
+
+impl DirectS3DataPackSession {
+    pub fn open_qualified(
+        store: Store,
+        binding: Binding,
+        repo_id: &str,
+        owner_incarnation: &str,
+        remote_epoch: &str,
+        state_dir: &Path,
+    ) -> Result<Self> {
+        ensure!(
+            valid_hex64(repo_id) && valid_hex64(owner_incarnation) && valid_hex64(remote_epoch),
+            "invalid Data pack repository/owner/epoch digest identifiers"
+        );
+        let row = qualify_direct_pack_split_store(&store, "direct-pack-open");
+        ensure!(
+            row.support.remote_pack_split_enabled(),
+            "Direct Pack disabled for backend '{}': {:?}",
+            row.backend_scheme,
+            row.support
+        );
+        let binding_id = pack_binding(&binding)?;
+        fs::create_dir_all(state_dir)?;
+        Ok(Self {
+            store,
+            binding,
+            binding_id,
+            repo_id: repo_id.to_owned(),
+            owner_incarnation: owner_incarnation.to_owned(),
+            remote_epoch: remote_epoch.to_owned(),
+            state_dir: state_dir.to_path_buf(),
+            head_race_barrier: None,
+        })
+    }
+
+    pub fn with_head_race_barrier(mut self, barrier: Arc<Barrier>) -> Self {
+        self.head_race_barrier = Some(barrier);
+        self
+    }
+
+    pub fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
+    pub fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    fn s3_parts(&self) -> Result<(&Operator, &Arc<tokio::runtime::Runtime>)> {
+        let Store::Remote { op, runtime, .. } = &self.store else {
+            bail!("S3 Remote Store required");
+        };
+        Ok((op, runtime))
+    }
+
+    fn build_scope(&self, head: Option<Head>) -> Result<Scope> {
+        let (op, _) = self.s3_parts()?;
+        let s = Scope {
+            repo_id: self.repo_id.clone(),
+            binding_id: self.binding_id.clone(),
+            owner_incarnation: self.owner_incarnation.clone(),
+            remote_epoch: self.remote_epoch.clone(),
+            operator_name: op.info().name().to_owned(),
+            operator_root: op.info().root().to_owned(),
+            head,
+        };
+        ensure!(s.valid(), "invalid Direct S3 Data pack scope");
+        Ok(s)
+    }
+
+    fn journal_dir(&self) -> PathBuf {
+        self.state_dir.join("s3-data-pack-journal")
+    }
+    fn active_intent_path(&self) -> PathBuf {
+        self.journal_dir().join("active-intent.json")
+    }
+    fn active_body_receipt_path(&self) -> PathBuf {
+        self.journal_dir().join("active-pack-body-receipt.json")
+    }
+    fn active_manifest_receipt_path(&self) -> PathBuf {
+        self.journal_dir().join("active-manifest-receipt.json")
+    }
+    fn active_head_dispatched_path(&self) -> PathBuf {
+        self.journal_dir().join("active-head-dispatched.marker")
+    }
+    fn active_head_receipt_path(&self) -> PathBuf {
+        self.journal_dir().join("active-head-receipt.json")
+    }
+    fn latest_baseline_path(&self) -> PathBuf {
+        self.journal_dir().join("latest-baseline.json")
+    }
+
+    fn clear_active_journal_after_verified_baseline(&self) -> Result<()> {
+        for p in [
+            self.active_head_receipt_path(),
+            self.active_head_dispatched_path(),
+            self.active_manifest_receipt_path(),
+            self.active_body_receipt_path(),
+            self.active_intent_path(),
+        ] {
+            if p.exists() {
+                fs::remove_file(&p)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn observe_remote_head_readonly(&self) -> Result<Option<(Head, RemoteDataPackHeadWire)>> {
+        let (op, runtime) = self.s3_parts()?;
+        let base_scope = self.build_scope(None)?;
+        let head_key = base_scope.head_key()?;
+        let meta = match runtime.block_on(op.stat(&head_key)) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let etag = meta
+            .etag()
+            .context("remote Data pack head missing strong ETag")?
+            .to_owned();
+        ensure!(
+            meta.is_file()
+                && meta.content_length() > 0
+                && meta.content_length() <= HEAD_POINTER_MAX_BYTES
+                && s3_preview_strong_etag(&etag),
+            "remote Data pack head metadata invalid"
+        );
+        let raw = s3_conditional_get_full_once(
+            op,
+            runtime,
+            &head_key,
+            &etag,
+            HEAD_POINTER_MAX_BYTES,
+            Some(meta.content_length()),
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("read remote Data pack head failed: {e}"))?;
+        let wire: RemoteDataPackHeadWire = serde_json::from_slice(&raw)?;
+        wire.validate(&self.binding_id, &self.repo_id)?;
+        let head = Head {
+            etag,
+            pointer_digest: hash_bytes(&raw),
+            pointer_bytes: raw.len() as u64,
+            manifest: wire.manifest.clone(),
+        };
+        ensure!(head.valid(), "constructed Head failed validation");
+        Ok(Some((head, wire)))
+    }
+
+    fn list_generation_candidates_readonly(&self, generation: u64) -> Result<Vec<String>> {
+        let (op, runtime) = self.s3_parts()?;
+        let scope = self.build_scope(None)?;
+        let prefix = format!("{}/", scope.generations_prefix(generation)?);
+        let entries = match runtime.block_on(op.list(&prefix)) {
+            Ok(v) => v,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut digests = BTreeSet::new();
+        for e in entries {
+            let p = e.path().trim_end_matches('/');
+            if let Some(leaf) = p.rsplit('/').next() {
+                if valid_hex64(leaf) {
+                    digests.insert(leaf.to_owned());
+                }
+            }
+        }
+        Ok(digests.into_iter().collect())
+    }
+
+    fn verify_remote_object_readonly(
+        &self,
+        key: &str,
+        expected_len: u64,
+        expected_digest: &str,
+        max_len: u64,
+    ) -> Result<Option<String>> {
+        let (op, runtime) = self.s3_parts()?;
+        let meta = match runtime.block_on(op.stat(key)) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let Some(etag) = meta.etag().map(str::to_owned) else {
+            bail!("remote object {key} missing ETag");
+        };
+        ensure!(
+            meta.is_file()
+                && meta.content_length() == expected_len
+                && s3_preview_strong_etag(&etag),
+            "remote object {key} size/ETag mismatch"
+        );
+        let _ = s3_conditional_get_full_once(
+            op,
+            runtime,
+            key,
+            &etag,
+            max_len,
+            Some(expected_len),
+            Some(expected_digest),
+        )
+        .map_err(|e| anyhow::anyhow!("remote object {key} verification failed: {e}"))?;
+        Ok(Some(etag))
+    }
+
+    pub fn reopen_inspect_and_confirm(&self, codec: &impl RecordCodec) -> Result<PackReopenStatus> {
+        let remote = self.observe_remote_head_readonly()?;
+        let local_base_gen = if self.latest_baseline_path().exists() {
+            read_json_bounded::<PackBaselineRecord>(&self.latest_baseline_path(), HEAD_POINTER_MAX_BYTES)?
+                .0
+                .generation
+        } else {
+            0
+        };
+        if !self.active_intent_path().exists() {
+            return Ok(PackReopenStatus::CleanIdle {
+                remote_head: remote.map(|(h, _)| h),
+                local_baseline_generation: local_base_gen,
+            });
+        }
+
+        let (intent, _) =
+            read_json_bounded::<PackJournalIntent>(&self.active_intent_path(), S3_PREVIEW_MANIFEST_MAX)?;
+        ensure!(
+            intent.schema == 1
+                && intent.repo_id == self.repo_id
+                && intent.binding_id == self.binding_id,
+            "active pack intent repository/binding mismatch"
+        );
+        let scope_empty = self.build_scope(None)?;
+
+        if let Some((ref r_head, ref r_wire)) = remote {
+            if r_head.manifest.generation >= intent.next_generation {
+                let candidates = self.list_generation_candidates_readonly(intent.next_generation)?;
+                if r_head.manifest.generation == intent.next_generation
+                    && r_head.manifest.digest == intent.sealed_manifest_digest
+                {
+                    let m_key = scope_empty.historical_key(&r_head.manifest)?;
+                    let (op, runtime) = self.s3_parts()?;
+                    let m_wire = s3_conditional_get_full_once(
+                        op,
+                        runtime,
+                        &m_key,
+                        &r_head.manifest.etag,
+                        S3_PREVIEW_MANIFEST_MAX,
+                        Some(r_head.manifest.bytes),
+                        Some(&r_head.manifest.digest),
+                    )
+                    .map_err(|e| anyhow::anyhow!("reopen manifest readback failed: {e}"))?;
+                    let scope_with_head = self.build_scope(Some(r_head.clone()))?;
+                    let manifest =
+                        s3_data_pack_scope::verify_manifest(&scope_with_head, &r_head.manifest, &m_wire, codec)?;
+                    for entry in &intent.entries {
+                        let pack = manifest
+                            .packs
+                            .get(&entry.pack_id)
+                            .context("committed manifest missing intent pack")?;
+                        let pack_etag = r_wire
+                            .pack_etags
+                            .get(&pack.id)
+                            .context("committed head wire missing pack ETag")?;
+                        let (_, _) = s3_conditional_get_range_206_once(
+                            op,
+                            runtime,
+                            &scope_with_head.pack_key(&pack.id)?,
+                            pack_etag,
+                            entry.offset,
+                            entry.stored_len,
+                            pack.len,
+                            Some(&entry.stored_digest),
+                            None,
+                        )
+                        .map_err(|e| anyhow::anyhow!("reopen 206 range check failed: {e}"))?;
+                    }
+                    return Ok(PackReopenStatus::ConfirmedRemoteHeadCommittedBaselinePending {
+                        proposal_id: intent.proposal_id,
+                        confirmed_head: r_head.clone(),
+                        pack_etags: r_wire.pack_etags.clone(),
+                    });
+                }
+                return Ok(PackReopenStatus::HeldMultiHeadConflict {
+                    proposal_id: intent.proposal_id,
+                    local_manifest_digest: intent.sealed_manifest_digest,
+                    remote_head_generation: r_head.manifest.generation,
+                    remote_manifest_digest: r_head.manifest.digest.clone(),
+                    rival_generation_digests: candidates,
+                });
+            }
+        }
+
+        let mut verified_packs = 0usize;
+        for p in &intent.packs {
+            let p_key = scope_empty.pack_key(&p.id)?;
+            if self
+                .verify_remote_object_readonly(&p_key, p.len, &p.id, S3_PREVIEW_PACK_MAX)?
+                .is_some()
+            {
+                verified_packs += 1;
+            }
+        }
+        if !self.active_body_receipt_path().exists() || verified_packs < intent.packs.len() {
+            return Ok(PackReopenStatus::HeldAtPackBody {
+                proposal_id: intent.proposal_id,
+                verified_remote_packs: verified_packs,
+                expected_packs: intent.packs.len(),
+            });
+        }
+
+        let probe_seal_key = format!(
+            "{}/generations/{:020}/{}",
+            scope_empty.namespace()?,
+            intent.next_generation,
+            intent.sealed_manifest_digest
+        );
+        let manifest_on_remote = self
+            .verify_remote_object_readonly(
+                &probe_seal_key,
+                intent.sealed_manifest_bytes,
+                &intent.sealed_manifest_digest,
+                S3_PREVIEW_MANIFEST_MAX,
+            )?
+            .is_some();
+
+        if !self.active_head_dispatched_path().exists() {
+            return Ok(PackReopenStatus::HeldAtManifest {
+                proposal_id: intent.proposal_id,
+                manifest_verified_on_remote: manifest_on_remote,
+            });
+        }
+
+        let candidates = self.list_generation_candidates_readonly(intent.next_generation)?;
+        if candidates.iter().any(|d| d != &intent.sealed_manifest_digest) {
+            return Ok(PackReopenStatus::HeldMultiHeadConflict {
+                proposal_id: intent.proposal_id,
+                local_manifest_digest: intent.sealed_manifest_digest,
+                remote_head_generation: remote.as_ref().map_or(0, |(h, _)| h.manifest.generation),
+                remote_manifest_digest: remote
+                    .as_ref()
+                    .map_or_else(String::new, |(h, _)| h.manifest.digest.clone()),
+                rival_generation_digests: candidates,
+            });
+        }
+
+        Ok(PackReopenStatus::HeldAtHeadUncommitted {
+            proposal_id: intent.proposal_id,
+            remote_head_generation: remote.as_ref().map_or(0, |(h, _)| h.manifest.generation),
+        })
+    }
+
+    pub fn settle_confirmed_baseline_readonly(
+        &self,
+        codec: &impl RecordCodec,
+    ) -> Result<PackBaselineRecord> {
+        let status = self.reopen_inspect_and_confirm(codec)?;
+        let PackReopenStatus::ConfirmedRemoteHeadCommittedBaselinePending {
+            proposal_id,
+            confirmed_head,
+            pack_etags,
+        } = status
+        else {
+            bail!("cannot settle baseline without confirmed remote head commit; current state: {status:?}");
+        };
+        let (intent, _) =
+            read_json_bounded::<PackJournalIntent>(&self.active_intent_path(), S3_PREVIEW_MANIFEST_MAX)?;
+        let record = PackBaselineRecord {
+            schema: 1,
+            proposal_id,
+            generation: confirmed_head.manifest.generation,
+            head: confirmed_head,
+            pack_etags,
+            committed_logical_ids: intent
+                .entries
+                .iter()
+                .map(|e| e.identity.logical_id.clone())
+                .collect(),
+        };
+        if self.latest_baseline_path().exists() {
+            fs::remove_file(self.latest_baseline_path())?;
+        }
+        write_json_atomic_once(&self.latest_baseline_path(), &record)?;
+        self.clear_active_journal_after_verified_baseline()?;
+        Ok(record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_directory_batch(
+        &self,
+        inputs: &[LogicalPackInput],
+        desired_format: Format,
+        encrypted: bool,
+        key_version: Option<u32>,
+        pack_target_bytes: usize,
+        codec: &impl RecordCodec,
+        fault: PackFaultBoundary,
+    ) -> Result<PackPublishOutcome> {
+        ensure!(
+            PackBuilder::supports_target(Domain::Data, pack_target_bytes),
+            "unsupported Data pack target {pack_target_bytes}"
+        );
+        ensure!(
+            !self.active_intent_path().exists(),
+            "unresolved Data pack journal exists; run reopen_inspect_and_confirm (no blind replay)"
+        );
+        ensure!(!inputs.is_empty(), "empty Data pack batch");
+
+        let mut by_dir: BTreeMap<String, Vec<&LogicalPackInput>> = BTreeMap::new();
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_paths = BTreeSet::new();
+        for item in inputs {
+            ensure!(
+                valid_path(&item.relative_path)
+                    && valid_hex64(&item.directory_id)
+                    && valid_hex64(&item.parent_id)
+                    && valid_hex64(&item.logical_id)
+                    && item.logical_revision > 0
+                    && !item.bytes.is_empty()
+                    && item.bytes.len() <= immutable_pack::MAX_RECORD
+                    && seen_ids.insert(item.logical_id.clone())
+                    && seen_paths.insert(item.relative_path.to_ascii_lowercase()),
+                "invalid or duplicate LogicalPackInput '{}'",
+                item.relative_path
+            );
+            by_dir.entry(item.directory_id.clone()).or_default().push(item);
+        }
+
+        let stage_tmp = tempfile::Builder::new()
+            .prefix("cs-p6-pack-stage-")
+            .tempdir_in(&self.state_dir)?;
+        let builder = PackBuilder::new(stage_tmp.path().to_path_buf(), pack_target_bytes)?;
+
+        let mut held_singleton_paths = Vec::new();
+        let mut qualified_stages = Vec::new();
+        let mut qualified_entries = Vec::new();
+        let mut id_to_path = BTreeMap::new();
+
+        for (_dir_id, group) in by_dir {
+            if group.len() < 2 {
+                for single in group {
+                    held_singleton_paths.push(single.relative_path.clone());
+                }
+                continue;
+            }
+            let mut encoded_group = Vec::with_capacity(group.len());
+            for item in &group {
+                id_to_path.insert(item.logical_id.clone(), item.relative_path.clone());
+                let source_ver = hash_bytes(&item.bytes);
+                let enc = immutable_pack::prepare_scoped(
+                    item.logical_id.clone(),
+                    source_ver,
+                    item.logical_revision,
+                    item.policy_revision,
+                    self.binding_id.clone(),
+                    item.directory_id.clone(),
+                    Placement {
+                        parent_id: item.parent_id.clone(),
+                        temperature: 1,
+                    },
+                    Domain::Data,
+                    desired_format,
+                    encrypted,
+                    key_version,
+                    &item.bytes,
+                    codec,
+                )?;
+                encoded_group.push(enc);
+            }
+            let (stages, entries) =
+                builder.build(Domain::Data, &encoded_group, GroupMode::Directory, codec)?;
+            for st in stages {
+                let stage_entries: Vec<Entry> = entries
+                    .iter()
+                    .filter(|e| e.pack_id == st.info().id)
+                    .cloned()
+                    .collect();
+                if stage_entries.len() < 2 {
+                    let _ = fs::remove_file(st.path());
+                    for se in stage_entries {
+                        if let Some(p) = id_to_path.get(&se.identity.logical_id) {
+                            held_singleton_paths.push(p.clone());
+                        }
+                    }
+                } else {
+                    qualified_stages.push(st);
+                    qualified_entries.extend(stage_entries);
+                }
+            }
+        }
+
+        if qualified_stages.is_empty() {
+            return Ok(PackPublishOutcome::SingletonPendingHold {
+                held_singleton_paths,
+            });
+        }
+
+        let (op, runtime) = self.s3_parts()?;
+        let observed_prior = self.observe_remote_head_readonly()?;
+        let (prior_head, mut manifest, mut all_pack_etags) = match &observed_prior {
+            None => (
+                None,
+                Manifest {
+                    generation: 1,
+                    binding_id: self.binding_id.clone(),
+                    entries: BTreeMap::new(),
+                    packs: BTreeMap::new(),
+                    tombstones: BTreeMap::new(),
+                },
+                BTreeMap::new(),
+            ),
+            Some((h, h_wire)) => {
+                let s = self.build_scope(Some(h.clone()))?;
+                let m_key = s.historical_key(&h.manifest)?;
+                let m_bytes = s3_conditional_get_full_once(
+                    op,
+                    runtime,
+                    &m_key,
+                    &h.manifest.etag,
+                    S3_PREVIEW_MANIFEST_MAX,
+                    Some(h.manifest.bytes),
+                    Some(&h.manifest.digest),
+                )
+                .map_err(|e| anyhow::anyhow!("read prior Data pack manifest failed: {e}"))?;
+                let mut m = s3_data_pack_scope::verify_manifest(&s, &h.manifest, &m_bytes, codec)?;
+                m.generation = h
+                    .manifest
+                    .generation
+                    .checked_add(1)
+                    .context("Data pack generation overflow")?;
+                (Some(h.clone()), m, h_wire.pack_etags.clone())
+            }
+        };
+
+        for st in &qualified_stages {
+            ensure!(
+                !manifest.packs.contains_key(&st.info().id),
+                "duplicate immutable pack id"
+            );
+            manifest
+                .packs
+                .insert(st.info().id.clone(), st.info().clone());
+        }
+        for e in &qualified_entries {
+            let k = format!("data:{}", e.identity.logical_id);
+            ensure!(
+                !manifest.tombstones.contains_key(&k),
+                "tombstoned logical record cannot be overwritten"
+            );
+            let expected_rev = manifest
+                .entries
+                .get(&k)
+                .map_or(1, |prev| prev.identity.logical_revision + 1);
+            ensure!(
+                e.identity.logical_revision == expected_rev,
+                "Data pack logical_revision mismatch (got {}, expected {})",
+                e.identity.logical_revision,
+                expected_rev
+            );
+            manifest.entries.insert(k, e.clone());
+        }
+        immutable_pack::validate_manifest(&manifest)?;
+        let sealed_manifest = codec.seal_manifest(&manifest)?;
+        ensure!(
+            !sealed_manifest.is_empty() && sealed_manifest.len() as u64 <= S3_PREVIEW_MANIFEST_MAX,
+            "sealed Data pack manifest out of bounds"
+        );
+        let sealed_manifest_digest = hash_bytes(&sealed_manifest);
+        let proposal_id = random_hex32()?;
+        let scope_now = self.build_scope(prior_head.clone())?;
+
+        let intent = PackJournalIntent {
+            schema: 1,
+            proposal_id: proposal_id.clone(),
+            repo_id: self.repo_id.clone(),
+            binding_id: self.binding_id.clone(),
+            owner_incarnation: self.owner_incarnation.clone(),
+            remote_epoch: self.remote_epoch.clone(),
+            expected_predecessor: prior_head.clone(),
+            next_generation: manifest.generation,
+            packs: qualified_stages.iter().map(|s| s.info().clone()).collect(),
+            entries: qualified_entries.clone(),
+            sealed_manifest_digest: sealed_manifest_digest.clone(),
+            sealed_manifest_bytes: sealed_manifest.len() as u64,
+            held_singleton_paths: held_singleton_paths.clone(),
+        };
+        write_json_atomic_once(&self.active_intent_path(), &intent)?;
+
+        for st in &qualified_stages {
+            let pack_bytes = fs::read(st.path())?;
+            ensure!(
+                pack_bytes.len() as u64 == st.info().len && hash_bytes(&pack_bytes) == st.info().id,
+                "staged pack file corrupted before upload"
+            );
+            let p_key = scope_now.pack_key(&st.info().id)?;
+            let etag = match s3_conditional_put_once(
+                op,
+                runtime,
+                &p_key,
+                &pack_bytes,
+                &Condition::IfNoneMatchStar,
+            )? {
+                ConditionalPutOutcome::Committed { etag, .. } => {
+                    let _ = s3_conditional_get_full_once(
+                        op,
+                        runtime,
+                        &p_key,
+                        &etag,
+                        S3_PREVIEW_PACK_MAX,
+                        Some(st.info().len),
+                        Some(&st.info().id),
+                    )
+                    .map_err(|e| anyhow::anyhow!("immutable pack readback failed: {e}"))?;
+                    etag
+                }
+                ConditionalPutOutcome::PreconditionFailed { .. } => self
+                    .verify_remote_object_readonly(
+                        &p_key,
+                        st.info().len,
+                        &st.info().id,
+                        S3_PREVIEW_PACK_MAX,
+                    )?
+                    .context("occupied immutable pack disappeared during readback")?,
+            };
+            all_pack_etags.insert(st.info().id.clone(), etag);
+        }
+        write_json_atomic_once(
+            &self.active_body_receipt_path(),
+            &PackJournalBodyReceipt {
+                proposal_id: proposal_id.clone(),
+                pack_etags: all_pack_etags.clone(),
+            },
+        )?;
+
+        if fault == PackFaultBoundary::DisconnectAfterPackBody {
+            return Ok(PackPublishOutcome::InterruptedHold {
+                proposal_id,
+                boundary: "pack_body".into(),
+                reason: "fault injected after pack body upload before immutable manifest".into(),
+            });
+        }
+
+        let provisional_seal = HistoricalSeal {
+            generation: manifest.generation,
+            digest: sealed_manifest_digest.clone(),
+            bytes: sealed_manifest.len() as u64,
+            etag: "\"provisional\"".into(),
+        };
+        let hist_key = scope_now.historical_key(&provisional_seal)?;
+        let manifest_etag = match s3_conditional_put_once(
+            op,
+            runtime,
+            &hist_key,
+            &sealed_manifest,
+            &Condition::IfNoneMatchStar,
+        )? {
+            ConditionalPutOutcome::Committed { etag, .. } => {
+                let _ = s3_conditional_get_full_once(
+                    op,
+                    runtime,
+                    &hist_key,
+                    &etag,
+                    S3_PREVIEW_MANIFEST_MAX,
+                    Some(sealed_manifest.len() as u64),
+                    Some(&sealed_manifest_digest),
+                )
+                .map_err(|e| anyhow::anyhow!("immutable generation manifest readback failed: {e}"))?;
+                etag
+            }
+            ConditionalPutOutcome::PreconditionFailed { .. } => self
+                .verify_remote_object_readonly(
+                    &hist_key,
+                    sealed_manifest.len() as u64,
+                    &sealed_manifest_digest,
+                    S3_PREVIEW_MANIFEST_MAX,
+                )?
+                .context("occupied immutable manifest disappeared")?,
+        };
+        let verified_seal = HistoricalSeal {
+            generation: manifest.generation,
+            digest: sealed_manifest_digest.clone(),
+            bytes: sealed_manifest.len() as u64,
+            etag: manifest_etag,
+        };
+        write_json_atomic_once(
+            &self.active_manifest_receipt_path(),
+            &PackJournalManifestReceipt {
+                proposal_id: proposal_id.clone(),
+                manifest_seal: verified_seal.clone(),
+            },
+        )?;
+
+        if fault == PackFaultBoundary::DisconnectAfterManifest {
+            return Ok(PackPublishOutcome::InterruptedHold {
+                proposal_id,
+                boundary: "manifest".into(),
+                reason: "fault injected after immutable manifest upload before head CAS".into(),
+            });
+        }
+
+        let session_owner = AuthenticatedPackSessionOwner {
+            scope: Mutex::new(scope_now.clone()),
+            authorized_next_digest: Mutex::new(Some(verified_seal.digest.clone())),
+            authorized_selected: Mutex::new(None),
+        };
+        let head_plan = s3_data_pack_scope::authorize_head(
+            op,
+            &session_owner,
+            &verified_seal,
+            &sealed_manifest,
+            codec,
+        )?;
+        let head_wire = RemoteDataPackHeadWire {
+            schema: 1,
+            domain: "data-pack-v1".into(),
+            repo_id: self.repo_id.clone(),
+            binding_id: self.binding_id.clone(),
+            generation: manifest.generation,
+            manifest: verified_seal.clone(),
+            predecessor_head_etag: prior_head.as_ref().map(|h| h.etag.clone()),
+            predecessor_manifest_digest: prior_head.as_ref().map(|h| h.manifest.digest.clone()),
+            pack_etags: all_pack_etags.clone(),
+        };
+        head_wire.validate(&self.binding_id, &self.repo_id)?;
+        let head_wire_bytes = serde_json::to_vec(&head_wire)?;
+        let head_wire_digest = hash_bytes(&head_wire_bytes);
+
+        write_json_atomic_once(
+            &self.active_head_dispatched_path(),
+            &serde_json::json!({
+                "proposal_id": &proposal_id,
+                "generation": manifest.generation,
+                "manifest_digest": &verified_seal.digest,
+            }),
+        )?;
+
+        if fault == PackFaultBoundary::DisconnectAtHeadBeforeSend {
+            return Ok(PackPublishOutcome::InterruptedHold {
+                proposal_id,
+                boundary: "head_before_send".into(),
+                reason: "fault injected after head dispatch marker before network PUT".into(),
+            });
+        }
+
+        if let Some(barrier) = &self.head_race_barrier {
+            barrier.wait();
+        }
+
+        let head_etag = match s3_conditional_put_once(
+            op,
+            runtime,
+            head_plan.key(),
+            &head_wire_bytes,
+            head_plan.condition(),
+        )? {
+            ConditionalPutOutcome::PreconditionFailed { status } => {
+                return Ok(PackPublishOutcome::ConflictHold {
+                    proposal_id,
+                    attempted_generation: manifest.generation,
+                    http_status: status,
+                });
+            }
+            ConditionalPutOutcome::Committed { etag, .. } => etag,
+        };
+
+        if fault == PackFaultBoundary::DisconnectAtHeadLostResponse {
+            return Ok(PackPublishOutcome::InterruptedHold {
+                proposal_id,
+                boundary: "head_lost_response".into(),
+                reason: "fault injected after head CAS committed on S3 before local receipt".into(),
+            });
+        }
+
+        let _ = s3_conditional_get_full_once(
+            op,
+            runtime,
+            head_plan.key(),
+            &head_etag,
+            HEAD_POINTER_MAX_BYTES,
+            Some(head_wire_bytes.len() as u64),
+            Some(&head_wire_digest),
+        )
+        .map_err(|e| anyhow::anyhow!("committed head readback failed: {e}"))?;
+
+        let confirmed_head = Head {
+            etag: head_etag,
+            pointer_digest: head_wire_digest,
+            pointer_bytes: head_wire_bytes.len() as u64,
+            manifest: verified_seal,
+        };
+        write_json_atomic_once(
+            &self.active_head_receipt_path(),
+            &PackJournalHeadReceipt {
+                proposal_id: proposal_id.clone(),
+                head: confirmed_head.clone(),
+                pack_etags: all_pack_etags.clone(),
+            },
+        )?;
+
+        if fault == PackFaultBoundary::DisconnectBeforeBaseline {
+            return Ok(PackPublishOutcome::InterruptedHold {
+                proposal_id,
+                boundary: "baseline".into(),
+                reason: "fault injected after head receipt before local baseline settlement".into(),
+            });
+        }
+
+        for e in &qualified_entries {
+            let cold = self.cold_read_historical_record(
+                &confirmed_head.manifest,
+                &all_pack_etags,
+                &e.identity.logical_id,
+                codec,
+            )?;
+            ensure!(
+                cold.plaintext.len() as u64 == e.identity.plain_len
+                    && hash_bytes(&cold.plaintext) == e.identity.plain_digest,
+                "post-commit 206 cold range verification failed for {}",
+                e.identity.logical_id
+            );
+        }
+
+        let baseline = PackBaselineRecord {
+            schema: 1,
+            proposal_id: proposal_id.clone(),
+            generation: confirmed_head.manifest.generation,
+            head: confirmed_head.clone(),
+            pack_etags: all_pack_etags.clone(),
+            committed_logical_ids: qualified_entries
+                .iter()
+                .map(|e| e.identity.logical_id.clone())
+                .collect(),
+        };
+        if self.latest_baseline_path().exists() {
+            fs::remove_file(self.latest_baseline_path())?;
+        }
+        let baseline_digest = write_json_atomic_once(&self.latest_baseline_path(), &baseline)?;
+        self.clear_active_journal_after_verified_baseline()?;
+
+        Ok(PackPublishOutcome::Committed(
+            CommittedPackGenerationReceipt {
+                proposal_id,
+                generation: confirmed_head.manifest.generation,
+                head: confirmed_head,
+                pack_count: qualified_stages.len(),
+                entry_count: qualified_entries.len(),
+                pack_etags: all_pack_etags,
+                held_singleton_paths,
+                baseline_digest,
+            },
+        ))
+    }
+
+    pub fn cold_read_current_record(
+        &self,
+        logical_id: &str,
+        codec: &impl RecordCodec,
+    ) -> Result<ColdRecordReadReceipt> {
+        let (head, wire) = self
+            .observe_remote_head_readonly()?
+            .context("remote Data pack head absent")?;
+        self.cold_read_with_observed_head(&head, &head.manifest, &wire.pack_etags, logical_id, codec)
+    }
+
+    pub fn cold_read_historical_record(
+        &self,
+        historical_seal: &HistoricalSeal,
+        pack_etags: &BTreeMap<String, String>,
+        logical_id: &str,
+        codec: &impl RecordCodec,
+    ) -> Result<ColdRecordReadReceipt> {
+        let (current_head, _) = self
+            .observe_remote_head_readonly()?
+            .context("remote Data pack head absent")?;
+        self.cold_read_with_observed_head(
+            &current_head,
+            historical_seal,
+            pack_etags,
+            logical_id,
+            codec,
+        )
+    }
+
+    fn cold_read_with_observed_head(
+        &self,
+        current_head: &Head,
+        target_seal: &HistoricalSeal,
+        pack_etags: &BTreeMap<String, String>,
+        logical_id: &str,
+        codec: &impl RecordCodec,
+    ) -> Result<ColdRecordReadReceipt> {
+        ensure!(valid_hex64(logical_id), "invalid logical_id");
+        let (op, runtime) = self.s3_parts()?;
+        let scope = self.build_scope(Some(current_head.clone()))?;
+        let m_key = scope.historical_key(target_seal)?;
+        let m_wire = s3_conditional_get_full_once(
+            op,
+            runtime,
+            &m_key,
+            &target_seal.etag,
+            S3_PREVIEW_MANIFEST_MAX,
+            Some(target_seal.bytes),
+            Some(&target_seal.digest),
+        )
+        .map_err(|e| anyhow::anyhow!("cold manifest conditional read failed: {e}"))?;
+        let manifest = s3_data_pack_scope::verify_manifest(&scope, target_seal, &m_wire, codec)?;
+        let entry = manifest
+            .entries
+            .get(&format!("data:{logical_id}"))
+            .context("logical record absent in target generation manifest")?
+            .clone();
+        let pack = manifest
+            .packs
+            .get(&entry.pack_id)
+            .context("pack descriptor absent in target generation manifest")?
+            .clone();
+        let pack_etag = pack_etags
+            .get(&pack.id)
+            .context("pack strong ETag absent for selected record")?
+            .clone();
+        let selected = Selected {
+            catalog_generation: current_head.manifest.generation,
+            catalog_seal: current_head.manifest.digest.clone(),
+            baseline_seal: current_head.pointer_digest.clone(),
+            historical: target_seal.clone(),
+            entry: entry.clone(),
+            pack: pack.clone(),
+            pack_etag,
+        };
+        let owner = Arc::new(AuthenticatedPackSessionOwner {
+            scope: Mutex::new(scope),
+            authorized_next_digest: Mutex::new(None),
+            authorized_selected: Mutex::new(Some(selected.clone())),
+        });
+        let range_plan =
+            s3_data_pack_scope::authorize_range(op, owner.as_ref(), &selected, &m_wire, codec)?;
+        let (stored_slice, wire_receipt) =
+            execute_authorized_data_pack_range(&self.store, owner, &range_plan)?;
+        let plaintext =
+            immutable_pack::decode_verified_data_record_range(&entry, &pack, &stored_slice, codec)?;
+        Ok(ColdRecordReadReceipt {
+            logical_id: logical_id.to_owned(),
+            generation: target_seal.generation,
+            pack_id: pack.id,
+            pack_len: pack.len,
+            offset: entry.offset,
+            stored_len: entry.stored_len,
+            format: entry.identity.format,
+            encrypted: entry.identity.encrypted,
+            wire: wire_receipt,
+            plaintext,
+        })
+    }
+}
+
+// ============================================================================
+// Direct S3 Post-Transform Large-File Split V4 Publisher & Streaming 206 Reader
+// ============================================================================
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitFaultBoundary {
+    #[default]
+    None,
+    DisconnectAfterPartBody,
+    DisconnectAfterManifest,
+    DisconnectAtHeadLostResponse,
+    DisconnectBeforeBaseline,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSplitMemberObject {
+    pub role: PhysicalMemberRole,
+    pub index: Option<u32>,
+    pub offset_in_wire: u64,
+    pub relative_path: String,
+    pub s3_key: String,
+    pub bytes: u64,
+    pub blake3: String,
+    pub sha256: String,
+    pub etag: String,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSplitGenerationEnvelope {
+    pub schema: u32,
+    pub domain: String,
+    pub repo_id: String,
+    pub binding_id: String,
+    pub generation: u64,
+    pub proposal_id: String,
+    pub logical_name: String,
+    pub logical_bytes: u64,
+    pub logical_blake3: String,
+    pub wire_bytes: u64,
+    pub outcome: WireSplitOutcome,
+    pub sealed_manifest_v4: Vec<u8>,
+    pub members: Vec<RemoteSplitMemberObject>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSplitHeadWire {
+    pub schema: u32,
+    pub domain: String,
+    pub repo_id: String,
+    pub binding_id: String,
+    pub generation: u64,
+    pub envelope_seal: HistoricalSeal,
+    pub predecessor_head_etag: Option<String>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SplitJournalIntent {
+    schema: u32,
+    proposal_id: String,
+    generation: u64,
+    logical_name: String,
+    logical_bytes: u64,
+    logical_blake3: String,
+    envelope_digest: String,
+    envelope_bytes: u64,
+    members: Vec<RemoteSplitMemberObject>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedSplitV4Receipt {
+    pub proposal_id: String,
+    pub generation: u64,
+    pub logical_name: String,
+    pub logical_bytes: u64,
+    pub logical_blake3: String,
+    pub logical_sha256: String,
+    pub logical_md5: String,
+    pub wire_bytes: u64,
+    pub outcome: WireSplitOutcome,
+    pub data_parts_count: usize,
+    pub sidecar_present: bool,
+    pub head_etag: String,
+    pub envelope_seal: HistoricalSeal,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SplitPublishOutcome {
+    Committed(CommittedSplitV4Receipt),
+    ConflictHold {
+        proposal_id: String,
+        attempted_generation: u64,
+        http_status: u16,
+    },
+    InterruptedHold {
+        proposal_id: String,
+        boundary: String,
+        reason: String,
+    },
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reopen_state", rename_all = "snake_case")]
+pub enum SplitReopenStatus {
+    CleanIdle {
+        remote_generation: u64,
+    },
+    HeldAtPartBody {
+        proposal_id: String,
+        verified_members: usize,
+        expected_members: usize,
+    },
+    HeldAtManifest {
+        proposal_id: String,
+        envelope_on_remote: bool,
+    },
+    HeldMultiHeadOrUncommitted {
+        proposal_id: String,
+        remote_generation: u64,
+    },
+    ConfirmedRemoteCommittedBaselinePending {
+        proposal_id: String,
+        generation: u64,
+        head_etag: String,
+    },
+}
+
+#[cfg(windows)]
+pub struct DirectS3SplitV4Session {
+    store: Store,
+    binding: Binding,
+    binding_id: String,
+    repo_id: String,
+    state_dir: PathBuf,
+}
+
+#[cfg(windows)]
+impl DirectS3SplitV4Session {
+    pub fn open_qualified(
+        store: Store,
+        binding: Binding,
+        repo_id: &str,
+        state_dir: &Path,
+    ) -> Result<Self> {
+        ensure!(valid_hex64(repo_id), "invalid Split V4 repo_id");
+        let row = qualify_direct_pack_split_store(&store, "direct-split-open");
+        ensure!(
+            row.support.remote_pack_split_enabled(),
+            "Direct Split V4 disabled for backend '{}': {:?}",
+            row.backend_scheme,
+            row.support
+        );
+        let binding_id = pack_binding(&binding)?;
+        fs::create_dir_all(state_dir)?;
+        Ok(Self {
+            store,
+            binding,
+            binding_id,
+            repo_id: repo_id.to_owned(),
+            state_dir: state_dir.to_path_buf(),
+        })
+    }
+
+    fn s3_parts(&self) -> Result<(&Operator, &Arc<tokio::runtime::Runtime>)> {
+        let Store::Remote { op, runtime, .. } = &self.store else {
+            bail!("S3 Remote Store required");
+        };
+        Ok((op, runtime))
+    }
+
+    pub fn namespace(&self) -> String {
+        format!("data-split/{}/{}", self.binding_id, self.repo_id)
+    }
+    pub fn head_key(&self) -> String {
+        format!("{}/head", self.namespace())
+    }
+    fn envelope_key(&self, generation: u64, digest: &str) -> String {
+        format!("{}/generations/{generation:020}/{digest}", self.namespace())
+    }
+    fn member_key(&self, proposal_id: &str, idx: usize, blake3: &str) -> String {
+        format!(
+            "{}/proposals/{proposal_id}/members/{idx:06}-{blake3}",
+            self.namespace()
+        )
+    }
+    fn journal_dir(&self) -> PathBuf {
+        self.state_dir.join("s3-data-split-journal")
+    }
+    fn active_intent_path(&self) -> PathBuf {
+        self.journal_dir().join("active-split-intent.json")
+    }
+    fn active_parts_receipt_path(&self) -> PathBuf {
+        self.journal_dir().join("active-split-parts-receipt.json")
+    }
+    fn active_head_receipt_path(&self) -> PathBuf {
+        self.journal_dir().join("active-split-head-receipt.json")
+    }
+    fn latest_baseline_path(&self) -> PathBuf {
+        self.journal_dir().join("latest-split-baseline.json")
+    }
+
+    pub fn observe_remote_split_head_readonly(&self) -> Result<Option<(String, RemoteSplitHeadWire)>> {
+        let (op, runtime) = self.s3_parts()?;
+        let h_key = self.head_key();
+        let meta = match runtime.block_on(op.stat(&h_key)) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let etag = meta
+            .etag()
+            .context("remote Split V4 head missing ETag")?
+            .to_owned();
+        ensure!(
+            meta.is_file()
+                && meta.content_length() > 0
+                && meta.content_length() <= HEAD_POINTER_MAX_BYTES
+                && s3_preview_strong_etag(&etag),
+            "remote Split V4 head metadata invalid"
+        );
+        let raw = s3_conditional_get_full_once(
+            op,
+            runtime,
+            &h_key,
+            &etag,
+            HEAD_POINTER_MAX_BYTES,
+            Some(meta.content_length()),
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("read Split V4 head failed: {e}"))?;
+        let wire: RemoteSplitHeadWire = serde_json::from_slice(&raw)?;
+        ensure!(
+            wire.schema == 1
+                && wire.domain == "data-split-v4"
+                && wire.repo_id == self.repo_id
+                && wire.binding_id == self.binding_id
+                && wire.envelope_seal.valid()
+                && wire.generation == wire.envelope_seal.generation,
+            "invalid RemoteSplitHeadWire"
+        );
+        Ok(Some((etag, wire)))
+    }
+
+    pub fn reopen_split_inspect(&self) -> Result<SplitReopenStatus> {
+        let remote = self.observe_remote_split_head_readonly()?;
+        if !self.active_intent_path().exists() {
+            return Ok(SplitReopenStatus::CleanIdle {
+                remote_generation: remote.map_or(0, |(_, w)| w.generation),
+            });
+        }
+        let (intent, _) =
+            read_json_bounded::<SplitJournalIntent>(&self.active_intent_path(), SPLIT_ENVELOPE_MAX_BYTES)?;
+        if let Some((ref etag, ref w)) = remote {
+            if w.generation == intent.generation && w.envelope_seal.digest == intent.envelope_digest {
+                return Ok(SplitReopenStatus::ConfirmedRemoteCommittedBaselinePending {
+                    proposal_id: intent.proposal_id,
+                    generation: w.generation,
+                    head_etag: etag.clone(),
+                });
+            }
+            if w.generation >= intent.generation {
+                return Ok(SplitReopenStatus::HeldMultiHeadOrUncommitted {
+                    proposal_id: intent.proposal_id,
+                    remote_generation: w.generation,
+                });
+            }
+        }
+        let (op, runtime) = self.s3_parts()?;
+        let mut verified_members = 0usize;
+        for m in &intent.members {
+            if let Ok(meta) = runtime.block_on(op.stat(&m.s3_key)) {
+                if meta.is_file() && meta.content_length() == m.bytes {
+                    verified_members += 1;
+                }
+            }
+        }
+        if !self.active_parts_receipt_path().exists() || verified_members < intent.members.len() {
+            return Ok(SplitReopenStatus::HeldAtPartBody {
+                proposal_id: intent.proposal_id,
+                verified_members,
+                expected_members: intent.members.len(),
+            });
+        }
+        let env_key = self.envelope_key(intent.generation, &intent.envelope_digest);
+        let env_present = runtime
+            .block_on(op.stat(&env_key))
+            .is_ok_and(|m| m.is_file() && m.content_length() == intent.envelope_bytes);
+        Ok(SplitReopenStatus::HeldAtManifest {
+            proposal_id: intent.proposal_id,
+            envelope_on_remote: env_present,
+        })
+    }
+
+    pub fn settle_confirmed_split_baseline_readonly(&self) -> Result<()> {
+        let st = self.reopen_split_inspect()?;
+        let SplitReopenStatus::ConfirmedRemoteCommittedBaselinePending {
+            proposal_id,
+            generation,
+            head_etag,
+        } = st
+        else {
+            bail!("cannot settle Split V4 baseline in state {st:?}");
+        };
+        if self.latest_baseline_path().exists() {
+            fs::remove_file(self.latest_baseline_path())?;
+        }
+        write_json_atomic_once(
+            &self.latest_baseline_path(),
+            &serde_json::json!({
+                "schema": 1,
+                "proposal_id": proposal_id,
+                "generation": generation,
+                "head_etag": head_etag,
+            }),
+        )?;
+        for p in [
+            self.active_head_receipt_path(),
+            self.active_parts_receipt_path(),
+            self.active_intent_path(),
+        ] {
+            if p.exists() {
+                fs::remove_file(&p)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_large_file_split_v4(
+        &self,
+        source_path: &Path,
+        logical_name: &str,
+        transform: CombinedTransformSpec,
+        content_key: Option<&ContentKeyMaterial<'_>>,
+        split_mode: &LargeSplitMode,
+        limits: LargeScaleLimits,
+        manifest_codec: &LargeChunkManifestCodecV4,
+        fault: SplitFaultBoundary,
+    ) -> Result<SplitPublishOutcome> {
+        ensure!(
+            !self.active_intent_path().exists(),
+            "unresolved Split V4 journal exists; inspect on reopen (no blind replay)"
+        );
+        let canonical_source = source_path
+            .canonicalize()
+            .with_context(|| format!("canonicalize Split V4 source_path {}", source_path.display()))?;
+        let stage_base = tempfile::Builder::new()
+            .prefix("cs-p6-split-stage-")
+            .tempdir_in(&self.state_dir)?;
+        let dest_dir = stage_base.path().join("dest");
+        let journal_dir = stage_base.path().join("journal");
+        fs::create_dir_all(&dest_dir)?;
+        fs::create_dir_all(&journal_dir)?;
+        let dest_dir = dest_dir.canonicalize()?;
+        let journal_dir = journal_dir.canonicalize()?;
+
+        let export_out = large_file_streaming_chunk::export_large_streaming_recoverable(
+            &canonical_source,
+            logical_name,
+            &dest_dir,
+            &journal_dir,
+            transform,
+            content_key,
+            split_mode,
+            limits,
+            Some((&self.binding, &self.repo_id, manifest_codec)),
+            FaultInjection::None,
+        )?;
+        let ExportOutcome::Committed(export_receipt) = export_out else {
+            bail!("local post-transform Split V4 staging did not commit: {export_out:?}");
+        };
+        let sealed_v4 = export_receipt
+            .sealed_manifest_v4
+            .clone()
+            .context("missing sealed_manifest_v4")?;
+        let opened_v4: LargeChunkManifestV4 = manifest_codec.open(&sealed_v4, limits)?;
+        ensure!(
+            opened_v4.logical_name == logical_name
+                && opened_v4.logical_blake3 == export_receipt.logical_blake3,
+            "opened V4 manifest mismatch"
+        );
+
+        let prior = self.observe_remote_split_head_readonly()?;
+        let next_gen = prior.as_ref().map_or(1, |(_, w)| w.generation + 1);
+
+        let mut all_local_members: Vec<&PhysicalMemberRecord> =
+            export_receipt.data_group.members.iter().collect();
+        if let Some(ref sc) = export_receipt.sidecar_group {
+            all_local_members.extend(sc.members.iter());
+        }
+
+        let mut planned_members = Vec::with_capacity(all_local_members.len());
+        for (idx, m) in all_local_members.iter().enumerate() {
+            ensure!(
+                m.bytes > 0 && m.bytes <= SPLIT_PART_MAX_BYTES,
+                "split physical member '{}' size {} out of bounds",
+                m.relative_path,
+                m.bytes
+            );
+            planned_members.push(RemoteSplitMemberObject {
+                role: m.role,
+                index: m.index,
+                offset_in_wire: m.offset_in_wire,
+                relative_path: m.relative_path.clone(),
+                s3_key: self.member_key(&export_receipt.proposal_id, idx, &m.blake3),
+                bytes: m.bytes,
+                blake3: m.blake3.clone(),
+                sha256: m.sha256.clone(),
+                etag: String::new(),
+            });
+        }
+
+        let preliminary_intent = SplitJournalIntent {
+            schema: 1,
+            proposal_id: export_receipt.proposal_id.clone(),
+            generation: next_gen,
+            logical_name: logical_name.to_owned(),
+            logical_bytes: export_receipt.logical_bytes,
+            logical_blake3: export_receipt.logical_blake3.clone(),
+            envelope_digest: String::new(),
+            envelope_bytes: 0,
+            members: planned_members.clone(),
+        };
+        write_json_atomic_once(&self.active_intent_path(), &preliminary_intent)?;
+
+        let (op, runtime) = self.s3_parts()?;
+        for pm in &mut planned_members {
+            let local_file = dest_dir.join(&pm.relative_path);
+            let bytes = fs::read(&local_file)?;
+            ensure!(
+                bytes.len() as u64 == pm.bytes
+                    && hash_bytes(&bytes) == pm.blake3
+                    && sha256_hex(&bytes) == pm.sha256,
+                "staged split member '{}' digest drift",
+                pm.relative_path
+            );
+            let etag = match s3_conditional_put_once(
+                op,
+                runtime,
+                &pm.s3_key,
+                &bytes,
+                &Condition::IfNoneMatchStar,
+            )? {
+                ConditionalPutOutcome::Committed { etag, .. } => {
+                    let _ = s3_conditional_get_full_once(
+                        op,
+                        runtime,
+                        &pm.s3_key,
+                        &etag,
+                        SPLIT_PART_MAX_BYTES,
+                        Some(pm.bytes),
+                        Some(&pm.blake3),
+                    )
+                    .map_err(|e| anyhow::anyhow!("split member readback failed: {e}"))?;
+                    etag
+                }
+                ConditionalPutOutcome::PreconditionFailed { .. } => {
+                    bail!("fresh proposal split member key '{}' unexpectedly occupied", pm.s3_key)
+                }
+            };
+            pm.etag = etag;
+        }
+
+        let envelope = RemoteSplitGenerationEnvelope {
+            schema: 1,
+            domain: "data-split-v4".into(),
+            repo_id: self.repo_id.clone(),
+            binding_id: self.binding_id.clone(),
+            generation: next_gen,
+            proposal_id: export_receipt.proposal_id.clone(),
+            logical_name: logical_name.to_owned(),
+            logical_bytes: export_receipt.logical_bytes,
+            logical_blake3: export_receipt.logical_blake3.clone(),
+            wire_bytes: export_receipt.data_group.wire_bytes,
+            outcome: export_receipt.data_group.outcome,
+            sealed_manifest_v4: sealed_v4,
+            members: planned_members.clone(),
+        };
+        let env_bytes = serde_json::to_vec(&envelope)?;
+        let env_digest = hash_bytes(&env_bytes);
+
+        fs::remove_file(self.active_intent_path())?;
+        write_json_atomic_once(
+            &self.active_intent_path(),
+            &SplitJournalIntent {
+                envelope_digest: env_digest.clone(),
+                envelope_bytes: env_bytes.len() as u64,
+                members: planned_members.clone(),
+                ..preliminary_intent
+            },
+        )?;
+        if fault == SplitFaultBoundary::DisconnectAfterPartBody {
+            return Ok(SplitPublishOutcome::InterruptedHold {
+                proposal_id: export_receipt.proposal_id,
+                boundary: "part_body".into(),
+                reason: "fault injected at split part body boundary before parts receipt".into(),
+            });
+        }
+
+        write_json_atomic_once(&self.active_parts_receipt_path(), &planned_members)?;
+
+        let env_key = self.envelope_key(next_gen, &env_digest);
+        let env_etag = match s3_conditional_put_once(
+            op,
+            runtime,
+            &env_key,
+            &env_bytes,
+            &Condition::IfNoneMatchStar,
+        )? {
+            ConditionalPutOutcome::Committed { etag, .. } => {
+                let _ = s3_conditional_get_full_once(
+                    op,
+                    runtime,
+                    &env_key,
+                    &etag,
+                    SPLIT_ENVELOPE_MAX_BYTES,
+                    Some(env_bytes.len() as u64),
+                    Some(&env_digest),
+                )
+                .map_err(|e| anyhow::anyhow!("split generation envelope readback failed: {e}"))?;
+                etag
+            }
+            ConditionalPutOutcome::PreconditionFailed { status } => {
+                bail!("split generation envelope unexpectedly occupied (HTTP {status})")
+            }
+        };
+
+        if fault == SplitFaultBoundary::DisconnectAfterManifest {
+            return Ok(SplitPublishOutcome::InterruptedHold {
+                proposal_id: export_receipt.proposal_id,
+                boundary: "split_manifest".into(),
+                reason: "fault injected after split generation envelope before head CAS".into(),
+            });
+        }
+
+        let env_seal = HistoricalSeal {
+            generation: next_gen,
+            digest: env_digest,
+            bytes: env_bytes.len() as u64,
+            etag: env_etag,
+        };
+        let head_wire = RemoteSplitHeadWire {
+            schema: 1,
+            domain: "data-split-v4".into(),
+            repo_id: self.repo_id.clone(),
+            binding_id: self.binding_id.clone(),
+            generation: next_gen,
+            envelope_seal: env_seal.clone(),
+            predecessor_head_etag: prior.as_ref().map(|(tag, _)| tag.clone()),
+        };
+        let head_bytes = serde_json::to_vec(&head_wire)?;
+        let head_digest = hash_bytes(&head_bytes);
+        let cond = match &prior {
+            None => Condition::IfNoneMatchStar,
+            Some((tag, _)) => Condition::IfMatch(tag.clone()),
+        };
+        let head_etag = match s3_conditional_put_once(op, runtime, &self.head_key(), &head_bytes, &cond)? {
+            ConditionalPutOutcome::PreconditionFailed { status } => {
+                return Ok(SplitPublishOutcome::ConflictHold {
+                    proposal_id: export_receipt.proposal_id,
+                    attempted_generation: next_gen,
+                    http_status: status,
+                });
+            }
+            ConditionalPutOutcome::Committed { etag, .. } => etag,
+        };
+
+        if fault == SplitFaultBoundary::DisconnectAtHeadLostResponse {
+            return Ok(SplitPublishOutcome::InterruptedHold {
+                proposal_id: export_receipt.proposal_id,
+                boundary: "split_head_lost_response".into(),
+                reason: "fault injected after split head CAS committed on S3 before local receipt".into(),
+            });
+        }
+
+        let _ = s3_conditional_get_full_once(
+            op,
+            runtime,
+            &self.head_key(),
+            &head_etag,
+            HEAD_POINTER_MAX_BYTES,
+            Some(head_bytes.len() as u64),
+            Some(&head_digest),
+        )
+        .map_err(|e| anyhow::anyhow!("split head readback failed: {e}"))?;
+
+        write_json_atomic_once(
+            &self.active_head_receipt_path(),
+            &serde_json::json!({
+                "proposal_id": &export_receipt.proposal_id,
+                "generation": next_gen,
+                "head_etag": &head_etag,
+            }),
+        )?;
+
+        if fault == SplitFaultBoundary::DisconnectBeforeBaseline {
+            return Ok(SplitPublishOutcome::InterruptedHold {
+                proposal_id: export_receipt.proposal_id,
+                boundary: "split_baseline".into(),
+                reason: "fault injected after split head receipt before baseline".into(),
+            });
+        }
+
+        self.settle_confirmed_split_baseline_readonly()?;
+        let data_parts_count = planned_members
+            .iter()
+            .filter(|m| matches!(m.role, PhysicalMemberRole::DataChunk | PhysicalMemberRole::DataPlain))
+            .count();
+
+        Ok(SplitPublishOutcome::Committed(CommittedSplitV4Receipt {
+            proposal_id: export_receipt.proposal_id,
+            generation: next_gen,
+            logical_name: logical_name.to_owned(),
+            logical_bytes: export_receipt.logical_bytes,
+            logical_blake3: export_receipt.logical_blake3,
+            logical_sha256: export_receipt.logical_sha256,
+            logical_md5: export_receipt.logical_md5,
+            wire_bytes: export_receipt.data_group.wire_bytes,
+            outcome: export_receipt.data_group.outcome,
+            data_parts_count,
+            sidecar_present: export_receipt.sidecar_group.is_some(),
+            head_etag,
+            envelope_seal: env_seal,
+        }))
+    }
+
+    pub fn cold_read_split_v4_to_path(
+        &self,
+        target_seal: Option<&HistoricalSeal>,
+        content_key: Option<&ContentKeyMaterial<'_>>,
+        manifest_codec: &LargeChunkManifestCodecV4,
+        output_path: &Path,
+        limits: LargeScaleLimits,
+    ) -> Result<(ImportReceipt, Vec<VerifiedRangeWireReceipt>)> {
+        let (op, runtime) = self.s3_parts()?;
+        let seal = match target_seal {
+            Some(s) => {
+                ensure!(s.valid(), "invalid target Split V4 historical seal");
+                s.clone()
+            }
+            None => {
+                let (_, head_wire) = self
+                    .observe_remote_split_head_readonly()?
+                    .context("remote Split V4 head absent")?;
+                head_wire.envelope_seal
+            }
+        };
+        let env_key = self.envelope_key(seal.generation, &seal.digest);
+        let env_raw = s3_conditional_get_full_once(
+            op,
+            runtime,
+            &env_key,
+            &seal.etag,
+            SPLIT_ENVELOPE_MAX_BYTES,
+            Some(seal.bytes),
+            Some(&seal.digest),
+        )
+        .map_err(|e| anyhow::anyhow!("read Split V4 generation envelope failed: {e}"))?;
+        let env: RemoteSplitGenerationEnvelope = serde_json::from_slice(&env_raw)?;
+        ensure!(
+            env.schema == 1
+                && env.domain == "data-split-v4"
+                && env.repo_id == self.repo_id
+                && env.binding_id == self.binding_id
+                && env.generation == seal.generation,
+            "Split V4 generation envelope identity mismatch"
+        );
+        let opened_m = manifest_codec.open(&env.sealed_manifest_v4, limits)?;
+        ensure!(
+            opened_m.proposal_id == env.proposal_id
+                && opened_m.logical_name == env.logical_name
+                && opened_m.logical_bytes == env.logical_bytes
+                && opened_m.logical_blake3 == env.logical_blake3,
+            "Split V4 envelope disagrees with authenticated V4 manifest"
+        );
+
+        let mut data_parts: Vec<RemoteSplitMemberObject> = env
+            .members
+            .iter()
+            .filter(|m| matches!(m.role, PhysicalMemberRole::DataChunk | PhysicalMemberRole::DataPlain))
+            .cloned()
+            .collect();
+        data_parts.sort_by_key(|m| (m.offset_in_wire, m.index));
+        ensure!(!data_parts.is_empty(), "Split V4 envelope has zero data parts");
+
+        let sidecar_parts: Vec<RemoteSplitMemberObject> = env
+            .members
+            .iter()
+            .filter(|m| matches!(m.role, PhysicalMemberRole::SidecarPlain | PhysicalMemberRole::SidecarChunk))
+            .cloned()
+            .collect();
+        let mut sidecar_wire_buf = Vec::new();
+        for sp in &sidecar_parts {
+            let b = s3_conditional_get_full_once(
+                op,
+                runtime,
+                &sp.s3_key,
+                &sp.etag,
+                SPLIT_PART_MAX_BYTES,
+                Some(sp.bytes),
+                Some(&sp.blake3),
+            )
+            .map_err(|e| anyhow::anyhow!("Split V4 sidecar read failed: {e}"))?;
+            ensure!(sha256_hex(&b) == sp.sha256, "Split V4 sidecar SHA-256 mismatch");
+            sidecar_wire_buf.extend_from_slice(&b);
+        }
+
+        let verified_member_records: Vec<PhysicalMemberRecord> = env
+            .members
+            .iter()
+            .map(|m| PhysicalMemberRecord {
+                role: m.role,
+                index: m.index,
+                offset_in_wire: m.offset_in_wire,
+                relative_path: m.relative_path.clone(),
+                bytes: m.bytes,
+                blake3: m.blake3.clone(),
+                sha256: m.sha256.clone(),
+                win32_file_id: format!("s3:{}", m.etag),
+            })
+            .collect();
+
+        let range_receipts = Arc::new(Mutex::new(Vec::new()));
+        let mut data_stream = S3SplitRangeStreamReader {
+            op: op.clone(),
+            runtime: runtime.clone(),
+            parts: data_parts,
+            part_idx: 0,
+            offset_in_part: 0,
+            part_b3: blake3::Hasher::new(),
+            part_sha256: Sha256::new(),
+            current_buf: Vec::new(),
+            buf_pos: 0,
+            receipts: range_receipts.clone(),
+        };
+
+        let mut side_cursor = io::Cursor::new(sidecar_wire_buf);
+        let side_reader_opt: Option<&mut dyn Read> = if opened_m.sidecar_group.is_some() {
+            Some(&mut side_cursor)
+        } else {
+            None
+        };
+
+        let out_parent = output_path
+            .parent()
+            .context("output_path parent directory required")?;
+        let canonical_out_parent = out_parent
+            .canonicalize()
+            .with_context(|| format!("canonicalize Split V4 output parent {}", out_parent.display()))?;
+        let canonical_output_path = canonical_out_parent
+            .join(output_path.file_name().context("output_path filename required")?);
+
+        let import_receipt = large_file_streaming_chunk::decode_verified_v4_stream_to_path(
+            &env.sealed_manifest_v4,
+            manifest_codec,
+            content_key,
+            side_reader_opt,
+            &mut data_stream,
+            verified_member_records,
+            &canonical_output_path,
+            limits,
+        )?;
+        let collected = range_receipts.lock().unwrap().clone();
+        Ok((import_receipt, collected))
+    }
+}
+
+#[cfg(windows)]
+struct S3SplitRangeStreamReader {
+    op: Operator,
+    runtime: Arc<tokio::runtime::Runtime>,
+    parts: Vec<RemoteSplitMemberObject>,
+    part_idx: usize,
+    offset_in_part: u64,
+    part_b3: blake3::Hasher,
+    part_sha256: Sha256,
+    current_buf: Vec<u8>,
+    buf_pos: usize,
+    receipts: Arc<Mutex<Vec<VerifiedRangeWireReceipt>>>,
+}
+
+#[cfg(windows)]
+impl Read for S3SplitRangeStreamReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while self.buf_pos >= self.current_buf.len() {
+            if self.part_idx >= self.parts.len() {
+                return Ok(0);
+            }
+            let part = &self.parts[self.part_idx];
+            if self.offset_in_part >= part.bytes {
+                let got_b3 = self.part_b3.finalize().to_hex().to_string();
+                let got_sha = format!("{:x}", self.part_sha256.clone().finalize());
+                if got_b3 != part.blake3 || got_sha != part.sha256 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Split V4 part {:?} whole-part digest mismatch", part.index),
+                    ));
+                }
+                self.part_idx += 1;
+                self.offset_in_part = 0;
+                self.part_b3 = blake3::Hasher::new();
+                self.part_sha256 = Sha256::new();
+                continue;
+            }
+            let fetch_len = (part.bytes - self.offset_in_part).min(SPLIT_STREAM_RANGE_CHUNK_BYTES);
+            let (slice, receipt) = s3_conditional_get_range_206_once(
+                &self.op,
+                &self.runtime,
+                &part.s3_key,
+                &part.etag,
+                self.offset_in_part,
+                fetch_len,
+                part.bytes,
+                None,
+                None,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            self.part_b3.update(&slice);
+            self.part_sha256.update(&slice);
+            self.offset_in_part += fetch_len;
+            self.receipts.lock().unwrap().push(receipt);
+            self.current_buf = slice;
+            self.buf_pos = 0;
+
+            if self.offset_in_part == part.bytes {
+                let got_b3 = self.part_b3.finalize().to_hex().to_string();
+                let got_sha = format!("{:x}", self.part_sha256.clone().finalize());
+                if got_b3 != part.blake3 || got_sha != part.sha256 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Split V4 part {:?} digest mismatch", part.index),
+                    ));
+                }
+                self.part_idx += 1;
+                self.offset_in_part = 0;
+                self.part_b3 = blake3::Hasher::new();
+                self.part_sha256 = Sha256::new();
+            }
+        }
+        let avail = self.current_buf.len() - self.buf_pos;
+        let take = avail.min(out.len());
+        out[..take].copy_from_slice(&self.current_buf[self.buf_pos..self.buf_pos + take]);
+        self.buf_pos += take;
+        Ok(take)
+    }
+}

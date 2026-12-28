@@ -89,11 +89,11 @@
  // derives this only after exact profile/catalog admission; the master is
  // never retained or cached, and RcloneCrypt keeps its existing zeroized
  // derivation buffer. Clear-data profiles do not derive a record key.
- pub(crate) struct DataPackKeySuite{
+ pub struct DataPackKeySuite{
   version:u32,pack_binding:String,data:Option<RcloneCrypt>,index:RcloneCrypt,manifest:RcloneCrypt,
  }
  impl DataPackKeySuite{
-  pub(crate) fn new(master:&str,params:&PublicParameters,binding:&Binding,encrypted:bool)->Result<Self>{
+  pub fn new(master:&str,params:&PublicParameters,binding:&Binding,encrypted:bool)->Result<Self>{
    ensure!(!master.is_empty()&&master.len()<=1024&&params.scheme==1&&params.key_version>0&&params.salt!=[0;32],"invalid Data pack key parameters");
    let bind=pack_binding(binding)?;let key=|d|derive(master,params,&bind,d);
    let data=if encrypted{Some(key("record/data")?)}else{None};let index=key("footer/data")?;let manifest=key("manifest/pack")?;

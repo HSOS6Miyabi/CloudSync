@@ -3682,3 +3682,8 @@ fn standard_s3_unqualified_multipart_preserves_ordinary_objects_and_small_receip
 #[path="s3_direct_read.rs"]
 #[allow(dead_code)]
 mod s3_direct_read;
+
+#[path="s3_data_pack_scope.rs"]
+pub mod s3_data_pack_scope;
+#[path="direct_s3_pack_split.rs"]
+pub mod direct_s3_pack_split;

@@ -186,7 +186,7 @@ fn prepare_scoped_before_raw_copy_reduction(id:String,source_version:String,logi
 }
 
 pub struct Stage{info:PackInfo,path:PathBuf}
-impl Stage{pub fn info(&self)->&PackInfo{&self.info}}
+impl Stage{pub fn info(&self)->&PackInfo{&self.info} pub fn path(&self)->&Path{&self.path}}
 pub struct PackBuilder{target:usize,hard:usize,dir:PathBuf,directory_data_small_test:bool}
 impl PackBuilder{
  /// Actual supported writer targets; configuration callers should use this
@@ -263,6 +263,27 @@ pub trait PackStore{
  fn read_manifest(&self,generation:u64)->Result<Vec<u8>>;
 }
 fn record_key(id:&str,domain:Domain)->String{format!("{}:{id}",match domain{Domain::Data=>"data",Domain::Preview=>"preview"})}
+/// Decode and authenticate a single Data pack record from its verified raw range slice
+/// without reading other records or the pack footer.
+pub fn decode_verified_data_record_range(entry:&Entry,pack:&PackInfo,stored_range:&[u8],codec:&impl RecordCodec)->Result<Vec<u8>>{
+ ensure!(opaque(&entry.pack_id)&&pack.id==entry.pack_id&&pack.domain==Domain::Data&&entry.identity.domain==Domain::Data&&pack.class.matches(&entry.identity,&entry.placement),"record/pack identity mismatch");
+ ensure!(entry.stored_len>0&&entry.stored_len<=MAX_RECORD as u64+MIB as u64&&entry.offset.checked_add(entry.stored_len).is_some_and(|end|end<=pack.payload_len&&pack.payload_len<pack.len),"invalid range");
+ ensure!(entry.identity.plain_len<=MAX_RECORD as u64,"invalid recorded logical size");
+ ensure!(!entry.identity.encrypted||entry.identity.key_version.is_some_and(|v|v!=0&&codec.authenticated(Domain::Data,v)),"missing record key");
+ ensure!(stored_range.len() as u64==entry.stored_len&&hash(stored_range)==entry.stored_digest,"stored range integrity failed");
+ ensure!(stored_range.first()==Some(&1),"unsupported pack record envelope");
+ let compressed=codec.open(&entry.identity,&stored_range[1..])?;
+ if entry.identity.format==Format::Raw{
+  if compressed.len()>entry.identity.plain_len as usize{return Err(std::io::Error::other("output limit")).context("copy untransformed content")}
+  ensure!(compressed.len() as u64==entry.identity.plain_len&&hash(&compressed)==entry.identity.plain_digest,"logical integrity failed");
+  return Ok(compressed);
+ }
+ let mut out=Limited{bytes:vec![],limit:entry.identity.plain_len as usize};
+ if entry.identity.format==Format::Zstd{let mut decoder=zstd::stream::read::Decoder::new(&compressed[..])?;decoder.window_log_max(23)?;std::io::copy(&mut decoder,&mut out)?;}
+ else{processor(entry.identity.format)?.decode_reader(&compressed[..],&mut out)?;}
+ ensure!(out.bytes.len() as u64==entry.identity.plain_len&&hash(&out.bytes)==entry.identity.plain_digest,"logical integrity failed");
+ Ok(out.bytes)
+}
 fn read_entry(store:&impl PackStore,m:&Manifest,id:&str,domain:Domain,codec:&impl RecordCodec)->Result<Vec<u8>>{
  let e=m.entries.get(&record_key(id,domain)).context("no record")?;ensure!(m.binding_id==e.identity.binding_id,"unauthorized record");let p=m.packs.get(&e.pack_id).context("no immutable pack")?;
  ensure!(store.permits_selected_record_v1(e,p),"unauthorized record");
