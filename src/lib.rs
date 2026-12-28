@@ -127,3 +127,5 @@ mod native_progress_mailbox_model;
 mod direct_s3_processor_route;
 pub mod direct_s3_host_catalog_contract;
 pub mod direct_s3_host_catalog_sqlite;
+pub mod direct_s3_namespace_cas;
+pub mod direct_s3_reconciliation;
