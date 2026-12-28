@@ -142,7 +142,7 @@ impl NativeReadWindow {
 }
 fn checked_statvfs_bytes(bsize:u64,frsize:u64,blocks:u64,bfree:u64,bavail:u64)->Option<(u64,u64)>{
     let unit=if frsize>0{frsize}else{bsize};
-    if unit==0||bavail>blocks||bfree>blocks{return None}
+    if unit==0||bavail>bfree||bfree>blocks{return None}
     blocks.checked_mul(unit).zip(bavail.checked_mul(unit))
 }
 impl NativeSftp{
@@ -544,6 +544,8 @@ mod negotiation_tests{
         assert_eq!(checked_statvfs_bytes(0,0,1000,500,500),None);
         assert_eq!(checked_statvfs_bytes(4096,4096,100,50,101),None);
         assert_eq!(checked_statvfs_bytes(4096,4096,100,101,50),None);
+        assert_eq!(checked_statvfs_bytes(4096,4096,100,40,41),None);
+        assert_eq!(checked_statvfs_bytes(4096,4096,100,40,40),Some((409_600,163_840)));
         assert_eq!(checked_statvfs_bytes(4096,4096,u64::MAX,10,10),None);
     }
 }
