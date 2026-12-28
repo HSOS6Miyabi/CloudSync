@@ -226,8 +226,27 @@ fn managed_streaming_v4_explicit_owner_first_put_cold_no_replay()->Result<()>{
     assert_eq!(committed["status"],"committed_baseline_observed");
     assert_eq!(committed["explorer_badge_published"],false);
     assert!(put_owned(&owner,&key,&codec,"a.bin",None).is_err());
+    let profile_digest=owner.profile.as_ref().context("fixture profile")?.1.digest.clone();
+    let source_handle=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+    let source_id=security::locked_id(&source_handle)?;drop(source_handle);
     drop(owner);drop(key);drop(codec);
+    // Actual authenticated owner path, not an injected synthetic profile digest.
+    with_current_layout(&s,"a.bin",secret,None,|proof,recheck|{
+        recheck()?;assert_eq!(proof.profile_digest(),profile_digest);assert_eq!(proof.source_file_id(),source_id);
+        assert!(proof.actual_split());assert_eq!(proof.data_parts(),2);assert_eq!(proof.row().logical_digest,hash(&expected));
+        recheck()
+    })?;
+    assert!(with_current_layout(&s,"unselected.bin",secret,None,|_,_|Ok(())).is_err());
+    assert!(with_current_layout(&s,"a.bin","wrong-synthetic-key",None,|_,_|Ok(())).is_err());
+    // Same held physical source ID/extent but changed bytes cannot issue a
+    // current layout. Only this test-owned fixture is modified; catalog and
+    // baseline remain exact historical bytes.
+    let mut changed=fs::OpenOptions::new().write(true).open(&source)?;changed.write_all(&[0x7c])?;changed.sync_all()?;drop(changed);
+    let held=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+    assert_eq!(security::locked_id(&held)?,source_id);assert_eq!(held.metadata()?.len(),expected.len() as u64);drop(held);
+    assert!(with_current_layout(&s,"a.bin",secret,None,|_,_|Ok(())).is_err());
     fs::remove_file(&source)?;
+    assert!(with_current_layout(&s,"a.bin",secret,None,|_,_|Ok(())).is_err());
     let(owner,key,codec)=open_owner(&s,secret)?;
     assert!(read_owned(&owner,&key,&codec,"unselected.bin",&o.join("bad.bin"),None).is_err());
     let out=o.join("result.bin");
