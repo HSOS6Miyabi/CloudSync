@@ -240,7 +240,7 @@ def official_plaintext(exe,scratch,env,sid,wire,sidecar,recipe,logical,expected)
     private_dir(scratch,sid); pair=scratch/"pair";private_dir(pair,sid)
     new_bytes(pair/recipe["wire_name"],wire);new_bytes(pair/recipe["sidecar_name"],sidecar)
     config=scratch/"compress-only.conf"
-    new_bytes(config,("[compressed]\ntype = compress\nremote = "+str(pair)+"\nmode = zstd\nlevel = 6\n").encode("utf-8"));set_owner(config,sid)
+    new_bytes(config,("[compressed]\ntype = compress\nremote = "+str(pair)+"\nmode = zstd\nlevel = -1\n").encode("utf-8"));set_owner(config,sid)
     child=subprocess.Popen([str(exe),"cat","compressed:"+Path(logical).name,"--config",str(config)],cwd=scratch,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
     h=hashlib.sha256();count=0;err_len=0;read_ok=True
     def drain_err():
