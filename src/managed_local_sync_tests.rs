@@ -105,6 +105,12 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
   assert_eq!(calls.load(Ordering::SeqCst),2);
   result
  },
+ "root-shallow-preview-cold-b"=>{
+   let s=ManagedSession::open(&b).unwrap();crate::local_managed_repository::fixture_reset_preview_access_counts();
+   let summary=s.inspect_preview_pack_summary().unwrap();let top=s.read_packed_preview_json("top.png").unwrap();let leaf=s.read_packed_preview_json("Photos/leaf.png").unwrap();
+   let (original,ranges)=crate::local_managed_repository::fixture_preview_access_counts();
+   serde_json::json!({"summary":summary,"top":top,"leaf":leaf,"original":original,"ranges":ranges})
+ },
  "cold-preview-b"=>{
   let s=ManagedSession::open(&b).unwrap();
   crate::local_managed_repository::fixture_reset_preview_access_counts();
@@ -826,6 +832,16 @@ fn managed_sync_resident_worker_requires_live_item_owner_in_process(){
  assert_eq!(check("deny-native-previews-a")["uploaded"],0);
 }
 
+#[test]
+fn managed_sync_root_and_shallow_png_publish_and_cold_read(){
+ use base64::Engine;let r=fixture_root(true);worker(&r,"init-a");let wa=r.join("workspace-a");let wb=r.join("workspace-b");
+ let png=|rgb:[u8;3]|{let mut raw=Vec::new();image::RgbImage::from_pixel(16,8,image::Rgb(rgb)).write_to(&mut std::io::Cursor::new(&mut raw),image::ImageFormat::Png).unwrap();raw};
+ let top=png([19,53,97]);let leaf=png([101,47,13]);fs::create_dir(wa.join("Photos")).unwrap();write_owned(wa.join("top.png"),&top).unwrap();write_owned(wa.join("Photos/leaf.png"),&leaf).unwrap();
+ let report=worker(&r,"sync-previews-a");assert_eq!(report["uploaded"],2);assert_eq!(report["previews"]["published"],2,"{report}");assert_eq!(report["previews"]["deferred"],0);worker(&r,"attach-b");
+ let before=own_inventory(&r.join("repo"));let receiver=own_inventory(&wb);let result=worker(&r,"root-shallow-preview-cold-b");assert_eq!(result["original"],0);assert!(result["ranges"].as_u64().unwrap()>0);assert_eq!(result["summary"]["entries"].as_array().unwrap().len(),2);let entries=result["summary"]["entries"].as_array().unwrap();assert!(entries.iter().any(|e|e["live_path"]=="top.png")&&entries.iter().any(|e|e["live_path"]=="Photos/leaf.png"));
+ for (name,raw,pixel) in [("top",&top,[19,53,97]),("leaf",&leaf,[101,47,13])]{let wire=&result[name];assert_eq!(wire["source"],"cloud");assert_eq!(wire["version"]["hash"],blake3::hash(raw).to_hex().as_str());let decoded=base64::engine::general_purpose::STANDARD.decode(wire["image_base64"].as_str().unwrap()).unwrap();assert_eq!(image::load_from_memory(&decoded).unwrap().to_rgb8().get_pixel(0,0).0,pixel)}
+ assert_eq!(own_inventory(&r.join("repo")),before);assert_eq!(own_inventory(&wb),receiver);assert!(!wb.join("top.png").exists()&&!wb.join("Photos").exists());
+}
 #[test]
 fn managed_sync_cold_preview_wire_result_and_readiness(){
  use base64::Engine;
