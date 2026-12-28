@@ -150,8 +150,7 @@ impl<A:Authority> PackedCatalogReadOwner for SelectedOwner<'_, '_,A>{fn current_
 
 #[cfg(test)]
 mod tests {
-    #[path="managed_packed_catalog_cli.rs"] pub(crate) mod cli;
-use super::*;
+    use super::*;
     use crate::repository_key_codec::{KeySuite,PublicParameters};
     struct Grant{root:PathBuf,binding:Binding,repo:String}
     impl Authority for Grant{
