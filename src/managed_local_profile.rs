@@ -9,6 +9,7 @@
  use wps365_sdk::transform::{ExpectedLogical,RcloneCrypt};
  use crate::managed_local_security as security;
  #[path="managed_selection_tree.rs"] mod managed_selection_tree;
+ #[path="managed_fresh_local_export.rs"] mod managed_fresh_local_export;
  #[path="managed_workspace_tree.rs"] mod managed_workspace_tree;
  pub use managed_workspace_tree::{ManagedWorkspaceContext,ManagedWorkspaceSelectionDraft,ManagedWorkspaceSelectionPreview,ManagedWorkspacePresenceCounts,ManagedWorkspaceSelectionCounts};
  #[path="managed_selection_preview.rs"] mod managed_selection_preview;
