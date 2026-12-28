@@ -246,6 +246,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, mode: Mode) 
                 crate::pause_hydration::Policy::Allow,
                 None,
                 Some(client),
+                false,
             )?;
             ensure!(
                 sync.roots.len() == 1
