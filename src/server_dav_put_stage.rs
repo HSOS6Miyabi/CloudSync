@@ -1,0 +1,153 @@
+//! Detached request-scoped DAV PUT stage. No routing, publication, receipt,
+//! remote access, or automatic cleanup/replay is performed by this module.
+//! dav-server 0.8 flushes before its final body-length validation: flush only
+//! seals the private stage; a later successful handler response is required.
+use super::*;
+use bytes::{Buf,Bytes};
+use dav_server::fs::{DavFile,DavMetaData,FsError,FsFuture,FsResult,OpenOptions as DavOpenOptions};
+use std::io::{Read,Seek,SeekFrom,Write};
+use std::path::PathBuf;
+
+struct StageInner{stage:Option<ScopedUploadStage>,flushed:bool,failed:bool,body_bytes:u64}
+struct DavPutScope{
+    w:Workspace,policy:Arc<crate::storage::Policy>,gate:Arc<Mutex<()>>,
+    name:String,old:Entry,id:String,path:PathBuf,inner:Mutex<StageInner>,
+}
+/// Created only under the existing server write guard. The real DAV handler
+/// must perform all If/lock checks and call open after accepting its options.
+/// A generated upload leaf without a descriptor is intentionally not adoptable
+/// by existing prepare/commit/expiry paths; a failed stage remains retained.
+pub(super) struct DavPutStage{scope:Arc<DavPutScope>}
+/// Held, verified bytes only. This is NOT a publication/receipt capability.
+/// A future server integration must verify current indexed epoch/revision,
+/// exact stage identity and publication semantics before any durable commit.
+pub(super) struct CompletedDavPutStage{
+    pub(super) id:String,pub(super) name:String,pub(super) old:Entry,
+    pub(super) manifest:Manifest,pub(super) stage:ScopedUploadStage,
+}
+impl DavPutScope{
+    fn verify_old(&self)->Result<()>{
+        self.w.verify()?;let now=self.w.inspect(&self.name,None,true)?;
+        ensure!(now.same(&self.old)&&(self.old.kind!="file"||(!self.old.file_key.is_empty()&&now.file_key==self.old.file_key)),
+            "DAV PUT predecessor drift; retain stage");Ok(())
+    }
+    fn check_growth(&self,previous:u64,requested:u64)->Result<()>{
+        crate::storage::check_stage(&self.w,&self.policy,previous,requested)?;
+        ensure!(fs2::available_space(&self.w.work)? >= requested.saturating_sub(previous),"DAV stage free space exhausted");
+        Ok(())
+    }
+    fn mutation<T>(&self,f:impl FnOnce(&mut ScopedUploadStage,&mut u64)->FsResult<T>)->FsResult<T>{
+        let mut i=self.inner.lock().map_err(|_|FsError::GeneralFailure)?;
+        if i.failed||i.flushed{return Err(FsError::GeneralFailure);}
+        let StageInner{stage,body_bytes,..}=&mut *i;
+        let result=f(stage.as_mut().ok_or(FsError::GeneralFailure)?,body_bytes);
+        if result.is_err(){i.failed=true;}
+        result
+    }
+}
+impl DavPutStage{
+    pub(super) fn new(w:Workspace,policy:Arc<crate::storage::Policy>,gate:Arc<Mutex<()>>,name:&str,old:Entry)->Result<Self>{
+        ensure!(valid_path(name)&&(!old.exists()||old.kind=="file"),"DAV PUT ordinary file scope required");
+        let id=digest(new_id().as_bytes());let path=w.work.join(format!("upload-{id}"));
+        let scope=Arc::new(DavPutScope{w,policy,gate,name:name.to_owned(),old,id,path,
+            inner:Mutex::new(StageInner{stage:None,flushed:false,failed:false,body_bytes:0})});
+        scope.verify_old()?;Ok(Self{scope})
+    }
+    /// The existing handler's create/create_new/truncate flags are retained.
+    /// Content-Range PUT uses truncate=false: copy the exact predecessor first
+    /// and honor seek/write on that independent copy, preserving untouched bytes.
+    /// PATCH/append is not part of this staged PUT seam.
+    pub(super) fn open(&self,o:DavOpenOptions)->FsFuture<'_,Box<dyn DavFile>>{
+        let s=self.scope.clone();Box::pin(async move{
+            let file_scope=s.clone();tokio::task::spawn_blocking(move||->FsResult<()>{
+                if !o.write||o.read||o.append{return Err(FsError::NotImplemented);}
+                let mut i=s.inner.lock().map_err(|_|FsError::GeneralFailure)?;
+                if i.stage.is_some()||i.failed||i.flushed{return Err(FsError::GeneralFailure);}
+                if o.create_new&&s.old.exists(){return Err(FsError::Exists);}
+                if !o.create&&!s.old.exists(){return Err(FsError::NotFound);}
+                s.verify_old().map_err(|_|FsError::Forbidden)?;
+                let p=s.w.path(&s.name).map_err(|_|FsError::Forbidden)?;
+                let parent=p.parent().ok_or(FsError::NotFound)?;
+                if !parent.is_dir(){return Err(FsError::NotFound);}
+                let _reserve=s.gate.lock().map_err(|_|FsError::GeneralFailure)?;
+                let predecessor=if !o.truncate&&s.old.exists(){s.old.size}else{0};
+                s.check_growth(0,predecessor.max(o.size.unwrap_or(0))).map_err(|_|FsError::InsufficientStorage)?;
+                // Partial update reuses the existing exact held source copy.
+                // Private independent copy is never the named live file.
+                let result=(||->Result<ScopedUploadStage>{
+                    let stage=if predecessor!=0||(!o.truncate&&s.old.exists()){
+                        s.w.independent_history_copy(&p,&s.path,&s.old,true,false)?;
+                        ScopedUploadStage::open(&s.w,&s.path,true,false)?
+                    }else{ScopedUploadStage::open(&s.w,&s.path,true,true)?};
+                    stage.verify(&s.w)?;ensure!(stage.file.metadata()?.len()==predecessor,"DAV stage predecessor extent");
+                    s.verify_old()?;Ok(stage)
+                })();
+                match result{Ok(stage)=>{i.stage=Some(stage);Ok(())},Err(_)=>{i.failed=true;Err(FsError::GeneralFailure)}}
+            }).await.map_err(|_|FsError::GeneralFailure)??;
+            Ok(Box::new(DavStagedFile{scope:file_scope}) as Box<dyn DavFile>)
+        })
+    }
+    /// Called after the original handler returns. In particular, flush alone
+    /// never proves complete input. A non-success never yields publishable
+    /// stage bytes; the incomplete generated leaf is retained, not replayed.
+    pub(super) fn finish_after_handler(self,status:StatusCode)->Result<CompletedDavPutStage>{
+        ensure!(matches!(status,StatusCode::CREATED|StatusCode::NO_CONTENT),"DAV handler did not accept the request; retain stage");
+        let s=Arc::try_unwrap(self.scope).map_err(|_|anyhow::anyhow!("DAV handler still holds stage"))?;
+        s.verify_old()?;
+        let mut i=s.inner.into_inner().map_err(|_|anyhow::anyhow!("DAV stage lock poisoned"))?;
+        ensure!(i.flushed&&!i.failed,"DAV stage not completely flushed");
+        let mut stage=i.stage.take().context("DAV stage absent")?;
+        stage.verify(&s.w)?;stage.file.sync_all()?;
+        stage.file.seek(SeekFrom::Start(0))?;let manifest=manifest(&mut stage.file)?;
+        ensure!(manifest.valid()&&manifest.size==stage.file.metadata()?.len(),"DAV stage manifest extent differs");
+        stage.verify(&s.w)?;sync_dir(&s.w.work)?;
+        // No protocol response/ETag may be derived from this private file.
+        // Caller must perform exact existing durable publication+receipt first.
+        Ok(CompletedDavPutStage{id:s.id,name:s.name,old:s.old,manifest,stage})
+    }
+}
+struct DavStagedFile{scope:Arc<DavPutScope>}
+impl std::fmt::Debug for DavStagedFile{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("DavStagedFile")}
+}
+impl DavStagedFile{
+    fn write_owned(&self,mut data:Box<dyn Buf+Send>)->FsFuture<'_,()>{
+        let s=self.scope.clone();Box::pin(async move{
+            tokio::task::spawn_blocking(move||s.mutation(|stage,body_bytes|{
+                let _reserve=s.gate.lock().map_err(|_|FsError::GeneralFailure)?;
+                stage.verify(&s.w).map_err(|_|FsError::Forbidden)?;
+                let previous=stage.file.metadata().map_err(FsError::from)?.len();
+                let count:u64=data.remaining().try_into().map_err(|_|FsError::TooLarge)?;
+                let end=stage.file.stream_position().map_err(FsError::from)?.checked_add(count).ok_or(FsError::TooLarge)?;
+                let requested=previous.max(end);
+                s.check_growth(previous,requested).map_err(|_|FsError::InsufficientStorage)?;
+                while data.has_remaining(){let chunk=data.chunk();if chunk.is_empty(){return Err(FsError::GeneralFailure);}
+                    let n=chunk.len();stage.file.write_all(chunk).map_err(FsError::from)?;data.advance(n);}
+                *body_bytes=body_bytes.checked_add(count).ok_or(FsError::TooLarge)?;
+                stage.verify(&s.w).map_err(|_|FsError::Forbidden)?;Ok(())
+            })).await.map_err(|_|FsError::GeneralFailure)?
+        })
+    }
+}
+impl DavFile for DavStagedFile{
+    // The handler's private-stage metadata must not be returned as live ETag.
+    // After successful commit the outer request must qualify actual live headers.
+    fn metadata(&mut self)->FsFuture<Box<dyn DavMetaData>>{Box::pin(async{Err(FsError::NotImplemented)})}
+    fn write_buf(&mut self,data:Box<dyn Buf+Send>)->FsFuture<()>{self.write_owned(data)}
+    fn write_bytes(&mut self,data:Bytes)->FsFuture<()>{self.write_owned(Box::new(data))}
+    fn read_bytes(&mut self,_:usize)->FsFuture<Bytes>{Box::pin(async{Err(FsError::NotImplemented)})}
+    fn seek(&mut self,pos:SeekFrom)->FsFuture<u64>{
+        let s=self.scope.clone();Box::pin(async move{tokio::task::spawn_blocking(move||s.mutation(|stage,_|{
+            stage.file.seek(pos).map_err(FsError::from)
+        })).await.map_err(|_|FsError::GeneralFailure)?})
+    }
+    fn flush(&mut self)->FsFuture<()>{
+        let s=self.scope.clone();Box::pin(async move{tokio::task::spawn_blocking(move||{
+            let mut i=s.inner.lock().map_err(|_|FsError::GeneralFailure)?;
+            if i.failed||i.flushed{return Err(FsError::GeneralFailure);}
+            let result=(||->Result<()>{let stage=i.stage.as_mut().context("DAV stage absent")?;
+                stage.verify(&s.w)?;stage.file.sync_all()?;stage.verify(&s.w)?;Ok(())})();
+            if result.is_err(){i.failed=true;return Err(FsError::GeneralFailure);}i.flushed=true;Ok(())
+        }).await.map_err(|_|FsError::GeneralFailure)?})
+    }
+}
