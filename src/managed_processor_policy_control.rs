@@ -274,6 +274,7 @@ fn build_snapshot_json(
             "path": k,
             "compression": comp_str,
             "content_crypt": crypt_str,
+            "pack": TriBoolChoice::from_option(r1.and_then(|r| r.patch.pack)),
             "self_preview": preview_str_choice,
             "split_mode": sp_mode,
             "split_threshold_bytes": sp_thresh,
@@ -294,6 +295,7 @@ fn build_snapshot_json(
                 "effective": {
                     "compression": compression_str(def.compress),
                     "content_crypt": def.content_crypt,
+                    "pack": def.pack,
                     "self_preview": def.self_preview,
                     "preview_route": preview_str(preview_route),
                     "split_mode": def_split_mode,
@@ -327,6 +329,7 @@ fn build_snapshot_json(
                 "effective": {
                     "compression": compression_str(eff.compress),
                     "content_crypt": eff.content_crypt,
+                    "pack": eff.pack,
                     "self_preview": eff.self_preview,
                     "preview_route": preview_str(preview_route),
                     "split_mode": sp_mode,
@@ -365,6 +368,7 @@ fn build_snapshot_json(
         "default": {
             "compression": compression_str(def.compress),
             "content_crypt": def.content_crypt,
+            "pack": def.pack,
             "self_preview": def.self_preview,
             "split_mode": def_split_mode,
             "split_threshold_bytes": def_thresh,
@@ -382,6 +386,21 @@ fn upsert_rules(
     workspace_root: &Path,
     edit: &ProcessorRuleEditInput,
 ) -> Result<(Policy, LargeFileSplitPolicyV2)> {
+    upsert_rules_with_pack(binding, current_v1, current_v2, workspace_root, edit, TriBoolChoice::Inherit)
+}
+
+// Additive draft preparation for a future explicitly enrolled processor owner.
+// A returned Policy is not a durable activation, key grant or permission to
+// publish bytes. The legacy public edit inputs and writer remain unchanged.
+pub(crate) fn upsert_rules_with_pack(
+    binding: &Binding,
+    current_v1: &Policy,
+    current_v2: &LargeFileSplitPolicyV2,
+    workspace_root: &Path,
+    edit: &ProcessorRuleEditInput,
+    pack: TriBoolChoice,
+) -> Result<(Policy, LargeFileSplitPolicyV2)> {
+    ensure!(current_v1.binding() == binding && current_v2.binding() == binding, "processor policy binding conflict");
     ensure!(current_v1.revision() == edit.expected_revision, "processor policy revision conflict");
     ensure!(current_v2.revision() == edit.expected_split_revision, "split policy revision conflict");
     let (rel, observed) = canonical_relative_rule_path(workspace_root, &edit.path)?;
@@ -401,10 +420,10 @@ fn upsert_rules(
         content_crypt: edit.content_crypt.into_option(),
         name: None,
         compress: edit.compression.into_option(),
-        pack: None,
+        pack: pack.into_option(),
         self_preview: edit.self_preview.into_option(),
     };
-    if patch.content_crypt.is_some() || patch.compress.is_some() || patch.self_preview.is_some() {
+    if patch.content_crypt.is_some() || patch.compress.is_some() || patch.pack.is_some() || patch.self_preview.is_some() {
         next_v1_rules.push(Rule { kind: edit.kind, path: folded.clone(), patch });
     }
     let next_v1 = Policy::new(binding.clone(), current_v1.default_effective(), next_v1_rules)
@@ -430,6 +449,32 @@ fn upsert_rules(
         current_v2.default_setting(),
         next_v2_rules,
     )?;
+    Ok((next_v1, next_v2))
+}
+
+// Same draft-only contract as the rule helper. The owner's durable compare-
+// and-commit must assign the next processor revision and bind both policy
+// digests; do not write either ordinary preview file independently.
+pub(crate) fn default_rules_with_pack(
+    binding: &Binding,
+    current_v1: &Policy,
+    current_v2: &LargeFileSplitPolicyV2,
+    input: &ProcessorDefaultEditInput,
+    pack: bool,
+) -> Result<(Policy, LargeFileSplitPolicyV2)> {
+    ensure!(current_v1.binding() == binding && current_v2.binding() == binding, "processor policy binding conflict");
+    ensure!(current_v1.revision() == input.expected_revision, "processor policy revision conflict");
+    ensure!(current_v2.revision() == input.expected_split_revision, "split policy revision conflict");
+    let next_v1 = Policy::new(binding.clone(), Effective {
+        content_crypt: input.content_crypt, name: NameMode::Plain,
+        compress: input.compression, pack, self_preview: input.self_preview,
+    }, current_v1.rules().to_vec()).map_err(|e| anyhow::anyhow!("invalid default processor policy: {e}"))?;
+    let split_revision = if current_v2.default_setting() == input.split {
+        current_v2.revision()
+    } else {
+        current_v2.revision().checked_add(1).context("split revision overflow")?
+    };
+    let next_v2 = LargeFileSplitPolicyV2::new(binding.clone(), split_revision, input.split, current_v2.rules().to_vec())?;
     Ok((next_v1, next_v2))
 }
 
@@ -1092,6 +1137,52 @@ pub fn workspace_explorer_policy_set_default(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opt_in_pack_policy_drafts_preserve_rules_and_do_not_activate() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::create_dir(root.join("Docs"))?;
+        fs::write(root.join("Docs/a.bin"), b"owned synthetic")?;
+        let binding = Binding::new("native", "pack-draft", "owned").unwrap();
+        let policy = Policy::new(binding.clone(), Effective::default(), vec![]).unwrap();
+        let split = LargeFileSplitPolicyV2::off(binding.clone());
+        let mut edit = ProcessorRuleEditInput {
+            expected_revision: 0, expected_split_revision: 0, kind: Kind::Directory,
+            path: "Docs".into(), compression: CompressionChoice::Inherit,
+            content_crypt: TriBoolChoice::Inherit, self_preview: TriBoolChoice::Inherit,
+            split: SplitChoice::Inherit,
+        };
+        let (on, split) = upsert_rules_with_pack(&binding, &policy, &split, &root, &edit, TriBoolChoice::On)?;
+        assert!(on.resolve(&binding, "Docs/a.bin", true, true).unwrap().pack);
+        assert!(!on.resolve(&binding, "Other/a.bin", true, true).unwrap().pack);
+        let digest = ManagedWriteRecipe::policy_digest(&on).unwrap();
+        assert!(ManagedWriteRecipe::freeze(&on, &binding, "Docs/a.bin", true, true, 1, 0, &digest).is_err());
+        edit.kind = Kind::File; edit.path = "Docs/a.bin".into();
+        let (off, split) = upsert_rules_with_pack(&binding, &on, &split, &root, &edit, TriBoolChoice::Off)?;
+        assert!(!off.resolve(&binding, "Docs/a.bin", true, true).unwrap().pack);
+        assert!(off.resolve(&binding, "Docs/b.bin", true, true).unwrap().pack);
+        let snapshot = build_snapshot_json("workspace_explorer", "ordinary_configuration_preview_only", false, true, &off, &ManagedWriteRecipe::policy_digest(&off).unwrap(), 0, &split, 0, &root, Some("Docs/a.bin"))?;
+        assert_eq!(snapshot["rules"][0]["pack"], "on");
+        assert_eq!(snapshot["rules"][1]["pack"], "off");
+        assert_eq!(snapshot["target"]["effective"]["pack"], false);
+        assert_eq!(snapshot["processor_write_active"], false);
+        assert_eq!(snapshot["split_execution_active"], false);
+        assert_eq!(snapshot["configuration_saved"], false);
+        let (inherit, split) = upsert_rules_with_pack(&binding, &off, &split, &root, &edit, TriBoolChoice::Inherit)?;
+        assert!(inherit.resolve(&binding, "Docs/a.bin", true, true).unwrap().pack);
+        let default = ProcessorDefaultEditInput { expected_revision: 0, expected_split_revision: 0,
+            compression: PCompression::Off, content_crypt: false, self_preview: false, split: SplitSettingV2::Off };
+        let (all, _) = default_rules_with_pack(&binding, &inherit, &split, &default, true)?;
+        assert!(all.resolve(&binding, "Other/a.bin", true, true).unwrap().pack);
+        assert_eq!(all.rules(), inherit.rules());
+        edit.expected_split_revision = 1;
+        assert!(upsert_rules_with_pack(&binding, &inherit, &split, &root, &edit, TriBoolChoice::Off).is_err());
+        let wrong = Binding::new("native", "other", "owned").unwrap();
+        assert!(default_rules_with_pack(&wrong, &inherit, &split, &default, true).is_err());
+        Ok(())
+    }
+
     use crate::local_managed_repository::ProcessorCompressionObserved;
 
     #[test]

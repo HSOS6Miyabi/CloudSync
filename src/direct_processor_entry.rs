@@ -1,0 +1,177 @@
+//! Explicit first-generation ordinary Direct processor entry. A separate
+//! freshly qualified local-loopback S3 profile is required; no ordinary legacy
+//! index, remote raw files namespace, auto-sync, edits/deletes or replay.
+use super::{direct_processor_catalog::{Catalog,Layout},direct_processor_dispatch::{HeldProcessorSource,publish_pack_after_armed,publish_split_after_armed}};
+use crate::{allow_roots::{Binding,Scope,Selection},
+    direct_s3_catalog_enrollment::{qualify_owned_loopback_draft,open_existing_qualified_prepublication},
+    large_file_chunk_local::RootLease,
+    large_file_chunk_policy::{LargeFileSplitPolicyV2,SplitFormatV2,SplitRuleV2,SplitSettingV2},
+    large_file_streaming_chunk::{LargeChunkManifestCodecV4,LargeScaleLimits},
+    managed_local_security as security,model,
+    processor_policy::{Compression,Effective,NameMode,Policy,Rule},
+    repository_key_codec::{DataPackKeySuite,PublicParameters}};
+use anyhow::{ensure,Context,Result};
+use serde::Deserialize;
+use std::{collections::{BTreeMap,BTreeSet},fs::{self,File,OpenOptions},io::{Read,Seek,SeekFrom},
+    os::windows::fs::{MetadataExt,OpenOptionsExt},path::{Path,PathBuf}};
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL,FILE_SHARE_READ};
+use zeroize::Zeroizing;
+
+const MAX_PLAN:u64=64*1024;
+const MAX_CENSUS:usize=256;
+const MAX_SOURCE:u64=1024*1024*1024;
+const PACK_LIMIT:u64=4*1024*1024;
+const BAD_ATTRS:u32=0x400|0x1000|0x40000|0x400000;
+const MASTER_ENV:&str="CLOUDSYNC_DIRECT_PROCESSOR_FIXTURE_MASTER";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputPlan {schema:u32,selection:Selection,default:Effective,rules:Vec<Rule>,split_rules:Vec<SplitRuleV2>}
+struct PlanLease {path:PathBuf,file:File,id:String,digest:String,size:u64}
+impl PlanLease {
+    fn open(path:&Path,excluded:&[&Path])->Result<(Self,InputPlan)>{
+        let m=security::ordinary(path,false)?;ensure!(m.file_attributes()&BAD_ATTRS==0&&m.len()>0&&m.len()<=MAX_PLAN,"processor plan must be ordinary bounded file");
+        let path=path.canonicalize()?;
+        for other in excluded {let other=other.canonicalize()?;ensure!(!path.starts_with(&other)&&!other.starts_with(&path),"processor plan overlaps profile/root");}
+        let file=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(&path)?;
+        security::private_file_locked(&file)?;security::locked_path_matches(&file,&path)?;
+        let id=security::locked_id(&file)?;let mut f=file.try_clone()?;f.seek(SeekFrom::Start(0))?;let mut raw=Vec::new();f.take(MAX_PLAN+1).read_to_end(&mut raw)?;
+        ensure!(raw.len() as u64==m.len(),"processor plan extent changed");
+        let plan:InputPlan=serde_json::from_slice(&raw)?;
+        ensure!(plan.schema==1&&plan.rules.len()<=64&&plan.split_rules.len()<=64,"processor plan schema/rule count");
+        let lease=Self{path,file,id,digest:blake3::hash(&raw).to_hex().to_string(),size:m.len()};lease.verify()?;Ok((lease,plan))
+    }
+    fn verify(&self)->Result<()> {
+        let m=security::ordinary(&self.path,false)?;let held=self.file.metadata()?;
+        ensure!(m.file_attributes()&BAD_ATTRS==0&&held.file_attributes()&BAD_ATTRS==0&&m.len()==self.size&&held.len()==self.size&&security::identity(&self.path,false)?==self.id&&security::locked_id(&self.file)?==self.id,"processor plan changed");
+        security::private_file_locked(&self.file)?;security::locked_path_matches(&self.file,&self.path)?;
+        let mut f=self.file.try_clone()?;f.seek(SeekFrom::Start(0))?;let mut raw=Vec::new();f.take(MAX_PLAN+1).read_to_end(&mut raw)?;
+        ensure!(raw.len() as u64==self.size&&blake3::hash(&raw).to_hex().as_str()==self.digest,"processor plan bytes changed");Ok(())
+    }
+}
+impl InputPlan {
+    fn policies(&self,binding:&Binding)->Result<(Policy,LargeFileSplitPolicyV2,Selection)>{
+        let selection=self.selection.clone().checked().map_err(|e|anyhow::anyhow!("processor selection: {e:?}"))?;
+        let policy=Policy::new(binding.clone(),self.default,self.rules.clone())?.for_initial_direct_processor_catalog()?;
+        let split=LargeFileSplitPolicyV2::new(binding.clone(),1,SplitSettingV2::Off,self.split_rules.clone())?;
+        Ok((policy,split,selection))
+    }
+}
+fn master()->Result<Zeroizing<String>>{
+    let value=Zeroizing::new(std::env::var(MASTER_ENV).map_err(|_|anyhow::anyhow!("explicit owned fixture master required"))?);
+    std::env::remove_var(MASTER_ENV);
+    ensure!(value.len()==64&&value.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"fixture master must be a generated 32-byte hex value");Ok(value)
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct FileObservation{relative:String,size:u64,id:String}
+fn census(root:&Path,selection:&Selection)->Result<Vec<FileObservation>>{
+    let root_lease=RootLease::open(root)?;
+    let mut dirs=vec![(root.to_owned(),String::new(),0usize)];let mut seen=0usize;let mut files=Vec::new();let mut names=BTreeSet::new();
+    while let Some((dir,prefix,depth))=dirs.pop(){
+        ensure!(depth<=16,"processor census depth limit");root_lease.verify()?;
+        let dm=security::ordinary(&dir,true)?;ensure!(dm.file_attributes()&BAD_ATTRS==0,"processor census directory not resident");
+        let id=security::identity(&dir,true)?;let lease=model::ordinary_directory_lease(&dir)?;
+        ensure!(model::ordinary_handle_identity(&lease,true)?==id&&dir.canonicalize()?==dir,"processor census directory changed");
+        for entry in fs::read_dir(&dir)?{
+            let entry=entry?;seen+=1;ensure!(seen<=MAX_CENSUS,"processor first-pass census limit");
+            let name=entry.file_name().into_string().map_err(|_|anyhow::anyhow!("non-UTF8 processor source name"))?;
+            if name.to_ascii_lowercase().starts_with(".cloudsync-"){continue}
+            let relative=if prefix.is_empty(){name}else{format!("{prefix}/{name}")};
+            ensure!(model::valid_path(&relative)&&names.insert(relative.to_lowercase()),"processor census invalid/duplicate path");
+            let scope=selection.classify(&relative,false).map_err(|e|anyhow::anyhow!("processor selection: {e:?}"))?;
+            if scope==Scope::Exclude{continue}
+            let path=entry.path();let m=fs::symlink_metadata(&path)?;
+            ensure!(m.file_attributes()&BAD_ATTRS==0&&!m.file_type().is_symlink(),"selected source not ordinary resident; HOLD entire pass");
+            if m.is_dir(){dirs.push((path,relative,depth+1));}
+            else {ensure!(m.is_file()&&scope==Scope::Include,"selected source type/scope conflict");files.push(FileObservation{relative,size:m.len(),id:security::identity(&path,false)?});}
+        }
+        ensure!(security::identity(&dir,true)?==id&&model::ordinary_handle_identity(&lease,true)?==id,"processor census parent changed");
+    }
+    root_lease.verify()?;files.sort_by(|a,b|a.relative.cmp(&b.relative));Ok(files)
+}
+fn validate_policy_targets(root:&Path,policy:&Policy,split:&LargeFileSplitPolicyV2)->Result<()> {
+    use crate::processor_policy::Kind;
+    for (kind,relative) in policy.rules().iter().map(|r|(r.kind,r.path.as_str())).chain(split.rules().iter().map(|r|(r.kind,r.path.as_str()))){
+        ensure!(model::valid_path(relative)&&!relative.split('/').any(|p|p.starts_with(".cloudsync-")),"reserved processor policy target");
+        let mut path=root.to_owned();let parts=relative.split('/').collect::<Vec<_>>();
+        for (i,p) in parts.iter().enumerate(){
+            path.push(p);
+            // Policy rules are normalized case-insensitively; canonical actual
+            // spelling is not an admission claim for a nonexistent target.
+            match fs::symlink_metadata(&path){
+                Ok(m)=>{ensure!(m.file_attributes()&BAD_ATTRS==0&&!m.file_type().is_symlink()&&path.canonicalize()?.starts_with(root),"processor policy target escaped root");
+                    if i+1==parts.len(){ensure!((kind==Kind::Directory&&m.is_dir())||(kind==Kind::File&&m.is_file()),"processor policy target kind mismatch");}else{ensure!(m.is_dir(),"processor policy target ancestor not directory");}},
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>break,
+                Err(e)=>return Err(e.into()),
+            }
+        }
+    }
+    Ok(())
+}
+fn route(policy:&Policy,split:&LargeFileSplitPolicyV2,binding:&Binding,f:&FileObservation)->Result<Option<Layout>>{
+    let e=match policy.resolve(binding,&f.relative,true,false){Ok(e)=>e,Err(crate::processor_policy::Error::MissingKey)=>return Ok(None),Err(e)=>return Err(e.into())};
+    if e.name!=NameMode::Plain||e.compress!=Compression::Off||e.content_crypt||e.self_preview||f.size==0||f.size>MAX_SOURCE{return Ok(None)}
+    let setting=split.resolve(binding,&f.relative)?;
+    if e.pack&&setting==SplitSettingV2::Off&&f.size<=PACK_LIMIT{return Ok(Some(Layout::Pack))}
+    if !e.pack&&matches!(setting,SplitSettingV2::Configured{format:SplitFormatV2::RcloneSimpleJson,threshold_bytes,part_bytes} if f.size>threshold_bytes&&f.size>part_bytes&&(4*1024*1024..=64*1024*1024).contains(&part_bytes)&&threshold_bytes>=part_bytes){return Ok(Some(Layout::Split))}
+    Ok(None)
+}
+
+/// Public only through the explicit CLI branch. The actual active grant is
+/// fixture-limited and fresh-only; this function does not enter the legacy
+/// Direct engine, reuse old state, read real account credentials or register UI.
+pub fn run(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,reviewed:&str,plan_path:&Path)->Result<()> {
+    ensure!(reviewed.len()==64&&reviewed.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"processor reviewed scope digest required");
+    let root=root.canonicalize()?;let root_lease=RootLease::open(&root)?;
+    let (plan_lease,input)=PlanLease::open(plan_path,&[&root,state,journal_state,catalog_state])?;
+    let secret=master()?;
+    // Local planning only, before any provider qualification. The provisional
+    // binding never grants access, and real bound policies are rebuilt later.
+    let local_binding=Binding::new("direct-s3-local-review",reviewed,"owned-plan").map_err(|_|anyhow::anyhow!("processor reviewed scope invalid"))?;
+    let (local_policy,local_split,selection)=input.policies(&local_binding)?;
+    validate_policy_targets(&root,&local_policy,&local_split)?;
+    let observed=census(&root,&selection)?;
+    let mut pack:BTreeMap<String,Vec<HeldProcessorSource>>=BTreeMap::new();let mut split=Vec::new();let mut held=Vec::new();let mut total=0u64;
+    for f in &observed {
+        let Some(layout)=route(&local_policy,&local_split,&local_binding,f)? else{held.push(f.relative.clone());continue};
+        total=total.checked_add(f.size).context("processor pass size overflow")?;ensure!(total<=2*MAX_SOURCE,"processor first-pass byte limit");
+        let source=HeldProcessorSource::capture(&root,&f.relative,&selection,false)?;
+        ensure!(source.size()==f.size&&source.physical_id()==f.id,"processor source changed after census");
+        match layout{Layout::Pack=>pack.entry(f.relative.rsplit_once('/').map_or("",|(p,_)|p).to_owned()).or_default().push(source),Layout::Split=>split.push(source)}
+    }
+    pack.retain(|_,group|{let eligible=(2..=8).contains(&group.len())&&group.iter().map(HeldProcessorSource::size).sum::<u64>()<=PACK_LIMIT;if !eligible{held.extend(group.iter().map(|s|s.relative().to_owned()));}eligible});
+    ensure!(pack.len()+split.len()<=16,"processor first-pass operation limit");
+    ensure!(!pack.is_empty()||!split.is_empty(),"no eligible processor layout; HOLD without provider qualification");
+    ensure!(census(&root,&selection)?==observed,"processor selected census changed before qualification");
+    plan_lease.verify()?;root_lease.verify()?;
+    let fresh=qualify_owned_loopback_draft(&root,state,storage,journal_state,catalog_state,reviewed,true)?;
+    // Real read-only prepublication reopen. Only the complete qualified
+    // journal/owner/probe with no existing sessions is admitted; no rearm.
+    let initial_scope=fresh.qualification_digest()?;fresh.verify()?;drop(fresh);
+    let grant=open_existing_qualified_prepublication(&root,state,storage,journal_state,catalog_state,reviewed,true)?;
+    ensure!(grant.qualification_digest()?==initial_scope,"processor prepublication qualification changed");
+    ensure!(grant.root_path()?==root,"processor grant workspace mismatch");
+    let (policy,split_policy,selection)=input.policies(grant.binding())?;
+    ensure!(census(&root,&selection)?==observed,"processor selected census changed before catalog");
+    let params=PublicParameters::generate(1)?;
+    let codec=DataPackKeySuite::new(&secret,&params,grant.binding(),false)?;
+    let mut catalog=Catalog::create(grant,policy,split_policy,selection,params)?;
+    let mut packed_files=0usize;let mut split_files=0usize;
+    for group in pack.values(){
+        plan_lease.verify()?;root_lease.verify()?;ensure!(census(&root,catalog.selection())?==observed,"processor selected census changed before Pack arm");
+        let refs=group.iter().collect::<Vec<_>>();let armed=catalog.arm(Layout::Pack,&refs)?;
+        let verified=publish_pack_after_armed(&armed,&refs,&codec)?;armed.settle_pack(verified)?;packed_files+=group.len();
+    }
+    for source in &split{
+        plan_lease.verify()?;root_lease.verify()?;ensure!(census(&root,catalog.selection())?==observed,"processor selected census changed before Split arm");
+        let repo=catalog.grant().repository_id("split",source.relative())?;
+        let manifest=LargeChunkManifestCodecV4::new(&secret,catalog.key_parameters(),catalog.grant().binding(),&repo)?;
+        let armed=catalog.arm(Layout::Split,&[source])?;
+        let verified=publish_split_after_armed(&armed,source,LargeScaleLimits::standard_large(),&manifest)?;armed.settle_split(verified)?;split_files+=1;
+    }
+    plan_lease.verify()?;root_lease.verify()?;
+    ensure!(census(&root,catalog.selection())?==observed,"processor final selected census changed; committed rows retained");
+    println!("PROCESSOR SYNC {}",serde_json::json!({"scope":"owned_loopback_s3_fresh_once_raw_content","packed_files":packed_files,"split_files":split_files,"held_paths":held,"legacy_raw_fallback":false,"ordinary_automatic":false,"prepublication_reopen_verified":true,"restart_supported":false}));
+    Ok(())
+}

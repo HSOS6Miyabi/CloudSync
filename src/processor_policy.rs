@@ -38,6 +38,9 @@ impl Policy{
  pub fn default_effective(&self)->Effective{self.default}
  pub fn rules(&self)->&[Rule]{&self.rules}
  pub fn new(binding:Binding,default:Effective,rules:Vec<Rule>)->Result<Self>{Self{binding,revision:0,default,rules}.checked()}
+ // Only an explicitly enrolled fresh Direct catalog may persist this initial
+ // revision in its independent durable policy pair. It is not a write grant.
+ pub(crate) fn for_initial_direct_processor_catalog(mut self)->Result<Self>{if self.revision!=0{return Err(Error::Conflict)}self.revision=1;self.checked()}
  pub fn checked(mut self)->Result<Self>{
   if self.rules.len()>4096{return Err(Error::Invalid)}
   let mut seen=BTreeSet::new();

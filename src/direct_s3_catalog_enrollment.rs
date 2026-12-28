@@ -598,3 +598,7 @@ mod tests{
         Ok(())
     }
 }
+
+#[path="direct_s3_active_grant.rs"]
+mod active_grant;
+pub(crate) use active_grant::{ActiveS3Grant,qualify_owned_loopback_draft,open_existing_qualified_prepublication};

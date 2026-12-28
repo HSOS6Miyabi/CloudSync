@@ -138,10 +138,20 @@ fn build_no_retry_http_client() -> Result<reqwest013::Client> {
         .build()?)
 }
 
+const ACTIVE_QUALIFICATION_OWNER_KEY: &str = ".cloudsync-direct/processor-v1/owner";
+
+fn active_qualification_probe_key(key: &str) -> bool {
+    key.strip_prefix(".cloudsync-direct/processor-v1/probe/")
+        .and_then(|rest| rest.strip_suffix("/object"))
+        .is_some_and(|nonce| nonce.len() == 32
+            && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
 fn verify_dedicated_s3_request_target(
     op: &Operator,
     relative_key: &str,
     uri: &http::Uri,
+    active_qualification: bool,
 ) -> bool {
     if relative_key.is_empty()
         || relative_key.starts_with('/')
@@ -151,10 +161,15 @@ fn verify_dedicated_s3_request_target(
     {
         return false;
     }
-    if !(relative_key.starts_with("data-pack/")
-        || relative_key.starts_with("data-split/")
-        || relative_key.starts_with(".cloudsync-direct/pack-split-probe/"))
-    {
+    let admitted = if active_qualification {
+        relative_key == ACTIVE_QUALIFICATION_OWNER_KEY
+            || active_qualification_probe_key(relative_key)
+    } else {
+        relative_key.starts_with("data-pack/")
+            || relative_key.starts_with("data-split/")
+            || relative_key.starts_with(".cloudsync-direct/pack-split-probe/")
+    };
+    if !admitted {
         return false;
     }
     let Some(scheme) = uri.scheme_str() else {
@@ -178,6 +193,11 @@ fn verify_dedicated_s3_request_target(
     let decoded_path = percent_encoding::percent_decode_str(raw_path).decode_utf8_lossy();
     let want_path_style = format!("/{bucket}{root}{relative_key}");
     let want_vhost_style = format!("{root}{relative_key}");
+    if active_qualification {
+        return scheme == "http" && host == "127.0.0.1"
+            && uri.port_u16().is_some() && uri.query().is_none()
+            && decoded_path == want_path_style;
+    }
     decoded_path == want_path_style
         || (host.starts_with(&format!("{bucket}.")) && decoded_path == want_vhost_style)
 }
@@ -198,6 +218,7 @@ struct OneShotConditionalPutGate<T: HttpTransport> {
     inner: T,
     op_meta: Operator,
     relative_key: String,
+    active_qualification: bool,
     condition: Condition,
     expected_len: u64,
     expected_digest: String,
@@ -212,7 +233,7 @@ impl<T: HttpTransport> HttpTransport for OneShotConditionalPutGate<T> {
             return Err(transport_err("S3 conditional PUT retry refused"));
         }
         if req.method() != http::Method::PUT
-            || !verify_dedicated_s3_request_target(&self.op_meta, &self.relative_key, req.uri())
+            || !verify_dedicated_s3_request_target(&self.op_meta, &self.relative_key, req.uri(), self.active_qualification)
         {
             return Err(transport_err("S3 conditional PUT target or method mismatch"));
         }
@@ -277,6 +298,31 @@ pub(crate) fn s3_conditional_put_once(
     body: &[u8],
     condition: &Condition,
 ) -> Result<ConditionalPutOutcome> {
+    s3_conditional_put_once_scoped(op, runtime, relative_key, body, condition, false)
+}
+
+pub(crate) fn s3_active_qualification_put_once(
+    op: &Operator,
+    runtime: &tokio::runtime::Runtime,
+    relative_key: &str,
+    body: &[u8],
+    condition: &Condition,
+) -> Result<ConditionalPutOutcome> {
+    ensure!(active_qualification_probe_key(relative_key)
+        || (relative_key == ACTIVE_QUALIFICATION_OWNER_KEY
+            && matches!(condition, Condition::IfNoneMatchStar)),
+        "active qualification PUT key/condition refused");
+    s3_conditional_put_once_scoped(op, runtime, relative_key, body, condition, true)
+}
+
+fn s3_conditional_put_once_scoped(
+    op: &Operator,
+    runtime: &tokio::runtime::Runtime,
+    relative_key: &str,
+    body: &[u8],
+    condition: &Condition,
+    active_qualification: bool,
+) -> Result<ConditionalPutOutcome> {
     let info = op.info();
     let cap = info.capability();
     ensure!(
@@ -295,6 +341,7 @@ pub(crate) fn s3_conditional_put_once(
         inner: ReqwestTransport::new(build_no_retry_http_client()?),
         op_meta: op.clone(),
         relative_key: relative_key.to_owned(),
+        active_qualification,
         condition: condition.clone(),
         expected_len: body.len() as u64,
         expected_digest: hash_bytes(body),
@@ -380,6 +427,7 @@ struct OneShotConditionalGetGate<T: HttpTransport> {
     inner: T,
     op_meta: Operator,
     relative_key: String,
+    active_qualification: bool,
     if_match: String,
     shape: ExpectedGetShape,
     owner_fence: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
@@ -398,7 +446,7 @@ impl<T: HttpTransport> HttpTransport for OneShotConditionalGetGate<T> {
         }
         if req.method() != http::Method::GET
             || !req.body().is_empty()
-            || !verify_dedicated_s3_request_target(&self.op_meta, &self.relative_key, req.uri())
+            || !verify_dedicated_s3_request_target(&self.op_meta, &self.relative_key, req.uri(), self.active_qualification)
         {
             return Err(transport_err("S3 conditional GET target or method mismatch"));
         }
@@ -546,6 +594,34 @@ pub(crate) fn s3_conditional_get_full_once(
     expected_len: Option<u64>,
     expected_digest: Option<&str>,
 ) -> std::result::Result<Vec<u8>, ConditionalReadError> {
+    s3_conditional_get_full_once_scoped(op, runtime, relative_key, if_match, max_len, expected_len, expected_digest, false)
+}
+
+pub(crate) fn s3_active_qualification_get_full_once(
+    op: &Operator,
+    runtime: &tokio::runtime::Runtime,
+    relative_key: &str,
+    if_match: &str,
+    max_len: u64,
+    expected_len: Option<u64>,
+    expected_digest: Option<&str>,
+) -> std::result::Result<Vec<u8>, ConditionalReadError> {
+    if relative_key != ACTIVE_QUALIFICATION_OWNER_KEY && !active_qualification_probe_key(relative_key) {
+        return Err(ConditionalReadError::IntegrityOrTransport("active qualification full GET key refused".into()));
+    }
+    s3_conditional_get_full_once_scoped(op, runtime, relative_key, if_match, max_len, expected_len, expected_digest, true)
+}
+
+fn s3_conditional_get_full_once_scoped(
+    op: &Operator,
+    runtime: &tokio::runtime::Runtime,
+    relative_key: &str,
+    if_match: &str,
+    max_len: u64,
+    expected_len: Option<u64>,
+    expected_digest: Option<&str>,
+    active_qualification: bool,
+) -> std::result::Result<Vec<u8>, ConditionalReadError> {
     if !s3_preview_strong_etag(if_match) {
         return Err(ConditionalReadError::IntegrityOrTransport(
             "strong quoted ETag required for conditional GET".into(),
@@ -560,6 +636,7 @@ pub(crate) fn s3_conditional_get_full_once(
         inner: ReqwestTransport::new(client),
         op_meta: op.clone(),
         relative_key: relative_key.to_owned(),
+        active_qualification,
         if_match: if_match.to_owned(),
         shape: ExpectedGetShape::Full {
             max_len,
@@ -621,6 +698,38 @@ pub(crate) fn s3_conditional_get_range_206_once(
     expected_digest: Option<&str>,
     owner_fence: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
 ) -> std::result::Result<(Vec<u8>, VerifiedRangeWireReceipt), ConditionalReadError> {
+    s3_conditional_get_range_206_once_scoped(op, runtime, relative_key, if_match, offset, len, total_object_len, expected_digest, owner_fence, false)
+}
+
+pub(crate) fn s3_active_qualification_get_range_206_once(
+    op: &Operator,
+    runtime: &tokio::runtime::Runtime,
+    relative_key: &str,
+    if_match: &str,
+    offset: u64,
+    len: u64,
+    total_object_len: u64,
+    expected_digest: Option<&str>,
+    owner_fence: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+) -> std::result::Result<(Vec<u8>, VerifiedRangeWireReceipt), ConditionalReadError> {
+    if !active_qualification_probe_key(relative_key) || owner_fence.is_some() {
+        return Err(ConditionalReadError::IntegrityOrTransport("active qualification range GET key/fence refused".into()));
+    }
+    s3_conditional_get_range_206_once_scoped(op, runtime, relative_key, if_match, offset, len, total_object_len, expected_digest, owner_fence, true)
+}
+
+fn s3_conditional_get_range_206_once_scoped(
+    op: &Operator,
+    runtime: &tokio::runtime::Runtime,
+    relative_key: &str,
+    if_match: &str,
+    offset: u64,
+    len: u64,
+    total_object_len: u64,
+    expected_digest: Option<&str>,
+    owner_fence: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+    active_qualification: bool,
+) -> std::result::Result<(Vec<u8>, VerifiedRangeWireReceipt), ConditionalReadError> {
     if !s3_preview_strong_etag(if_match) {
         return Err(ConditionalReadError::IntegrityOrTransport(
             "strong quoted ETag required for conditional 206 range GET".into(),
@@ -647,6 +756,7 @@ pub(crate) fn s3_conditional_get_range_206_once(
         inner: ReqwestTransport::new(client),
         op_meta: op.clone(),
         relative_key: relative_key.to_owned(),
+        active_qualification,
         if_match: if_match.to_owned(),
         shape: ExpectedGetShape::Range206 {
             range_header: range_header.clone(),
@@ -1283,6 +1393,30 @@ impl DataPackScopeOwner for AuthenticatedPackSessionOwner {
     }
 }
 
+#[cfg(windows)]
+struct HeldActiveSession{
+    grant:Arc<crate::direct_s3_catalog_enrollment::ActiveS3Grant>,
+    state:std::fs::File,id:String,path:PathBuf,
+}
+#[cfg(windows)]
+impl HeldActiveSession{
+    fn new(grant:Arc<crate::direct_s3_catalog_enrollment::ActiveS3Grant>,kind:&str,logical:&str)->Result<Self>{
+        grant.verify()?;
+        let path=grant.create_session_state(kind,logical)?;
+        let state=crate::model::ordinary_directory_lease(&path)?;
+        let id=crate::model::ordinary_handle_identity(&state,true)?;
+        let out=Self{grant,state,id,path};out.verify()?;Ok(out)
+    }
+    fn verify(&self)->Result<()>{
+        self.grant.verify()?;
+        ensure!(self.path.parent()==Some(self.grant.catalog_state()?)
+            &&crate::model::ordinary_handle_identity(&self.state,true)?==self.id
+            &&crate::managed_local_security::identity(&self.path,true)?==self.id,"active processor session state changed");
+        crate::managed_local_security::private_dir(&self.path)?;
+        Ok(())
+    }
+}
+
 pub struct DirectS3DataPackSession {
     store: Store,
     binding: Binding,
@@ -1292,6 +1426,8 @@ pub struct DirectS3DataPackSession {
     remote_epoch: String,
     state_dir: PathBuf,
     head_race_barrier: Option<Arc<Barrier>>,
+    #[cfg(windows)]
+    active:Option<HeldActiveSession>,
 }
 
 impl DirectS3DataPackSession {
@@ -1325,9 +1461,28 @@ impl DirectS3DataPackSession {
             remote_epoch: remote_epoch.to_owned(),
             state_dir: state_dir.to_path_buf(),
             head_race_barrier: None,
+            #[cfg(windows)]
+            active:None,
         })
     }
 
+    // New actual grant entry: no capability probe on session open, no
+    // arbitrary caller-selected repository/state path, old public API retained.
+    #[cfg(windows)]
+    pub(crate) fn open_from_active(grant:Arc<crate::direct_s3_catalog_enrollment::ActiveS3Grant>,logical:&str)->Result<Self>{
+        grant.verify()?;
+        let binding=grant.binding().clone();let binding_id=pack_binding(&binding)?;
+        let repo_id=grant.repository_id("pack",logical)?;
+        let owner_incarnation=grant.owner_incarnation().to_owned();let remote_epoch=grant.remote_epoch().to_owned();
+        let store=grant.store()?;let active=HeldActiveSession::new(grant,"pack",logical)?;
+        let state_dir=active.path.clone();
+        Ok(Self{store,binding,binding_id,repo_id,owner_incarnation,remote_epoch,state_dir,head_race_barrier:None,active:Some(active)})
+    }
+    fn verify_active(&self)->Result<()>{
+        #[cfg(windows)]
+        if let Some(active)=&self.active{active.verify()?;}
+        Ok(())
+    }
     pub fn with_head_race_barrier(mut self, barrier: Arc<Barrier>) -> Self {
         self.head_race_barrier = Some(barrier);
         self
@@ -1342,6 +1497,7 @@ impl DirectS3DataPackSession {
     }
 
     fn s3_parts(&self) -> Result<(&Operator, &Arc<tokio::runtime::Runtime>)> {
+        self.verify_active()?;
         let Store::Remote { op, runtime, .. } = &self.store else {
             bail!("S3 Remote Store required");
         };
@@ -1688,6 +1844,7 @@ impl DirectS3DataPackSession {
         codec: &impl RecordCodec,
         fault: PackFaultBoundary,
     ) -> Result<PackPublishOutcome> {
+        self.verify_active()?;
         ensure!(
             PackBuilder::supports_target(Domain::Data, pack_target_bytes),
             "unsupported Data pack target {pack_target_bytes}"
@@ -1789,6 +1946,8 @@ impl DirectS3DataPackSession {
 
         let (op, runtime) = self.s3_parts()?;
         let observed_prior = self.observe_remote_head_readonly()?;
+        #[cfg(windows)]
+        if self.active.is_some(){ensure!(observed_prior.is_none(),"active fresh Pack publication observed an existing head; HOLD without successor");}
         let (prior_head, mut manifest, mut all_pack_etags) = match &observed_prior {
             None => (
                 None,
@@ -1885,6 +2044,7 @@ impl DirectS3DataPackSession {
                 "staged pack file corrupted before upload"
             );
             let p_key = scope_now.pack_key(&st.info().id)?;
+            self.verify_active()?;
             let etag = match s3_conditional_put_once(
                 op,
                 runtime,
@@ -1939,6 +2099,7 @@ impl DirectS3DataPackSession {
             etag: "\"provisional\"".into(),
         };
         let hist_key = scope_now.historical_key(&provisional_seal)?;
+        self.verify_active()?;
         let manifest_etag = match s3_conditional_put_once(
             op,
             runtime,
@@ -2038,6 +2199,7 @@ impl DirectS3DataPackSession {
             barrier.wait();
         }
 
+        self.verify_active()?;
         let head_etag = match s3_conditional_put_once(
             op,
             runtime,
@@ -2387,6 +2549,7 @@ pub struct DirectS3SplitV4Session {
     binding_id: String,
     repo_id: String,
     state_dir: PathBuf,
+    active:Option<HeldActiveSession>,
 }
 
 #[cfg(windows)]
@@ -2413,10 +2576,20 @@ impl DirectS3SplitV4Session {
             binding_id,
             repo_id: repo_id.to_owned(),
             state_dir: state_dir.to_path_buf(),
+            active:None,
         })
     }
 
+    pub(crate) fn open_from_active(grant:Arc<crate::direct_s3_catalog_enrollment::ActiveS3Grant>,logical:&str)->Result<Self>{
+        grant.verify()?;let binding=grant.binding().clone();let binding_id=pack_binding(&binding)?;
+        let repo_id=grant.repository_id("split",logical)?;let store=grant.store()?;
+        let active=HeldActiveSession::new(grant,"split",logical)?;let state_dir=active.path.clone();
+        Ok(Self{store,binding,binding_id,repo_id,state_dir,active:Some(active)})
+    }
+    fn verify_active(&self)->Result<()>{if let Some(active)=&self.active{active.verify()?;}Ok(())}
+
     fn s3_parts(&self) -> Result<(&Operator, &Arc<tokio::runtime::Runtime>)> {
+        self.verify_active()?;
         let Store::Remote { op, runtime, .. } = &self.store else {
             bail!("S3 Remote Store required");
         };
@@ -2592,6 +2765,7 @@ impl DirectS3SplitV4Session {
         manifest_codec: &LargeChunkManifestCodecV4,
         fault: SplitFaultBoundary,
     ) -> Result<SplitPublishOutcome> {
+        self.verify_active()?;
         ensure!(
             !self.active_intent_path().exists(),
             "unresolved Split V4 journal exists; inspect on reopen (no blind replay)"
@@ -2636,6 +2810,7 @@ impl DirectS3SplitV4Session {
         );
 
         let prior = self.observe_remote_split_head_readonly()?;
+        if self.active.is_some(){ensure!(prior.is_none(),"active fresh Split publication observed an existing head; HOLD without successor");}
         let next_gen = prior.as_ref().map_or(1, |(_, w)| w.generation + 1);
 
         let mut all_local_members: Vec<&PhysicalMemberRecord> =
@@ -2689,6 +2864,7 @@ impl DirectS3SplitV4Session {
                 "staged split member '{}' digest drift",
                 pm.relative_path
             );
+            self.verify_active()?;
             let etag = match s3_conditional_put_once(
                 op,
                 runtime,
@@ -2755,6 +2931,7 @@ impl DirectS3SplitV4Session {
         write_json_atomic_once(&self.active_parts_receipt_path(), &planned_members)?;
 
         let env_key = self.envelope_key(next_gen, &env_digest);
+        self.verify_active()?;
         let env_etag = match s3_conditional_put_once(
             op,
             runtime,
@@ -2809,6 +2986,7 @@ impl DirectS3SplitV4Session {
             None => Condition::IfNoneMatchStar,
             Some((tag, _)) => Condition::IfMatch(tag.clone()),
         };
+        self.verify_active()?;
         let head_etag = match s3_conditional_put_once(op, runtime, &self.head_key(), &head_bytes, &cond)? {
             ConditionalPutOutcome::PreconditionFailed { status } => {
                 return Ok(SplitPublishOutcome::ConflictHold {

@@ -138,7 +138,11 @@ enum Command{
     #[cfg(windows)]
     ManagedStreamingV4{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedStreamingV4Command},
     /// Mirror local files directly to a client-owned storage destination.
-    Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long,requires="once",conflicts_with_all=["check_remote_mtime","delete_remote"],help="Permanently bind this index to two-way additions only (Windows Local/S3/WebDAV). Edits and deletes stop sync.")]sync_additions:bool,#[arg(long,requires="once",conflicts_with_all=["sync_additions","check_remote_mtime","delete_remote"],help="Guarded two-way Local file updates on Windows. Dedicated index, retain prior versions and stop on conflicts or removals.")]sync_local_updates:bool,#[arg(long,requires="once",conflicts_with_all=["initialize","sync_additions","sync_local_updates","check_remote_mtime","delete_remote"],help="Recover one interrupted Windows Local update by exact receipt. No ordinary sync.")]recover_local_update:bool,#[arg(long,conflicts_with_all=["check_remote_mtime","sync_additions","sync_local_updates","recover_local_update"],help="Opt-in general Direct bidirectional synchronization (Local, S3, WebDAV, SFTP) with verified versions, conflict protection, and durable journal recovery.")]sync_bidirectional:bool,#[arg(long,requires="sync_bidirectional",help="Propagate verified remote deletions to local files and empty directories.")]delete_local:bool,#[arg(long,requires="sync_bidirectional",help="Converge two-way concurrent file edits by keeping the remote version alongside as a conflict copy.")]conflict_copy:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64},
+    Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long,requires="once",conflicts_with_all=["check_remote_mtime","delete_remote"],help="Permanently bind this index to two-way additions only (Windows Local/S3/WebDAV). Edits and deletes stop sync.")]sync_additions:bool,#[arg(long,requires="once",conflicts_with_all=["sync_additions","check_remote_mtime","delete_remote"],help="Guarded two-way Local file updates on Windows. Dedicated index, retain prior versions and stop on conflicts or removals.")]sync_local_updates:bool,#[arg(long,requires="once",conflicts_with_all=["initialize","sync_additions","sync_local_updates","check_remote_mtime","delete_remote"],help="Recover one interrupted Windows Local update by exact receipt. No ordinary sync.")]recover_local_update:bool,#[arg(long,conflicts_with_all=["check_remote_mtime","sync_additions","sync_local_updates","recover_local_update"],help="Opt-in general Direct bidirectional synchronization (Local, S3, WebDAV, SFTP) with verified versions, conflict protection, and durable journal recovery.")]sync_bidirectional:bool,#[arg(long,requires="sync_bidirectional",help="Propagate verified remote deletions to local files and empty directories.")]delete_local:bool,#[arg(long,requires="sync_bidirectional",help="Converge two-way concurrent file edits by keeping the remote version alongside as a conflict copy.")]conflict_copy:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64,
+        #[arg(long,requires_all=["once","processor_journal_state","processor_catalog_state","processor_plan"],conflicts_with_all=["initialize","check_remote_mtime","sync_additions","sync_local_updates","recover_local_update","sync_bidirectional","delete_local","conflict_copy","delete_remote"],help="Explicit reviewed fresh owned loopback S3 processor scope (raw-content, once only; no legacy index).") ]processor_scope:Option<String>,
+        #[arg(long,requires="processor_scope")]processor_journal_state:Option<PathBuf>,
+        #[arg(long,requires="processor_scope")]processor_catalog_state:Option<PathBuf>,
+        #[arg(long,requires="processor_scope")]processor_plan:Option<PathBuf>},
     /// Browse, search, paginate, preview, or commit Direct selective-sync folder policies across Local, S3, WebDAV, and SFTP.
     DirectSelect{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:Option<PathBuf>,#[command(subcommand)]command:DirectSelectCommand},
     /// Synchronize WPS 365 spaces or selected folders bidirectionally.
@@ -700,6 +704,16 @@ fn run()->Result<()>{
             "Direct S3 catalog enrollment requires isolated CLI and explicit execute or inspect");
         let out=cloudsync::direct_s3_catalog_enrollment::run(root,state,storage,*execute,*inspect)?;
         println!("{}",serde_json::to_string(&out)?);return Ok(());
+    }
+    if let Command::Direct{root,state,storage,processor_scope:Some(scope),processor_journal_state,processor_catalog_state,processor_plan,once,..}=&a.command{
+        ensure!(*once&&a.desktop_profile.is_none()&&a.token.is_none(),"explicit processor scope requires isolated once-only CLI");
+        #[cfg(windows)]
+        return cloudsync::direct::run_processor_first(root,state,storage,
+            processor_journal_state.as_deref().ok_or_else(||anyhow::anyhow!("processor journal state required"))?,
+            processor_catalog_state.as_deref().ok_or_else(||anyhow::anyhow!("processor catalog state required"))?,scope,
+            processor_plan.as_deref().ok_or_else(||anyhow::anyhow!("processor plan required"))?);
+        #[cfg(not(windows))]
+        anyhow::bail!("owned Direct S3 processor fixture requires Windows NTFS");
     }
     // Explicit isolated read-only probe; never obtain a machine runtime or
     // desktop profile lease, initialize state or select ordinary backend.
@@ -1270,7 +1284,7 @@ fn run()->Result<()>{
             }
         }
         Command::OrdinaryLocal{root,peer,state,initialize,delete_local,delete_remote,once,interval,policy_revision,include,max_file_bytes}=>cloudsync::run_ordinary_local(cloudsync::OrdinaryLocalOptions{root,peer,state,initialize,delete_local,delete_remote,once,interval,policy_revision,include,max_file_bytes}),
-        Command::Direct{root,state,storage,initialize,check_remote_mtime,sync_additions,sync_local_updates,recover_local_update,sync_bidirectional,delete_local,conflict_copy,delete_remote,once,interval}=>{
+        Command::Direct{root,state,storage,initialize,check_remote_mtime,sync_additions,sync_local_updates,recover_local_update,sync_bidirectional,delete_local,conflict_copy,delete_remote,once,interval,..}=>{
             ensure!(a.desktop_profile.is_none()||!(sync_additions||sync_local_updates||recover_local_update||sync_bidirectional),"Direct discovery is CLI only");
             use cloudsync::direct::{BidirectionalOptions,Direct,StartupIssue};
             let cli_at=(once&&cloudsync::direct::direct_gap_timing_requested()).then(std::time::Instant::now);

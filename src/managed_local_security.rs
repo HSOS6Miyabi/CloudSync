@@ -427,6 +427,20 @@
    }
    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
   }
+  pub(crate) fn create_direct_s3_qualification_journal(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_WRITE_THROUGH};
+   if p.file_name().and_then(|s|s.to_str())!=Some("direct-s3-qualification-v1.intent"){
+    return Err(std::io::Error::other("Direct S3 qualification journal leaf refused"));
+   }
+   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
+  }
+  pub(crate) fn create_direct_processor_catalog_child(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_SHARE_WRITE};
+   if p.file_name().and_then(|s|s.to_str())!=Some("ordinary-processor-catalog-v1.sqlite"){
+    return Err(std::io::Error::other("Direct S3 processor catalog leaf refused"));
+   }
+   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT)
+  }
   pub(crate) fn create_direct_s3_enrollment_child(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_SHARE_WRITE};
    if p.file_name().and_then(|s|s.to_str())!=Some("direct-s3-catalog-enrollment-v1.sqlite"){
