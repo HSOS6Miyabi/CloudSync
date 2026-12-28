@@ -1645,6 +1645,13 @@ pub struct FreshWpsPathPolicyInspectionV1 {
 pub fn inspect_local_replace_pending(root:&Path,state:&Path,inspect:bool,max_bytes:u64)->Result<serde_json::Value>{
     local_replace::inspect_pending(root,state,inspect,max_bytes)
 }
+/// Explicit exact reviewed already-published local replacement settlement.
+/// No provider, filesystem moves, delete, overwrite or automatic replay.
+#[cfg(windows)]
+pub fn settle_local_replace_pending(root:&Path,state:&Path,execute:bool,max_bytes:u64,operation:&str,epoch:u64,
+    pending:&str,observation:&str,proposed:&str)->Result<serde_json::Value>{
+    local_replace::settle_published(root,state,execute,max_bytes,operation,epoch,pending,observation,proposed)
+}
 #[cfg(windows)]
 pub fn inspect_fresh_wps_path_policy(storage:&Path,state:&Path,inspect:bool)->Result<FreshWpsPathPolicyInspectionV1>{
     ensure!(inspect,"explicit fresh WPS read-only inspect required");

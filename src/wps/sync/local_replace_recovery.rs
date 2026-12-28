@@ -150,7 +150,7 @@ impl Proposed{
         Ok(())
     }
 }
-fn proposed_baseline(db:&Connection,state:&Path,r:&Record,remaining:&mut u64)->Result<Proposed>{
+fn selected_revision(db:&Connection,r:&Record)->Result<(Option<UploadRevision>,&'static str)>{
     ensure!(r.phase=="published"&&r.remote.group>0&&r.remote.file>0&&r.remote.parent>=0&&r.remote.version>0
         &&r.remote.stored_size<=i64::MAX as u64,"WPS replacement proposed baseline scope invalid");
     let sql:String=db.query_row("SELECT sql FROM main.sqlite_master WHERE name='wps_upload_revision' AND type='table' AND tbl_name=name",
@@ -171,7 +171,7 @@ fn proposed_baseline(db:&Connection,state:&Path,r:&Record,remaining:&mut u64)->R
     }else if let Some(id)=matched{
         (Some(UploadRevision{id,hash:f.hash.clone(),size:f.size}),"confirmed_archive")
     }else{(None,"exact_no_matching_revision")};
-    let archive=if let Some(u)=&revision{
+    if let Some(u)=&revision{
         ensure!(u.id.len()==32&&u.id.bytes().all(|b|b.is_ascii_hexdigit())&&u.hash==f.hash&&u.size==f.size,
             "WPS upload history identity invalid");
         let exact:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.wps_upload_revision
@@ -180,6 +180,13 @@ fn proposed_baseline(db:&Connection,state:&Path,r:&Record,remaining:&mut u64)->R
               AND confirmed_id=?8 AND confirmed_ver>0 AND confirmed_ver<=?9)",
             params![u.id,r.path,r.remote.group,r.remote.parent,r.remote.name,u.hash,u.size,r.remote.file,r.remote.version],|row|row.get(0))?;
         ensure!(exact,"WPS upload archive lacks exact current recorded provenance");
+    }
+    Ok((revision,source))
+}
+fn proposed_baseline(db:&Connection,state:&Path,r:&Record,remaining:&mut u64)->Result<Proposed>{
+    let (revision,source)=selected_revision(db,r)?;
+    let f=r.stage.as_ref().context("WPS replacement stage missing")?;
+    let archive=if let Some(u)=&revision{
         let dir=state.join("wps-upload-history-v1");
         resident_ancestors(&dir)?;security::private_dir(&dir)?;
         let parents=HeldDirs::open(&[&dir])?;
@@ -284,3 +291,8 @@ pub(in super::super) fn inspect_pending(root:&Path,state:&Path,inspect:bool,max_
         "inspection_only":true,"index_mutated":false,"files_mutated":false,"automatic_recovery":false,
         "settlement_enabled":false,"action":"keep_workspace_stopped_preserve_all_paths_and_index"}))
 }
+#[path="local_replace_settlement.rs"]
+mod settlement;
+pub(in super::super) use settlement::settle_published;
+#[cfg(test)]
+pub(super) use settlement::{settle_with_hooks,Review};

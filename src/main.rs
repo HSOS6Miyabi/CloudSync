@@ -38,6 +38,12 @@ enum Command{
     #[cfg(windows)]
     WpsLocalReplaceInspect{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,
         #[arg(long,required=true)]inspect:bool,#[arg(long,default_value_t=1073741824u64)]max_bytes:u64},
+    /// Explicitly acknowledge an exact already-published local WPS replacement; never move, delete or overwrite files.
+    #[cfg(windows)]
+    WpsLocalReplaceSettle{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,
+        #[arg(long,required=true)]execute:bool,#[arg(long,default_value_t=1073741824u64)]max_bytes:u64,
+        #[arg(long)]operation:String,#[arg(long)]epoch:u64,#[arg(long)]pending_digest:String,
+        #[arg(long)]observation_digest:String,#[arg(long)]proposed_baseline_digest:String},
     /// Report implemented disconnected local folder-selection editors without accessing any profile.
     SelectionCapabilities,
     /// Report implemented pause hydration policy without accessing a profile.
@@ -653,6 +659,15 @@ fn run()->Result<()>{
         return Ok(());
     }
     #[cfg(windows)]
+    if let Command::WpsLocalReplaceSettle{root,state,execute,max_bytes,operation,epoch,pending_digest,observation_digest,proposed_baseline_digest}=&a.command{
+        ensure!(*execute&&a.desktop_profile.is_none()&&a.token.is_none(),
+            "WPS local replacement settlement requires explicit isolated stopped workspace");
+        let out=cloudsync::wps::sync::settle_local_replace_pending(root,state,*execute,*max_bytes,
+            operation,*epoch,pending_digest,observation_digest,proposed_baseline_digest)?;
+        println!("{}",serde_json::to_string(&out)?);
+        return Ok(());
+    }
+    #[cfg(windows)]
     let _machine_runtime=if matches!(&a.command,Command::MachineUninstallCensus{..}){None}
         else{cloudsync::cloud::machine_runtime_admission()?};
     // Reject invalid Native startup before even obtaining a desktop profile
@@ -1033,6 +1048,8 @@ fn run()->Result<()>{
         Command::WpsPathPolicyInspect{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
         Command::WpsLocalReplaceInspect{..}=>unreachable!("handled before machine/profile initialization"),
+        #[cfg(windows)]
+        Command::WpsLocalReplaceSettle{..}=>unreachable!("handled before machine/profile initialization"),
         Command::SelectionCapabilities=>unreachable!("reported before backend initialization"),
         Command::PauseHydrationCapabilities=>unreachable!("reported before backend initialization"),
         Command::WpsStartupStopCapabilities=>unreachable!("reported before backend initialization"),
@@ -1766,5 +1783,58 @@ fn wps_local_replace_inspect_cli_requires_explicit_inspect(){
         assert!(Args::try_parse_from(["cloudsync","wps-local-replace-inspect","--root","root","--state","state"]).is_err());
         let parsed=Args::try_parse_from(["cloudsync","wps-local-replace-inspect","--root","root","--state","state","--inspect"]).unwrap();
         assert!(matches!(parsed.command,Command::WpsLocalReplaceInspect{inspect:true,max_bytes:1073741824,..}));
+    }).unwrap().join().unwrap();
+}
+#[cfg(all(test,windows))]
+#[test]
+fn wps_local_replace_settle_cli_requires_execute_and_all_review_fields(){
+    std::thread::Builder::new().name("wps-local-replace-settle-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
+        let fixture=tempfile::tempdir().unwrap();
+        let root=fixture.path().join("absent-root");
+        let state=fixture.path().join("absent-state");
+        let control=fixture.path().join("absent-control");
+        let operation="1".repeat(64);
+        let pending="2".repeat(64);
+        let observation="3".repeat(64);
+        let proposed="4".repeat(64);
+        let make_args=|omit:Option<&str>|{
+            let mut args=vec!["cloudsync".to_owned(),"wps-local-replace-settle".to_owned()];
+            let fields=[
+                ("--root",root.to_string_lossy().into_owned()),
+                ("--state",state.to_string_lossy().into_owned()),
+                ("--operation",operation.clone()),("--epoch","6".to_owned()),
+                ("--pending-digest",pending.clone()),("--observation-digest",observation.clone()),
+                ("--proposed-baseline-digest",proposed.clone()),
+            ];
+            for (flag,value) in fields{
+                if omit!=Some(flag){args.push(flag.to_owned());args.push(value);}
+            }
+            if omit!=Some("--execute"){args.push("--execute".to_owned());}
+            args
+        };
+        for absent in ["--execute","--operation","--epoch","--pending-digest","--observation-digest","--proposed-baseline-digest"]{
+            let error=Args::try_parse_from(make_args(Some(absent))).err().expect("missing explicit settlement field parsed");
+            assert_eq!(error.kind(),clap::error::ErrorKind::MissingRequiredArgument);
+            assert!(error.to_string().contains(absent),"missing required field not identified");
+        }
+        let mut inspect_only=make_args(Some("--execute"));inspect_only.push("--inspect".to_owned());
+        assert!(Args::try_parse_from(inspect_only).is_err());
+        let mut unexpected_control=make_args(None);
+        unexpected_control.push("--control".to_owned());
+        unexpected_control.push(control.to_string_lossy().into_owned());
+        assert!(Args::try_parse_from(unexpected_control).is_err());
+        let parsed=Args::try_parse_from(make_args(None)).unwrap();
+        match parsed.command{
+            Command::WpsLocalReplaceSettle{root:r,state:s,execute:true,max_bytes:1073741824,
+                operation:o,epoch:6,pending_digest:p,observation_digest:b,proposed_baseline_digest:v}=>{
+                assert_eq!((r,s,o,p,b,v),(root.clone(),state.clone(),operation,pending,observation,proposed));
+            }
+            _=>panic!("explicit reviewed settlement parser scope differs"),
+        }
+        for path in [&root,&state,&control]{
+            assert!(std::fs::symlink_metadata(path).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));
+        }
+        assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(),0);
+        // Parser only, never invoke run(), open an index, or start an agent.
     }).unwrap().join().unwrap();
 }

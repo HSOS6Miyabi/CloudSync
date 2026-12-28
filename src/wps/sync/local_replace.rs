@@ -290,7 +290,7 @@ pub(super) fn publish(w:&Workspace,db:&mut Connection,baseline:&BTreeMap<String,
 // intent, resume synchronization, move, delete or overwrite any file.
 #[path="local_replace_recovery.rs"]
 mod recovery;
-pub(super) use recovery::inspect_pending;
+pub(super) use recovery::{inspect_pending,settle_published};
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -517,6 +517,249 @@ mod tests{
         assert_eq!(held["settlement_enabled"],false);
         assert_eq!(fs::read(&db)?,original);assert_eq!(fs::read(old)?,OLD);
         assert_eq!(fs::read(root.join("a.bin"))?,NEW);
+        Ok(())
+    }
+
+    // Separate stopped settlement fixtures; earlier inspection and publication
+    // fixtures remain unchanged. Create the index under the actual owned ACL
+    // and exact production table shapes before publishing synthetic bytes.
+    struct SettleFixture {
+        _temp:tempfile::TempDir,root:PathBuf,state:PathBuf,db:PathBuf,
+        names:Names,pending:Record,prior_raw:Option<String>,review:serde_json::Value,
+        archive:Option<PathBuf>,
+    }
+    impl SettleFixture {
+        fn open(with_archive:bool)->Result<Self>{
+            let mut f=Fixture::open()?;
+            let db=f.w.state.join("settle-test.sqlite");
+            let empty=security::open_move_locked(&db,true)?;drop(empty);
+            let writer=Connection::open(&db)?;
+            writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+                CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;
+                CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+                INSERT INTO wps_meta VALUES('binding','synthetic'),('transform_fingerprint','off');")?;
+            writer.execute_batch(recovery::UPLOAD_DDL)?;
+            writer.execute("INSERT INTO wps_base VALUES('a.bin',?1)",[serde_json::to_string(&f.memory["a.bin"])?])?;
+            f.db=writer;
+            let prior_raw=f.raw_baseline()?;
+            let p=f.publish(|_|Ok(()))?;let pending=p.r.clone();let names=Names::new(&f.w,&pending.path,&pending.op)?;drop(p);
+            let archive=if with_archive {
+                let id="a".repeat(32);let dir=f.w.state.join("wps-upload-history-v1");security::create_private(&dir)?;
+                let path=dir.join(format!("{id}.revision"));
+                let mut output=security::open_move_locked(&path,true)?;output.write_all(NEW)?;output.sync_all()?;drop(output);
+                f.db.execute("INSERT INTO wps_upload_revision VALUES(?1,'a.bin',7,6,'a.bin',9,1,?2,?3,9,2)",
+                    params![id,pending.new_hash,pending.new_size])?;
+                Some(path)
+            }else{None};
+            let root=f.w.root.clone();let state=f.w.state.clone();
+            drop(f.db);drop(f.w);
+            let final_db=state.join("wps-sync.db");fs::rename(&db,&final_db)?;
+            security::private_file(&final_db)?;
+            let review=inspect_pending(&root,&state,true,4096)?;
+            ensure!(review["already_published_candidate"]==true&&review["settlement_enabled"]==false,"fixture review unavailable");
+            ensure!(review["upload_history_provenance"]==if with_archive{"confirmed_archive"}else{"exact_no_matching_revision"},"fixture provenance differs");
+            Ok(Self{_temp:f._temp,root,state,db:final_db,names,pending,prior_raw,review,archive})
+        }
+        fn settle(&self,before_tx:impl FnOnce()->Result<()>,before_commit:impl FnOnce()->Result<()>,
+            after_commit:impl FnOnce()->Result<()>)->Result<serde_json::Value>{
+            let value=|key:&str|self.review[key].as_str().context("fixture review digest absent");
+            recovery::settle_with_hooks(&self.root,&self.state,true,4096,recovery::Review{
+                operation:value("operation")?,epoch:self.review["epoch"].as_u64().context("fixture epoch absent")?,
+                pending:value("pending_digest")?,observation:value("observation_digest")?,proposed:value("proposed_baseline_digest")?},
+                before_tx,before_commit,after_commit)
+        }
+        fn cold(&self)->Result<()>{
+            for leaf in ["wps-sync.db-wal","wps-sync.db-shm","wps-sync.db-journal"]{
+                ensure!(absent(&self.state.join(leaf)),"owned settlement fixture unexpectedly contains {leaf}");
+            }
+            Ok(())
+        }
+        // A normal SQLITE_OPEN_READ_ONLY connection on a WAL-mode DB may
+        // open WAL/SHM sidecars. Test observations must not manufacture that
+        // condition before the actual stopped settlement is exercised.
+        fn read_index<T>(&self,read:impl FnOnce(&Connection)->Result<T>)->Result<T>{
+            self.cold()?;
+            let text=self.db.to_str().context("owned fixture DB path")?;
+            let drive=text.strip_prefix(r"\\?\").unwrap_or(text);
+            ensure!(drive.as_bytes().get(1)==Some(&b':')&&Path::new(drive).canonicalize()?==self.db,
+                "owned fixture DB URI mapping changed");
+            let mut uri=reqwest::Url::from_file_path(Path::new(drive)).map_err(|_|anyhow!("owned fixture DB URI unavailable"))?;
+            uri.set_query(Some("mode=ro&immutable=1"));
+            let db=Connection::open_with_flags(uri.as_str(),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_URI)?;
+            let result=read(&db);drop(db);self.cold()?;result
+        }
+        fn close_fixture_writer(&self,writer:Connection)->Result<()>{
+            // The fault hooks deliberately change only this owned test DB.
+            // Flush its WAL before closing; do not test the cold gate by
+            // accidentally leaving observer/fixture-generated sidecars.
+            let (busy,_,_):(i64,i64,i64)=writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)",[],
+                |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+            ensure!(busy==0,"owned fixture WAL checkpoint busy");
+            drop(writer);self.cold()
+        }
+        fn rows(&self)->Result<(Option<String>,Option<Vec<u8>>)>{
+            self.read_index(|db|{
+                let pending=db.query_row("SELECT record FROM wps_local_replace_pending_v1",[],|r|r.get(0)).optional()?;
+                Ok((prior(db,"a.bin")?,pending))
+            })
+        }
+        fn physical(&self)->Result<()>{
+            assert!(absent(&self.names.stage));
+            self.physical_data()
+        }
+        fn physical_data(&self)->Result<()>{
+            for (path,want) in [(&self.names.active,self.pending.stage.as_ref().context("fixture stage absent")?),(&self.names.old,&self.pending.old)]{
+                let mut f=security::open_move_locked(path,false)?;assert_eq!(&fact(&mut f,want.size)?,want);
+            }
+            if let Some(archive)=&self.archive{assert_eq!(fs::read(archive)?,NEW);}
+            Ok(())
+        }
+        fn final_baseline(&self)->Result<()>{
+            assert!(absent(&self.names.stage));
+            self.final_baseline_data()
+        }
+        fn final_baseline_data(&self)->Result<()>{
+            let (base,pending)=self.rows()?;assert!(pending.is_none());
+            let raw=base.context("settlement baseline absent")?;
+            assert_eq!(model::digest(raw.as_bytes()),self.review["proposed_baseline_digest"].as_str().unwrap());
+            let actual:Baseline=serde_json::from_str(&raw)?;
+            assert_eq!(actual.hash,self.pending.new_hash);assert_eq!(actual.fver,2);
+            if self.archive.is_some(){
+                let rev=actual.upload_revision.context("confirmed provenance lost")?;
+                assert_eq!(rev.id,"a".repeat(32));assert_eq!(rev.hash,self.pending.new_hash);
+            }else{assert!(actual.upload_revision.is_none());}
+            self.read_index(|db|super::super::super::local_replace_guard::require_clear(db))?;
+            self.physical_data()
+        }
+    }
+
+    #[test]
+    fn wps_published_settlement_exact_provenance_and_stale_review_refusal()->Result<()>{
+        for has_archive in [false,true]{
+            let f=SettleFixture::open(has_archive)?;
+            let output=f.settle(||Ok(()),||Ok(()),||Ok(()))?;
+            assert_eq!(output["status"],"settled_existing_publication");
+            assert_eq!(output["files_mutated"],false);assert_eq!(output["provider_called"],false);
+            f.final_baseline()?;
+            let before=f.rows()?;
+            assert!(f.settle(||panic!("stale review reached tx"),||Ok(()),||Ok(())).is_err());
+            assert_eq!(f.rows()?,before);f.physical()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wps_published_settlement_commit_boundary_rollback_and_unknown()->Result<()>{
+        let f=SettleFixture::open(true)?;let before=f.rows()?;
+        assert_eq!(before.0,f.prior_raw);assert_eq!(before.1,Some(record_bytes(&f.pending)?));
+        let reached=std::cell::Cell::new(false);
+        let err=f.settle(||Ok(()),||{reached.set(true);bail!("fixture before commit")},||panic!("rollback reached commit")).err().context("rollback unexpectedly settled")?;
+        assert!(reached.get()&&format!("{err:#}").contains("fixture before commit"),
+            "precommit injection did not produce its intended error: {err:#}");
+        assert_eq!(f.rows()?,before);f.physical()?;
+        let f=SettleFixture::open(true)?;
+        let reached=std::cell::Cell::new(false);
+        let err=f.settle(||Ok(()),||Ok(()),||{reached.set(true);bail!("fixture response lost after commit")}).err().context("unknown unexpectedly reported success")?;
+        assert!(reached.get(),"postcommit injection not reached: {err:#}");
+        assert_eq!(err.downcast_ref::<crate::wps::startup::Fault>().map(|e|e.code),Some(crate::wps::startup::Code::ReconciliationRequired),"{err:#}");
+        f.final_baseline()?;
+        let after=f.rows()?;
+        assert!(f.settle(||panic!("unknown replay reached tx"),||Ok(()),||Ok(())).is_err());
+        assert_eq!(f.rows()?,after);f.physical()?;
+
+        // A same-name unknown stage can appear despite the parent identity
+        // lease. Before commit it causes rollback; after commit it causes
+        // uncertain readback, never removal or a second settlement attempt.
+        for after in [false,true]{
+            let f=SettleFixture::open(false)?;let before=f.rows()?;
+            let late=std::cell::RefCell::new(None);
+            let create_late=||->Result<()>{
+                let mut file=security::open_move_locked(&f.names.stage,true)?;
+                file.write_all(LATE)?;file.sync_all()?;
+                *late.borrow_mut()=Some(fact(&mut file,LATE.len() as u64)?);Ok(())
+            };
+            let result=if after{f.settle(||Ok(()),||Ok(()),create_late)}
+                else{f.settle(||Ok(()),create_late,||panic!("late stage rollback reached commit"))};
+            let err=result.err().context("late stage unexpectedly reported success")?;
+            assert!(late.borrow().is_some(),"late stage injection not reached: {err:#}");
+            assert_eq!(err.downcast_ref::<crate::wps::startup::Fault>().map(|e|e.code),Some(crate::wps::startup::Code::ReconciliationRequired),"{err:#}");
+            if after {
+                assert!(format!("{err:#}").contains("settlement outcome uncertain"),"{err:#}");
+                f.final_baseline_data()?;
+            }else{
+                assert!(format!("{err:#}").contains("settlement rolled back"),"{err:#}");
+                assert_eq!(f.rows()?,before);f.physical_data()?;
+            }
+            let current=f.rows()?;
+            assert!(f.settle(||panic!("late stage retry reached tx"),||Ok(()),||Ok(())).is_err());
+            assert_eq!(f.rows()?,current);
+            let mut file=security::open_move_locked(&f.names.stage,false)?;
+            assert_eq!(fact(&mut file,LATE.len() as u64)?,late.into_inner().context("late stage hook absent")?);
+            drop(file);assert_eq!(fs::read(&f.names.stage)?,LATE);f.physical_data()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wps_published_settlement_reviewed_identity_and_sql_drift_hold()->Result<()>{
+        let f=SettleFixture::open(false)?;let before=f.rows()?;
+        let parked=f.root.join("retained-published-copy.bin");fs::rename(&f.names.active,&parked)?;
+        let mut newcomer=security::open_move_locked(&f.names.active,true)?;newcomer.write_all(NEW)?;newcomer.sync_all()?;
+        let newcomer_fact=fact(&mut newcomer,NEW.len() as u64)?;drop(newcomer);
+        assert!(f.settle(||panic!("identity drift reached tx"),||Ok(()),||Ok(())).is_err());
+        assert_eq!(f.rows()?,before);
+        let mut held=security::open_move_locked(&f.names.active,false)?;assert_eq!(fact(&mut held,NEW.len() as u64)?,newcomer_fact);drop(held);
+        let mut held=security::open_move_locked(&parked,false)?;assert_eq!(fact(&mut held,NEW.len() as u64)?,*f.pending.stage.as_ref().unwrap());drop(held);
+        assert_eq!(fs::read(&f.names.old)?,OLD);
+        // Exact production DDL drift is distinct from changed row bytes.
+        // First alter only our stopped meta table after the reviewed snapshot;
+        // unchanged metadata/row values must not authorize a different table.
+        let f=SettleFixture::open(false)?;let before=f.rows()?;
+        let writer=Connection::open(&f.db)?;
+        writer.execute_batch("ALTER TABLE wps_meta ADD COLUMN fixture_extra TEXT;")?;f.close_fixture_writer(writer)?;
+        let raw=fs::read(&f.db)?;
+        assert_eq!(f.rows()?,before);
+        let e=f.settle(||panic!("altered meta schema reached writable tx"),||Ok(()),||Ok(())).err()
+            .context("altered meta schema settled")?;
+        assert!(format!("{e:#}").contains("baseline/meta table schema not qualified"),"{e:#}");
+        assert_eq!(fs::read(&f.db)?,raw);assert_eq!(f.rows()?,before);f.physical()?;
+
+        // Independently inject a base DDL change only after the reviewed
+        // cold read and just before the real IMMEDIATE transaction. It must
+        // fail at the transaction's schema gate, not at a changed row CAS.
+        let f=SettleFixture::open(false)?;let before=f.rows()?;
+        let schema=std::cell::RefCell::new(None);
+        let result=f.settle(||{
+            let writer=Connection::open(&f.db)?;
+            writer.execute_batch("ALTER TABLE wps_base ADD COLUMN fixture_extra TEXT;")?;
+            let sql:String=writer.query_row("SELECT sql FROM main.sqlite_master WHERE name='wps_base'",[],|r|r.get(0))?;
+            assert!(sql.contains("fixture_extra"));f.close_fixture_writer(writer)?;
+            *schema.borrow_mut()=Some(sql);assert_eq!(f.rows()?,before);Ok(())
+        },||panic!("altered base schema reached commit"),||panic!("altered base schema committed"));
+        let e=result.err().context("altered base schema settled")?;
+        assert!(schema.borrow().is_some()&&format!("{e:#}").contains("baseline/meta table schema not qualified"),"{e:#}");
+        let actual:String=f.read_index(|observer|Ok(observer.query_row("SELECT sql FROM main.sqlite_master WHERE name='wps_base'",[],|r|r.get(0))?))?;
+        assert_eq!(actual,schema.into_inner().context("base DDL fault did not execute")?);
+        assert_eq!(f.rows()?,before);f.physical()?;
+
+        for drift in ["baseline","pending","history"]{
+            let f=SettleFixture::open(true)?;
+            let changed=std::cell::RefCell::new(None);
+            let result=f.settle(||{
+                let db=Connection::open(&f.db)?;
+                match drift{
+                    "baseline"=>{db.execute("UPDATE wps_base SET data=data||' ' WHERE path='a.bin'",[])?;},
+                    "pending"=>{db.execute("UPDATE wps_local_replace_pending_v1 SET epoch=7 WHERE op=?1",[&f.pending.op])?;},
+                    _=>{db.execute("UPDATE wps_upload_revision SET confirmed_ver=NULL WHERE id=?1",["a".repeat(32)])?;}
+                }
+                f.close_fixture_writer(db)?;*changed.borrow_mut()=Some(f.rows()?);Ok(())
+            },||panic!("SQL drift reached commit"),||panic!("SQL drift committed"));
+            let err=result.err().context("SQL drift unexpectedly settled")?;
+            assert!(changed.borrow().is_some(),"SQL drift hook did not execute: {err:#}");
+            assert_eq!(f.rows()?,changed.into_inner().context("SQL drift hook did not execute")?);
+            f.physical()?;
+        }
         Ok(())
     }
 }
