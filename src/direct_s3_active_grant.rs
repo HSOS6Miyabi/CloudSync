@@ -8,6 +8,12 @@ use opendal::Operator;
 use std::sync::Arc;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 
+#[path="direct_s3_physical_journal_v2.rs"]
+mod physical_v2;
+use physical_v2::{PhysicalJournalV2,PhaseV2};
+pub(crate) use physical_v2::{ActiveS3GrantV2,qualify_owned_loopback_v2,PhysicalWitnessRef,CatalogCreatedWitness,
+    SessionPlannedWitness,SessionCreatedWitness,DispatchArmedWitness,PublicationVerifiedWitness,HostAckWitness};
+
 const JOURNAL:&str="direct-s3-qualification-v1.intent";
 const OWNER_KEY:&str=".cloudsync-direct/processor-v1/owner";
 const MAX_JOURNAL:u64=64*1024;
@@ -145,14 +151,16 @@ fn complete_census(store:&Store,expected:&[&str])->Result<()>{
     let want=expected.iter().copied().collect::<std::collections::BTreeSet<_>>();
     ensure!(got==want&&found.len()==expected.len(),"dedicated S3 prefix census not exact");Ok(())
 }
-struct CatalogOwner{dir:DirectoryFence,file:File,id:String,raw:Vec<u8>,sessions:std::sync::Mutex<std::collections::BTreeMap<String,String>>}
+struct CatalogOwner{dir:DirectoryFence,file:File,id:String,raw:Vec<u8>,db_v2:bool,sessions:std::sync::Mutex<std::collections::BTreeMap<String,String>>}
 impl CatalogOwner{
-    fn create(dir:DirectoryFence,scope:&str,owner:&str,epoch:&str)->Result<Self>{
+    fn create(dir:DirectoryFence,scope:&str,owner:&str,epoch:&str,physical_anchor:Option<(&str,&str)>)->Result<Self>{
         security::private_dir(&dir.path)?;dir.verify()?;exact_names(&dir.path,&[])?;
         let path=dir.path.join(INTENT);let mut file=security::create_direct_s3_enrollment_intent(&path)?;
-        let raw=serde_json::to_vec(&serde_json::json!({"schema":1,"phase":"processor_catalog_owner","scope":scope,"owner":owner,"epoch":epoch}))?;
+        let raw=if let Some((physical_dir,physical_journal))=physical_anchor{
+            serde_json::to_vec(&serde_json::json!({"schema":2,"phase":"processor_catalog_owner_v2","scope":scope,"owner":owner,"epoch":epoch,"physical_dir":physical_dir,"physical_journal":physical_journal}))?
+        }else{serde_json::to_vec(&serde_json::json!({"schema":1,"phase":"processor_catalog_owner","scope":scope,"owner":owner,"epoch":epoch}))?};
         file.write_all(&raw)?;file.sync_all()?;
-        let id=security::locked_id(&file)?;let out=Self{dir,file,id,raw,sessions:Default::default()};out.verify()?;Ok(out)
+        let id=security::locked_id(&file)?;let out=Self{dir,file,id,raw,db_v2:physical_anchor.is_some(),sessions:Default::default()};out.verify()?;Ok(out)
     }
     fn inspect_prepublication(dir:DirectoryFence,scope:&str)->Result<(Self,String,String)>{
         dir.verify()?;security::private_dir(&dir.path)?;
@@ -170,7 +178,7 @@ impl CatalogOwner{
         let epoch=v.get("epoch").and_then(serde_json::Value::as_str).context("catalog epoch")?.to_owned();
         ensure!(model::valid_hash(&owner)&&model::valid_hash(&epoch)&&raw==serde_json::to_vec(&serde_json::json!({"schema":1,"phase":"processor_catalog_owner","scope":scope,"owner":owner,"epoch":epoch}))?,
             "catalog owner canonical scope mismatch");
-        let out=Self{dir,file,id,raw,sessions:Default::default()};out.verify()?;Ok((out,owner,epoch))
+        let out=Self{dir,file,id,raw,db_v2:false,sessions:Default::default()};out.verify()?;Ok((out,owner,epoch))
     }
     fn verify(&self)->Result<()>{
         self.dir.verify()?;security::private_dir(&self.dir.path)?;
@@ -183,7 +191,9 @@ impl CatalogOwner{
         for entry in fs::read_dir(&self.dir.path)?{
             let entry=entry?;let name=entry.file_name().into_string().map_err(|_|anyhow::anyhow!("unknown catalog entry"))?;
             let m=fs::symlink_metadata(entry.path())?;resident(&m)?;
-            if name==INTENT||matches!(name.as_str(),"ordinary-processor-catalog-v1.sqlite"|"ordinary-processor-catalog-v1.sqlite-journal"|"ordinary-processor-catalog-v1.sqlite-wal"|"ordinary-processor-catalog-v1.sqlite-shm"){
+            let db_name=if self.db_v2{matches!(name.as_str(),"ordinary-processor-catalog-v2.sqlite"|"ordinary-processor-catalog-v2.sqlite-journal")}
+                else{matches!(name.as_str(),"ordinary-processor-catalog-v1.sqlite"|"ordinary-processor-catalog-v1.sqlite-journal"|"ordinary-processor-catalog-v1.sqlite-wal"|"ordinary-processor-catalog-v1.sqlite-shm")};
+            if name==INTENT||db_name{
                 ensure!(m.is_file(),"active catalog file role changed");
             }else{
                 let id=sessions.get(&name).context("unrecognized active catalog child")?;
@@ -195,9 +205,12 @@ impl CatalogOwner{
         Ok(())
     }
 }
-fn qualification_scope(owner:&LocalDraftRequalification,config:&HeldFixtureConfig,journal:&AttemptJournal,catalog:&CatalogOwner)->Result<String>{
+fn qualification_scope_fields(owner:&LocalDraftRequalification,config:&HeldFixtureConfig,journal:&AttemptJournal,catalog_dir_id:&str,catalog_id:&str)->Result<String>{
     Ok(digest(&serde_json::to_vec(&(&owner.scope_digest,&owner.database_digest,&config.id,&config.raw_digest,
-        &journal.dir.id,&journal.id,&catalog.dir.id,&catalog.id))?))
+        &journal.dir.id,&journal.id,catalog_dir_id,catalog_id))?))
+}
+fn qualification_scope(owner:&LocalDraftRequalification,config:&HeldFixtureConfig,journal:&AttemptJournal,catalog:&CatalogOwner)->Result<String>{
+    qualification_scope_fields(owner,config,journal,&catalog.dir.id,&catalog.id)
 }
 fn owner_record(owner:&LocalDraftRequalification,binding:&Binding,scope:&str,incarnation:&str,epoch:&str)->Result<Vec<u8>>{
     let raw=serde_json::to_vec(&serde_json::json!({"schema":1,"draft":owner.scope_digest,"destination":owner.draft.destination_digest,
@@ -254,6 +267,10 @@ impl ActiveS3Grant{
 // or saved credentials are admitted. A successful grant owns both exclusive
 // shared-lock-domain handles and all local receipt/draft fences.
 pub(crate) fn qualify_owned_loopback_draft(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,reviewed:&str,explicit:bool)->Result<Arc<ActiveS3Grant>>{
+    let(grant,physical)=qualify_owned_loopback_draft_scoped(root,state,storage,journal_state,catalog_state,None,reviewed,explicit)?;
+    ensure!(physical.is_none(),"unexpected v2 qualification state");Ok(grant)
+}
+fn qualify_owned_loopback_draft_scoped(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,physical_state:Option<&Path>,reviewed:&str,explicit:bool)->Result<(Arc<ActiveS3Grant>,Option<PhysicalJournalV2>)>{
     ensure!(explicit&&reviewed.len()==64,"explicit reviewed local fixture qualification required");
     let owner=open_exclusive_draft(root,state,storage,reviewed)?;
     let config=HeldFixtureConfig::open(&owner)?;
@@ -267,15 +284,32 @@ pub(crate) fn qualify_owned_loopback_draft(root:&Path,state:&Path,storage:&Path,
         &&separated(&journal_dir.path,&config.path),"qualification journal scope overlaps draft/config");
     let nonce=model::new_id();let owner_incarnation=digest(nonce.as_bytes());let remote_epoch=digest(model::new_id().as_bytes());
     let binding=Binding::new("direct-s3",&owner.draft.destination_digest,&owner.scope_digest).map_err(|_|anyhow::anyhow!("dedicated binding"))?;
-    let catalog=CatalogOwner::create(catalog_dir,&owner.scope_digest,&owner_incarnation,&remote_epoch)?;
+    // New v2 state is explicitly selected and physically independent. Its
+    // CREATE_NEW journal identity precedes and is bound into the first owner CAS.
+    let mut physical=if let Some(path)=physical_state{
+        let dir=DirectoryFence::open(path)?;
+        for other in [&owner.root.path,&owner.state.path,&config.path,&journal_dir.path,&catalog_dir.path]{
+            ensure!(separated(&dir.path,other),"v2 physical journal scope overlaps selected owner");
+        }
+        Some(PhysicalJournalV2::create_before_qualification(dir)?)
+    }else{None};
+    let anchor=physical.as_ref().map(|p|p.anchor_ids()).transpose()?;
+    let catalog=CatalogOwner::create(catalog_dir,&owner.scope_digest,&owner_incarnation,&remote_epoch,anchor)?;
     let mut journal=AttemptJournal::create_empty(journal_dir)?;
-    let journal_scope=qualification_scope(&owner,&config,&journal,&catalog)?;
-    let owner_bytes=owner_record(&owner,&binding,&journal_scope,&owner_incarnation,&remote_epoch)?;
+    let v1_scope=qualification_scope(&owner,&config,&journal,&catalog)?;
+    let journal_scope=if let Some((dir,fid))=anchor{digest(&serde_json::to_vec(&("direct-s3-physical-v2",&v1_scope,dir,fid))?)}else{v1_scope};
+    let owner_bytes=if let Some((dir,fid))=anchor{
+        let raw=serde_json::to_vec(&serde_json::json!({"schema":2,"draft":owner.scope_digest,"destination":owner.draft.destination_digest,
+            "local_database":owner.database_digest,"qualification_scope":journal_scope,"binding":binding,"owner":owner_incarnation,
+            "epoch":remote_epoch,"physical_dir":dir,"physical_journal":fid}))?;
+        ensure!(raw.len()<=4096,"v2 owner record extent");raw
+    }else{owner_record(&owner,&binding,&journal_scope,&owner_incarnation,&remote_epoch)?};
     journal.append("prepared",serde_json::json!({"reviewed":reviewed,"scope":journal_scope,"nonce":nonce}))?;
     let store=config.config.open_direct()?;
     let(op,rt)=parts(&store)?;
     ensure!(op.info().scheme()=="s3"&&op.info().root()==prefix&&op.info().name()==bucket,"effective fixture S3 scope mismatch");
     complete_census(&store,&[])?;owner.verify()?;config.verify()?;
+    if let Some(p)=physical.as_ref(){p.anchor_ids()?;}
     journal.append("armed",serde_json::json!({"step":"owner_create","key":OWNER_KEY,"condition":"If-None-Match:*","bytes":owner_bytes.len(),"digest":digest(&owner_bytes)}))?;
     let (owner_status,owner_etag)=match s3_active_qualification_put_once(op,rt,OWNER_KEY,&owner_bytes,&Condition::IfNoneMatchStar)?{
         ConditionalPutOutcome::Committed{status,etag}=>(status,etag),_=>anyhow::bail!("dedicated owner creation refused")
@@ -309,7 +343,15 @@ pub(crate) fn qualify_owned_loopback_draft(root:&Path,state:&Path,storage:&Path,
     grant.observe("probe_stale_update",serde_json::json!({"status":412,"unchanged_etag":tag2,"digest":digest(BODY2),"range_receipt":receipt,"stale_range_status":412}))?;
     complete_census(&grant.store,&[OWNER_KEY,key.as_str()])?;
     grant.verify()?;grant.journal.append("qualified",serde_json::json!({"owner":grant.owner_etag,"probe":key,"validator":tag2,"no_replay":true,"probe_retained":true}))?;
-    grant.journal.sealed=true;grant.verify()?;Ok(Arc::new(grant))
+    grant.journal.sealed=true;grant.verify()?;
+    if let Some(p)=physical.as_mut(){
+        let(dir,fid)=p.anchor_ids()?;let fact=serde_json::json!({"owner":grant.owner_incarnation,"epoch":grant.remote_epoch,
+            "binding":grant.binding,"owner_etag":grant.owner_etag,"owner_digest":digest(&grant.owner_bytes),
+            "qualification_journal_id":grant.journal.id,"qualification_journal_digest":digest(&grant.journal.raw),
+            "physical_dir":dir,"physical_journal":fid,"probe":key,"probe_etag":tag2});
+        p.append_fact(PhaseV2::Qualified,fact)?;grant.verify()?;
+    }
+    Ok((Arc::new(grant),physical))
 }
 
 fn journal_rows(raw:&[u8])->Result<Vec<serde_json::Value>>{
@@ -353,11 +395,14 @@ fn exact_arm(rows:&[serde_json::Value],i:usize,step:&str,key:&str,condition:&str
 }
 struct CompletedPrepublication{owner_etag:String,probe_key:String,probe_etag:String}
 fn qualify_completed_journal(journal:&AttemptJournal,owner:&LocalDraftRequalification,config:&HeldFixtureConfig,catalog:&CatalogOwner,owner_bytes:&[u8],owner_incarnation:&str)->Result<CompletedPrepublication>{
+    let scope=qualification_scope(owner,config,journal,catalog)?;
+    qualify_completed_journal_at_scope(journal,owner,&scope,owner_bytes,owner_incarnation)
+}
+fn qualify_completed_journal_at_scope(journal:&AttemptJournal,owner:&LocalDraftRequalification,scope:&str,owner_bytes:&[u8],owner_incarnation:&str)->Result<CompletedPrepublication>{
     journal.verify()?;ensure!(journal.sealed,"qualification journal writable");
     let rows=journal_rows(&journal.raw)?;
     let nonce=text_fact(fact(&rows,0,"prepared")?,"nonce")?;
     ensure!(nonce.len()==32&&nonce.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))&&digest(nonce.as_bytes())==owner_incarnation,"qualification nonce mismatch");
-    let scope=qualification_scope(owner,config,journal,catalog)?;
     exact_fact(&rows,0,"prepared",serde_json::json!({"reviewed":owner.scope_digest,"scope":scope,"nonce":nonce}))?;
     exact_arm(&rows,1,"owner_create",OWNER_KEY,"If-None-Match:*",owner_bytes)?;
     let owner_etag=committed_tag(&rows,2,"owner_create",owner_bytes)?;

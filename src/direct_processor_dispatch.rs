@@ -34,6 +34,22 @@ const PACK_TARGET: usize = 8 * 1024 * 1024;
 // accepted target. No partial rollover receipt may clear a whole host batch.
 const PACK_PLAIN_MAX: u64 = 4 * 1024 * 1024;
 
+// One predicate for selected ordinary raw route before qualification, before
+// durable arm, and at transport. General V2 settings remain broader.
+pub(super) fn supported_raw_split_config(setting:SplitSettingV2,size:u64,leaf:&str)->Result<Option<LargeSplitConfig>> {
+    let SplitSettingV2::Configured {format:SplitFormatV2::RcloneSimpleJson,threshold_bytes,part_bytes}=setting else{return Ok(None)};
+    let limits=LargeScaleLimits::standard_large();
+    if size<=threshold_bytes||size<=part_bytes||size>MAX_SOURCE||part_bytes<limits.min_part_bytes||part_bytes>64*1024*1024||threshold_bytes<part_bytes{return Ok(None)}
+    let config=LargeSplitConfig{format:ExternalChunkFormat::rclone_default(None),threshold_bytes,part_bytes};
+    config.validate(limits)?;
+    // A fixed synthetic hash is used only in the pure external-name/part
+    // shape planner, never as source evidence or an authenticated manifest.
+    let _=crate::large_file_chunk::plan_rclone(leaf,size,part_bytes,&crate::large_file_chunk::RcloneFormat::default(),true,false,None,
+        crate::large_file_chunk::WireHashes{md5:Some("0".repeat(32)),..Default::default()},
+        crate::large_file_chunk::Limits{max_object_bytes:limits.max_wire_bytes,max_part_bytes:limits.max_part_bytes,max_parts:limits.max_data_parts,max_name_bytes:limits.max_name_bytes})?;
+    Ok(Some(config))
+}
+
 fn digest(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -211,13 +227,10 @@ pub(super) fn publish_split_after_armed<'s>(armed:&Armed<'_>,source:&'s HeldProc
     limits:LargeScaleLimits,manifest:&LargeChunkManifestCodecV4)->Result<SplitTransportCommit<'s>> {
     armed.verify()?;
     ensure!(armed.layout()==&Layout::Split&&armed.sources().len()==1&&armed.sources()[0].source_is(source),"Split exact armed source drift");
-    let Some(SplitSettingV2::Configured{format,threshold_bytes,part_bytes})=armed.split_setting() else{anyhow::bail!("explicit split policy required")};
-    let format=match format {
-        SplitFormatV2::RcloneSimpleJson=>ExternalChunkFormat::rclone_default(None),
-        SplitFormatV2::OpenListFolder=>anyhow::bail!("first Direct processor route supports Rclone split only"),
-    };
-    let config=LargeSplitConfig{format,threshold_bytes,part_bytes};config.validate(limits)?;
-    ensure!(source.size>config.threshold_bytes&&source.size>config.part_bytes&&config.part_bytes<=64*1024*1024,"raw source does not qualify for primary split");
+    ensure!(limits==LargeScaleLimits::standard_large(),"first Direct processor limits changed");
+    let setting=armed.split_setting().context("explicit split policy required")?;
+    let leaf=source.full.file_name().and_then(|s|s.to_str()).context("split source leaf")?;
+    let config=supported_raw_split_config(setting,source.size,leaf)?.context("raw source does not qualify for supported primary split")?;
     ensure!(armed.grant().repository_id("split",source.relative())?==armed.repository_id(),"Split armed namespace drift");
     let mode=LargeSplitMode::Explicit(config);let name=source.full.file_name().and_then(|s|s.to_str()).context("split source leaf")?;
     source.verify()?;armed.verify()?;
@@ -242,4 +255,126 @@ pub(super) fn publish_split_after_armed<'s>(armed:&Armed<'_>,source:&'s HeldProc
     sink_lease.verify()?;
     let proof=SplitTransportCommit{plan_digest:armed.plan_digest().to_owned(),receipt,session,source,cold:held_cold};
     proof.recheck()?;armed.verify()?;Ok(proof)
+}
+
+#[cfg(test)]
+#[test]
+fn raw_first_split_admission_uses_actual_standard_limits_before_arm()->Result<()> {
+    let make=|format,part_bytes|SplitSettingV2::Configured{format,threshold_bytes:part_bytes,part_bytes};
+    let standard=4*1024*1024;
+    assert!(supported_raw_split_config(make(SplitFormatV2::RcloneSimpleJson,1024),standard+17,"small-part.bin")?.is_none());
+    assert!(supported_raw_split_config(make(SplitFormatV2::RcloneSimpleJson,standard),standard,"threshold.bin")?.is_none());
+    assert!(supported_raw_split_config(make(SplitFormatV2::RcloneSimpleJson,standard),standard+17,"owned.bin")?.is_some());
+    assert!(supported_raw_split_config(make(SplitFormatV2::OpenListFolder,standard),standard+17,"other.bin")?.is_none());
+    Ok(())
+}
+
+
+// V2 only: actual opaque immediate postpublication proof. This is not cold
+// restart authority. All selected source leases and actual P6 retained
+// physical receipts live until E and the host ACK settle the same operation.
+use super::direct_processor_catalog::catalog_v2::{ArmedV2,DispatchArmedV2};
+use crate::remote_store::direct_s3_pack_split::P6V2RetainedReceipts;
+
+enum CurrentV2Transport<'s>{
+    Pack{session:DirectS3DataPackSession,receipt:CommittedPackGenerationReceipt,sources:Vec<&'s HeldProcessorSource>},
+    Split{session:DirectS3SplitV4Session,receipt:CommittedSplitV4Receipt,source:&'s HeldProcessorSource,cold:HeldProcessorSource},
+}
+pub(crate) struct CurrentV2PublicationProof<'s>{transport:CurrentV2Transport<'s>,retained:P6V2RetainedReceipts,receipt_raw:Vec<u8>}
+impl CurrentV2PublicationProof<'_>{
+    pub(crate) fn operation(&self)->&str{self.retained.initial().operation()}
+    pub(crate) fn plan_digest(&self)->&str{self.retained.initial().plan_digest()}
+    pub(crate) fn repository_id(&self)->&str{self.retained.initial().repository_id()}
+    pub(crate) fn session_fid(&self)->&str{self.retained.initial().session_fid()}
+    pub(crate) fn receipt_raw(&self)->&[u8]{&self.receipt_raw}
+    pub(crate) fn retained(&self)->&P6V2RetainedReceipts{&self.retained}
+    pub(crate) fn cold_output(&self)->Option<(&str,&str,u64,&str)>{match &self.transport{
+        CurrentV2Transport::Pack{..}=>None,
+        CurrentV2Transport::Split{cold,..}=>Some(("ordinary-processor-cold.bin",cold.physical_id(),cold.size(),cold.hash()))
+    }}
+    pub(crate) fn verify_gate(&self,gate:&DispatchArmedV2<'_, '_, '_>)->Result<()>{
+        let i=self.retained.initial();gate.verify_intent_reference(i.operation(),i.plan_digest(),i.repository_id(),i.session_fid(),
+            i.intent_relative_path(),i.intent_fid(),i.intent_bytes(),i.intent_digest())?;
+        self.verify_current()?;gate.verify_for_dispatch()
+    }
+    /// The full initial remote cold plaintext/primary split reconstruction
+    /// occurred inside the private constructor below. Current rechecks bind
+    /// the same actual sealed head+ETags and all retained full local bytes;
+    /// this is not a claim of another remote byte reconstruction on each call.
+    pub(crate) fn verify_current(&self)->Result<()>{
+        self.retained.verify_session_census(self.cold_output().is_some())?;
+        let actual=match &self.transport{
+            CurrentV2Transport::Pack{session,receipt,sources}=>{
+                for s in sources{s.verify()?;}
+                let(head,wire)=session.observe_remote_head_readonly()?.context("v2 Pack current head missing")?;
+                ensure!(head==receipt.head&&wire.pack_etags==receipt.pack_etags&&self.retained.baseline()?.digest()==receipt.baseline_digest,
+                    "v2 Pack current head/baseline changed; HOLD");
+                for s in sources{s.verify()?;}serde_json::to_vec(receipt)?
+            }
+            CurrentV2Transport::Split{session,receipt,source,cold}=>{
+                source.verify()?;cold.verify()?;
+                let(etag,head)=session.observe_remote_split_head_readonly()?.context("v2 Split current head missing")?;
+                ensure!(etag==receipt.head_etag&&head.generation==1&&head.envelope_seal==receipt.envelope_seal,
+                    "v2 Split current head changed; HOLD");
+                source.verify()?;cold.verify()?;serde_json::to_vec(receipt)?
+            }
+        };
+        ensure!(!actual.is_empty()&&actual.len()<=128*1024&&actual==self.receipt_raw,"v2 actual canonical receipt drift");
+        self.retained.verify_session_census(self.cold_output().is_some())?;Ok(())
+    }
+}
+
+pub(in crate::direct) fn publish_pack_v2_after_armed<'a,'w,'g,'s>(armed:ArmedV2<'a,'w,'g>,sources:&[&'s HeldProcessorSource],codec:&impl RecordCodec)
+    ->Result<(DispatchArmedV2<'a,'w,'g>,CurrentV2PublicationProof<'s>)>{
+    armed.verify_held_sources(sources)?;
+    ensure!((2..=8).contains(&sources.len()),"v2 Pack exact selected count");
+    let mut inputs=Vec::new();let mut total=0u64;
+    for s in sources{
+        let(directory_id,parent_id,logical_id,revision)=armed.pack_input_identity(s.relative())?;
+        total=total.checked_add(s.size()).context("v2 Pack input extent overflow")?;ensure!(total<=PACK_PLAIN_MAX,"v2 Pack input byte bound");
+        inputs.push(LogicalPackInput{relative_path:s.relative().to_owned(),directory_id:directory_id.to_owned(),parent_id:parent_id.to_owned(),
+            logical_id:logical_id.to_owned(),logical_revision:1,policy_revision:revision,bytes:s.read_exact(true)?.context("v2 held source bytes")?});
+    }
+    armed.verify_held_sources(sources)?;
+    let(session,receipt,gate,retained)=DirectS3DataPackSession::publish_directory_batch_v2(armed,&inputs,codec)?;
+    ensure!(receipt.generation==1&&receipt.pack_count==1&&receipt.pack_etags.len()==1&&receipt.entry_count==inputs.len()&&receipt.held_singleton_paths.is_empty(),
+        "v2 Pack partial or unexpected actual commit; HOLD");
+    gate.verify_for_dispatch()?;retained.verify_session_census(false)?;
+    for input in &inputs{
+        let cold=session.cold_read_current_record(&input.logical_id,codec)?;
+        ensure!(cold.generation==1&&cold.logical_id==input.logical_id&&receipt.pack_etags.contains_key(&cold.pack_id)&&cold.format==Format::Raw
+            &&!cold.encrypted&&cold.plaintext==input.bytes,"v2 Pack exact cold plaintext mismatch; HOLD");
+        gate.verify_for_dispatch()?;
+    }
+    let receipt_raw=serde_json::to_vec(&receipt)?;
+    let proof=CurrentV2PublicationProof{transport:CurrentV2Transport::Pack{session,receipt,sources:sources.to_vec()},retained,receipt_raw};
+    proof.verify_gate(&gate)?;Ok((gate,proof))
+}
+
+pub(in crate::direct) fn publish_split_v2_after_armed<'a,'w,'g,'s>(armed:ArmedV2<'a,'w,'g>,source:&'s HeldProcessorSource,manifest:&LargeChunkManifestCodecV4)
+    ->Result<(DispatchArmedV2<'a,'w,'g>,CurrentV2PublicationProof<'s>)>{
+    armed.verify_held_sources(&[source])?;
+    let name=source.full.file_name().and_then(|s|s.to_str()).context("v2 Split source leaf")?;
+    let setting=armed.split_setting().context("v2 explicit split policy required")?;
+    let config=supported_raw_split_config(setting,source.size(),name)?.context("v2 unsupported primary split")?;
+    let mode=LargeSplitMode::Explicit(config);let limits=LargeScaleLimits::standard_large();
+    let sink_parent=armed.created_witness().session_path().to_owned();let sink_lease=RootLease::open(&sink_parent)?;
+    ensure!(!sink_parent.starts_with(&source.root)&&!source.root.starts_with(&sink_parent),"v2 cold output overlaps workspace");
+    let cold_output=sink_parent.join("ordinary-processor-cold.bin");
+    match fs::symlink_metadata(&cold_output){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),_=>anyhow::bail!("v2 cold output occupied or unknown")}
+    armed.verify_held_sources(&[source])?;
+    let(session,receipt,gate,retained)=DirectS3SplitV4Session::publish_large_file_split_v4_v2(armed,&source.full,name,&mode,manifest)?;
+    ensure!(receipt.generation==1&&receipt.logical_name==name&&receipt.logical_bytes==source.size&&receipt.logical_blake3==source.hash
+        &&receipt.wire_bytes==source.size&&!receipt.sidecar_present&&matches!(receipt.outcome,WireSplitOutcome::Split{data_parts} if data_parts>=2&&data_parts as usize==receipt.data_parts_count),
+        "v2 Split exact primary receipt mismatch; HOLD");
+    gate.verify_for_dispatch()?;retained.verify_session_census(false)?;source.verify()?;
+    let(cold,_)=session.cold_read_split_v4_to_path(None,None,manifest,&cold_output,limits)?;
+    ensure!(cold.output_path==cold_output&&cold.logical_name==name&&cold.logical_bytes==source.size&&cold.logical_blake3==source.hash
+        &&cold.logical_sha256==receipt.logical_sha256&&cold.logical_md5==receipt.logical_md5&&cold.data_parts_count==receipt.data_parts_count,
+        "v2 Split exact cold content mismatch; HOLD");
+    let held_cold=HeldProcessorSource::open(&sink_parent,"ordinary-processor-cold.bin",source.size,&source.hash,&Selection::All,false)?;
+    ensure!(held_cold.physical_id()==cold.output_win32_file_id,"v2 Split cold output identity mismatch");sink_lease.verify()?;
+    let receipt_raw=serde_json::to_vec(&receipt)?;
+    let proof=CurrentV2PublicationProof{transport:CurrentV2Transport::Split{session,receipt,source,cold:held_cold},retained,receipt_raw};
+    proof.verify_gate(&gate)?;Ok((gate,proof))
 }

@@ -1417,6 +1417,47 @@ impl HeldActiveSession{
     }
 }
 
+#[cfg(windows)]
+#[path="direct_s3_p6_intent_v2.rs"]
+mod p6_intent_v2;
+#[cfg(windows)]
+pub(crate) use p6_intent_v2::{P6V2PreparedIntent,P6V2RetainedReceipts};
+#[cfg(windows)]
+use crate::direct::direct_processor_catalog::catalog_v2::{ArmedV2,DispatchArmedV2};
+#[cfg(windows)]
+use crate::direct_s3_catalog_enrollment::SessionCreatedWitness;
+
+struct P6Mutation<'a,'w,'s>{
+    marker:std::marker::PhantomData<(&'a (),&'w (),&'s ())>,
+    #[cfg(windows)]
+    v2:Option<p6_intent_v2::P6V2Mutation<'a,'w,'s>>,
+}
+impl<'a,'w,'s> P6Mutation<'a,'w,'s>{
+    fn legacy()->Self{Self{marker:std::marker::PhantomData,#[cfg(windows)]v2:None}}
+    #[cfg(windows)]
+    fn v2(armed:ArmedV2<'a,'w,'s>)->Self{Self{marker:std::marker::PhantomData,v2:Some(p6_intent_v2::P6V2Mutation::new(armed))}}
+    fn is_v2(&self)->bool{#[cfg(windows)]{self.v2.is_some()}#[cfg(not(windows))]{false}}
+    fn start_pack(&mut self,path:&Path,intent:&PackJournalIntent)->Result<()>{
+        #[cfg(windows)]if let Some(v)=self.v2.as_mut(){return v.start_pack(intent);}
+        write_json_atomic_once(path,intent)?;Ok(())
+    }
+    #[cfg(windows)]
+    fn start_split(&mut self,path:&Path,intent:&SplitJournalIntent)->Result<()>{
+        if let Some(v)=self.v2.as_mut(){return v.start_split(intent);}
+        write_json_atomic_once(path,intent)?;Ok(())
+    }
+    fn verify_for_put(&self)->Result<()>{
+        #[cfg(windows)]if let Some(v)=&self.v2{v.verify_for_put()?;}
+        Ok(())
+    }
+    fn write<T:Serialize>(&mut self,path:&Path,value:&T)->Result<String>{
+        #[cfg(windows)]if let Some(v)=self.v2.as_mut(){return v.write(path,value);}
+        write_json_atomic_once(path,value)
+    }
+    #[cfg(windows)]
+    fn finish_v2(self)->Result<(DispatchArmedV2<'a,'w,'s>,P6V2RetainedReceipts)>{self.v2.context("v2 P6 mutation mode absent")?.finish()}
+}
+
 pub struct DirectS3DataPackSession {
     store: Store,
     binding: Binding,
@@ -1428,6 +1469,7 @@ pub struct DirectS3DataPackSession {
     head_race_barrier: Option<Arc<Barrier>>,
     #[cfg(windows)]
     active:Option<HeldActiveSession>,
+    v2_only:bool,
 }
 
 impl DirectS3DataPackSession {
@@ -1463,6 +1505,7 @@ impl DirectS3DataPackSession {
             head_race_barrier: None,
             #[cfg(windows)]
             active:None,
+            v2_only:false,
         })
     }
 
@@ -1476,7 +1519,15 @@ impl DirectS3DataPackSession {
         let owner_incarnation=grant.owner_incarnation().to_owned();let remote_epoch=grant.remote_epoch().to_owned();
         let store=grant.store()?;let active=HeldActiveSession::new(grant,"pack",logical)?;
         let state_dir=active.path.clone();
-        Ok(Self{store,binding,binding_id,repo_id,owner_incarnation,remote_epoch,state_dir,head_race_barrier:None,active:Some(active)})
+        Ok(Self{store,binding,binding_id,repo_id,owner_incarnation,remote_epoch,state_dir,head_race_barrier:None,active:Some(active),v2_only:false})
+    }
+    #[cfg(windows)]
+    fn open_v2(created:&SessionCreatedWitness)->Result<Self>{
+        created.verify_current()?;ensure!(created.kind()=="pack","v2 Pack session role");
+        let binding=created.binding().clone();let binding_id=pack_binding(&binding)?;
+        Ok(Self{store:created.p6_store()?,binding,binding_id,repo_id:created.repository_id().to_owned(),
+            owner_incarnation:created.owner_incarnation().to_owned(),remote_epoch:created.remote_epoch().to_owned(),
+            state_dir:created.session_path().to_owned(),head_race_barrier:None,active:None,v2_only:true})
     }
     fn verify_active(&self)->Result<()>{
         #[cfg(windows)]
@@ -1802,6 +1853,7 @@ impl DirectS3DataPackSession {
         &self,
         codec: &impl RecordCodec,
     ) -> Result<PackBaselineRecord> {
+        ensure!(!self.v2_only,"v2 Pack legacy settlement refused");
         let status = self.reopen_inspect_and_confirm(codec)?;
         let PackReopenStatus::ConfirmedRemoteHeadCommittedBaselinePending {
             proposal_id,
@@ -1843,6 +1895,32 @@ impl DirectS3DataPackSession {
         pack_target_bytes: usize,
         codec: &impl RecordCodec,
         fault: PackFaultBoundary,
+    ) -> Result<PackPublishOutcome> {
+        ensure!(!self.v2_only,"v2 Pack requires the typed SQL dispatch path");
+        self.publish_directory_batch_inner(inputs,desired_format,encrypted,key_version,pack_target_bytes,codec,fault,&mut P6Mutation::legacy())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn publish_directory_batch_v2<'a,'w,'s>(armed:ArmedV2<'a,'w,'s>,inputs:&[LogicalPackInput],codec:&impl RecordCodec)
+        ->Result<(Self,CommittedPackGenerationReceipt,DispatchArmedV2<'a,'w,'s>,P6V2RetainedReceipts)>{
+        armed.verify_pack_inputs(inputs)?;let session=Self::open_v2(armed.created_witness())?;
+        let mut mutation=P6Mutation::v2(armed);
+        let result=session.publish_directory_batch_inner(inputs,Format::Raw,false,None,8*1024*1024,codec,PackFaultBoundary::None,&mut mutation)?;
+        let PackPublishOutcome::Committed(receipt)=result else{bail!("v2 Pack not committed; HOLD")};
+        let(gate,retained)=mutation.finish_v2()?;Ok((session,receipt,gate,retained))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_directory_batch_inner(
+        &self,
+        inputs: &[LogicalPackInput],
+        desired_format: Format,
+        encrypted: bool,
+        key_version: Option<u32>,
+        pack_target_bytes: usize,
+        codec: &impl RecordCodec,
+        fault: PackFaultBoundary,
+        mutation:&mut P6Mutation<'_,'_,'_>,
     ) -> Result<PackPublishOutcome> {
         self.verify_active()?;
         ensure!(
@@ -1947,7 +2025,7 @@ impl DirectS3DataPackSession {
         let (op, runtime) = self.s3_parts()?;
         let observed_prior = self.observe_remote_head_readonly()?;
         #[cfg(windows)]
-        if self.active.is_some(){ensure!(observed_prior.is_none(),"active fresh Pack publication observed an existing head; HOLD without successor");}
+        if self.active.is_some()||mutation.is_v2(){ensure!(observed_prior.is_none(),"active fresh Pack publication observed an existing head; HOLD without successor");}
         let (prior_head, mut manifest, mut all_pack_etags) = match &observed_prior {
             None => (
                 None,
@@ -2035,7 +2113,7 @@ impl DirectS3DataPackSession {
             sealed_manifest_bytes: sealed_manifest.len() as u64,
             held_singleton_paths: held_singleton_paths.clone(),
         };
-        write_json_atomic_once(&self.active_intent_path(), &intent)?;
+        mutation.start_pack(&self.active_intent_path(), &intent)?;
 
         for st in &qualified_stages {
             let pack_bytes = fs::read(st.path())?;
@@ -2045,7 +2123,8 @@ impl DirectS3DataPackSession {
             );
             let p_key = scope_now.pack_key(&st.info().id)?;
             self.verify_active()?;
-            let etag = match s3_conditional_put_once(
+            mutation.verify_for_put()?;
+        let etag = match s3_conditional_put_once(
                 op,
                 runtime,
                 &p_key,
@@ -2076,7 +2155,7 @@ impl DirectS3DataPackSession {
             };
             all_pack_etags.insert(st.info().id.clone(), etag);
         }
-        write_json_atomic_once(
+        mutation.write(
             &self.active_body_receipt_path(),
             &PackJournalBodyReceipt {
                 proposal_id: proposal_id.clone(),
@@ -2100,6 +2179,7 @@ impl DirectS3DataPackSession {
         };
         let hist_key = scope_now.historical_key(&provisional_seal)?;
         self.verify_active()?;
+        mutation.verify_for_put()?;
         let manifest_etag = match s3_conditional_put_once(
             op,
             runtime,
@@ -2135,7 +2215,7 @@ impl DirectS3DataPackSession {
             bytes: sealed_manifest.len() as u64,
             etag: manifest_etag,
         };
-        write_json_atomic_once(
+        mutation.write(
             &self.active_manifest_receipt_path(),
             &PackJournalManifestReceipt {
                 proposal_id: proposal_id.clone(),
@@ -2178,7 +2258,7 @@ impl DirectS3DataPackSession {
         let head_wire_bytes = serde_json::to_vec(&head_wire)?;
         let head_wire_digest = hash_bytes(&head_wire_bytes);
 
-        write_json_atomic_once(
+        mutation.write(
             &self.active_head_dispatched_path(),
             &serde_json::json!({
                 "proposal_id": &proposal_id,
@@ -2200,6 +2280,7 @@ impl DirectS3DataPackSession {
         }
 
         self.verify_active()?;
+        mutation.verify_for_put()?;
         let head_etag = match s3_conditional_put_once(
             op,
             runtime,
@@ -2242,7 +2323,7 @@ impl DirectS3DataPackSession {
             pointer_bytes: head_wire_bytes.len() as u64,
             manifest: verified_seal,
         };
-        write_json_atomic_once(
+        mutation.write(
             &self.active_head_receipt_path(),
             &PackJournalHeadReceipt {
                 proposal_id: proposal_id.clone(),
@@ -2285,11 +2366,11 @@ impl DirectS3DataPackSession {
                 .map(|e| e.identity.logical_id.clone())
                 .collect(),
         };
-        if self.latest_baseline_path().exists() {
+        if !mutation.is_v2()&&self.latest_baseline_path().exists() {
             fs::remove_file(self.latest_baseline_path())?;
         }
-        let baseline_digest = write_json_atomic_once(&self.latest_baseline_path(), &baseline)?;
-        self.clear_active_journal_after_verified_baseline()?;
+        let baseline_digest = mutation.write(&self.latest_baseline_path(), &baseline)?;
+        if !mutation.is_v2(){self.clear_active_journal_after_verified_baseline()?;}
 
         Ok(PackPublishOutcome::Committed(
             CommittedPackGenerationReceipt {
@@ -2550,6 +2631,7 @@ pub struct DirectS3SplitV4Session {
     repo_id: String,
     state_dir: PathBuf,
     active:Option<HeldActiveSession>,
+    v2_only:bool,
 }
 
 #[cfg(windows)]
@@ -2577,6 +2659,7 @@ impl DirectS3SplitV4Session {
             repo_id: repo_id.to_owned(),
             state_dir: state_dir.to_path_buf(),
             active:None,
+            v2_only:false,
         })
     }
 
@@ -2584,7 +2667,13 @@ impl DirectS3SplitV4Session {
         grant.verify()?;let binding=grant.binding().clone();let binding_id=pack_binding(&binding)?;
         let repo_id=grant.repository_id("split",logical)?;let store=grant.store()?;
         let active=HeldActiveSession::new(grant,"split",logical)?;let state_dir=active.path.clone();
-        Ok(Self{store,binding,binding_id,repo_id,state_dir,active:Some(active)})
+        Ok(Self{store,binding,binding_id,repo_id,state_dir,active:Some(active),v2_only:false})
+    }
+    fn open_v2(created:&SessionCreatedWitness)->Result<Self>{
+        created.verify_current()?;ensure!(created.kind()=="split","v2 Split session role");
+        let binding=created.binding().clone();let binding_id=pack_binding(&binding)?;
+        Ok(Self{store:created.p6_store()?,binding,binding_id,repo_id:created.repository_id().to_owned(),
+            state_dir:created.session_path().to_owned(),active:None,v2_only:true})
     }
     fn verify_active(&self)->Result<()>{if let Some(active)=&self.active{active.verify()?;}Ok(())}
 
@@ -2720,6 +2809,7 @@ impl DirectS3SplitV4Session {
     }
 
     pub fn settle_confirmed_split_baseline_readonly(&self) -> Result<()> {
+        ensure!(!self.v2_only,"v2 Split legacy settlement refused");
         let st = self.reopen_split_inspect()?;
         let SplitReopenStatus::ConfirmedRemoteCommittedBaselinePending {
             proposal_id,
@@ -2764,6 +2854,33 @@ impl DirectS3SplitV4Session {
         limits: LargeScaleLimits,
         manifest_codec: &LargeChunkManifestCodecV4,
         fault: SplitFaultBoundary,
+    ) -> Result<SplitPublishOutcome> {
+        ensure!(!self.v2_only,"v2 Split requires the typed SQL dispatch path");
+        self.publish_large_file_split_v4_inner(source_path,logical_name,transform,content_key,split_mode,limits,manifest_codec,fault,&mut P6Mutation::legacy())
+    }
+
+    pub(crate) fn publish_large_file_split_v4_v2<'a,'w,'s>(armed:ArmedV2<'a,'w,'s>,source_path:&Path,logical_name:&str,split_mode:&LargeSplitMode,manifest_codec:&LargeChunkManifestCodecV4)
+        ->Result<(Self,CommittedSplitV4Receipt,DispatchArmedV2<'a,'w,'s>,P6V2RetainedReceipts)>{
+        armed.verify_split_input(source_path,logical_name,split_mode)?;let session=Self::open_v2(armed.created_witness())?;
+        let mut mutation=P6Mutation::v2(armed);
+        let result=session.publish_large_file_split_v4_inner(source_path,logical_name,CombinedTransformSpec::raw(),None,split_mode,
+            LargeScaleLimits::standard_large(),manifest_codec,SplitFaultBoundary::None,&mut mutation)?;
+        let SplitPublishOutcome::Committed(receipt)=result else{bail!("v2 Split not committed; HOLD")};
+        let(gate,retained)=mutation.finish_v2()?;Ok((session,receipt,gate,retained))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_large_file_split_v4_inner(
+        &self,
+        source_path: &Path,
+        logical_name: &str,
+        transform: CombinedTransformSpec,
+        content_key: Option<&ContentKeyMaterial<'_>>,
+        split_mode: &LargeSplitMode,
+        limits: LargeScaleLimits,
+        manifest_codec: &LargeChunkManifestCodecV4,
+        fault: SplitFaultBoundary,
+        mutation:&mut P6Mutation<'_,'_,'_>,
     ) -> Result<SplitPublishOutcome> {
         self.verify_active()?;
         ensure!(
@@ -2810,7 +2927,7 @@ impl DirectS3SplitV4Session {
         );
 
         let prior = self.observe_remote_split_head_readonly()?;
-        if self.active.is_some(){ensure!(prior.is_none(),"active fresh Split publication observed an existing head; HOLD without successor");}
+        if self.active.is_some()||mutation.is_v2(){ensure!(prior.is_none(),"active fresh Split publication observed an existing head; HOLD without successor");}
         let next_gen = prior.as_ref().map_or(1, |(_, w)| w.generation + 1);
 
         let mut all_local_members: Vec<&PhysicalMemberRecord> =
@@ -2851,7 +2968,7 @@ impl DirectS3SplitV4Session {
             envelope_bytes: 0,
             members: planned_members.clone(),
         };
-        write_json_atomic_once(&self.active_intent_path(), &preliminary_intent)?;
+        mutation.start_split(&self.active_intent_path(), &preliminary_intent)?;
 
         let (op, runtime) = self.s3_parts()?;
         for pm in &mut planned_members {
@@ -2865,7 +2982,8 @@ impl DirectS3SplitV4Session {
                 pm.relative_path
             );
             self.verify_active()?;
-            let etag = match s3_conditional_put_once(
+            mutation.verify_for_put()?;
+        let etag = match s3_conditional_put_once(
                 op,
                 runtime,
                 &pm.s3_key,
@@ -2910,8 +3028,8 @@ impl DirectS3SplitV4Session {
         let env_bytes = serde_json::to_vec(&envelope)?;
         let env_digest = hash_bytes(&env_bytes);
 
-        fs::remove_file(self.active_intent_path())?;
-        write_json_atomic_once(
+        if !mutation.is_v2(){fs::remove_file(self.active_intent_path())?;}
+        mutation.write(
             &self.active_intent_path(),
             &SplitJournalIntent {
                 envelope_digest: env_digest.clone(),
@@ -2928,10 +3046,11 @@ impl DirectS3SplitV4Session {
             });
         }
 
-        write_json_atomic_once(&self.active_parts_receipt_path(), &planned_members)?;
+        mutation.write(&self.active_parts_receipt_path(), &planned_members)?;
 
         let env_key = self.envelope_key(next_gen, &env_digest);
         self.verify_active()?;
+        mutation.verify_for_put()?;
         let env_etag = match s3_conditional_put_once(
             op,
             runtime,
@@ -2987,6 +3106,7 @@ impl DirectS3SplitV4Session {
             Some((tag, _)) => Condition::IfMatch(tag.clone()),
         };
         self.verify_active()?;
+        mutation.verify_for_put()?;
         let head_etag = match s3_conditional_put_once(op, runtime, &self.head_key(), &head_bytes, &cond)? {
             ConditionalPutOutcome::PreconditionFailed { status } => {
                 return Ok(SplitPublishOutcome::ConflictHold {
@@ -3017,7 +3137,7 @@ impl DirectS3SplitV4Session {
         )
         .map_err(|e| anyhow::anyhow!("split head readback failed: {e}"))?;
 
-        write_json_atomic_once(
+        mutation.write(
             &self.active_head_receipt_path(),
             &serde_json::json!({
                 "proposal_id": &export_receipt.proposal_id,
@@ -3034,7 +3154,13 @@ impl DirectS3SplitV4Session {
             });
         }
 
-        self.settle_confirmed_split_baseline_readonly()?;
+        if mutation.is_v2(){
+            let st=self.reopen_split_inspect()?;
+            let SplitReopenStatus::ConfirmedRemoteCommittedBaselinePending{proposal_id,generation,head_etag:tag}=st
+                else{bail!("v2 Split final baseline readback not confirmed; HOLD")};
+            ensure!(proposal_id==export_receipt.proposal_id&&generation==next_gen&&tag==head_etag,"v2 Split final readback mismatch");
+            mutation.write(&self.latest_baseline_path(),&serde_json::json!({"schema":1,"proposal_id":proposal_id,"generation":generation,"head_etag":tag}))?;
+        }else{self.settle_confirmed_split_baseline_readonly()?;}
         let data_parts_count = planned_members
             .iter()
             .filter(|m| matches!(m.role, PhysicalMemberRole::DataChunk | PhysicalMemberRole::DataPlain))

@@ -5,9 +5,9 @@
 //! its verified receipt. An unresolved attempt is sticky, never replayed here.
 use crate::{allow_roots::{Binding, Scope, Selection},
     direct_s3_catalog_enrollment::ActiveS3Grant,
-    large_file_chunk_policy::{LargeFileSplitPolicyV2, SplitFormatV2, SplitSettingV2},
+    large_file_chunk_policy::{LargeFileSplitPolicyV2, SplitSettingV2},
     managed_local_security as security, processor_policy::{Policy, Compression, NameMode}, repository_key_codec::PublicParameters, remote_store::direct_s3_pack_split::{CommittedPackGenerationReceipt,CommittedSplitV4Receipt}, large_file_streaming_chunk::WireSplitOutcome};
-use super::direct_processor_dispatch::{HeldProcessorSource, PackTransportCommit, SplitTransportCommit};
+use super::direct_processor_dispatch::{HeldProcessorSource, PackTransportCommit, SplitTransportCommit, supported_raw_split_config};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, DropBehavior, OpenFlags, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -209,7 +209,7 @@ impl Catalog {
             let setting=self.split.resolve(self.grant.binding(),s.relative())?;
             match layout {
                 Layout::Pack=>ensure!(effective.pack&&setting==SplitSettingV2::Off,"Pack requires explicit selected Pack policy with split off"),
-                Layout::Split=>{ensure!(!effective.pack&&matches!(setting,SplitSettingV2::Configured{format:SplitFormatV2::RcloneSimpleJson,threshold_bytes,part_bytes} if s.size()>threshold_bytes&&s.size()>part_bytes&&part_bytes<=64*1024*1024),"Split requires selected primary split policy over threshold");split_setting=Some(setting);},
+                Layout::Split=>{ensure!(!effective.pack&&supported_raw_split_config(setting,s.size(),s.relative().rsplit('/').next().context("split leaf")?)?.is_some(),"Split requires supported selected primary split policy over threshold");split_setting=Some(setting);},
             }
             ensure!(self.db.query_row("SELECT count(*) FROM main.cs_processor_ack_v1 WHERE path=?1",[s.relative().to_lowercase()],|r|r.get::<_,i64>(0))?==0,"processor first-addition already has ACK");
             ensure!(layout!=Layout::Pack||s.relative().rsplit_once('/').map_or("",|(p,_)|p)==first_parent,"processor Pack parent mismatch");
@@ -285,3 +285,6 @@ impl Armed<'_>{
         Ok(())
     }
 }
+
+#[path="direct_processor_catalog_v2.rs"]
+pub(crate) mod catalog_v2;

@@ -12,10 +12,11 @@ pub use direct_bidirectional::BidirectionalOptions;
 #[path="direct_index_preflight.rs"] mod direct_index_preflight;
 #[path="direct_webdav_move.rs"] mod direct_webdav_move;
 #[path="direct_s3_publication.rs"] mod direct_s3_publication;
-#[cfg(windows)] #[path="direct_processor_catalog.rs"] mod direct_processor_catalog;
-#[cfg(windows)] #[path="direct_processor_dispatch.rs"] mod direct_processor_dispatch;
+#[cfg(windows)] #[path="direct_processor_catalog.rs"] pub(crate) mod direct_processor_catalog;
+#[cfg(windows)] #[path="direct_processor_dispatch.rs"] pub(crate) mod direct_processor_dispatch;
 #[cfg(windows)] #[path="direct_processor_entry.rs"] mod direct_processor_entry;
 #[cfg(windows)] pub use direct_processor_entry::run as run_processor_first;
+#[cfg(windows)] pub use direct_processor_entry::run_v2 as run_processor_physical_v2_first;
 #[cfg(test)]
 #[path="direct_shard_parallel_model.rs"] mod direct_shard_parallel_model;
 pub use direct_index_preflight::DirectIndexPreflight;

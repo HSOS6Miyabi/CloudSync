@@ -434,6 +434,50 @@
    }
    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
   }
+   pub(crate) fn create_direct_s3_physical_journal_v2(p:&Path)->std::io::Result<File>{
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_WRITE_THROUGH};
+    if p.file_name().and_then(|s|s.to_str())!=Some("ordinary-processor-physical-v2.intent"){
+     return Err(std::io::Error::other("Direct S3 physical journal v2 leaf refused"));
+    }
+    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
+   }
+   pub(crate) fn create_direct_processor_catalog_v2_child(p:&Path)->std::io::Result<File>{
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_SHARE_WRITE};
+    if p.file_name().and_then(|s|s.to_str())!=Some("ordinary-processor-catalog-v2.sqlite"){
+     return Err(std::io::Error::other("Direct S3 processor catalog v2 leaf refused"));
+    }
+    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT)
+   }
+   pub(crate) fn create_direct_s3_p6_v2_retained_child(p:&Path)->std::io::Result<File>{
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_WRITE_THROUGH};
+    let invalid=||std::io::Error::other("Direct S3 v2 retained intent role refused");
+    let parent=p.parent().ok_or_else(invalid)?;
+    let role=parent.file_name().and_then(|s|s.to_str()).ok_or_else(invalid)?;
+    let session=parent.parent().and_then(|p|p.file_name()).and_then(|s|s.to_str()).ok_or_else(invalid)?;
+    let prefix=match role{"s3-data-pack-journal"=>"session-pack-","s3-data-split-journal"=>"session-split-",_=>return Err(invalid())};
+    let repo=session.strip_prefix(prefix).ok_or_else(invalid)?;
+    if p.file_name().and_then(|s|s.to_str())!=Some("v2-dispatch-intent.json")
+        || repo.len()!=64||!repo.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){
+     return Err(invalid());
+    }
+    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
+   }
+   pub(crate) fn create_direct_s3_p6_v2_receipt_child(p:&Path)->std::io::Result<File>{
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_WRITE_THROUGH};
+    let invalid=||std::io::Error::other("Direct S3 v2 retained receipt role refused");
+    let parent=p.parent().ok_or_else(invalid)?;
+    let role=parent.file_name().and_then(|s|s.to_str()).ok_or_else(invalid)?;
+    let session=parent.parent().and_then(|p|p.file_name()).and_then(|s|s.to_str()).ok_or_else(invalid)?;
+    let leaf=p.file_name().and_then(|s|s.to_str()).ok_or_else(invalid)?;
+    let prefix=match role{
+     "s3-data-pack-journal" if matches!(leaf,"active-pack-body-receipt.json"|"active-manifest-receipt.json"|"active-head-dispatched.marker"|"active-head-receipt.json"|"latest-baseline.json")=>"session-pack-",
+     "s3-data-split-journal" if matches!(leaf,"active-split-intent.json"|"active-split-parts-receipt.json"|"active-split-head-receipt.json"|"latest-split-baseline.json")=>"session-split-",
+     _=>return Err(invalid())
+    };
+    let repo=session.strip_prefix(prefix).ok_or_else(invalid)?;
+    if repo.len()!=64||!repo.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(invalid());}
+    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH)
+   }
   pub(crate) fn create_direct_processor_catalog_child(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_SHARE_WRITE};
    if p.file_name().and_then(|s|s.to_str())!=Some("ordinary-processor-catalog-v1.sqlite"){

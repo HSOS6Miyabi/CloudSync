@@ -602,3 +602,5 @@ mod tests{
 #[path="direct_s3_active_grant.rs"]
 mod active_grant;
 pub(crate) use active_grant::{ActiveS3Grant,qualify_owned_loopback_draft,open_existing_qualified_prepublication};
+pub(crate) use active_grant::{ActiveS3GrantV2,qualify_owned_loopback_v2,PhysicalWitnessRef,CatalogCreatedWitness,
+    SessionPlannedWitness,SessionCreatedWitness,DispatchArmedWitness,PublicationVerifiedWitness,HostAckWitness};

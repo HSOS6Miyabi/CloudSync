@@ -1,11 +1,11 @@
 //! Explicit first-generation ordinary Direct processor entry. A separate
 //! freshly qualified local-loopback S3 profile is required; no ordinary legacy
 //! index, remote raw files namespace, auto-sync, edits/deletes or replay.
-use super::{direct_processor_catalog::{Catalog,Layout},direct_processor_dispatch::{HeldProcessorSource,publish_pack_after_armed,publish_split_after_armed}};
+use super::{direct_processor_catalog::{Catalog,Layout},direct_processor_dispatch::{HeldProcessorSource,publish_pack_after_armed,publish_split_after_armed,supported_raw_split_config}};
 use crate::{allow_roots::{Binding,Scope,Selection},
     direct_s3_catalog_enrollment::{qualify_owned_loopback_draft,open_existing_qualified_prepublication},
     large_file_chunk_local::RootLease,
-    large_file_chunk_policy::{LargeFileSplitPolicyV2,SplitFormatV2,SplitRuleV2,SplitSettingV2},
+    large_file_chunk_policy::{LargeFileSplitPolicyV2,SplitRuleV2,SplitSettingV2},
     large_file_streaming_chunk::{LargeChunkManifestCodecV4,LargeScaleLimits},
     managed_local_security as security,model,
     processor_policy::{Compression,Effective,NameMode,Policy,Rule},
@@ -114,7 +114,7 @@ fn route(policy:&Policy,split:&LargeFileSplitPolicyV2,binding:&Binding,f:&FileOb
     if e.name!=NameMode::Plain||e.compress!=Compression::Off||e.content_crypt||e.self_preview||f.size==0||f.size>MAX_SOURCE{return Ok(None)}
     let setting=split.resolve(binding,&f.relative)?;
     if e.pack&&setting==SplitSettingV2::Off&&f.size<=PACK_LIMIT{return Ok(Some(Layout::Pack))}
-    if !e.pack&&matches!(setting,SplitSettingV2::Configured{format:SplitFormatV2::RcloneSimpleJson,threshold_bytes,part_bytes} if f.size>threshold_bytes&&f.size>part_bytes&&(4*1024*1024..=64*1024*1024).contains(&part_bytes)&&threshold_bytes>=part_bytes){return Ok(Some(Layout::Split))}
+    if !e.pack&&supported_raw_split_config(setting,f.size,f.relative.rsplit('/').next().context("split leaf")?)?.is_some(){return Ok(Some(Layout::Split))}
     Ok(None)
 }
 
@@ -122,9 +122,19 @@ fn route(policy:&Policy,split:&LargeFileSplitPolicyV2,binding:&Binding,f:&FileOb
 /// fixture-limited and fresh-only; this function does not enter the legacy
 /// Direct engine, reuse old state, read real account credentials or register UI.
 pub fn run(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,reviewed:&str,plan_path:&Path)->Result<()> {
+    run_scoped(root,state,storage,journal_state,catalog_state,None,reviewed,plan_path)
+}
+/// Explicit fresh physical v2 only. Existing v1 state is never upgraded and
+/// data-bearing read-only reopen remains a separately qualified future entry.
+pub fn run_v2(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,physical_state:&Path,reviewed:&str,plan_path:&Path)->Result<()> {
+    run_scoped(root,state,storage,journal_state,catalog_state,Some(physical_state),reviewed,plan_path)
+}
+fn run_scoped(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,physical_state:Option<&Path>,reviewed:&str,plan_path:&Path)->Result<()> {
     ensure!(reviewed.len()==64&&reviewed.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"processor reviewed scope digest required");
     let root=root.canonicalize()?;let root_lease=RootLease::open(&root)?;
-    let (plan_lease,input)=PlanLease::open(plan_path,&[&root,state,journal_state,catalog_state])?;
+    let mut excluded=vec![root.as_path(),state,journal_state,catalog_state];
+    if let Some(physical)=physical_state{excluded.push(physical);}
+    let (plan_lease,input)=PlanLease::open(plan_path,&excluded)?;
     let secret=master()?;
     // Local planning only, before any provider qualification. The provisional
     // binding never grants access, and real bound policies are rebuilt later.
@@ -145,6 +155,9 @@ pub fn run(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_stat
     ensure!(!pack.is_empty()||!split.is_empty(),"no eligible processor layout; HOLD without provider qualification");
     ensure!(census(&root,&selection)?==observed,"processor selected census changed before qualification");
     plan_lease.verify()?;root_lease.verify()?;
+    if let Some(physical)=physical_state{
+        return run_fresh_v2(&root,state,storage,journal_state,catalog_state,physical,reviewed,&input,&plan_lease,&root_lease,&secret,&observed,&pack,&split,held);
+    }
     let fresh=qualify_owned_loopback_draft(&root,state,storage,journal_state,catalog_state,reviewed,true)?;
     // Real read-only prepublication reopen. Only the complete qualified
     // journal/owner/probe with no existing sessions is admitted; no rearm.
@@ -173,5 +186,50 @@ pub fn run(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_stat
     plan_lease.verify()?;root_lease.verify()?;
     ensure!(census(&root,catalog.selection())?==observed,"processor final selected census changed; committed rows retained");
     println!("PROCESSOR SYNC {}",serde_json::json!({"scope":"owned_loopback_s3_fresh_once_raw_content","packed_files":packed_files,"split_files":split_files,"held_paths":held,"legacy_raw_fallback":false,"ordinary_automatic":false,"prepublication_reopen_verified":true,"restart_supported":false}));
+    Ok(())
+}
+
+
+#[allow(clippy::too_many_arguments)]
+fn run_fresh_v2(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_state:&Path,physical_state:&Path,reviewed:&str,input:&InputPlan,
+    plan_lease:&PlanLease,root_lease:&RootLease,secret:&str,observed:&[FileObservation],pack:&BTreeMap<String,Vec<HeldProcessorSource>>,
+    split:&[HeldProcessorSource],held:Vec<String>)->Result<()>{
+    use super::direct_processor_catalog::catalog_v2::CatalogV2;
+    use super::direct_processor_dispatch::{publish_pack_v2_after_armed,publish_split_v2_after_armed};
+    use crate::direct_s3_catalog_enrollment::qualify_owned_loopback_v2;
+    let grant=qualify_owned_loopback_v2(root,state,storage,journal_state,catalog_state,physical_state,reviewed,true)?;
+    ensure!(grant.root_path()?==root,"v2 processor grant workspace mismatch");
+    let(policy,split_policy,selection)=input.policies(grant.binding())?;
+    ensure!(census(root,&selection)?==observed,"v2 selected census changed before catalog");
+    let params=PublicParameters::generate(1)?;let codec=DataPackKeySuite::new(secret,&params,grant.binding(),false)?;
+    let(created,file)=grant.create_catalog_v2(policy.clone(),split_policy.clone(),selection.clone(),params.clone())?;
+    let mut catalog=CatalogV2::initialize(&created,file,policy,split_policy,selection.clone(),params.clone())?;
+    let mut packed_files=0usize;let mut split_files=0usize;
+    for group in pack.values(){
+        plan_lease.verify()?;root_lease.verify()?;ensure!(census(root,&selection)?==observed,"v2 selected census changed before Pack prepare");
+        let refs=group.iter().collect::<Vec<_>>();let prepared=catalog.prepare(Layout::Pack,&refs)?;
+        let(planned,session)=grant.create_planned_session_v2(&prepared)?;let armed=prepared.arm_session(&planned,&session)?;
+        let(gate,proof)=publish_pack_v2_after_armed(armed,&refs,&codec)?;
+        let witness=session.issue_p6_publication(&gate,&proof)?;
+        let committed=gate.settle(&witness,proof.receipt_raw())?;let last=witness.issue_host_ack(&committed)?;
+        committed.complete(last)?;packed_files+=group.len();
+    }
+    for source in split{
+        plan_lease.verify()?;root_lease.verify()?;ensure!(census(root,&selection)?==observed,"v2 selected census changed before Split prepare");
+        let repo=grant.repository_id("split",source.relative())?;
+        let manifest=LargeChunkManifestCodecV4::new(secret,&params,grant.binding(),&repo)?;
+        let prepared=catalog.prepare(Layout::Split,&[source])?;
+        let(planned,session)=grant.create_planned_session_v2(&prepared)?;let armed=prepared.arm_session(&planned,&session)?;
+        let(gate,proof)=publish_split_v2_after_armed(armed,source,&manifest)?;
+        let witness=session.issue_p6_publication(&gate,&proof)?;
+        let committed=gate.settle(&witness,proof.receipt_raw())?;let last=witness.issue_host_ack(&committed)?;
+        committed.complete(last)?;split_files+=1;
+    }
+    plan_lease.verify()?;root_lease.verify()?;ensure!(census(root,&selection)?==observed,"v2 final selected census changed; durable evidence retained");
+    let(generation,rows,catalog_digest)=catalog.verify_finished_pass()?;
+    ensure!(generation==((pack.len()+split.len()) as u64)&&rows==packed_files+split_files,"v2 exact pass ACK census mismatch");
+    println!("PROCESSOR SYNC {}",serde_json::json!({"scope":"owned_loopback_s3_fresh_once_raw_content_physical_v2","packed_files":packed_files,
+        "split_files":split_files,"held_paths":held,"host_generation":generation,"ack_rows":rows,"catalog_digest":catalog_digest,
+        "physical_journal_ack_verified":true,"legacy_raw_fallback":false,"ordinary_automatic":false,"prepublication_reopen_verified":false,"restart_supported":false}));
     Ok(())
 }
