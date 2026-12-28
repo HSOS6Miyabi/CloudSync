@@ -503,9 +503,19 @@ impl Keys{
   let mut result=ManagedDecodedSource{path:owned,file:out,id:out_id,expected,exclusive:for_publication};result.check()?;Ok(result)
  }
  fn materialize(a:&ProfileAuthority,path:&str,v:&VerifiedObject,stage:&ManagedStage)->Result<()>{
-  ensure!(a.root(&a.binding,&a.repo_id,&a.repo),"managed repository authority changed");let target=workspace_target(a,path,true)?;let expected=ExpectedLogical{len:v.len(),blake3:v.digest()};
+  #[cfg(test)] {materialize_inner(a,path,v,stage,None,None)}
+  #[cfg(not(test))] {materialize_inner(a,path,v,stage)}
+ }
+ fn materialize_inner(a:&ProfileAuthority,path:&str,v:&VerifiedObject,stage:&ManagedStage,#[cfg(test)] fence:Option<&dyn Fn()->Result<()>>,#[cfg(test)] published_id:Option<&mut Option<String>>)->Result<()>{
+  #[cfg(test)] ensure!(fence.is_some()==published_id.is_some(),"selected fresh materialization witness mismatch");
+  #[cfg(test)] if let Some(check)=fence{check()?;}
+  #[cfg(test)] let create_parent=fence.is_none();
+  #[cfg(not(test))] let create_parent=true;
+  ensure!(a.root(&a.binding,&a.repo_id,&a.repo),"managed repository authority changed");let target=workspace_target(a,path,create_parent)?;let expected=ExpectedLogical{len:v.len(),blake3:v.digest()};
   match fs::symlink_metadata(&target){
-   Ok(_)=>{let source=digest_file(v.path(),expected.len)?;ensure!(source.len==expected.len&&source.blake3==expected.blake3,"private source integrity");let got=digest_file(&target,expected.len).context("local destination conflict; no overwrite")?;ensure!(got.len==expected.len&&got.blake3==expected.blake3,"local destination conflict; no overwrite");return Ok(())},
+   Ok(_)=>{
+    #[cfg(test)] if fence.is_some(){anyhow::bail!("selected fresh materialization target already exists")}
+    let source=digest_file(v.path(),expected.len)?;ensure!(source.len==expected.len&&source.blake3==expected.blake3,"private source integrity");let got=digest_file(&target,expected.len).context("local destination conflict; no overwrite")?;ensure!(got.len==expected.len&&got.blake3==expected.blake3,"local destination conflict; no overwrite");return Ok(())},
    Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())
   }
   // The original decoder handle permits write/delete sharing. Do not publish
@@ -519,8 +529,14 @@ impl Keys{
   let parents=security::ReplacementAckParentLease::open(&a.workspace,&a.workspace_id,&target,&parent_id)?;
   a.work_ok()?;ensure!(a.root(&a.binding,&a.repo_id,&a.repo),"managed repository authority changed");
   ensure!(workspace_target(a,path,false)?==target,"materialization path changed");
-  qualified.check_binding()?;security::rename_locked(&qualified.file,&target)?;
-  parents.verify_leaf(&target,&qualified.file)?;qualified.path=target;qualified.check_binding()?;Ok(())
+  qualified.check_binding()?;
+  #[cfg(test)] if let Some(check)=fence{check()?;ensure!(fs::symlink_metadata(&target).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"selected fresh materialization destination changed");qualified.check_binding()?;}
+  security::rename_locked(&qualified.file,&target)?;
+  parents.verify_leaf(&target,&qualified.file)?;qualified.path=target;qualified.check_binding()?;
+  // Record the exact still-held published leaf identity, not a reopened
+  // pathname. The selected fixture must match this before baseline commit.
+  #[cfg(test)] if let Some(receipt)=published_id{let id=security::locked_id(&qualified.file)?;ensure!(id==qualified.id&&receipt.is_none(),"selected fresh materialization held identity changed");*receipt=Some(id);}
+  Ok(())
  }
 #[path="managed_resident_owner.rs"] pub mod resident_owner;
 #[path="managed_preview_sync.rs"] mod managed_preview_sync;

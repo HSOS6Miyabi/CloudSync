@@ -21,6 +21,9 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "init-a"=>run(&a,Action::Init{workspace:r.join("workspace-a"),repository:r.join("repo"),compression:Compression::Zstd,content_crypt:true}).unwrap(),
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
+ "selected-fresh-download-a"=>ManagedSession::open(&a).unwrap().fixture_selected_fresh_remote_download().unwrap(),
+ "selected-fresh-upload-a"=>ManagedSession::open(&a).unwrap().fixture_selected_fresh_local_upload().unwrap(),
+ "selected-fresh-upload-read-b"=>run(&b,Action::Get{path:"Included/local.txt".into()}).unwrap(),
  "selected-pass-witness-a"=>ManagedSession::open(&a).unwrap().fixture_selected_pass_witness_short_borrows().unwrap(),
  "active-scope-store-a"=>ManagedSession::open(&a).unwrap().fixture_active_selection_store_review_and_reopen().unwrap(),
  "active-scope-preflight-hold-a"=>ManagedSession::open(&a).unwrap().fixture_active_selection_preflight_hold().unwrap(),
@@ -498,6 +501,44 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
  assert!(!fs::read_dir(r.join("state-a")).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".cloudsync-managed-active-selection-stage-v1-")));
 }
 
+ #[test]fn managed_selected_fresh_remote_download_holds_excluded_sibling(){
+   let r=fixture_root(true);worker(&r,"init-a");worker(&r,"attach-b");let wa=r.join("workspace-a");let wb=r.join("workspace-b");
+   for folder in ["Included","Excluded"]{fs::create_dir(wb.join(folder)).unwrap();fs::create_dir(wa.join(folder)).unwrap();}
+   write_owned(wb.join("Included/remote.txt"),b"admitted remote").unwrap();write_owned(wb.join("Excluded/remote.txt"),b"remote retained").unwrap();write_owned(wa.join("Excluded/local.txt"),b"local retained").unwrap();
+   assert_eq!(worker(&r,"sync-b")["uploaded"],2);
+   let prior=worker(&r,"list-a");let repo=own_inventory(&r.join("repo"));let peer=own_inventory(&wb);let state_b=own_inventory(&r.join("state-b"));
+   let result=worker(&r,"selected-fresh-download-a");assert_eq!(result["downloaded"],1);assert_eq!(result["revision"],1);assert!(result["fences"].as_u64().unwrap()>=7);assert_eq!(result["selected_baseline"],true);assert_eq!(result["excluded_held"],true);assert_eq!(result["sync_activated"],false);
+   let admitted=prior["files"].as_array().unwrap().iter().find(|f|f["path"]=="Included/remote.txt").unwrap();let actual=fs::read(wa.join("Included/remote.txt")).unwrap();assert_eq!(actual,b"admitted remote");assert_eq!(admitted["digest"],blake3::hash(&actual).to_hex().as_str());assert_eq!(admitted["size"],actual.len());
+   assert_eq!(fs::read(wa.join("Excluded/local.txt")).unwrap(),b"local retained");assert!(!wa.join("Excluded/remote.txt").exists());assert_eq!(worker(&r,"list-a"),prior);assert_eq!(own_inventory(&r.join("repo")),repo);assert_eq!(own_inventory(&wb),peer);assert_eq!(own_inventory(&r.join("state-b")),state_b);
+   let index=wa.join(".cloudsync-managed-state");let db=rusqlite::Connection::open_with_flags(index.join("index.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();let row=db.query_row("SELECT path,logical_id,digest,size FROM baseline",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?))).unwrap();assert_eq!(row.0,"Included/remote.txt");assert_eq!(row.1,admitted["id"].as_str().unwrap());assert_eq!(row.2,blake3::hash(&actual).to_hex().as_str());assert_eq!(row.3,actual.len() as i64);assert_eq!(db.query_row("SELECT COUNT(*) FROM baseline",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+   for table in ["pending","upload_outbox","dir_baseline"]{assert_eq!(db.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),0)}
+ }
+ #[test]fn managed_selected_fresh_local_upload_holds_excluded_sibling(){
+   let r=fixture_root(true);worker(&r,"init-a");worker(&r,"attach-b");let wa=r.join("workspace-a");let wb=r.join("workspace-b");
+   for folder in ["Included","Excluded"]{fs::create_dir(wb.join(folder)).unwrap();}
+   write_owned(wb.join("Excluded/remote.txt"),b"remote retained").unwrap();
+   assert_eq!(worker(&r,"sync-b")["uploaded"],1);
+   for folder in ["Included","Excluded"]{fs::create_dir(wa.join(folder)).unwrap();}
+   write_owned(wa.join("Included/local.txt"),b"admitted new").unwrap();write_owned(wa.join("Excluded/local.txt"),b"local retained").unwrap();
+   let prior=worker(&r,"list-a");let peer=own_inventory(&wb);let result=worker(&r,"selected-fresh-upload-a");
+   assert_eq!(result["uploaded"],1);assert_eq!(result["revision"],1);assert!(result["fences"].as_u64().unwrap()>=7);assert_eq!(result["selected_baseline"],true);assert_eq!(result["excluded_held"],true);assert_eq!(result["sync_activated"],false);
+   let after=worker(&r,"list-a");assert_eq!(after["directories"],prior["directories"]);let files=after["files"].as_array().unwrap();assert_eq!(files.len(),2);assert!(files.iter().any(|f|f["path"]=="Included/local.txt"));assert_eq!(files.iter().find(|f|f["path"]=="Excluded/remote.txt"),prior["files"].as_array().unwrap().iter().find(|f|f["path"]=="Excluded/remote.txt"));
+   assert_eq!(fs::read(wa.join("Included/local.txt")).unwrap(),b"admitted new");assert_eq!(fs::read(wa.join("Excluded/local.txt")).unwrap(),b"local retained");assert!(!wa.join("Excluded/remote.txt").exists());assert_eq!(own_inventory(&wb),peer);
+   let index=wa.join(".cloudsync-managed-state");let db=rusqlite::Connection::open_with_flags(index.join("index.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+   assert_eq!(db.query_row("SELECT path FROM baseline",[],|r|r.get::<_,String>(0)).unwrap(),"Included/local.txt");
+   for table in ["pending","upload_outbox","dir_baseline"]{assert_eq!(db.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),0)}
+   // Distinct, explicitly requested owned B read after the transfer and
+   // excluded/peer/index invariants have already been observed. It reads
+   // actual authenticated payload using the normal Get route, not metadata.
+   drop(db);let repo=own_inventory(&r.join("repo"));let state_b=own_inventory(&r.join("state-b"));
+   let admitted=files.iter().find(|f|f["path"]=="Included/local.txt").unwrap();let expected=b"admitted new";
+   let digest=blake3::hash(expected).to_hex().to_string();assert_eq!(admitted["digest"],digest);assert_eq!(admitted["size"],expected.len());
+   let target=wb.join("Included").join("local.txt");assert!(!target.exists());
+   let readback=worker(&r,"selected-fresh-upload-read-b");assert_eq!(readback["status"],"materialized");assert_eq!(readback["id"],admitted["id"]);assert_eq!(readback["path"],"Included/local.txt");assert_eq!(readback["size"],expected.len());assert_eq!(readback["generation"],after["profile"]["generation"]);
+   let actual=fs::read(&target).unwrap();assert_eq!(actual,expected);assert_eq!(blake3::hash(&actual).to_hex().as_str(),digest);
+   let mut expected_peer=peer;expected_peer.push((target.to_string_lossy().into_owned(),digest));expected_peer.sort();assert_eq!(own_inventory(&wb),expected_peer);
+   assert_eq!(own_inventory(&r.join("repo")),repo);assert_eq!(own_inventory(&r.join("state-b")),state_b);assert!(!wb.join("Excluded/local.txt").exists());
+ }
  #[test]fn managed_selected_pass_witness_short_borrow_and_reopen_fence(){
    let r=fixture_root(true);worker(&r,"init-a");let wa=r.join("workspace-a");
    for folder in ["Included","Excluded"]{fs::create_dir(wa.join(folder)).unwrap();write_owned(wa.join(folder).join("file.txt"),b"retained").unwrap();}

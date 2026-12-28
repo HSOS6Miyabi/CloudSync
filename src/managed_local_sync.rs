@@ -266,8 +266,24 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let g=object.catalog_latest(&self.keys.catalog)?;object.read_catalog(g,&self.keys.catalog)
   }
   fn finish_sync(&self,db:&mut IndexDb,path:&str)->Result<bool>{
+   #[cfg(test)] {self.finish_sync_inner(db,path,None,None)}
+   #[cfg(not(test))] {self.finish_sync_inner(db,path)}
+  }
+  fn finish_sync_inner(&self,db:&mut IndexDb,path:&str,#[cfg(test)] fence:Option<&dyn Fn(&IndexDb)->Result<()>>,#[cfg(test)] expected_local_id:Option<&str>)->Result<bool>{
+   #[cfg(test)] if let Some(check)=fence{check(db)?;}
    let cat=self.sync_catalog()?;let remote=cat.file_by_path(path);let seen=read_seen(&self.authority,path);
-   match(seen,remote){(Seen::File(a),Some(f))if a==remote_identity(&f)=>{let local_id=local_id_for(self,path,false)?;if read_seen(&self.authority,path)!=Seen::File(a.clone())||local_id_for(self,path,false)?!=local_id{return Ok(false)}db.save(path,Some((&f.id,&a,&local_id)))?;Ok(true)},(Seen::Missing,None)=>{db.save(path,None)?;Ok(true)},_=>Ok(false)}
+   match(seen,remote){
+     (Seen::File(a),Some(f))if a==remote_identity(&f)=>{
+       let local_id=local_id_for(self,path,false)?;if read_seen(&self.authority,path)!=Seen::File(a.clone())||local_id_for(self,path,false)?!=local_id{return Ok(false)}
+       #[cfg(test)] if let Some(check)=fence{check(db)?;}
+       #[cfg(test)] if let Some(expected)=expected_local_id{ensure!(local_id==expected,"selected fresh baseline held file identity changed");}
+       db.save(path,Some((&f.id,&a,&local_id)))?;Ok(true)
+     },
+     (Seen::Missing,None)=>{
+       #[cfg(test)] if fence.is_some(){anyhow::bail!("selected fresh sync cannot clear a missing baseline")}
+       db.save(path,None)?;Ok(true)
+     },_=>Ok(false)
+   }
   }
   fn recover_pending(&self,db:&mut IndexDb,r:&Pending)->Result<bool>{
    if r.acl.is_some(){return self.recover_acl_pending(db,r)}
@@ -348,9 +364,11 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    replacement_rename(path,ReplacementRenamePhase::Publish,&next,&dest)?;
    let parents=self.ack_parent(&r,&dest)?;let history=self.lock_history(db,&r)?;self.complete_acl_pending(db,&r,parents,next,history,Some(original))
   }
-  fn try_upload(&self,r:&Upload)->Result<Option<PutOutcome>>{
+  fn try_upload(&self,r:&Upload,#[cfg(test)] fence:Option<&dyn Fn()->Result<()>>)->Result<Option<PutOutcome>>{
+   #[cfg(test)] if let Some(check)=fence{check()?;}
    validate_upload(r)?;let recipe=self.legacy_write_recipe(&r.path,&r.logical_id)?;ensure!(r.recipe.as_ref().is_none_or(|v|v==&recipe),"frozen recipe not current; retain pending upload");let p=&self.profile;let content_key=self.keys.legacy_content_for_recipe(&p.public,&recipe)?;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let stage=stage_dir(&self.state)?;
    let content=ExpectedLogical{len:r.content.size,blake3:*blake3::Hash::from_hex(&r.content.digest)?.as_bytes()};
+   #[cfg(test)] if let Some(check)=fence{check()?;}
    if let Some(result)=object.recover_catalog_candidate(r.expected,&r.logical_id,&r.path,&r.proposal,&content,&recipe,content_key,&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?{return Ok(Some(result))}
    // Old rows may reconcile an existing authenticated exact legacy candidate.
    // Without such a candidate no historical recipe is known; returning None
@@ -359,10 +377,13 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    if !pending_source_matches(r,upload_observation(&self.authority,&r.path),||upload_identity(self,&r.path))?{return Ok(None)}
    let source=workspace_target(&self.authority,&r.path,false)?;
    let prep=streaming_object::prepare_stream(p.public.binding.clone(),&r.path,security::open_regular_read(&source)?,content,recipe.requested,recipe.naming,recipe.content_crypt,content_key,recipe.key_version,recipe.policy_revision,limits(),stage.path())?;
+   #[cfg(test)] if let Some(check)=fence{check()?;}
    Ok(Some(object.put_catalog(r.expected,&r.logical_id,&r.path,&r.proposal,&prep,content_key,&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?))
   }
   fn process_upload(&self,db:&mut IndexDb,r:&Upload,report:&mut SyncReport)->Result<()> {
-   match self.try_upload(r)?{
+   #[cfg(test)] let result=self.try_upload(r,None)?;
+   #[cfg(not(test))] let result=self.try_upload(r)?;
+   match result{
     Some(PutOutcome::Committed{..})=>{if self.finish_sync(db,&r.path)?{db.clear_upload(r)?;report.uploaded+=1}else{let _=db.commit_upload_anchor(r)?;report.deferred.push(r.path.clone());}},
     Some(PutOutcome::ConflictRetained{proposal_id,..})=>{db.upload_status(r,"conflict")?;report.conflict_proposals.insert(r.path.clone(),proposal_id);report.conflicts.push(r.path.clone());},
     None=>{db.clear_upload(r)?;report.deferred.push(r.path.clone());}
@@ -712,6 +733,111 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
   }
   #[cfg(test)]
 
+  pub(super) fn fixture_selected_fresh_remote_download(&self)->Result<serde_json::Value>{
+   use active_selection_store::{ActiveStore,SelectedPassWitness};
+   use crate::managed_active_selection_contract::ActivationConfirmation;
+   use crate::managed_scope_gate::DirectoryAdmission;
+   ensure!(std::thread::current().name()==Some("managed_local_profile::managed_sync_tests::sync_worker"),"selected download fixture worker not exact");
+   let root=PathBuf::from(std::env::var_os("CS_OWN_SYNC_ROOT").context("fixture root missing")?).canonicalize()?;
+   ensure!(root.parent()==Some(std::env::temp_dir().canonicalize()?.as_path())&&root.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-"))&&self.state==root.join("state-a")&&self.profile.workspace==root.join("workspace-a")&&self.profile.repository==root.join("repo"),"selected download fixture profile escaped scope");
+   let (path,parent)=("Included/remote.txt","Included");let mut db=IndexDb::open(self)?;
+   ensure!(db.file_anchors()?.is_empty()&&db.dir_anchors()?.is_empty()&&db.pendings()?.is_empty()&&db.uploads()?.is_empty(),"selected download fixture requires fresh empty index");
+   let initial=self.sync_catalog()?;let(files,dirs)=scan(self)?;
+   // Full inventory; only one admitted remote-only file, existing ordinary
+   // local/typed remote parent, no directory creation, overwrite, recovery,
+   // replacement, move or omitted-as-Missing baseline inference.
+   ensure!(files.len()==1&&files.get("excluded/local.txt").is_some_and(|p|p=="Excluded/local.txt")&&dirs.len()==2&&dirs.get("included").is_some_and(|p|p==parent)&&dirs.get("excluded").is_some_and(|p|p=="Excluded"),"selected download fixture local inventory differs");
+   let remote=initial.files();ensure!(remote.len()==2&&remote.iter().any(|f|f.path=="Excluded/remote.txt")&&initial.directories().len()==2,"selected download fixture remote inventory differs");
+   let admitted=initial.file_by_path(path).context("selected download admitted file missing")?;ensure!(admitted.path==path,"selected download canonical target differs");
+   let remote_parent=initial.directories().into_iter().find(|d|d.path==parent).context("selected download typed parent missing")?.id;
+   let local_parent=local_id_for(self,parent,true)?;let target=workspace_target(&self.authority,path,false)?;
+   ensure!(fs::symlink_metadata(&target).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"selected download destination occupied");
+   let page=self.workspace_selection_tree_json("",None,0,128)?;let context:ManagedWorkspaceContext=serde_json::from_value(page["context"].clone())?;
+   let raw=serde_json::to_vec(&ManagedWorkspaceSelectionDraft{context,selection:crate::allow_roots::Selection::Only(vec![parent.into()])})?;
+   {let mut store=ActiveStore::open(self,&db)?;ensure!(store.latest()?.is_none(),"selected download fixture history occupied");let receipt=store.review(&raw)?;store.append(&raw,&ActivationConfirmation{expected_revision:0,receipt})?;}
+   let witness=SelectedPassWitness::begin(self,&mut db)?.context("selected download witness missing")?;witness.verify_initial(self,&db)?;
+   ensure!(witness.revision()==1&&!witness.file(self,&db,"Excluded/local.txt",false)?&&!witness.file(self,&db,"Excluded/remote.txt",false)?,"selected download exclusion differs");
+   let published=std::cell::RefCell::new(None::<String>);let fences=std::cell::Cell::new(0usize);
+   let fence=|index:&IndexDb|->Result<()>{
+     ensure!(witness.file(self,index,path,false)?&&witness.directory(self,index,parent,false)?==DirectoryAdmission::Admitted,"selected download current admission changed");
+     let cat=self.sync_catalog()?;let current=cat.file_by_path(path).context("selected download current item missing")?;
+     ensure!(cat.generation()==initial.generation()&&current.path==admitted.path&&current.id==admitted.id&&current.size==admitted.size&&current.digest==admitted.digest,"selected download current item changed");
+     ensure!(cat.directories().iter().any(|d|d.path==parent&&d.id==remote_parent)&&local_id_for(self,parent,true)?==local_parent&&workspace_target(&self.authority,path,false)?==target,"selected download typed parent or path changed");
+     if let Some(id)=published.borrow().as_deref(){ensure!(local_id_for(self,path,false)?==id,"selected download materialized identity changed");}
+     else{ensure!(fs::symlink_metadata(&target).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"selected download destination changed");}
+     fences.set(fences.get().checked_add(1).context("selected download fence count overflow")?);Ok(())
+   };
+   fence(&db)?;
+   let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let stage=stage_dir(&self.state)?;
+   let decoded=object.read_current(&admitted.id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?;
+   ensure!(decoded.len()==admitted.size&&blake3::Hash::from_bytes(decoded.digest()).to_hex().as_str()==admitted.digest.as_str(),"selected download decoded version changed");
+   // Existing materializer, with a test-only exact pre-rename callback.
+   // No known/unknown publication retry, rollback, or baseline clear.
+   let mut held_id=None;{let check=||fence(&db);materialize_inner(&self.authority,path,&decoded,&stage,Some(&check),Some(&mut held_id))?;}
+   let held_id=held_id.context("selected materialization held FileID missing")?;ensure!(local_id_for(self,path,false)?==held_id,"selected download published path identity changed");
+   *published.borrow_mut()=Some(held_id.clone());fence(&db)?;
+   // A different actual FileID must not be adopted even for matching bytes.
+   // This negative probe cannot write a baseline; excluded content is not read.
+   let wrong_id=local_id_for(self,"Excluded/local.txt",false)?;ensure!(wrong_id!=held_id,"selected fixture file IDs unexpectedly equal");
+   ensure!(self.finish_sync_inner(&mut db,path,Some(&fence),Some(&wrong_id)).err().is_some_and(|e|e.to_string()=="selected fresh baseline held file identity changed")&&db.file_anchors()?.is_empty(),"selected download wrong held identity was acknowledged");
+   ensure!(self.finish_sync_inner(&mut db,path,Some(&fence),Some(&held_id))?,"selected download baseline deferred; retain actual file");
+   fence(&db)?;let anchors=db.file_anchors()?;
+   ensure!(anchors.len()==1&&anchors[0].path==path&&anchors[0].logical_id==admitted.id&&anchors[0].local_id.as_deref()==published.borrow().as_deref()&&db.dir_anchors()?.is_empty()&&db.uploads()?.is_empty()&&db.pendings()?.is_empty(),"selected download baseline or unresolved rows differ");
+   ensure!(fences.get()>=7,"selected download mutation fence coverage incomplete");
+   Ok(serde_json::json!({"downloaded":1,"fences":fences.get(),"revision":witness.revision(),"selected_baseline":true,"excluded_held":true,"sync_activated":false}))
+  }
+  #[cfg(test)]
+  pub(super) fn fixture_selected_fresh_local_upload(&self)->Result<serde_json::Value>{
+   use active_selection_store::{ActiveStore,SelectedPassWitness};
+   use crate::managed_active_selection_contract::ActivationConfirmation;
+   use crate::managed_scope_gate::DirectoryAdmission;
+   ensure!(std::thread::current().name()==Some("managed_local_profile::managed_sync_tests::sync_worker"),"selected upload fixture worker not exact");
+   let root=PathBuf::from(std::env::var_os("CS_OWN_SYNC_ROOT").context("fixture root missing")?).canonicalize()?;
+   ensure!(root.parent()==Some(std::env::temp_dir().canonicalize()?.as_path())&&root.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-"))&&self.state==root.join("state-a")&&self.profile.workspace==root.join("workspace-a")&&self.profile.repository==root.join("repo"),"selected upload fixture profile escaped scope");
+   let (path,parent)=("Included/local.txt","Included");
+   let mut db=IndexDb::open(self)?;
+   ensure!(db.file_anchors()?.is_empty()&&db.dir_anchors()?.is_empty()&&db.pendings()?.is_empty()&&db.uploads()?.is_empty(),"selected upload fixture requires fresh empty index");
+   let initial=self.sync_catalog()?;let (files,dirs)=scan(self)?;
+   // Deliberately narrow first real transfer: no directory creation, prior
+   // anchors, local/remote replacement, recovery, remote-side admitted file,
+   // or cross-boundary move. Full observed maps are not filtered into Missing.
+   ensure!(files.len()==2&&files.get(&key(path)).is_some_and(|p|p==path)&&files.get("excluded/local.txt").is_some_and(|p|p=="Excluded/local.txt")&&dirs.len()==2&&dirs.get("included").is_some_and(|p|p==parent)&&dirs.get("excluded").is_some_and(|p|p=="Excluded"),"selected upload fixture local inventory differs");
+   let remote=initial.files();ensure!(remote.len()==1&&remote[0].path=="Excluded/remote.txt"&&initial.directories().len()==2&&initial.file_by_path(path).is_none(),"selected upload fixture remote inventory differs");
+   let remote_parent=initial.directories().into_iter().find(|d|d.path==parent).context("selected upload typed parent missing")?.id;
+   let local_parent=local_id_for(self,parent,true)?;let local_file=local_id_for(self,path,false)?;
+   let page=self.workspace_selection_tree_json("",None,0,128)?;let context:ManagedWorkspaceContext=serde_json::from_value(page["context"].clone())?;
+   let raw=serde_json::to_vec(&ManagedWorkspaceSelectionDraft{context,selection:crate::allow_roots::Selection::Only(vec![parent.into()])})?;
+   {let mut store=ActiveStore::open(self,&db)?;ensure!(store.latest()?.is_none(),"selected upload fixture history occupied");let receipt=store.review(&raw)?;store.append(&raw,&ActivationConfirmation{expected_revision:0,receipt})?;}
+   let witness=SelectedPassWitness::begin(self,&mut db)?.context("selected upload witness missing")?;
+   witness.verify_initial(self,&db)?;
+   ensure!(witness.revision()==1&&!witness.file(self,&db,"Excluded/local.txt",false)?&&!witness.file(self,&db,"Excluded/remote.txt",false)?,"selected upload exclusion differs");
+   // Use an exact one-item plan and actual production upload preparation and
+   // baseline operations. Do not broaden this controlled path to other cases.
+   ensure!(witness.file(self,&db,path,false)?&&witness.directory(self,&db,parent,false)?==DirectoryAdmission::Admitted,"selected upload scope differs");
+   let Seen::File(content)=read_seen(&self.authority,path)else{anyhow::bail!("selected upload source not a regular file")};
+   let logical_id=random_id()?;let recipe=self.legacy_write_recipe(path,&logical_id)?;
+   let candidate=Upload{path:path.into(),logical_id:logical_id.clone(),proposal:random_id()?,expected:initial.generation(),content:content.clone().into(),local_id:Some(local_file.clone()),recipe:Some(recipe)};
+   let committed=std::cell::Cell::new(false);let fences=std::cell::Cell::new(0usize);
+   let fence=|index:&IndexDb|->Result<()>{
+     ensure!(witness.file(self,index,path,false)?&&witness.directory(self,index,parent,false)?==DirectoryAdmission::Admitted,"selected upload current admission changed");
+     let cat=self.sync_catalog()?;ensure!(cat.directories().iter().any(|d|d.path==parent&&d.id==remote_parent)&&local_id_for(self,parent,true)?==local_parent&&local_id_for(self,path,false)?==local_file,"selected upload typed parent/source identity changed");
+     if committed.get(){let current=cat.file_by_path(path).context("selected upload committed target missing")?;ensure!(current.path==path&&current.id==logical_id&&current.size==content.size&&current.digest==content.digest,"selected upload committed target changed");}
+     else{ensure!(cat.generation()==candidate.expected&&cat.file_by_path(path).is_none(),"selected upload fresh target or generation changed");}
+     fences.set(fences.get().checked_add(1).context("selected upload fence count overflow")?);Ok(())
+   };
+   fence(&db)?;db.save_upload(&candidate)?;
+   // A failed scope or unknown publication retains the durable candidate; no
+   // generic recovery/retry or excluded work. Fresh fixture only.
+   let result={let check=||fence(&db);self.try_upload(&candidate,Some(&check))?};
+   ensure!(matches!(result,Some(PutOutcome::Committed{..})),"selected upload publication not committed; retain outbox");
+   committed.set(true);fence(&db)?;
+   ensure!(self.finish_sync_inner(&mut db,path,Some(&fence),None)?,"selected upload baseline deferred; retain outbox");
+   fence(&db)?;db.clear_upload(&candidate)?;witness.verify_current(self,&db)?;
+   let anchors=db.file_anchors()?;ensure!(anchors.len()==1&&anchors[0].path==path&&anchors[0].logical_id==logical_id&&anchors[0].local_id.as_deref()==Some(local_file.as_str())&&db.dir_anchors()?.is_empty()&&db.uploads()?.is_empty()&&db.pendings()?.is_empty(),"selected upload baseline or unresolved rows differ");
+   ensure!(fences.get()>=7,"selected upload mutation fence coverage incomplete");
+   Ok(serde_json::json!({"uploaded":1,"fences":fences.get(),"revision":witness.revision(),"selected_baseline":true,"excluded_held":true,"sync_activated":false}))
+  }
+  #[cfg(test)]
   pub(super) fn fixture_selected_pass_witness_short_borrows(&self)->Result<serde_json::Value>{
    use active_selection_store::{ActiveStore,SelectedPassWitness};
    use crate::managed_active_selection_contract::ActivationConfirmation;

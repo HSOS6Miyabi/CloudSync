@@ -627,6 +627,61 @@
    ensure!(open_native_download_stage(&w,&p).is_err()&&fs::read(&link)?==b"partial","linked stage accepted or modified");
    Ok(())
   }
+  // Distinct synthetic long-path witness through the normal canonical
+  // Workspace and download-stage entry. No registry/global path-policy change.
+  #[cfg(test)]
+  #[test]
+  #[ignore = "requires an owned Windows NTFS long-path fixture"]
+  fn native_download_stage_canonical_long_path_create_and_resume()->Result<()>{
+   use std::io::Write;
+   let parent=std::env::temp_dir().canonicalize()?;
+   ordinary(&parent,true)?;local_ntfs(&parent)?;
+   let fixture=tempfile::Builder::new().prefix("cs-long-native-").tempdir_in(&parent)?;
+   let base=fixture.path().canonicalize()?;
+   ordinary(&base,true)?;local_ntfs(&base)?;
+   let dos_units=|p:&Path|->Result<usize>{
+    let path=p.as_os_str().to_str().context("long fixture path encoding")?;
+    ensure!(path.starts_with(r"\\?\")&&!path.starts_with(r"\\?\UNC\"),"long fixture requires canonical local drive path");
+    Ok(p.as_os_str().encode_wide().count()-4)
+   };
+   ensure!(dos_units(&base)?<=250,"long fixture base already exceeds bounded scope");
+   let mut root=base.join("workspace");
+   fs::create_dir(&root)?;ordinary(&root,true)?;
+   for i in 0..8{
+    if dos_units(&root)?>260{break}
+    root=root.join(format!("segment-{i}-{}", "a".repeat(39)));
+    ensure!(dos_units(&root)?<=330,"long fixture next directory outside bounded scope");
+    fs::create_dir(&root)?;ordinary(&root,true)?;
+   }
+   let root_units=dos_units(&root)?;
+   ensure!(root_units>260&&root_units<=330,"long fixture workspace projection outside bounded scope");
+   ensure!(root.canonicalize()?==root,"long fixture root not canonical");
+   let state=base.join("state");
+   let workspace=crate::model::Workspace::open(&root,&state)?;
+   workspace.verify()?;
+   ensure!(workspace.root==root&&workspace.work.canonicalize()?==workspace.work,"normal Workspace canonical path differs");
+   let payload=b"owned canonical long native download stage";
+   let name=format!("download-{}",crate::model::digest(payload));
+   let target=workspace.work.join(&name);
+   let target_units=dos_units(&target)?;
+   ensure!(target_units>260&&target_units<=440,"long stage extent outside bounded scope");
+   let wrong=workspace.root.join(&name);
+   ensure!(open_native_download_stage(&workspace,&wrong).is_err()&&!wrong.exists(),"wrong long parent accepted");
+   let reference=tempfile::tempfile_in(&workspace.work)?;
+   ensure!(!target.exists(),"fresh long stage already occupied");
+   let mut file=open_native_download_stage(&workspace,&target).context("normal canonical long stage create")?;
+   let id=locked_id(&file)?;
+   let acl=acl_fingerprint_handle(&file)?;
+   ensure!(fixture_server_owner_matches_user(&file)==Some(true)&&fixture_server_group_dacl(&file)?==fixture_server_group_dacl(&reference)?,"long stage security differs");
+   file.write_all(payload)?;file.sync_all()?;drop(file);
+   let resumed=open_native_download_stage(&workspace,&target).context("normal canonical long stage resume")?;
+   ensure!(locked_id(&resumed)?==id&&acl_fingerprint_handle(&resumed)?==acl,"long stage resumed identity or ACL differs");
+   ensure!(fs::read(&target)?==payload,"long stage actual bytes differ");
+   locked_path_matches(&resumed,&target)?;
+   workspace.verify()?;
+   println!("NATIVE_CANONICAL_LONG_STAGE_PASS root_units={root_units} stage_units={target_units}");
+   Ok(())
+  }
   pub(crate) fn create_server_upload_stage(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_ATTRIBUTE_NORMAL};
    let valid=p.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("upload-")).is_some_and(crate::model::valid_hash);

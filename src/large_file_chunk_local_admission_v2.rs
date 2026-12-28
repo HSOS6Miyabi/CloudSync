@@ -930,6 +930,151 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn v3_prospective_catalog_reopens_opaque_split_and_retains_old_generation() -> Result<()> {
+        use super::super::split_catalog_v3::{CatalogV3, SplitCatalogOptInV3};
+        let temp = tempfile::tempdir()?;
+        let (authority, params) = fixture(temp.path())?;
+        let repo = LocalManagedRepository::initialize(&authority.root, authority.binding.clone(), &authority.repo_id, &authority)?;
+        let key = CatalogKey::new("synthetic-v3-local-catalog", &params, &authority.binding, &authority.repo_id)?;
+        let ctx = context(&authority);
+        let codec = ChunkManifestCodecV2::new("synthetic-v3-local-manifest", &params, &ctx.binding, &ctx.repo_id)?;
+        let (source, stage, decode) = owned_paths(temp.path())?;
+        let grant = Grant(&authority);
+        let mut prepared = prepare(&grant, &ctx, &codec, &source, &stage)?;
+        let receipt = repo.admit_prepared_local_v2(&ctx, &mut prepared, &codec, &key, limits(), None, &decode, CANDIDATE_QUOTA, DECODE_QUOTA)?;
+        let old = CatalogV3::fresh(SplitCatalogOptInV3::FreshInternalRepository, &key)?;
+        let old_sealed = old.seal(&key)?;
+        assert!(repo.propose_fresh_split_catalog_v3(SplitCatalogOptInV3::Off, &old_sealed, 0, &receipt, &key, &codec, None, limits(), &decode, DECODE_QUOTA).is_err());
+        let next = repo.propose_fresh_split_catalog_v3(SplitCatalogOptInV3::FreshInternalRepository, &old_sealed, 0, &receipt, &key, &codec, None, limits(), &decode, DECODE_QUOTA)?;
+        let sealed = next.seal(&key)?;
+        let reopened = CatalogV3::open(&key, 1, &sealed)?;
+        assert_eq!(reopened, next);
+        let got = repo.with_verified_split_catalog_candidate_v3(SplitCatalogOptInV3::FreshInternalRepository, &sealed, 1, &ctx.logical_id, &key, &codec, None, limits(), &decode, DECODE_QUOTA, |reader| {
+            let mut bytes = Vec::new();
+            reader.take(input().len() as u64 + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })?;
+        assert_eq!(got, input());
+        let mut wrong = receipt.clone(); wrong.logical_digest = "f".repeat(64);
+        assert!(repo.propose_fresh_split_catalog_v3(SplitCatalogOptInV3::FreshInternalRepository, &old_sealed, 0, &wrong, &key, &codec, None, limits(), &decode, DECODE_QUOTA).is_err());
+        assert!(repo.propose_fresh_split_catalog_v3(SplitCatalogOptInV3::FreshInternalRepository, &sealed, 1, &receipt, &key, &codec, None, limits(), &decode, DECODE_QUOTA).is_err());
+        authority.enabled.set(false);
+        assert!(repo.with_verified_split_catalog_candidate_v3(SplitCatalogOptInV3::FreshInternalRepository, &sealed, 1, &ctx.logical_id, &key, &codec, None, limits(), &decode, DECODE_QUOTA, |_| Ok(())).is_err());
+        authority.enabled.set(true);
+        assert_eq!(repo.catalog_latest(&key)?, 0);
+        assert!(repo.read_catalog(0, &key)?.files().is_empty());
+        assert!(fs::read_dir(repo.root.join("proposals"))?.next().is_none());
+        assert!(fs::read_dir(repo.root.join("logical").join(&receipt.storage_id).join("generations"))?.next().is_none());
+        Ok(())
+    }
+    fn v3_first_attachment_fixture(fault: u8) -> Result<()> {
+        use super::super::split_catalog_v3::{attachment::{FirstAttachV3, FirstLocalV3}, SplitCatalogOptInV3};
+        let temp = tempfile::tempdir()?;
+        let (authority, params) = fixture(temp.path())?;
+        let opt = SplitCatalogOptInV3::FreshInternalRepository;
+        assert!(FirstLocalV3::initialize(&authority.root, authority.binding.clone(), &authority.repo_id, &authority, SplitCatalogOptInV3::Off).is_err());
+        assert!(!authority.root.exists());
+        let v3 = FirstLocalV3::initialize(&authority.root, authority.binding.clone(), &authority.repo_id, &authority, opt)?;
+        assert!(LocalManagedRepository::open(&authority.root, authority.binding.clone(), &authority.repo_id, &authority).is_err());
+        assert!(FirstLocalV3::initialize(&authority.root, authority.binding.clone(), &authority.repo_id, &authority, opt).is_err());
+        let ctx = context(&authority);
+        let key = CatalogKey::new("synthetic-v3-attachment-catalog", &params, &ctx.binding, &ctx.repo_id)?;
+        let codec = ChunkManifestCodecV2::new("synthetic-v3-attachment-manifest", &params, &ctx.binding, &ctx.repo_id)?;
+        let (source, stage, decode) = owned_paths(temp.path())?;
+        let grant = Grant(&authority);
+        let mut prep = prepare(&grant, &ctx, &codec, &source, &stage)?;
+        let candidate = v3.admit_first(&ctx, &mut prep, &codec, &key, limits(), None, &decode, CANDIDATE_QUOTA, DECODE_QUOTA)?;
+        assert_eq!(v3.reconcile_first(&ctx.proposal_id, &key, &codec, None, limits(), &decode, DECODE_QUOTA)?, FirstAttachV3::NoConfirmedAttempt);
+        let outcome = match fault { 1 => v3.fixture_lost_response_first(&candidate, &key, &codec, limits(), &decode, DECODE_QUOTA)?, 2 => v3.fixture_stopped_attempt_first(&candidate, &key, &codec, limits(), &decode, DECODE_QUOTA)?, _ => v3.attach_first(&candidate, &key, &codec, None, limits(), &decode, DECODE_QUOTA)? };
+        let committed = FirstAttachV3::Committed { proposal: ctx.proposal_id.clone(), generation: 1 };
+        assert_eq!(outcome, if fault != 0 { FirstAttachV3::UncertainAfterAttempt } else { committed.clone() });
+        drop(v3);
+        let reopened = FirstLocalV3::open(&authority.root, authority.binding.clone(), &authority.repo_id, &authority, opt)?;
+        let head = authority.root.join("catalog-generations").join("generation-00000000000000000001");
+        if fault == 2 {
+            assert!(!head.exists());
+            let stage = authority.root.join("catalog-generations").join(format!(".staging-v3-{}", ctx.proposal_id));
+            let stage_before = (security::identity(&stage, false)?, fs::read(&stage)?);
+            assert_eq!(reopened.reconcile_first(&ctx.proposal_id, &key, &codec, None, limits(), &decode, DECODE_QUOTA)?, FirstAttachV3::UncertainAfterAttempt);
+            assert!(reopened.attach_first(&candidate, &key, &codec, None, limits(), &decode, DECODE_QUOTA).is_err());
+            assert!(!head.exists()); assert_eq!(stage_before, (security::identity(&stage, false)?, fs::read(&stage)?));
+            assert_eq!(fs::read_dir(authority.root.join("proposals"))?.count(), 2);
+            return Ok(());
+        }
+        let head_id = security::identity(&head, false)?;
+        let head_bytes = fs::read(&head)?;
+        assert_eq!(reopened.reconcile_first(&ctx.proposal_id, &key, &codec, None, limits(), &decode, DECODE_QUOTA)?, committed);
+        let got = reopened.with_committed_first(&ctx.proposal_id, &key, &codec, None, limits(), &decode, DECODE_QUOTA, |reader| {
+            let mut bytes = Vec::new(); reader.take(input().len() as u64 + 1).read_to_end(&mut bytes)?; Ok(bytes)
+        })?;
+        assert_eq!(got, input());
+        assert!(reopened.attach_first(&candidate, &key, &codec, None, limits(), &decode, DECODE_QUOTA).is_err());
+        authority.enabled.set(false);
+        assert_eq!(reopened.reconcile_first(&ctx.proposal_id, &key, &codec, None, limits(), &decode, DECODE_QUOTA)?, FirstAttachV3::UncertainAfterAttempt);
+        authority.enabled.set(true);
+        assert_eq!(security::identity(&head, false)?, head_id);
+        assert_eq!(fs::read(&head)?, head_bytes);
+        assert_eq!(fs::read_dir(authority.root.join("proposals"))?.count(), 2);
+        assert_eq!(fs::read_dir(authority.root.join("catalog-generations"))?.count(), 1);
+        assert!(LocalManagedRepository::open(&authority.root, authority.binding.clone(), &authority.repo_id, &authority).is_err());
+        Ok(())
+    }
+    #[test]
+    fn v3_first_attachment_real_marker_no_replace_and_cold_read() -> Result<()> {
+        v3_first_attachment_fixture(0)
+    }
+    #[test]
+    fn v3_first_attachment_lost_response_read_only_reconcile_and_no_replay() -> Result<()> {
+        v3_first_attachment_fixture(1)?;
+        v3_first_attachment_fixture(2)
+    }
+    fn v3_selected_source_fixture(drift: bool) -> Result<()> {
+        use super::super::split_catalog_v3::{attachment::{FirstAttachV3, FirstLocalV3, selection::{SelectionObservationV3, SelectedSourceV3}}, SplitCatalogOptInV3};
+        let temp = tempfile::tempdir()?;
+        let (authority, params) = fixture(temp.path())?;
+        let opt = SplitCatalogOptInV3::FreshInternalRepository;
+        let repo = FirstLocalV3::initialize(&authority.root, authority.binding.clone(), &authority.repo_id, &authority, opt)?;
+        let ctx = context(&authority);
+        let key = CatalogKey::new("synthetic-v3-selected-catalog", &params, &ctx.binding, &ctx.repo_id)?;
+        let codec = ChunkManifestCodecV2::new("synthetic-v3-selected-manifest", &params, &ctx.binding, &ctx.repo_id)?;
+        let workspace = private(&temp.path().join("workspace"))?;
+        let state = private(&temp.path().join("v3-state"))?;
+        let data: Vec<u8> = (0..4 * 1024 * 1024 + 17).map(|i| (i % 251) as u8).collect();
+        let file = workspace.join("fresh.bin"); fs::write(&file, &data)?;
+        let excluded = workspace.join("excluded.bin"); fs::write(&excluded,b"owned excluded sibling")?;
+        let before = (security::identity(&excluded,false)?,fs::read(&excluded)?);
+        let revision = Cell::new(1u64);
+        let observe = || Ok(SelectionObservationV3 { binding: ctx.binding.clone(), repo_id: ctx.repo_id.clone(), profile_scope: "a".repeat(64), selection_revision: revision.get(), selection: crate::allow_roots::Selection::Only(vec!["fresh.bin".into()]), policy_revision: 1, excluded: false });
+        assert!(SelectedSourceV3::begin(&workspace, &state, &ctx, &key, || { let mut v = observe()?; v.excluded = true; Ok(v) }).is_err());
+        assert!(fs::read_dir(&state)?.next().is_none());
+        let mut selected = SelectedSourceV3::begin(&workspace, &state, &ctx, &key, observe)?;
+        let (source, chunks, decode) = owned_paths(temp.path())?;
+        let limits = ManifestLimitsV2::current();
+        let mut prepared = selected.prepare(&codec, &source, &chunks, limits, 64 * 1024 * 1024)?;
+        let candidate = repo.admit_first(&ctx, &mut prepared, &codec, &key, limits, None, &decode, 64 * 1024 * 1024, 128 * 1024 * 1024)?;
+        drop(prepared);
+        if drift { revision.set(2); assert!(repo.attach_selected_first(&mut selected, &candidate, &key, &codec, limits, &decode, 128 * 1024 * 1024).is_err()); revision.set(1); assert!(repo.attach_selected_first(&mut selected, &candidate, &key, &codec, limits, &decode, 128 * 1024 * 1024).is_err()); assert!(fs::read_dir(authority.root.join("catalog-generations"))?.next().is_none()); assert!(fs::read_dir(authority.root.join("proposals"))?.next().is_none()); }
+        else {
+            assert_eq!(repo.attach_selected_first(&mut selected, &candidate, &key, &codec, limits, &decode, 128 * 1024 * 1024)?, FirstAttachV3::Committed { proposal: ctx.proposal_id.clone(), generation: 1 });
+            let got = repo.with_committed_first(&ctx.proposal_id, &key, &codec, None, limits, &decode, 128 * 1024 * 1024, |reader| { let mut v = Vec::new(); reader.take(data.len() as u64 + 1).read_to_end(&mut v)?; Ok(v) })?;
+            assert_eq!(got,data);
+            assert_eq!(repo.reconcile_selected_first(&mut selected, &key, &codec, limits, &decode, 128 * 1024 * 1024)?, FirstAttachV3::Committed { proposal: ctx.proposal_id.clone(), generation: 1 });
+            assert_eq!(repo.reconcile_first_bound(&ctx.proposal_id, &key, &codec, None, limits, &decode, 128 * 1024 * 1024, Some((&ctx.logical_id, &"f".repeat(64))))?, FirstAttachV3::UncertainAfterAttempt);
+            revision.set(2);
+            assert_eq!(repo.reconcile_selected_first(&mut selected, &key, &codec, limits, &decode, 128 * 1024 * 1024)?, FirstAttachV3::UncertainAfterAttempt);
+        }
+        drop(selected);
+        assert_eq!(fs::read(&file)?, data);
+        assert_eq!((security::identity(&excluded,false)?,fs::read(&excluded)?),before);
+        assert_eq!(fs::read_dir(&state)?.count(),2); // lock + retained pending; no baseline.
+        Ok(())
+    }
+    #[test]
+    fn v3_selected_source_actual_fixed4mib_commit_and_revision_hold() -> Result<()> {
+        v3_selected_source_fixture(false)?;
+        v3_selected_source_fixture(true)
+    }
+    #[test]
     fn local_v2_admission_stale_authority_quota_and_occupied_member_hold() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let (authority, params) = fixture(temp.path())?;

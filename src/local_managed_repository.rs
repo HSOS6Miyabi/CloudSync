@@ -8,6 +8,8 @@ use serde::{Serialize,Deserialize};
 use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},logical_object::ObjectRef,streaming_object::StreamingObjectStore,model::valid_path};
  #[cfg(windows)]
  #[path="large_file_chunk_local_admission_v2.rs"] mod local_chunk_admission_v2;
+ #[cfg(windows)]
+ #[path="managed_split_catalog_v3.rs"] mod split_catalog_v3;
 const MANIFEST_MAX:usize=16*1024*1024+65536;
 const PACK_MAX:u64=32*1024*1024;
 const RANGE_MAX:u64=9*1024*1024;
