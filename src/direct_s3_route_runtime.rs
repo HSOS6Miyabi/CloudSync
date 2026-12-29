@@ -1617,6 +1617,19 @@ struct HeldLocalSource {
     _source_guard: File,
 }
 
+#[cfg(unix)]
+fn unix_source_stamp(meta: &fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!("posix:{}:{}:{}:{}:{}:{}:{}", meta.dev(), meta.ino(), meta.len(),
+        meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
+}
+
+#[cfg(unix)]
+fn unix_source_unchanged(file: &File, path: &Path, before: &str) -> bool {
+    let matches = |m: fs::Metadata| m.is_file() && unix_source_stamp(&m) == before;
+    file.metadata().is_ok_and(matches) && fs::symlink_metadata(path).is_ok_and(matches)
+}
+
 fn open_held_source_file(full_path: &Path) -> Result<(File, String)> {
     #[cfg(windows)]
     {
@@ -1646,18 +1659,18 @@ fn open_held_source_file(full_path: &Path) -> Result<(File, String)> {
         let phys_id = crate::managed_local_security::identity(full_path, false)?;
         Ok((file, phys_id))
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let meta = fs::symlink_metadata(full_path)?;
-        ensure!(
-            meta.is_file() && !meta.file_type().is_symlink(),
-            "Direct S3 route refuses symlink or non-regular file: {}",
-            full_path.display()
-        );
-        let file = OpenOptions::new().read(true).open(full_path)?;
-        let phys_id = format!("posix:{}:{}", full_path.display(), meta.len());
-        Ok((file, phys_id))
+        use std::os::unix::fs::OpenOptionsExt;
+        // Reject symlinks at open and avoid blocking on a substituted FIFO.
+        let file = OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(full_path)?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "Direct S3 route refuses non-regular file: {}", full_path.display());
+        Ok((file, unix_source_stamp(&meta)))
     }
+    #[cfg(not(any(unix, windows)))]
+    bail!("Direct S3 route cannot verify source identity on this platform")
 }
 
 /// Fast-path verification for an already-committed file: holds the source open
@@ -1710,8 +1723,10 @@ fn verify_unchanged_committed_without_staging(
             return Ok(false);
         }
     }
-    #[cfg(not(windows))]
-    let _ = phys_id_before;
+    #[cfg(unix)]
+    if !unix_source_unchanged(&source_file, &full_path, &phys_id_before) {
+        return Ok(false);
+    }
     Ok(b3.finalize().to_hex().as_str() == existing.logical_blake3)
 }
 
@@ -1751,6 +1766,12 @@ fn hold_and_stage_local_source(
         if n == 0 {
             break;
         }
+        #[cfg(all(test, unix))]
+        if total == 0 {
+            if let Some(hook) = tests::AFTER_FIRST_READ.take() {
+                hook();
+            }
+        }
         total = total
             .checked_add(n as u64)
             .context("source size overflow")?;
@@ -1774,6 +1795,12 @@ fn hold_and_stage_local_source(
             "held local source physical identity changed during staging: {relative_path}"
         );
     }
+
+    #[cfg(unix)]
+    ensure!(
+        unix_source_unchanged(&source_file, &full_path, &phys_id_before),
+        "held local source drifted during staging: {relative_path}"
+    );
 
     let logical_blake3 = b3.finalize().to_hex().to_string();
     let logical_sha256 = format!("{:x}", sha.finalize());

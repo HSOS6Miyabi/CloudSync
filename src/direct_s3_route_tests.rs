@@ -221,3 +221,78 @@ fn pack_output_failure_preserves_previous_destination() -> Result<()> {
     assert_eq!(fs::read_dir(dir.path())?.count(), 2);
     Ok(())
 }
+
+fn pass(adapter: &Arc<P6SessionCatalogAdapter>, root: &Path, files: &[String]) -> Result<DirectS3RoutePassReport> {
+    let mut route = DirectS3RouteAttachment::with_custom_adapter(
+        adapter.config.clone(), adapter.master_key.clone(), adapter.clone(),
+    )?;
+    execute_opted_in_direct_s3_pass(&mut route, &DirectPassInputs {
+        workspace_root: root,
+        state_dir: adapter.state_root.parent().unwrap(),
+        store: &adapter.store,
+        selection_binding: &adapter.config.binding,
+        index_epoch: "epoch",
+        destination_fingerprint: "fixture",
+        owner_bytes: b"test-owner",
+        rules: &Rules::default(),
+        observed_files: files,
+    })
+}
+
+#[cfg(unix)]
+thread_local! {
+    pub(super) static AFTER_FIRST_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_source_rewrite_is_held_then_retried() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (adapter, _) = fixture(&dir.path().join("state"))?;
+    let adapter = Arc::new(adapter);
+    let root = dir.path().join("root");
+    fs::create_dir(&root)?;
+    let files = ["a".to_owned(), "b".to_owned()];
+    let source = root.join("a");
+    fs::write(&source, [vec![b'A'; STREAM_IO_BUF], vec![b'B'; STREAM_IO_BUF]].concat())?;
+    // Force distinct stamps even on a coarse clock, without timing the writer.
+    File::open(&source)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    fs::write(root.join("b"), b"peer")?;
+    AFTER_FIRST_READ.set(Some(Box::new(move || {
+        // A|B -> C|B -> C|D; the reader has A and will now read D.
+        let mut writer = OpenOptions::new().write(true).open(source).unwrap();
+        writer.write_all(&vec![b'C'; STREAM_IO_BUF]).unwrap();
+        writer.write_all(&vec![b'D'; STREAM_IO_BUF]).unwrap();
+    })));
+    let first = pass(&adapter, &root, &files)?;
+    assert_eq!(first.packed_files, 0, "{:?}", first.file_outcomes);
+    assert!(first.file_outcomes.iter().any(|o| matches!(o, FileRouteOutcome::Held {
+        relative_path, reason, ..
+    } if relative_path == "a" && reason.contains("drifted during staging"))));
+    assert!(adapter.list_committed()?.is_empty());
+    assert!(adapter.open_pack_session()?.observe_remote_head_readonly()?.is_none());
+    assert_eq!(pass(&adapter, &root, &files)?.packed_files, 2);
+    let record = adapter.lookup_committed("a")?.unwrap();
+    let dest = dir.path().join("cold");
+    adapter.cold_read_committed(&record, &dest)?;
+    assert_eq!(fs::read(dest)?, [vec![b'C'; STREAM_IO_BUF], vec![b'D'; STREAM_IO_BUF]].concat());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_source_path_replacement_is_held() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let source = root.join("a");
+    fs::write(&source, b"initial")?;
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&source, &link)?;
+    assert!(open_held_source_file(&link).is_err());
+    let replacement = root.join("other");
+    fs::write(&replacement, b"changed")?;
+    AFTER_FIRST_READ.set(Some(Box::new(move || fs::rename(replacement, source).unwrap())));
+    let result = hold_and_stage_local_source(root, root, &hash_b3(b"binding"), "a", 100, 1);
+    assert!(result.err().is_some_and(|e| e.to_string().contains("drifted during staging")));
+    Ok(())
+}
