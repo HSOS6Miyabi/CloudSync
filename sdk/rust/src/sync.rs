@@ -682,6 +682,41 @@ impl Syncer {
         bail!("WPS parent directory has no identity yet: {parent} (for {path})")
     }
 
+    // Snapshot only planned uploads. The client verifies the held stage against
+    // both digests before sending it (or transforming its plaintext).
+    fn stage_upload(&self, path: &str, expected: &LocalNode) -> Result<Option<(fs::File, String)>> {
+        use sha1::{Digest, Sha1};
+        use std::io::Write;
+
+        let source = self.abs(path);
+        let metadata = match fs::symlink_metadata(&source) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !metadata.is_file() || metadata.len() != expected.size || source.canonicalize()? != source {
+            return Ok(None);
+        }
+        let mut input = fs::File::open(source)?.take(expected.size.saturating_add(1));
+        let mut stage = tempfile::tempfile_in(&self.work)?;
+        let mut hash = blake3::Hasher::new();
+        let mut sha1 = Sha1::new();
+        let mut buffer = vec![0u8; 1024 * 1024];
+        loop {
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&buffer[..count]);
+            sha1.update(&buffer[..count]);
+            stage.write_all(&buffer[..count])?;
+        }
+        if stage.metadata()?.len() != expected.size || hash.finalize().to_hex().as_str() != expected.hash {
+            return Ok(None);
+        }
+        Ok(Some((stage, format!("{:x}", sha1.finalize()))))
+    }
+
     fn apply_actions(
         &mut self,
         mut actions: Vec<Action>,
@@ -727,13 +762,16 @@ impl Syncer {
                 Action::Upload { path } => {
                     let local_node = local.get(&path).with_context(|| format!("local file disappeared before upload: {path}"))?;
                     ensure!(local_node.kind == "file", "only regular files can be uploaded: {path}");
-                    let source = self.abs(&path);
-                    let metadata = fs::symlink_metadata(&source).with_context(|| format!("stat upload source {path}"))?;
-                    ensure!(metadata.is_file() && !metadata.file_type().is_symlink(), "upload source is not a regular file: {path}");
+                    let Some((stage, sha1)) = self.stage_upload(&path, local_node).with_context(|| format!("stage upload {path}"))? else {
+                        report.conflicts += 1;
+                        continue;
+                    };
                     let (group_id, parent_id) = self.remote_parent_id(&path, remote, &created_dirs)?;
                     let name = path.rsplit('/').next().unwrap_or(&path);
                     let existing = remote.get(&path).map(RemoteNode::as_file);
-                    let outcome = self.client.upload_file_for_path_with_stats(group_id, parent_id, &path, name, &source, existing.as_ref()).with_context(|| format!("upload {path} to WPS"))?;
+                    let outcome = self.client.upload_ordinary_held_stage_for_path_observed_with_stats_progress(
+                        group_id, parent_id, &path, name, &stage, local_node.size, &local_node.hash, &sha1, existing.as_ref(), None,
+                    ).with_context(|| format!("upload {path} to WPS"))?;
                     let stored_size = outcome.stored_size;
                     let stored_sha1 = outcome.stored_sha1;
                     let committed = match outcome.file {
