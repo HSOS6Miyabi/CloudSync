@@ -71,7 +71,7 @@ DefaultGroupName=CloudSync
 DisableProgramGroupPage=yes
 DisableDirPage=yes
 PrivilegesRequired=admin
-; Inno Setup's unmodified loader uses asInvoker and requests standard UAC.
+; Machine installer patches the outer SetupLdr manifest to requireAdministrator in build.ps1.
 ; Never offer a per-user/non-admin override for this machine installer.
 PrivilegesRequiredOverridesAllowed=
 UsePreviousPrivileges=no

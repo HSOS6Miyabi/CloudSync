@@ -492,6 +492,43 @@ try {
         & $InnoCompiler @args $installerScript
         if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed: $LASTEXITCODE" }
         $setup = Join-Path $out "CloudSync-Setup-$version-$Architecture.exe"
+        if (-not $IsolatedPackageStage) {
+            # Inno Setup 6 keeps level="asInvoker" (with 11 trailing spaces) on the outer SetupLdr manifest.
+            # Patch the 22-byte slot in-place to level="requireAdministrator" (zero file size or overlay shift)
+            # and refresh the PE OptionalHeader checksum so Windows always requests UAC elevation immediately.
+            $oldSlot = [Text.Encoding]::ASCII.GetBytes('level="asInvoker"           ')
+            $newSlot = [Text.Encoding]::ASCII.GetBytes('level="requireAdministrator"')
+            $exeBytes = [IO.File]::ReadAllBytes($setup)
+            $scanLimit = [Math]::Min($exeBytes.Length - $oldSlot.Length, 2097152)
+            $slotOffset = -1
+            for ($idx = 0; $idx -lt $scanLimit; $idx++) {
+                if ($exeBytes[$idx] -eq $oldSlot[0]) {
+                    $matched = $true
+                    for ($j = 1; $j -lt $oldSlot.Length; $j++) {
+                        if ($exeBytes[$idx + $j] -ne $oldSlot[$j]) { $matched = $false; break }
+                    }
+                    if ($matched) { $slotOffset = $idx; break }
+                }
+            }
+            if ($slotOffset -lt 0) { throw 'Failed to locate outer SetupLdr requestedExecutionLevel manifest slot' }
+            [Array]::Copy($newSlot, 0, $exeBytes, $slotOffset, $newSlot.Length)
+            [IO.File]::WriteAllBytes($setup, $exeBytes)
+            if (-not ('CloudSyncPeChecksum' -as [type])) {
+                Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class CloudSyncPeChecksum { [DllImport("imagehlp.dll", CharSet=CharSet.Unicode)] public static extern uint MapFileAndCheckSumW(string f, out uint h, out uint c); }'
+            }
+            [uint32]$hdrSum = 0; [uint32]$calcSum = 0
+            if ([CloudSyncPeChecksum]::MapFileAndCheckSumW($setup, [ref]$hdrSum, [ref]$calcSum) -eq 0 -and $hdrSum -ne $calcSum) {
+                $peOffset = [BitConverter]::ToInt32($exeBytes, 0x3C)
+                $chkBytes = [BitConverter]::GetBytes($calcSum)
+                [Array]::Copy($chkBytes, 0, $exeBytes, $peOffset + 88, 4)
+                [IO.File]::WriteAllBytes($setup, $exeBytes)
+            }
+            if ($cert) {
+                Write-Host 'Re-signing installer after requireAdministrator manifest update'
+                & $tool @signingArgs $setup
+                if ($LASTEXITCODE -ne 0) { throw 'Installer re-signing failed after manifest update' }
+            }
+        }
         if ($cert) {
             $sig = Get-AuthenticodeSignature $setup
             if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw 'Installer signature verification failed' }
