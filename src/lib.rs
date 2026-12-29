@@ -78,6 +78,8 @@ pub mod desktop_ipc;
 pub mod range_tree;
 
 pub mod remote_store;
+pub mod onedrive;
+pub mod google_drive;
 pub mod direct;
 pub mod wps;
 

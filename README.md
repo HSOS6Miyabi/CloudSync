@@ -228,6 +228,10 @@ Explicit FTPS:
 
 For unencrypted FTP, use backend `ftp` and an `ftp://` endpoint. Prefer a protected transport for remote storage. Create an empty destination dedicated to the selected workspace before initialization.
 
+### Microsoft OneDrive
+
+Use [OneDrive Personal or Business](docs/onedrive.md) with Microsoft Graph for ordinary two-way file synchronization. The native `cloudsync onedrive` command tracks item IDs, eTags and delta cursors. It preserves conflicting edits and only propagates deletions in directions explicitly enabled by the user.
+
 ### Direct storage
 
 Initialize and start mirroring:
@@ -284,6 +288,17 @@ To inspect retention and pack usage:
 The default policy keeps 24 hourly, 30 daily, 12 weekly and 12 monthly snapshots, and at least the newest snapshot in each group. CloudSync also preserves snapshots tagged `cloudsync-keep` and snapshots listed in durable workspace reference manifests. Stop every repository client before running `maintain --apply --exclusive`. Official Restic does not interpret CloudSync's manifests; protect the referenced snapshots before running external forget or prune operations.
 
 In Windows Explorer, Cloud Files supplies the online-only, locally available and pinned file states, together with the keep-local and free-space commands. CloudSync adds exclusion, inclusion and file-version history commands for registered workspaces. The signed Windows 11 installer registers the modern Explorer extension using a sparse package; Windows 10 and unsigned installations use classic context-menu registration. The file history window can restore a separate copy without replacing the current file. To remove a mounted workspace, choose **Keep files locally and disconnect** while connected, so every referenced file is available locally before unregistering the sync root.
+
+## Google Drive synchronization
+
+Use `google-drive` to sync an existing local directory with a My Drive or shared drive folder through the Google Drive v3 API. Set [OAuth credentials](docs/google-drive.md) in environment variables and put their names and the folder ID in `drive.json`. Run a read-only connection check before the first **two-way** sync.
+
+On Windows, select **Google Drive** in the workspace connection details, import the JSON file from outside the sync folder, test access and connect. The desktop process must inherit the credential variables. Desktop sync uses ordinary local files and leaves deletion propagation off. To run from the command line, use the following commands.
+
+    cloudsync storage-test --storage drive.json
+    cloudsync google-drive --storage drive.json --root ./documents --state ./drive-state --once
+
+Omit `--once` for continuous sync. CloudSync tracks Drive file IDs across edits and moves. Use one writer per scope. Concurrent edits stop reconciliation for review. Deletion propagation is off by default. `--delete-remote` can move verified files to Drive Trash, and `--delete-local` can retire unchanged local files after confirmed trashing on Drive. Google Docs, Sheets, Slides and shortcuts are skipped.
 
 ## WPS 365 synchronization
 

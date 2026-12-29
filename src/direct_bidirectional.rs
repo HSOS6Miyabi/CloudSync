@@ -1515,6 +1515,8 @@ impl Direct {
 
         let mut used_sftp_copy = false;
         match &self.store {
+            Store::GoogleDrive(_) => anyhow::bail!("use the native google-drive command"),
+            Store::OneDrive(_) => anyhow::bail!("use the native onedrive command"),
             Store::Local(remote_root) => {
                 let existing_remote = remote_root.join(remote_key);
                 let dir_path = remote_root.join(archive_dir);

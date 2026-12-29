@@ -523,6 +523,40 @@ fn report_storage_config(config: &Config, root: Option<&Path>, is_restic: bool) 
             }
         },
         "wps" => report_wps(config, r),
+        "onedrive" => match crate::onedrive::storage_usage(config) {
+            Ok(q) => apply_cloud_quota(
+                r,
+                q.total_bytes,
+                q.used_bytes,
+                q.free_bytes,
+                false,
+                "onedrive-quota",
+                "onedrive-usage",
+            ),
+            Err(e) => {
+                r.state = "unknown".into();
+                r.source = "none".into();
+                r.detail = classify_provider_quota_error(&e, "onedrive-auth").into();
+                r
+            }
+        },
+        "google-drive" => match crate::google_drive::storage_usage(config) {
+            Ok(q) => apply_cloud_quota(
+                r,
+                q.total_bytes,
+                q.used_bytes,
+                q.free_bytes,
+                q.is_shared_drive,
+                "google-drive-quota",
+                "google-drive-usage",
+            ),
+            Err(e) => {
+                r.state = "unknown".into();
+                r.source = "none".into();
+                r.detail = classify_provider_quota_error(&e, "google-drive-auth").into();
+                r
+            }
+        },
         "sftp" | "webdav" => {
             let sftp=backend=="sftp";
             let response=if sftp {crate::remote_store::sftp_capacity(config)} else {crate::remote_store::webdav_capacity(config)};
@@ -637,6 +671,149 @@ fn fetch_wps_quota(config:&Config)->std::result::Result<(u64,u64,&'static str),&
         if let Some((total,used))=quota_fields(&value){return Ok((total,used,scope))}
     }
     Err(last)
+}
+
+const MAX_SAFE_QUOTA_BYTES: u64 = 9_007_199_254_740_991;
+
+fn within_safe_quota(value: Option<u64>) -> bool {
+    value.is_none_or(|v| v <= MAX_SAFE_QUOTA_BYTES)
+}
+
+fn apply_cloud_quota(
+    mut r: UsageReport,
+    total_bytes: Option<u64>,
+    used_bytes: Option<u64>,
+    free_bytes: Option<u64>,
+    is_shared_drive: bool,
+    quota_detail: &'static str,
+    usage_detail: &'static str,
+) -> UsageReport {
+    if is_shared_drive && total_bytes.is_none() && used_bytes.is_none() {
+        r.state = "unsupported".into();
+        r.source = "none".into();
+        r.detail = "quota-unsupported".into();
+        return r;
+    }
+    if !within_safe_quota(total_bytes)
+        || !within_safe_quota(used_bytes)
+        || !within_safe_quota(free_bytes)
+    {
+        r.state = "unknown".into();
+        r.source = "none".into();
+        r.detail = "quota-invalid".into();
+        return r;
+    }
+    match (total_bytes, used_bytes) {
+        (Some(total), Some(used)) if total > 0 => {
+            r.state = "ok".into();
+            r.source = "provider-quota".into();
+            r.total_bytes = Some(total);
+            r.used_bytes = Some(used);
+            r.free_bytes = Some(total.saturating_sub(used));
+            r.percent_used = Some(((used as f64) * 10000.0 / (total as f64)).round() / 100.0);
+            r.detail = quota_detail.into();
+        }
+        (None, Some(used)) => {
+            r.state = "ok".into();
+            r.source = "workspace-usage".into();
+            r.total_bytes = None;
+            r.used_bytes = Some(used);
+            r.free_bytes = None;
+            r.percent_used = None;
+            r.detail = usage_detail.into();
+        }
+        _ => {
+            r.state = "unknown".into();
+            r.source = "none".into();
+            r.detail = "quota-invalid".into();
+        }
+    }
+    r
+}
+
+fn classify_provider_quota_error(err: &anyhow::Error, auth_code: &'static str) -> &'static str {
+    let exact = err.to_string();
+    match exact.as_str() {
+        "onedrive-auth" | "google-drive-auth" | "quota-auth-failed" => return auth_code,
+        "quota-credential" => return "quota-credential",
+        "quota-config-invalid" => return "quota-config-invalid",
+        "quota-access-denied" => return "quota-access-denied",
+        "quota-timeout" => return "quota-timeout",
+        "quota-rate-limit" => return "quota-rate-limit",
+        "quota-service" => return "quota-service",
+        "quota-invalid" => return "quota-invalid",
+        "quota-network" => return "quota-network",
+        "quota-unavailable" => return "quota-unavailable",
+        _ => {}
+    }
+    for cause in err.chain() {
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>() {
+            if req_err.is_timeout() {
+                return "quota-timeout";
+            }
+            if req_err.is_connect() || req_err.is_request() {
+                return "quota-network";
+            }
+        }
+    }
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    if lower.contains("credential")
+        || lower.contains("environment variable")
+        || (lower.contains("missing")
+            && (lower.contains("token")
+                || lower.contains("secret")
+                || lower.contains("client_id")
+                || lower.contains("refresh")))
+    {
+        return "quota-credential";
+    }
+    if lower.contains("401")
+        || lower.contains("unauthorized")
+        || lower.contains("unauthenticated")
+        || lower.contains("invalid_grant")
+        || lower.contains("token expired")
+        || lower.contains("auth")
+    {
+        return auth_code;
+    }
+    if lower.contains("403")
+        || lower.contains("forbidden")
+        || lower.contains("access denied")
+        || lower.contains("permission")
+    {
+        return "quota-access-denied";
+    }
+    if lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("throttl")
+    {
+        return "quota-rate-limit";
+    }
+    if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("408")
+        || lower.contains("504")
+    {
+        return "quota-timeout";
+    }
+    if lower.contains("500")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("service unavailable")
+    {
+        return "quota-service";
+    }
+    if lower.contains("invalid")
+        || lower.contains("unknown")
+        || lower.contains("parse")
+        || lower.contains("malformed")
+        || lower.contains("missing")
+        || lower.contains("expected")
+    {
+        return "quota-invalid";
+    }
+    "quota-network"
 }
 
 fn report_wps(config:&Config,mut r:UsageReport)->UsageReport{
@@ -794,5 +971,159 @@ mod tests {
         assert_eq!(timed_out, S3UsageOutcome::Timeout);
 
         handle.abort();
+    }
+
+    #[test]
+    fn onedrive_and_google_drive_quota_mapping_and_redaction() {
+        // Finite OneDrive quota
+        let od_finite = apply_cloud_quota(
+            UsageReport::base("onedrive"),
+            Some(1000),
+            Some(250),
+            Some(750),
+            false,
+            "onedrive-quota",
+            "onedrive-usage",
+        );
+        assert_eq!(od_finite.state, "ok");
+        assert_eq!(od_finite.source, "provider-quota");
+        assert_eq!(od_finite.total_bytes, Some(1000));
+        assert_eq!(od_finite.used_bytes, Some(250));
+        assert_eq!(od_finite.free_bytes, Some(750));
+        assert_eq!(od_finite.percent_used, Some(25.0));
+        assert_eq!(od_finite.detail, "onedrive-quota");
+
+        // Unlimited OneDrive usage-only
+        let od_unlimited = apply_cloud_quota(
+            UsageReport::base("onedrive"),
+            None,
+            Some(12345),
+            None,
+            false,
+            "onedrive-quota",
+            "onedrive-usage",
+        );
+        assert_eq!(od_unlimited.state, "ok");
+        assert_eq!(od_unlimited.source, "workspace-usage");
+        assert_eq!(od_unlimited.total_bytes, None);
+        assert_eq!(od_unlimited.used_bytes, Some(12345));
+        assert_eq!(od_unlimited.free_bytes, None);
+        assert_eq!(od_unlimited.percent_used, None);
+        assert_eq!(od_unlimited.detail, "onedrive-usage");
+
+        // Google Drive shared drive without quota -> unsupported
+        let gd_shared = apply_cloud_quota(
+            UsageReport::base("google-drive"),
+            None,
+            None,
+            None,
+            true,
+            "google-drive-quota",
+            "google-drive-usage",
+        );
+        assert_eq!(gd_shared.state, "unsupported");
+        assert_eq!(gd_shared.source, "none");
+        assert_eq!(gd_shared.total_bytes, None);
+        assert_eq!(gd_shared.used_bytes, None);
+        assert_eq!(gd_shared.free_bytes, None);
+        assert_eq!(gd_shared.detail, "quota-unsupported");
+
+        // Google Drive finite My Drive quota with rounding
+        let gd_finite = apply_cloud_quota(
+            UsageReport::base("google-drive"),
+            Some(3000),
+            Some(1000),
+            None,
+            false,
+            "google-drive-quota",
+            "google-drive-usage",
+        );
+        assert_eq!(gd_finite.state, "ok");
+        assert_eq!(gd_finite.source, "provider-quota");
+        assert_eq!(gd_finite.free_bytes, Some(2000));
+        assert_eq!(gd_finite.percent_used, Some(33.33));
+        assert_eq!(gd_finite.detail, "google-drive-quota");
+
+        // Overflow beyond MAX_SAFE_QUOTA_BYTES (2^53 - 1) -> quota-invalid
+        let overflow = apply_cloud_quota(
+            UsageReport::base("onedrive"),
+            Some(MAX_SAFE_QUOTA_BYTES + 1),
+            Some(100),
+            None,
+            false,
+            "onedrive-quota",
+            "onedrive-usage",
+        );
+        assert_eq!(overflow.state, "unknown");
+        assert_eq!(overflow.source, "none");
+        assert_eq!(overflow.total_bytes, None);
+        assert_eq!(overflow.used_bytes, None);
+        assert_eq!(overflow.detail, "quota-invalid");
+
+        // Secret redaction in error classification
+        let secret_err = anyhow!("HTTP 401 Unauthorized Bearer super-secret-token-xyz");
+        assert_eq!(
+            classify_provider_quota_error(&secret_err, "onedrive-auth"),
+            "onedrive-auth"
+        );
+        assert_eq!(
+            classify_provider_quota_error(&secret_err, "google-drive-auth"),
+            "google-drive-auth"
+        );
+        let cred_err = anyhow!("missing OneDrive credential for access_token");
+        assert_eq!(
+            classify_provider_quota_error(&cred_err, "onedrive-auth"),
+            "quota-credential"
+        );
+        let timeout_err = anyhow!("request timed out waiting for graph");
+        assert_eq!(
+            classify_provider_quota_error(&timeout_err, "onedrive-auth"),
+            "quota-timeout"
+        );
+    }
+
+    #[test]
+    fn report_storage_config_handles_onedrive_and_google_drive_errors_without_leaking_secrets() {
+        let od_cfg = Config {
+            backend: "onedrive".into(),
+            options: BTreeMap::new(),
+            credentials: BTreeMap::from([(
+                "access_token".into(),
+                "CLOUDSYNC_NONEXISTENT_OD_SECRET_VAR".into(),
+            )]),
+        };
+        let od_rep = report_storage_config(&od_cfg, None, false);
+        assert_eq!(od_rep.backend, "onedrive");
+        assert_eq!(od_rep.state, "unknown");
+        assert_eq!(od_rep.source, "none");
+        assert_eq!(od_rep.total_bytes, None);
+        assert_eq!(od_rep.used_bytes, None);
+        assert_eq!(od_rep.free_bytes, None);
+        assert!(!od_rep.detail.contains("CLOUDSYNC_NONEXISTENT_OD_SECRET_VAR"));
+        assert!(matches!(
+            od_rep.detail.as_str(),
+            "quota-credential" | "onedrive-auth" | "quota-invalid" | "quota-network"
+        ));
+
+        let gd_cfg = Config {
+            backend: "google-drive".into(),
+            options: BTreeMap::new(),
+            credentials: BTreeMap::from([(
+                "access_token".into(),
+                "CLOUDSYNC_NONEXISTENT_GD_SECRET_VAR".into(),
+            )]),
+        };
+        let gd_rep = report_storage_config(&gd_cfg, None, false);
+        assert_eq!(gd_rep.backend, "google-drive");
+        assert_eq!(gd_rep.state, "unknown");
+        assert_eq!(gd_rep.source, "none");
+        assert_eq!(gd_rep.total_bytes, None);
+        assert_eq!(gd_rep.used_bytes, None);
+        assert_eq!(gd_rep.free_bytes, None);
+        assert!(!gd_rep.detail.contains("CLOUDSYNC_NONEXISTENT_GD_SECRET_VAR"));
+        assert!(matches!(
+            gd_rep.detail.as_str(),
+            "quota-credential" | "google-drive-auth" | "quota-invalid" | "quota-network"
+        ));
     }
 }
