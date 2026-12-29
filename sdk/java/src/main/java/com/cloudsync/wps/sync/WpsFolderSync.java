@@ -14,6 +14,7 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
@@ -156,13 +157,11 @@ public final class WpsFolderSync {
 
         SyncReport execute() throws IOException {
             if (twoWay) baseline.putAll(loadState());
-            if (Files.notExists(activeLocalRoot, LinkOption.NOFOLLOW_LINKS)) {
-                if (mode == SyncMode.UPLOAD_MIRROR || !baseline.isEmpty()) {
-                    throw new IOException("Local sync source is missing: " + activeLocalRoot);
-                }
-                Files.createDirectories(activeLocalRoot);
+            boolean missingRoot = Files.notExists(activeLocalRoot, LinkOption.NOFOLLOW_LINKS);
+            if (missingRoot && (mode == SyncMode.UPLOAD_MIRROR || !baseline.isEmpty())) {
+                throw new IOException("Local sync source is missing: " + activeLocalRoot);
             }
-            if (!Files.isDirectory(activeLocalRoot, LinkOption.NOFOLLOW_LINKS)) {
+            if (!missingRoot && !Files.isDirectory(activeLocalRoot, LinkOption.NOFOLLOW_LINKS)) {
                 throw new IOException("Local sync root must be a directory, not a symbolic link: " + activeLocalRoot);
             }
             if (remoteRootFolderId != 0) {
@@ -173,8 +172,17 @@ public final class WpsFolderSync {
                             + ", not " + groupId);
                 }
             }
-            LocalScan local = scanLocal();
-            RemoteScan remote = scanRemote();
+            LocalScan local;
+            RemoteScan remote;
+            if (missingRoot) {
+                // Validate the listing before even creating a fresh destination.
+                remote = scanRemote();
+                Files.createDirectories(activeLocalRoot);
+                local = scanLocal();
+            } else {
+                local = scanLocal();
+                remote = scanRemote();
+            }
 
             Set<String> blocked = new LinkedHashSet<>();
             for (String rel : local.dirs.keySet()) {
@@ -336,6 +344,17 @@ public final class WpsFolderSync {
             return scan;
         }
 
+        private boolean validChildName(String name) {
+            if (name == null || name.isBlank() || name.equals(".") || name.equals("..") || name.length() > 255
+                    || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0) return false;
+            try {
+                Path child = activeLocalRoot.getFileSystem().getPath(name);
+                return child.getRoot() == null && child.getNameCount() == 1;
+            } catch (InvalidPathException e) {
+                return false;
+            }
+        }
+
         private RemoteScan scanRemote() {
             RemoteScan scan = new RemoteScan();
             scan.dirs.put("", remoteRootFolderId);
@@ -346,7 +365,9 @@ public final class WpsFolderSync {
                 long dirId = scan.dirs.get(dirRel);
                 for (WpsFile f : client.listFilesVerified(groupId, dirId)) {
                     String name = f.name();
-                    if (name.isEmpty() || name.equals(".") || name.equals("..")) continue;
+                    if (!validChildName(name)) {
+                        throw new Wps365Exception("Invalid child name in WPS listing for folder " + dirId + ", id " + f.id());
+                    }
                     String rel = dirRel.isEmpty() ? name : dirRel + "/" + name;
                     if (excluded(rel) || hasDotSegment(rel)) {
                         // A remote directory delete can also remove its excluded descendants.

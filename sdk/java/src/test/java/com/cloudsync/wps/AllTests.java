@@ -160,6 +160,7 @@ public final class AllTests {
         test("sync: retire only observed double deletions", AllTests::syncDoubleDeletion);
         test("sync: missing and linked local roots", AllTests::syncLocalRoot);
         test("sync: symmetric subtree exclusions", AllTests::syncExcludedTrees);
+        test("sync: invalid listing names abort before mutations", AllTests::syncInvalidNames);
         test("nwafu: TOTP RFC vector, CAS AES password encryption and config env", AllTests::nwafuCryptoAndConfig);
         test("nwafu: pure-HTTP auto-login flow through Wps365Client", AllTests::nwafuAutoLoginFlow);
         test("nwafu: rejected TOTP waits for a fresh 30s window and retries", AllTests::nwafuTotpRetry);
@@ -964,6 +965,36 @@ public final class AllTests {
             long keep = srv.seedFolder(g, extra, "keep");
             sync.sync(SyncOptions.builder().mode(SyncMode.UPLOAD_MIRROR).exclude("extra/keep"::equals).build());
             check(srv.hasNode(keep), "deleting an ancestor must not delete an excluded subtree");
+        } finally {
+            deleteTree(local);
+        }
+    }
+
+    private static void syncInvalidNames() throws Exception {
+        Path local = Files.createTempDirectory("wps365-sdk-name-");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            Wps365Client client = new Wps365Client(srv.config());
+            WpsFolderSync sync = new WpsFolderSync(client, g, 0, local);
+            long original = srv.seedFile(g, 0, "doc", utf8("original"));
+            sync.sync(null);
+            Path state = local.resolve(".wps365-sync-state.json");
+            String before = Files.readString(state);
+            client.delete(g, original);
+            Files.createDirectory(local.resolve("pending"));
+            for (String name : List.of("", ".", "..", "a/b", "a\\b", "a\0b")) {
+                long invalid = srv.seedFolder(g, 0, name);
+                eq(name, client.listFiles(g, 0).get(0).name(), "plain listing remains permissive");
+                expectSyncFailure(sync, null, "sync skipped invalid folder '" + name + "'");
+                eq("original", Files.readString(local.resolve("doc")), "local file retained");
+                eq(before, Files.readString(state), "failed scan left baseline intact");
+                eq(0L, srv.fileId(g, 0, "pending"), "no mkdir before scan validation");
+                client.delete(g, invalid);
+            }
+            srv.seedFile(g, 0, "", utf8("nameless"));
+            Path fresh = local.resolve("fresh");
+            expectSyncFailure(new WpsFolderSync(client, g, 0, fresh), null, "nameless file accepted");
+            check(Files.notExists(fresh), "invalid listing did not create local root");
         } finally {
             deleteTree(local);
         }
