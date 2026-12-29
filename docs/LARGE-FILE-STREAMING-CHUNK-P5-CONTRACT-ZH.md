@@ -32,7 +32,7 @@
   - 哈希标记文件：`hash_md5_<hex><ext>`、`hash_sha1_<hex><ext>`、`hash_sha256_<hex><ext>`（各 1 字节 `0x00`）；
   - **实机验证发现的 OpenList 驱动行为差异**：
     - 直接经 OpenList `Chunk.Put` 写入明文大文件时，`FileStreamer` 携带完整哈希，`Chunk.Put` 产出 `N` 个数据片 + `3` 个 `hash_*` 标记（例如 `1 GiB + 17 B` / `16 MiB` 为 `65 + 3 = 68` 成员）；
-    - 经 OpenList `Crypt.Put -> Chunk.Put`（即使 `store_hash = true`）流式写入加密大文件时，`Crypt.Put` 构造的加密流不预填密文 `HashInfo`，故 `Chunk.Put` 仅产出 `N` 个加密数据片、`0` 个 `hash_*` 标记（`65` 成员）。`import_large_streaming_logical` 同时支持含 `hash_*` 标记（逐项强制核对整流 MD5/SHA1/SHA256）与 `Crypt.Put` 无 `hash_*` 标记（由逐 64 KiB Poly1305 认证标签及期望长度严格校验）的两种真实 OpenList 布局。
+    - 经 OpenList `Crypt.Put -> Chunk.Put`（即使 `store_hash = true`）流式写入加密大文件时，`Crypt.Put` 构造的加密流不预填密文 `HashInfo`，故 `Chunk.Put` 仅产出 `N` 个加密数据片、`0` 个 `hash_*` 标记（`65` 成员）。`import_large_streaming_logical` 同时支持含 `hash_*` 标记（逐项强制核对整流 MD5/SHA1/SHA256）与 `Crypt.Put` 无 `hash_*` 标记（因 `RcloneCrypt` 块级 Poly1305 认证无 EOF 哨兵，自动导入**必须提供独立可信的密文总长**，严禁从可见分片倒推总长；缺少尾片或可见分片总长与独立可信密文总长不符时 fail-closed 拒绝）的两种真实 OpenList 布局。
 
 ## 4. 可恢复暂存与并发冲突语义
 - **提交前不可见**：所有未完成分片先写入私有 `journal_root/<session_id>/stage/` 并逐片刷盘记录 `intent.json` 回执；中断时目标目录 **`0` 个半成品成员**，外部 `rclone`/`OpenList` 在最终标记发布前完全不可见。

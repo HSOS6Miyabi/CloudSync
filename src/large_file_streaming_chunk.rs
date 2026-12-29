@@ -3763,8 +3763,389 @@ impl Read for MixedCompressibleLargeStream {
 }
 
 #[cfg(test)]
-#[test]
-fn streaming_v4_resident_source_flags_exclude_offline_and_recall(){
-    assert!(v4_resident_attributes(0x80));assert!(v4_resident_attributes(0x20));
-    for flag in [0x400,0x1000,0x40000,0x400000]{assert!(!v4_resident_attributes(flag));assert!(!v4_resident_attributes(flag|0x20));}
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_v4_resident_source_flags_exclude_offline_and_recall() {
+        assert!(v4_resident_attributes(0x80));
+        assert!(v4_resident_attributes(0x20));
+        for flag in [0x400, 0x1000, 0x40000, 0x400000] {
+            assert!(!v4_resident_attributes(flag));
+            assert!(!v4_resident_attributes(flag | 0x20));
+        }
+    }
+
+    #[test]
+    fn openlist_native_crypt_chunk_without_hash_markers_requires_trusted_ciphertext_length_and_rejects_missing_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        let jrn_dir = dir.path().join("jrn");
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::create_dir_all(&jrn_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        let src_dir = src_dir.canonicalize().unwrap();
+        let dst_dir = dst_dir.canonicalize().unwrap();
+        let jrn_dir = jrn_dir.canonicalize().unwrap();
+        let out_dir = out_dir.canonicalize().unwrap();
+
+        // Choose logical size 65_536 + 12_345 = 77_881 B so RcloneCrypt ciphertext is:
+        //   32 B header + (16 + 65_536) B block 0 + (16 + 12_345) B block 1 = 77_945 B.
+        // Choose part_bytes = 16_396 B so parts 0..=3 sum to EXACTLY 65_584 B = 32 + 65_552 B
+        // (a complete 1-block Poly1305-valid RcloneCrypt stream!) and tail part 4.jpg is 12_361 B.
+        let logical_bytes: u64 = 65_536 + 12_345;
+        let expected_ciphertext_bytes = RcloneCrypt::encrypted_size(logical_bytes);
+        assert_eq!(expected_ciphertext_bytes, 77_945);
+        assert_eq!(
+            RcloneCrypt::plaintext_size(expected_ciphertext_bytes).unwrap(),
+            logical_bytes
+        );
+
+        let part_bytes: u64 = 16_396;
+        assert_eq!(part_bytes * 4, 32 + (16 + 65_536));
+
+        let src_path = src_dir.join("native-openlist-sample.dat");
+        let mut plain = vec![0u8; logical_bytes as usize];
+        DeterministicMod251Stream::new(logical_bytes)
+            .read_exact(&mut plain)
+            .unwrap();
+        fs::write(&src_path, &plain).unwrap();
+        let expected_b3 = blake3::hash(&plain).to_hex().to_string();
+        let expected_sha256 = format!("{:x}", Sha256::digest(&plain));
+
+        let pw = "p5-openlist-missing-tail-pw";
+        let salt = "p5-openlist-missing-tail-salt";
+        let crypt = RcloneCrypt::new(pw, Some(salt)).unwrap();
+        let km = ContentKeyMaterial::new(1, &crypt, pw, Some(salt));
+        let spec = CombinedTransformSpec::crypt_only(1);
+        let split_ol = LargeSplitMode::Explicit(LargeSplitConfig {
+            format: ExternalChunkFormat::openlist_default(".jpg", true),
+            threshold_bytes: part_bytes,
+            part_bytes,
+        });
+        let limits = LargeScaleLimits::custom_bounded(
+            4 * 1024 * 1024,
+            5 * 1024 * 1024,
+            part_bytes,
+            1024 * 1024,
+            64,
+            1024 * 1024,
+        )
+        .unwrap();
+        let binding = Binding::new("managed-local", "p5-ol-tail", "p5-ol-root").unwrap();
+        let repo_id = "b".repeat(64);
+        let codec = LargeChunkManifestCodecV4::new(
+            "p5-ol-tail-manifest-secret",
+            &PublicParameters {
+                scheme: 1,
+                key_version: 1,
+                salt: [0x24; 32],
+            },
+            &binding,
+            &repo_id,
+        )
+        .unwrap();
+
+        let exported = match export_large_streaming_recoverable(
+            &src_path,
+            "native-openlist-sample.dat",
+            &dst_dir,
+            &jrn_dir,
+            spec,
+            Some(&km),
+            &split_ol,
+            limits,
+            Some((&binding, &repo_id, &codec)),
+            FaultInjection::None,
+        )
+        .unwrap()
+        {
+            ExportOutcome::Committed(r) => r,
+            other => panic!("expected committed export, got {other:?}"),
+        };
+        assert_eq!(exported.data_group.wire_bytes, expected_ciphertext_bytes);
+        assert_eq!(
+            exported.data_group.outcome,
+            WireSplitOutcome::Split { data_parts: 5 }
+        );
+        let sealed_v4 = exported
+            .sealed_manifest_v4
+            .as_ref()
+            .expect("sealed V4 manifest");
+
+        // Strip all `hash_*` marker files to replicate real OpenList `Crypt.Put -> Chunk.Put`
+        // (N ciphertext parts, 0 hash markers).
+        let folder = dst_dir.join("[openlist_chunk]native-openlist-sample.dat.bin");
+        let mut removed_markers = 0usize;
+        for entry in fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            if name.starts_with("hash_") {
+                fs::remove_file(entry.path()).unwrap();
+                removed_markers += 1;
+            }
+        }
+        assert!(removed_markers > 0, "export should have emitted hash markers before stripping");
+        let remaining_entries: Vec<String> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(remaining_entries.len(), 5);
+        assert!(remaining_entries.iter().all(|n| !n.starts_with("hash_")));
+
+        // Prove that dropping tail part `4.jpg` leaves a 65_584-byte ciphertext stream (`0.jpg..3.jpg`)
+        // that decrypts cleanly under Poly1305 with ZERO cryptographic error!
+        let mut truncated_cipher = Vec::with_capacity((part_bytes * 4) as usize);
+        for i in 0..4 {
+            truncated_cipher.extend_from_slice(&fs::read(folder.join(format!("{i}.jpg"))).unwrap());
+        }
+        assert_eq!(truncated_cipher.len() as u64, 65_584);
+        let mut dec_truncated = Vec::new();
+        crypt
+            .decrypt_stream(io::Cursor::new(&truncated_cipher))
+            .unwrap()
+            .read_to_end(&mut dec_truncated)
+            .unwrap();
+        assert_eq!(
+            dec_truncated.len(),
+            65_536,
+            "without an independent trusted ciphertext length, RcloneCrypt Poly1305 alone accepts the truncated 4-part stream"
+        );
+        assert_eq!(&dec_truncated[..], &plain[..65_536]);
+
+        let assert_out_clean = |out_name: &str| {
+            assert!(!out_dir.join(out_name).exists());
+            let leftovers: Vec<_> = fs::read_dir(&out_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n.starts_with(".cs-p5-unclaimed-"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "failed import left unclaimed temp files: {leftovers:?}"
+            );
+        };
+
+        // 1. Complete 5-part 0-hash-marker OpenList group WITHOUT independent trusted ciphertext length
+        //    must FAIL CLOSED (never infer total ciphertext length from visible parts).
+        let err_inferred = import_large_streaming_logical(
+            &dst_dir,
+            "native-openlist-sample.dat",
+            &out_dir.join("inferred-complete.dat"),
+            spec,
+            Some(&km),
+            &split_ol,
+            None,
+            None,
+            None,
+            limits,
+        )
+        .unwrap_err();
+        assert!(
+            err_inferred
+                .to_string()
+                .contains("requires either expected_wire_bytes or at least one hash marker"),
+            "unexpected error for inferred-only OpenList import: {err_inferred:#}"
+        );
+        assert_out_clean("inferred-complete.dat");
+
+        // Verify lower-level chunk parser explicitly marks 0-marker layout without expected_size as InferredOnly.
+        let ol_fmt = chunk::OpenListFormat {
+            prefix: "[openlist_chunk]".into(),
+            suffix: ".jpg".into(),
+            large_only: true,
+        };
+        let all_members: Vec<chunk::Member> = (0..5)
+            .map(|i| {
+                let rel = format!("[openlist_chunk]native-openlist-sample.dat.bin/{i}.jpg");
+                let sz = fs::metadata(dst_dir.join(&rel)).unwrap().len();
+                chunk::Member {
+                    path: rel,
+                    size: sz,
+                    is_file: true,
+                }
+            })
+            .collect();
+        let inferred_plan = chunk::read_openlist(
+            "native-openlist-sample.dat.bin",
+            part_bytes,
+            &ol_fmt,
+            &all_members,
+            None,
+            limits.chunk_limits(),
+        )
+        .unwrap();
+        assert_eq!(inferred_plan.extent(), chunk::Extent::InferredOnly);
+        assert_eq!(inferred_plan.hashes(), &WireHashes::default());
+
+        // 2. Control positive case: all 5 parts present + independent trusted ciphertext length
+        //    (derived via RcloneCrypt::plaintext_size(expected_ciphertext_bytes) AND via V4 manifest).
+        let trusted_logical_from_ciphertext =
+            RcloneCrypt::plaintext_size(expected_ciphertext_bytes).unwrap();
+        let ok_via_len = import_large_streaming_logical(
+            &dst_dir,
+            "native-openlist-sample.dat",
+            &out_dir.join("ok-via-trusted-len.dat"),
+            spec,
+            Some(&km),
+            &split_ol,
+            Some(trusted_logical_from_ciphertext),
+            None,
+            None,
+            limits,
+        )
+        .unwrap();
+        assert_eq!(ok_via_len.data_parts_count, 5);
+        assert_eq!(ok_via_len.marker_count, 0);
+        assert_eq!(ok_via_len.data_wire_bytes, expected_ciphertext_bytes);
+        assert_eq!(ok_via_len.logical_blake3, expected_b3);
+        assert_eq!(ok_via_len.logical_sha256, expected_sha256);
+        fs::remove_file(&ok_via_len.output_path).unwrap();
+
+        let ok_via_v4 = import_large_streaming_logical(
+            &dst_dir,
+            "native-openlist-sample.dat",
+            &out_dir.join("ok-via-v4.dat"),
+            spec,
+            Some(&km),
+            &split_ol,
+            None,
+            None,
+            Some((sealed_v4, &codec)),
+            limits,
+        )
+        .unwrap();
+        assert_eq!(ok_via_v4.data_parts_count, 5);
+        assert_eq!(ok_via_v4.marker_count, 0);
+        assert_eq!(ok_via_v4.data_wire_bytes, expected_ciphertext_bytes);
+        assert_eq!(ok_via_v4.logical_sha256, expected_sha256);
+        fs::remove_file(&ok_via_v4.output_path).unwrap();
+
+        // 3. Missing tail part (`4.jpg` removed): remaining `0.jpg..3.jpg` form a valid 65_584 B
+        //    RcloneCrypt stream with 0 hash markers.
+        let tail_part = folder.join("4.jpg");
+        let tail_backup = dir.path().join("4.jpg.bak");
+        fs::rename(&tail_part, &tail_backup).unwrap();
+
+        // 3a. Missing tail WITHOUT trusted ciphertext length -> fail-closed refusal.
+        let err_tail_no_len = import_large_streaming_logical(
+            &dst_dir,
+            "native-openlist-sample.dat",
+            &out_dir.join("missing-tail-no-len.dat"),
+            spec,
+            Some(&km),
+            &split_ol,
+            None,
+            None,
+            None,
+            limits,
+        )
+        .unwrap_err();
+        assert!(
+            err_tail_no_len
+                .to_string()
+                .contains("requires either expected_wire_bytes or at least one hash marker"),
+            "unexpected error for missing tail without length: {err_tail_no_len:#}"
+        );
+        assert_out_clean("missing-tail-no-len.dat");
+
+        // 3b. Missing tail WITH independent trusted ciphertext length -> fail-closed refusal.
+        let err_tail_with_len = import_large_streaming_logical(
+            &dst_dir,
+            "native-openlist-sample.dat",
+            &out_dir.join("missing-tail-with-len.dat"),
+            spec,
+            Some(&km),
+            &split_ol,
+            Some(trusted_logical_from_ciphertext),
+            None,
+            None,
+            limits,
+        )
+        .unwrap_err();
+        assert!(
+            err_tail_with_len
+                .to_string()
+                .contains("OpenList extent differs"),
+            "unexpected error for missing tail with trusted length: {err_tail_with_len:#}"
+        );
+        assert_out_clean("missing-tail-with-len.dat");
+
+        // 3c. Missing tail WITH V4 manifest (independent trusted wire_bytes) -> fail-closed refusal.
+        let err_tail_with_v4 = import_large_streaming_logical(
+            &dst_dir,
+            "native-openlist-sample.dat",
+            &out_dir.join("missing-tail-with-v4.dat"),
+            spec,
+            Some(&km),
+            &split_ol,
+            None,
+            None,
+            Some((sealed_v4, &codec)),
+            limits,
+        )
+        .unwrap_err();
+        assert!(
+            err_tail_with_v4
+                .to_string()
+                .contains("OpenList extent differs"),
+            "unexpected error for missing tail with V4 manifest: {err_tail_with_v4:#}"
+        );
+        assert_out_clean("missing-tail-with-v4.dat");
+
+        // Restore tail part `4.jpg` for mismatch & partial-tail truncation checks.
+        fs::rename(&tail_backup, &tail_part).unwrap();
+
+        // 4. Visible part sum disagrees with independent trusted ciphertext length (both higher & lower).
+        for mismatched_ciphertext in [expected_ciphertext_bytes + 64, expected_ciphertext_bytes - 64]
+        {
+            let mismatched_logical = RcloneCrypt::plaintext_size(mismatched_ciphertext).unwrap();
+            let err_mismatch = import_large_streaming_logical(
+                &dst_dir,
+                "native-openlist-sample.dat",
+                &out_dir.join("mismatched-len.dat"),
+                spec,
+                Some(&km),
+                &split_ol,
+                Some(mismatched_logical),
+                None,
+                None,
+                limits,
+            )
+            .unwrap_err();
+            assert!(
+                err_mismatch.to_string().contains("OpenList extent differs"),
+                "unexpected error for mismatched ciphertext length {mismatched_ciphertext}: {err_mismatch:#}"
+            );
+            assert_out_clean("mismatched-len.dat");
+        }
+
+        // 5. Tail part truncated by 1 byte -> fail-closed refusal against trusted ciphertext length.
+        let mut tail_bytes = fs::read(&tail_part).unwrap();
+        tail_bytes.pop();
+        fs::write(&tail_part, &tail_bytes).unwrap();
+        let err_short_tail = import_large_streaming_logical(
+            &dst_dir,
+            "native-openlist-sample.dat",
+            &out_dir.join("short-tail.dat"),
+            spec,
+            Some(&km),
+            &split_ol,
+            Some(trusted_logical_from_ciphertext),
+            None,
+            None,
+            limits,
+        )
+        .unwrap_err();
+        assert!(
+            err_short_tail
+                .to_string()
+                .contains("OpenList extent differs"),
+            "unexpected error for 1-byte truncated tail: {err_short_tail:#}"
+        );
+        assert_out_clean("short-tail.dat");
+    }
 }
