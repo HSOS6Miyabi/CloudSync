@@ -14,6 +14,7 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
@@ -154,9 +155,14 @@ public final class WpsFolderSync {
 
         SyncReport execute() throws IOException {
             if (twoWay) baseline.putAll(loadState());
-            if (!Files.exists(activeLocalRoot)) Files.createDirectories(activeLocalRoot);
-            if (!Files.isDirectory(activeLocalRoot)) {
-                throw new IOException("Local sync root is not a directory: " + activeLocalRoot);
+            if (Files.notExists(activeLocalRoot, LinkOption.NOFOLLOW_LINKS)) {
+                if (mode == SyncMode.UPLOAD_MIRROR || !baseline.isEmpty()) {
+                    throw new IOException("Local sync source is missing: " + activeLocalRoot);
+                }
+                Files.createDirectories(activeLocalRoot);
+            }
+            if (!Files.isDirectory(activeLocalRoot, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Local sync root must be a directory, not a symbolic link: " + activeLocalRoot);
             }
             if (remoteRootFolderId != 0) {
                 WpsFile root = client.getMetadata(remoteRootFolderId);
@@ -292,6 +298,7 @@ public final class WpsFolderSync {
             Files.walkFileTree(activeLocalRoot, new SimpleFileVisitor<>() {
                 @Override
                 public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                    if (file.equals(activeLocalRoot)) throw new IOException("Local sync root changed during scan: " + file);
                     String rel = rel(file);
                     if (excluded(rel)) return FileVisitResult.CONTINUE;
                     if (hasDotSegment(rel)) {

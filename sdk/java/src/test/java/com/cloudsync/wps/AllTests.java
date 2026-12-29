@@ -158,6 +158,7 @@ public final class AllTests {
         test("sync: NEWER_WINS conflict policy", AllTests::syncNewerWins);
         test("sync: reject foreign or unsupported baselines", AllTests::syncStateIdentity);
         test("sync: retire only observed double deletions", AllTests::syncDoubleDeletion);
+        test("sync: missing and linked local roots", AllTests::syncLocalRoot);
         test("nwafu: TOTP RFC vector, CAS AES password encryption and config env", AllTests::nwafuCryptoAndConfig);
         test("nwafu: pure-HTTP auto-login flow through Wps365Client", AllTests::nwafuAutoLoginFlow);
         test("nwafu: rejected TOTP waits for a fresh 30s window and retries", AllTests::nwafuTotpRetry);
@@ -905,6 +906,36 @@ public final class AllTests {
             eq(before, after, "unobserved entries preserved");
         } finally {
             deleteTree(local);
+        }
+    }
+
+    private static void syncLocalRoot() throws Exception {
+        Path dir = Files.createTempDirectory("wps365-sdk-root-");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            long doc = srv.seedFile(g, 0, "doc", utf8("original"));
+            Path local = dir.resolve("source");
+            WpsFolderSync sync = new WpsFolderSync(new Wps365Client(srv.config()), g, 0, local);
+            SyncOptions upload = SyncOptions.builder().mode(SyncMode.UPLOAD_MIRROR).build();
+            expectSyncFailure(sync, upload, "missing upload source accepted");
+            check(Files.notExists(local) && srv.hasNode(doc), "no root creation or remote deletion");
+
+            Path state = dir.resolve("state.json");
+            SyncOptions twoWay = SyncOptions.builder().stateFile(state).build();
+            eq(1L, sync.sync(twoWay).downloaded(), "first two-way creates local root");
+            String before = Files.readString(state);
+            Path moved = Files.move(local, dir.resolve("moved"));
+            expectSyncFailure(sync, twoWay, "missing source accepted with external baseline");
+            check(Files.notExists(local) && srv.hasNode(doc), "external baseline did not propagate deletions");
+            eq(before, Files.readString(state), "external baseline retained");
+            eq(1L, sync.sync(SyncOptions.builder().mode(SyncMode.DOWNLOAD_MIRROR).build()).downloaded(),
+                    "download mirror creates local root");
+            deleteTree(local);
+            Files.createSymbolicLink(local, moved);
+            expectSyncFailure(sync, upload, "symbolic link source accepted as empty");
+            check(srv.hasNode(doc), "linked root did not cause remote deletion");
+        } finally {
+            deleteTree(dir);
         }
     }
 
