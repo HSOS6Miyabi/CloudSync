@@ -2381,6 +2381,8 @@ impl Direct {
                                     Some(("CONFLICT_COPY_PULL", &p)),
                                 )? == PullOutcome::Applied
                                 {
+                                    // The pre-pass scans no longer describe this sibling, even if the primary push is refused.
+                                    handled_files.insert(copy_rel.clone());
                                     let copy_local =
                                         inspect_local_file_exact(&self.w.path(&copy_rel)?)?
                                             .context("local conflict copy missing")?;
@@ -3274,6 +3276,39 @@ mod tests {
         assert_eq!(fs::read(peer.join("files/alpha/renamed_l.txt"))?, b"HELLO-local");
         assert!(!root.join("beta/remote.txt").exists());
         assert_eq!(fs::read(root.join("beta/renamed_r.txt"))?, b"hello-remote");
+        Ok(())
+    }
+
+    #[test]
+    fn bidirectional_recreated_conflict_copy_keeps_baseline() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        for dir in [&root, &state, &peer] { fs::create_dir(dir)?; }
+        let opts = BidirectionalOptions { conflict_copy: true, ..Default::default() };
+        let mut d = open_bidir(&root, &state, &local_cfg(&peer), true, opts)?;
+        // The extensionless primary sorts before its sibling among baseline paths.
+        fs::write(root.join("doc"), b"base")?;
+        d.sync(true)?;
+        let digest = model::digest(b"remote");
+        let copy = conflict_copy_sibling("doc", &digest)?;
+        for local in ["first", "second"] {
+            if local == "second" {
+                // Same remote edit recreates this name before the old row is visited.
+                fs::remove_file(root.join(&copy))?;
+                fs::remove_file(peer.join("files").join(&copy))?;
+            }
+            fs::write(root.join("doc"), local)?;
+            fs::write(peer.join("files/doc"), b"remote")?;
+            d.sync(true)?;
+            assert_eq!(fs::read_to_string(peer.join("files/doc"))?, local);
+            assert_eq!(fs::read(root.join(&copy))?, b"remote");
+            assert_eq!(fs::read(peer.join("files").join(&copy))?, b"remote");
+            let row: Option<String> = d.db.db.query_row(
+                "SELECT digest FROM direct_bidirectional_baseline_v1 WHERE path=?1", [&copy], |r| r.get(0)).optional()?;
+            assert_eq!(row.as_ref(), Some(&digest), "{local} conflict copy");
+        }
         Ok(())
     }
 
