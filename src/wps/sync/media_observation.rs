@@ -16,7 +16,6 @@ pub(crate) struct WpsMediaObservation{
     entries:Entries,baseline_digest:String,
 }
 impl WpsMediaObservation{
-    pub(crate) fn entries(&self)->&Entries{&self.entries}
     pub(crate) fn baseline_digest(&self)->&str{&self.baseline_digest}
     pub(crate) fn into_entries(self)->Entries{self.entries}
 }
@@ -107,14 +106,16 @@ fn open_metadata(path:&Path,directory:bool)->Result<File>{
 fn parent_name(w:&Workspace,p:&Path)->Result<(String,bool)>{
     let m=fs::symlink_metadata(p)?;
     ensure!(m.is_dir()&&!m.file_type().is_symlink(),"WPS media parent not ordinary");
-    let mut allow_reparse=false;
-    #[cfg(windows)]{
+    #[cfg(windows)]
+    let allow_reparse={
         use std::os::windows::fs::MetadataExt;
-        allow_reparse=m.file_attributes()&0x400!=0&&p==w.root&&cloud::owned_root(&w.root)?;
-        ensure!((allow_reparse||m.file_attributes()&0x400==0)
+        let allow=m.file_attributes()&0x400!=0&&p==w.root&&cloud::owned_root(&w.root)?;
+        ensure!((allow||m.file_attributes()&0x400==0)
             &&m.file_attributes()&(0x1000|0x40000|0x400000)==0,"WPS media parent reparse or recall ambiguous");
-    }
-    #[cfg(not(windows))]let _=w;
+        allow
+    };
+    #[cfg(not(windows))]
+    let allow_reparse={let _=w;false};
     let id=model::file_key(p,&m);ensure!(!id.is_empty(),"WPS media parent identity unavailable");
     Ok((id,allow_reparse))
 }

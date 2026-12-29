@@ -524,6 +524,184 @@ fn shared_companion_existing_readonly_snapshot_never_recovers_owner_pending()->R
 
 #[cfg(test)]
 #[test]
+fn shared_companion_http_readonly_snapshot_and_portal_pending_hold()->Result<()>{
+    use tower::ServiceExt;
+    let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+    fs::create_dir(&root)?;fs::write(root.join("owner.txt"),b"owner http prior")?;
+    let token="owned-http-companion-token";
+    let owner=Server::open(&root,&state,token.into())?;
+    owner.refresh(true)?;
+    let shared=Server::open_with_policy_mode(&root,&state,token.into(),crate::storage::Policy::default(),true)?;
+    let app=shared.router();
+    let rt=tokio::runtime::Runtime::new()?;
+    let call=|method:&str,uri:&str|->StatusCode{
+        let req=Request::builder().method(method).uri(uri)
+            .header("authorization",format!("Bearer {token}"))
+            .body(Body::empty()).unwrap();
+        rt.block_on(app.clone().oneshot(req)).unwrap().status()
+    };
+
+    // Clean committed snapshot: read endpoints including web portal succeed; writes are 403.
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/ranges"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/tree"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/thumbnail/version?path=owner.txt"),StatusCode::OK);
+    assert_eq!(call("GET","/"),StatusCode::OK);
+    assert_eq!(call("POST","/v1/commit"),StatusCode::FORBIDDEN);
+    assert_eq!(call("POST","/v1/move"),StatusCode::FORBIDDEN);
+    assert_eq!(call("POST","/v1/upload"),StatusCode::FORBIDDEN);
+    assert_eq!(call("PUT","/dav/unauthorized.txt"),StatusCode::FORBIDDEN);
+
+    // Owner prepares a durable pending transaction on disk.
+    let bytes=b"pending http recovery bytes";
+    let stage=format!("download-{}",digest(b"shared-http-pending-stage"));
+    let staged=owner.w.work.join(&stage);
+    fs::write(&staged,bytes)?;
+    let pending=Pending{apply:Apply{path:"settled.bin".into(),old:Entry::default(),new:manifest(&bytes[..])?.entry(),
+        stage,backup:format!("retired-{}",new_id())},mutation:None};
+    owner.db.lock().unwrap().prepare(&pending)?;
+
+    // Every read endpoint including `/` web portal MUST return 503 while pending exists.
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/v1/ranges"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/v1/tree"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/v1/thumbnail/version?path=owner.txt"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/"),StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!root.join("settled.bin").exists());
+    assert_eq!(fs::read(&staged)?,bytes);
+
+    // Only exclusive owner settles and summarizes; shared HTTP immediately observes 200 OK.
+    owner.db.lock().unwrap().recover(&owner.w)?;
+    owner.refresh(true)?;
+    shared.refresh(false)?;
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/ranges"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/tree"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/thumbnail/version?path=settled.bin"),StatusCode::OK);
+    assert_eq!(call("GET","/"),StatusCode::OK);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn shared_wps_memory_http_no_durable_index_no_hydration_and_hold_lifecycle()->Result<()>{
+    use tower::ServiceExt;
+    let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+    fs::create_dir(&root)?;let owner=Workspace::open(&root,&state)?;
+    let token="owned-wps-http-memory-token";
+    let wps_path=owner.state.join("wps-sync.db");
+    let index_path=owner.state.join("index.db");
+    let file=owner.root.join("media.txt");
+    let v1=b"owned WPS resident v1";
+    fs::write(&file,v1)?;
+    let write_row=|wps:&rusqlite::Connection,name:&str,path:&Path,bytes:&[u8],fver:i64|->Result<()>{
+        let m=fs::metadata(path)?;
+        let modified=m.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos().min(u64::MAX as u128) as u64;
+        let key=file_key(path,&m);
+        let row=serde_json::json!({"kind":"file","hash":digest(bytes),"size":bytes.len(),"local_mtime":modified,
+            "local_file_key":key,"group_id":1,"remote_id":2,"parent_id":0,"remote_name":name,"fver":fver,
+            "remote_mtime":0,"remote_size":bytes.len(),"fsha":""}).to_string();
+        wps.execute("INSERT OR REPLACE INTO wps_base VALUES(?1,?2)",[name,&row])?;
+        Ok(())
+    };
+    let wps=rusqlite::Connection::open(&wps_path)?;
+    wps.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,confirmed_id INTEGER,confirmed_ver INTEGER);")?;
+    wps.execute("INSERT INTO wps_meta VALUES('binding',?1)",[digest(b"synthetic WPS http baseline")])?;
+    write_row(&wps,"media.txt",&file,v1,1)?;
+
+    let open=||Server::open_with_policy_mode_inner(&root,&state,token.into(),
+        crate::storage::Policy::default(),true,true);
+    let shared=open()?;
+    assert!(!index_path.exists());
+    let epoch1=shared.read_index(|db|db.epoch())?;
+    let app=shared.router();
+    let rt=tokio::runtime::Runtime::new()?;
+    let call=|method:&str,uri:&str|->StatusCode{
+        let req=Request::builder().method(method).uri(uri)
+            .header("authorization",format!("Bearer {token}"))
+            .body(Body::empty()).unwrap();
+        rt.block_on(app.clone().oneshot(req)).unwrap().status()
+    };
+
+    // Committed resident baseline readable in-memory; transfer routes 503; writes 403; never creates index.db.
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/ranges"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/tree"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/thumbnail/version?path=media.txt"),StatusCode::OK);
+    assert_eq!(call("GET","/"),StatusCode::OK);
+    assert_eq!(call("GET","/dav/media.txt"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/v1/manifest?path=media.txt&hash=0000000000000000000000000000000000000000000000000000000000000000"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/v1/chunk?path=media.txt&hash=0000000000000000000000000000000000000000000000000000000000000000&offset=0&len=1&chunk_hash=0000000000000000000000000000000000000000000000000000000000000000"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/v1/history/file?id=00000000000000000000000000000000"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("POST","/v1/commit"),StatusCode::FORBIDDEN);
+    assert!(!index_path.exists());
+
+    // Owner advances committed baseline: stale seal immediately yields 503; refresh builds fresh epoch.
+    let v2=b"owned WPS resident v2 updated";
+    fs::write(&file,v2)?;
+    write_row(&wps,"media.txt",&file,v2,2)?;
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/"),StatusCode::SERVICE_UNAVAILABLE);
+    shared.refresh(true)?;
+    let epoch2=shared.read_index(|db|db.epoch())?;
+    assert_ne!(epoch1,epoch2);
+    assert_eq!(shared.read_index(|db|db.entry("media.txt"))?.hash,digest(v2));
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    assert_eq!(call("GET","/"),StatusCode::OK);
+    assert!(!index_path.exists());
+
+    // Unconfirmed WPS upload -> HOLD (503); once confirmed -> resumes 200 OK.
+    wps.execute("INSERT INTO wps_upload_revision VALUES('pending-op',NULL,NULL)",[])?;
+    assert!(shared.refresh(true).is_err());
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/"),StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!index_path.exists());
+    wps.execute("UPDATE wps_upload_revision SET confirmed_id=2, confirmed_ver=2 WHERE id='pending-op'",[])?;
+    shared.refresh(true)?;
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    assert!(!index_path.exists());
+
+    // Windows recall/offline attribute MUST HOLD without opening or hydrating the file.
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW,FILE_ATTRIBUTE_NORMAL,FILE_ATTRIBUTE_OFFLINE};
+        let offline=owner.root.join("offline.bin");
+        let offline_bytes=b"must-not-hydrate-offline-file";
+        fs::write(&offline,offline_bytes)?;
+        write_row(&wps,"offline.bin",&offline,offline_bytes,1)?;
+        let wide:Vec<u16>=offline.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        ensure!(unsafe{SetFileAttributesW(wide.as_ptr(),FILE_ATTRIBUTE_OFFLINE)}!=0,"failed to mark offline fixture");
+        assert!(shared.refresh(true).is_err());
+        assert_eq!(call("GET","/v1/snapshot"),StatusCode::SERVICE_UNAVAILABLE);
+        assert!(open().is_err());
+        assert!(!index_path.exists());
+        // Clean up offline attribute and row so subsequent barrier test runs cleanly.
+        ensure!(unsafe{SetFileAttributesW(wide.as_ptr(),FILE_ATTRIBUTE_NORMAL)}!=0,"failed to clear offline attribute");
+        wps.execute("DELETE FROM wps_base WHERE path='offline.bin'",[])?;
+        fs::remove_file(&offline)?;
+        shared.refresh(true)?;
+        assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    }
+
+    // Orphan ordinary index sidecar without index.db acts as an independent owner barrier -> HOLD.
+    let orphan_wal=owner.state.join("index.db-wal");
+    fs::write(&orphan_wal,b"orphan")?;
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::SERVICE_UNAVAILABLE);
+    assert!(shared.refresh(true).is_err());
+    assert!(!index_path.exists());
+    fs::remove_file(&orphan_wal)?;
+    shared.refresh(true)?;
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    assert!(!index_path.exists());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn shared_full_refresh_does_not_prune_owner_history(){
     #[cfg(windows)]
     assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));

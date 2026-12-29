@@ -217,7 +217,7 @@ impl Index{
         binding.commit()?;
         if meta(&db,"epoch")?.is_none(){set(&db,"epoch",&new_id())?;}
         init_checkpoints(&db)?;
-        let mut result=Self{db};
+        let result=Self{db};
         if let Some(raw)=meta(&result.db,"client")?{let old:ClientState=serde_json::from_str(&raw)?;result.save_remote(&Entries::new(),&old.remote,&old.epoch,old.seq)?;result.save_observed(&Entries::new(),&old.observed)?;for(p,e)in old.base{result.save_base(&p,&e)?;}result.db.execute("DELETE FROM meta WHERE key='client'",[])?;}
         crate::catalog::init(&result.db)?;
         crate::sketch::init(&result.db)?;
@@ -2000,6 +2000,67 @@ mod ordinary_pending_identity_memory_tests{
         let(raw,tagged)=Index::pending_binding_at_finish(&i.db,&client,None)?;
         assert!(tagged.is_none());assert_eq!(raw,json(&client)?);
         Index::delete_bound_pending(&i.db,&raw)?;assert!(i.pending()?.is_none());
+        Ok(())
+    }
+    #[test]
+    fn ordinary_pending_disk_legacy_json_cas_and_owner_only_recovery()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        std::fs::create_dir(&root)?;std::fs::write(root.join("base.txt"),b"base")?;
+        let owner_w=Workspace::open(&root,&state)?;
+        let mut owner_db=Index::open(&owner_w.state.join("index.db"),&owner_w.root)?;
+        owner_db.observe_filesystem(&owner_w,true)?;
+        let epoch=owner_db.epoch()?;let seq0=owner_db.seq()?;
+        let shared_w=Workspace::open_shared(&root,&state)?;
+        let mut shared_db=Index::open_shared_readonly(&owner_w.state.join("index.db"),&shared_w)?;
+
+        let payload=b"disk legacy ordinary recovery payload";
+        let stage=format!("upload-{}",digest(b"disk-legacy-ordinary-op"));
+        let staged_path=owner_w.work.join(&stage);
+        std::fs::write(&staged_path,payload)?;
+        let new_entry=manifest(&payload[..])?.entry();
+        let mutation=Mutation{id:digest(b"disk-legacy-ordinary-op"),path:"legacy.bin".into(),
+            epoch:epoch.clone(),basis:0,entry:new_entry.clone()};
+        let pending=Pending{apply:Apply{path:"legacy.bin".into(),old:Entry::default(),new:new_entry,
+            stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(mutation.clone())};
+
+        // Atomic create-only on real disk SQLite.
+        owner_db.prepare(&pending)?;
+        assert!(owner_db.prepare(&pending).is_err());
+
+        // Replace compact JSON with historically compatible pretty-printed JSON on disk.
+        let pretty=serde_json::to_string_pretty(&pending)?;
+        assert_ne!(pretty,json(&pending)?);
+        set(&owner_db.db,"pending",&pretty)?;
+        assert_eq!(meta(&owner_db.db,"pending")?.as_deref(),Some(pretty.as_str()));
+
+        // Shared reader is refused recovery before touching DB or filesystem.
+        assert!(shared_db.recover(&shared_w).is_err());
+        assert!(!root.join("legacy.bin").exists());
+        assert_eq!(std::fs::read(&staged_path)?,payload);
+        assert_eq!(meta(&owner_db.db,"pending")?.as_deref(),Some(pretty.as_str()));
+
+        // Exclusive owner recovers the legacy JSON record and deletes it via exact raw CAS.
+        owner_db.recover(&owner_w)?;
+        assert!(owner_db.pending()?.is_none());
+        assert_eq!(owner_db.seq()?,seq0+1);
+        assert_eq!(std::fs::read(root.join("legacy.bin"))?,payload);
+        assert!(owner_db.receipt(&mutation)?.is_some());
+
+        // An invalid durable ordinary pending record on disk is refused before replay.
+        let bad_stage=format!("upload-{}",digest(b"disk-invalid-ordinary-op"));
+        let bad_staged=owner_w.work.join(&bad_stage);
+        std::fs::write(&bad_staged,b"must-not-be-applied")?;
+        let bad_entry=manifest(&b"must-not-be-applied"[..])?.entry();
+        let bad_mutation=Mutation{id:digest(b"disk-invalid-ordinary-op"),path:"bad.bin".into(),
+            epoch,basis:999,entry:bad_entry.clone()};
+        let bad_pending=Pending{apply:Apply{path:"bad.bin".into(),old:Entry::default(),new:bad_entry,
+            stage:bad_stage,backup:format!("retired-{}",new_id())},mutation:Some(bad_mutation)};
+        let bad_raw=json(&bad_pending)?;
+        set(&owner_db.db,"pending",&bad_raw)?;
+        assert!(owner_db.recover(&owner_w).is_err());
+        assert!(!root.join("bad.bin").exists());
+        assert_eq!(std::fs::read(&bad_staged)?,b"must-not-be-applied");
+        assert_eq!(meta(&owner_db.db,"pending")?.as_deref(),Some(bad_raw.as_str()));
         Ok(())
     }
 }
