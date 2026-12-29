@@ -354,10 +354,22 @@ impl Multipart{
         })
     }
 }
+// One journal attempt, one target. Mark immediately before the first call
+// that can mutate that target, never for a probe, stage or archive copy.
+#[derive(Default)]
+pub(crate) struct DirectDispatch(std::cell::Cell<bool>);
+impl DirectDispatch{
+    pub(crate) fn begin(&self){self.0.set(true)}
+    pub(crate) fn started(&self)->bool{self.0.get()}
+}
+
 // Bind the S3 mutation to the freshly verified strong object validator.
 // The per-request transport does not redirect/retry a potentially applied
 // mutation; existing ordinary storage authentication stays with the Operator.
 async fn conditional_direct_s3_delete(op: &Operator, p: &str, etag: &str) -> Result<()> {
+    conditional_direct_s3_delete_tracked(op,p,etag,&DirectDispatch::default()).await
+}
+async fn conditional_direct_s3_delete_tracked(op:&Operator,p:&str,etag:&str,dispatch:&DirectDispatch)->Result<()>{
     checked_relative(p)?;
     ensure!(
         (p.starts_with("files/")||s3_session_probe_path(p))
@@ -379,6 +391,7 @@ async fn conditional_direct_s3_delete(op: &Operator, p: &str, etag: &str) -> Res
     let isolated = op
         .clone()
         .with_context(opendal::OperationContext::new().with_http_transport(transport));
+    dispatch.begin();
     isolated.delete_with(p).if_match(etag).await.context(
         "Direct conditional S3 deletion refused or outcome unknown; retain pending operation",
     )
@@ -391,6 +404,10 @@ pub(crate) fn s3_session_probe_path(p:&str)->bool{
 }
 async fn conditional_direct_s3_publish(op:&Operator,p:&str,source:&Path,
     desired:&crate::ordinary_file::Identity,prior:Option<&str>,multipart:Multipart,probe:bool)->Result<Option<String>>{
+    conditional_direct_s3_publish_tracked(op,p,source,desired,prior,multipart,probe,&DirectDispatch::default()).await
+}
+async fn conditional_direct_s3_publish_tracked(op:&Operator,p:&str,source:&Path,
+    desired:&crate::ordinary_file::Identity,prior:Option<&str>,multipart:Multipart,probe:bool,dispatch:&DirectDispatch)->Result<Option<String>>{
     checked_relative(p)?;
     let info=op.info();let caps=info.capability();
     let owned_archive=p.strip_prefix(".cloudsync-direct/bidirectional-archive/").is_some_and(|leaf|
@@ -412,6 +429,7 @@ async fn conditional_direct_s3_publish(op:&Operator,p:&str,source:&Path,
             let data=read_small_publish_source(&mut source,desired.size).await?;
             ensure!(crate::model::digest(&data)==desired.digest,"S3 source digest changed");
             let writer=isolated.write_with(p,data);
+            dispatch.begin();
             match prior{Some(tag)=>writer.if_match(tag).await?,None=>writer.if_not_exists(true).await?}
         }else{
             let writer=isolated.writer_with(p).chunk(plan.part).concurrent(plan.concurrency);
@@ -423,6 +441,8 @@ async fn conditional_direct_s3_publish(op:&Operator,p:&str,source:&Path,
                     writer.write(bytes::Bytes::copy_from_slice(&buffer[..n])).await?;
                 }
                 ensure!(digest.finalize().to_hex().as_str()==desired.digest,"S3 multipart source digest changed");
+                // Uploading parts does not publish the object; completion can.
+                dispatch.begin();
                 Ok::<_,anyhow::Error>(writer.close().await?)
             }.await;
             match transfer{
@@ -442,6 +462,8 @@ async fn conditional_direct_s3_publish(op:&Operator,p:&str,source:&Path,
     match result{
         Ok(tag)=>Ok(Some(tag)),
         Err(error) if error.downcast_ref::<opendal::Error>().is_some_and(|e|e.kind()==ErrorKind::ConditionNotMatch)=>Ok(None),
+        Err(error) if owned_archive=>Err(error.context("Direct S3 archive publication failed; target not dispatched")),
+        Err(error) if !dispatch.started()=>Err(error),
         Err(error)=>Err(error.context("Direct S3 conditional publication outcome unknown; retain pending operation")),
     }
 }
@@ -635,7 +657,7 @@ impl DirectPublishedLease {
     }
 }
 #[cfg(windows)]
-fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordinary_file::Identity)->Result<DirectPublishedLease>{
+fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<DirectPublishedLease>{
     let Some((dest,parents))=direct_local_path_lease(root,p)? else{bail!("Direct publish parent absent")};
     ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
         "Direct new target already exists or is unknown; no replacement");
@@ -667,6 +689,7 @@ fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordi
     // verifies the resulting path using the still-held source handle.
     // Any uncertain outcome retains both candidate/target; never clean up a
     // pathname or invoke an overwrite fallback.
+    dispatch.begin();
     crate::managed_local_security::rename_locked(&stage,&dest)?;
     ensure!(direct_local_file_id(&stage)?==physical,"Direct published stage identity changed");
     crate::model::sync_dir(parent)?;
@@ -676,7 +699,7 @@ fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordi
 // it never copies an old name then overwrites a potentially newer pathname.
 #[cfg(windows)]
 fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crate::ordinary_file::Identity,
-    prior:&DirectRemoteObservation,op_id:&str)->Result<Option<DirectPublishedLease>>{
+    prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch)->Result<Option<DirectPublishedLease>>{
     checked_relative(p)?;
     ensure!(p.starts_with("files/")&&op_id.len()==32&&op_id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
         "invalid Local peer replacement scope");
@@ -718,6 +741,7 @@ fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crat
     }
     // Both no-replace moves use exclusively held files. If interrupted,
     // candidate and predecessor remain recoverable; never overwrite a recreated target.
+    dispatch.begin();
     crate::managed_local_security::rename_locked(&old,&archive)?;
     crate::managed_local_security::rename_locked(&stage,&dest)?;
     crate::model::sync_dir(parent)?;
@@ -727,7 +751,7 @@ fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crat
 #[cfg(windows)]
 pub(crate) struct DirectPeerArchiveLease{_file:File,_parents:Vec<File>}
 #[cfg(windows)]
-fn direct_local_peer_delete(root:&Path,p:&str,prior:&DirectRemoteObservation,op_id:&str)->Result<Option<DirectPeerArchiveLease>>{
+fn direct_local_peer_delete(root:&Path,p:&str,prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch)->Result<Option<DirectPeerArchiveLease>>{
     checked_relative(p)?;
     ensure!(p.starts_with("files/")&&op_id.len()==32&&op_id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
         "invalid Local peer deletion scope");
@@ -751,6 +775,7 @@ fn direct_local_peer_delete(root:&Path,p:&str,prior:&DirectRemoteObservation,op_
     if direct_local_file_id(&held)?!=prior_physical||held.metadata()?.len()!=prior.identity.size{return Ok(None)}
     let actual=crate::ordinary_file::copy_checked(&mut held,&mut std::io::sink(),prior.identity.size)?;
     if actual!=prior.identity||direct_local_file_id(&held)?!=prior_physical{return Ok(None)}
+    dispatch.begin();
     crate::managed_local_security::rename_locked(&held,&archive)?;
     crate::model::sync_dir(target.parent().context("missing Local target parent")?)?;
     crate::model::sync_dir(&archive_dir)?;
@@ -761,21 +786,21 @@ impl Store {
     /// No token is produced by an unqualified ordinary overwrite or by any
     /// remotely observed same-content replacement.
     pub(crate) fn direct_publish_local_new(&self,p:&str,source:&Path,
-        expected:&crate::ordinary_file::Identity)->Result<Option<DirectPublishedLease>>{
+        expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<Option<DirectPublishedLease>>{
         #[cfg(windows)]
         if let Self::Local(root)=self {
             checked_relative(p)?;
             if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
-            return Ok(Some(direct_local_publish_new(root,p,source,expected)?))
+            return Ok(Some(direct_local_publish_new(root,p,source,expected,dispatch)?))
         }
-        let _=(p,source,expected);
+        let _=(p,source,expected,dispatch);
         Ok(None)
     }
     #[cfg(windows)]
     pub(crate) fn direct_publish_local_peer_replacement(&self,p:&str,source:&Path,desired:&crate::ordinary_file::Identity,
-        prior:&DirectRemoteObservation,op_id:&str)->Result<Option<DirectPublishedLease>>{
+        prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch)->Result<Option<DirectPublishedLease>>{
         let Self::Local(root)=self else{bail!("Local peer replacement requires Local backend")};
-        direct_local_publish_replacement(root,p,source,desired,prior,op_id)
+        direct_local_publish_replacement(root,p,source,desired,prior,op_id,dispatch)
     }
     #[cfg(windows)]
     pub(crate) fn local_peer_replacement_archive(&self,op_id:&str)->Result<Option<crate::ordinary_file::Identity>>{
@@ -785,9 +810,9 @@ impl Store {
         Ok(self.observe_direct_verified(&format!(".cloudsync-direct/bidirectional-archive/previous-{op_id}"),4*1024*1024*1024)?.map(|v|v.identity))
     }
     #[cfg(windows)]
-    pub(crate) fn direct_archive_local_peer_delete(&self,p:&str,prior:&DirectRemoteObservation,op_id:&str)->Result<Option<DirectPeerArchiveLease>>{
+    pub(crate) fn direct_archive_local_peer_delete(&self,p:&str,prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch)->Result<Option<DirectPeerArchiveLease>>{
         let Self::Local(root)=self else{bail!("Local peer removal requires Local backend")};
-        direct_local_peer_delete(root,p,prior,op_id)
+        direct_local_peer_delete(root,p,prior,op_id,dispatch)
     }
     #[cfg(windows)]
     fn local_peer_archive_present(&self,kind:&str,op_id:&str)->Result<bool>{
@@ -837,14 +862,14 @@ fn bidirectional_local_peer_held_replace_rejects_new_generation_and_retains_arch
     let prior=store.observe_direct_verified("files/item",64)?.context("missing predecessor")?;
     fs::rename(&item,&old_elsewhere)?;fs::write(&item,b"predecessor")?;
     let op1="0123456789abcdef0123456789abcdef";
-    assert!(store.direct_publish_local_peer_replacement("files/item",&src,&desired,&prior,op1)?.is_none());
+    assert!(store.direct_publish_local_peer_replacement("files/item",&src,&desired,&prior,op1,&Default::default())?.is_none());
     assert_eq!(fs::read(&item)?,b"predecessor");
     assert_eq!(fs::read(&old_elsewhere)?,b"predecessor");
     assert!(!root.join(format!(".cloudsync-direct/bidirectional-archive/previous-{op1}")).exists());
     let prior=store.observe_direct_verified("files/item",64)?.context("missing current")?;
     let op2="1123456789abcdef0123456789abcdef";
     let archive=root.join(format!(".cloudsync-direct/bidirectional-archive/previous-{op2}"));
-    let lease=store.direct_publish_local_peer_replacement("files/item",&src,&desired,&prior,op2)?.context("verified replacement refused")?;
+    let lease=store.direct_publish_local_peer_replacement("files/item",&src,&desired,&prior,op2,&Default::default())?.context("verified replacement refused")?;
     assert_eq!(lease.baseline_stamp(&desired)?.size,desired.size);
     assert!(fs::rename(&item,temp.path().join("blocked-target")).is_err());
     assert!(fs::rename(&archive,temp.path().join("blocked-archive")).is_err());
@@ -866,13 +891,13 @@ fn bidirectional_local_peer_delete_rejects_same_bytes_new_generation()->Result<(
     let prior=store.observe_direct_verified("files/item",64)?.context("missing prior")?;
     fs::rename(&item,&old)?;fs::write(&item,b"owned predecessor")?;
     let op1="0123456789abcdef0123456789abcdef";
-    assert!(store.direct_archive_local_peer_delete("files/item",&prior,op1)?.is_none());
+    assert!(store.direct_archive_local_peer_delete("files/item",&prior,op1,&Default::default())?.is_none());
     assert_eq!(fs::read(&item)?,b"owned predecessor");
     assert_eq!(fs::read(&old)?,b"owned predecessor");
     assert!(!store.local_peer_delete_archive_present(op1)?);
     let prior=store.observe_direct_verified("files/item",64)?.context("missing current")?;
     let op2="1123456789abcdef0123456789abcdef";
-    let lease=store.direct_archive_local_peer_delete("files/item",&prior,op2)?.context("verified deletion refused")?;
+    let lease=store.direct_archive_local_peer_delete("files/item",&prior,op2,&Default::default())?.context("verified deletion refused")?;
     let archive=root.join(format!(".cloudsync-direct/bidirectional-archive/deleted-{op2}"));
     assert!(!item.exists());assert!(fs::rename(&archive,temp.path().join("blocked")).is_err());
     drop(lease);
@@ -911,7 +936,7 @@ fn direct_local_new_publish_token_does_not_adopt_same_byte_replacement()->Result
     let source=t.path().join("source");fs::write(&source,b"same new bytes")?;
     let expected=crate::ordinary_file::copy_checked(&mut File::open(&source)?,&mut std::io::sink(),14)?;
     let store=Store::Local(root.canonicalize()?);
-    let lease=store.direct_publish_local_new("files/name",&source,&expected)?
+    let lease=store.direct_publish_local_new("files/name",&source,&expected,&Default::default())?
         .context("missing actual native publication lease")?;
     let physical=lease.physical()?.to_owned();
     assert_eq!(lease.baseline_stamp(&expected)?.size,expected.size);
@@ -928,7 +953,7 @@ fn direct_local_new_publish_token_does_not_adopt_same_byte_replacement()->Result
     fs::rename(root.join("replacement"),root.join("files/name"))?;
     assert!(store.direct_prepare_delete("files/name",&expected,Some(&physical)).is_err());
     assert_eq!(fs::read(root.join("files/name"))?,b"same new bytes");
-    assert!(store.direct_publish_local_new("files/name",&source,&expected).is_err());
+    assert!(store.direct_publish_local_new("files/name",&source,&expected,&Default::default()).is_err());
     assert_eq!(fs::read(root.join("files/name"))?,b"same new bytes");
     Ok(())
 }
@@ -1910,10 +1935,10 @@ impl Store{
         s3_condition_qualification.lock().is_ok_and(|q|q.delete==Some(true))
     }
     pub(crate) fn direct_s3_conditional_publish(&self,p:&str,source:&Path,
-        desired:&crate::ordinary_file::Identity,prior:Option<&str>)->Result<Option<String>>{
+        desired:&crate::ordinary_file::Identity,prior:Option<&str>,dispatch:&DirectDispatch)->Result<Option<String>>{
         ensure!(self.supports_direct_s3_conditional_publish(prior,desired.size),"S3 endpoint conditional semantics not qualified; preserve objects");
         let Self::Remote{op,runtime,multipart:Some(multipart),..}=self else{bail!("S3 conditional publication unavailable")};
-        runtime.block_on(conditional_direct_s3_publish(op,p,source,desired,prior,*multipart,false))
+        runtime.block_on(conditional_direct_s3_publish_tracked(op,p,source,desired,prior,*multipart,false,dispatch))
     }
     pub(crate) fn verify_direct_s3_receipt(&self,p:&str,desired:&crate::ordinary_file::Identity,tag:&str)->Result<DirectRemoteObservation>{
         let Self::Remote{op,runtime,..}=self else{bail!("S3 receipt verification unavailable")};
@@ -2013,6 +2038,9 @@ impl Store{
         }).context("Direct WebDAV MOVE protective conflict; target identity not confirmed before baseline")
     }
     pub fn publish(&self,p:&str,source:&Path)->Result<()>{
+        self.publish_tracked(p,source,&DirectDispatch::default())
+    }
+    pub(crate) fn publish_tracked(&self,p:&str,source:&Path,dispatch:&DirectDispatch)->Result<()>{
         checked_relative(p)?;
         if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
         let name=match p.rsplit_once('/'){Some((d,_))=>format!("{d}/.cloudsync-upload-{}",crate::model::new_id()),None=>format!(".cloudsync-upload-{}",crate::model::new_id())};
@@ -2023,6 +2051,7 @@ impl Store{
                 let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
                 std::io::copy(&mut File::open(source)?,&mut tmp)?;
                 tmp.as_file().sync_all()?;
+                dispatch.begin();
                 tmp.persist(&dest).map_err(|e|e.error)?;
                 crate::model::sync_dir(parent)?;
                 Ok(())
@@ -2040,7 +2069,7 @@ impl Store{
             Self::Ftp(ftp)=>{
                 let expected=ftp.upload(&name,source)?;
                 let observed=ftp.copy_full_checked(&name,expected.size,&mut std::io::sink());
-                publish_verified_ftp_stage(&expected,observed,||ftp.rename(&name,p))
+                publish_verified_ftp_stage(&expected,observed,||{dispatch.begin();ftp.rename(&name,p)})
             }
             Self::GoogleDrive(d)=>d.store_publish(p,source),
             Self::OneDrive(d)=>d.store_publish(p,source),
@@ -2631,7 +2660,7 @@ impl Sftp {
         ensure!(self.direct_path(&dir,true)?.is_none(),"SFTP rename probe directory cleanup unconfirmed");
         Ok(())
     }
-    fn direct_quarantine(&self,p:&str,archive:&str,expected:&crate::ordinary_file::Identity)->Result<()>{
+    fn direct_quarantine(&self,p:&str,archive:&str,expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<()>{
         let supported=*self.no_replace_rename.get_or_init(||self.qualify_direct_no_replace().is_ok());
         ensure!(supported,"SFTP server no-replace quarantine unavailable; preserve remote file");
         let old= self.direct_observe_legacy(p,expected.size)?;
@@ -2642,6 +2671,7 @@ impl Sftp {
         ensure!(source.parent()==dest.parent(),"SFTP quarantine must be a sibling");
         // Only rename. Never unlink an observed data pathname, never replace
         // either destination, never retry a request with uncertain outcome.
+        dispatch.begin();
         self.session.rename(&source,&dest,Some(ssh2::RenameFlags::empty()))
             .context("SFTP quarantine outcome unknown; retain pending operation and both names")?;
         const LIMIT:u64=4*1024*1024*1024;
@@ -2661,11 +2691,12 @@ impl Sftp {
         }
         bail!("SFTP concurrent change during quarantine; preserve both versions and pending operation")
     }
-    fn direct_create_legacy(&self,stage:&str,target:&str,expected:&crate::ordinary_file::Identity)->Result<()>{
+    fn direct_create_legacy(&self,stage:&str,target:&str,expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<()>{
         ensure!(self.direct_observe_legacy(stage,expected.size)?.as_ref()==Some(expected),"unverified staged candidate");
         if let Some(found)=self.direct_observe_legacy(target,expected.size)?{ensure!(&found==expected,"new SFTP target already occupied");return Ok(())}
         ensure!(self.direct_path(target.rsplit_once('/').context("owned target parent")?.0,false)?.is_some(),"SFTP target parent missing");
         let staged=self.path(stage);let dest=self.path(target);
+        dispatch.begin();
         let result=self.session.rename(&staged,&dest,Some(ssh2::RenameFlags::empty()));
         if self.direct_observe_legacy(target,expected.size)?.as_ref()==Some(expected){return Ok(())}
         result?;anyhow::bail!("standard no-overwrite SFTP creation not confirmed")
@@ -2724,16 +2755,22 @@ impl Store{
         }
         s.direct_stage_legacy(p,work,source,expected)
     }
+    #[cfg(test)]
     pub(crate) fn sftp_owned_create(&self,stage:&str,target:&str,expected:&crate::ordinary_file::Identity)->Result<()>{
-        let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
-        s.direct_create_legacy(stage,target,expected)
+        self.sftp_owned_create_tracked(stage,target,expected,&DirectDispatch::default())
     }
-    pub(crate) fn sftp_owned_replace(&self,stage:&str,target:&str,history:&str,new:&crate::ordinary_file::Identity,old:&crate::ordinary_file::Identity)->Result<()>{
+    pub(crate) fn sftp_owned_create_tracked(&self,stage:&str,target:&str,expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<()>{
+        let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
+        s.direct_create_legacy(stage,target,expected,dispatch)
+    }
+    pub(crate) fn sftp_owned_replace(&self,stage:&str,target:&str,history:&str,new:&crate::ordinary_file::Identity,old:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<()>{
         let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
         #[cfg(windows)]if let Some(native)=&s.native{
             use crate::sftp_native::{Exact,Publish};
             let native=native.lock().map_err(|_|anyhow::anyhow!("native SFTP session unavailable"))?;
             let exact=|v:&crate::ordinary_file::Identity|Exact{size:v.size,blake3:v.digest.clone()};
+            // The native operation combines history and replacement; Pending can mean either.
+            dispatch.begin();
             return match native.publish_with_history(stage,target,history,&exact(new),&exact(old))?{
                 Publish::Confirmed{durability_verified}=>{
                     if !durability_verified{eprintln!("SYNC SFTP DURABILITY UNKNOWN");}Ok(())
@@ -2741,7 +2778,7 @@ impl Store{
                 _=>Err(anyhow::anyhow!("native SFTP replacement pending or unsupported; preserve both complete versions"))
             }
         }
-        let _=(s,stage,target,history,new,old);
+        let _=(s,stage,target,history,new,old,dispatch);
         bail!("SFTP provider replacement requires verified native extension; old target and stage preserved")
     }
     pub(crate) fn sftp_validate_mapped_relative(&self,p:&str)->Result<Option<String>>{
@@ -2749,7 +2786,7 @@ impl Store{
         checked_relative(p)?;
         s.mapping.as_ref().map(|m|m.lexical_relative(p)).transpose()
     }
-    pub(crate) fn sftp_server_side_copy_verified(&self,src_rel:&str,dst_rel:&str,expected:&crate::ordinary_file::Identity)->Result<bool>{
+    pub(crate) fn sftp_server_side_copy_verified(&self,src_rel:&str,dst_rel:&str,expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<bool>{
         let Self::Sftp(s)=self else{return Ok(false)};
         checked_relative(src_rel)?;checked_relative(dst_rel)?;
         if let Some(m)=&s.mapping{let _=m.lexical_relative(src_rel)?;let _=m.lexical_relative(dst_rel)?;}
@@ -2770,13 +2807,14 @@ impl Store{
             };
             match copied{
                 StageCopy::Verified{..}=>{
-                    self.sftp_owned_create(&stage,dst_rel,expected)?;
+                    self.sftp_owned_create_tracked(&stage,dst_rel,expected,dispatch)?;
                     return Ok(true);
                 }
                 StageCopy::Unsupported=>return Ok(false),
                 StageCopy::Conflict|StageCopy::Pending=>bail!("native SFTP server-side copy-data could not be verified; candidate preserved"),
             }
         }
+        let _=(expected,dispatch);
         Ok(false)
     }
 }
@@ -2994,7 +3032,7 @@ impl Store{
     }
     // A refused Local archive is a conflict (false), not a completed delete
     // or an uncertain I/O outcome (Err).
-    pub(crate) fn delete_direct_bidirectional_file(&self,p:&str,expected:&crate::ordinary_file::Identity,op_id:&str,original_tag:Option<&str>)->Result<bool>{
+    pub(crate) fn delete_direct_bidirectional_file(&self,p:&str,expected:&crate::ordinary_file::Identity,op_id:&str,original_tag:Option<&str>,dispatch:&DirectDispatch)->Result<bool>{
         checked_relative(p)?;
         ensure!(p.starts_with("files/"),"Direct bidirectional delete outside files namespace");
         let _=self.sftp_validate_mapped_relative(p)?;
@@ -3022,6 +3060,7 @@ impl Store{
                     let archive=local_path(root,&key)?;
                     // No-replace also syncs both parents. Other errors (including sync
                     // failures after rename) must leave the journal pending.
+                    dispatch.begin();
                     if let Err(e)=crate::moves::rename_no_replace(&path,&archive){
                         if e.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::AlreadyExists){return Ok(false)}
                         return Err(e)
@@ -3038,7 +3077,7 @@ impl Store{
             }
             Self::Sftp(s)=>{
                 let archive=sftp_delete_quarantine_path(p,op_id)?;
-                s.direct_quarantine(p,&archive,expected)
+                s.direct_quarantine(p,&archive,expected,dispatch)
             }
             Self::Remote{op,runtime,..}=>{
                 let scheme=op.info().scheme();
@@ -3052,7 +3091,7 @@ impl Store{
                     ensure!(obs.digest==expected.digest,"remote content changed before delete; preserving remote object: {p}");
                     let tag=obs.strong_etag.as_deref().context("Direct S3 strong version unavailable; preserve remote object")?;
                     ensure!(tag==original,"S3 original deletion validator changed");
-                    conditional_direct_s3_delete(op,p,original).await?;
+                    conditional_direct_s3_delete_tracked(op,p,original,dispatch).await?;
                     Ok::<_,anyhow::Error>(())
                 })?;
                 ensure!(self.stat(p)?.is_none(),"remote object still present after delete: {p}");
@@ -3090,7 +3129,7 @@ fn generic_webdav_direct_delete_refuses_before_any_request(){
     drop(guard);
     let store=Store::Remote{op,runtime:runtime.clone(),multipart:None,webdav_empty:None,webdav_trust:None,s3_condition_qualification:Default::default()};
     let expected=crate::ordinary_file::Identity{size:5,digest:crate::model::digest(b"owned")};
-    let error=store.delete_direct_bidirectional_file("files/item",&expected,"0123456789abcdef0123456789abcdef",None).unwrap_err();
+    let error=store.delete_direct_bidirectional_file("files/item",&expected,"0123456789abcdef0123456789abcdef",None,&Default::default()).unwrap_err();
     assert!(error.to_string().contains("provider-qualified strong version semantics"));
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst),0);
     stop.send(()).unwrap();runtime.block_on(server).unwrap();
@@ -3942,7 +3981,7 @@ fn standard_s3_unqualified_multipart_preserves_ordinary_objects_and_small_receip
  let id=|bytes:&[u8]|crate::ordinary_file::Identity{size:bytes.len() as u64,digest:crate::model::digest(bytes)};
  let write=|path:&str,bytes:&[u8],prior:Option<&str>|{
   fs::write(&source,bytes).unwrap();
-  store.direct_s3_conditional_publish(path,&source,&id(bytes),prior)
+  store.direct_s3_conditional_publish(path,&source,&id(bytes),prior,&Default::default())
  };
  let tag=write(object,original,None).unwrap().expect("qualified small creation");
  let read=store.verify_direct_s3_receipt(object,&id(original),&tag).unwrap();
