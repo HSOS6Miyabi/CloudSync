@@ -1,0 +1,2868 @@
+//! Direct S3 Explicit Opt-In, Post-Transform Pack/Split Routing Runtime, and
+//! Pluggable Durable Owner/Catalog & Publication Adapter Contract (R2-3).
+//!
+//! Architectural boundaries:
+//! - Opt-in is strictly explicit (`direct-s3-processor-route.json` in `state_dir`).
+//!   When absent, `Direct` executes legacy ordinary sync with zero behavior change.
+//! - Does NOT introduce a production SQLite schema (reserved for internal E / R2-4)
+//!   and does NOT invent a second remote head namespace.
+//! - Consumes `DirectS3DurableCatalogAdapter` (aligned with `HostSnapshot` and
+//!   `DirectS3DataPackSession` / `DirectS3SplitV4Session`), allowing R2-4 + E to
+//!   plug in their durable SQLite CAS & multi-head reconciliation implementation
+//!   without modifying routing or CLI wiring.
+//! - Zero silent fallback to Raw (`files/...`): unsupported backend capability,
+//!   revision drift, missing key, policy/naming mismatch, singleton wait, or
+//!   unresolved hold always resolves explicitly to `Hold` or error.
+
+use crate::allow_roots::{Binding, LocalPolicyStore, Scope};
+use crate::direct_s3_processor_route::{
+    plan, Admission, BackendEvidence, FileInput, Hold, Route, RouteContext, WireObservation,
+};
+use crate::exclusions::Rules;
+use crate::immutable_pack::{Domain, Format, PackBuilder, MAX_RECORD};
+use crate::large_file_chunk::{self, Limits as ChunkLimits};
+use crate::large_file_chunk_policy::{
+    LargeFileSplitPolicyV2, SplitDecisionV2, SplitFormatV2, SplitSettingV2,
+};
+use crate::model::valid_path;
+use crate::processor_policy::{Compression, Effective, NameMode, Policy as ProcessorPolicy};
+use crate::remote_store::direct_s3_pack_split::{
+    qualify_direct_pack_split_store, DirectBackendMatrixRow, DirectPackSplitSupport,
+    DirectS3DataPackSession, LogicalPackInput, PackFaultBoundary, PackPublishOutcome,
+    PackReopenStatus,
+};
+#[cfg(windows)]
+use crate::remote_store::direct_s3_pack_split::{
+    DirectS3SplitV4Session, SplitFaultBoundary, SplitPublishOutcome, SplitReopenStatus,
+};
+use crate::remote_store::s3_data_pack_scope::HistoricalSeal;
+use crate::remote_store::Store;
+use crate::repository_key_codec::{pack_binding, DataPackKeySuite, PublicParameters};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use wps365_sdk::transform::{
+    self, CompressModeV2, DecodeStageLimits, ExpectedLogical, RcloneCrypt,
+};
+
+#[cfg(windows)]
+use crate::large_file_streaming_chunk::{
+    CombinedTransformSpec, ContentKeyMaterial, ExternalChunkFormat, LargeChunkManifestCodecV4,
+    LargeScaleLimits, LargeSplitConfig, LargeSplitMode,
+};
+
+/// Explicit opt-in configuration filename stored inside the Direct workspace `state` directory.
+/// Absence of this file means `Admission::LegacyNotEnrolled` (ordinary Direct sync unchanged).
+pub const DIRECT_S3_ROUTE_CONFIG_FILE: &str = "direct-s3-processor-route.json";
+
+/// Dedicated state subdirectory for the default P6 session catalog adapter & runtime status.
+pub const DIRECT_S3_ROUTE_STATE_DIR: &str = "direct-s3-route-state";
+
+const ROUTE_CONFIG_SCHEMA: u32 = 1;
+const ROUTE_CATALOG_SCHEMA: u32 = 1;
+const ROUTE_STATUS_SCHEMA: u32 = 1;
+const MAX_JSON_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const STREAM_IO_BUF: usize = 64 * 1024;
+
+fn hash_b3(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
+fn hash_sha256(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn random_hex64() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random digest failed: {e}"))?;
+    bytes[0] |= 1;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn canonical_logical_path(path: &str) -> Result<String> {
+    ensure!(
+        !path.is_empty() && path.len() <= 4096 && valid_path(path),
+        "invalid selected logical path: {path}"
+    );
+    let canonical = path.to_lowercase();
+    ensure!(
+        valid_path(&canonical)
+            && !canonical
+                .split('/')
+                .any(|c| c == ".cloudsync-direct" || c.starts_with(".cloudsync-upload-")),
+        "reserved or invalid selected path: {path}"
+    );
+    Ok(canonical)
+}
+
+fn parent_dir_of(canonical_path: &str) -> &str {
+    canonical_path.rsplit_once('/').map_or("", |(p, _)| p)
+}
+
+fn leaf_name_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn derive_directory_id(binding_digest: &str, canonical_parent: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"CloudSync/direct-s3-route/directory-v1\0");
+    h.update(binding_digest.as_bytes());
+    h.update(b"\0");
+    h.update(canonical_parent.as_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn derive_parent_id(binding_digest: &str, canonical_parent: &str) -> String {
+    let grandparent = parent_dir_of(canonical_parent);
+    let mut h = blake3::Hasher::new();
+    h.update(b"CloudSync/direct-s3-route/parent-v1\0");
+    h.update(binding_digest.as_bytes());
+    h.update(b"\0");
+    h.update(grandparent.as_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn derive_logical_id(binding_digest: &str, canonical_path: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"CloudSync/direct-s3-route/logical-v1\0");
+    h.update(binding_digest.as_bytes());
+    h.update(b"\0");
+    h.update(canonical_path.as_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn write_json_atomic_replace<T: Serialize>(path: &Path, value: &T) -> Result<String> {
+    let parent = path
+        .parent()
+        .context("atomic json target requires parent directory")?;
+    fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let digest = hash_b3(&bytes);
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| anyhow::anyhow!("atomic json persist {}: {}", path.display(), e.error))?;
+    Ok(digest)
+}
+
+fn read_json_bounded<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file()
+            && !meta.file_type().is_symlink()
+            && meta.len() > 0
+            && meta.len() <= MAX_JSON_FILE_BYTES,
+        "json file out of bounds or invalid type: {}",
+        path.display()
+    );
+    let bytes = fs::read(path)?;
+    ensure!(bytes.len() as u64 == meta.len(), "json file mutated during read");
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn compression_to_format(c: Compression) -> Format {
+    match c {
+        Compression::Off => Format::Raw,
+        Compression::Gzip => Format::Gzip,
+        Compression::Zstd => Format::Zstd,
+    }
+}
+
+fn compression_to_v2(c: Compression) -> CompressModeV2 {
+    match c {
+        Compression::Off => CompressModeV2::Off,
+        Compression::Gzip => CompressModeV2::Gzip,
+        Compression::Zstd => CompressModeV2::Zstd,
+    }
+}
+
+fn format_to_v2(f: Format) -> CompressModeV2 {
+    match f {
+        Format::Raw => CompressModeV2::Off,
+        Format::Gzip => CompressModeV2::Gzip,
+        Format::Zstd => CompressModeV2::Zstd,
+    }
+}
+
+fn derive_split_content_crypt(
+    master: &str,
+    params: &PublicParameters,
+    binding_digest: &str,
+    repo_id: &str,
+) -> Result<(RcloneCrypt, String)> {
+    ensure!(
+        !master.is_empty()
+            && master.len() <= 1024
+            && params.scheme == 1
+            && params.key_version > 0
+            && params.salt != [0; 32]
+            && is_hex64(binding_digest)
+            && is_hex64(repo_id),
+        "invalid Direct S3 Split content key parameters"
+    );
+    let salt_hex = blake3::Hash::from_bytes(params.salt).to_hex();
+    let domain = format!(
+        "CloudSync/internal-kdf/v1/salt/{salt_hex}/repository/{binding_digest}/local-repository/{repo_id}/key/{}/purpose/content/large-streaming-split-v4",
+        params.key_version
+    );
+    let crypt = RcloneCrypt::new(master, Some(&domain))?;
+    Ok((crypt, domain))
+}
+
+// ============================================================================
+// Explicit Opt-In Workspace Configuration & Limits
+// ============================================================================
+
+/// Serializable bounded limits used for both route planning (`large_file_chunk::Limits`)
+/// and Split V4 streaming execution (`LargeScaleLimits`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteLimitsConfig {
+    pub max_logical_bytes: u64,
+    pub max_wire_bytes: u64,
+    pub min_part_bytes: u64,
+    pub max_part_bytes: u64,
+    pub max_data_parts: u32,
+    pub max_sidecar_bytes: usize,
+    pub max_manifest_bytes: usize,
+    pub max_name_bytes: usize,
+    pub reserve_free_disk_bytes: u64,
+}
+
+impl RouteLimitsConfig {
+    pub fn standard_large() -> Self {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        Self {
+            max_logical_bytes: 64 * GIB,
+            max_wire_bytes: 65 * GIB,
+            min_part_bytes: 4 * MIB,
+            max_part_bytes: 256 * MIB,
+            max_data_parts: 4_096,
+            max_sidecar_bytes: 8 * 1024 * 1024,
+            max_manifest_bytes: 512 * 1024,
+            max_name_bytes: 255,
+            reserve_free_disk_bytes: 512 * MIB,
+        }
+    }
+
+    pub fn custom_bounded(
+        max_logical_bytes: u64,
+        max_wire_bytes: u64,
+        min_part_bytes: u64,
+        max_part_bytes: u64,
+        max_data_parts: u32,
+        reserve_free_disk_bytes: u64,
+    ) -> Result<Self> {
+        let s = Self {
+            max_logical_bytes,
+            max_wire_bytes,
+            min_part_bytes,
+            max_part_bytes,
+            max_data_parts,
+            max_sidecar_bytes: 8 * 1024 * 1024,
+            max_manifest_bytes: 512 * 1024,
+            max_name_bytes: 255,
+            reserve_free_disk_bytes,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.max_logical_bytes > 0
+                && self.max_logical_bytes <= i64::MAX as u64
+                && self.max_wire_bytes >= self.max_logical_bytes
+                && self.max_wire_bytes <= i64::MAX as u64
+                && self.min_part_bytes >= 1024
+                && self.max_part_bytes >= self.min_part_bytes
+                && self.max_data_parts >= 2
+                && self.max_data_parts <= 16_384
+                && self.max_sidecar_bytes >= 64 * 1024
+                && self.max_sidecar_bytes <= 16 * 1024 * 1024
+                && self.max_manifest_bytes >= 48 * 1024
+                && self.max_manifest_bytes <= 2 * 1024 * 1024
+                && (64..=255).contains(&self.max_name_bytes),
+            "invalid Direct S3 route limits"
+        );
+        Ok(())
+    }
+
+    pub fn to_chunk_limits(self) -> ChunkLimits {
+        ChunkLimits {
+            max_object_bytes: self.max_wire_bytes,
+            max_part_bytes: self.max_part_bytes,
+            max_parts: self.max_data_parts,
+            max_name_bytes: self.max_name_bytes,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn to_large_scale_limits(self) -> Result<LargeScaleLimits> {
+        let l = LargeScaleLimits {
+            max_logical_bytes: self.max_logical_bytes,
+            max_wire_bytes: self.max_wire_bytes,
+            min_part_bytes: self.min_part_bytes,
+            max_part_bytes: self.max_part_bytes,
+            max_data_parts: self.max_data_parts,
+            max_sidecar_bytes: self.max_sidecar_bytes,
+            max_manifest_bytes: self.max_manifest_bytes,
+            max_name_bytes: self.max_name_bytes,
+            reserve_free_disk_bytes: self.reserve_free_disk_bytes,
+        };
+        l.validate()?;
+        Ok(l)
+    }
+}
+
+/// Persisted explicit opt-in workspace binding for Direct S3 Pack/Split routing.
+/// Master key secrets are NEVER stored in this file; only public KDF parameters
+/// and an optional environment variable name are persisted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectS3RouteConfig {
+    pub schema: u32,
+    pub enabled: bool,
+    pub binding: Binding,
+    pub destination_digest: String,
+    pub repo_id: String,
+    pub owner_incarnation: String,
+    pub remote_epoch: String,
+    pub expected_selection_revision: u64,
+    pub expected_policy_revision: u64,
+    pub expected_split_revision: u64,
+    pub pack_target_bytes: usize,
+    pub limits: RouteLimitsConfig,
+    pub policy: ProcessorPolicy,
+    pub split: LargeFileSplitPolicyV2,
+    pub key_params: Option<PublicParameters>,
+    pub master_key_env: Option<String>,
+}
+
+impl DirectS3RouteConfig {
+    pub fn config_path(state_dir: &Path) -> PathBuf {
+        state_dir.join(DIRECT_S3_ROUTE_CONFIG_FILE)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema == ROUTE_CONFIG_SCHEMA,
+            "unsupported Direct S3 route config schema {}",
+            self.schema
+        );
+        ensure!(
+            is_hex64(&self.destination_digest)
+                && is_hex64(&self.repo_id)
+                && is_hex64(&self.owner_incarnation)
+                && is_hex64(&self.remote_epoch),
+            "invalid Direct S3 route identity digest"
+        );
+        ensure!(
+            PackBuilder::supports_target(Domain::Data, self.pack_target_bytes),
+            "unsupported Direct S3 Data pack_target_bytes {}",
+            self.pack_target_bytes
+        );
+        self.limits.validate()?;
+        ensure!(
+            self.policy.binding() == &self.binding
+                && self.policy.revision() == self.expected_policy_revision,
+            "Direct S3 route processor policy binding or revision mismatch"
+        );
+        ensure!(
+            self.split.binding() == &self.binding
+                && self.split.revision() == self.expected_split_revision,
+            "Direct S3 route split policy binding or revision mismatch"
+        );
+        if let Some(params) = &self.key_params {
+            ensure!(
+                params.scheme == 1 && params.key_version > 0 && params.salt != [0; 32],
+                "invalid Direct S3 route PublicParameters"
+            );
+        }
+        if let Some(env_name) = &self.master_key_env {
+            ensure!(
+                !env_name.is_empty()
+                    && env_name.len() <= 128
+                    && env_name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "invalid master_key_env identifier"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn save_atomic(&self, state_dir: &Path) -> Result<String> {
+        self.validate()?;
+        write_json_atomic_replace(&Self::config_path(state_dir), self)
+    }
+
+    pub fn load_if_present(state_dir: &Path) -> Result<Option<Self>> {
+        let path = Self::config_path(state_dir);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let cfg: Self = read_json_bounded(&path)?;
+        cfg.validate()?;
+        Ok(Some(cfg))
+    }
+}
+
+/// Request payload to explicitly enable Direct S3 Pack/Split routing on a Direct workspace.
+#[derive(Clone, Debug)]
+pub struct DirectS3RouteEnableRequest {
+    pub expected_selection_revision: u64,
+    pub policy: ProcessorPolicy,
+    pub split: LargeFileSplitPolicyV2,
+    pub pack_target_bytes: usize,
+    pub limits: RouteLimitsConfig,
+    pub key_params: Option<PublicParameters>,
+    pub master_key_env: Option<String>,
+    pub master_key_override: Option<String>,
+    pub repo_id: Option<String>,
+    pub owner_incarnation: Option<String>,
+    pub remote_epoch: Option<String>,
+}
+
+impl DirectS3RouteEnableRequest {
+    pub fn build_config(
+        &self,
+        binding: &Binding,
+        destination_fingerprint: &str,
+    ) -> Result<DirectS3RouteConfig> {
+        let repo_id = match &self.repo_id {
+            Some(v) => v.clone(),
+            None => random_hex64()?,
+        };
+        let owner_incarnation = match &self.owner_incarnation {
+            Some(v) => v.clone(),
+            None => random_hex64()?,
+        };
+        let remote_epoch = match &self.remote_epoch {
+            Some(v) => v.clone(),
+            None => random_hex64()?,
+        };
+        let cfg = DirectS3RouteConfig {
+            schema: ROUTE_CONFIG_SCHEMA,
+            enabled: true,
+            binding: binding.clone(),
+            destination_digest: hash_b3(destination_fingerprint.as_bytes()),
+            repo_id,
+            owner_incarnation,
+            remote_epoch,
+            expected_selection_revision: self.expected_selection_revision,
+            expected_policy_revision: self.policy.revision(),
+            expected_split_revision: self.split.revision(),
+            pack_target_bytes: self.pack_target_bytes,
+            limits: self.limits,
+            policy: self.policy.clone(),
+            split: self.split.clone(),
+            key_params: self.key_params.clone(),
+            master_key_env: self.master_key_env.clone(),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+// ============================================================================
+// Durable Owner / Catalog & Publication Adapter Seam (Aligned with R2-4 / E)
+// ============================================================================
+
+/// Complete authenticated owner/binding/revision snapshot aligned 1-to-1 with
+/// `direct_s3_host_catalog_contract::HostSnapshot` so R2-4 / internal E can
+/// convert losslessly into their SQLite owner/catalog CAS contract.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteOwnerSnapshot {
+    pub binding: Binding,
+    pub binding_digest: String,
+    pub destination_digest: String,
+    pub root_identity_digest: String,
+    pub state_identity_digest: String,
+    pub owner_record_digest: String,
+    pub index_epoch_digest: String,
+    pub repo_id: String,
+    pub owner_incarnation: String,
+    pub remote_epoch: String,
+    pub qualification_digest: String,
+    pub operator_root: String,
+    pub selection_revision: u64,
+    pub policy_revision: u64,
+    pub split_revision: u64,
+}
+
+impl RouteOwnerSnapshot {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            is_hex64(&self.binding_digest)
+                && is_hex64(&self.destination_digest)
+                && is_hex64(&self.root_identity_digest)
+                && is_hex64(&self.state_identity_digest)
+                && is_hex64(&self.owner_record_digest)
+                && is_hex64(&self.index_epoch_digest)
+                && is_hex64(&self.repo_id)
+                && is_hex64(&self.owner_incarnation)
+                && is_hex64(&self.remote_epoch)
+                && is_hex64(&self.qualification_digest)
+                && self.binding_digest == pack_binding(&self.binding)?,
+            "invalid RouteOwnerSnapshot identity digests"
+        );
+        let prefix = &self.operator_root;
+        ensure!(
+            prefix.len() > 2
+                && prefix.len() <= 4096
+                && prefix.starts_with('/')
+                && prefix.ends_with('/')
+                && !prefix.contains("//")
+                && !prefix.contains('\\')
+                && !prefix.chars().any(char::is_control)
+                && !prefix.split('/').any(|p| p == "." || p == ".."),
+            "dedicated non-root S3 operator_root required (got '{}')",
+            self.operator_root
+        );
+        Ok(())
+    }
+}
+
+/// Physical committed layout reference (strictly separated into P6's
+/// `data-pack/...` and `data-split/...` domains; never ordinary `files/...`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "layout", rename_all = "snake_case")]
+pub enum CommittedLayoutPointer {
+    DataPack {
+        logical_id: String,
+        logical_revision: u64,
+        generation: u64,
+        pack_id: String,
+        offset: u64,
+        stored_len: u64,
+        head_etag: String,
+        manifest_seal: HistoricalSeal,
+        pack_etags: BTreeMap<String, String>,
+        format: Format,
+        encrypted: bool,
+        key_version: Option<u32>,
+    },
+    DataSplitV4 {
+        logical_id: String,
+        logical_name: String,
+        generation: u64,
+        proposal_id: String,
+        data_parts_count: usize,
+        sidecar_present: bool,
+        head_etag: String,
+        envelope_seal: HistoricalSeal,
+        format: Format,
+        encrypted: bool,
+        key_version: Option<u32>,
+    },
+}
+
+/// Durable committed record returned by `DirectS3DurableCatalogAdapter`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedRouteRecord {
+    pub relative_path: String,
+    pub canonical_path: String,
+    pub directory_id: String,
+    pub logical_id: String,
+    pub source_identity_digest: String,
+    pub logical_bytes: u64,
+    pub logical_blake3: String,
+    pub logical_sha256: String,
+    pub wire_bytes: u64,
+    pub selection_revision: u64,
+    pub policy_revision: u64,
+    pub split_revision: u64,
+    pub layout: CommittedLayoutPointer,
+}
+
+impl CommittedRouteRecord {
+    pub fn matches_source_and_revisions(
+        &self,
+        logical_bytes: u64,
+        logical_blake3: &str,
+        selection_revision: u64,
+        policy_revision: u64,
+        split_revision: u64,
+    ) -> bool {
+        self.logical_bytes == logical_bytes
+            && self.logical_blake3 == logical_blake3
+            && self.selection_revision == selection_revision
+            && self.policy_revision == policy_revision
+            && self.split_revision == split_revision
+    }
+}
+
+/// Held, verified local source prepared for a ≥2-file same-directory Data Pack batch.
+#[derive(Clone, Debug)]
+pub struct PreparedPackMember {
+    pub relative_path: String,
+    pub canonical_path: String,
+    pub directory_id: String,
+    pub parent_id: String,
+    pub logical_id: String,
+    pub logical_revision: u64,
+    pub policy_revision: u64,
+    pub source_identity_digest: String,
+    pub logical_bytes: u64,
+    pub logical_blake3: String,
+    pub logical_sha256: String,
+    pub wire_bytes: u64,
+    pub held_source_path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedPackGroup {
+    pub directory_id: String,
+    pub parent_dir: String,
+    pub desired_format: Format,
+    pub encrypted: bool,
+    pub key_version: Option<u32>,
+    pub pack_target_bytes: usize,
+    pub members: Vec<PreparedPackMember>,
+}
+
+/// Held, verified local source prepared for post-transform Split V4 publication.
+#[derive(Clone, Debug)]
+pub struct PreparedSplitCandidate {
+    pub relative_path: String,
+    pub canonical_path: String,
+    pub logical_name: String,
+    pub directory_id: String,
+    pub logical_id: String,
+    pub source_identity_digest: String,
+    pub logical_bytes: u64,
+    pub logical_blake3: String,
+    pub logical_sha256: String,
+    pub wire_bytes: u64,
+    pub format: Format,
+    pub encrypted: bool,
+    pub key_version: Option<u32>,
+    pub split_setting: SplitSettingV2,
+    pub limits: RouteLimitsConfig,
+    pub held_source_path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PackGroupCommitOutcome {
+    Committed {
+        generation: u64,
+        pack_count: usize,
+        head_etag: String,
+        records: Vec<CommittedRouteRecord>,
+        held_singleton_paths: Vec<String>,
+    },
+    SingletonPendingHold {
+        held_singleton_paths: Vec<String>,
+    },
+    ConflictHold {
+        proposal_id: String,
+        http_status: u16,
+        reason: String,
+    },
+    InterruptedHold {
+        proposal_id: String,
+        boundary: String,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SplitFileCommitOutcome {
+    Committed {
+        record: CommittedRouteRecord,
+    },
+    ConflictHold {
+        proposal_id: String,
+        http_status: u16,
+        reason: String,
+    },
+    InterruptedHold {
+        proposal_id: String,
+        boundary: String,
+        reason: String,
+    },
+}
+
+/// Verified cold-read receipt proving plaintext SHA-256 and BLAKE3 match the
+/// committed record without touching ordinary Raw `files/...` objects.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColdReadVerificationReceipt {
+    pub relative_path: String,
+    pub layout: String,
+    pub generation: u64,
+    pub logical_bytes: u64,
+    pub logical_blake3: String,
+    pub logical_sha256: String,
+    pub range_206_count: usize,
+    pub output_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum FileRouteOutcome {
+    AlreadyCommitted {
+        relative_path: String,
+        layout: String,
+        logical_sha256: String,
+    },
+    Packed {
+        relative_path: String,
+        directory_id: String,
+        generation: u64,
+        pack_id: String,
+        logical_bytes: u64,
+        wire_bytes: u64,
+        logical_sha256: String,
+        peer_count: usize,
+    },
+    Split {
+        relative_path: String,
+        generation: u64,
+        data_parts_count: usize,
+        logical_bytes: u64,
+        wire_bytes: u64,
+        logical_sha256: String,
+    },
+    Held {
+        relative_path: String,
+        hold: Hold,
+        reason: String,
+    },
+    ConflictOrInterruptedHold {
+        relative_path: String,
+        reason: String,
+    },
+}
+
+/// Complete per-pass execution report produced by the Direct S3 route engine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectS3RoutePassReport {
+    pub admission: Admission,
+    pub backend_evidence: BackendEvidence,
+    pub qualification: DirectBackendMatrixRow,
+    pub selection_revision: u64,
+    pub policy_revision: u64,
+    pub split_revision: u64,
+    pub packed_files: usize,
+    pub split_files: usize,
+    pub already_committed_files: usize,
+    pub held_singletons: usize,
+    pub held_other: usize,
+    pub raw_fallback_count: usize,
+    pub workspace_hold_reason: Option<String>,
+    pub file_outcomes: Vec<FileRouteOutcome>,
+}
+
+/// Persisted / queryable runtime status for CLI `direct-s3-route status` and APIs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectS3RouteRuntimeStatus {
+    pub schema: u32,
+    pub enrolled: bool,
+    pub admission: Admission,
+    pub binding: Option<Binding>,
+    pub repo_id: Option<String>,
+    pub expected_selection_revision: Option<u64>,
+    pub expected_policy_revision: Option<u64>,
+    pub expected_split_revision: Option<u64>,
+    pub qualification: Option<DirectBackendMatrixRow>,
+    pub unresolved_hold: Option<String>,
+    pub committed_count: usize,
+    pub committed_records: Vec<CommittedRouteRecord>,
+    pub last_pass: Option<DirectS3RoutePassReport>,
+    pub raw_fallback_count: usize,
+}
+
+/// Explicit durable owner/catalog & publication adapter trait consumed by R2-3.
+///
+/// R2-4 and internal E implement this trait using their durable SQLite owner
+/// table, CAS catalog, and remote multi-head reconciler; R2-3 ships
+/// `P6SessionCatalogAdapter` backed by the already-merged P6 sessions.
+pub trait DirectS3DurableCatalogAdapter: Send + Sync {
+    fn verify_owner_snapshot(&self, owner: &RouteOwnerSnapshot) -> Result<()>;
+    fn inspect_unresolved_hold(&self) -> Result<Option<String>>;
+    fn lookup_committed(&self, canonical_path: &str) -> Result<Option<CommittedRouteRecord>>;
+    fn list_committed(&self) -> Result<Vec<CommittedRouteRecord>>;
+    fn next_pack_logical_revision(&self, logical_id: &str) -> Result<u64>;
+    fn publish_pack_group(
+        &self,
+        owner: &RouteOwnerSnapshot,
+        group: &PreparedPackGroup,
+    ) -> Result<PackGroupCommitOutcome>;
+    fn publish_split_file(
+        &self,
+        owner: &RouteOwnerSnapshot,
+        file: &PreparedSplitCandidate,
+    ) -> Result<SplitFileCommitOutcome>;
+    fn record_runtime_status(&self, status: &DirectS3RouteRuntimeStatus) -> Result<()>;
+    fn load_runtime_status(&self) -> Result<Option<DirectS3RouteRuntimeStatus>>;
+    fn cold_read_committed(
+        &self,
+        record: &CommittedRouteRecord,
+        output_path: &Path,
+    ) -> Result<ColdReadVerificationReceipt>;
+}
+
+// ============================================================================
+// Default P6 Session-Backed Catalog Adapter (No New SQLite Schema / Namespace)
+// ============================================================================
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedAdapterCatalog {
+    schema: u32,
+    binding_digest: String,
+    repo_id: String,
+    records: BTreeMap<String, CommittedRouteRecord>,
+    pack_revisions: BTreeMap<String, u64>,
+}
+
+struct CachedAdapterCatalog {
+    stamp: Option<(u64, std::time::SystemTime)>,
+    catalog: PersistedAdapterCatalog,
+}
+
+/// Default R2-3 adapter backed strictly by P6 `DirectS3DataPackSession`
+/// (`data-pack/{binding_id}/{repo_id}/...`) and `DirectS3SplitV4Session`
+/// (`data-split/{binding_id}/{repo_id}/...`).
+///
+/// Does not touch `direct.db` SQLite schema or create any new remote head namespace.
+pub struct P6SessionCatalogAdapter {
+    store: Store,
+    config: DirectS3RouteConfig,
+    state_root: PathBuf,
+    master_key: Option<String>,
+    qualified: AtomicBool,
+    catalog_cache: Mutex<Option<CachedAdapterCatalog>>,
+}
+
+impl P6SessionCatalogAdapter {
+    pub fn new(
+        store: Store,
+        config: DirectS3RouteConfig,
+        workspace_state_dir: &Path,
+        master_key: Option<String>,
+    ) -> Result<Self> {
+        Self::new_with_qualified(store, config, workspace_state_dir, master_key, false)
+    }
+
+    pub(crate) fn new_with_qualified(
+        store: Store,
+        config: DirectS3RouteConfig,
+        workspace_state_dir: &Path,
+        master_key: Option<String>,
+        prequalified: bool,
+    ) -> Result<Self> {
+        config.validate()?;
+        let state_root = workspace_state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
+        fs::create_dir_all(&state_root)?;
+        Ok(Self {
+            store,
+            config,
+            state_root,
+            master_key,
+            qualified: AtomicBool::new(prequalified),
+            catalog_cache: Mutex::new(None),
+        })
+    }
+
+    fn catalog_path(&self) -> PathBuf {
+        self.state_root.join("committed-catalog.json")
+    }
+
+    fn status_path(&self) -> PathBuf {
+        self.state_root.join("runtime-status.json")
+    }
+
+    fn pack_state_dir(&self) -> PathBuf {
+        self.state_root.join("pack-session")
+    }
+
+    #[cfg(windows)]
+    fn split_state_dir(&self) -> PathBuf {
+        self.state_root.join("split-session")
+    }
+
+    fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+        let meta = fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?;
+        Some((meta.len(), modified))
+    }
+
+    fn with_catalog_locked<T>(
+        &self,
+        f: impl FnOnce(&PersistedAdapterCatalog) -> T,
+    ) -> Result<T> {
+        let mut cache_guard = self.catalog_cache.lock().unwrap();
+        let p = self.catalog_path();
+        if !p.exists() {
+            let bind_digest = pack_binding(&self.config.binding)?;
+            let empty = PersistedAdapterCatalog {
+                schema: ROUTE_CATALOG_SCHEMA,
+                binding_digest: bind_digest,
+                repo_id: self.config.repo_id.clone(),
+                records: BTreeMap::new(),
+                pack_revisions: BTreeMap::new(),
+            };
+            *cache_guard = None;
+            return Ok(f(&empty));
+        }
+        let stamp = Self::file_stamp(&p);
+        if let Some(cached) = cache_guard.as_ref() {
+            if stamp.is_some() && cached.stamp == stamp {
+                return Ok(f(&cached.catalog));
+            }
+        }
+        let bind_digest = pack_binding(&self.config.binding)?;
+        let cat: PersistedAdapterCatalog = read_json_bounded(&p)?;
+        ensure!(
+            cat.schema == ROUTE_CATALOG_SCHEMA
+                && cat.binding_digest == bind_digest
+                && cat.repo_id == self.config.repo_id,
+            "Direct S3 route persisted catalog owner mismatch"
+        );
+        let out = f(&cat);
+        *cache_guard = Some(CachedAdapterCatalog {
+            stamp,
+            catalog: cat,
+        });
+        Ok(out)
+    }
+
+    fn mutate_catalog_locked<T>(
+        &self,
+        f: impl FnOnce(&mut PersistedAdapterCatalog) -> Result<T>,
+    ) -> Result<T> {
+        let mut cache_guard = self.catalog_cache.lock().unwrap();
+        let p = self.catalog_path();
+        let bind_digest = pack_binding(&self.config.binding)?;
+        let mut cat = if !p.exists() {
+            PersistedAdapterCatalog {
+                schema: ROUTE_CATALOG_SCHEMA,
+                binding_digest: bind_digest,
+                repo_id: self.config.repo_id.clone(),
+                records: BTreeMap::new(),
+                pack_revisions: BTreeMap::new(),
+            }
+        } else {
+            let stamp = Self::file_stamp(&p);
+            if let Some(cached) = cache_guard.as_ref() {
+                if stamp.is_some() && cached.stamp == stamp {
+                    cached.catalog.clone()
+                } else {
+                    let loaded: PersistedAdapterCatalog = read_json_bounded(&p)?;
+                    ensure!(
+                        loaded.schema == ROUTE_CATALOG_SCHEMA
+                            && loaded.binding_digest == bind_digest
+                            && loaded.repo_id == self.config.repo_id,
+                        "Direct S3 route persisted catalog owner mismatch"
+                    );
+                    loaded
+                }
+            } else {
+                let loaded: PersistedAdapterCatalog = read_json_bounded(&p)?;
+                ensure!(
+                    loaded.schema == ROUTE_CATALOG_SCHEMA
+                        && loaded.binding_digest == bind_digest
+                        && loaded.repo_id == self.config.repo_id,
+                    "Direct S3 route persisted catalog owner mismatch"
+                );
+                loaded
+            }
+        };
+        let res = f(&mut cat)?;
+        write_json_atomic_replace(&p, &cat)?;
+        let new_stamp = Self::file_stamp(&p);
+        *cache_guard = Some(CachedAdapterCatalog {
+            stamp: new_stamp,
+            catalog: cat,
+        });
+        Ok(res)
+    }
+
+    fn require_key_material(&self) -> Result<(&str, &PublicParameters)> {
+        let params = self
+            .config
+            .key_params
+            .as_ref()
+            .context("Direct S3 Pack/Split requires PublicParameters for authenticated manifests")?;
+        let master = self
+            .master_key
+            .as_deref()
+            .filter(|k| !k.is_empty())
+            .context("Direct S3 Pack/Split requires master key (set master_key_env or pass key)")?;
+        Ok((master, params))
+    }
+
+    fn build_pack_codec(&self) -> Result<DataPackKeySuite> {
+        let (master, params) = self.require_key_material()?;
+        // Derive with encrypted=true so a single DataPackKeySuite can authenticate
+        // manifests/footers and handle both encrypted and clear records in the repo.
+        DataPackKeySuite::new(master, params, &self.config.binding, true)
+    }
+
+    fn ensure_qualified_once(&self) -> Result<()> {
+        if self.qualified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let row = qualify_direct_pack_split_store(&self.store, "p6-adapter-open");
+        ensure!(
+            row.support.remote_pack_split_enabled(),
+            "Direct Pack/Split disabled for backend '{}': {:?}",
+            row.backend_scheme,
+            row.support
+        );
+        self.qualified.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn open_pack_session(&self) -> Result<DirectS3DataPackSession> {
+        self.ensure_qualified_once()?;
+        DirectS3DataPackSession::open_prequalified(
+            self.store.clone(),
+            self.config.binding.clone(),
+            &self.config.repo_id,
+            &self.config.owner_incarnation,
+            &self.config.remote_epoch,
+            &self.pack_state_dir(),
+        )
+    }
+
+    #[cfg(windows)]
+    fn open_split_session(&self) -> Result<DirectS3SplitV4Session> {
+        self.ensure_qualified_once()?;
+        DirectS3SplitV4Session::open_prequalified(
+            self.store.clone(),
+            self.config.binding.clone(),
+            &self.config.repo_id,
+            &self.split_state_dir(),
+        )
+    }
+}
+
+fn active_journal_files_present(state_root: &Path) -> Vec<&'static str> {
+    let mut active = Vec::new();
+    if state_root
+        .join("pack-session")
+        .join("s3-data-pack-journal")
+        .join("active-intent.json")
+        .exists()
+    {
+        active.push("pack-session/s3-data-pack-journal/active-intent.json");
+    }
+    #[cfg(windows)]
+    if state_root
+        .join("split-session")
+        .join("s3-data-split-journal")
+        .join("active-split-intent.json")
+        .exists()
+    {
+        active.push("split-session/s3-data-split-journal/active-split-intent.json");
+    }
+    active
+}
+
+impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
+    fn verify_owner_snapshot(&self, owner: &RouteOwnerSnapshot) -> Result<()> {
+        owner.validate()?;
+        ensure!(
+            owner.binding == self.config.binding
+                && owner.destination_digest == self.config.destination_digest
+                && owner.repo_id == self.config.repo_id
+                && owner.owner_incarnation == self.config.owner_incarnation
+                && owner.remote_epoch == self.config.remote_epoch
+                && owner.selection_revision == self.config.expected_selection_revision
+                && owner.policy_revision == self.config.expected_policy_revision
+                && owner.split_revision == self.config.expected_split_revision,
+            "Direct S3 durable catalog owner snapshot mismatch"
+        );
+        // Caller already proved live S3 qualification and bound `qualification_digest`
+        // into the validated `RouteOwnerSnapshot`.
+        if self.store.is_s3() {
+            self.qualified.store(true, Ordering::Release);
+        }
+        self.with_catalog_locked(|_| ())?;
+        Ok(())
+    }
+
+    fn inspect_unresolved_hold(&self) -> Result<Option<String>> {
+        let active_journals = active_journal_files_present(&self.state_root);
+        if active_journals.is_empty() {
+            return Ok(None);
+        }
+        if !self.store.is_s3() {
+            return Ok(Some(format!(
+                "unresolved local Direct S3 journal ({}) present on non-S3 store",
+                active_journals.join(", ")
+            )));
+        }
+        let pack_intent = self
+            .pack_state_dir()
+            .join("s3-data-pack-journal")
+            .join("active-intent.json");
+        if pack_intent.exists() {
+            let codec = self.build_pack_codec()?;
+            let session = self.open_pack_session()?;
+            let status = session.reopen_inspect_and_confirm(&codec)?;
+            if !matches!(status, PackReopenStatus::CleanIdle { .. }) {
+                return Ok(Some(format!(
+                    "unresolved Data Pack journal hold: {status:?}"
+                )));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let split_intent = self
+                .split_state_dir()
+                .join("s3-data-split-journal")
+                .join("active-split-intent.json");
+            if split_intent.exists() {
+                let session = self.open_split_session()?;
+                let status = session.reopen_split_inspect()?;
+                if !matches!(status, SplitReopenStatus::CleanIdle { .. }) {
+                    return Ok(Some(format!(
+                        "unresolved Split V4 journal hold: {status:?}"
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn lookup_committed(&self, canonical_path: &str) -> Result<Option<CommittedRouteRecord>> {
+        self.with_catalog_locked(|cat| cat.records.get(canonical_path).cloned())
+    }
+
+    fn list_committed(&self) -> Result<Vec<CommittedRouteRecord>> {
+        self.with_catalog_locked(|cat| cat.records.values().cloned().collect())
+    }
+
+    fn next_pack_logical_revision(&self, logical_id: &str) -> Result<u64> {
+        let cur = self.with_catalog_locked(|cat| {
+            cat.pack_revisions.get(logical_id).copied().unwrap_or(0)
+        })?;
+        cur.checked_add(1).context("pack logical_revision overflow")
+    }
+
+    fn publish_pack_group(
+        &self,
+        owner: &RouteOwnerSnapshot,
+        group: &PreparedPackGroup,
+    ) -> Result<PackGroupCommitOutcome> {
+        self.verify_owner_snapshot(owner)?;
+        ensure!(
+            group.members.len() >= 2,
+            "refusing to publish Pack group with fewer than 2 peers"
+        );
+        let codec = self.build_pack_codec()?;
+        let session = self.open_pack_session()?;
+
+        let mut inputs = Vec::with_capacity(group.members.len());
+        for m in &group.members {
+            let bytes = fs::read(&m.held_source_path).with_context(|| {
+                format!("read held pack source {}", m.held_source_path.display())
+            })?;
+            ensure!(
+                bytes.len() as u64 == m.logical_bytes
+                    && hash_b3(&bytes) == m.logical_blake3
+                    && hash_sha256(&bytes) == m.logical_sha256,
+                "held source drifted before Pack publication: {}",
+                m.relative_path
+            );
+            inputs.push(LogicalPackInput {
+                relative_path: m.relative_path.clone(),
+                directory_id: m.directory_id.clone(),
+                parent_id: m.parent_id.clone(),
+                logical_id: m.logical_id.clone(),
+                logical_revision: m.logical_revision,
+                policy_revision: m.policy_revision,
+                bytes,
+            });
+        }
+
+        let outcome = session.publish_directory_batch(
+            &inputs,
+            group.desired_format,
+            group.encrypted,
+            group.key_version,
+            group.pack_target_bytes,
+            &codec,
+            PackFaultBoundary::None,
+        )?;
+
+        match outcome {
+            PackPublishOutcome::SingletonPendingHold {
+                held_singleton_paths,
+            } => Ok(PackGroupCommitOutcome::SingletonPendingHold {
+                held_singleton_paths,
+            }),
+            PackPublishOutcome::ConflictHold {
+                proposal_id,
+                attempted_generation,
+                http_status,
+            } => Ok(PackGroupCommitOutcome::ConflictHold {
+                proposal_id,
+                http_status,
+                reason: format!(
+                    "Data Pack generation {attempted_generation} CAS conflict (HTTP {http_status})"
+                ),
+            }),
+            PackPublishOutcome::InterruptedHold {
+                proposal_id,
+                boundary,
+                reason,
+            } => Ok(PackGroupCommitOutcome::InterruptedHold {
+                proposal_id,
+                boundary,
+                reason,
+            }),
+            PackPublishOutcome::Committed(receipt) => {
+                let manifest = session.observe_manifest_readonly(&receipt.head.manifest, &codec)?;
+                let held_set: BTreeSet<String> = receipt
+                    .held_singleton_paths
+                    .iter()
+                    .map(|p| p.to_lowercase())
+                    .collect();
+                let mut committed = Vec::new();
+                self.mutate_catalog_locked(|cat| {
+                    for m in &group.members {
+                        if held_set.contains(&m.canonical_path) {
+                            continue;
+                        }
+                        let entry = manifest
+                            .entries
+                            .get(&format!("data:{}", m.logical_id))
+                            .with_context(|| {
+                                format!(
+                                    "committed Data Pack manifest missing logical_id {}",
+                                    m.logical_id
+                                )
+                            })?;
+                        let record = CommittedRouteRecord {
+                            relative_path: m.relative_path.clone(),
+                            canonical_path: m.canonical_path.clone(),
+                            directory_id: m.directory_id.clone(),
+                            logical_id: m.logical_id.clone(),
+                            source_identity_digest: m.source_identity_digest.clone(),
+                            logical_bytes: m.logical_bytes,
+                            logical_blake3: m.logical_blake3.clone(),
+                            logical_sha256: m.logical_sha256.clone(),
+                            wire_bytes: m.wire_bytes,
+                            selection_revision: owner.selection_revision,
+                            policy_revision: owner.policy_revision,
+                            split_revision: owner.split_revision,
+                            layout: CommittedLayoutPointer::DataPack {
+                                logical_id: m.logical_id.clone(),
+                                logical_revision: m.logical_revision,
+                                generation: receipt.generation,
+                                pack_id: entry.pack_id.clone(),
+                                offset: entry.offset,
+                                stored_len: entry.stored_len,
+                                head_etag: receipt.head.etag.clone(),
+                                manifest_seal: receipt.head.manifest.clone(),
+                                pack_etags: receipt.pack_etags.clone(),
+                                format: entry.identity.format,
+                                encrypted: entry.identity.encrypted,
+                                key_version: entry.identity.key_version,
+                            },
+                        };
+                        cat.pack_revisions
+                            .insert(m.logical_id.clone(), m.logical_revision);
+                        cat.records.insert(m.canonical_path.clone(), record.clone());
+                        committed.push(record);
+                    }
+                    Ok(())
+                })?;
+                Ok(PackGroupCommitOutcome::Committed {
+                    generation: receipt.generation,
+                    pack_count: receipt.pack_count,
+                    head_etag: receipt.head.etag,
+                    records: committed,
+                    held_singleton_paths: receipt.held_singleton_paths,
+                })
+            }
+        }
+    }
+
+    fn publish_split_file(
+        &self,
+        owner: &RouteOwnerSnapshot,
+        file: &PreparedSplitCandidate,
+    ) -> Result<SplitFileCommitOutcome> {
+        self.verify_owner_snapshot(owner)?;
+        #[cfg(not(windows))]
+        {
+            let _ = file;
+            bail!("Direct S3 Split V4 streaming execution requires Windows x64")
+        }
+        #[cfg(windows)]
+        {
+            let (master, params) = self.require_key_material()?;
+            let manifest_codec = LargeChunkManifestCodecV4::new(
+                master,
+                params,
+                &self.config.binding,
+                &self.config.repo_id,
+            )?;
+            let split_key_holder = if file.encrypted {
+                let (crypt, domain) = derive_split_content_crypt(
+                    master,
+                    params,
+                    &owner.binding_digest,
+                    &self.config.repo_id,
+                )?;
+                Some((crypt, domain))
+            } else {
+                None
+            };
+            let content_key = split_key_holder.as_ref().map(|(crypt, domain)| {
+                ContentKeyMaterial::new(params.key_version, crypt, master, Some(domain.as_str()))
+            });
+            let transform = CombinedTransformSpec::combined(
+                format_to_v2(file.format),
+                6,
+                file.encrypted,
+                file.key_version,
+            );
+            let split_mode = match file.split_setting {
+                SplitSettingV2::Configured {
+                    format,
+                    threshold_bytes,
+                    part_bytes,
+                } => {
+                    let ext_fmt = match format {
+                        SplitFormatV2::OpenListFolder => {
+                            ExternalChunkFormat::openlist_default(".part", true)
+                        }
+                        SplitFormatV2::RcloneSimpleJson => {
+                            ExternalChunkFormat::rclone_default(None)
+                        }
+                    };
+                    LargeSplitMode::Explicit(LargeSplitConfig {
+                        format: ext_fmt,
+                        threshold_bytes,
+                        part_bytes,
+                    })
+                }
+                SplitSettingV2::Off => {
+                    bail!("refusing to publish Split V4 when split setting is Off")
+                }
+            };
+            let limits = file.limits.to_large_scale_limits()?;
+            let session = self.open_split_session()?;
+            let outcome = session.publish_large_file_split_v4(
+                &file.held_source_path,
+                &file.logical_name,
+                transform,
+                content_key.as_ref(),
+                &split_mode,
+                limits,
+                &manifest_codec,
+                SplitFaultBoundary::None,
+            )?;
+
+            match outcome {
+                SplitPublishOutcome::ConflictHold {
+                    proposal_id,
+                    attempted_generation,
+                    http_status,
+                } => Ok(SplitFileCommitOutcome::ConflictHold {
+                    proposal_id,
+                    http_status,
+                    reason: format!(
+                        "Split V4 generation {attempted_generation} CAS conflict (HTTP {http_status})"
+                    ),
+                }),
+                SplitPublishOutcome::InterruptedHold {
+                    proposal_id,
+                    boundary,
+                    reason,
+                } => Ok(SplitFileCommitOutcome::InterruptedHold {
+                    proposal_id,
+                    boundary,
+                    reason,
+                }),
+                SplitPublishOutcome::Committed(receipt) => {
+                    ensure!(
+                        receipt.logical_bytes == file.logical_bytes
+                            && receipt.logical_blake3 == file.logical_blake3
+                            && receipt.logical_sha256 == file.logical_sha256,
+                        "Split V4 committed digest differed from held source: {}",
+                        file.relative_path
+                    );
+                    let record = CommittedRouteRecord {
+                        relative_path: file.relative_path.clone(),
+                        canonical_path: file.canonical_path.clone(),
+                        directory_id: file.directory_id.clone(),
+                        logical_id: file.logical_id.clone(),
+                        source_identity_digest: file.source_identity_digest.clone(),
+                        logical_bytes: receipt.logical_bytes,
+                        logical_blake3: receipt.logical_blake3,
+                        logical_sha256: receipt.logical_sha256,
+                        wire_bytes: receipt.wire_bytes,
+                        selection_revision: owner.selection_revision,
+                        policy_revision: owner.policy_revision,
+                        split_revision: owner.split_revision,
+                        layout: CommittedLayoutPointer::DataSplitV4 {
+                            logical_id: file.logical_id.clone(),
+                            logical_name: receipt.logical_name,
+                            generation: receipt.generation,
+                            proposal_id: receipt.proposal_id,
+                            data_parts_count: receipt.data_parts_count,
+                            sidecar_present: receipt.sidecar_present,
+                            head_etag: receipt.head_etag,
+                            envelope_seal: receipt.envelope_seal,
+                            format: file.format,
+                            encrypted: file.encrypted,
+                            key_version: file.key_version,
+                        },
+                    };
+                    self.mutate_catalog_locked(|cat| {
+                        cat.records
+                            .insert(file.canonical_path.clone(), record.clone());
+                        Ok(())
+                    })?;
+                    Ok(SplitFileCommitOutcome::Committed { record })
+                }
+            }
+        }
+    }
+
+    fn record_runtime_status(&self, status: &DirectS3RouteRuntimeStatus) -> Result<()> {
+        let _guard = self.catalog_cache.lock().unwrap();
+        write_json_atomic_replace(&self.status_path(), status)?;
+        Ok(())
+    }
+
+    fn load_runtime_status(&self) -> Result<Option<DirectS3RouteRuntimeStatus>> {
+        let _guard = self.catalog_cache.lock().unwrap();
+        let p = self.status_path();
+        if !p.exists() {
+            return Ok(None);
+        }
+        let status: DirectS3RouteRuntimeStatus = read_json_bounded(&p)?;
+        ensure!(
+            status.schema == ROUTE_STATUS_SCHEMA,
+            "unsupported Direct S3 route status schema {}",
+            status.schema
+        );
+        Ok(Some(status))
+    }
+
+    fn cold_read_committed(
+        &self,
+        record: &CommittedRouteRecord,
+        output_path: &Path,
+    ) -> Result<ColdReadVerificationReceipt> {
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        match &record.layout {
+            CommittedLayoutPointer::DataPack {
+                logical_id,
+                generation,
+                manifest_seal,
+                pack_etags,
+                ..
+            } => {
+                let codec = self.build_pack_codec()?;
+                let session = self.open_pack_session()?;
+                let cold = session.cold_read_historical_record(
+                    manifest_seal,
+                    pack_etags,
+                    logical_id,
+                    &codec,
+                )?;
+                let got_b3 = hash_b3(&cold.plaintext);
+                let got_sha256 = hash_sha256(&cold.plaintext);
+                ensure!(
+                    cold.plaintext.len() as u64 == record.logical_bytes
+                        && got_b3 == record.logical_blake3
+                        && got_sha256 == record.logical_sha256,
+                    "Data Pack cold-read digest mismatch for {}",
+                    record.relative_path
+                );
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(output_path)?;
+                f.write_all(&cold.plaintext)?;
+                f.sync_all()?;
+                Ok(ColdReadVerificationReceipt {
+                    relative_path: record.relative_path.clone(),
+                    layout: "data_pack".into(),
+                    generation: *generation,
+                    logical_bytes: record.logical_bytes,
+                    logical_blake3: got_b3,
+                    logical_sha256: got_sha256,
+                    range_206_count: 1,
+                    output_path: output_path.to_string_lossy().into_owned(),
+                })
+            }
+            CommittedLayoutPointer::DataSplitV4 {
+                generation,
+                envelope_seal,
+                encrypted,
+                ..
+            } => {
+                #[cfg(not(windows))]
+                {
+                    let _ = (generation, envelope_seal, encrypted);
+                    bail!("Direct S3 Split V4 cold read requires Windows x64")
+                }
+                #[cfg(windows)]
+                {
+                    let (master, params) = self.require_key_material()?;
+                    let binding_digest = pack_binding(&self.config.binding)?;
+                    let manifest_codec = LargeChunkManifestCodecV4::new(
+                        master,
+                        params,
+                        &self.config.binding,
+                        &self.config.repo_id,
+                    )?;
+                    let split_key_holder = if *encrypted {
+                        let (crypt, domain) = derive_split_content_crypt(
+                            master,
+                            params,
+                            &binding_digest,
+                            &self.config.repo_id,
+                        )?;
+                        Some((crypt, domain))
+                    } else {
+                        None
+                    };
+                    let content_key = split_key_holder.as_ref().map(|(crypt, domain)| {
+                        ContentKeyMaterial::new(
+                            params.key_version,
+                            crypt,
+                            master,
+                            Some(domain.as_str()),
+                        )
+                    });
+                    let limits = self.config.limits.to_large_scale_limits()?;
+                    let session = self.open_split_session()?;
+                    let (import_receipt, range_receipts) = session.cold_read_split_v4_to_path(
+                        Some(envelope_seal),
+                        content_key.as_ref(),
+                        &manifest_codec,
+                        output_path,
+                        limits,
+                    )?;
+                    ensure!(
+                        import_receipt.logical_bytes == record.logical_bytes
+                            && import_receipt.logical_blake3 == record.logical_blake3
+                            && import_receipt.logical_sha256 == record.logical_sha256,
+                        "Split V4 cold-read digest mismatch for {}",
+                        record.relative_path
+                    );
+                    Ok(ColdReadVerificationReceipt {
+                        relative_path: record.relative_path.clone(),
+                        layout: "data_split_v4".into(),
+                        generation: *generation,
+                        logical_bytes: import_receipt.logical_bytes,
+                        logical_blake3: import_receipt.logical_blake3,
+                        logical_sha256: import_receipt.logical_sha256,
+                        range_206_count: range_receipts.len(),
+                        output_path: output_path.to_string_lossy().into_owned(),
+                    })
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Held Local Source & Post-Transform Wire Measurement
+// ============================================================================
+
+struct HeldLocalSource {
+    relative_path: String,
+    canonical_path: String,
+    parent_dir: String,
+    directory_id: String,
+    parent_id: String,
+    logical_id: String,
+    source_identity_digest: String,
+    logical_bytes: u64,
+    logical_blake3: String,
+    logical_sha256: String,
+    held_stage_path: PathBuf,
+    /// Keeps the original local source handle open with `FILE_SHARE_READ` on
+    /// Windows so concurrent writers cannot mutate it while we route/publish.
+    _source_guard: File,
+}
+
+fn open_held_source_file(full_path: &Path) -> Result<(File, String)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        let meta = fs::symlink_metadata(full_path)?;
+        ensure!(
+            meta.is_file()
+                && !meta.file_type().is_symlink()
+                && (meta.file_attributes() & 0x400) == 0,
+            "Direct S3 route refuses symlink/reparse or non-regular file: {}",
+            full_path.display()
+        );
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(full_path)?;
+        let opened_meta = file.metadata()?;
+        ensure!(
+            opened_meta.is_file() && (opened_meta.file_attributes() & 0x400) == 0,
+            "held source changed type on open: {}",
+            full_path.display()
+        );
+        let phys_id = crate::managed_local_security::identity(full_path, false)?;
+        Ok((file, phys_id))
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = fs::symlink_metadata(full_path)?;
+        ensure!(
+            meta.is_file() && !meta.file_type().is_symlink(),
+            "Direct S3 route refuses symlink or non-regular file: {}",
+            full_path.display()
+        );
+        let file = OpenOptions::new().read(true).open(full_path)?;
+        let phys_id = format!("posix:{}:{}", full_path.display(), meta.len());
+        Ok((file, phys_id))
+    }
+}
+
+/// Fast-path verification for an already-committed file: holds the source open
+/// (with `FILE_SHARE_READ` on Windows), verifies exact byte length, physical
+/// identity, and streaming BLAKE3 without creating or fsyncing a temp stage copy.
+fn verify_unchanged_committed_without_staging(
+    workspace_root: &Path,
+    relative_path: &str,
+    existing: &CommittedRouteRecord,
+    max_logical_bytes: u64,
+    selection_revision: u64,
+    policy_revision: u64,
+    split_revision: u64,
+) -> Result<bool> {
+    if existing.selection_revision != selection_revision
+        || existing.policy_revision != policy_revision
+        || existing.split_revision != split_revision
+    {
+        return Ok(false);
+    }
+    let full_path = workspace_root.join(relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let (mut source_file, phys_id_before) = open_held_source_file(&full_path)?;
+    let expected_len = source_file.metadata()?.len();
+    if expected_len != existing.logical_bytes || expected_len > max_logical_bytes {
+        return Ok(false);
+    }
+    let mut b3 = blake3::Hasher::new();
+    let mut buf = vec![0u8; STREAM_IO_BUF];
+    let mut total = 0u64;
+    loop {
+        let n = source_file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .context("source size overflow")?;
+        if total > expected_len {
+            return Ok(false);
+        }
+        b3.update(&buf[..n]);
+    }
+    if total != expected_len || source_file.metadata()?.len() != expected_len {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        let phys_id_after = crate::managed_local_security::identity(&full_path, false)?;
+        if phys_id_after != phys_id_before {
+            return Ok(false);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = phys_id_before;
+    Ok(b3.finalize().to_hex().as_str() == existing.logical_blake3)
+}
+
+fn hold_and_stage_local_source(
+    workspace_root: &Path,
+    stage_dir: &Path,
+    binding_digest: &str,
+    relative_path: &str,
+    max_logical_bytes: u64,
+    idx: usize,
+) -> Result<HeldLocalSource> {
+    let canonical_path = canonical_logical_path(relative_path)?;
+    let full_path = workspace_root.join(relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let (mut source_file, phys_id_before) = open_held_source_file(&full_path)?;
+    let expected_len = source_file.metadata()?.len();
+    ensure!(
+        expected_len <= max_logical_bytes,
+        "local file '{}' exceeds max_logical_bytes ({} > {})",
+        relative_path,
+        expected_len,
+        max_logical_bytes
+    );
+
+    let staged_name = format!("held-{idx:06}-{}.bin", &hash_b3(canonical_path.as_bytes())[..16]);
+    let held_stage_path = stage_dir.join(staged_name);
+    let mut staged = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&held_stage_path)?;
+
+    let mut b3 = blake3::Hasher::new();
+    let mut sha = Sha256::new();
+    let mut buf = vec![0u8; STREAM_IO_BUF];
+    let mut total = 0u64;
+    loop {
+        let n = source_file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .context("source size overflow")?;
+        ensure!(total <= max_logical_bytes, "source grew past max_logical_bytes");
+        b3.update(&buf[..n]);
+        sha.update(&buf[..n]);
+        staged.write_all(&buf[..n])?;
+    }
+    staged.sync_all()?;
+    drop(staged);
+
+    ensure!(
+        total == expected_len && source_file.metadata()?.len() == expected_len,
+        "held local source size drifted during staging: {relative_path}"
+    );
+    #[cfg(windows)]
+    {
+        let phys_id_after = crate::managed_local_security::identity(&full_path, false)?;
+        ensure!(
+            phys_id_after == phys_id_before,
+            "held local source physical identity changed during staging: {relative_path}"
+        );
+    }
+
+    let logical_blake3 = b3.finalize().to_hex().to_string();
+    let logical_sha256 = format!("{:x}", sha.finalize());
+    let source_identity_digest = hash_b3(
+        format!("{phys_id_before}\0{canonical_path}\0{total}\0{logical_blake3}").as_bytes(),
+    );
+    let parent_dir = parent_dir_of(&canonical_path).to_owned();
+    let directory_id = derive_directory_id(binding_digest, &parent_dir);
+    let parent_id = derive_parent_id(binding_digest, &parent_dir);
+    let logical_id = derive_logical_id(binding_digest, &canonical_path);
+
+    Ok(HeldLocalSource {
+        relative_path: relative_path.to_owned(),
+        canonical_path,
+        parent_dir,
+        directory_id,
+        parent_id,
+        logical_id,
+        source_identity_digest,
+        logical_bytes: total,
+        logical_blake3,
+        logical_sha256,
+        held_stage_path,
+        _source_guard: source_file,
+    })
+}
+
+struct OwnedWireObservation {
+    logical_bytes: u64,
+    wire_bytes: u64,
+    format: Format,
+    encrypted: bool,
+    key_version: Option<u32>,
+    exact_small_wire: Option<Vec<u8>>,
+}
+
+impl OwnedWireObservation {
+    fn as_borrowed(&self) -> WireObservation<'_> {
+        WireObservation {
+            logical_bytes: self.logical_bytes,
+            wire_bytes: self.wire_bytes,
+            format: self.format,
+            encrypted: self.encrypted,
+            key_version: self.key_version,
+            exact_small_wire: self.exact_small_wire.as_deref(),
+        }
+    }
+}
+
+/// Measures the ACTUAL post-transform wire length (`Compress -> Encrypt`) on the
+/// held local source, using the exact same streaming transform codec as Split V4.
+fn measure_post_transform_wire(
+    held: &HeldLocalSource,
+    effective: Effective,
+    split_setting: SplitSettingV2,
+    limits: RouteLimitsConfig,
+    binding_digest: &str,
+    repo_id: &str,
+    master_key: Option<&str>,
+    key_params: Option<&PublicParameters>,
+    probe_dir: &Path,
+) -> Result<OwnedWireObservation> {
+    let format = compression_to_format(effective.compress);
+    let encrypted = effective.content_crypt;
+    let key_version = if encrypted {
+        let params = key_params.context("encrypted rule missing PublicParameters")?;
+        Some(params.key_version)
+    } else {
+        None
+    };
+
+    let needs_rclone_small_bytes = |wire_len: u64| {
+        matches!(
+            split_setting,
+            SplitSettingV2::Configured {
+                format: SplitFormatV2::RcloneSimpleJson,
+                threshold_bytes,
+                ..
+            } if wire_len <= threshold_bytes && wire_len <= large_file_chunk::RCLONE_META_READ_MAX as u64
+        )
+    };
+
+    if effective.compress == Compression::Off {
+        let wire_bytes = if encrypted {
+            RcloneCrypt::encrypted_size(held.logical_bytes)
+        } else {
+            held.logical_bytes
+        };
+        let exact_small_wire = if needs_rclone_small_bytes(wire_bytes) {
+            let plain = fs::read(&held.held_stage_path)?;
+            if encrypted {
+                let (master, params) = (
+                    master_key.context("missing master key for encrypted small wire probe")?,
+                    key_params.context("missing PublicParameters")?,
+                );
+                let (crypt, _) = derive_split_content_crypt(master, params, binding_digest, repo_id)?;
+                let mut enc = Vec::new();
+                crypt.encrypt(&plain[..], &mut enc)?;
+                Some(enc)
+            } else {
+                Some(plain)
+            }
+        } else {
+            None
+        };
+        return Ok(OwnedWireObservation {
+            logical_bytes: held.logical_bytes,
+            wire_bytes,
+            format,
+            encrypted,
+            key_version,
+            exact_small_wire,
+        });
+    }
+
+    // Actual streaming compression measurement (O(1) bounded memory, identical codec to Split V4).
+    let compress_tmp = tempfile::Builder::new()
+        .prefix("cs-r23-wire-probe-")
+        .tempdir_in(probe_dir)?;
+    let mut reader = File::open(&held.held_stage_path)?;
+    reader.seek(SeekFrom::Start(0))?;
+    let expected_logical = ExpectedLogical {
+        len: held.logical_bytes,
+        blake3: *blake3::Hash::from_hex(&held.logical_blake3)?.as_bytes(),
+    };
+    let sdk_limits = DecodeStageLimits {
+        max_plain: limits.max_logical_bytes,
+        max_stored: limits.max_wire_bytes,
+        max_metadata: limits.max_sidecar_bytes,
+    };
+    let pair = transform::encode_rclone_pair_large_to_private_stage(
+        leaf_name_of(&held.relative_path),
+        &mut reader,
+        expected_logical,
+        compression_to_v2(effective.compress),
+        6,
+        sdk_limits,
+        compress_tmp.path(),
+    )?;
+    let compressed_len = pair.data_len;
+    let wire_bytes = if encrypted {
+        RcloneCrypt::encrypted_size(compressed_len)
+    } else {
+        compressed_len
+    };
+    let exact_small_wire = if needs_rclone_small_bytes(wire_bytes) {
+        let compressed_bytes = fs::read(pair.data_path())?;
+        if encrypted {
+            let (master, params) = (
+                master_key.context("missing master key for encrypted small wire probe")?,
+                key_params.context("missing PublicParameters")?,
+            );
+            let (crypt, _) = derive_split_content_crypt(master, params, binding_digest, repo_id)?;
+            let mut enc = Vec::new();
+            crypt.encrypt(&compressed_bytes[..], &mut enc)?;
+            Some(enc)
+        } else {
+            Some(compressed_bytes)
+        }
+    } else {
+        None
+    };
+    drop(pair);
+
+    Ok(OwnedWireObservation {
+        logical_bytes: held.logical_bytes,
+        wire_bytes,
+        format,
+        encrypted,
+        key_version,
+        exact_small_wire,
+    })
+}
+
+// ============================================================================
+// Direct S3 Automatic Route Attachment & Pass Execution Engine
+// ============================================================================
+
+/// Runtime attachment bound to a `Direct` workspace when explicitly opted-in.
+pub struct DirectS3RouteAttachment {
+    pub config: DirectS3RouteConfig,
+    pub master_key: Option<String>,
+    pub adapter: Arc<dyn DirectS3DurableCatalogAdapter>,
+    pub cached_qualification: Option<DirectBackendMatrixRow>,
+    pub last_report: Option<DirectS3RoutePassReport>,
+}
+
+impl DirectS3RouteAttachment {
+    /// Load explicit opt-in attachment from `state_dir/direct-s3-processor-route.json`
+    /// if present. Returns `Ok(None)` when opt-in is not enabled (`LegacyNotEnrolled`).
+    pub fn load_default_if_enabled(
+        store: &Store,
+        state_dir: &Path,
+        master_key_override: Option<String>,
+    ) -> Result<Option<Self>> {
+        let Some(config) = DirectS3RouteConfig::load_if_present(state_dir)? else {
+            return Ok(None);
+        };
+        if !config.enabled {
+            return Ok(None);
+        }
+        let resolved_key = resolve_master_key(&config, master_key_override);
+        let adapter = Arc::new(P6SessionCatalogAdapter::new(
+            store.clone(),
+            config.clone(),
+            state_dir,
+            resolved_key.clone(),
+        )?);
+        Ok(Some(Self {
+            config,
+            master_key: resolved_key,
+            adapter,
+            cached_qualification: None,
+            last_report: None,
+        }))
+    }
+
+    /// Construct an explicit opt-in attachment with a caller-supplied durable
+    /// catalog/publication adapter (the zero-conflict integration seam for R2-4 / E).
+    pub fn with_custom_adapter(
+        config: DirectS3RouteConfig,
+        master_key: Option<String>,
+        adapter: Arc<dyn DirectS3DurableCatalogAdapter>,
+    ) -> Result<Self> {
+        config.validate()?;
+        ensure!(
+            config.enabled,
+            "DirectS3RouteAttachment requires enabled=true config"
+        );
+        let resolved_key = resolve_master_key(&config, master_key);
+        Ok(Self {
+            config,
+            master_key: resolved_key,
+            adapter,
+            cached_qualification: None,
+            last_report: None,
+        })
+    }
+
+    pub fn set_master_key(&mut self, key: Option<String>) {
+        self.master_key = resolve_master_key(&self.config, key);
+    }
+
+    pub fn has_key_ready(&self) -> bool {
+        self.config.key_params.is_some()
+            && self
+                .master_key
+                .as_deref()
+                .is_some_and(|k| !k.is_empty() && k.len() <= 1024)
+    }
+}
+
+pub fn resolve_master_key(
+    config: &DirectS3RouteConfig,
+    override_key: Option<String>,
+) -> Option<String> {
+    if let Some(k) = override_key.filter(|v| !v.is_empty()) {
+        return Some(k);
+    }
+    if let Some(env_name) = config.master_key_env.as_deref() {
+        if let Ok(v) = std::env::var(env_name) {
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn store_operator_root(store: &Store) -> String {
+    match store {
+        Store::Remote { op, .. } => op.info().root().to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn path_identity_digest(path: &Path) -> Result<String> {
+    #[cfg(windows)]
+    {
+        if let Ok(id) = crate::managed_local_security::identity(path, true) {
+            return Ok(hash_b3(id.as_bytes()));
+        }
+    }
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    Ok(hash_b3(canon.to_string_lossy().as_bytes()))
+}
+
+fn backend_evidence_from_row(row: &DirectBackendMatrixRow) -> BackendEvidence {
+    match &row.support {
+        DirectPackSplitSupport::SupportedRemoteConditional { .. } => {
+            BackendEvidence::QualifiedS3Conditional
+        }
+        DirectPackSplitSupport::ExplicitlyUnsupported { .. }
+        | DirectPackSplitSupport::SupportedLocalAtomicBaseline { .. } => {
+            BackendEvidence::Unsupported
+        }
+        DirectPackSplitSupport::UntestedExplicitlyDisabled { .. } => BackendEvidence::Unknown,
+    }
+}
+
+/// Inputs supplied by `Direct::sync_with_journal_boundary` for an opted-in pass.
+pub struct DirectPassInputs<'a> {
+    pub workspace_root: &'a Path,
+    pub state_dir: &'a Path,
+    pub store: &'a Store,
+    pub selection_binding: &'a Binding,
+    pub index_epoch: &'a str,
+    pub destination_fingerprint: &'a str,
+    pub owner_bytes: &'a [u8],
+    pub rules: &'a Rules,
+    pub observed_files: &'a [String],
+}
+
+/// Execute one opted-in Direct S3 Pack/Split routing pass.
+///
+/// Guarantees:
+/// - Never writes to ordinary Raw (`files/...`).
+/// - Verifies workspace binding, selection/policy/split revisions, live backend
+///   qualification, unresolved durable holds, and held local sources before any
+///   remote Pack/Split publication.
+/// - Routes strictly by ACTUAL post-transform wire length.
+/// - Persists structured runtime status via `attachment.adapter`.
+pub fn execute_opted_in_direct_s3_pass(
+    attachment: &mut DirectS3RouteAttachment,
+    inputs: &DirectPassInputs<'_>,
+) -> Result<DirectS3RoutePassReport> {
+    let cfg = attachment.config.clone();
+    cfg.validate()?;
+
+    // 1. Live backend capability qualification (cached per open Direct session once qualified).
+    let qualification = match &attachment.cached_qualification {
+        Some(row) if row.support.remote_pack_split_enabled() => row.clone(),
+        _ => {
+            let row = qualify_direct_pack_split_store(inputs.store, "direct-s3-auto-route");
+            attachment.cached_qualification = Some(row.clone());
+            row
+        }
+    };
+    let backend_evidence = backend_evidence_from_row(&qualification);
+
+    // 2. Load and verify live Selection policy and revisions.
+    let sel_store = LocalPolicyStore::open(
+        inputs.state_dir.to_path_buf(),
+        inputs.selection_binding.clone(),
+    )
+    .map_err(|e| anyhow::anyhow!("Direct selection store open failed: {e:?}"))?;
+    let sel_policy = sel_store
+        .load()
+        .map_err(|e| anyhow::anyhow!("Direct selection policy load failed: {e:?}"))?;
+    let selection = sel_policy.selection().clone();
+    let live_selection_rev = sel_policy.revision();
+    let live_dest_digest = hash_b3(inputs.destination_fingerprint.as_bytes());
+
+    let record_hold_and_fail = |attachment: &mut DirectS3RouteAttachment,
+                                reason: String,
+                                hold_kind: Hold|
+     -> Result<DirectS3RoutePassReport> {
+        let committed = attachment.adapter.list_committed().unwrap_or_default();
+        let report = DirectS3RoutePassReport {
+            admission: Admission::ExplicitOptIn,
+            backend_evidence,
+            qualification: qualification.clone(),
+            selection_revision: live_selection_rev,
+            policy_revision: cfg.policy.revision(),
+            split_revision: cfg.split.revision(),
+            packed_files: 0,
+            split_files: 0,
+            already_committed_files: 0,
+            held_singletons: 0,
+            held_other: inputs.observed_files.len(),
+            raw_fallback_count: 0,
+            workspace_hold_reason: Some(reason.clone()),
+            file_outcomes: inputs
+                .observed_files
+                .iter()
+                .map(|p| FileRouteOutcome::Held {
+                    relative_path: p.clone(),
+                    hold: hold_kind,
+                    reason: reason.clone(),
+                })
+                .collect(),
+        };
+        let status = DirectS3RouteRuntimeStatus {
+            schema: ROUTE_STATUS_SCHEMA,
+            enrolled: true,
+            admission: Admission::ExplicitOptIn,
+            binding: Some(cfg.binding.clone()),
+            repo_id: Some(cfg.repo_id.clone()),
+            expected_selection_revision: Some(cfg.expected_selection_revision),
+            expected_policy_revision: Some(cfg.expected_policy_revision),
+            expected_split_revision: Some(cfg.expected_split_revision),
+            qualification: Some(qualification.clone()),
+            unresolved_hold: Some(reason.clone()),
+            committed_count: committed.len(),
+            committed_records: committed,
+            last_pass: Some(report.clone()),
+            raw_fallback_count: 0,
+        };
+        let _ = attachment.adapter.record_runtime_status(&status);
+        attachment.last_report = Some(report);
+        bail!("Direct S3 Pack/Split route HOLD (0 Raw fallback): {reason}")
+    };
+
+    if backend_evidence != BackendEvidence::QualifiedS3Conditional {
+        return record_hold_and_fail(
+            attachment,
+            format!(
+                "backend '{}' failed S3 conditional CAS/206 qualification: {:?}",
+                qualification.backend_scheme, qualification.support
+            ),
+            Hold::UnsupportedBackend,
+        );
+    }
+
+    if inputs.selection_binding != &cfg.binding
+        || live_dest_digest != cfg.destination_digest
+        || live_selection_rev != cfg.expected_selection_revision
+        || cfg.policy.revision() != cfg.expected_policy_revision
+        || cfg.split.revision() != cfg.expected_split_revision
+    {
+        return record_hold_and_fail(
+            attachment,
+            format!(
+                "binding or revision drift (selection live={} expected={}, policy live={} expected={}, split live={} expected={})",
+                live_selection_rev,
+                cfg.expected_selection_revision,
+                cfg.policy.revision(),
+                cfg.expected_policy_revision,
+                cfg.split.revision(),
+                cfg.expected_split_revision
+            ),
+            Hold::BindingOrRevision,
+        );
+    }
+
+    // 3. Build RouteOwnerSnapshot & verify durable owner / unresolved holds.
+    let qual_digest = match &qualification.support {
+        DirectPackSplitSupport::SupportedRemoteConditional { evidence } => {
+            hash_b3(&serde_json::to_vec(evidence)?)
+        }
+        _ => unreachable!(),
+    };
+    let binding_digest = pack_binding(&cfg.binding)?;
+    let owner_snapshot = RouteOwnerSnapshot {
+        binding: cfg.binding.clone(),
+        binding_digest: binding_digest.clone(),
+        destination_digest: live_dest_digest,
+        root_identity_digest: path_identity_digest(inputs.workspace_root)?,
+        state_identity_digest: path_identity_digest(inputs.state_dir)?,
+        owner_record_digest: hash_b3(inputs.owner_bytes),
+        index_epoch_digest: hash_b3(inputs.index_epoch.as_bytes()),
+        repo_id: cfg.repo_id.clone(),
+        owner_incarnation: cfg.owner_incarnation.clone(),
+        remote_epoch: cfg.remote_epoch.clone(),
+        qualification_digest: qual_digest,
+        operator_root: store_operator_root(inputs.store),
+        selection_revision: live_selection_rev,
+        policy_revision: cfg.policy.revision(),
+        split_revision: cfg.split.revision(),
+    };
+    if let Err(err) = attachment.adapter.verify_owner_snapshot(&owner_snapshot) {
+        return record_hold_and_fail(
+            attachment,
+            format!("durable owner snapshot verification failed: {err}"),
+            Hold::BindingOrRevision,
+        );
+    }
+    if let Some(hold_reason) = attachment.adapter.inspect_unresolved_hold()? {
+        return record_hold_and_fail(attachment, hold_reason, Hold::BindingOrRevision);
+    }
+
+    // 4. Hold local sources, skip already-committed unchanged files, and measure
+    //    ACTUAL post-transform wire lengths for pending selected files.
+    let stage_parent = inputs.state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
+    fs::create_dir_all(&stage_parent)?;
+    let stage_tmp = tempfile::Builder::new()
+        .prefix("cs-r23-pass-stage-")
+        .tempdir_in(&stage_parent)?;
+    let probe_tmp = tempfile::Builder::new()
+        .prefix("cs-r23-pass-probe-")
+        .tempdir_in(&stage_parent)?;
+
+    let key_ready = attachment.has_key_ready();
+    let mut outcomes: Vec<FileRouteOutcome> = Vec::new();
+    let mut already_committed_files = 0usize;
+    let mut packed_files = 0usize;
+    let mut split_files = 0usize;
+    let mut held_singletons = 0usize;
+    let mut held_other = 0usize;
+    let mut fatal_hold_reason: Option<String> = None;
+
+    struct CandidateItem {
+        held: HeldLocalSource,
+        excluded: bool,
+        split_setting: Option<SplitSettingV2>,
+        observation: Option<OwnedWireObservation>,
+    }
+
+    let mut candidates: Vec<CandidateItem> = Vec::new();
+
+    for (idx, rel_path) in inputs.observed_files.iter().enumerate() {
+        let excluded = inputs.rules.excludes(rel_path);
+        if selection.classify(rel_path, excluded) != Ok(Scope::Include) {
+            // Unselected / excluded neighbor: never touched or published.
+            continue;
+        }
+        // Fast path: check durable catalog BEFORE copying/fsyncing a temp staged file.
+        if let Ok(canonical_path) = canonical_logical_path(rel_path) {
+            if let Some(existing) = attachment.adapter.lookup_committed(&canonical_path)? {
+                if verify_unchanged_committed_without_staging(
+                    inputs.workspace_root,
+                    rel_path,
+                    &existing,
+                    cfg.limits.max_logical_bytes,
+                    owner_snapshot.selection_revision,
+                    owner_snapshot.policy_revision,
+                    owner_snapshot.split_revision,
+                )
+                .unwrap_or(false)
+                {
+                    already_committed_files += 1;
+                    let layout_label = match existing.layout {
+                        CommittedLayoutPointer::DataPack { .. } => "data_pack",
+                        CommittedLayoutPointer::DataSplitV4 { .. } => "data_split_v4",
+                    };
+                    outcomes.push(FileRouteOutcome::AlreadyCommitted {
+                        relative_path: rel_path.clone(),
+                        layout: layout_label.into(),
+                        logical_sha256: existing.logical_sha256,
+                    });
+                    continue;
+                }
+            }
+        }
+        let held = match hold_and_stage_local_source(
+            inputs.workspace_root,
+            stage_tmp.path(),
+            &binding_digest,
+            rel_path,
+            cfg.limits.max_logical_bytes,
+            idx,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                held_other += 1;
+                outcomes.push(FileRouteOutcome::Held {
+                    relative_path: rel_path.clone(),
+                    hold: Hold::UnknownWire,
+                    reason: format!("failed to hold local source: {err}"),
+                });
+                continue;
+            }
+        };
+
+        if let Some(existing) = attachment.adapter.lookup_committed(&held.canonical_path)? {
+            if existing.matches_source_and_revisions(
+                held.logical_bytes,
+                &held.logical_blake3,
+                owner_snapshot.selection_revision,
+                owner_snapshot.policy_revision,
+                owner_snapshot.split_revision,
+            ) {
+                already_committed_files += 1;
+                let layout_label = match existing.layout {
+                    CommittedLayoutPointer::DataPack { .. } => "data_pack",
+                    CommittedLayoutPointer::DataSplitV4 { .. } => "data_split_v4",
+                };
+                outcomes.push(FileRouteOutcome::AlreadyCommitted {
+                    relative_path: held.relative_path,
+                    layout: layout_label.into(),
+                    logical_sha256: existing.logical_sha256,
+                });
+                continue;
+            }
+        }
+
+        let effective = cfg
+            .policy
+            .resolve(&cfg.binding, &held.relative_path, true, key_ready)
+            .ok();
+        let split_setting = cfg.split.resolve(&cfg.binding, &held.relative_path).ok();
+
+        let observation = match (effective, split_setting) {
+            (Some(eff), Some(setting)) if eff.name == NameMode::Plain => {
+                match measure_post_transform_wire(
+                    &held,
+                    eff,
+                    setting,
+                    cfg.limits,
+                    &binding_digest,
+                    &cfg.repo_id,
+                    attachment.master_key.as_deref(),
+                    cfg.key_params.as_ref(),
+                    probe_tmp.path(),
+                ) {
+                    Ok(obs) => Some(obs),
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+
+        candidates.push(CandidateItem {
+            held,
+            excluded,
+            split_setting,
+            observation,
+        });
+    }
+
+    // 5. Group uncommitted candidates by parent directory into bounded batches (<= 128)
+    //    so `plan()` enforces exact batch/duplicate/class invariants without splitting
+    //    a directory across batches unnecessarily.
+    let mut by_dir: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, c) in candidates.iter().enumerate() {
+        by_dir.entry(c.held.parent_dir.clone()).or_default().push(i);
+    }
+
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut cur_batch: Vec<usize> = Vec::new();
+    for (_dir, indices) in by_dir {
+        if indices.len() > 128 {
+            if !cur_batch.is_empty() {
+                batches.push(std::mem::take(&mut cur_batch));
+            }
+            // Chunk large directories into <= 128 sub-batches so `plan()` never
+            // permanently holds them with `Hold::BatchLimit`. If the remainder
+            // would be 1 (e.g. 129 files), rebalance the tail into 127 + 2 so we
+            // never manufacture an artificial trailing `Hold::Singleton`.
+            let total = indices.len();
+            let mut pos = 0usize;
+            while pos < total {
+                let rem = total - pos;
+                let take = if rem > 128 && rem - 128 == 1 {
+                    127
+                } else {
+                    rem.min(128)
+                };
+                batches.push(indices[pos..pos + take].to_vec());
+                pos += take;
+            }
+            continue;
+        }
+        if cur_batch.len() + indices.len() > 128 {
+            batches.push(std::mem::take(&mut cur_batch));
+        }
+        cur_batch.extend(indices);
+    }
+    if !cur_batch.is_empty() {
+        batches.push(cur_batch);
+    }
+
+    let route_ctx = RouteContext {
+        admission: Admission::ExplicitOptIn,
+        backend: BackendEvidence::QualifiedS3Conditional,
+        binding: &cfg.binding,
+        selection: &selection,
+        policy: &cfg.policy,
+        split: &cfg.split,
+        expected_policy_revision: cfg.expected_policy_revision,
+        expected_split_revision: cfg.expected_split_revision,
+        key_ready,
+        pack_target_bytes: cfg.pack_target_bytes,
+        limits: cfg.limits.to_chunk_limits(),
+    };
+
+    // 6. Execute planned routes strictly (Split -> DataSplitV4, Pack >= 2 -> DataPack, else Hold).
+    for batch in batches {
+        let inputs_view: Vec<FileInput<'_>> = batch
+            .iter()
+            .map(|&ci| {
+                let c = &candidates[ci];
+                FileInput {
+                    path: &c.held.relative_path,
+                    directory_id: &c.held.directory_id,
+                    excluded_by_existing_rules: c.excluded,
+                    observation: c.observation.as_ref().map(|o| o.as_borrowed()),
+                }
+            })
+            .collect();
+
+        let planned = plan(&route_ctx, &inputs_view);
+        let mut emitted_pack_groups: BTreeSet<Vec<usize>> = BTreeSet::new();
+
+        for (local_i, route) in planned.iter().enumerate() {
+            let ci = batch[local_i];
+            let item = &candidates[ci];
+            match route {
+                Route::LegacyUnchanged => {
+                    // Unreachable under Admission::ExplicitOptIn; fail closed.
+                    held_other += 1;
+                    outcomes.push(FileRouteOutcome::Held {
+                        relative_path: item.held.relative_path.clone(),
+                        hold: Hold::BindingOrRevision,
+                        reason: "unexpected LegacyUnchanged under explicit opt-in".into(),
+                    });
+                }
+                Route::Hold(hold) => {
+                    if *hold == Hold::Singleton {
+                        held_singletons += 1;
+                    } else {
+                        held_other += 1;
+                    }
+                    outcomes.push(FileRouteOutcome::Held {
+                        relative_path: item.held.relative_path.clone(),
+                        hold: *hold,
+                        reason: format!("route held: {hold:?}"),
+                    });
+                }
+                Route::NonsplitTransformCandidate => {
+                    held_other += 1;
+                    outcomes.push(FileRouteOutcome::Held {
+                        relative_path: item.held.relative_path.clone(),
+                        hold: Hold::NoSpecialLayout,
+                        reason: "post-transform wire <= split threshold with pack disabled (held; 0 Raw fallback)".into(),
+                    });
+                }
+                Route::SplitCandidate(decision) => {
+                    if !key_ready {
+                        held_other += 1;
+                        outcomes.push(FileRouteOutcome::Held {
+                            relative_path: item.held.relative_path.clone(),
+                            hold: Hold::Policy,
+                            reason: "authenticated Split V4 manifest requires master key".into(),
+                        });
+                        continue;
+                    }
+                    let obs = item
+                        .observation
+                        .as_ref()
+                        .context("SplitCandidate missing WireObservation")?;
+                    let split_setting = item
+                        .split_setting
+                        .context("SplitCandidate missing SplitSettingV2")?;
+                    let prepared = PreparedSplitCandidate {
+                        relative_path: item.held.relative_path.clone(),
+                        canonical_path: item.held.canonical_path.clone(),
+                        logical_name: leaf_name_of(&item.held.relative_path).to_owned(),
+                        directory_id: item.held.directory_id.clone(),
+                        logical_id: item.held.logical_id.clone(),
+                        source_identity_digest: item.held.source_identity_digest.clone(),
+                        logical_bytes: item.held.logical_bytes,
+                        logical_blake3: item.held.logical_blake3.clone(),
+                        logical_sha256: item.held.logical_sha256.clone(),
+                        wire_bytes: obs.wire_bytes,
+                        format: obs.format,
+                        encrypted: obs.encrypted,
+                        key_version: obs.key_version,
+                        split_setting,
+                        limits: cfg.limits,
+                        held_source_path: item.held.held_stage_path.clone(),
+                    };
+                    match attachment
+                        .adapter
+                        .publish_split_file(&owner_snapshot, &prepared)?
+                    {
+                        SplitFileCommitOutcome::Committed { record } => {
+                            let (generation, data_parts_count) = match &record.layout {
+                                CommittedLayoutPointer::DataSplitV4 {
+                                    generation,
+                                    data_parts_count,
+                                    ..
+                                } => (*generation, *data_parts_count),
+                                _ => (0, 0),
+                            };
+                            if let SplitDecisionV2::ProposedSplit { data_parts, .. } = decision {
+                                ensure!(
+                                    data_parts_count >= 2 && data_parts_count == *data_parts as usize,
+                                    "actual Split V4 parts {} disagreed with planned {}",
+                                    data_parts_count,
+                                    data_parts
+                                );
+                            }
+                            split_files += 1;
+                            outcomes.push(FileRouteOutcome::Split {
+                                relative_path: record.relative_path,
+                                generation,
+                                data_parts_count,
+                                logical_bytes: record.logical_bytes,
+                                wire_bytes: record.wire_bytes,
+                                logical_sha256: record.logical_sha256,
+                            });
+                        }
+                        SplitFileCommitOutcome::ConflictHold { reason, .. }
+                        | SplitFileCommitOutcome::InterruptedHold { reason, .. } => {
+                            held_other += 1;
+                            fatal_hold_reason = Some(reason.clone());
+                            outcomes.push(FileRouteOutcome::ConflictOrInterruptedHold {
+                                relative_path: item.held.relative_path.clone(),
+                                reason,
+                            });
+                            break;
+                        }
+                    }
+                }
+                Route::PackCandidate { peers } => {
+                    let mut sorted_peers = peers.clone();
+                    sorted_peers.sort_unstable();
+                    if !emitted_pack_groups.insert(sorted_peers.clone()) {
+                        continue;
+                    }
+                    if !key_ready {
+                        for &peer_local_i in &sorted_peers {
+                            let peer = &candidates[batch[peer_local_i]];
+                            held_other += 1;
+                            outcomes.push(FileRouteOutcome::Held {
+                                relative_path: peer.held.relative_path.clone(),
+                                hold: Hold::Policy,
+                                reason: "authenticated Data Pack manifest/footer requires master key".into(),
+                            });
+                        }
+                        continue;
+                    }
+                    let first_obs = item
+                        .observation
+                        .as_ref()
+                        .context("PackCandidate missing WireObservation")?;
+                    let mut members = Vec::with_capacity(sorted_peers.len());
+                    for &peer_local_i in &sorted_peers {
+                        let peer = &candidates[batch[peer_local_i]];
+                        let p_obs = peer
+                            .observation
+                            .as_ref()
+                            .context("PackCandidate peer missing WireObservation")?;
+                        ensure!(
+                            peer.held.logical_bytes <= MAX_RECORD as u64
+                                && peer.held.directory_id == item.held.directory_id
+                                && p_obs.format == first_obs.format
+                                && p_obs.encrypted == first_obs.encrypted
+                                && p_obs.key_version == first_obs.key_version,
+                            "PackCandidate peer class mismatch"
+                        );
+                        let logical_revision = attachment
+                            .adapter
+                            .next_pack_logical_revision(&peer.held.logical_id)?;
+                        members.push(PreparedPackMember {
+                            relative_path: peer.held.relative_path.clone(),
+                            canonical_path: peer.held.canonical_path.clone(),
+                            directory_id: peer.held.directory_id.clone(),
+                            parent_id: peer.held.parent_id.clone(),
+                            logical_id: peer.held.logical_id.clone(),
+                            logical_revision,
+                            policy_revision: owner_snapshot.policy_revision,
+                            source_identity_digest: peer.held.source_identity_digest.clone(),
+                            logical_bytes: peer.held.logical_bytes,
+                            logical_blake3: peer.held.logical_blake3.clone(),
+                            logical_sha256: peer.held.logical_sha256.clone(),
+                            wire_bytes: p_obs.wire_bytes,
+                            held_source_path: peer.held.held_stage_path.clone(),
+                        });
+                    }
+                    let group = PreparedPackGroup {
+                        directory_id: item.held.directory_id.clone(),
+                        parent_dir: item.held.parent_dir.clone(),
+                        desired_format: first_obs.format,
+                        encrypted: first_obs.encrypted,
+                        key_version: first_obs.key_version,
+                        pack_target_bytes: cfg.pack_target_bytes,
+                        members,
+                    };
+                    match attachment
+                        .adapter
+                        .publish_pack_group(&owner_snapshot, &group)?
+                    {
+                        PackGroupCommitOutcome::Committed {
+                            generation,
+                            records,
+                            held_singleton_paths,
+                            ..
+                        } => {
+                            let peer_count = records.len();
+                            for rec in records {
+                                let pack_id = match &rec.layout {
+                                    CommittedLayoutPointer::DataPack { pack_id, .. } => {
+                                        pack_id.clone()
+                                    }
+                                    _ => String::new(),
+                                };
+                                packed_files += 1;
+                                outcomes.push(FileRouteOutcome::Packed {
+                                    relative_path: rec.relative_path,
+                                    directory_id: rec.directory_id,
+                                    generation,
+                                    pack_id,
+                                    logical_bytes: rec.logical_bytes,
+                                    wire_bytes: rec.wire_bytes,
+                                    logical_sha256: rec.logical_sha256,
+                                    peer_count,
+                                });
+                            }
+                            for sp in held_singleton_paths {
+                                held_singletons += 1;
+                                outcomes.push(FileRouteOutcome::Held {
+                                    relative_path: sp,
+                                    hold: Hold::Singleton,
+                                    reason: "trailing pack rollover singleton held (not published)".into(),
+                                });
+                            }
+                        }
+                        PackGroupCommitOutcome::SingletonPendingHold {
+                            held_singleton_paths,
+                        } => {
+                            for sp in held_singleton_paths {
+                                held_singletons += 1;
+                                outcomes.push(FileRouteOutcome::Held {
+                                    relative_path: sp,
+                                    hold: Hold::Singleton,
+                                    reason: "singleton peer held (not published)".into(),
+                                });
+                            }
+                        }
+                        PackGroupCommitOutcome::ConflictHold { reason, .. }
+                        | PackGroupCommitOutcome::InterruptedHold { reason, .. } => {
+                            held_other += sorted_peers.len();
+                            fatal_hold_reason = Some(reason.clone());
+                            for &peer_local_i in &sorted_peers {
+                                let peer = &candidates[batch[peer_local_i]];
+                                outcomes.push(FileRouteOutcome::ConflictOrInterruptedHold {
+                                    relative_path: peer.held.relative_path.clone(),
+                                    reason: reason.clone(),
+                                });
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if fatal_hold_reason.is_some() {
+            break;
+        }
+    }
+
+    let committed = attachment.adapter.list_committed()?;
+    let report = DirectS3RoutePassReport {
+        admission: Admission::ExplicitOptIn,
+        backend_evidence,
+        qualification: qualification.clone(),
+        selection_revision: owner_snapshot.selection_revision,
+        policy_revision: owner_snapshot.policy_revision,
+        split_revision: owner_snapshot.split_revision,
+        packed_files,
+        split_files,
+        already_committed_files,
+        held_singletons,
+        held_other,
+        raw_fallback_count: 0,
+        workspace_hold_reason: fatal_hold_reason.clone(),
+        file_outcomes: outcomes,
+    };
+
+    let status = DirectS3RouteRuntimeStatus {
+        schema: ROUTE_STATUS_SCHEMA,
+        enrolled: true,
+        admission: Admission::ExplicitOptIn,
+        binding: Some(cfg.binding),
+        repo_id: Some(cfg.repo_id),
+        expected_selection_revision: Some(cfg.expected_selection_revision),
+        expected_policy_revision: Some(cfg.expected_policy_revision),
+        expected_split_revision: Some(cfg.expected_split_revision),
+        qualification: Some(qualification),
+        unresolved_hold: fatal_hold_reason.clone(),
+        committed_count: committed.len(),
+        committed_records: committed,
+        last_pass: Some(report.clone()),
+        raw_fallback_count: 0,
+    };
+    attachment.adapter.record_runtime_status(&status)?;
+    attachment.last_report = Some(report.clone());
+
+    if let Some(reason) = fatal_hold_reason {
+        bail!("Direct S3 Pack/Split route conflict/interrupted HOLD (0 Raw fallback): {reason}");
+    }
+    Ok(report)
+}
+
+/// Read-only status query for a Direct workspace (works for both legacy un-enrolled
+/// and explicitly opted-in workspaces).
+pub fn inspect_workspace_route_status(
+    state_dir: &Path,
+    store: Option<&Store>,
+    master_key_override: Option<String>,
+) -> Result<DirectS3RouteRuntimeStatus> {
+    let live_qual = store.map(|s| qualify_direct_pack_split_store(s, "direct-s3-route-status"));
+    let Some(cfg) = DirectS3RouteConfig::load_if_present(state_dir)? else {
+        return Ok(DirectS3RouteRuntimeStatus {
+            schema: ROUTE_STATUS_SCHEMA,
+            enrolled: false,
+            admission: Admission::LegacyNotEnrolled,
+            binding: None,
+            repo_id: None,
+            expected_selection_revision: None,
+            expected_policy_revision: None,
+            expected_split_revision: None,
+            qualification: live_qual,
+            unresolved_hold: None,
+            committed_count: 0,
+            committed_records: Vec::new(),
+            last_pass: None,
+            raw_fallback_count: 0,
+        });
+    };
+    if !cfg.enabled {
+        return Ok(DirectS3RouteRuntimeStatus {
+            schema: ROUTE_STATUS_SCHEMA,
+            enrolled: false,
+            admission: Admission::LegacyNotEnrolled,
+            binding: Some(cfg.binding),
+            repo_id: Some(cfg.repo_id),
+            expected_selection_revision: Some(cfg.expected_selection_revision),
+            expected_policy_revision: Some(cfg.expected_policy_revision),
+            expected_split_revision: Some(cfg.expected_split_revision),
+            qualification: live_qual,
+            unresolved_hold: None,
+            committed_count: 0,
+            committed_records: Vec::new(),
+            last_pass: None,
+            raw_fallback_count: 0,
+        });
+    }
+
+    let state_root = state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
+    let status_path = state_root.join("runtime-status.json");
+    let catalog_path = state_root.join("committed-catalog.json");
+
+    let saved_status: Option<DirectS3RouteRuntimeStatus> = if status_path.exists() {
+        Some(read_json_bounded(&status_path)?)
+    } else {
+        None
+    };
+    let committed_records: Vec<CommittedRouteRecord> = if catalog_path.exists() {
+        let cat: PersistedAdapterCatalog = read_json_bounded(&catalog_path)?;
+        cat.records.values().cloned().collect()
+    } else {
+        Vec::new()
+    };
+
+    let active_journals = active_journal_files_present(&state_root);
+    let mut unresolved_hold = saved_status
+        .as_ref()
+        .and_then(|s| s.unresolved_hold.clone());
+    if let Some(s) = store {
+        let resolved_key = resolve_master_key(&cfg, master_key_override);
+        let adapter = P6SessionCatalogAdapter::new(s.clone(), cfg.clone(), state_dir, resolved_key)?;
+        match adapter.inspect_unresolved_hold() {
+            Ok(Some(live_hold)) => unresolved_hold = Some(live_hold),
+            Ok(None) => {}
+            Err(err) if !active_journals.is_empty() => {
+                unresolved_hold = Some(format!(
+                    "unresolved local Direct S3 journal ({}) could not be verified clean (fail-closed): {err}",
+                    active_journals.join(", ")
+                ));
+            }
+            Err(_) => {}
+        }
+    } else if !active_journals.is_empty() && unresolved_hold.is_none() {
+        unresolved_hold = Some(format!(
+            "unresolved local Direct S3 journal ({}) on disk; requires live S3 inspection before disabling",
+            active_journals.join(", ")
+        ));
+    }
+
+    Ok(DirectS3RouteRuntimeStatus {
+        schema: ROUTE_STATUS_SCHEMA,
+        enrolled: true,
+        admission: Admission::ExplicitOptIn,
+        binding: Some(cfg.binding),
+        repo_id: Some(cfg.repo_id),
+        expected_selection_revision: Some(cfg.expected_selection_revision),
+        expected_policy_revision: Some(cfg.expected_policy_revision),
+        expected_split_revision: Some(cfg.expected_split_revision),
+        qualification: live_qual.or_else(|| saved_status.as_ref().and_then(|s| s.qualification.clone())),
+        unresolved_hold,
+        committed_count: committed_records.len(),
+        committed_records,
+        last_pass: saved_status.and_then(|s| s.last_pass),
+        raw_fallback_count: 0,
+    })
+}
+
+/// Explicitly disable opt-in for a workspace only if no unresolved hold exists.
+pub fn disable_workspace_route(
+    state_dir: &Path,
+    store: Option<&Store>,
+    master_key_override: Option<String>,
+) -> Result<bool> {
+    let path = DirectS3RouteConfig::config_path(state_dir);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let status = inspect_workspace_route_status(state_dir, store, master_key_override)?;
+    ensure!(
+        status.unresolved_hold.is_none(),
+        "refusing to disable Direct S3 route while unresolved hold exists: {:?}",
+        status.unresolved_hold
+    );
+    fs::remove_file(path)?;
+    Ok(true)
+}

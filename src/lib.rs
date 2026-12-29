@@ -48,6 +48,7 @@ pub mod large_file_chunk_manifest_v2;
 #[cfg(windows)] pub(crate) mod managed_streaming_catalog_v4_model;
 #[cfg(windows)] pub(crate) mod managed_streaming_catalog_v4_explorer_bridge;
 #[cfg(windows)] pub mod explorer_joint_v3_publisher;
+#[cfg(windows)] pub mod explorer_joint_v3_cli;
 pub mod local_managed_repository;
 #[cfg(windows)]
 mod managed_local_security;
@@ -95,6 +96,7 @@ mod indexer_pipe;
 mod indexer_shared_memory;
 pub mod ordinary_file;
 pub mod ordinary_reconcile;
+#[cfg(test)] mod managed_packed_sync_admission;
 pub(crate) mod ordinary_local_pair;
 pub use ordinary_local_pair::{run_ordinary_local,OrdinaryLocalOptions};
 pub(crate) mod ordinary_visible;
@@ -122,13 +124,12 @@ mod direct_gap_native;
 #[cfg(test)]
 mod native_progress_mailbox_model;
 
-#[cfg(test)]
-mod direct_s3_processor_route;
-#[cfg(test)]
-mod direct_s3_host_catalog_contract;
-
-#[cfg(all(test, windows))]
-mod direct_s3_host_catalog_sqlite;
+pub mod direct_s3_processor_route;
+pub mod direct_s3_route_cli;
+pub mod direct_s3_host_catalog_contract;
+pub mod direct_s3_host_catalog_sqlite;
+pub mod direct_s3_namespace_cas;
+pub mod direct_s3_reconciliation;
 
 #[cfg(test)]
 mod explorer_joint_v3_retirement_model;

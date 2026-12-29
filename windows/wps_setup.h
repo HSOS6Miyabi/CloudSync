@@ -185,8 +185,6 @@ inline InspectResult parse_inspect(std::wstring const& payload){
 }
 inline std::wstring account_summary(InspectResult const& inspect){
     std::wstring text=ui::tr(L"WPS 365 sign-in verified");
-    if(inspect.account.userid)text+=ui::tr(L" · user ")+std::to_wstring(inspect.account.userid);
-    if(inspect.account.companyid)text+=ui::tr(L" · company ")+std::to_wstring(inspect.account.companyid);
     text+=ui::tr(inspect.account.is_company_account?L" · Company account":L" · Personal account");
     if(inspect.account.is_plus)text+=ui::tr(L" · WPS Plus");
     size_t folders=0;for(auto const& folder:inspect.folders)if(folder.kind==L"folder")++folders;
@@ -411,7 +409,7 @@ struct WpsSetup{
     ToggleSwitch cloudFiles{nullptr};
     TextBlock cloudNote{nullptr};
     ToggleSwitch conflictCopies{nullptr};
-    CheckBox rapidUpload{nullptr};
+    ToggleSwitch rapidUpload{nullptr};
     ToggleSwitch trackOriginal{nullptr},restoreOriginal{nullptr};
     TextBlock originalRecoveryNote{nullptr};
     cloudsync::wps_existing_edit::RecoveryOptions openedOriginalRecovery;
@@ -445,9 +443,16 @@ struct WpsSetup{
     bool cloudPreferred=false,cloudAvailable=false,suppressCloud=false;
     winrt::event_token themeToken{};
     bool themeHooked=false;
+    void clear_sensitive_ui_controls(){
+        if(nameCipher){nameCipher->clear();nameCipher.reset();}
+        try{
+            if(cookie)cookie.Password(L"");
+            if(decryptPassword)decryptPassword.Password(L"");
+            if(decryptSalt)decryptSalt.Password(L"");
+        }catch(...){}
+    }
     ~WpsSetup(){
         if(nameCipher){nameCipher->clear();nameCipher.reset();}
-        try{if(decryptPassword)decryptPassword.Password(L"");if(decryptSalt)decryptSalt.Password(L"");}catch(...){}
         zero_string(savedCookie);zero_string(verifiedCookie);
         zero_string(existingManagedCookie);
     }

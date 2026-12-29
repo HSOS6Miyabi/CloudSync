@@ -29,6 +29,8 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <shlwapi.h>
+#include <shellapi.h>
+#include <commoncontrols.h>
 #include <thumbcache.h>
 #include <winternl.h>
 #include <cfapi.h>
@@ -44,9 +46,11 @@
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
+#include <memory>
 #include <new>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "shell_thumbnail_dispatch.h"
 
@@ -66,52 +70,166 @@ constexpr DWORD kMaxEndpointBytes = 8192u;
 HINSTANCE g_module = nullptr;
 std::atomic<long> g_objects{0};
 
+// Lightweight RAII resource guards so every Win32/GDI/WinHTTP/COM allocation
+// is released deterministically across early returns and exception paths.
+struct WinHandle {
+    HANDLE value = INVALID_HANDLE_VALUE;
+    WinHandle() = default;
+    explicit WinHandle(HANDLE h) noexcept : value(h) {}
+    ~WinHandle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+    WinHandle(const WinHandle&) = delete;
+    WinHandle& operator=(const WinHandle&) = delete;
+    explicit operator bool() const noexcept { return value != nullptr && value != INVALID_HANDLE_VALUE; }
+};
+
+struct RegKeyHandle {
+    HKEY value = nullptr;
+    RegKeyHandle() = default;
+    ~RegKeyHandle() { if (value) RegCloseKey(value); }
+    RegKeyHandle(const RegKeyHandle&) = delete;
+    RegKeyHandle& operator=(const RegKeyHandle&) = delete;
+};
+
+struct WinHttpHandle {
+    HINTERNET value = nullptr;
+    WinHttpHandle() = default;
+    explicit WinHttpHandle(HINTERNET h) noexcept : value(h) {}
+    ~WinHttpHandle() { if (value) WinHttpCloseHandle(value); }
+    WinHttpHandle(const WinHttpHandle&) = delete;
+    WinHttpHandle& operator=(const WinHttpHandle&) = delete;
+    explicit operator bool() const noexcept { return value != nullptr; }
+};
+
+struct GdiBitmap {
+    HBITMAP value = nullptr;
+    GdiBitmap() = default;
+    explicit GdiBitmap(HBITMAP b) noexcept : value(b) {}
+    ~GdiBitmap() { if (value) DeleteObject(value); }
+    GdiBitmap(const GdiBitmap&) = delete;
+    GdiBitmap& operator=(const GdiBitmap&) = delete;
+    HBITMAP release() noexcept { HBITMAP out = value; value = nullptr; return out; }
+};
+
+struct ScreenDc {
+    HDC value = nullptr;
+    ScreenDc() noexcept : value(GetDC(nullptr)) {}
+    ~ScreenDc() { if (value) ReleaseDC(nullptr, value); }
+    ScreenDc(const ScreenDc&) = delete;
+    ScreenDc& operator=(const ScreenDc&) = delete;
+    explicit operator bool() const noexcept { return value != nullptr; }
+};
+
+struct MemoryDc {
+    HDC value = nullptr;
+    explicit MemoryDc(HDC compat) noexcept : value(compat ? CreateCompatibleDC(compat) : nullptr) {}
+    ~MemoryDc() { if (value) DeleteDC(value); }
+    MemoryDc(const MemoryDc&) = delete;
+    MemoryDc& operator=(const MemoryDc&) = delete;
+    explicit operator bool() const noexcept { return value != nullptr; }
+};
+
+struct IconHandle {
+    HICON value = nullptr;
+    IconHandle() = default;
+    explicit IconHandle(HICON i) noexcept : value(i) {}
+    ~IconHandle() { if (value) DestroyIcon(value); }
+    IconHandle(const IconHandle&) = delete;
+    IconHandle& operator=(const IconHandle&) = delete;
+    explicit operator bool() const noexcept { return value != nullptr; }
+};
+
+struct CoTaskString {
+    PWSTR value = nullptr;
+    CoTaskString() = default;
+    ~CoTaskString() { if (value) CoTaskMemFree(value); }
+    CoTaskString(const CoTaskString&) = delete;
+    CoTaskString& operator=(const CoTaskString&) = delete;
+};
+
+struct LocalBlobWipe {
+    DATA_BLOB blob{};
+    LocalBlobWipe() = default;
+    ~LocalBlobWipe() {
+        if (blob.pbData) {
+            if (blob.cbData) SecureZeroMemory(blob.pbData, blob.cbData);
+            LocalFree(blob.pbData);
+        }
+    }
+    LocalBlobWipe(const LocalBlobWipe&) = delete;
+    LocalBlobWipe& operator=(const LocalBlobWipe&) = delete;
+};
+
+struct WStringWipe {
+    std::wstring& value;
+    explicit WStringWipe(std::wstring& s) noexcept : value(s) {}
+    ~WStringWipe() {
+        if (!value.empty()) SecureZeroMemory(value.data(), value.size() * sizeof(wchar_t));
+    }
+    WStringWipe(const WStringWipe&) = delete;
+    WStringWipe& operator=(const WStringWipe&) = delete;
+};
+
 void trace(const wchar_t* message) {
-    wchar_t file[32768]{};
-    auto n = GetEnvironmentVariableW(kTraceVariable, file, 32768);
-    if (!n || n >= 32768) return;
-    HANDLE handle = CreateFileW(file, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return;
+    // Probe env length first so the disabled fast path avoids zeroing 64 KiB on stack.
+    const DWORD needed = GetEnvironmentVariableW(kTraceVariable, nullptr, 0);
+    if (!needed || needed > 32768) return;
+    std::vector<wchar_t> file(needed + 1, L'\0');
+    const DWORD n = GetEnvironmentVariableW(kTraceVariable, file.data(), static_cast<DWORD>(file.size()));
+    if (!n || n >= file.size()) return;
+    WinHandle handle(CreateFileW(file.data(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!handle) return;
     std::wstring line = message;
     line += L"\r\n";
     DWORD written = 0;
-    WriteFile(handle, line.data(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &written, nullptr);
-    CloseHandle(handle);
+    WriteFile(handle.value, line.data(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &written, nullptr);
 }
 
 bool read_reg_dword(HKEY root, const std::wstring& key, const wchar_t* name, DWORD& out);
 
-// Optional diagnostics for live Explorer/thumcache debugging. Enable with
-// HKCU\Software\CloudSync\Thumbnail\Diag = 1; messages never include tokens.
-void diag(const std::wstring& message) {
+bool diag_enabled() {
+    if (GetEnvironmentVariableW(L"CLOUDSYNC_THUMBNAIL_DIAG", nullptr, 0) > 0) return true;
+    static std::atomic<ULONGLONG> cached_tick{0};
+    static std::atomic<int> cached_flag{-1};
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG prev = cached_tick.load(std::memory_order_relaxed);
+    const int flag = cached_flag.load(std::memory_order_relaxed);
+    if (flag >= 0 && now >= prev && (now - prev) < 2000u) {
+        return flag != 0;
+    }
     DWORD enabled = 0;
-    bool verbose = read_reg_dword(HKEY_CURRENT_USER, kThumbSettings, L"Diag", enabled) && enabled;
-    wchar_t flag[8]{};
-    if (GetEnvironmentVariableW(L"CLOUDSYNC_THUMBNAIL_DIAG", flag, 8) > 0) verbose = true;
-    if (!verbose) return;
+    const bool verbose = read_reg_dword(HKEY_CURRENT_USER, kThumbSettings, L"Diag", enabled) && enabled != 0;
+    cached_flag.store(verbose ? 1 : 0, std::memory_order_relaxed);
+    cached_tick.store(now, std::memory_order_relaxed);
+    return verbose;
+}
+
+// Optional diagnostics for live Explorer/thumbcache debugging. Enable with
+// HKCU\Software\CloudSync\Thumbnail\Diag = 1; messages never include tokens.
+void diag_write(const std::wstring& message) {
     // Written beside the provider DLL so it is visible from every host
     // process context; failure to write is ignored.
-    wchar_t module_path[32768]{};
-    auto module_length = GetModuleFileNameW(g_module, module_path, 32768);
+    std::vector<wchar_t> buf(32768, L'\0');
+    const auto module_length = GetModuleFileNameW(g_module, buf.data(), static_cast<DWORD>(buf.size()));
     std::wstring file;
-    if (module_length && module_length < 32768) {
-        file = module_path;
+    if (module_length && module_length < buf.size()) {
+        file.assign(buf.data(), module_length);
         auto slash = file.rfind(L'\\');
         if (slash != std::wstring::npos) file.resize(slash + 1);
         file += L"cloudsync-thumbnail-diag.log";
     } else {
-        wchar_t temp[32768]{};
-        auto n = GetTempPathW(32768, temp);
-        if (!n || n >= 32768) return;
-        file = std::wstring(temp, n) + L"cloudsync-thumbnail-diag.log";
+        const auto n = GetTempPathW(static_cast<DWORD>(buf.size()), buf.data());
+        if (!n || n >= buf.size()) return;
+        file.assign(buf.data(), n);
+        file += L"cloudsync-thumbnail-diag.log";
     }
-    HANDLE handle = CreateFileW(file.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return;
+    WinHandle handle(CreateFileW(file.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!handle) return;
     std::wstring line = message + L"\r\n";
     DWORD written = 0;
-    WriteFile(handle, line.data(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &written, nullptr);
-    CloseHandle(handle);
+    WriteFile(handle.value, line.data(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &written, nullptr);
 }
+
+#define DIAG_LOG(expr) do { if (diag_enabled()) diag_write(expr); } while (0)
 
 std::wstring lower_copy(std::wstring value) {
     for (auto& c : value) c = static_cast<wchar_t>(towlower(c));
@@ -258,7 +376,7 @@ bool json_string_field(const std::string& text, const char* key, std::wstring& o
         ++pos;
     }
     if (pos >= text.size()) return false;
-    std::string raw, decoded;
+    std::string decoded;
     if (!json_unescape(text.substr(start, pos - start), decoded)) return false;
     out = narrow_to_wide(decoded);
     return true;
@@ -331,8 +449,8 @@ bool find_snapshot_entry(const std::string& body, const std::wstring& relative, 
         if (body[pos] != '"') return false;
         auto key_start = pos + 1;
         if (!skip_string(pos)) return false;
-        std::string key_raw = body.substr(key_start, pos - key_start - 1), key;
-        if (!json_unescape(key_raw, key)) return false;
+        const size_t key_len = pos - key_start - 1;
+        const std::string_view key_raw(body.data() + key_start, key_len);
         skip_ws(pos);
         if (pos >= body.size() || body[pos] != ':') return false;
         ++pos;
@@ -340,7 +458,17 @@ bool find_snapshot_entry(const std::string& body, const std::wstring& relative, 
         auto value_start = pos;
         if (!skip_value(pos)) return false;
         auto value_end = pos;
-        if (key == name || _stricmp(key.c_str(), name.c_str()) == 0) {
+        bool matched = false;
+        if (key_raw.find('\\') == std::string_view::npos) {
+            if (key_raw.size() == name.size()) {
+                matched = (key_raw == name) || (_strnicmp(key_raw.data(), name.data(), name.size()) == 0);
+            }
+        } else {
+            std::string key;
+            if (!json_unescape(std::string(key_raw), key)) return false;
+            matched = (key == name) || (key.size() == name.size() && _stricmp(key.c_str(), name.c_str()) == 0);
+        }
+        if (matched) {
             if (body[value_start] != '{') return false;
             object = body.substr(value_start, value_end - value_start);
             return true;
@@ -388,21 +516,17 @@ bool read_reg_dword(HKEY root, const std::wstring& key, const wchar_t* name, DWO
 }
 
 bool read_file_bytes(const std::wstring& path, DWORD cap, std::string& out) {
-    HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return false;
+    WinHandle handle(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!handle) return false;
     LARGE_INTEGER size{};
-    bool ok = false;
-    if (GetFileSizeEx(handle, &size) && size.QuadPart >= 0 && static_cast<uint64_t>(size.QuadPart) <= cap) {
-        out.resize(static_cast<size_t>(size.QuadPart));
-        DWORD read = 0, total = 0;
-        ok = true;
-        while (total < out.size()) {
-            if (!ReadFile(handle, out.data() + total, static_cast<DWORD>(out.size() - total), &read, nullptr) || !read) { ok = false; break; }
-            total += read;
-        }
+    if (!GetFileSizeEx(handle.value, &size) || size.QuadPart < 0 || static_cast<uint64_t>(size.QuadPart) > cap) return false;
+    out.resize(static_cast<size_t>(size.QuadPart));
+    DWORD read = 0, total = 0;
+    while (total < out.size()) {
+        if (!ReadFile(handle.value, out.data() + total, static_cast<DWORD>(out.size() - total), &read, nullptr) || !read) return false;
+        total += read;
     }
-    CloseHandle(handle);
-    return ok;
+    return true;
 }
 
 std::wstring profile_key(const std::wstring& profile) {
@@ -434,19 +558,18 @@ std::vector<ProfileInfo> profiles() {
         result.push_back(ProfileInfo{key, profile, root, state, mode == L"3"});
     };
     load(kBaseSettings, L"default");
-    HKEY profiles_key{};
+    RegKeyHandle profiles_key;
     auto profiles_path = std::wstring(kBaseSettings) + L"\\Profiles";
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, profiles_path.c_str(), 0, KEY_READ, &profiles_key) == ERROR_SUCCESS) {
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, profiles_path.c_str(), 0, KEY_READ, &profiles_key.value) == ERROR_SUCCESS) {
         for (DWORD i = 0; i < 1024; ++i) {
             wchar_t name[256]{};
             DWORD length = 256;
-            if (RegEnumKeyExW(profiles_key, i, name, &length, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            if (RegEnumKeyExW(profiles_key.value, i, name, &length, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
             std::wstring profile(name, length);
             if (profile.empty() || profile.size() > 64) continue;
             auto key = profile_key(profile);
             if (!key.empty()) load(key, profile);
         }
-        RegCloseKey(profiles_key);
     }
     return result;
 }
@@ -463,12 +586,10 @@ bool registered_root_match(const std::wstring& path, ProfileInfo* matched = null
 
 bool process_alive(DWORD pid) {
     if (pid == 0) return true;
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    WinHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
     if (!process) return false;
     DWORD code = 0;
-    bool alive = GetExitCodeProcess(process, &code) && code == STILL_ACTIVE;
-    CloseHandle(process);
-    return alive;
+    return GetExitCodeProcess(process.value, &code) && code == STILL_ACTIVE;
 }
 
 bool decrypt_cloud_token(const std::wstring& profile, std::wstring& token) {
@@ -478,15 +599,16 @@ bool decrypt_cloud_token(const std::wstring& profile, std::wstring& token) {
     if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), kTokenValue, RRF_RT_REG_BINARY, nullptr, nullptr, &bytes) != ERROR_SUCCESS || bytes == 0 || bytes > 131072) return false;
     std::vector<BYTE> encrypted(bytes);
     if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), kTokenValue, RRF_RT_REG_BINARY, nullptr, encrypted.data(), &bytes) != ERROR_SUCCESS) return false;
-    DATA_BLOB input{static_cast<DWORD>(encrypted.size()), encrypted.data()}, plain{};
-    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &plain)) return false;
-    std::wstring out(reinterpret_cast<const wchar_t*>(plain.pbData), plain.cbData / sizeof(wchar_t));
-    if (plain.pbData) SecureZeroMemory(plain.pbData, plain.cbData);
-    LocalFree(plain.pbData);
+    DATA_BLOB input{static_cast<DWORD>(encrypted.size()), encrypted.data()};
+    LocalBlobWipe plain;
+    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &plain.blob)) return false;
+    std::wstring out(reinterpret_cast<const wchar_t*>(plain.blob.pbData), plain.blob.cbData / sizeof(wchar_t));
+    WStringWipe out_wipe(out);
     bool valid = out.size() >= 16 && out.size() <= 4096;
     for (auto c : out) if (c < 0x21 || c > 0x7e) valid = false;
-    if (!valid) { if (!out.empty()) SecureZeroMemory(out.data(), out.size() * sizeof(wchar_t)); return false; }
+    if (!valid) return false;
     token = std::move(out);
+    out.clear();
     return true;
 }
 
@@ -496,6 +618,37 @@ struct CloudEndpoint {
     std::wstring root;
     std::wstring profile;
     std::wstring token;
+    CloudEndpoint() = default;
+    ~CloudEndpoint() { wipe_token(); }
+    CloudEndpoint(const CloudEndpoint&) = delete;
+    CloudEndpoint& operator=(const CloudEndpoint&) = delete;
+    CloudEndpoint(CloudEndpoint&& other) noexcept
+        : port(other.port), pid(other.pid), root(std::move(other.root)),
+          profile(std::move(other.profile)), token(std::move(other.token)) {
+        other.port = 0;
+        other.pid = 0;
+        other.token.clear();
+    }
+    CloudEndpoint& operator=(CloudEndpoint&& other) noexcept {
+        if (this != &other) {
+            wipe_token();
+            port = other.port;
+            pid = other.pid;
+            root = std::move(other.root);
+            profile = std::move(other.profile);
+            token = std::move(other.token);
+            other.port = 0;
+            other.pid = 0;
+            other.token.clear();
+        }
+        return *this;
+    }
+    void wipe_token() noexcept {
+        if (!token.empty()) {
+            SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
+            token.clear();
+        }
+    }
 };
 
 bool parse_endpoint(const std::string& body, CloudEndpoint& endpoint) {
@@ -562,32 +715,30 @@ struct HttpResponse {
 
 HttpResponse http_get(unsigned short port, const std::wstring& path_and_query, const std::wstring& token, size_t max_bytes) {
     HttpResponse out;
-    HINTERNET session = WinHttpOpen(L"CloudSyncThumbnail/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    WinHttpHandle session(WinHttpOpen(L"CloudSyncThumbnail/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session) { out.error = L"winhttp open"; return out; }
-    WinHttpSetTimeouts(session, 1200, 1200, 3000, 4000);
-    HINTERNET connection = nullptr, request = nullptr;
-    auto close = [&]() {
-        if (request) WinHttpCloseHandle(request);
-        if (connection) WinHttpCloseHandle(connection);
-        WinHttpCloseHandle(session);
-    };
-    connection = WinHttpConnect(session, L"127.0.0.1", port, 0);
-    if (!connection) { out.error = L"connect"; close(); return out; }
-    request = WinHttpOpenRequest(connection, L"GET", path_and_query.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
-    if (!request) { out.error = L"request"; close(); return out; }
+    // Fast loopback resolve/connect timeouts avoid stalling Explorer's thumbnail
+    // thread pool when the local Desktop server is absent or overloaded, while
+    // keeping a 4s receive budget for remote WPS cloud preview fetches.
+    WinHttpSetTimeouts(session.value, 500, 800, 2000, 4000);
+    WinHttpHandle connection(WinHttpConnect(session.value, L"127.0.0.1", port, 0));
+    if (!connection) { out.error = L"connect"; return out; }
+    WinHttpHandle request(WinHttpOpenRequest(connection.value, L"GET", path_and_query.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0));
+    if (!request) { out.error = L"request"; return out; }
     // The endpoint is a profile-bound local authenticated service. Never
     // follow a redirect to another path/origin with its authorization header.
     DWORD redirect_policy=WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    if(!WinHttpSetOption(request,WINHTTP_OPTION_REDIRECT_POLICY,&redirect_policy,sizeof(redirect_policy))){
-        out.error=L"redirect policy";close();return out;
+    if(!WinHttpSetOption(request.value,WINHTTP_OPTION_REDIRECT_POLICY,&redirect_policy,sizeof(redirect_policy))){
+        out.error=L"redirect policy";return out;
     }
     std::wstring headers = L"Authorization: Bearer " + token + L"\r\nAccept: application/json, image/*\r\nCache-Control: no-store\r\n";
-    if (!WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(request, nullptr)) {
-        out.error = L"send"; close(); return out;
+    WStringWipe headers_wipe(headers);
+    if (!WinHttpSendRequest(request.value, headers.c_str(), static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(request.value, nullptr)) {
+        out.error = L"send"; return out;
     }
     DWORD status = 0, status_size = sizeof(status);
-    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX)) {
-        out.error = L"status"; close(); return out;
+    if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX)) {
+        out.error = L"status"; return out;
     }
     out.status = status;
     // A 200 status is only the start of the response. A failed or oversized
@@ -596,7 +747,7 @@ HttpResponse http_get(unsigned short port, const std::wstring& path_and_query, c
     std::optional<size_t> declared;
     wchar_t length_text[32]{};
     DWORD length_size=sizeof(length_text), length_index=0;
-    if(WinHttpQueryHeaders(request,WINHTTP_QUERY_CONTENT_LENGTH,WINHTTP_HEADER_NAME_BY_INDEX,length_text,&length_size,&length_index)){
+    if(WinHttpQueryHeaders(request.value,WINHTTP_QUERY_CONTENT_LENGTH,WINHTTP_HEADER_NAME_BY_INDEX,length_text,&length_size,&length_index)){
         size_t n=0;bool valid=length_size<sizeof(length_text)&&length_text[0]!=L'\0'&&length_text[31]==L'\0';
         for(const wchar_t* c=length_text;valid&&*c;++c){
             if(*c<L'0'||*c>L'9'){valid=false;break;}
@@ -604,44 +755,47 @@ HttpResponse http_get(unsigned short port, const std::wstring& path_and_query, c
             if(digit>max_bytes||n>(max_bytes-digit)/10){valid=false;break;}
             n=n*10+digit;
         }
-        if(!valid){out.error=L"invalid content length";close();return out;}
+        if(!valid){out.error=L"invalid content length";return out;}
         wchar_t duplicate[32]{};DWORD duplicate_size=sizeof(duplicate);
-        if(WinHttpQueryHeaders(request,WINHTTP_QUERY_CONTENT_LENGTH,WINHTTP_HEADER_NAME_BY_INDEX,duplicate,&duplicate_size,&length_index)||GetLastError()!=ERROR_WINHTTP_HEADER_NOT_FOUND){
-            out.error=L"duplicate content length";close();return out;
+        if(WinHttpQueryHeaders(request.value,WINHTTP_QUERY_CONTENT_LENGTH,WINHTTP_HEADER_NAME_BY_INDEX,duplicate,&duplicate_size,&length_index)||GetLastError()!=ERROR_WINHTTP_HEADER_NOT_FOUND){
+            out.error=L"duplicate content length";return out;
         }
         declared=n;
-    }else if(GetLastError()!=ERROR_WINHTTP_HEADER_NOT_FOUND){out.error=L"content length";close();return out;}
+    }else if(GetLastError()!=ERROR_WINHTTP_HEADER_NOT_FOUND){out.error=L"content length";return out;}
     auto read_header = [&](const wchar_t* name, std::wstring& target, bool* absent = nullptr) {
         DWORD size = 0;
-        if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, nullptr, &size, WINHTTP_NO_HEADER_INDEX)) return;
+        if (WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CUSTOM, name, nullptr, &size, WINHTTP_NO_HEADER_INDEX)) return;
         const auto error = GetLastError();
         if (absent) *absent = error == ERROR_WINHTTP_HEADER_NOT_FOUND;
         if (error != ERROR_INSUFFICIENT_BUFFER || !size || size > 8192) return;
         std::wstring value(size / sizeof(wchar_t) + 1, L'\0');
-        if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, value.data(), &size, WINHTTP_NO_HEADER_INDEX)) {
+        if (WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CUSTOM, name, value.data(), &size, WINHTTP_NO_HEADER_INDEX)) {
             while (!value.empty() && value.back() == L'\0') value.pop_back();
             target = value;
         }
     };
     read_header(L"Content-Type", out.contentType, &out.contentTypeAbsent);
     read_header(L"x-cloudsync-thumbnail-source", out.source);
+    if (declared && *declared > 0) {
+        out.body.reserve(*declared);
+    }
     // ReadData's successful zero-byte read is the EOF indicator, unlike
-    // QueryDataAvailable. Reuse one bounded buffer, and allow one extra byte
-    // at the cap to detect an oversized chunked/lengthless response.
-    char chunk[64*1024]{};
+    // QueryDataAvailable. Reuse one heap-backed bounded buffer (keeping
+    // Explorer worker thread stacks small), and allow one extra byte at the
+    // cap to detect an oversized chunked/lengthless response.
+    std::vector<char> chunk(64u * 1024u);
     for (;;) {
         const size_t remaining=max_bytes-out.body.size();
-        DWORD requested=static_cast<DWORD>(remaining>=sizeof(chunk)?sizeof(chunk):remaining+1);
+        DWORD requested=static_cast<DWORD>(remaining>=chunk.size()?chunk.size():remaining+1);
         DWORD read=0;
-        if(!WinHttpReadData(request,chunk,requested,&read)){out.error=L"read-data";close();return out;}
+        if(!WinHttpReadData(request.value,chunk.data(),requested,&read)){out.error=L"read-data";return out;}
         if(!read)break;
-        if(read>requested||read>remaining){out.error=L"too large";close();return out;}
-        out.body.append(chunk,read);
-        if(declared&&out.body.size()>*declared){out.error=L"content length exceeded";close();return out;}
+        if(read>requested||read>remaining){out.error=L"too large";return out;}
+        out.body.append(chunk.data(),read);
+        if(declared&&out.body.size()>*declared){out.error=L"content length exceeded";return out;}
     }
-    if(declared&&out.body.size()!=*declared){out.error=L"content length mismatch";close();return out;}
+    if(declared&&out.body.size()!=*declared){out.error=L"content length mismatch";return out;}
     out.complete=true; // WinHTTP clean EOF; chunked/no-length responses remain supported.
-    close();
     return out;
 }
 
@@ -671,14 +825,10 @@ HRESULT source_to_hbitmap(IWICImagingFactory* factory, IWICBitmapSource* source,
     if (FAILED(hr)) return hr;
     hr = converter->Initialize(scaled.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
     if (FAILED(hr)) return hr;
-    auto stride = target_w * 4;
-    if (static_cast<uint64_t>(stride) * target_h > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
-    std::vector<BYTE> pixels(static_cast<size_t>(stride) * target_h);
-    hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data());
-    if (FAILED(hr)) return hr;
+    const auto stride = target_w * 4u;
+    const uint64_t byte_count = static_cast<uint64_t>(stride) * target_h;
+    if (byte_count > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
 
-    bool has_alpha = false;
-    for (size_t i = 3; i < pixels.size(); i += 4) if (pixels[i] != 255) { has_alpha = true; break; }
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     info.bmiHeader.biWidth = static_cast<LONG>(target_w);
@@ -687,10 +837,18 @@ HRESULT source_to_hbitmap(IWICImagingFactory* factory, IWICBitmapSource* source,
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
     void* bits = nullptr;
-    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!bitmap || !bits) return E_OUTOFMEMORY;
-    memcpy(bits, pixels.data(), pixels.size());
-    *out_bitmap = bitmap;
+    GdiBitmap bitmap(CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0));
+    if (!bitmap.value || !bits) return E_OUTOFMEMORY;
+    // Copy directly into the DIBSection buffer (eliminates intermediate vector alloc + memcpy).
+    hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(byte_count), static_cast<BYTE*>(bits));
+    if (FAILED(hr)) return hr;
+
+    const auto* px = static_cast<const BYTE*>(bits);
+    bool has_alpha = false;
+    for (size_t i = 3; i < static_cast<size_t>(byte_count); i += 4) {
+        if (px[i] != 255) { has_alpha = true; break; }
+    }
+    *out_bitmap = bitmap.release();
     *out_alpha = has_alpha ? WTSAT_ARGB : WTSAT_RGB;
     return S_OK;
 }
@@ -741,9 +899,7 @@ bool clsid_from_string(const std::wstring& text, CLSID& out) {
 template<class Allow>
 bool try_previous_provider(const CLSID& clsid, const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha, Allow allow) {
     if (IsEqualCLSID(clsid, kThumbnailClsid)||!allow()) return false;
-    ComPtr<IThumbnailProvider> provider;
-    if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&provider)))) return false;
-    auto get = [&]() -> bool {
+    auto run_initialized = [&](IThumbnailProvider* provider) -> bool {
         if(!allow())return false;
         HBITMAP bitmap = nullptr;
         WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
@@ -755,43 +911,84 @@ bool try_previous_provider(const CLSID& clsid, const std::wstring& path, UINT cx
         if (bitmap) DeleteObject(bitmap);
         return false;
     };
-    ComPtr<IInitializeWithItem> with_item;
-    if (SUCCEEDED(provider.As(&with_item))) {
-        ComPtr<IShellItem> item;
-        if (allow() && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) && allow() && SUCCEEDED(with_item->Initialize(item.Get(), STGM_READ))) {
-            if (get()) return true;
+    // Each initialization strategy uses a fresh COM instance so single-init
+    // IInitializeWith* handlers are never re-initialized in-place. Once a
+    // handler accepts initialization, do not re-run it via fallback init paths.
+    {
+        ComPtr<IThumbnailProvider> provider;
+        ComPtr<IInitializeWithItem> with_item;
+        if (SUCCEEDED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&provider))) &&
+            SUCCEEDED(provider.As(&with_item))) {
+            ComPtr<IShellItem> item;
+            if (allow() && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+                allow() && SUCCEEDED(with_item->Initialize(item.Get(), STGM_READ))) {
+                return run_initialized(provider.Get());
+            }
         }
     }
-    ComPtr<IInitializeWithStream> with_stream;
-    if (SUCCEEDED(provider.As(&with_stream))) {
-        ComPtr<IStream> stream;
-        if (allow() && SUCCEEDED(SHCreateStreamOnFileEx(path.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL, FALSE, nullptr, &stream)) && allow() && SUCCEEDED(with_stream->Initialize(stream.Get(), STGM_READ))) {
-            if (get()) return true;
+    {
+        ComPtr<IThumbnailProvider> provider;
+        ComPtr<IInitializeWithStream> with_stream;
+        if (SUCCEEDED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&provider))) &&
+            SUCCEEDED(provider.As(&with_stream))) {
+            ComPtr<IStream> stream;
+            if (allow() && SUCCEEDED(SHCreateStreamOnFileEx(path.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE, FILE_ATTRIBUTE_NORMAL, FALSE, nullptr, &stream)) &&
+                allow() && SUCCEEDED(with_stream->Initialize(stream.Get(), STGM_READ))) {
+                return run_initialized(provider.Get());
+            }
         }
     }
-    ComPtr<IInitializeWithFile> with_file;
-    if (SUCCEEDED(provider.As(&with_file))) {
-        if (allow() && SUCCEEDED(with_file->Initialize(path.c_str(), STGM_READ)) && get()) return true;
+    {
+        ComPtr<IThumbnailProvider> provider;
+        ComPtr<IInitializeWithFile> with_file;
+        if (SUCCEEDED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&provider))) &&
+            SUCCEEDED(provider.As(&with_file))) {
+            if (allow() && SUCCEEDED(with_file->Initialize(path.c_str(), STGM_READ))) {
+                return run_initialized(provider.Get());
+            }
+        }
     }
     return false;
 }
 
 // Office installs IExtractImage handlers (registered under BB2E617C...) rather
-// than IThumbnailProvider handlers. Try them for local Office documents so the
-// previous Explorer thumbnails keep working outside the WPS workspace.
+// than IThumbnailProvider handlers. Initialize via IPersistFile::Load (or
+// IInitializeWithFile/Item) before GetLocation so handlers never dereference
+// an uninitialized path pointer.
 template<class Allow>
 bool try_extract_image(const std::wstring& clsid_text, const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha, Allow allow) {
-    (void)path;
     CLSID clsid{};
     if (!clsid_from_string(clsid_text, clsid) || IsEqualCLSID(clsid, kThumbnailClsid)||!allow()) return false;
     ComPtr<IExtractImage> extractor;
     if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&extractor)))) return false;
+    bool initialized = false;
+    ComPtr<IPersistFile> persist_file;
+    if (SUCCEEDED(extractor.As(&persist_file))) {
+        if (!allow()) return false;
+        if (SUCCEEDED(persist_file->Load(path.c_str(), STGM_READ))) initialized = true;
+    }
+    if (!initialized) {
+        ComPtr<IInitializeWithFile> with_file;
+        if (SUCCEEDED(extractor.As(&with_file)) && allow() && SUCCEEDED(with_file->Initialize(path.c_str(), STGM_READ))) {
+            initialized = true;
+        }
+    }
+    if (!initialized) {
+        ComPtr<IInitializeWithItem> with_item;
+        ComPtr<IShellItem> item;
+        if (SUCCEEDED(extractor.As(&with_item)) && allow() &&
+            SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+            allow() && SUCCEEDED(with_item->Initialize(item.Get(), STGM_READ))) {
+            initialized = true;
+        }
+    }
+    if (!initialized) return false;
     SIZE size{static_cast<LONG>(cx), static_cast<LONG>(cx)};
     DWORD priority = 0;
     DWORD flags = IEIFLAG_ASPECT | IEIFLAG_QUALITY;
-    wchar_t location[32768]{};
+    std::vector<wchar_t> location(32768, L'\0');
     if(!allow())return false;
-    HRESULT hr = extractor->GetLocation(location, 32768, &priority, &size, 32, &flags);
+    HRESULT hr = extractor->GetLocation(location.data(), static_cast<DWORD>(location.size()), &priority, &size, 32, &flags);
     if (FAILED(hr)) return false;
     for (int attempt = 0; attempt < 8; ++attempt) {
         if(!allow())return false;
@@ -816,12 +1013,12 @@ bool needs_recall(const std::wstring& path,DWORD attributes,cloudsync::shell_thu
     constexpr DWORD recall=FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS|FILE_ATTRIBUTE_RECALL_ON_OPEN|FILE_ATTRIBUTE_OFFLINE;
     // Metadata handle only; process compatibility can hide reparse/recall
     // attributes. Never invoke a decoder on an unknown or partial cloud file.
-    HANDLE h=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
-        OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr);
-    if(h==INVALID_HANDLE_VALUE)return true;
+    WinHandle h(CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
+        OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
+    if(!h)return true;
     FILE_ATTRIBUTE_TAG_INFO tag{};
     bool resident=false;
-    if(GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag))!=FALSE&&
+    if(GetFileInformationByHandleEx(h.value,FileAttributeTagInfo,&tag,sizeof(tag))!=FALSE&&
        !(tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)){
         if(!(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)){
             resident=((attributes|tag.FileAttributes)&recall)==0;
@@ -834,8 +1031,8 @@ bool needs_recall(const std::wstring& path,DWORD attributes,cloudsync::shell_thu
                     std::vector<uint8_t> buf(sizeof(CF_PLACEHOLDER_STANDARD_INFO)+4096);
                     DWORD returned=0;
                     auto* info=reinterpret_cast<CF_PLACEHOLDER_STANDARD_INFO*>(buf.data());
-                    if(GetFileSizeEx(h,&length)&&length.QuadPart>0&&
-                       SUCCEEDED(CfGetPlaceholderInfo(h,CF_PLACEHOLDER_INFO_STANDARD,buf.data(),static_cast<DWORD>(buf.size()),&returned))&&
+                    if(GetFileSizeEx(h.value,&length)&&length.QuadPart>0&&
+                       SUCCEEDED(CfGetPlaceholderInfo(h.value,CF_PLACEHOLDER_INFO_STANDARD,buf.data(),static_cast<DWORD>(buf.size()),&returned))&&
                        info->OnDiskDataSize.QuadPart==length.QuadPart){
                         resident=info->InSyncState==CF_IN_SYNC_STATE_IN_SYNC||
                             (info->ValidatedDataSize.QuadPart>=0&&info->ModifiedDataSize.QuadPart>=0&&
@@ -846,17 +1043,16 @@ bool needs_recall(const std::wstring& path,DWORD attributes,cloudsync::shell_thu
                             if(info->InSyncState==CF_IN_SYNC_STATE_IN_SYNC&&info->ValidatedDataSize.QuadPart==length.QuadPart&&
                                info->ModifiedDataSize.QuadPart==0){
                                 BY_HANDLE_FILE_INFORMATION a{},b{};FILE_ATTRIBUTE_TAG_INFO fresh{};LARGE_INTEGER new_length{};
-                                HANDLE h2=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
-                                    OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr);
-                                if(h2!=INVALID_HANDLE_VALUE){
-                                    if(GetFileInformationByHandle(h,&a)&&GetFileInformationByHandle(h2,&b)&&
+                                WinHandle h2(CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
+                                    OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
+                                if(h2){
+                                    if(GetFileInformationByHandle(h.value,&a)&&GetFileInformationByHandle(h2.value,&b)&&
                                        a.dwVolumeSerialNumber==b.dwVolumeSerialNumber&&a.nFileIndexHigh==b.nFileIndexHigh&&a.nFileIndexLow==b.nFileIndexLow&&
-                                       GetFileSizeEx(h2,&new_length)&&new_length.QuadPart==length.QuadPart&&
-                                       GetFileInformationByHandleEx(h2,FileAttributeTagInfo,&fresh,sizeof(fresh))){
+                                       GetFileSizeEx(h2.value,&new_length)&&new_length.QuadPart==length.QuadPart&&
+                                       GetFileInformationByHandleEx(h2.value,FileAttributeTagInfo,&fresh,sizeof(fresh))){
                                         const auto now=CfGetPlaceholderStateFromAttributeTag(fresh.FileAttributes,fresh.ReparseTag);
                                         resident=now!=CF_PLACEHOLDER_STATE_INVALID&&(now&CF_PLACEHOLDER_STATE_PLACEHOLDER)&&!(now&CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK);
                                     }
-                                    CloseHandle(h2);
                                 }
                             }
                         }
@@ -867,7 +1063,7 @@ bool needs_recall(const std::wstring& path,DWORD attributes,cloudsync::shell_thu
     }
     if(resident&&witness){
         BY_HANDLE_FILE_INFORMATION identity{};
-        if(!GetFileInformationByHandle(h,&identity))resident=false;
+        if(!GetFileInformationByHandle(h.value,&identity))resident=false;
         else{
             auto hi_lo=[](DWORD hi,DWORD lo){return (static_cast<std::uint64_t>(hi)<<32)|lo;};
             *witness={identity.dwVolumeSerialNumber,hi_lo(identity.nFileIndexHigh,identity.nFileIndexLow),
@@ -876,13 +1072,278 @@ bool needs_recall(const std::wstring& path,DWORD attributes,cloudsync::shell_thu
             if(!witness->file_index)resident=false;
         }
     }
-    CloseHandle(h);
     return !resident;
 }
+// ---- authenticity & anti-default-icon guards ------------------------------
+bool read_hbitmap_bgra(HBITMAP bitmap, std::vector<BYTE>& out_pixels, UINT& out_w, UINT& out_h) {
+    out_pixels.clear();
+    out_w = 0;
+    out_h = 0;
+    if (!bitmap) return false;
+    BITMAP info{};
+    if (GetObjectW(bitmap, sizeof(info), &info) != sizeof(info) || info.bmWidth <= 0 || info.bmHeight <= 0 ||
+        info.bmWidth > 16384 || info.bmHeight > 16384) return false;
+    const UINT w = static_cast<UINT>(info.bmWidth);
+    const UINT h = static_cast<UINT>(info.bmHeight);
+    if (static_cast<uint64_t>(w) * h * 4u > 64u * 1024u * 1024u) return false;
+    BITMAPINFO dib{};
+    dib.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    dib.bmiHeader.biWidth = static_cast<LONG>(w);
+    dib.bmiHeader.biHeight = -static_cast<LONG>(h);
+    dib.bmiHeader.biPlanes = 1;
+    dib.bmiHeader.biBitCount = 32;
+    dib.bmiHeader.biCompression = BI_RGB;
+    out_pixels.resize(static_cast<size_t>(w) * h * 4u);
+    int lines = 0;
+    {
+        ScreenDc dc;
+        if (!dc) { out_pixels.clear(); return false; }
+        lines = GetDIBits(dc.value, bitmap, 0, h, out_pixels.data(), &dib, DIB_RGB_COLORS);
+    }
+    if (lines != static_cast<int>(h)) { out_pixels.clear(); return false; }
+    // Ensure opaque 24/32bpp bitmaps without an alpha channel don't read as
+    // alpha==0 everywhere (GDI 32bpp DDBs from legacy IExtractImage/providers
+    // sometimes leave the alpha byte 0 on opaque RGB bitmaps).
+    bool any_alpha = false;
+    bool any_rgb = false;
+    for (size_t i = 0; i < out_pixels.size(); i += 4) {
+        if (out_pixels[i + 3] != 0) { any_alpha = true; break; }
+        if (out_pixels[i] != 0 || out_pixels[i + 1] != 0 || out_pixels[i + 2] != 0) any_rgb = true;
+    }
+    if (!any_alpha && any_rgb) {
+        for (size_t i = 3; i < out_pixels.size(); i += 4) out_pixels[i] = 255;
+    }
+    out_w = w;
+    out_h = h;
+    return true;
+}
+
+bool render_icon_to_bgra(HICON icon, UINT size, std::vector<BYTE>& out_pixels, UINT& out_w, UINT& out_h) {
+    out_pixels.clear();
+    out_w = 0;
+    out_h = 0;
+    if (!icon || !size || size > 512) return false;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = static_cast<LONG>(size);
+    info.bmiHeader.biHeight = -static_cast<LONG>(size);
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    GdiBitmap dib(CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0));
+    if (!dib.value || !bits) return false;
+    const size_t total_bytes = static_cast<size_t>(size) * size * 4u;
+    std::memset(bits, 0, total_bytes);
+    BOOL drawn = FALSE;
+    {
+        ScreenDc screen;
+        if (!screen) return false;
+        MemoryDc mem(screen.value);
+        if (!mem) return false;
+        HGDIOBJ old = SelectObject(mem.value, dib.value);
+        if (!old || old == HGDI_ERROR) return false;
+        drawn = DrawIconEx(mem.value, 0, 0, icon, static_cast<int>(size), static_cast<int>(size), 0, nullptr, DI_NORMAL);
+        SelectObject(mem.value, old);
+    }
+    if (!drawn) return false;
+    out_pixels.assign(static_cast<const BYTE*>(bits), static_cast<const BYTE*>(bits) + total_bytes);
+    bool any_alpha = false, any_rgb = false;
+    for (size_t i = 0; i < out_pixels.size(); i += 4) {
+        if (out_pixels[i + 3] != 0) { any_alpha = true; break; }
+        if (out_pixels[i] != 0 || out_pixels[i + 1] != 0 || out_pixels[i + 2] != 0) any_rgb = true;
+    }
+    if (!any_alpha && any_rgb) {
+        for (size_t i = 3; i < out_pixels.size(); i += 4) out_pixels[i] = 255;
+    }
+    out_w = size;
+    out_h = size;
+    return true;
+}
+
+// Read-only Shell default icon lookup by extension only (SHGFI_USEFILEATTRIBUTES):
+// never opens the target file, never triggers hydration, never mutates ProgIDs.
+// Cached in-memory by normalized lowercase extension (bounded, TTL-expiring,
+// pure byte/grid data only — no GDI/COM handles retained across calls).
+struct CachedDefaultIcon {
+    std::vector<BYTE> pixels;
+    cloudsync::shell_thumbnail_dispatch::DefaultIconSignature signature{};
+};
+
+std::shared_ptr<const std::vector<CachedDefaultIcon>> capture_default_extension_icons(const std::wstring& ext) {
+    auto refs = std::make_shared<std::vector<CachedDefaultIcon>>();
+    if (ext.empty()) return refs;
+    std::wstring synthetic_name = L"cloudsync_probe" + ext;
+    auto add_icon = [&](HICON raw_icon, UINT px) {
+        IconHandle owned(raw_icon);
+        if (!owned) return;
+        CachedDefaultIcon ref;
+        UINT w = 0, h = 0;
+        if (render_icon_to_bgra(owned.value, px, ref.pixels, w, h) &&
+            cloudsync::shell_thumbnail_dispatch::compute_icon_signature(ref.pixels.data(), w, h, ref.signature)) {
+            refs->push_back(std::move(ref));
+        }
+    };
+    SHFILEINFOW sfi{};
+    if (SHGetFileInfoW(synthetic_name.c_str(), FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                       SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES) && sfi.hIcon) {
+        add_icon(sfi.hIcon, 32u);
+    }
+    SHFILEINFOW idx_info{};
+    if (SHGetFileInfoW(synthetic_name.c_str(), FILE_ATTRIBUTE_NORMAL, &idx_info, sizeof(idx_info),
+                       SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES)) {
+        for (int list_kind : {SHIL_EXTRALARGE, SHIL_JUMBO}) {
+            ComPtr<IImageList> image_list;
+            if (SUCCEEDED(SHGetImageList(list_kind, IID_PPV_ARGS(&image_list))) && image_list) {
+                HICON icon = nullptr;
+                if (SUCCEEDED(image_list->GetIcon(idx_info.iIcon, ILD_TRANSPARENT, &icon)) && icon) {
+                    const UINT icon_px = (list_kind == SHIL_JUMBO) ? 256u : 48u;
+                    add_icon(icon, icon_px);
+                }
+            }
+        }
+    }
+    return refs;
+}
+
+std::shared_ptr<const std::vector<CachedDefaultIcon>> get_cached_default_extension_icons(const std::wstring& ext) {
+    if (ext.empty()) return std::make_shared<std::vector<CachedDefaultIcon>>();
+    constexpr size_t kMaxCachedExtensions = 32u;
+    constexpr ULONGLONG kCacheTtlMs = 60000u;
+    struct CacheEntry {
+        std::wstring ext;
+        ULONGLONG populated_ms = 0;
+        std::shared_ptr<const std::vector<CachedDefaultIcon>> icons;
+    };
+    static SRWLOCK cache_lock = SRWLOCK_INIT;
+    static std::vector<CacheEntry> cache_entries;
+
+    const ULONGLONG now = GetTickCount64();
+    {
+        AcquireSRWLockShared(&cache_lock);
+        struct UnlockShared { ~UnlockShared() { ReleaseSRWLockShared(&cache_lock); } } guard;
+        for (const auto& entry : cache_entries) {
+            if (entry.ext == ext && now >= entry.populated_ms && (now - entry.populated_ms) < kCacheTtlMs) {
+                return entry.icons;
+            }
+        }
+    }
+
+    auto fresh = capture_default_extension_icons(ext);
+    if (!fresh || fresh->empty()) return fresh;
+
+    {
+        AcquireSRWLockExclusive(&cache_lock);
+        struct UnlockExclusive { ~UnlockExclusive() { ReleaseSRWLockExclusive(&cache_lock); } } guard;
+        for (auto& entry : cache_entries) {
+            if (entry.ext == ext) {
+                entry.populated_ms = now;
+                entry.icons = fresh;
+                return fresh;
+            }
+        }
+        if (cache_entries.size() >= kMaxCachedExtensions) {
+            auto oldest = std::min_element(cache_entries.begin(), cache_entries.end(),
+                [](const CacheEntry& a, const CacheEntry& b) { return a.populated_ms < b.populated_ms; });
+            if (oldest != cache_entries.end()) {
+                *oldest = CacheEntry{ext, now, fresh};
+                return fresh;
+            }
+        }
+        cache_entries.push_back(CacheEntry{ext, now, fresh});
+    }
+    return fresh;
+}
+
+const wchar_t* authenticity_label(cloudsync::shell_thumbnail_dispatch::BitmapAuthenticity a) noexcept {
+    using cloudsync::shell_thumbnail_dispatch::BitmapAuthenticity;
+    switch (a) {
+        case BitmapAuthenticity::Authentic: return L"authentic";
+        case BitmapAuthenticity::InvalidDimensions: return L"invalid_dimensions";
+        case BitmapAuthenticity::UnsupportedMedia: return L"unsupported_media";
+        case BitmapAuthenticity::BlankOrTransparent: return L"blank_or_transparent";
+        case BitmapAuthenticity::UniformColor: return L"uniform_color";
+        case BitmapAuthenticity::MatchesDefaultIcon: return L"matches_default_icon";
+    }
+    return L"unknown";
+}
+
+bool verify_bitmap_authenticity(HBITMAP bitmap, const std::wstring& ext) {
+    using namespace cloudsync::shell_thumbnail_dispatch;
+    const auto kind = classify_extension(ext);
+    if (kind == MediaKind::Unsupported) {
+        DIAG_LOG(L"authenticity rejected: unsupported extension " + ext);
+        trace(L"authenticity: unsupported extension rejected");
+        return false;
+    }
+    std::vector<BYTE> pixels;
+    UINT w = 0, h = 0;
+    if (!read_hbitmap_bgra(bitmap, pixels, w, h)) {
+        DIAG_LOG(L"authenticity rejected: failed to read DIB pixels for " + ext);
+        return false;
+    }
+    CandidateAnalysis analysis{};
+    const auto base_result = analyze_bgra_candidate(pixels.data(), w, h, kind, analysis);
+    if (base_result != BitmapAuthenticity::Authentic) {
+        DIAG_LOG(std::wstring(L"authenticity rejected (") + authenticity_label(base_result) + L") for " + ext);
+        trace(L"authenticity: blank/uniform bitmap rejected");
+        return false;
+    }
+    if (kind == MediaKind::Video || kind == MediaKind::Document) {
+        const auto icons = get_cached_default_extension_icons(ext);
+        if (icons) {
+            for (const auto& ref : *icons) {
+                const auto cmp = assess_candidate_against_icon(pixels.data(), analysis, ref.signature, ref.pixels.data());
+                if (cmp != BitmapAuthenticity::Authentic) {
+                    DIAG_LOG(std::wstring(L"authenticity rejected (") + authenticity_label(cmp) + L") for " + ext);
+                    trace(L"authenticity: default-icon fallback masquerading as thumbnail rejected");
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Read-only lookup of a non-CloudSync machine/ProgID thumbnail handler when
+// CloudSync's saved Original/Fallback registry cache is empty. Never writes
+// any registry key or alters user default file associations.
+std::optional<CLSID> discover_readonly_system_provider(const std::wstring& ext) {
+    constexpr wchar_t kThumbIface[] = L"{e357fccd-a995-4576-b01f-234630154e96}";
+    auto try_key = [&](HKEY root, const std::wstring& subkey) -> std::optional<CLSID> {
+        auto text = read_reg_string(root, subkey, L"");
+        CLSID clsid{};
+        if (clsid_from_string(text, clsid) && !IsEqualCLSID(clsid, kThumbnailClsid)) return clsid;
+        return std::nullopt;
+    };
+    if (auto c = try_key(HKEY_LOCAL_MACHINE, L"Software\\Classes\\" + ext + L"\\ShellEx\\" + kThumbIface)) return c;
+    if (auto c = try_key(HKEY_LOCAL_MACHINE, L"Software\\Classes\\SystemFileAssociations\\" + ext + L"\\ShellEx\\" + kThumbIface)) return c;
+    auto user_progid = read_reg_string(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\" + ext + L"\\UserChoice", L"ProgId");
+    if (!user_progid.empty()) {
+        if (auto c = try_key(HKEY_CLASSES_ROOT, user_progid + L"\\ShellEx\\" + kThumbIface)) return c;
+    }
+    auto ext_progid = read_reg_string(HKEY_CLASSES_ROOT, ext, L"");
+    if (!ext_progid.empty() && !same_ci(ext_progid, user_progid)) {
+        if (auto c = try_key(HKEY_CLASSES_ROOT, ext_progid + L"\\ShellEx\\" + kThumbIface)) return c;
+    }
+    auto kind = cloudsync::shell_thumbnail_dispatch::classify_extension(ext);
+    if (kind == cloudsync::shell_thumbnail_dispatch::MediaKind::Image) {
+        if (auto c = try_key(HKEY_LOCAL_MACHINE, std::wstring(L"Software\\Classes\\SystemFileAssociations\\image\\ShellEx\\") + kThumbIface)) return c;
+    } else if (kind == cloudsync::shell_thumbnail_dispatch::MediaKind::Video) {
+        if (auto c = try_key(HKEY_LOCAL_MACHINE, std::wstring(L"Software\\Classes\\SystemFileAssociations\\video\\ShellEx\\") + kThumbIface)) return c;
+    }
+    return std::nullopt;
+}
+
 bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha,
-                        bool initially_resident,bool strict_cloud_identity=false,bool* changed=nullptr) {
-    if(changed)*changed=false;
+                        bool initially_resident, bool strict_cloud_identity=false, bool* changed=nullptr) {
+    if (changed) *changed = false;
     auto ext = ext_key(path);
+    const auto kind = cloudsync::shell_thumbnail_dispatch::classify_extension(ext);
+    if (kind == cloudsync::shell_thumbnail_dispatch::MediaKind::Unsupported) {
+        DIAG_LOG(L"local fallback skipped: unsupported extension " + ext);
+        return false;
+    }
     auto read_clsid = [&](const wchar_t* name) {
         return read_reg_string(HKEY_CURRENT_USER, std::wstring(kThumbSettings) + L"\\" + name, ext.c_str());
     };
@@ -921,14 +1382,48 @@ bool try_local_fallback(const std::wstring& path, UINT cx, HBITMAP* out_bitmap, 
         if(!clsid_from_string(text,clsid)||IsEqualCLSID(clsid,kThumbnailClsid))return {};
         return clsid;
     };
+    auto original_id = saved_clsid(original);
+    auto fallback_id = saved_clsid(fallback);
+    if (!original_id && !fallback_id && initially_resident) {
+        fallback_id = discover_readonly_system_provider(ext);
+    }
     auto allow=[&](){return fence.allow(observe_resident);};
     auto attempt=[&](const CLSID& clsid){
-        return try_previous_provider(clsid,path,cx,out_bitmap,out_alpha,allow);
+        HBITMAP candidate = nullptr;
+        WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+        if (!try_previous_provider(clsid, path, cx, &candidate, &alpha, allow) || !candidate) return false;
+        if (!verify_bitmap_authenticity(candidate, ext)) {
+            DeleteObject(candidate);
+            return false;
+        }
+        *out_bitmap = candidate;
+        *out_alpha = alpha;
+        return true;
     };
     auto same=[](const CLSID& a,const CLSID& b){return IsEqualCLSID(a,b)!=FALSE;};
     auto resident=[&](){return fence.still_resident(observe_resident);};
-    if(cloudsync::shell_thumbnail_dispatch::try_saved_handlers(saved_clsid(original),saved_clsid(fallback),attempt,same,resident))return finish_local();
-    if (!extractor.empty() && try_extract_image(extractor, path, cx, out_bitmap, out_alpha,allow)) return finish_local();
+    if(cloudsync::shell_thumbnail_dispatch::try_saved_handlers(original_id,fallback_id,attempt,same,resident))return finish_local();
+    if (extractor.empty() && initially_resident && allow()) {
+        extractor = read_reg_string(HKEY_CLASSES_ROOT, ext + L"\\ShellEx\\{BB2E617C-0920-11d1-9A0B-00C04FC2D6C1}", L"");
+    }
+    if (!extractor.empty()) {
+        CLSID ext_clsid{};
+        const bool same_as_tried = clsid_from_string(extractor, ext_clsid) &&
+            ((original_id && IsEqualCLSID(ext_clsid, *original_id)) ||
+             (fallback_id && IsEqualCLSID(ext_clsid, *fallback_id)));
+        if (!same_as_tried) {
+            HBITMAP candidate = nullptr;
+            WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+            if (try_extract_image(extractor, path, cx, &candidate, &alpha, allow) && candidate) {
+                if (verify_bitmap_authenticity(candidate, ext)) {
+                    *out_bitmap = candidate;
+                    *out_alpha = alpha;
+                    return finish_local();
+                }
+                DeleteObject(candidate);
+            }
+        }
+    }
     // Known drift must not fall through to a stale cloud thumbnail.
     if(strict_cloud_identity&&!fence.still_resident(observe_resident)&&changed)*changed=true;
     return false;
@@ -987,16 +1482,35 @@ bool fetch_cloud_thumbnail(CloudEndpoint& endpoint, const std::wstring& path, UI
         trace(L"cloud: thumbnail unavailable");
         return false;
     }
+    auto ext = ext_key(path);
+    const auto media_kind = cloudsync::shell_thumbnail_dispatch::classify_extension(ext);
+    const auto source_kind = cloudsync::shell_thumbnail_dispatch::classify_cloud_source(response.source);
+    if (!cloudsync::shell_thumbnail_dispatch::accept_cloud_source(source_kind, media_kind)) {
+        trace(L"cloud: rejected fallback/unverified thumbnail source or unsupported media");
+        DIAG_LOG(L"cloud: rejected source='" + response.source + L"' ext=" + ext);
+        return false;
+    }
     auto content_type = lower_copy(response.contentType);
     if (content_type.rfind(L"image/", 0) != 0) {
         trace(L"cloud: response was not an image");
         return false;
     }
-    if (FAILED(decode_memory_to_hbitmap(response.body, cx, out_bitmap, out_alpha)) || !*out_bitmap) {
+    HBITMAP candidate = nullptr;
+    WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+    if (FAILED(decode_memory_to_hbitmap(response.body, cx, &candidate, &alpha)) || !candidate) {
         trace(L"cloud: thumbnail decode failed");
         return false;
     }
-    trace(response.source == L"cloud" ? L"cloud: WPS thumbnail returned" : L"cloud: thumbnail returned by local server");
+    if (!verify_bitmap_authenticity(candidate, ext)) {
+        DeleteObject(candidate);
+        trace(L"cloud: rejected blank or default-icon thumbnail bitmap");
+        return false;
+    }
+    *out_bitmap = candidate;
+    *out_alpha = alpha;
+    trace(source_kind == cloudsync::shell_thumbnail_dispatch::CloudThumbnailSource::Cloud ? L"cloud: WPS thumbnail returned" :
+          source_kind == cloudsync::shell_thumbnail_dispatch::CloudThumbnailSource::Managed ? L"cloud: managed encrypted pack thumbnail returned" :
+          L"cloud: thumbnail returned by local server");
     return true;
 }
 
@@ -1030,26 +1544,37 @@ public:
 
     HRESULT STDMETHODCALLTYPE Initialize(IShellItem* item, DWORD) override {
         if (!item) return E_INVALIDARG;
-        PWSTR value = nullptr;
-        HRESULT hr = item->GetDisplayName(SIGDN_FILESYSPATH, &value);
-        if (FAILED(hr) || !value) return FAILED(hr) ? hr : E_FAIL;
-        path = value;
-        diag(std::wstring(L"Initialize(item) path=") + path);
-        CoTaskMemFree(value);
-        return S_OK;
+        try {
+            CoTaskString value;
+            HRESULT hr = item->GetDisplayName(SIGDN_FILESYSPATH, &value.value);
+            if (FAILED(hr) || !value.value) return FAILED(hr) ? hr : E_FAIL;
+            path = value.value;
+            DIAG_LOG(std::wstring(L"Initialize(item) path=") + path);
+            return S_OK;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        } catch (...) {
+            return E_FAIL;
+        }
     }
     HRESULT STDMETHODCALLTYPE Initialize(LPCWSTR file_path, DWORD) override {
         if (!file_path || !*file_path) return E_INVALIDARG;
-        path = file_path;
-        diag(std::wstring(L"Initialize(file) path=") + path);
-        return S_OK;
+        try {
+            path = file_path;
+            DIAG_LOG(std::wstring(L"Initialize(file) path=") + path);
+            return S_OK;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        } catch (...) {
+            return E_FAIL;
+        }
     }
 
     HRESULT STDMETHODCALLTYPE GetThumbnail(UINT cx, HBITMAP* out_bitmap, WTS_ALPHATYPE* out_alpha) override {
         if (!out_bitmap || !out_alpha) return E_POINTER;
         *out_bitmap = nullptr;
         *out_alpha = WTSAT_UNKNOWN;
-        diag(std::wstring(L"GetThumbnail cx=") + std::to_wstring(cx) + L" path=" + path);
+        DIAG_LOG(std::wstring(L"GetThumbnail cx=") + std::to_wstring(cx) + L" path=" + path);
         if (path.empty()) return E_UNEXPECTED;
         if (cx < 16) cx = 16;
         if (cx > 1024) cx = 1024;
@@ -1074,12 +1599,12 @@ public:
                 cloud_scoped = find_endpoint(file, endpoint);
             } catch (...) { cloud_scoped = false; }
             if (cloud_scoped) {
-                diag(L"cloud_scoped endpoint port=" + std::to_wstring(endpoint.port));
+                DIAG_LOG(L"cloud_scoped endpoint port=" + std::to_wstring(endpoint.port));
                 bool ok = false;
                 try { ok = fetch_cloud_thumbnail(endpoint, file, cx, out_bitmap, out_alpha); } catch (...) { ok = false; }
-                if (!endpoint.token.empty()) SecureZeroMemory(endpoint.token.data(), endpoint.token.size() * sizeof(wchar_t));
+                endpoint.wipe_token();
                 if (ok) return S_OK;
-                diag(L"cloud fetch failed");
+                DIAG_LOG(L"cloud fetch failed");
                 // A cloud-only placeholder must stay offline-only: opening it
                 // for a local fallback would hydrate (download) the file.
                 if (recall) { trace(L"cloud: failed for offline placeholder; no local fallback"); return E_FAIL; }
@@ -1092,7 +1617,7 @@ public:
             // Local inputs already tried above. Unavailable files belonging
             // to other providers retain the existing delegation behavior.
             if(recall&&!cloud_scoped&&try_local_fallback(file,cx,out_bitmap,out_alpha,false))return S_OK;
-            diag(L"thumbnail unavailable");
+            DIAG_LOG(L"thumbnail unavailable");
             return E_FAIL;
         } catch (...) {
             if (*out_bitmap) { DeleteObject(*out_bitmap); *out_bitmap = nullptr; }

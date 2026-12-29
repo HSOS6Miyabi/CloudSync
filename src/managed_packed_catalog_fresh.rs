@@ -4,6 +4,8 @@
 #[path="managed_packed_catalog_next.rs"] pub(super) mod next;
 #[path="managed_packed_catalog_layout.rs"] pub(crate) mod layout;
 #[path="managed_packed_catalog_replacement.rs"] mod replacement;
+#[cfg(test)] #[path="managed_packed_catalog_namespace.rs"] mod namespace_review;
+#[path="managed_packed_catalog_desktop.rs"] pub(crate) mod desktop;
 use super::*;
 use crate::{allow_roots::Binding, large_file_chunk_local::RootLease,
     local_managed_repository::{self as repository, Authority, CatalogKey, LocalManagedRepository, Marker, CHILDREN},

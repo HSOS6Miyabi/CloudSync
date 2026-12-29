@@ -47,7 +47,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::time::Duration;
 
 /// Preferred cloud thumbnail edge used when the caller does not specify one.
 pub const DEFAULT_CLOUD_THUMBNAIL_MAX_EDGE: u32 = 256;
@@ -385,14 +384,7 @@ impl<'a> CloudMedia<'a> {
         ensure!(!client.is_owned_loopback_fixture(),"WPS fixture cloud thumbnails unavailable");
         ensure!(!options.allowed_thumbnail_hosts.is_empty(), "WPS cloud thumbnail host allowlist is empty");
         ensure!((64 * 1024..=16 * 1024 * 1024).contains(&options.max_thumbnail_bytes), "WPS cloud thumbnail byte limit is out of range");
-        let http = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .user_agent(client.media_user_agent())
-            .build()
-            .context("build WPS signed-thumbnail HTTP client")?;
+        let http = client.media_http_client()?;
         Ok(Self { client, options, http })
     }
 

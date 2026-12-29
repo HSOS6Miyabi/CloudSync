@@ -105,3 +105,61 @@ pub(super) fn queued_route(base:&BatchAuthority,key:&CatalogKey)->Result<Option<
     let path=base.state.join(WAKE);match fs::symlink_metadata(&path){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),Ok(_)=>{}}
     let wire=read_held(&path)?;let wake:Wake=key.open(WAKE_DOMAIN,"1",&wire)?;ensure!(wake.schema==1&&wake.selection_revision==1&&digest(&wake.profile_digest)&&digest(&wake.nonce),"ordinary queued route invalid");let pin=pinned(&path)?;ensure!(pin.1==hash(&wire),"ordinary queued route drift");base.current()?;Ok(Some((wake.route,pin)))
 }
+const CONTROL_DOMAIN:&str="packed-marker2-ordinary-idle-control-v1";
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]#[serde(deny_unknown_fields)]
+struct ControlMarker{schema:u32,wake_file_id:String,wake_digest:String,wake_nonce:String,action:String}
+fn observed_wake(base:&BatchAuthority,key:&CatalogKey)->Result<Option<(Wake,(String,String))>>{
+    let path=base.state.join(WAKE);match fs::symlink_metadata(&path){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),Ok(_)=>{}}
+    let wire=read_held(&path)?;let wake:Wake=key.open(WAKE_DOMAIN,"1",&wire)?;let pin=pinned(&path)?;
+    ensure!(wake.schema==1&&wake.selection_revision==1&&digest(&wake.profile_digest)&&digest(&wake.nonce)&&pin.1==hash(&wire),"marker2 wake evidence invalid");
+    Ok(Some((wake,pin)))
+}
+fn observed_control(path:&Path,key:&CatalogKey,expected:&ControlMarker)->Result<bool>{
+    match fs::symlink_metadata(path){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>return Ok(false),Err(e)=>return Err(e.into()),Ok(_)=>{}}
+    let wire=read_held(path)?;let got:ControlMarker=key.open(CONTROL_DOMAIN,&expected.action,&wire)?;ensure!(&got==expected,"marker2 control is not the exact current wake");Ok(true)
+}
+fn control_marker(wake:&Wake,pin:&(String,String),action:&str)->ControlMarker{ControlMarker{schema:1,wake_file_id:pin.0.clone(),wake_digest:pin.1.clone(),wake_nonce:wake.nonce.clone(),action:action.into()}}
+fn verified_prior(base:&BatchAuthority,public:&Public,key:&CatalogKey,prior_digest:&str,wake:&Wake)->Result<()>{
+    let session=FreshPackedCatalog::open(&base.repository,public.binding.clone(),&public.repo_id,base,key)?;
+    let(_,ch,bh)=session.prior_for_next()?;
+    match &wake.route{
+        WakeRoute::Append=>{ensure!(session.inspect_next()?==FirstStatus::Empty,"marker2 append state unresolved");let path=base.state.join(SCHEDULER_PROFILE);let wire=read_held(&path)?;let p:SchedulerProfile=key.open(DOMAIN,"1",&wire)?;validate(base,&p,prior_digest)?;ensure!(p.prior_catalog==ch&&p.prior_baseline==bh&&pinned(&path)?.1==wake.profile_digest&&hash(&wire)==wake.profile_digest,"marker2 append grant drift");}
+        WakeRoute::Replacement{changed,sibling,prior_catalog,prior_baseline}=>{absent(&base.state.join(SCHEDULER_PROFILE))?;ensure!(session.inspect_replacement()?==FirstStatus::Empty&&&ch==prior_catalog&&&bh==prior_baseline,"marker2 replacement prior drift");super::replacement_cli::verify_idle_wake_scope(base,prior_digest,changed,sibling,&ch,&bh,&wake.profile_digest)?;}
+    }base.current()
+}
+pub(super) fn idle_control(state:&Path,action:&str,execute:bool,m:&str)->Result<serde_json::Value>{
+    ensure!(execute&&matches!(action,"pause"|"resume"|"stop"),"marker2 explicit control action/execute required");
+    let(public,key,_,base,prior_digest)=open_prior(state,m)?;absent(&base.state.join(NEXT_PROFILE))?;absent(&base.state.join(super::replacement_cli::PROFILE))?;absent(&base.state.join(ACK))?;
+    let(wake,pin)=observed_wake(&base,&key)?.context("marker2 no queued wake")?;verified_prior(&base,&public,&key,&prior_digest,&wake)?;
+    let pause=base.state.join("pause.request");let stop=base.state.join("stop.request");let paused=control_marker(&wake,&pin,"pause");let stopped=control_marker(&wake,&pin,"stop");
+    let has_pause=observed_control(&pause,&key,&paused)?;let has_stop=observed_control(&stop,&key,&stopped)?;
+    if has_stop{ensure!(action=="stop","marker2 stop is sticky; no resume or new wake");}
+    let fence=||->Result<()>{base.current()?;ensure!(pinned(&base.state.join(WAKE))?==pin,"marker2 wake changed");verified_prior(&base,&public,&key,&prior_digest,&wake)};
+    fence()?;let result=(||->Result<serde_json::Value>{
+    if action=="resume"&&has_pause{
+        let expected=pinned(&pause)?;let mut f=security::open_move_locked(&pause,false)?;security::private_file_locked(&f)?;security::locked_path_matches(&f,&pause)?;let id=security::locked_id(&f)?;
+        let mut bytes=Vec::new();(&mut f).take(CAP as u64+1).read_to_end(&mut bytes)?;let actual:ControlMarker=key.open(CONTROL_DOMAIN,"pause",&bytes)?;
+        ensure!(bytes.len()<=CAP&&actual==paused&&expected==(id,hash(&bytes)),"marker2 pause identity changed");fence()?;security::delete_locked(&f)?;drop(f);absent(&pause)?;
+    }else if action=="pause"&&!has_pause{write_once(&pause,&key.seal(CONTROL_DOMAIN,"pause",&paused)?)?;}
+    else if action=="stop"&&!has_stop{write_once(&stop,&key.seal(CONTROL_DOMAIN,"stop",&stopped)?)?;}
+    fence()?;let now_pause=observed_control(&pause,&key,&paused)?;let now_stop=observed_control(&stop,&key,&stopped)?;
+    ensure!((action=="pause"&&now_pause&&!now_stop)||(action=="resume"&&!now_pause&&!now_stop)||(action=="stop"&&now_stop),"marker2 control receipt differs");
+    Ok(serde_json::json!({"schema":1,"mode":"marker2_ordinary_idle_control","action":action,"status":if now_stop{"stopped"}else if now_pause{"paused"}else{"wake_queued"},"wake_digest":pin.1,"selected_revision":1,"catalog_mutated":false,"background_service":false,"active_pass_control":false}))
+    })();match result{Ok(out)=>Ok(out),Err(_)=>Ok(serde_json::json!({"schema":1,"mode":"marker2_ordinary_idle_control","status":"held_control_receipt_unknown","action":action,"catalog_mutated":false,"wake_retained_or_unknown":true,"active_pass_control":false}))}
+}
+pub(super) fn idle_status(state:&Path,m:&str)->Result<serde_json::Value>{
+    let(public,key,_,base,prior_digest)=open_prior(state,m)?;let mut status="no_wake";let mut wake_digest=None;
+    if let Some((wake,pin))=observed_wake(&base,&key)?{wake_digest=Some(pin.1.clone());
+        if absent(&base.state.join(ACK)).is_err(){
+            let bytes=read_held(&base.state.join(ACK))?;let ack:WakeAck=key.open(ACK_DOMAIN,"2",&bytes)?;
+            ensure!(ack.wake_digest==pin.1&&ack.nonce==wake.nonce&&ack.generation==2&&digest(&ack.catalog)&&digest(&ack.baseline),"ordinary terminal receipt invalid");
+            status="terminal_receipt_requires_current_readback";
+        }else if absent(&base.state.join(NEXT_PROFILE)).is_err()||absent(&base.state.join(super::replacement_cli::PROFILE)).is_err(){status="held_retained_attempt";}
+        else{verified_prior(&base,&public,&key,&prior_digest,&wake)?;
+            let pause=observed_control(&base.state.join("pause.request"),&key,&control_marker(&wake,&pin,"pause"));let stop=observed_control(&base.state.join("stop.request"),&key,&control_marker(&wake,&pin,"stop"));
+            status=match(pause,stop){(_,Ok(true))=>"stopped",(Ok(true),Ok(false))=>"paused",(Ok(false),Ok(false))=>"wake_queued",_=>"held_unqualified_control"};
+        }
+        ensure!(pinned(&base.state.join(WAKE))?==pin,"marker2 status wake drift");
+    }
+    base.current()?;Ok(serde_json::json!({"schema":1,"mode":"marker2_ordinary_idle_control","status":status,"repository_id":public.repo_id,"workspace":base.workspace,"state":base.state,"selected_revision":1,"wake_digest":wake_digest,"background_service":false,"active_pass_control":false,"ordinary_v1_activated":false}))
+}

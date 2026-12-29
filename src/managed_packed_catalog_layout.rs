@@ -67,3 +67,63 @@ pub(super) fn with_proof<T,A:Authority>(session:&FreshPackedCatalog<'_,A>,owner:
     let recheck=||->Result<()>{check()?;if let Some((c,b))=&predecessor{let(_,actual_c,actual_b)=session.prior_for_next()?;ensure!(&actual_c==c&&&actual_b==b,"packed proof predecessor drift");}ensure!(session.base.read_manifest(a.pack_manifest_generation)?==sealed,"packed layout manifest changed");let bytes=read_selected_packed_data(owner,&session.base,codec,&session.base.marker.repo_id,&b,observed.catalog_generation,&source.path,&source.logical_id)?;ensure!(hash(&bytes)==source.digest&&bytes.len() as u64==source.bytes,"packed layout record changed");check()};
     let proof=CurrentPackedLayoutProof{observation:&observed,source,workspace_id,profile_digest,binding:&b,siblings,predecessor:predecessor.clone()};let result=use_proof(&proof,&recheck)?;recheck()?;Ok(result)
 }
+
+pub(super) fn with_live_proof<T,A:Authority>(
+    session:&FreshPackedCatalog<'_,A>,
+    owner:&impl PackedCatalogReadOwner,
+    codec:&impl RecordCodec,
+    workspace:&Path,
+    workspace_id:&str,
+    profile_digest:&str,
+    source:&SourceWitness,
+    live_anchors:&[(String,PackedDataAnchorSuccessor)],
+    use_proof:impl FnOnce(&CurrentPackedLayoutProof<'_>,&dyn Fn()->Result<()>)->Result<T>,
+)->Result<T>{
+    session.guard()?;
+    ensure!(digest(profile_digest)&&!workspace_id.is_empty()&&valid_path(&source.path)&&digest(&source.digest)&&source.bytes<=immutable_pack::MAX_RECORD as u64,"packed live layout source scope");
+    let b=session.base.pack_binding()?;
+    let observed=owner.current_selected()?.context("packed live layout current selection absent")?;
+    let a=&observed.anchor;a.validate()?;
+    ensure!(observed.live_path==source.path&&parent(&observed.live_path)==parent(&a.origin_path)&&a.entry.identity.logical_id==source.logical_id&&a.entry.identity.plain_digest==source.digest&&a.entry.identity.plain_len==source.bytes&&a.repo_id==session.base.marker.repo_id&&a.entry.identity.binding_id==b,"packed live layout baseline/source differs");
+    let predecessor=if observed.catalog_generation==2{session.prior_for_next().ok().map(|(_,c,b)|(c,b))}else{None};
+    let path=workspace.join(source.path.replace('/',"\\"));
+    ensure!(path.canonicalize()?==path,"packed live layout original path spelling changed");
+    let file=RefCell::new(cli::open_resident_source_for_layout(&path)?);
+    let check=||->Result<()>{
+        session.guard()?;
+        ensure!(repository::latest(&session.catalog_dir())?==observed.catalog_generation&&session.base.latest_pack()?>=a.pack_manifest_generation&&security::identity(workspace,true)?==workspace_id&&owner.current_selected()?.as_ref()==Some(&observed),"packed live layout current owner changed");
+        let mut f=file.borrow_mut();security::locked_path_matches(&f,&path)?;
+        ensure!(cli::resident(&f.metadata()?)&&security::locked_id(&f)?==source.physical_id&&f.metadata()?.len()==source.bytes,"packed live layout original physical identity/extent changed");
+        f.seek(SeekFrom::Start(0))?;let mut bytes=Vec::new();(&mut *f).take(source.bytes+1).read_to_end(&mut bytes)?;security::locked_path_matches(&f,&path)?;
+        ensure!(bytes.len() as u64==source.bytes&&hash(&bytes)==source.digest&&cli::resident(&f.metadata()?)&&security::locked_id(&f)?==source.physical_id,"packed live layout original bytes changed");
+        Ok(())
+    };
+    check()?;
+    let sealed=session.base.read_manifest(a.pack_manifest_generation)?;
+    ensure!(hash(&sealed)==a.sealed_manifest_digest&&codec.authenticated_manifest(),"packed live layout manifest seal changed");
+    let manifest=codec.open_manifest(&sealed,a.pack_manifest_generation)?;
+    immutable_pack::validate_manifest(&manifest)?;
+    ensure!(manifest.generation==a.pack_manifest_generation&&manifest.binding_id==b&&manifest.packs.get(&a.pack.id)==Some(&a.pack)&&manifest.entries.get(&format!("data:{}",source.logical_id))==Some(&a.entry),"packed live layout manifest descriptor differs");
+    let mut live_count=0usize;let mut seen_ids=BTreeSet::new();let mut seen_names=BTreeSet::new();
+    for(live_path,sibling)in live_anchors.iter().filter(|(_,v)|v.pack.id==a.pack.id){
+        sibling.validate()?;
+        let me=manifest.entries.get(&format!("data:{}",sibling.entry.identity.logical_id)).context("packed live layout member absent from pack manifest")?;
+        ensure!(sibling.entry.identity.domain==Domain::Data&&&sibling.entry==me&&sibling.pack==a.pack&&sibling.pack_manifest_generation==a.pack_manifest_generation&&sibling.sealed_manifest_digest==a.sealed_manifest_digest&&parent(live_path)==parent(&observed.live_path)&&parent(&sibling.origin_path)==parent(&a.origin_path)&&seen_ids.insert(&sibling.entry.identity.logical_id)&&seen_names.insert(live_path.to_ascii_lowercase()),"packed live layout member association/alias changed");
+        live_count+=1;
+    }
+    ensure!(live_count>=2&&seen_ids.contains(&a.entry.identity.logical_id),"packed live layout lacks >=2 live same-pack Data members");
+    let fence=||->Result<()>{ensure!(owner.current_selected()?.as_ref()==Some(&observed),"packed live layout owner changed");Ok(())};
+    let packed=immutable_pack::read_bound_data_record(&session.base,&b,a.pack_manifest_generation,&a.sealed_manifest_digest,&a.entry,&a.pack,codec,fence)?;
+    ensure!(packed.len() as u64==source.bytes&&hash(&packed)==source.digest,"packed live layout selected packed record differs");
+    check()?;
+    let recheck=||->Result<()>{
+        check()?;
+        if let Some((c,b))=&predecessor{let(_,actual_c,actual_b)=session.prior_for_next()?;ensure!(&actual_c==c&&&actual_b==b,"packed live proof predecessor drift");}
+        ensure!(session.base.read_manifest(a.pack_manifest_generation)?==sealed,"packed live layout manifest changed");
+        let bytes=immutable_pack::read_bound_data_record(&session.base,&b,a.pack_manifest_generation,&a.sealed_manifest_digest,&a.entry,&a.pack,codec,fence)?;
+        ensure!(hash(&bytes)==source.digest&&bytes.len() as u64==source.bytes,"packed live layout record changed");
+        check()
+    };
+    let proof=CurrentPackedLayoutProof{observation:&observed,source,workspace_id,profile_digest,binding:&b,siblings:live_count,predecessor:predecessor.clone()};
+    let result=use_proof(&proof,&recheck)?;recheck()?;Ok(result)
+}

@@ -28,10 +28,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 
-/// Maximum bytes read per `Store::read` call while streaming copies. Store
-/// reads are capped at 128 MiB; 8 MiB keeps memory bounded and is a multiple
-/// of every supported backend's transfer granularity.
+/// Maximum bytes read per `Store::read` call while streaming copies and large
+/// HTTP read responses. Store reads are capped at 128 MiB; 8 MiB keeps memory
+/// bounded and is a multiple of every supported backend's transfer granularity.
 const COPY_CHUNK: u64 = 8 * 1024 * 1024;
+/// Reads larger than this threshold stream chunks progressively rather than
+/// buffering the entire range in memory before responding.
+const READ_STREAM_THRESHOLD: u64 = 8 * 1024 * 1024;
 
 pub struct BridgeHandle {
     pub endpoint: String,
@@ -52,8 +55,37 @@ impl BridgeHandle {
     }
 }
 
+/// Concurrency-aware wrapper around `Store`: Local, Remote (S3/WebDAV) and FTP
+/// (which already owns an internal connection mutex) can execute concurrently
+/// across VFS requests without global serialization, while SFTP remains
+/// serialized because a single libssh2 session is not concurrently reentrant.
+enum BridgeStore {
+    Concurrent(Store),
+    Serialized(Mutex<Store>),
+}
+
+impl BridgeStore {
+    fn new(store: Store) -> Self {
+        match store {
+            Store::Sftp(_) => Self::Serialized(Mutex::new(store)),
+            other => Self::Concurrent(other),
+        }
+    }
+    fn with_store<T>(&self, f: impl FnOnce(&Store) -> Result<T, ApiError>) -> Result<T, ApiError> {
+        match self {
+            Self::Concurrent(store) => f(store),
+            Self::Serialized(mutex) => {
+                let guard = mutex
+                    .lock()
+                    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "storage bridge lock poisoned"))?;
+                f(&guard)
+            }
+        }
+    }
+}
+
 struct BridgeCore {
-    store: Mutex<Store>,
+    store: BridgeStore,
     prefix: String,
     token: String,
     read_only: bool,
@@ -114,8 +146,8 @@ impl BridgeCore {
         let full = if rel.is_empty() { self.prefix.clone() } else { format!("{}/{}", self.prefix, rel) };
         Ok(full)
     }
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Store>, ApiError> {
-        self.store.lock().map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "storage bridge lock poisoned"))
+    fn with_store<T>(&self, f: impl FnOnce(&Store) -> Result<T, ApiError>) -> Result<T, ApiError> {
+        self.store.with_store(f)
     }
     fn ensure_writable(&self) -> Result<(), ApiError> {
         if self.read_only {
@@ -238,11 +270,10 @@ async fn stat_handler(State(core): State<AppState>, headers: HeaderMap, Json(req
     let value = run_store(core, move |core| {
         let rel = validate_rel(&req.path)?;
         let full = core.full(&rel)?;
-        let store = core.lock()?;
-        match store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
+        core.with_store(|store| match store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
             Some(stat) => Ok(entry_json(&rel, &stat)),
             None => Err(ApiError::new(StatusCode::NOT_FOUND, format!("not found: {}", req.path))),
-        }
+        })
     })
     .await?;
     Ok(Json(value))
@@ -253,17 +284,15 @@ async fn list_handler(State(core): State<AppState>, headers: HeaderMap, Json(req
     let entries = run_store(core, move |core| {
         let rel = validate_rel(&req.path)?;
         let full = core.full(&rel)?;
-        let store = core.lock()?;
-        let children = store.list(&full).map_err(ApiError::internal)?;
-        let mut entries = Vec::new();
-        for child in children {
-            let child = child.trim_end_matches('/').to_string();
-            let name = entry_name(&child);
+        let children = core.with_store(|store| store.list_with_stat(&full).map_err(ApiError::internal))?;
+        let mut entries = Vec::with_capacity(children.len());
+        for (child, stat) in children {
+            let child = child.trim_end_matches('/');
+            let name = entry_name(child);
             if name.is_empty() || name == "." || name == ".." {
                 continue;
             }
-            let Ok(Some(stat)) = store.stat_dir_or_file(&child) else { continue };
-            let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            let child_rel = if rel.is_empty() { name } else { format!("{rel}/{name}") };
             entries.push(entry_json(&child_rel, &stat));
         }
         entries.sort_by(|a, b| {
@@ -279,47 +308,81 @@ async fn list_handler(State(core): State<AppState>, headers: HeaderMap, Json(req
 
 async fn read_handler(State(core): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Result<Response, ApiError> {
     check_auth(&headers, &core)?;
-    let data = run_store(core, move |core| {
-        let raw = q.get("path").map(String::as_str).unwrap_or("");
-        let full = core.full(raw)?;
-        let offset: u64 = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
-        let requested: Option<u64> = q.get("length").and_then(|v| v.parse().ok());
-        let store = core.lock()?;
-        let stat = store.stat_dir_or_file(&full).map_err(ApiError::internal)?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("not found: {raw}")))?;
-        if !stat.file {
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("{raw} is a directory")));
-        }
-        if offset >= stat.size {
-            return Ok(Vec::new());
-        }
-        let remaining = stat.size - offset;
-        let len = requested.unwrap_or(remaining).min(remaining);
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        // Store::read is limited to 128 MiB per call. Loop in 64 MiB pieces so
-        // large explicit --vfs-read-chunk-size / --buffer-size values still get
-        // the exact requested length instead of a silent short read.
-        const READ_CHUNK: u64 = 64 * 1024 * 1024;
-        let mut out = Vec::with_capacity(len.min(64 * 1024 * 1024) as usize);
-        let mut done: u64 = 0;
-        while done < len {
-            let part_len = (len - done).min(READ_CHUNK);
-            let part = store.read(&full, offset + done, part_len).map_err(ApiError::internal)?;
-            if part.is_empty() {
-                break;
+    let raw = q.get("path").map(String::as_str).unwrap_or("").to_string();
+    let offset: u64 = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let requested: Option<u64> = q.get("length").and_then(|v| v.parse().ok());
+    let (full, len) = run_store(core.clone(), {
+        let raw = raw.clone();
+        move |core| {
+            let full = core.full(&raw)?;
+            let stat = core
+                .with_store(|store| store.stat_dir_or_file(&full).map_err(ApiError::internal))?
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("not found: {raw}")))?;
+            if !stat.file {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("{raw} is a directory")));
             }
-            done += part.len() as u64;
-            out.extend_from_slice(&part);
-            if part.len() as u64 != part_len {
-                break;
+            if offset >= stat.size {
+                return Ok((full, 0));
             }
+            let remaining = stat.size - offset;
+            let len = requested.unwrap_or(remaining).min(remaining);
+            Ok((full, len))
         }
-        Ok(out)
     })
     .await?;
-    let mut response = Body::from(data).into_response();
+    if len == 0 {
+        let mut response = Body::from(Vec::<u8>::new()).into_response();
+        response.headers_mut().insert("Content-Type", "application/octet-stream".parse().unwrap());
+        response.headers_mut().insert("Content-Length", "0".parse().unwrap());
+        return Ok(response);
+    }
+    if len <= READ_STREAM_THRESHOLD {
+        let data = run_store(core, move |core| {
+            core.with_store(|store| store.read(&full, offset, len).map_err(ApiError::internal))
+        })
+        .await?;
+        let actual_len = data.len();
+        let mut response = Body::from(data).into_response();
+        response.headers_mut().insert("Content-Type", "application/octet-stream".parse().unwrap());
+        response.headers_mut().insert("Content-Length", actual_len.to_string().parse().unwrap());
+        return Ok(response);
+    }
+    // Stream large reads in bounded COPY_CHUNK pieces so memory stays O(1)
+    // instead of buffering the entire requested range in RAM.
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(2);
+    let stream_core = core.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut done: u64 = 0;
+        while done < len {
+            let part_len = (len - done).min(COPY_CHUNK);
+            let chunk = stream_core.with_store(|store| {
+                store.read(&full, offset + done, part_len).map_err(ApiError::internal)
+            });
+            match chunk {
+                Ok(part) => {
+                    if part.is_empty() {
+                        break;
+                    }
+                    let got = part.len() as u64;
+                    done += got;
+                    if tx.blocking_send(Ok(bytes::Bytes::from(part))).is_err() {
+                        break;
+                    }
+                    if got != part_len {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(std::io::Error::other(err.message)));
+                    break;
+                }
+            }
+        }
+    });
+    let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let mut response = body.into_response();
     response.headers_mut().insert("Content-Type", "application/octet-stream".parse().unwrap());
+    response.headers_mut().insert("Content-Length", len.to_string().parse().unwrap());
     Ok(response)
 }
 
@@ -333,33 +396,36 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
         let raw = raw.clone();
         move |core| {
             let full = core.full(&raw)?;
-            let store = core.lock()?;
-            if let Some(existing)=store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
-                if !existing.file {
-                    // S3 directories may only exist as a `dir/` marker or a
-                    // common prefix; writing an object at that path would
-                    // shadow the directory and hide its children.
-                    return Err(ApiError::new(StatusCode::CONFLICT, format!("a directory exists at {raw}")));
+            core.with_store(|store| {
+                if let Some(existing)=store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
+                    if !existing.file {
+                        // S3 directories may only exist as a `dir/` marker or a
+                        // common prefix; writing an object at that path would
+                        // shadow the directory and hide its children.
+                        return Err(ApiError::new(StatusCode::CONFLICT, format!("a directory exists at {raw}")));
+                    }
+                    if !overwrite {
+                        return Err(ApiError::new(StatusCode::CONFLICT, format!("already exists: {raw}")));
+                    }
                 }
-                if !overwrite {
-                    return Err(ApiError::new(StatusCode::CONFLICT, format!("already exists: {raw}")));
-                }
-            }
-            Ok(())
+                Ok(())
+            })
         }
     })
     .await?;
     let tmp = std::env::temp_dir().join(format!("cloudsync-vfs-upload-{}.part", uuid::Uuid::new_v4().simple()));
     let write_result: Result<u64, ApiError> = async {
-        let mut file = tokio::fs::File::create(&tmp).await.map_err(|e| ApiError::internal(anyhow!(e)))?;
+        let file = tokio::fs::File::create(&tmp).await.map_err(|e| ApiError::internal(anyhow!(e)))?;
+        let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
         let mut total: u64 = 0;
         let mut stream = body.into_data_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("incomplete upload body: {e}")))?;
             total += chunk.len() as u64;
-            file.write_all(&chunk).await.map_err(|e| ApiError::internal(anyhow!(e)))?;
+            writer.write_all(&chunk).await.map_err(|e| ApiError::internal(anyhow!(e)))?;
         }
-        file.flush().await.map_err(|e| ApiError::internal(anyhow!(e)))?;
+        writer.flush().await.map_err(|e| ApiError::internal(anyhow!(e)))?;
+        let file = writer.into_inner();
         file.sync_all().await.map_err(|e| ApiError::internal(anyhow!(e)))?;
         Ok(total)
     }
@@ -384,8 +450,7 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
         let raw = raw.clone();
         move |core| {
             let full = core.full(&raw)?;
-            let store = core.lock()?;
-            store.publish(&full, &tmp).map_err(ApiError::internal)
+            core.with_store(|store| store.publish(&full, &tmp).map_err(ApiError::internal))
         }
     })
     .await;
@@ -402,12 +467,11 @@ async fn mkdir_handler(State(core): State<AppState>, headers: HeaderMap, Json(re
         if full == core.prefix {
             return Ok(());
         }
-        let store = core.lock()?;
-        match store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
+        core.with_store(|store| match store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
             Some(s) if !s.file => Ok(()),
             Some(_) => Err(ApiError::new(StatusCode::CONFLICT, format!("a file exists at {}", req.path))),
             None => store.mkdir(&full).map_err(ApiError::internal),
-        }
+        })
     })
     .await?;
     Ok(Json(json!({"ok": true})))
@@ -421,8 +485,7 @@ async fn remove_handler(State(core): State<AppState>, headers: HeaderMap, Json(r
         if full == core.prefix {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "cannot remove the mounted root"));
         }
-        let store = core.lock()?;
-        match store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
+        core.with_store(|store| match store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
             None => Err(ApiError::new(StatusCode::NOT_FOUND, format!("not found: {}", req.path))),
             Some(s) if s.file => {
                 store.delete_file(&full).map_err(ApiError::internal)?;
@@ -432,7 +495,7 @@ async fn remove_handler(State(core): State<AppState>, headers: HeaderMap, Json(r
                 store.delete_dir(&full).map_err(ApiError::internal)?;
                 Ok(())
             }
-        }
+        })
     })
     .await?;
     Ok(Json(json!({"ok": true})))
@@ -597,8 +660,7 @@ async fn rename_handler(State(core): State<AppState>, headers: HeaderMap, Json(r
         return Ok(Json(json!({"ok": true})));
     }
     let result = run_store(core, move |core| {
-        let store = core.lock()?;
-        match rename_store(&store, &old_full, &new_full) {
+        core.with_store(|store| match rename_store(store, &old_full, &new_full) {
             Ok(()) => Ok(()),
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -611,7 +673,7 @@ async fn rename_handler(State(core): State<AppState>, headers: HeaderMap, Json(r
                 };
                 Err(ApiError::new(status, msg))
             }
-        }
+        })
     })
     .await;
     result?;
@@ -646,7 +708,7 @@ pub fn start(config_path: &Path, remote_path: &str, _driver: &str, read_only: bo
     let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind storage bridge loopback listener")?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
-    let core: AppState = Arc::new(BridgeCore { store: Mutex::new(store), prefix, token: token.clone(), read_only });
+    let core: AppState = Arc::new(BridgeCore { store: BridgeStore::new(store), prefix, token: token.clone(), read_only });
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let join = std::thread::Builder::new()
         .name("cloudsync-vfs-bridge".into())

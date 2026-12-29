@@ -31,8 +31,20 @@ extern "C" void cs_shell_record_notification(int32_t is_dir_refresh);
 namespace {
 struct Handle {
     HANDLE value=INVALID_HANDLE_VALUE;
-    explicit Handle(HANDLE h):value(h){}
+    Handle()=default;
+    explicit Handle(HANDLE h) noexcept : value(h){}
     ~Handle(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);}
+    Handle(const Handle&)=delete;
+    Handle& operator=(const Handle&)=delete;
+    Handle(Handle&& other) noexcept : value(other.value){other.value=INVALID_HANDLE_VALUE;}
+    Handle& operator=(Handle&& other) noexcept {
+        if(this!=&other){
+            if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);
+            value=other.value;
+            other.value=INVALID_HANDLE_VALUE;
+        }
+        return *this;
+    }
     operator HANDLE()const{return value;}
     explicit operator bool()const{return value!=INVALID_HANDLE_VALUE;}
 };
@@ -277,11 +289,12 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
         ~HydrationTlsGuard(){set_active_hydration({},{},0,false);}
     } tlsGuard{ci->ConnectionKey,ci->TransferKey,size};
     try{
+        std::vector<uint8_t> data;
         while(off<end){
             LARGE_INTEGER total{},completed{};total.QuadPart=size;completed.QuadPart=std::clamp<int64_t>(off,0,size);
             CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,completed);
             const auto n=static_cast<uint32_t>(std::min<int64_t>(end-off,4*1024*1024));
-            std::vector<uint8_t> data(n);
+            data.resize(n);
             if(ctx->read(ctx->user,static_cast<const uint8_t*>(ci->FileIdentity),ci->FileIdentityLength,off,data.data(),n)!=0){
                 transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));return;
             }
@@ -938,7 +951,7 @@ int32_t cs_replace(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const 
     if(pinned){
         auto pin=CfSetPinState(h,CF_PIN_STATE_PINNED,CF_SET_PIN_FLAG_NONE,nullptr);
         if(SUCCEEDED(hr)&&FAILED(pin))hr=pin;
-        if(SUCCEEDED(hr)){LARGE_INTEGER off{},len{};len.QuadPart=-1;hr=CfHydratePlaceholder(h,off,len,CF_HYDRATE_FLAG_NONE,nullptr);}
+        if(SUCCEEDED(hr)){LARGE_INTEGER off{},hydrate_len{};hydrate_len.QuadPart=-1;hr=CfHydratePlaceholder(h,off,hydrate_len,CF_HYDRATE_FLAG_NONE,nullptr);}
     }
     return hr;
 }

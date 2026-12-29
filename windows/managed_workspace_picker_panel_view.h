@@ -10,7 +10,9 @@
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
+#include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Windows.System.h>
 #include <functional>
 #ifdef CLOUDSYNC_MANAGED_PICKER_LAYOUT_FIXTURE
 #include "managed_workspace_picker_panel_layout_fixture.h"
@@ -32,6 +34,24 @@ struct Actions{
 inline controls::TextBlock text(std::wstring_view s,double size=14){
     controls::TextBlock out;out.Text(winrt::hstring(s));out.TextWrapping(ux::TextWrapping::Wrap);out.FontSize(size);return out;
 }
+inline void apply_accent_style(controls::Button const& target) noexcept {
+    try{
+        if(auto app=ux::Application::Current()){
+            if(auto found=app.Resources().TryLookup(winrt::box_value(L"AccentButtonStyle"))){
+                if(auto style=found.try_as<ux::Style>())target.Style(style);
+            }
+        }
+    }catch(...){}
+}
+inline void apply_secondary_foreground(controls::TextBlock const& target) noexcept {
+    try{
+        if(auto app=ux::Application::Current()){
+            if(auto found=app.Resources().TryLookup(winrt::box_value(L"TextFillColorSecondaryBrush"))){
+                if(auto brushObj=found.try_as<ux::Media::Brush>()){target.Foreground(brushObj);return;}
+            }
+        }
+    }catch(...){}
+}
 inline controls::Button button(std::wstring_view label,std::wstring_view id,bool enabled,std::function<void()> click){
     controls::Button b;b.Content(text(label));b.HorizontalContentAlignment(ux::HorizontalAlignment::Stretch);b.IsEnabled(enabled);
     automation::AutomationProperties::SetAutomationId(b,winrt::hstring(id));automation::AutomationProperties::SetName(b,winrt::hstring(label));
@@ -49,14 +69,24 @@ static controls::Grid render_snapshot(View const& v,Actions actions,bool chinese
     controls::StackPanel compact;compact.Spacing(12);
     auto place=[&](ux::FrameworkElement const& element,int row){if(spec.wholeScroll)compact.Children().Append(element);else{controls::Grid::SetRow(element,row);page.Children().Append(element);}};
     for(auto type:{ux::GridUnitType::Auto,ux::GridUnitType::Auto,ux::GridUnitType::Star,ux::GridUnitType::Auto,ux::GridUnitType::Auto}){controls::RowDefinition row;row.Height({1,type});page.RowDefinitions().Append(row);}
-    controls::StackPanel header;header.Spacing(4);header.Children().Append(text(v.title,24));header.Children().Append(text(v.notice));header.Children().Append(text(t(L"Managed logical names; choosing folders does not change content encryption.",L"使用托管逻辑名称；选择文件夹不会改变内容加密。")));auto status=text(v.status);automation::AutomationProperties::SetLiveSetting(status,automation::Peers::AutomationLiveSetting::Polite);header.Children().Append(status);auto selected=text(v.selectionLabel);automation::AutomationProperties::SetLiveSetting(selected,automation::Peers::AutomationLiveSetting::Polite);header.Children().Append(selected);if(!v.pageLabel.empty()){auto pageLabel=text(v.pageLabel);automation::AutomationProperties::SetLiveSetting(pageLabel,automation::Peers::AutomationLiveSetting::Polite);header.Children().Append(pageLabel);}
+    controls::StackPanel header;header.Spacing(4);header.Children().Append(text(v.title,24));
+    auto noticeText=text(v.notice);apply_secondary_foreground(noticeText);header.Children().Append(noticeText);
+    auto logicNote=text(t(L"Managed logical names; choosing folders does not change content encryption.",L"使用托管逻辑名称；选择文件夹不会改变内容加密。"),12);apply_secondary_foreground(logicNote);header.Children().Append(logicNote);
+    auto status=text(v.status);status.IsTextSelectionEnabled(true);automation::AutomationProperties::SetLiveSetting(status,automation::Peers::AutomationLiveSetting::Polite);header.Children().Append(status);
+    bool isBusy=v.state==ViewState::Loading||v.state==ViewState::Reviewing||v.state==ViewState::CancelPending;
+    if(isBusy){
+        controls::ProgressBar busyBar;busyBar.IsIndeterminate(true);header.Children().Append(busyBar);
+    }
+    auto selected=text(v.selectionLabel);automation::AutomationProperties::SetLiveSetting(selected,automation::Peers::AutomationLiveSetting::Polite);header.Children().Append(selected);
+    if(!v.pageLabel.empty()){auto pageLabel=text(v.pageLabel,12);apply_secondary_foreground(pageLabel);automation::AutomationProperties::SetLiveSetting(pageLabel,automation::Peers::AutomationLiveSetting::Polite);header.Children().Append(pageLabel);}
     if(actions.applyNameCipher&&actions.clearNameCipher){
         controls::Expander cryptExp;cryptExp.Header(text(t(L"Optional: decrypt encrypted folder names",L"可选：解密透明加密的文件夹名称")));
         cryptExp.HorizontalAlignment(ux::HorizontalAlignment::Stretch);cryptExp.HorizontalContentAlignment(ux::HorizontalAlignment::Stretch);
-        cryptExp.IsExpanded(v.nameCipherActive);
+        cryptExp.IsExpanded(v.nameCipherActive||v.nameCipherError);
         automation::AutomationProperties::SetAutomationId(cryptExp,L"ManagedReviewDecryptExpander");
         controls::StackPanel cryptBody;cryptBody.Spacing(6);
-        cryptBody.Children().Append(text(t(L"Decrypts rclone / OpenList encrypted folder names for display only without altering canonical sync paths. Leave empty to show raw names as-is.",L"仅用于解密显示透明加密（rclone / OpenList crypt）的文件夹可读原名，不改变规范化同步路径；留空则原样显示混乱名称。"),12));
+        auto cryptDesc=text(t(L"Decrypts rclone / OpenList encrypted folder names for display only without altering canonical sync paths. Leave empty to show raw names as-is.",L"仅用于解密显示透明加密（rclone / OpenList crypt）的文件夹可读原名，不改变规范化同步路径；留空则原样显示混乱名称。"),12);
+        apply_secondary_foreground(cryptDesc);cryptBody.Children().Append(cryptDesc);
         controls::PasswordBox pwBox;pwBox.PlaceholderText(winrt::hstring(t(L"Decryption key (optional)",L"解密密钥（可选，留空原样显示）")));
         pwBox.PasswordRevealMode(controls::PasswordRevealMode::Peek);pwBox.MaxLength(4096);pwBox.IsEnabled(!synthetic&&v.canRefresh);
         automation::AutomationProperties::SetAutomationId(pwBox,L"ManagedReviewDecryptPassword");
@@ -72,14 +102,22 @@ static controls::Grid render_snapshot(View const& v,Actions actions,bool chinese
         automation::AutomationProperties::SetAutomationId(modeBox,L"ManagedReviewDecryptMode");
         automation::AutomationProperties::SetName(modeBox,winrt::hstring(t(L"Filename encryption format",L"目录名称加密格式")));
         auto applyCb=actions.applyNameCipher;auto clearCb=actions.clearNameCipher;
-        auto applyBtn=button(t(L"Apply key",L"应用密钥"),L"ManagedReviewDecryptApply",!synthetic&&v.canRefresh,[pwBox,saltBox,modeBox,applyCb]{
+        auto invokeApply=[pwBox,saltBox,modeBox,applyCb]{
             std::wstring pw(pwBox.Password()),salt(saltBox.Password());
             auto m=transparent_name_crypt::mode_from_index(modeBox.SelectedIndex());
             pwBox.Password(L"");saltBox.Password(L"");
             struct Wipe{std::wstring& a;std::wstring& b;~Wipe(){transparent_name_crypt::wipe_wstring(a);transparent_name_crypt::wipe_wstring(b);}} wipe{pw,salt};
             applyCb(pw,salt,m);
-        });
-        auto clearBtn=button(t(L"Clear key",L"清除密钥"),L"ManagedReviewDecryptClear",!synthetic&&v.canRefresh&&v.nameCipherActive,[pwBox,saltBox,clearCb]{
+        };
+        if(!synthetic&&v.canRefresh){
+            auto onKey=[invokeApply](auto&&,ux::Input::KeyRoutedEventArgs const& e){
+                if(e.Key()==winrt::Windows::System::VirtualKey::Enter){invokeApply();e.Handled(true);}
+            };
+            pwBox.KeyDown(onKey);
+            saltBox.KeyDown(onKey);
+        }
+        auto applyBtn=button(t(L"Apply key",L"应用密钥"),L"ManagedReviewDecryptApply",!synthetic&&v.canRefresh,invokeApply);
+        auto clearBtn=button(t(L"Clear key",L"清除密钥"),L"ManagedReviewDecryptClear",!synthetic&&v.canRefresh&&(v.nameCipherActive||v.nameCipherError),[pwBox,saltBox,clearCb]{
             pwBox.Password(L"");saltBox.Password(L"");clearCb();
         });
         controls::Grid cryptBtns;cryptBtns.ColumnSpacing(6);
@@ -87,17 +125,26 @@ static controls::Grid render_snapshot(View const& v,Actions actions,bool chinese
         applyBtn.HorizontalAlignment(ux::HorizontalAlignment::Stretch);clearBtn.HorizontalAlignment(ux::HorizontalAlignment::Stretch);
         controls::Grid::SetColumn(clearBtn,1);cryptBtns.Children().Append(applyBtn);cryptBtns.Children().Append(clearBtn);
         cryptBody.Children().Append(pwBox);cryptBody.Children().Append(saltBox);cryptBody.Children().Append(modeBox);cryptBody.Children().Append(cryptBtns);
-        if(!v.nameCipherStatus.empty()){auto st=text(v.nameCipherStatus,12);automation::AutomationProperties::SetAutomationId(st,L"ManagedReviewDecryptStatus");cryptBody.Children().Append(st);}
+        if(!v.nameCipherStatus.empty()){
+            auto st=text(v.nameCipherStatus,12);
+            st.IsTextSelectionEnabled(true);
+            automation::AutomationProperties::SetAutomationId(st,L"ManagedReviewDecryptStatus");
+            automation::AutomationProperties::SetLiveSetting(st,automation::Peers::AutomationLiveSetting::Polite);
+            cryptBody.Children().Append(st);
+        }
         cryptExp.Content(cryptBody);header.Children().Append(cryptExp);
     }
-    if(spec.wholeScroll&&v.canCancel)header.Children().Append(button(t(L"Cancel query",L"取消查询"),L"ManagedReviewCancel",true,actions.cancel));
     place(header,0);
     // Breadcrumb text is wrapped in a bounded vertical scroll viewport.
     controls::ScrollViewer trail;trail.MaxHeight(100);controls::StackPanel crumbs;crumbs.Spacing(4);
+    std::wstring decryptedTrail;
     for(std::size_t i=0;i<v.breadcrumbLabels.size();++i){
+        if(i==1)decryptedTrail=v.breadcrumbLabels[i];
+        else if(i>1)decryptedTrail+=L"/"+v.breadcrumbLabels[i];
         auto label=(i?L"›  ":L"")+v.breadcrumbLabels[i];
         auto navigate=actions.ancestor;auto id=action_path_id(L"ManagedReviewBreadcrumb",v.breadcrumbPaths[i]);auto b=button(label,id.value_or(L""),id.has_value()&&!synthetic&&v.state==ViewState::Ready,[navigate,i]{navigate(i);});
-        automation::AutomationProperties::SetName(b,winrt::hstring(std::wstring(t(L"Browse ",L"浏览 "))+(v.breadcrumbPaths[i].empty()?v.breadcrumbLabels[i]:v.breadcrumbPaths[i])));
+        auto accessibleTarget=i==0?v.breadcrumbLabels[0]:decryptedTrail;
+        automation::AutomationProperties::SetName(b,winrt::hstring(std::wstring(t(L"Browse ",L"浏览 "))+accessibleTarget));
         b.HorizontalAlignment(ux::HorizontalAlignment::Stretch);crumbs.Children().Append(b);
     }
     if(spec.wholeScroll)place(crumbs,1);else{trail.Content(crumbs);place(trail,1);}
@@ -117,7 +164,8 @@ static controls::Grid render_snapshot(View const& v,Actions actions,bool chinese
             check.Click([toggle,path,prior](auto const& sender,auto&&){auto box=sender.template as<controls::CheckBox>();auto selected=box.IsChecked();bool accepted=false;try{accepted=selected&&toggle(path,selected.Value());}catch(...){accepted=false;}if(!accepted)box.IsChecked(prior);else box.IsEnabled(false);});
             row.Children().Append(check);
         }
-        controls::StackPanel description;description.Spacing(2);description.Children().Append(text(r.label,15));description.Children().Append(text(r.presence,12));
+        controls::StackPanel description;description.Spacing(2);description.Children().Append(text(r.label,15));
+        auto presenceText=text(r.presence,12);apply_secondary_foreground(presenceText);description.Children().Append(presenceText);
         automation::AutomationProperties::SetName(description,winrt::hstring(r.accessibleName));
         controls::Grid::SetColumn(description,1);row.Children().Append(description);
         if(r.directory){auto browse=actions.browse;auto path=r.path;auto id=action_path_id(L"ManagedReviewOpenFolder",r.path);auto open=button(t(L"Open",L"打开"),id.value_or(L""),r.browseEnabled&&id.has_value(),[browse,path]{browse(path);});
@@ -139,20 +187,28 @@ static controls::Grid render_snapshot(View const& v,Actions actions,bool chinese
         }
     }
     if(spec.wholeScroll)place(summary,3);else{controls::ScrollViewer summaryScroll;summaryScroll.MaxHeight(150);summaryScroll.Content(summary);place(summaryScroll,3);}
+    // Always keep footer pinned outside the scroll viewport (Row 4).
     controls::Grid footer;footer.ColumnSpacing(8);footer.RowSpacing(6);
-    for(std::uint32_t i=0;i<spec.footerColumns;++i){controls::ColumnDefinition col;col.Width({1,ux::GridUnitType::Star});footer.ColumnDefinitions().Append(col);}
-    for(std::uint32_t i=0;i<((spec.wholeScroll?5:6)+spec.footerColumns-1)/spec.footerColumns;++i){controls::RowDefinition row;row.Height({1,ux::GridUnitType::Auto});footer.RowDefinitions().Append(row);}
+    auto previewBtn=button(t(L"Preview",L"预览"),L"ManagedReviewPreview",v.canPreview,actions.review);
+    apply_accent_style(previewBtn);
     std::vector<controls::Button> buttons{
         button(t(L"Refresh (clear draft)",L"刷新（清除草稿）"),L"ManagedReviewRefresh",v.canRefresh,actions.refresh),
         button(t(L"First page",L"首页"),L"ManagedReviewFirst",v.canFirst,actions.first),
         button(t(L"Next page",L"下一页"),L"ManagedReviewMore",v.canNext,actions.next),
         button(t(L"Clear draft choices",L"清除草稿选择"),L"ManagedReviewClear",v.canClear,actions.clear),
-        button(t(L"Preview",L"预览"),L"ManagedReviewPreview",v.canPreview,actions.review),
+        previewBtn,
         button(t(L"Cancel query",L"取消查询"),L"ManagedReviewCancel",v.canCancel,actions.cancel)};
-    if(spec.wholeScroll)buttons.pop_back();
+    for(std::uint32_t i=0;i<spec.footerColumns;++i){controls::ColumnDefinition col;col.Width({1,ux::GridUnitType::Star});footer.ColumnDefinitions().Append(col);}
+    for(std::uint32_t i=0;i<(static_cast<std::uint32_t>(buttons.size())+spec.footerColumns-1)/spec.footerColumns;++i){controls::RowDefinition row;row.Height({1,ux::GridUnitType::Auto});footer.RowDefinitions().Append(row);}
     for(std::size_t i=0;i<buttons.size();++i){auto const& b=buttons[i];b.HorizontalAlignment(ux::HorizontalAlignment::Stretch);controls::Grid::SetColumn(b,static_cast<int>(i%spec.footerColumns));controls::Grid::SetRow(b,static_cast<int>(i/spec.footerColumns));footer.Children().Append(b);}
-    place(footer,4);
-    if(spec.wholeScroll){controls::ScrollViewer all;all.Content(compact);all.VerticalScrollBarVisibility(controls::ScrollBarVisibility::Auto);all.HorizontalScrollBarVisibility(controls::ScrollBarVisibility::Disabled);controls::Grid::SetRowSpan(all,5);page.Children().Append(all);}return page;
+    if(spec.wholeScroll){
+        controls::ScrollViewer all;all.Content(compact);all.VerticalScrollBarVisibility(controls::ScrollBarVisibility::Auto);all.HorizontalScrollBarVisibility(controls::ScrollBarVisibility::Disabled);
+        controls::Grid::SetRow(all,0);controls::Grid::SetRowSpan(all,4);
+        page.Children().Append(all);
+    }
+    controls::Grid::SetRow(footer,4);
+    page.Children().Append(footer);
+    return page;
 }
 public:
     // Future host invokes only after this exact panel is loaded, on its UI

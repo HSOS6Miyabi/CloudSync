@@ -14,8 +14,8 @@ function Assert-OrdinaryDir([string]$Path){
 Assert-OrdinaryDir $Scope
 if(@(Get-ChildItem -LiteralPath $Scope -Force).Count-ne0){throw 'Fresh empty synthetic scope required'}
 $scripts=@(
- @{relative='register-shell-machine.ps1';helper='Get-MachineShellFileSha256';bytes=15622;sha='B694713A4478DFF4826933F2063CE5A760DC28552C3D2BA61786B9AC730A08E7'},
- @{relative='Initialize-MachineRegistration.ps1';helper='Get-MachineRegistrationFileSha256';bytes=32455;sha='C5D1170DDFEE06721490CA885A830E67A4859B1F117B8AD84CDFA0305B4DBE06'}
+ @{relative='register-shell-machine.ps1';helper='Get-MachineShellFileSha256';bytes=16766;sha='D174623D9025A61631F7BC06AB86060AEA9FB93D776D58073CC2FC91CB3ED473'},
+ @{relative='Initialize-MachineRegistration.ps1';helper='Get-MachineRegistrationFileSha256';bytes=42948;sha='F1DC30F931EE40C910D3743D25A8821FAE2695D15F2F1021D3A31C6E3906DF46'}
 )
 foreach($spec in $scripts){
  $script=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot ('..\windows\installer\'+$spec.relative)))

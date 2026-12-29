@@ -192,6 +192,30 @@ enum JointDiagKind{Conflict(String),Failure(String)}
 #[derive(Clone,Debug)]
 struct JointDiagnostic{kind:JointDiagKind,physical:Option<String>}
 
+const MAX_JOINT_DIAGNOSTICS:usize=4096;
+
+/// Insert into the in-memory joint diagnostics map with bounded capacity so
+/// long-running daemons do not leak memory across deleted/renamed paths.
+/// Stale entries (whose current file identity no longer matches) are pruned
+/// first; if the map is still at capacity, entries are trimmed to cap.
+fn insert_joint_diagnostic_bounded(
+    map:&mut HashMap<String,JointDiagnostic>,
+    path:String,
+    diag:JointDiagnostic,
+    max_entries:usize,
+    mut current_id:impl FnMut(&str)->Option<String>,
+){
+    if max_entries==0{return;}
+    if !map.contains_key(&path)&&map.len()>=max_entries{
+        map.retain(|k,v|v.matches_id(current_id(k).as_deref()));
+        while map.len()>=max_entries{
+            let Some(victim)=map.keys().next().cloned() else{break};
+            map.remove(&victim);
+        }
+    }
+    map.insert(path,diag);
+}
+
 // The event must belong to the item observed by the actual sync operation.
 // A later lookup alone may name a replacement. Retain an unknown event rather
 // than inventing absence (or carrying the old cause onto a new physical item).
@@ -287,6 +311,25 @@ fn next_joint_walk_entry<T,E>(it:&mut impl Iterator<Item=std::result::Result<T,E
         match entry{Ok(e)=>return Some(e),Err(_)=>*incomplete=true}
     }
     None
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn joint_diagnostic_bounded_evicts_stale_and_caps_memory(){
+    let mut map=HashMap::new();
+    let active_diag=|id:&str|JointDiagnostic::at_event(JointDiagKind::Conflict("c".into()),id,Some(id.into()));
+    insert_joint_diagnostic_bounded(&mut map,"stale-1".into(),active_diag("1:1"),2,|_|None);
+    insert_joint_diagnostic_bounded(&mut map,"live-1".into(),active_diag("1:2"),2,|k|(k=="live-1").then(||"1:2".into()));
+    assert_eq!(map.len(),2);
+    // Inserting a 3rd item prunes stale-1 (missing on disk) while keeping live-1.
+    insert_joint_diagnostic_bounded(&mut map,"live-2".into(),active_diag("1:3"),2,|k|match k{"live-1"=>Some("1:2".into()),"live-2"=>Some("1:3".into()),_=>None});
+    assert_eq!(map.len(),2);
+    assert!(!map.contains_key("stale-1"));
+    assert!(map.contains_key("live-1")&&map.contains_key("live-2"));
+    // When all entries are live, capacity cap is still strictly enforced.
+    insert_joint_diagnostic_bounded(&mut map,"live-3".into(),active_diag("1:4"),2,|k|match k{"live-1"=>Some("1:2".into()),"live-2"=>Some("1:3".into()),"live-3"=>Some("1:4".into()),_=>None});
+    assert_eq!(map.len(),2);
+    assert!(map.contains_key("live-3"));
 }
 
 #[cfg(all(test,windows))]
@@ -963,7 +1006,7 @@ impl Client{
                         self.activity(&dest,"conflict",e.size);
                         if self.cloud.is_some(){
                             if let Ok(mut map)=self.joint_diagnostics.lock(){
-                                map.insert(p.clone(),JointDiagnostic::at_event(JointDiagKind::Conflict(dest.clone()),&e.file_key,current_joint_file_id(&self.w,&p)));
+                                insert_joint_diagnostic_bounded(&mut map,p.clone(),JointDiagnostic::at_event(JointDiagKind::Conflict(dest.clone()),&e.file_key,current_joint_file_id(&self.w,&p)),MAX_JOINT_DIAGNOSTICS,|k|current_joint_file_id(&self.w,k));
                             }
                             if let Ok(fp)=self.w.path(&p){
                                 if fp.exists(){
@@ -1113,7 +1156,7 @@ impl Client{
                         if let Some(cp)=preserved_conflict{
                             let post_key=fs::symlink_metadata(&fp).ok().map(|m|file_key(&fp,&m)).unwrap_or_default();
                             if let Ok(mut map)=self.joint_diagnostics.lock(){
-                                map.insert(p.to_string(),JointDiagnostic::at_event(JointDiagKind::Conflict(cp),&post_key,current_joint_file_id(&self.w,p)));
+                                insert_joint_diagnostic_bounded(&mut map,p.to_string(),JointDiagnostic::at_event(JointDiagKind::Conflict(cp),&post_key,current_joint_file_id(&self.w,p)),MAX_JOINT_DIAGNOSTICS,|k|current_joint_file_id(&self.w,k));
                             }
                         }
                         crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::Conflict);
@@ -1429,7 +1472,7 @@ impl Client{
                     if is_watch_interrupted(&e){interrupted=true;break;}
                     if self.cloud.is_some()&&is_permanent_sync_error(&e){
                         if let Ok(mut map)=self.joint_diagnostics.lock(){
-                            map.insert(p.clone(),JointDiagnostic::at_event(JointDiagKind::Failure(format!("{e}")),&observed_file_key,current_joint_file_id(&self.w,&p)));
+                            insert_joint_diagnostic_bounded(&mut map,p.clone(),JointDiagnostic::at_event(JointDiagKind::Failure(format!("{e}")),&observed_file_key,current_joint_file_id(&self.w,&p)),MAX_JOINT_DIAGNOSTICS,|k|current_joint_file_id(&self.w,k));
                         }
                         if let Ok(fp)=self.w.path(&p){
                             if fp.exists(){

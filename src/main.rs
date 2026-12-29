@@ -62,6 +62,13 @@ enum Command{
         #[arg(long,required=true)]execute:bool,#[arg(long,default_value_t=1073741824u64)]max_bytes:u64,
         #[arg(long)]operation:String,#[arg(long)]epoch:u64,#[arg(long)]pending_digest:String,
         #[arg(long)]observation_digest:String,#[arg(long)]proposed_baseline_digest:String},
+    /// Explicit opt-in P5 controlled WPS path-policy and remote encrypted preview-pack commands.
+    #[cfg(windows)]
+    #[command(hide=true)]
+    WpsControlledP5{
+        #[command(subcommand)]
+        command:cloudsync::wps::remote_preview_pack::WpsControlledP5Command,
+    },
     /// Report implemented disconnected local folder-selection editors without accessing any profile.
     SelectionCapabilities,
     /// Report implemented pause hydration policy without accessing a profile.
@@ -145,8 +152,11 @@ enum Command{
     /// Explicit fresh selected V4 streaming repository. No automatic sync or old profile adoption.
     #[cfg(windows)]
     ManagedStreamingV4{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedStreamingV4Command},
+    /// Explicit Joint V3 (7-definition) Explorer SyncRoot lifecycle: create, status, join, stop, rearm, retire, rejoin.
+    #[cfg(windows)]
+    JointV3{#[arg(long)]state:PathBuf,#[arg(long)]root:PathBuf,#[command(subcommand)]command:JointV3Command},
     /// Mirror local files directly to a client-owned storage destination.
-    Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long,requires="once",conflicts_with_all=["check_remote_mtime","delete_remote"],help="Permanently bind this index to two-way additions only (Windows Local/S3/WebDAV). Edits and deletes stop sync.")]sync_additions:bool,#[arg(long,requires="once",conflicts_with_all=["sync_additions","check_remote_mtime","delete_remote"],help="Guarded two-way Local file updates on Windows. Dedicated index, retain prior versions and stop on conflicts or removals.")]sync_local_updates:bool,#[arg(long,requires="once",conflicts_with_all=["initialize","sync_additions","sync_local_updates","check_remote_mtime","delete_remote"],help="Recover one interrupted Windows Local update by exact receipt. No ordinary sync.")]recover_local_update:bool,#[arg(long,conflicts_with_all=["check_remote_mtime","sync_additions","sync_local_updates","recover_local_update"],help="Opt-in general Direct bidirectional synchronization (Local, S3, WebDAV, SFTP) with verified versions, conflict protection, and durable journal recovery.")]sync_bidirectional:bool,#[arg(long,requires="sync_bidirectional",help="Propagate verified remote deletions to local files and empty directories.")]delete_local:bool,#[arg(long,requires="sync_bidirectional",help="Converge two-way concurrent file edits by keeping the remote version alongside as a conflict copy.")]conflict_copy:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64,
+    Direct{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]check_remote_mtime:bool,#[arg(long,requires="once",conflicts_with_all=["check_remote_mtime","delete_remote"],help="Permanently bind this index to two-way additions only (Windows Local/S3/WebDAV). Edits and deletes stop sync.")]sync_additions:bool,#[arg(long,requires="once",conflicts_with_all=["sync_additions","check_remote_mtime","delete_remote"],help="Guarded two-way Local file updates on Windows. Dedicated index, retain prior versions and stop on conflicts or removals.")]sync_local_updates:bool,#[arg(long,requires="once",conflicts_with_all=["initialize","sync_additions","sync_local_updates","check_remote_mtime","delete_remote"],help="Recover one interrupted Windows Local update by exact receipt. No ordinary sync.")]recover_local_update:bool,#[arg(long,conflicts_with_all=["check_remote_mtime","sync_additions","sync_local_updates","recover_local_update"],help="Opt-in general Direct bidirectional synchronization (Local, S3, WebDAV, SFTP) with verified versions, conflict protection, and durable journal recovery.")]sync_bidirectional:bool,#[arg(long,requires="sync_bidirectional",help="Propagate verified remote deletions to local files and empty directories.")]delete_local:bool,#[arg(long,requires="sync_bidirectional",help="Converge two-way concurrent file edits by keeping the remote version alongside as a conflict copy.")]conflict_copy:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64,#[arg(long)]s3_route_master_key_env:Option<String>,
         #[arg(long,requires_all=["once","processor_journal_state","processor_catalog_state","processor_plan"],conflicts_with_all=["initialize","check_remote_mtime","sync_additions","sync_local_updates","recover_local_update","sync_bidirectional","delete_local","conflict_copy","delete_remote"],help="Explicit reviewed fresh owned loopback S3 processor scope (raw-content, once only; no legacy index).") ]processor_scope:Option<String>,
         #[arg(long,requires="processor_scope")]processor_journal_state:Option<PathBuf>,
         #[arg(long,requires="processor_scope")]processor_catalog_state:Option<PathBuf>,
@@ -157,6 +167,8 @@ enum Command{
         #[arg(long,requires="processor_compression_split_zstd",help="Fresh canonical private disjoint empty NTFS staging directory.")]processor_compression_stage:Option<PathBuf>},
     /// Browse, search, paginate, preview, or commit Direct selective-sync folder policies across Local, S3, WebDAV, and SFTP.
     DirectSelect{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:Option<PathBuf>,#[command(subcommand)]command:DirectSelectCommand},
+    /// Explicitly enable, qualify, inspect, cold-read, or disable Direct S3 Pack/Split processor routing.
+    DirectS3Route(cloudsync::direct_s3_route_cli::DirectS3RouteArgs),
     /// Synchronize WPS 365 spaces or selected folders bidirectionally.
     Wps{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long,hide=true)]desktop_startup_stop_pipe_handle:Option<usize>,#[arg(long)]once:bool,#[arg(long,requires="once",help="Explicit dedicated ordinary saved-seed test pass; no session cache or renewal")]seed_only_ephemeral:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_metadata_only:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_file:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_id:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_version:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_scope_digest:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_storage_authority:Vec<String>,#[arg(long,requires="seed_only_ephemeral",conflicts_with="seed_only_storage_authority",help="Explicit isolated signed-storage addresses returned by this authenticated WPS operation; no caller URL")]seed_only_provider_signed_storage:bool,#[arg(long,default_value_t=60)]interval:u64,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy},
     /// Restore online-only WPS files locally and remove their Cloud Filter registration.
@@ -314,6 +326,46 @@ enum ManagedStreamingV4Command{
 }
 #[cfg(windows)]
 #[derive(Subcommand)]
+enum JointV3Command{
+    /// Register a brand-new empty private NTFS directory as a 7-definition Joint V3 SyncRoot (never upgrades V1/V2).
+    Create{#[arg(long)]execute:bool},
+    /// Strictly read-only inspection of Joint V3 durable lifecycle state, FQID, generation, and live OS registration.
+    Status,
+    /// Explicitly join a disjoint managed workspace and optionally publish Explorer status strictly from a live marker2/marker4 proof or final base vector.
+    Join{
+        #[arg(long)]workspace:PathBuf,
+        #[arg(long,value_parser=["marker2-manual","marker2-folder","marker2-replaced","marker4-streaming","policy-unpacked"])]proof_kind:String,
+        #[arg(long)]proof_state:Option<PathBuf>,
+        #[arg(long)]path:Option<String>,
+        #[arg(long)]generation:Option<u64>,
+        #[arg(long)]require_split:bool,
+        #[arg(long,default_value="")]base_vector:String,
+        #[arg(long)]execute:bool,
+    },
+    /// Cleanly disconnect Cloud Filter and mark the active Joint V3 root Stopped (rearm requires credentials and prior epoch).
+    Stop{#[arg(long)]execute:bool},
+    /// Rearm a stopped/reopened Joint V3 root after verifying credential commitment, prior epoch, generation, and FQID.
+    Rearm{
+        #[arg(long)]expected_previous_epoch:String,
+        #[arg(long)]expected_generation:String,
+        #[arg(long)]connect_check:bool,
+        #[arg(long)]execute:bool,
+    },
+    /// Cleanly disconnect, revert placeholders preserving content, unregister WinRT+CF, and verify 4-way absence.
+    Retire{
+        #[arg(long)]expected_previous_epoch:Option<String>,
+        #[arg(long)]expected_generation:Option<String>,
+        #[arg(long)]execute:bool,
+    },
+    /// Explicitly rejoin a cleanly retired Joint V3 root under a fresh generation while preserving plain local files.
+    Rejoin{
+        #[arg(long)]expected_previous_generation:String,
+        #[arg(long)]expected_previous_epoch:String,
+        #[arg(long)]execute:bool,
+    },
+}
+#[cfg(windows)]
+#[derive(Subcommand)]
 enum ManagedSplitV3Command{
     /// Initialize an explicitly selected new V3 profile: existing empty private state, new repository, existing private workspace.
     Init{#[arg(long)]workspace:PathBuf,#[arg(long)]repository:PathBuf,#[arg(long,required=true)]select:Vec<String>,#[arg(long,value_enum,default_value="standard-4-mib")]part_profile:ManagedSplitV3PartProfile,#[arg(long,required=true)]execute:bool},
@@ -348,6 +400,28 @@ enum ManagedPackedDataCommand{
     QueueOrdinary{#[arg(long)]changed:Option<String>,#[arg(long)]sibling:Option<String>,#[arg(long)]prior_catalog:Option<String>,#[arg(long)]prior_baseline:Option<String>,#[arg(long,required=true)]execute:bool},
     /// Run one marker2 ordinary pass; other ordinary workspaces are unchanged.
     RunOrdinary{#[arg(long,required=true)]execute:bool},
+    /// Read authenticated marker2 idle status; no legacy workspace adoption.
+    OrdinaryStatus,
+    /// Review exact existing marker2 profile for explicit protected enrollment; read only.
+    EnrollmentReview,
+    /// Explicit idle boundary control; active pass owner is not interrupted.
+    OrdinaryControl{#[arg(long,value_parser=["pause","resume","stop"])]action:String,#[arg(long,required=true)]execute:bool},
+    /// Report marker2 Desktop persistent owner and Data Pack capabilities.
+    DesktopCapabilities,
+    /// Initialize a fresh marker2 Desktop workspace, repository, and separate persistent control boundary.
+    DesktopInit{#[arg(long)]workspace:PathBuf,#[arg(long)]repository:PathBuf,#[arg(long,value_enum,default_value="16-mib")]target:ManagedPackedDataTarget,#[arg(long,value_enum,default_value="zstd")]compression:ManagedCompression,#[arg(long)]content_crypt:bool,#[arg(long)]folder_rules:Option<String>,#[arg(long,default_value_t=5000)]interval_ms:u64,#[arg(long,required=true)]execute:bool},
+    /// Inspect authenticated marker2 Desktop control boundary, confirmed pause/stop, next wake, packs, singletons, and conflicts.
+    DesktopStatus,
+    /// Issue non-blocking control (enable, wake, pause, resume, stop) to the marker2 persistent control boundary.
+    DesktopControl{#[arg(long,value_parser=["enable","wake","pause","resume","stop"])]action:String,#[arg(long,required=true)]execute:bool},
+    /// Execute one bounded marker2 Desktop directory-pack census and commit pass.
+    DesktopRunOnce{#[arg(long,required=true)]execute:bool},
+    /// Run the single-owner background marker2 Desktop scheduler daemon for this profile.
+    DesktopDaemon{#[arg(long)]interval_ms:Option<u64>,#[arg(long)]max_cycles:Option<u32>,#[arg(long,required=true)]execute:bool},
+    /// Resolve an explicit marker2 Desktop delete hold, cross-rule move, tombstone restore, or retained head.
+    DesktopResolve{#[arg(long,value_parser=["recover-missing","confirm-delete","restore-tombstone","approve-cross-move","reconcile-committed-head"])]action:String,#[arg(long)]target:String,#[arg(long,required=true)]execute:bool},
+    /// Independently cold-read and verify (BLAKE3 + SHA-256) a live or tombstoned record from Data Pack storage.
+    DesktopRead{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long)]generation:Option<u64>,#[arg(long)]from_tombstone:bool,#[arg(long,required=true)]execute:bool},
     /// Explicitly replace one changed selected file with one unchanged packed sibling.
     ReplacePair{#[arg(long)]changed:String,#[arg(long)]sibling:String,#[arg(long)]prior_catalog:String,#[arg(long)]prior_baseline:String,#[arg(long,required=true)]execute:bool},
     ReadReplaced{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long,required=true)]execute:bool},
@@ -780,6 +854,11 @@ fn run()->Result<()>{
         return Ok(());
     }
     #[cfg(windows)]
+    if matches!(&a.command,Command::WpsControlledP5{..}){
+        let Command::WpsControlledP5{command}=a.command else{unreachable!()};
+        return cloudsync::wps::remote_preview_pack::run_cli(command);
+    }
+    #[cfg(windows)]
     let _machine_runtime=if matches!(&a.command,Command::MachineUninstallCensus{..}){None}
         else{cloudsync::cloud::machine_runtime_admission()?};
     // Reject invalid Native startup before even obtaining a desktop profile
@@ -951,6 +1030,25 @@ fn run()->Result<()>{
         return Ok(())
     }
     #[cfg(windows)]
+    if let Command::JointV3{state,root,command}=&a.command{
+        let out=match command{
+            JointV3Command::Create{execute}=>cloudsync::explorer_joint_v3_cli::cli_create(state,root,*execute)?,
+            JointV3Command::Status=>cloudsync::explorer_joint_v3_cli::cli_status(state,root)?,
+            JointV3Command::Join{workspace,proof_kind,proof_state,path,generation,require_split,base_vector,execute}=>
+                cloudsync::explorer_joint_v3_cli::cli_join(state,root,workspace,proof_kind,proof_state.as_deref(),path.as_deref(),*generation,*require_split,base_vector,*execute)?,
+            JointV3Command::Stop{execute}=>cloudsync::explorer_joint_v3_cli::cli_stop(state,root,*execute)?,
+            JointV3Command::Rearm{expected_previous_epoch,expected_generation,connect_check,execute}=>
+                cloudsync::explorer_joint_v3_cli::cli_rearm(state,root,expected_previous_epoch,expected_generation,*connect_check,*execute)?,
+            JointV3Command::Retire{expected_previous_epoch,expected_generation,execute}=>
+                cloudsync::explorer_joint_v3_cli::cli_retire(state,root,expected_previous_epoch.as_deref(),expected_generation.as_deref(),*execute)?,
+            JointV3Command::Rejoin{expected_previous_generation,expected_previous_epoch,execute}=>
+                cloudsync::explorer_joint_v3_cli::cli_rejoin(state,root,expected_previous_generation,expected_previous_epoch,*execute)?,
+        };
+        println!("{}",serde_json::to_string(&out)?);
+        ensure!(out["status"]!="held","Joint V3 operation held; inspect status, do not replay");
+        return Ok(())
+    }
+    #[cfg(windows)]
     if let Command::ManagedSplitV3{state,command}=&a.command{
         let out=match command{
             ManagedSplitV3Command::Init{workspace,repository,select,part_profile,execute}=>cloudsync::local_managed_repository::managed_split_v3_init_with_part(state,workspace,repository,select.clone(),*execute,part_profile.bytes())?,
@@ -1017,11 +1115,25 @@ fn run()->Result<()>{
             ManagedPackedDataCommand::RunScheduler{execute}=>cloudsync::local_managed_repository::managed_packed_data_run_scheduler(state,*execute)?,
             ManagedPackedDataCommand::QueueOrdinary{changed,sibling,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_queue_ordinary(state,changed.as_deref(),sibling.as_deref(),prior_catalog.as_deref(),prior_baseline.as_deref(),*execute)?,
             ManagedPackedDataCommand::RunOrdinary{execute}=>cloudsync::local_managed_repository::managed_packed_data_run_ordinary(state,*execute)?,
+            ManagedPackedDataCommand::OrdinaryStatus=>cloudsync::local_managed_repository::managed_packed_data_ordinary_status(state)?,
+            ManagedPackedDataCommand::EnrollmentReview=>cloudsync::local_managed_repository::managed_packed_data_enrollment_review(state)?,
+            ManagedPackedDataCommand::OrdinaryControl{action,execute}=>cloudsync::local_managed_repository::managed_packed_data_ordinary_control(state,action,*execute)?,
+            ManagedPackedDataCommand::DesktopCapabilities=>cloudsync::local_managed_repository::managed_packed_data_desktop_capabilities(),
+            ManagedPackedDataCommand::DesktopInit{workspace,repository,target,compression,content_crypt,folder_rules,interval_ms,execute}=>{
+                let format=match compression{ManagedCompression::Raw=>cloudsync::immutable_pack::Format::Raw,ManagedCompression::Gzip=>cloudsync::immutable_pack::Format::Gzip,ManagedCompression::Zstd=>cloudsync::immutable_pack::Format::Zstd};
+                cloudsync::local_managed_repository::managed_packed_data_desktop_init(state,workspace,repository,target.bytes(),format,*content_crypt,folder_rules.as_deref(),*interval_ms,*execute)?
+            },
+            ManagedPackedDataCommand::DesktopStatus=>cloudsync::local_managed_repository::managed_packed_data_desktop_status(state)?,
+            ManagedPackedDataCommand::DesktopControl{action,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_control(state,action,*execute)?,
+            ManagedPackedDataCommand::DesktopRunOnce{execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_run_once(state,*execute)?,
+            ManagedPackedDataCommand::DesktopDaemon{interval_ms,max_cycles,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_daemon(state,*interval_ms,*max_cycles,*execute)?,
+            ManagedPackedDataCommand::DesktopResolve{action,target,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_resolve(state,action,target,*execute)?,
+            ManagedPackedDataCommand::DesktopRead{path,output,generation,from_tombstone,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_read(state,path,output,*generation,*from_tombstone,*execute)?,
             ManagedPackedDataCommand::ReplacePair{changed,sibling,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_replace(state,changed,sibling,prior_catalog,prior_baseline,*execute)?,
             ManagedPackedDataCommand::ReadReplaced{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_replaced(state,path,output,*execute)?,
             ManagedPackedDataCommand::ReadNext{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_next(state,path,output,*execute)?,
         };
-        println!("{}",serde_json::to_string(&out)?);ensure!(out["status"]!="held_retained_state"&&out["status"]!="held_singleton_requires_separate_scope","packed state unresolved or singleton; inspect retained state, do not replay");ensure!(out["status"]!="held_existing_source_changed","packed scheduler previously selected source changed/missing; replacement not supported, no mutation");ensure!(out["status"]!="held_before_attempt","marker2 ordinary owner/control changed before submission; stage may remain, inspect");ensure!(out["status"]!="held_wake_receipt_unknown","marker2 ordinary wake receipt unknown; inspect, do not replay");ensure!(out["status"]!="held_committed_receipt_unknown","packed replacement historical commit observed but current receipt unqualified; inspect, do not replay");return Ok(())
+        println!("{}",serde_json::to_string(&out)?);ensure!(out["status"]!="held_retained_state"&&out["status"]!="held_singleton_requires_separate_scope","packed state unresolved or singleton; inspect retained state, do not replay");ensure!(out["status"]!="held_existing_source_changed","packed scheduler previously selected source changed/missing; replacement not supported, no mutation");ensure!(out["status"]!="held_before_attempt","marker2 ordinary owner/control changed before submission; stage may remain, inspect");ensure!(out["status"]!="held_control_receipt_unknown","marker2 ordinary control receipt unknown; inspect current status");ensure!(out["status"]!="held_wake_receipt_unknown","marker2 ordinary wake receipt unknown; inspect, do not replay");ensure!(out["status"]!="held_committed_receipt_unknown","packed replacement historical commit observed but current receipt unqualified; inspect, do not replay");return Ok(())
     }
     #[cfg(windows)]
     if let Command::ManagedLocal{state,command}=&a.command{
@@ -1178,7 +1290,7 @@ fn run()->Result<()>{
         #[cfg(windows)]
         Command::DirectS3ProcessorV2Inspect{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
-        Command::WpsPathPolicyInspect{..}=>unreachable!("handled before machine/profile initialization"),
+        Command::WpsPathPolicyInspect{..}|Command::WpsControlledP5{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
         Command::WpsLocalReplaceInspect{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
@@ -1323,7 +1435,7 @@ fn run()->Result<()>{
             }
         }
         Command::OrdinaryLocal{root,peer,state,initialize,delete_local,delete_remote,once,interval,policy_revision,include,max_file_bytes}=>cloudsync::run_ordinary_local(cloudsync::OrdinaryLocalOptions{root,peer,state,initialize,delete_local,delete_remote,once,interval,policy_revision,include,max_file_bytes}),
-        Command::Direct{root,state,storage,initialize,check_remote_mtime,sync_additions,sync_local_updates,recover_local_update,sync_bidirectional,delete_local,conflict_copy,delete_remote,once,interval,..}=>{
+        Command::Direct{root,state,storage,initialize,check_remote_mtime,sync_additions,sync_local_updates,recover_local_update,sync_bidirectional,delete_local,conflict_copy,delete_remote,once,interval,s3_route_master_key_env,..}=>{
             ensure!(a.desktop_profile.is_none()||!(sync_additions||sync_local_updates||recover_local_update||sync_bidirectional),"Direct discovery is CLI only");
             use cloudsync::direct::{BidirectionalOptions,Direct,StartupIssue};
             let cli_at=(once&&cloudsync::direct::direct_gap_timing_requested()).then(std::time::Instant::now);
@@ -1342,6 +1454,11 @@ fn run()->Result<()>{
             let mut d=StartupIssue::report(if sync_bidirectional{Direct::open_bidirectional(&root,&state,&config,initialize,BidirectionalOptions{delete_local,delete_remote,conflict_copy},preflight)}else if sync_local_updates{Direct::open_local_updates(&root,&state,&config,initialize,preflight)}else if sync_additions{Direct::open_additions(&root,&state,&config,initialize,preflight)}else{Direct::open_preflight(&root,&state,&config,initialize,check_remote_mtime,delete_remote,preflight)},
                 StartupIssue::DestinationUnverified,desktop)?;
             if let Some(pending)=pending{StartupIssue::report(pending.commit(&d),StartupIssue::RegistrationRejected,desktop)?;}
+            if let Some(env_name)=s3_route_master_key_env{
+                let key=std::env::var(&env_name).map_err(|e|anyhow::anyhow!("master key env '{env_name}' unavailable: {e}"))?;
+                ensure!(!key.is_empty(),"master key env '{env_name}' must not be empty");
+                d.set_s3_processor_route_master_key(Some(key))?;
+            }
             if let (Some(start),Some(preflight_us),Some(config_total_us))=(cli_at,preflight_us,config_us){
                 if config.backend=="local"{
                     use std::io::Write;
@@ -1398,6 +1515,7 @@ fn run()->Result<()>{
                 }
             }
         }
+        Command::DirectS3Route(args)=>cloudsync::direct_s3_route_cli::run(args),
         #[cfg(windows)]
         Command::WpsRestoreObservedOriginal{root,state,storage,path,nonce,receipt_digest,execute}=>{
             ensure!(execute==(nonce.is_some()&&receipt_digest.is_some())&&(execute||nonce.is_none()&&receipt_digest.is_none()),
@@ -1576,6 +1694,8 @@ fn run()->Result<()>{
         }
         #[cfg(windows)]
         Command::ProcessorPolicy{..}=>unreachable!("handled before primary lease"),
+        #[cfg(windows)]
+        Command::JointV3{..}=>unreachable!("handled before primary lease"),
     }
 }
 

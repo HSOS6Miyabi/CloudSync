@@ -140,9 +140,22 @@ int canonical_joint_v3_id(std::wstring const& raw,int prior){
     return v>prior?v:0;
 }
 
-bool validate_joint_v3_vector_shape(const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,bool is_directory,bool require_scope=true){
-    if(!prop_ids||!icon_ids||count==0||count>7)return false;
-    if((require_scope||prop_ids[0]==1)&&!joint_has_scope_entry(prop_ids[0],icon_ids[0]))return false;
+bool joint_v3_known_tuple(uint8_t prop_id,uint16_t icon_id){
+    switch(prop_id){
+        case 1: return icon_id==202||icon_id==231;
+        case 2: return icon_id==232||icon_id==233;
+        case 3: return icon_id==241;
+        case 4: return icon_id==242;
+        case 5: return icon_id==243;
+        case 6: return icon_id==244;
+        case 7: return icon_id==245;
+        default: return false;
+    }
+}
+
+bool validate_joint_v3_vector_shape(const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,bool is_directory){
+    if(count==0)return true;
+    if(!prop_ids||!icon_ids||count>7)return false;
     const bool excluded=(prop_ids[0]==1&&icon_ids[0]==231);
     if(excluded&&count>1)return false;
     bool has_pack=false,has_split=false;
@@ -150,7 +163,8 @@ bool validate_joint_v3_vector_shape(const uint8_t* prop_ids,const uint16_t* icon
     for(uint32_t i=0;i<count;++i){
         const uint8_t pid=prop_ids[i];
         const uint16_t iid=icon_ids[i];
-        if(pid<=prev||pid<1||pid>7)return false;
+        if(pid<=prev||pid<1||pid>7||!joint_v3_known_tuple(pid,iid))return false;
+        if(pid==1&&iid==231&&i!=0)return false;
         prev=pid;
         if(pid==5){
             if(is_directory||iid!=243)return false;
@@ -165,6 +179,51 @@ bool validate_joint_v3_vector_shape(const uint8_t* prop_ids,const uint16_t* icon
     // layouts and must never both appear on the same single file vector.
     if(has_pack&&has_split)return false;
     return true;
+}
+
+bool validate_joint_v3_readback_vector_shape(const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count,bool is_directory){
+    if(!prop_ids||!icon_ids||count==0||count>7)return false;
+    bool has_pack=false,has_split=false;
+    uint8_t prev=0;
+    for(uint32_t i=0;i<count;++i){
+        const uint8_t pid=prop_ids[i];
+        const uint16_t iid=icon_ids[i];
+        if(pid<=prev||pid<1||pid>7)return false;
+        prev=pid;
+        if(pid==1){
+            if(iid==231&&count>1)return false;
+            if(iid!=202&&iid!=231)return false;
+        }
+        if(pid==5){
+            if(is_directory||iid!=243)return false;
+            has_pack=true;
+        }
+        if(pid==7){
+            if(is_directory||iid!=245)return false;
+            has_split=true;
+        }
+    }
+    if(has_pack&&has_split)return false;
+    return true;
+}
+
+bool joint_v3_plain_tree_verified(std::filesystem::path const& dir,size_t depth){
+    if(depth>32)return false;
+    constexpr DWORD forbidden=FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_OFFLINE|0x40000u|0x400000u;
+    WIN32_FIND_DATAW ffd{};
+    const auto pattern=(dir/L"*").wstring();
+    HANDLE find=FindFirstFileExW(pattern.c_str(),FindExInfoBasic,&ffd,FindExSearchNameMatch,nullptr,0);
+    if(find==INVALID_HANDLE_VALUE)return false;
+    struct CloseFind{HANDLE h;~CloseFind(){if(h!=INVALID_HANDLE_VALUE)FindClose(h);}} closeFind{find};
+    do{
+        if(wcscmp(ffd.cFileName,L".")==0||wcscmp(ffd.cFileName,L"..")==0)continue;
+        if(ffd.dwFileAttributes&forbidden)return false;
+        const auto child=dir/ffd.cFileName;
+        if(ffd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY){
+            if(!joint_v3_plain_tree_verified(child,depth+1))return false;
+        }
+    }while(FindNextFileW(find,&ffd));
+    return GetLastError()==ERROR_NO_MORE_FILES;
 }
 
 bool joint_v3_registration_exact(const wchar_t* root,HANDLE held,BY_HANDLE_FILE_INFORMATION const& physical,
@@ -274,7 +333,7 @@ extern "C" int32_t cs_shell_register_fresh_joint_v3(const wchar_t* root,const ui
         StorageProviderSyncRootInfo info;
         info.Id(id);
         info.Path(folder);
-        info.ProviderId(provider);
+        info.ProviderId(kProviderId);
         info.DisplayNameResource(L"CloudSync");
         info.IconResource(icon());
         info.Version(L"0.1.0");
@@ -488,7 +547,11 @@ extern "C" int32_t cs_shell_publish_joint_v3_vector(
         for(uint32_t k=0;k<count;++k){
             StorageProviderItemProperty prop;
             if(!map_joint_v3_property_entry(prop_ids[k],icon_ids[k],icons.module,prop))return E_INVALIDARG;
-            if(prop_ids[k]!=1||icon_ids[k]!=202)properties.Append(prop);
+            // Display projection only: omit Included ID1 (resource 202) while
+            // retaining full logical scope validation, CF exclusion checks,
+            // registered ID1 definition, Excluded ID1 (231), ID2, and ID3..ID7.
+            if(cs_joint_readback::omit_from_v3_display_projection(prop_ids[k],icon_ids[k]))continue;
+            properties.Append(prop);
         }
 
         auto verify=[&]{
@@ -497,10 +560,13 @@ extern "C" int32_t cs_shell_publish_joint_v3_vector(
             if(!GetFileInformationByHandleEx(ih.h,FileAttributeTagInfo,&live_tag,sizeof live_tag)||
                bool(live_tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=bool(is_directory!=0)||
                !cloud_placeholder_or_plain_dir_tag(live_tag))return false;
+            const bool is_excluded_vector=(count==1&&prop_ids[0]==1&&icon_ids[0]==231);
+            const uint8_t cf_first_prop=1;
+            const uint16_t cf_first_icon=is_excluded_vector?231:202;
             if(!identity(rh.h,root_volume,root_file)||!unlinked_item_identity(ih.h,volume,file,is_directory!=0)||root_volume!=volume||
                !joint_v3_registration_exact(root,rh.h,root_phys,root_final,binding)||
                !root_witness_v3(ih.h,root_file,binding)||
-               !joint_cf_item_qualified(ih.h,live_tag,root_file,file,is_directory!=0,expected_rel_slash,prop_ids[0],icon_ids[0])||
+               !joint_cf_item_qualified(ih.h,live_tag,root_file,file,is_directory!=0,expected_rel_slash,cf_first_prop,cf_first_icon)||
                !same_path(final_name(rh.h),root_final))return false;
             Handle reopened{CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                 nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
@@ -585,6 +651,9 @@ extern "C" int32_t cs_shell_read_joint_v3_custom_states(
             if(!GetFileInformationByHandleEx(ih.h,FileAttributeTagInfo,&live_tag,sizeof live_tag)||
                bool(live_tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=bool(is_directory!=0)||
                !cloud_placeholder_or_plain_dir_tag(live_tag))return false;
+            Handle reopened{CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+            if(reopened.h==INVALID_HANDLE_VALUE||!unlinked_item_identity(reopened.h,item_volume,item_file,is_directory!=0))return false;
             return root_volume==item_volume&&
                 identity(rh.h,root_volume,root_file)&&
                 unlinked_item_identity(ih.h,item_volume,item_file,is_directory!=0)&&
@@ -600,6 +669,20 @@ extern "C" int32_t cs_shell_read_joint_v3_custom_states(
         constexpr PROPERTYKEY ids_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},121};
         constexpr PROPERTYKEY vals_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},122};
         constexpr PROPERTYKEY icons_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},123};
+        auto nonempty=[](const wchar_t* p,size_t max_len,std::wstring& result){
+            if(!p)return false;
+            const auto n=wcsnlen_s(p,max_len+1);
+            if(!n||n>max_len)return false;
+            result.assign(p,n);return true;
+        };
+        const auto expected_root_id=root_id(root);
+        PropertyValue outer_fqid;
+        const auto outer_fqid_hr=item->GetProperty(fqid_key,&outer_fqid.value);
+        std::wstring outer_provider_fqid;
+        const bool outer_fqid_exact=outer_fqid_hr==S_OK&&outer_fqid.value.vt==VT_LPWSTR&&
+            nonempty(outer_fqid.value.pwszVal,4096,outer_provider_fqid)&&
+            same_provider(outer_provider_fqid,expected_root_id);
+
         PropertyValue blob;
         const auto hr=item->GetProperty(states_key,&blob.value);
         const BYTE* bytes=nullptr;ULONG length=0;
@@ -609,6 +692,10 @@ extern "C" int32_t cs_shell_read_joint_v3_custom_states(
         }else if(hr==S_OK&&blob.value.vt==VT_BLOB){
             bytes=blob.value.blob.pBlobData;length=blob.value.blob.cbSize;
         }
+        // Outer PKEY 120 VT_EMPTY/VT_NULL/0-length is untouched or not-ready
+        // (ERROR_NOT_READY -> UnreadableOrUnknown), never ConfirmedEmpty.
+        // Only a real serialized inner store with exact FQID and empty 121..123
+        // classifies as V3StoreShape::ConfirmedEmpty below.
         const auto shape=classify_blob(hr,blob.value.vt==VT_EMPTY||blob.value.vt==VT_NULL,supported,bytes!=nullptr,length);
         if(shape==BlobState::Unavailable)return FAILED(hr)?hr:HRESULT_FROM_WIN32(ERROR_NOT_READY);
         if(shape!=BlobState::Readable)return S_FALSE;
@@ -617,71 +704,73 @@ extern "C" int32_t cs_shell_read_joint_v3_custom_states(
         check_hresult(PSCreateMemoryPropertyStore(__uuidof(IPropertyStore),store.put_void()));
         auto persist=store.try_as<IPersistSerializedPropStorage>();
         if(!persist||persist->SetPropertyStorage(reinterpret_cast<PCUSERIALIZEDPROPSTORAGE>(bytes),length)!=S_OK)return S_FALSE;
+        DWORD prop_count=0;
+        if(store->GetCount(&prop_count)!=S_OK)return S_FALSE;
         PropertyValue fqid,ids,vals,icons;
         if(store->GetValue(fqid_key,&fqid.value)!=S_OK||store->GetValue(ids_key,&ids.value)!=S_OK||
            store->GetValue(vals_key,&vals.value)!=S_OK||store->GetValue(icons_key,&icons.value)!=S_OK)return S_FALSE;
 
-        auto nonempty=[](const wchar_t* p,size_t max_len,std::wstring& result){
-            if(!p)return false;
-            const auto n=wcsnlen_s(p,max_len+1);
-            if(!n||n>max_len)return false;
-            result.assign(p,n);return true;
-        };
         std::wstring provider_fqid;
-        if(fqid.value.vt!=VT_LPWSTR||!nonempty(fqid.value.pwszVal,4096,provider_fqid)||
-           !same_provider(provider_fqid,root_id(root)))return S_FALSE;
+        const bool inner_fqid_exact=fqid.value.vt==VT_LPWSTR&&
+            nonempty(fqid.value.pwszVal,4096,provider_fqid)&&
+            same_provider(provider_fqid,expected_root_id);
 
-        auto vector7=[&](PROPVARIANT const& v,size_t max_len,std::vector<std::wstring>& result){
-            if(v.vt==VT_LPWSTR){
-                std::wstring value;if(!nonempty(v.pwszVal,max_len,value))return false;
-                result.push_back(std::move(value));return true;
-            }
-            if(v.vt!=(VT_VECTOR|VT_LPWSTR)||!v.calpwstr.pElems||v.calpwstr.cElems==0||v.calpwstr.cElems>7)return false;
-            for(ULONG idx=0;idx<v.calpwstr.cElems;++idx){
-                std::wstring value;if(!nonempty(v.calpwstr.pElems[idx],max_len,value))return false;
-                result.push_back(std::move(value));
-            }
-            return true;
+        auto is_empty_pv=[](PROPVARIANT const& v){return v.vt==VT_EMPTY;};
+        auto is_readable_vec=[](PROPVARIANT const& v){
+            return v.vt==VT_LPWSTR||(v.vt==(VT_VECTOR|VT_LPWSTR)&&v.calpwstr.pElems&&v.calpwstr.cElems>0&&v.calpwstr.cElems<=7);
         };
-        std::vector<std::wstring> raw_ids,values,references;
-        const bool any_empty=ids.value.vt==VT_EMPTY||vals.value.vt==VT_EMPTY||icons.value.vt==VT_EMPTY;
-        if(any_empty){
-            PropertyValue outer_fqid;
-            std::wstring outer;
-            const bool outer_exact=item->GetProperty(fqid_key,&outer_fqid.value)==S_OK&&
-                outer_fqid.value.vt==VT_LPWSTR&&nonempty(outer_fqid.value.pwszVal,4096,outer)&&
-                same_provider(outer,root_id(root));
-            if(blob.value.vt!=(VT_VECTOR|VT_UI1)||
-               !projected_empty(outer_exact,ids.value.vt==VT_EMPTY,vals.value.vt==VT_EMPTY,icons.value.vt==VT_EMPTY))
+        const auto store_shape=classify_v3_inner_store(
+            outer_fqid_exact,inner_fqid_exact,prop_count,
+            is_empty_pv(ids.value),is_empty_pv(vals.value),is_empty_pv(icons.value),
+            is_readable_vec(ids.value),is_readable_vec(vals.value),is_readable_vec(icons.value));
+        if(store_shape==V3StoreShape::Malformed)return S_FALSE;
+
+        std::string json;
+        if(store_shape==V3StoreShape::ConfirmedEmpty){
+            json="[]";
+        }else{
+            auto vector7=[&](PROPVARIANT const& v,size_t max_len,std::vector<std::wstring>& result){
+                if(v.vt==VT_LPWSTR){
+                    std::wstring value;if(!nonempty(v.pwszVal,max_len,value))return false;
+                    result.push_back(std::move(value));return true;
+                }
+                if(v.vt!=(VT_VECTOR|VT_LPWSTR)||!v.calpwstr.pElems||v.calpwstr.cElems==0||v.calpwstr.cElems>7)return false;
+                for(ULONG idx=0;idx<v.calpwstr.cElems;++idx){
+                    std::wstring value;if(!nonempty(v.calpwstr.pElems[idx],max_len,value))return false;
+                    result.push_back(std::move(value));
+                }
+                return true;
+            };
+            std::vector<std::wstring> raw_ids,values,references;
+            if(!vector7(ids.value,1,raw_ids)||!vector7(vals.value,1024,values)||!vector7(icons.value,8192,references)||
+               raw_ids.empty()||raw_ids.size()>7||raw_ids.size()!=values.size()||raw_ids.size()!=references.size())
                 return S_FALSE;
-        }else if(!vector7(ids.value,1,raw_ids)||!vector7(vals.value,1024,values)||!vector7(icons.value,8192,references)||
-           raw_ids.empty()||raw_ids.size()>7||raw_ids.size()!=values.size()||raw_ids.size()!=references.size())
-            return S_FALSE;
 
-        for(auto const& reference:references){
-            if(!same_icon_module(reference,icons_before.module))return S_FALSE;
-        }
+            for(auto const& reference:references){
+                if(!same_icon_module(reference,icons_before.module))return S_FALSE;
+            }
 
-        std::vector<uint8_t> parsed_props;
-        std::vector<uint16_t> parsed_icons;
-        std::string json="[";
-        int prior=0;
-        for(size_t k=0;k<raw_ids.size();++k){
-            const int id_num=canonical_joint_v3_id(raw_ids[k],prior);
-            if(!id_num)return S_FALSE;
-            prior=id_num;
-            uint16_t icon_num=0;
-            if(!expected_joint_v3_state_tuple(id_num,values[k],references[k],icons_before.module,icon_num))return S_FALSE;
-            parsed_props.push_back(static_cast<uint8_t>(id_num));
-            parsed_icons.push_back(icon_num);
-            if(k)json+=",";
-            json+="{\"id\":"+std::to_string(id_num)+",\"id_raw\":"+json_string(raw_ids[k])+
-                ",\"value\":"+json_string(values[k])+",\"icon_reference\":"+json_string(references[k])+"}";
+            std::vector<uint8_t> parsed_props;
+            std::vector<uint16_t> parsed_icons;
+            json="[";
+            int prior=0;
+            for(size_t k=0;k<raw_ids.size();++k){
+                const int id_num=canonical_joint_v3_id(raw_ids[k],prior);
+                if(!id_num)return S_FALSE;
+                prior=id_num;
+                uint16_t icon_num=0;
+                if(!expected_joint_v3_state_tuple(id_num,values[k],references[k],icons_before.module,icon_num))return S_FALSE;
+                parsed_props.push_back(static_cast<uint8_t>(id_num));
+                parsed_icons.push_back(icon_num);
+                if(k)json+=",";
+                json+="{\"id\":"+std::to_string(id_num)+",\"id_raw\":"+json_string(raw_ids[k])+
+                    ",\"value\":"+json_string(values[k])+",\"icon_reference\":"+json_string(references[k])+"}";
+            }
+            json+="]";
+            if(!validate_joint_v3_readback_vector_shape(parsed_props.data(),parsed_icons.data(),
+                   static_cast<uint32_t>(parsed_props.size()),is_directory!=0))
+                return S_FALSE;
         }
-        json+="]";
-        if(!any_empty&&!validate_joint_v3_vector_shape(parsed_props.data(),parsed_icons.data(),
-               static_cast<uint32_t>(parsed_props.size()),is_directory!=0,false))
-            return S_FALSE;
 
         ScopeIcons icons_after;
         FILE_ID_INFO module_id_after{};
@@ -695,4 +784,174 @@ extern "C" int32_t cs_shell_read_joint_v3_custom_states(
         if(json.size()>cap)return S_FALSE;
         return write_json_buffer(json,out,cap,written);
     }catch(...){return winrt::to_hresult();}
+}
+
+extern "C" int32_t cs_shell_joint_v3_root_fqid(const wchar_t* root,uint8_t* out,uint32_t cap,uint32_t* written){
+    try{
+        if(!root||!*root||!out||!cap||!written)return E_INVALIDARG;
+        *written=0;
+        if(!std::filesystem::path(root).is_absolute())return E_INVALIDARG;
+        const auto id=root_id(root);
+        if(id.empty())return E_FAIL;
+        const int utf8_len=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,id.c_str(),static_cast<int>(id.size()),nullptr,0,nullptr,nullptr);
+        if(utf8_len<=0)return E_FAIL;
+        if(static_cast<uint32_t>(utf8_len)>cap){
+            *written=static_cast<uint32_t>(utf8_len);
+            return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+        }
+        std::string utf8(static_cast<size_t>(utf8_len),'\0');
+        if(WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,id.c_str(),static_cast<int>(id.size()),utf8.data(),utf8_len,nullptr,nullptr)!=utf8_len)
+            return E_FAIL;
+        return write_json_buffer(utf8,out,cap,written);
+    }catch(...){return winrt::to_hresult();}
+}
+
+// Explicit rejoin of a previously cleanly retired Joint V3 root.
+// Never touches cs_shell_register_fresh_joint_v3 (which stays empty-dir-only).
+// Requires 4-way absence, plain non-reparse directory tree (preserving local
+// files), exact physical FileID, and a fresh generation != previous_generation.
+extern "C" int32_t cs_shell_rejoin_retired_joint_v3(
+    const wchar_t* root,const uint8_t* requested_generation,const uint8_t* previous_generation,
+    uint64_t expected_volume,uint64_t expected_file,int32_t* pre_register_failure){
+    if(!pre_register_failure)return E_INVALIDARG;
+    *pre_register_failure=1;
+    const char* operation="initialize retired V3 rejoin";
+    try{
+        if(!root||!*root||!requested_generation||!previous_generation||!expected_volume||!expected_file)return E_INVALIDARG;
+        if(!std::filesystem::path(root).is_absolute())return E_INVALIDARG;
+        GUID gen{},prev_gen{};
+        memcpy(&gen,requested_generation,sizeof(GUID));
+        memcpy(&prev_gen,previous_generation,sizeof(GUID));
+        if(IsEqualGUID(gen,GUID_NULL)||IsEqualGUID(prev_gen,GUID_NULL)||IsEqualGUID(gen,prev_gen))return E_INVALIDARG;
+        if(joint_v3_is_appdata_descendant(root)){
+            std::fprintf(stderr,"CloudSync Explorer V3 rejoin under AppData is unsupported\n");
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        }
+        Apartment apartment;
+        ScopeIcons icons;
+        if(!joint_v3_schema_icons(icons)){
+            std::fprintf(stderr,"CloudSync Explorer V3 rejoin seven-icon resource qualification unavailable\n");
+            return HRESULT_FROM_WIN32(ERROR_NOT_READY);
+        }
+        Handle held{CreateFileW(root,FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        if(held.h==INVALID_HANDLE_VALUE)return HRESULT_FROM_WIN32(GetLastError());
+        BY_HANDLE_FILE_INFORMATION physical{};
+        FILE_ATTRIBUTE_TAG_INFO tag{};
+        if(!GetFileInformationByHandle(held.h,&physical)||
+           !GetFileInformationByHandleEx(held.h,FileAttributeTagInfo,&tag,sizeof tag))
+            return HRESULT_FROM_WIN32(GetLastError());
+        constexpr DWORD forbidden=FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_OFFLINE|0x40000u|0x400000u;
+        const uint64_t actual_file=(uint64_t(physical.nFileIndexHigh)<<32)|physical.nFileIndexLow;
+        if(!(physical.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(physical.dwFileAttributes&forbidden)||
+           tag.ReparseTag!=0||physical.dwVolumeSerialNumber!=expected_volume||actual_file!=expected_file)
+            return E_ACCESSDENIED;
+        const auto initial_name=final_name(held.h);
+        if(initial_name.empty()||!joint_v3_plain_tree_verified(std::filesystem::path(root),0))
+            return E_ACCESSDENIED;
+
+        const auto id=root_id(root);
+        if(!joint_v3_registry_key_absent(id))return E_ACCESSDENIED;
+
+        operation="check WinRT ById absence before rejoin";
+        try{
+            auto existing_by_id=StorageProviderSyncRootManager::GetSyncRootInformationForId(id);
+            if(existing_by_id)return E_ACCESSDENIED;
+        }catch(hresult_error const& e){
+            if(e.code()!=HRESULT_FROM_WIN32(ERROR_NOT_FOUND))return e.code();
+        }
+
+        operation="open storage folder before rejoin";
+        auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
+        if(!folder||!same_path(folder.Path().c_str(),shell_path(root)))return E_ACCESSDENIED;
+        operation="check WinRT ByFolder absence before rejoin";
+        try{
+            auto existing_by_folder=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
+            if(existing_by_folder)return E_ACCESSDENIED;
+        }catch(hresult_error const& e){
+            if(e.code()!=HRESULT_FROM_WIN32(ERROR_NOT_FOUND))return e.code();
+        }
+
+        std::vector<uint8_t> cf_buf(8192);DWORD cf_used=0;
+        const auto cf_before=CfGetSyncRootInfoByHandle(held.h,CF_SYNC_ROOT_INFO_STANDARD,
+            cf_buf.data(),static_cast<DWORD>(cf_buf.size()),&cf_used);
+        if(SUCCEEDED(cf_before))return E_ACCESSDENIED;
+        const bool cold_cf_volume=(cf_before==HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION));
+        if(!cold_cf_volume&&
+           cf_before!=HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE)&&
+           cf_before!=HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)){
+            return cf_before;
+        }
+
+        cs_registration::IdentityV3 expected_identity{};
+        expected_identity.generation=gen;
+        expected_identity.volume=physical.dwVolumeSerialNumber;
+        expected_identity.high=physical.nFileIndexHigh;
+        expected_identity.low=physical.nFileIndexLow;
+        cs_registration::IdentityV3 decoded_check{};
+        if(!cs_registration::decode_v3(&expected_identity,sizeof expected_identity,physical,decoded_check))
+            return E_INVALIDARG;
+
+        StorageProviderSyncRootInfo info;
+        info.Id(id);
+        info.Path(folder);
+        info.ProviderId(kProviderId);
+        info.DisplayNameResource(L"CloudSync");
+        info.IconResource(icon());
+        info.Version(L"0.1.0");
+        info.AllowPinning(true);
+        info.HydrationPolicy(StorageProviderHydrationPolicy::Progressive);
+        info.HydrationPolicyModifier(StorageProviderHydrationPolicyModifier::None);
+        info.PopulationPolicy(StorageProviderPopulationPolicy::AlwaysFull);
+        info.InSyncPolicy(StorageProviderInSyncPolicy::FileLastWriteTime);
+        info.HardlinkPolicy(StorageProviderHardlinkPolicy::None);
+        info.ShowSiblingsAsGroup(false);
+        const auto bytes=reinterpret_cast<const uint8_t*>(&expected_identity);
+        info.Context(CryptographicBuffer::CreateFromByteArray(array_view<const uint8_t>(bytes,bytes+sizeof expected_identity)));
+        for(auto const& def:joint_property_definitions){
+            StorageProviderItemPropertyDefinition p;
+            p.Id(def.id);p.DisplayNameResource(def.name);
+            info.StorageProviderItemPropertyDefinitions().Append(p);
+        }
+        StorageProviderItemPropertyDefinition split;
+        split.Id(cs_registration::joint_v3_split_property_id);
+        split.DisplayNameResource(cs_registration::joint_v3_split_property_name);
+        info.StorageProviderItemPropertyDefinitions().Append(split);
+        if(!joint_schema_definition_v3(info))return E_INVALIDARG;
+
+        if(!same_path(final_name(held.h),initial_name)||
+           !identity(held.h,expected_volume,expected_file)||
+           !joint_v3_plain_tree_verified(std::filesystem::path(root),0)||
+           !joint_v3_registry_key_absent(id))return E_ACCESSDENIED;
+
+        *pre_register_failure=0;
+        operation="rejoin retired V3 sync root";
+        if(cold_cf_volume){
+            CF_SYNC_REGISTRATION reg{};
+            reg.StructSize=sizeof(reg);
+            reg.ProviderName=L"CloudSync";
+            reg.ProviderVersion=L"0.1";
+            reg.ProviderId=cs_registration::provider_id;
+            reg.SyncRootIdentity=&expected_identity;
+            reg.SyncRootIdentityLength=sizeof(expected_identity);
+            CF_SYNC_POLICIES pol{};
+            pol.StructSize=sizeof(pol);
+            pol.Hydration.Primary=CF_HYDRATION_POLICY_PROGRESSIVE;
+            pol.Hydration.Modifier=CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED;
+            pol.Population.Primary=CF_POPULATION_POLICY_ALWAYS_FULL;
+            pol.InSync=CF_INSYNC_POLICY_TRACK_FILE_ALL;
+            const auto attach_hr=CfRegisterSyncRoot(root,&reg,&pol,CF_REGISTER_FLAG_NONE);
+            if(FAILED(attach_hr))return attach_hr;
+        }
+        StorageProviderSyncRootManager::Register(info);
+
+        operation="verify rejoined V3 registration readback";
+        if(!joint_v3_registration_exact(root,held.h,physical,initial_name,expected_identity)||
+           !joint_v3_registration_exact(root,held.h,physical,initial_name,expected_identity)){
+            std::fprintf(stderr,"CloudSync Explorer rejoined V3 registration dual readback mismatch; preserve evidence\n");
+            return E_ACCESSDENIED;
+        }
+        return S_OK;
+    }catch(hresult_error const& e){shell_error(operation,e);return e.code();}
+    catch(...){return winrt::to_hresult();}
 }

@@ -203,3 +203,36 @@ fn marker2_ordinary_dispatch_moves_exact_held_owner_without_reopen()->Result<()>
     let opened=open_prior(&state,m)?;assert!(state_lock(&state,false).is_err());let pin=pinned(&state.join(scheduler::WAKE))?;assert_eq!(scheduler::queued_route(&opened.3,&opened.1)?.context("queued route")?.1,pin);
     let result=ordinary_with_opened(&state,true,m,opened)?;assert_eq!(result["status"],"committed_baseline_observed");assert_eq!(result["ordinary_wake_acknowledged"],true);assert_eq!(result["files"],2);assert_eq!(pinned(&state.join(scheduler::WAKE))?,pin);assert!(state_lock(&state,false).is_ok());assert!(ordinary_with_master(&state,true,m).is_err());Ok(())
 }
+pub(crate) fn cli_ordinary_status(state:&Path)->Result<serde_json::Value>{let m=master()?;scheduler::idle_status(state,&m)}
+pub(crate) fn cli_ordinary_control(state:&Path,action:&str,execute:bool)->Result<serde_json::Value>{ensure!(execute,"marker2 control requires execute");let m=master()?;scheduler::idle_control(state,action,execute,&m)}
+#[cfg(test)]
+#[test]
+fn marker2_idle_authenticated_control_retains_wake_and_sticky_stop()->Result<()>{
+    let root=tempfile::tempdir()?.keep().canonicalize()?;let w=root.join("w");let folder=w.join("Docs");let state=root.join("s");let parent=root.join("p");for p in [&w,&folder,&state,&parent]{security::create_private(p)?;}
+    for n in 1u8..=4{write_once(&folder.join(format!("{n}.bin")),&vec![n;8192])?;}let repo=parent.join("r");let m="synthetic marker2 idle controls";let first=put_batch_with_master(&state,&w,&repo,"Docs".into(),vec!["1.bin".into(),"2.bin".into()],8*1024*1024,Format::Raw,false,true,m)?;let ch=first["verified"]["catalog_seal_digest"].as_str().context("catalog")?;let bh=first["verified"]["baseline_seal_digest"].as_str().context("baseline")?;scheduler::configure_with_master(&state,vec!["3.bin".into(),"4.bin".into()],ch,bh,true,m)?;
+    assert_eq!(scheduler::idle_status(&state,m)?["status"],"no_wake");assert!(scheduler::idle_control(&state,"pause",true,m).is_err());queue_ordinary_with_master(&state,None,None,None,None,true,m)?;
+    let wake=pinned(&state.join(scheduler::WAKE))?;assert_eq!(scheduler::idle_control(&state,"pause",true,m)?["status"],"paused");assert_eq!(scheduler::idle_status(&state,m)?["status"],"paused");assert_eq!(ordinary_with_master(&state,true,m)?["status"],"held_paused_or_stopped");
+    let original_wake=state.join(scheduler::WAKE);let parked=state.join("fixture-exact-original-wake");let bytes=read_held(&original_wake)?;fs::rename(&original_wake,&parked)?;write_once(&original_wake,&bytes)?;assert_ne!(pinned(&original_wake)?.0,wake.0);assert_eq!(scheduler::idle_status(&state,m)?["status"],"held_unqualified_control");assert!(scheduler::idle_control(&state,"resume",true,m).is_err());fs::remove_file(&original_wake)?;fs::rename(&parked,&original_wake)?;assert_eq!(pinned(&original_wake)?,wake);
+    assert_eq!(scheduler::idle_control(&state,"resume",true,m)?["status"],"wake_queued");assert!(absent(&state.join("pause.request")).is_ok());assert_eq!(pinned(&state.join(scheduler::WAKE))?,wake);
+    write_once(&state.join("pause.request"),b"unqualified legacy marker")?;assert_eq!(scheduler::idle_status(&state,m)?["status"],"held_unqualified_control");assert!(scheduler::idle_control(&state,"resume",true,m).is_err());assert_eq!(read_held(&state.join("pause.request"))?,b"unqualified legacy marker");fs::remove_file(state.join("pause.request"))?;
+    assert_eq!(scheduler::idle_control(&state,"stop",true,m)?["status"],"stopped");assert!(scheduler::idle_control(&state,"resume",true,m).is_err());assert_eq!(scheduler::idle_status(&state,m)?["status"],"stopped");assert_eq!(ordinary_with_master(&state,true,m)?["status"],"held_paused_or_stopped");assert_eq!(pinned(&state.join(scheduler::WAKE))?,wake);assert_eq!(repository::latest(&repo.join("catalog-generations"))?,1);Ok(())
+}
+pub(crate) fn enrollment_review_with_master(state:&Path,m:&str)->Result<serde_json::Value>{
+    let(public,key,p,base,prior_digest)=open_prior(state,m)?;absent(&base.state.join(NEXT_PROFILE))?;absent(&base.state.join(replacement_cli::PROFILE))?;
+    let session=FreshPackedCatalog::open(&base.repository,public.binding.clone(),&public.repo_id,&base,&key)?;
+    ensure!(session.inspect_next()?==FirstStatus::Empty,"marker2 enrollment requires exact current first committed baseline");
+    let(cat,ch,bh)=session.prior_for_next()?;let(ack,_) = session.baseline(&cat,&ch)?;
+    ensure!(ack.sources.len()==p.selected.len()&&ack.sources.iter().all(|s|p.selected.iter().any(|(path,id)|path==&s.path&&id==&s.logical_id)),"marker2 enrollment selection differs");
+    let selection_digest=reviewed_selection(1,&ack.sources)?;let pin=base.pin.borrow();let pin=pin.as_ref().context("marker2 profile not held")?;
+    ensure!(pin.profile_hash==prior_digest,"marker2 enrollment profile drift");base.current()?;
+    Ok(serde_json::json!({"schema":1,"mode":"marker2_enrollment_review","repository_id":public.repo_id,"binding_id":crate::repository_key_codec::pack_binding(&public.binding)?,"workspace":p.workspace,"state":p.state,"repository":p.repository,"workspace_file_id":p.workspace_id,"state_file_id":p.state_id,"repository_file_id":p.repository_id,"state_lock_file_id":p.state_lock_id,"public_file_id":pin.public_id,"public_digest":pin.public_hash,"profile_file_id":pin.profile_id,"profile_digest":pin.profile_hash,"selected_revision":1,"selection_digest":selection_digest,"catalog_seal_digest":ch,"baseline_seal_digest":bh,"ordinary_v1_activated":false,"credential_returned":false,"enrollment_written":false}))
+}
+pub(crate) fn cli_enrollment_review(state:&Path)->Result<serde_json::Value>{let m=master()?;enrollment_review_with_master(state,&m)}
+#[cfg(test)]
+#[test]
+fn marker2_enrollment_review_exact_held_profile_and_no_credential_or_writes()->Result<()>{
+    let root=tempfile::tempdir()?.keep().canonicalize()?;let w=root.join("w");let folder=w.join("Docs");let state=root.join("s");let parent=root.join("p");for p in [&w,&folder,&state,&parent]{security::create_private(p)?;}
+    for n in 1u8..=2{write_once(&folder.join(format!("{n}.bin")),&vec![n;8192])?;}let repo=parent.join("r");let m="synthetic marker2 enrollment";
+    let first=put_batch_with_master(&state,&w,&repo,"Docs".into(),vec!["1.bin".into(),"2.bin".into()],8*1024*1024,Format::Raw,false,true,m)?;
+    let before=read_held(&state.join(SEALED))?;let review=enrollment_review_with_master(&state,m)?;assert_eq!(review["mode"],"marker2_enrollment_review");assert_eq!(review["selected_revision"],1);assert_eq!(review["catalog_seal_digest"],first["verified"]["catalog_seal_digest"]);assert_eq!(review["baseline_seal_digest"],first["verified"]["baseline_seal_digest"]);assert_eq!(review["profile_digest"],hash(&before));assert_eq!(review["workspace_file_id"],security::identity(&w,true)?);assert_eq!(review["state_file_id"],security::identity(&state,true)?);assert_eq!(review["repository_file_id"],security::identity(&repo,true)?);assert_eq!(review["credential_returned"],false);assert_eq!(review["enrollment_written"],false);assert!(!review.to_string().contains(m));assert!(enrollment_review_with_master(&state,"wrong synthetic master").is_err());assert_eq!(read_held(&state.join(SEALED))?,before);assert!(absent(&state.join(scheduler::WAKE)).is_ok());Ok(())
+}

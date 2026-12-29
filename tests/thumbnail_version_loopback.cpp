@@ -27,9 +27,10 @@ struct VersionCOM {
     ~VersionCOM(){CoUninitialize();}
 };
 struct VersionStep {std::string target,response;};
-std::string reply_version(const std::string& status,const std::string& type,const std::string& body){
+std::string reply_version(const std::string& status,const std::string& type,const std::string& body,const std::string& extra=""){
     return "HTTP/1.1 "+status+"\r\nConnection: close\r\n"+
         (type.empty()?"":"Content-Type: "+type+"\r\n")+
+        extra+
         "Content-Length: "+std::to_string(body.size())+"\r\n\r\n"+body;
 }
 bool readable_version(SOCKET socket,long seconds,long micros=0){
@@ -101,7 +102,7 @@ int wmain(int argc,wchar_t** argv){
         const std::string image="/v1/thumbnail?path="+path+"&modified="+mtime+"&size="+size+"&hash="+hash+"&max_edge=64";
         const std::string type="application/vnd.cloudsync.thumbnail-version.v1";
         const std::string body=hash+"\n"+mtime+"\n"+size+"\n";
-        const auto png_reply=reply_version("200 OK","image/png",png);
+        const auto png_reply=reply_version("200 OK","image/png",png,"x-cloudsync-thumbnail-source: cloud\r\n");
         scenario_version({{query,reply_version("200 OK",type,body)},{image,png_reply}},true);
         const std::string snapshot="{\"entries\":{\"nested/item space.jpg\":{\"kind\":\"file\",\"hash\":\""+hash+
             "\",\"modified\":"+mtime+",\"size\":"+size+"}}}";

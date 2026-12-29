@@ -32,18 +32,42 @@ use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},
 pub fn managed_packed_data_queue_ordinary(state:&Path,changed:Option<&str>,sibling:Option<&str>,ch:Option<&str>,bh:Option<&str>,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_queue_ordinary(state,changed,sibling,ch,bh,execute)}
 #[cfg(windows)]
 pub fn managed_packed_data_run_ordinary(state:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_run_ordinary(state,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_ordinary_status(state:&Path)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_ordinary_status(state)}
+#[cfg(windows)]
+pub fn managed_packed_data_enrollment_review(state:&Path)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_enrollment_review(state)}
+#[cfg(windows)]
+pub fn managed_packed_data_ordinary_control(state:&Path,action:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_ordinary_control(state,action,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_capabilities()->serde_json::Value{packed_catalog_successor::fresh::desktop::desktop_capabilities()}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_init(state:&Path,workspace:&Path,repository:&Path,target:usize,format:crate::immutable_pack::Format,encrypted:bool,folder_rules:Option<&str>,interval_ms:u64,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_init(state,workspace,repository,target,format,encrypted,folder_rules,interval_ms,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_status(state:&Path)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_status(state)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_control(state:&Path,action:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_control(state,action,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_run_once(state:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_run_once(state,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_daemon(state:&Path,interval_ms:Option<u64>,max_cycles:Option<u32>,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_daemon(state,interval_ms,max_cycles,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_resolve(state:&Path,action:&str,target:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_resolve(state,action,target,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_read(state:&Path,path:&str,output:&Path,generation:Option<u64>,from_tombstone:bool,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_read(state,path,output,generation,from_tombstone,execute)}
  #[cfg(windows)]
  pub fn managed_packed_data_replace(state:&Path,changed:&str,sibling:&str,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::cli_replace(state,changed,sibling,prior_catalog,prior_baseline,execute)}
  #[cfg(windows)]
  pub fn managed_packed_data_read_replaced(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::cli_read_replaced(state,path,output,execute)}
  #[cfg(windows)]
- pub(crate) use packed_catalog_successor::fresh::layout::CurrentPackedLayoutProof;
+ pub use packed_catalog_successor::fresh::layout::CurrentPackedLayoutProof;
  #[cfg(windows)]
  pub(crate) use packed_catalog_successor::fresh::cli::with_current_manual_layout as with_current_manual_packed_layout;
  #[cfg(windows)]
  pub(crate) use packed_catalog_successor::fresh::cli::batch::next_cli::with_current_folder_layout as with_current_folder_packed_layout;
  #[cfg(windows)]
  pub(crate) use packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::with_current_replacement_layout as with_current_replaced_packed_layout;
+ #[cfg(windows)]
+ pub use packed_catalog_successor::fresh::desktop::with_current_desktop_layout as with_current_marker2_desktop_layout;
  #[cfg(windows)]
  #[path="managed_streaming_catalog_v4_attachment.rs"] mod streaming_catalog_v4_attachment;
  #[cfg(windows)]

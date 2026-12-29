@@ -36,7 +36,17 @@ struct Pipe{
     }
     ~Pipe(){input.close();output.close();if(process.value&&WaitForSingleObject(process.value,500)!=WAIT_OBJECT_0){TerminateProcess(process.value,1);WaitForSingleObject(process.value,500);}}
     Pipe(Pipe const&)=delete;Pipe& operator=(Pipe const&)=delete;
-    json::JsonObject call(json::JsonObject const& request){
+    struct CallResult{bool ok=false;json::JsonObject value{nullptr};std::wstring code;};
+    static std::wstring extract_code(json::JsonObject const& response){
+        for(auto key:{L"reason",L"code"}){
+            if(response.HasKey(key)&&response.GetNamedValue(key).ValueType()==json::JsonValueType::String){
+                auto raw=std::wstring(response.GetNamedString(key));
+                if(!raw.empty()&&raw.size()<=64&&raw.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789_-")==std::wstring::npos)return raw;
+            }
+        }
+        return {};
+    }
+    CallResult call_detailed(json::JsonObject const& request){
         std::lock_guard guard(lock);if(failed)throw std::runtime_error("Selector is closed; reopen to verify policy");
         auto wire=winrt::to_string(request.Stringify())+"\n";if(wire.size()>1024*1024+1024)throw std::runtime_error("Selection request too large");
         Handle done;done.value=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!done.value)winrt::throw_last_error();std::atomic<bool> timedOut=false;
@@ -50,9 +60,14 @@ struct Pipe{
             auto delim=buffer.find('\n');while(delim==std::string::npos){char chunk[8192];DWORD got=0;if(!ReadFile(output.value,chunk,sizeof(chunk),&got,nullptr)||!got)throw std::runtime_error("Selector response failed");buffer.append(chunk,got);if(buffer.size()>8*1024*1024)throw std::runtime_error("Selector response too large");delim=buffer.find('\n');}
             auto line=buffer.substr(0,delim);buffer.erase(0,delim+1);auto response=json::JsonObject::Parse(winrt::to_hstring(line));if(timedOut)throw std::runtime_error("Selector timed out");
             // A typed negative application reply does not itself corrupt the
-            // transport. No raw helper error is passed to the user.
-            if(!response.GetNamedBoolean(L"ok"))return json::JsonObject{nullptr};return response.GetNamedObject(L"value");
+            // transport. No raw helper error prose is passed to the user.
+            if(!response.GetNamedBoolean(L"ok"))return {false,json::JsonObject{nullptr},extract_code(response)};
+            return {true,response.GetNamedObject(L"value"),{}};
         }catch(...){failed=true;input.close();output.close();if(process.value)TerminateProcess(process.value,1);throw;}
+    }
+    json::JsonObject call(json::JsonObject const& request){
+        auto res=call_detailed(request);
+        return res.ok?res.value:json::JsonObject{nullptr};
     }
 };
 inline json::JsonObject request(wchar_t const* op){json::JsonObject o;o.Insert(L"op",json::JsonValue::CreateStringValue(op));return o;}
@@ -97,8 +112,24 @@ inline std::wstring tr(std::wstring_view s,bool chinese){if(!chinese)return std:
     {L"Decryption key active: ",L"已应用解密密钥：当前已解密 "},
     {L" loaded folder(s) decrypted; unmatched folders shown as-is.",L" 个已加载文件夹；未加密或未匹配的文件夹原样显示。"},
     {L"Could not apply decryption key. Showing raw folder names.",L"无法应用解密密钥，文件夹名称按原样显示。"},
+    {L"Applying decryption key…",L"正在应用解密密钥…"},
+    {L"Enter the decryption key to use with the salt.",L"请输入与盐值配合使用的解密密钥。"},
+    {L"Cleared display key locally; helper did not confirm reset.",L"已在界面清除密钥，但配套程序未确认重置。"},
     {L"Encrypted name: ",L"远端加密原名："},
     {selection_ui::uncertain_commit_message,L"无法确认保存结果。请关闭并重新打开，以核对当前选择。"},{L"Unable to review selection. No changes saved.",L"无法检查选择，未保存更改。"}};auto it=labels.find(s);return it==labels.end()?std::wstring(s):std::wstring(it->second);}
+inline std::wstring refusal_message(std::wstring_view code,bool chinese){
+    if(code==L"revision-conflict"||code==L"revision_conflict"||code==L"stale-revision")
+        return chinese?L"同步范围版本已变更。请关闭并重新打开文件夹选择器以核对当前选择。":L"Selection revision changed. Close and reopen the folder picker to review the current selection.";
+    if(code==L"binding-changed"||code==L"binding_changed"||code==L"workspace-changed")
+        return chinese?L"工作区绑定已变化。请关闭并重新打开文件夹选择器。":L"Workspace binding changed. Close and reopen the folder picker.";
+    if(code==L"workspace-busy"||code==L"workspace_busy"||code==L"locked")
+        return chinese?L"工作区正被占用。请确保已断开同步后重试。":L"Workspace is busy. Disconnect synchronization and try again.";
+    if(code==L"invalid-selection"||code==L"invalid_selection"||code==L"limit-exceeded")
+        return chinese?L"所选规则超出限制或包含无效路径，未保存更改。":L"Selection exceeds limits or contains an invalid path. No changes saved.";
+    if(code==L"invalid-cipher"||code==L"invalid_cipher")
+        return chinese?L"解密密钥或格式配置无效。":L"Invalid decryption key or format configuration.";
+    return tr(L"Unable to review selection. No changes saved.",chinese);
+}
 struct BoundSource{std::shared_ptr<Pipe> pipe;selection_ui::Source source;};
 inline BoundSource open(fs::path const& exe,std::wstring const& profile,fs::path const& savedRoot,fs::path const& savedState,bool chinese){
     auto pipe=std::make_shared<Pipe>(exe,profile);auto hello=pipe->call(request(L"hello"));if(!hello)throw std::runtime_error("Selection helper unavailable");
@@ -107,17 +138,18 @@ inline BoundSource open(fs::path const& exe,std::wstring const& profile,fs::path
     auto initial=source.initial=draft(hello.GetNamedObject(L"selection"));auto original=hello.GetNamedObject(L"selection");auto bound=source.binding;
     source.translate=[chinese](std::wstring_view key){return tr(key,chinese);};
     source.configure_name_cipher=[pipe,bound](std::wstring_view pw,std::wstring_view salt,transparent_name_crypt::Mode mode){
-        try{
-            auto o=request(L"set_name_cipher");o.Insert(L"binding",binding(bound));
-            put(o,L"password",std::wstring(pw));put(o,L"password2",std::wstring(salt));
-            put(o,L"mode",transparent_name_crypt::mode_wire_name(mode));
-            pipe->call(o);
-        }catch(...){}
+        auto o=request(L"set_name_cipher");o.Insert(L"binding",binding(bound));
+        std::wstring pwCopy(pw),saltCopy(salt);
+        struct Wipe{std::wstring& a;std::wstring& b;~Wipe(){transparent_name_crypt::wipe_wstring(a);transparent_name_crypt::wipe_wstring(b);}} wipe{pwCopy,saltCopy};
+        put(o,L"password",pwCopy);put(o,L"password2",saltCopy);
+        put(o,L"mode",transparent_name_crypt::mode_wire_name(mode));
+        auto res=pipe->call_detailed(o);
+        if(!res.ok)throw std::runtime_error("Name cipher configuration refused by helper");
     };
     source.load=[pipe,bound](selection_ui::Query const& q){auto o=request(L"load");o.Insert(L"binding",binding(bound));json::JsonObject query;put(query,L"parent_cursor",q.parent_cursor);put(query,L"continuation",q.continuation);put(query,L"search",q.search);o.Insert(L"query",query);auto answer=pipe->call(o);if(!answer)throw std::runtime_error("Folder request refused");selection_ui::Page page{binding(answer.GetNamedObject(L"binding")),str(answer,L"parent_cursor"),str(answer,L"search"),{},str(answer,L"continuation")};auto entries=answer.GetNamedArray(L"entries");if(entries.Size()>256)throw std::runtime_error("Invalid folder page");for(auto const& v:entries)page.entries.push_back(node(v.GetObject()));return page;};
     auto proposal=[initial,original](wchar_t const* op,selection_ui::Proposal const& p){auto o=request(op);o.Insert(L"binding",binding(p.binding));put(o,L"expected_revision",std::to_wstring(p.expected_revision));o.Insert(L"selection",selection(p.selection,initial,original));return o;};
-    source.preview=[pipe,proposal,chinese](selection_ui::Proposal const& p){auto v=pipe->call(proposal(L"preview",p));if(!v)return selection_ui::Preview{false,tr(L"Unable to review selection. No changes saved.",chinese)};if(revision(str(v,L"expected_revision"))!=p.expected_revision||v.GetNamedBoolean(L"default_include")!=p.selection.default_include)throw std::runtime_error("Selector preview mismatch");auto count=[](double q){if(!(q>=0&&q<=4096))throw std::runtime_error("Invalid preview count");auto n=static_cast<uint64_t>(q);if(static_cast<double>(n)!=q)throw std::runtime_error("Invalid preview count");return n;};auto changes=count(v.GetNamedNumber(L"added_or_changed")),removed=count(v.GetNamedNumber(L"removed"));return selection_ui::Preview{true,(chinese?L"将新增或修改 ":L"Add or change ")+std::to_wstring(changes)+(chinese?L" 项，移除 ":L" rules; remove ")+std::to_wstring(removed)+(chinese?L" 项选择规则。不会删除文件。":L" previous rules. No files will be deleted.")};};
-    source.commit=[pipe,proposal,chinese](selection_ui::Proposal const& p){try{auto v=pipe->call(proposal(L"commit",p));if(v){auto result=str(v,L"result");auto r=revision(str(v,L"revision"));if((result==L"committed"&&p.expected_revision!=UINT64_MAX&&r==p.expected_revision+1)||(result==L"unchanged"&&r==p.expected_revision))return selection_ui::Commit{true,r,chinese?L"已保存选择。":L"Selection saved."};}}catch(...){}return selection_ui::Commit{false,0,tr(selection_ui::uncertain_commit_message,chinese)};};
+    source.preview=[pipe,proposal,chinese](selection_ui::Proposal const& p){auto res=pipe->call_detailed(proposal(L"preview",p));if(!res.ok||!res.value)return selection_ui::Preview{false,refusal_message(res.code,chinese)};auto const& v=res.value;if(revision(str(v,L"expected_revision"))!=p.expected_revision||v.GetNamedBoolean(L"default_include")!=p.selection.default_include)throw std::runtime_error("Selector preview mismatch");auto count=[](double q){if(!(q>=0&&q<=4096))throw std::runtime_error("Invalid preview count");auto n=static_cast<uint64_t>(q);if(static_cast<double>(n)!=q)throw std::runtime_error("Invalid preview count");return n;};auto changes=count(v.GetNamedNumber(L"added_or_changed")),removed=count(v.GetNamedNumber(L"removed"));return selection_ui::Preview{true,(chinese?L"将新增或修改 ":L"Add or change ")+std::to_wstring(changes)+(chinese?L" 项，移除 ":L" rules; remove ")+std::to_wstring(removed)+(chinese?L" 项选择规则。不会删除文件。":L" previous rules. No files will be deleted.")};};
+    source.commit=[pipe,proposal,chinese](selection_ui::Proposal const& p){try{auto res=pipe->call_detailed(proposal(L"commit",p));if(res.ok&&res.value){auto const& v=res.value;auto result=str(v,L"result");auto r=revision(str(v,L"revision"));if((result==L"committed"&&p.expected_revision!=UINT64_MAX&&r==p.expected_revision+1)||(result==L"unchanged"&&r==p.expected_revision))return selection_ui::Commit{true,r,chinese?L"已保存选择。":L"Selection saved."};}}catch(...){}return selection_ui::Commit{false,0,tr(selection_ui::uncertain_commit_message,chinese)};};
     return {pipe,std::move(source)};
 }
 }

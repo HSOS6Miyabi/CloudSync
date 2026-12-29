@@ -777,7 +777,7 @@ fn hash_file_streaming(file: &mut File, expected_len: u64) -> Result<(String, St
     ))
 }
 
-fn verify_existing_file_digests(path: &Path, expected_bytes: u64, want_b3: &str, want_sha256: &str) -> Result<Option<String>> {
+fn verify_existing_file_digests(path: &Path, expected_bytes: u64, want_b3: &str, want_sha256: &str, buf: &mut [u8]) -> Result<Option<String>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -801,10 +801,9 @@ fn verify_existing_file_digests(path: &Path, expected_bytes: u64, want_b3: &str,
     let id = security::locked_id(&f)?;
     let mut b3 = blake3::Hasher::new();
     let mut s256 = Sha256::new();
-    let mut buf = vec![0u8; IO_BUF_BYTES];
     let mut n_tot = 0u64;
     loop {
-        let n = f.read(&mut buf)?;
+        let n = f.read(buf)?;
         if n == 0 {
             break;
         }
@@ -839,6 +838,9 @@ struct StreamingPartSlicer<'a> {
     limits: LargeScaleLimits,
     small_wire_probe: Vec<u8>,
     decided: Option<(WireSplitOutcome, Option<String>)>,
+    /// Precomputed part relative paths for rclone chunker plans (avoids O(N^2)
+    /// repeated `plan_rclone` construction across all N parts).
+    rclone_part_paths: Option<Vec<String>>,
     current_part_idx: u32,
     current_part_offset: u64,
     current_part_written: u64,
@@ -878,6 +880,7 @@ impl<'a> StreamingPartSlicer<'a> {
             limits,
             small_wire_probe: Vec::new(),
             decided: None,
+            rclone_part_paths: None,
             current_part_idx: 0,
             current_part_offset: 0,
             current_part_written: 0,
@@ -942,22 +945,15 @@ impl<'a> StreamingPartSlicer<'a> {
                 }
             }
         };
-        self.decided = Some((outcome, folder));
-        Ok(())
-    }
-
-    fn part_relative_path(&self, index: u32, outcome: WireSplitOutcome) -> Result<String> {
-        let cl = self.limits.chunk_limits();
-        match (outcome, self.split_mode) {
-            (WireSplitOutcome::PassThrough, _) => Ok(self.wire_name.clone()),
-            (_, LargeSplitMode::Off) => bail!("unexpected split outcome when mode is Off"),
-            (outcome, LargeSplitMode::Explicit(cfg)) => match &cfg.format {
-                ExternalChunkFormat::RcloneChunker {
+        if matches!(outcome, WireSplitOutcome::OnePartWrapper | WireSplitOutcome::Split { .. }) {
+            if let LargeSplitMode::Explicit(cfg) = self.split_mode {
+                if let ExternalChunkFormat::RcloneChunker {
                     pattern,
                     start_from,
                     txn,
                     ..
-                } => {
+                } = &cfg.format
+                {
                     let fmt = chunk::RcloneFormat {
                         pattern: pattern.clone(),
                         start_from: *start_from,
@@ -974,13 +970,28 @@ impl<'a> StreamingPartSlicer<'a> {
                         WireHashes::default(),
                         cl,
                     )?;
-                    Ok(plan
-                        .parts()
-                        .get(index as usize)
-                        .context("part index out of plan bounds")?
-                        .path
-                        .clone())
+                    self.rclone_part_paths =
+                        Some(plan.parts().iter().map(|p| p.path.clone()).collect());
                 }
+            }
+        }
+        self.decided = Some((outcome, folder));
+        Ok(())
+    }
+
+    fn part_relative_path(&self, index: u32, outcome: WireSplitOutcome) -> Result<String> {
+        let cl = self.limits.chunk_limits();
+        match (outcome, self.split_mode) {
+            (WireSplitOutcome::PassThrough, _) => Ok(self.wire_name.clone()),
+            (_, LargeSplitMode::Off) => bail!("unexpected split outcome when mode is Off"),
+            (_, LargeSplitMode::Explicit(cfg)) => match &cfg.format {
+                ExternalChunkFormat::RcloneChunker { .. } => Ok(self
+                    .rclone_part_paths
+                    .as_ref()
+                    .context("missing cached rclone part plan")?
+                    .get(index as usize)
+                    .context("part index out of plan bounds")?
+                    .clone()),
                 ExternalChunkFormat::OpenListFolder { prefix, suffix, .. } => {
                     let folder = format!("{prefix}{}", self.wire_name);
                     let leaf = format!("{index}{suffix}");
@@ -1031,7 +1042,7 @@ impl<'a> StreamingPartSlicer<'a> {
             offset_in_wire: self.current_part_offset,
             bytes: self.current_part_written,
             blake3: self.current_b3.finalize().to_hex().to_string(),
-            sha256: format!("{:x}", self.current_sha256.clone().finalize()),
+            sha256: format!("{:x}", std::mem::take(&mut self.current_sha256).finalize()),
         };
         let receipt_path = self
             .staged_dir
@@ -1294,7 +1305,7 @@ fn check_destination_collisions(
     Ok(None)
 }
 
-fn copy_staged_file_create_new(src: &Path, dst: &Path, expected_bytes: u64, expected_b3: &str) -> Result<String> {
+fn copy_staged_file_create_new(src: &Path, dst: &Path, expected_bytes: u64, expected_b3: &str, buf: &mut [u8]) -> Result<String> {
     let mut reader = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
@@ -1305,11 +1316,10 @@ fn copy_staged_file_create_new(src: &Path, dst: &Path, expected_bytes: u64, expe
         .create_new(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(dst)?;
-    let mut buf = vec![0u8; IO_BUF_BYTES];
     let mut b3 = blake3::Hasher::new();
     let mut total = 0u64;
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = reader.read(buf)?;
         if n == 0 {
             break;
         }
@@ -1368,12 +1378,14 @@ fn publish_role_from_journal(
         (true, _) => PhysicalMemberRole::SidecarChunk,
     };
 
+    let mut io_buf = vec![0u8; IO_BUF_BYTES];
+
     for (idx, part) in role.parts.iter().enumerate() {
         let dst = dest_root.join(&part.relative_path);
         let src = staged_dir.join(&part.stage_filename);
         let file_id = if allow_reuse_existing_parts {
             if let Some(existing_id) =
-                verify_existing_file_digests(&dst, part.bytes, &part.blake3, &part.sha256)?
+                verify_existing_file_digests(&dst, part.bytes, &part.blake3, &part.sha256, &mut io_buf)?
             {
                 reused_parts += 1;
                 reused_bytes += part.bytes;
@@ -1383,13 +1395,13 @@ fn publish_role_from_journal(
                     security::ordinary(&dst, false)?;
                     fs::remove_file(&dst)?;
                 }
-                let id = copy_staged_file_create_new(&src, &dst, part.bytes, &part.blake3)?;
+                let id = copy_staged_file_create_new(&src, &dst, part.bytes, &part.blake3, &mut io_buf)?;
                 sent_parts += 1;
                 sent_bytes += part.bytes;
                 id
             }
         } else {
-            match copy_staged_file_create_new(&src, &dst, part.bytes, &part.blake3) {
+            match copy_staged_file_create_new(&src, &dst, part.bytes, &part.blake3, &mut io_buf) {
                 Ok(id) => {
                     sent_parts += 1;
                     sent_bytes += part.bytes;
@@ -1444,6 +1456,7 @@ fn publish_role_from_journal(
                         marker.raw_bytes.len() as u64,
                         &marker.blake3,
                         &marker.sha256,
+                        &mut io_buf,
                     )? {
                         members.push(PhysicalMemberRecord {
                             relative_path: marker.relative_path.clone(),
@@ -2573,7 +2586,7 @@ impl<'a> SequentialWireGroupReader<'a> {
             offset_in_wire: self.current_offset,
             bytes: self.current_expected,
             blake3: self.current_b3.finalize().to_hex().to_string(),
-            sha256: format!("{:x}", self.current_sha256.clone().finalize()),
+            sha256: format!("{:x}", std::mem::take(&mut self.current_sha256).finalize()),
             win32_file_id: pinned_id,
         });
         self.idx += 1;

@@ -326,7 +326,7 @@ mod tests {
         let receipt=JointV3PublicationReceipt{root_physical_id:plan.root_id.clone(),item_physical_id:plan.item_id.clone(),
             source_physical_id:plan.source_id.clone(),relative_path:plan.relative.clone(),registration_generation_hex:plan.registration.clone(),
             catalog_generation:2,layout_mode:JointV3LayoutMode::NonSplitMarker4{wire_bytes:new.len() as u64},
-            published_resources:vec![],readback_states:vec![],ack_digest:"f".repeat(64),id5_published:false,id7_published:false};
+            published_resources:vec![],logical_resources:vec![],readback_states:vec![],ack_digest:"f".repeat(64),id5_published:false,id7_published:false,confirmed_empty_display:false};
         pending.finish(&db,&mut target,&receipt,&||Ok(()))?;check_idle(&db,&root)?;
         let stage=root.join(HISTORY).join(&plan.token);
         assert_eq!(fs::read(stage.join("old.bin"))?,old);assert_eq!(fs::read(stage.join("new.bin"))?,new);
@@ -385,7 +385,7 @@ mod tests {
         let receipt=JointV3PublicationReceipt{root_physical_id:plan.root_id.clone(),item_physical_id:id,
             source_physical_id:plan.source_id.clone(),relative_path:plan.relative.clone(),registration_generation_hex:plan.registration.clone(),
             catalog_generation:2,layout_mode:JointV3LayoutMode::NonSplitMarker4{wire_bytes:new.len() as u64},
-            published_resources:vec![],readback_states:vec![],ack_digest:"f".repeat(64),id5_published:false,id7_published:false};
+            published_resources:vec![],logical_resources:vec![],readback_states:vec![],ack_digest:"f".repeat(64),id5_published:false,id7_published:false,confirmed_empty_display:false};
         pending.finish(&db,&mut target,&receipt,&||Ok(()))?;check_idle(&db,&root)?;
         let stage=root.join(HISTORY).join(&plan.token);
         let raw:Vec<u8>=db.query_row("SELECT plan FROM joint_v3_projection_update_v1",[],|r|r.get(0))?;

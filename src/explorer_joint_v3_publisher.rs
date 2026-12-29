@@ -94,6 +94,20 @@ extern "C" {
         expected_file: u64,
         pre_register_failure: *mut i32,
     ) -> i32;
+    fn cs_shell_rejoin_retired_joint_v3(
+        root: *const u16,
+        requested_generation: *const u8,
+        previous_generation: *const u8,
+        expected_volume: u64,
+        expected_file: u64,
+        pre_register_failure: *mut i32,
+    ) -> i32;
+    fn cs_shell_joint_v3_root_fqid(
+        root: *const u16,
+        out: *mut u8,
+        cap: u32,
+        written: *mut u32,
+    ) -> i32;
     fn cs_shell_unregister_joint_v3(
         root: *const u16,
         expected_generation: *const u8,
@@ -228,7 +242,7 @@ pub fn expected_v3_label(prop_id: u8, icon_id: u16) -> Option<&'static str> {
         (1, 202) => Some("Included in sync scope / 已纳入同步范围"),
         (1, 231) => Some("Excluded from sync / 已排除同步"),
         (2, 232) => Some("Sync failed / 同步失败"),
-        (2, 233) => Some("Sync conflict / 已同步冲突").filter(|_| false).or(Some("Sync conflict / 同步冲突")),
+        (2, 233) => Some("Sync conflict / 同步冲突"),
         (3, 241) => Some("Encryption enabled / 已启用加密"),
         (4, 242) => Some("Compression enabled / 已启用压缩"),
         (5, 243) => Some("Packing enabled / 已启用打包"),
@@ -243,6 +257,113 @@ pub struct JointV3RegistrationObservation {
     pub generation: [u8; 16],
     pub root_volume: u64,
     pub root_file: u64,
+}
+
+pub fn joint_v3_root_fqid(root: &Path) -> Result<String> {
+    let mut buf = vec![0u8; 4096];
+    let mut written = 0u32;
+    let code = hr_check(unsafe {
+        cs_shell_joint_v3_root_fqid(
+            wide(root).as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut written,
+        )
+    })
+    .context("compute canonical Joint V3 SyncRoot FQID")?;
+    ensure!(
+        code == 0 && written > 0 && (written as usize) <= buf.len(),
+        "empty or oversized Joint V3 SyncRoot FQID"
+    );
+    let fqid = String::from_utf8(buf[..written as usize].to_vec())
+        .context("non-UTF8 Joint V3 SyncRoot FQID")?;
+    ensure!(
+        fqid.starts_with("CloudSync!"),
+        "unexpected Joint V3 SyncRoot FQID prefix"
+    );
+    Ok(fqid)
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn compute_credential_commitment(
+    salt_hex: &str,
+    root_physical_id: &str,
+    credential: &str,
+) -> Result<String> {
+    ensure!(
+        !credential.trim().is_empty(),
+        "Joint V3 lifecycle credential is required and must be non-empty"
+    );
+    ensure!(
+        salt_hex.len() == 32
+            && salt_hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid Joint V3 credential salt"
+    );
+    let mut h = blake3::Hasher::new();
+    h.update(b"cs-joint-v3-cred-v1:");
+    h.update(salt_hex.as_bytes());
+    h.update(b":");
+    h.update(root_physical_id.as_bytes());
+    h.update(b":");
+    h.update(credential.as_bytes());
+    Ok(h.finalize().to_hex().to_string())
+}
+
+fn snapshot_plain_tree_content(root: &Path) -> Result<(Vec<(String, u64, String)>, String)> {
+    let mut entries = Vec::new();
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, u64, String)>) -> Result<()> {
+        let mut children: Vec<PathBuf> = fs::read_dir(dir)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|e| e.path())
+            .collect();
+        children.sort();
+        for p in children {
+            let m = fs::symlink_metadata(&p)?;
+            ensure!(
+                !m.file_type().is_symlink() && m.file_attributes() & RESIDENT_FORBIDDEN_ATTRS == 0,
+                "non-plain entry inside Joint V3 tree: {}",
+                p.display()
+            );
+            if m.is_dir() {
+                walk(base, &p, out)?;
+            } else if m.is_file() {
+                let rel = p
+                    .strip_prefix(base)?
+                    .to_str()
+                    .context("non-UTF8 path in Joint V3 tree")?
+                    .replace('\\', "/");
+                let (len, digest) = JointV3RootOwner::hash_file_streaming(&p)?;
+                out.push((rel, len, digest));
+            }
+        }
+        Ok(())
+    }
+    walk(root, root, &mut entries)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = blake3::Hasher::new();
+    h.update(b"cs-joint-v3-tree-v1\n");
+    for (rel, len, dig) in &entries {
+        h.update(rel.as_bytes());
+        h.update(b"|");
+        h.update(len.to_string().as_bytes());
+        h.update(b"|");
+        h.update(dig.as_bytes());
+        h.update(b"\n");
+    }
+    Ok((entries, h.finalize().to_hex().to_string()))
 }
 
 pub fn observe_joint_v3_registration(
@@ -473,6 +594,191 @@ pub fn compose_v3_property_vector(
     Ok(out)
 }
 
+/// Projects a validated logical Joint V3 property vector for Explorer display
+/// by omitting ONLY `ID1_INCLUDED_RESOURCE` (`(1, 202)`).
+///
+/// - Logical scope, authentication, and registered ID1 definition remain intact.
+/// - `ID1_EXCLUDED_RESOURCE` (`(1, 231)`) is preserved and remains visible.
+/// - `ID2` (Failed/Conflict) and `ID3..ID7` keep their exact definitions and
+///   ascending order.
+/// - An included-only plain item (`[(1, 202)]`) projects to an empty display
+///   vector (`[]`), never meaning unsynced or unregistered.
+pub fn project_v3_display_vector(logical: &[(u8, u16)]) -> Result<Vec<(u8, u16)>> {
+    ensure!(
+        !logical.is_empty() && logical.len() <= V3_PROPERTY_DEFINITIONS.len(),
+        "logical Joint V3 vector length out of bounds"
+    );
+    ensure!(
+        logical[0] == ID1_INCLUDED_RESOURCE || logical[0] == ID1_EXCLUDED_RESOURCE,
+        "logical Joint V3 vector must begin with authenticated ID1 scope"
+    );
+    if logical[0] == ID1_EXCLUDED_RESOURCE {
+        ensure!(
+            logical.len() == 1,
+            "excluded Joint V3 logical vector cannot carry active ID2..ID7 states"
+        );
+    }
+    let mut prev_id = 0u8;
+    let mut has_pack = false;
+    let mut has_split = false;
+    for &(prop_id, icon_id) in logical {
+        ensure!(
+            prop_id > prev_id && (1..=7).contains(&prop_id),
+            "logical Joint V3 vector IDs must be strictly ascending within 1..=7"
+        );
+        ensure!(
+            expected_v3_label(prop_id, icon_id).is_some(),
+            "unknown logical Joint V3 resource ({prop_id}, {icon_id})"
+        );
+        prev_id = prop_id;
+        if prop_id == 5 {
+            has_pack = true;
+        }
+        if prop_id == 7 {
+            has_split = true;
+        }
+    }
+    ensure!(
+        !(has_pack && has_split),
+        "logical Joint V3 vector cannot carry both ID5 DataPack and ID7 Split"
+    );
+    Ok(logical
+        .iter()
+        .copied()
+        .filter(|&r| r != ID1_INCLUDED_RESOURCE)
+        .collect())
+}
+
+/// Composes the final Explorer display projection vector for a Joint V3 item
+/// (used by R2-2 / R2-7 consumers). Logical scope authentication still runs
+/// through `compose_v3_property_vector`, then omits only `ID1_INCLUDED_RESOURCE`.
+pub fn compose_v3_display_vector(
+    policy: &JointV3ConfiguredPolicy,
+    layout: JointV3LayoutMode,
+    layout_crypt: Option<bool>,
+    layout_compress: Option<bool>,
+) -> Result<Vec<(u8, u16)>> {
+    let logical = compose_v3_property_vector(policy, layout, layout_crypt, layout_compress)?;
+    project_v3_display_vector(&logical)
+}
+
+/// Explicit fence required to re-publish an already-acknowledged record with
+/// identical logical semantics when stripping a prior legacy `(1, 202)` default
+/// plus from Explorer display projection. Never upgrades legacy V2 roots.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SameSemanticsRepublishFence {
+    pub root_physical_id: String,
+    pub registration_generation_hex: String,
+    pub owner_epoch_hex: String,
+    pub item_physical_id: String,
+    pub expected_prior_ack_digest: String,
+}
+
+/// Validates a caller/internal-supplied final base projection vector.
+///
+/// Rules:
+/// - Does NOT require or inject `(1, 202)` (Included/default-plus), so internal UI
+///   omission of default-plus works seamlessly without breaking definitions or semantics.
+/// - Preserves `(1, 231)` (Excluded) as a sole entry and `(2, 232)` / `(2, 233)` unchanged.
+/// - Strictly FORBIDS caller-supplied `ID5 (5, 243)` or `ID7 (7, 245)`: layout badges
+///   may ONLY be added from live authenticated `CurrentPackedLayoutProof` or
+///   `CurrentV4LayoutProof`, never from configuration, plans, or static icons.
+pub fn validate_final_base_projection(base_entries: &[(u8, u16)]) -> Result<Vec<(u8, u16)>> {
+    ensure!(
+        base_entries.len() <= 5,
+        "Joint V3 base projection vector exceeds maximum non-layout badge count"
+    );
+    let mut prev = 0u8;
+    let mut out = Vec::with_capacity(base_entries.len());
+    for &(pid, iid) in base_entries {
+        ensure!(
+            pid > prev && pid >= 1 && pid <= 6,
+            "Joint V3 base projection vector must have strictly increasing IDs in 1..=6"
+        );
+        ensure!(
+            pid != 5,
+            "ID5 (243) cannot be supplied in base projection vector; live marker2 proof required"
+        );
+        ensure!(
+            expected_v3_label(pid, iid).is_some(),
+            "unknown Joint V3 resource tuple ({pid}, {iid})"
+        );
+        if pid == 1 && iid == 231 {
+            ensure!(
+                base_entries.len() == 1,
+                "Excluded (1, 231) must be the sole entry in a Joint V3 projection vector"
+            );
+        }
+        prev = pid;
+        out.push((pid, iid));
+    }
+    Ok(out)
+}
+
+/// Consumes an already-projected final base vector (with or without `(1, 202)`)
+/// and merges `ID5` (`243`) or `ID7` (`245`) strictly from a verified live layout mode.
+pub fn compose_v3_final_vector(
+    base_entries: &[(u8, u16)],
+    layout: JointV3LayoutMode,
+) -> Result<Vec<(u8, u16)>> {
+    let base = validate_final_base_projection(base_entries)?;
+    if base.as_slice() == [ID1_EXCLUDED_RESOURCE] {
+        ensure!(
+            matches!(layout, JointV3LayoutMode::ConfiguredPolicyUnpacked),
+            "excluded item cannot publish active packed/split layout status"
+        );
+        return Ok(base);
+    }
+
+    let mut out = Vec::with_capacity(base.len() + 1);
+    let mut layout_entry: Option<(u8, u16)> = None;
+    match layout {
+        JointV3LayoutMode::ConfiguredPolicyUnpacked
+        | JointV3LayoutMode::NonSplitMarker4 { .. } => {}
+        JointV3LayoutMode::PackedMarker2 { members } => {
+            ensure!(
+                members >= 2,
+                "ID5 DataPack requires at least 2 committed same-pack Data entries"
+            );
+            layout_entry = Some(ID5_PACK_RESOURCE);
+        }
+        JointV3LayoutMode::SplitMarker4 {
+            data_parts,
+            wire_bytes,
+        } => {
+            ensure!(
+                data_parts >= 2 && u64::from(data_parts) <= wire_bytes,
+                "ID7 Split requires at least 2 non-empty primary wire DataChunk parts"
+            );
+            layout_entry = Some(ID7_SPLIT_RESOURCE);
+        }
+    }
+
+    for entry in base {
+        if let Some(le) = layout_entry {
+            if le.0 < entry.0 {
+                out.push(le);
+                layout_entry = None;
+            }
+        }
+        out.push(entry);
+    }
+    if let Some(le) = layout_entry {
+        out.push(le);
+    }
+    Ok(out)
+}
+
+fn ensure_logical_v3_vector(mut resources: Vec<(u8, u16)>) -> Vec<(u8, u16)> {
+    if !matches!(
+        resources.first().copied(),
+        Some(ID1_INCLUDED_RESOURCE) | Some(ID1_EXCLUDED_RESOURCE)
+    ) {
+        resources.insert(0, ID1_INCLUDED_RESOURCE);
+    }
+    resources
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JointV3PublicationReceipt {
     pub root_physical_id: String,
@@ -482,9 +788,13 @@ pub struct JointV3PublicationReceipt {
     pub registration_generation_hex: String,
     pub catalog_generation: u64,
     pub layout_mode: JointV3LayoutMode,
+    /// Full logical scope vector (retains `(1, 202)` for Included and `(1, 231)` for Excluded).
+    pub logical_resources: Vec<(u8, u16)>,
+    /// Final projected display vector committed via Windows `SetAsync` (`(1, 202)` omitted).
     pub published_resources: Vec<(u8, u16)>,
     pub readback_states: Vec<CustomStateEntry>,
     pub ack_digest: String,
+    pub confirmed_empty_display: bool,
     pub id5_published: bool,
     pub id7_published: bool,
 }
@@ -492,13 +802,71 @@ pub struct JointV3PublicationReceipt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JointV3RetirementReceipt {
     pub root_physical_id: String,
+    pub root_fqid: String,
     pub registration_generation_hex: String,
+    pub retired_owner_epoch_hex: String,
     pub reverted_placeholders: usize,
+    pub preserved_file_count: usize,
+    pub tree_content_digest: String,
     pub registry_absent: bool,
     pub winrt_by_id_absent: bool,
     pub winrt_by_folder_absent: bool,
     pub cf_definitely_absent: bool,
     pub plain_tree_verified: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JointV3StopReceipt {
+    pub root_physical_id: String,
+    pub root_fqid: String,
+    pub registration_generation_hex: String,
+    pub stopped_owner_epoch_hex: String,
+    pub acknowledged_item_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JointV3WorkspaceBindingReceipt {
+    pub root_physical_id: String,
+    pub root_fqid: String,
+    pub registration_generation_hex: String,
+    pub owner_epoch_hex: String,
+    pub workspace_physical_id: String,
+    pub workspace_path: String,
+    pub proof_kind: String,
+    pub proof_state_path: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JointV3LifecyclePhase {
+    Uninitialized,
+    Active,
+    StoppedRearmEligible,
+    RetiredRejoinEligible,
+    HeldUncertain,
+    HeldWrongRoot,
+    HeldStaleGeneration,
+    HeldV2NoAutoUpgrade,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JointV3RootStatus {
+    pub lifecycle_phase: JointV3LifecyclePhase,
+    pub durable_state: String,
+    pub root_physical_id: Option<String>,
+    pub live_root_physical_id: Option<String>,
+    pub stored_fqid: Option<String>,
+    pub live_fqid: Option<String>,
+    pub stored_generation_hex: Option<String>,
+    pub live_generation_hex: Option<String>,
+    pub owner_epoch_hex: Option<String>,
+    pub generation_seq: u64,
+    pub credential_bound: bool,
+    pub live_v3_qualified: bool,
+    pub live_v2_or_legacy_detected: bool,
+    pub has_uncertain_items: bool,
+    pub acknowledged_item_count: usize,
+    pub workspace_bindings: Vec<JointV3WorkspaceBindingReceipt>,
 }
 
 static ACTIVE_V3_ROOTS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
@@ -626,6 +994,7 @@ impl JointV3CfConnection {
             bail!("Joint V3 Cloud Filter disconnect declined");
         }
         self.ptr = std::ptr::null_mut();
+        let _ = self.holder.take();
         Ok(())
     }
 
@@ -655,9 +1024,13 @@ impl Drop for JointV3CfConnection {
     }
 }
 
-enum StrictReadback {
-    Exact(Vec<CustomStateEntry>),
-    NotReady,
+/// Strictly distinguishes positively confirmed empty display projection from
+/// unreadable/not-ready/untouched and malformed/drifted Shell property states.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JointV3ReadbackObservation {
+    ConfirmedNonEmpty(Vec<CustomStateEntry>),
+    ConfirmedEmpty,
+    UnreadableOrUnknown,
     MalformedOrDrifted,
 }
 
@@ -670,7 +1043,7 @@ fn raw_read_joint_v3_custom_states(
     item_volume: u64,
     item_file: u64,
     is_directory: bool,
-) -> Result<StrictReadback> {
+) -> Result<JointV3ReadbackObservation> {
     let r = wide(root);
     let p = wide(target);
     let mut buf = vec![0u8; 65536];
@@ -691,22 +1064,28 @@ fn raw_read_joint_v3_custom_states(
         )
     };
     if raw as u32 == 0x80070015 {
-        return Ok(StrictReadback::NotReady);
+        return Ok(JointV3ReadbackObservation::UnreadableOrUnknown);
     }
     let code = hr_check(raw)?;
     if code != 0 || written == 0 || written as usize > buf.len() {
-        return Ok(StrictReadback::MalformedOrDrifted);
+        return Ok(JointV3ReadbackObservation::MalformedOrDrifted);
     }
-    match serde_json::from_slice::<Vec<CustomStateEntry>>(&buf[..written as usize]) {
-        Ok(entries) if !entries.is_empty() || &buf[..written as usize]==b"[]" => Ok(StrictReadback::Exact(entries)),
-        _ => Ok(StrictReadback::MalformedOrDrifted),
+    let slice = &buf[..written as usize];
+    if slice == b"[]" {
+        return Ok(JointV3ReadbackObservation::ConfirmedEmpty);
+    }
+    match serde_json::from_slice::<Vec<CustomStateEntry>>(slice) {
+        Ok(entries) if !entries.is_empty() => {
+            Ok(JointV3ReadbackObservation::ConfirmedNonEmpty(entries))
+        }
+        _ => Ok(JointV3ReadbackObservation::MalformedOrDrifted),
     }
 }
 
-pub fn read_joint_v3_custom_states_strict(
+pub fn observe_joint_v3_custom_states_strict(
     root: &Path,
     target: &Path,
-) -> Result<Vec<CustomStateEntry>> {
+) -> Result<JointV3ReadbackObservation> {
     let root = root.canonicalize().context("canonicalize V3 root")?;
     let target = target.canonicalize().context("canonicalize V3 item")?;
     ensure!(
@@ -719,7 +1098,7 @@ pub fn read_joint_v3_custom_states_strict(
     let is_dir = meta.is_dir();
     let item_id = security::identity(&target, is_dir)?;
     let (item_vol, item_file) = parse_physical_id(&item_id)?;
-    match raw_read_joint_v3_custom_states(
+    raw_read_joint_v3_custom_states(
         &root,
         &target,
         &obs.generation,
@@ -728,23 +1107,48 @@ pub fn read_joint_v3_custom_states_strict(
         item_vol,
         item_file,
         is_dir,
-    )? {
-        StrictReadback::Exact(entries) => Ok(entries),
-        StrictReadback::NotReady => bail!("Joint V3 custom state property bag not ready"),
-        StrictReadback::MalformedOrDrifted => {
+    )
+}
+
+pub fn read_joint_v3_custom_states_strict(
+    root: &Path,
+    target: &Path,
+) -> Result<Vec<CustomStateEntry>> {
+    match observe_joint_v3_custom_states_strict(root, target)? {
+        JointV3ReadbackObservation::ConfirmedNonEmpty(entries) => Ok(entries),
+        JointV3ReadbackObservation::ConfirmedEmpty => Ok(Vec::new()),
+        JointV3ReadbackObservation::UnreadableOrUnknown => {
+            bail!("Joint V3 custom state property bag unreadable or not ready")
+        }
+        JointV3ReadbackObservation::MalformedOrDrifted => {
             bail!("Joint V3 custom state readback malformed or ownership drifted")
         }
     }
 }
 
-fn projected_v3_resources(semantic:&[(u8,u16)])->Vec<(u8,u16)> {
-    semantic.iter().copied().filter(|&entry|entry!=ID1_INCLUDED_RESOURCE).collect()
+fn confirmed_empty_ack_digest(
+    root_physical_id: &str,
+    registration_generation_hex: &str,
+    item_physical_id: &str,
+) -> String {
+    blake3::hash(
+        format!(
+            "joint-v3-confirmed-empty-ack-v1:{root_physical_id}:{registration_generation_hex}:{item_physical_id}"
+        )
+        .as_bytes(),
+    )
+    .to_hex()
+    .to_string()
 }
 
 fn verify_entries_match_vector(
     entries: &[CustomStateEntry],
     expected: &[(u8, u16)],
 ) -> Result<String> {
+    ensure!(
+        !expected.is_empty(),
+        "non-empty PKEY entries cannot satisfy an expected empty display projection"
+    );
     ensure!(
         entries.len() == expected.len(),
         "Joint V3 PKEY readback length {} != expected {}",
@@ -770,14 +1174,56 @@ fn verify_entries_match_vector(
     Ok(blake3::hash(&canonical).to_hex().to_string())
 }
 
-fn verify_prior_v3_presentation(entries:&[CustomStateEntry],semantic:&[(u8,u16)],stored:&str)->Result<(String,bool)> {
-    let projected=projected_v3_resources(semantic);
-    if let Ok(digest)=verify_entries_match_vector(entries,&projected) {
-        if digest==stored{return Ok((digest,true));}
+fn verify_readback_matches_vector(
+    observation: &JointV3ReadbackObservation,
+    expected: &[(u8, u16)],
+    root_physical_id: &str,
+    registration_generation_hex: &str,
+    item_physical_id: &str,
+) -> Result<(Vec<CustomStateEntry>, String)> {
+    if expected.is_empty() {
+        match observation {
+            JointV3ReadbackObservation::ConfirmedEmpty => Ok((
+                Vec::new(),
+                confirmed_empty_ack_digest(
+                    root_physical_id,
+                    registration_generation_hex,
+                    item_physical_id,
+                ),
+            )),
+            JointV3ReadbackObservation::ConfirmedNonEmpty(entries) => {
+                bail!(
+                    "expected confirmed empty Joint V3 display projection, observed {} non-empty states",
+                    entries.len()
+                )
+            }
+            JointV3ReadbackObservation::UnreadableOrUnknown => {
+                bail!("Joint V3 property store unreadable/unknown; refusing empty ACK")
+            }
+            JointV3ReadbackObservation::MalformedOrDrifted => {
+                bail!("Joint V3 property store malformed/drifted; refusing empty ACK")
+            }
+        }
+    } else {
+        match observation {
+            JointV3ReadbackObservation::ConfirmedNonEmpty(entries) => {
+                let digest = verify_entries_match_vector(entries, expected)?;
+                Ok((entries.clone(), digest))
+            }
+            JointV3ReadbackObservation::ConfirmedEmpty => {
+                bail!(
+                    "expected {} Joint V3 display states, observed confirmed empty projection",
+                    expected.len()
+                )
+            }
+            JointV3ReadbackObservation::UnreadableOrUnknown => {
+                bail!("Joint V3 property store unreadable/unknown; refusing ACK")
+            }
+            JointV3ReadbackObservation::MalformedOrDrifted => {
+                bail!("Joint V3 property store malformed/drifted; refusing ACK")
+            }
+        }
     }
-    let digest=verify_entries_match_vector(entries,semantic)?;
-    ensure!(digest==stored,"prior Joint V3 PKEY ACK digest drifted from durable record");
-    Ok((digest,false))
 }
 
 pub struct JointV3RootOwner {
@@ -788,10 +1234,12 @@ pub struct JointV3RootOwner {
     db: Connection,
     sync_root: PathBuf,
     root_physical_id: String,
+    root_fqid: String,
     root_volume: u64,
     root_file: u64,
     registration_generation: [u8; 16],
     owner_epoch: [u8; 16],
+    generation_seq: u64,
     cf_connection: Option<JointV3CfConnection>,
     _active_guard: Option<ActiveRootGuard>,
 }
@@ -836,7 +1284,11 @@ struct ItemPublishSpec<'a> {
     baseline_digest: String,
     predecessor_catalog_digest: Option<String>,
     predecessor_baseline_digest: Option<String>,
+    /// Full logical scope vector (retains `(1, 202)` for Included or `(1, 231)` for Excluded).
     resources: Vec<(u8, u16)>,
+    /// Optional explicit fence required only when re-projecting a previously
+    /// acknowledged legacy `(1, 202)` record with identical logical semantics.
+    republish_fence: Option<&'a SameSemanticsRepublishFence>,
 }
 
 impl JointV3RootOwner {
@@ -904,6 +1356,29 @@ impl JointV3RootOwner {
                  ack_digest TEXT,
                  updated_ms INTEGER NOT NULL,
                  PRIMARY KEY (root_physical_id, registration_generation, item_physical_id)
+             );
+             CREATE TABLE IF NOT EXISTS joint_v3_root_metadata (
+                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                 root_fqid TEXT NOT NULL,
+                 generation_seq INTEGER NOT NULL,
+                 previous_registration_generation TEXT,
+                 previous_owner_epoch TEXT,
+                 credential_salt TEXT,
+                 credential_commitment TEXT,
+                 enrollment_mode TEXT NOT NULL,
+                 stopped_at_ms INTEGER,
+                 retired_at_ms INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS joint_v3_workspace_bindings (
+                 root_physical_id TEXT NOT NULL,
+                 registration_generation TEXT NOT NULL,
+                 workspace_physical_id TEXT NOT NULL,
+                 workspace_path TEXT NOT NULL,
+                 proof_kind TEXT NOT NULL,
+                 proof_state_path TEXT,
+                 joined_epoch TEXT NOT NULL,
+                 joined_ms INTEGER NOT NULL,
+                 PRIMARY KEY (root_physical_id, registration_generation, workspace_physical_id, proof_kind)
              );",
         )?;
         Ok((state_dir.to_path_buf(), state_lease, owner_lock, owner_lock_id, db))
@@ -926,6 +1401,29 @@ impl JointV3RootOwner {
     /// Strictly refuses non-empty directories, `AppData` descendants, existing V3
     /// roots, and existing legacy / V2 (`CloudSync.Joint.v2`) roots (never auto-upgrades).
     pub fn register_fresh_root(state_dir: &Path, sync_root: &Path) -> Result<Self> {
+        Self::register_fresh_root_inner(state_dir, sync_root, None)
+    }
+
+    /// Registers a fresh Joint V3 SyncRoot bound to a salted credential commitment
+    /// (never storing plaintext credentials on disk), enabling authenticated stop/rearm
+    /// and post-retirement rejoin.
+    pub fn register_fresh_root_with_credential(
+        state_dir: &Path,
+        sync_root: &Path,
+        credential: &str,
+    ) -> Result<Self> {
+        ensure!(
+            !credential.trim().is_empty(),
+            "Joint V3 credential must be non-empty"
+        );
+        Self::register_fresh_root_inner(state_dir, sync_root, Some(credential))
+    }
+
+    fn register_fresh_root_inner(
+        state_dir: &Path,
+        sync_root: &Path,
+        credential: Option<&str>,
+    ) -> Result<Self> {
         ensure!(
             state_dir.is_absolute()
                 && sync_root.is_absolute()
@@ -1081,6 +1579,24 @@ impl JointV3RootOwner {
         )?;
         ensure!(updated == 1, "Joint V3 registration durable CAS failed");
 
+        let root_fqid = joint_v3_root_fqid(sync_root)?;
+        let (cred_salt, cred_commit) = match credential {
+            Some(secret) => {
+                let salt = hex_bytes(&fresh_token_16()?);
+                let commit = compute_credential_commitment(&salt, &root_physical_id, secret)?;
+                (Some(salt), Some(commit))
+            }
+            None => (None, None),
+        };
+        db.execute(
+            "INSERT OR REPLACE INTO joint_v3_root_metadata
+             (singleton, root_fqid, generation_seq, previous_registration_generation,
+              previous_owner_epoch, credential_salt, credential_commitment, enrollment_mode,
+              stopped_at_ms, retired_at_ms)
+             VALUES (1, ?1, 1, NULL, NULL, ?2, ?3, 'fresh_create', NULL, NULL)",
+            params![&root_fqid, &cred_salt, &cred_commit],
+        )?;
+
         let owner = Self {
             state_dir: state_dir_buf,
             state_lease,
@@ -1089,10 +1605,12 @@ impl JointV3RootOwner {
             db,
             sync_root: sync_root.to_path_buf(),
             root_physical_id,
+            root_fqid,
             root_volume,
             root_file,
             registration_generation,
             owner_epoch,
+            generation_seq: 1,
             cf_connection: None,
             _active_guard: Some(active_guard),
         };
@@ -1101,7 +1619,7 @@ impl JointV3RootOwner {
     }
 
     /// Reopens an existing registered Joint V3 SyncRoot from its durable owner state.
-    /// Rejects sticky uncertain states, retired roots, V2 roots, or generation drift.
+    /// Rejects sticky uncertain states, stopped roots, retired roots, V2 roots, or generation drift.
     pub fn open_existing_root(state_dir: &Path, sync_root: &Path) -> Result<Self> {
         ensure!(
             state_dir.is_absolute()
@@ -1147,6 +1665,24 @@ impl JointV3RootOwner {
         );
         let registration_generation = decode_hex_16(&stored_gen_hex)?;
         let owner_epoch = decode_hex_16(&stored_epoch_hex)?;
+        let live_fqid = joint_v3_root_fqid(sync_root)?;
+        let meta_row: Option<(String, i64)> = db
+            .query_row(
+                "SELECT root_fqid, generation_seq FROM joint_v3_root_metadata WHERE singleton = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (root_fqid, generation_seq) = match meta_row {
+            Some((stored_fqid, seq)) => {
+                ensure!(
+                    stored_fqid == live_fqid,
+                    "Joint V3 SyncRoot FQID drifted ({stored_fqid} != {live_fqid})"
+                );
+                (stored_fqid, u64::try_from(seq).context("invalid generation_seq")?)
+            }
+            None => (live_fqid, 1),
+        };
 
         let owner = Self {
             state_dir: state_dir_buf,
@@ -1156,10 +1692,12 @@ impl JointV3RootOwner {
             db,
             sync_root: sync_root.to_path_buf(),
             root_physical_id,
+            root_fqid,
             root_volume,
             root_file,
             registration_generation,
             owner_epoch,
+            generation_seq,
             cf_connection: None,
             _active_guard: Some(active_guard),
         };
@@ -1179,6 +1717,14 @@ impl JointV3RootOwner {
         &self.root_physical_id
     }
 
+    pub fn root_fqid(&self) -> &str {
+        &self.root_fqid
+    }
+
+    pub fn generation_seq(&self) -> u64 {
+        self.generation_seq
+    }
+
     pub fn registration_generation(&self) -> [u8; 16] {
         self.registration_generation
     }
@@ -1189,6 +1735,20 @@ impl JointV3RootOwner {
 
     pub fn owner_epoch_hex(&self) -> String {
         hex_bytes(&self.owner_epoch)
+    }
+
+    pub fn republish_fence_for_item(
+        &self,
+        item_physical_id: &str,
+        expected_prior_ack_digest: &str,
+    ) -> SameSemanticsRepublishFence {
+        SameSemanticsRepublishFence {
+            root_physical_id: self.root_physical_id.clone(),
+            registration_generation_hex: self.registration_generation_hex(),
+            owner_epoch_hex: self.owner_epoch_hex(),
+            item_physical_id: item_physical_id.to_owned(),
+            expected_prior_ack_digest: expected_prior_ack_digest.to_owned(),
+        }
     }
 
     /// Includes an uncertain retained context; true does not imply healthy
@@ -1213,13 +1773,14 @@ impl JointV3RootOwner {
         );
         security::local_ntfs(&self.sync_root)?;
         let gen_hex = self.registration_generation_hex();
-        let db_state: Option<(String, String, String)> = self
+        let epoch_hex = self.owner_epoch_hex();
+        let db_state: Option<(String, String, String, String)> = self
             .db
             .query_row(
-                "SELECT root_physical_id, registration_generation, state
+                "SELECT root_physical_id, registration_generation, owner_epoch, state
                  FROM joint_v3_root_lifecycle WHERE singleton = 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
         ensure!(
@@ -1227,9 +1788,16 @@ impl JointV3RootOwner {
                 == Some((
                     self.root_physical_id.clone(),
                     gen_hex,
+                    epoch_hex,
                     String::from("Registered")
                 )),
-            "Joint V3 durable root lifecycle state is no longer Registered"
+            "Joint V3 durable root lifecycle state or epoch is no longer active Registered"
+        );
+        let live_fqid = joint_v3_root_fqid(&self.sync_root)?;
+        ensure!(
+            live_fqid == self.root_fqid,
+            "Joint V3 live SyncRoot FQID drifted ({live_fqid} != {})",
+            self.root_fqid
         );
         let observed = observe_joint_v3_registration(&self.sync_root)?.ok_or_else(|| {
             anyhow::anyhow!("Joint V3 live WinRT/CF registration missing or drifted")
@@ -1383,21 +1951,30 @@ impl JointV3RootOwner {
     fn read_acknowledged_item(
         &self, target: &Path, rel: &str, volume: u64, item_file: u64,
         old: &StoredItemRow,
-    ) -> Result<(Vec<CustomStateEntry>, String, bool)> {
+    ) -> Result<(Vec<CustomStateEntry>, String)> {
         ensure!(old.state == "Acknowledged" && old.relative_path == rel,
             "prior projection path or acknowledgement state changed");
         let expected = old.ack_digest.as_deref().context("prior item missing ACK")?;
         ensure!(valid_digest_hex(expected), "prior ACK digest invalid");
         self.verify_live_owner()?;
-        let entries = match raw_read_joint_v3_custom_states(
+        let gen_hex = self.registration_generation_hex();
+        let item_physical_id = format!("{volume:08x}:{item_file:016x}");
+        let obs = raw_read_joint_v3_custom_states(
             &self.sync_root, target, &self.registration_generation, self.root_volume,
             self.root_file, volume, item_file, false,
-        )? {
-            StrictReadback::Exact(v) => v,
-            _ => bail!("prior acknowledged Joint V3 custom states missing or drifted on item"),
-        };
-        let (digest, prior_is_projected) = verify_prior_v3_presentation(&entries, &old.vector, expected)?;
-        Ok((entries, digest, prior_is_projected))
+        )?;
+        let (entries, digest) = verify_readback_matches_vector(
+            &obs,
+            &old.vector,
+            &self.root_physical_id,
+            &gen_hex,
+            &item_physical_id,
+        )?;
+        ensure!(
+            digest == expected,
+            "prior Joint V3 PKEY ACK digest drifted from durable record"
+        );
+        Ok((entries, digest))
     }
 
     fn execute_item_publication(
@@ -1416,11 +1993,11 @@ impl JointV3RootOwner {
         self.verify_live_owner()?;
         live_proof_fence()?;
 
+        let logical_resources = spec.resources;
+        let display_resources = project_v3_display_vector(&logical_resources)?;
+
         let gen_hex = self.registration_generation_hex();
-        let published_resources=projected_v3_resources(&spec.resources);
-        // Only Some(prior) can authorize a legacy presentation migration.
-        // None preserves the initial-publication route; a missing row is
-        // never treated as an old ACK or a proven empty display.
+        let epoch_hex = self.owner_epoch_hex();
         let prior = self.read_stored_item(&spec.item_physical_id)?;
         if let Some(old) = &prior {
             ensure!(
@@ -1442,8 +2019,8 @@ impl JointV3RootOwner {
 
             let old_had_id5 = old.vector.contains(&ID5_PACK_RESOURCE);
             let old_had_id7 = old.vector.contains(&ID7_SPLIT_RESOURCE);
-            let new_has_id5 = spec.resources.contains(&ID5_PACK_RESOURCE);
-            let new_has_id7 = spec.resources.contains(&ID7_SPLIT_RESOURCE);
+            let new_has_id5 = display_resources.contains(&ID5_PACK_RESOURCE);
+            let new_has_id7 = display_resources.contains(&ID7_SPLIT_RESOURCE);
 
             if old_had_id7 && !new_has_id7 {
                 // Removing a previously acknowledged ID7 requires an actual newer
@@ -1473,13 +2050,60 @@ impl JointV3RootOwner {
                 );
             }
 
-            // Shared exact native readback; the durable vector stays semantic.
-            let (live_prior_entries, live_prior_digest, prior_is_projected) = self.read_acknowledged_item(
-                spec.target, &spec.relative_path, spec.item_volume, spec.item_file, old)?;
-            ensure!(&live_prior_digest == old_ack, "prior ACK changed");
+            // Verify live PKEY on the item still matches the durable prior ACK before mutating!
+            let live_prior_obs = raw_read_joint_v3_custom_states(
+                &self.sync_root,
+                spec.target,
+                &self.registration_generation,
+                self.root_volume,
+                self.root_file,
+                spec.item_volume,
+                spec.item_file,
+                false,
+            )?;
+            let (live_prior_entries, live_prior_digest) = verify_readback_matches_vector(
+                &live_prior_obs,
+                &old.vector,
+                &self.root_physical_id,
+                &gen_hex,
+                &spec.item_physical_id,
+            )?;
+            ensure!(
+                &live_prior_digest == old_ack,
+                "prior Joint V3 PKEY ACK digest drifted from durable record"
+            );
 
-            // Idempotent no-op if the exact vector and digests are already live and acknowledged!
-            if prior_is_projected && old.vector == spec.resources
+            // Re-projecting an already-acknowledged legacy record that still
+            // carried `(1, 202)` with identical logical semantics requires an
+            // explicit same-authorization / epoch / physical-item fence.
+            let is_legacy_same_semantics_reproject = old.vector.contains(&ID1_INCLUDED_RESOURCE)
+                && old.vector == logical_resources
+                && old.relative_path == spec.relative_path
+                && old.layout_tag == spec.layout_mode.tag()
+                && old.catalog_generation == spec.catalog_generation
+                && old.source_digest == spec.source_digest
+                && old.manifest_digest == spec.manifest_digest
+                && old.catalog_digest == spec.catalog_digest
+                && old.baseline_digest == spec.baseline_digest;
+            if is_legacy_same_semantics_reproject {
+                let fence = spec.republish_fence.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "same-semantics re-projection of legacy Included (1,202) record requires explicit authorization/epoch/physical-item fence"
+                    )
+                })?;
+                ensure!(
+                    fence.root_physical_id == self.root_physical_id
+                        && fence.registration_generation_hex == gen_hex
+                        && fence.owner_epoch_hex == epoch_hex
+                        && fence.item_physical_id == spec.item_physical_id
+                        && fence.expected_prior_ack_digest == *old_ack,
+                    "same-semantics re-projection fence mismatch (authorization/epoch/physical-item/prior-ack)"
+                );
+            }
+
+            // Idempotent no-op if the exact projected display vector and digests
+            // are already live and acknowledged!
+            if old.vector == display_resources
                 && old.relative_path == spec.relative_path
                 && old.layout_tag == spec.layout_mode.tag()
                 && old.catalog_generation == spec.catalog_generation
@@ -1498,9 +2122,11 @@ impl JointV3RootOwner {
                     registration_generation_hex: gen_hex,
                     catalog_generation: spec.catalog_generation,
                     layout_mode: spec.layout_mode,
+                    logical_resources,
+                    confirmed_empty_display: display_resources.is_empty(),
                     id5_published: new_has_id5,
                     id7_published: new_has_id7,
-                    published_resources,
+                    published_resources: display_resources,
                     readback_states: live_prior_entries,
                     ack_digest: live_prior_digest,
                 });
@@ -1508,7 +2134,7 @@ impl JointV3RootOwner {
         }
 
         let attempt_hex = hex_bytes(&fresh_token_16()?);
-        let vector_json = serde_json::to_string(&spec.resources)?;
+        let vector_json = serde_json::to_string(&display_resources)?;
         let now = now_unix_ms();
 
         if prior.is_some() {
@@ -1562,8 +2188,11 @@ impl JointV3RootOwner {
             )?;
         }
 
-        let prop_ids: Vec<u8> = spec.resources.iter().map(|(p, _)| *p).collect();
-        let icon_ids: Vec<u16> = spec.resources.iter().map(|(_, i)| *i).collect();
+        // Pass the full validated logical vector across the native boundary so
+        // native CF exclusion checks retain full logical scope; native SetAsync
+        // omits only Included ID1 (202) at display projection time.
+        let prop_ids: Vec<u8> = logical_resources.iter().map(|(p, _)| *p).collect();
+        let icon_ids: Vec<u16> = logical_resources.iter().map(|(_, i)| *i).collect();
 
         extern "C" fn fence_trampoline(ctx: *mut c_void) -> i32 {
             if ctx.is_null() {
@@ -1620,7 +2249,7 @@ impl JointV3RootOwner {
                     0,
                     prop_ids.as_ptr(),
                     icon_ids.as_ptr(),
-                    spec.resources.len() as u32,
+                    logical_resources.len() as u32,
                     Some(fence_trampoline),
                     (&mut fence_dyn as *mut &mut dyn FnMut() -> bool).cast(),
                 )
@@ -1662,7 +2291,9 @@ impl JointV3RootOwner {
         }
 
         // Strict PKEY 120->119/121/122/123 ACK readback with bounded NOT_READY retry.
-        let mut readback_entries = None;
+        // Positively distinguishes ConfirmedEmpty (serialized store with exact FQID
+        // and empty 121..123) from UnreadableOrUnknown (outer VT_EMPTY / NOT_READY).
+        let mut readback_obs = None;
         for attempt in 0..25 {
             if let Err(e) = (|| -> Result<()> {
                 check_not_cancelled()?;
@@ -1694,14 +2325,31 @@ impl JointV3RootOwner {
                 spec.item_file,
                 false,
             ) {
-                Ok(StrictReadback::Exact(entries)) => {
-                    readback_entries = Some(entries);
+                Ok(obs @ JointV3ReadbackObservation::ConfirmedEmpty)
+                    if display_resources.is_empty() =>
+                {
+                    readback_obs = Some(obs);
                     break;
                 }
-                Ok(StrictReadback::NotReady) if attempt + 1 < 25 => {
+                Ok(obs @ JointV3ReadbackObservation::ConfirmedNonEmpty(_))
+                    if !display_resources.is_empty() =>
+                {
+                    readback_obs = Some(obs);
+                    break;
+                }
+                Ok(JointV3ReadbackObservation::UnreadableOrUnknown)
+                | Ok(JointV3ReadbackObservation::ConfirmedEmpty)
+                | Ok(JointV3ReadbackObservation::ConfirmedNonEmpty(_))
+                    if attempt + 1 < 25 =>
+                {
                     std::thread::sleep(Duration::from_millis(40));
                 }
-                Ok(StrictReadback::NotReady) => {
+                Ok(obs @ (JointV3ReadbackObservation::ConfirmedNonEmpty(_)
+                | JointV3ReadbackObservation::ConfirmedEmpty)) => {
+                    readback_obs = Some(obs);
+                    break;
+                }
+                Ok(JointV3ReadbackObservation::UnreadableOrUnknown) => {
                     let _ = self.db.execute(
                         "UPDATE joint_v3_item_publications
                          SET state = 'StickyUncertain', updated_ms = ?1
@@ -1715,9 +2363,9 @@ impl JointV3RootOwner {
                             &attempt_hex
                         ],
                     );
-                    bail!("Joint V3 strict PKEY ACK readback timed out (ERROR_NOT_READY)");
+                    bail!("Joint V3 strict PKEY ACK readback timed out (unreadable/ERROR_NOT_READY)");
                 }
-                Ok(StrictReadback::MalformedOrDrifted) | Err(_) => {
+                Ok(JointV3ReadbackObservation::MalformedOrDrifted) | Err(_) => {
                     let _ = self.db.execute(
                         "UPDATE joint_v3_item_publications
                          SET state = 'StickyUncertain', updated_ms = ?1
@@ -1736,15 +2384,21 @@ impl JointV3RootOwner {
             }
         }
 
-        let entries = readback_entries.context("missing Joint V3 ACK readback")?;
-        let ack_digest = match verify_entries_match_vector(&entries, &published_resources)
-            .and_then(|d| {
-                live_proof_fence()?;
-                self.verify_live_owner()?;
-                check_not_cancelled()?;
-                Ok(d)
-            }) {
-            Ok(d) => d,
+        let obs = readback_obs.context("missing Joint V3 ACK readback")?;
+        let (entries, ack_digest) = match verify_readback_matches_vector(
+            &obs,
+            &display_resources,
+            &self.root_physical_id,
+            &gen_hex,
+            &spec.item_physical_id,
+        )
+        .and_then(|pair| {
+            live_proof_fence()?;
+            self.verify_live_owner()?;
+            check_not_cancelled()?;
+            Ok(pair)
+        }) {
+            Ok(pair) => pair,
             Err(e) => {
                 let _ = self.db.execute(
                     "UPDATE joint_v3_item_publications
@@ -1779,8 +2433,10 @@ impl JointV3RootOwner {
         )?;
         ensure!(committed == 1, "Joint V3 item ACK durable CAS commit failed");
 
-        let id5_published = spec.resources.contains(&ID5_PACK_RESOURCE);
-        let id7_published = spec.resources.contains(&ID7_SPLIT_RESOURCE);
+        let id5_published = display_resources.contains(&ID5_PACK_RESOURCE);
+        let id7_published = display_resources.contains(&ID7_SPLIT_RESOURCE);
+        let confirmed_empty_display =
+            display_resources.is_empty() && matches!(obs, JointV3ReadbackObservation::ConfirmedEmpty);
         Ok(JointV3PublicationReceipt {
             root_physical_id: self.root_physical_id.clone(),
             item_physical_id: spec.item_physical_id,
@@ -1789,9 +2445,11 @@ impl JointV3RootOwner {
             registration_generation_hex: gen_hex,
             catalog_generation: spec.catalog_generation,
             layout_mode: spec.layout_mode,
-            published_resources,
+            logical_resources,
+            published_resources: display_resources,
             readback_states: entries,
             ack_digest,
+            confirmed_empty_display,
             id5_published,
             id7_published,
         })
@@ -2047,7 +2705,30 @@ impl JointV3RootOwner {
         policy: &JointV3ConfiguredPolicy,
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<JointV3PublicationReceipt> {
-        projection_intent::check_idle(&self.db,&self.state_dir)?;
+        self.publish_configured_policy_only_with_fence(target, policy, None, cancel)
+    }
+
+    /// Explicitly re-projects a previously acknowledged policy-only record that
+    /// carried legacy `(1, 202)` under a verified same-authorization / epoch /
+    /// physical-item fence.
+    pub fn reproject_legacy_configured_policy_only(
+        &mut self,
+        target: &Path,
+        policy: &JointV3ConfiguredPolicy,
+        fence: &SameSemanticsRepublishFence,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<JointV3PublicationReceipt> {
+        self.publish_configured_policy_only_with_fence(target, policy, Some(fence), cancel)
+    }
+
+    fn publish_configured_policy_only_with_fence(
+        &mut self,
+        target: &Path,
+        policy: &JointV3ConfiguredPolicy,
+        republish_fence: Option<&SameSemanticsRepublishFence>,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<JointV3PublicationReceipt> {
+        projection_intent::check_idle(&self.db, &self.state_dir)?;
         let (canonical_target, rel, item_id, vol, file) = self.resolve_same_root_file(target)?;
         let held = fs::OpenOptions::new()
             .read(true)
@@ -2056,20 +2737,42 @@ impl JointV3RootOwner {
             .open(&canonical_target)?;
         Self::verify_held_sync_root_file(&self.sync_root, &held, &canonical_target, &item_id)?;
         let (expected_len, source_digest) = Self::hash_file_streaming(&canonical_target)?;
+        let health_suffix = match policy.sync_health {
+            JointV3SyncHealth::Healthy => "",
+            JointV3SyncHealth::Failed => ":failed",
+            JointV3SyncHealth::Conflict => ":conflict",
+        };
         let policy_marker = blake3::hash(
             format!(
-                "v3-policy-only:{}:{}:{}:{}:{}:{}",
+                "v3-policy-only:{}:{}:{}:{}:{}:{}{}",
                 policy.included,
                 policy.crypt_configured,
                 policy.compress_configured,
                 policy.pack_configured,
                 policy.preview_configured,
-                source_digest
+                source_digest,
+                health_suffix,
             )
             .as_bytes(),
         )
         .to_hex()
         .to_string();
+
+        let catalog_generation = match self.read_stored_item(&item_id)? {
+            Some(old)
+                if old.state == "Acknowledged"
+                    && old.layout_tag == JointV3LayoutMode::ConfiguredPolicyUnpacked.tag() =>
+            {
+                if old.source_digest == source_digest && old.catalog_digest == policy_marker {
+                    old.catalog_generation
+                } else {
+                    old.catalog_generation
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("V3 policy catalog generation overflow"))?
+                }
+            }
+            _ => 1,
+        };
 
         let resources = compose_v3_property_vector(
             policy,
@@ -2105,7 +2808,7 @@ impl JointV3RootOwner {
             item_volume: vol,
             item_file: file,
             layout_mode: JointV3LayoutMode::ConfiguredPolicyUnpacked,
-            catalog_generation: 1,
+            catalog_generation,
             source_digest: source_digest.clone(),
             manifest_digest: policy_marker.clone(),
             catalog_digest: policy_marker.clone(),
@@ -2113,6 +2816,7 @@ impl JointV3RootOwner {
             predecessor_catalog_digest: None,
             predecessor_baseline_digest: None,
             resources,
+            republish_fence,
         };
         self.execute_item_publication(spec, &check_file, cancel)
     }
@@ -2253,6 +2957,7 @@ impl JointV3RootOwner {
             predecessor_catalog_digest: None,
             predecessor_baseline_digest: None,
             resources,
+            republish_fence: None,
         };
         self.execute_item_publication(spec, &fence, cancel)
     }
@@ -2565,6 +3270,7 @@ impl JointV3RootOwner {
             predecessor_catalog_digest: proof.previous_catalog_seal_digest().map(str::to_owned),
             predecessor_baseline_digest: proof.previous_baseline_digest().map(str::to_owned),
             resources,
+            republish_fence: None,
         };
         self.execute_item_publication(spec, &fence, cancel)
     }
@@ -2625,7 +3331,7 @@ impl JointV3RootOwner {
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<JointV3PublicationReceipt> {
         self.verify_live_owner()?;
-        projection_intent::check_idle(&self.db,&self.state_dir)?;
+        projection_intent::check_idle(&self.db, &self.state_dir)?;
         with_current_streaming_v4_layout_at_generation(
             v4_state, selected_path, expected_generation, master, material,
             |proof, recheck| {
@@ -2645,15 +3351,26 @@ impl JointV3RootOwner {
                     && old.ack_digest.as_deref() == Some(prior.ack_digest.as_str())
                     && valid_digest_hex(&prior.ack_digest),
                     "guarded projection durable prior ACK changed");
-                // The receipt describes actual display, whereas old.vector
-                // retains semantic scope. Require the exact old or projected
-                // readback digest and receipt vector. publish_v4_proof then
-                // independently checks the live PKEY before mutation.
-                let (_,prior_projected)=verify_prior_v3_presentation(
-                    &prior.readback_states,&old.vector,&prior.ack_digest)?;
-                let prior_resources=if prior_projected{projected_v3_resources(&old.vector)}else{old.vector.clone()};
-                ensure!(prior.published_resources==prior_resources,
-                    "guarded projection prior receipt display vector changed");
+                let prior_obs = if prior.readback_states.is_empty() {
+                    if prior.confirmed_empty_display {
+                        JointV3ReadbackObservation::ConfirmedEmpty
+                    } else {
+                        JointV3ReadbackObservation::MalformedOrDrifted
+                    }
+                } else {
+                    JointV3ReadbackObservation::ConfirmedNonEmpty(prior.readback_states.clone())
+                };
+                let (_, prior_digest) = verify_readback_matches_vector(
+                    &prior_obs,
+                    &old.vector,
+                    &self.root_physical_id,
+                    &self.registration_generation_hex(),
+                    &item_id,
+                )?;
+                ensure!(
+                    prior_digest == prior.ack_digest && prior.published_resources == old.vector,
+                    "guarded projection prior receipt display vector changed"
+                );
                 let mut held = fs::OpenOptions::new().read(true).share_mode(1)
                     .custom_flags(0x00200000 | 0x00100000).open(&target)?;
                 Self::verify_held_sync_root_file(&self.sync_root, &held, &target, &item_id)?;
@@ -2669,17 +3386,1304 @@ impl JointV3RootOwner {
             })
     }
 
+    /// Explicitly joins (binds) a disjoint local NTFS managed workspace and proof source
+    /// to this active Joint V3 SyncRoot under the current registration generation and epoch.
+    /// Never auto-upgrades existing legacy/V2 roots.
+    pub fn explicit_join_workspace(
+        &mut self,
+        workspace: &Path,
+        proof_kind: &str,
+        proof_state: Option<&Path>,
+    ) -> Result<JointV3WorkspaceBindingReceipt> {
+        self.verify_live_owner()?;
+        projection_intent::check_idle(&self.db, &self.state_dir)?;
+        ensure!(
+            !self.has_uncertain_items()?,
+            "Joint V3 root has sticky/uncertain item publications; refusing workspace join"
+        );
+        ensure!(
+            matches!(
+                proof_kind,
+                "marker2_manual"
+                    | "marker2_folder"
+                    | "marker2_replaced"
+                    | "marker4_streaming"
+                    | "policy_unpacked"
+            ),
+            "unsupported Joint V3 workspace proof_kind '{proof_kind}'"
+        );
+        ensure!(
+            workspace.is_absolute() && workspace.canonicalize()? == workspace,
+            "joined workspace must be a canonical absolute path"
+        );
+        ensure!(
+            !workspace.starts_with(&self.sync_root)
+                && !self.sync_root.starts_with(workspace)
+                && !workspace.starts_with(&self.state_dir)
+                && !self.state_dir.starts_with(workspace),
+            "joined workspace must be disjoint from Joint V3 sync_root and state_dir"
+        );
+        security::local_ntfs(workspace)?;
+        security::private_dir(workspace)?;
+        ensure!(
+            !cloud::owned_root(workspace)? && !cloud::explorer_registered(workspace)?,
+            "existing legacy or Joint V2 SyncRoot cannot be joined/upgraded as Joint V3"
+        );
+        let proof_state_str = match proof_state {
+            Some(ps) => {
+                ensure!(
+                    ps.is_absolute() && ps.canonicalize()? == ps,
+                    "proof_state must be a canonical absolute path"
+                );
+                security::private_dir(ps)?;
+                Some(ps.to_string_lossy().into_owned())
+            }
+            None => {
+                ensure!(
+                    proof_kind == "policy_unpacked",
+                    "proof_state is required for authenticated marker2/marker4 workspace join"
+                );
+                None
+            }
+        };
+
+        let workspace_physical_id = security::identity(workspace, true)?;
+        let workspace_path = workspace.to_string_lossy().into_owned();
+        let gen_hex = self.registration_generation_hex();
+        let epoch_hex = self.owner_epoch_hex();
+        self.db.execute(
+            "INSERT OR REPLACE INTO joint_v3_workspace_bindings
+             (root_physical_id, registration_generation, workspace_physical_id, workspace_path,
+              proof_kind, proof_state_path, joined_epoch, joined_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &self.root_physical_id,
+                &gen_hex,
+                &workspace_physical_id,
+                &workspace_path,
+                proof_kind,
+                &proof_state_str,
+                &epoch_hex,
+                now_unix_ms()
+            ],
+        )?;
+        Ok(JointV3WorkspaceBindingReceipt {
+            root_physical_id: self.root_physical_id.clone(),
+            root_fqid: self.root_fqid.clone(),
+            registration_generation_hex: gen_hex,
+            owner_epoch_hex: epoch_hex,
+            workspace_physical_id,
+            workspace_path,
+            proof_kind: proof_kind.to_owned(),
+            proof_state_path: proof_state_str,
+        })
+    }
+
+    /// Consumes a final projected base vector (with or without `(1, 202)`) for an
+    /// unpacked / policy-only resident file under the Joint V3 SyncRoot.
+    /// Never emits `ID5` or `ID7` (caller-supplied ID5/ID7 are rejected).
+    pub fn publish_projected_policy_only(
+        &mut self,
+        target: &Path,
+        base_entries: &[(u8, u16)],
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<JointV3PublicationReceipt> {
+        projection_intent::check_idle(&self.db, &self.state_dir)?;
+        let resources =
+            compose_v3_final_vector(base_entries, JointV3LayoutMode::ConfiguredPolicyUnpacked)?;
+        debug_assert!(!resources.contains(&ID5_PACK_RESOURCE));
+        debug_assert!(!resources.contains(&ID7_SPLIT_RESOURCE));
+        let logical_resources = ensure_logical_v3_vector(resources);
+
+        let (canonical_target, rel, item_id, vol, file) = self.resolve_same_root_file(target)?;
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(0x00200000 | 0x00100000)
+            .open(&canonical_target)?;
+        Self::verify_held_sync_root_file(&self.sync_root, &held, &canonical_target, &item_id)?;
+        let (expected_len, source_digest) = Self::hash_file_streaming(&canonical_target)?;
+        let policy_marker = blake3::hash(
+            format!("v3-final-projected:{:?}:{}", logical_resources, source_digest).as_bytes(),
+        )
+        .to_hex()
+        .to_string();
+
+        let catalog_generation = match self.read_stored_item(&item_id)? {
+            Some(old)
+                if old.state == "Acknowledged"
+                    && old.layout_tag == JointV3LayoutMode::ConfiguredPolicyUnpacked.tag() =>
+            {
+                if old.source_digest == source_digest && old.catalog_digest == policy_marker {
+                    old.catalog_generation
+                } else {
+                    old.catalog_generation
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("V3 policy catalog generation overflow"))?
+                }
+            }
+            _ => 1,
+        };
+
+        let sync_root_copy = self.sync_root.clone();
+        let expected_item_id = item_id.clone();
+        let check_file = || -> Result<()> {
+            Self::verify_held_sync_root_file(
+                &sync_root_copy,
+                &held,
+                &canonical_target,
+                &expected_item_id,
+            )?;
+            let (live_len, live_digest) = Self::hash_file_streaming(&canonical_target)?;
+            ensure!(
+                live_len == expected_len && live_digest == source_digest,
+                "projected resident file bytes mutated during publication"
+            );
+            Ok(())
+        };
+
+        let spec = ItemPublishSpec {
+            target: &canonical_target,
+            relative_path: rel,
+            item_physical_id: item_id.clone(),
+            source_physical_id: item_id,
+            item_volume: vol,
+            item_file: file,
+            layout_mode: JointV3LayoutMode::ConfiguredPolicyUnpacked,
+            catalog_generation,
+            source_digest: source_digest.clone(),
+            manifest_digest: policy_marker.clone(),
+            catalog_digest: policy_marker.clone(),
+            baseline_digest: policy_marker,
+            predecessor_catalog_digest: None,
+            predecessor_baseline_digest: None,
+            resources: logical_resources,
+            republish_fence: None,
+        };
+        self.execute_item_publication(spec, &check_file, cancel)
+    }
+
+    fn publish_packed_proof_with_vector(
+        &mut self,
+        workspace: &Path,
+        proof: &CurrentPackedLayoutProof<'_>,
+        recheck: &dyn Fn() -> Result<()>,
+        base_entries: &[(u8, u16)],
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<JointV3PublicationReceipt> {
+        let base_validated = validate_final_base_projection(base_entries)?;
+        ensure!(
+            base_validated.as_slice() != [ID1_EXCLUDED_RESOURCE],
+            "excluded item cannot publish ID5 DataPack status"
+        );
+        let dummy_included = JointV3ConfiguredPolicy::included_plain();
+        let (rel_from_proof, source_file_id, expected_bytes, expected_digest) =
+            Self::validate_packed_proof_precheck(
+                workspace,
+                proof,
+                recheck,
+                &dummy_included,
+                cancel,
+            )?;
+        let ws_id = security::identity(workspace, true)?;
+        let display_candidate = self.sync_root.join(rel_from_proof.replace('/', "\\"));
+        let (canonical_target, rel, item_id, vol, file) =
+            self.resolve_same_root_file(&display_candidate)?;
+        ensure!(
+            rel == rel_from_proof,
+            "projected relative path mismatch ({rel} != {rel_from_proof})"
+        );
+        let held_display = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(0x00200000 | 0x00100000)
+            .open(&canonical_target)?;
+        Self::verify_held_sync_root_file(
+            &self.sync_root,
+            &held_display,
+            &canonical_target,
+            &item_id,
+        )?;
+        let (disp_len, disp_digest) = Self::hash_file_streaming(&canonical_target)?;
+        ensure!(
+            disp_len == expected_bytes && disp_digest == expected_digest,
+            "projected SyncRoot item content disagrees with packed proof source digest"
+        );
+
+        let layout_mode = JointV3LayoutMode::PackedMarker2 {
+            members: proof.pack_members(),
+        };
+        let resources = compose_v3_final_vector(&base_validated, layout_mode)?;
+        ensure!(
+            resources.contains(&ID5_PACK_RESOURCE) && !resources.contains(&ID7_SPLIT_RESOURCE),
+            "packed vector invariant violated"
+        );
+
+        let sync_root_copy = self.sync_root.clone();
+        let expected_ws_id = ws_id;
+        let expected_item_id = item_id.clone();
+        let expected_digest_check = expected_digest.clone();
+        let fence = || -> Result<()> {
+            recheck()?;
+            Self::verify_held_sync_root_file(
+                &sync_root_copy,
+                &held_display,
+                &canonical_target,
+                &expected_item_id,
+            )?;
+            let (live_len, live_dig) = Self::hash_file_streaming(&canonical_target)?;
+            ensure!(
+                security::identity(workspace, true)? == expected_ws_id
+                    && live_len == expected_bytes
+                    && live_dig == expected_digest_check,
+                "packed workspace or projected display content drifted"
+            );
+            Ok(())
+        };
+
+        let spec = ItemPublishSpec {
+            target: &canonical_target,
+            relative_path: rel,
+            item_physical_id: item_id,
+            source_physical_id: source_file_id,
+            item_volume: vol,
+            item_file: file,
+            layout_mode,
+            catalog_generation: proof.catalog_generation(),
+            source_digest: expected_digest,
+            manifest_digest: proof.sealed_manifest_digest().to_owned(),
+            catalog_digest: proof.catalog_seal_digest().to_owned(),
+            baseline_digest: proof.baseline_seal_digest().to_owned(),
+            predecessor_catalog_digest: None,
+            predecessor_baseline_digest: None,
+            resources: ensure_logical_v3_vector(resources),
+            republish_fence: None,
+        };
+        self.execute_item_publication(spec, &fence, cancel)
+    }
+
+    pub fn publish_manual_packed_with_vector(
+        &mut self,
+        packed_state: &Path,
+        workspace: &Path,
+        path: &str,
+        master: &str,
+        base_entries: &[(u8, u16)],
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<JointV3PublicationReceipt> {
+        let base_validated = validate_final_base_projection(base_entries)?;
+        ensure!(
+            base_validated.as_slice() != [ID1_EXCLUDED_RESOURCE],
+            "excluded item cannot publish ID5 DataPack status"
+        );
+        if let Some(c) = cancel {
+            ensure!(!c(), "Joint V3 packed publication cancelled before start");
+        }
+        let dummy = JointV3ConfiguredPolicy::included_plain();
+        with_current_manual_packed_layout(packed_state, path, master, |proof, recheck| {
+            let (rel, src_id, src_bytes, src_digest) =
+                Self::validate_packed_proof_precheck(workspace, proof, recheck, &dummy, cancel)?;
+            let prepared = self.prepare_display_file_guarded(
+                workspace,
+                &rel,
+                &src_id,
+                src_bytes,
+                &src_digest,
+                ProjectionNext {
+                    generation: proof.catalog_generation(),
+                    catalog: proof.catalog_seal_digest(),
+                    baseline: proof.baseline_seal_digest(),
+                    predecessor_catalog: proof.previous_catalog_seal_digest(),
+                    predecessor_baseline: proof.previous_baseline_seal_digest(),
+                    packed: true,
+                },
+                recheck,
+            )?;
+            let receipt = self.publish_packed_proof_with_vector(
+                workspace,
+                proof,
+                recheck,
+                &base_validated,
+                cancel,
+            )?;
+            self.finish_prepared_projection(prepared, &receipt, recheck)
+        })
+    }
+
+    pub fn publish_folder_packed_with_vector(
+        &mut self,
+        packed_state: &Path,
+        workspace: &Path,
+        path: &str,
+        master: &str,
+        base_entries: &[(u8, u16)],
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<JointV3PublicationReceipt> {
+        let base_validated = validate_final_base_projection(base_entries)?;
+        ensure!(
+            base_validated.as_slice() != [ID1_EXCLUDED_RESOURCE],
+            "excluded item cannot publish ID5 DataPack status"
+        );
+        if let Some(c) = cancel {
+            ensure!(!c(), "Joint V3 packed publication cancelled before start");
+        }
+        let dummy = JointV3ConfiguredPolicy::included_plain();
+        with_current_folder_packed_layout(packed_state, path, master, |proof, recheck| {
+            let (rel, src_id, src_bytes, src_digest) =
+                Self::validate_packed_proof_precheck(workspace, proof, recheck, &dummy, cancel)?;
+            let prepared = self.prepare_display_file_guarded(
+                workspace,
+                &rel,
+                &src_id,
+                src_bytes,
+                &src_digest,
+                ProjectionNext {
+                    generation: proof.catalog_generation(),
+                    catalog: proof.catalog_seal_digest(),
+                    baseline: proof.baseline_seal_digest(),
+                    predecessor_catalog: proof.previous_catalog_seal_digest(),
+                    predecessor_baseline: proof.previous_baseline_seal_digest(),
+                    packed: true,
+                },
+                recheck,
+            )?;
+            let receipt = self.publish_packed_proof_with_vector(
+                workspace,
+                proof,
+                recheck,
+                &base_validated,
+                cancel,
+            )?;
+            self.finish_prepared_projection(prepared, &receipt, recheck)
+        })
+    }
+
+    pub fn publish_replaced_packed_with_vector(
+        &mut self,
+        packed_state: &Path,
+        workspace: &Path,
+        path: &str,
+        master: &str,
+        base_entries: &[(u8, u16)],
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<JointV3PublicationReceipt> {
+        let base_validated = validate_final_base_projection(base_entries)?;
+        ensure!(
+            base_validated.as_slice() != [ID1_EXCLUDED_RESOURCE],
+            "excluded item cannot publish ID5 DataPack status"
+        );
+        if let Some(c) = cancel {
+            ensure!(!c(), "Joint V3 packed publication cancelled before start");
+        }
+        let dummy = JointV3ConfiguredPolicy::included_plain();
+        with_current_replaced_packed_layout(packed_state, path, master, |proof, recheck| {
+            let (rel, src_id, src_bytes, src_digest) =
+                Self::validate_packed_proof_precheck(workspace, proof, recheck, &dummy, cancel)?;
+            let prepared = self.prepare_display_file_guarded(
+                workspace,
+                &rel,
+                &src_id,
+                src_bytes,
+                &src_digest,
+                ProjectionNext {
+                    generation: proof.catalog_generation(),
+                    catalog: proof.catalog_seal_digest(),
+                    baseline: proof.baseline_seal_digest(),
+                    predecessor_catalog: proof.previous_catalog_seal_digest(),
+                    predecessor_baseline: proof.previous_baseline_seal_digest(),
+                    packed: true,
+                },
+                recheck,
+            )?;
+            let receipt = self.publish_packed_proof_with_vector(
+                workspace,
+                proof,
+                recheck,
+                &base_validated,
+                cancel,
+            )?;
+            self.finish_prepared_projection(prepared, &receipt, recheck)
+        })
+    }
+
+    fn publish_v4_proof_with_vector(
+        &mut self,
+        workspace: &Path,
+        proof: &CurrentV4LayoutProof<'_>,
+        recheck: &dyn Fn() -> Result<()>,
+        require_split: bool,
+        base_entries: &[(u8, u16)],
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<JointV3PublicationReceipt> {
+        let base_validated = validate_final_base_projection(base_entries)?;
+        ensure!(
+            base_validated.as_slice() != [ID1_EXCLUDED_RESOURCE],
+            "excluded item cannot publish V4 streaming layout status"
+        );
+        let dummy = JointV3ConfiguredPolicy::included_plain();
+        let (rel_from_proof, source_file_id, expected_bytes, expected_digest, layout_mode) =
+            Self::validate_v4_proof_precheck(
+                workspace,
+                proof,
+                recheck,
+                require_split,
+                &dummy,
+                cancel,
+            )?;
+        let ws_id = security::identity(workspace, true)?;
+        let gen = proof.generation();
+        let row = proof.row();
+
+        let display_candidate = self.sync_root.join(rel_from_proof.replace('/', "\\"));
+        let (canonical_target, rel, item_id, vol, file) =
+            self.resolve_same_root_file(&display_candidate)?;
+        ensure!(
+            rel == rel_from_proof,
+            "projected V4 relative path mismatch ({rel} != {rel_from_proof})"
+        );
+        let held_display = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(0x00200000 | 0x00100000)
+            .open(&canonical_target)?;
+        Self::verify_held_sync_root_file(
+            &self.sync_root,
+            &held_display,
+            &canonical_target,
+            &item_id,
+        )?;
+        let (disp_len, disp_digest) = Self::hash_file_streaming(&canonical_target)?;
+        ensure!(
+            disp_len == expected_bytes && disp_digest == expected_digest,
+            "projected SyncRoot item content disagrees with V4 proof logical digest"
+        );
+
+        let resources = compose_v3_final_vector(&base_validated, layout_mode)?;
+        ensure!(
+            !resources.contains(&ID5_PACK_RESOURCE),
+            "V4 object must never emit ID5 DataPack"
+        );
+
+        let sync_root_copy = self.sync_root.clone();
+        let expected_ws_id = ws_id;
+        let expected_item_id = item_id.clone();
+        let expected_digest_check = expected_digest.clone();
+        let fence = || -> Result<()> {
+            recheck()?;
+            Self::verify_held_sync_root_file(
+                &sync_root_copy,
+                &held_display,
+                &canonical_target,
+                &expected_item_id,
+            )?;
+            let (live_len, live_dig) = Self::hash_file_streaming(&canonical_target)?;
+            ensure!(
+                security::identity(workspace, true)? == expected_ws_id
+                    && live_len == expected_bytes
+                    && live_dig == expected_digest_check,
+                "V4 workspace or projected display content drifted"
+            );
+            Ok(())
+        };
+
+        let spec = ItemPublishSpec {
+            target: &canonical_target,
+            relative_path: rel,
+            item_physical_id: item_id,
+            source_physical_id: source_file_id,
+            item_volume: vol,
+            item_file: file,
+            layout_mode,
+            catalog_generation: gen,
+            source_digest: expected_digest,
+            manifest_digest: row.sealed_manifest_digest.clone(),
+            catalog_digest: proof.catalog_seal_digest().to_owned(),
+            baseline_digest: proof.baseline_digest().to_owned(),
+            predecessor_catalog_digest: proof.previous_catalog_seal_digest().map(str::to_owned),
+            predecessor_baseline_digest: proof.previous_baseline_digest().map(str::to_owned),
+            resources: ensure_logical_v3_vector(resources),
+            republish_fence: None,
+        };
+        self.execute_item_publication(spec, &fence, cancel)
+    }
+
+    pub fn publish_streaming_v4_with_vector(
+        &mut self,
+        v4_state: &Path,
+        workspace: &Path,
+        selected_path: &str,
+        expected_generation: u64,
+        master: &str,
+        content_secret: Option<(&str, Option<&str>)>,
+        require_split: bool,
+        base_entries: &[(u8, u16)],
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<JointV3PublicationReceipt> {
+        let base_validated = validate_final_base_projection(base_entries)?;
+        ensure!(
+            base_validated.as_slice() != [ID1_EXCLUDED_RESOURCE],
+            "excluded item cannot publish V4 streaming layout status"
+        );
+        if let Some(c) = cancel {
+            ensure!(!c(), "Joint V3 V4 publication cancelled before start");
+        }
+        let built_crypt = match content_secret {
+            Some((pw, salt)) => Some((RcloneCrypt::new(pw, salt)?, pw, salt)),
+            None => None,
+        };
+        let material = built_crypt
+            .as_ref()
+            .map(|(crypt, pw, salt)| ContentKeyMaterial::new(1, crypt, pw, *salt));
+        let dummy = JointV3ConfiguredPolicy::included_plain();
+        with_current_streaming_v4_layout_at_generation(
+            v4_state,
+            selected_path,
+            expected_generation,
+            master,
+            material.as_ref(),
+            |proof, recheck| {
+                let (rel, src_id, src_bytes, src_digest, _) = Self::validate_v4_proof_precheck(
+                    workspace,
+                    proof,
+                    recheck,
+                    require_split,
+                    &dummy,
+                    cancel,
+                )?;
+                let prepared = self.prepare_display_file_guarded(
+                    workspace,
+                    &rel,
+                    &src_id,
+                    src_bytes,
+                    &src_digest,
+                    ProjectionNext {
+                        generation: proof.generation(),
+                        catalog: proof.catalog_seal_digest(),
+                        baseline: proof.baseline_digest(),
+                        predecessor_catalog: proof.previous_catalog_seal_digest(),
+                        predecessor_baseline: proof.previous_baseline_digest(),
+                        packed: false,
+                    },
+                    recheck,
+                )?;
+                let receipt = self.publish_v4_proof_with_vector(
+                    workspace,
+                    proof,
+                    recheck,
+                    require_split,
+                    &base_validated,
+                    cancel,
+                )?;
+                self.finish_prepared_projection(prepared, &receipt, recheck)
+            },
+        )
+    }
+
+    fn has_uncertain_items(&self) -> Result<bool> {
+        let gen_hex = self.registration_generation_hex();
+        let count: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM joint_v3_item_publications
+             WHERE root_physical_id = ?1 AND registration_generation = ?2 AND state != 'Acknowledged'",
+            params![&self.root_physical_id, &gen_hex],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    fn acknowledged_item_count(&self) -> Result<usize> {
+        let gen_hex = self.registration_generation_hex();
+        let count: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM joint_v3_item_publications
+             WHERE root_physical_id = ?1 AND registration_generation = ?2 AND state = 'Acknowledged'",
+            params![&self.root_physical_id, &gen_hex],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Cleanly disconnects Cloud Filter and transitions this Joint V3 root to `'Stopped'`,
+    /// preserving the current `owner_epoch` and `registration_generation` so a subsequent
+    /// reopen requires credentials AND exact prior-epoch confirmation before rearm.
+    pub fn stop_root(mut self) -> Result<JointV3StopReceipt> {
+        self.projection_retirement_ready()?;
+        self.disconnect_cf()?;
+        self.verify_live_owner()?;
+        ensure!(
+            !self.has_uncertain_items()?,
+            "Joint V3 root has sticky/uncertain item publications; cannot mark cleanly stopped"
+        );
+        let acked = self.acknowledged_item_count()?;
+        let gen_hex = self.registration_generation_hex();
+        let epoch_hex = self.owner_epoch_hex();
+        let now = now_unix_ms();
+        let updated = self.db.execute(
+            "UPDATE joint_v3_root_lifecycle
+             SET state = 'Stopped', updated_ms = ?1, note = 'cleanly stopped; rearm requires credential and prior epoch'
+             WHERE singleton = 1 AND root_physical_id = ?2 AND registration_generation = ?3
+               AND owner_epoch = ?4 AND state = 'Registered'",
+            params![now, &self.root_physical_id, &gen_hex, &epoch_hex],
+        )?;
+        ensure!(updated == 1, "Joint V3 stop durable CAS failed");
+        let _ = self.db.execute(
+            "UPDATE joint_v3_root_metadata SET stopped_at_ms = ?1 WHERE singleton = 1",
+            params![now],
+        );
+        Ok(JointV3StopReceipt {
+            root_physical_id: self.root_physical_id.clone(),
+            root_fqid: self.root_fqid.clone(),
+            registration_generation_hex: gen_hex,
+            stopped_owner_epoch_hex: epoch_hex,
+            acknowledged_item_count: acked,
+        })
+    }
+
+    /// Reopens and rearms a stopped (or restarted) Joint V3 root ONLY when:
+    /// 1. A valid non-empty credential matches the durable salted credential commitment;
+    /// 2. `expected_previous_epoch_hex` matches the durable prior `owner_epoch`;
+    /// 3. `expected_generation_hex` matches both durable and live WinRT/CF registration generation;
+    /// 4. Live physical root ID and SyncRoot FQID match durable state (wrong root -> HOLD);
+    /// 5. Durable state is `'Stopped'` or `'Registered'` with zero non-acknowledged item states
+    ///    (any `StickyUncertain`, `Armed*`, `Retired`, or unknown state -> immediate HOLD/refusal).
+    pub fn rearm_root(
+        state_dir: &Path,
+        sync_root: &Path,
+        expected_previous_epoch_hex: &str,
+        expected_generation_hex: &str,
+        credential: &str,
+    ) -> Result<Self> {
+        ensure!(
+            !credential.trim().is_empty(),
+            "Joint V3 rearm HOLD: credential is required"
+        );
+        let expected_prev_epoch = decode_hex_16(expected_previous_epoch_hex)
+            .context("Joint V3 rearm HOLD: invalid expected_previous_epoch")?;
+        let expected_gen = decode_hex_16(expected_generation_hex)
+            .context("Joint V3 rearm HOLD: invalid expected_generation")?;
+        ensure!(
+            state_dir.is_absolute()
+                && sync_root.is_absolute()
+                && state_dir.canonicalize()? == state_dir
+                && sync_root.canonicalize()? == sync_root,
+            "Joint V3 state_dir and sync_root must be canonical"
+        );
+        ensure!(
+            !state_dir.starts_with(sync_root) && !sync_root.starts_with(state_dir),
+            "Joint V3 owner state_dir and sync_root must be disjoint"
+        );
+        ensure!(
+            !cloud::owned_root(sync_root)?,
+            "Joint V3 rearm HOLD: target root is legacy or Joint V2 (never auto-upgraded)"
+        );
+
+        let observed = observe_joint_v3_registration(sync_root)?.ok_or_else(|| {
+            anyhow::anyhow!("Joint V3 rearm HOLD: sync_root is not an active qualified Joint V3 registration")
+        })?;
+        let (root_volume, root_file) = (observed.root_volume, observed.root_file);
+        let live_root_id = format!("{root_volume:08x}:{root_file:016x}");
+        let live_fqid = joint_v3_root_fqid(sync_root)?;
+        let active_guard = Self::claim_in_process_root(&live_root_id)?;
+        let (state_dir_buf, state_lease, owner_lock, owner_lock_id, db) =
+            Self::open_state_db(state_dir, false)?;
+        projection_intent::check_idle(&db, &state_dir_buf)?;
+
+        let (stored_root_id, stored_gen_hex, stored_epoch_hex, stored_state): (
+            String,
+            String,
+            String,
+            String,
+        ) = db
+            .query_row(
+                "SELECT root_physical_id, registration_generation, owner_epoch, state
+                 FROM joint_v3_root_lifecycle WHERE singleton = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .context("Joint V3 rearm HOLD: missing durable root lifecycle record")?;
+
+        ensure!(
+            matches!(stored_state.as_str(), "Stopped" | "Registered"),
+            "Joint V3 rearm HOLD: durable state '{stored_state}' is not eligible for rearm (no replay)"
+        );
+        ensure!(
+            stored_root_id == live_root_id,
+            "Joint V3 rearm HOLD: wrong root physical ID ({stored_root_id} != {live_root_id})"
+        );
+        let stored_gen = decode_hex_16(&stored_gen_hex)?;
+        ensure!(
+            stored_gen == expected_gen && observed.generation == expected_gen,
+            "Joint V3 rearm HOLD: stale or mismatched registration generation"
+        );
+        let stored_epoch = decode_hex_16(&stored_epoch_hex)?;
+        ensure!(
+            stored_epoch == expected_prev_epoch,
+            "Joint V3 rearm HOLD: previous owner epoch confirmation mismatch"
+        );
+
+        let (stored_fqid, generation_seq, cred_salt, cred_commit): (
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = db
+            .query_row(
+                "SELECT root_fqid, generation_seq, credential_salt, credential_commitment
+                 FROM joint_v3_root_metadata WHERE singleton = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .context("Joint V3 rearm HOLD: missing root metadata / credential binding")?;
+        ensure!(
+            stored_fqid == live_fqid,
+            "Joint V3 rearm HOLD: SyncRoot FQID mismatch ({stored_fqid} != {live_fqid})"
+        );
+        let salt = cred_salt.ok_or_else(|| {
+            anyhow::anyhow!("Joint V3 rearm HOLD: root has no bound credential commitment")
+        })?;
+        let expected_commit = cred_commit.ok_or_else(|| {
+            anyhow::anyhow!("Joint V3 rearm HOLD: root credential commitment missing")
+        })?;
+        let actual_commit = compute_credential_commitment(&salt, &live_root_id, credential)?;
+        ensure!(
+            ct_eq_bytes(actual_commit.as_bytes(), expected_commit.as_bytes()),
+            "Joint V3 rearm HOLD: credential verification failed"
+        );
+
+        let uncertain_items: i64 = db.query_row(
+            "SELECT COUNT(*) FROM joint_v3_item_publications
+             WHERE root_physical_id = ?1 AND registration_generation = ?2 AND state != 'Acknowledged'",
+            params![&live_root_id, &stored_gen_hex],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            uncertain_items == 0,
+            "Joint V3 rearm HOLD: {uncertain_items} item publication(s) remain in non-acknowledged/uncertain state"
+        );
+
+        let mut new_owner_epoch = fresh_token_16()?;
+        for _ in 0..8 {
+            if new_owner_epoch != stored_epoch {
+                break;
+            }
+            new_owner_epoch = fresh_token_16()?;
+        }
+        ensure!(
+            new_owner_epoch != stored_epoch,
+            "Joint V3 rearm failed to mint distinct owner_epoch"
+        );
+        let new_epoch_hex = hex_bytes(&new_owner_epoch);
+        let now = now_unix_ms();
+        let cas = db.execute(
+            "UPDATE joint_v3_root_lifecycle
+             SET owner_epoch = ?1, state = 'Registered', updated_ms = ?2,
+                 note = 'rearmed with verified credential and confirmed previous epoch'
+             WHERE singleton = 1 AND root_physical_id = ?3 AND registration_generation = ?4
+               AND owner_epoch = ?5 AND state IN ('Stopped', 'Registered')",
+            params![
+                &new_epoch_hex,
+                now,
+                &live_root_id,
+                &stored_gen_hex,
+                &stored_epoch_hex
+            ],
+        )?;
+        ensure!(cas == 1, "Joint V3 rearm durable CAS failed");
+        db.execute(
+            "UPDATE joint_v3_root_metadata
+             SET previous_owner_epoch = ?1, stopped_at_ms = NULL
+             WHERE singleton = 1",
+            params![&stored_epoch_hex],
+        )?;
+
+        let owner = Self {
+            state_dir: state_dir_buf,
+            state_lease,
+            owner_lock,
+            owner_lock_id,
+            db,
+            sync_root: sync_root.to_path_buf(),
+            root_physical_id: live_root_id,
+            root_fqid: live_fqid,
+            root_volume,
+            root_file,
+            registration_generation: stored_gen,
+            owner_epoch: new_owner_epoch,
+            generation_seq: u64::try_from(generation_seq).context("invalid generation_seq")?,
+            cf_connection: None,
+            _active_guard: Some(active_guard),
+        };
+        owner.verify_live_owner()?;
+        Ok(owner)
+    }
+
+    /// Explicitly rejoins a cleanly retired Joint V3 root under a brand-new registration
+    /// generation (`generation_seq + 1`), preserving 100% of plain local files inside
+    /// `sync_root` without replaying stale prior-generation publication states.
+    pub fn rejoin_retired_root(
+        state_dir: &Path,
+        sync_root: &Path,
+        expected_previous_generation_hex: &str,
+        expected_previous_epoch_hex: &str,
+        credential: &str,
+    ) -> Result<Self> {
+        ensure!(
+            !credential.trim().is_empty(),
+            "Joint V3 rejoin HOLD: credential is required"
+        );
+        let expected_prev_gen = decode_hex_16(expected_previous_generation_hex)
+            .context("Joint V3 rejoin HOLD: invalid expected_previous_generation")?;
+        let expected_prev_epoch = decode_hex_16(expected_previous_epoch_hex)
+            .context("Joint V3 rejoin HOLD: invalid expected_previous_epoch")?;
+        ensure!(
+            state_dir.is_absolute()
+                && sync_root.is_absolute()
+                && state_dir.canonicalize()? == state_dir
+                && sync_root.canonicalize()? == sync_root,
+            "Joint V3 state_dir and sync_root must be canonical"
+        );
+        ensure!(
+            !state_dir.starts_with(sync_root) && !sync_root.starts_with(state_dir),
+            "Joint V3 owner state_dir and sync_root must be disjoint"
+        );
+        security::local_ntfs(sync_root)?;
+        security::private_dir(sync_root)?;
+        ensure!(
+            !cloud::owned_root(sync_root)? && !cloud::explorer_registered(sync_root)?,
+            "Joint V3 rejoin HOLD: target directory has active legacy/V2 or Explorer registration"
+        );
+        ensure!(
+            observe_joint_v3_registration(sync_root)?.is_none()
+                && !owned_root_joint_v3(sync_root, None, 0, 0)?,
+            "Joint V3 rejoin HOLD: sync_root still has an active V3 registration"
+        );
+        cloud::ensure_plain_tree(sync_root)?;
+
+        let root_physical_id = security::identity(sync_root, true)?;
+        let (root_volume, root_file) = parse_physical_id(&root_physical_id)?;
+        let live_fqid = joint_v3_root_fqid(sync_root)?;
+        let active_guard = Self::claim_in_process_root(&root_physical_id)?;
+        let (state_dir_buf, state_lease, owner_lock, owner_lock_id, db) =
+            Self::open_state_db(state_dir, false)?;
+        projection_intent::check_idle(&db, &state_dir_buf)?;
+
+        let (stored_root_id, stored_gen_hex, stored_epoch_hex, stored_state): (
+            String,
+            String,
+            String,
+            String,
+        ) = db
+            .query_row(
+                "SELECT root_physical_id, registration_generation, owner_epoch, state
+                 FROM joint_v3_root_lifecycle WHERE singleton = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .context("Joint V3 rejoin HOLD: missing durable root lifecycle record")?;
+
+        ensure!(
+            stored_state == "Retired",
+            "Joint V3 rejoin HOLD: durable state is '{stored_state}', not 'Retired'"
+        );
+        ensure!(
+            stored_root_id == root_physical_id,
+            "Joint V3 rejoin HOLD: wrong root physical ID ({stored_root_id} != {root_physical_id})"
+        );
+        let stored_gen = decode_hex_16(&stored_gen_hex)?;
+        let stored_epoch = decode_hex_16(&stored_epoch_hex)?;
+        ensure!(
+            stored_gen == expected_prev_gen,
+            "Joint V3 rejoin HOLD: previous registration generation confirmation mismatch"
+        );
+        ensure!(
+            stored_epoch == expected_prev_epoch,
+            "Joint V3 rejoin HOLD: previous owner epoch confirmation mismatch"
+        );
+
+        let (stored_fqid, old_seq, cred_salt, cred_commit): (
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = db
+            .query_row(
+                "SELECT root_fqid, generation_seq, credential_salt, credential_commitment
+                 FROM joint_v3_root_metadata WHERE singleton = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .context("Joint V3 rejoin HOLD: missing root metadata / credential binding")?;
+        ensure!(
+            stored_fqid == live_fqid,
+            "Joint V3 rejoin HOLD: SyncRoot FQID mismatch ({stored_fqid} != {live_fqid})"
+        );
+        let salt = cred_salt.ok_or_else(|| {
+            anyhow::anyhow!("Joint V3 rejoin HOLD: root has no bound credential commitment")
+        })?;
+        let expected_commit = cred_commit.ok_or_else(|| {
+            anyhow::anyhow!("Joint V3 rejoin HOLD: root credential commitment missing")
+        })?;
+        let actual_commit = compute_credential_commitment(&salt, &root_physical_id, credential)?;
+        ensure!(
+            ct_eq_bytes(actual_commit.as_bytes(), expected_commit.as_bytes()),
+            "Joint V3 rejoin HOLD: credential verification failed"
+        );
+
+        let (before_files, before_tree_digest) = snapshot_plain_tree_content(sync_root)?;
+
+        let mut new_generation = fresh_token_16()?;
+        for _ in 0..8 {
+            if new_generation != stored_gen {
+                break;
+            }
+            new_generation = fresh_token_16()?;
+        }
+        ensure!(
+            new_generation != stored_gen,
+            "Joint V3 rejoin failed to mint distinct registration_generation"
+        );
+        let mut new_owner_epoch = fresh_token_16()?;
+        for _ in 0..8 {
+            if new_owner_epoch != stored_epoch {
+                break;
+            }
+            new_owner_epoch = fresh_token_16()?;
+        }
+        ensure!(
+            new_owner_epoch != stored_epoch,
+            "Joint V3 rejoin failed to mint distinct owner_epoch"
+        );
+        let attempt_hex = hex_bytes(&fresh_token_16()?);
+        let new_gen_hex = hex_bytes(&new_generation);
+        let new_epoch_hex = hex_bytes(&new_owner_epoch);
+        let next_seq = u64::try_from(old_seq)?
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Joint V3 generation_seq overflow"))?;
+
+        let armed = db.execute(
+            "UPDATE joint_v3_root_lifecycle
+             SET state = 'ArmedRejoin', attempt_token = ?1, updated_ms = ?2,
+                 note = 'armed before retired V3 rejoin'
+             WHERE singleton = 1 AND root_physical_id = ?3 AND registration_generation = ?4
+               AND owner_epoch = ?5 AND state = 'Retired'",
+            params![
+                &attempt_hex,
+                now_unix_ms(),
+                &root_physical_id,
+                &stored_gen_hex,
+                &stored_epoch_hex
+            ],
+        )?;
+        ensure!(armed == 1, "Joint V3 rejoin durable CAS arm failed");
+
+        let mut pre_register_failure = 1i32;
+        let raw = unsafe {
+            cs_shell_rejoin_retired_joint_v3(
+                wide(sync_root).as_ptr(),
+                new_generation.as_ptr(),
+                stored_gen.as_ptr(),
+                root_volume,
+                root_file,
+                &mut pre_register_failure,
+            )
+        };
+        if raw != 0 {
+            let revert_state = if pre_register_failure != 0 {
+                "Retired"
+            } else {
+                "StickyUncertain"
+            };
+            let note = format!("native V3 rejoin failed HRESULT 0x{:08X}", raw as u32);
+            let _ = db.execute(
+                "UPDATE joint_v3_root_lifecycle SET state = ?1, updated_ms = ?2, note = ?3
+                 WHERE singleton = 1 AND attempt_token = ?4",
+                params![revert_state, now_unix_ms(), &note, &attempt_hex],
+            );
+            bail!(
+                "Joint V3 retired-root rejoin failed ({revert_state}): HRESULT 0x{:08X}",
+                raw as u32
+            );
+        }
+
+        let verify_rejoin = || -> Result<()> {
+            let observed = observe_joint_v3_registration(sync_root)?.ok_or_else(|| {
+                anyhow::anyhow!("Joint V3 WinRT/CF observation missing after rejoin")
+            })?;
+            ensure!(
+                observed.generation == new_generation
+                    && observed.generation != stored_gen
+                    && observed.root_volume == root_volume
+                    && observed.root_file == root_file,
+                "Joint V3 observed generation/root ID mismatch after rejoin"
+            );
+            ensure!(
+                owned_root_joint_v3(sync_root, Some(&new_generation), root_volume, root_file)?,
+                "Joint V3 CF identity ownership missing after rejoin"
+            );
+            ensure!(
+                !cloud::owned_root(sync_root)?,
+                "legacy/V2 owned_root unexpectedly accepted rejoined V3 identity"
+            );
+            let query = cloud::shell_query_sync_root(sync_root)?;
+            ensure!(
+                query.registry_present
+                    && query.by_id_found
+                    && query.by_folder_found
+                    && query.by_id_property_ids == vec![1, 2, 3, 4, 5, 6, 7]
+                    && query.by_folder_property_ids == vec![1, 2, 3, 4, 5, 6, 7],
+                "Joint V3 dual WinRT 7-definition query mismatch after rejoin"
+            );
+            let (after_files, after_tree_digest) = snapshot_plain_tree_content(sync_root)?;
+            ensure!(
+                after_files == before_files && after_tree_digest == before_tree_digest,
+                "Joint V3 rejoin unexpectedly modified existing plain tree content"
+            );
+            Ok(())
+        };
+
+        if let Err(err) = verify_rejoin() {
+            let msg = format!("{err:#}");
+            let _ = db.execute(
+                "UPDATE joint_v3_root_lifecycle SET state = 'StickyUncertain', updated_ms = ?1, note = ?2
+                 WHERE singleton = 1 AND attempt_token = ?3",
+                params![now_unix_ms(), &msg, &attempt_hex],
+            );
+            return Err(err);
+        }
+
+        let committed = db.execute(
+            "UPDATE joint_v3_root_lifecycle
+             SET registration_generation = ?1, owner_epoch = ?2, state = 'Registered',
+                 updated_ms = ?3, note = 'retired root explicitly rejoined with fresh generation'
+             WHERE singleton = 1 AND state = 'ArmedRejoin' AND attempt_token = ?4",
+            params![&new_gen_hex, &new_epoch_hex, now_unix_ms(), &attempt_hex],
+        )?;
+        ensure!(committed == 1, "Joint V3 rejoin durable CAS commit failed");
+        db.execute(
+            "UPDATE joint_v3_root_metadata
+             SET generation_seq = ?1, previous_registration_generation = ?2,
+                 previous_owner_epoch = ?3, enrollment_mode = 'rejoined_retired',
+                 stopped_at_ms = NULL, retired_at_ms = NULL
+             WHERE singleton = 1",
+            params![i64::try_from(next_seq)?, &stored_gen_hex, &stored_epoch_hex],
+        )?;
+
+        let owner = Self {
+            state_dir: state_dir_buf,
+            state_lease,
+            owner_lock,
+            owner_lock_id,
+            db,
+            sync_root: sync_root.to_path_buf(),
+            root_physical_id,
+            root_fqid: live_fqid,
+            root_volume,
+            root_file,
+            registration_generation: new_generation,
+            owner_epoch: new_owner_epoch,
+            generation_seq: next_seq,
+            cf_connection: None,
+            _active_guard: Some(active_guard),
+        };
+        owner.verify_live_owner()?;
+        Ok(owner)
+    }
+
+    /// Strictly read-only inspection of a Joint V3 owner state directory and sync root.
+    /// Never mutates SQLite, registry, CF registration, or local files.
+    pub fn inspect_root_status(state_dir: &Path, sync_root: &Path) -> Result<JointV3RootStatus> {
+        let sync_canon = sync_root.canonicalize().context("canonicalize sync_root")?;
+        let live_root_physical_id = security::identity(&sync_canon, true).ok();
+        let live_fqid = joint_v3_root_fqid(&sync_canon).ok();
+        let live_v3 = observe_joint_v3_registration(&sync_canon).ok().flatten();
+        let live_v3_qualified = live_v3.is_some();
+        let live_generation_hex = live_v3.map(|o| hex_bytes(&o.generation));
+        let live_v2_or_legacy_detected = !live_v3_qualified
+            && (cloud::owned_root(&sync_canon).unwrap_or(false)
+                || cloud::explorer_registered(&sync_canon).unwrap_or(false));
+
+        let db_path = state_dir.join(OWNER_DB_FILE);
+        if !db_path.is_file() {
+            let phase = if live_v2_or_legacy_detected {
+                JointV3LifecyclePhase::HeldV2NoAutoUpgrade
+            } else {
+                JointV3LifecyclePhase::Uninitialized
+            };
+            return Ok(JointV3RootStatus {
+                lifecycle_phase: phase,
+                durable_state: String::from("NotInitialized"),
+                root_physical_id: None,
+                live_root_physical_id,
+                stored_fqid: None,
+                live_fqid,
+                stored_generation_hex: None,
+                live_generation_hex,
+                owner_epoch_hex: None,
+                generation_seq: 0,
+                credential_bound: false,
+                live_v3_qualified,
+                live_v2_or_legacy_detected,
+                has_uncertain_items: false,
+                acknowledged_item_count: 0,
+                workspace_bindings: Vec::new(),
+            });
+        }
+
+        let db = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .context("open Joint V3 owner DB read-only")?;
+        let row: Option<(String, String, String, String)> = db
+            .query_row(
+                "SELECT root_physical_id, registration_generation, owner_epoch, state
+                 FROM joint_v3_root_lifecycle WHERE singleton = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((stored_root_id, stored_gen_hex, stored_epoch_hex, durable_state)) = row else {
+            let phase = if live_v2_or_legacy_detected {
+                JointV3LifecyclePhase::HeldV2NoAutoUpgrade
+            } else {
+                JointV3LifecyclePhase::Uninitialized
+            };
+            return Ok(JointV3RootStatus {
+                lifecycle_phase: phase,
+                durable_state: String::from("NotInitialized"),
+                root_physical_id: None,
+                live_root_physical_id,
+                stored_fqid: None,
+                live_fqid,
+                stored_generation_hex: None,
+                live_generation_hex,
+                owner_epoch_hex: None,
+                generation_seq: 0,
+                credential_bound: false,
+                live_v3_qualified,
+                live_v2_or_legacy_detected,
+                has_uncertain_items: false,
+                acknowledged_item_count: 0,
+                workspace_bindings: Vec::new(),
+            });
+        };
+
+        let meta_row: Option<(String, i64, Option<String>)> = db
+            .query_row(
+                "SELECT root_fqid, generation_seq, credential_commitment
+                 FROM joint_v3_root_metadata WHERE singleton = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        let (stored_fqid, generation_seq, credential_bound) = match meta_row {
+            Some((fqid, seq, commit)) => (
+                Some(fqid),
+                u64::try_from(seq).unwrap_or(1),
+                commit.is_some(),
+            ),
+            None => (None, 1, false),
+        };
+
+        let uncertain_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM joint_v3_item_publications
+                 WHERE root_physical_id = ?1 AND registration_generation = ?2 AND state != 'Acknowledged'",
+                params![&stored_root_id, &stored_gen_hex],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let acked_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM joint_v3_item_publications
+                 WHERE root_physical_id = ?1 AND registration_generation = ?2 AND state = 'Acknowledged'",
+                params![&stored_root_id, &stored_gen_hex],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let mut workspace_bindings = Vec::new();
+        if let Ok(mut stmt) = db.prepare(
+            "SELECT workspace_physical_id, workspace_path, proof_kind, proof_state_path, joined_epoch
+             FROM joint_v3_workspace_bindings
+             WHERE root_physical_id = ?1 AND registration_generation = ?2
+             ORDER BY joined_ms ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![&stored_root_id, &stored_gen_hex], |r| {
+                Ok(JointV3WorkspaceBindingReceipt {
+                    root_physical_id: stored_root_id.clone(),
+                    root_fqid: stored_fqid.clone().unwrap_or_default(),
+                    registration_generation_hex: stored_gen_hex.clone(),
+                    owner_epoch_hex: r.get(4)?,
+                    workspace_physical_id: r.get(0)?,
+                    workspace_path: r.get(1)?,
+                    proof_kind: r.get(2)?,
+                    proof_state_path: r.get(3)?,
+                })
+            }) {
+                for item in rows.flatten() {
+                    workspace_bindings.push(item);
+                }
+            }
+        }
+
+        let has_uncertain_items = uncertain_count > 0;
+        let wrong_root = live_root_physical_id.as_deref() != Some(stored_root_id.as_str())
+            || (stored_fqid.is_some() && stored_fqid != live_fqid);
+        let stale_gen = live_v3_qualified
+            && live_generation_hex.as_deref() != Some(stored_gen_hex.as_str());
+
+        let lifecycle_phase = if live_v2_or_legacy_detected {
+            JointV3LifecyclePhase::HeldV2NoAutoUpgrade
+        } else if wrong_root {
+            JointV3LifecyclePhase::HeldWrongRoot
+        } else if stale_gen {
+            JointV3LifecyclePhase::HeldStaleGeneration
+        } else if has_uncertain_items
+            || matches!(
+                durable_state.as_str(),
+                "StickyUncertain" | "ArmedRegister" | "ArmedRetire" | "ArmedRejoin"
+            )
+        {
+            JointV3LifecyclePhase::HeldUncertain
+        } else {
+            match durable_state.as_str() {
+                "Registered" if live_v3_qualified => JointV3LifecyclePhase::Active,
+                "Stopped" if live_v3_qualified => JointV3LifecyclePhase::StoppedRearmEligible,
+                "Retired" if !live_v3_qualified => JointV3LifecyclePhase::RetiredRejoinEligible,
+                "RefusedBeforeMutation" if !live_v3_qualified => {
+                    JointV3LifecyclePhase::Uninitialized
+                }
+                _ => JointV3LifecyclePhase::HeldUncertain,
+            }
+        };
+
+        Ok(JointV3RootStatus {
+            lifecycle_phase,
+            durable_state,
+            root_physical_id: Some(stored_root_id),
+            live_root_physical_id,
+            stored_fqid,
+            live_fqid,
+            stored_generation_hex: Some(stored_gen_hex),
+            live_generation_hex,
+            owner_epoch_hex: Some(stored_epoch_hex),
+            generation_seq,
+            credential_bound,
+            live_v3_qualified,
+            live_v2_or_legacy_detected,
+            has_uncertain_items,
+            acknowledged_item_count: usize::try_from(acked_count).unwrap_or(0),
+            workspace_bindings,
+        })
+    }
+
     /// Cleanly disconnects Cloud Filter, reverts any placeholders under `sync_root`
     /// while preserving 100% of original local file bytes, unregisters the Joint V3
     /// SyncRoot (`StorageProviderSyncRootManager::Unregister` + `CfUnregisterSyncRoot`),
     /// and verifies all 4 surfaces (Registry, WinRT ById, WinRT ByFolder, CF) are
-    /// absent and the directory tree is plain NTFS.
+    /// absent and the directory tree is plain NTFS with byte-for-byte content integrity.
     pub(crate) fn projection_retirement_ready(&self) -> Result<()> {
         self.verify_live_owner()?;
-        projection_intent::check_idle(&self.db,&self.state_dir)?;
+        projection_intent::check_idle(&self.db, &self.state_dir)?;
         Ok(())
     }
-
     pub fn retire_and_unregister(mut self) -> Result<JointV3RetirementReceipt> {
         self.projection_retirement_ready()?;
         self.disconnect_cf()?;
@@ -2687,9 +4691,11 @@ impl JointV3RootOwner {
 
         let reverted_placeholders = revert_placeholders_preserving_content(&self.sync_root)?;
         cloud::ensure_plain_tree(&self.sync_root)?;
+        let (before_files, before_tree_digest) = snapshot_plain_tree_content(&self.sync_root)?;
 
         let retire_attempt = hex_bytes(&fresh_token_16()?);
         let gen_hex = self.registration_generation_hex();
+        let epoch_hex = self.owner_epoch_hex();
         let armed = self.db.execute(
             "UPDATE joint_v3_root_lifecycle
              SET state = 'ArmedRetire', attempt_token = ?1, updated_ms = ?2, note = 'armed before V3 unregister'
@@ -2748,20 +4754,39 @@ impl JointV3RootOwner {
 
         cloud::ensure_plain_tree(&self.sync_root)?;
         security::private_dir(&self.sync_root)?;
+        let (after_files, after_tree_digest) = snapshot_plain_tree_content(&self.sync_root)?;
+        if after_files != before_files || after_tree_digest != before_tree_digest {
+            let _ = self.db.execute(
+                "UPDATE joint_v3_root_lifecycle SET state = 'StickyUncertain', updated_ms = ?1,
+                 note = 'post-unregister plain tree content digest mismatch'
+                 WHERE singleton = 1 AND attempt_token = ?2",
+                params![now_unix_ms(), &retire_attempt],
+            );
+            bail!("Joint V3 post-unregister content preservation check failed");
+        }
 
+        let now = now_unix_ms();
         let committed = self.db.execute(
             "UPDATE joint_v3_root_lifecycle
-             SET state = 'Retired', updated_ms = ?1, note = '4-way absence and plain tree verified'
+             SET state = 'Retired', updated_ms = ?1, note = '4-way absence and byte-for-byte plain tree verified'
              WHERE singleton = 1 AND state = 'ArmedRetire' AND attempt_token = ?2",
-            params![now_unix_ms(), &retire_attempt],
+            params![now, &retire_attempt],
         )?;
         ensure!(committed == 1, "Joint V3 retirement durable CAS commit failed");
+        let _ = self.db.execute(
+            "UPDATE joint_v3_root_metadata SET retired_at_ms = ?1, stopped_at_ms = NULL WHERE singleton = 1",
+            params![now],
+        );
 
         let _ = local_managed_repository::PreviewAccessTelemetry::default();
         Ok(JointV3RetirementReceipt {
             root_physical_id: self.root_physical_id.clone(),
+            root_fqid: self.root_fqid.clone(),
             registration_generation_hex: gen_hex,
+            retired_owner_epoch_hex: epoch_hex,
             reverted_placeholders,
+            preserved_file_count: after_files.len(),
+            tree_content_digest: after_tree_digest,
             registry_absent: !query.registry_present,
             winrt_by_id_absent: !query.by_id_found,
             winrt_by_folder_absent: !query.by_folder_found,
@@ -2863,21 +4888,73 @@ mod unit_tests {
 
     #[test]
     fn display_projection_removes_only_default_inclusion_and_accepts_exact_empty() {
-        assert!(projected_v3_resources(&[ID1_INCLUDED_RESOURCE]).is_empty());
-        assert_eq!(projected_v3_resources(&[ID1_INCLUDED_RESOURCE,ID3_CRYPT_RESOURCE,ID7_SPLIT_RESOURCE]),
-            vec![ID3_CRYPT_RESOURCE,ID7_SPLIT_RESOURCE]);
-        assert_eq!(projected_v3_resources(&[(1,231)]),vec![(1,231)]);
-        assert!(verify_entries_match_vector(&[],&[]).is_ok());
-        assert!(verify_entries_match_vector(&[],&[ID7_SPLIT_RESOURCE]).is_err());
-        let old=CustomStateEntry{id:1,id_raw:"1".into(),value:expected_v3_label(1,202).unwrap().into(),
-            icon_reference:"fixture,-202".into()};
-        let semantic=[ID1_INCLUDED_RESOURCE];
-        let old_digest=verify_entries_match_vector(std::slice::from_ref(&old),&semantic).unwrap();
-        assert_eq!(verify_prior_v3_presentation(std::slice::from_ref(&old),&semantic,&old_digest).unwrap(),(old_digest.clone(),false));
-        let new_digest=verify_entries_match_vector(&[],&[]).unwrap();
-        assert_eq!(verify_prior_v3_presentation(&[],&semantic,&new_digest).unwrap(),(new_digest.clone(),true));
-        assert!(verify_prior_v3_presentation(&[],&semantic,&old_digest).is_err());
-        assert!(verify_prior_v3_presentation(&[old],&semantic,&new_digest).is_err());
+        let root_id = "12345678:0000000000000001";
+        let gen_hex = "0123456789abcdef0123456789abcdef";
+        let item_id = "12345678:0000000000000002";
+        assert!(project_v3_display_vector(&[ID1_INCLUDED_RESOURCE]).unwrap().is_empty());
+        assert_eq!(
+            project_v3_display_vector(&[ID1_INCLUDED_RESOURCE, ID3_CRYPT_RESOURCE, ID7_SPLIT_RESOURCE]).unwrap(),
+            vec![ID3_CRYPT_RESOURCE, ID7_SPLIT_RESOURCE]
+        );
+        assert_eq!(project_v3_display_vector(&[(1, 231)]).unwrap(), vec![(1, 231)]);
+        assert!(verify_readback_matches_vector(
+            &JointV3ReadbackObservation::ConfirmedEmpty,
+            &[],
+            root_id,
+            gen_hex,
+            item_id,
+        )
+        .is_ok());
+        assert!(verify_readback_matches_vector(
+            &JointV3ReadbackObservation::ConfirmedEmpty,
+            &[ID7_SPLIT_RESOURCE],
+            root_id,
+            gen_hex,
+            item_id,
+        )
+        .is_err());
+        let old = CustomStateEntry {
+            id: 1,
+            id_raw: "1".into(),
+            value: expected_v3_label(1, 202).unwrap().into(),
+            icon_reference: "fixture,-202".into(),
+        };
+        let semantic = [ID1_INCLUDED_RESOURCE];
+        let old_digest = verify_entries_match_vector(std::slice::from_ref(&old), &semantic).unwrap();
+        let (_, matched_old) = verify_readback_matches_vector(
+            &JointV3ReadbackObservation::ConfirmedNonEmpty(vec![old.clone()]),
+            &semantic,
+            root_id,
+            gen_hex,
+            item_id,
+        )
+        .unwrap();
+        assert_eq!(matched_old, old_digest);
+        let (_, new_digest) = verify_readback_matches_vector(
+            &JointV3ReadbackObservation::ConfirmedEmpty,
+            &[],
+            root_id,
+            gen_hex,
+            item_id,
+        )
+        .unwrap();
+        assert_ne!(new_digest, old_digest);
+        assert!(verify_readback_matches_vector(
+            &JointV3ReadbackObservation::ConfirmedEmpty,
+            &semantic,
+            root_id,
+            gen_hex,
+            item_id,
+        )
+        .is_err());
+        assert!(verify_readback_matches_vector(
+            &JointV3ReadbackObservation::ConfirmedNonEmpty(vec![old]),
+            &[],
+            root_id,
+            gen_hex,
+            item_id,
+        )
+        .is_err());
     }
 
     #[test]
@@ -2974,6 +5051,251 @@ mod unit_tests {
             vec![(1, 202), (3, 241), (4, 242), (6, 244), (7, 245)]
         );
         assert!(!split.contains(&ID5_PACK_RESOURCE));
+    }
+
+    #[test]
+    fn display_projection_omits_only_included_id1_and_preserves_excluded_and_id2_to_id7() {
+        // Included plain -> logical retains (1, 202), display projection is empty!
+        let plain = JointV3ConfiguredPolicy::included_plain();
+        let logical_plain = compose_v3_property_vector(
+            &plain,
+            JointV3LayoutMode::ConfiguredPolicyUnpacked,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(logical_plain, vec![ID1_INCLUDED_RESOURCE]);
+        assert_eq!(project_v3_display_vector(&logical_plain).unwrap(), vec![]);
+        assert_eq!(
+            compose_v3_display_vector(
+                &plain,
+                JointV3LayoutMode::ConfiguredPolicyUnpacked,
+                None,
+                None,
+            )
+            .unwrap(),
+            vec![]
+        );
+
+        // Excluded -> MUST retain (1, 231) in display projection!
+        let excluded = JointV3ConfiguredPolicy {
+            included: false,
+            ..plain
+        };
+        assert_eq!(
+            compose_v3_display_vector(
+                &excluded,
+                JointV3LayoutMode::ConfiguredPolicyUnpacked,
+                None,
+                None,
+            )
+            .unwrap(),
+            vec![ID1_EXCLUDED_RESOURCE]
+        );
+
+        // Failed / Conflict + ID3..ID7 keep exact order and omit only (1, 202).
+        let failed_packed = JointV3ConfiguredPolicy {
+            included: true,
+            sync_health: JointV3SyncHealth::Failed,
+            crypt_configured: true,
+            compress_configured: true,
+            pack_configured: true,
+            preview_configured: true,
+        };
+        assert_eq!(
+            compose_v3_display_vector(
+                &failed_packed,
+                JointV3LayoutMode::PackedMarker2 { members: 2 },
+                None,
+                None,
+            )
+            .unwrap(),
+            vec![
+                ID2_FAILED_RESOURCE,
+                ID3_CRYPT_RESOURCE,
+                ID4_COMPRESS_RESOURCE,
+                ID5_PACK_RESOURCE,
+                ID6_PREVIEW_RESOURCE,
+            ]
+        );
+
+        let conflict_split = JointV3ConfiguredPolicy {
+            sync_health: JointV3SyncHealth::Conflict,
+            ..failed_packed
+        };
+        assert_eq!(
+            compose_v3_display_vector(
+                &conflict_split,
+                JointV3LayoutMode::SplitMarker4 {
+                    data_parts: 3,
+                    wire_bytes: 9_000_000,
+                },
+                Some(true),
+                Some(true),
+            )
+            .unwrap(),
+            vec![
+                ID2_CONFLICT_RESOURCE,
+                ID3_CRYPT_RESOURCE,
+                ID4_COMPRESS_RESOURCE,
+                ID6_PREVIEW_RESOURCE,
+                ID7_SPLIT_RESOURCE,
+            ]
+        );
+
+        // Invalid logical vectors fail closed.
+        assert!(project_v3_display_vector(&[]).is_err());
+        assert!(project_v3_display_vector(&[(3, 241)]).is_err());
+        assert!(project_v3_display_vector(&[(1, 231), (3, 241)]).is_err());
+        assert!(project_v3_display_vector(&[(1, 202), (5, 243), (7, 245)]).is_err());
+    }
+
+    #[test]
+    fn strict_empty_ack_distinguishes_confirmed_empty_from_unreadable_and_malformed() {
+        let root_id = "12345678:0000000000000001";
+        let gen_hex = "0123456789abcdef0123456789abcdef";
+        let item_id = "12345678:0000000000000002";
+
+        let (entries, digest) = verify_readback_matches_vector(
+            &JointV3ReadbackObservation::ConfirmedEmpty,
+            &[],
+            root_id,
+            gen_hex,
+            item_id,
+        )
+        .unwrap();
+        assert!(entries.is_empty());
+        assert!(valid_digest_hex(&digest));
+
+        // Unreadable/unknown or malformed MUST NEVER produce an empty ACK!
+        assert!(verify_readback_matches_vector(
+            &JointV3ReadbackObservation::UnreadableOrUnknown,
+            &[],
+            root_id,
+            gen_hex,
+            item_id,
+        )
+        .is_err());
+        assert!(verify_readback_matches_vector(
+            &JointV3ReadbackObservation::MalformedOrDrifted,
+            &[],
+            root_id,
+            gen_hex,
+            item_id,
+        )
+        .is_err());
+
+        // Stale non-empty (1, 202) MUST NEVER satisfy empty display projection!
+        let stale_plus = vec![CustomStateEntry {
+            id: 1,
+            id_raw: "1".into(),
+            value: expected_v3_label(1, 202).unwrap().into(),
+            icon_reference: r"C:\CloudSync\CloudSyncDesktop.exe,-202".into(),
+        }];
+        assert!(verify_readback_matches_vector(
+            &JointV3ReadbackObservation::ConfirmedNonEmpty(stale_plus),
+            &[],
+            root_id,
+            gen_hex,
+            item_id,
+        )
+        .is_err());
+
+        // ConfirmedEmpty MUST NEVER satisfy a non-empty expected vector (e.g. Excluded)!
+        assert!(verify_readback_matches_vector(
+            &JointV3ReadbackObservation::ConfirmedEmpty,
+            &[ID1_EXCLUDED_RESOURCE],
+            root_id,
+            gen_hex,
+            item_id,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn final_projection_vector_consumes_without_assuming_default_plus_and_blocks_fake_id5_id7() {
+        // Default-plus (1, 202) omitted: plain included -> empty vector!
+        let empty = compose_v3_final_vector(&[], JointV3LayoutMode::ConfiguredPolicyUnpacked).unwrap();
+        assert!(empty.is_empty());
+
+        // Default-plus omitted + crypt/compress/preview + live marker2 pack -> [3, 4, 5, 6]
+        let packed_no_plus = compose_v3_final_vector(
+            &[ID3_CRYPT_RESOURCE, ID4_COMPRESS_RESOURCE, ID6_PREVIEW_RESOURCE],
+            JointV3LayoutMode::PackedMarker2 { members: 2 },
+        )
+        .unwrap();
+        assert_eq!(
+            packed_no_plus,
+            vec![
+                ID3_CRYPT_RESOURCE,
+                ID4_COMPRESS_RESOURCE,
+                ID5_PACK_RESOURCE,
+                ID6_PREVIEW_RESOURCE
+            ]
+        );
+        assert!(!packed_no_plus.contains(&ID1_INCLUDED_RESOURCE));
+
+        // Default-plus omitted + live marker4 split -> [3, 4, 6, 7]
+        let split_no_plus = compose_v3_final_vector(
+            &[ID3_CRYPT_RESOURCE, ID4_COMPRESS_RESOURCE, ID6_PREVIEW_RESOURCE],
+            JointV3LayoutMode::SplitMarker4 {
+                data_parts: 3,
+                wire_bytes: 9_000_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            split_no_plus,
+            vec![
+                ID3_CRYPT_RESOURCE,
+                ID4_COMPRESS_RESOURCE,
+                ID6_PREVIEW_RESOURCE,
+                ID7_SPLIT_RESOURCE
+            ]
+        );
+
+        // Excluded (1, 231) and ID2 failed/conflict preserved unchanged
+        assert_eq!(
+            compose_v3_final_vector(&[ID1_EXCLUDED_RESOURCE], JointV3LayoutMode::ConfiguredPolicyUnpacked)
+                .unwrap(),
+            vec![ID1_EXCLUDED_RESOURCE]
+        );
+        assert!(compose_v3_final_vector(
+            &[ID1_EXCLUDED_RESOURCE],
+            JointV3LayoutMode::PackedMarker2 { members: 2 }
+        )
+        .is_err());
+        assert_eq!(
+            compose_v3_final_vector(&[ID2_FAILED_RESOURCE], JointV3LayoutMode::ConfiguredPolicyUnpacked)
+                .unwrap(),
+            vec![ID2_FAILED_RESOURCE]
+        );
+        assert_eq!(
+            compose_v3_final_vector(&[ID2_CONFLICT_RESOURCE], JointV3LayoutMode::ConfiguredPolicyUnpacked)
+                .unwrap(),
+            vec![ID2_CONFLICT_RESOURCE]
+        );
+
+        // Caller-supplied ID5 or ID7 in base vector MUST be rejected!
+        assert!(compose_v3_final_vector(
+            &[ID3_CRYPT_RESOURCE, ID5_PACK_RESOURCE],
+            JointV3LayoutMode::ConfiguredPolicyUnpacked
+        )
+        .is_err());
+        assert!(compose_v3_final_vector(
+            &[ID3_CRYPT_RESOURCE, ID7_SPLIT_RESOURCE],
+            JointV3LayoutMode::ConfiguredPolicyUnpacked
+        )
+        .is_err());
+
+        // Credential commitment is deterministic for same inputs and rejects wrong secret/empty
+        let salt = "0123456789abcdef0123456789abcdef";
+        let c1 = compute_credential_commitment(salt, "12345678:0000000000000001", "secret-A").unwrap();
+        let c2 = compute_credential_commitment(salt, "12345678:0000000000000001", "secret-A").unwrap();
+        let c3 = compute_credential_commitment(salt, "12345678:0000000000000001", "secret-B").unwrap();
+        assert!(ct_eq_bytes(c1.as_bytes(), c2.as_bytes()));
+        assert!(!ct_eq_bytes(c1.as_bytes(), c3.as_bytes()));
+        assert!(compute_credential_commitment(salt, "12345678:0000000000000001", "   ").is_err());
     }
 }
 

@@ -182,7 +182,7 @@ fn digest_rows(db:&Connection,sql:&str)->Result<BTreeMap<u8,String>>{
     while let Some(r)=rows.next()?{
         let p:String=r.get(0)?;let e:Entry=serde_json::from_str(&r.get::<_,String>(1)?)?;
         let h=groups.entry(prefix(&p)).or_default();h.update(&(p.len() as u64).to_le_bytes());h.update(p.as_bytes());
-        let mut e=e.wire();e.modified=0;h.update(&serde_json::to_vec(&e)?);
+        let mut e=e.wire();e.modified=0;serde_json::to_writer(&mut *h,&e)?;
     }
     Ok(groups.into_iter().map(|(k,v)|(k,v.finalize().to_hex().to_string())).collect())
 }
@@ -230,10 +230,14 @@ pub fn apply_sketch(db:&Index,epoch:&str,seq:u64,removed:&[String],received:&Ent
 }
 pub fn apply_sketch_checked(db:&Index,epoch:&str,seq:u64,removed:&[String],received:&Entries,expected:&BTreeMap<u8,String>,checkpoint:Option<&str>)->Result<()>{
     let t=db.db.unchecked_transaction()?;
-    for p in removed{ensure!(t.execute("DELETE FROM client_entries WHERE scope=1 AND path=?1",[p])?==1,"missing decoded local symbol");}
-    for(p,e)in received{
-        ensure!(valid_path(p)&&e.valid()&&e.exists(),"invalid decoded remote entry");
-        t.execute("INSERT INTO client_entries VALUES(1,?1,?2)",params![p,serde_json::to_string(&e.wire())?])?;
+    {
+        let mut del=t.prepare_cached("DELETE FROM client_entries WHERE scope=1 AND path=?1")?;
+        for p in removed{ensure!(del.execute([p])?==1,"missing decoded local symbol");}
+        let mut ins=t.prepare_cached("INSERT INTO client_entries VALUES(1,?1,?2)")?;
+        for(p,e)in received{
+            ensure!(valid_path(p)&&e.valid()&&e.exists(),"invalid decoded remote entry");
+            ins.execute(params![p,serde_json::to_string(&e.wire())?])?;
+        }
     }
     ensure!(&digest_rows(&t,"SELECT path,entry FROM client_entries WHERE scope=1 ORDER BY path")?==expected,"sketch snapshot verification failed");
     set_cursor(&t,epoch,seq)?;set_checkpoint(&t,checkpoint)?;
@@ -297,7 +301,7 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
                 let subtree=!e.exists()||e.kind=="dir"&&(structural||old.kind!="dir")||old.kind=="dir"&&e.kind!="dir";
                 if subtree{
                     let (lo,hi)=prefix_bounds(&p);
-                    t.execute("INSERT OR IGNORE INTO observed_remove SELECT path FROM client_entries WHERE scope=2 AND path=?1 UNION ALL SELECT path FROM client_entries WHERE scope=2 AND path>=?2 AND path<?3",params![p,lo,hi])?;
+                    t.prepare_cached("INSERT OR IGNORE INTO observed_remove SELECT path FROM client_entries WHERE scope=2 AND path=?1 UNION ALL SELECT path FROM client_entries WHERE scope=2 AND path>=?2 AND path<?3")?.execute(params![p,lo,hi])?;
                     covered.insert(p.clone());
                 }
                 if !e.exists(){continue;}
@@ -423,7 +427,8 @@ pub fn verify_tree(w:&Workspace,db:&Index,root:&str)->Result<bool>{
     Ok(count==tree_digest(db,2,root,false)?.0)
 }
 pub fn prepare(db:&Index)->Result<()>{
-    db.db.execute_batch("
+    let t=db.db.unchecked_transaction()?;
+    t.execute_batch("
         DROP TABLE IF EXISTS temp.sync_plan;DROP TABLE IF EXISTS temp.sync_dirs;DROP TABLE IF EXISTS temp.conflict_dirs;
         CREATE TEMP TABLE sync_plan AS SELECT *,0 AS side,0 AS phase,0 AS depth FROM client_comparison
           WHERE (NOT(lb AND rb AND br=rr) OR path IN(SELECT path FROM client_cloud_remark)) AND NOT cloudsync_excluded(path);
@@ -446,15 +451,15 @@ pub fn prepare(db:&Index)->Result<()>{
     ")?;
     let mut after=String::new();
     loop{
-        let root:Option<String>=db.db.prepare_cached("SELECT path FROM sync_plan WHERE path>?1 AND side=0 AND (lk='dir')<>(rk='dir') ORDER BY path LIMIT 1")?.query_row([&after],|r|r.get(0)).optional()?;
+        let root:Option<String>=t.prepare_cached("SELECT path FROM sync_plan WHERE path>?1 AND side=0 AND (lk='dir')<>(rk='dir') ORDER BY path LIMIT 1")?.query_row([&after],|r|r.get(0)).optional()?;
         let Some(root)=root else{break;};after=root.clone();
         let (lo,hi)=prefix_bounds(&root);
-        let (l,r):(bool,bool)=db.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sync_plan WHERE (path=?1 OR(path>=?2 AND path<?3)) AND NOT lb),EXISTS(SELECT 1 FROM sync_plan WHERE (path=?1 OR(path>=?2 AND path<?3)) AND NOT rb)")?.query_row(params![root,lo,hi],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (l,r):(bool,bool)=t.prepare_cached("SELECT EXISTS(SELECT 1 FROM sync_plan WHERE (path=?1 OR(path>=?2 AND path<?3)) AND NOT lb),EXISTS(SELECT 1 FROM sync_plan WHERE (path=?1 OR(path>=?2 AND path<?3)) AND NOT rb)")?.query_row(params![root,lo,hi],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let side=if l&&!r{1}else{2};
-        db.db.prepare_cached("UPDATE sync_plan SET side=?4 WHERE path=?1 OR(path>=?2 AND path<?3)")?.execute(params![root,lo,hi,side])?;
-        db.db.prepare_cached("INSERT INTO sync_dirs VALUES(?1,?2)")?.execute(params![root,l&&r])?;
+        t.prepare_cached("UPDATE sync_plan SET side=?4 WHERE path=?1 OR(path>=?2 AND path<?3)")?.execute(params![root,lo,hi,side])?;
+        t.prepare_cached("INSERT INTO sync_dirs VALUES(?1,?2)")?.execute(params![root,l&&r])?;
     }
-    db.db.execute_batch("
+    t.execute_batch("
         UPDATE sync_plan SET phase=CASE
           WHEN side=1 THEN CASE WHEN lk='dir' AND rk<>'dir' THEN 0 WHEN lk='' OR(rk='dir' AND lk<>'dir') THEN 2 ELSE 1 END
           WHEN side=2 THEN CASE WHEN rk='dir' AND lk<>'dir' THEN 0 WHEN rk='' OR(lk='dir' AND rk<>'dir') THEN 2 ELSE 1 END
@@ -463,6 +468,7 @@ pub fn prepare(db:&Index)->Result<()>{
         UPDATE sync_plan SET depth=(length(path)-length(replace(path,'/','')))*CASE WHEN phase=2 THEN -1 ELSE 1 END;
         CREATE INDEX sync_plan_order ON sync_plan(phase,depth,path);
     ")?;
+    t.commit()?;
     Ok(())
 }
 pub fn next_preserve(db:&Index,after:&str)->Result<Option<String>>{

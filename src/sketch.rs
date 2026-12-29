@@ -2,7 +2,7 @@
 //! The decoded difference is verified against the server snapshot summaries.
 //! See Yang, Gilad and Alizadeh, Practical Rateless Set Reconciliation,
 //! ACM SIGCOMM 2024, doi:10.1145/3651890.3672219.
-use crate::{index::Index,model::{digest,Entry,Entries,valid_hash,valid_path,summaries},index::Ranges};
+use crate::{index::Index,model::{Entry,Entries,valid_hash,valid_path,summaries},index::Ranges};
 use anyhow::{ensure,Context,Result};
 use rusqlite::{Connection,params,OptionalExtension};
 use serde::{Deserialize,Serialize};
@@ -81,7 +81,7 @@ pub fn token(path:&str,e:&Entry)->Token{
     let mut v=e.wire();v.modified=0;
     let mut h=blake3::Hasher::new_derive_key("CloudSync snapshot symbol v1");
     h.update(&(path.len() as u64).to_le_bytes());h.update(path.as_bytes());
-    h.update(&serde_json::to_vec(&v).expect("entry serialization"));
+    serde_json::to_writer(&mut h,&v).expect("entry serialization");
     Token(*h.finalize().as_bytes())
 }
 pub fn init(db:&Connection)->Result<()>{
@@ -241,6 +241,7 @@ pub fn complete(mut entries:Entries,requested:&[String],received:Entries,summary
 #[cfg(test)]
 mod tests{
     use super::*;
+    use crate::model::digest;
     fn fixture(n:usize)->Entries{(0..n).map(|i|(format!("file-{i:06}"),Entry{kind:"file".into(),hash:digest(&i.to_le_bytes()),size:8,revision:i as u64+1,..Entry::default()})).collect()}
     #[test]
     fn sparse_difference_extends_without_resending_symbols(){

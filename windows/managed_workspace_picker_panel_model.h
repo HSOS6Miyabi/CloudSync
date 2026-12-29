@@ -14,7 +14,7 @@ struct View{
     ViewState state{ViewState::Unavailable};std::wstring title,notice,status,pageLabel,selectionLabel,selectionMore;
     std::vector<std::wstring> breadcrumbLabels,breadcrumbPaths,selectedPaths;std::vector<RowView> rows;
     std::optional<Summary> summary;std::optional<Context> observation;
-    bool visible{},canRefresh{},canFirst{},canNext{},canPreview{},canCancel{},canClear{},nameCipherActive{};
+    bool visible{},canRefresh{},canFirst{},canNext{},canPreview{},canCancel{},canClear{},nameCipherActive{},nameCipherError{};
     transparent_name_crypt::Mode nameCipherMode{transparent_name_crypt::Mode::Auto};
     std::wstring nameCipherStatus;
 };
@@ -65,6 +65,7 @@ class Model{
     bool chinese_{};std::uint64_t sequence_{};ViewState state_{ViewState::Unavailable};
     std::optional<transparent_name_crypt::NameCipher> nameCipher_;
     transparent_name_crypt::Mode nameCipherMode_{transparent_name_crypt::Mode::Auto};
+    bool nameCipherError_{};
     bool qualified()const{return inheritance_&&companion_&&inheritance_->qualified()&&companion_->qualified();}
     std::wstring t(wchar_t const* en,wchar_t const* zh)const{return chinese_?zh:en;}
     std::optional<Pending> begin(std::optional<proof::ProofRequest> request){
@@ -103,12 +104,22 @@ class Model{
     bool set_name_cipher(std::wstring_view password,std::wstring_view salt={},transparent_name_crypt::Mode mode=transparent_name_crypt::Mode::Auto){
         nameCipherMode_=mode;
         if(nameCipher_){nameCipher_->clear();nameCipher_.reset();}
-        if(password.empty())return false;
+        nameCipherError_=false;
+        if(password.empty()){
+            if(!salt.empty())nameCipherError_=true;
+            return false;
+        }
         nameCipher_=transparent_name_crypt::NameCipher::derive(password,salt,mode);
+        if(!nameCipher_.has_value())nameCipherError_=true;
         return nameCipher_.has_value();
     }
-    void clear_name_cipher()noexcept{if(nameCipher_){nameCipher_->clear();nameCipher_.reset();}}
+    void set_name_cipher_error()noexcept{
+        if(nameCipher_){nameCipher_->clear();nameCipher_.reset();}
+        nameCipherError_=true;
+    }
+    void clear_name_cipher()noexcept{if(nameCipher_){nameCipher_->clear();nameCipher_.reset();}nameCipherError_=false;}
     bool name_cipher_active()const noexcept{return nameCipher_.has_value();}
+    bool name_cipher_error()const noexcept{return nameCipherError_;}
     std::wstring decrypt_display_path(std::wstring_view p)const{return nameCipher_?nameCipher_->decrypt_path_lossy(p):std::wstring(p);}
     std::wstring decrypt_display_segment(std::wstring_view s)const{return nameCipher_?nameCipher_->decrypt_segment_lossy(s):std::wstring(s);}
     // A real content attempt invalidates its old tree/inventory proof even
@@ -147,7 +158,7 @@ class Model{
         out.canRefresh=!pending_;out.canCancel=pending_&&!pending_->canceled;
         out.canPreview=editable();out.canClear=editable()&&!session_.selected().empty();
         out.canFirst=editable()&&session_.current_offset()>0;out.canNext=editable()&&session_.next().has_value();out.summary=editable()?summary_:std::nullopt;
-        out.nameCipherActive=nameCipher_.has_value();out.nameCipherMode=nameCipherMode_;
+        out.nameCipherActive=nameCipher_.has_value();out.nameCipherError=nameCipherError_;out.nameCipherMode=nameCipherMode_;
         out.selectedPaths=selected_display_paths(session_.selected());
         if(nameCipher_)for(auto& p:out.selectedPaths)p=nameCipher_->decrypt_path_lossy(p);
         auto total=session_.selected().size();out.selectionLabel=t(L"Draft selected folders: ",L"草稿已选文件夹：")+std::to_wstring(total);
@@ -185,7 +196,9 @@ class Model{
         }
         out.nameCipherStatus=nameCipher_
             ?(t(L"Decryption key active: ",L"已应用解密密钥：本页已解密 ")+std::to_wstring(decryptedDirs)+L" / "+std::to_wstring(totalDirs)+t(L" folder(s) on this page; unmatched folders shown as-is.",L" 个文件夹；未加密或未匹配名称原样显示。"))
-            :t(L"No decryption key applied. Folder names are shown as-is.",L"未提供解密密钥，文件夹名称按原样显示。");
+            :nameCipherError_
+                ?t(L"Could not apply decryption key. Enter a valid decryption key and try again.",L"无法应用解密密钥。请检查并输入有效的解密密钥后重试。")
+                :t(L"No decryption key applied. Folder names are shown as-is.",L"未提供解密密钥，文件夹名称按原样显示。");
         return out;
     }
 };

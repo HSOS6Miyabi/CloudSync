@@ -24,6 +24,8 @@ mod path_policy_provenance;
 // Detached append-only remote head model; no provider mutation caller.
 #[allow(dead_code)]
 mod append_only_heads;
+pub mod controlled_path_policy;
+pub mod remote_preview_pack;
 pub mod recycle;
 pub mod sync;
 pub mod startup;

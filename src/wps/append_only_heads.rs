@@ -174,6 +174,11 @@ impl HeadBody {
         Ok(())
     }
     pub(crate) fn proposed_name(&self)->String{format!("head-{}.json",self.operation)}
+    pub(crate) fn scope(&self)->&HeadScope{&self.scope}
+    pub(crate) fn generation(&self)->u64{self.generation}
+    pub(crate) fn parent_head(&self)->Option<&str>{self.parent_head.as_deref()}
+    pub(crate) fn objects(&self)->&[ObjectRef]{&self.objects}
+    pub(crate) fn operation(&self)->&str{&self.operation}
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -196,6 +201,9 @@ pub(crate) struct ObservedHead {
     reference:ObjectRef, digest:String, tag:String, body:HeadBody, round:RoundProof,
 }
 impl ObservedHead {
+    pub(crate) fn reference(&self)->&ObjectRef{&self.reference}
+    pub(crate) fn digest(&self)->&str{&self.digest}
+    pub(crate) fn body(&self)->&HeadBody{&self.body}
     /// Actual held head bytes and independently observed payloads. The
     /// ordered payload census must exactly match the authenticated head;
     /// provider-generated ID and version are retained distinct from name.

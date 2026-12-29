@@ -226,9 +226,11 @@ public final class Json {
     }
 
     private static final class Parser {
+        private static final int MAX_DEPTH = 256;
         final String s;
         final boolean rejectDuplicateKeys;
         int pos;
+        int depth;
 
         Parser(String s, boolean rejectDuplicateKeys) {
             this.s = s;
@@ -269,47 +271,57 @@ public final class Json {
         }
 
         Map<String, Object> object() {
-            pos++; // {
-            Map<String, Object> out = new LinkedHashMap<>();
-            skipWs();
-            if (pos < s.length() && s.charAt(pos) == '}') {
-                pos++;
-                return out;
-            }
-            while (true) {
+            if (++depth > MAX_DEPTH) throw error("JSON nesting depth exceeds limit (" + MAX_DEPTH + ")");
+            try {
+                pos++; // {
+                Map<String, Object> out = new LinkedHashMap<>();
                 skipWs();
-                if (pos >= s.length() || s.charAt(pos) != '"') throw error("expected object key");
-                String key = string();
-                skipWs();
-                if (pos >= s.length() || s.charAt(pos) != ':') throw error("expected ':'");
-                pos++;
-                if (rejectDuplicateKeys && out.containsKey(key)) {
-                    throw error("duplicate object key: " + key);
+                if (pos < s.length() && s.charAt(pos) == '}') {
+                    pos++;
+                    return out;
                 }
-                out.put(key, value());
-                skipWs();
-                if (pos >= s.length()) throw error("unterminated object");
-                char c = s.charAt(pos++);
-                if (c == '}') return out;
-                if (c != ',') throw error("expected ',' or '}'");
+                while (true) {
+                    skipWs();
+                    if (pos >= s.length() || s.charAt(pos) != '"') throw error("expected object key");
+                    String key = string();
+                    skipWs();
+                    if (pos >= s.length() || s.charAt(pos) != ':') throw error("expected ':'");
+                    pos++;
+                    if (rejectDuplicateKeys && out.containsKey(key)) {
+                        throw error("duplicate object key: " + key);
+                    }
+                    out.put(key, value());
+                    skipWs();
+                    if (pos >= s.length()) throw error("unterminated object");
+                    char c = s.charAt(pos++);
+                    if (c == '}') return out;
+                    if (c != ',') throw error("expected ',' or '}'");
+                }
+            } finally {
+                depth--;
             }
         }
 
         List<Object> array() {
-            pos++; // [
-            List<Object> out = new ArrayList<>();
-            skipWs();
-            if (pos < s.length() && s.charAt(pos) == ']') {
-                pos++;
-                return out;
-            }
-            while (true) {
-                out.add(value());
+            if (++depth > MAX_DEPTH) throw error("JSON nesting depth exceeds limit (" + MAX_DEPTH + ")");
+            try {
+                pos++; // [
+                List<Object> out = new ArrayList<>();
                 skipWs();
-                if (pos >= s.length()) throw error("unterminated array");
-                char c = s.charAt(pos++);
-                if (c == ']') return out;
-                if (c != ',') throw error("expected ',' or ']'");
+                if (pos < s.length() && s.charAt(pos) == ']') {
+                    pos++;
+                    return out;
+                }
+                while (true) {
+                    out.add(value());
+                    skipWs();
+                    if (pos >= s.length()) throw error("unterminated array");
+                    char c = s.charAt(pos++);
+                    if (c == ']') return out;
+                    if (c != ',') throw error("expected ',' or ']'");
+                }
+            } finally {
+                depth--;
             }
         }
 

@@ -78,11 +78,12 @@ fn rows_sql(scope:i64)->Result<&'static str>{
         _=>anyhow::bail!("invalid range scope"),
     }
 }
-fn add_record(hash:&mut blake3::Hasher,path:&str,entry:&Entry)->Result<()>{
+fn add_record(hash:&mut blake3::Hasher,path:&str,entry:&Entry,buf:&mut Vec<u8>)->Result<()>{
     let mut e=entry.wire();e.modified=0;
-    let value=serde_json::to_vec(&e)?;
+    buf.clear();
+    serde_json::to_writer(&mut *buf,&e)?;
     hash.update(&(path.len() as u64).to_le_bytes());hash.update(path.as_bytes());
-    hash.update(&(value.len() as u64).to_le_bytes());hash.update(&value);Ok(())
+    hash.update(&(buf.len() as u64).to_le_bytes());hash.update(buf);Ok(())
 }
 fn add_leaf(hash:&mut blake3::Hasher,key:u16,digest:&str){
     hash.update(&key.to_be_bytes());hash.update(digest.as_bytes());
@@ -129,24 +130,27 @@ pub fn refresh(db:&Connection,scope:i64)->Result<usize>{
     let mut q=db.prepare_cached(sql)?;
     let mut put=db.prepare_cached("INSERT INTO range_leaves VALUES(?1,?2,?3) ON CONFLICT(scope,leaf) DO UPDATE SET hash=excluded.hash")?;
     let mut del=db.prepare_cached("DELETE FROM range_leaves WHERE scope=?1 AND leaf=?2")?;
+    let mut json_buf=Vec::with_capacity(256);
     for &key in &dirty{
         let mut rows=q.query([i64::from(key)])?;
         let mut hash=blake3::Hasher::new_derive_key("CloudSync range leaf v1");
         let mut any=false;
         while let Some(r)=rows.next()?{
             let p:String=r.get(0)?;let raw:String=r.get(1)?;
-            add_record(&mut hash,&p,&serde_json::from_str(&raw)?)?;any=true;
+            add_record(&mut hash,&p,&serde_json::from_str(&raw)?,&mut json_buf)?;any=true;
         }
         if any{put.execute(params![scope,i64::from(key),hash.finalize().to_hex().to_string()])?;}
         else{del.execute(params![scope,i64::from(key)])?;}
         changed.insert(branch(key));
     }
+    let mut put_branch=db.prepare_cached("INSERT INTO range_branches VALUES(?1,?2,?3) ON CONFLICT(scope,branch) DO UPDATE SET hash=excluded.hash")?;
+    let mut del_branch=db.prepare_cached("DELETE FROM range_branches WHERE scope=?1 AND branch=?2")?;
     for key in changed{
         let children=leaves(db,scope,&[key])?;
         if let Some(hash)=branch_hashes(&children)?.get(&key){
-            db.prepare_cached("INSERT INTO range_branches VALUES(?1,?2,?3) ON CONFLICT(scope,branch) DO UPDATE SET hash=excluded.hash")?.execute(params![scope,i64::from(key),hash])?;
+            put_branch.execute(params![scope,i64::from(key),hash])?;
         }else{
-            db.prepare_cached("DELETE FROM range_branches WHERE scope=?1 AND branch=?2")?.execute(params![scope,i64::from(key)])?;
+            del_branch.execute(params![scope,i64::from(key)])?;
         }
     }
     db.prepare_cached("DELETE FROM range_dirty WHERE scope=?1")?.execute([scope])?;
@@ -163,28 +167,34 @@ fn refresh_dense(db:&Connection,scope:i64,dirty:&[u16])->Result<usize>{
     };
     {
         let mut query=db.prepare_cached(sql)?;let mut rows=query.query([])?;
+        let mut json_buf=Vec::with_capacity(256);
         while let Some(row)=rows.next()?{
             let path:String=row.get(0)?;let key=usize::from(leaf(&path));
             if !active[key]{continue;}
             let raw:String=row.get(1)?;
             let hash=hashes[key].get_or_insert_with(||Box::new(blake3::Hasher::new_derive_key("CloudSync range leaf v1")));
-            add_record(hash,&path,&serde_json::from_str(&raw)?)?;
+            add_record(hash,&path,&serde_json::from_str(&raw)?,&mut json_buf)?;
         }
     }
     let mut branches=BTreeSet::new();
-    for &key in dirty{
-        if let Some(hash)=hashes[usize::from(key)].take(){
-            db.prepare_cached("INSERT INTO range_leaves VALUES(?1,?2,?3) ON CONFLICT(scope,leaf) DO UPDATE SET hash=excluded.hash")?
-                .execute(params![scope,i64::from(key),hash.finalize().to_hex().to_string()])?;
-        }else{db.prepare_cached("DELETE FROM range_leaves WHERE scope=?1 AND leaf=?2")?.execute(params![scope,i64::from(key)])?;}
-        branches.insert(branch(key));
+    {
+        let mut put=db.prepare_cached("INSERT INTO range_leaves VALUES(?1,?2,?3) ON CONFLICT(scope,leaf) DO UPDATE SET hash=excluded.hash")?;
+        let mut del=db.prepare_cached("DELETE FROM range_leaves WHERE scope=?1 AND leaf=?2")?;
+        for &key in dirty{
+            if let Some(hash)=hashes[usize::from(key)].take(){
+                put.execute(params![scope,i64::from(key),hash.finalize().to_hex().to_string()])?;
+            }else{del.execute(params![scope,i64::from(key)])?;}
+            branches.insert(branch(key));
+        }
     }
     drop(hashes);
+    let mut put_branch=db.prepare_cached("INSERT INTO range_branches VALUES(?1,?2,?3) ON CONFLICT(scope,branch) DO UPDATE SET hash=excluded.hash")?;
+    let mut del_branch=db.prepare_cached("DELETE FROM range_branches WHERE scope=?1 AND branch=?2")?;
     for key in branches{
         let children=leaves(db,scope,&[key])?;
         if let Some(hash)=branch_hashes(&children)?.get(&key){
-            db.prepare_cached("INSERT INTO range_branches VALUES(?1,?2,?3) ON CONFLICT(scope,branch) DO UPDATE SET hash=excluded.hash")?.execute(params![scope,i64::from(key),hash])?;
-        }else{db.prepare_cached("DELETE FROM range_branches WHERE scope=?1 AND branch=?2")?.execute(params![scope,i64::from(key)])?;}
+            put_branch.execute(params![scope,i64::from(key),hash])?;
+        }else{del_branch.execute(params![scope,i64::from(key)])?;}
     }
     db.prepare_cached("DELETE FROM range_dirty WHERE scope=?1")?.execute([scope])?;
     Ok(dirty.len())

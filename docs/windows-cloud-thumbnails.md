@@ -6,13 +6,9 @@ Explorer `IThumbnailProvider`（`CloudSyncThumbnail.dll`）及其注册、回退
 
 ## 行为
 
-- 当文件位于已注册的 CloudSync WPS 同步根下、且 Desktop 正在运行 WPS 365 云端媒体服务时，
-  Explorer 缩略图优先调用本机回环服务获取 **WPS 原生云端缩略图**（`max_edge=256`），不下载原文件。
-- 文件不在 WPS 同步根、或云端缩略图失败且本地已有内容时，回退到安装前生效的缩略图处理器
-  （图片：系统 `Photo Thumbnail Provider`；Office：原 `IExtractImage` 处理器），图片还有
-  WIC 本地解码兜底。不会改变非 CloudSync 文件原有的缩略图行为。
-- 云独占占位文件（`FILE_ATTRIBUTE_OFFLINE` / `RECALL_ON_OPEN` / `RECALL_ON_DATA_ACCESS`）
-  在云端失败时不读取本地内容，避免 Explorer 为生成缩略图而触发整文件水合/下载；此时显示通用图标。
+- **本地已落盘文件严格本地优先（`local_first`）**：当文件本地已完整存在（非云占位符）时，`CloudSyncThumbnail.dll` 优先尝试本地缩略图链路（图片走内置 WIC 解码，文档/视频走保存的原始/系统处理器或只读系统 ProgID 发现 + 真实性校验），不会在本地已有可用缩略图/缓存时去云端重复拉取或重新下载原文件；仅当本地无可用缩略图且位于已注册的 CloudSync 同步根内时，才回退到本机回环云端媒体服务。
+- 当文件为**云独占占位文件**（`FILE_ATTRIBUTE_OFFLINE` / `RECALL_ON_OPEN` / `RECALL_ON_DATA_ACCESS` 或 CFAPI `PARTIAL`/`PARTIALLY_ON_DISK`）且位于已注册的 CloudSync 同步根下时，跳过本地解码，直接调用本机回环服务的 `/v1/snapshot` + `/v1/thumbnail`（`max_edge = min(cx, 1024)`，范围夹紧 `[16, 1024]`），**绝不下载/水合原文件**；云端失败时直接返回失败由 Explorer 显示通用图标，不触发本地水合。
+- 文件不在 CloudSync 同步根时，回退到安装前保存的缩略图处理器（图片：WIC / 系统 `Photo Thumbnail Provider`；视频/文档：原 `IThumbnailProvider` 或 `IExtractImage` 处理器），不会改变非 CloudSync 文件的原有缩略图行为。
 - 仅实现缩略图；Explorer 详细信息面板的云属性（`IPropertyStore`）未实现，云属性仍在 GUI 预览面板。
 
 ## 组件
@@ -52,14 +48,23 @@ Explorer 的缩略图流水线对 `IThumbnailProvider` 的**进程外隔离宿�
    DPAPI 二进制值 `CloudMediaToken` 并 `CryptUnprotectData`；仅走 `127.0.0.1:<port>`，无代理；
    令牌只出现在 WinHTTP `Authorization: Bearer` 头中，不写日志/不落盘明文。
 4. `GET /v1/snapshot`（≤64 MiB，WinHTTP 超时 1.2s/1.2s/3s/4s）→ 按相对路径（先精确、再大小写
-   不敏感）找条目，取 `hash`/`modified`/`size`；`GET /v1/thumbnail?...&max_edge=256`
-   （≤8 MiB）→ 校验 200 与 `image/*` → WIC 解码/缩放（不放大，最大 256；≤8 MiB、源码尺寸上限
+   不敏感）找条目，取 `hash`/`modified`/`size`；`GET /v1/thumbnail?...&max_edge=<min(cx, 1024)>`
+   （`cx` 先夹紧到 `[16, 1024]`；响应体 ≤8 MiB）→ 校验 HTTP 200、`Content-Type: image/*`、
+   `x-cloudsync-thumbnail-source` 与真实位图内容 → WIC 解码/缩放（不放大，源码尺寸上限
    16384）→ `HBITMAP` + `WTSAT_ARGB/RGB`。
-5. 服务端按 WPS 存储配置的 `thumbnail_policy`（GUI 启动服务时会注入
-   `CLOUDSYNC_WPS_THUMBNAIL_POLICY=cloud_first`，除非配置显式指定 `local`/`local_first`）决定来源；
-   响应头 `x-cloudsync-thumbnail-source` 为 `cloud` 或 `local`，两者都可作为 Explorer 缩略图返回。
-6. 失败回退顺序：原始 HKCU 处理器（`Thumbnail\Original`）→ 系统默认处理器（`Thumbnail\Fallback`）
-   → 图片 WIC 本地解码 → Office `IExtractImage`（`Thumbnail\ExtractImage`）。云独占占位符跳过本地回退。
+5. 服务端按存储配置决定缩略图策略：Desktop 与 `windows/wps_thumbnail_policy.h` 默认策略为
+   **`local_first`**（除非显式配置 `cloud_first` / `local`）。客户端在
+   `shell_thumbnail_dispatch.h::classify_cloud_source` 中严格仅接受
+   `x-cloudsync-thumbnail-source` 为 **`cloud`**、**`local`** 或 **`managed`**（大小写不敏感、
+   去首尾 ASCII 空白）；明确拒绝 `icon`、`default_icon`、`fallback`、缺失头或任何未知值。
+6. 本地优先 / 失败回退顺序（`shell_thumbnail.cpp::try_local_fallback`）：
+   - 非占位符（完整本地文件）先尝试本地链路：图片先走 WIC 本地解码；非图片（视频/文档）依次尝试
+     已保存的原始 HKCU 处理器（`Thumbnail\Original`）→ 已保存的系统回退处理器（`Thumbnail\Fallback`；
+     若两者皆空则在只读模式下查询 `HKLM` / `SystemFileAssociations` / `UserChoice\ProgId` / `HKCR\<ProgId>`，
+     **不写入注册表、不修改用户默认关联**）→ Office `IExtractImage`（`Thumbnail\ExtractImage`）。
+     每次外部处理器返回的位图都必须通过反默认图标与非空白真实性校验（`verify_bitmap_authenticity`）。
+   - 若本地链路失败且文件位于已注册同步根，再请求本机回环云端服务。
+   - 云独占占位符直接走云端服务，云端失败时直接返回失败，跳过一切本地打开/回退，绝不触发水合。
 
 #### 安全边界
 
@@ -72,10 +77,60 @@ Explorer 的缩略图流水线对 `IThumbnailProvider` 的**进程外隔离宿�
 
 ### 注册的扩展（18）
 
-图片：`.jpg .jpeg .jpe .jfif .png .webp .bmp .gif .tif .tiff`；
-视频：`.mp4`；
-文档：`.pdf .pptx .docx .xlsx .ppt .doc .xls`。WPS 是否对某类型提供云缩略图由 WPS 决定；
-不支持的返回 404 时走本地回退或通用图标。
+共在 `windows/installer/register-shell.ps1` 注册 **18** 个扩展：
+- 图片（10）：`.jpg .jpeg .jpe .jfif .png .webp .bmp .gif .tif .tiff`
+- 视频（1）：`.mp4`
+- 文档（7）：`.pdf .pptx .docx .xlsx .ppt .doc .xls`
+
+纯文本 `.txt` 及未授权扩展不注册为缩略图处理器，也由 `classify_preview_media_support` 明确归类为不支持，避免误把默认图标当作缩略图。
+
+## R2-6：文档与视频缩略图（Windows 11 / Server 2025 x64 + 跨设备自托管 HTTP 206 Range）
+
+### 1. 文档与视频 Windows Shell 关联及渲染支持矩阵
+
+| 媒体类型 | 扩展名 | 本地 Shell 关联/回退策略（不改 `UserChoice` / 系统 ProgID） | 自托管 Preview Pack 原生渲染器（`CloudSyncResidentWorker.exe`，零能力 AppContainer） | 预期行为与边界 |
+| --- | --- | --- | --- | --- |
+| PDF 文档 | `.pdf` | 仅写每用户 `HKCU\Software\Classes\.pdf\ShellEx\{e357fccd-...}`；本地优先只读查询 `Original` / `Fallback` / `UserChoice` ProgID，绝不修改用户默认 PDF 打开方式 | 支持（`Windows.Data.Pdf`，首页面渲染） | 真实页面内容通过真实性校验后返回；空白/纯白或系统默认图标一律拒绝 |
+| OOXML 文档 | `.docx`（及 `.xlsx`/`.pptx`） | 仅写每用户扩展 `ShellEx`；本地优先尝试已保存处理器与 `IExtractImage` | 支持（受限有界 OOXML 渲染器） | 真实文档渲染图通过真实性校验；不调用 Office COM 进程外自动化 |
+| 纯文本 | `.txt` | **不注册** Shell 缩略图处理器 | **显式不支持**（`PreviewMediaSupport::Unsupported { reason: "plain_text_no_native_renderer" }`） | 在进入暂存/打开原文件之前即被拒绝（0 次原文件打开），不发布假缩略图 |
+| 旧版二进制 Office | `.doc` / `.xls` / `.ppt` | 保留每用户 `ShellEx` 代理与本地/云端回退 | **显式不支持**自托管原生渲染（`legacy_binary_office_unsupported`） | 不进入 AppContainer 渲染；仅可消费合法本地/云端已有缩略图 |
+| MP4 视频 | `.mp4` | 仅写每用户扩展 `ShellEx`；本地优先尝试系统 `SystemFileAssociations\video` / 已保存处理器 | 支持（Media Foundation `IMFSourceReader` H.264 解码首帧） | 真实视频画面通过真实性校验；损坏视频（`video-corrupt.mp4`）或全黑帧干净失败，绝不产出空白/默认图标 PNG |
+
+> **零关联篡改约束**：`register-shell.ps1` 与 `shell_thumbnail.cpp::discover_readonly_system_provider` 均只做**只读**查询 `HKCU\...\Explorer\FileExts\.ext\UserChoice\ProgId`、`HKCR\<ProgId>`、`HKLM\Software\Classes\SystemFileAssociations\*`，绝不写入或篡改全局默认应用关联（`UserChoice`）或任何第三方/系统 ProgID。
+
+### 2. 严格反默认图标与非空白位图真实性策略
+
+为防止 OS 默认图标、ProgID 图标回退、解码失败的全黑视频帧或全白空白页冒充真实缩略图，R2-6 在 C++ Shell 侧与 Rust 渲染/打包侧同时实施强制闸门：
+
+1. **Shell 端（`native/shell_thumbnail_dispatch.h::assess_bgra_bitmap` + `native/shell_thumbnail.cpp::verify_bitmap_authenticity`）**：
+   - 拒绝未授权扩展（`MediaKind::Unsupported`）、非法尺寸、全透明/空白位图（`BlankOrTransparent`）。
+   - 对 `Video` 与 `Document` 拒绝单色/近似单色位图（RGB 最大通道极差 `spread <= 2` → `UniformColor`）。
+   - 通过只读 `SHGetFileInfoW(..., SHGFI_USEFILEATTRIBUTES)`（不打开原文件、不触发水合）提取该扩展的 32px / 48px / 256px 系统默认图标，对比整图像素、16×16 特征网格 MAD 及不透明包围盒（捕获居中/留白的默认图标），命中即判 `MatchesDefaultIcon` 并丢弃位图。
+   - HTTP 响应头 `x-cloudsync-thumbnail-source` 仅允许 `cloud` / `local` / `managed`，任何 `icon`/`default_icon`/`fallback` 或缺失头均在解码前拒绝。
+2. **Rust 原生渲染与发布端（`src/preview_pack.rs::validate_native_rendered_preview` + `src/native_preview_renderer.rs`）**：
+   - 每次 `CloudSyncResidentWorker.exe` 返回 PNG 后立即解码像素统计 `visible_pixels`、`luma_min`、`luma_max`、`luma_spread`、`luma_stddev`。
+   - 对 `mp4`/`pdf`/`docx`/`xlsx`/`pptx` 强制 `visible_pixels > 0` 且 `luma_spread > 2`，全黑视频帧、纯白空白文档帧与全透明图在打包前即被拒绝，永远不会进入加密 Preview Pack。
+
+### 3. 跨设备自托管 HTTP 206 Range 消费契约
+
+由 `tests/r2_6_doc_video_cross_device_thumbnail_acceptance.rs` 在 Windows x64 上端到端验证：
+
+- **Device A（发布端）**：通过 `QualifiedWorkerDeployment::provision_fresh` 启动零能力 AppContainer `CloudSyncResidentWorker.exe`，渲染 `doc-report.pdf`、`doc-handbook.docx`、`video-sample.mp4`，校验帧真实性后加密打包为目录分组 `Domain::Preview` 不可变包与密封清单；确认密文无 `%PDF-` / `PK\x03\x04` / `ftyp` / `\x89PNG` 与明文文件名泄漏。
+- **受控自托管 HTTP 206 Range 后端**：仅暴露 `GET /manifest/<gen>`（`200 OK`，`Content-Encoding: identity`）与 `GET /pack/<pack_id>`（严格 `Range: bytes=<start>-<end>` → `206 Partial Content`、`Content-Range`、`Content-Encoding: identity`），非 206 全包响应与篡改字节均被客户端拒绝。
+- **Device B（第二台 x64 只读消费端）**：
+  - **零原文件下载、零本地 Worker**：Device B 无本地原文件、无本地 `CloudSyncResidentWorker.exe`（`current_native_worker_local_reference == None`），仅凭共享只读发布引用（`SharedNativePublicationGrant::shared_reference()`）与仓库密钥即可解码验证全部缩略图，与 Device A 逐字节 SHA-256 一致。
+  - **精确单片 Range 传输**：单条读取 `video-sample.mp4` 时，HTTP 206 传输字节数严格等于该条记录的加密切片长度且严格小于整个目录包大小；批量读取视口时仅拉取清单一次与合并后的连续 206 区间。
+  - **本地缓存优先**：Device B 二次读取命中本地缩略图缓存时产生 **0 次 HTTP 请求、0 网络字节、0 原文件打开/下载**。
+  - **安全失败关闭**：错误密钥、过期/不存在 generation、吊销授权、非法 HTTP 200 全包响应、1 bit 密文篡改均拒绝且不泄漏任何缩略图字节。
+
+### 4. 与 R2-5 及 R2-7 的接口边界
+
+- **与 R2-5（WPS 在线加密 Preview Pack 发布）的边界**：
+  - WPS 云端 Preview Pack 的在线发布流程由 **R2-5** 负责，R2-6 不重复实现 WPS 云端发布逻辑。
+  - R2-6 仅以只读方式消费 `src/wps_preview_read_bridge.rs`（`WpsManagedPreviewReadBridge` / `read_explicit_wps_managed_preview`）与 `wps365_sdk::client::StrictRawRangeGrantV2` / `ExpectedRawObjectV2` / `ApprovedRawStorageV2` 的严格 HTTP 206 输出契约：当授权过期、内容版本变更或权柄吊销时，明确返回 HOLD / `Failure::Unavailable`，**绝不静默回退到第三方厂商缩略图或触发原文件下载**。
+- **与 R2-7（最终机器级安装包）的边界与核对项**：
+  - 核查发现 `windows/installer/register-shell-machine.ps1` 当前在 `Assert-Shape`（第 184 行）中校验 `HKLM\Software\Classes\CLSID\{c41ee697-c171-4b53-bc66-d48830897a50}` 允许 `DisableProcessIsolation` 值，但在实际写入阶段（第 200–202 行）遗漏了写入 `DisableProcessIsolation = 1`（`DWord`）。
+  - R2-6 不跨轨修改机器级安装脚本；**R2-7 在产出最终全局安装包时需同步补齐 `register-shell-machine.ps1` 的 `DisableProcessIsolation = 1` 写入，并与 `tests/windows-machine-stream-hash.ps1` 对齐校验**，确保机器级安装下 Explorer 同样走进程内 `IInitializeWithItem` 路径（与 `register-shell.ps1` / `register-thumbnail-class.ps1` 保持一致）。
 
 ## 注册 / 卸载
 
@@ -125,8 +180,9 @@ PASS: live IShellItemImageFactory used the registered CloudSync thumbnail handle
   `/v1/thumbnail` 的 WPS 云端能力由云端媒体服务自身的测试与文档覆盖；本 provider 只消费该 HTTP API。
 - GUI 必须在运行且 WPS 模式已连接（云端媒体服务启动）时才提供 endpoint；GUI 未运行或服务启动中时，
   云端占位文件退回通用图标（本地普通文件仍走原处理器），不会为了缩略图启动整文件下载。
-- 云端媒体服务若配置了显式 `thumbnail_policy=local`，provider 尊重服务端策略（云端独占文件可能
-  404/回退）；默认 GUI 注入 `cloud_first`。
+- 云端媒体服务若配置了显式 `thumbnail_policy=local` 或 `cloud_first`，provider 尊重服务端策略；
+  Desktop 与 `windows/wps_thumbnail_policy.h` 默认策略为 `local_first`（本地已完整落盘文件优先本地
+  缩略图，云独占占位符走云端缩略图且失败时不水合）。
 - 未实现 `IPropertyStore` 云属性、未注册 `.heic`/`.wps`/`.et`/`.dps` 等其余类型；未在 ARM64 实机
   或 signed MSIX 安装包上验证缩略图（MSIX 构建仍使用同一 HKCU 关联 + HKLM 类注册方式；
   `build-shell-package.ps1` 未新增 `ThumbnailHandler` 清单项）。

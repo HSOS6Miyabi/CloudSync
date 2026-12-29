@@ -300,18 +300,20 @@ target_link_libraries(CloudSyncManagedMasterBindingTest PRIVATE Crypt32)
 
 add_library(CloudSyncThumbnail SHARED ../native/shell_thumbnail.cpp shell_thumbnail.def)
 add_executable(CloudSyncThumbnailTest thumbnail_test.cpp)
+add_executable(CloudSyncThumbnailDocVideoFixture EXCLUDE_FROM_ALL thumbnail_doc_video_fixture.cpp)
 add_executable(CloudSyncThumbnailLocalPriorityContractTest EXCLUDE_FROM_ALL ../tests/thumbnail_local_priority_contract.cpp)
 add_executable(CloudSyncDesktopCloudMediaHttpTest EXCLUDE_FROM_ALL desktop_cloud_media_http_test.cpp)
 target_compile_definitions(CloudSyncDesktopCloudMediaHttpTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(CloudSyncDesktopCloudMediaHttpTest PRIVATE /utf-8 /W4)
 target_link_libraries(CloudSyncDesktopCloudMediaHttpTest PRIVATE winhttp ws2_32)
-foreach(target CloudSyncThumbnail CloudSyncThumbnailTest)
+foreach(target CloudSyncThumbnail CloudSyncThumbnailTest CloudSyncThumbnailDocVideoFixture)
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(${target} PRIVATE /utf-8 /W4)
-    target_link_libraries(${target} PRIVATE ole32 shell32 shlwapi gdi32 windowscodecs winhttp crypt32 advapi32 uuid ws2_32)
+    target_link_libraries(${target} PRIVATE ole32 shell32 shlwapi gdi32 user32 windowscodecs winhttp crypt32 advapi32 uuid ws2_32)
 endforeach()
 
 target_link_libraries(CloudSyncThumbnail PRIVATE CldApi)
+target_link_libraries(CloudSyncThumbnailDocVideoFixture PRIVATE mfplat mfreadwrite mfuuid bcrypt)
 
 add_executable(CloudSyncIpcTest ipc_smoke.cpp)
 target_compile_definitions(CloudSyncIpcTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -322,6 +324,9 @@ add_executable(CloudSyncExplorerItemStatusContractTest EXCLUDE_FROM_ALL explorer
 target_compile_options(CloudSyncExplorerItemStatusContractTest PRIVATE /utf-8 /W4)
 add_executable(CloudSyncExplorerJointProcessorProjectionTest EXCLUDE_FROM_ALL explorer_joint_processor_projection_test.cpp)
 target_compile_options(CloudSyncExplorerJointProcessorProjectionTest PRIVATE /utf-8 /W4)
+add_executable(CloudSyncExplorerJointV3DesktopRouteTest EXCLUDE_FROM_ALL explorer_joint_v3_desktop_route_test.cpp)
+target_compile_features(CloudSyncExplorerJointV3DesktopRouteTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncExplorerJointV3DesktopRouteTest PRIVATE /utf-8 /W4 /WX)
 # Pure agent-output contracts; opt-in, no product launch, no install, no registration.
 add_executable(CloudSyncAgentLineFramerContractTest EXCLUDE_FROM_ALL agent_line_framer_contract_test.cpp)
 target_compile_options(CloudSyncAgentLineFramerContractTest PRIVATE /utf-8 /W4)
@@ -379,3 +384,7 @@ target_link_directories(CloudSyncSelectiveDecryptUiTest PRIVATE "${CMAKE_CURRENT
 target_link_libraries(CloudSyncSelectiveDecryptUiTest PRIVATE WindowsApp Microsoft.WindowsAppRuntime.Bootstrap ole32 user32 gdi32 gdiplus bcrypt crypt32)
 add_custom_command(TARGET CloudSyncSelectiveDecryptUiTest POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     "${BOOTSTRAP_DLL}" "$<TARGET_FILE_DIR:CloudSyncSelectiveDecryptUiTest>")
+
+add_executable(CloudSyncR27WorkspaceOptionsTest EXCLUDE_FROM_ALL r2_7_workspace_options_view_test.cpp)
+target_compile_features(CloudSyncR27WorkspaceOptionsTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncR27WorkspaceOptionsTest PRIVATE /utf-8 /W4 /WX /UNDEBUG)

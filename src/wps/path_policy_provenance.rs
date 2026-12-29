@@ -39,6 +39,13 @@ impl FreshScopeProjection {
             "invalid WPS exact canonical root display");
         Ok(Self { scope_digest:scope_digest.into(), group_id, folder_id, display:display.into() })
     }
+    pub(crate) fn scope_digest(&self) -> &str { &self.scope_digest }
+    pub(crate) fn group_id(&self) -> i64 { self.group_id }
+    pub(crate) fn folder_id(&self) -> i64 { self.folder_id }
+    pub(crate) fn display(&self) -> &str { &self.display }
+    pub(crate) fn verify_projected_path(&self, path: &str, remote: &RemoteStamp) -> Result<()> {
+        self.require_path(path, remote)
+    }
     fn require_path(&self, path: &str, remote: &RemoteStamp) -> Result<()> {
         let (root, tail) = path.split_once('/').context("WPS projected file outside fresh root")?;
         ensure!(root == self.display && !tail.is_empty() && remote.group_id == self.group_id,
@@ -81,6 +88,7 @@ impl PolicyIndexBinding {
         ensure!(lower_hex(&policy_fingerprint, 64), "invalid WPS path-policy fingerprint");
         Ok(Self { schema: 1, scope_digest: scope.scope_digest.clone(), policy_fingerprint, projection:checked })
     }
+    pub(crate) fn policy_fingerprint(&self) -> &str { &self.policy_fingerprint }
     fn require_current(&self, current_scope: &FreshScopeProjection, policy: &TransformPolicyV2) -> Result<()> {
         ensure!(*self == Self::new(current_scope, policy)?, "WPS path-policy binding or root projection changed or unqualified");
         Ok(())
@@ -137,6 +145,14 @@ pub(crate) struct StreamIdentity {
     sha1: String,
 }
 impl StreamIdentity {
+    pub(crate) fn new_checked(size: u64, blake3: String, sha1: String) -> Result<Self> {
+        let s = Self { size, blake3, sha1 };
+        s.validate()?;
+        Ok(s)
+    }
+    pub(crate) fn size(&self) -> u64 { self.size }
+    pub(crate) fn blake3(&self) -> &str { &self.blake3 }
+    pub(crate) fn sha1(&self) -> &str { &self.sha1 }
     fn validate(&self) -> Result<()> {
         ensure!(lower_hex(&self.blake3, 64) && lower_hex(&self.sha1, 40), "invalid WPS stream digest");
         Ok(())
@@ -190,6 +206,12 @@ fn effective(policy: &TransformPolicyV2, path: &str) -> Result<TransformEffectiv
 }
 
 impl PathPolicyReceipt {
+    pub(crate) fn binding(&self) -> &PolicyIndexBinding { &self.binding }
+    pub(crate) fn path(&self) -> &str { &self.path }
+    pub(crate) fn effective(&self) -> &TransformEffectiveV2 { &self.effective }
+    pub(crate) fn remote(&self) -> &RemoteStamp { &self.remote }
+    pub(crate) fn wire(&self) -> &StreamIdentity { &self.wire }
+    pub(crate) fn clear(&self) -> &StreamIdentity { &self.clear }
     /// Build a candidate index receipt from independently observed committed
     /// remote wire and logical source stages. Caller must establish those
     /// observations and commit only with the exact owned baseline transaction.
@@ -671,6 +693,193 @@ pub(crate) fn read_current_receipt(
     qualify_baseline(&baseline_raw, &revision, &receipt)?;
     require_confirmed_first_upload(tx, path, &revision, &receipt)?;
     Ok(receipt)
+}
+
+/// Requalify an opened provenance-managed SQLite index before any read or
+/// controlled path-policy operation. Fails closed on unreceipted rows.
+pub(crate) fn verify_receipt_index_open(
+    db: &Connection, scope: &FreshScopeProjection, policy: &TransformPolicyV2,
+) -> Result<PolicyIndexBinding> {
+    let binding = PolicyIndexBinding::new(scope, policy)?;
+    require_receipt_index(db, &binding)?;
+    let unreceipted: bool = db.query_row("SELECT EXISTS(
+        SELECT 1 FROM main.wps_base b LEFT JOIN main.wps_path_policy_receipt_v1 r
+        ON r.path=b.path COLLATE BINARY WHERE r.path IS NULL)", [], |r| r.get(0))?;
+    ensure!(!unreceipted, "WPS codec index contains unreceipted baseline; retain");
+    Ok(binding)
+}
+
+fn require_confirmed_active_upload(
+    db: &Connection, path: &str, revision: &str, receipt: &PathPolicyReceipt,
+) -> Result<()> {
+    let pending: bool = db.query_row("SELECT EXISTS(
+        SELECT 1 FROM main.wps_upload_revision
+        WHERE (confirmed_id IS NULL OR confirmed_ver IS NULL)
+          AND (path=?1 COLLATE BINARY
+               OR (group_id=?2 AND expected_id=?3)
+               OR (group_id=?2 AND parent_id=?4 AND lower(remote_name)=lower(?5))))",
+        params![path, receipt.remote.group_id, receipt.remote.file_id, receipt.remote.parent_id, receipt.remote.name],
+        |r| r.get(0))?;
+    ensure!(!pending, "WPS active path or target object has an unconfirmed upload revision; HOLD");
+    let row = db.query_row("SELECT path,group_id,parent_id,remote_name,hash,size,confirmed_id,confirmed_ver
+        FROM main.wps_upload_revision WHERE id=?1 COLLATE BINARY", [revision], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?, r.get::<_, u64>(5)?,
+            r.get::<_, Option<i64>>(6)?, r.get::<_, Option<i64>>(7)?
+        )))?;
+    ensure!(row.0 == path && row.1 == receipt.remote.group_id && row.2 == receipt.remote.parent_id
+        && row.3 == receipt.remote.name && row.4 == receipt.clear.blake3 && row.5 == receipt.clear.size
+        && row.6 == Some(receipt.remote.file_id) && row.7 == Some(receipt.remote.version),
+        "WPS active confirmed upload revision does not match codec provenance");
+    Ok(())
+}
+
+/// Read the active current receipt across first-upload, in-place update,
+/// same-policy rename, and cross-policy re-encode transitions.
+pub(crate) fn read_active_receipt(
+    tx: &Transaction<'_>, scope: &FreshScopeProjection, policy: &TransformPolicyV2, path: &str,
+    current: &RemoteStamp,
+) -> Result<PathPolicyReceipt> {
+    let _binding = verify_receipt_index_open(tx, scope, policy)?;
+    let row: Option<(String,String,String,String,String,i64,i64,i64,String)> =
+        tx.query_row("SELECT r.upload_revision,r.baseline_blake3,r.receipt_json,b.data,
+            r.path_key,r.remote_group,r.remote_id,r.remote_parent,r.remote_name_key
+            FROM main.wps_path_policy_receipt_v1 r JOIN main.wps_base b ON b.path=r.path COLLATE BINARY
+            WHERE r.path=?1 COLLATE BINARY", [path], |r| Ok((
+                r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,
+                r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?
+            ))).optional()?;
+    let (revision, raw_digest, record, baseline_raw, path_key, group_id, file_id, parent_id, name_key) =
+        row.context("WPS current codec receipt missing; retain and do not replay")?;
+    ensure!(record.len() <= MAX_RECORD_BYTES && baseline_raw.len() <= MAX_RECORD_BYTES
+        && raw_digest == blake3::hash(baseline_raw.as_bytes()).to_hex().to_string(),
+        "WPS exact receipt baseline changed");
+    let receipt: PathPolicyReceipt = serde_json::from_str(&record)?;
+    receipt.validate_current(scope, policy, path, current)?;
+    ensure!(path_key == path.to_lowercase() && group_id == current.group_id && file_id == current.file_id
+        && parent_id == current.parent_id && name_key == current.name.to_lowercase(),
+        "WPS receipt namespace index differs from current exact identity");
+    qualify_baseline(&baseline_raw, &revision, &receipt)?;
+    require_confirmed_active_upload(tx, path, &revision, &receipt)?;
+    Ok(receipt)
+}
+
+/// Confirm an already durably armed in-place update of an existing receipted
+/// object (`expected_id == prior.file_id && expected_ver == prior.version`).
+pub(crate) fn confirm_updated_receipt(
+    tx: &mut Transaction<'_>, scope: &FreshScopeProjection, policy: &TransformPolicyV2, path: &str,
+    prior: &RemoteStamp, current: &RemoteStamp, revision_id: &str, baseline_raw: &str,
+    receipt: &PathPolicyReceipt,
+) -> Result<()> {
+    receipt.validate_current(scope, policy, path, current)?;
+    ensure!(prior.group_id == current.group_id && prior.file_id == current.file_id
+        && prior.parent_id == current.parent_id && prior.name == current.name
+        && current.version > prior.version,
+        "WPS updated receipt requires monotonic version on the same remote object");
+    qualify_baseline(baseline_raw, revision_id, receipt)?;
+    let record = serde_json::to_string(receipt)?;
+    ensure!(record.len() <= MAX_RECORD_BYTES, "WPS receipt exceeds index bound");
+    checked_receipt_savepoint(tx, |save| {
+        verify_receipt_index_open(save, scope, policy)?;
+        let changed = save.execute("UPDATE main.wps_upload_revision
+            SET confirmed_id=?1,confirmed_ver=?2
+            WHERE id=?3 COLLATE BINARY AND path=?4 COLLATE BINARY
+            AND group_id=?5 AND parent_id=?6 AND remote_name=?7 COLLATE BINARY
+            AND expected_id=?8 AND expected_ver=?9 AND hash=?10 COLLATE BINARY AND size=?11
+            AND confirmed_id IS NULL AND confirmed_ver IS NULL",
+            params![current.file_id, current.version, revision_id, path, current.group_id, current.parent_id,
+                current.name, prior.file_id, prior.version, receipt.clear.blake3, receipt.clear.size])?;
+        ensure!(changed == 1, "WPS exact pending update changed; no confirmation or replay");
+        ensure!(save.execute("UPDATE main.wps_base SET data=?1 WHERE path=?2 COLLATE BINARY",
+            params![baseline_raw, path])? == 1, "WPS updated baseline write failed");
+        let raw_digest = blake3::hash(baseline_raw.as_bytes()).to_hex().to_string();
+        ensure!(save.execute("UPDATE main.wps_path_policy_receipt_v1
+            SET upload_revision=?1,baseline_blake3=?2,receipt_json=?3
+            WHERE path=?4 COLLATE BINARY AND remote_group=?5 AND remote_id=?6",
+            params![revision_id, raw_digest, record, path, current.group_id, current.file_id])? == 1,
+            "WPS updated receipt write failed");
+        Ok(())
+    })
+}
+
+/// Atomically settle a verified same-policy namespace rename/move after
+/// independent wire readback proves the stored object identity and wire digest
+/// remained unchanged.
+pub(crate) fn commit_same_policy_rename(
+    tx: &mut Transaction<'_>, scope: &FreshScopeProjection, policy: &TransformPolicyV2,
+    old_path: &str, old_current: &RemoteStamp, settled_current: RemoteStamp,
+    observed_wire: StreamIdentity, revision_id: &str, target_baseline_raw: &str,
+    target_path: &str, target_parent: i64, target_name: &str, target_ancestors: &[ParentStamp],
+) -> Result<PathPolicyReceipt> {
+    let old_receipt = read_active_receipt(tx, scope, policy, old_path, old_current)?;
+    let qual = old_receipt.qualify_rename(
+        scope, policy, old_path, old_current, target_path, target_parent, target_name, target_ancestors)?;
+    let new_receipt = qual.settle(scope, policy, settled_current.clone(), observed_wire)?;
+    qualify_baseline(target_baseline_raw, revision_id, &new_receipt)?;
+    let record = serde_json::to_string(&new_receipt)?;
+    ensure!(record.len() <= MAX_RECORD_BYTES, "WPS renamed receipt exceeds index bound");
+    checked_receipt_savepoint(tx, |save| {
+        verify_receipt_index_open(save, scope, policy)?;
+        let target_key = target_path.to_lowercase();
+        let old_key = old_path.to_lowercase();
+        let name_key = settled_current.name.to_lowercase();
+        let conflict: bool = save.query_row("SELECT EXISTS(
+            SELECT 1 FROM main.wps_base WHERE path=?1 COLLATE BINARY)
+            OR EXISTS(SELECT 1 FROM main.wps_path_policy_receipt_v1
+                WHERE path!=?2 COLLATE BINARY AND (
+                    path=?1 COLLATE BINARY OR path_key=?3 COLLATE BINARY
+                    OR upload_revision=?4 COLLATE BINARY
+                    OR (remote_group=?5 AND remote_parent=?6 AND remote_name_key=?7 COLLATE BINARY)))",
+            params![target_path, old_path, target_key, revision_id, settled_current.group_id,
+                settled_current.parent_id, name_key], |r| r.get(0))?;
+        ensure!(!conflict, "WPS rename target path or sibling identity is occupied");
+        ensure!(save.execute("INSERT INTO main.wps_upload_revision(
+            id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size,confirmed_id,confirmed_ver)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![revision_id, target_path, settled_current.group_id, settled_current.parent_id,
+                settled_current.name, old_current.file_id, old_current.version,
+                new_receipt.clear.blake3, new_receipt.clear.size,
+                settled_current.file_id, settled_current.version])? == 1,
+            "WPS rename upload revision insert failed");
+        ensure!(save.execute("DELETE FROM main.wps_path_policy_receipt_v1 WHERE path=?1 COLLATE BINARY AND path_key=?2 COLLATE BINARY",
+            params![old_path, old_key])? == 1, "WPS old receipt removal failed");
+        ensure!(save.execute("DELETE FROM main.wps_base WHERE path=?1 COLLATE BINARY", [old_path])? == 1,
+            "WPS old baseline removal failed");
+        ensure!(save.execute("INSERT INTO main.wps_base(path,data) VALUES(?1,?2)",
+            params![target_path, target_baseline_raw])? == 1, "WPS renamed baseline insert failed");
+        let raw_digest = blake3::hash(target_baseline_raw.as_bytes()).to_hex().to_string();
+        ensure!(save.execute("INSERT INTO main.wps_path_policy_receipt_v1(
+            path,path_key,upload_revision,remote_group,remote_id,remote_parent,remote_name_key,baseline_blake3,receipt_json)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![target_path, target_key, revision_id, settled_current.group_id, settled_current.file_id,
+                settled_current.parent_id, name_key, raw_digest, record])? == 1,
+            "WPS renamed receipt insert failed");
+        Ok(())
+    })?;
+    Ok(new_receipt)
+}
+
+/// Retire the old source baseline+receipt ONLY after a cross-policy re-encode
+/// move has already committed a distinct verified target receipt with identical
+/// clear logical identity and the remote source object is observed absent.
+pub(crate) fn retire_source_after_cross_policy_reencode(
+    tx: &mut Transaction<'_>, scope: &FreshScopeProjection, policy: &TransformPolicyV2,
+    old_path: &str, old_expected: &RemoteStamp, target_path: &str, target_current: &RemoteStamp,
+) -> Result<()> {
+    ensure!(old_path != target_path && old_expected.file_id != target_current.file_id,
+        "WPS cross-policy retirement requires distinct source and re-encoded target objects");
+    let old_receipt = read_active_receipt(tx, scope, policy, old_path, old_expected)?;
+    let target_receipt = read_active_receipt(tx, scope, policy, target_path, target_current)?;
+    ensure!(old_receipt.clear == target_receipt.clear && old_receipt.effective != target_receipt.effective,
+        "WPS cross-policy retirement requires identical logical clear identity across distinct effective policies");
+    checked_receipt_savepoint(tx, |save| {
+        verify_receipt_index_open(save, scope, policy)?;
+        ensure!(save.execute("DELETE FROM main.wps_path_policy_receipt_v1 WHERE path=?1 COLLATE BINARY AND remote_id=?2",
+            params![old_path, old_expected.file_id])? == 1, "WPS retired source receipt delete failed");
+        ensure!(save.execute("DELETE FROM main.wps_base WHERE path=?1 COLLATE BINARY", [old_path])? == 1,
+            "WPS retired source baseline delete failed");
+        Ok(())
+    })
 }
 
 #[cfg(test)]

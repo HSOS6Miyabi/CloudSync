@@ -1600,6 +1600,58 @@ impl Store{
             }
         }
     }
+    /// List direct children of `p` along with their `Stat` metadata obtained
+    /// directly from the underlying directory listing, avoiding N+1 `stat`
+    /// round-trips on remote backends and per-entry path re-walks locally.
+    pub fn list_with_stat(&self,p:&str)->Result<Vec<(String,Stat)>>{
+        if !p.is_empty(){checked_relative(p)?;}
+        match self{
+            Self::Local(root)=>{
+                let iter=match fs::read_dir(local_path(root,p)?){Ok(i)=>i,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Vec::new()),Err(e)=>return Err(e.into())};
+                let mut out=Vec::new();
+                for item in iter{
+                    let item=item?;
+                    let ft=item.file_type()?;
+                    ensure!(!ft.is_symlink(),"symbolic link in storage");
+                    let m=item.metadata()?;
+                    #[cfg(windows)]{
+                        use std::os::windows::fs::MetadataExt;
+                        ensure!(m.file_attributes()&0x400==0,"storage path contains a reparse point");
+                    }
+                    ensure!(m.is_file()||m.is_dir(),"unsupported storage entry");
+                    let name=item.file_name().into_string().map_err(|_|anyhow::anyhow!("non-Unicode storage path"))?;
+                    let modified=m.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t|t.as_nanos().to_string());
+                    let rel=if p.is_empty(){name}else{format!("{p}/{name}")};
+                    out.push((rel,Stat{file:m.is_file(),size:if m.is_file(){m.len()}else{0},modified}));
+                }
+                Ok(out)
+            }
+            Self::Sftp(s)=>{
+                let entries=match s.session.readdir(&s.path(p)){Ok(v)=>v,Err(e) if e.code()==ssh2::ErrorCode::SFTP(2)=>return Ok(Vec::new()),Err(e)=>return Err(e.into())};
+                entries.into_iter().map(|(path,m)|{
+                    ensure!(m.is_file()||m.is_dir(),"unsupported SFTP file type");
+                    let name=path.file_name().and_then(|s|s.to_str()).context("invalid SFTP filename")?;
+                    let rel=if p.is_empty(){name.into()}else{format!("{p}/{name}")};
+                    Ok((rel,Stat{file:m.is_file(),size:if m.is_file(){m.size.unwrap_or(0)}else{0},modified:m.mtime.map(|t|t.to_string())}))
+                }).collect()
+            }
+            Self::Ftp(ftp)=>ftp.list_detailed_native(p),
+            Self::Remote{op,runtime,..}=>{
+                let path=if p.is_empty(){String::new()}else{format!("{p}/")};
+                let entries=match runtime.block_on(op.list(&path)){Ok(v)=>v,Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(Vec::new()),Err(e)=>return Err(e.into())};
+                let mut out=Vec::with_capacity(entries.len());
+                for entry in entries{
+                    let name=entry.path().trim_end_matches('/');
+                    if name.is_empty()||name==p{continue;}
+                    ensure!(p.is_empty()||name.starts_with(&format!("{p}/")),"unexpected storage listing entry");
+                    let m=entry.metadata();
+                    if !(m.is_file()||m.is_dir()){continue;}
+                    out.push((name.to_owned(),Stat{file:m.is_file(),size:if m.is_file(){m.content_length()}else{0},modified:m.last_modified().map(|v|v.to_string())}));
+                }
+                Ok(out)
+            }
+        }
+    }
     fn list_typed(&self,p:&str)->Result<Vec<(String,bool)>>{
         if !p.is_empty(){checked_relative(p)?;}
         match self{
@@ -2849,7 +2901,13 @@ fn generic_webdav_direct_delete_refuses_before_any_request(){
 // as STOR/RETR/DELE. MLSD establishes typed, complete entries; a 550 response
 // is never proof of absence without a successfully verified parent listing.
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct FtpMetaEntry{name:String,file:bool,size:u64}
+struct FtpMetaEntry{name:String,file:bool,size:u64,modified:Option<String>}
+fn parse_ftp_mlsd_modify(raw:&str)->Option<String>{
+    let b=raw.as_bytes();
+    if b.len()<14||!b[..14].iter().all(u8::is_ascii_digit){return None;}
+    let frac=raw.get(14..).filter(|rest|rest.starts_with('.')&&rest.len()>1&&rest[1..].bytes().all(|c|c.is_ascii_digit())).unwrap_or("");
+    Some(format!("{}-{}-{}T{}:{}:{}{}Z",&raw[0..4],&raw[4..6],&raw[6..8],&raw[8..10],&raw[10..12],&raw[12..14],frac))
+}
 fn ftp_machine_entry(line:&str)->Result<Option<FtpMetaEntry>>{
     let (facts,name)=line.split_once(' ').context("invalid FTP MLSD record")?;
     ensure!(facts.ends_with(';')&&!name.is_empty()&&!name.contains('/')&&!name.contains('\\'),"invalid FTP MLSD name");
@@ -2863,7 +2921,8 @@ fn ftp_machine_entry(line:&str)->Result<Option<FtpMetaEntry>>{
     ensure!(crate::model::valid_path(name)&&matches!(kind.as_str(),"file"|"dir"),"unsupported FTP MLSD object");
     let file=kind=="file";
     let size=if file{fields.get("size").context("FTP file length missing")?.parse::<u64>()?}else{0};
-    Ok(Some(FtpMetaEntry{name:name.into(),file,size}))
+    let modified=fields.get("modify").and_then(|v|parse_ftp_mlsd_modify(v));
+    Ok(Some(FtpMetaEntry{name:name.into(),file,size,modified}))
 }
 type NativeControl=suppaftp::NativeTlsFtpStream;
 fn ftp_exact_child<'a>(entries:&'a [FtpMetaEntry],name:&str)->Result<Option<&'a FtpMetaEntry>>{
@@ -2943,6 +3002,15 @@ impl Ftp{
        Ok(ftp_machine_listing(c,path,0)?.unwrap_or_default().into_iter().map(|e|{
           let name=if path.is_empty(){e.name}else{format!("{path}/{}",e.name)};
           (name,!e.file)
+       }).collect())
+    })
+ }
+ fn list_detailed_native(&self,path:&str)->Result<Vec<(String,Stat)>>{
+    if !path.is_empty(){checked_relative(path)?;}
+    self.with_read_metadata(|c|{
+       Ok(ftp_machine_listing(c,path,0)?.unwrap_or_default().into_iter().map(|e|{
+          let name=if path.is_empty(){e.name}else{format!("{path}/{}",e.name)};
+          (name,Stat{file:e.file,size:e.size,modified:e.modified})
        }).collect())
     })
  }

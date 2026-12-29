@@ -100,6 +100,12 @@ impl FullVector{
   }
   result.extend(self.policy.glyphs().into_iter().map(|g|(g.property_id,g.resource_id)));Some(result)
  }
+ // Display projection only: omits Included ID1 (202) while preserving logical
+ // scope authentication, Excluded ID1 (231), ID2 failures/conflicts, and ID3..6.
+ #[allow(dead_code)]
+ pub(crate) fn display_resources(self)->Option<Vec<(u8,u16)>>{
+  Some(self.resources()?.into_iter().filter(|&r|r!=(1,202)).collect())
+ }
  fn same_identity(self,old:Self)->bool{
   self.item.key==old.item.key&&self.item.owner_scope==old.item.owner_scope&&
   self.item.owner_epoch==old.item.owner_epoch&&self.item.logical_item==old.item.logical_item&&
@@ -360,6 +366,54 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
  // retaining the sticky attempt; a successful native call alone is not ACK.
  if n!=1||!proof.verified(lease,wanted,receipt)||owner.lease_id()!=Some(lease)||(!owner.owns_database(path,held)||(reopened&&!owner.may_reopen_database(path,held)))||current(owner,lease,Some(wanted.vector.policy))!=Some(wanted.vector)||!pending_scope_permitted(owner,r,wanted.vector){return Ok(false)}
  t.commit()?;Ok(true)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[allow(dead_code)]
+pub(crate) struct V2SameSemanticsRepublishFence{
+ pub key:ItemKey,
+ pub owner_scope:Digest,
+ pub owner_epoch:Digest,
+ pub logical_item:Digest,
+ pub binding_digest:Digest,
+ pub path_digest:Digest,
+ pub policy_digest:Digest,
+ pub control_generation:u64,
+ pub policy_revision:u64,
+ pub catalog_generation:u64,
+ pub prior_receipt:Digest,
+}
+/// Explicit authorization/epoch/physical-item fence for re-sending an existing
+/// acknowledged V2 record with identical logical semantics (e.g., removing
+/// legacy default `+` from display projection without upgrading the V2 root).
+/// Any mismatch, unacknowledged/sticky attempt, or missing receipt fails closed.
+#[allow(dead_code)]
+pub(crate) fn authorize_v2_same_semantics_republish(
+ q:&JointQueue,
+ owner:&impl JointOwner,
+ p:Option<VerifiedPolicyGlyphState>,
+ fence:V2SameSemanticsRepublishFence,
+)->Result<bool>{
+ q.verify(owner)?;
+ if fence.prior_receipt==[0;32]{return Ok(false)}
+ let Some(v)=current(owner,q.lease,p)else{return Ok(false)};
+ if v.item.excluded{return Ok(false)}
+ if v.item.key!=fence.key||v.item.owner_scope!=fence.owner_scope||v.item.owner_epoch!=fence.owner_epoch||
+    v.item.logical_item!=fence.logical_item||v.item.binding_digest!=fence.binding_digest||
+    v.item.path_digest!=fence.path_digest||v.policy.policy_digest!=fence.policy_digest||
+    v.policy.control_generation!=fence.control_generation||v.policy.policy_revision!=fence.policy_revision||
+    v.policy.catalog_generation!=fence.catalog_generation{
+  return Ok(false);
+ }
+ let stored:Option<(Option<Vec<u8>>,Option<Vec<u8>>)>=q.c.query_row(
+  "SELECT ack,receipt FROM explorer_joint_policy_item_v1 WHERE root=?1 AND item=?2 AND witness=?3 AND attempt=0",
+  params![fence.key.root.as_slice(),fence.key.item.as_slice(),fence.key.physical.as_slice()],
+  |r|Ok((r.get(0)?,r.get(1)?)),
+ ).optional()?;
+ let Some((Some(ack_bytes),Some(receipt_bytes)))=stored else{return Ok(false)};
+ let ack_vec=decode(&ack_bytes)?;
+ let ok=ack_vec==v&&receipt_bytes.as_slice()==fence.prior_receipt.as_slice()&&current(owner,q.lease,p)==Some(v);
+ q.verify(owner)?;
+ Ok(ok)
 }
 #[cfg(test)]mod tests{
  use super::*;use std::cell::Cell;
@@ -685,6 +739,43 @@ pub(crate) fn acknowledge(q:&mut JointQueue,owner:&impl JointOwner,p:Option<Veri
   assert!(generator.contains("@('crypt','compress','pack','preview')"));
   assert!(generator.contains("@('excluded','permanent-error','conflict','retry','syncing','paused','synced','offline')"));
   for (bit,prop,icon) in [(1,3,241),(2,4,242),(4,5,243),(8,6,244)]{assert!(native.contains(&format!("{{{bit},{prop},{icon},")));}
+  Ok(())
+ }
+ #[test]fn v2_display_projection_and_same_semantics_republish_fence()->Result<()>{
+  let d=tempfile::tempdir()?;let(i,p)=fixture();
+  let plain_policy=VerifiedPolicyGlyphState{mask:0,..p};
+  let plain_healthy=FullVector{item:JointItem{badge:PositiveBadge::KnownAbsent{proof:[20;32]},..i},policy:plain_policy,presentation_revision:DISPLAY_PRESENTATION_REVISION};
+  assert_eq!(plain_healthy.resources(),Some(vec![(1,202)]));
+  assert_eq!(plain_healthy.display_resources(),Some(vec![]));
+  let excluded=FullVector{item:JointItem{excluded:true,..plain_healthy.item},policy:plain_policy,presentation_revision:DISPLAY_PRESENTATION_REVISION};
+  assert_eq!(excluded.display_resources(),Some(vec![(1,231)]));
+  let conflict_all=FullVector{item:i,policy:VerifiedPolicyGlyphState{mask:15,..p},presentation_revision:DISPLAY_PRESENTATION_REVISION};
+  assert_eq!(conflict_all.display_resources(),Some(vec![(2,233),(3,241),(4,242),(5,243),(6,244)]));
+
+  let owner=Owner(Cell::new(Some(i)),Cell::new(Some(p)),d.path().join("joint.db"),Cell::new(true));
+  let mut q=JointQueue::initialize_fresh(&owner.2,&owner)?;
+  let Decision::Ready(job)=observe(&mut q,&owner,Some(p))?else{panic!("ready")};
+  let receipt=[42u8;32];
+  let fence=V2SameSemanticsRepublishFence{
+   key:i.key,owner_scope:i.owner_scope,owner_epoch:i.owner_epoch,logical_item:i.logical_item,
+   binding_digest:i.binding_digest,path_digest:i.path_digest,policy_digest:p.policy_digest,
+   control_generation:p.control_generation,policy_revision:p.policy_revision,
+   catalog_generation:p.catalog_generation,prior_receipt:receipt,
+  };
+  // Unacknowledged / pending attempt must NEVER authorize same-semantics re-send!
+  assert!(!authorize_v2_same_semantics_republish(&q,&owner,Some(p),fence)?);
+  assert!(begin_attempt(&mut q,&owner,Some(p),job)?);
+  assert!(!authorize_v2_same_semantics_republish(&q,&owner,Some(p),fence)?);
+  assert!(acknowledge(&mut q,&owner,Some(p),job,receipt,&Proof(true))?);
+  // Exact current authorization + epoch + physical item + receipt passes!
+  assert!(authorize_v2_same_semantics_republish(&q,&owner,Some(p),fence)?);
+  // Any drifted authorization / epoch / physical item / receipt fails closed!
+  assert!(!authorize_v2_same_semantics_republish(&q,&owner,Some(p),V2SameSemanticsRepublishFence{owner_epoch:[99;32],..fence})?);
+  assert!(!authorize_v2_same_semantics_republish(&q,&owner,Some(p),V2SameSemanticsRepublishFence{key:ItemKey{physical:[99;32],..i.key},..fence})?);
+  assert!(!authorize_v2_same_semantics_republish(&q,&owner,Some(p),V2SameSemanticsRepublishFence{binding_digest:[99;32],..fence})?);
+  assert!(!authorize_v2_same_semantics_republish(&q,&owner,Some(p),V2SameSemanticsRepublishFence{policy_digest:[99;32],..fence})?);
+  assert!(!authorize_v2_same_semantics_republish(&q,&owner,Some(p),V2SameSemanticsRepublishFence{prior_receipt:[99;32],..fence})?);
+  assert!(!authorize_v2_same_semantics_republish(&q,&owner,Some(p),V2SameSemanticsRepublishFence{prior_receipt:[0;32],..fence})?);
   Ok(())
  }
 }

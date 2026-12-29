@@ -50,8 +50,8 @@
 //! OpenList transparent gzip/Zstd and combined layout interoperability are unverified.
 
 use anyhow::{bail, ensure, Context, Result};
-use crypto_secretbox::aead::{Aead, KeyInit};
-use crypto_secretbox::{Nonce, XSalsa20Poly1305};
+use crypto_secretbox::aead::{AeadInPlace, KeyInit};
+use crypto_secretbox::{Nonce, Tag, XSalsa20Poly1305};
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
@@ -454,19 +454,26 @@ impl RcloneCrypt {
         header[CRYPT_MAGIC.len()..].copy_from_slice(&nonce);
         output.write_all(&header).context("write rclone crypt header")?;
         let mut written = header.len() as u64;
-        let mut buffer = vec![0u8; CRYPT_BLOCK_DATA_SIZE];
+        // Single reusable frame buffer: [16-byte Poly1305 tag || up to 64 KiB payload]
+        // matching XSalsa20-Poly1305 secretbox wire layout with zero per-block heap allocs.
+        let mut frame = vec![0u8; CRYPT_BLOCK_SIZE];
         loop {
-            let count = read_full(&mut input, &mut buffer).context("read rclone crypt plaintext")?;
+            let count = read_full(&mut input, &mut frame[CRYPT_BLOCK_OVERHEAD..]).context("read rclone crypt plaintext")?;
             if count == 0 {
                 break;
             }
-            let sealed = self
+            let tag = self
                 .cipher
-                .encrypt(Nonce::from_slice(&nonce), &buffer[..count])
+                .encrypt_in_place_detached(
+                    Nonce::from_slice(&nonce),
+                    &[],
+                    &mut frame[CRYPT_BLOCK_OVERHEAD..CRYPT_BLOCK_OVERHEAD + count],
+                )
                 .map_err(|_| anyhow::anyhow!("rclone crypt: encryption failed"))?;
-            debug_assert_eq!(sealed.len(), count + CRYPT_BLOCK_OVERHEAD);
-            output.write_all(&sealed).context("write rclone crypt block")?;
-            written += sealed.len() as u64;
+            frame[..CRYPT_BLOCK_OVERHEAD].copy_from_slice(tag.as_slice());
+            let frame_len = CRYPT_BLOCK_OVERHEAD + count;
+            output.write_all(&frame[..frame_len]).context("write rclone crypt block")?;
+            written += frame_len as u64;
             increment_nonce(&mut nonce);
             if count < CRYPT_BLOCK_DATA_SIZE {
                 break;
@@ -500,16 +507,16 @@ impl RcloneCrypt {
                 break;
             }
             if count == CRYPT_BLOCK_SIZE {
-                let plain = self.open_block(&nonce, &frame[..count])?;
-                output.write_all(&plain).context("write rclone crypt plaintext")?;
+                let plain = self.open_block_in_place(&nonce, &mut frame[..count])?;
+                output.write_all(plain).context("write rclone crypt plaintext")?;
                 written += plain.len() as u64;
                 increment_nonce(&mut nonce);
             } else {
                 if count <= CRYPT_BLOCK_OVERHEAD {
                     bail!("rclone crypt: file has a truncated final block header ({count} bytes)");
                 }
-                let plain = self.open_block(&nonce, &frame[..count])?;
-                output.write_all(&plain).context("write rclone crypt plaintext")?;
+                let plain = self.open_block_in_place(&nonce, &mut frame[..count])?;
+                output.write_all(plain).context("write rclone crypt plaintext")?;
                 written += plain.len() as u64;
                 // A short frame can only be the last block. Detect trailing
                 // garbage that did not fit into our frame.
@@ -524,10 +531,16 @@ impl RcloneCrypt {
         Ok(written)
     }
 
-    fn open_block(&self, nonce: &[u8; 24], frame: &[u8]) -> Result<Vec<u8>> {
+    fn open_block_in_place<'b>(&self, nonce: &[u8; 24], frame: &'b mut [u8]) -> Result<&'b [u8]> {
+        ensure!(
+            frame.len() > CRYPT_BLOCK_OVERHEAD,
+            "rclone crypt: block shorter than authentication tag"
+        );
+        let (tag_bytes, payload) = frame.split_at_mut(CRYPT_BLOCK_OVERHEAD);
         self.cipher
-            .decrypt(Nonce::from_slice(nonce), frame)
-            .map_err(|_| anyhow::anyhow!("rclone crypt: block authentication failed (wrong password or corrupted data)"))
+            .decrypt_in_place_detached(Nonce::from_slice(nonce), &[], payload, Tag::from_slice(tag_bytes))
+            .map_err(|_| anyhow::anyhow!("rclone crypt: block authentication failed (wrong password or corrupted data)"))?;
+        Ok(payload)
     }
 
     /// Ciphertext length for a plaintext of `plaintext_len` bytes.
@@ -563,15 +576,17 @@ pub fn gzip_compress<R: Read, W: Write>(input: R, mut output: W, level: u32) -> 
     let mut crc = crc32fast::Hasher::new();
     let mut total = 0u64;
     let mut buffer = vec![0u8; GZIP_BLOCK_SIZE];
+    let mut compressed_buf = Vec::with_capacity(GZIP_BLOCK_SIZE / 2 + 64);
     loop {
         let count = read_full(&mut reader, &mut buffer).context("read gzip plaintext")?;
         let last = if count < GZIP_BLOCK_SIZE { true } else { reader.fill_buf().context("probe gzip input")?.is_empty() };
-        let mut encoder = DeflateEncoder::new(Vec::with_capacity(count / 2 + 64), Compression::new(level));
+        compressed_buf.clear();
+        let mut encoder = DeflateEncoder::new(compressed_buf, Compression::new(level));
         encoder.write_all(&buffer[..count]).context("compress gzip block")?;
-        let compressed = if last { encoder.finish().context("finish gzip block")? } else { encoder.flush_finish().context("flush gzip block")? };
-        ensure!(compressed.len() <= u32::MAX as usize, "gzip block too large");
-        output.write_all(&compressed).context("write gzip block")?;
-        block_data.push(compressed.len() as u32);
+        compressed_buf = if last { encoder.finish().context("finish gzip block")? } else { encoder.flush_finish().context("flush gzip block")? };
+        ensure!(compressed_buf.len() <= u32::MAX as usize, "gzip block too large");
+        output.write_all(&compressed_buf).context("write gzip block")?;
+        block_data.push(compressed_buf.len() as u32);
         crc.update(&buffer[..count]);
         total += count as u64;
         if last {

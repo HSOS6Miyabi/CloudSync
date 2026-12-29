@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use cloudsync::cloud;
 use cloudsync::explorer_joint_v3_publisher::{
-    ID3_CRYPT_RESOURCE, ID4_COMPRESS_RESOURCE, ID5_PACK_RESOURCE,
+    ID1_INCLUDED_RESOURCE, ID3_CRYPT_RESOURCE, ID4_COMPRESS_RESOURCE, ID5_PACK_RESOURCE,
     ID6_PREVIEW_RESOURCE, ID7_SPLIT_RESOURCE, JointV3ConfiguredPolicy, JointV3LayoutMode,
     JointV3RootOwner, JointV3SyncHealth, create_private_dir, observe_joint_v3_registration,
     owned_root_joint_v3, read_joint_v3_custom_states_strict,
@@ -208,10 +208,21 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
     };
 
     // 3. Negative Case A: Configured pack:true on unpacked singleton MUST NOT publish ID5 or ID7.
+    //    Display projection omits Included ID1 (202) while retaining logical ID1 scope.
     let unpacked_receipt =
         owner.publish_configured_policy_only(&d_unpacked, &policy_all_configured, None)?;
     assert!(!unpacked_receipt.id5_published);
     assert!(!unpacked_receipt.id7_published);
+    assert!(!unpacked_receipt.confirmed_empty_display);
+    assert_eq!(
+        unpacked_receipt.logical_resources,
+        vec![
+            ID1_INCLUDED_RESOURCE,
+            ID3_CRYPT_RESOURCE,
+            ID4_COMPRESS_RESOURCE,
+            ID6_PREVIEW_RESOURCE
+        ]
+    );
     assert_eq!(
         unpacked_receipt.published_resources,
         vec![
@@ -299,6 +310,16 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
         assert_eq!(
             receipt.layout_mode,
             JointV3LayoutMode::PackedMarker2 { members: 2 }
+        );
+        assert_eq!(
+            receipt.logical_resources,
+            vec![
+                ID1_INCLUDED_RESOURCE,
+                ID3_CRYPT_RESOURCE,
+                ID4_COMPRESS_RESOURCE,
+                ID5_PACK_RESOURCE,
+                ID6_PREVIEW_RESOURCE
+            ]
         );
         assert_eq!(
             receipt.published_resources,
@@ -430,7 +451,7 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
         !d_single.exists(),
         "rejected require_split=true single-chunk V4 must not touch SyncRoot"
     );
-    // Publishing non-split V4 emits [3,4,6] WITHOUT ID7 and WITHOUT ID5!
+    // Publishing non-split V4 emits [3,4,6] WITHOUT ID1/202, ID5, or ID7!
     let single_receipt = owner.publish_streaming_v4_state(
         &v4_single_state,
         &workspace,
@@ -602,6 +623,8 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
         None,
     )?;
     assert!(trans_r1.id7_published);
+    assert_eq!(trans_r1.logical_resources, vec![ID1_INCLUDED_RESOURCE, ID7_SPLIT_RESOURCE]);
+    assert_eq!(trans_r1.published_resources, vec![ID7_SPLIT_RESOURCE]);
     assert_eq!(
         read_joint_v3_custom_states_strict(&v3_root, &d_trans)?
             .iter()
@@ -627,17 +650,14 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
         None,
     )?;
     assert!(!trans_r2.id7_published);
+    assert!(trans_r2.confirmed_empty_display);
+    assert_eq!(trans_r2.logical_resources, vec![ID1_INCLUDED_RESOURCE]);
+    assert!(trans_r2.published_resources.is_empty());
     assert_eq!(
         trans_r1.item_physical_id, trans_r2.item_physical_id,
         "in-place SyncRoot display projection must preserve FileID across Gen1 -> Gen2 transition"
     );
-    assert_eq!(
-        read_joint_v3_custom_states_strict(&v3_root, &d_trans)?
-            .iter()
-            .map(|e| e.id)
-            .collect::<Vec<_>>(),
-        Vec::<i32>::new()
-    );
+    assert!(read_joint_v3_custom_states_strict(&v3_root, &d_trans)?.is_empty());
     // Stale Gen1 replay must be rejected!
     assert!(
         owner

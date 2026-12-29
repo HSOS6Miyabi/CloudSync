@@ -627,7 +627,7 @@ impl FreshCodecFolderObservationV2 {
 
 #[path="strict_raw_range.rs"]
 mod strict_raw_range;
-pub use strict_raw_range::{ApprovedRawStorageV2,ExpectedRawObjectV2,StrictRawRangeGrantV2};
+pub use strict_raw_range::{ApprovedRawStorageV2,ExpectedRawObjectV2,StrictRawRangeGrantV2,StrictRawRangeReceiptV2};
 
 /// Distinct saved-session-only owner for this read-only proof. It has no
 /// WpsClient session machinery, credential fallback, renewal, mutable cookie
@@ -636,6 +636,11 @@ pub use strict_raw_range::{ApprovedRawStorageV2,ExpectedRawObjectV2,StrictRawRan
 pub struct FreshCodecReadOnlyOwnerV2 {
     http: Client,
     cookie: reqwest::header::HeaderValue,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    loopback_base: Option<String>,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[allow(dead_code)]
+    owned_fixture_listener: Option<std::net::TcpListener>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -643,15 +648,27 @@ enum FreshCodecRead {
     Login,
     FolderMetadata(i64),
     EmptyList{group:i64,folder:i64},
+    ListPage{group:i64,folder:i64,offset:i64},
+    DownloadTicket{group:i64,file:i64},
 }
 impl FreshCodecRead {
+    #[allow(dead_code)]
     fn fixed_request(self)->(String,Vec<(String,String)>){
+        self.fixed_request_with_base(None)
+    }
+    fn fixed_request_with_base(self, base: Option<&str>)->(String,Vec<(String,String)>){
+        let account = base.unwrap_or(DEFAULT_ACCOUNT);
+        let drive = base.unwrap_or(DEFAULT_DRIVE);
         match self{
-            Self::Login=>(format!("{DEFAULT_ACCOUNT}/api/v3/islogin"),vec![]),
-            Self::FolderMetadata(folder)=>(format!("{DEFAULT_DRIVE}/api/v5/files/{folder}/metadata"),
+            Self::Login=>(format!("{account}/api/v3/islogin"),vec![]),
+            Self::FolderMetadata(folder)=>(format!("{drive}/api/v5/files/{folder}/metadata"),
                 vec![("include".into(),"group".into())]),
-            Self::EmptyList{group,folder}=>(format!("{DEFAULT_DRIVE}/api/v5/groups/{group}/files"),
+            Self::EmptyList{group,folder}=>(format!("{drive}/api/v5/groups/{group}/files"),
                 vec![("parentid".into(),folder.to_string()),("offset".into(),"0".into()),("count".into(),"200".into())]),
+            Self::ListPage{group,folder,offset}=>(format!("{drive}/api/v5/groups/{group}/files"),
+                vec![("parentid".into(),folder.to_string()),("offset".into(),offset.to_string()),("count".into(),"200".into())]),
+            Self::DownloadTicket{group,file}=>(format!("{drive}/api/v5/groups/{group}/files/{file}/download"),
+                vec![("support_checksums".into(),"sha1".into())]),
         }
     }
 }
@@ -663,14 +680,75 @@ fn fresh_codec_login(raw:&Value)->Result<LoginInfo>{
         &&if corporate{company>0}else{company>=0},"fresh codec saved session identity unqualified");
     Ok(LoginInfo{result:"ok".into(),userid:user,companyid:company,is_company_account:corporate,..LoginInfo::default()})
 }
+fn corroborate_live_fresh_codec_folder(raw:&Value,group:i64,folder:i64,
+    read:&mut impl FnMut(FreshCodecRead)->Result<Value>)->Result<Value>{
+    if let Ok(strict)=strict_fresh_codec_folder_body(raw,group,folder){
+        return Ok(strict);
+    }
+    ensure!(group>0&&folder>0&&raw.get("result").is_none_or(|v|v.as_str()==Some("ok")),
+        "unqualified fresh codec folder wrapper or scope");
+    let wrapper=match (raw.get("fileinfo"),raw.get("data")) {
+        (Some(one),None)=>one,
+        (None,Some(data))=>{
+            ensure!(data.get("fileinfo").is_none()&&data.get("data").is_none()
+                &&data.get("result").is_none_or(|v|v.as_str()==Some("ok")),
+                "mixed nested fresh codec metadata envelope");
+            data
+        },
+        (None,None)=>raw,
+        _=>bail!("conflicting fresh codec folder wrappers"),
+    };
+    if !std::ptr::eq(raw,wrapper) {
+        ensure!(!["id","fileid","groupid","parentid","fver","fname","ftype","deleted","Id","fileId",
+            "FileId","file_id","groupId","GroupId","group_id","parentId","ParentId","parent_id",
+            "version","Version","filetype","type","Type","name","Name","file_name","Deleted"]
+            .iter().any(|key|raw.get(*key).is_some()), "mixed fresh codec envelope identity");
+    }
+    let object=wrapper.as_object().context("unqualified fresh codec folder body")?;
+    ensure!(wrapper.get("result").is_none_or(|v|v.as_str()==Some("ok")),"mixed fresh codec body result");
+    ensure!(!["fileinfo","data","Id","fileId","FileId","file_id",
+        "groupId","GroupId","group_id","parentId","ParentId","parent_id",
+        "version","Version","filetype","type","Type","name","Name","file_name","Deleted"]
+        .iter().any(|key|object.contains_key(*key))
+        &&!(object.contains_key("id")&&object.contains_key("fileid")), "mixed fresh codec folder aliases");
+    let id=wrapper.get("id").or_else(||wrapper.get("fileid")).and_then(wps_identity_decimal)
+        .context("missing exact fresh codec folder id")?;
+    let group_id=wrapper.get("groupid").and_then(wps_identity_decimal).context("missing exact fresh codec folder group")?;
+    let parent_id=wrapper.get("parentid").and_then(wps_identity_decimal).context("missing exact fresh codec folder parent")?;
+    let version=wrapper.get("fver").and_then(wps_identity_decimal).context("missing exact fresh codec folder fver")?;
+    let name=wrapper.get("fname").and_then(Value::as_str).context("missing fresh codec folder name")?;
+    let ftype=wrapper.get("ftype").and_then(Value::as_str).context("missing fresh codec folder ftype")?;
+    ensure!(id==folder&&group_id==group&&parent_id>=0&&parent_id!=id&&version>=0&&!name.is_empty()
+        &&matches!(ftype,"folder"|"sharefolder")
+        &&wrapper.get("deleted").is_none_or(|v|v.as_bool()==Some(false)),
+        "fresh codec folder exact identity unqualified");
+    let mut collector=StrictDirectoryCollector::new(group,parent_id)?;
+    let mut offset=0i64;
+    loop{
+        let page=read(FreshCodecRead::ListPage{group,folder:parent_id,offset})?;
+        match collector.ingest(offset,&page)?{
+            Some(next)=>offset=next,
+            None=>break,
+        }
+    }
+    let parent_listing=collector.finish()?;
+    let mut matches=parent_listing.files.iter().filter(|r|r.id==folder||r.fname.eq_ignore_ascii_case(name));
+    let row=matches.next().context("fresh codec folder missing from live parent listing")?;
+    ensure!(matches.next().is_none()&&!row.deleted&&row.id==folder&&row.groupid==group
+        &&row.parentid==parent_id&&row.fver==version&&row.fname==name&&matches!(row.ftype.as_str(),"folder"|"sharefolder"),
+        "fresh codec folder live parent listing differs");
+    Ok(json!({"id":id,"groupid":group_id,"parentid":parent_id,"fver":version,"fname":name,"ftype":"folder","deleted":false}))
+}
 fn observe_fresh_codec_readonly(group_id:i64,folder_id:i64,
     mut read:impl FnMut(FreshCodecRead)->Result<Value>)->Result<FreshCodecFolderObservationV2>{
     ensure!(group_id>0&&folder_id>0,"fresh codec positive selected folder required");
     let login=fresh_codec_login(&read(FreshCodecRead::Login)?)?;
-    let before=strict_fresh_codec_folder_body(&read(FreshCodecRead::FolderMetadata(folder_id))?,group_id,folder_id)?;
+    let raw_before=read(FreshCodecRead::FolderMetadata(folder_id))?;
+    let before=corroborate_live_fresh_codec_folder(&raw_before,group_id,folder_id,&mut read)?;
     let raw=read(FreshCodecRead::EmptyList{group:group_id,folder:folder_id})?;
     qualify_fresh_codec_empty_page(group_id,folder_id,&raw)?;
-    let after=strict_fresh_codec_folder_body(&read(FreshCodecRead::FolderMetadata(folder_id))?,group_id,folder_id)?;
+    let raw_after=read(FreshCodecRead::FolderMetadata(folder_id))?;
+    let after=corroborate_live_fresh_codec_folder(&raw_after,group_id,folder_id,&mut read)?;
     ensure!(before==after,"fresh codec folder changed during read-only observation");
     let ended=fresh_codec_login(&read(FreshCodecRead::Login)?)?;
     ensure!(login.userid==ended.userid&&login.companyid==ended.companyid
@@ -691,13 +769,25 @@ impl FreshCodecReadOnlyOwnerV2 {
         let mut cookie=reqwest::header::HeaderValue::from_str(&saved).map_err(|_|anyhow!("fresh codec saved session header invalid"))?;
         cookie.set_sensitive(true);
         let http=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+            .no_gzip().no_brotli().no_deflate().no_zstd()
             .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(45)).user_agent(DEFAULT_UA)
             .build().map_err(|_|anyhow!("fresh codec readonly transport unavailable"))?;
-        Ok(Self{http,cookie})
+        Ok(Self{
+            http,
+            cookie,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            loopback_base: None,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            owned_fixture_listener: None,
+        })
     }
     fn get(&self,request:FreshCodecRead)->Result<Value>{
+        #[cfg(feature="owned-wps-loopback-fixture")]
+        let (url,query)=request.fixed_request_with_base(self.loopback_base.as_deref());
+        #[cfg(not(feature="owned-wps-loopback-fixture"))]
         let (url,query)=request.fixed_request();
-        let response=self.http.get(url).header(COOKIE,self.cookie.clone()).header(ACCEPT,"application/json")
+        let response=self.http.get(url).header(COOKIE,self.cookie.clone())
+            .header(ACCEPT,"application/json").header(reqwest::header::ACCEPT_ENCODING,"identity")
             .query(&query).send().map_err(|_|anyhow!("fresh codec readonly request failed"))?;
         ensure!(response.status().is_success(),"fresh codec readonly request not accepted");
         let advertised=WpsClient::parse_single_content_length(response.headers(),"fresh codec response")
@@ -707,10 +797,56 @@ impl FreshCodecReadOnlyOwnerV2 {
         ensure!(raw.get("result").is_none_or(|v|v.as_str()==Some("ok")),"fresh codec readonly response not accepted");
         Ok(raw)
     }
-    /// Authenticated GET login→metadata→empty page→metadata→login only.
+    /// Authenticated GET login→metadata→empty page→metadata→login only
+    /// (with live v5 parent-listing corroboration when `deleted` is omitted).
     /// No storage mutation, account renewal, retry or provider CAS permit.
     pub fn observe(&self,group_id:i64,folder_id:i64)->Result<FreshCodecFolderObservationV2>{
         observe_fresh_codec_readonly(group_id,folder_id,|step|self.get(step))
+    }
+    /// Read-only account identity verification without cookie renewal.
+    pub fn authenticate_readonly_v2(&self)->Result<LoginInfo>{
+        fresh_codec_login(&self.get(FreshCodecRead::Login)?)
+    }
+    /// Read-only bracketed directory children census (`Login -> FolderMeta ->
+    /// StrictDirectoryCollector -> FolderMeta -> Login`). Never mutates or renews.
+    pub fn observe_directory_children_v2(&self,group_id:i64,folder_id:i64)->Result<(LoginInfo,Value,Vec<WpsFile>)>{
+        ensure!(group_id>0&&folder_id>0,"fresh codec positive folder required");
+        let mut read=|step:FreshCodecRead|self.get(step);
+        let login=fresh_codec_login(&read(FreshCodecRead::Login)?)?;
+        let raw_before=read(FreshCodecRead::FolderMetadata(folder_id))?;
+        let before=corroborate_live_fresh_codec_folder(&raw_before,group_id,folder_id,&mut read)?;
+        let mut collector=StrictDirectoryCollector::new(group_id,folder_id)?;
+        let mut offset=0i64;
+        loop{
+            let page=read(FreshCodecRead::ListPage{group:group_id,folder:folder_id,offset})?;
+            match collector.ingest(offset,&page)?{
+                Some(next)=>offset=next,
+                None=>break,
+            }
+        }
+        let listing=collector.finish()?;
+        let raw_after=read(FreshCodecRead::FolderMetadata(folder_id))?;
+        let after=corroborate_live_fresh_codec_folder(&raw_after,group_id,folder_id,&mut read)?;
+        ensure!(before==after,"fresh codec folder changed during directory observation");
+        let ended=fresh_codec_login(&read(FreshCodecRead::Login)?)?;
+        ensure!(login.userid==ended.userid&&login.companyid==ended.companyid
+            &&login.is_company_account==ended.is_company_account,"fresh codec account changed");
+        Ok((login,before,listing.files))
+    }
+    /// Resolve and pin the signed HTTPS public storage authority for an object
+    /// using the read-only control plane (`DownloadTicket` + public DNS filter).
+    pub fn resolve_approved_storage_v2(&self,group_id:i64,file_id:i64,valid_for:Duration)->Result<ApprovedRawStorageV2>{
+        use std::net::ToSocketAddrs;
+        ensure!(group_id>0&&file_id>0,"invalid WPS raw storage target identity");
+        let ticket=self.get(FreshCodecRead::DownloadTicket{group:group_id,file:file_id})?;
+        let url=ticket.get("url").and_then(Value::as_str).context("WPS raw storage ticket URL absent")?;
+        let host=seed_only_storage_host(url)?;
+        let addrs:Vec< std::net::SocketAddr >=(host.as_str(),443u16).to_socket_addrs()
+            .map_err(|_|anyhow!("WPS raw storage DNS resolution unavailable"))?
+            .filter(|addr|addr.port()==443&&seed_only_public_address(addr.ip()))
+            .take(32)
+            .collect();
+        ApprovedRawStorageV2::new(&host,addrs,valid_for)
     }
 }
 
@@ -737,7 +873,7 @@ fn fresh_codec_readonly_owner_fixed_saved_session_and_read_sequence()->Result<()
         let (url,_)=step.fixed_request();
         assert!(url.starts_with("https://account.wps.cn/")||url.starts_with("https://drive.wps.cn/"));
         Ok(match step{FreshCodecRead::Login=>login.clone(),FreshCodecRead::FolderMetadata(_)=>folder.clone(),
-            FreshCodecRead::EmptyList{..}=>empty.clone()})
+            FreshCodecRead::EmptyList{..}=>empty.clone(),_=>unreachable!("unexpected readonly step")})
     })?;
     assert_eq!(steps,vec![FreshCodecRead::Login,FreshCodecRead::FolderMetadata(6),
         FreshCodecRead::EmptyList{group:7,folder:6},FreshCodecRead::FolderMetadata(6),FreshCodecRead::Login]);
@@ -746,7 +882,8 @@ fn fresh_codec_readonly_owner_fixed_saved_session_and_read_sequence()->Result<()
     assert!(observe_fresh_codec_readonly(7,6,|step|{
         reads+=1;
         Ok(match step{FreshCodecRead::Login if reads==5=>json!({"result":"ok","userid":10,"companyid":0,"is_company_account":false}),
-            FreshCodecRead::Login=>login.clone(),FreshCodecRead::FolderMetadata(_)=>folder.clone(),FreshCodecRead::EmptyList{..}=>empty.clone()})
+            FreshCodecRead::Login=>login.clone(),FreshCodecRead::FolderMetadata(_)=>folder.clone(),FreshCodecRead::EmptyList{..}=>empty.clone(),
+            _=>unreachable!("unexpected readonly step")})
     }).is_err());
     Ok(())
 }
@@ -2362,6 +2499,8 @@ fn parse_enable_rapid_upload(value:Option<&str>)->Result<bool>{
 
 pub struct WpsClient {
     http: Client,
+    strict_control_http: std::sync::OnceLock<Client>,
+    media_http: std::sync::OnceLock<Client>,
     #[cfg(feature="owned-wps-loopback-fixture")]
     owned_fixture_listener:Option<std::net::TcpListener>,
     drive_base: String,
@@ -2435,7 +2574,10 @@ impl WpsClient {
             .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(10)).user_agent(DEFAULT_UA).build()?;
         Ok(Self{
-            http,owned_fixture_listener:Some(listener.try_clone()?),
+            http,
+            strict_control_http:std::sync::OnceLock::new(),
+            media_http:std::sync::OnceLock::new(),
+            owned_fixture_listener:Some(listener.try_clone()?),
             drive_base:origin.clone(),account_base:origin.clone(),plus_base:origin,
             user_agent:DEFAULT_UA.into(),cookie:Mutex::new(cookie.into()),
             source_hash:blake3::hash(cookie.as_bytes()).to_hex().to_string(),state_path:None,
@@ -2646,6 +2788,8 @@ impl WpsClient {
         };
         let mut client = Self {
             http,
+            strict_control_http: std::sync::OnceLock::new(),
+            media_http: std::sync::OnceLock::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
             owned_fixture_listener:None,
             drive_base: drive_base.trim_end_matches('/').to_owned(),
@@ -2728,6 +2872,38 @@ impl WpsClient {
     /// WPS client User-Agent, reused for signed thumbnail requests.
     pub(crate) fn media_user_agent(&self) -> &str {
         &self.user_agent
+    }
+
+    /// Pooled no-proxy/no-redirect/no-retry HTTP client for strict control
+    /// requests so repeated API calls reuse TLS sessions and keep-alive sockets.
+    fn strict_control_client(&self) -> Result<&Client> {
+        if let Some(client) = self.strict_control_http.get() {
+            return Ok(client);
+        }
+        let built = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .context("build WPS strict control HTTP client")?;
+        Ok(self.strict_control_http.get_or_init(|| built))
+    }
+
+    /// Pooled no-proxy/no-redirect HTTP client for signed thumbnail fetches.
+    pub(crate) fn media_http_client(&self) -> Result<Client> {
+        if let Some(client) = self.media_http.get() {
+            return Ok(client.clone());
+        }
+        let built = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .user_agent(&self.user_agent)
+            .build()
+            .context("build WPS signed-thumbnail HTTP client")?;
+        Ok(self.media_http.get_or_init(|| built).clone())
     }
 
     pub fn cookie_header(&self) -> String {
@@ -2970,10 +3146,8 @@ impl WpsClient {
         ensure!(!candidate.trim().is_empty(), "WPS sync account cookie unavailable");
         let url = format!("{}/api/v3/islogin", self.account_base);
         self.enforce_owned_fixture_url(&url)?;
-        let http = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(15)).build().map_err(|_| anyhow!("WPS sync account request unavailable"))?;
-        let response = http.get(url).header(COOKIE,candidate).header(ACCEPT,"application/json")
+        let http = self.strict_control_client().map_err(|_| anyhow!("WPS sync account request unavailable"))?;
+        let response = http.get(url).timeout(Duration::from_secs(15)).header(COOKIE,candidate).header(ACCEPT,"application/json")
             .header(USER_AGENT,&self.user_agent).header(ORIGIN,"https://365.kdocs.cn")
             .header(REFERER,"https://365.kdocs.cn/").send().map_err(|_| anyhow!("WPS sync account request failed"))?;
         ensure!(response.status()==reqwest::StatusCode::OK,"WPS sync account observation unverified");
@@ -3403,10 +3577,8 @@ impl WpsClient {
     }
     fn commit_readonly_json(&self,path:&str,query:&[(String,String)],timeout:Duration)->Result<Value>{
         ensure!(self.ordinary_commit_metadata_supported(),"WPS ordinary direct readback policy unavailable");
-        let client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15).min(timeout)).timeout(timeout)
-            .build().map_err(seed_only_dynamic_transport_error)?;
-        let response=client.get(format!("{}{path}",self.ordinary_control_origin()?)).query(query)
+        let client=self.strict_control_client().map_err(|_|anyhow!("WPS readback metadata client unavailable"))?;
+        let response=client.get(format!("{}{path}",self.ordinary_control_origin()?)).query(query).timeout(timeout)
             .header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
             .send().map_err(seed_only_dynamic_transport_error)?;
         ensure!(response.status()==reqwest::StatusCode::OK,"WPS readback metadata request unverified");
@@ -4106,13 +4278,8 @@ impl WpsClient {
         self.check_bound_sync_session()?;
         let cookie = self.cookie_header();
         ensure!(!cookie.trim().is_empty(), "WPS recycle recovery session unavailable");
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(90))
-            .build()
+        let client = self
+            .strict_control_client()
             .context("build single-shot WPS recycle recovery client")?;
         // Live WPS 365 `/api/v3/recycles/batch/recover` reserves `groupids` for
         // deleted groups/teams (`delGroup`); passing an active parent space
@@ -4125,6 +4292,7 @@ impl WpsClient {
         });
         let response = client
             .post(&url)
+            .timeout(Duration::from_secs(90))
             .header(COOKIE, cookie)
             .header(ACCEPT, "application/json")
             .header(USER_AGENT, &self.user_agent)
@@ -4631,10 +4799,8 @@ impl WpsClient {
         self.check_bound_sync_session()?;
         let cookie=self.cookie_header();
         ensure!(!cookie.trim().is_empty(),"WPS namespace session unavailable");
-        let client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(90)).build()?;
-        let response=client.request(method,format!("{}{path}",self.ordinary_control_origin()?))
+        let client=self.strict_control_client()?;
+        let response=client.request(method,format!("{}{path}",self.ordinary_control_origin()?)).timeout(Duration::from_secs(90))
             .header(COOKIE,cookie).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
             .header(ORIGIN,"https://365.kdocs.cn").header(REFERER,"https://365.kdocs.cn/")
             .json(&body).send().map_err(|_|anyhow!("WPS namespace submission outcome unverified"))?;
@@ -4677,10 +4843,8 @@ impl WpsClient {
         let cookie=self.cookie_header();
         ensure!(!cookie.trim().is_empty(),"WPS delete session unavailable");
         let path=format!("/api/v3/groups/{group_id}/files/batch/delete");
-        let client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(90)).build().context("build WPS single delete client")?;
-        let response=client.post(format!("{}{path}",self.ordinary_control_origin()?))
+        let client=self.strict_control_client().context("build WPS single delete client")?;
+        let response=client.post(format!("{}{path}",self.ordinary_control_origin()?)).timeout(Duration::from_secs(90))
             .header(COOKIE,cookie).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
             .header(ORIGIN,"https://365.kdocs.cn").header(REFERER,"https://365.kdocs.cn/")
             .json(&json!({"fileids":[file_id]})).send().map_err(|_|anyhow!("WPS delete submission outcome unverified"))?;
@@ -4883,9 +5047,8 @@ impl WpsClient {
             ("sha1".to_owned(), sha1.to_owned()),
             ("sha256".to_owned(), sha256.to_owned()),
         ];
-        let client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(90)).build().map_err(seed_only_dynamic_transport_error)?;
-        let response=client.get(format!("{origin}/api/v5/files/rapidupload")).query(&query)
+        let client=self.strict_control_client().map_err(|_|anyhow!("WPS rapid control client unavailable"))?;
+        let response=client.get(format!("{origin}/api/v5/files/rapidupload")).query(&query).timeout(Duration::from_secs(90))
             .header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
             .send().map_err(seed_only_dynamic_transport_error)?;
         let status=response.status().as_u16();let lengths=response.headers().get_all(CONTENT_LENGTH);let mut lens=lengths.iter();
@@ -5294,9 +5457,8 @@ impl WpsClient {
             ((method==Method::PUT&&matches!(path,"/api/v5/files/upload/create_update"|"/api/v5/files/upload/block"))||
              (method==Method::POST&&matches!(path,"/api/v5/files/upload/block"|"/api/v5/files/upload/block/merge"|"/api/v5/files/file"))),
             "WPS upload control endpoint unavailable");
-        let client=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(90)).build().map_err(seed_only_dynamic_transport_error)?;
-        let mut request=client.request(method,format!("{}{path}",self.ordinary_control_origin()?)).header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json")
+        let client=self.strict_control_client().map_err(|_|anyhow!("WPS upload control client unavailable"))?;
+        let mut request=client.request(method,format!("{}{path}",self.ordinary_control_origin()?)).timeout(Duration::from_secs(90)).header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json")
             .header(USER_AGENT,&self.user_agent).header(ORIGIN,"https://365.kdocs.cn").header(REFERER,"https://365.kdocs.cn/").json(body);
         if let Some(md5)=md5{request=request.header("X-Content-MD5",md5);}
         let response=request.send().map_err(seed_only_dynamic_transport_error)?;
@@ -5758,6 +5920,8 @@ mod tests {
             http: reqwest::blocking::Client::builder().no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never()).timeout(std::time::Duration::from_secs(2)).build().unwrap(),
+            strict_control_http: std::sync::OnceLock::new(),
+            media_http: std::sync::OnceLock::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
             owned_fixture_listener: None,
             drive_base:origin.clone(), account_base:origin.clone(), plus_base:origin,
@@ -5822,6 +5986,8 @@ mod tests {
             http: reqwest::blocking::Client::builder().no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never()).build().unwrap(),
+            strict_control_http: std::sync::OnceLock::new(),
+            media_http: std::sync::OnceLock::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
             owned_fixture_listener: None,
             drive_base:origin.clone(), account_base:origin.clone(), plus_base:origin,
@@ -5894,6 +6060,8 @@ mod tests {
         let client=WpsClient{
             http:Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never()).timeout(Duration::from_secs(1)).build().unwrap(),
+            strict_control_http:std::sync::OnceLock::new(),
+            media_http:std::sync::OnceLock::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
             owned_fixture_listener:None,
             drive_base:origin.clone(),account_base:origin.clone(),plus_base:origin,
@@ -5995,6 +6163,8 @@ mod tests {
                 http:Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(2))
                     .timeout(Duration::from_secs(5)).build().unwrap(),
+                strict_control_http:std::sync::OnceLock::new(),
+                media_http:std::sync::OnceLock::new(),
                 #[cfg(feature="owned-wps-loopback-fixture")]
                 owned_fixture_listener:None,
                 drive_base:origin.clone(),account_base:origin.clone(),plus_base:origin.clone(),
@@ -7612,21 +7782,23 @@ mod tests {
     }
     #[test]
     fn saved_seed_only_transform_check_never_reads_dormant_key_sources(){
-        struct ModeOnly(bool);
+        struct ModeOnly{compress:bool,rules:bool}
         impl WpsConfig for ModeOnly{
             fn backend(&self)->&str{"wps"}
             fn option(&self,key:&str)->Option<&str>{
                 match key{
                     "transform_encrypt"=>Some("false"),
-                    "transform_compress"=>if self.0{Some("gzip")}else{None},
+                    "transform_compress"=>if self.compress{Some("gzip")}else{None},
                     "transform_compress_level"=>None,
-                    _=>panic!("seed-only transform check accessed unrelated option"),
+                    "transform_rules"=>if self.rules{Some(r#"[{"kind":"directory","path":"Vault","patch":{"compress":"gzip"}}]"#)}else{None},
+                    _=>panic!("seed-only transform check accessed unrelated option: {key}"),
                 }
             }
             fn credential(&self,_:&str)->Option<&str>{panic!("seed-only transform check accessed a credential getter")}
         }
-        assert!(ensure_seed_only_transform_disabled(&ModeOnly(false)).is_ok());
-        assert!(ensure_seed_only_transform_disabled(&ModeOnly(true)).is_err());
+        assert!(ensure_seed_only_transform_disabled(&ModeOnly{compress:false,rules:false}).is_ok());
+        assert!(ensure_seed_only_transform_disabled(&ModeOnly{compress:true,rules:false}).is_err());
+        assert!(ensure_seed_only_transform_disabled(&ModeOnly{compress:false,rules:true}).is_err());
     }
     #[test]
     fn saved_seed_only_storage_authority_is_closed_without_exact_approval(){

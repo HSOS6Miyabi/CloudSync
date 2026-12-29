@@ -1,7 +1,8 @@
 // Included inside App. The selector operates only on a saved disconnected
 // Direct profile. No save/connect/credential retrieval is part of opening it.
 Button directSelectionButton{nullptr};TextBlock directSelectionHint{nullptr};
-bool directSelectionKnown=false,directSelectionSupported=false,directSelectionProbing=false,directSelectionBusy=false;
+bool directSelectionKnown=false,directSelectionSupported=false,directSelectionProbing=false,directSelectionBusy=false,directSelectionOpening=false,directSelectionProbeFailed=false;
+ULONGLONG directSelectionProbeRetryAt=0;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 std::shared_ptr<selection_ui::Dialog> directSelectionTestDialog;
 #endif
@@ -14,8 +15,9 @@ bool direct_selection_saved_profile(){
 void refresh_direct_selection_controls(bool force=false){
     if(!directSelectionButton||!directSelectionHint||quitting)return;
     bool eligible=direct_selection_saved_profile();
-    if(force&&!directSelectionProbing){directSelectionKnown=false;directSelectionSupported=false;}
-    if(eligible&&!directSelectionKnown&&!directSelectionProbing&&!child&&!wizardActive&&!directSelectionBusy&&settingsVisible)probe_direct_selection();
+    if(force&&!directSelectionProbing){directSelectionKnown=false;directSelectionSupported=false;directSelectionProbeFailed=false;directSelectionProbeRetryAt=0;}
+    bool canRetryTransient=directSelectionProbeFailed&&GetTickCount64()>=directSelectionProbeRetryAt;
+    if(eligible&&(!directSelectionKnown&&(force||!directSelectionProbeFailed||canRetryTransient))&&!directSelectionProbing&&!child&&!wizardActive&&!directSelectionBusy&&settingsVisible)probe_direct_selection();
     bool enabled=eligible&&!child&&!wizardActive&&!directSelectionBusy&&directSelectionKnown&&directSelectionSupported;
     directSelectionButton.IsEnabled(enabled);
     directSelectionButton.Visibility(mode()==1?Visibility::Visible:Visibility::Collapsed);
@@ -25,30 +27,44 @@ void refresh_direct_selection_controls(bool force=false){
     else if(mode()==0)hint=ui::chinese()?L"CloudSync 服务器当前尚未接入独立文件夹选择器。工作区范围由服务器和账户设置确定；下方手工排除仅跳过此设备工作区中的相对路径。":L"The separate folder picker is not available for CloudSync Server yet. Server and account settings define the workspace; manual exclusions below skip relative paths in this device workspace.";
     else if(!eligible)hint=ui::chinese()?L"先在账户中完成 Direct 设置并运行首次正常同步，再断开同步；文件夹选择器需要原工作区和索引，未保存的路径更改不会生效。":L"Complete Direct setup and its first normal sync, then disconnect. The folder picker needs the existing workspace and index; unsaved path changes are not used.";
     else if(child||wizardActive)hint=ui::chinese()?L"请先断开同步，再调整文件夹选择。":L"Disconnect synchronization before changing folder selection.";
+    else if(directSelectionOpening)hint=ui::chinese()?L"正在打开文件夹选择器…":L"Opening folder picker…";
     else if(directSelectionBusy)hint=ui::chinese()?L"正在编辑文件夹选择。":L"Editing folder selection.";
-    else if(!directSelectionKnown||directSelectionProbing)hint=ui::chinese()?L"正在检查配套程序支持…":L"Checking companion support…";
+    else if(directSelectionProbing||(!directSelectionKnown&&!directSelectionProbeFailed))hint=ui::chinese()?L"正在检查配套程序支持…":L"Checking companion support…";
+    else if(directSelectionProbeFailed)hint=ui::chinese()?L"暂时未能确认配套程序支持，稍后将自动重试。":L"Could not confirm companion support right now; it will be retried automatically.";
     else if(!directSelectionSupported)hint=ui::chinese()?L"当前未能确认配套程序支持该文件夹选择器。":L"The installed companion did not confirm support for this folder picker.";
     else hint=ui::chinese()?L"保存后将在下次正常同步时生效。未选文件和手工排除规则不会被删除。":L"Saved changes take effect on the next normal sync. Unselected files and manual exclusions are not deleted.";
     if(std::wstring(directSelectionHint.Text())!=hint)directSelectionHint.Text(hstring(hint));
 }
 winrt::fire_and_forget probe_direct_selection(){
-    auto lifetime=get_strong();winrt::apartment_context ui;if(directSelectionProbing)co_return;directSelectionProbing=true;auto button=directSelectionButton;
-    co_await winrt::resume_background();bool supported=false;try{auto raw=probe_transport_capabilities(true);auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(raw));supported=result.Size()==1&&result.GetNamedBoolean(L"direct");}catch(...){}
-    co_await ui;directSelectionProbing=false;if(button!=directSelectionButton||quitting)co_return;directSelectionKnown=true;directSelectionSupported=supported;refresh_direct_selection_controls();
+    auto lifetime=get_strong();winrt::apartment_context ui;if(directSelectionProbing)co_return;directSelectionProbing=true;directSelectionProbeFailed=false;auto button=directSelectionButton;
+    co_await winrt::resume_background();bool confirmed=false,supported=false;
+    try{
+        auto raw=probe_transport_capabilities(true);
+        if(!raw.empty()){
+            auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(raw));
+            if(result.Size()==1&&result.HasKey(L"direct")){confirmed=true;supported=result.GetNamedBoolean(L"direct");}
+        }
+    }catch(...){}
+    co_await ui;directSelectionProbing=false;if(button!=directSelectionButton||quitting)co_return;
+    if(confirmed){directSelectionKnown=true;directSelectionSupported=supported;directSelectionProbeFailed=false;directSelectionProbeRetryAt=0;}
+    else{directSelectionKnown=false;directSelectionSupported=false;directSelectionProbeFailed=true;directSelectionProbeRetryAt=GetTickCount64()+5000ULL;}
+    refresh_direct_selection_controls();
 }
 winrt::fire_and_forget open_direct_selection(){
     auto lifetime=get_strong();winrt::apartment_context ui;if(directSelectionBusy||child||wizardActive||!direct_selection_saved_profile()||!directSelectionKnown||!directSelectionSupported)co_return;
-    auto openingButton=directSelectionButton;directSelectionBusy=true;refresh_direct_selection_controls();auto id=profileId;auto savedRoot=fs::path(load_setting(L"Root")),savedState=fs::path(load_setting(L"State"));bool chinese=ui::chinese();
+    auto openingButton=directSelectionButton;directSelectionBusy=true;directSelectionOpening=true;refresh_direct_selection_controls();auto id=profileId;auto savedRoot=fs::path(load_setting(L"Root")),savedState=fs::path(load_setting(L"State"));bool chinese=ui::chinese();
     std::optional<direct_selection_ui::BoundSource> bound;std::shared_ptr<selection_ui::Dialog> dialog;bool saved=false,uncertain=false;
     co_await winrt::resume_background();try{bound=direct_selection_ui::open(executable_dir()/L"cloudsync.exe",id,savedRoot,savedState,chinese);}catch(...){}co_await ui;
+    directSelectionOpening=false;
     try{if(!bound)throw std::runtime_error("Selector unavailable");
         if(quitting||child||wizardActive||id!=profileId||!direct_selection_saved_profile()||fs::path(load_setting(L"Root"))!=savedRoot||fs::path(load_setting(L"State"))!=savedState)throw std::runtime_error("Workspace configuration changed");
         dialog=std::make_shared<selection_ui::Dialog>(std::move(bound->source));dialog->initialize(settings);
+        refresh_direct_selection_controls();
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
         directSelectionTestDialog=dialog;
 #endif
         co_await dialog->show();saved=dialog->saved;
-    }catch(...){if(!quitting)settings_message(chinese?L"无法打开当前工作区的文件夹选择器。请确保已断开同步，并确认原工作区和索引仍可用；现有设置不会被自动修改。":L"Could not open the workspace folder picker. Disconnect synchronization and verify the existing workspace and index. Settings are not automatically changed.",2);}
+    }catch(...){if(!quitting&&id==profileId)settings_message(chinese?L"无法打开当前工作区的文件夹选择器。请确保已断开同步，并确认原工作区和索引仍可用；现有设置不会被自动修改。":L"Could not open the workspace folder picker. Disconnect synchronization and verify the existing workspace and index. Settings are not automatically changed.",2);}
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
     directSelectionTestDialog.reset();
 #endif
@@ -59,10 +75,10 @@ winrt::fire_and_forget open_direct_selection(){
         if(!saved&&!uncertain)try{bound->pipe->call(direct_selection_ui::request(L"cancel"));}catch(...){}
         bound.reset();
     }
-    co_await ui;directSelectionBusy=false;if(!quitting){refresh_direct_selection_controls();
+    co_await ui;directSelectionBusy=false;directSelectionOpening=false;if(!quitting){refresh_direct_selection_controls();
         if(settingsVisible&&navigation.SelectedIndex()==0&&id==profileId&&openingButton==directSelectionButton&&openingButton.IsEnabled())
             openingButton.Focus(FocusState::Programmatic);
-        if(saved)settings_message(chinese?L"已保存文件夹选择。下次正常同步时生效，不会自动连接。":L"Folder selection saved for the next normal synchronization. It will not connect automatically.",0);
+        if(saved&&id==profileId)settings_message(chinese?L"已保存文件夹选择。下次正常同步时生效，不会自动连接。":L"Folder selection saved for the next normal synchronization. It will not connect automatically.",0);
         else if(uncertain&&id==profileId)settings_message(direct_selection_ui::tr(selection_ui::uncertain_commit_message,chinese),2);}
 }
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
