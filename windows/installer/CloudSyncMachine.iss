@@ -836,9 +836,9 @@ begin
     DisplayList := DisplayList + #13#10 + '... (+' + IntToStr(Count - Shown) + ')';
 end;
 
-function ResolveMachineAclIssuesInteractive(var AbortReason: String): Boolean;
+function AutoTightenMachineAclsSilent(var AbortReason: String): Boolean;
 var
-  ScriptPath, Args, DisplayList, PromptText: String;
+  ScriptPath, Args, DisplayList: String;
   ExitCode, IssueCount, AfterCount: Integer;
   Output: TExecOutput;
 begin
@@ -855,14 +855,6 @@ begin
       ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output) or (ExitCode <> 0) then exit;
     ParseAclIssueLines(Output.StdOut, IssueCount, DisplayList);
     if IssueCount = 0 then exit;
-    PromptText := FmtMessage(CustomMessage('AclPromptHeader'), [IntToStr(IssueCount)]) + #13#10#13#10 +
-      DisplayList + #13#10#13#10 + CustomMessage('AclPromptAsk');
-    if MsgBox(PromptText, mbConfirmation, MB_YESNO) <> IDYES then
-    begin
-      AbortReason := CustomMessage('AclUserDeclined') + #13#10#13#10 + DisplayList;
-      Result := False;
-      exit;
-    end;
     Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath +
       '" -Action Fix -InstallDir "' + ExpandConstant('{app}') + '"';
     ExitCode := -1;
@@ -883,6 +875,54 @@ begin
   finally
     DeleteFile(ScriptPath);
   end;
+end;
+
+function WriteCleanPriorInstallHelperScript(ScriptPath: String): Boolean;
+var
+  S: String;
+begin
+  S :=
+    'param([string]$InstallDir="")' + #13#10 +
+    '$ErrorActionPreference="Stop"' + #13#10 +
+    '$base=[IO.Path]::GetFullPath($InstallDir).TrimEnd("\")' + #13#10 +
+    '$expected=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) "CloudSync"' + #13#10 +
+    'if(-not [string]::Equals($base,$expected,[StringComparison]::OrdinalIgnoreCase)){ throw "Refusing cleanup outside Program Files CloudSync" }' + #13#10 +
+    'foreach($pn in @("CloudSyncDesktop","CloudSyncShellHost","cloudsync","cloudsync-mount-helper","CloudSyncSelectionSettings","CloudSyncResidentWorker")){' + #13#10 +
+    '  Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue' + #13#10 +
+    '}' + #13#10 +
+    '$reg=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)' + #13#10 +
+    'try{' + #13#10 +
+    '  foreach($s in @("40","41","42","43","44","45","46","47","48","50")){ $reg.DeleteSubKeyTree("Software\Classes\CLSID\{c41ee697-c171-4b53-bc66-d48830897a"+$s+"}",$false) }' + #13#10 +
+    '  foreach($t in @("*","Directory","Drive")){ $reg.DeleteSubKeyTree("Software\Classes\"+$t+"\shell\CloudSync",$false) }' + #13#10 +
+    '  $verbs=@{Exclude=@("*","Directory");Include=@("*","Directory");History=@("*");Mount=@("*","Directory");Unmount=@("Drive","Directory");Open=@("*","Directory","Drive");Pin=@("Directory","Drive");ProcessorPolicy=@("*","Directory")}' + #13#10 +
+    '  foreach($vn in $verbs.Keys){ foreach($vt in $verbs[$vn]){ $reg.DeleteSubKeyTree("Software\Classes\"+$vt+"\shell\CloudSync."+$vn,$false) } }' + #13#10 +
+    '  $reg.DeleteSubKeyTree("Software\CloudSync",$false)' + #13#10 +
+    '  $reg.DeleteSubKeyTree("Software\Microsoft\Windows\CurrentVersion\Uninstall\{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}_is1",$false)' + #13#10 +
+    '}finally{ $reg.Dispose() }' + #13#10 +
+    'foreach($sp in @((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)) "CloudSync.lnk"),(Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonDesktopDirectory)) "CloudSync.lnk"))){' + #13#10 +
+    '  if(Test-Path -LiteralPath $sp){ try{ Remove-Item -LiteralPath $sp -Force -ErrorAction Stop }catch{} }' + #13#10 +
+    '}' + #13#10 +
+    '$pd=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "CloudSync"' + #13#10 +
+    'if(Test-Path -LiteralPath $pd){ Remove-Item -LiteralPath $pd -Recurse -Force -ErrorAction Stop }' + #13#10 +
+    'if(Test-Path -LiteralPath $base){' + #13#10 +
+    '  try{' + #13#10 +
+    '    Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction Stop' + #13#10 +
+    '  }catch{' + #13#10 +
+    '    $hadExplorer=@(Get-Process -Name "explorer" -ErrorAction SilentlyContinue).Count -gt 0' + #13#10 +
+    '    if($hadExplorer){' + #13#10 +
+    '      try{' + #13#10 +
+    '        Get-Process -Name "explorer" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue' + #13#10 +
+    '        Start-Sleep -Milliseconds 1500' + #13#10 +
+    '        if(Test-Path -LiteralPath $base){ Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction Stop }' + #13#10 +
+    '      }finally{' + #13#10 +
+    '        if(@(Get-Process -Name "explorer" -ErrorAction SilentlyContinue).Count -eq 0){ Start-Process "explorer.exe" }' + #13#10 +
+    '      }' + #13#10 +
+    '    }else{ throw }' + #13#10 +
+    '  }' + #13#10 +
+    '}' + #13#10 +
+    'Write-Output "RESET_OK"' + #13#10 +
+    'exit 0' + #13#10;
+  Result := SaveStringToFile(ScriptPath, S, False);
 end;
 
 function VerifyShellGeneration(Preflight: Boolean): Boolean;
@@ -1007,6 +1047,45 @@ begin
 #endif
 end;
 
+function PrepareInteractiveInstallEnvironment(var AbortReason: String): Boolean;
+var
+  ResetScript, Args, IgnoredAclAbort: String;
+  ExitCode: Integer;
+  Output: TExecOutput;
+begin
+  Result := True;
+  AbortReason := '';
+  if WizardSilent then exit;
+  IgnoredAclAbort := '';
+  AutoTightenMachineAclsSilent(IgnoredAclAbort);
+  MachineExisting := RegKeyExists(HKLM64, 'Software\CloudSync\MachineInstallV1') and FileExists(ExpandConstant('{commonappdata}\CloudSync\MachineRegistrationV1\admission.lock'));
+  ResetSetupFailure();
+  if ConfigureMachineAdmission('Probe') and ConfigureMachineShell(True, False) and VerifyShellGeneration(True) then
+  begin
+    ResetSetupFailure();
+    exit;
+  end;
+  { Any stale/corrupted prior installation (DLL byte mismatch, leftover files,
+    old CRT mismatch, stale shortcuts/COM keys, partial markers) is cleaned
+    automatically in interactive mode without touching HKCU or user workspaces. }
+  ResetSetupFailure();
+  ResetScript := ExpandConstant('{tmp}\cs-reset-prior.ps1');
+  if WriteCleanPriorInstallHelperScript(ResetScript) then
+  begin
+    try
+      Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ResetScript +
+        '" -InstallDir "' + ExpandConstant('{app}') + '"';
+      ExitCode := -1;
+      ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+        ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output);
+    finally
+      DeleteFile(ResetScript);
+    end;
+  end;
+  AutoTightenMachineAclsSilent(AbortReason);
+  ResetSetupFailure();
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExitCode: Integer;
@@ -1025,7 +1104,7 @@ begin
     Result := OccupancyAbort;
     exit;
   end;
-  if not ResolveMachineAclIssuesInteractive(OccupancyAbort) then
+  if not PrepareInteractiveInstallEnvironment(OccupancyAbort) then
   begin
     Result := OccupancyAbort;
     exit;
