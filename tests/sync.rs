@@ -420,6 +420,48 @@ fn delta_and_resume(){
     put(&s.w.root,"large",&new);s.refresh(true).unwrap();c.sync_once(true).unwrap();assert_eq!(get(&c.w.root,"large"),new);
     let _=stop.send(());
 }
+#[cfg(unix)]
+fn download_stage(c:&Client,p:&str,bytes:&[u8])->std::path::PathBuf{
+    c.w.work.join(format!("download-{}",digest(format!("{p}\0{}",digest(bytes)).as_bytes())))
+}
+#[cfg(unix)]
+#[test]
+fn download_stage_left_linked_after_publish_preserves_renamed_file(){
+    use std::{io::Write,os::unix::fs::MetadataExt};
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"c",&url);
+    put(&s.w.root,"a.txt",b"remote");s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    let live=c.w.root.join("a.txt");let draft=c.w.root.join("draft.tmp");
+    // A crash after finish but before unlink also precedes finish_reconcile:
+    // neither the common nor the observed entry has been saved yet.
+    fs::hard_link(&live,download_stage(&c,"a.txt",b"remote")).unwrap();
+    c.db.save_reconciled("a.txt",&Entry::default(),Some(&Entry::default())).unwrap();
+    fs::rename(&live,&draft).unwrap();
+    fs::OpenOptions::new().append(true).open(&draft).unwrap().write_all(b" edits").unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(fs::read(&draft).unwrap(),b"remote edits");
+    assert_eq!(fs::read(&live).unwrap(),b"remote");
+    assert_ne!(fs::metadata(&draft).unwrap().ino(),fs::metadata(&live).unwrap().ino());
+    let _=stop.send(());
+}
+#[cfg(unix)]
+#[test]
+fn download_stage_rejects_symlink_and_resumes_regular_partial(){
+    use std::os::unix::fs::{symlink,MetadataExt};
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"c",&url);
+    let bytes=vec![7;MAX_CHUNK+1];let stage=download_stage(&c,"a.txt",&bytes);
+    put(&s.w.root,"a.txt",&bytes);s.refresh(true).unwrap();
+    let draft=c.w.root.join("draft.tmp");fs::write(&draft,b"private").unwrap();
+    symlink(&draft,&stage).unwrap();
+    let result=c.sync_once(true);
+    assert!(fs::read(&draft).unwrap()==b"private");
+    assert!(result.is_err()&&c.db.pending().unwrap().is_none());
+    fs::remove_file(&stage).unwrap();fs::write(&stage,&bytes[..MAX_CHUNK]).unwrap();
+    let partial=fs::File::open(&stage).unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(partial.metadata().unwrap().ino(),fs::metadata(c.w.root.join("a.txt")).unwrap().ino());
+    assert!(get(&c.w.root,"a.txt")==bytes);
+    let _=stop.send(());
+}
 #[test]
 fn dav_http(){
     let(t,s,url,stop)=fixture();
