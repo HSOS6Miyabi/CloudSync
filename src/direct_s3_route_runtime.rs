@@ -1271,7 +1271,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
         }
 
         let update = self.reserve_catalog_update(growth)?;
-        let outcome = session.publish_directory_batch(
+        let (outcome, entries) = session.publish_directory_batch_with_entries(
             &inputs,
             group.desired_format,
             group.encrypted,
@@ -1308,7 +1308,6 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                 reason,
             }),
             PackPublishOutcome::Committed(receipt) => {
-                let manifest = session.observe_manifest_readonly(&receipt.head.manifest, &codec)?;
                 let held_set: BTreeSet<String> = receipt
                     .held_singleton_paths
                     .iter()
@@ -1320,8 +1319,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                         if held_set.contains(&m.canonical_path) {
                             continue;
                         }
-                        let entry = manifest
-                            .entries
+                        let entry = entries
                             .get(&format!("data:{}", m.logical_id))
                             .with_context(|| {
                                 format!(

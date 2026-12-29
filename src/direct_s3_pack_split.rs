@@ -2158,8 +2158,32 @@ impl DirectS3DataPackSession {
         codec: &impl RecordCodec,
         fault: PackFaultBoundary,
     ) -> Result<PackPublishOutcome> {
+        let (outcome, _) = self.publish_directory_batch_with_entries(
+            inputs, desired_format, encrypted, key_version, pack_target_bytes, codec, fault,
+        )?;
+        Ok(outcome)
+    }
+
+    // In-memory handoff only: keep the serialized P6 receipt unchanged and
+    // avoid fetching the manifest again after retiring the active journal.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_directory_batch_with_entries(
+        &self,
+        inputs: &[LogicalPackInput],
+        desired_format: Format,
+        encrypted: bool,
+        key_version: Option<u32>,
+        pack_target_bytes: usize,
+        codec: &impl RecordCodec,
+        fault: PackFaultBoundary,
+    ) -> Result<(PackPublishOutcome, BTreeMap<String, Entry>)> {
         ensure!(!self.v2_only,"v2 Pack requires the typed SQL dispatch path");
-        self.publish_directory_batch_inner(inputs,desired_format,encrypted,key_version,pack_target_bytes,codec,fault,&mut P6Mutation::legacy())
+        let mut entries = BTreeMap::new();
+        let outcome = self.publish_directory_batch_inner(
+            inputs, desired_format, encrypted, key_version, pack_target_bytes, codec, fault,
+            &mut P6Mutation::legacy(), &mut entries,
+        )?;
+        Ok((outcome, entries))
     }
 
     #[cfg(windows)]
@@ -2167,7 +2191,7 @@ impl DirectS3DataPackSession {
         ->Result<(Self,CommittedPackGenerationReceipt,DispatchArmedV2<'a,'w,'s>,P6V2RetainedReceipts)>{
         armed.verify_pack_inputs(inputs)?;let session=Self::open_v2(armed.created_witness())?;
         let mut mutation=P6Mutation::v2(armed);
-        let result=session.publish_directory_batch_inner(inputs,Format::Raw,false,None,8*1024*1024,codec,PackFaultBoundary::None,&mut mutation)?;
+        let result=session.publish_directory_batch_inner(inputs,Format::Raw,false,None,8*1024*1024,codec,PackFaultBoundary::None,&mut mutation,&mut BTreeMap::new())?;
         let PackPublishOutcome::Committed(receipt)=result else{bail!("v2 Pack not committed; HOLD")};
         let(gate,retained)=mutation.finish_v2()?;Ok((session,receipt,gate,retained))
     }
@@ -2183,6 +2207,7 @@ impl DirectS3DataPackSession {
         codec: &impl RecordCodec,
         fault: PackFaultBoundary,
         mutation:&mut P6Mutation<'_,'_,'_>,
+        committed_entries: &mut BTreeMap<String, Entry>,
     ) -> Result<PackPublishOutcome> {
         self.verify_active()?;
         ensure!(
@@ -2681,6 +2706,7 @@ impl DirectS3DataPackSession {
             d
         };
 
+        *committed_entries = manifest.entries;
         Ok(PackPublishOutcome::Committed(
             CommittedPackGenerationReceipt {
                 proposal_id,

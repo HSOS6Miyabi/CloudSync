@@ -8,6 +8,9 @@ struct Oracle {
     objects: BTreeMap<String, (Vec<u8>, String)>,
     puts: usize,
     pack_puts: usize,
+    pack_ranges: usize,
+    manifest_gets: usize,
+    fail_manifest_after_ranges: bool,
     long_tags: bool,
 }
 
@@ -45,6 +48,15 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
     if parts.method == Method::DELETE {
         s.objects.remove(key);
         return res.status(204).body(Body::empty()).unwrap();
+    }
+    if parts.method == Method::GET && key.contains("/generations/") {
+        s.manifest_gets += 1;
+        if s.fail_manifest_after_ranges && s.pack_ranges >= 2 {
+            return res.status(503).body(Body::empty()).unwrap();
+        }
+    }
+    if parts.method == Method::GET && key.contains("/data-pack/") && header("range").is_some() {
+        s.pack_ranges += 1;
     }
     let Some((data, tag)) = s.objects.get(key) else {
         return res.status(404).body(Body::empty()).unwrap();
@@ -388,5 +400,31 @@ fn pack_catalog_capacity_holds_before_publish() -> Result<()> {
     assert!(write_json_atomic_replace(&path, &cat).is_err());
     assert!(fs::read(&path)? == before);
     assert_eq!(reopen(&adapter)?.list_committed()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn pack_commit_needs_no_manifest_get_after_range_verification() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root");
+    let (adapter, oracle) = fixture(&dir.path().join("state"))?;
+    let adapter = Arc::new(adapter);
+    let files = write_pair(&root, "docs")?;
+    oracle.lock().unwrap().fail_manifest_after_ranges = true;
+    let first = pass(&adapter, &root, &files);
+    oracle.lock().unwrap().fail_manifest_after_ranges = false;
+    let fresh = Arc::new(reopen(&adapter)?);
+    if let Err(e) = first {
+        let retry = pass(&fresh, &root, &files);
+        bail!("post-commit failure: {e}; after reopen: {retry:?}");
+    }
+    assert_eq!(first?.packed_files, 2);
+    assert_eq!(oracle.lock().unwrap().pack_ranges, 2);
+    assert_eq!(oracle.lock().unwrap().manifest_gets, 1); // immutable manifest readback only
+    assert_eq!(pass(&fresh, &root, &files)?.already_committed_files, 2);
+    let record = fresh.lookup_committed(&files[0])?.unwrap();
+    let dest = dir.path().join("cold");
+    fresh.cold_read_committed(&record, &dest)?;
+    assert_eq!(fs::read(dest)?, files[0].as_bytes());
     Ok(())
 }
