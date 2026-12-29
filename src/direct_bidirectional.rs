@@ -1207,12 +1207,22 @@ impl Direct {
     fn scan_remote_bidirectional(
         &self,
         rules: &Rules,
+        empty_baseline: bool,
     ) -> Result<ScannedSide<DirectRemoteObservation>> {
         let mut out = ScannedSide::default();
         let mut todo = vec!["files".to_owned()];
         let mut seen_folded = BTreeSet::new();
         while let Some(dir) = todo.pop() {
-            for (child, is_dir) in self.store.direct_list_children(&dir)? {
+            #[cfg(test)]
+            tests::BEFORE_REMOTE_LIST.with_borrow(|hook| {
+                if let Some(f) = hook { f(&dir); }
+            });
+            let Some(children) = self.store.direct_list_existing_children(&dir)? else {
+                ensure!(dir == "files", "remote directory changed during discovery: {dir}; retry sync");
+                ensure!(empty_baseline, "remote files directory is missing; nothing was deleted; restore it and retry sync");
+                continue;
+            };
+            for (child, is_dir) in children {
                 let p = child
                     .strip_prefix("files/")
                     .context("remote listing outside Direct files namespace")?;
@@ -1890,7 +1900,6 @@ impl Direct {
         let (recovered_ops, mut conflict_paths) = self.recover_bidirectional_journal()?;
 
         let local_scan = self.scan_local_bidirectional(rules)?;
-        let remote_scan = self.scan_remote_bidirectional(rules)?;
 
         // Load baseline rows
         let mut base_files = BTreeMap::<String, BaselineRow>::new();
@@ -1910,6 +1919,8 @@ impl Direct {
                 }
             }
         }
+
+        let remote_scan = self.scan_remote_bidirectional(rules, base_files.is_empty() && base_dirs.is_empty())?;
 
         // Selection transition protection: never turn rule changes into deletions.
         let protected_set=update_selection_protection(
@@ -2740,6 +2751,77 @@ mod tests {
     ) -> Result<Direct> {
         let pre = Direct::preflight_index(root, state, init)?;
         Direct::open_bidirectional(root, state, cfg, init, opts, pre)
+    }
+
+    thread_local! {
+        pub(super) static BEFORE_REMOTE_LIST: std::cell::RefCell<Option<Box<dyn Fn(&str)>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn bidirectional_missing_child_during_discovery_preserves_local_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        for dir in [&root, &state, &peer] { fs::create_dir(dir)?; }
+        let opts = BidirectionalOptions { delete_local: true, ..Default::default() };
+        fs::create_dir_all(root.join("projects/alpha"))?;
+        let paths = ["projects/alpha/a.txt", "projects/alpha/b.txt"];
+        for path in paths { fs::write(root.join(path), path)?; }
+        let mut d = open_bidir(&root, &state, &local_cfg(&peer), true, opts)?;
+        d.sync(true)?;
+
+        let child = peer.join("files/projects/alpha");
+        let moved = tmp.path().join("moved");
+        let (src, dst) = (child.clone(), moved.clone());
+        BEFORE_REMOTE_LIST.set(Some(Box::new(move |dir| {
+            if dir == "files/projects/alpha" { fs::rename(&src, &dst).unwrap(); }
+        })));
+        let result = d.sync(true);
+        BEFORE_REMOTE_LIST.set(None);
+        assert!(moved.is_dir());
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("remote directory changed during discovery: files/projects/alpha"), "{err:#}");
+        for path in paths {
+            assert_eq!(fs::read_to_string(root.join(path))?, path);
+            let digest: String = d.db.db.query_row(
+                "SELECT digest FROM direct_bidirectional_baseline_v1 WHERE path=?1", [path], |r| r.get(0))?;
+            assert_eq!(digest, model::digest(path.as_bytes()));
+        }
+        assert!(!d.archive_dir_local().exists());
+        fs::rename(moved, child)?;
+        d.sync(true)?;
+        for path in paths {
+            assert_eq!(fs::read_to_string(peer.join("files").join(path))?, path);
+            assert_eq!(fs::read_to_string(root.join(path))?, path);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bidirectional_missing_files_root_requires_empty_baseline() -> Result<()> {
+        for directory_only in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path().join("root");
+            let state = tmp.path().join("state");
+            let peer = tmp.path().join("peer");
+            for dir in [&root, &state, &peer] { fs::create_dir(dir)?; }
+            let opts = BidirectionalOptions { delete_local: true, ..Default::default() };
+            let item = root.join("item");
+            if directory_only { fs::create_dir(&item)?; } else { fs::write(&item, b"original")?; }
+            let mut d = open_bidir(&root, &state, &local_cfg(&peer), true, opts)?;
+            assert!(!peer.join("files").exists());
+            d.sync(true)?;
+            assert!(peer.join("files/item").exists());
+            fs::rename(peer.join("files"), tmp.path().join("moved"))?;
+            let err = d.sync(true).unwrap_err().to_string();
+            assert!(err.contains("remote files directory is missing") && err.contains("nothing was deleted"), "{err}");
+            if directory_only { assert!(item.is_dir()); } else { assert_eq!(fs::read(&item)?, b"original"); }
+            assert!(!d.archive_dir_local().exists());
+            assert!(d.db.db.query_row("SELECT EXISTS(SELECT 1 FROM direct_bidirectional_baseline_v1 WHERE path='item')",
+                [], |r| r.get::<_, bool>(0))?);
+        }
+        Ok(())
     }
 
     #[test]

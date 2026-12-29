@@ -1694,14 +1694,17 @@ impl Store{
         }
     }
     pub(crate) fn direct_list_children(&self,p:&str)->Result<Vec<(String,bool)>>{
+        Ok(self.direct_list_existing_children(p)?.unwrap_or_default())
+    }
+    pub(crate) fn direct_list_existing_children(&self,p:&str)->Result<Option<Vec<(String,bool)>>>{
         checked_relative(p)?;
         let prefix=format!("{p}/");let mut seen=std::collections::BTreeSet::new();
-        let entries=self.list_typed(p)?;
+        let Some(entries)=self.list_existing_typed(p)? else{return Ok(None)};
         for(child,_)in &entries{
             let relative=child.strip_prefix(&prefix).context("unexpected storage child")?;
             ensure!(!relative.is_empty()&&!relative.contains('/')&&seen.insert(child),"ambiguous or non-direct storage child");
         }
-        Ok(entries)
+        Ok(Some(entries))
     }
     pub(crate) fn direct_remove_empty_dir(&self,p:&str)->Result<()>{
         checked_relative(p)?;
@@ -1804,10 +1807,13 @@ impl Store{
         }
     }
     fn list_typed(&self,p:&str)->Result<Vec<(String,bool)>>{
+        Ok(self.list_existing_typed(p)?.unwrap_or_default())
+    }
+    fn list_existing_typed(&self,p:&str)->Result<Option<Vec<(String,bool)>>>{
         if !p.is_empty(){checked_relative(p)?;}
-        match self{
+        let entries=match self{
             Self::Local(root)=>{
-                let iter=match fs::read_dir(local_path(root,p)?){Ok(i)=>i,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Vec::new()),Err(e)=>return Err(e.into())};
+                let iter=match fs::read_dir(local_path(root,p)?){Ok(i)=>i,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into())};
                 let mut out=Vec::new();
                 for item in iter{
                     let item=item?;let kind=item.file_type()?;
@@ -1819,7 +1825,7 @@ impl Store{
                 Ok(out)
             }
             Self::Sftp(s)=>{
-                let entries=match s.session.readdir(&s.path(p)){Ok(v)=>v,Err(e) if e.code()==ssh2::ErrorCode::SFTP(2)=>return Ok(Vec::new()),Err(e)=>return Err(e.into())};
+                let entries=match s.session.readdir(&s.path(p)){Ok(v)=>v,Err(e) if e.code()==ssh2::ErrorCode::SFTP(2)=>return Ok(None),Err(e)=>return Err(e.into())};
                 entries.into_iter().map(|(path,m)|{
                     ensure!(m.is_file()||m.is_dir(),"unsupported SFTP file type");
                     let name=path.file_name().and_then(|s|s.to_str()).context("invalid SFTP filename")?;
@@ -1831,7 +1837,14 @@ impl Store{
             Self::Ftp(ftp)=>ftp.list_native(p),
             Self::Remote{op,runtime,..}=>{
                 let path=if p.is_empty(){String::new()}else{format!("{p}/")};
-                let entries=match runtime.block_on(op.list(&path)){Ok(v)=>v,Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(Vec::new()),Err(e)=>return Err(e.into())};
+                let listing=if self.is_webdav(){runtime.block_on(webdav_transport::list_existing(op,&path))}
+                    else{runtime.block_on(op.list(&path))};
+                let entries=match listing{
+                    Ok(v)=>v,
+                    // S3 has prefixes, not real directories. Keep its empty-prefix semantics.
+                    Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(self.is_s3().then(Vec::new)),
+                    Err(e)=>return Err(e.into()),
+                };
                 let mut out=Vec::new();
                 for entry in entries{
                     let name=entry.path().trim_end_matches('/');
@@ -1843,7 +1856,8 @@ impl Store{
                 }
                 Ok(out)
             }
-        }
+        }?;
+        Ok(Some(entries))
     }
     pub(crate) fn qualify_s3_addition(&self,size:u64)->Result<()>{
         ensure!(size<=8*1024*1024,"Direct additions supports S3 uploads up to 8 MiB");
@@ -3360,6 +3374,25 @@ mod multipart_boundary_contract {
 mod direct_inventory_observation_tests {
     use super::Store;
     use std::fs;
+
+    #[test]
+    fn direct_webdav_listing_distinguishes_missing_collection()->anyhow::Result<()>{
+        let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let listener=rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let endpoint=format!("http://{}",listener.local_addr()?);
+        let router=axum::Router::new().fallback(|req:axum::extract::Request|async move{
+            if req.uri().path()=="/empty/"{
+                (axum::http::StatusCode::MULTI_STATUS,r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/empty/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype><D:getlastmodified>Sat, 26 Dec 2026 12:00:00 GMT</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#)
+            }else{(axum::http::StatusCode::NOT_FOUND,"")}
+        });
+        rt.spawn(async move{axum::serve(listener,router).await.unwrap()});
+        let store=super::Config{backend:"webdav".into(),options:std::collections::BTreeMap::from([("endpoint".into(),endpoint)]),
+            credentials:Default::default()}.open()?;
+        assert!(store.direct_list_children("files")?.is_empty());
+        assert_eq!(store.direct_list_existing_children("files")?,None);
+        assert_eq!(store.direct_list_existing_children("empty")?,Some(Vec::new()));
+        Ok(())
+    }
 
     // The old API intentionally maps NotFound to an empty list. This fixture
     // establishes only the observations in an independent, unchanged local

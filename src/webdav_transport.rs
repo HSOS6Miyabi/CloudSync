@@ -206,6 +206,18 @@ fn protocol(v:http::Version)->(u8,&'static str){
 }
 fn read_only(method:&http::Method)->bool{matches!(method.as_str(),"GET"|"HEAD"|"OPTIONS"|"PROPFIND")}
 fn safe_error(message:&'static str)->opendal::Error{opendal::Error::new(opendal::ErrorKind::Unexpected,message).set_permanent()}
+// OpenDAL can normalize a WebDAV listing 404 to a successful empty list.
+// Preserve the actual response for this one listing, not a later racing stat.
+tokio::task_local!{static LIST_NOT_FOUND:std::cell::Cell<bool>;}
+pub(super) async fn list_existing(op:&Operator,path:&str)->opendal::Result<Vec<opendal::Entry>>{
+    LIST_NOT_FOUND.scope(std::cell::Cell::new(false),async{
+        let entries=op.list(path).await?;
+        if LIST_NOT_FOUND.with(|missing|missing.get()){
+            return Err(opendal::Error::new(opendal::ErrorKind::NotFound,"WebDAV collection not found"))
+        }
+        Ok(entries)
+    }).await
+}
 impl HttpTransport for ObservedTransport{
     async fn fetch(&self,mut req:http::Request<Buffer>)->opendal::Result<http::Response<HttpBody>>{
         let mode=self.plan.mode().await.map_err(|_|safe_error("WebDAV configured protocol could not be established"))?;
@@ -224,6 +236,9 @@ impl HttpTransport for ObservedTransport{
         }
         if uncertain_write&&(reply.status().is_server_error()||reply.status().is_redirection()||matches!(reply.status(),http::StatusCode::REQUEST_TIMEOUT|http::StatusCode::TOO_MANY_REQUESTS)){
             return Err(safe_error("WebDAV write outcome requires verification; no automatic replay"))
+        }
+        if reply.status()==http::StatusCode::NOT_FOUND{
+            let _=LIST_NOT_FOUND.try_with(|missing|missing.set(true));
         }
         Ok(reply)
     }
