@@ -1,0 +1,700 @@
+// Standalone x64 C++20 contract unit tests for dual_capacity_route.h plus
+// real WinRT/WinUI 3 header compilation verification fixture for
+// dual_capacity_view.h (enabled with -DCLOUDSYNC_VERIFY_WINUI_HEADERS=1).
+//
+// Compile & run pure C++20 contract tests (zero WinUI deps):
+//   cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /UNDEBUG windows\dual_capacity_view_test.cpp /Fe:dual_capacity_route_test.exe
+//
+// Compile & run with real WinRT/WinUI 3 header verification:
+//   cl /nologo /std:c++20 /EHsc /utf-8 /W4 /WX /UNDEBUG /bigobj /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DCLOUDSYNC_VERIFY_WINUI_HEADERS=1 /I"<winapp-include>" windows\dual_capacity_view_test.cpp /Fe:dual_capacity_winui_test.exe /link WindowsApp.lib ole32.lib advapi32.lib bcrypt.lib
+
+#include "dual_capacity_route.h"
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+#if defined(CLOUDSYNC_VERIFY_WINUI_HEADERS) && CLOUDSYNC_VERIFY_WINUI_HEADERS
+
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <windows.h>
+#ifdef GetCurrentTime
+#undef GetCurrentTime
+#endif
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <optional>
+#include <stdexcept>
+#include <vector>
+
+#include <winrt/Windows.Data.Json.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.UI.h>
+#include <winrt/Windows.UI.Text.h>
+#include <winrt/Microsoft.UI.h>
+#include <winrt/Microsoft.UI.Dispatching.h>
+#include <winrt/Microsoft.UI.Text.h>
+#include <winrt/Microsoft.UI.Xaml.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
+
+#include "desktop_ipc.h"
+#include "quota_messages.h"
+#include "sftp_capability_status.h"
+
+namespace dual_capacity_winui_verify {
+
+namespace fs = std::filesystem;
+using namespace winrt;
+using namespace winrt::Microsoft::UI::Xaml;
+using namespace winrt::Microsoft::UI::Xaml::Controls;
+using namespace winrt::Microsoft::UI::Xaml::Media;
+namespace Automation = winrt::Microsoft::UI::Xaml::Automation;
+
+namespace ui {
+inline bool chinese() { return true; }
+inline std::wstring tr(std::wstring const& s) { return s; }
+inline hstring htr(wchar_t const* s) { return hstring(s); }
+} // namespace ui
+
+struct WpsCandidateSecret {};
+
+struct CapacityRequestFence {
+    uint64_t generation = 0;
+    uint64_t request = 0;
+    static constexpr wchar_t const* unavailable_child_phase(bool confirmed, DWORD waitResult) {
+        if (waitResult == WAIT_OBJECT_0) return L"disconnected";
+        if (!confirmed || waitResult != WAIT_TIMEOUT) return L"connecting";
+        return nullptr;
+    }
+};
+
+struct CapacityConnection {
+    enum class Kind { Pending, WorkspaceVolume, DestinationVolume, Unsupported, WebDavQuota, WpsQuota, SftpVolume };
+    Kind kind = Kind::Pending;
+    std::wstring root, config, backend;
+    bool stable() const { return true; }
+};
+
+inline SolidColorBrush brush(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) {
+    return SolidColorBrush(winrt::Windows::UI::Color{a, r, g, b});
+}
+inline SolidColorBrush accent_brush(ElementTheme theme) {
+    return theme == ElementTheme::Dark ? brush(96, 205, 255) : brush(0, 103, 192);
+}
+inline SolidColorBrush critical_brush(ElementTheme theme) {
+    return theme == ElementTheme::Dark ? brush(255, 163, 163) : brush(176, 32, 32);
+}
+inline SolidColorBrush warning_brush(ElementTheme theme) {
+    return theme == ElementTheme::Dark ? brush(255, 205, 128) : brush(148, 82, 0);
+}
+inline SolidColorBrush subdued_brush(ElementTheme theme) {
+    return theme == ElementTheme::Dark ? brush(160, 168, 178) : brush(96, 106, 118);
+}
+inline TextBlock raw_text(hstring const& value, double size = 14, bool bold = false) {
+    TextBlock t;
+    t.Text(value);
+    t.FontSize(size);
+    t.TextWrapping(TextWrapping::Wrap);
+    if (bold) t.FontWeight(winrt::Microsoft::UI::Text::FontWeights::SemiBold());
+    return t;
+}
+inline TextBlock raw_subdued(hstring const& value, double size = 13) {
+    auto t = raw_text(value, size);
+    t.Opacity(0.72);
+    return t;
+}
+inline FontIcon glyph(hstring const& symbol, double size = 18) {
+    FontIcon icon;
+    icon.FontFamily(FontFamily(L"Segoe Fluent Icons"));
+    icon.Glyph(symbol);
+    icon.FontSize(size);
+    return icon;
+}
+inline Button icon_button(hstring const& label, hstring const& symbol) {
+    Button b;
+    b.Content(glyph(symbol));
+    b.Padding({8, 8, 8, 8});
+    b.Background(brush(0, 0, 0, 0));
+    Automation::AutomationProperties::SetName(b, label);
+    ToolTipService::SetToolTip(b, box_value(label));
+    return b;
+}
+inline void col_def(Grid const& grid, GridUnitType unit, double value = 1) {
+    ColumnDefinition c;
+    c.Width({value, unit});
+    grid.ColumnDefinitions().Append(c);
+}
+inline void ellipsis(TextBlock const& t) {
+    t.TextWrapping(TextWrapping::NoWrap);
+    t.TextTrimming(TextTrimming::CharacterEllipsis);
+    t.MaxLines(1);
+}
+inline uint64_t unix_time() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+inline fs::path executable_dir() { return fs::current_path(); }
+inline std::wstring quote(std::wstring const& s) { return dual_capacity::quote_cli_arg(s); }
+inline std::wstring trim_copy(std::wstring value) {
+    size_t first = 0, last = value.size();
+    while (first < last && iswspace(value[first])) ++first;
+    while (last > first && iswspace(value[last - 1])) --last;
+    return value.substr(first, last - first);
+}
+inline std::vector<wchar_t> child_environment(
+    std::wstring const&,
+    std::wstring const& = {},
+    std::wstring const& = {},
+    std::wstring const& = {},
+    WpsCandidateSecret const* = nullptr) {
+    return std::vector<wchar_t>{0, 0};
+}
+inline CapacityInfo parse_capacity(std::string const&) { return CapacityInfo{}; }
+inline std::wstring load_secret(wchar_t const* = L"Token") { return {}; }
+inline winrt::Windows::Data::Json::JsonObject read_storage_json(fs::path const&) {
+    return winrt::Windows::Data::Json::JsonObject{};
+}
+
+// Faithful mirror of struct App in windows/main.cpp hosting dual_capacity_view.h.
+struct HostApp : winrt::implements<HostApp, winrt::Windows::Foundation::IInspectable> {
+    bool quitting = false;
+    HANDLE child = nullptr;
+    DWORD currentChildPid = 0;
+    int connectedWorkspaceMode = -1;
+    fs::path activeRoot;
+    std::wstring activeEndpoint;
+    std::wstring activeConfig;
+    CapacityRequestFence capacityFence{};
+    CapacityConnection capacityConnection{};
+    bool capacityConnectionConfirmed = false;
+    sftp_status::VolumeSnapshot sftpVolumeSnapshot{};
+
+    TextBox server{nullptr}, root{nullptr}, storageConfig{nullptr};
+    PasswordBox token{nullptr}, repositoryPassword{nullptr};
+
+    int mode() const { return 0; }
+    ElementTheme settings_theme() const { return ElementTheme::Default; }
+    ElementTheme panel_theme() const { return ElementTheme::Default; }
+    void trace(std::string const&) {}
+
+#include "dual_capacity_view.h"
+};
+
+inline void verify_winui_companion_helpers() {
+    CapacityInfo info{};
+    info.valid = true;
+    info.state = L"ok";
+    info.backend = L"s3";
+    info.source = L"workspace-usage";
+    info.hasUsed = true;
+    info.used = 1048576ULL * 512ULL;
+    info.collectedAt = 1735000000ULL;
+
+    auto report = HostApp::dual_capacity_from_info(info);
+    assert(report.valid);
+    assert(report.state == L"ok");
+    assert(report.backend == L"s3");
+    assert(report.source == L"workspace-usage");
+    assert(report.has_used && !report.has_total);
+    assert(report.used == info.used);
+    assert(dual_capacity::validate_slot_report(report));
+
+    std::string noisy = "warn: transient header\n{\"version\":1,\"state\":\"ok\"}\r\n";
+    auto extracted = HostApp::dual_capacity_extract_json_line(noisy);
+    assert(extracted == "{\"version\":1,\"state\":\"ok\"}");
+
+    // Verify member function pointer signatures compile cleanly against real WinRT/WinUI 3 types.
+    auto makePtr = &HostApp::make_dual_capacity_view;
+    auto applyPtr = &HostApp::apply_dual_capacity;
+    auto resetPtr = &HostApp::reset_dual_capacity_connection;
+    auto refreshPtr = &HostApp::refresh_dual_capacity;
+    auto pollPtr = &HostApp::poll_dual_capacity;
+    assert(makePtr != nullptr);
+    assert(applyPtr != nullptr);
+    assert(resetPtr != nullptr);
+    assert(refreshPtr != nullptr);
+    assert(pollPtr != nullptr);
+}
+
+} // namespace dual_capacity_winui_verify
+
+#endif // CLOUDSYNC_VERIFY_WINUI_HEADERS
+
+namespace {
+
+using namespace dual_capacity;
+
+void test_all_modes_remote_and_local_routing() {
+    // Mode 0: CloudSync Server -> --server <url> --json + CLOUDSYNC_TOKEN env var (never CLI!)
+    {
+        DualCapacityScope scope{};
+        scope.mode = 0;
+        scope.connected = true;
+        scope.server_url = L"https://sync.example.com:8443";
+        scope.workspace_root = L"D:\\Users\\alice\\CloudSync Folder";
+
+        auto plan = build_dual_query_plan(scope);
+        assert(plan.remote.executable);
+        assert(plan.remote.kind == RemoteQueryKind::ServerApi);
+        assert(plan.remote.pass_cloudsync_token_env);
+        assert(!plan.remote.pass_restic_password_env);
+        assert(plan.remote.arguments == L"storage-usage --server \"https://sync.example.com:8443\" --json");
+        assert(plan.remote.arguments.find(L"token") == std::wstring::npos);
+        assert(plan.remote.arguments.find(L"CLOUDSYNC_TOKEN") == std::wstring::npos);
+
+        assert(plan.local.executable);
+        assert(plan.local.allow_ipc);
+        assert(plan.local.arguments == L"storage-usage --root \"D:\\Users\\alice\\CloudSync Folder\" --json");
+    }
+
+    // Mode 0 rejects invalid/injected server URLs
+    {
+        DualCapacityScope bad{};
+        bad.mode = 0;
+        bad.connected = true;
+        bad.server_url = L"https://sync.example.com --token leaked";
+        bad.workspace_root = L"D:\\Work";
+
+        auto plan = build_dual_query_plan(bad);
+        assert(!plan.remote.executable);
+        assert(plan.remote.kind == RemoteQueryKind::None);
+        assert(plan.local.executable);
+    }
+
+    // Mode 1: Direct (WebDAV / SFTP / S3 / Local / FTP) -> --storage <config> --json
+    for (wchar_t const* backend : {L"webdav", L"sftp", L"s3", L"local", L"ftp", L"ftps"}) {
+        DualCapacityScope scope{};
+        scope.mode = 1;
+        scope.connected = true;
+        scope.storage_config = L"C:\\Config\\direct-storage.json";
+        scope.workspace_root = L"D:\\DirectRoot";
+        scope.remote_backend = backend;
+
+        auto plan = build_dual_query_plan(scope);
+        assert(plan.remote.executable);
+        assert(plan.remote.kind == RemoteQueryKind::StorageConfig);
+        assert(!plan.remote.pass_cloudsync_token_env);
+        assert(!plan.remote.pass_restic_password_env);
+        assert(plan.remote.arguments == L"storage-usage --storage \"C:\\Config\\direct-storage.json\" --json");
+        assert(plan.remote.expected_backend == backend);
+        assert(plan.local.executable);
+        assert(plan.local.arguments == L"storage-usage --root \"D:\\DirectRoot\" --json");
+    }
+
+    // Mode 2: Restic with --restic-repo fallback
+    {
+        DualCapacityScope scope{};
+        scope.mode = 2;
+        scope.connected = true;
+        scope.restic_repo = L"s3:https://s3.example.com/restic-bucket";
+        scope.workspace_root = L"D:\\ResticWork";
+
+        auto plan = build_dual_query_plan(scope);
+        assert(plan.remote.executable);
+        assert(plan.remote.kind == RemoteQueryKind::ResticRepo);
+        assert(!plan.remote.pass_cloudsync_token_env);
+        assert(plan.remote.pass_restic_password_env);
+        assert(plan.remote.arguments == L"storage-usage --restic-repo \"s3:https://s3.example.com/restic-bucket\" --json");
+        assert(plan.local.executable);
+        assert(plan.local.arguments == L"storage-usage --root \"D:\\ResticWork\" --json");
+    }
+
+    // Mode 2: Restic with storage config prefers --storage <config>
+    {
+        DualCapacityScope scope{};
+        scope.mode = 2;
+        scope.connected = true;
+        scope.storage_config = L"C:\\Config\\restic-storage.json";
+        scope.restic_repo = L"s3:https://ignored.example.com/repo";
+        scope.workspace_root = L"D:\\ResticWork";
+
+        auto plan = build_dual_query_plan(scope);
+        assert(plan.remote.executable);
+        assert(plan.remote.kind == RemoteQueryKind::StorageConfig);
+        assert(plan.remote.pass_restic_password_env);
+        assert(plan.remote.arguments == L"storage-usage --storage \"C:\\Config\\restic-storage.json\" --json");
+        assert(plan.local.executable);
+    }
+
+    // Mode 3: WPS 365 -> --storage <config> --json
+    {
+        DualCapacityScope scope{};
+        scope.mode = 3;
+        scope.connected = true;
+        scope.storage_config = L"C:\\Config\\wps.json";
+        scope.workspace_root = L"D:\\WpsWork";
+
+        auto plan = build_dual_query_plan(scope);
+        assert(plan.remote.executable);
+        assert(plan.remote.kind == RemoteQueryKind::StorageConfig);
+        assert(!plan.remote.pass_cloudsync_token_env);
+        assert(!plan.remote.pass_restic_password_env);
+        assert(plan.remote.arguments == L"storage-usage --storage \"C:\\Config\\wps.json\" --json");
+        assert(plan.remote.expected_backend == L"wps");
+        assert(plan.local.executable);
+        assert(plan.local.arguments == L"storage-usage --root \"D:\\WpsWork\" --json");
+    }
+}
+
+void test_local_independence_when_remote_disconnected_or_failed() {
+    DualCapacityScope scope{};
+    scope.mode = 3;
+    scope.connected = false;
+    scope.connecting = false;
+    scope.storage_config = L"C:\\Config\\wps.json";
+    scope.workspace_root = L"D:\\MyWorkspace";
+
+    auto plan = build_dual_query_plan(scope);
+    assert(!plan.remote.executable);
+    assert(plan.local.executable);
+
+    SlotReport remoteDisconnected{};
+    remoteDisconnected.state = L"disconnected";
+    auto remoteView = format_remote_slot(scope, remoteDisconnected, false, true);
+    assert(remoteView.kind == SlotPresentationKind::Disconnected);
+    assert(remoteView.title == L"远端 · WPS 365");
+    assert(remoteView.summary == L"连接后查看远端空间");
+    assert(!remoteView.show_bar);
+    assert(remoteView.is_muted);
+
+    // Local disk still accurately shows total/used/free + workspace bytes!
+    SlotReport localOk{};
+    localOk.valid = true;
+    localOk.state = L"ok";
+    localOk.backend = L"local";
+    localOk.source = L"local-volume";
+    localOk.has_total = true;
+    localOk.total = 500ULL * 1024ULL * 1024ULL * 1024ULL;
+    localOk.has_used = true;
+    localOk.used = 250ULL * 1024ULL * 1024ULL * 1024ULL;
+    localOk.has_free = true;
+    localOk.free = 250ULL * 1024ULL * 1024ULL * 1024ULL;
+    localOk.has_percent = true;
+    localOk.percent = 50.0;
+    localOk.has_workspace = true;
+    localOk.workspace = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    localOk.collected_at = 1735000000ULL;
+    assert(validate_slot_report(localOk));
+
+    auto localView = format_local_slot(true, localOk, false, true);
+    assert(localView.kind == SlotPresentationKind::QuotaBar);
+    assert(localView.title == L"本地磁盘");
+    assert(localView.show_bar);
+    assert(std::abs(localView.bar_percent - 50.0) < 0.01);
+    assert(localView.summary == L"已用 250.0 GB / 共 500.0 GB");
+    assert(localView.inline_meta == L"当前工作区占 2.0 GB");
+    assert(localView.detail.find(L"当前工作区占 2.0 GB") != std::wstring::npos);
+    assert(localView.detail.find(L"可用 250.0 GB") != std::wstring::npos);
+
+    // Remote error does not affect local slot
+    scope.connected = true;
+    SlotReport remoteErr{};
+    remoteErr.state = L"error";
+    remoteErr.backend = L"wps";
+    remoteErr.detail = L"quota-timeout";
+    auto errView = format_remote_slot(scope, remoteErr, false, true);
+    assert(errView.kind == SlotPresentationKind::Error);
+    assert(errView.is_error);
+    assert(!errView.show_bar);
+    assert(errView.summary == L"无法加载远端空间");
+    assert(errView.detail.find(L"超时") != std::wstring::npos);
+    assert(localView.show_bar);
+}
+
+void test_s3_used_only_hides_fake_progress_bar() {
+    DualCapacityScope scope{};
+    scope.mode = 1;
+    scope.connected = true;
+    scope.remote_backend = L"s3";
+    scope.storage_config = L"C:\\Config\\s3.json";
+    scope.workspace_root = L"D:\\S3Sync";
+
+    SlotReport s3Report{};
+    s3Report.valid = true;
+    s3Report.state = L"ok";
+    s3Report.backend = L"s3";
+    s3Report.source = L"workspace-usage";
+    s3Report.has_total = false;
+    s3Report.has_used = true;
+    s3Report.used = static_cast<std::uint64_t>(2.5 * 1024.0 * 1024.0 * 1024.0);
+    s3Report.has_free = false;
+    s3Report.has_percent = false;
+    s3Report.collected_at = 1735000001ULL;
+    assert(validate_slot_report(s3Report));
+
+    auto zhView = format_remote_slot(scope, s3Report, false, true);
+    assert(zhView.kind == SlotPresentationKind::UsedOnly);
+    assert(zhView.title == L"远端 · S3");
+    assert(!zhView.show_bar);
+    assert(!zhView.is_over_quota);
+    assert(!zhView.is_error);
+    assert(zhView.summary == L"远端已用 2.5 GB（后端未报告总配额）");
+
+    auto enView = format_remote_slot(scope, s3Report, false, false);
+    assert(enView.kind == SlotPresentationKind::UsedOnly);
+    assert(enView.title == L"Remote · S3");
+    assert(!enView.show_bar);
+    assert(enView.summary == L"Remote used 2.5 GB (total quota not reported)");
+}
+
+void test_wps_quota_normal_and_over_quota() {
+    DualCapacityScope scope{};
+    scope.mode = 3;
+    scope.connected = true;
+    scope.remote_backend = L"wps";
+
+    // Normal WPS company quota
+    SlotReport ok{};
+    ok.valid = true;
+    ok.state = L"ok";
+    ok.backend = L"wps";
+    ok.source = L"provider-quota";
+    ok.detail = L"wps-company-quota";
+    ok.has_total = true;
+    ok.total = 100ULL * 1024ULL * 1024ULL * 1024ULL;
+    ok.has_used = true;
+    ok.used = 25ULL * 1024ULL * 1024ULL * 1024ULL;
+    ok.has_free = true;
+    ok.free = 75ULL * 1024ULL * 1024ULL * 1024ULL;
+    ok.has_percent = true;
+    ok.percent = 25.0;
+    ok.collected_at = 1735000002ULL;
+    assert(validate_slot_report(ok));
+
+    auto vOk = format_remote_slot(scope, ok, false, true);
+    assert(vOk.kind == SlotPresentationKind::QuotaBar);
+    assert(vOk.title == L"远端 · WPS 365");
+    assert(vOk.show_bar);
+    assert(!vOk.is_over_quota);
+    assert(!vOk.is_warning);
+    assert(std::abs(vOk.bar_percent - 25.0) < 0.01);
+    assert(vOk.summary == L"已用 25.0 GB / 共 100.0 GB");
+    assert(vOk.detail.find(L"WPS 企业共享空间") != std::wstring::npos);
+
+    // Over-quota WPS
+    SlotReport over{};
+    over.valid = true;
+    over.state = L"ok";
+    over.backend = L"wps";
+    over.source = L"provider-quota";
+    over.detail = L"wps-user-quota";
+    over.has_total = true;
+    over.total = 100ULL * 1024ULL * 1024ULL * 1024ULL;
+    over.has_used = true;
+    over.used = 150ULL * 1024ULL * 1024ULL * 1024ULL;
+    over.has_free = true;
+    over.free = 0;
+    over.has_percent = true;
+    over.percent = 150.0;
+    over.collected_at = 1735000003ULL;
+    assert(validate_slot_report(over));
+
+    auto vOverZh = format_remote_slot(scope, over, false, true);
+    assert(vOverZh.kind == SlotPresentationKind::QuotaBar);
+    assert(vOverZh.show_bar);
+    assert(vOverZh.is_over_quota);
+    assert(std::abs(vOverZh.bar_percent - 100.0) < 0.01);
+    assert(vOverZh.summary.find(L"超配额 50.0 GB") == 0);
+
+    auto vOverEn = format_remote_slot(scope, over, false, false);
+    assert(vOverEn.is_over_quota);
+    assert(vOverEn.summary.find(L"Over quota by 50.0 GB") == 0);
+
+    // High usage warning (>= 90%, not over quota)
+    SlotReport warn = ok;
+    warn.used = 92ULL * 1024ULL * 1024ULL * 1024ULL;
+    warn.free = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+    warn.percent = 92.0;
+    auto vWarn = format_remote_slot(scope, warn, false, true);
+    assert(vWarn.show_bar);
+    assert(vWarn.is_warning);
+    assert(!vWarn.is_over_quota);
+}
+
+void test_sftp_volume_honest_reporting() {
+    DualCapacityScope scope{};
+    scope.mode = 1;
+    scope.connected = true;
+    scope.remote_backend = L"sftp";
+
+    SlotReport sftp{};
+    sftp.valid = true;
+    sftp.state = L"ok";
+    sftp.backend = L"sftp";
+    sftp.source = L"sftp-volume";
+    sftp.has_total = true;
+    sftp.total = 1024ULL * 1024ULL * 1024ULL * 1024ULL; // 1.0 TB
+    sftp.has_free = true;
+    sftp.free = 400ULL * 1024ULL * 1024ULL * 1024ULL; // 400.0 GB
+    sftp.collected_at = 1735000004ULL;
+    assert(validate_slot_report(sftp));
+
+    auto v = format_remote_slot(scope, sftp, false, true);
+    assert(v.kind == SlotPresentationKind::SftpVolume);
+    assert(v.title == L"远端 · SFTP");
+    assert(!v.show_bar);
+    assert(v.summary == L"可用 400.0 GB / 共 1.0 TB");
+    assert(v.detail.find(L"不代表账户配额") != std::wstring::npos);
+}
+
+void test_dynamic_backend_titles() {
+    assert(remote_backend_title(3, L"wps", true) == L"远端 · WPS 365");
+    assert(remote_backend_title(3, L"wps", false) == L"Remote · WPS 365");
+    assert(remote_backend_title(0, L"server", true) == L"远端 · CloudSync 服务");
+    assert(remote_backend_title(0, L"local", true) == L"远端 · CloudSync 服务");
+    assert(remote_backend_title(0, L"", false) == L"Remote · CloudSync Server");
+    assert(remote_backend_title(1, L"webdav", true) == L"远端 · WebDAV");
+    assert(remote_backend_title(1, L"sftp", true) == L"远端 · SFTP");
+    assert(remote_backend_title(1, L"s3", true) == L"远端 · S3");
+    assert(remote_backend_title(1, L"local", true) == L"远端 · 目标目录");
+    assert(remote_backend_title(1, L"ftp", false) == L"Remote · FTP");
+    assert(remote_backend_title(2, L"restic", true) == L"远端 · Restic");
+    assert(remote_backend_title(2, L"s3", true) == L"远端 · Restic");
+    assert(remote_backend_title(2, L"", false) == L"Remote · Restic");
+    assert(local_slot_title(true) == L"本地磁盘");
+    assert(local_slot_title(false) == L"Local disk");
+}
+
+void test_independent_generation_fences() {
+    DualSlotFence fence{};
+    auto r1 = fence.remote.begin();
+    auto l1 = fence.local.begin();
+    assert(fence.remote.accepts(r1));
+    assert(fence.local.accepts(l1));
+
+    // Invalidating remote must NOT invalidate local
+    fence.invalidate_remote();
+    assert(!fence.remote.accepts(r1));
+    assert(fence.local.accepts(l1));
+
+    // Starting a new remote request supersedes older remote request only
+    auto r2 = fence.remote.begin();
+    auto r3 = fence.remote.begin();
+    assert(!fence.remote.accepts(r2));
+    assert(fence.remote.accepts(r3));
+    assert(fence.local.accepts(l1));
+
+    // Invalidating local must NOT invalidate remote
+    fence.invalidate_local();
+    assert(!fence.local.accepts(l1));
+    assert(fence.remote.accepts(r3));
+
+    // Invalidating all rejects both
+    auto l2 = fence.local.begin();
+    fence.invalidate_all();
+    assert(!fence.remote.accepts(r3));
+    assert(!fence.local.accepts(l2));
+}
+
+void test_report_validation_and_quota_codes() {
+    // Missing collected_at rejected
+    SlotReport missingTime{};
+    missingTime.valid = true;
+    missingTime.state = L"ok";
+    missingTime.backend = L"local";
+    missingTime.source = L"local-volume";
+    missingTime.has_total = true;
+    missingTime.total = 100;
+    missingTime.has_used = true;
+    missingTime.used = 50;
+    assert(!validate_slot_report(missingTime));
+
+    // Local volume used > total rejected
+    SlotReport badLocal = missingTime;
+    badLocal.collected_at = 1735000000ULL;
+    badLocal.used = 150;
+    assert(!validate_slot_report(badLocal));
+
+    // Error state must not carry fabricated byte counts
+    SlotReport badErr{};
+    badErr.valid = true;
+    badErr.collected_at = 1735000000ULL;
+    badErr.state = L"error";
+    badErr.has_used = true;
+    badErr.used = 123;
+    assert(!validate_slot_report(badErr));
+
+    // All fixed quota_messages.h codes translate cleanly
+    for (wchar_t const* code : {
+             L"quota-credential", L"wps-auth", L"wps-no-company",
+             L"quota-access-denied", L"quota-timeout", L"quota-network",
+             L"quota-connection-failed", L"quota-rate-limit", L"quota-service",
+             L"quota-identity", L"quota-config-invalid", L"quota-command",
+             L"quota-unsupported", L"wps-no-quota", L"quota-invalid"}) {
+        assert(!translate_quota_code(code, true, false).empty());
+        assert(!translate_quota_code(code, false, false).empty());
+    }
+    assert(translate_quota_code(L"wps-company-quota", true, true) == L"WPS 企业共享空间");
+    assert(translate_quota_code(L"wps-user-quota", false, true) == L"WPS user storage");
+}
+
+void test_automation_ids_and_formatting() {
+    // Legacy AutomationIds preserved verbatim
+    assert(std::wstring_view(automation_ids::details_expander) == L"SettingsStorageDetails");
+    assert(std::wstring_view(automation_ids::refresh_sidebar) == L"CapacityRefreshButton");
+    assert(std::wstring_view(automation_ids::refresh_panel) == L"PanelStorageRefresh");
+    assert(std::wstring_view(automation_ids::summary_sidebar) == L"SettingsStorageSummary");
+    assert(std::wstring_view(automation_ids::summary_panel) == L"PanelStorageSummary");
+
+    // New DualCapacityRemote* / DualCapacityLocal* AutomationIds
+    assert(std::wstring_view(automation_ids::remote_row).starts_with(L"DualCapacityRemote"));
+    assert(std::wstring_view(automation_ids::remote_title).starts_with(L"DualCapacityRemote"));
+    assert(std::wstring_view(automation_ids::remote_summary).starts_with(L"DualCapacityRemote"));
+    assert(std::wstring_view(automation_ids::remote_bar).starts_with(L"DualCapacityRemote"));
+    assert(std::wstring_view(automation_ids::local_row).starts_with(L"DualCapacityLocal"));
+    assert(std::wstring_view(automation_ids::local_title).starts_with(L"DualCapacityLocal"));
+    assert(std::wstring_view(automation_ids::local_summary).starts_with(L"DualCapacityLocal"));
+    assert(std::wstring_view(automation_ids::local_bar).starts_with(L"DualCapacityLocal"));
+
+    // Size formatting matches main.cpp::size_text
+    assert(format_size(0) == L"0 B");
+    assert(format_size(1023) == L"1023 B");
+    assert(format_size(1024) == L"1.0 KB");
+    assert(format_size(1536ULL * 1024ULL) == L"1.5 MB");
+    assert(format_size(2ULL * 1024ULL * 1024ULL * 1024ULL) == L"2.0 GB");
+
+    // Quote escaping handles trailing backslashes safely
+    assert(quote_cli_arg(L"D:\\My Folder\\") == L"\"D:\\My Folder\\\\\"");
+}
+
+} // namespace
+
+int main() {
+    test_all_modes_remote_and_local_routing();
+    test_local_independence_when_remote_disconnected_or_failed();
+    test_s3_used_only_hides_fake_progress_bar();
+    test_wps_quota_normal_and_over_quota();
+    test_sftp_volume_honest_reporting();
+    test_dynamic_backend_titles();
+    test_independent_generation_fences();
+    test_report_validation_and_quota_codes();
+    test_automation_ids_and_formatting();
+#if defined(CLOUDSYNC_VERIFY_WINUI_HEADERS) && CLOUDSYNC_VERIFY_WINUI_HEADERS
+    dual_capacity_winui_verify::verify_winui_companion_helpers();
+    std::cout << "dual_capacity_view_test (contract + real WinRT/WinUI 3 headers): ALL PASSED\n";
+#else
+    std::cout << "dual_capacity_view_test (pure C++20 contract): ALL PASSED\n";
+#endif
+    return 0;
+}
