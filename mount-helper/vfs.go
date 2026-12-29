@@ -1069,8 +1069,8 @@ func (v *VFS) lookupEntry(rel string) (Entry, error) {
 }
 
 // Readers and writers share the staged bytes, including after a failed
-// upload. Keep the manifest until success, not just until reopen. Caller
-// holds writeMu.
+// upload. Keep the manifest until success or confirmed loss of staging,
+// not just until reopen. Caller holds writeMu.
 func (v *VFS) retainWriteSessionLocked(rel string) (*writeSession, error) {
 	if v.closed.Load() {
 		return nil, os.ErrClosed
@@ -1083,6 +1083,13 @@ func (v *VFS) retainWriteSessionLocked(rel string) (*writeSession, error) {
 	defer s.mu.Unlock()
 	if s.f == nil {
 		f, err := os.OpenFile(s.path, os.O_RDWR, 0o600)
+		if errors.Is(err, os.ErrNotExist) {
+			delete(v.writes, rel)
+			delete(v.recovery, rel)
+			v.writeRecoveryLocked()
+			log.Printf("mount: lost staged data for %q: staging file %q no longer exists", rel, s.path)
+			return nil, nil
+		}
 		if err != nil {
 			return nil, err
 		}

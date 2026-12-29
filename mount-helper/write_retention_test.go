@@ -457,6 +457,84 @@ func TestVFSRetainedReadOnlyOpen(t *testing.T) {
 	checkNoStaging(t, v)
 }
 
+func TestVFSRetainedStagingOpenErrors(t *testing.T) {
+	retain := func(t *testing.T) (*VFS, *flakyBackend, string) {
+		t.Helper()
+		v, b := newFlakyVFS(t, CacheModeWrites, t.TempDir())
+		t.Cleanup(func() { _ = v.Close() })
+		b.files["file"] = []byte("remote")
+		f := stageFile(t, v, "file", "pending", os.O_WRONLY|os.O_TRUNC)
+		b.failCreate.Store(true)
+		if f.Close() == nil {
+			t.Fatal("expected failed upload")
+		}
+		b.failCreate.Store(false)
+		return v, b, v.recovery["file"].Staging
+	}
+	for _, tc := range []struct {
+		name string
+		flag int
+	}{{"missing-reader", os.O_RDONLY}, {"missing-writer", os.O_RDWR}} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, b, path := retain(t)
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			f, err := v.OpenFile("file", tc.flag, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(v.recoveryManifestPath()); !os.IsNotExist(err) {
+				t.Errorf("stale recovery manifest after reopen: %v", err)
+			}
+			if data, err := io.ReadAll(f); err != nil || string(data) != "remote" {
+				t.Fatalf("reopened content = %q, %v", data, err)
+			}
+			want := "remote"
+			if tc.flag == os.O_RDWR {
+				if _, err := f.Write([]byte("!")); err != nil {
+					t.Fatal(err)
+				}
+				want += "!"
+			}
+			if err := f.Close(); err != nil || string(b.files["file"]) != want {
+				t.Fatalf("close = %q, %v; want %q", b.files["file"], err, want)
+			}
+			if len(v.writes) != 0 || len(v.recovery) != 0 {
+				t.Error("lost staging session still retained")
+			}
+			checkNoStaging(t, v)
+		})
+	}
+	t.Run("other-error", func(t *testing.T) {
+		v, b, path := retain(t)
+		manifest := readManifest(t, v.opts.CacheDir)
+		// A directory rejects O_RDWR even when running with elevated privileges.
+		if err := os.Rename(path, path+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.OpenFile("file", os.O_RDWR, 0); err == nil || errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected non-missing staging open error, got %v", err)
+		}
+		if readManifest(t, v.opts.CacheDir) != manifest {
+			t.Fatal("failed reopen changed the recovery record")
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path+".saved", path); err != nil {
+			t.Fatal(err)
+		}
+		if err := v.Close(); err != nil || string(b.files["file"]) != "pending" {
+			t.Fatalf("retry = %q, %v", b.files["file"], err)
+		}
+		checkNoStaging(t, v)
+	})
+}
+
 func TestVFSRecoveryAcrossRemounts(t *testing.T) {
 	cacheDir := t.TempDir()
 	v, b := newFlakyVFS(t, CacheModeWrites, cacheDir)
