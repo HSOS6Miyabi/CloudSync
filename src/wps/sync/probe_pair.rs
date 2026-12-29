@@ -123,6 +123,16 @@ pub fn probe_sync_large(config: &Config, folder: &str) -> Result<()> {
     run_pair(&config, group, parent, folder, Mode::Large)
 }
 
+#[cfg(windows)]
+fn create_private_dir(path: &Path) -> Result<()> {
+    crate::managed_local_security::create_private(path)
+}
+
+#[cfg(not(windows))]
+fn create_private_dir(_path: &Path) -> Result<()> {
+    bail!("stage=pair-scope")
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode { Pair, Revision, Large }
 
@@ -161,7 +171,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, mode: Mode) 
         temp.disable_cleanup(fod || large);
         let area = if large {
             let area = temp.path().join("private-pair");
-            crate::managed_local_security::create_private(&area)?;
+            create_private_dir(&area)?;
             ensure!(fs2::available_space(&area)? > probe_block::SIZE * 8, "disk reserve");
             area
         } else {
@@ -169,7 +179,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, mode: Mode) 
         };
         for dir in ["A", "A-state", "B", "B-state"] {
             if large {
-                crate::managed_local_security::create_private(&area.join(dir))?;
+                create_private_dir(&area.join(dir))?;
             } else {
                 fs::create_dir(area.join(dir))?;
             }

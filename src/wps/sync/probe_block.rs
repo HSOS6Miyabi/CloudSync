@@ -95,6 +95,21 @@ pub(super) fn validate_scope(config: &crate::remote_store::Config, folder: &str)
     Ok(())
 }
 
+#[cfg(windows)]
+fn ordinary_file_metadata(path: &Path) -> Result<fs::Metadata> {
+    crate::managed_local_security::ordinary(path, false)
+}
+
+#[cfg(not(windows))]
+fn ordinary_file_metadata(path: &Path) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file() && !meta.file_type().is_symlink(),
+        "unsafe local file type"
+    );
+    Ok(meta)
+}
+
 pub(super) fn verify_upload(
     state: &Path,
     group: i64,
@@ -115,7 +130,7 @@ pub(super) fn verify_upload(
         "wps-block-session-{}.json",
         blake3::hash(&key).to_hex()
     ));
-    let meta = crate::managed_local_security::ordinary(&receipt, false)?;
+    let meta = ordinary_file_metadata(&receipt)?;
     ensure!(
         meta.len() > 0 && meta.len() <= 16 * 1024 * 1024,
         "journal size"
