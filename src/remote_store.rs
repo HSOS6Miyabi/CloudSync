@@ -137,6 +137,93 @@ pub(crate) fn webdav_capacity(config:&Config)->Result<Option<(u64,u64)>>{
     runtime.block_on(control.quota())
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum S3UsageOutcome{
+    Complete{used_bytes:u64},
+    Truncated,
+    Timeout,
+}
+
+const S3_USAGE_DEFAULT_MAX_OBJECTS:u64=100_000;
+const S3_USAGE_DEFAULT_TIMEOUT:Duration=Duration::from_secs(15);
+
+/// Bounded, read-only S3 prefix listing to sum remote object byte sizes.
+/// Never fabricates a bucket/account total quota and stops cleanly on object
+/// count or timeout caps.
+pub(crate) fn s3_used_bytes(config:&Config)->Result<S3UsageOutcome>{
+    s3_used_bytes_bounded(config,S3_USAGE_DEFAULT_MAX_OBJECTS,S3_USAGE_DEFAULT_TIMEOUT)
+}
+
+pub(crate) fn s3_used_bytes_bounded(config:&Config,max_objects:u64,total_timeout:Duration)->Result<S3UsageOutcome>{
+    ensure!(config.backend=="s3","quota-config-invalid");
+    let mut cfg=config.clone();
+    // Avoid EC2 IMDS or ambient profile hangs during read-only usage probes
+    // unless explicitly configured by the caller.
+    cfg.options.entry("disable_ec2_metadata".into()).or_insert_with(||"true".into());
+    cfg.options.entry("disable_config_load".into()).or_insert_with(||"true".into());
+    if !cfg.options.contains_key("access_key_id")&&!cfg.credentials.contains_key("access_key_id"){
+        cfg.options.entry("allow_anonymous".into()).or_insert_with(||"true".into());
+    }
+    let store=cfg.open().map_err(|_|anyhow::anyhow!("quota-config-invalid"))?;
+    let Store::Remote{op,runtime,..}=store else{bail!("quota-config-invalid")};
+    let req_timeout=total_timeout.saturating_add(Duration::from_secs(1)).min(Duration::from_secs(10));
+    let conn_timeout=total_timeout.min(Duration::from_secs(3)).max(Duration::from_millis(200));
+    let http=reqwest013::Client::builder()
+        .no_proxy()
+        .redirect(reqwest013::redirect::Policy::none())
+        .retry(reqwest013::retry::never())
+        .connect_timeout(conn_timeout)
+        .timeout(req_timeout)
+        .build()
+        .map_err(|_|anyhow::anyhow!("quota-config-invalid"))?;
+    let transport=opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(http));
+    let isolated=op.clone().with_context(opendal::OperationContext::new().with_http_transport(transport));
+    runtime.block_on(async move{
+        use futures_util::StreamExt;
+        let result=tokio::time::timeout(total_timeout,async{
+            let mut listing=isolated
+                .lister_with("")
+                .recursive(true)
+                .await?;
+            let mut used_bytes=0u64;
+            let mut object_count=0u64;
+            while let Some(item)=listing.next().await{
+                let entry=item?;
+                if entry.metadata().is_dir()||entry.path().ends_with('/'){continue;}
+                object_count=object_count.saturating_add(1);
+                if object_count>max_objects{
+                    return Ok::<_,anyhow::Error>(S3UsageOutcome::Truncated);
+                }
+                let size=entry.metadata().content_length();
+                used_bytes=used_bytes.checked_add(size).ok_or_else(||anyhow::anyhow!("quota-invalid"))?;
+            }
+            Ok(S3UsageOutcome::Complete{used_bytes})
+        }).await;
+        match result{
+            Ok(Ok(outcome))=>Ok(outcome),
+            Ok(Err(e))=>{
+                if let Some(oe)=e.downcast_ref::<opendal::Error>(){
+                    return match oe.kind(){
+                        ErrorKind::PermissionDenied=>bail!("quota-access-denied"),
+                        ErrorKind::RateLimited=>bail!("quota-rate-limit"),
+                        _=>{
+                            let msg=format!("{e:#}").to_ascii_lowercase();
+                            if msg.contains("timed out")||msg.contains("timeout"){
+                                Ok(S3UsageOutcome::Timeout)
+                            }else{
+                                bail!("quota-connection-failed")
+                            }
+                        }
+                    };
+                }
+                if e.to_string()=="quota-invalid"{bail!("quota-invalid");}
+                bail!("quota-connection-failed")
+            }
+            Err(_)=>Ok(S3UsageOutcome::Timeout),
+        }
+    })
+}
+
 impl wps365_sdk::WpsConfig for Config {
     fn backend(&self)->&str{&self.backend}
     fn option(&self,key:&str)->Option<&str>{self.options.get(key).map(String::as_str)}

@@ -1265,11 +1265,11 @@ bool capacity_values_valid(CapacityInfo const& c){
         return !c.hasTotal&&!c.hasUsed&&!c.hasFree&&!c.hasPercent;
     if(c.state!=L"ok")return false;
     if(c.source==L"sftp-volume")return c.backend==L"sftp"&&c.hasTotal&&c.hasFree&&c.free<=c.total&&!c.hasUsed&&!c.hasPercent&&!c.hasWorkspace;
-    if(!(c.source==L"local-volume"||c.source==L"provider-quota"||c.source==L"workspace-usage"))return false;
+    if(!(c.source==L"local-volume"||c.source==L"remote-volume"||c.source==L"provider-quota"||c.source==L"workspace-usage"))return false;
     if((c.hasFree||c.hasPercent)&&!c.hasTotal)return false;
     if(c.hasTotal&&c.hasFree&&c.free>c.total)return false;
     if(c.hasTotal&&c.hasUsed){
-        if(c.source==L"local-volume"&&c.used>c.total)return false;
+        if((c.source==L"local-volume"||c.source==L"remote-volume")&&c.used>c.total)return false;
         if(c.hasFree&&c.free!=(c.total>=c.used?c.total-c.used:0))return false;
     }
     if(c.hasPercent){
@@ -5863,6 +5863,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto backendLabel=[&]() -> std::wstring {
                 auto b=capacity.backend;
                 if(b==L"local")return ui::tr(L"Local folder");
+                if(b==L"cloudsync-server"||b==L"server")return ui::chinese()?L"CloudSync 服务":L"CloudSync Server";
                 if(b==L"wps")return L"WPS 365";
                 if(b==L"s3")return ui::tr(L"S3-compatible object storage");
                 if(b==L"webdav")return L"WebDAV";
@@ -5872,6 +5873,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto sourceLabel=[&]() -> std::wstring {
                 auto s=capacity.source;
                 if(s==L"local-volume")return ui::tr(L"local disk volume");
+                if(s==L"remote-volume")return ui::chinese()?L"远端服务器卷":L"remote server volume";
                 if(s==L"sftp-volume")return ui::chinese()?L"远端文件系统卷":L"remote filesystem volume";
                 if(s==L"provider-quota")return ui::tr(L"storage provider quota");
                 if(s==L"workspace-usage")return ui::tr(L"workspace usage");

@@ -1679,7 +1679,7 @@ fn run()->Result<()>{
   Command::Mount(args)=>cloudsync::vfs_mount::run_mount(args),
   Command::Unmount(args)=>cloudsync::vfs_mount::run_unmount(args),
         Command::MountStatus(args)=>cloudsync::vfs_mount::run_status(args),
-        Command::StorageUsage(args)=>cloudsync::vfs_mount::run_storage_usage(args),
+        Command::StorageUsage(args)=>cloudsync::vfs_mount::run_storage_usage_with_token(args,a.token),
         Command::IpcServer{pipe,once}=>cloudsync::desktop_ipc::run_server(&pipe,once),
   Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism,pause_hydration,..}=>{
             let token=a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?;

@@ -555,13 +555,13 @@ struct SlotDisplayModel {
         return c.backend == L"sftp" && c.has_total && c.has_free && c.free <= c.total &&
                !c.has_used && !c.has_percent && !c.has_workspace;
     }
-    if (!(c.source == L"local-volume" || c.source == L"provider-quota" || c.source == L"workspace-usage")) {
+    if (!(c.source == L"local-volume" || c.source == L"remote-volume" || c.source == L"provider-quota" || c.source == L"workspace-usage")) {
         return false;
     }
     if ((c.has_free || c.has_percent) && !c.has_total) return false;
     if (c.has_total && c.has_free && c.free > c.total) return false;
     if (c.has_total && c.has_used) {
-        if (c.source == L"local-volume" && c.used > c.total) return false;
+        if ((c.source == L"local-volume" || c.source == L"remote-volume") && c.used > c.total) return false;
         if (c.has_free && c.free != (c.total >= c.used ? c.total - c.used : 0)) return false;
     }
     if (c.has_percent) {
@@ -591,6 +591,7 @@ struct SlotDisplayModel {
     };
     auto s_label = [&]() -> std::wstring {
         if (source == L"local-volume") return zh ? L"本机磁盘卷" : L"local disk volume";
+        if (source == L"remote-volume") return zh ? L"远端服务器卷" : L"remote server volume";
         if (source == L"provider-quota") return zh ? L"服务商配额" : L"provider quota";
         if (source == L"workspace-usage") return zh ? L"对象/工作区已用统计" : L"object/workspace usage";
         if (source == L"sftp-volume") return zh ? L"远端文件系统卷" : L"remote filesystem volume";

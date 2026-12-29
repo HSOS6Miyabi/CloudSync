@@ -2,6 +2,12 @@
 //! reporting for the desktop settings and sync panel.
 //!
 //! * Local volumes: real filesystem total/free/used via `fs2`.
+//! * CloudSync Server: real remote server volume total/free/used and server
+//!   workspace size via authenticated `GET /v1/storage/usage`.
+//! * Direct S3: bounded read-only prefix listing summing remote object bytes
+//!   (`source = "workspace-usage"`, `total_bytes = null`, `free_bytes = null`).
+//! * Restic: local target volume + repo directory size, or delegated remote
+//!   backend usage for S3/WebDAV/SFTP.
 //! * WPS 365: provider quota from the authenticated account endpoints
 //!   (`plussvr.wps.cn/spaces/v2/user/spaces/usage/companies/{id}` and the v1
 //!   company space fallback), using the same WPS cookie session.
@@ -10,14 +16,15 @@
 //!   total from free+used). Workspace size is reported separately when --root
 //!   is supplied.
 
-use crate::remote_store::Config;
+use crate::remote_store::{Config, S3UsageOutcome};
 use anyhow::{anyhow, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UsageReport {
     pub version: u32,
     pub state: String,
@@ -137,7 +144,295 @@ pub fn report(root: Option<&Path>, storage: Option<&Path>) -> UsageReport {
     }
 }
 
+pub fn report_server_volume(root: &Path, workspace_bytes: Option<u64>) -> UsageReport {
+    let mut r = UsageReport::base("cloudsync-server");
+    r.source = "remote-volume".into();
+    r.workspace_bytes = workspace_bytes;
+    match volume_usage(root) {
+        Ok((total, used, free, percent)) => {
+            r.state = "ok".into();
+            r.total_bytes = Some(total);
+            r.used_bytes = Some(used);
+            r.free_bytes = Some(free);
+            r.percent_used = Some(percent);
+            r.detail = "CloudSync server remote volume".into();
+        }
+        Err(e) => {
+            r.state = "unknown".into();
+            r.detail = format!("Remote volume usage is unavailable: {e:#}");
+        }
+    }
+    r
+}
+
+pub fn report_server(server_url: &str, token: Option<&str>, root: Option<&Path>) -> UsageReport {
+    use std::io::Read;
+    let mut r = UsageReport::base("cloudsync-server");
+    r.workspace_bytes = root.and_then(dir_size);
+    let trimmed = server_url.trim();
+    let parsed_url = match reqwest::Url::parse(trimmed) {
+        Ok(u)
+            if matches!(u.scheme(), "http" | "https")
+                && u.host().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.query().is_none()
+                && u.fragment().is_none() =>
+        {
+            u
+        }
+        _ => {
+            r.state = "error".into();
+            r.error = Some("invalid CloudSync server URL".into());
+            r.detail = r.error.clone().unwrap_or_default();
+            return r;
+        }
+    };
+    let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else {
+        r.state = "error".into();
+        r.error = Some("CLOUDSYNC_TOKEN (or --token) is required for --server".into());
+        r.detail = r.error.clone().unwrap_or_default();
+        return r;
+    };
+    crate::remote_store::initialize_tls();
+    let mut builder = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10));
+    if matches!(parsed_url.host_str(), Some("localhost" | "127.0.0.1" | "::1" | "[::1]")) {
+        builder = builder.no_proxy();
+    }
+    let http = match builder.build() {
+        Ok(c) => c,
+        Err(_) => {
+            r.state = "unknown".into();
+            r.detail = "quota-config-invalid".into();
+            return r;
+        }
+    };
+    let endpoint = format!("{}/v1/storage/usage", trimmed.trim_end_matches('/'));
+    let response = match http
+        .get(&endpoint)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .send()
+    {
+        Ok(resp) => resp,
+        Err(e) => {
+            r.state = "unknown".into();
+            r.detail = if e.is_timeout() {
+                "quota-timeout".into()
+            } else {
+                "quota-connection-failed".into()
+            };
+            return r;
+        }
+    };
+    if !response.status().is_success() {
+        let code = response.status().as_u16();
+        if code == 404 {
+            r.state = "unsupported".into();
+            r.detail = "quota-unsupported".into();
+        } else {
+            r.state = "unknown".into();
+            r.detail = match code {
+                401 => "quota-auth-failed",
+                403 => "quota-access-denied",
+                408 | 504 => "quota-timeout",
+                429 => "quota-rate-limit",
+                500..=599 => "quota-service",
+                _ => "quota-invalid",
+            }
+            .into();
+        }
+        return r;
+    }
+    let mut body = Vec::new();
+    if response.take(262_145).read_to_end(&mut body).is_err() || body.len() > 262_144 {
+        r.state = "unknown".into();
+        r.detail = "quota-invalid".into();
+        return r;
+    }
+    let Ok(mut remote) = serde_json::from_slice::<UsageReport>(&body) else {
+        r.state = "unknown".into();
+        r.detail = "quota-invalid".into();
+        return r;
+    };
+    if remote.version != 1 {
+        r.state = "unknown".into();
+        r.detail = "quota-invalid".into();
+        return r;
+    }
+    if remote.backend.is_empty() {
+        remote.backend = "cloudsync-server".into();
+    }
+    if remote.state == "ok" {
+        if remote.source.is_empty() {
+            remote.source = "remote-volume".into();
+        }
+        if let Some(total) = remote.total_bytes {
+            if total == 0
+                || remote.used_bytes.is_some_and(|u| u > total)
+                || remote.free_bytes.is_some_and(|f| f > total)
+            {
+                r.state = "unknown".into();
+                r.detail = "quota-invalid".into();
+                return r;
+            }
+            if remote.percent_used.is_none() {
+                if let Some(used) = remote.used_bytes {
+                    remote.percent_used = Some(((used as f64) * 10000.0 / (total as f64)).round() / 100.0);
+                }
+            }
+        }
+    }
+    remote
+}
+
+fn is_restic_repo_dir(path: &Path) -> bool {
+    path.join("config").is_file()
+        && ["data", "keys", "snapshots", "index"]
+            .iter()
+            .any(|sub| path.join(sub).is_dir())
+}
+
+fn parse_restic_s3_uri(raw: &str) -> Result<Config> {
+    let rest = raw
+        .strip_prefix("s3:")
+        .ok_or_else(|| anyhow!("not an S3 restic URI"))?
+        .trim();
+    let normalized = if rest.starts_with("http://") || rest.starts_with("https://") {
+        rest.to_string()
+    } else {
+        format!("https://{rest}")
+    };
+    let url = reqwest::Url::parse(&normalized).context("invalid S3 restic repository URI")?;
+    let host = url.host_str().ok_or_else(|| anyhow!("missing host in S3 restic URI"))?;
+    let mut endpoint = format!("{}://{host}", url.scheme());
+    if let Some(port) = url.port() {
+        endpoint.push_str(&format!(":{port}"));
+    }
+    let path = url.path().trim_matches('/');
+    let mut segments = path.splitn(2, '/');
+    let bucket = segments
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("missing bucket in S3 restic URI"))?;
+    let mut options = BTreeMap::new();
+    options.insert("endpoint".into(), endpoint);
+    options.insert("bucket".into(), bucket.to_string());
+    if let Some(prefix) = segments.next().map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) {
+        options.insert("root".into(), prefix.to_string());
+    }
+    if let Ok(region) = std::env::var("AWS_REGION").or_else(|_| std::env::var("AWS_DEFAULT_REGION")) {
+        if !region.trim().is_empty() {
+            options.insert("region".into(), region);
+        }
+    }
+    let mut credentials = BTreeMap::new();
+    if std::env::var("AWS_ACCESS_KEY_ID").is_ok() {
+        credentials.insert("access_key_id".into(), "AWS_ACCESS_KEY_ID".into());
+    }
+    if std::env::var("AWS_SECRET_ACCESS_KEY").is_ok() {
+        credentials.insert("secret_access_key".into(), "AWS_SECRET_ACCESS_KEY".into());
+    }
+    Ok(Config {
+        backend: "s3".into(),
+        options,
+        credentials,
+    })
+}
+
+pub fn report_restic(repo: &str, storage: Option<&Path>, root: Option<&Path>) -> UsageReport {
+    if let Some(config_path) = storage {
+        return report_storage_with_mode(config_path, root, true);
+    }
+    let trimmed = repo.trim();
+    if trimmed.is_empty() {
+        let mut r = UsageReport::base("restic");
+        r.state = "error".into();
+        r.error = Some("restic repository target must not be empty".into());
+        r.detail = r.error.clone().unwrap_or_default();
+        return r;
+    }
+    if trimmed.starts_with("s3:") {
+        return match parse_restic_s3_uri(trimmed) {
+            Ok(config) => report_storage_config(&config, root, true),
+            Err(e) => {
+                let mut r = UsageReport::base("s3");
+                r.state = "error".into();
+                r.error = Some(format!("{e:#}"));
+                r.detail = "Could not parse S3 Restic repository URI".into();
+                r
+            }
+        };
+    }
+    if trimmed.starts_with("sftp:") {
+        let mut r = UsageReport::base("sftp");
+        r.state = "unknown".into();
+        r.source = "none".into();
+        r.workspace_bytes = root.and_then(dir_size);
+        r.detail = "sftp-requires-storage-config".into();
+        return r;
+    }
+    if trimmed.starts_with("webdav:")
+        || trimmed.starts_with("dav:")
+        || trimmed.starts_with("davs:")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        let endpoint = if let Some(rest) = trimmed.strip_prefix("webdav:") {
+            rest.to_string()
+        } else if let Some(rest) = trimmed.strip_prefix("dav://") {
+            format!("http://{rest}")
+        } else if let Some(rest) = trimmed.strip_prefix("davs://") {
+            format!("https://{rest}")
+        } else {
+            trimmed.to_string()
+        };
+        let mut options = BTreeMap::new();
+        options.insert("endpoint".into(), endpoint);
+        let config = Config {
+            backend: "webdav".into(),
+            options,
+            credentials: BTreeMap::new(),
+        };
+        return report_storage_config(&config, root, true);
+    }
+    let local_raw = trimmed.strip_prefix("local:").unwrap_or(trimmed);
+    let repo_path = PathBuf::from(local_raw);
+    if repo_path.is_file()
+        && repo_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return report_storage_with_mode(&repo_path, root, true);
+    }
+    let mut r = UsageReport::base("restic");
+    r.source = "local-volume".into();
+    r.workspace_bytes = dir_size(&repo_path);
+    match volume_usage(&repo_path) {
+        Ok((total, used, free, percent)) => {
+            r.state = "ok".into();
+            r.total_bytes = Some(total);
+            r.used_bytes = Some(used);
+            r.free_bytes = Some(free);
+            r.percent_used = Some(percent);
+            r.detail = format!("Local Restic repository volume containing {}", repo_path.display());
+        }
+        Err(e) => {
+            r.state = "unknown".into();
+            r.detail = format!("Local Restic repository volume usage is unavailable: {e:#}");
+        }
+    }
+    r
+}
+
 pub fn report_storage(config_path: &Path, root: Option<&Path>) -> UsageReport {
+    report_storage_with_mode(config_path, root, false)
+}
+
+fn report_storage_with_mode(config_path: &Path, root: Option<&Path>, is_restic: bool) -> UsageReport {
     let config = match Config::read(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -148,6 +443,10 @@ pub fn report_storage(config_path: &Path, root: Option<&Path>) -> UsageReport {
             return r;
         }
     };
+    report_storage_config(&config, root, is_restic)
+}
+
+fn report_storage_config(config: &Config, root: Option<&Path>, is_restic: bool) -> UsageReport {
     let backend = config.backend.clone();
     let mut r = UsageReport::base(&backend);
     r.workspace_bytes = root.and_then(dir_size);
@@ -160,7 +459,15 @@ pub fn report_storage(config_path: &Path, root: Option<&Path>) -> UsageReport {
                 return r;
             };
             r.source = "local-volume".into();
-            let probe = if storage_root.join("files").is_dir() { storage_root.join("files") } else { storage_root.clone() };
+            let restic_repo = is_restic || is_restic_repo_dir(&storage_root);
+            if is_restic || (r.workspace_bytes.is_none() && restic_repo) {
+                r.workspace_bytes = dir_size(&storage_root);
+            }
+            let probe = if !restic_repo && storage_root.join("files").is_dir() {
+                storage_root.join("files")
+            } else {
+                storage_root.clone()
+            };
             match volume_usage(&probe) {
                 Ok((total, used, free, percent)) => {
                     r.state = "ok".into();
@@ -177,10 +484,48 @@ pub fn report_storage(config_path: &Path, root: Option<&Path>) -> UsageReport {
             }
             r
         }
-        "wps" => report_wps(&config, r),
+        "s3" => match crate::remote_store::s3_used_bytes(config) {
+            Ok(S3UsageOutcome::Complete { used_bytes }) => {
+                r.state = "ok".into();
+                r.source = "workspace-usage".into();
+                r.total_bytes = None;
+                r.used_bytes = Some(used_bytes);
+                r.free_bytes = None;
+                r.percent_used = None;
+                r.workspace_bytes = Some(used_bytes);
+                r.detail = "Remote object storage used bytes (total account quota not reported by S3)".into();
+                r
+            }
+            Ok(S3UsageOutcome::Truncated) => {
+                r.state = "unknown".into();
+                r.source = "none".into();
+                r.detail = "quota-truncated".into();
+                r
+            }
+            Ok(S3UsageOutcome::Timeout) => {
+                r.state = "unknown".into();
+                r.source = "none".into();
+                r.detail = "quota-timeout".into();
+                r
+            }
+            Err(e) => {
+                r.state = "unknown".into();
+                r.source = "none".into();
+                r.detail = match e.to_string().as_str() {
+                    code @ ("quota-config-invalid"
+                    | "quota-timeout"
+                    | "quota-invalid"
+                    | "quota-access-denied"
+                    | "quota-rate-limit") => code.to_string(),
+                    _ => "quota-connection-failed".into(),
+                };
+                r
+            }
+        },
+        "wps" => report_wps(config, r),
         "sftp" | "webdav" => {
             let sftp=backend=="sftp";
-            let response=if sftp {crate::remote_store::sftp_capacity(&config)} else {crate::remote_store::webdav_capacity(&config)};
+            let response=if sftp {crate::remote_store::sftp_capacity(config)} else {crate::remote_store::webdav_capacity(config)};
             match response {
                 Ok(Some((total,available))) if sftp && available<=total && total>0=>{
                     r.state="ok".into();r.source="sftp-volume".into();
@@ -370,5 +715,84 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(r#"{"total":1000,"usage":250}"#).unwrap();
         assert_eq!(json_u64(&v, &["quota", "total"]), Some(1000));
         assert_eq!(json_u64(&v, &["usage"]), Some(250));
+    }
+
+    #[test]
+    fn parses_restic_s3_uris_and_validates_server_inputs() {
+        let cfg = parse_restic_s3_uri("s3:http://127.0.0.1:9000/my-bucket/team/repo").unwrap();
+        assert_eq!(cfg.backend, "s3");
+        assert_eq!(cfg.options.get("endpoint").map(String::as_str), Some("http://127.0.0.1:9000"));
+        assert_eq!(cfg.options.get("bucket").map(String::as_str), Some("my-bucket"));
+        assert_eq!(cfg.options.get("root").map(String::as_str), Some("team/repo"));
+
+        let cfg2 = parse_restic_s3_uri("s3:s3.example.com/solo-bucket").unwrap();
+        assert_eq!(cfg2.options.get("endpoint").map(String::as_str), Some("https://s3.example.com"));
+        assert_eq!(cfg2.options.get("bucket").map(String::as_str), Some("solo-bucket"));
+        assert_eq!(cfg2.options.get("root"), None);
+
+        let bad_url = report_server("ftp://example.invalid", Some("token-1234567890123456"), None);
+        assert_eq!(bad_url.state, "error");
+        assert!(bad_url.error.is_some());
+
+        let no_token = report_server("http://127.0.0.1:8080", None, None);
+        assert_eq!(no_token.state, "error");
+        assert!(no_token.error.is_some());
+    }
+
+    #[test]
+    fn s3_bounded_listing_reports_truncation_and_timeout_honestly() {
+        use axum::{body::Body, extract::Request, http::{header, Response, StatusCode}, Router};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
+        let (addr, handle) = rt.block_on(async {
+            let app = Router::new().fallback(|req: Request| async move {
+                let q = req.uri().query().unwrap_or("");
+                if q.contains("prefix=slow") {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
+                let xml = concat!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                    "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+                    "<Name>b</Name><Prefix></Prefix><KeyCount>3</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>",
+                    "<Contents><Key>a</Key><LastModified>2026-12-29T00:00:00Z</LastModified><ETag>\"a1\"</ETag><Size>100</Size></Contents>",
+                    "<Contents><Key>b</Key><LastModified>2026-12-29T00:00:00Z</LastModified><ETag>\"b2\"</ETag><Size>200</Size></Contents>",
+                    "<Contents><Key>c</Key><LastModified>2026-12-29T00:00:00Z</LastModified><ETag>\"c3\"</ETag><Size>300</Size></Contents>",
+                    "</ListBucketResult>"
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/xml")
+                    .body(Body::from(xml))
+                    .unwrap()
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+            (addr, handle)
+        });
+
+        let mut cfg = Config {
+            backend: "s3".into(),
+            options: BTreeMap::from([
+                ("endpoint".into(), format!("http://{addr}")),
+                ("bucket".into(), "b".into()),
+                ("region".into(), "us-east-1".into()),
+                ("enable_virtual_host_style".into(), "false".into()),
+            ]),
+            credentials: BTreeMap::new(),
+        };
+
+        let trunc = crate::remote_store::s3_used_bytes_bounded(&cfg, 2, Duration::from_secs(5)).unwrap();
+        assert_eq!(trunc, S3UsageOutcome::Truncated);
+
+        let complete = crate::remote_store::s3_used_bytes_bounded(&cfg, 10, Duration::from_secs(5)).unwrap();
+        assert_eq!(complete, S3UsageOutcome::Complete { used_bytes: 600 });
+
+        cfg.options.insert("root".into(), "slow".into());
+        let timed_out = crate::remote_store::s3_used_bytes_bounded(&cfg, 10, Duration::from_millis(250)).unwrap();
+        assert_eq!(timed_out, S3UsageOutcome::Timeout);
+
+        handle.abort();
     }
 }

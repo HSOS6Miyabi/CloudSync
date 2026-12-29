@@ -1077,7 +1077,7 @@ impl Server{
         .route("/v1/upload",post(prepare)).route("/v1/upload/chunk",put(put_chunk))
         .route("/v1/commit",post(commit)).route("/v1/move",post(move_entry))
         .route("/v1/history",get(history_list)).route("/v1/history/file",get(history_file))
-        .route("/v1/history/restore",post(history_restore)).route("/v1/usage",get(storage_usage))
+        .route("/v1/history/restore",post(history_restore)).route("/v1/usage",get(storage_usage)).route("/v1/storage/usage",get(remote_storage_usage))
         .route("/v1/index/search",post(crate::document_indexer::search))
         .route("/v1/index/document",get(crate::document_indexer::document))
         .route("/v1/thumbnail",get(crate::document_indexer::thumbnail))
@@ -1603,6 +1603,16 @@ async fn history_list(State(s):State<Server>,Query(q):Query<HistoryQuery>)->Api<
 }
 async fn storage_usage(State(s):State<Server>)->Api<Json<crate::storage::Usage>>{
     blocking(move||s.read_index(|db|crate::storage::usage(&s.w,db))).await.map(Json)
+}
+async fn remote_storage_usage(State(s):State<Server>)->Api<Json<crate::vfs_mount::capacity::UsageReport>>{
+    blocking(move||{
+        s.w.verify()?;
+        let workspace_bytes={
+            let db=s.db.lock().unwrap();
+            crate::storage::live(&db).ok()
+        };
+        Ok(crate::vfs_mount::capacity::report_server_volume(&s.w.root,workspace_bytes))
+    }).await.map(Json)
 }
 async fn history_file(State(s):State<Server>,Query(q):Query<HistoryFileQuery>)->Api<Response>{
     let (file,size)=blocking(move||{
