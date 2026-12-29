@@ -398,26 +398,28 @@ impl Pass<'_> {
         Ok(parent)
     }
 
-    fn apply(&self, path: &str, old: &Entry, new: Entry, stage: String) -> Result<Entry> {
+    fn apply(
+        &self,
+        path: &str,
+        old: &Entry,
+        new: Entry,
+        stage: Option<media::DownloadStage>,
+    ) -> Result<Entry> {
         // Don't create a restart intent for a stale download or deletion.
-        if self.w.inspect(path, None, true)? != *old {
-            if !stage.is_empty() {
-                let _ = fs::remove_file(self.w.work.join(&stage));
-            }
-            bail!("local destination changed during Google Drive transfer");
-        }
+        ensure!(
+            self.w.inspect(path, None, true)? == *old,
+            "local destination changed during Google Drive transfer"
+        );
         let apply = Apply {
             path: path.into(),
             old: old.clone(),
             new,
-            stage: stage.clone(),
+            stage: stage.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
             backup: format!("drive-backup-{}", model::new_id()),
         };
-        if let Err(e) = self.index.set_apply(&apply) {
-            if !stage.is_empty() {
-                let _ = fs::remove_file(self.w.work.join(&stage));
-            }
-            return Err(e);
+        self.index.set_apply(&apply)?;
+        if let Some(mut stage) = stage {
+            stage.journaled = true;
         }
         self.index.recover_apply(self.w)?;
         self.w.inspect(path, None, true)
@@ -473,16 +475,16 @@ impl Pass<'_> {
                 item.same(&self.client.get(&item.id)?),
                 "Google Drive folder changed"
             );
-            (String::new(), Entry::directory())
+            (None, Entry::directory())
         } else {
-            media::download(self.client, self.w, item)?
+            ensure!(
+                self.w.inspect(path, Some(old), false)? == *old,
+                "local destination changed before Google Drive transfer"
+            );
+            let (stage, new) = media::download(self.client, self.w, item)?;
+            (Some(stage), new)
         };
-        if let Err(e) = self.check_child(path, Some(item)) {
-            if !stage.is_empty() {
-                let _ = fs::remove_file(self.w.work.join(stage));
-            }
-            return Err(e);
-        }
+        self.check_child(path, Some(item))?;
         let local = self.apply(path, old, new.clone(), stage)?;
         ensure!(local.same(&new), "local destination changed after download");
         Ok(local)
@@ -563,7 +565,7 @@ impl Pass<'_> {
                             && current.drive_id == self.scope.drive_id,
                         "Drive absence is not a confirmed trash event"
                     );
-                    self.apply(path, &local, Entry::default(), String::new())?;
+                    self.apply(path, &local, Entry::default(), None)?;
                     self.index.remove(path)?;
                     self.local.remove(path);
                 }

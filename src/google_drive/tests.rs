@@ -53,6 +53,9 @@ struct Drive {
     writes: usize,
     list_calls: usize,
     change_calls: usize,
+    media_calls: usize,
+    #[cfg(unix)]
+    symlink_on_media: Option<PathBuf>,
     resumable_inits: usize,
     resumable_puts: usize,
     resumable_probes: usize,
@@ -506,6 +509,11 @@ async fn drive_api(
                         )
                             .into_response();
                     }
+                    d.media_calls += 1;
+                    #[cfg(unix)]
+                    if let Some(path) = d.symlink_on_media.take() {
+                        std::os::unix::fs::symlink("other", path).unwrap();
+                    }
                     return d.content[id].clone().into_response();
                 }
                 return ([("etag", file["version"].to_string())], Json(file.clone()))
@@ -629,6 +637,19 @@ impl Fixture {
         let account = self.client.account_id()?;
         assert_eq!(account, ACCOUNT);
         sync_once(&self.client, &w, &scope, &account, local, remote)
+    }
+    fn assert_no_pending_download(&self) -> Result<()> {
+        let db = rusqlite::Connection::open(self.temp.path().join("state/google-drive.db"))?;
+        let pending: i64 = db.query_row("SELECT count(*) FROM journal", [], |r| r.get(0))?;
+        assert_eq!(pending, 0);
+        for entry in fs::read_dir(self.root.join(crate::model::WORK))? {
+            let name = entry?.file_name();
+            assert!(
+                !name.to_string_lossy().starts_with("google-drive-download-"),
+                "leaked stage: {name:?}"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -772,6 +793,52 @@ fn corrupt_media_is_never_published_and_can_be_retried() -> Result<()> {
     assert_eq!(fs::read(f.root.join("blob"))?, b"new");
     assert_eq!(f.drive().writes, 0);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn download_rejects_overlong_leaf_before_transfer_on_every_pass() -> Result<()> {
+    let f = Fixture::new();
+    let name = "文".repeat(90);
+    f.drive().insert("file1", ROOT, "a.txt", Some(b"sibling"));
+    f.drive().insert("file2", ROOT, &name, Some(b"unpublishable"));
+    for _ in 0..2 {
+        let err = f.pass(false, false).unwrap_err();
+        assert_eq!(err.to_string(), format!("Google Drive sync at {name}"));
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(libc::ENAMETOOLONG)
+        );
+        assert_eq!(fs::read(f.root.join("a.txt"))?, b"sibling");
+        f.assert_no_pending_download()?;
+        assert_eq!(f.drive().media_calls, 1, "only the sibling should transfer");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn download_cleans_stage_when_destination_inspection_fails_after_transfer() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("file1", ROOT, "blob", Some(b"data"));
+    f.drive().symlink_on_media = Some(f.root.join("blob"));
+    let err = f.pass(false, false).unwrap_err();
+    assert!(format!("{err:#}").contains("symbolic link in workspace path"));
+    assert_eq!(f.drive().media_calls, 1);
+    f.assert_no_pending_download()
+}
+
+#[test]
+fn download_cleans_stage_when_child_recheck_fails() -> Result<()> {
+    let f = Fixture::new();
+    f.pass(false, false)?;
+    f.drive().insert("file1", ROOT, "blob", Some(b"data"));
+    // The change cursor supplies the file; only the post-transfer check lists children.
+    f.drive().incomplete = true;
+    let err = f.pass(false, false).unwrap_err();
+    assert!(format!("{err:#}").contains("incomplete Google Drive listing"));
+    assert_eq!(f.drive().media_calls, 1);
+    f.assert_no_pending_download()
 }
 
 #[test]
