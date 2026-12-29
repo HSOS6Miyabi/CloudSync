@@ -344,6 +344,8 @@ impl Action {
 #[derive(Default)]
 struct Plan {
     actions: Vec<Action>,
+    /// Baseline-only paths, subject to scan coverage and a successful pass.
+    absent: Vec<String>,
     /// Local paths to rename to a conflict-copy path before the next round.
     renames: Vec<(String, String)>,
     conflicts: usize,
@@ -485,7 +487,7 @@ impl Syncer {
         let mut report = SyncReport::default();
         for _ in 0..MAX_PLAN_ROUNDS {
             self.root_lease.verify(&self.root)?;
-            let local = self.scan_local()?;
+            let (local, skipped) = self.scan_local()?;
             let remote = self.scan_remote()?;
             self.root_lease.verify(&self.root)?;
             let pending = self.reconcile_delete(&remote)?;
@@ -498,8 +500,10 @@ impl Syncer {
                 }
                 continue;
             }
+            plan.absent.retain(|path| self.can_retire(path) && !prefixes(path).any(|p| skipped.contains(p)));
             self.apply_actions(plan.actions, &local, &remote, &mut report)?;
             ensure!(pending.is_none(), "WPS SDK deletion unresolved; no delete was resubmitted");
+            self.retire_absent(plan.absent)?;
             return Ok(report);
         }
         bail!("WPS sync conflict handling did not converge after {MAX_PLAN_ROUNDS} rounds")
@@ -533,10 +537,42 @@ impl Syncer {
         Ok(())
     }
 
+    fn can_retire(&self, path: &str) -> bool {
+        valid_path(path) && !path.split('/').any(|part| part.starts_with('.'))
+            && !prefixes(path).any(|p| self.globs.is_match(p))
+            && !self.pending_restore.iter().any(|p| remote_delete::overlaps(p, path))
+    }
+
+    fn retire_absent(&mut self, paths: Vec<String>) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.root_lease.verify(&self.root)?;
+        let tx = self.db.transaction()?;
+        {
+            let mut delete = tx.prepare("DELETE FROM sync_base WHERE path=?1")?;
+            for path in &paths {
+                delete.execute([path])?;
+            }
+        }
+        tx.commit()?;
+        for path in paths {
+            self.baseline.remove(&path);
+        }
+        Ok(())
+    }
+
     fn remove_baseline_tree(&mut self, path: &str) -> Result<()> {
         // Under SQLite's default binary ordering, '0' immediately follows '/'.
         // This range matches literal descendants, including names with % or _.
         let prefix = format!("{path}/");
+        // An empty directory does not prove its filtered children absent.
+        if !self.can_retire(path) {
+            return Ok(());
+        }
+        if self.baseline.range(prefix.clone()..).take_while(|(p, _)| p.starts_with(&prefix)).any(|(p, _)| !self.can_retire(p)) {
+            return self.remove_baseline(path);
+        }
         self.db.execute(
             "DELETE FROM sync_base WHERE path=?1 OR (path>=?2 AND path<?3)",
             params![path, prefix, format!("{path}0")],
@@ -569,8 +605,9 @@ impl Syncer {
         Ok(())
     }
 
-    fn scan_local(&self) -> Result<BTreeMap<String, LocalNode>> {
+    fn scan_local(&self) -> Result<(BTreeMap<String, LocalNode>, BTreeSet<String>)> {
         let mut out = BTreeMap::new();
+        let mut skipped = BTreeSet::new();
         let root = self.root.clone();
         let walk_root = root.clone();
         let globs = &self.globs;
@@ -608,10 +645,12 @@ impl Syncer {
                 }
                 let modified = metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|time| time.as_nanos() as u64).unwrap_or(0);
                 out.insert(relative, LocalNode { kind: "file".into(), hash: hasher.finalize().to_hex().to_string(), size: metadata.len(), modified });
+            } else {
+                // A symlink or special file is not evidence of absence.
+                skipped.insert(relative);
             }
-            // Symlinks and other special files are intentionally not synced.
         }
-        Ok(out)
+        Ok((out, skipped))
     }
 
     fn scan_remote(&self) -> Result<BTreeMap<String, RemoteNode>> {
@@ -965,6 +1004,10 @@ fn has_remote_descendant(path: &str, remote: &BTreeMap<String, RemoteNode>, base
     })
 }
 
+fn prefixes(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(i, _)| &path[..i]).chain(std::iter::once(path))
+}
+
 fn plan_actions(
     local: &BTreeMap<String, LocalNode>,
     remote: &BTreeMap<String, RemoteNode>,
@@ -973,7 +1016,7 @@ fn plan_actions(
     pending_restore: &BTreeSet<String>,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
-    let keys: BTreeSet<&String> = local.keys().chain(remote.keys()).collect();
+    let keys: BTreeSet<&String> = local.keys().chain(remote.keys()).chain(baseline.keys()).collect();
     for path in keys {
         let local_node = local.get(path);
         let remote_node = remote.get(path);
@@ -1088,7 +1131,7 @@ fn plan_actions(
                     }
                 }
             },
-            (None, None) => {}
+            (None, None) => plan.absent.push(path.clone()),
         }
     }
     Ok(plan)

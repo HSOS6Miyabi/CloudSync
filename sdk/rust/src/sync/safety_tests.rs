@@ -190,3 +190,109 @@ fn upload_does_not_pair_scanned_hash_with_later_bytes() -> Result<()> {
     assert_eq!(uploads, [b"first"]);
     Ok(())
 }
+
+fn reopen(sync: Syncer, options: SyncOptions) -> Result<Syncer> {
+    let (root, state, client) = (sync.root.clone(), sync.state.clone(), sync.client.clone());
+    drop(sync);
+    Syncer::open(&root, &state, client, SyncScope::space(1), options)
+}
+
+#[test]
+fn both_absent_then_restored_bytes_upload_after_restart() -> Result<()> {
+    let mut first = true;
+    with_syncer(
+        |request, _, data| match request {
+            LIST if first => {
+                first = false;
+                Ok(listing(vec![file("doc", 1)]))
+            }
+            LIST => Ok(listing(vec![])),
+            "GET /blob/7" => Ok("cloud".into()),
+            "PUT /upload/7" => {
+                assert_eq!(data, b"cloud");
+                Ok(json!({"md5":"etag","newfilename":"key"}).to_string())
+            }
+            "POST /api/v5/files/file" => Ok(json!({"result":"ok","fileinfo":file("doc", 2)}).to_string()),
+            _ => bail!("unexpected request: {request}"),
+        },
+        |mut sync| {
+            assert_eq!(sync.sync_once()?.downloaded, 1);
+            fs::remove_file(sync.abs("doc"))?;
+            assert!(!sync.sync_once()?.changed());
+            let retired = sync.baseline.is_empty() && sync.baseline_len()? == 0;
+            let mut sync = reopen(sync, SyncOptions::default())?;
+            fs::write(sync.abs("doc"), b"cloud")?;
+            let report = sync.sync_once()?;
+            assert_eq!((report.uploaded, report.deleted_local), (1, 0));
+            assert!(retired);
+            assert_eq!(fs::read(sync.abs("doc"))?, b"cloud");
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn both_absent_keeps_filtered_and_pending_paths() -> Result<()> {
+    with_syncer(
+        |request, _, _| {
+            assert_eq!(request, LIST);
+            Ok(listing(vec![]))
+        },
+        |mut sync| {
+            let dir = Baseline::for_dir(&RemoteNode {
+                group_id: 1, id: 4, parent_id: 0, kind: "dir".into(), name: "gone".into(),
+                size: 0, mtime: 0, fver: 1, fsha: String::new(),
+            });
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("missing", sync.abs("link"))?;
+            let protected = ["skip/sub", "gone/a.bak", ".hidden/sub", "restore", "restore/sub",
+                #[cfg(unix)] "link/sub"];
+
+            for path in protected.into_iter().chain(["gone", "retire"]) {
+                sync.save_baseline(path, &dir)?;
+            }
+            fs::create_dir(sync.abs("gone"))?;
+            sync.mark_pending("restore")?;
+            let mut sync = reopen(sync, SyncOptions::default().with_excludes(["skip", "*.bak"]))?;
+            sync.sync_once()?;
+            for path in protected {
+                assert!(sync.baseline.contains_key(path), "lost protected baseline: {path}");
+            }
+            assert!(sync.pending_restore.contains("restore"));
+            assert_eq!(sync.baseline.len(), protected.len());
+            assert_eq!(sync.baseline_len()?, protected.len());
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn both_absent_retirement_rolls_back_as_a_batch() -> Result<()> {
+    let mut pass = 0;
+    with_syncer(
+        |request, _, _| match request {
+            LIST => {
+                pass += 1;
+                Ok(listing(if pass == 1 { vec![file("doc", 1)] } else { vec![] }))
+            }
+            "GET /blob/7" => Ok("cloud".into()),
+            _ => bail!("unexpected request: {request}"),
+        },
+        |mut sync| {
+            sync.sync_once()?;
+            fs::remove_file(sync.abs("doc"))?;
+            let base = sync.baseline["doc"].clone();
+            sync.save_baseline("second", &base)?;
+            sync.db.execute_batch("CREATE TRIGGER fail_retire BEFORE DELETE ON sync_base
+                WHEN OLD.path='second' BEGIN SELECT RAISE(ABORT,'retirement fault'); END;")?;
+            assert!(sync.sync_once().unwrap_err().to_string().contains("retirement fault"));
+            assert_eq!(sync.baseline.len(), 2);
+            assert_eq!(sync.baseline_len()?, 2);
+            sync.db.execute_batch("DROP TRIGGER fail_retire")?;
+            sync.sync_once()?;
+            assert!(sync.baseline.is_empty());
+            assert_eq!(sync.baseline_len()?, 0);
+            Ok(())
+        },
+    )
+}

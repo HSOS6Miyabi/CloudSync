@@ -19,7 +19,7 @@ fn binding(db: &Connection) -> Result<String> {
         })?,
     )
 }
-fn overlaps(a: &str, b: &str) -> bool {
+pub(super) fn overlaps(a: &str, b: &str) -> bool {
     fn below(a: &str, b: &str) -> bool {
         a.strip_prefix(b).is_some_and(|s| s.starts_with('/'))
     }
