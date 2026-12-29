@@ -126,7 +126,7 @@ fn inherited_held_same_parent_reserved_sibling_only()->Result<()>{
     let scope=LocalApplyScope::open(&root,&state,&"a".repeat(64),7,true)?;
     let root=scope.root().to_path_buf();
     let active=root.join("file.txt");
-    fs::write(&active,b"old")?;
+    security::fixture_write_owned_file(&active,b"old")?;
     let allow=|_:&str,r:u64|r==7;
     let LocalObservation::Exact(old)=scope.observe("file.txt",4096,&allow)? else{anyhow::bail!("fixture prior unqualified")};
     let want=LocalBytes{size:3,digest:blake3::hash(b"new").to_hex().to_string()};
@@ -188,7 +188,7 @@ fn held_sibling_pending_raw_ack_sql_rollback_not_publish()->Result<()>{
     let scope=LocalApplyScope::open(&root,&state,&"a".repeat(64),7,true)?;
     let root=scope.root().to_path_buf();
     let active=root.join("file.txt");
-    fs::write(&active,b"old")?;
+    security::fixture_write_owned_file(&active,b"old")?;
     let allow=|_:&str,r:u64|r==7;
     let LocalObservation::Exact(old)=scope.observe("file.txt",4096,&allow)? else{anyhow::bail!("fixture prior unqualified")};
     let want=LocalBytes{size:3,digest:blake3::hash(b"new").to_hex().to_string()};
@@ -314,7 +314,7 @@ fn crash_reserved_census_matches_only_recorded_identity_preserves_hidden()->Resu
     let scope=LocalApplyScope::open(&root,&state,&"a".repeat(64),7,true)?;
     let root=scope.root().to_path_buf();
     let active=root.join("file.txt");let hidden=root.join(".ordinary-user-hidden");
-    fs::write(&active,b"old")?;fs::write(&hidden,b"keep hidden")?;
+    security::fixture_write_owned_file(&active,b"old")?;fs::write(&hidden,b"keep hidden")?;
     let allow=|_:&str,r:u64|r==7;
     let LocalObservation::Exact(old)=scope.observe("file.txt",4096,&allow)? else{anyhow::bail!("old unavailable")};
     let want=LocalBytes{size:3,digest:blake3::hash(b"new").to_hex().to_string()};
@@ -375,7 +375,7 @@ fn durable_quarantine_crash_late_active_collision_retains_all()->Result<()>{
     security::fixture_inherited_workspace(&root)?;fs::create_dir(&state)?;
     let scope=LocalApplyScope::open(&root,&state,&"a".repeat(64),7,true)?;
     let root=scope.root().to_path_buf();let active=root.join("file.txt");
-    fs::write(&active,b"old")?;
+    security::fixture_write_owned_file(&active,b"old")?;
     let allow=|_:&str,r:u64|r==7;
     let LocalObservation::Exact(old)=scope.observe("file.txt",4096,&allow)? else{anyhow::bail!("old unavailable")};
     let want=LocalBytes{size:3,digest:blake3::hash(b"new").to_hex().to_string()};
@@ -520,7 +520,7 @@ fn durable_published_before_ack_crash_exact_recovery_or_hold()->Result<()>{
         security::fixture_inherited_workspace(&root)?;fs::create_dir(&state)?;
         let scope=LocalApplyScope::open(&root,&state,&"a".repeat(64),7,true)?;
         let root=scope.root().to_path_buf();let active=root.join("file.txt");
-        fs::write(&active,b"old")?;
+        security::fixture_write_owned_file(&active,b"old")?;
         let allow=|_:&str,r:u64|r==7;
         let LocalObservation::Exact(old)=scope.observe("file.txt",4096,&allow)? else{anyhow::bail!("prior unavailable")};
         let want=LocalBytes{size:3,digest:blake3::hash(b"new").to_hex().to_string()};

@@ -765,14 +765,14 @@ mod tests {
     impl Fixture {
         fn new() -> Result<Self> {
             let owner = tempfile::tempdir()?;
-            let base = owner.path().canonicalize()?.join("private");
+            let base = owner.path().canonicalize()?.join("p");
             security::create_private(&base)?;
-            let workspace = security::new_path(&base.join("work"))?;
+            let workspace = security::new_path(&base.join("w"))?;
             security::create_private(&workspace)?;
-            let repository = security::new_path(&base.join("repo"))?;
-            let state = security::new_path(&base.join("state"))?;
-            let root = security::new_path(&base.join("wire"))?;
-            let journal = security::new_path(&base.join("journal"))?;
+            let repository = security::new_path(&base.join("r"))?;
+            let state = security::new_path(&base.join("s"))?;
+            let root = security::new_path(&base.join("x"))?;
+            let journal = security::new_path(&base.join("j"))?;
             security::create_private(&root)?;
             security::create_private(&journal)?;
             let id = random_id()?;

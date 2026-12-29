@@ -829,6 +829,7 @@ fn w29_s3_mid_read_object_replacement_preserves_both_originals_and_wire_206_412(
     ensure_synthetic_env();
     let bucket = "w29-s3-swap";
     let (endpoint, state, _rt, shutdown) = start_controlled_s3_server(bucket)?;
+    state.lock().unwrap().strict_multipart_conditions = true;
 
     let tmp = tempfile::Builder::new()
         .prefix("cs-w29-s3-swap-")

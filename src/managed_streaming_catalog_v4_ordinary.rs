@@ -742,7 +742,7 @@ mod tests{
     #[test]
     fn p4_marker4_ordinary_refuses_legacy_v1_ordinary_local_and_v3_auto_adoption()->Result<()>{
         let base=std::env::temp_dir().canonicalize()?;
-        let owned=base.join(format!("v4p4leg-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let owned=base.join(format!("l-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
         security::create_private(&owned)?;
         let root=RootLease::open(&owned)?;
         let secret="p4-legacy-isolation-master";
@@ -803,7 +803,7 @@ mod tests{
     #[test]
     fn p4_marker4_combined_zstd_gzip_crypt_split_4mib_and_8mib_gen1_to_gen5_cold_reads_and_p2_layout_proof()->Result<()>{
         let base=std::env::temp_dir().canonicalize()?;
-        let owned=base.join(format!("v4p4pipe-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let owned=base.join(format!("p-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
         security::create_private(&owned)?;
         let root=RootLease::open(&owned)?;
         let secret="p4-combined-transform-split-master";
@@ -823,7 +823,7 @@ mod tests{
         for d in [&wa,&sa,&oa]{security::create_private(d)?;}
         let src_a=wa.join("large-video.bin");
         let mut cur_a=incompressible_bytes("route-a-4mib-zstd-crypt",9*1024*1024+12_345);
-        let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&src_a)?;
+        let mut f=security::open_move_locked(&src_a,true)?;
         f.write_all(&cur_a)?;f.sync_all()?;drop(f);
         let file_id_a=security::identity(&src_a,false)?;
 
@@ -947,7 +947,7 @@ mod tests{
         let src_b=wb.join("archive-8m.bin");
         let gen1_b=incompressible_bytes("route-b-8mib-gzip-crypt",17*1024*1024+7_777);
         let sha1_b=sha256_hex(&gen1_b);
-        let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&src_b)?;
+        let mut f=security::open_move_locked(&src_b,true)?;
         f.write_all(&gen1_b)?;f.sync_all()?;drop(f);
         let file_id_b=security::identity(&src_b,false)?;
 
@@ -1004,7 +1004,7 @@ mod tests{
     #[test]
     fn p4_marker4_retention_ceiling_gen8_and_512_members_hold_preserving_all_history()->Result<()>{
         let base=std::env::temp_dir().canonicalize()?;
-        let owned=base.join(format!("v4p4cap-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let owned=base.join(format!("k-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
         security::create_private(&owned)?;
         let root=RootLease::open(&owned)?;
         let secret="p4-retention-ceiling-master";
@@ -1014,7 +1014,7 @@ mod tests{
         for d in [&w8,&s8,&o8]{security::create_private(d)?;}
         let src8=w8.join("chain8.bin");
         let mut cur8=incompressible_bytes("gen8-ceiling-seed",4*1024*1024+41);
-        let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&src8)?;
+        let mut f=security::open_move_locked(&src8,true)?;
         f.write_all(&cur8)?;f.sync_all()?;drop(f);
         let id8=security::identity(&src8,false)?;
         ordinary_init_owned(&s8,&w8,&r8,"chain8.bin","off",false,4_194_304,true,secret,None)?;
@@ -1076,7 +1076,7 @@ mod tests{
         for d in [&wm,&sm,&om]{security::create_private(d)?;}
         let srcm=wm.join("wide512.bin");
         let len_17_parts:u64=16*4_194_304+19; // 17 primary Data chunks on 4 MiB route (within 508 MiB bound)
-        let mut fm=fs::OpenOptions::new().write(true).create_new(true).open(&srcm)?;
+        let mut fm=security::open_move_locked(&srcm,true)?;
         fm.set_len(len_17_parts)?;
         fm.write_all(b"gen1-17-parts-header")?;
         fm.sync_all()?;drop(fm);
@@ -1142,7 +1142,7 @@ mod tests{
     #[test]
     fn p4_marker4_tampered_seal_missing_generation_missing_root_and_stale_claim_hold_intact()->Result<()>{
         let base=std::env::temp_dir().canonicalize()?;
-        let owned=base.join(format!("v4p4flt-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let owned=base.join(format!("f-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
         security::create_private(&owned)?;
         let root=RootLease::open(&owned)?;
         let secret="p4-fault-isolation-master";
@@ -1151,7 +1151,7 @@ mod tests{
         for d in [&w,&s,&o]{security::create_private(d)?;}
         let src=w.join("dataset.bin");
         let mut cur=incompressible_bytes("fault-seed",4*1024*1024+53);
-        let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&src)?;
+        let mut f=security::open_move_locked(&src,true)?;
         f.write_all(&cur)?;f.sync_all()?;drop(f);
         let orig_id=security::identity(&src,false)?;
 
@@ -1207,7 +1207,7 @@ mod tests{
         // 2. Replaced physical FileID at same path -> SourceIdentityConflict HOLD, zero repo mutation.
         let parked_src=owned.join("parked-orig-src.bin");
         fs::rename(&src,&parked_src)?;
-        fs::write(&src,&cur)?;
+        security::fixture_write_owned_file(&src,&cur)?;
         assert_ne!(security::identity(&src,false)?,orig_id);
         let id_conflict=poll_ordinary_owned(&owner,&key,&codec,"dataset.bin",None,1,8,&epoch2_tok)?;
         assert_eq!(id_conflict.status,PollStatus::SourceIdentityConflict);
@@ -1287,11 +1287,19 @@ mod tests{
             }
         }
         let active_pid=ActivePidGuard(std::cell::Cell::new(None));
-        let bin=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("debug").join("cloudsync.exe");
+        let bin=std::env::current_exe()
+            .ok()
+            .and_then(|p|p.parent().and_then(Path::parent).map(|d|d.join("cloudsync.exe")))
+            .filter(|p|p.is_file())
+            .unwrap_or_else(||std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(||PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+                .join("debug")
+                .join("cloudsync.exe"));
         ensure!(bin.is_file(),"real cloudsync.exe binary must be built in target/debug before running CLI process lifecycle test: {bin:?}");
 
         let base=std::env::temp_dir().canonicalize()?;
-        let owned=base.join(format!("v4p4cli-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let owned=base.join(format!("x-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
         security::create_private(&owned)?;
         let root=RootLease::open(&owned)?;
         let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
@@ -1343,7 +1351,7 @@ mod tests{
         // Create 5.02 MiB incompressible file -> 2 primary Data chunks (>= 2) after Zstd -> Split(4 MiB).
         let src=w.join("project.pak");
         let mut cur=incompressible_bytes("cli-bg-fg-seed",5*1024*1024+19_411);
-        let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&src)?;
+        let mut f=security::open_move_locked(&src,true)?;
         f.write_all(&cur)?;f.sync_all()?;drop(f);
         let src_id=security::identity(&src,false)?;
         let mut history_shas=vec![sha256_hex(&cur)];

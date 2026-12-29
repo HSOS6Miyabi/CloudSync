@@ -115,6 +115,13 @@ jobs:
           ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity' || '' }}
           ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer' || '' }}
           ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused' || '' }}
+          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_existing_download_replacement_normal_and_late_target_preserve_exact_bytes' || '' }}
+          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_existing_download_replacement_refuses_same_byte_identity_drift_and_retains_on_sql_change' || '' }}
+          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_existing_replacement_cold_pending_inspection_preserves_late_and_published_states' || '' }}
+          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_existing_replacement_proposed_baseline_requires_exact_upload_history' || '' }}
+          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_published_settlement_commit_boundary_rollback_and_unknown' || '' }}
+          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_published_settlement_exact_provenance_and_stale_review_refusal' || '' }}
+          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_published_settlement_reviewed_identity_and_sql_drift_hold' || '' }}
           ${{ runner.os == 'Windows' && '--skip original_history_pin_prune_preserves_physical_bytes_and_fails_closed' || '' }}
           ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip managed_local_security::platform::wps_new_private_child_owner_preserves_inherited_group_dacl_and_refuses_existing' || '' }}
           ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip wps::sync::history_private_stage_actual_caller_tests::history_private_stage_actual_caller_preserves_destination_and_cleans_failure_stages' || '' }}
@@ -177,7 +184,14 @@ jobs:
               'wps::sync::saved_seed_only_archive_holds_private_parent_and_final_identity',
               'wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity',
               'wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer',
-              'wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused'
+              'wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused',
+              'wps::sync::local_replace::tests::wps_existing_download_replacement_normal_and_late_target_preserve_exact_bytes',
+              'wps::sync::local_replace::tests::wps_existing_download_replacement_refuses_same_byte_identity_drift_and_retains_on_sql_change',
+              'wps::sync::local_replace::tests::wps_existing_replacement_cold_pending_inspection_preserves_late_and_published_states',
+              'wps::sync::local_replace::tests::wps_existing_replacement_proposed_baseline_requires_exact_upload_history',
+              'wps::sync::local_replace::tests::wps_published_settlement_commit_boundary_rollback_and_unknown',
+              'wps::sync::local_replace::tests::wps_published_settlement_exact_provenance_and_stale_review_refusal',
+              'wps::sync::local_replace::tests::wps_published_settlement_reviewed_identity_and_sql_drift_hold'
             )
           }
           $failed = $false
@@ -522,6 +536,13 @@ jobs:
           --skip wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity
           --skip wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer
           --skip wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused
+          --skip wps::sync::local_replace::tests::wps_existing_download_replacement_normal_and_late_target_preserve_exact_bytes
+          --skip wps::sync::local_replace::tests::wps_existing_download_replacement_refuses_same_byte_identity_drift_and_retains_on_sql_change
+          --skip wps::sync::local_replace::tests::wps_existing_replacement_cold_pending_inspection_preserves_late_and_published_states
+          --skip wps::sync::local_replace::tests::wps_existing_replacement_proposed_baseline_requires_exact_upload_history
+          --skip wps::sync::local_replace::tests::wps_published_settlement_commit_boundary_rollback_and_unknown
+          --skip wps::sync::local_replace::tests::wps_published_settlement_exact_provenance_and_stale_review_refusal
+          --skip wps::sync::local_replace::tests::wps_published_settlement_reviewed_identity_and_sql_drift_hold
           --skip original_history_pin_prune_preserves_physical_bytes_and_fails_closed
           ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip managed_local_security::platform::wps_new_private_child_owner_preserves_inherited_group_dacl_and_refuses_existing' || '' }}
           ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip wps::sync::history_private_stage_actual_caller_tests::history_private_stage_actual_caller_preserves_destination_and_cleans_failure_stages' || '' }}
@@ -583,7 +604,14 @@ jobs:
               'wps::sync::saved_seed_only_archive_holds_private_parent_and_final_identity',
               'wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity',
               'wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer',
-              'wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused'
+              'wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused',
+              'wps::sync::local_replace::tests::wps_existing_download_replacement_normal_and_late_target_preserve_exact_bytes',
+              'wps::sync::local_replace::tests::wps_existing_download_replacement_refuses_same_byte_identity_drift_and_retains_on_sql_change',
+              'wps::sync::local_replace::tests::wps_existing_replacement_cold_pending_inspection_preserves_late_and_published_states',
+              'wps::sync::local_replace::tests::wps_existing_replacement_proposed_baseline_requires_exact_upload_history',
+              'wps::sync::local_replace::tests::wps_published_settlement_commit_boundary_rollback_and_unknown',
+              'wps::sync::local_replace::tests::wps_published_settlement_exact_provenance_and_stale_review_refusal',
+              'wps::sync::local_replace::tests::wps_published_settlement_reviewed_identity_and_sql_drift_hold'
           )
           $failed = $false
           $PSNativeCommandUseErrorActionPreference = $false

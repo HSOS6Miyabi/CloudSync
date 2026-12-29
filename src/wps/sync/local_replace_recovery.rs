@@ -89,6 +89,7 @@ fn exact_row(db:&Connection)->Result<Option<Record>>{
         &&r.op.len()==64&&r.op.bytes().all(|b|b.is_ascii_hexdigit())
         &&model::valid_path(&r.path)&&!r.path.contains('\\')
         &&r.quarantine_directory.is_some()==(phase>=2)&&r.stage.is_some()==(phase>=3)
+        &&r.quarantine_old_acl.as_ref().is_none_or(|a|phase>=5&&!a.is_empty()&&a!=&r.old.acl)
         &&r.parent_chain.len()<=192&&!r.parent_chain.is_empty()
         &&crate::ordinary_file::valid_digest(&r.old.hash)&&crate::ordinary_file::valid_digest(&r.new_hash)
         &&r.stage.as_ref().is_none_or(|s|s.hash==r.new_hash&&s.size==r.new_size&&s.physical!=r.old.physical&&s.acl==r.old.acl)
@@ -250,10 +251,13 @@ pub(in super::super) fn inspect_pending(root:&Path,state:&Path,inspect:bool,max_
     }else{None};
     let mut known=vec![(&r.old,"recorded_original")];
     if let Some(stage)=&r.stage{known.push((stage,"recorded_download"))}
+    let quarantined_old=r.quarantined_old();
+    let mut quarantine_known=vec![(&quarantined_old,"recorded_original")];
+    if let Some(stage)=&r.stage{quarantine_known.push((stage,"recorded_download"))}
     let mut remaining=max_bytes;
     let mut current=observe(&names.active,&known,&mut remaining)?;
     let mut staged=observe(&names.stage,&known,&mut remaining)?;
-    let mut original=if quarantine.is_some(){observe(&names.old,&known,&mut remaining)?}
+    let mut original=if quarantine.is_some(){observe(&names.old,&quarantine_known,&mut remaining)?}
         else{Observed{status:if absent(&names.dir){"absent"}else{"unqualified_quarantine_retained"},held:None}};
     current.verify(&names.active)?;staged.verify(&names.stage)?;
     if let Some(dir)=&quarantine{resident_ancestors(&names.dir)?;original.verify(&names.old)?;dir.verify()?}

@@ -29,6 +29,14 @@ struct Record{
     scope:String,transform:String,prior:Option<String>,
     parent_chain:Vec<(String,String,String)>,old:Fact,new_hash:String,new_size:u64,remote:RemoteRevision,
     stage:Option<Fact>,quarantine_directory:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]quarantine_old_acl:Option<String>,
+}
+impl Record{
+    fn quarantined_old(&self)->Fact{
+        let mut f=self.old.clone();
+        if let Some(acl)=&self.quarantine_old_acl{f.acl=acl.clone();}
+        f
+    }
 }
 struct Names{active:PathBuf,stage:PathBuf,dir:PathBuf,old:PathBuf}
 impl Names{
@@ -153,10 +161,11 @@ fn verify_record(db:&Connection,r:&Record)->Result<()>{
         "replacement durable intent/baseline/scope changed");
     Ok(())
 }
-fn advance(db:&mut Connection,r:&mut Record,phase:&str,stage:Option<Fact>,directory:Option<String>)->Result<()>{
+fn advance(db:&mut Connection,r:&mut Record,phase:&str,stage:Option<Fact>,directory:Option<String>,quarantine_old_acl:Option<String>)->Result<()>{
     let mut next=r.clone();next.epoch=next.epoch.checked_add(1).context("replacement epoch overflow")?;next.phase=phase.into();
     if let Some(stage)=stage{next.stage=Some(stage)}
     if let Some(directory)=directory{next.quarantine_directory=Some(directory)}
+    if let Some(acl)=quarantine_old_acl{next.quarantine_old_acl=Some(acl)}
     let tx=db.transaction()?;verify_record(&tx,r)?;
     ensure!(tx.execute("UPDATE main.wps_local_replace_pending_v1 SET epoch=?1,record=?2 WHERE op=?3 AND epoch=?4 AND record=?5",
         params![next.epoch,record_bytes(&next)?,r.op,r.epoch,record_bytes(r)?])?==1,"replacement journal CAS changed");
@@ -174,7 +183,8 @@ impl Published{
         let dir=security::wps_replace_directory_lease(&self.names.dir)?;
         ensure!(self.r.quarantine_directory.as_deref()==Some(directory_full_id(&dir)?.as_str()),
             "replacement quarantine directory changed");
-        check_fact(&mut self.old,&self.names.old,&self.r.old)?;
+        let quarantined_old=self.r.quarantined_old();
+        check_fact(&mut self.old,&self.names.old,&quarantined_old)?;
         check_fact(&mut self.stage,&self.names.active,self.r.stage.as_ref().context("replacement stage fact absent")?)?;
         ensure!(absent(&self.names.stage),"replacement stage name reoccupied");
         self.parents.verify()?;authority()?;Ok(())
@@ -239,7 +249,7 @@ pub(super) fn publish(w:&Workspace,db:&mut Connection,baseline:&BTreeMap<String,
     let mut r=Record{schema:1,op:id,path:path.into(),epoch:1,phase:"planned".into(),
         scope:meta(db,"binding")?,transform:meta(db,"transform_fingerprint")?,prior:prior_raw,
         parent_chain:parents.identities(),old:old_fact,new_hash:hash.into(),new_size:size,remote,
-        stage:None,quarantine_directory:None};
+        stage:None,quarantine_directory:None,quarantine_old_acl:None};
     parents.verify()?;w.verify()?;authority()?;
     begin(db,&r)?; // no workspace namespace mutation before durable intent
     let result=(||->Result<Published>{
@@ -248,7 +258,7 @@ pub(super) fn publish(w:&Workspace,db:&mut Connection,baseline:&BTreeMap<String,
         security::private_dir(&names.dir)?;
         let qhandle=security::wps_replace_directory_lease(&names.dir)?;let qdir=directory_full_id(&qhandle)?;
         ensure!(qdir.split(':').next()==r.old.physical.split(':').next(),"replacement quarantine volume differs");
-        advance(db,&mut r,"directory",None,Some(qdir))?;
+        advance(db,&mut r,"directory",None,Some(qdir),None)?;
         // Same parent preserves ordinary inheritance. Protected originals
         // require the exact privileged helper; unknown ACLs fail closed.
         let mut stage=if security::acl_is_protected(&old)?{
@@ -261,16 +271,27 @@ pub(super) fn publish(w:&Workspace,db:&mut Connection,baseline:&BTreeMap<String,
         stage.sync_all()?;
         let staged=fact(&mut stage,size)?;
         ensure!(staged.hash==hash&&staged.acl==r.old.acl&&staged.physical!=r.old.physical&&staged.physical.split(':').next()==r.old.physical.split(':').next(),"replacement staged content/ACL/identity differs");
-        advance(db,&mut r,"prepared",Some(staged),None)?;
+        advance(db,&mut r,"prepared",Some(staged),None,None)?;
         parents.verify()?;private_dir.verify()?;w.verify()?;authority()?;
         check_fact(&mut old,&names.active,&r.old)?;
         check_fact(&mut stage,&names.stage,r.stage.as_ref().context("staged fact absent")?)?;
-        advance(db,&mut r,"quarantine_armed",None,None)?;
+        advance(db,&mut r,"quarantine_armed",None,None,None)?;
         parents.verify()?;private_dir.verify()?;authority()?;
         security::rename_locked(&old,&names.old)?;
-        check_fact(&mut old,&names.old,&r.old)?;
+        // Moving a file with an inherited DACL into the private quarantine
+        // directory (protected 3-ACE DACL) causes NTFS to mark the file's DACL
+        // protected while preserving its effective ACEs. Require private_file_locked
+        // and persist the quarantined ACL if it changed.
+        let quarantined_acl=security::acl_fingerprint_handle(&old)?;
+        let quarantine_old_acl=if quarantined_acl!=r.old.acl{
+            security::private_file_locked(&old)?;
+            Some(quarantined_acl)
+        }else{None};
+        let mut expected_quarantined=r.old.clone();
+        if let Some(acl)=&quarantine_old_acl{expected_quarantined.acl=acl.clone();}
+        check_fact(&mut old,&names.old,&expected_quarantined)?;
         ensure!(absent(&names.active),"replacement old path already occupied; retain both");
-        advance(db,&mut r,"publish_armed",None,None)?;
+        advance(db,&mut r,"publish_armed",None,None,quarantine_old_acl)?;
         parents.verify()?;private_dir.verify()?;authority()?;
         check_fact(&mut stage,&names.stage,r.stage.as_ref().context("staged fact absent")?)?;
         ensure!(absent(&names.active),"replacement destination appeared; retain both");
@@ -278,7 +299,7 @@ pub(super) fn publish(w:&Workspace,db:&mut Connection,baseline:&BTreeMap<String,
         // No ReplaceIfExists: a late file/dir/placeholder is never overwritten.
         security::rename_locked(&stage,&names.active)?;
         check_fact(&mut stage,&names.active,r.stage.as_ref().context("staged fact absent")?)?;
-        advance(db,&mut r,"published",None,None)?;
+        advance(db,&mut r,"published",None,None,None)?;
         let mut published=Published{r,names,parents,private_dir,old,stage};
         published.check(w,authority)?;
         Ok(published)
@@ -313,7 +334,9 @@ mod tests{
             let base=Baseline{upload_revision:None,kind:"file".into(),hash:expected.hash.clone(),size:expected.size,
                 local_mtime:expected.modified,local_file_key:expected.file_key.clone(),group_id:7,remote_id:9,parent_id:6,
                 remote_name:"a.bin".into(),fver:1,remote_mtime:1,remote_size:OLD.len() as u64,fsha:String::new()};
-            let db=Connection::open(w.state.join("replace-test.sqlite"))?;
+            let db_path=w.state.join("replace-test.sqlite");
+            let empty=security::open_move_locked(&db_path,true)?;drop(empty);
+            let db=Connection::open(&db_path)?;
             db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
                 CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;
                 CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID;
@@ -609,7 +632,8 @@ mod tests{
             self.physical_data()
         }
         fn physical_data(&self)->Result<()>{
-            for (path,want) in [(&self.names.active,self.pending.stage.as_ref().context("fixture stage absent")?),(&self.names.old,&self.pending.old)]{
+            let quarantined_old=self.pending.quarantined_old();
+            for (path,want) in [(&self.names.active,self.pending.stage.as_ref().context("fixture stage absent")?),(&self.names.old,&quarantined_old)]{
                 let mut f=security::open_move_locked(path,false)?;assert_eq!(&fact(&mut f,want.size)?,want);
             }
             if let Some(archive)=&self.archive{assert_eq!(fs::read(archive)?,NEW);}

@@ -431,16 +431,22 @@ fn p6_direct_openssh_sftp_explicitly_disabled_preserves_ordinary_sync() -> Resul
         "SFTP Pack/Split refusal must never implicitly write Raw files"
     );
 
-    // Ordinary Direct SFTP sync continues working unchanged
+    // Ordinary Direct SFTP sync is intentionally held fail-closed while OpenSSH
+    // SFTP remote directory confinement is unavailable (see DIRECT-SFTP-CONFINEMENT-HOLD).
     let local_src = tmp.path().join("sftp-ordinary-local");
     let local_st = tmp.path().join("sftp-ordinary-state");
     fs::create_dir_all(&local_src)?;
     fs::write(local_src.join("ordinary_sftp.txt"), b"ordinary-sftp-preserved")?;
-    let mut direct = Direct::open(&local_src, &local_st, &sftp_cfg, true, false, true)?;
-    direct.sync(true)?;
-    assert_eq!(
-        fs::read(sftp_guard.storage_dir.join("scoped/files/ordinary_sftp.txt"))?,
-        b"ordinary-sftp-preserved"
+    let err = Direct::open(&local_src, &local_st, &sftp_cfg, true, false, true)
+        .err()
+        .context("Direct SFTP open must fail closed under confinement hold")?;
+    assert!(
+        format!("{err:#}").contains("SFTP_DIRECT_CONFINEMENT_UNAVAILABLE"),
+        "expected SFTP_DIRECT_CONFINEMENT_UNAVAILABLE, got: {err:#}"
+    );
+    assert!(
+        !sftp_guard.storage_dir.join("scoped/files").exists(),
+        "held Direct SFTP open must never create remote files"
     );
     Ok(())
 }

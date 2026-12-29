@@ -118,7 +118,18 @@
   pub fn private_file(p:&Path)->Result<()>{private_acl(p,false,false)}
   pub fn ensure_hidden(p:&Path)->Result<()>{let m=ordinary(p,true)?;ensure!(m.file_attributes()&2!=0,"managed index is not hidden");Ok(())}
   pub fn mark_hidden(p:&Path)->Result<()>{ordinary(p,true)?;let w=wide(p);unsafe{let old=windows_sys::Win32::Storage::FileSystem::GetFileAttributesW(w.as_ptr());ensure!(old!=u32::MAX,"cannot inspect managed index attributes");ensure!(windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(w.as_ptr(),(old&!16)|2)!=0,"cannot hide managed index");}ensure_hidden(p)}
-  pub fn exclusive_lock(p:&Path)->Result<File>{let f=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;let m=f.metadata()?;ensure!(m.is_file()&&m.file_attributes()&0x400==0,"unsafe managed sync lock");Ok(f)}
+  pub fn exclusive_lock(p:&Path)->Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+   let abs=if p.is_absolute(){p.to_path_buf()}else{std::path::absolute(p)?};
+   let f=match create_native_fresh_child(&abs,0,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL){
+    Ok(f)=>f,
+    Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{
+     fs::OpenOptions::new().read(true).write(true).create(false).truncate(false).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&abs)?
+    }
+    Err(e)=>return Err(e.into()),
+   };
+   let m=f.metadata()?;ensure!(m.is_file()&&m.file_attributes()&0x400==0,"unsafe managed sync lock");Ok(f)
+  }
   // Observe an already initialized managed index under its exact lock; never
   // create/recreate a missing sync.lock from a read-only selection review.
   pub(crate) fn existing_exclusive_lock(p:&Path)->Result<File>{ordinary(p,false)?;let before=identity(p,false)?;let f=fs::OpenOptions::new().read(true).write(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;ensure!(locked_id(&f)?==before,"managed existing sync lock identity changed");locked_path_matches(&f,p)?;Ok(f)}
@@ -169,9 +180,19 @@
     }
     w.verify()?;Ok(held)
    })().ok()?;
-   let stage=fs::OpenOptions::new().write(true).create_new(true)
-       .access_mode(FILE_GENERIC_WRITE|DELETE).share_mode(0)
-       .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p).ok()?;
+   let owner=sid_string().ok()?;
+   let descriptor:Vec<u16>=format!("O:{owner}").encode_utf16().chain(Some(0)).collect();
+   let stage=unsafe{
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_ATTRIBUTE_NORMAL}};
+    let mut sd=null_mut();
+    if ConvertStringSecurityDescriptorToSecurityDescriptorW(descriptor.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())==0||sd.is_null(){return None;}
+    let _descriptor=Local(sd);
+    let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};
+    let h=CreateFileW(wide(p).as_ptr(),FILE_GENERIC_WRITE|DELETE,0,&attrs,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL,null_mut());
+    if h==INVALID_HANDLE_VALUE{return None;}
+    File::from_raw_handle(h as _)
+   };
    // No '?' on identity verification after successful creation: its failure
    // must not discard the created object or consume the ordinary success path.
    let proof=(||->Result<RestoreStageDisposition>{
@@ -676,6 +697,11 @@
    verified.map_err(|_|invalid())?;
    Ok(file)
   }
+  pub(crate) fn create_owned_staging_file(p:&Path)->std::io::Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE,FILE_ATTRIBUTE_TEMPORARY};
+   let abs=if p.is_absolute(){p.to_path_buf()}else{std::path::absolute(p)?};
+   create_native_fresh_child(&abs,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_TEMPORARY)
+  }
   // A downloaded stage becomes the visible file by rename. An elevated
   // token's default owner may be Administrators, which would prevent the
   // next replacement from preserving history. Never re-own a resumed file.
@@ -985,7 +1011,7 @@
     fn locked_rename_exact_odd_even_leaf_no_clobber_and_identity()->Result<()>{
      let tmp=tempfile::tempdir()?;let parent=tmp.path().canonicalize()?;
      let from=parent.join("source-fixture.tmp");let occupied=parent.join("occupied-fixture.tmp");
-     fs::write(&from,b"synthetic old retained bytes")?;fs::write(&occupied,b"synthetic no-clobber sentinel")?;
+     fixture_write_owned_file(&from,b"synthetic old retained bytes")?;fixture_write_owned_file(&occupied,b"synthetic no-clobber sentinel")?;
      let f=open_move_locked(&from,false)?;let id=locked_id(&f)?;let acl=acl_fingerprint_handle(&f)?;
      let names=[format!("{}.tmp","a".repeat(89)),format!("{}.tmp","b".repeat(94))];
      let mut current=from;

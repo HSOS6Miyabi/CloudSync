@@ -1345,7 +1345,8 @@ mod tests {
     #[test]
     fn managed_session_per_subfolder_and_file_processor_rules_execute_mixed_sync_and_put() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let base = temp.path().canonicalize()?;
+        let base = temp.path().canonicalize()?.join("root");
+        crate::managed_local_security::create_private(&base)?;
         let ws_a = base.join("ws-a");
         let ws_b = base.join("ws-b");
         let repo_dir = base.join("repo");
