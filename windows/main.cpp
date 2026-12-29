@@ -61,6 +61,7 @@
 #include "explorer_schema_status_view.h"
 #include "explorer_joint_v3_desktop_route.h"
 #include "conflict_pending_decision_route.h"
+#include "dual_capacity_route.h"
 #include "r2_7_workspace_options_view.h"
 #include "cloud_media_http.h"
 #include "agent_exit_drain_contract.h"
@@ -4671,7 +4672,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(pauseTransition!=PauseTransition::Idle&&!persisted_pause_requested()){pauseTransition=PauseTransition::Idle;paused=false;}
             if(paused||pauseTransition==PauseTransition::Pausing||detaching||panelStatusTitle==L"Disconnecting"){wasError=false;flush_transfer_render();emit_f1_metrics_trace("sync-ok-suppressed");return;}
             directFirstUseFailure.clear();
-            if(child&&!capacityConnectionConfirmed){capacityConnectionConfirmed=true;nextCapacityPoll=0;if(!smoke)refresh_capacity();}
+            if(child&&!capacityConnectionConfirmed){capacityConnectionConfirmed=true;nextCapacityPoll=0;if(!smoke){refresh_capacity();refresh_dual_capacity(false,true,true);}}
             bool conflictCopy=pendingConflictCopyNotice;pendingConflictCopyNotice=false;
             auto completionTitle=conflictCopy?L"Synchronization complete with conflict copies":retainedDirectoryNotice?L"Synchronization complete with retained folders":L"Synchronization complete";
             std::wstring completionNotice;
@@ -4875,6 +4876,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             bool visible=settingsVisible||panelVisible;
             if(!mountBusy&&!mountStatusBusy&&unix_time()>=nextMountPoll){nextMountPoll=unix_time()+(visible?5:15);refresh_mount_status();}
             if((visible||capacityConnection.kind==CapacityConnection::Kind::WpsQuota)&&!capacityBusy&&unix_time()>=nextCapacityPoll){nextCapacityPoll=unix_time()+30;refresh_capacity();}
+            poll_dual_capacity(visible);
         }
         if(!smoke&&!quitting&&!freshRecoveryBusy&&automaticUpdates&&automaticUpdates.IsOn()&&!updateBusy&&unix_time()>=nextUpdateCheck&&!wasBusy&&!detaching){
             nextUpdateCheck=unix_time()+86400;check_updates(false,true);
@@ -5195,7 +5197,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto symbol=Grid();symbol.Width(28);symbol.Height(28);statusIcon=glyph(L"\uE753",24);statusIcon.Foreground(subdued_brush(panel_theme()));symbol.Children().Append(statusIcon);
         progress=ProgressRing();progress.Width(25);progress.Height(25);progress.IsActive(false);progress.Visibility(Visibility::Collapsed);symbol.Children().Append(progress);stateBox.Children().Append(symbol);
         auto labels=StackPanel();labels.Spacing(2);status=text(L"Not connected",15,true);detail=subdued(L"Connect to start syncing your files.",12);detail.TextWrapping(TextWrapping::Wrap);detail.TextTrimming(TextTrimming::CharacterEllipsis);detail.MaxLines(2);labels.Children().Append(status);labels.Children().Append(detail);panelWebdavProtocol=subdued(L"",12);panelWebdavProtocol.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(panelWebdavProtocol,L"PanelWebdavActualProtocol");labels.Children().Append(panelWebdavProtocol);render_webdav_protocol();panelSftpCapabilities=subdued(L"",12);panelSftpCapabilities.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(panelSftpCapabilities,L"PanelSftpCapabilities");labels.Children().Append(panelSftpCapabilities);render_sftp_capabilities();panelTransferBar=ProgressBar();panelTransferBar.Minimum(0);panelTransferBar.Maximum(100);panelTransferBar.Height(6);panelTransferBar.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelTransferBar,L"PanelTransferProgress");Automation::AutomationProperties::SetName(panelTransferBar,ui::htr(L"Active transfer progress"));labels.Children().Append(panelTransferBar);panelTransferDetail=subdued(L"",12);panelTransferDetail.TextWrapping(TextWrapping::Wrap);panelTransferDetail.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelTransferDetail,L"PanelTransferDetail");labels.Children().Append(panelTransferDetail);panelHydrationState=subdued(L"",12);panelHydrationState.TextWrapping(TextWrapping::Wrap);panelHydrationState.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelHydrationState,L"PanelPauseHydrationState");labels.Children().Append(panelHydrationState);render_pause_hydration();panelOperationStatus=subdued(L"",12);panelOperationStatus.TextWrapping(TextWrapping::Wrap);panelOperationStatus.TextTrimming(TextTrimming::CharacterEllipsis);panelOperationStatus.MaxLines(2);panelOperationStatus.IsTextSelectionEnabled(true);Automation::AutomationProperties::SetAutomationId(panelOperationStatus,L"PanelOperationError");labels.Children().Append(panelOperationStatus);render_operation_message();Grid::SetColumn(labels,1);stateBox.Children().Append(labels);panelBody.Children().Append(stateBox);
-        auto capacityPanelCard=Border();capacityPanelCard.Padding({12,1,12,2});capacityPanelCard.Background(brush(128,128,128,10));capacityPanelCard.Child(make_capacity_view(capacityPanel,true));panelBody.Children().Append(capacityPanelCard);
+        auto capacityPanelCard=Border();capacityPanelCard.Padding({12,1,12,2});capacityPanelCard.Background(brush(128,128,128,10));capacityPanelCard.Child(make_dual_capacity_view(dualCapacityPanel,true,false));panelBody.Children().Append(capacityPanelCard);
         auto heading=Grid();heading.Padding({12,5,12,5});heading.Background(brush(128,128,128,16));heading.Children().Append(text(L"Recent activity",12,true));panelBody.Children().Append(heading);
         renderedRecent.clear();renderedRecentTheme.reset();recent=StackPanel();panelBody.Children().Append(recent);render_recent();
         auto footer=StackPanel();panelFooterContent=footer;footer.Spacing(4);footer.Padding({0,0,0,6});footer.Children().Append(separator());summary=subdued(L"No workspace connected",12);summary.TextAlignment(TextAlignment::Center);summary.TextWrapping(TextWrapping::Wrap);summary.Visibility(Visibility::Collapsed);footer.Children().Append(summary);
@@ -5980,13 +5982,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             v.progress.IsActive(loading);v.progress.Visibility(loading?Visibility::Visible:Visibility::Collapsed);
             v.refresh.IsEnabled(!loading&&!(capacityConnectionConfirmed&&(capacityConnection.kind==CapacityConnection::Kind::Unsupported))&&capacity.state!=L"disconnected"&&capacity.state!=L"connecting");
         };
-        apply(capacitySettings,settings_theme());apply(capacityPanel,panel_theme());
+        apply(capacitySettings,settings_theme());apply(capacityPanel,panel_theme());apply_dual_capacity();
     }
     void reset_capacity_connection(CapacityConnection next,bool awaitingConnection=false){
         capacityFence.invalidate();sftpVolumeSnapshot.clear();capacityConnection=std::move(next);capacityConnectionConfirmed=false;
         capacityBusy=false;nextCapacityPoll=0;capacity=CapacityInfo{};
         capacity.state=awaitingConnection?L"connecting":L"disconnected";
         apply_capacity();
+        reset_dual_capacity_connection(awaitingConnection);
     }
     winrt::fire_and_forget refresh_capacity(bool announce=false){
         if(capacityBusy||quitting)co_return;
@@ -8837,7 +8840,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         ToolTipService::SetToolTip(setupButton,box_value(ui::htr(L"Set up CloudSync in a few steps")));
         setupButton.Click([this](auto&&,auto&&){safe([this]{open_setup_wizard();});});sidebar.Children().Append(setupButton);
         auto sidebarLayout=Grid();row_def(sidebarLayout,GridUnitType::Star);row_def(sidebarLayout,GridUnitType::Auto);sidebarLayout.Children().Append(sidebar);
-        auto capacityFooter=Border();capacityFooter.CornerRadius({8,8,8,8});capacityFooter.BorderThickness({1,1,1,1});capacityFooter.BorderBrush(brush(128,128,128,32));capacityFooter.Padding({10,8,10,8});capacityFooter.Margin({12,0,10,8});capacityFooter.Background(brush(128,128,128,13));capacityFooter.Child(make_capacity_view(capacitySettings,true,true));Automation::AutomationProperties::SetAutomationId(capacityFooter,L"WorkspaceCapacityFooter");Grid::SetRow(capacityFooter,1);sidebarLayout.Children().Append(capacityFooter);
+        auto capacityFooter=Border();capacityFooter.CornerRadius({8,8,8,8});capacityFooter.BorderThickness({1,1,1,1});capacityFooter.BorderBrush(brush(128,128,128,32));capacityFooter.Padding({10,8,10,8});capacityFooter.Margin({12,0,10,8});capacityFooter.Background(brush(128,128,128,13));capacityFooter.Child(make_dual_capacity_view(dualCapacitySettings,true,true));Automation::AutomationProperties::SetAutomationId(capacityFooter,L"WorkspaceCapacityFooter");Grid::SetRow(capacityFooter,1);sidebarLayout.Children().Append(capacityFooter);
         // One bounded, keyboard-reachable scroll surface. Fill the viewport when content fits
         // so capacity stays at the bottom; overflow (including enlarged text/details) scrolls
         // both navigation and capacity instead of hiding the only capacity controls.
@@ -9715,6 +9718,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #include "direct_selection_app.h"
 #include "explorer_joint_v3_desktop_app.h"
 #include "conflict_pending_decision_ui.h"
+#include "dual_capacity_view.h"
 // R2-1 insertion slot: managed_packed_desktop_app.h will be included here on R2-1 handoff.
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 #include "first_use_local_test.h"

@@ -775,7 +775,7 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false) {
     self->nextDualRemotePoll = unix_time() + 300;
     self->apply_dual_capacity();
     if (announce) {
-        self->trace("dual-capacity remote: " + to_string(hstring(self->dualRemoteReport.state)));
+        trace("dual-capacity remote: " + to_string(hstring(self->dualRemoteReport.state)));
     }
 }
 
@@ -848,7 +848,7 @@ winrt::fire_and_forget refresh_dual_local_async(bool announce = false) {
     self->nextDualLocalPoll = unix_time() + 30;
     self->apply_dual_capacity();
     if (announce) {
-        self->trace("dual-capacity local: " + to_string(hstring(self->dualLocalReport.state)));
+        trace("dual-capacity local: " + to_string(hstring(self->dualLocalReport.state)));
     }
 }
 
