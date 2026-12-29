@@ -84,6 +84,12 @@ fn verify_source(w:&Workspace,db:&Index,m:&MoveRequest)->Result<(Entries,Entries
     let indexed=db.subtree_entries(&m.source)?;
     if indexed.is_empty()||digest_tree(&indexed,&m.source,true)!=m.basis{return Err(ObservedMoveRefusal("stale move revision").into());}
     if !db.subtree_entries(&m.destination)?.is_empty(){return Err(ObservedMoveRefusal("indexed move destination exists").into());}
+    // An absent leaf does not establish that its parent can accept a rename.
+    if let Some((parent,_))=m.destination.rsplit_once('/'){
+        if w.inspect(parent,None,true)?.kind!="dir"||db.entry(parent)?.kind!="dir"{
+            return Err(ObservedMoveRefusal("move destination parent is not an indexed directory").into());
+        }
+    }
     let actual=scan(w,&m.source)?;
     if digest_tree(&actual,&m.source,false)!=digest_tree(&indexed,&m.source,false){return Err(ObservedMoveRefusal("move source changed").into());}
     if w.inspect(&m.destination,None,true)?.exists(){return Err(ObservedMoveRefusal("move destination exists").into());}
@@ -178,6 +184,55 @@ pub fn clean_move(base:&Entries,unchanged:&Entries,moved:&Entries,source:&str,de
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn filed_move()->Result<(tempfile::TempDir,Workspace,Index,MoveRequest)>{
+        let t=tempfile::tempdir()?;let root=t.path().join("files");fs::create_dir(&root)?;
+        fs::write(root.join("note.txt"),b"note")?;
+        let w=Workspace::open(&root,&t.path().join("state"))?;
+        let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+        db.observe_scan(w.scan(&Entries::new(),true)?)?;
+        let m=MoveRequest{id:digest(b"file note"),epoch:db.epoch()?,source:"note.txt".into(),destination:"Filed/note.txt".into(),
+            basis:digest_tree(&db.subtree_entries("note.txt")?,"note.txt",true)};
+        Ok((t,w,db,m))
+    }
+    #[test]
+    fn move_destination_parent_required_before_prepare()->Result<()>{
+        let (_t,w,mut db,m)=filed_move()?;
+        let refuse=|db:&mut Index|->Result<()>{
+            let before=db.db.total_changes();
+            let err=execute(&w,db,m.clone()).unwrap_err();
+            assert!(err.is::<ObservedMoveRefusal>(),"{err:#}");
+            assert_eq!(db.db.total_changes(),before);
+            assert!(db.pending_move()?.is_none()&&db.move_receipt(&m)?.is_none());
+            assert_eq!(fs::read(w.root.join(&m.source))?,b"note");
+            Ok(())
+        };
+        refuse(&mut db)?;
+        let parent=w.root.join("Filed");fs::create_dir(&parent)?;
+        refuse(&mut db)?; // Not yet indexed.
+        db.observe_scan(w.scan(&Entries::new(),true)?)?;
+        fs::remove_dir(&parent)?;refuse(&mut db)?;
+        fs::write(&parent,b"not a directory")?;refuse(&mut db)?;
+        fs::remove_file(&parent)?;fs::create_dir(&parent)?;
+        db.observe_scan(w.scan(&Entries::new(),true)?)?;
+        execute(&w,&mut db,m.clone())?;
+        assert_eq!(fs::read(w.root.join(&m.destination))?,b"note");
+        Ok(())
+    }
+    #[test]
+    fn move_destination_parent_missing_retires_prior_intent_once()->Result<()>{
+        let (_t,w,db,m)=filed_move()?;
+        let seq=db.seq()?;
+        db.prepare_move(&MovePending{request:m.clone(),file_key:db.entry(&m.source)?.file_key})?;
+        drop(db);
+        let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+        let err=db.recover(&w).unwrap_err();
+        assert!(err.is::<ObservedMoveRefusal>(),"{err:#}");
+        assert!(db.pending_move()?.is_none()&&db.move_receipt(&m)?.is_none());
+        db.recover(&w)?;
+        assert_eq!(db.seq()?,seq);assert_eq!(fs::read(w.root.join(&m.source))?,b"note");
+        assert!(!w.root.join("Filed").exists());
+        Ok(())
+    }
     #[cfg(any(windows,target_os="linux",target_os="macos"))]
     #[test]
     fn pending_move_retains_unknown_verification_and_resumes_once(){
