@@ -655,6 +655,77 @@ fn type_replacement_and_remote_child_conflict(){
     let _=stop.send(());
 }
 
+#[cfg(target_os="linux")]
+mod case_only_rename{
+    use super::*;
+    use cloudsync::{client::SyncFailures,clientdb};
+
+    fn settle(c:&mut Client){
+        let mut errors=Vec::new();
+        for _ in 0..4{
+            match c.sync_once(true){
+                // Retry only per-path failures, never a failed journal replay.
+                Err(e)=>{assert!(e.is::<SyncFailures>(),"{e:#}");errors.push(e);}
+                Ok(()) if !clientdb::has_pending(&c.db).unwrap()=>return,
+                Ok(())=>{},
+            }
+        }
+        panic!("case rename did not settle: {errors:?} {:?}",c.db.client_state().unwrap());
+    }
+    fn check_idle(c:&mut Client,s:&Server){
+        let snapshot=s.db.lock().unwrap().snapshot().unwrap();
+        let state=c.db.client_state().unwrap();
+        assert_eq!(state.seq,snapshot.seq);assert_eq!(state.remote,snapshot.entries);
+        assert_eq!(state.base,snapshot.entries);assert!(state.observed.keys().eq(snapshot.entries.keys()));
+        assert!(c.db.pending().unwrap().is_none());
+        assert_eq!(c.db.db.query_row("SELECT COUNT(*) FROM client_operations",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let count=c.db.recent_activity().unwrap().len();
+        c.sync_once(true).unwrap();
+        assert!(!clientdb::has_pending(&c.db).unwrap());
+        assert_eq!(c.db.recent_activity().unwrap().len(),count);
+        assert_eq!(s.db.lock().unwrap().seq().unwrap(),snapshot.seq);
+    }
+    fn exercise(from:&str,to:&str,files:&[(&str,&[u8])]){
+        let(t,s,url,stop)=fixture();let mut a=client(t.path(),"a",&url);let mut b=client(t.path(),"b",&url);
+        for &(suffix,bytes) in files{put(&s.w.root,&format!("{from}{suffix}"),bytes);}
+        s.refresh(true).unwrap();a.sync_once(true).unwrap();b.sync_once(true).unwrap();
+        for &(suffix,bytes) in files{
+            let path=format!("{from}{suffix}");
+            assert_eq!(get(&a.w.root,&path),bytes);assert_eq!(get(&b.w.root,&path),bytes);
+        }
+        let before=s.db.lock().unwrap().snapshot().unwrap();
+        fs::rename(a.w.root.join(from),a.w.root.join(to)).unwrap();
+        settle(&mut a);
+        let indexed=s.db.lock().unwrap().local_entries().unwrap();
+        let page=s.db.lock().unwrap().page(&before.epoch,before.seq).unwrap();
+        assert!(!page.reset);assert_eq!(indexed.len(),before.entries.len());
+        for (old,entry) in &before.entries{
+            let new=old.replacen(from,to,1);
+            assert!(indexed[&new].same(entry),"{new}");
+            // The peer must be able to replay every prefix of the journal.
+            let removed=page.changes.iter().find(|ch|ch.path==*old&&!ch.entry.exists()).unwrap();
+            let created=page.changes.iter().find(|ch|ch.path==new&&ch.entry.exists()).unwrap();
+            assert!(removed.seq<created.seq,"{old} -> {new}");
+        }
+        let check=|w:&Workspace|{
+            let disk=w.scan(&Entries::new(),true).unwrap();
+            assert!(disk.keys().eq(indexed.keys()),"{disk:?}");
+            for &(suffix,bytes) in files{assert_eq!(get(&w.root,&format!("{to}{suffix}")),bytes);}
+        };
+        check(&s.w);check(&a.w);check_idle(&mut a,&s);
+        settle(&mut b);check(&b.w);check_idle(&mut b,&s);
+        put(&b.w.root,"from-b",b"peer");b.sync_once(true).unwrap();a.sync_once(true).unwrap();
+        assert_eq!(get(&a.w.root,"from-b"),b"peer");
+        put(&a.w.root,"from-a",b"reply");a.sync_once(true).unwrap();b.sync_once(true).unwrap();
+        assert_eq!(get(&b.w.root,"from-a"),b"reply");
+        let _=stop.send(());
+    }
+    #[test]
+    fn file(){exercise("foo.txt","Foo.txt",&[("",b"original")]);}
+    #[test]
+    fn directory(){exercise("Docs","docs",&[("/one.txt",b"one"),("/two.txt",b"two")]);}
+}
+
 #[test]
 fn directory_move_retains_file_id_on_server_and_peer(){
     let(t,s,url,stop)=fixture();let mut a=client(t.path(),"move-a",&url);let mut b=client(t.path(),"move-b",&url);
