@@ -866,6 +866,9 @@ std::optional<PauseHydrationActual> parse_pause_hydration_actual(std::string con
 #include "wps_future_fixture_lease.h"
 #endif
 #include "setup_wizard.h"
+#if __has_include("cloud_drive_config_ui.h")
+#include "cloud_drive_config_ui.h"
+#endif
 // Never use the generic registry fallback to decide which sync mode to open.
 // Only a confirmed absent key/value has the legacy default. Require a single
 // ASCII digit and the original REG_SZ terminator, not a partial integer parse.
@@ -1357,12 +1360,12 @@ std::optional<CapacityPathStamp> capacity_path_stamp(std::wstring const& path,bo
 }
 #include "quota_messages.h"
 struct CapacityConnection{
-    enum class Kind{Pending,WorkspaceVolume,DestinationVolume,Unsupported,WebDavQuota,WpsQuota,SftpVolume};
+    enum class Kind{Pending,WorkspaceVolume,DestinationVolume,Unsupported,WebDavQuota,WpsQuota,SftpVolume,DriveQuota};
     Kind kind=Kind::Pending;
     std::wstring root,config,backend;
     std::optional<CapacityPathStamp> rootStamp,configStamp;
     bool stable()const{
-        if(kind==Kind::SftpVolume||kind==Kind::WpsQuota||kind==Kind::WebDavQuota)return !config.empty()&&configStamp&&capacity_path_stamp(config,false)==configStamp;
+        if(kind==Kind::SftpVolume||kind==Kind::WpsQuota||kind==Kind::WebDavQuota||kind==Kind::DriveQuota)return !config.empty()&&configStamp&&capacity_path_stamp(config,false)==configStamp;
         if(!rootStamp||capacity_path_stamp(root,true)!=rootStamp)return false;
         return config.empty()||(configStamp&&capacity_path_stamp(config,false)==configStamp);
     }
@@ -1380,6 +1383,7 @@ static_assert(confirmed_local_capacity_label(CapacityConnection::Kind::WpsQuota,
 constexpr wchar_t const* confirmed_unknown_capacity_label(CapacityConnection::Kind kind,bool confirmed,std::wstring_view state,bool chinese){
     if(!confirmed||(state!=L"unknown"&&state!=L"unsupported"))return nullptr;
     if(kind==CapacityConnection::Kind::WpsQuota)return chinese?L"WPS 365 配额未核实":L"WPS 365 quota not verified";
+    if(kind==CapacityConnection::Kind::DriveQuota)return chinese?L"云盘配额未核实":L"Cloud drive quota not verified";
     if(kind==CapacityConnection::Kind::SftpVolume)return chinese?L"SFTP 卷容量不可用":L"SFTP volume capacity unavailable";
     if(kind==CapacityConnection::Kind::Unsupported&&state==L"unsupported")return chinese?L"远端配额不可用":L"Remote quota unavailable";
     return nullptr;
@@ -1401,12 +1405,17 @@ CapacityConnection capture_capacity_connection(int mode,std::wstring const& work
             if(c.rootStamp)c.kind=CapacityConnection::Kind::WorkspaceVolume;
             return c;
         }
-        if((mode!=1&&mode!=3)||!fs::path(config).is_absolute())return c;
+        const bool isDrive=(mode==setup_ui::google_drive_mode||mode==setup_ui::onedrive_mode);
+        if((mode!=1&&mode!=3&&!isDrive)||!fs::path(config).is_absolute())return c;
         c.config=fs::canonical(fs::path(config)).wstring();c.configStamp=capacity_path_stamp(c.config,false);
         if(!c.configStamp)return CapacityConnection{};
         auto json=read_storage_json(fs::path(c.config));
         auto backend=std::wstring(json.GetNamedString(L"backend"));
         if(capacity_path_stamp(c.config,false)!=c.configStamp)return CapacityConnection{};
+        if(isDrive){
+            if(backend!=(mode==setup_ui::onedrive_mode?L"onedrive":L"google-drive"))return CapacityConnection{};
+            c.kind=CapacityConnection::Kind::DriveQuota;c.backend=backend;return c;
+        }
         if(mode==3){
             if(backend!=L"wps")return CapacityConnection{};
             c.kind=CapacityConnection::Kind::WpsQuota;c.backend=backend;return c;
@@ -1735,10 +1744,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr},parallelism{nullptr};
     PasswordBox token{nullptr},repositoryPassword{nullptr};
     ComboBox storageMode{nullptr};TextBox storageConfig{nullptr},repositoryLabel{nullptr},remoteCheck{nullptr};
-    Button configureStorage{nullptr},testStorage{nullptr},importStorage{nullptr};TextBlock storageSummary{nullptr},storageTestNote{nullptr};
+    Button configureStorage{nullptr},testStorage{nullptr},importStorage{nullptr},editDriveConfig{nullptr};TextBlock storageSummary{nullptr},storageTestNote{nullptr};
     ContentControl providerRecycleContent{nullptr};provider_recycle::Storage providerRecycleStorage=provider_recycle::Storage::unknown;
     UIElement storageCard{nullptr},wpsCard{nullptr};Button wpsConfigure{nullptr},wpsTestStorage{nullptr};TextBlock wpsSummary{nullptr},wpsCloudSummary{nullptr},wpsDeletionSummary{nullptr},wpsTestNote{nullptr},wpsConnectionHint{nullptr};
-    TextBox wpsConfigPath{nullptr};
+    TextBox wpsConfigPath{nullptr},driveInterval{nullptr},oneDriveInterval{nullptr};
     std::shared_ptr<wps_ui::WpsSetup> wpsSetup;
     std::shared_ptr<setup_ui::WizardUi> setupWizard;
     setup_ui::Initial wizardOriginal;
@@ -2528,14 +2537,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         hide_panel();
     }
     void open_online(){
-        auto endpoint=child?activeEndpoint:(mode()==3?std::wstring(wps_ui::sign_in_url):std::wstring(server.Text()));
+        auto endpoint=child?activeEndpoint:(is_drive_mode(mode())?std::wstring(drive_url(mode())):mode()==3?std::wstring(wps_ui::sign_in_url):std::wstring(server.Text()));
         if(!endpoint.starts_with(L"https://")&&!endpoint.starts_with(L"http://")){show_settings(1);return;}
         if(!endpoint.ends_with(L"/"))endpoint+=L"/";
         if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",endpoint.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)throw std::runtime_error("cannot open server in browser");
         hide_panel();
     }
     unsigned scan_interval(){
-        return parse_interval(std::wstring(interval.Text()),1,3600,L"Enter a synchronization interval from 1 to 3600 seconds.");
+        auto field=mode()==oneDriveMode?oneDriveInterval:mode()==driveMode?driveInterval:interval;
+        return parse_interval(std::wstring(field.Text()),1,3600,L"Enter a synchronization interval from 1 to 3600 seconds.");
     }
     unsigned wps_polling_interval()const{
         return parse_interval(wpsPolling,10,3600,L"Enter a WPS 365 polling interval from 10 to 3600 seconds.");
@@ -2734,7 +2744,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto const& meta=read_cached_storage_meta(std::wstring(storageConfig.Text()));
         return meta.valid&&meta.backend==L"wps"&&meta.wpsCloudFiles.value_or(false);
     }
-    int mode() const{return storageMode?std::clamp(storageMode.SelectedIndex(),0,3):0;}
+    static constexpr int driveMode=setup_ui::google_drive_mode;
+    static constexpr int oneDriveMode=setup_ui::onedrive_mode;
+    static constexpr bool is_drive_mode(int selected){return selected==driveMode||selected==oneDriveMode;}
+    static constexpr wchar_t const* drive_url(int selected){return selected==oneDriveMode?L"https://www.microsoft365.com/launch/onedrive/":L"https://drive.google.com/";}
+    int mode() const{return storageMode?setup_ui::mode_for_combo(std::max(storageMode.SelectedIndex(),0)):0;}
+    static void require_drive_config(std::wstring const& path,int selected){
+        try{
+            auto file=fs::path(path);
+            if(is_drive_mode(selected)&&file.is_absolute()&&read_storage_json(file).GetNamedString(L"backend")==
+                (selected==oneDriveMode?L"onedrive":L"google-drive"))return;
+        }catch(...){}
+        if(selected==oneDriveMode)throw hresult_error(E_INVALIDARG,hstring(ui::chinese()?L"请选择后端为 onedrive 的 JSON 配置文件。":L"Choose a Microsoft OneDrive JSON configuration with backend onedrive."));
+        throw hresult_error(E_INVALIDARG,hstring(ui::chinese()?L"请选择后端为 google-drive 的 JSON 配置文件。":L"Choose a Google Drive JSON configuration with backend google-drive."));
+    }
     bool configured_pause_hydration() const{return mode()==2||(mode()==0&&cloud&&cloud.IsOn())||(mode()==3&&wps_config_cloud_files());}
     std::wstring paused_hydration_detail() const{
         if(pauseHydrationActual&&pauseHydrationActual->paused){if(pauseHydrationActual->rejectNewFetch)return L"Background synchronization is paused. New on-demand downloads are rejected. Downloaded and ordinary local files are not blocked. The pause is saved across restarts; resume syncing to restore normal downloads.";
@@ -2860,8 +2883,29 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!child||!activeCloud)return;pauseHydrationActual=parse_pause_hydration_actual(raw);render_pause_hydration();
         if(paused&&panelStatusState==state_paused)update_status(hstring(panelStatusTitle),hstring(paused_hydration_detail()),wasBusy,panelStatusState);
     }
+    static constexpr wchar_t const* workspace_mode_label_for(int selected) noexcept{
+        switch(selected){
+            case 0:return L"CloudSync server";
+            case 1:return L"Standard storage (one-way)";
+            case 2:return L"Restic repository";
+            case 3:return L"WPS 365";
+            case driveMode:return L"Google Drive";
+            case oneDriveMode:return L"Microsoft OneDrive";
+            default:return L"Not configured";
+        }
+    }
     wchar_t const* workspace_mode_label(int selected) const{
-        switch(selected){case 0:return L"CloudSync server";case 1:return L"Standard storage (one-way)";case 2:return L"Restic repository";case 3:return L"WPS 365";default:return L"Not configured";}
+        return workspace_mode_label_for(selected);
+    }
+    static std::wstring saved_profile_mode_badge(std::wstring const& id){
+        try{
+            auto rootPath=other_profile_path_setting(id,L"Root");
+            if(rootPath.empty())return {};
+            auto rawMode=other_profile_path_setting(id,L"Mode");
+            auto parsed=setup_ui::checked_persisted_mode(rawMode.empty()?setup_ui::PersistedModeRead::Missing:setup_ui::PersistedModeRead::Present,rawMode);
+            if(!parsed)return {};
+            return ui::tr(workspace_mode_label_for(*parsed));
+        }catch(...){return {};}
     }
     bool use_workspace_setup_action() const{
         if(child||savedWorkspaceConfigured||!setupWizard||selected_workspace_id()!=profileId||
@@ -2876,6 +2920,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         bool fresh=true;
         if(open==ERROR_SUCCESS){
             for(auto name:{L"Mode",L"Root",L"State",L"Server",L"StorageConfig",L"RepositoryLabel",
+                           L"GoogleDriveInterval",L"OneDriveInterval",
                            L"Token",L"RepositoryPassword",L"RegisteredRoot",L"RegisteredState",L"RegisteredEndpoint",L"RegisteredMode",L"ShellRoot",
                            L"SetupWizardCompleted",L"SetupWizardPendingWps",directPendingValueName,directCompletionValueName}){
                 DWORD size=0;
@@ -2914,10 +2959,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto line=StackPanel();line.Spacing(2);
             auto name=id==L"default"?ui::htr(L"Default workspace"):hstring(workspace_label(id));
             auto title=raw_text(name,14,id==profileId);title.TextWrapping(TextWrapping::Wrap);line.Children().Append(title);
-            auto hint=subdued(id==profileId?L"Current workspace":L"Open to view its current status",12);hint.TextWrapping(TextWrapping::Wrap);line.Children().Append(hint);
+            auto baseHint=ui::tr(id==profileId?L"Current workspace":L"Open to view its current status");
+            auto modeBadge=id==profileId?(child?ui::tr(workspace_mode_label(connectedWorkspaceMode)):(savedWorkspaceConfigured?ui::tr(workspace_mode_label(savedWorkspaceMode)):std::wstring{})):saved_profile_mode_badge(id);
+            auto fullHint=modeBadge.empty()?baseHint:(baseHint+L" · "+modeBadge);
+            auto hint=raw_subdued(hstring(fullHint),12);hint.TextWrapping(TextWrapping::Wrap);line.Children().Append(hint);
             Grid::SetColumn(line,1);row.Children().Append(line);
             item.Content(row);item.Tag(box_value(hstring(id)));item.MinHeight(48);item.Padding({12,8,12,8});item.HorizontalContentAlignment(HorizontalAlignment::Stretch);
-            Automation::AutomationProperties::SetName(item,hstring(std::wstring(name)+L", "+ui::tr(id==profileId?L"Current workspace":L"Open to view its current status")));
+            Automation::AutomationProperties::SetName(item,hstring(std::wstring(name)+L", "+fullHint));
             if(id==profileId)current=static_cast<int>(workspaceList.Items().Size());
             if(id==selected)previous=static_cast<int>(workspaceList.Items().Size());
             workspaceList.Items().Append(item);
@@ -2983,6 +3031,26 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     PersistNumbers validate_persist(launch_path_snapshot::Paths const* launchPaths=nullptr){
         require_known_profile_mode();
         check_workspace_settings(launchPaths);check_new_workspace_disjoint(launchPaths?launchPaths->root:std::wstring(root.Text()),launchPaths?launchPaths->index:std::wstring(state.Text()));auto selected=mode();auto remote=remote_check();auto parallel=transfer_parallelism();auto seconds=selected==3?wps_polling_interval():scan_interval();std::optional<std::wstring> point;if(mountPoint)try{point=normalize_mount_point(std::wstring(mountPoint.Text()));}catch(...){}
+        if(is_drive_mode(selected)){
+            require_drive_config(std::wstring(storageConfig.Text()),selected);
+            auto const folder=launchPaths?launchPaths->root:std::wstring(root.Text());
+            auto const index=launchPaths?launchPaths->index:std::wstring(state.Text());
+            std::error_code cfgEc,rootEc,stateEc;
+            auto const configPath=fs::weakly_canonical(fs::absolute(fs::path(std::wstring(storageConfig.Text())),cfgEc),cfgEc);
+            auto const syncRootPath=fs::weakly_canonical(fs::absolute(fs::path(setup_ui::trim_copy(folder)),rootEc),rootEc);
+            auto const syncStatePath=fs::weakly_canonical(fs::absolute(fs::path(setup_ui::trim_copy(index)),stateEc),stateEc);
+            if(cfgEc||rootEc||stateEc||configPath.empty()||syncRootPath.empty()||syncStatePath.empty())
+                throw hresult_error(E_INVALIDARG,hstring(ui::chinese()?L"无法核实同步目录、索引目录或配置文件路径。":L"Could not verify the sync folder, index folder, or configuration file path."));
+            auto const config=configPath.wstring(),syncRoot=syncRootPath.wstring(),syncState=syncStatePath.wstring();
+            if(selected==oneDriveMode){
+                if(setup_ui::path_within(syncState,syncRoot)||setup_ui::path_within(syncRoot,syncState)||
+                    setup_ui::path_within(config,syncRoot)||setup_ui::path_within(config,syncState))
+                    throw hresult_error(E_INVALIDARG,hstring(ui::chinese()?L"请为 OneDrive 选择独立的外部索引目录，并将配置文件放在同步目录和索引目录之外。":L"Choose a separate external index for OneDrive and keep the configuration outside both folders."));
+            }else{
+                if(setup_ui::path_within(config,syncRoot)||setup_ui::path_within(config,syncState))
+                    throw hresult_error(E_INVALIDARG,hstring(ui::chinese()?L"请将 Google Drive 配置文件放在同步目录和索引目录之外。":L"Keep the Google Drive configuration file outside both the sync folder and index directory."));
+            }
+        }
         return {selected,remote,parallel,seconds,std::move(point)};
     }
     void persist(std::optional<PersistNumbers> preflight={}){
@@ -3003,12 +3071,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto wpsCloud=mode()==3&&wps_config_cloud_files();
         save_setting(L"Cloud",(mode()==2||(mode()==0&&cloud.IsOn())||wpsCloud)?L"1":L"0");save_setting(L"Transport",std::to_wstring(transport.SelectedIndex()));save_setting(L"Parallelism",std::to_wstring(validatedParallelism));
         if(selectedMode==3)save_setting(L"WpsInterval",std::to_wstring(validatedInterval));
+        else if(selectedMode==driveMode)save_setting(L"GoogleDriveInterval",std::to_wstring(validatedInterval));
+        else if(selectedMode==oneDriveMode)save_setting(L"OneDriveInterval",std::to_wstring(validatedInterval));
         else save_setting(L"Interval",std::to_wstring(validatedInterval));
         save_setting(L"Autostart",autostart.IsOn()?L"1":L"0");save_setting(L"NotifyError",notifyError.IsOn()?L"1":L"0");save_setting(L"NotifyComplete",notifyComplete.IsOn()?L"1":L"0");
-        if(remember.IsOn()){auto secret=std::wstring(token.Password());if(secret.size()>=16)save_secret(secret);else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));}
-        else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");
-        if(remember.IsOn()){auto pass=std::wstring(repositoryPassword.Password());if(!pass.empty())save_secret(pass,L"RepositoryPassword");else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"RepositoryPassword");SecureZeroMemory(pass.data(),pass.size()*sizeof(wchar_t));}
-        else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"RepositoryPassword");
+        if(!is_drive_mode(selectedMode)){
+            if(remember.IsOn()){auto secret=std::wstring(token.Password());if(secret.size()>=16)save_secret(secret);else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));}
+            else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"Token");
+            if(remember.IsOn()){auto pass=std::wstring(repositoryPassword.Password());if(!pass.empty())save_secret(pass,L"RepositoryPassword");else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"RepositoryPassword");SecureZeroMemory(pass.data(),pass.size()*sizeof(wchar_t));}
+            else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"RepositoryPassword");
+        }
         if(mountPoint){
             if(validated.mountPoint)save_setting(L"MountPoint",*validated.mountPoint);
             save_setting(L"MountCacheMode",mount_cache_mode_key(mountCacheMode?mountCacheMode.SelectedIndex():0));
@@ -3706,7 +3778,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         directFirstUseFailure.clear();directMoveStartupHold=false;pendingMoveReason=false;pendingS3Reason=false;wpsStartup.reset();tlsStartupFailure=TlsStartupFailure::None;
         nativeCfFirstUseStage=native_cf_first_use_notice::Stage::None;
         auto selectedMode=mode();
-        std::wstring endpoint(server.Text()),folder(root.Text()),db(state.Text()),secret(token.Password());
+        std::wstring endpoint(server.Text()),folder(root.Text()),db(state.Text()),secret(is_drive_mode(selectedMode)?std::wstring{}:std::wstring(token.Password()));
         std::wstring config(storageConfig.Text()),password(selectedMode==2?std::wstring(repositoryPassword.Password()):L""),label(repositoryLabel.Text());
         // The GUI validates paths in its own CWD; the child starts beside the
         // executable. Snapshot the same paths for validation, binding and launch.
@@ -3774,7 +3846,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             // reserved directory; do not race it by pre-creating an index.
             activeState=activeRoot/L".cloudsync-work"/L"index";
         }else{fs::create_directories(db);activeState=fs::canonical(db);}
-        activeEndpoint=selectedMode==3?std::wstring(wps_ui::sign_in_url):endpoint;
+        activeEndpoint=is_drive_mode(selectedMode)?std::wstring(drive_url(selectedMode)):selectedMode==3?std::wstring(wps_ui::sign_in_url):endpoint;
         persist(validated);
         activeCloud=selectedMode==2||(selectedMode==0&&cloud.IsOn())||(selectedMode==3&&wpsCloud);detaching=false;detachOnly=false;detachSucceeded=false;
         if(activeCloud){save_setting(L"RegisteredRoot",activeRoot.wstring());save_setting(L"RegisteredEndpoint",selectedMode==0?endpoint:originalConfig);save_setting(L"RegisteredMode",std::to_wstring(selectedMode));save_setting(L"RegisteredLabel",label);save_setting(L"RegisteredState",activeState.wstring());}
@@ -3793,7 +3865,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(selectedMode==0){cmd+=L" client"+locations+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs)+L" --parallelism "+std::to_wstring(validated.parallelism);if(cloud.IsOn())cmd+=L" --cloud-files";}
         else if(selectedMode==1){cmd+=L" direct"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);if(initializeDirect.IsOn())cmd+=L" --initialize";if(checkMtime.IsOn())cmd+=L" --check-remote-mtime";if(deleteRemote.IsOn())cmd+=L" --delete-remote";}
         else if(selectedMode==2){cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(validated.remoteCheck);}
-        else{cmd+=L" wps"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);}
+        else if(selectedMode==driveMode){cmd+=L" google-drive"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);}
+        else if(selectedMode==oneDriveMode){cmd+=L" onedrive"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);}
+        else if(selectedMode==3){cmd+=L" wps"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);}
+        else throw hresult_error(E_INVALIDARG,hstring(unsupported_profile_mode_message()));
         if(sendHydration)cmd+=L" --pause-hydration "+policy;pauseHydrationActual.reset();
         struct HandleGuard{HANDLE value=nullptr;~HandleGuard(){if(value)CloseHandle(value);}};
         HandleGuard startupReader,startupWriter,startupChild,advReader,advWriter;
@@ -3834,7 +3909,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         auto capacityScope=capture_capacity_connection(selectedMode,activeRoot.wstring(),config);
         wpsStartupStop.reset();
-        spawn_agent(exe,cmd,secret,std::move(password),selectedMode==0?L"":config,startupChild.value,useAdvisoryV2?advWriter.value:nullptr);
+        spawn_agent(exe,cmd,secret,std::move(password),(selectedMode==0||is_drive_mode(selectedMode))?L"":config,startupChild.value,useAdvisoryV2?advWriter.value:nullptr);
         trace_sync_agent_started(child); // Only a successfully spawned real synchronization agent, not probes or detach.
         if(advWriter.value){CloseHandle(advWriter.value);advWriter.value=nullptr;}
         if(useAdvisoryV2&&advReader.value&&nativeAdvisoryV2.arm(reinterpret_cast<std::uintptr_t>(child),advGen)){
@@ -4875,7 +4950,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             // thread. Capacity is only queried while a UI surface is visible.
             bool visible=settingsVisible||panelVisible;
             if(!mountBusy&&!mountStatusBusy&&unix_time()>=nextMountPoll){nextMountPoll=unix_time()+(visible?5:15);refresh_mount_status();}
-            if((visible||capacityConnection.kind==CapacityConnection::Kind::WpsQuota)&&!capacityBusy&&unix_time()>=nextCapacityPoll){nextCapacityPoll=unix_time()+30;refresh_capacity();}
+            if((visible||capacityConnection.kind==CapacityConnection::Kind::WpsQuota||capacityConnection.kind==CapacityConnection::Kind::DriveQuota)&&!capacityBusy&&unix_time()>=nextCapacityPoll){nextCapacityPoll=unix_time()+30;refresh_capacity();}
             poll_dual_capacity(visible);
         }
         if(!smoke&&!quitting&&!freshRecoveryBusy&&automaticUpdates&&automaticUpdates.IsOn()&&!updateBusy&&unix_time()>=nextUpdateCheck&&!wasBusy&&!detaching){
@@ -5290,6 +5365,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     static std::wstring friendly_storage_summary(StorageJson const& json){
         auto options=storage_map(json,L"options");auto backend=std::wstring(json.GetNamedString(L"backend"));
+        if(backend==L"google-drive")return L"Google Drive";
+        if(backend==L"onedrive"){
+            std::wstring summary=L"Microsoft OneDrive";
+            if(options.contains(L"root")&&!options.at(L"root").empty())summary+=L" · "+options.at(L"root");
+            else summary+=ui::chinese()?L" · 整个云盘":L" · Entire drive";
+            return summary;
+        }
         if(backend==L"wps"){
         auto scope=options.contains(L"scope")?options.at(L"scope"):L"drive";
         auto cloud=setup_ui::wps_cloud_config(options).value_or(false)?ui::tr(L" · Files On-Demand"):L"";
@@ -5318,7 +5400,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!providerRecycleContent)return;
         using namespace provider_recycle;
         Scope scope{Mode::unknown,Storage::unknown};
-        switch(storageMode?storageMode.SelectedIndex():-1){
+        switch(storageMode?mode():-1){
             case 0:scope={Mode::native,Storage::unknown};break;
             case 1:scope={Mode::direct,providerRecycleStorage};break;
             case 2:scope={Mode::restic,providerRecycleStorage};break;
@@ -5420,6 +5502,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(testStorage)testStorage.IsEnabled(!busy);
         if(configureStorage)configureStorage.IsEnabled(!busy);
         if(importStorage)importStorage.IsEnabled(!busy);
+        if(editDriveConfig)editDriveConfig.IsEnabled(!busy&&!child);
         if(wpsTestStorage)wpsTestStorage.IsEnabled(!busy&&!wpsSetup);
         if(wpsConfigure)wpsConfigure.IsEnabled(!busy&&!child&&!wpsSetup);
         if(storageProgress){storageProgress.IsActive(busy);storageProgress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);}
@@ -5452,7 +5535,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void update_cloud_preview_controls(){
         auto m=mode();
-        if(previewCapabilityCard)previewCapabilityCard.Visibility(m==3?Visibility::Collapsed:Visibility::Visible);
+        if(previewCapabilityCard)previewCapabilityCard.Visibility((m==3||is_drive_mode(m))?Visibility::Collapsed:Visibility::Visible);
         if(previewCapabilityNote)previewCapabilityNote.Text(ui::htr(m==0?L"CloudSync Server can provide local-indexed thumbnails through its optional media API. This desktop cloud preview and Explorer cloud-thumbnail connection are not wired for that mode yet.":m==1?L"Direct storage does not currently provide cloud thumbnails in this desktop app. Ordinary local files may still show Windows thumbnails.":L"Restic does not currently provide cloud thumbnails in this desktop app. Ordinary local files may still show Windows thumbnails. Self-hosted managed-preview integration is not enabled in this view."));
         if(!cloudPreview.card)return;
         cloudPreview.card.Visibility(m==3?Visibility::Visible:Visibility::Collapsed);
@@ -6007,7 +6090,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             capacity=CapacityInfo{};capacity.state=phase;nextCapacityPoll=unix_time()+30;apply_capacity();co_return;
         }
         auto scope=capacityConnection;using Kind=CapacityConnection::Kind;
-        const bool remote=scope.kind==Kind::WpsQuota||scope.kind==Kind::WebDavQuota||scope.kind==Kind::SftpVolume;
+        const bool remote=scope.kind==Kind::WpsQuota||scope.kind==Kind::WebDavQuota||scope.kind==Kind::SftpVolume||scope.kind==Kind::DriveQuota;
         if(scope.kind==Kind::Unsupported){
             pending(scope.backend+(ui::chinese()?L" 未提供标准配额接口。":L" does not provide a standard quota API."),scope.backend,true);co_return;
         }
@@ -6035,7 +6118,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(handle==INVALID_HANDLE_VALUE)throw std::runtime_error("quota-config");
                     winrt::handle pin{handle};
                     if(!pin||pin.get()==INVALID_HANDLE_VALUE||!scope.stable())throw std::runtime_error("quota-config");
-                    auto response=run_agent(L"storage-usage --storage "+quote(scope.config)+L" --json",L"",scope.config,nullptr,true);
+                    auto response=run_agent(L"storage-usage --storage "+quote(scope.config)+L" --json",L"",scope.kind==Kind::DriveQuota?L"":scope.config,nullptr,true);
                     next=parse_capacity(response);
                 }else{
                 bool ipc=desktop_ipc::storage_usage_root(scope.root,next);
@@ -7804,6 +7887,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!pass.empty()){SecureZeroMemory(pass.data(),pass.size()*sizeof(wchar_t));pass.clear();}return ok;
         }
         if(savedMode==L"3"){try{return std::wstring(read_storage_json(fs::path(storage)).GetNamedString(L"backend"))==L"wps";}catch(...){return false;}}
+        for(int selected:{driveMode,oneDriveMode})if(savedMode==std::to_wstring(selected)){try{require_drive_config(storage,selected);return true;}catch(...){return false;}}
         return savedMode==L"1";
     }
     bool wizard_should_auto_open(){
@@ -7816,6 +7900,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     setup_ui::Initial wizard_snapshot(){
         setup_ui::Initial value;
+        [&](auto& init){ if constexpr (requires { init.profile_id = profileId; }) init.profile_id = profileId; }(value);
         value.mode_index=mode();value.connected=child!=nullptr;
         value.server_url=std::wstring(server.Text());value.token=std::wstring(token.Password());
         value.storage_config=std::wstring(storageConfig.Text());
@@ -7836,7 +7921,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         return value;
     }
     void wizard_restore(setup_ui::Initial const& value){
-        storageMode.SelectedIndex(std::clamp(value.mode_index,0,3));
+        storageMode.SelectedIndex(std::clamp(setup_ui::settings_combo_index(value.mode_index),0,5));
         server.Text(hstring(value.server_url));token.Password(hstring(value.token));
         storageConfig.Text(hstring(value.storage_config));repositoryPassword.Password(hstring(value.restic_password));
         repositoryLabel.Text(hstring(value.restic_label));root.Text(hstring(value.root));state.Text(hstring(value.state));
@@ -7897,6 +7982,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #endif
         require_known_profile_mode();
         if(quitting||wizardActive||!setupWizard)return;
+#if !__has_include("cloud_drive_config_ui.h")
+        if(is_drive_mode(mode())){
+            open_current_connection_settings();
+            settings_message(ui::chinese()?L"在连接详情中导入所选服务的 JSON 配置，然后测试访问权限。":L"Import the service's JSON configuration in connection details, then test storage access.",0);
+            return;
+        }
+#endif
         try{
             wizardOriginal=wizard_snapshot();
             wizardReturnWorkspace=returnToWorkspaceOnCancel?profileId:std::wstring{};
@@ -8007,7 +8099,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(pending.state==DirectPendingState::Missing)return DirectPendingStartup::Legacy;
         if(pending.state!=DirectPendingState::Pending)return DirectPendingStartup::Review;
         auto savedMode=load_setting(L"Mode");
-        bool completedOtherMode=(savedMode==L"0"||savedMode==L"2"||savedMode==L"3")&&load_setting(L"SetupWizardCompleted")==L"1";
+        bool completedOtherMode=(savedMode==L"0"||savedMode==L"2"||savedMode==L"3"||savedMode==std::to_wstring(driveMode)||savedMode==std::to_wstring(oneDriveMode))&&load_setting(L"SetupWizardCompleted")==L"1";
         if(completedOtherMode)return DirectPendingStartup::Legacy;
         if(!recorded_direct_first_pass(pending.id))return DirectPendingStartup::Review;
         // Re-flush and recheck proof for this exact first-use attempt in this profile.
@@ -8021,7 +8113,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         try{
             if(connection_transition())throw std::runtime_error("Wait for the current connection change to finish.");
             require_known_profile_mode();
-            if(final.mode_index<0||final.mode_index>3||setup_ui::settings_mode_index(final.mode)!=final.mode_index)throw hresult_error(E_FAIL,hstring(unsupported_profile_mode_message()));
+            const bool validWizardMode=(final.mode_index>=0&&final.mode_index<=3)||is_drive_mode(final.mode_index);
+            if(!validWizardMode||setup_ui::settings_mode_index(final.mode)!=final.mode_index)throw hresult_error(E_FAIL,hstring(unsupported_profile_mode_message()));
             trace("wizard_connect: begin");
             std::wstring trackedDirectId;
             if(final.mode==setup_ui::Mode::Direct){
@@ -8053,7 +8146,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 catch(...){throw std::runtime_error(to_string(hstring(ui::chinese()?L"无法保存首次同步进度。尚未开始同步，请检查设置后重试。":
                     L"Could not save the initial synchronization progress. Synchronization has not started. Review settings and retry.")));}
             }
-            storageMode.SelectedIndex(std::clamp(final.mode_index,0,3));
+            storageMode.SelectedIndex(std::clamp(setup_ui::settings_combo_index(final.mode_index),0,5));
             server.Text(hstring(final.server_url));token.Password(hstring(final.token));remember.IsOn(final.remember_token);
             storageConfig.Text(hstring(final.storage_config));repositoryPassword.Password(hstring(final.restic_password));repositoryLabel.Text(hstring(final.restic_label));
             root.Text(hstring(final.root));state.Text(hstring(final.state));
@@ -8281,6 +8374,41 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         catch(std::exception const& e){if(wpsSetup){wpsSetup->closed=true;wpsSetup->clear_sensitive_ui_controls();wpsSetup.reset();}if(!quitting){settings_failure(L"WPS 365 setup failed: ",std::wstring(to_hstring(e.what())));if(fromWizard&&setupWizard)setupWizard->external_error(ui::tr(L"WPS 365 setup failed: ")+std::wstring(to_hstring(e.what())));}}
         wizardWpsDefaults=false;
     }
+    void open_drive_config_editor(){
+        if(freshRecoveryBusy){settings_message(fresh_recovery_wait_message(),2);return;}
+        if(!read_checked_profile_mode()){settings_message(unsupported_profile_mode_message(),2);return;}
+        if(storageEditorOpen||storageTestBusy||modalDialogOpen||quitting||rebuilding||!settings)return;
+        auto selectedMode=mode();
+        if(!is_drive_mode(selectedMode))return;
+        if(child){settings_message(ui::chinese()?L"请先断开同步，再编辑云盘 JSON 配置。":L"Disconnect before editing the cloud drive JSON configuration.",2);return;}
+#if __has_include("cloud_drive_config_ui.h")
+        auto content=settings.Content().try_as<FrameworkElement>();
+        if(!content||!content.XamlRoot())return;
+        auto owner=settings;
+        auto weak=get_weak();
+        cloud_drive_config_ui::show_cloud_drive_config_dialog(
+            content.XamlRoot(),
+            selectedMode,
+            std::wstring(storageConfig.Text()),
+            root?std::wstring(root.Text()):std::wstring{},
+            state?std::wstring(state.Text()):std::wstring{},
+            [weak,owner,selectedMode](std::wstring const& savedPath){
+                auto self=weak.get();
+                if(!self||self->quitting||self->rebuilding||self->child||self->settings!=owner||self->mode()!=selectedMode)return;
+                try{
+                    require_drive_config(savedPath,selectedMode);
+                    self->storageConfig.Text(hstring(savedPath));
+                    self->storageMetaCache.clear();
+                    self->refresh_storage_summary();
+                    self->refresh_wps_card();
+                    self->settings_message(ui::chinese()?L"已保存配置文件。请先测试访问权限，再连接。":L"Configuration saved. Test access before connecting.",1);
+                }catch(hresult_error const& e){self->settings_message(std::wstring(e.message()),2);}
+                catch(std::exception const& e){self->settings_message(std::wstring(to_hstring(e.what())),2);}
+            });
+#else
+        edit_storage(true);
+#endif
+    }
     winrt::fire_and_forget edit_storage(bool import=false){
         if(freshRecoveryBusy){settings_message(fresh_recovery_wait_message(),2);co_return;}
         if(!read_checked_profile_mode()){settings_message(unsupported_profile_mode_message(),2);co_return;}
@@ -8290,13 +8418,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(child)throw std::runtime_error("Disconnect before editing storage configuration");
             std::wstring current(storageConfig.Text()),source=current;
             auto owner=settings;auto selectedMode=mode();
+            if(is_drive_mode(selectedMode)&&!import){storageEditorOpen=false;co_return;}
             if(import){
                 ModalDialogGuard importModal{modalDialogOpen};
                 if(!importModal){storageEditorOpen=false;co_return;}
                 ContentDialog picker;auto root=owner.Content().as<FrameworkElement>();
                 picker.XamlRoot(root.XamlRoot());picker.RequestedTheme(root.ActualTheme());
                 picker.Title(box_value(ui::htr(L"Import JSON configuration…")));
-                picker.PrimaryButtonText(ui::htr(L"Next"));picker.CloseButtonText(ui::htr(L"Cancel"));
+                picker.PrimaryButtonText(is_drive_mode(selectedMode)?hstring(ui::chinese()?L"导入":L"Import"):ui::htr(L"Next"));picker.CloseButtonText(ui::htr(L"Cancel"));
                 picker.DefaultButton(ContentDialogButton::Close);
                 StackPanel form;form.Spacing(8);
                 TextBox selected;selected.Header(box_value(ui::htr(L"Configuration file")));
@@ -8313,8 +8442,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 form.Children().Append(invalid);picker.Content(dialog_scroll(form,root,360.0));
                 auto showInvalid=[invalid]{invalid.Text(ui::htr(L"Configuration file is unavailable or invalid"));};
                 selected.TextChanged([invalid](auto&&,auto&&){invalid.Text(hstring{});});
-                choose.Click([this,selected,showInvalid](auto&&,auto&&){
-                    try{browse(selected,false);}catch(...){showInvalid();}
+                choose.Click([weak=get_weak(),selected,showInvalid](auto&&,auto&&){
+                    auto self=weak.get();if(!self||self->quitting||self->rebuilding)return;
+                    try{self->browse(selected,false);}catch(...){showInvalid();}
                 });
                 picker.PrimaryButtonClick([selected,&source,showInvalid](auto const&,ContentDialogButtonClickEventArgs const& args){
                     try{
@@ -8338,6 +8468,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(quitting){storageEditorOpen=false;co_return;}
                 if(child||settings!=owner||mode()!=selectedMode||std::wstring(storageConfig.Text())!=current)
                     throw std::runtime_error("Storage selection changed. Reopen Configure storage.");
+                if(is_drive_mode(selectedMode)){
+                    // Keep the external JSON by reference. The generic editor
+                    // only supports Direct and Restic credentials.
+                    require_drive_config(source,selectedMode);
+                    storageConfig.Text(hstring(source));storageMetaCache.clear();refresh_storage_summary();refresh_wps_card();
+                    settings_message(ui::chinese()?L"已选择配置文件。请先测试访问权限，再连接。":L"Configuration selected. Test access before connecting.",1);
+                    storageEditorOpen=false;co_return;
+                }
             }
             winrt::apartment_context editorUi;
             co_await winrt::resume_background();
@@ -8391,17 +8529,38 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!read_checked_profile_mode()){settings_message(unsupported_profile_mode_message(),2);co_return;}
         if(storageTestBusy||storageEditorOpen||wpsSetup||quitting)co_return;
         auto lifetime=get_strong();winrt::apartment_context ui;
+        auto owner=settings;
         auto config=std::wstring(storageConfig.Text());
         auto selectedMode=mode();
-        if(config.empty()){settings_message(selectedMode==3?L"Set up WPS 365 and save the configuration before testing.":L"Configure a storage destination first.",2);co_return;}
+        const bool drive=is_drive_mode(selectedMode);
+        if(config.empty()){
+            if(selectedMode==oneDriveMode)settings_message(ui::chinese()?L"请先导入或新建 Microsoft OneDrive JSON 配置文件，再测试访问权限。":L"Import or create a Microsoft OneDrive JSON configuration before testing access.",2);
+            else if(drive)settings_message(ui::chinese()?L"请先导入或新建 Google Drive JSON 配置文件，再测试访问权限。":L"Import or create a Google Drive JSON configuration before testing access.",2);
+            else settings_message(selectedMode==3?L"Set up WPS 365 and save the configuration before testing.":L"Configure a storage destination first.",2);
+            co_return;
+        }
         set_storage_test_busy(true);
-        settings_message(selectedMode==3?(ui::chinese()?L"正在验证 WPS 登录和空间列表，不写入文件。":L"Verifying WPS sign-in and space listing without writing files."):L"Testing storage access — creates one temporary test object, reads it back for verification and attempts cleanup. If cleanup fails, the object may remain.",0);
+        if(selectedMode==oneDriveMode)settings_message(ui::chinese()?L"正在只读检查 OneDrive 访问权限。":L"Checking OneDrive access in read-only mode.",0);
+        else if(drive)settings_message(ui::chinese()?L"正在只读检查 Google Drive 访问权限。":L"Checking Google Drive access in read-only mode.",0);
+        else settings_message(selectedMode==3?(ui::chinese()?L"正在验证 WPS 登录和空间列表，不写入文件。":L"Verifying WPS sign-in and space listing without writing files."):L"Testing storage access — creates one temporary test object, reads it back for verification and attempts cleanup. If cleanup fails, the object may remain.",0);
         std::string error,testOutput;
         co_await winrt::resume_background();
-        try{require_known_profile_mode();testOutput=run_agent(L"storage-test --storage "+quote(config)+(selectedMode==3?L" --saved-card-mode wps":L" --write --saved-card-mode other"),L"",config);}
+        try{
+            require_known_profile_mode();
+            if(drive){
+                require_drive_config(config,selectedMode);
+                testOutput=run_agent(L"storage-test --storage "+quote(config)+(selectedMode==oneDriveMode?L" --saved-card-mode onedrive":L" --saved-card-mode google-drive"));
+            }else testOutput=run_agent(L"storage-test --storage "+quote(config)+(selectedMode==3?L" --saved-card-mode wps":L" --write --saved-card-mode other"),L"",config);
+        }
         catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
         co_await ui;set_storage_test_busy(false);
-        if(!quitting){
+        if(!quitting&&!rebuilding&&settings==owner){
+            if(drive&&(mode()!=selectedMode||std::wstring(storageConfig.Text())!=config))co_return;
+            if(drive&&error.empty()){
+                if(selectedMode==oneDriveMode)settings_message(ui::chinese()?L"OneDrive 访问验证通过，未写入文件。":L"OneDrive access verified. No files were written.",1);
+                else settings_message(ui::chinese()?L"Google Drive 访问验证通过，未写入文件。":L"Google Drive access verified. No files were written.",1);
+                co_return;
+            }
             refresh_wps_card();
             if(error.empty()){
                 std::wstring message=selectedMode==3?(ui::chinese()?L"WPS 登录和空间列表验证通过。未写入任何文件。如需写入测试，请打开 WPS 设置并明确选择单个已验证文件夹。":L"WPS sign-in and space listing verified. No files were written. For a write test, open WPS setup and select exactly one verified folder."):ui::tr(L"Storage test passed: connection, listing, write, read-back and deletion verified.");
@@ -8635,6 +8794,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     winrt::fire_and_forget show_history(std::wstring selected,bool fromSettingsPicker=false){
         if(quitting)co_return;if(historyOpen){history_busy_feedback();co_return;}
         if(mode()==3){show_wps_history(std::move(selected));co_return;}
+        if(is_drive_mode(mode())){
+            show_settings(1);
+            if(mode()==oneDriveMode)settings_message(ui::chinese()?L"请在 OneDrive 中查看文件版本。":L"Open OneDrive to view file versions.",0);
+            else settings_message(ui::chinese()?L"请在 Google Drive 中查看文件版本。":L"Open Google Drive to view file versions.",0);
+            co_return;
+        }
         auto lifetime=get_strong();winrt::apartment_context ui;begin_history();
         show_settings(1);settings_message(L"Loading file history…",0);auto config=std::wstring(storageConfig.Text()),password=std::wstring(repositoryPassword.Password()),label=std::wstring(repositoryLabel.Text());std::string result,error;std::wstring relative;
         try{
@@ -8672,7 +8837,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             bool valid=false;
             int modeIndex=0,transportIndex=0,mountCacheModeIndex=0,pauseHydrationIndex=-1;
             std::wstring serverText,tokenText,rootText,stateText,storageConfigText,repoLabelText,repoPassText;
-            std::wstring intervalText,parallelismText,remoteCheckText;
+            std::wstring intervalText,driveIntervalText,oneDriveIntervalText,parallelismText,remoteCheckText;
             std::wstring mountPointText,mountCacheSizeText,mountCacheDirText;
             bool rememberOn=false,cloudOn=false,nativeCloud=true,autostartOn=false;
             bool initDirectOn=false,checkMtimeOn=false,deleteRemoteOn=false;
@@ -8694,6 +8859,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             snap.repoLabelText=repositoryLabel?std::wstring(repositoryLabel.Text()):std::wstring{};
             snap.repoPassText=repositoryPassword?std::wstring(repositoryPassword.Password()):std::wstring{};
             snap.intervalText=interval?std::wstring(interval.Text()):std::wstring{};
+            snap.driveIntervalText=driveInterval?std::wstring(driveInterval.Text()):std::wstring{};
+            snap.oneDriveIntervalText=oneDriveInterval?std::wstring(oneDriveInterval.Text()):std::wstring{};
             snap.parallelismText=parallelism?std::wstring(parallelism.Text()):std::wstring{};
             snap.remoteCheckText=remoteCheck?std::wstring(remoteCheck.Text()):std::wstring{};
             snap.transportIndex=transport?transport.SelectedIndex():0;
@@ -8727,7 +8894,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         settings=nullptr;panel=nullptr;panelVisible=false;settingsVisible=false;
         build_panel();build_settings();
         if(snap.valid){
-            if(storageMode)storageMode.SelectedIndex(std::clamp(snap.modeIndex,0,3));
+            if(storageMode)storageMode.SelectedIndex(std::clamp(setup_ui::settings_combo_index(snap.modeIndex),0,5));
             if(server)server.Text(hstring(snap.serverText));
             if(token)token.Password(hstring(snap.tokenText));
             if(root)root.Text(hstring(snap.rootText));
@@ -8736,6 +8903,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(repositoryLabel)repositoryLabel.Text(hstring(snap.repoLabelText));
             if(repositoryPassword)repositoryPassword.Password(hstring(snap.repoPassText));
             if(interval&&!snap.intervalText.empty())interval.Text(hstring(snap.intervalText));
+            if(driveInterval&&!snap.driveIntervalText.empty())driveInterval.Text(hstring(snap.driveIntervalText));
+            if(oneDriveInterval&&!snap.oneDriveIntervalText.empty())oneDriveInterval.Text(hstring(snap.oneDriveIntervalText));
             if(parallelism&&!snap.parallelismText.empty())parallelism.Text(hstring(snap.parallelismText));
             if(remoteCheck&&!snap.remoteCheckText.empty())remoteCheck.Text(hstring(snap.remoteCheckText));
             if(transport&&snap.transportIndex>=0&&snap.transportIndex<=2)transport.SelectedIndex(snap.transportIndex);
@@ -8784,22 +8953,43 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     UIElement build_account_folder_card(std::wstring const& savedRoot,std::wstring const& savedIndex){
         auto folders=StackPanel();folders.Spacing(12);root=TextBox();root.Header(box_value(ui::htr(L"CloudSync folder")));root.Text(hstring(savedRoot));Automation::AutomationProperties::SetAutomationId(root,L"SettingsLocalFolder");Automation::AutomationProperties::SetName(root,ui::htr(L"CloudSync folder"));folders.Children().Append(folder_field(root,L"SettingsBrowseLocalFolder",L"Browse for the local sync folder"));root.MinHeight(44);
         state=TextBox();state.Header(box_value(ui::htr(L"Index directory")));
-        auto autoAccountIndex=std::make_shared<bool>(setup_ui::default_index_selected(std::wstring(root.Text()),savedIndex));
         auto updatingAccountIndex=std::make_shared<bool>(false);
-        state.Text(hstring(*autoAccountIndex?setup_ui::default_index_directory(std::wstring(root.Text())):savedIndex));
+        auto weak=get_weak();
+        auto recommendedPath=[weak]()->std::wstring{
+            auto self=weak.get();if(!self||!self->root)return {};
+            if(self->mode()!=oneDriveMode)return setup_ui::default_index_directory(std::wstring(self->root.Text()));
+            if(self->root.Text().empty())return {};
+            return (fs::path(local_app_data())/L"CloudSync"/L"OneDrive"/profileId).wstring();
+        };
+        const auto initialRecommendation=recommendedPath();
+        auto autoAccountIndex=std::make_shared<bool>(savedIndex.empty()||savedIndex==initialRecommendation||
+            (mode()!=oneDriveMode&&setup_ui::default_index_selected(std::wstring(root.Text()),savedIndex)));
+        state.Text(hstring(*autoAccountIndex?initialRecommendation:savedIndex));
         Automation::AutomationProperties::SetAutomationId(state,L"SettingsIndexFolder");Automation::AutomationProperties::SetName(state,ui::htr(L"Index directory"));folders.Children().Append(folder_field(state,L"SettingsBrowseIndexFolder",L"Browse for the index directory"));state.MinHeight(44);
-        auto refreshAccountIndex=[this,autoAccountIndex,updatingAccountIndex]{
-            if(!*autoAccountIndex||folder_path_has_line_break(root.Text()))return;
-            *updatingAccountIndex=true;state.Text(hstring(setup_ui::default_index_directory(std::wstring(root.Text()))));*updatingAccountIndex=false;
+        auto refreshAccountIndex=[weak,autoAccountIndex,updatingAccountIndex,recommendedPath]{
+            auto self=weak.get();
+            if(!self||self->quitting||self->rebuilding||!self->root||!self->state||!*autoAccountIndex||folder_path_has_line_break(self->root.Text()))return;
+            auto path=recommendedPath();
+            *updatingAccountIndex=true;self->state.Text(hstring(path));*updatingAccountIndex=false;
         };
         root.TextChanging([refreshAccountIndex](auto&&,auto&&){refreshAccountIndex();});
-        state.TextChanging([this,autoAccountIndex,updatingAccountIndex](auto&&,auto&&){
-            if(!*updatingAccountIndex&&!folder_path_has_line_break(root.Text())&&!folder_path_has_line_break(state.Text()))*autoAccountIndex=setup_ui::default_index_selected(std::wstring(root.Text()),std::wstring(state.Text()));
+        if(storageMode)storageMode.SelectionChanged([weak,refreshAccountIndex](auto&&,auto&&){
+            auto self=weak.get();if(!self||self->quitting||self->rebuilding)return;
+            refreshAccountIndex();
+        });
+        state.TextChanging([weak,autoAccountIndex,updatingAccountIndex,recommendedPath](auto&&,auto&&){
+            auto self=weak.get();
+            if(!self||self->quitting||self->rebuilding||!self->root||!self->state)return;
+            if(!*updatingAccountIndex&&!folder_path_has_line_break(self->root.Text())&&!folder_path_has_line_break(self->state.Text())){
+                const std::wstring edited(self->state.Text());
+                *autoAccountIndex=self->mode()==oneDriveMode?(edited.empty()||edited==recommendedPath()):
+                    setup_ui::default_index_selected(std::wstring(self->root.Text()),edited);
+            }
         });
         auto recommendedAccountIndex=button(L"Use recommended index directory");
         recommendedAccountIndex.Click([autoAccountIndex,refreshAccountIndex](auto&&,auto&&){*autoAccountIndex=true;refreshAccountIndex();});
         folders.Children().Append(recommendedAccountIndex);
-        return setting_card(L"Your folders",L"Choose any existing directory. The recommended index is hidden and excluded from synchronization; an external custom index remains supported.",folders);
+        return setting_card(L"Your folders",ui::chinese()?L"选择现有的同步目录。OneDrive 必须使用独立的外部索引目录。其他服务的推荐索引默认隐藏且不参与同步，也可以另选外部目录。":L"Choose an existing sync folder. OneDrive requires a separate external index directory. For other services, use the recommended hidden index or choose an external directory.",folders);
     }
     Expander build_workspace_details_expander(StackPanel const& detailsHost){
         workspaceDetailsExpander=Expander();workspaceDetailsExpander.Header(box_value(ui::htr(L"Edit current workspace connection")));workspaceDetailsExpander.HorizontalAlignment(HorizontalAlignment::Stretch);workspaceDetailsExpander.HorizontalContentAlignment(HorizontalAlignment::Stretch);workspaceDetailsExpander.IsExpanded(false);workspaceDetailsExpander.Content(detailsHost);Automation::AutomationProperties::SetAutomationId(workspaceDetailsExpander,L"WorkspaceConnectionDetails");return workspaceDetailsExpander;
@@ -8894,7 +9084,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         getStarted.Click([this](auto&&,auto&&){safe([this]{open_setup_wizard();});});wizardCallout.Children().Append(getStarted);
         syncWelcomeCard=card(wizardCallout);syncPage.Children().Append(syncWelcomeCard);syncConfiguredContent=StackPanel();syncConfiguredContent.Spacing(12);syncConfiguredContent.Visibility(Visibility::Collapsed);syncPage.Children().Append(syncConfiguredContent);
         auto prefs=StackPanel();prefs.Spacing(14);autostart=toggle(L"Start CloudSync when I sign in to Windows",load_setting(L"Autostart",L"0")==L"1");prefs.Children().Append(autostart);
-        interval=TextBox();interval.Header(box_value(ui::htr(L"Check for changes every (seconds)")));interval.Text(hstring(load_setting(L"Interval",L"5")));Automation::AutomationProperties::SetAutomationId(interval,L"SettingsSyncInterval");Automation::AutomationProperties::SetName(interval,ui::htr(L"Check for changes every (seconds)"));prefs.Children().Append(interval);auto backendPreferences=setting_section(L"Background behavior",L"Synchronization also responds to local file changes and server notifications.",prefs);
+        interval=TextBox();interval.Header(box_value(ui::htr(L"Check for changes every (seconds)")));interval.Text(hstring(load_setting(L"Interval",L"5")));Automation::AutomationProperties::SetAutomationId(interval,L"SettingsSyncInterval");Automation::AutomationProperties::SetName(interval,ui::htr(L"Check for changes every (seconds)"));prefs.Children().Append(interval);
+        driveInterval=TextBox();auto driveIntervalLabel=hstring(ui::chinese()?L"Google Drive 完整扫描间隔（秒）":L"Google Drive full scan interval (seconds)");driveInterval.Header(box_value(driveIntervalLabel));Automation::AutomationProperties::SetAutomationId(driveInterval,L"GoogleDriveInterval");Automation::AutomationProperties::SetName(driveInterval,driveIntervalLabel);driveInterval.Text(hstring(load_setting(L"GoogleDriveInterval",L"60")));prefs.Children().Append(driveInterval);
+        oneDriveInterval=TextBox();auto oneDriveIntervalLabel=hstring(ui::chinese()?L"OneDrive 增量同步间隔（秒）":L"OneDrive delta sync interval (seconds)");oneDriveInterval.Header(box_value(oneDriveIntervalLabel));Automation::AutomationProperties::SetAutomationId(oneDriveInterval,L"OneDriveInterval");Automation::AutomationProperties::SetName(oneDriveInterval,oneDriveIntervalLabel);oneDriveInterval.Text(hstring(load_setting(L"OneDriveInterval",L"60")));prefs.Children().Append(oneDriveInterval);
+        auto backendPreferences=setting_section(L"Background behavior",L"Synchronization also responds to local file changes and server notifications.",prefs);
         nativeCloudPreference=load_setting(L"NativeCloud",load_setting(L"Mode",L"0")==L"0"?load_setting(L"Cloud",L"1"):L"1")==L"1";
         auto onDemand=StackPanel();onDemand.Spacing(10);cloud=toggle(L"Files On-Demand",nativeCloudPreference);cloud.Toggled([this](auto&&,auto&&){if(mode()==0)nativeCloudPreference=cloud.IsOn();render_pause_hydration();});onDemand.Children().Append(cloud);onDemand.Children().Append(subdued(L"Open online-only files in File Explorer to download them. Keep the synchronization agent connected while using placeholders."));
         savedPauseHydration=pause_hydration_preference();pauseHydrationRow=StackPanel();pauseHydrationRow.Spacing(8);pauseHydrationRow.Visibility(Visibility::Collapsed);
@@ -8966,8 +9159,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         accountPage.Children().Append(setting_card(L"Workspaces",L"Each workspace has its own connection and settings.",profiles));
         auto connection=StackPanel();connection.Spacing(12);
         storageMode=ComboBox();storageMode.Header(box_value(ui::htr(L"Synchronization mode")));storageMode.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(storageMode,L"SettingsStorageMode");Automation::AutomationProperties::SetName(storageMode,ui::htr(L"Synchronization mode"));
-        for(auto name:{L"CloudSync server",L"Standard storage (one-way)",L"Restic repository",L"WPS 365"})storageMode.Items().Append(box_value(ui::htr(name)));
-        int configuredMode=require_known_profile_mode();savedWorkspaceMode=configuredMode;savedWorkspaceConfigured=!load_setting(L"Root").empty();storageMode.SelectedIndex(savedWorkspaceMode);connection.Children().Append(storageMode);render_workspace_overview();
+        for(auto name:{L"CloudSync server",L"Standard storage (one-way)",L"Restic repository",L"WPS 365",L"Google Drive"})storageMode.Items().Append(box_value(ui::htr(name)));
+        storageMode.Items().Append(box_value(hstring(ui::chinese()?L"Microsoft OneDrive（个人版和企业版）":L"Microsoft OneDrive (Personal and Business)")));
+        int configuredMode=require_known_profile_mode();savedWorkspaceMode=configuredMode;savedWorkspaceConfigured=!load_setting(L"Root").empty();storageMode.SelectedIndex(std::clamp(setup_ui::settings_combo_index(savedWorkspaceMode),0,5));connection.Children().Append(storageMode);render_workspace_overview();
         server=TextBox();server.Header(box_value(ui::htr(L"Server URL")));server.PlaceholderText(L"https://sync.example.com");server.Text(hstring(load_setting(L"Server")));Automation::AutomationProperties::SetAutomationId(server,L"SettingsServerUrl");Automation::AutomationProperties::SetName(server,ui::htr(L"Server URL"));connection.Children().Append(server);
         token=PasswordBox();token.Header(box_value(ui::htr(L"Access token")));token.PlaceholderText(ui::htr(L"Server access token"));Automation::AutomationProperties::SetAutomationId(token,L"SettingsAccessToken");Automation::AutomationProperties::SetName(token,ui::htr(L"Access token"));auto saved=load_secret();token.Password(hstring(saved));connection.Children().Append(token);
         remember=toggle(L"Remember credentials on this device",!saved.empty());connection.Children().Append(remember);SecureZeroMemory(saved.data(),saved.size()*sizeof(wchar_t));
@@ -9004,6 +9198,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         configureStorage.Click([this](auto&&,auto&&){edit_storage();});storageActions.Children().Append(configureStorage);
         importStorage=button(L"Import JSON configuration…");importStorage.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(importStorage,L"SettingsImportStorage");
         importStorage.Click([this](auto&&,auto&&){edit_storage(true);});storageActions.Children().Append(importStorage);
+        editDriveConfig=button(hstring(ui::chinese()?L"新建 / 编辑 JSON 配置…":L"Create / Edit JSON…"));editDriveConfig.HorizontalAlignment(HorizontalAlignment::Stretch);editDriveConfig.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(editDriveConfig,L"SettingsEditDriveConfig");
+        editDriveConfig.Click([this](auto&&,auto&&){open_drive_config_editor();});storageActions.Children().Append(editDriveConfig);
         testStorage=button(L"Test storage access");testStorage.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(testStorage,L"SettingsTestStorage");
         testStorage.Click([this](auto&&,auto&&){test_storage();});storageActions.Children().Append(testStorage);
         storage.Children().Append(storageActions);
@@ -9060,13 +9256,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto providerRecycleCard=setting_section(ui::chinese()?L"回收与恢复能力":L"Recycle and restore capability",L"",providerRecycleContent);
         auto visibility=[this,initRepo,historyButton,directRememberNote,directHistoryNote,remoteCheckNote,directS3RouteSection]{
             auto m=mode();auto native=m==0?Visibility::Visible:Visibility::Collapsed;auto direct=m==1?Visibility::Visible:Visibility::Collapsed;auto restic=m==2?Visibility::Visible:Visibility::Collapsed;auto wpsVisible=m==3?Visibility::Visible:Visibility::Collapsed;
-            server.Visibility(native);token.Visibility(native);storageCard.Visibility((m==1||m==2)?Visibility::Visible:Visibility::Collapsed);wpsCard.Visibility(wpsVisible);if(cloudPreview.card)cloudPreview.card.Visibility(wpsVisible);remember.Visibility((m==1||m==3)?Visibility::Collapsed:Visibility::Visible);
-            interval.Visibility(m==3?Visibility::Collapsed:Visibility::Visible);directRememberNote.Visibility(direct);directHistoryNote.Visibility(direct);
+            const bool drive=is_drive_mode(m);
+            server.Visibility(native);token.Visibility(native);storageCard.Visibility((m==1||m==2||drive)?Visibility::Visible:Visibility::Collapsed);wpsCard.Visibility(wpsVisible);if(cloudPreview.card)cloudPreview.card.Visibility(wpsVisible);remember.Visibility((m==1||m==3||drive)?Visibility::Collapsed:Visibility::Visible);
+            configureStorage.Visibility(drive?Visibility::Collapsed:Visibility::Visible);
+            if(editDriveConfig)editDriveConfig.Visibility(drive?Visibility::Visible:Visibility::Collapsed);
+            driveInterval.Visibility(m==driveMode?Visibility::Visible:Visibility::Collapsed);
+            oneDriveInterval.Visibility(m==oneDriveMode?Visibility::Visible:Visibility::Collapsed);
+            interval.Visibility((m==3||drive)?Visibility::Collapsed:Visibility::Visible);directRememberNote.Visibility(direct);directHistoryNote.Visibility(direct);
             initializeDirect.Visibility(direct);checkMtime.Visibility(direct);deleteRemote.Visibility(direct);directDeleteNote.Visibility(direct);if(directS3RouteSection)directS3RouteSection.Visibility(direct);if(directS3RouteStatus)directS3RouteStatus.Visibility(direct);if(directS3RouteCheck)directS3RouteCheck.Visibility(direct);refresh_direct_delete_control();
             repositoryLabel.Visibility(restic);repositoryPassword.Visibility(restic);remoteCheck.Visibility(restic);remoteCheckNote.Visibility(restic);initRepo.Visibility(restic);historyButton.Visibility(restic);
             auto wpsCloud=m==3&&wps_config_cloud_files();
             cloud.IsEnabled(m==0);cloud.IsOn(m==2||(m==0&&nativeCloudPreference)||wpsCloud);update_mode_cards();refresh_wps_card();update_mount_controls();update_cloud_preview_controls();refresh_provider_recycle_capability();
-            if(storageTestNote)storageTestNote.Text(ui::htr(m==2?L"Tests storage access by listing the destination, creating one temporary object, reading it back for verification, and attempting cleanup. If cleanup fails, the object may remain. It does not verify the Restic repository password.":L"Tests storage access by listing the destination, creating one temporary object, reading it back for verification, and attempting cleanup. If cleanup fails, the object may remain."));
+            if(m==oneDriveMode)storageTestNote.Text(ui::chinese()?L"导入同步目录和索引目录外的 onedrive JSON 配置，用环境变量名引用 OAuth 凭据。测试仅读取目录。连接后双向同步普通文件，不传播删除。":L"Import an onedrive JSON file outside both folders. Reference OAuth credentials by environment variable name. Testing is read-only. Connecting syncs ordinary files in both directions without propagating deletions.");
+            else if(drive)storageTestNote.Text(ui::chinese()?L"请选择同步目录外的 google-drive JSON 配置，用环境变量名引用 OAuth 凭据。测试仅检查读取权限。连接后双向同步普通文件，不传播删除。":L"Select a google-drive JSON file outside the sync folder. Reference OAuth credentials by environment variable name. Testing is read-only. Connecting syncs ordinary files in both directions with deletion propagation off.");
+            else if(storageTestNote)storageTestNote.Text(ui::htr(m==2?L"Tests storage access by listing the destination, creating one temporary object, reading it back for verification, and attempting cleanup. If cleanup fails, the object may remain. It does not verify the Restic repository password.":L"Tests storage access by listing the destination, creating one temporary object, reading it back for verification, and attempting cleanup. If cleanup fails, the object may remain."));
         };
         storageMode.SelectionChanged([visibility](auto&&,auto&&){visibility();});visibility();
         detailsHost.Children().Append(storageCard);
@@ -9226,7 +9429,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto wizardRoot=Grid();wizardRoot.Background(nullptr);wizardRoot.Children().Append(layout);
         setupWizard=std::make_shared<setup_ui::WizardUi>(wizard_host());setupWizard->build(wizardRoot);
         auto refreshConnect=[this](auto&&,auto&&){refresh_workspace_connect_action();};
-        for(auto const& field:{root,state,server,storageConfig,repositoryLabel,interval,parallelism,remoteCheck})field.TextChanged(refreshConnect);
+        for(auto const& field:{root,state,server,storageConfig,repositoryLabel,interval,driveInterval,oneDriveInterval,parallelism,remoteCheck})field.TextChanged(refreshConnect);
         for(auto const& field:{token,repositoryPassword})field.PasswordChanged(refreshConnect);
         for(auto const& choice:{storageMode,transport})choice.SelectionChanged(refreshConnect);
         for(auto const& toggle:{remember,initializeDirect,checkMtime,deleteRemote,cloud})toggle.Toggled(refreshConnect);
@@ -9425,7 +9628,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 // WPS 365 is a dedicated guided setup, not the generic storage editor.
                 storageMode.SelectedIndex(3);
                 co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
-                if(storageMode.SelectedIndex()!=3||wpsCard.Visibility()!=Visibility::Visible||storageCard.Visibility()!=Visibility::Collapsed||
+                    if(storageMode.SelectedIndex()!=3||wpsCard.Visibility()!=Visibility::Visible||storageCard.Visibility()!=Visibility::Collapsed||
+                (editDriveConfig&&editDriveConfig.Visibility()!=Visibility::Collapsed)||
                     onDemandCard.Visibility()!=Visibility::Collapsed||initializeDirect.Visibility()!=Visibility::Collapsed||
                     checkMtime.Visibility()!=Visibility::Collapsed||deleteRemote.Visibility()!=Visibility::Collapsed||!wpsConfigure.IsEnabled()||
                     wpsTestStorage.Visibility()!=Visibility::Visible||wpsConfigPath.Visibility()!=Visibility::Visible)
@@ -10679,10 +10883,34 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             loadedSetup->closed=true;loadedSetup->clear_sensitive_ui_controls();
             std::error_code latestEc;fs::remove(latestPath,latestEc);
             if(!loadedConflict)throw std::runtime_error("Saved WPS conflict_policy=latest was not loaded on edit");
+            storageMode.SelectedIndex(setup_ui::settings_combo_index(driveMode));
+            if(mode()!=driveMode||storageCard.Visibility()!=Visibility::Visible||wpsCard.Visibility()!=Visibility::Collapsed||
+                interval.Visibility()!=Visibility::Collapsed||driveInterval.Visibility()!=Visibility::Visible||
+                oneDriveInterval.Visibility()!=Visibility::Collapsed||
+                configureStorage.Visibility()!=Visibility::Collapsed||importStorage.Visibility()!=Visibility::Visible||
+                !editDriveConfig||editDriveConfig.Visibility()!=Visibility::Visible||
+                testStorage.Visibility()!=Visibility::Visible||onDemandCard.Visibility()!=Visibility::Collapsed||cloud.IsOn()||
+                initializeDirect.Visibility()!=Visibility::Collapsed||deleteRemote.Visibility()!=Visibility::Collapsed||
+                server.Visibility()!=Visibility::Collapsed||token.Visibility()!=Visibility::Collapsed||
+                repositoryPassword.Visibility()!=Visibility::Collapsed||std::wstring(storageTestNote.Text()).find(L"google-drive")==std::wstring::npos||
+                std::wstring_view(workspace_mode_label(driveMode))!=L"Google Drive")
+                throw std::runtime_error("Google Drive must expose only JSON selection and read-only testing");
+            storageMode.SelectedIndex(setup_ui::settings_combo_index(oneDriveMode));
+            if(mode()!=oneDriveMode||storageCard.Visibility()!=Visibility::Visible||wpsCard.Visibility()!=Visibility::Collapsed||
+                interval.Visibility()!=Visibility::Collapsed||driveInterval.Visibility()!=Visibility::Collapsed||oneDriveInterval.Visibility()!=Visibility::Visible||
+                configureStorage.Visibility()!=Visibility::Collapsed||importStorage.Visibility()!=Visibility::Visible||
+                !editDriveConfig||editDriveConfig.Visibility()!=Visibility::Visible||
+                testStorage.Visibility()!=Visibility::Visible||onDemandCard.Visibility()!=Visibility::Collapsed||cloud.IsOn()||
+                initializeDirect.Visibility()!=Visibility::Collapsed||deleteRemote.Visibility()!=Visibility::Collapsed||
+                server.Visibility()!=Visibility::Collapsed||token.Visibility()!=Visibility::Collapsed||
+                repositoryPassword.Visibility()!=Visibility::Collapsed||std::wstring(storageTestNote.Text()).find(L"onedrive")==std::wstring::npos||
+                std::wstring_view(workspace_mode_label(oneDriveMode))!=L"Microsoft OneDrive")
+                throw std::runtime_error("OneDrive must expose only JSON selection and read-only testing");
             storageMode.SelectedIndex(3);
             co_await winrt::resume_after(std::chrono::milliseconds(300));co_await ui;
             auto wpsCloudState=wps_config_cloud_files();
-            if(storageMode.SelectedIndex()!=3||wpsCard.Visibility()!=Visibility::Visible||storageCard.Visibility()!=Visibility::Collapsed||
+                if(storageMode.SelectedIndex()!=3||wpsCard.Visibility()!=Visibility::Visible||storageCard.Visibility()!=Visibility::Collapsed||
+                (editDriveConfig&&editDriveConfig.Visibility()!=Visibility::Collapsed)||
                 onDemandCard.Visibility()!=(wpsCloudState?Visibility::Visible:Visibility::Collapsed)||cloud.IsOn()!=wpsCloudState||initializeDirect.Visibility()!=Visibility::Collapsed||
                 checkMtime.Visibility()!=Visibility::Collapsed||deleteRemote.Visibility()!=Visibility::Collapsed||!wpsConfigure.IsEnabled()||
                 std::wstring(wpsSummary.Text()).find(L"WPS 365")==std::wstring::npos)
@@ -11046,6 +11274,25 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(!okCap.valid||okCap.state!=L"ok"||!okCap.hasTotal||okCap.total!=100000000000ULL||okCap.used!=12500000000ULL||okCap.free!=87500000000ULL||!okCap.hasPercent||std::abs(okCap.percent-12.5)>0.001)
                     throw std::runtime_error("storage capacity ok response was not parsed");
                 capacity=okCap;capacityBusy=false;apply_capacity();
+                if(dualCapacitySettings.card&&dualCapacityPanel.card){
+                    auto savedScope=dualCapacityScope;auto savedRemote=dualRemoteReport;auto savedLocal=dualLocalReport;auto savedRemoteBusy=dualRemoteBusy;auto savedLocalBusy=dualLocalBusy;
+                    dualCapacityScope.mode=3;dualCapacityScope.connected=true;dualCapacityScope.connecting=false;dualCapacityScope.workspace_root=L"C:\\CloudSyncSmoke";dualCapacityScope.remote_backend=L"wps";
+                    dualRemoteBusy=false;dualLocalBusy=false;
+                    dualLocalReport=dual_capacity_from_info(okCap);
+                    dualRemoteReport=dual_capacity_from_info(overCap);
+                    apply_dual_capacity();
+                    if(dualCapacitySettings.local.bar.Visibility()!=Visibility::Visible||dualCapacityPanel.local.bar.Visibility()!=Visibility::Visible||
+                        std::abs(dualCapacitySettings.local.bar.Value()-12.5)>0.01||std::abs(dualCapacityPanel.local.bar.Value()-12.5)>0.01||
+                        dualCapacitySettings.remote.bar.Visibility()!=Visibility::Visible||dualCapacityPanel.remote.bar.Value()!=100.0||
+                        !dualCapacitySettings.detailsExpander)
+                        throw std::runtime_error("dual capacity settings/panel view did not render remote and local slots");
+                    auto usedOnly=parse_capacity(R"({"version":1,"state":"ok","backend":"s3","source":"workspace-usage","total_bytes":null,"used_bytes":150,"free_bytes":null,"percent_used":null,"workspace_bytes":null,"detail":"","error":null,"collected_at":1700000000})");
+                    dualCapacityScope.mode=1;dualCapacityScope.remote_backend=L"s3";dualRemoteReport=dual_capacity_from_info(usedOnly);apply_dual_capacity();
+                    if(dualCapacitySettings.remote.bar.Visibility()!=Visibility::Collapsed||dualCapacityPanel.remote.bar.Visibility()!=Visibility::Collapsed)
+                        throw std::runtime_error("dual capacity remote used-only report fabricated a progress bar");
+                    dualCapacityScope=savedScope;dualRemoteReport=savedRemote;dualLocalReport=savedLocal;dualRemoteBusy=savedRemoteBusy;dualLocalBusy=savedLocalBusy;apply_dual_capacity();
+                }
+                if(capacitySettings.summary&&capacityPanel.summary){
                 auto settingsSummary=std::wstring(capacitySettings.summary.Text()),panelSummary=std::wstring(capacityPanel.summary.Text());
                 if(settingsSummary!=panelSummary||settingsSummary.find(size_text(okCap.used))==std::wstring::npos||settingsSummary.find(size_text(okCap.total))==std::wstring::npos)
                     throw std::runtime_error("storage capacity summary is not shown consistently in Settings and the sync panel");
@@ -11141,6 +11388,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(capacitySettings.refresh.IsEnabled()||capacityPanel.refresh.IsEnabled()||capacitySettings.bar.Visibility()!=Visibility::Collapsed||capacityPanel.bar.Visibility()!=Visibility::Collapsed)throw std::runtime_error("unconfirmed capacity must not offer an unavailable refresh or show a quota bar");
                     const auto wanted=std::wstring(phase)==L"disconnected"?(ui::chinese()?L"连接后查看存储用量":L"Connect to view storage usage"):(ui::chinese()?L"正在等待连接确认":L"Waiting for connection");
                     if(capacitySettings.summary.Text()!=wanted||capacityPanel.summary.Text()!=wanted)throw std::runtime_error("unconfirmed capacity status is not actionable");
+                }
                 }
                 capacity=CapacityInfo{};capacity.state=L"unknown";capacity.detail=ui::tr(L"Refresh to check the available storage.");apply_capacity();
 
@@ -12138,12 +12386,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto line=StackPanel();line.Spacing(2);
         auto display=id==L"default"?(ui::chinese()?L"默认工作区":L"Default workspace"):workspace_label(id);
         auto title=raw_text(hstring(display),14,true);title.TextWrapping(TextWrapping::Wrap);line.Children().Append(title);
-        auto sub=raw_subdued(hstring(id==L"default"?(ui::chinese()?L"默认工作区 · 双击或按 Enter 打开":L"Default workspace · double-click or press Enter to open"):(ui::chinese()?L"独立工作区 · 双击或按 Enter 打开":L"Independent workspace · double-click or press Enter to open")),12);
+        auto modeBadge=saved_profile_mode_badge(id);
+        std::wstring subText;
+        if(!modeBadge.empty()){
+            subText=modeBadge+(ui::chinese()?L" · 双击或按 Enter 打开":L" · double-click or press Enter to open");
+        }else{
+            subText=id==L"default"?(ui::chinese()?L"默认工作区 · 双击或按 Enter 打开":L"Default workspace · double-click or press Enter to open"):(ui::chinese()?L"独立工作区 · 双击或按 Enter 打开":L"Independent workspace · double-click or press Enter to open");
+        }
+        auto sub=raw_subdued(hstring(subText),12);
         sub.TextWrapping(TextWrapping::Wrap);line.Children().Append(sub);
         Grid::SetColumn(line,1);row.Children().Append(line);
         item.Content(row);item.Tag(box_value(hstring(id)));item.MinHeight(48);item.Padding({12,8,12,8});
         item.HorizontalContentAlignment(HorizontalAlignment::Stretch);
-        Automation::AutomationProperties::SetName(item,hstring(display));
+        Automation::AutomationProperties::SetName(item,hstring(modeBadge.empty()?display:(display+L", "+modeBadge)));
         return item;
     }
     static ListViewItem make_chooser_pending_item(std::wstring const& id,std::wstring const& caption,bool enabled){
@@ -12752,9 +13007,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // connect merely because the first attempt persisted its form fields.
         if(load_setting(L"SetupWizardCompleted").empty()&&!load_setting(L"SetupWizardPendingWps").empty()){trace_startup_gate(StartupGateTrace::PendingWps);show_settings(1);return;}
         if(load_setting(L"ManualDisconnectV1")==L"1"){trace_startup_gate(StartupGateTrace::ManualDisconnect);if(!workspaceBackgroundRequested)show_settings(0);if(!historySelection.empty())show_history(historySelection);return;}
-        bool wpsAuto=false;
-        if(mode()==3){std::error_code ec;wpsAuto=fs::is_regular_file(fs::path(std::wstring(storageConfig.Text())),ec)&&!ec;}
-        if(!root.Text().empty()&&((mode()==0&&!server.Text().empty()&&token.Password().size()>=16)||(mode()==1&&!storageConfig.Text().empty())||(mode()==2&&!storageConfig.Text().empty()&&!repositoryPassword.Password().empty())||(mode()==3&&wpsAuto))){trace_startup_gate(StartupGateTrace::AutomaticConnect);safe([this]{launch();},true);}
+        bool providerAuto=false;
+        if(mode()==3||is_drive_mode(mode())){std::error_code ec;providerAuto=fs::is_regular_file(fs::path(std::wstring(storageConfig.Text())),ec)&&!ec;}
+        if(!root.Text().empty()&&((mode()==0&&!server.Text().empty()&&token.Password().size()>=16)||(mode()==1&&!storageConfig.Text().empty())||(mode()==2&&!storageConfig.Text().empty()&&!repositoryPassword.Password().empty())||providerAuto)){trace_startup_gate(StartupGateTrace::AutomaticConnect);safe([this]{launch();},true);}
         else{trace_startup_gate(StartupGateTrace::NoConfiguredWorkspace);show_settings(1);}
         if(child&&std::wstring(GetCommandLineW()).find(L"--background")==std::wstring::npos)show_panel();
         if(!trayAdded&&!settingsVisible)show_settings();
