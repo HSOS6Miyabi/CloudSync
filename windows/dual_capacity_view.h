@@ -264,6 +264,10 @@ dual_capacity::DualCapacityScope capture_dual_capacity_scope() const {
             scope.remote_backend = L"wps";
         } else if (scope.mode == 2) {
             scope.remote_backend = L"restic";
+        } else if (scope.mode == dual_capacity::google_drive_mode) {
+            scope.remote_backend = L"google-drive";
+        } else if (scope.mode == dual_capacity::onedrive_mode) {
+            scope.remote_backend = L"onedrive";
         } else if (!scope.storage_config.empty()) {
             try {
                 std::error_code ec;
@@ -479,6 +483,21 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
     return outer;
 }
 
+static std::wstring dual_capacity_slot_heading(
+    dual_capacity::DualCapacityScope const& scope,
+    dual_capacity::SlotDisplayModel const& model,
+    bool isRemote,
+    bool zh) {
+    if (isRemote) {
+        return model.title;
+    }
+    if (scope.mode == dual_capacity::google_drive_mode ||
+        scope.mode == dual_capacity::onedrive_mode) {
+        return std::wstring(dual_capacity::local_slot_subtitle(zh));
+    }
+    return model.title;
+}
+
 void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
     if (!v.card || !v.remote.title || !v.local.title) return;
 
@@ -496,7 +515,8 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
     auto applySlot = [&](DualCapacitySlotControls& ctrl,
                          dual_capacity::SlotDisplayModel const& model,
                          bool isRemote) {
-        ctrl.title.Text(hstring(model.title));
+        auto heading = dual_capacity_slot_heading(dualCapacityScope, model, isRemote, zh);
+        ctrl.title.Text(hstring(heading));
         ctrl.summary.Text(hstring(model.summary));
 
         // Icon and summary foreground strictly use theme-adaptive semantic brushes.
@@ -520,7 +540,7 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
         ctrl.bar.Foreground(
             model.is_over_quota ? critical_brush(theme)
                                 : (model.is_warning ? warning_brush(theme) : accent_brush(theme)));
-        Automation::AutomationProperties::SetName(ctrl.bar, hstring(model.title));
+        Automation::AutomationProperties::SetName(ctrl.bar, hstring(heading));
         Automation::AutomationProperties::SetHelpText(ctrl.bar, hstring(model.summary));
 
         // Inline meta (e.g., local workspace footprint or remote over-quota/scope badge).
@@ -546,7 +566,7 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
         ctrl.source.Visibility((showDetailRows && !model.source_line.empty()) ? Visibility::Visible : Visibility::Collapsed);
 
         auto tip = hstring(model.tooltip);
-        Automation::AutomationProperties::SetName(ctrl.container, hstring(model.title));
+        Automation::AutomationProperties::SetName(ctrl.container, hstring(heading));
         Automation::AutomationProperties::SetHelpText(ctrl.container, tip);
         Automation::AutomationProperties::SetHelpText(ctrl.summary, tip);
         ToolTipService::SetToolTip(ctrl.container, box_value(tip));
@@ -729,6 +749,12 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false) {
         std::string_view reason = ex.what();
         if (reason == "quota-timeout") {
             failureCode = L"quota-timeout";
+        } else if (reason == "quota-auth-failed") {
+            failureCode = L"quota-auth-failed";
+        } else if (reason == "onedrive-auth") {
+            failureCode = L"onedrive-auth";
+        } else if (reason == "google-drive-auth") {
+            failureCode = L"google-drive-auth";
         } else if (reason.starts_with("A saved storage credential")) {
             failureCode = L"quota-credential";
         } else {
@@ -870,7 +896,11 @@ void poll_dual_capacity(bool visible) {
         refresh_dual_local_async(false);
     }
 
-    const bool wantRemotePoll = visible || dualCapacityScope.mode == 3;
+    const bool wantRemotePoll =
+        visible ||
+        dualCapacityScope.mode == 3 ||
+        dualCapacityScope.mode == dual_capacity::google_drive_mode ||
+        dualCapacityScope.mode == dual_capacity::onedrive_mode;
     if (wantRemotePoll && dualCapacityScope.connected && !dualRemoteBusy && now >= nextDualRemotePoll) {
         nextDualRemotePoll = now + 300;
         refresh_dual_remote_async(false);

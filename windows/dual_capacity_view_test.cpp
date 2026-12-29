@@ -235,6 +235,62 @@ inline void verify_winui_companion_helpers() {
     assert(resetPtr != nullptr);
     assert(refreshPtr != nullptr);
     assert(pollPtr != nullptr);
+
+    // Verify bilingual slot headings for Google Drive (mode 5) and OneDrive (mode 6)
+    // alongside Local Disk Space in both sidebar and tray flyout helpers.
+    {
+        dual_capacity::DualCapacityScope gdScope{};
+        gdScope.mode = dual_capacity::google_drive_mode;
+        gdScope.connected = true;
+        gdScope.remote_backend = L"google-drive";
+
+        dual_capacity::SlotReport okRemote{};
+        okRemote.valid = true;
+        okRemote.state = L"ok";
+        okRemote.backend = L"google-drive";
+        okRemote.source = L"provider-quota";
+        okRemote.has_total = true;
+        okRemote.total = 15ULL * 1024ULL * 1024ULL * 1024ULL;
+        okRemote.has_used = true;
+        okRemote.used = 3ULL * 1024ULL * 1024ULL * 1024ULL;
+        okRemote.has_free = true;
+        okRemote.free = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+        okRemote.collected_at = 1735000010ULL;
+
+        dual_capacity::SlotReport okLocal{};
+        okLocal.valid = true;
+        okLocal.state = L"ok";
+        okLocal.backend = L"local";
+        okLocal.source = L"local-volume";
+        okLocal.has_total = true;
+        okLocal.total = 500ULL * 1024ULL * 1024ULL * 1024ULL;
+        okLocal.has_used = true;
+        okLocal.used = 200ULL * 1024ULL * 1024ULL * 1024ULL;
+        okLocal.has_free = true;
+        okLocal.free = 300ULL * 1024ULL * 1024ULL * 1024ULL;
+        okLocal.collected_at = 1735000010ULL;
+
+        auto gdRemoteZh = dual_capacity::format_remote_slot(gdScope, okRemote, false, true);
+        auto gdRemoteEn = dual_capacity::format_remote_slot(gdScope, okRemote, false, false);
+        auto localZh = dual_capacity::format_local_slot(true, okLocal, false, true);
+        auto localEn = dual_capacity::format_local_slot(true, okLocal, false, false);
+
+        assert(HostApp::dual_capacity_slot_heading(gdScope, gdRemoteZh, true, true) == L"Google Drive 云端空间");
+        assert(HostApp::dual_capacity_slot_heading(gdScope, gdRemoteEn, true, false) == L"Google Drive cloud space");
+        assert(HostApp::dual_capacity_slot_heading(gdScope, localZh, false, true) == L"本地磁盘空间");
+        assert(HostApp::dual_capacity_slot_heading(gdScope, localEn, false, false) == L"Local disk space");
+
+        dual_capacity::DualCapacityScope odScope = gdScope;
+        odScope.mode = dual_capacity::onedrive_mode;
+        odScope.remote_backend = L"onedrive";
+        okRemote.backend = L"onedrive";
+        auto odRemoteZh = dual_capacity::format_remote_slot(odScope, okRemote, false, true);
+        auto odRemoteEn = dual_capacity::format_remote_slot(odScope, okRemote, false, false);
+        assert(HostApp::dual_capacity_slot_heading(odScope, odRemoteZh, true, true) == L"OneDrive 云端空间");
+        assert(HostApp::dual_capacity_slot_heading(odScope, odRemoteEn, true, false) == L"OneDrive cloud space");
+        assert(HostApp::dual_capacity_slot_heading(odScope, localZh, false, true) == L"本地磁盘空间");
+        assert(HostApp::dual_capacity_slot_heading(odScope, localEn, false, false) == L"Local disk space");
+    }
 }
 
 } // namespace dual_capacity_winui_verify
@@ -572,8 +628,434 @@ void test_dynamic_backend_titles() {
     assert(remote_backend_title(2, L"restic", true) == L"远端 · Restic");
     assert(remote_backend_title(2, L"s3", true) == L"远端 · Restic");
     assert(remote_backend_title(2, L"", false) == L"Remote · Restic");
+    assert(remote_backend_title(google_drive_mode, L"", true) == L"Google Drive 云端空间");
+    assert(remote_backend_title(google_drive_mode, L"", false) == L"Google Drive cloud space");
+    assert(remote_backend_title(1, L"google-drive", true) == L"Google Drive 云端空间");
+    assert(remote_backend_title(1, L"google_drive", false) == L"Google Drive cloud space");
+    assert(remote_backend_title(onedrive_mode, L"", true) == L"OneDrive 云端空间");
+    assert(remote_backend_title(onedrive_mode, L"", false) == L"OneDrive cloud space");
+    assert(remote_backend_title(1, L"onedrive", true) == L"OneDrive 云端空间");
     assert(local_slot_title(true) == L"本地磁盘");
     assert(local_slot_title(false) == L"Local disk");
+    assert(local_slot_subtitle(true) == L"本地磁盘空间");
+    assert(local_slot_subtitle(false) == L"Local disk space");
+}
+
+void test_google_drive_mode5_dual_capacity() {
+    constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+
+    // 1) Routing & CLI planning with config path (NEVER passes tokens on CLI)
+    DualCapacityScope scope{};
+    scope.mode = google_drive_mode;
+    scope.connected = true;
+    scope.storage_config = L"C:\\Config\\google drive.json";
+    scope.workspace_root = L"D:\\Workspaces\\GoogleDrive";
+
+    auto plan = build_dual_query_plan(scope);
+    assert(plan.remote.executable);
+    assert(plan.remote.kind == RemoteQueryKind::StorageConfig);
+    assert(!plan.remote.pass_cloudsync_token_env);
+    assert(!plan.remote.pass_restic_password_env);
+    assert(plan.remote.expected_backend == L"google-drive");
+    assert(plan.remote.arguments == L"storage-usage --storage \"C:\\Config\\google drive.json\" --json");
+    assert(plan.remote.arguments.find(L"token") == std::wstring::npos);
+    assert(plan.remote.arguments.find(L"Bearer") == std::wstring::npos);
+    assert(plan.local.executable);
+    assert(plan.local.arguments == L"storage-usage --root \"D:\\Workspaces\\GoogleDrive\" --json");
+
+    // Local disk report rendered simultaneously alongside every remote state
+    SlotReport localOk{};
+    localOk.valid = true;
+    localOk.state = L"ok";
+    localOk.backend = L"local";
+    localOk.source = L"local-volume";
+    localOk.has_total = true;
+    localOk.total = 1000ULL * kGiB;
+    localOk.has_used = true;
+    localOk.used = 400ULL * kGiB;
+    localOk.has_free = true;
+    localOk.free = 600ULL * kGiB;
+    localOk.has_percent = true;
+    localOk.percent = 40.0;
+    localOk.has_workspace = true;
+    localOk.workspace = 5ULL * kGiB;
+    localOk.collected_at = 1735100000ULL;
+    assert(validate_slot_report(localOk));
+
+    // 2) Finite My Drive quota (provider-quota) + simultaneous Local Disk slot
+    {
+        SlotReport myDrive{};
+        myDrive.valid = true;
+        myDrive.state = L"ok";
+        myDrive.backend = L"google-drive";
+        myDrive.source = L"provider-quota";
+        myDrive.detail = L"google-drive-quota";
+        myDrive.has_total = true;
+        myDrive.total = 15ULL * kGiB;
+        myDrive.has_used = true;
+        myDrive.used = 6ULL * kGiB;
+        myDrive.has_free = true;
+        myDrive.free = 9ULL * kGiB;
+        myDrive.has_percent = true;
+        myDrive.percent = 40.0;
+        myDrive.collected_at = 1735100001ULL;
+        assert(validate_slot_report(myDrive));
+
+        auto remoteZh = format_remote_slot(scope, myDrive, false, true);
+        auto localZh = format_local_slot(true, localOk, false, true);
+        assert(remoteZh.kind == SlotPresentationKind::QuotaBar);
+        assert(remoteZh.title == L"Google Drive 云端空间");
+        assert(remoteZh.show_bar);
+        assert(!remoteZh.is_over_quota);
+        assert(!remoteZh.is_warning);
+        assert(std::abs(remoteZh.bar_percent - 40.0) < 0.01);
+        assert(remoteZh.summary == L"已用 6.0 GB / 共 15.0 GB");
+        assert(remoteZh.detail.find(L"可用 9.0 GB") != std::wstring::npos);
+        assert(remoteZh.detail.find(L"40.0%") != std::wstring::npos);
+        assert(remoteZh.detail.find(L"Google Drive 云端配额") != std::wstring::npos);
+        assert(remoteZh.source_line == L"来源：Google Drive · 服务商配额");
+
+        assert(localZh.kind == SlotPresentationKind::QuotaBar);
+        assert(localZh.show_bar);
+        assert(localZh.summary == L"已用 400.0 GB / 共 1000.0 GB");
+        assert(localZh.inline_meta == L"当前工作区占 5.0 GB");
+
+        auto combinedZh = build_combined_tooltip(remoteZh, localZh);
+        assert(combinedZh.find(L"Google Drive 云端空间") != std::wstring::npos);
+        assert(combinedZh.find(L"本地磁盘") != std::wstring::npos);
+
+        auto remoteEn = format_remote_slot(scope, myDrive, false, false);
+        auto localEn = format_local_slot(true, localOk, false, false);
+        assert(remoteEn.title == L"Google Drive cloud space");
+        assert(remoteEn.summary == L"6.0 GB / 15.0 GB used");
+        assert(remoteEn.detail.find(L"9.0 GB free") != std::wstring::npos);
+        assert(remoteEn.detail.find(L"Google Drive cloud quota") != std::wstring::npos);
+        assert(remoteEn.source_line == L"Source: Google Drive · provider quota");
+        assert(localEn.show_bar);
+        assert(localEn.summary == L"400.0 GB / 1000.0 GB used");
+    }
+
+    // 3) Unlimited Workspace / Shared Drive (workspace-usage, total_bytes == null -> no fake bar!)
+    {
+        SlotReport sharedDrive{};
+        sharedDrive.valid = true;
+        sharedDrive.state = L"ok";
+        sharedDrive.backend = L"google-drive";
+        sharedDrive.source = L"workspace-usage";
+        sharedDrive.detail = L"google-drive-usage";
+        sharedDrive.has_total = false;
+        sharedDrive.has_used = true;
+        sharedDrive.used = 42ULL * kGiB;
+        sharedDrive.has_free = false;
+        sharedDrive.has_percent = false;
+        sharedDrive.collected_at = 1735100002ULL;
+        assert(validate_slot_report(sharedDrive));
+
+        auto remoteZh = format_remote_slot(scope, sharedDrive, false, true);
+        auto localZh = format_local_slot(true, localOk, false, true);
+        assert(remoteZh.kind == SlotPresentationKind::UsedOnly);
+        assert(remoteZh.title == L"Google Drive 云端空间");
+        assert(!remoteZh.show_bar);
+        assert(!remoteZh.is_over_quota);
+        assert(!remoteZh.is_error);
+        assert(remoteZh.summary == L"远端已用 42.0 GB（后端未报告总配额）");
+        assert(remoteZh.status_line == L"Google Drive 已用空间统计");
+        assert(remoteZh.source_line == L"来源：Google Drive · 对象/工作区已用统计");
+        assert(localZh.show_bar);
+
+        auto remoteEn = format_remote_slot(scope, sharedDrive, false, false);
+        assert(remoteEn.kind == SlotPresentationKind::UsedOnly);
+        assert(remoteEn.title == L"Google Drive cloud space");
+        assert(!remoteEn.show_bar);
+        assert(remoteEn.summary == L"Remote used 42.0 GB (total quota not reported)");
+        assert(remoteEn.status_line == L"Google Drive storage usage");
+    }
+
+    // 4) Over-quota edge case (used > total accepted for provider-quota, clamped to 100%)
+    {
+        SlotReport overQuota{};
+        overQuota.valid = true;
+        overQuota.state = L"ok";
+        overQuota.backend = L"google-drive";
+        overQuota.source = L"provider-quota";
+        overQuota.detail = L"google-drive-quota";
+        overQuota.has_total = true;
+        overQuota.total = 15ULL * kGiB;
+        overQuota.has_used = true;
+        overQuota.used = 18ULL * kGiB;
+        overQuota.has_free = true;
+        overQuota.free = 0;
+        overQuota.has_percent = true;
+        overQuota.percent = 120.0;
+        overQuota.collected_at = 1735100003ULL;
+        assert(validate_slot_report(overQuota));
+
+        auto remoteZh = format_remote_slot(scope, overQuota, false, true);
+        assert(remoteZh.kind == SlotPresentationKind::QuotaBar);
+        assert(remoteZh.show_bar);
+        assert(remoteZh.is_over_quota);
+        assert(std::abs(remoteZh.bar_percent - 100.0) < 0.01);
+        assert(remoteZh.summary.find(L"超配额 3.0 GB") == 0);
+        assert(remoteZh.detail.find(L"120.0%") != std::wstring::npos);
+
+        auto remoteEn = format_remote_slot(scope, overQuota, false, false);
+        assert(remoteEn.is_over_quota);
+        assert(std::abs(remoteEn.bar_percent - 100.0) < 0.01);
+        assert(remoteEn.summary.find(L"Over quota by 3.0 GB") == 0);
+        assert(remoteEn.inline_meta == L"Exceeds remote quota by 3.0 GB");
+    }
+
+    // 5) Missing config path -> honest unconfigured state; local slot stays executable
+    {
+        DualCapacityScope unconfigured = scope;
+        unconfigured.storage_config.clear();
+
+        auto uPlan = build_dual_query_plan(unconfigured);
+        assert(!uPlan.remote.executable);
+        assert(uPlan.remote.kind == RemoteQueryKind::None);
+        assert(uPlan.remote.expected_backend == L"google-drive");
+        assert(uPlan.remote.unavailable_reason_zh == L"请先选择 Google Drive 配置文件");
+        assert(uPlan.remote.unavailable_reason_en == L"Select a Google Drive configuration file first");
+        assert(uPlan.local.executable);
+
+        SlotReport unconfReport{};
+        unconfReport.state = L"unsupported";
+        unconfReport.backend = L"google-drive";
+        auto viewZh = format_remote_slot(unconfigured, unconfReport, false, true);
+        auto viewEn = format_remote_slot(unconfigured, unconfReport, false, false);
+        assert(viewZh.kind == SlotPresentationKind::Unavailable);
+        assert(!viewZh.show_bar);
+        assert(viewZh.detail == L"请先选择 Google Drive 配置文件");
+        assert(viewEn.detail == L"Select a Google Drive configuration file first");
+    }
+
+    // 6) Auth failure (`quota-auth-failed` and `google-drive-auth`) -> honest error; local slot intact
+    for (wchar_t const* authCode : {L"quota-auth-failed", L"google-drive-auth"}) {
+        SlotReport authErr{};
+        authErr.valid = true;
+        authErr.collected_at = 1735100004ULL;
+        authErr.state = L"error";
+        authErr.backend = L"google-drive";
+        authErr.detail = authCode;
+        assert(validate_slot_report(authErr));
+
+        auto viewZh = format_remote_slot(scope, authErr, false, true);
+        auto viewEn = format_remote_slot(scope, authErr, false, false);
+        auto localZh = format_local_slot(true, localOk, false, true);
+        assert(viewZh.kind == SlotPresentationKind::Error);
+        assert(viewZh.is_error);
+        assert(!viewZh.show_bar);
+        assert(viewZh.title == L"Google Drive 云端空间");
+        assert(viewZh.detail.find(L"重新登录") != std::wstring::npos);
+        assert(viewEn.detail.find(L"Sign in again") != std::wstring::npos);
+        assert(localZh.kind == SlotPresentationKind::QuotaBar);
+        assert(localZh.show_bar);
+    }
+}
+
+void test_onedrive_mode6_dual_capacity() {
+    constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    constexpr std::uint64_t kTiB = 1024ULL * kGiB;
+
+    // 1) Routing & CLI planning with config path (NEVER passes tokens on CLI)
+    DualCapacityScope scope{};
+    scope.mode = onedrive_mode;
+    scope.connected = true;
+    scope.storage_config = L"C:\\Config\\onedrive-personal.json";
+    scope.workspace_root = L"D:\\Workspaces\\OneDrive";
+
+    auto plan = build_dual_query_plan(scope);
+    assert(plan.remote.executable);
+    assert(plan.remote.kind == RemoteQueryKind::StorageConfig);
+    assert(!plan.remote.pass_cloudsync_token_env);
+    assert(!plan.remote.pass_restic_password_env);
+    assert(plan.remote.expected_backend == L"onedrive");
+    assert(plan.remote.arguments == L"storage-usage --storage \"C:\\Config\\onedrive-personal.json\" --json");
+    assert(plan.remote.arguments.find(L"token") == std::wstring::npos);
+    assert(plan.remote.arguments.find(L"Bearer") == std::wstring::npos);
+    assert(plan.local.executable);
+    assert(plan.local.arguments == L"storage-usage --root \"D:\\Workspaces\\OneDrive\" --json");
+
+    SlotReport localOk{};
+    localOk.valid = true;
+    localOk.state = L"ok";
+    localOk.backend = L"local";
+    localOk.source = L"local-volume";
+    localOk.has_total = true;
+    localOk.total = 512ULL * kGiB;
+    localOk.has_used = true;
+    localOk.used = 256ULL * kGiB;
+    localOk.has_free = true;
+    localOk.free = 256ULL * kGiB;
+    localOk.has_percent = true;
+    localOk.percent = 50.0;
+    localOk.has_workspace = true;
+    localOk.workspace = 12ULL * kGiB;
+    localOk.collected_at = 1735200000ULL;
+    assert(validate_slot_report(localOk));
+
+    // 2) OneDrive Personal quota (5 GB plan, near-full warning >= 90%) + over-quota edge case
+    {
+        SlotReport personal{};
+        personal.valid = true;
+        personal.state = L"ok";
+        personal.backend = L"onedrive";
+        personal.source = L"provider-quota";
+        personal.detail = L"onedrive-quota";
+        personal.has_total = true;
+        personal.total = 5ULL * kGiB;
+        personal.has_used = true;
+        personal.used = static_cast<std::uint64_t>(4.6 * static_cast<double>(kGiB));
+        personal.has_free = true;
+        personal.free = personal.total - personal.used;
+        personal.has_percent = true;
+        personal.percent = 92.0;
+        personal.collected_at = 1735200001ULL;
+        assert(validate_slot_report(personal));
+
+        auto remoteZh = format_remote_slot(scope, personal, false, true);
+        auto localZh = format_local_slot(true, localOk, false, true);
+        assert(remoteZh.kind == SlotPresentationKind::QuotaBar);
+        assert(remoteZh.title == L"OneDrive 云端空间");
+        assert(remoteZh.show_bar);
+        assert(remoteZh.is_warning);
+        assert(!remoteZh.is_over_quota);
+        assert(std::abs(remoteZh.bar_percent - 92.0) < 0.01);
+        assert(remoteZh.detail.find(L"OneDrive 云端配额") != std::wstring::npos);
+        assert(remoteZh.source_line == L"来源：OneDrive · 服务商配额");
+        assert(localZh.kind == SlotPresentationKind::QuotaBar);
+        assert(localZh.show_bar);
+
+        // Personal over-quota (used > total, free == 0)
+        SlotReport personalOver = personal;
+        personalOver.used = 6ULL * kGiB;
+        personalOver.free = 0;
+        personalOver.percent = 120.0;
+        assert(validate_slot_report(personalOver));
+        auto overEn = format_remote_slot(scope, personalOver, false, false);
+        assert(overEn.kind == SlotPresentationKind::QuotaBar);
+        assert(overEn.show_bar);
+        assert(overEn.is_over_quota);
+        assert(std::abs(overEn.bar_percent - 100.0) < 0.01);
+        assert(overEn.summary.find(L"Over quota by 1.0 GB") == 0);
+    }
+
+    // 3) OneDrive for Business quota (1 TB plan) + simultaneous Local Disk slot
+    {
+        SlotReport business{};
+        business.valid = true;
+        business.state = L"ok";
+        business.backend = L"onedrive";
+        business.source = L"provider-quota";
+        business.detail = L"onedrive-quota";
+        business.has_total = true;
+        business.total = kTiB;
+        business.has_used = true;
+        business.used = 256ULL * kGiB;
+        business.has_free = true;
+        business.free = 768ULL * kGiB;
+        business.has_percent = true;
+        business.percent = 25.0;
+        business.collected_at = 1735200002ULL;
+        assert(validate_slot_report(business));
+
+        auto remoteZh = format_remote_slot(scope, business, false, true);
+        auto remoteEn = format_remote_slot(scope, business, false, false);
+        auto localEn = format_local_slot(true, localOk, false, false);
+        assert(remoteZh.kind == SlotPresentationKind::QuotaBar);
+        assert(remoteZh.title == L"OneDrive 云端空间");
+        assert(remoteZh.summary == L"已用 256.0 GB / 共 1.0 TB");
+        assert(remoteZh.detail.find(L"可用 768.0 GB") != std::wstring::npos);
+
+        assert(remoteEn.kind == SlotPresentationKind::QuotaBar);
+        assert(remoteEn.title == L"OneDrive cloud space");
+        assert(remoteEn.summary == L"256.0 GB / 1.0 TB used");
+        assert(remoteEn.detail.find(L"768.0 GB free") != std::wstring::npos);
+        assert(remoteEn.detail.find(L"OneDrive cloud quota") != std::wstring::npos);
+        assert(remoteEn.source_line == L"Source: OneDrive · provider quota");
+        assert(localEn.kind == SlotPresentationKind::QuotaBar);
+        assert(localEn.show_bar);
+        assert(localEn.inline_meta == L"Workspace uses 12.0 GB");
+
+        auto combinedEn = build_combined_tooltip(remoteEn, localEn);
+        assert(combinedEn.find(L"OneDrive cloud space") != std::wstring::npos);
+        assert(combinedEn.find(L"Local disk") != std::wstring::npos);
+    }
+
+    // 4) Missing total (workspace-usage, total_bytes == null -> honest used-only, no progress bar)
+    {
+        SlotReport usedOnly{};
+        usedOnly.valid = true;
+        usedOnly.state = L"ok";
+        usedOnly.backend = L"onedrive";
+        usedOnly.source = L"workspace-usage";
+        usedOnly.detail = L"onedrive-usage";
+        usedOnly.has_total = false;
+        usedOnly.has_used = true;
+        usedOnly.used = 18ULL * kGiB;
+        usedOnly.has_free = false;
+        usedOnly.has_percent = false;
+        usedOnly.collected_at = 1735200003ULL;
+        assert(validate_slot_report(usedOnly));
+
+        auto remoteZh = format_remote_slot(scope, usedOnly, false, true);
+        auto remoteEn = format_remote_slot(scope, usedOnly, false, false);
+        assert(remoteZh.kind == SlotPresentationKind::UsedOnly);
+        assert(!remoteZh.show_bar);
+        assert(remoteZh.summary == L"远端已用 18.0 GB（后端未报告总配额）");
+        assert(remoteZh.status_line == L"OneDrive 已用空间统计");
+        assert(remoteEn.kind == SlotPresentationKind::UsedOnly);
+        assert(!remoteEn.show_bar);
+        assert(remoteEn.summary == L"Remote used 18.0 GB (total quota not reported)");
+        assert(remoteEn.status_line == L"OneDrive storage usage");
+    }
+
+    // 5) Missing config path -> honest unconfigured state; local slot stays executable
+    {
+        DualCapacityScope unconfigured = scope;
+        unconfigured.storage_config.clear();
+
+        auto uPlan = build_dual_query_plan(unconfigured);
+        assert(!uPlan.remote.executable);
+        assert(uPlan.remote.kind == RemoteQueryKind::None);
+        assert(uPlan.remote.expected_backend == L"onedrive");
+        assert(uPlan.remote.unavailable_reason_zh == L"请先选择 OneDrive 配置文件");
+        assert(uPlan.remote.unavailable_reason_en == L"Select a OneDrive configuration file first");
+        assert(uPlan.local.executable);
+
+        SlotReport unconfReport{};
+        unconfReport.state = L"unsupported";
+        unconfReport.backend = L"onedrive";
+        auto viewZh = format_remote_slot(unconfigured, unconfReport, false, true);
+        auto viewEn = format_remote_slot(unconfigured, unconfReport, false, false);
+        assert(viewZh.kind == SlotPresentationKind::Unavailable);
+        assert(!viewZh.show_bar);
+        assert(viewZh.detail == L"请先选择 OneDrive 配置文件");
+        assert(viewEn.detail == L"Select a OneDrive configuration file first");
+    }
+
+    // 6) Auth failure (`quota-auth-failed` and `onedrive-auth`) -> honest error; local slot intact
+    for (wchar_t const* authCode : {L"quota-auth-failed", L"onedrive-auth"}) {
+        SlotReport authErr{};
+        authErr.valid = true;
+        authErr.collected_at = 1735200004ULL;
+        authErr.state = L"error";
+        authErr.backend = L"onedrive";
+        authErr.detail = authCode;
+        assert(validate_slot_report(authErr));
+
+        auto viewZh = format_remote_slot(scope, authErr, false, true);
+        auto viewEn = format_remote_slot(scope, authErr, false, false);
+        auto localZh = format_local_slot(true, localOk, false, true);
+        assert(viewZh.kind == SlotPresentationKind::Error);
+        assert(viewZh.is_error);
+        assert(!viewZh.show_bar);
+        assert(viewZh.title == L"OneDrive 云端空间");
+        assert(viewZh.detail.find(L"重新登录") != std::wstring::npos);
+        assert(viewEn.detail.find(L"Sign in again") != std::wstring::npos);
+        assert(localZh.kind == SlotPresentationKind::QuotaBar);
+        assert(localZh.show_bar);
+    }
 }
 
 void test_independent_generation_fences() {
@@ -626,6 +1108,12 @@ void test_report_validation_and_quota_codes() {
     badLocal.used = 150;
     assert(!validate_slot_report(badLocal));
 
+    // Remote volume used > total strictly rejected (unlike provider-quota over-quota)
+    SlotReport badRemoteVol = badLocal;
+    badRemoteVol.backend = L"server";
+    badRemoteVol.source = L"remote-volume";
+    assert(!validate_slot_report(badRemoteVol));
+
     // Error state must not carry fabricated byte counts
     SlotReport badErr{};
     badErr.valid = true;
@@ -635,9 +1123,11 @@ void test_report_validation_and_quota_codes() {
     badErr.used = 123;
     assert(!validate_slot_report(badErr));
 
-    // All fixed quota_messages.h codes translate cleanly
+    // All fixed quota_messages.h + cloud-drive codes translate cleanly
     for (wchar_t const* code : {
-             L"quota-credential", L"wps-auth", L"wps-no-company",
+             L"quota-credential", L"quota-auth-failed",
+             L"wps-auth", L"wps-no-company",
+             L"onedrive-auth", L"google-drive-auth",
              L"quota-access-denied", L"quota-timeout", L"quota-network",
              L"quota-connection-failed", L"quota-rate-limit", L"quota-service",
              L"quota-identity", L"quota-config-invalid", L"quota-command",
@@ -647,6 +1137,14 @@ void test_report_validation_and_quota_codes() {
     }
     assert(translate_quota_code(L"wps-company-quota", true, true) == L"WPS 企业共享空间");
     assert(translate_quota_code(L"wps-user-quota", false, true) == L"WPS user storage");
+    assert(translate_quota_code(L"onedrive-quota", true, true) == L"OneDrive 云端配额");
+    assert(translate_quota_code(L"onedrive-quota", false, true) == L"OneDrive cloud quota");
+    assert(translate_quota_code(L"onedrive-usage", true, true) == L"OneDrive 已用空间统计");
+    assert(translate_quota_code(L"onedrive-usage", false, true) == L"OneDrive storage usage");
+    assert(translate_quota_code(L"google-drive-quota", true, true) == L"Google Drive 云端配额");
+    assert(translate_quota_code(L"google-drive-quota", false, true) == L"Google Drive cloud quota");
+    assert(translate_quota_code(L"google-drive-usage", true, true) == L"Google Drive 已用空间统计");
+    assert(translate_quota_code(L"google-drive-usage", false, true) == L"Google Drive storage usage");
 }
 
 void test_automation_ids_and_formatting() {
@@ -687,6 +1185,8 @@ int main() {
     test_wps_quota_normal_and_over_quota();
     test_sftp_volume_honest_reporting();
     test_dynamic_backend_titles();
+    test_google_drive_mode5_dual_capacity();
+    test_onedrive_mode6_dual_capacity();
     test_independent_generation_fences();
     test_report_validation_and_quota_codes();
     test_automation_ids_and_formatting();

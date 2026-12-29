@@ -56,12 +56,17 @@ inline constexpr wchar_t const* local_source = L"DualCapacityLocalSource";
 inline constexpr wchar_t const* status_text = L"DualCapacityStatus";
 } // namespace automation_ids
 
+inline constexpr int google_drive_mode = 5;
+inline constexpr int onedrive_mode = 6;
+
 enum class Mode : std::int32_t {
     Unknown = -1,
     Server = 0,
     Direct = 1,
     Restic = 2,
     Wps = 3,
+    GoogleDrive = google_drive_mode,
+    OneDrive = onedrive_mode,
 };
 
 enum class RemoteQueryKind : std::uint8_t {
@@ -94,6 +99,8 @@ enum class SlotPresentationKind : std::uint8_t {
     case 1: return Mode::Direct;
     case 2: return Mode::Restic;
     case 3: return Mode::Wps;
+    case google_drive_mode: return Mode::GoogleDrive;
+    case onedrive_mode: return Mode::OneDrive;
     default: return Mode::Unknown;
     }
 }
@@ -113,6 +120,8 @@ enum class SlotPresentationKind : std::uint8_t {
         if (has_restic_repo) return RemoteQueryKind::ResticRepo;
         return RemoteQueryKind::None;
     case Mode::Wps:
+    case Mode::GoogleDrive:
+    case Mode::OneDrive:
         return has_storage_config ? RemoteQueryKind::StorageConfig : RemoteQueryKind::None;
     case Mode::Unknown:
     default:
@@ -165,6 +174,8 @@ enum class SlotPresentationKind : std::uint8_t {
     case Mode::Restic: return L"restic";
     case Mode::Wps: return L"wps";
     case Mode::Direct: return L"direct";
+    case Mode::GoogleDrive: return L"google-drive";
+    case Mode::OneDrive: return L"onedrive";
     case Mode::Unknown:
     default: return L"";
     }
@@ -183,7 +194,19 @@ enum class SlotPresentationKind : std::uint8_t {
     if (mode == 2) {
         return zh ? L"远端 · Restic" : L"Remote · Restic";
     }
+    if (mode == google_drive_mode) {
+        return zh ? L"Google Drive 云端空间" : L"Google Drive cloud space";
+    }
+    if (mode == onedrive_mode) {
+        return zh ? L"OneDrive 云端空间" : L"OneDrive cloud space";
+    }
     auto b = normalize_backend_for_mode(mode, backend);
+    if (b == L"google-drive" || b == L"google_drive") {
+        return zh ? L"Google Drive 云端空间" : L"Google Drive cloud space";
+    }
+    if (b == L"onedrive") {
+        return zh ? L"OneDrive 云端空间" : L"OneDrive cloud space";
+    }
     if (b == L"wps") {
         return zh ? L"远端 · WPS 365" : L"Remote · WPS 365";
     }
@@ -216,6 +239,10 @@ enum class SlotPresentationKind : std::uint8_t {
 
 [[nodiscard]] constexpr std::wstring_view local_slot_title(bool zh) noexcept {
     return zh ? L"本地磁盘" : L"Local disk";
+}
+
+[[nodiscard]] constexpr std::wstring_view local_slot_subtitle(bool zh) noexcept {
+    return zh ? L"本地磁盘空间" : L"Local disk space";
 }
 
 [[nodiscard]] constexpr bool valid_cli_arg_chars(std::wstring_view value) noexcept {
@@ -428,6 +455,12 @@ struct SlotDisplayModel {
         } else if (scope.mode == 2) {
             plan.unavailable_reason_zh = L"未配置 Restic 仓库或存储配置。";
             plan.unavailable_reason_en = L"No Restic repository or storage configuration set.";
+        } else if (scope.mode == google_drive_mode) {
+            plan.unavailable_reason_zh = L"请先选择 Google Drive 配置文件";
+            plan.unavailable_reason_en = L"Select a Google Drive configuration file first";
+        } else if (scope.mode == onedrive_mode) {
+            plan.unavailable_reason_zh = L"请先选择 OneDrive 配置文件";
+            plan.unavailable_reason_en = L"Select a OneDrive configuration file first";
         } else {
             plan.unavailable_reason_zh = L"未配置有效的远端存储配置文件。";
             plan.unavailable_reason_en = L"No valid remote storage configuration file set.";
@@ -492,6 +525,10 @@ struct SlotDisplayModel {
     if (success) {
         if (code == L"wps-company-quota") return zh ? L"WPS 企业共享空间" : L"WPS company storage";
         if (code == L"wps-user-quota") return zh ? L"WPS 用户空间" : L"WPS user storage";
+        if (code == L"onedrive-quota") return zh ? L"OneDrive 云端配额" : L"OneDrive cloud quota";
+        if (code == L"onedrive-usage") return zh ? L"OneDrive 已用空间统计" : L"OneDrive storage usage";
+        if (code == L"google-drive-quota") return zh ? L"Google Drive 云端配额" : L"Google Drive cloud quota";
+        if (code == L"google-drive-usage") return zh ? L"Google Drive 已用空间统计" : L"Google Drive storage usage";
         if (code == L"webdav-quota") return zh ? L"WebDAV 配额" : L"WebDAV quota";
         if (code == L"sftp-filesystem") return zh ? L"SFTP 远端文件系统卷" : L"SFTP remote filesystem volume";
         if (code == L"server-quota") return zh ? L"CloudSync 服务端配额" : L"CloudSync server quota";
@@ -501,6 +538,15 @@ struct SlotDisplayModel {
     }
     if (code == L"quota-credential") {
         return zh ? L"无法读取已保存的凭据，请检查连接设置。" : L"Saved credentials unavailable. Check connection settings.";
+    }
+    if (code == L"quota-auth-failed") {
+        return zh ? L"远端身份验证已失效，请重新登录。" : L"Remote authentication expired. Sign in again.";
+    }
+    if (code == L"onedrive-auth") {
+        return zh ? L"OneDrive 登录已失效，请重新登录。" : L"OneDrive sign-in expired. Sign in again.";
+    }
+    if (code == L"google-drive-auth") {
+        return zh ? L"Google Drive 登录已失效，请重新登录。" : L"Google Drive sign-in expired. Sign in again.";
     }
     if (code == L"wps-auth") {
         return zh ? L"WPS 登录已失效，请重新登录。" : L"WPS sign-in expired. Sign in again.";
@@ -579,6 +625,8 @@ struct SlotDisplayModel {
     bool zh) {
     auto b_label = [&]() -> std::wstring {
         if (backend == L"wps") return L"WPS 365";
+        if (backend == L"google-drive" || backend == L"google_drive") return L"Google Drive";
+        if (backend == L"onedrive") return L"OneDrive";
         if (backend == L"server" || backend == L"cloudsync-server") return zh ? L"CloudSync 服务" : L"CloudSync Server";
         if (backend == L"webdav") return L"WebDAV";
         if (backend == L"sftp") return L"SFTP";
@@ -776,6 +824,12 @@ struct SlotDisplayModel {
             out.detail = std::move(translated);
         } else if (!report.detail.empty()) {
             out.detail = cap_copy(report.detail, 240);
+        } else if (scope.mode == google_drive_mode && !valid_cli_arg_chars(scope.storage_config)) {
+            out.detail = zh ? L"请先选择 Google Drive 配置文件"
+                            : L"Select a Google Drive configuration file first";
+        } else if (scope.mode == onedrive_mode && !valid_cli_arg_chars(scope.storage_config)) {
+            out.detail = zh ? L"请先选择 OneDrive 配置文件"
+                            : L"Select a OneDrive configuration file first";
         } else {
             out.detail = (report.state == L"unsupported")
                 ? (zh ? L"此远端后端未提供容量配额接口。" : L"This remote backend does not report quota.")
@@ -940,6 +994,22 @@ static_assert(local_slot_title(true) == L"本地磁盘");
 static_assert(valid_http_server_url(L"https://sync.example.com"));
 static_assert(!valid_http_server_url(L"https://sync.example.com --token bad"));
 static_assert(!valid_http_server_url(L"ftp://sync.example.com"));
+static_assert(mode_from_int(google_drive_mode) == Mode::GoogleDrive);
+static_assert(mode_from_int(onedrive_mode) == Mode::OneDrive);
+static_assert(classify_remote_query_kind(google_drive_mode, false, true, false) == RemoteQueryKind::StorageConfig);
+static_assert(classify_remote_query_kind(google_drive_mode, true, false, true) == RemoteQueryKind::None);
+static_assert(classify_remote_query_kind(onedrive_mode, false, true, false) == RemoteQueryKind::StorageConfig);
+static_assert(classify_remote_query_kind(onedrive_mode, true, false, true) == RemoteQueryKind::None);
+static_assert(!remote_uses_restic_password_env(google_drive_mode, RemoteQueryKind::StorageConfig));
+static_assert(!remote_uses_restic_password_env(onedrive_mode, RemoteQueryKind::StorageConfig));
+static_assert(normalize_backend_for_mode(google_drive_mode, L"") == L"google-drive");
+static_assert(normalize_backend_for_mode(onedrive_mode, L"") == L"onedrive");
+static_assert(remote_backend_title(google_drive_mode, L"", true) == L"Google Drive 云端空间");
+static_assert(remote_backend_title(google_drive_mode, L"", false) == L"Google Drive cloud space");
+static_assert(remote_backend_title(onedrive_mode, L"", true) == L"OneDrive 云端空间");
+static_assert(remote_backend_title(onedrive_mode, L"", false) == L"OneDrive cloud space");
+static_assert(local_slot_subtitle(true) == L"本地磁盘空间");
+static_assert(local_slot_subtitle(false) == L"Local disk space");
 
 } // namespace dual_capacity
 
