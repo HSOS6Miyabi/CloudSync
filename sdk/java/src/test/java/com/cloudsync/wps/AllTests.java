@@ -156,6 +156,7 @@ public final class AllTests {
         test("sync: upload mirror, idempotence and extraneous deletion", AllTests::syncUploadMirror);
         test("sync: two-way changes, deletions, KEEP_BOTH, ERROR and PREFER_REMOTE", AllTests::syncTwoWay);
         test("sync: NEWER_WINS conflict policy", AllTests::syncNewerWins);
+        test("sync: reject foreign or unsupported baselines", AllTests::syncStateIdentity);
         test("nwafu: TOTP RFC vector, CAS AES password encryption and config env", AllTests::nwafuCryptoAndConfig);
         test("nwafu: pure-HTTP auto-login flow through Wps365Client", AllTests::nwafuAutoLoginFlow);
         test("nwafu: rejected TOTP waits for a fresh 30s window and retries", AllTests::nwafuTotpRetry);
@@ -817,6 +818,50 @@ public final class AllTests {
             eq(1L, r2.conflictsResolved(), "second NEWER_WINS conflict reported");
             eq(1L, r2.downloaded(), "remote newer downloaded");
             eq("remote freshest", Files.readString(local.resolve("pick.txt")), "newer remote wins");
+        } finally {
+            deleteTree(local);
+        }
+    }
+
+    private static Wps365Exception expectSyncFailure(WpsFolderSync sync, SyncOptions options, String why) {
+        try {
+            sync.sync(options);
+            throw new AssertionError(why);
+        } catch (Wps365Exception e) {
+            return e;
+        }
+    }
+
+    private static void syncStateIdentity() throws Exception {
+        Path local = Files.createTempDirectory("wps365-sdk-state-");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            srv.seedFile(g, 0, "doc", utf8("original"));
+            Wps365Client client = new Wps365Client(srv.config());
+            WpsFolderSync sync = new WpsFolderSync(client, g, 0, local);
+            sync.sync(null);
+            Path state = local.resolve(".wps365-sync-state.json");
+            String original = Files.readString(state);
+            int requests = srv.requestLog().size();
+            long other = srv.seedFolder(g, 0, "empty");
+            Wps365Exception error = expectSyncFailure(new WpsFolderSync(client, g, other, local), null,
+                    "retargeted sync accepted the old state");
+            check(error.getMessage().contains(state.toString()) && error.getMessage().contains("remove"),
+                    "actionable state error: " + error);
+            eq("original", Files.readString(local.resolve("doc")), "local copy retained");
+            eq(original, Files.readString(state), "foreign state not rewritten");
+            for (String field : List.of("version", "group_id", "remote_root_folder_id")) {
+                Map<String, Object> header = Json.parseObject(original);
+                for (boolean missing : List.of(false, true)) {
+                    if (missing) header.remove(field);
+                    else header.put(field, Json.longValue(header, field) + 1);
+                    String invalid = Json.stringify(header);
+                    Files.writeString(state, invalid);
+                    expectSyncFailure(sync, null, "accepted invalid " + field);
+                    eq(invalid, Files.readString(state), "invalid state left intact");
+                }
+            }
+            eq(requests, srv.requestLog().size(), "state checked before remote requests");
         } finally {
             deleteTree(local);
         }

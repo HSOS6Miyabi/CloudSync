@@ -64,6 +64,7 @@ import java.util.function.Predicate;
  */
 public final class WpsFolderSync {
     private static final String STATE_FILE_NAME = ".wps365-sync-state.json";
+    private static final long STATE_VERSION = 1;
     private static final DateTimeFormatter CONFLICT_TS =
             DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").withZone(ZoneOffset.UTC);
 
@@ -151,6 +152,7 @@ public final class WpsFolderSync {
         }
 
         SyncReport execute() throws IOException {
+            if (twoWay) baseline.putAll(loadState());
             if (!Files.exists(activeLocalRoot)) Files.createDirectories(activeLocalRoot);
             if (!Files.isDirectory(activeLocalRoot)) {
                 throw new IOException("Local sync root is not a directory: " + activeLocalRoot);
@@ -163,7 +165,6 @@ public final class WpsFolderSync {
                             + ", not " + groupId);
                 }
             }
-            if (twoWay) baseline.putAll(loadState());
             LocalScan local = scanLocal();
             RemoteScan remote = scanRemote();
 
@@ -576,7 +577,7 @@ public final class WpsFolderSync {
 
         private LinkedHashMap<String, BaselineEntry> loadState() throws IOException {
             LinkedHashMap<String, BaselineEntry> out = new LinkedHashMap<>();
-            if (!Files.exists(statePath)) return out;
+            if (Files.notExists(statePath)) return out;
             String text = Files.readString(statePath, StandardCharsets.UTF_8);
             Map<String, Object> root;
             try {
@@ -584,6 +585,13 @@ public final class WpsFolderSync {
             } catch (RuntimeException e) {
                 throw new Wps365Exception("Corrupt WPS sync state file " + statePath
                         + "; fix or remove it before syncing two-way: " + e.getMessage(), e);
+            }
+            // Json parses integers as Long. Do not coerce a missing root ID to zero (group root).
+            if (!Long.valueOf(STATE_VERSION).equals(root.get("version"))
+                    || !Long.valueOf(groupId).equals(root.get("group_id"))
+                    || !Long.valueOf(remoteRootFolderId).equals(root.get("remote_root_folder_id"))) {
+                throw new Wps365Exception("Unsupported version or wrong remote target in WPS sync state file "
+                        + statePath + "; remove it or use a different state path to re-baseline");
             }
             Map<String, Object> entries = Json.map(root.get("entries"));
             if (entries == null) return out;
@@ -605,7 +613,7 @@ public final class WpsFolderSync {
                 entries.put(key, Json.obj("remoteFver", b.remoteFver(), "remoteSha1", b.remoteSha1(),
                         "remoteSize", b.remoteSize(), "localSha1", b.localSha1(), "localMtime", b.localMtime()));
             }
-            String text = Json.stringify(Json.obj("version", 1, "group_id", groupId,
+            String text = Json.stringify(Json.obj("version", STATE_VERSION, "group_id", groupId,
                     "remote_root_folder_id", remoteRootFolderId, "updatedAt", Instant.now().toString(), "entries", entries));
             Path parent = statePath.getParent();
             if (parent != null) Files.createDirectories(parent);
