@@ -57,6 +57,8 @@ mod remote_delete;
 mod root_lease;
 #[cfg(all(test, feature = "owned-wps-loopback-fixture"))]
 mod baseline_tests;
+#[cfg(all(test, feature = "owned-wps-loopback-fixture"))]
+mod safety_tests;
 
 const MAX_REMOTE_NODES: usize = 500_000;
 const MAX_REMOTE_DEPTH: usize = 64;
@@ -174,7 +176,7 @@ pub struct SyncReport {
     pub deleted_local: usize,
     pub deleted_remote: usize,
     pub directories_created: usize,
-    /// Concurrent edits resolved this run (including preserved conflict copies).
+    /// Conflicts resolved or deferred this run (including preserved conflict copies).
     pub conflicts: usize,
 }
 
@@ -767,23 +769,42 @@ impl Syncer {
                     if !node.fsha.is_empty() {
                         ensure!(download.stored_sha1.eq_ignore_ascii_case(&node.fsha), "WPS download SHA-1 mismatch for {path}");
                     }
+                    self.root_lease.verify(&self.root)?;
                     let destination = self.abs(&path);
-                    if let Some(parent) = destination.parent() {
-                        fs::create_dir_all(parent)?;
+                    let parent = destination.parent().context("missing download parent")?;
+                    // Parent creation is an earlier phase; don't recreate a
+                    // directory removed during the transfer or follow a new link.
+                    if !parent.try_exists()? || parent.canonicalize()? != parent || !parent.is_dir() {
+                        report.conflicts += 1;
+                        continue;
                     }
-                    let temporary = destination.with_file_name(format!(".wps-sdk-download-{}.tmp", uuid::Uuid::new_v4().simple()));
-                    {
-                        let mut source = fs::File::open(download.file.path())?;
-                        let mut target = fs::File::create(&temporary)?;
-                        std::io::copy(&mut source, &mut target).with_context(|| format!("stage downloaded file {path}"))?;
-                        target.sync_all().ok();
+                    let mut target = tempfile::Builder::new().prefix(".wps-sdk-download-").suffix(".tmp")
+                        .make_in(parent, |path| fs::File::create_new(path))?;
+                    let mut source = fs::File::open(download.file.path())?;
+                    std::io::copy(&mut source, &mut target).with_context(|| format!("stage downloaded file {path}"))?;
+                    target.as_file().sync_all().with_context(|| format!("sync downloaded file {path}"))?;
+                    let expected = local.get(&path);
+                    if !local_unchanged(&destination, expected)? {
+                        report.conflicts += 1;
+                        continue;
                     }
-                    if destination.exists() {
-                        ensure!(!destination.is_dir(), "download destination is a directory: {path}");
-                        fs::remove_file(&destination).with_context(|| format!("replace local file {path}"))?;
-                    }
-                    fs::rename(&temporary, &destination).with_context(|| format!("publish downloaded file {path}"))?;
-                    let modified = fs::metadata(&destination)?.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|time| time.as_nanos() as u64).unwrap_or(0);
+                    // Replace without an unlink gap. For a new file, tempfile uses
+                    // no-replace publication (hard-link fallback on Unix); never
+                    // fall back to a clobbering rename if that isn't supported.
+                    let published = if expected.is_some() {
+                        target.persist(&destination)
+                    } else {
+                        target.persist_noclobber(&destination)
+                    };
+                    let file = match published {
+                        Ok(file) => file,
+                        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            report.conflicts += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e.error).with_context(|| format!("publish downloaded file {path}")),
+                    };
+                    let modified = file.metadata()?.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|time| time.as_nanos() as u64).unwrap_or(0);
                     let local_node = LocalNode { kind: "file".into(), hash: download.hash.clone(), size: download.size, modified };
                     self.save_baseline(&path, &Baseline::from_parts(&local_node, node))?;
                     report.downloaded += 1;
@@ -795,9 +816,17 @@ impl Syncer {
                 }
                 Action::DeleteLocalFile { path } => {
                     let destination = self.abs(&path);
+                    let expected = local.get(&path).context("missing scanned local deletion target")?;
+                    if !local_unchanged(&destination, Some(expected))? {
+                        report.conflicts += 1;
+                        continue;
+                    }
                     match fs::remove_file(&destination) {
                         Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            report.conflicts += 1;
+                            continue;
+                        }
                         Err(error) => return Err(error).with_context(|| format!("delete local file {path}")),
                     }
                     self.remove_baseline(&path)?;
@@ -829,6 +858,36 @@ impl Syncer {
             }
         }
         Ok(())
+    }
+}
+
+// The scan predates the remote walk and all transfers. Re-read even a
+// same-size file, and don't follow a replacement symlink to its target.
+fn local_unchanged(path: &Path, expected: Option<&LocalNode>) -> Result<bool> {
+    let check = || -> std::io::Result<bool> {
+        let meta = fs::symlink_metadata(path)?;
+        let Some(expected) = expected else { return Ok(false) };
+        if expected.kind != "file" || !meta.is_file() || meta.len() != expected.size || path.canonicalize()? != path {
+            return Ok(false);
+        }
+        let file = fs::File::open(path)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader((&file).take(expected.size.saturating_add(1)))?;
+        let current = fs::symlink_metadata(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = file.metadata()?;
+            if held.dev() != current.dev() || held.ino() != current.ino() {
+                return Ok(false);
+            }
+        }
+        Ok(current.is_file() && current.len() == expected.size && current.modified().ok() == meta.modified().ok()
+            && hash.finalize().to_hex().as_str() == expected.hash)
+    };
+    match check() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(expected.is_none()),
+        result => result.with_context(|| format!("recheck local file {}", path.display())),
     }
 }
 
