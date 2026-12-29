@@ -79,6 +79,7 @@ impl Drive {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn store_quota(&self) -> Result<Option<(u64, u64)>> {
         let q = self.quota()?;
         Ok(q.used_bytes.zip(q.total_bytes))
