@@ -364,7 +364,14 @@ function Find-UiaByAutomationId {
         [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
         $AutomationId
     )
-    return $Root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    $found = $Root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    $arr = New-Object System.Collections.Generic.List[System.Windows.Automation.AutomationElement]
+    if ($null -ne $found) {
+        for ($i = 0; $i -lt $found.Count; $i++) {
+            $arr.Add($found[$i])
+        }
+    }
+    return ,($arr.ToArray())
 }
 
 function Wait-UniqueUiaByAutomationId {
@@ -1195,16 +1202,14 @@ try {
         $chooserDeadline = [DateTime]::UtcNow.AddSeconds($UiTimeoutSeconds)
         $odCard = $null
         $gdCard = $null
-        $observedNames = @()
+        $observedSet = New-Object 'System.Collections.Generic.List[string]'
+        $scrollStep = 0
 
         while ([DateTime]::UtcNow -lt $chooserDeadline) {
             if ($chooserProc.HasExited) {
                 throw "Workspace Chooser process exited unexpectedly while populating workspaces (exitCode=$($chooserProc.ExitCode))."
             }
             $items = $listEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $listItemCond)
-            $odCard = $null
-            $gdCard = $null
-            $observedNames = @()
 
             for ($i = 0; $i -lt $items.Count; $i++) {
                 $it = $items[$i]
@@ -1216,7 +1221,9 @@ try {
                         $haystack += ' ' + [string]$texts[$t].Current.Name
                     }
                 } catch {}
-                $observedNames += $cardInfo.name
+                if (-not [string]::IsNullOrWhiteSpace($cardInfo.name) -and (-not $observedSet.Contains($cardInfo.name))) {
+                    $observedSet.Add($cardInfo.name)
+                }
 
                 if ($haystack.IndexOf($odProfileId, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                     Invoke-ScrollIntoViewIfSupported -Element $it
@@ -1231,8 +1238,41 @@ try {
             if ($null -ne $odCard -and $null -ne $gdCard -and $odCard.bounds_valid -and $gdCard.bounds_valid) {
                 break
             }
-            Start-Sleep -Milliseconds 250
+
+            # WinUI 3 ListView virtualizes items below the fold when many workspaces exist;
+            # scroll any vertically scrollable container (ListView or enclosing ScrollViewer) to realize them.
+            $scrollStep++
+            $pct = [Math]::Min(100.0, ($scrollStep % 6) * 20.0)
+            $scrolled = $false
+            foreach ($scrollHost in @($listEl, $chooserWin)) {
+                $sp = $null
+                try {
+                    if ($scrollHost.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$sp) -and $sp.Current.VerticallyScrollable) {
+                        $sp.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, $pct)
+                        $scrolled = $true
+                        break
+                    }
+                } catch {}
+            }
+            if (-not $scrolled) {
+                $svCond = New-Object System.Windows.Automation.PropertyCondition(
+                    [System.Windows.Automation.AutomationElement]::IsScrollPatternAvailableProperty,
+                    $true
+                )
+                $scrollers = $chooserWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $svCond)
+                for ($s = 0; $s -lt $scrollers.Count; $s++) {
+                    $sp = $null
+                    try {
+                        if ($scrollers[$s].TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$sp) -and $sp.Current.VerticallyScrollable) {
+                            $sp.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, $pct)
+                            break
+                        }
+                    } catch {}
+                }
+            }
+            Start-Sleep -Milliseconds 300
         }
+        $observedNames = $observedSet.ToArray()
 
         $chooserReport['visible_items']  = $observedNames
         $chooserReport['found_onedrive'] = ($null -ne $odCard -and $odCard.bounds_valid)
