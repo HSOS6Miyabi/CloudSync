@@ -296,3 +296,94 @@ fn both_absent_retirement_rolls_back_as_a_batch() -> Result<()> {
         },
     )
 }
+
+#[test]
+fn case_alias_rename_holds_both_sides_across_passes() -> Result<()> {
+    let mut listings = 0;
+    let mut downloads = 0;
+    with_syncer(
+        |request, _, _| match request {
+            LIST => {
+                listings += 1;
+                let name = if listings == 1 { "BÜdget.txt" } else { "büdget.txt" };
+                Ok(listing(vec![file(name, 1)]))
+            }
+            "GET /blob/7" => {
+                downloads += 1;
+                Ok("cloud".into())
+            }
+            _ => bail!("unexpected mutation: {request}"),
+        },
+        |mut sync| {
+            assert_eq!(sync.sync_once()?.downloaded, 1);
+            let before = sync.baseline.clone();
+            for _ in 0..2 {
+                let report = sync.sync_once()?;
+                assert_eq!((report.downloaded, report.uploaded, report.deleted_local, report.deleted_remote), (0, 0, 0, 0));
+                assert!(report.conflicts > 0);
+                assert_eq!(fs::read(sync.abs("BÜdget.txt"))?, b"cloud");
+                assert_eq!(fs::read_dir(sync.root())?.count(), 1);
+                assert_eq!(sync.baseline, before);
+            }
+            assert_eq!(reopen(sync, SyncOptions::default())?.baseline, before);
+            Ok(())
+        },
+    )?;
+    assert_eq!((listings, downloads), (3, 1));
+    Ok(())
+}
+
+#[test]
+fn case_alias_remote_pair_is_held_but_exact_duplicates_still_fail() -> Result<()> {
+    let mut first = true;
+    with_syncer(
+        |request, _, _| {
+            assert_eq!(request, LIST);
+            let mut second = file(if first { "Doc" } else { "doc" }, 1);
+            second["id"] = json!(8);
+            first = false;
+            Ok(listing(vec![file("doc", 1), second]))
+        },
+        |mut sync| {
+            let report = sync.sync_once()?;
+            assert!(report.conflicts > 0);
+            assert_eq!(report.downloaded, 0);
+            assert_eq!(sync.baseline_len()?, 0);
+            assert!(sync.sync_once().unwrap_err().to_string().contains("ambiguous WPS sync path"));
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn case_alias_cannot_settle_a_pending_remote_delete() -> Result<()> {
+    let mut submitted = false;
+    with_syncer(
+        |request, _, _| match request {
+            LIST if submitted => {
+                let mut replacement = file("Doc", 1);
+                replacement["id"] = json!(8);
+                Ok(listing(vec![replacement]))
+            }
+            LIST => Ok(listing(vec![file("doc", 1)])),
+            "GET /blob/7" => Ok("cloud".into()),
+            "POST /api/v3/groups/1/files/batch/delete" if !submitted => {
+                submitted = true;
+                Ok(json!({"result":"unknown"}).to_string())
+            }
+            _ => bail!("unexpected request: {request}"),
+        },
+        |mut sync| {
+            assert_eq!(sync.sync_once()?.downloaded, 1);
+            let before = sync.baseline.clone();
+            fs::remove_file(sync.abs("doc"))?;
+            assert!(sync.sync_once().is_err());
+            let mut sync = reopen(sync, SyncOptions::default())?;
+            assert!(sync.sync_once().unwrap_err().to_string().contains("deletion unresolved"));
+            assert_eq!(sync.baseline, before);
+            assert_eq!(sync.baseline_len()?, 1);
+            sync.db.query_row("SELECT 1 FROM sync_meta WHERE key='remote_delete_v1'", [], |_| Ok(()))?;
+            Ok(())
+        },
+    )
+}

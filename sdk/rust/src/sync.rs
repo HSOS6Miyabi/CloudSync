@@ -485,13 +485,15 @@ impl Syncer {
     /// planning rounds within this same call.
     pub fn sync_once(&mut self) -> Result<SyncReport> {
         let mut report = SyncReport::default();
+        // A conflict-copy round must not release a spelling held earlier in this pass.
+        let mut case_aliases = BTreeSet::new();
         for _ in 0..MAX_PLAN_ROUNDS {
             self.root_lease.verify(&self.root)?;
             let (local, skipped) = self.scan_local()?;
             let remote = self.scan_remote()?;
             self.root_lease.verify(&self.root)?;
-            let pending = self.reconcile_delete(&remote)?;
-            let mut plan = plan_actions(&local, &remote, &self.baseline, &self.options, &self.pending_restore)?;
+            let mut plan = plan_actions(&local, &remote, &self.baseline, &self.options, &self.pending_restore, &mut case_aliases)?;
+            let pending = self.reconcile_delete(&remote, &case_aliases)?;
             if let Some(path) = &pending { remote_delete::hold(&mut plan, path); }
             report.conflicts += plan.conflicts;
             if !plan.renames.is_empty() {
@@ -656,7 +658,7 @@ impl Syncer {
     fn scan_remote(&self) -> Result<BTreeMap<String, RemoteNode>> {
         let mut out = BTreeMap::new();
         let mut ids = BTreeSet::new();
-        let mut names = BTreeSet::new();
+        let mut names = BTreeMap::new();
         let mut stack: Vec<(String, i64, usize)> = vec![(String::new(), self.scope.folder_id, 1)];
         while let Some((prefix, parent_id, depth)) = stack.pop() {
             ensure!(depth <= MAX_REMOTE_DEPTH, "WPS folder nesting exceeds {MAX_REMOTE_DEPTH} levels under {prefix:?}");
@@ -674,8 +676,12 @@ impl Syncer {
                 ensure!(!child.fname.contains('/') && !child.fname.is_empty(), "WPS returned an invalid directory entry under {prefix:?}");
                 let path = if prefix.is_empty() { child.fname.clone() } else { format!("{prefix}/{}", child.fname) };
                 ensure!(valid_path(&path), "WPS entry sanitized to an unsupported local path: {path}");
-                ensure!(names.insert(path.to_lowercase()), "ambiguous WPS sync path: {path}");
-                if path.split('/').any(|part| part.starts_with('.')) || self.globs.is_match(&path) {
+                let excluded = path.split('/').any(|part| part.starts_with('.')) || self.globs.is_match(&path);
+                if let Some(previous_excluded) = names.insert(path.to_lowercase(), excluded) {
+                    // Only distinct, visible spellings can both reach the planner.
+                    ensure!(!excluded && !previous_excluded && !out.contains_key(&path), "ambiguous WPS sync path: {path}");
+                }
+                if excluded {
                     continue;
                 }
                 ensure!(out.len() < MAX_REMOTE_NODES, "WPS folder contains more than {MAX_REMOTE_NODES} synchronized entries");
@@ -1014,10 +1020,26 @@ fn plan_actions(
     baseline: &BTreeMap<String, Baseline>,
     options: &SyncOptions,
     pending_restore: &BTreeSet<String>,
+    case_aliases: &mut BTreeSet<String>,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
     let keys: BTreeSet<&String> = local.keys().chain(remote.keys()).chain(baseline.keys()).collect();
+    // Exact keys alone turn a case-only rename into a transfer followed by
+    // deletion of the same object on a case-insensitive filesystem.
+    let prior = case_aliases.len();
+    let mut spellings = BTreeMap::new();
+    for &path in &keys {
+        if let Some(previous) = spellings.insert(path.to_lowercase(), path) {
+            case_aliases.insert(previous.clone());
+            case_aliases.insert(path.clone());
+        }
+    }
+    drop(spellings);
+    plan.conflicts += case_aliases.len() - prior;
     for path in keys {
+        if !case_aliases.is_empty() && prefixes(path).any(|p| case_aliases.contains(p)) {
+            continue;
+        }
         let local_node = local.get(path);
         let remote_node = remote.get(path);
         let base = baseline.get(path);
@@ -1134,6 +1156,14 @@ fn plan_actions(
             (None, None) => plan.absent.push(path.clone()),
         }
     }
+    if !case_aliases.is_empty() {
+        // An ancestor rename or directory delete would also move a held
+        // subtree or erase its baseline. Independent siblings may still sync.
+        let protected: BTreeSet<_> = case_aliases.iter().flat_map(|p| prefixes(p)).collect();
+        plan.renames.retain(|(from, to)| !protected.contains(from.as_str()) && !protected.contains(to.as_str()));
+        plan.actions.retain(|a| !matches!(a, Action::DeleteLocalDir { .. } | Action::DeleteRemoteDir { .. })
+            || !protected.contains(a.path()));
+    }
     Ok(plan)
 }
 
@@ -1162,7 +1192,7 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("remote.txt".to_string(), remote_file(7, "remote.txt", "aa", 4, 100, 1));
         remote.insert("same.txt".to_string(), remote_file(8, "same.txt", "bb", 3, 100, 1));
-        let plan = plan_actions(&local, &remote, &BTreeMap::new(), &SyncOptions::default(), &BTreeSet::new()).unwrap();
+        let plan = plan_actions(&local, &remote, &BTreeMap::new(), &SyncOptions::default(), &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
         assert_eq!(plan.conflicts, 1, "both-created same path is a conflict under copy policy");
         assert!(plan.actions.contains(&Action::Upload { path: "local.txt".into() }));
         assert!(plan.actions.contains(&Action::Download { path: "remote.txt".into() }));
@@ -1181,7 +1211,7 @@ mod tests {
         let baseline_local = local_file(&h("0"), 5, 5);
         let baseline_remote = remote_file(9, "doc.txt", "old", 5, 5, 1);
         base.insert("doc.txt".into(), base_for("doc.txt", &baseline_local, &baseline_remote));
-        let plan = plan_actions(&local, &remote, &base, &SyncOptions::default(), &BTreeSet::new()).unwrap();
+        let plan = plan_actions(&local, &remote, &base, &SyncOptions::default(), &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
         assert_eq!(plan.conflicts, 1);
         assert_eq!(plan.renames.len(), 1);
         assert_eq!(plan.renames[0].0, "doc.txt");
@@ -1190,7 +1220,7 @@ mod tests {
         // Next round: the original path is remote-only and pending-restore, so
         // the cloud version is downloaded regardless of delete policy.
         let local_after: BTreeMap<String, LocalNode> = BTreeMap::new();
-        let planned = plan_actions(&local_after, &remote, &base, &SyncOptions::default(), &BTreeSet::from(["doc.txt".into()])).unwrap();
+        let planned = plan_actions(&local_after, &remote, &base, &SyncOptions::default(), &BTreeSet::from(["doc.txt".into()]), &mut BTreeSet::new()).unwrap();
         assert_eq!(planned.actions, vec![Action::Download { path: "doc.txt".into() }]);
     }
 
@@ -1205,17 +1235,17 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("doc.txt".into(), remote_file(2, "doc.txt", "new", 5, 4, 2));
         let latest = SyncOptions::default().with_conflict_policy(ConflictPolicy::Latest);
-        let plan = plan_actions(&local, &remote, &base, &latest, &BTreeSet::new()).unwrap();
+        let plan = plan_actions(&local, &remote, &base, &latest, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
         assert_eq!(plan.actions, vec![Action::Upload { path: "doc.txt".into() }]);
 
         // Equal timestamps favour the local file.
-        let plan = plan_actions(&local, &remote, &base, &latest, &BTreeSet::new()).unwrap();
+        let plan = plan_actions(&local, &remote, &base, &latest, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
         assert_eq!(plan.actions, vec![Action::Upload { path: "doc.txt".into() }]);
 
         // Remote newer -> download.
         remote.get_mut("doc.txt").unwrap().mtime = 6;
         remote.get_mut("doc.txt").unwrap().fver = 3;
-        let plan = plan_actions(&local, &remote, &base, &latest, &BTreeSet::new()).unwrap();
+        let plan = plan_actions(&local, &remote, &base, &latest, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
         assert_eq!(plan.actions, vec![Action::Download { path: "doc.txt".into() }]);
     }
 
@@ -1228,16 +1258,16 @@ mod tests {
 
         let mut local = BTreeMap::new();
         local.insert("gone.txt".into(), local_node.clone());
-        let plan = plan_actions(&local, &BTreeMap::new(), &base, &SyncOptions::default(), &BTreeSet::new()).unwrap();
+        let plan = plan_actions(&local, &BTreeMap::new(), &base, &SyncOptions::default(), &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
         assert_eq!(plan.actions, vec![Action::DeleteLocalFile { path: "gone.txt".into() }]);
 
         let keep = SyncOptions::default().keep_deleted();
-        let plan = plan_actions(&local, &BTreeMap::new(), &base, &keep, &BTreeSet::new()).unwrap();
+        let plan = plan_actions(&local, &BTreeMap::new(), &base, &keep, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
         assert!(plan.actions.is_empty(), "keep_deleted must not delete an unchanged local file");
 
         let mut local_changed = local.clone();
         local_changed.insert("gone.txt".into(), local_file(&h("b"), 5, 20));
-        let plan = plan_actions(&local_changed, &BTreeMap::new(), &base, &SyncOptions::default(), &BTreeSet::new()).unwrap();
+        let plan = plan_actions(&local_changed, &BTreeMap::new(), &base, &SyncOptions::default(), &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
         assert_eq!(plan.actions, vec![Action::Upload { path: "gone.txt".into() }], "local edit must survive a cloud deletion");
     }
 
@@ -1250,11 +1280,35 @@ mod tests {
         let mut remote = BTreeMap::new();
         remote.insert("both".into(), dir("both"));
         remote.insert("remote-only".into(), dir("remote-only"));
-        let plan = plan_actions(&local, &remote, &BTreeMap::new(), &SyncOptions::default(), &BTreeSet::new()).unwrap();
+        let plan = plan_actions(&local, &remote, &BTreeMap::new(), &SyncOptions::default(), &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
         assert!(plan.actions.contains(&Action::RememberDir { path: "both".into() }));
         assert!(plan.actions.contains(&Action::CreateRemoteDir { path: "local-only".into() }));
         assert!(plan.actions.contains(&Action::CreateLocalDir { path: "remote-only".into() }));
         assert!(plan.renames.is_empty());
+    }
+
+    #[test]
+    fn case_aliases_block_actions_and_retirement_in_the_plan() {
+        let item = local_file(&h("a"), 5, 10);
+        let cloud = remote_file(7, "budget.txt", "sha", 5, 10, 1);
+        let base = Baseline::from_parts(&item, &cloud);
+        let local = BTreeMap::from([
+            ("Budget.txt".into(), item.clone()), ("restored".into(), item.clone()),
+            ("Docs/new".into(), item.clone()), ("other".into(), item),
+        ]);
+        let remote = BTreeMap::from([("budget.txt".into(), cloud)]);
+        let baseline = BTreeMap::from([
+            ("Budget.txt".into(), base.clone()), ("Restored".into(), base.clone()),
+            ("Docs".into(), base.clone()), ("docs".into(), base),
+        ]);
+        let mut held = BTreeSet::new();
+        let plan = plan_actions(&local, &remote, &baseline, &SyncOptions::default(), &BTreeSet::new(), &mut held).unwrap();
+        assert_eq!(plan.actions, vec![Action::Upload { path: "other".into() }]);
+        assert!(plan.renames.is_empty());
+        assert!(plan.absent.is_empty());
+        assert!(plan.conflicts > 0);
+        let next = plan_actions(&local, &BTreeMap::new(), &baseline, &SyncOptions::default(), &BTreeSet::new(), &mut held).unwrap();
+        assert_eq!(next.actions, plan.actions, "hold persists across planning rounds");
     }
 
     #[test]

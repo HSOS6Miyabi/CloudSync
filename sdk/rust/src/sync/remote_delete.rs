@@ -189,6 +189,7 @@ impl Syncer {
     pub(super) fn reconcile_delete(
         &mut self,
         remote: &BTreeMap<String, RemoteNode>,
+        case_aliases: &BTreeSet<String>,
     ) -> Result<Option<String>> {
         let raw: Option<String> = self
             .db
@@ -200,6 +201,10 @@ impl Syncer {
         let intent: Intent = serde_json::from_str(&raw)?;
         intent.check(&self.db)?;
         intent.check_local(self)?;
+        // Do not settle (and remove the baseline of) an ambiguous spelling.
+        if case_aliases.iter().any(|path| overlaps(path, &intent.path)) {
+            return Ok(Some(intent.path));
+        }
         let b = &intent.baseline;
         for (path, node) in remote {
             if node.group_id == b.group_id && node.id == b.remote_id {
