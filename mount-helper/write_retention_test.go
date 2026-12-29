@@ -233,3 +233,164 @@ func TestVFSRenameRemapsOpenWriteSession(t *testing.T) {
 		t.Fatalf("renamed path content = %q, want NEW", renamed)
 	}
 }
+
+func stageFile(t *testing.T, v *VFS, name, data string, flag int) File {
+	t.Helper()
+	f, err := v.OpenFile(name, flag, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte(data)); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func checkNoStaging(t *testing.T, v *VFS) {
+	t.Helper()
+	if files := stagingFiles(t, v.opts.CacheDir); len(files) != 0 {
+		t.Errorf("unexpected staging files: %v", files)
+	}
+	if _, err := os.Stat(v.recoveryManifestPath()); !os.IsNotExist(err) {
+		t.Errorf("expected no recovery manifest, got %v", err)
+	}
+}
+
+func TestVFSRemoveStagedFile(t *testing.T) {
+	for _, name := range []string{"existing", "new"} {
+		t.Run(name, func(t *testing.T) {
+			v, b := newFlakyVFS(t, CacheModeWrites, t.TempDir())
+			defer v.Close()
+			flag := os.O_RDWR
+			if name == "existing" {
+				b.files[name] = []byte("old")
+			} else {
+				flag |= os.O_CREATE
+			}
+			f := stageFile(t, v, name, "dirty", flag)
+			defer f.Close()
+			if err := v.Remove(name); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := v.Stat(name); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("removed name still visible: %v", err)
+			}
+			// The old handle still owns the bytes, but no longer owns the name.
+			if _, err := f.WriteAt([]byte("!"), 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, 5)
+			if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "!irty" {
+				t.Fatalf("removed handle read = %q, %v", buf, err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := b.files[name]; ok {
+				t.Error("removed file was uploaded again")
+			}
+			checkNoStaging(t, v)
+		})
+	}
+}
+
+func TestVFSRenameOverRetainedTarget(t *testing.T) {
+	v, b := newFlakyVFS(t, CacheModeWrites, t.TempDir())
+	defer v.Close()
+	b.files["source"] = []byte("fresh")
+	b.files["target"] = []byte("old")
+	f := stageFile(t, v, "/target", "stale", os.O_RDWR)
+	b.failCreate.Store(true)
+	if err := f.Close(); err == nil {
+		t.Fatal("expected failed upload")
+	}
+	b.failCreate.Store(false)
+	if err := v.Rename("/source", "/target"); err != nil {
+		t.Fatal(err)
+	}
+	checkNoStaging(t, v)
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(b.files["target"]); got != "fresh" {
+		t.Fatalf("renamed target = %q, want fresh", got)
+	}
+}
+
+func TestVFSRenameNewStagedFile(t *testing.T) {
+	v, b := newFlakyVFS(t, CacheModeWrites, t.TempDir())
+	defer v.Close()
+	f := stageFile(t, v, "/tmp", "fresh", os.O_CREATE|os.O_RDWR)
+	if err := v.Rename("/tmp", "/final"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := b.files["tmp"]; ok || string(b.files["final"]) != "fresh" {
+		t.Fatalf("unexpected files after close: %q", b.files)
+	}
+	checkNoStaging(t, v)
+}
+
+func TestVFSRenameOverOpenTarget(t *testing.T) {
+	v, b := newFlakyVFS(t, CacheModeWrites, t.TempDir())
+	defer v.Close()
+	b.files["source"] = []byte("old")
+	b.files["target"] = []byte("old")
+	src := stageFile(t, v, "source", "fresh", os.O_RDWR)
+	dst := stageFile(t, v, "target", "stale", os.O_RDWR)
+	if err := v.Rename("source", "target"); err != nil {
+		t.Fatal(err)
+	}
+	b.failCreate.Store(true)
+	if err := src.Close(); err == nil {
+		t.Fatal("expected failed upload")
+	}
+	b.failCreate.Store(false)
+	if err := dst.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(readManifest(t, v.opts.CacheDir), `"rel": "target"`) {
+		t.Fatal("closing the overwritten handle lost the replacement's recovery entry")
+	}
+	if err := v.Close(); err != nil || string(b.files["target"]) != "fresh" {
+		t.Fatalf("target = %q, err=%v", b.files["target"], err)
+	}
+	checkNoStaging(t, v)
+}
+
+func TestVFSDiscardStagedDescendants(t *testing.T) {
+	for _, op := range []string{"remove", "rename"} {
+		t.Run(op, func(t *testing.T) {
+			v, b := newFlakyVFS(t, CacheModeWrites, t.TempDir())
+			defer v.Close()
+			b.dirs["dir"], b.dirs["src"] = true, true
+			f := stageFile(t, v, "dir/child", "stale", os.O_CREATE|os.O_RDWR)
+			b.failCreate.Store(true)
+			if err := f.Close(); err == nil {
+				t.Fatal("expected failed upload")
+			}
+			b.failCreate.Store(false)
+			var err error
+			if op == "remove" {
+				err = v.Remove("dir")
+			} else {
+				err = v.Rename("src", "dir")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkNoStaging(t, v)
+			if err := v.Close(); err != nil || len(b.files) != 0 {
+				t.Fatalf("unmount after %s: files=%q, err=%v", op, b.files, err)
+			}
+		})
+	}
+}

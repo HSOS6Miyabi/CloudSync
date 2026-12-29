@@ -73,8 +73,12 @@ type VFS struct {
 
 	rangeCache *rangeCache
 
-	writeMu sync.Mutex
-	writes  map[string]*writeSession
+	// Exclude writer opens and uploads while Remove/Rename change the
+	// backend and detach/remap sessions. Lock before writeMu, then s.mu;
+	// writeMu need not span the backend remove/rename request.
+	namespaceMu sync.RWMutex
+	writeMu     sync.Mutex
+	writes      map[string]*writeSession
 	// recovery records upload failures whose staged data is intentionally
 	// retained on disk for retry/recovery; guarded by writeMu.
 	recovery map[string]recoveryEntry
@@ -129,6 +133,7 @@ func (v *VFS) readOnly() bool {
 func (v *VFS) Close() error {
 	var first error
 	v.closeOnce.Do(func() {
+		v.namespaceMu.Lock()
 		v.closed.Store(true)
 		// Forced unmount must not discard dirty staging data. Retry every
 		// pending or previously failed upload before closing backend resources;
@@ -189,6 +194,7 @@ func (v *VFS) Close() error {
 		}
 		v.writeRecoveryLocked()
 		v.writeMu.Unlock()
+		v.namespaceMu.Unlock()
 		v.cancel()
 		if v.rangeCache != nil {
 			if err := v.rangeCache.Close(); first == nil {
@@ -544,15 +550,16 @@ func (v *VFS) Stat(name string) (os.FileInfo, error) {
 }
 
 type writeSession struct {
-	v        *VFS
-	rel      string
-	f        *os.File
-	path     string
-	refs     int
-	dirty    bool
-	retained bool
-	lastErr  error
-	mu       sync.Mutex
+	v         *VFS
+	rel       string
+	f         *os.File
+	path      string
+	refs      int
+	dirty     bool
+	retained  bool
+	discarded bool
+	lastErr   error
+	mu        sync.Mutex
 }
 
 // recoveryEntry is one retained staging file recorded in recovery.json for a
@@ -618,7 +625,7 @@ func (s *writeSession) syncLocked() error {
 	if s.f == nil {
 		return os.ErrClosed
 	}
-	if !s.dirty {
+	if !s.dirty || s.discarded {
 		return nil
 	}
 	if err := s.f.Sync(); err != nil {
@@ -912,6 +919,11 @@ func (f *vfsFile) failClosed() error {
 }
 
 func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
+	writeIntent := flag&(os.O_WRONLY|os.O_RDWR|os.O_APPEND|os.O_TRUNC) != 0
+	if writeIntent {
+		v.namespaceMu.RLock()
+		defer v.namespaceMu.RUnlock()
+	}
 	if v.closed.Load() {
 		return nil, os.ErrClosed
 	}
@@ -936,7 +948,6 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 	if !exists && flag&os.O_CREATE == 0 {
 		return nil, os.ErrNotExist
 	}
-	writeIntent := flag&(os.O_WRONLY|os.O_RDWR|os.O_APPEND|os.O_TRUNC) != 0
 	if writeIntent && v.readOnly() {
 		return nil, os.ErrPermission
 	}
@@ -1043,7 +1054,7 @@ func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 			_ = s.f.Close()
 			s.f = nil
 		}
-		if s.dirty {
+		if s.dirty && !s.discarded {
 			// Upload failed or the session still holds unsynced data: retain
 			// the staging file and the session so the next close/open or the
 			// unmount Close retries the upload. Never delete the only copy.
@@ -1060,13 +1071,13 @@ func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 			s.mu.Unlock()
 			return err
 		}
-		// Uploaded successfully (or never dirtied): only now remove staging.
+		// A discarded handle no longer owns the name or its recovery entry.
 		_ = os.Remove(s.path)
-		delete(v.recovery, s.rel)
 		if v.writes[s.rel] == s {
 			delete(v.writes, s.rel)
+			delete(v.recovery, s.rel)
+			v.writeRecoveryLocked()
 		}
-		v.writeRecoveryLocked()
 		s.mu.Unlock()
 		return upErr
 	}
@@ -1313,6 +1324,8 @@ func (f *vfsFile) Sync() error {
 	if f.session == nil {
 		return nil
 	}
+	f.v.namespaceMu.RLock()
+	defer f.v.namespaceMu.RUnlock()
 	f.session.mu.Lock()
 	defer f.session.mu.Unlock()
 	return f.session.syncLocked()
@@ -1354,6 +1367,8 @@ func (f *vfsFile) Close() error {
 	if s == nil {
 		return nil
 	}
+	f.v.namespaceMu.RLock()
+	defer f.v.namespaceMu.RUnlock()
 	err := f.v.releaseWrite(s, true)
 	if err != nil {
 		log.Printf("mount: upload of %s failed: %v", f.rel, err)
@@ -1397,6 +1412,8 @@ func (v *VFS) Mkdir(name string, perm os.FileMode) error {
 
 // Remove implements gofs.FileSystem.
 func (v *VFS) Remove(name string) error {
+	v.namespaceMu.Lock()
+	defer v.namespaceMu.Unlock()
 	if v.closed.Load() {
 		return os.ErrClosed
 	}
@@ -1410,19 +1427,28 @@ func (v *VFS) Remove(name string) error {
 	if rel == "." {
 		return os.ErrPermission
 	}
-	actual, _, err := v.lookup(v.ctx, rel)
+	actual, e, err := v.lookup(v.ctx, rel)
 	if err != nil {
 		return err
 	}
-	if err := v.backend.Remove(v.ctx, actual); err != nil {
+	err = v.backend.Remove(v.ctx, actual)
+	v.writeMu.Lock()
+	if err != nil && !(errors.Is(err, os.ErrNotExist) && v.writes[actual] != nil) {
+		v.writeMu.Unlock()
 		return mapBackendError(err)
 	}
+	if v.discardWriteSessionsLocked(actual, e.IsDir) {
+		v.writeRecoveryLocked()
+	}
+	v.writeMu.Unlock()
 	v.afterMutation(actual)
 	return nil
 }
 
 // Rename implements gofs.FileSystem.
 func (v *VFS) Rename(source, target string) error {
+	v.namespaceMu.Lock()
+	defer v.namespaceMu.Unlock()
 	if v.closed.Load() {
 		return os.ErrClosed
 	}
@@ -1440,7 +1466,7 @@ func (v *VFS) Rename(source, target string) error {
 	if oldRel == "." || newRel == "." {
 		return os.ErrPermission
 	}
-	oldActual, _, err := v.lookup(v.ctx, oldRel)
+	oldActual, e, err := v.lookup(v.ctx, oldRel)
 	if err != nil {
 		return err
 	}
@@ -1450,30 +1476,69 @@ func (v *VFS) Rename(source, target string) error {
 	}
 	// Preserve the target's requested spelling (the destination might not
 	// exist yet); only the source needs canonical case.
-	if err := v.backend.Rename(v.ctx, oldActual, newRel); err != nil {
-		return mapBackendError(err)
+	if oldActual == newRel {
+		return nil
 	}
-	v.remapWriteSessions(oldActual, newRel)
+	if strings.HasPrefix(newRel, oldActual+"/") || strings.HasPrefix(oldActual, newRel+"/") {
+		return os.ErrInvalid
+	}
+	if err := v.backend.Rename(v.ctx, oldActual, newRel); err != nil {
+		// A new staged file has no backend source yet. Do not mistake a
+		// missing destination parent or another rename failure for that case.
+		if _, staged := v.sessionEntry(oldActual); !staged || !errors.Is(err, os.ErrNotExist) {
+			return mapBackendError(err)
+		}
+		if _, serr := v.backend.Stat(v.ctx, oldActual); !errors.Is(serr, os.ErrNotExist) {
+			return mapBackendError(err)
+		}
+		if dst, derr := v.backend.Stat(v.ctx, newRel); derr != nil && !errors.Is(derr, os.ErrNotExist) {
+			return mapBackendError(derr)
+		} else if dst.IsDir {
+			return os.ErrExist
+		}
+	}
+	v.remapWriteSessions(oldActual, newRel, e.IsDir)
 	v.invalidateSubtree(oldActual)
 	v.invalidateSubtree(newRel)
 	v.clearMeta()
 	return nil
 }
 
-// remapWriteSessions follows open write sessions (and their recovery entries)
-// across a rename so a later close/uploads target the new path instead of
-// resurrecting the old name. Caller must hold neither writeMu nor any s.mu.
-func (v *VFS) remapWriteSessions(oldRel, newRel string) {
+// discardWriteSessionsLocked unlinks staged files without invalidating any
+// open handles. The last reference removes the bytes but must never upload
+// them again. Caller holds writeMu and publishes the updated manifest.
+func (v *VFS) discardWriteSessionsLocked(rel string, dir bool) bool {
+	changed := false
+	for key, s := range v.writes {
+		if key != rel && !(dir && strings.HasPrefix(key, rel+"/")) {
+			continue
+		}
+		delete(v.writes, key)
+		delete(v.recovery, key)
+		s.mu.Lock()
+		s.dirty, s.retained, s.discarded = false, false, true
+		if s.refs == 0 {
+			_ = os.Remove(s.path)
+		}
+		s.mu.Unlock()
+		changed = true
+	}
+	return changed
+}
+
+// remapWriteSessions replaces destination sessions before moving the source
+// and its recovery records. Caller must hold neither writeMu nor any s.mu.
+func (v *VFS) remapWriteSessions(oldRel, newRel string, dir bool) {
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
 	prefix := oldRel + "/"
-	changed := false
+	changed := v.discardWriteSessionsLocked(newRel, dir)
 	for rel, s := range v.writes {
 		var suffix string
 		switch {
 		case rel == oldRel:
 			suffix = ""
-		case strings.HasPrefix(rel, prefix):
+		case dir && strings.HasPrefix(rel, prefix):
 			suffix = strings.TrimPrefix(rel, oldRel)
 		default:
 			continue
