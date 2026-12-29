@@ -161,6 +161,7 @@ public final class AllTests {
         test("sync: missing and linked local roots", AllTests::syncLocalRoot);
         test("sync: symmetric subtree exclusions", AllTests::syncExcludedTrees);
         test("sync: invalid listing names abort before mutations", AllTests::syncInvalidNames);
+        test("sync: stale local downloads and deletes conflict", AllTests::syncStaleLocal);
         test("nwafu: TOTP RFC vector, CAS AES password encryption and config env", AllTests::nwafuCryptoAndConfig);
         test("nwafu: pure-HTTP auto-login flow through Wps365Client", AllTests::nwafuAutoLoginFlow);
         test("nwafu: rejected TOTP waits for a fresh 30s window and retries", AllTests::nwafuTotpRetry);
@@ -995,6 +996,55 @@ public final class AllTests {
             Path fresh = local.resolve("fresh");
             expectSyncFailure(new WpsFolderSync(client, g, 0, fresh), null, "nameless file accepted");
             check(Files.notExists(fresh), "invalid listing did not create local root");
+        } finally {
+            deleteTree(local);
+        }
+    }
+
+    private static void syncStaleLocal() throws Exception {
+        Path local = Files.createTempDirectory("wps365-sdk-stale-");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            Wps365Client client = new Wps365Client(srv.config());
+            WpsFolderSync sync = new WpsFolderSync(client, g, 0, local);
+            long update = srv.seedFile(g, 0, "update", utf8("base"));
+            long remove = srv.seedFile(g, 0, "remove", utf8("base"));
+            long touched = srv.seedFile(g, 0, "touched", utf8("base"));
+            sync.sync(null);
+            Map<String, Object> before = syncEntries(local);
+            srv.mutateFile(update, utf8("remote"));
+            client.delete(g, remove);
+            client.delete(g, touched);
+            srv.seedFile(g, 0, "appeared", utf8("new remote"));
+
+            // This remote-only row is visited after the local scan, before reconciliation.
+            SyncReport report = sync.sync(SyncOptions.builder().exclude(rel -> {
+                if (rel.equals("appeared")) {
+                    try {
+                        Files.writeString(local.resolve(rel), "mine", StandardOpenOption.CREATE_NEW);
+                        for (String name : List.of("update", "remove")) {
+                            Path file = local.resolve(name);
+                            var mtime = Files.getLastModifiedTime(file);
+                            Files.writeString(file, "edit"); // same size and mtime; only the hash differs
+                            Files.setLastModifiedTime(file, mtime);
+                        }
+                        Files.setLastModifiedTime(local.resolve("touched"), java.nio.file.attribute.FileTime.fromMillis(1000));
+                    } catch (IOException e) {
+                        throw new java.io.UncheckedIOException(e);
+                    }
+                }
+                return false;
+            }).build());
+            eq(4L, report.unresolvedConflicts(), "local changes must conflict");
+            eq(0L, report.downloaded() + report.deletedLocal(), "no stale actions reported");
+            eq("mine", Files.readString(local.resolve("appeared")), "new local file retained");
+            eq("edit", Files.readString(local.resolve("update")), "edit not overwritten");
+            eq("edit", Files.readString(local.resolve("remove")), "edit not deleted");
+            eq("base", Files.readString(local.resolve("touched")), "mtime change not ignored");
+            eq(before, syncEntries(local), "conflicted baselines unchanged");
+            check(names(local).stream().noneMatch(n -> n.startsWith(".wps-sync-tmp-")), "no temp files left");
+            sync.sync(SyncOptions.builder().conflictPolicy(ConflictPolicy.PREFER_LOCAL).build());
+            eq("edit", text(srv.content(srv.fileId(g, 0, "remove"))), "fresh pass uploads surviving edit");
         } finally {
             deleteTree(local);
         }
