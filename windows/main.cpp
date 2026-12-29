@@ -60,6 +60,7 @@
 #include "explorer_processing_notice.h"
 #include "explorer_schema_status_view.h"
 #include "explorer_joint_v3_desktop_route.h"
+#include "conflict_pending_decision_route.h"
 #include "r2_7_workspace_options_view.h"
 #include "cloud_media_http.h"
 #include "agent_exit_drain_contract.h"
@@ -2427,6 +2428,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(syncPageNow){auto label=ui::htr(child?L"Sync now":L"Open connection settings");syncPageNow.Content(box_value(label));Automation::AutomationProperties::SetName(syncPageNow,label);syncPageNow.IsEnabled(!sync_protectively_held()&&!quitting&&!detaching&&panelStatusTitle!=L"Disconnecting"&&(!child||(!paused&&pauseTransition==PauseTransition::Idle)));}
         if(syncPagePause){auto label=ui::htr(pause_action_key());syncPagePause.Content(box_value(label));Automation::AutomationProperties::SetName(syncPagePause,label);syncPagePause.Visibility(child?Visibility::Visible:Visibility::Collapsed);syncPagePause.IsEnabled(pause_action_enabled());}
         if(syncPageFolder){syncPageFolder.Visibility(child?Visibility::Visible:Visibility::Collapsed);syncPageFolder.IsEnabled(child&&!activeRoot.empty()&&!quitting);}
+        conflict_decision_sync_from_app();
     }
     void open_current_connection_settings(){
         show_settings(1);if(!workspaceList)return;for(uint32_t i=0;i<workspaceList.Items().Size();++i){auto item=workspaceList.Items().GetAt(i).try_as<ListViewItem>();if(item&&item.Tag()&&std::wstring(unbox_value<hstring>(item.Tag()))==profileId){workspaceList.SelectedIndex(static_cast<int>(i));break;}}
@@ -2460,7 +2462,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         progress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);statusIcon.Visibility(busy?Visibility::Collapsed:Visibility::Visible);
         statusIcon.Glyph(icon==state_permanent_error?L"\uE711":icon==state_conflict?L"\uE7BA":icon==state_error?L"\uE917":icon==state_paused?L"\uE769":icon==state_offline?L"\uE753":icon==state_syncing?L"\uE895":L"\uE73E");
         apply_panel_status_icon_theme();
-        wasBusy=busy;refresh_panel_sync_action();tray_update(icon,hstring(shownTitle));apply_taskbar_overlay(icon);request_transfer_render();
+        wasBusy=busy;refresh_panel_sync_action();conflict_decision_sync_from_app();tray_update(icon,hstring(shownTitle));apply_taskbar_overlay(icon);request_transfer_render();
     }
     void report_operation_error(std::wstring const& message,bool synchronizationStartup){
         add_log(message);
@@ -8879,6 +8881,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         });
         syncOverview.Children().Append(syncActionBar);
         syncOverviewCard=setting_card(L"Current workspace status",L"",syncOverview);syncOverviewCard.Visibility(Visibility::Collapsed);syncPage.Children().Append(syncOverviewCard);
+        syncPage.Children().Append(conflict_decision_build_card());
         auto wizardCallout=StackPanel();wizardCallout.Spacing(8);
         wizardCallout.Children().Append(text(L"Set up CloudSync in a few steps",16,true));
         wizardCallout.Children().Append(subdued(L"Not sure which option fits? The Setup wizard explains your choices and lets you review settings before connecting. Access testing is optional."));
@@ -9711,6 +9714,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
 #include "direct_selection_app.h"
 #include "explorer_joint_v3_desktop_app.h"
+#include "conflict_pending_decision_ui.h"
 // R2-1 insertion slot: managed_packed_desktop_app.h will be included here on R2-1 handoff.
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 #include "first_use_local_test.h"
