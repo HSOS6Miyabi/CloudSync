@@ -346,6 +346,10 @@ struct Plan {
     actions: Vec<Action>,
     /// Baseline-only paths, subject to scan coverage and a successful pass.
     absent: Vec<String>,
+    /// Old key and witnessed pair at its new spelling. Never deletion evidence.
+    rekeys: Vec<(String, Baseline)>,
+    /// Folded groups with stale rows that can block a new restore intent.
+    stale_aliases: BTreeSet<String>,
     /// Local paths to rename to a conflict-copy path before the next round.
     renames: Vec<(String, String)>,
     conflicts: usize,
@@ -492,20 +496,46 @@ impl Syncer {
             let (local, skipped) = self.scan_local()?;
             let remote = self.scan_remote()?;
             self.root_lease.verify(&self.root)?;
+            let pending = self.reconcile_delete(&local, &remote, &mut case_aliases)?;
             let mut plan = plan_actions(&local, &remote, &self.baseline, &self.options, &self.pending_restore, &mut case_aliases)?;
-            let pending = self.reconcile_delete(&remote, &case_aliases)?;
             if let Some(path) = &pending { remote_delete::hold(&mut plan, path); }
             report.conflicts += plan.conflicts;
+            let covered = |path: &str| self.can_retire(path) && !prefixes(path).any(|p| skipped.contains(p));
+            // A new durable restore would hold its own stale aliases even on
+            // restart. Defer the rename if we can't retire those rows first.
+            let mut blocked = BTreeSet::new();
+            plan.absent.retain(|path| {
+                let eligible = pending.is_none() && covered(path);
+                if !eligible && !plan.renames.is_empty() && plan.stale_aliases.contains(&path.to_lowercase()) {
+                    blocked.insert(path.to_lowercase());
+                }
+                eligible
+            });
+            plan.renames.retain(|(from, to)| !overlaps_any(&blocked, &from.to_lowercase())
+                && !plan.stale_aliases.contains(&to.to_lowercase()));
             if !plan.renames.is_empty() {
+                // Only the aliases overlapping a new restore need this checkpoint.
+                if pending.is_none() && !plan.stale_aliases.is_empty() {
+                    let restores = plan.renames.iter().map(|(from, _)| from.to_lowercase()).collect();
+                    plan.absent.retain(|path| {
+                        let key = path.to_lowercase();
+                        plan.stale_aliases.contains(&key) && overlaps_any(&restores, &key)
+                    });
+                    self.retire_absent(plan.absent, Vec::new())?;
+                }
                 for (from, to) in &plan.renames {
                     self.rename_local_to_conflict(from, to)?;
                 }
                 continue;
             }
-            plan.absent.retain(|path| self.can_retire(path) && !prefixes(path).any(|p| skipped.contains(p)));
+            plan.rekeys.retain(|(old, row)| {
+                let eligible = covered(old) && covered(&row.remote_name);
+                if !eligible { report.conflicts += 1; }
+                eligible
+            });
             self.apply_actions(plan.actions, &local, &remote, &mut report)?;
             ensure!(pending.is_none(), "WPS SDK deletion unresolved; no delete was resubmitted");
-            self.retire_absent(plan.absent)?;
+            self.retire_absent(plan.absent, plan.rekeys)?;
             return Ok(report);
         }
         bail!("WPS sync conflict handling did not converge after {MAX_PLAN_ROUNDS} rounds")
@@ -542,11 +572,11 @@ impl Syncer {
     fn can_retire(&self, path: &str) -> bool {
         valid_path(path) && !path.split('/').any(|part| part.starts_with('.'))
             && !prefixes(path).any(|p| self.globs.is_match(p))
-            && !self.pending_restore.iter().any(|p| remote_delete::overlaps(p, path))
+            && !self.pending_restore.iter().any(|p| remote_delete::overlaps_case(p, path))
     }
 
-    fn retire_absent(&mut self, paths: Vec<String>) -> Result<()> {
-        if paths.is_empty() {
+    fn retire_absent(&mut self, paths: Vec<String>, rekeys: Vec<(String, Baseline)>) -> Result<()> {
+        if paths.is_empty() && rekeys.is_empty() {
             return Ok(());
         }
         self.root_lease.verify(&self.root)?;
@@ -556,10 +586,19 @@ impl Syncer {
             for path in &paths {
                 delete.execute([path])?;
             }
+            let mut rekey = tx.prepare("UPDATE sync_base SET path=?2, data=?3 WHERE path=?1")?;
+            for (old, row) in &rekeys {
+                ensure!(rekey.execute(params![old, row.remote_name, serde_json::to_string(row)?])? == 1,
+                        "missing WPS SDK alias baseline: {old}");
+            }
         }
         tx.commit()?;
         for path in paths {
             self.baseline.remove(&path);
+        }
+        for (old, row) in rekeys {
+            self.baseline.remove(&old);
+            self.baseline.insert(row.remote_name.clone(), row);
         }
         Ok(())
     }
@@ -994,24 +1033,43 @@ fn conflict_copy_path(path: &str, local: &BTreeMap<String, LocalNode>, remote: &
     bail!("unable to allocate a conflict copy path for {path}")
 }
 
-fn has_local_descendant(path: &str, local: &BTreeMap<String, LocalNode>, baseline: &BTreeMap<String, Baseline>) -> bool {
+fn has_local_descendant(path: &str, local: &BTreeMap<String, LocalNode>, baseline: &BTreeMap<String, Baseline>, stale: &BTreeSet<String>) -> bool {
     let prefix = format!("{path}/");
     local.range(prefix.clone()..).take_while(|(key, _)| key.starts_with(&prefix)).any(|(key, node)| match baseline.get(key) {
         None => true,
+        Some(_) if !stale.is_empty() && stale.contains(&key.to_lowercase()) => true,
         Some(base) => node.kind == "file" && (!base.local_matches(node) || base.kind != "file"),
     })
 }
 
-fn has_remote_descendant(path: &str, remote: &BTreeMap<String, RemoteNode>, baseline: &BTreeMap<String, Baseline>) -> bool {
+fn has_remote_descendant(path: &str, remote: &BTreeMap<String, RemoteNode>, baseline: &BTreeMap<String, Baseline>, stale: &BTreeSet<String>) -> bool {
     let prefix = format!("{path}/");
     remote.range(prefix.clone()..).take_while(|(key, _)| key.starts_with(&prefix)).any(|(key, node)| match baseline.get(key) {
         None => true,
+        Some(_) if !stale.is_empty() && stale.contains(&key.to_lowercase()) => true,
         Some(base) => node.kind == "file" && !base.remote_matches(node),
     })
 }
 
 fn prefixes(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/').map(|(i, _)| &path[..i]).chain(std::iter::once(path))
+}
+
+// Both the set and the query use lowercase full paths.
+fn overlaps_any(paths: &BTreeSet<String>, path: &str) -> bool {
+    !paths.is_empty() && (prefixes(path).any(|p| paths.contains(p))
+        || paths.range(format!("{path}/")..format!("{path}0")).next().is_some())
+}
+
+fn case_groups<'a>(keys: &BTreeSet<&'a String>) -> BTreeMap<String, Vec<&'a String>> {
+    let mut spellings = BTreeMap::new();
+    let mut groups = BTreeMap::new();
+    for &path in keys {
+        if let Some(previous) = spellings.insert(path.to_lowercase(), path) {
+            groups.entry(path.to_lowercase()).or_insert_with(|| vec![previous]).push(path);
+        }
+    }
+    groups
 }
 
 fn plan_actions(
@@ -1023,26 +1081,51 @@ fn plan_actions(
     case_aliases: &mut BTreeSet<String>,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
-    let keys: BTreeSet<&String> = local.keys().chain(remote.keys()).chain(baseline.keys()).collect();
+    let mut keys: BTreeSet<&String> = local.keys().chain(remote.keys()).chain(baseline.keys()).collect();
     // Exact keys alone turn a case-only rename into a transfer followed by
     // deletion of the same object on a case-insensitive filesystem.
     let prior = case_aliases.len();
-    let mut spellings = BTreeMap::new();
-    for &path in &keys {
-        if let Some(previous) = spellings.insert(path.to_lowercase(), path) {
-            case_aliases.insert(previous.clone());
-            case_aliases.insert(path.clone());
+    let mut held: BTreeSet<_> = case_aliases.iter().map(|p| p.to_lowercase()).collect();
+    let restores = pending_restore.iter().map(|p| p.to_lowercase()).collect();
+    for (folded, group) in case_groups(&keys) {
+        let mut live = group.iter().copied().filter(|p| local.contains_key(*p) || remote.contains_key(*p));
+        let path = live.next();
+        if live.next().is_some() || held.contains(&folded) || overlaps_any(&restores, &folded) {
+            held.insert(folded);
+            case_aliases.extend(group.into_iter().cloned());
+            continue;
+        }
+        // Folded parents sort before children. Never adopt through a held
+        // ancestor, or use an old spelling as a one-sided baseline.
+        if prefixes(&folded).any(|p| held.contains(p)) {
+            continue;
+        }
+        plan.stale_aliases.insert(folded);
+        let Some(path) = path else { continue };
+        // Exactly one stale row, no competing exact key. remote_matches
+        // includes group and file identity as well as the version fields.
+        if group.len() != 2 || baseline.contains_key(path) { continue; }
+        let old = if group[0] == path { group[1] } else { group[0] };
+        if let (Some(l), Some(r)) = (local.get(path), remote.get(path)) {
+            let base = &baseline[old];
+            if l.kind == "file" && base.local_matches(l) && base.remote_matches(r) {
+                plan.rekeys.push((old.clone(), Baseline::from_parts(l, r)));
+                keys.remove(path);
+                keys.remove(old);
+            }
         }
     }
-    drop(spellings);
     plan.conflicts += case_aliases.len() - prior;
     for path in keys {
-        if !case_aliases.is_empty() && prefixes(path).any(|p| case_aliases.contains(p)) {
+        if !held.is_empty() && prefixes(&path.to_lowercase()).any(|p| held.contains(p)) {
             continue;
         }
         let local_node = local.get(path);
         let remote_node = remote.get(path);
-        let base = baseline.get(path);
+        // A previous action may have committed the new key before retirement
+        // failed. Even then, don't propagate a deletion while aliases remain.
+        let base = baseline.get(path).filter(|_| (local_node.is_some() && remote_node.is_some())
+            || plan.stale_aliases.is_empty() || !plan.stale_aliases.contains(&path.to_lowercase()));
         match (local_node, remote_node) {
             (Some(local_node), Some(remote_node)) => {
                 if local_node.kind != remote_node.kind {
@@ -1101,7 +1184,7 @@ fn plan_actions(
                 }
                 Some(base) => {
                     if local_node.kind == "dir" {
-                        if has_local_descendant(path, local, baseline) {
+                        if has_local_descendant(path, local, baseline, &plan.stale_aliases) {
                             // New or changed local content under a cloud-deleted
                             // directory resurrects the directory.
                             plan.actions.push(Action::CreateRemoteDir { path: path.clone() });
@@ -1136,7 +1219,7 @@ fn plan_actions(
                         ensure!(remote_node.kind == "file", "pending conflict restore expected a file at {path}");
                         plan.actions.push(Action::Download { path: path.clone() });
                     } else if remote_node.kind == "dir" {
-                        if has_remote_descendant(path, remote, baseline) {
+                        if has_remote_descendant(path, remote, baseline, &plan.stale_aliases) {
                             plan.actions.push(Action::CreateLocalDir { path: path.clone() });
                         } else if options.delete_remote {
                             plan.actions.push(Action::DeleteRemoteDir { path: path.clone() });
@@ -1156,13 +1239,12 @@ fn plan_actions(
             (None, None) => plan.absent.push(path.clone()),
         }
     }
-    if !case_aliases.is_empty() {
+    if !held.is_empty() {
         // An ancestor rename or directory delete would also move a held
         // subtree or erase its baseline. Independent siblings may still sync.
-        let protected: BTreeSet<_> = case_aliases.iter().flat_map(|p| prefixes(p)).collect();
-        plan.renames.retain(|(from, to)| !protected.contains(from.as_str()) && !protected.contains(to.as_str()));
+        plan.renames.retain(|(from, to)| !overlaps_any(&held, &from.to_lowercase()) && !overlaps_any(&held, &to.to_lowercase()));
         plan.actions.retain(|a| !matches!(a, Action::DeleteLocalDir { .. } | Action::DeleteRemoteDir { .. })
-            || !protected.contains(a.path()));
+            || !overlaps_any(&held, &a.path().to_lowercase()));
     }
     Ok(plan)
 }
@@ -1298,17 +1380,89 @@ mod tests {
         ]);
         let remote = BTreeMap::from([("budget.txt".into(), cloud)]);
         let baseline = BTreeMap::from([
-            ("Budget.txt".into(), base.clone()), ("Restored".into(), base.clone()),
+            ("Budget.txt".into(), base.clone()), ("BUDGET.txt".into(), base.clone()), ("Restored".into(), base.clone()),
             ("Docs".into(), base.clone()), ("docs".into(), base),
         ]);
         let mut held = BTreeSet::new();
         let plan = plan_actions(&local, &remote, &baseline, &SyncOptions::default(), &BTreeSet::new(), &mut held).unwrap();
-        assert_eq!(plan.actions, vec![Action::Upload { path: "other".into() }]);
+        assert_eq!(held, BTreeSet::from(["BUDGET.txt".into(), "Budget.txt".into(), "budget.txt".into()]));
+        assert_eq!(plan.actions, vec![Action::Upload { path: "Docs/new".into() },
+            Action::Upload { path: "other".into() }, Action::Upload { path: "restored".into() }]);
         assert!(plan.renames.is_empty());
-        assert!(plan.absent.is_empty());
+        assert_eq!(plan.absent, ["Docs", "Restored", "docs"]);
         assert!(plan.conflicts > 0);
         let next = plan_actions(&local, &BTreeMap::new(), &baseline, &SyncOptions::default(), &BTreeSet::new(), &mut held).unwrap();
         assert_eq!(next.actions, plan.actions, "hold persists across planning rounds");
+        assert_eq!(next.absent, plan.absent);
+    }
+
+    #[test]
+    fn case_alias_stale_rows_never_authorize_deletion() {
+        let item = local_file(&h("a"), 5, 10);
+        let cloud = remote_file(7, "old", "sha", 5, 10, 1);
+        let baseline = BTreeMap::from([("old".into(), Baseline::from_parts(&item, &cloud))]);
+        let local = BTreeMap::from([("Old".into(), item)]);
+        let remote = BTreeMap::from([("Old".into(), RemoteNode { name: "Old".into(), ..cloud })]);
+        for conflict_policy in [ConflictPolicy::Copy, ConflictPolicy::Local, ConflictPolicy::Remote, ConflictPolicy::Latest] {
+            for (delete_local, delete_remote) in [(true, true), (true, false), (false, true), (false, false)] {
+                let options = SyncOptions { delete_local, delete_remote, conflict_policy, ..SyncOptions::default() };
+                let plan = |l: &_, r: &_| plan_actions(l, r, &baseline, &options, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+                let upload = plan(&local, &BTreeMap::new());
+                assert_eq!(upload.actions, [Action::Upload { path: "Old".into() }]);
+                assert_eq!(upload.absent, ["old"]);
+                let download = plan(&BTreeMap::new(), &remote);
+                assert_eq!(download.actions, [Action::Download { path: "Old".into() }]);
+                assert_eq!(download.absent, ["old"]);
+                let pair = plan(&local, &remote);
+                assert!(pair.actions.is_empty() && pair.renames.is_empty() && pair.absent.is_empty());
+                assert_eq!(pair.conflicts, 0);
+                assert_eq!(pair.rekeys.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn case_alias_interrupted_retirement_cannot_delete_a_child_or_parent() {
+        let item = local_file(&h("a"), 5, 10);
+        let cloud = remote_file(7, "dir/Doc", "sha", 5, 10, 1);
+        let dir = RemoteNode { kind: "dir".into(), ..remote_file(4, "dir", "", 0, 0, 0) };
+        let base = Baseline::from_parts(&item, &cloud);
+        let baseline = BTreeMap::from([("dir".into(), Baseline::for_dir(&dir)), ("dir/Doc".into(), base.clone()),
+            ("dir/doc".into(), Baseline { remote_name: "dir/doc".into(), ..base })]);
+        let local = BTreeMap::from([("dir".into(), LocalNode { kind: "dir".into(), ..item.clone() }), ("dir/Doc".into(), item)]);
+        let remote = BTreeMap::from([("dir".into(), dir), ("dir/Doc".into(), cloud)]);
+        let plan = |l: &_, r: &_| plan_actions(l, r, &baseline, &SyncOptions::default(), &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+        assert_eq!(plan(&local, &BTreeMap::new()).actions,
+            [Action::CreateRemoteDir { path: "dir".into() }, Action::Upload { path: "dir/Doc".into() }]);
+        assert_eq!(plan(&BTreeMap::new(), &remote).actions,
+            [Action::CreateLocalDir { path: "dir".into() }, Action::Download { path: "dir/Doc".into() }]);
+    }
+
+    #[test]
+    fn case_alias_requires_a_unique_unchanged_pair_and_no_pending_restore() {
+        let item = local_file(&h("a"), 5, 10);
+        let cloud = remote_file(7, "docs/file", "sha", 5, 10, 1);
+        let base = Baseline::from_parts(&item, &cloud);
+        let local = BTreeMap::from([("Docs/file".into(), item)]);
+        let remote = BTreeMap::from([("Docs/file".into(), RemoteNode { name: "Docs/file".into(), ..cloud })]);
+        let baseline = BTreeMap::from([("docs/file".into(), base.clone())]);
+        for pending in ["DOCS", "DOCS/FILE", "DOCS/FILE/child"] {
+            let mut held = BTreeSet::new();
+            let plan = plan_actions(&local, &remote, &baseline, &SyncOptions::default(), &BTreeSet::from([pending.into()]), &mut held).unwrap();
+            assert!(held.contains("docs/file") && held.contains("Docs/file"));
+            assert!(plan.actions.is_empty() && plan.renames.is_empty() && plan.absent.is_empty() && plan.rekeys.is_empty());
+        }
+        for baseline in [
+            BTreeMap::from([("docs/file".into(), Baseline { remote_id: 8, ..base.clone() })]),
+            BTreeMap::from([("docs/file".into(), Baseline { fver: 2, ..base.clone() })]),
+            BTreeMap::from([("docs/file".into(), base.clone()), ("DOCS/file".into(), base)]),
+        ] {
+            let plan = plan_actions(&local, &remote, &baseline, &SyncOptions::default(), &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+            assert_eq!(plan.conflicts, 1);
+            assert!(plan.actions.is_empty() && plan.rekeys.is_empty());
+            assert_eq!(plan.renames[0].0, "Docs/file");
+            assert_eq!(plan.absent.len(), baseline.len());
+        }
     }
 
     #[test]

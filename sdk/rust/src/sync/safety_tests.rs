@@ -387,3 +387,214 @@ fn case_alias_cannot_settle_a_pending_remote_delete() -> Result<()> {
         },
     )
 }
+
+#[test]
+fn case_alias_resolved_locally_rekeys_and_syncs_later_edits() -> Result<()> {
+    let mut pass = 0;
+    with_syncer(
+        |request, _, data| match request {
+            LIST => {
+                pass += 1;
+                let name = if pass == 1 { "budget.txt" } else { "Budget.txt" };
+                Ok(listing(vec![file(name, if pass == 5 { 3 } else { 1 })]))
+            }
+            "GET /blob/7" if pass == 1 => Ok("cloud".into()),
+            "GET /blob/7" if pass == 5 => Ok("later".into()),
+            "PUT /upload/7" if pass == 4 => {
+                assert_eq!(data, b"local");
+                Ok(json!({"md5":"etag","newfilename":"key"}).to_string())
+            }
+            "GET /api/v5/files/7/metadata" => Ok(json!({"result":"ok","fileinfo":file("Budget.txt", 1)}).to_string()),
+            "POST /api/v5/files/file" => {
+                assert_eq!(serde_json::from_slice::<Value>(data)?["name"], "Budget.txt");
+                Ok(json!({"result":"ok","fileinfo":file("Budget.txt", 2)}).to_string())
+            }
+            _ => bail!("unexpected request: {request}"),
+        },
+        |mut sync| {
+            assert_eq!(sync.sync_once()?.downloaded, 1);
+            let mut expected = sync.baseline["budget.txt"].clone();
+            assert!(sync.sync_once()?.conflicts > 0);
+            fs::rename(sync.abs("budget.txt"), sync.abs("Budget.txt"))?;
+            assert_eq!(sync.sync_once()?, SyncReport::default());
+            expected.remote_name = "Budget.txt".into();
+            let baseline = BTreeMap::from([("Budget.txt".into(), expected)]);
+            assert_eq!(sync.baseline, baseline);
+            let mut sync = reopen(sync, SyncOptions::default())?;
+            assert_eq!(sync.baseline, baseline);
+            fs::write(sync.abs("Budget.txt"), b"local")?;
+            assert_eq!(sync.sync_once()?, SyncReport { uploaded: 1, ..SyncReport::default() });
+            assert_eq!(sync.sync_once()?, SyncReport { downloaded: 1, ..SyncReport::default() });
+            assert_eq!(fs::read(sync.abs("Budget.txt"))?, b"later");
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn case_alias_resolved_after_edit_preserves_conflict_copy() -> Result<()> {
+    let mut pass = 0;
+    with_syncer(
+        |request, _, data| match request {
+            LIST => {
+                pass += 1;
+                Ok(listing(vec![file(if pass == 1 { "budget.txt" } else { "Budget.txt" }, 1)]))
+            }
+            "GET /blob/7" => Ok("cloud".into()),
+            "PUT /upload/7" => {
+                assert_eq!(data, b"local");
+                Ok(json!({"md5":"etag","newfilename":"key"}).to_string())
+            }
+            "POST /api/v5/files/file" => {
+                let body: Value = serde_json::from_slice(data)?;
+                let mut copy = file(body["name"].as_str().unwrap(), 1);
+                copy["id"] = json!(8);
+                Ok(json!({"result":"ok","fileinfo":copy}).to_string())
+            }
+            _ => bail!("unexpected request: {request}"),
+        },
+        |mut sync| {
+            assert_eq!(sync.sync_once()?.downloaded, 1);
+            assert!(sync.sync_once()?.conflicts > 0);
+            fs::write(sync.abs("budget.txt"), b"local")?;
+            fs::rename(sync.abs("budget.txt"), sync.abs("Budget.txt"))?;
+            // Don't create a durable restore against a stale key outside coverage.
+            let mut sync = reopen(sync, SyncOptions::default().with_excludes(["budget.txt"]))?;
+            assert_eq!(sync.sync_once()?, SyncReport { conflicts: 1, ..SyncReport::default() });
+            assert!(sync.pending_restore.is_empty());
+            assert!(sync.baseline.contains_key("budget.txt"));
+            assert_eq!(fs::read(sync.abs("Budget.txt"))?, b"local");
+            let mut sync = reopen(sync, SyncOptions::default())?;
+            assert_eq!(sync.sync_once()?, SyncReport { conflicts: 1, uploaded: 1, downloaded: 1, ..SyncReport::default() });
+            let sync = reopen(sync, SyncOptions::default())?;
+            assert!(sync.pending_restore.is_empty());
+            assert_eq!(sync.baseline.len(), 2);
+            assert!(!sync.baseline.contains_key("budget.txt"));
+            assert_eq!(sync.baseline["Budget.txt"].remote_id, 7);
+            assert_eq!(fs::read(sync.abs("Budget.txt"))?, b"cloud");
+            let copy = sync.baseline.keys().find(|p| p.starts_with("Budget (conflict ")).unwrap();
+            assert_eq!(fs::read(sync.abs(copy))?, b"local");
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn case_alias_remote_revert_releases_hold_after_reopen() -> Result<()> {
+    let mut pass = 0;
+    with_syncer(
+        |request, _, _| match request {
+            LIST => {
+                pass += 1;
+                Ok(listing(vec![file(if matches!(pass, 2 | 3) { "Doc" } else { "doc" }, 1)]))
+            }
+            "GET /blob/7" if pass == 1 => Ok("cloud".into()),
+            _ => bail!("unexpected request: {request}"),
+        },
+        |mut sync| {
+            assert_eq!(sync.sync_once()?.downloaded, 1);
+            let before = sync.baseline.clone();
+            for _ in 0..2 {
+                sync = reopen(sync, SyncOptions::default())?;
+                let report = sync.sync_once()?;
+                assert!(report.conflicts > 0);
+                assert_eq!(report, SyncReport { conflicts: report.conflicts, ..SyncReport::default() });
+                assert_eq!(sync.baseline, before);
+            }
+            assert_eq!(sync.sync_once()?, SyncReport::default());
+            assert_eq!(sync.baseline, before);
+            assert_eq!(fs::read(sync.abs("doc"))?, b"cloud");
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn case_alias_directory_rekeys_children_atomically() -> Result<()> {
+    let mut listings = 0;
+    with_syncer(
+        |request, _, _| {
+            assert_eq!(request, LIST);
+            listings += 1;
+            if listings % 2 == 1 {
+                let mut dir = file(if listings == 1 { "docs" } else { "Docs" }, 1);
+                dir["ftype"] = json!("folder");
+                dir["fsize"] = json!(0);
+                Ok(listing(vec![dir]))
+            } else {
+                let mut a = file("a", 1);
+                a["id"] = json!(8);
+                a["parentid"] = json!(7);
+                let mut b = a.clone();
+                b["id"] = json!(9);
+                b["fname"] = json!("b");
+                Ok(listing(vec![a, b]))
+            }
+        },
+        |mut sync| {
+            fs::create_dir(sync.abs("docs"))?;
+            fs::write(sync.abs("docs/a"), b"first")?;
+            fs::write(sync.abs("docs/b"), b"other")?;
+            let (local, _) = sync.scan_local()?;
+            for (path, node) in sync.scan_remote()? {
+                sync.save_baseline(&path, &Baseline::from_parts(&local[&path], &node))?;
+            }
+            let before = sync.baseline.clone();
+            assert!(sync.sync_once()?.conflicts > 0);
+            assert_eq!(sync.baseline, before);
+            fs::rename(sync.abs("docs"), sync.abs("Docs"))?;
+            sync.db.execute_batch("CREATE TRIGGER fail_rekey BEFORE UPDATE ON sync_base
+                WHEN OLD.path='docs/b' BEGIN SELECT RAISE(ABORT,'rekey fault'); END;")?;
+            assert!(sync.sync_once().unwrap_err().to_string().contains("rekey fault"));
+            // RememberDir commits independently, but both children and retirement roll back together.
+            let mut rollback = before.clone();
+            rollback.insert("Docs".into(), sync.baseline["Docs"].clone());
+            assert_eq!(sync.baseline, rollback);
+            let mut sync = reopen(sync, SyncOptions::default())?;
+            assert_eq!(sync.baseline, rollback);
+            sync.db.execute_batch("DROP TRIGGER fail_rekey")?;
+            assert_eq!(sync.sync_once()?, SyncReport::default());
+            let mut sync = reopen(sync, SyncOptions::default())?;
+            assert_eq!(sync.baseline.len(), 3);
+            for (old, mut row) in before {
+                row.remote_name = old.replacen("docs", "Docs", 1);
+                assert_eq!(sync.baseline[&row.remote_name], row);
+            }
+            assert_eq!(sync.sync_once()?, SyncReport::default());
+            Ok(())
+        },
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn case_alias_delete_guard_precedes_stale_local_probe() -> Result<()> {
+    let mut submitted = false;
+    with_syncer(
+        |request, _, _| match request {
+            LIST if submitted => Ok(listing(vec![])),
+            LIST => Ok(listing(vec![file("doc", 1)])),
+            "GET /blob/7" => Ok("cloud".into()),
+            "POST /api/v3/groups/1/files/batch/delete" if !submitted => {
+                submitted = true;
+                Ok(json!({"result":"unknown"}).to_string())
+            }
+            _ => bail!("unexpected request: {request}"),
+        },
+        |mut sync| {
+            sync.sync_once()?;
+            let before = sync.baseline.clone();
+            fs::remove_file(sync.abs("doc"))?;
+            assert!(sync.sync_once().is_err());
+            fs::write(sync.abs("Doc"), b"local")?;
+            // A probe by the intent spelling would see this skipped symlink
+            // and fail with "restored or replaced" instead of holding the alias.
+            std::os::unix::fs::symlink("Doc", sync.abs("doc"))?;
+            let mut sync = reopen(sync, SyncOptions::default())?;
+            assert!(sync.sync_once().unwrap_err().to_string().contains("deletion unresolved"));
+            assert_eq!(sync.baseline, before);
+            assert_eq!(fs::read(sync.abs("Doc"))?, b"local");
+            Ok(())
+        },
+    )
+}

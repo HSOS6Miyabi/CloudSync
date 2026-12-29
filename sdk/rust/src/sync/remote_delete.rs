@@ -19,11 +19,14 @@ fn binding(db: &Connection) -> Result<String> {
         })?,
     )
 }
-pub(super) fn overlaps(a: &str, b: &str) -> bool {
+fn overlaps(a: &str, b: &str) -> bool {
     fn below(a: &str, b: &str) -> bool {
         a.strip_prefix(b).is_some_and(|s| s.starts_with('/'))
     }
     a == b || below(a, b) || below(b, a)
+}
+pub(super) fn overlaps_case(a: &str, b: &str) -> bool {
+    overlaps(&a.to_lowercase(), &b.to_lowercase())
 }
 impl Intent {
     fn name(&self) -> &str {
@@ -58,7 +61,7 @@ impl Intent {
             .observe_delete_target(b.group_id, b.parent_id, b.remote_id, self.name())
     }
 
-    fn check_local(&self, sync: &Syncer) -> Result<()> {
+    fn check_binding(&self, sync: &Syncer) -> Result<()> {
         sync.root_lease.verify(&sync.root)?;
         ensure!(
             self.root == digest(sync.root.as_os_str().as_encoded_bytes())
@@ -67,6 +70,10 @@ impl Intent {
                 && sync.baseline.get(&self.path) == Some(&self.baseline),
             "WPS SDK delete binding changed"
         );
+        Ok(())
+    }
+    fn check_local(&self, sync: &Syncer) -> Result<()> {
+        self.check_binding(sync)?;
         let mut path = sync.root.clone();
         let mut missing = false;
         for part in self.path.split('/') {
@@ -130,7 +137,7 @@ impl Syncer {
                 && b.parent_id == node.parent_id
                 && b.fver == node.fver
                 && (b.kind == "dir" || b.remote_matches(node))
-                && !self.pending_restore.iter().any(|p| overlaps(p, path)),
+                && !self.pending_restore.iter().any(|p| overlaps_case(p, path)),
             "WPS SDK delete target changed"
         );
         let intent = Intent {
@@ -188,8 +195,9 @@ impl Syncer {
 
     pub(super) fn reconcile_delete(
         &mut self,
+        local: &BTreeMap<String, LocalNode>,
         remote: &BTreeMap<String, RemoteNode>,
-        case_aliases: &BTreeSet<String>,
+        case_aliases: &mut BTreeSet<String>,
     ) -> Result<Option<String>> {
         let raw: Option<String> = self
             .db
@@ -200,11 +208,25 @@ impl Syncer {
         let Some(raw) = raw else { return Ok(None) };
         let intent: Intent = serde_json::from_str(&raw)?;
         intent.check(&self.db)?;
-        intent.check_local(self)?;
-        // Do not settle (and remove the baseline of) an ambiguous spelling.
-        if case_aliases.iter().any(|path| overlaps(path, &intent.path)) {
+        // Protect even baseline-only aliases before check_local can stat a
+        // stale spelling, and before the planner can release the group.
+        let pending = intent.path.to_lowercase();
+        let components: Vec<_> = prefixes(&intent.path).map(str::to_owned).collect();
+        let keys = local
+            .keys()
+            .chain(remote.keys())
+            .chain(self.baseline.keys())
+            .filter(|p| overlaps(&p.to_lowercase(), &pending))
+            .chain(&components)
+            .collect();
+        for group in case_groups(&keys).into_values() {
+            case_aliases.extend(group.into_iter().cloned());
+        }
+        if case_aliases.iter().any(|path| overlaps(&path.to_lowercase(), &pending)) {
+            intent.check_binding(self)?;
             return Ok(Some(intent.path));
         }
+        intent.check_local(self)?;
         let b = &intent.baseline;
         for (path, node) in remote {
             if node.group_id == b.group_id && node.id == b.remote_id {
@@ -222,9 +244,9 @@ impl Syncer {
 
 pub(super) fn hold(plan: &mut Plan, pending: &str) {
     plan.renames
-        .retain(|(from, to)| !overlaps(from, pending) && !overlaps(to, pending));
+        .retain(|(from, to)| !overlaps_case(from, pending) && !overlaps_case(to, pending));
     plan.actions.retain(|a| {
-        !overlaps(a.path(), pending)
+        !overlaps_case(a.path(), pending)
             && !matches!(
                 a,
                 Action::DeleteRemoteFile { .. } | Action::DeleteRemoteDir { .. }
