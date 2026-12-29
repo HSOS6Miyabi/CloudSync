@@ -1,0 +1,1533 @@
+//! Drive v3 loopback tests. Each pass reopens the workspace and its on-disk
+//! baseline. The fake service accepts only ID-addressed writes and implements
+//! Drive v3 multipart, chunked resumable (`uploadType=resumable`, `308`, `Range`,
+//! `bytes */total`, `DELETE`), Changes API (`startPageToken` + `changes.list`),
+//! `about.storageQuota`, OAuth `/token` refresh, `If-Match` ETags,
+//! `modifiedTime`, and rate-limit error envelopes.
+use super::*;
+use crate::model::Workspace;
+use axum::{
+    body::Bytes,
+    extract::{Query, State},
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+    Json, Router,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, UNIX_EPOCH},
+};
+
+const ROOT: &str = "folder1";
+const ACCOUNT: &str = "1234567890";
+type Server = Arc<Mutex<Drive>>;
+
+struct ResumableSession {
+    method: Method,
+    target_id: Option<String>,
+    meta: Value,
+    total_size: u64,
+    buffer: Vec<u8>,
+    committed_id: Option<String>,
+}
+
+struct InjectedFault {
+    path_prefix: String,
+    method: Option<Method>,
+    status: StatusCode,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+#[derive(Default)]
+struct Drive {
+    base_url: String,
+    files: BTreeMap<String, Value>,
+    content: BTreeMap<String, Vec<u8>>,
+    generated: u32,
+    writes: usize,
+    list_calls: usize,
+    change_calls: usize,
+    resumable_inits: usize,
+    resumable_puts: usize,
+    resumable_probes: usize,
+    cancelled_sessions: usize,
+    incomplete: bool,
+    lose_reply: bool,
+    rate_limit_writes: usize,
+    move_on_get: Option<String>,
+    edit_on_get: Option<String>,
+    storage_quota: Option<Value>,
+    expected_token: Option<String>,
+    refreshed_token: Option<String>,
+    fail_token_refresh: bool,
+    reject_after_refresh: bool,
+    about_calls: Vec<String>,
+    token_requests: Vec<String>,
+    changes_snapshots: Vec<BTreeMap<String, Value>>,
+    expire_change_token: bool,
+    extra_changes: Vec<Value>,
+    sessions: BTreeMap<String, ResumableSession>,
+    next_session: u32,
+    /// When set, each chunk PUT commits at most this many bytes on non-final
+    /// chunks to test partial `308 Resume Incomplete` `Range` progression.
+    partial_commit_cap: Option<usize>,
+    faults: VecDeque<InjectedFault>,
+}
+
+impl Drive {
+    fn insert(&mut self, id: &str, parent: &str, name: &str, data: Option<&[u8]>) {
+        let mime = if data.is_some() {
+            "application/octet-stream"
+        } else {
+            FOLDER
+        };
+        let mut meta = json!({"id":id,"name":name,"version":"1","trashed":false,"mimeType":mime,"parents":[parent]});
+        if id == ROOT {
+            meta["parents"] = json!([])
+        }
+        assert!(self.files.insert(id.to_string(), meta).is_none());
+        if let Some(data) = data {
+            self.edit(id, data);
+        }
+    }
+
+    fn edit(&mut self, id: &str, data: &[u8]) {
+        let meta = self.bump(id);
+        meta["size"] = json!(data.len().to_string());
+        meta["sha256Checksum"] = json!(format!("{:x}", Sha256::digest(data)));
+        self.content.insert(id.into(), data.to_vec());
+    }
+
+    fn bump(&mut self, id: &str) -> &mut Value {
+        let meta = self.files.get_mut(id).unwrap();
+        let version = meta["version"].as_str().unwrap().parse::<u64>().unwrap();
+        meta["version"] = json!((version + 1).to_string());
+        meta
+    }
+
+    fn id(&self, name: &str) -> String {
+        let mut matching = self.files.values().filter(|f| f["name"] == name);
+        let id = matching.next().unwrap()["id"].as_str().unwrap().to_owned();
+        assert!(matching.next().is_none());
+        id
+    }
+
+    fn commit_write(
+        &mut self,
+        method: &Method,
+        id: &str,
+        meta: &Value,
+        data: Option<&[u8]>,
+        q: &BTreeMap<String, String>,
+    ) -> String {
+        self.writes += 1;
+        if *method == Method::POST {
+            assert!(id.is_empty());
+            let new = meta["id"].as_str().unwrap().to_owned();
+            assert!(new.starts_with("generated"));
+            if data.is_none() {
+                assert_eq!(meta["mimeType"], FOLDER);
+            }
+            self.insert(
+                &new,
+                meta["parents"][0].as_str().unwrap(),
+                meta["name"].as_str().unwrap(),
+                data,
+            );
+            if let Some(mt) = meta.get("modifiedTime") {
+                self.files.get_mut(&new).unwrap()["modifiedTime"] = mt.clone();
+            }
+            new
+        } else {
+            assert_eq!(*method, Method::PATCH);
+            if let Some(bytes) = data {
+                self.edit(id, bytes);
+                if let Some(mt) = meta.get("modifiedTime") {
+                    self.files.get_mut(id).unwrap()["modifiedTime"] = mt.clone();
+                }
+            } else {
+                let target = self.bump(id);
+                if let Some(name) = meta.get("name") {
+                    target["name"] = name.clone();
+                }
+                if let Some(parent) = q.get("addParents") {
+                    assert_eq!(target["parents"][0], q["removeParents"]);
+                    target["parents"] = json!([parent]);
+                }
+                if let Some(trashed) = meta.get("trashed") {
+                    target["trashed"] = trashed.clone();
+                }
+                if let Some(mt) = meta.get("modifiedTime") {
+                    target["modifiedTime"] = mt.clone();
+                }
+            }
+            id.to_owned()
+        }
+    }
+}
+
+// Split on MIME boundaries without decoding the binary file part as text.
+fn multipart<'a>(headers: &HeaderMap, body: &'a [u8]) -> (Value, &'a [u8]) {
+    let content_type = headers["content-type"].to_str().unwrap();
+    assert!(content_type.starts_with("multipart/related;"));
+    let boundary = content_type
+        .split_once("boundary=")
+        .unwrap()
+        .1
+        .trim_matches('"');
+    let delimiter = format!("\r\n--{boundary}");
+    let after_headers =
+        |part: &'a [u8]| &part[part.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..];
+    let first = after_headers(
+        body.strip_prefix(format!("--{boundary}").as_bytes())
+            .unwrap(),
+    );
+    let split = first
+        .windows(delimiter.len())
+        .position(|w| w == delimiter.as_bytes())
+        .unwrap();
+    let metadata = serde_json::from_slice(&first[..split]).unwrap();
+    let data = after_headers(&first[split + delimiter.len()..]);
+    let data = data.strip_suffix(b"\r\n").unwrap_or(data);
+    (
+        metadata,
+        data.strip_suffix(format!("{delimiter}--").as_bytes())
+            .unwrap(),
+    )
+}
+
+fn take_fault(d: &mut Drive, method: &Method, path: &str) -> Option<Response> {
+    let pos = d.faults.iter().position(|f| {
+        path.starts_with(&f.path_prefix) && f.method.as_ref().is_none_or(|m| m == method)
+    })?;
+    let fault = d.faults.remove(pos)?;
+    let mut builder = axum::http::Response::builder().status(fault.status);
+    for (k, v) in fault.headers {
+        builder = builder.header(k, v);
+    }
+    Some(builder.body(axum::body::Body::from(fault.body)).unwrap())
+}
+
+async fn drive_api(
+    State(server): State<Server>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Query(q): Query<BTreeMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let mut d = server.lock().unwrap();
+    let path = uri.path();
+
+    if path == "/token" {
+        assert_eq!(method, Method::POST);
+        d.token_requests
+            .push(String::from_utf8(body.to_vec()).unwrap());
+        if d.fail_token_refresh {
+            return (
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":"invalid_grant","detail":"sensitive-oauth-body"}"#,
+            )
+                .into_response();
+        }
+        let next = d
+            .refreshed_token
+            .clone()
+            .unwrap_or_else(|| "refreshed-token".into());
+        if !d.reject_after_refresh {
+            d.expected_token = Some(next.clone());
+        }
+        return Json(json!({
+            "access_token": next,
+            "token_type": "Bearer",
+            "expires_in": 3600
+        }))
+        .into_response();
+    }
+
+    let expected = format!(
+        "Bearer {}",
+        d.expected_token.as_deref().unwrap_or("test-token")
+    );
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if path == "/drive/v3/about" {
+        assert_eq!(method, Method::GET);
+        d.about_calls.push(auth.to_owned());
+    }
+    if auth != expected {
+        return (
+            StatusCode::UNAUTHORIZED,
+            r#"{"error":{"message":"invalid-credentials-sensitive-body"}}"#,
+        )
+            .into_response();
+    }
+
+    if let Some(resp) = take_fault(&mut d, &method, path) {
+        return resp;
+    }
+
+    if path == "/drive/v3/about" {
+        return match q.get("fields").map(String::as_str) {
+            Some("user(permissionId)") => {
+                Json(json!({"user":{"permissionId":ACCOUNT}})).into_response()
+            }
+            Some("storageQuota") => {
+                let payload = d
+                    .storage_quota
+                    .clone()
+                    .unwrap_or_else(|| json!({"storageQuota":{"usage":"0"}}));
+                Json(payload).into_response()
+            }
+            _ => StatusCode::BAD_REQUEST.into_response(),
+        };
+    }
+
+    if path == "/drive/v3/changes/startPageToken" {
+        assert_eq!(method, Method::GET);
+        assert_eq!(q["supportsAllDrives"], "true");
+        let snapshot = d.files.clone();
+        d.changes_snapshots.push(snapshot);
+        let token = format!("tok{}", d.changes_snapshots.len());
+        return Json(json!({"startPageToken": token})).into_response();
+    }
+
+    if path == "/drive/v3/changes" {
+        assert_eq!(method, Method::GET);
+        assert_eq!(q["supportsAllDrives"], "true");
+        assert_eq!(q["spaces"], "drive");
+        assert_eq!(q["includeRemoved"], "true");
+        d.change_calls += 1;
+        if d.expire_change_token {
+            d.expire_change_token = false;
+            return StatusCode::GONE.into_response();
+        }
+        let cursor = &q["pageToken"];
+        let idx: usize = cursor
+            .strip_prefix("tok")
+            .and_then(|s| s.parse().ok())
+            .unwrap();
+        let prev = d.changes_snapshots[idx - 1].clone();
+        let mut changes = Vec::new();
+        for (id, old_meta) in &prev {
+            match d.files.get(id) {
+                None => changes.push(json!({
+                    "changeType": "file",
+                    "fileId": id,
+                    "removed": true
+                })),
+                Some(cur) if cur != old_meta => changes.push(json!({
+                    "changeType": "file",
+                    "fileId": id,
+                    "removed": false,
+                    "file": cur.clone()
+                })),
+                _ => {}
+            }
+        }
+        for (id, cur) in &d.files {
+            if !prev.contains_key(id) {
+                changes.push(json!({
+                    "changeType": "file",
+                    "fileId": id,
+                    "removed": false,
+                    "file": cur.clone()
+                }));
+            }
+        }
+        changes.extend(std::mem::take(&mut d.extra_changes));
+        let next_token = if changes.is_empty() {
+            cursor.clone()
+        } else {
+            let snap = d.files.clone();
+            d.changes_snapshots.push(snap);
+            format!("tok{}", d.changes_snapshots.len())
+        };
+        return Json(json!({
+            "changes": changes,
+            "newStartPageToken": next_token
+        }))
+        .into_response();
+    }
+
+    // Native Drive v3 resumable session endpoints (`PUT` chunks / status probe, `DELETE` cancel).
+    if let Some(sid) = path.strip_prefix("/upload/drive/v3/resumable/") {
+        if method == Method::DELETE {
+            d.sessions.remove(sid);
+            d.cancelled_sessions += 1;
+            return StatusCode::from_u16(499).unwrap().into_response();
+        }
+        assert_eq!(method, Method::PUT);
+        let cr = headers["content-range"].to_str().unwrap().to_owned();
+        let Some((total, committed_id, current_len)) = d
+            .sessions
+            .get(sid)
+            .map(|s| (s.total_size, s.committed_id.clone(), s.buffer.len()))
+        else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if let Some(probe_total) = cr.strip_prefix("bytes */") {
+            d.resumable_probes += 1;
+            assert_eq!(probe_total.parse::<u64>().unwrap(), total);
+            if let Some(committed) = committed_id {
+                return Json(d.files[&committed].clone()).into_response();
+            }
+            if current_len == 0 {
+                return StatusCode::PERMANENT_REDIRECT.into_response();
+            }
+            return (
+                StatusCode::PERMANENT_REDIRECT,
+                [("range", format!("bytes=0-{}", current_len - 1))],
+            )
+                .into_response();
+        }
+        d.resumable_puts += 1;
+        let (range_part, total_part) = cr
+            .strip_prefix("bytes ")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        assert_eq!(total_part.parse::<u64>().unwrap(), total);
+        let (start_s, end_s) = range_part.split_once('-').unwrap();
+        let start: usize = start_s.parse().unwrap();
+        let end: usize = end_s.parse().unwrap();
+        assert_eq!(end - start + 1, body.len());
+
+        let cap = d.partial_commit_cap;
+        let session = d.sessions.get_mut(sid).unwrap();
+        assert_eq!(start, session.buffer.len());
+        let is_final = (end as u64 + 1) == total;
+        let accept = if !is_final {
+            cap.map_or(body.len(), |c| c.min(body.len()))
+        } else {
+            body.len()
+        };
+        session.buffer.extend_from_slice(&body[..accept]);
+        let committed_len = session.buffer.len() as u64;
+        if committed_len < total {
+            return (
+                StatusCode::PERMANENT_REDIRECT,
+                [("range", format!("bytes=0-{}", committed_len - 1))],
+            )
+                .into_response();
+        }
+        let method_used = session.method.clone();
+        let target_id = session.target_id.clone().unwrap_or_default();
+        let meta = session.meta.clone();
+        let full_bytes = session.buffer.clone();
+        let written = d.commit_write(&method_used, &target_id, &meta, Some(&full_bytes), &q);
+        if let Some(s) = d.sessions.get_mut(sid) {
+            s.committed_id = Some(written.clone());
+        }
+        return Json(d.files[&written].clone()).into_response();
+    }
+
+    let route = path.strip_prefix("/upload").unwrap_or(path);
+    let suffix = route.strip_prefix("/drive/v3/files").unwrap();
+    let id = suffix.trim_start_matches('/');
+    if method == Method::GET {
+        match id {
+            "generateIds" => {
+                assert_eq!(q["count"], "1");
+                d.generated += 1;
+                return Json(json!({"ids":[format!("generated{}",d.generated)]})).into_response();
+            }
+            "" => {
+                d.list_calls += 1;
+                let query = &q["q"];
+                assert!(query.contains("in parents") && query.contains("trashed"));
+                let parent = query.split('\'').nth(1).unwrap();
+                if let Some(drive_id) = d.files[parent]["driveId"].as_str() {
+                    assert_eq!(q["corpora"], "drive");
+                    assert_eq!(q["driveId"], drive_id);
+                    assert_eq!(q["includeItemsFromAllDrives"], "true");
+                    assert_eq!(q["supportsAllDrives"], "true");
+                } else {
+                    assert_eq!(q["corpora"], "user");
+                    assert!(!q.contains_key("driveId"));
+                }
+                let children: Vec<_> = d
+                    .files
+                    .values()
+                    .filter(|f| f["parents"][0] == parent && f["trashed"] == false)
+                    .collect();
+                // Force multiple pages even for a very small tree.
+                let start = q.get("pageToken").map_or(0, |s| {
+                    s.strip_prefix("page").unwrap().parse::<usize>().unwrap()
+                });
+                let end = (start + 1).min(children.len());
+                let mut result =
+                    json!({"files":&children[start..end],"incompleteSearch":d.incomplete});
+                if end < children.len() {
+                    result["nextPageToken"] = json!(format!("page{end}"));
+                }
+                return Json(result).into_response();
+            }
+            _ => {
+                if d.move_on_get.as_deref() == Some(id) {
+                    d.move_on_get = None;
+                    d.bump(id)["parents"] = json!(["outside"]);
+                }
+                if d.edit_on_get.as_deref() == Some(id) {
+                    d.edit_on_get = None;
+                    d.edit(id, b"external update");
+                }
+                let Some(file) = d.files.get(id) else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                if q.get("alt").is_some_and(|a| a == "media") {
+                    if let Some(etag) = headers.get("if-match") {
+                        if etag.to_str().unwrap() != file["version"].to_string() {
+                            return StatusCode::PRECONDITION_FAILED.into_response();
+                        }
+                    }
+                    if let Some(range) = headers.get("range") {
+                        let (a, b) = range
+                            .to_str()
+                            .unwrap()
+                            .strip_prefix("bytes=")
+                            .unwrap()
+                            .split_once('-')
+                            .unwrap();
+                        let (a, b) = (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap());
+                        let content = &d.content[id];
+                        return (
+                            StatusCode::PARTIAL_CONTENT,
+                            [("content-range", format!("bytes {a}-{b}/{}", content.len()))],
+                            content[a..=b].to_vec(),
+                        )
+                            .into_response();
+                    }
+                    return d.content[id].clone().into_response();
+                }
+                return ([("etag", file["version"].to_string())], Json(file.clone()))
+                    .into_response();
+            }
+        }
+    }
+
+    // Native Drive v3 resumable upload session initiation.
+    if route != path && q.get("uploadType").is_some_and(|t| t == "resumable") {
+        if method == Method::PATCH {
+            if let Some(etag) = headers.get("if-match") {
+                if etag.to_str().unwrap() != d.files[id]["version"].to_string() {
+                    return StatusCode::PRECONDITION_FAILED.into_response();
+                }
+            }
+        }
+        assert!(headers.contains_key("x-upload-content-type"));
+        let total_size: u64 = headers["x-upload-content-length"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        d.next_session += 1;
+        d.resumable_inits += 1;
+        let sid = format!("sess{}", d.next_session);
+        let location = format!("{}/upload/drive/v3/resumable/{sid}", d.base_url);
+        d.sessions.insert(
+            sid,
+            ResumableSession {
+                method: method.clone(),
+                target_id: (!id.is_empty()).then(|| id.to_owned()),
+                meta,
+                total_size,
+                buffer: Vec::new(),
+                committed_id: None,
+            },
+        );
+        return (StatusCode::OK, [("location", location)]).into_response();
+    }
+
+    if method == Method::PATCH {
+        if let Some(etag) = headers.get("if-match") {
+            if etag.to_str().unwrap() != d.files[id]["version"].to_string() {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            }
+        }
+    }
+
+    let (meta, data) = if route != path {
+        assert_eq!(q["uploadType"], "multipart");
+        let (meta, bytes) = multipart(&headers, &body);
+        (meta, Some(bytes))
+    } else {
+        (serde_json::from_slice::<Value>(&body).unwrap(), None)
+    };
+    if d.rate_limit_writes > 0 {
+        d.rate_limit_writes -= 1;
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", "0")],
+            "rate limited",
+        )
+            .into_response();
+    }
+    let written = d.commit_write(&method, id, &meta, data, &q);
+    if std::mem::take(&mut d.lose_reply) {
+        // The write committed but the client never received the acknowledgement.
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    Json(d.files[&written].clone()).into_response()
+}
+
+struct Fixture {
+    _runtime: tokio::runtime::Runtime,
+    temp: tempfile::TempDir,
+    root: PathBuf,
+    base: String,
+    client: Client,
+    server: Server,
+}
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("local");
+        fs::create_dir(&root).unwrap();
+        let server = Server::default();
+        server.lock().unwrap().insert(ROOT, "", "My Drive", None);
+        let app = Router::new().fallback(drive_api).with_state(server.clone());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        server.lock().unwrap().base_url = base.clone();
+        let client = Client::for_test(&base);
+        rt.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            _runtime: rt,
+            temp,
+            root,
+            base,
+            client,
+            server,
+        }
+    }
+    fn drive(&self) -> std::sync::MutexGuard<'_, Drive> {
+        self.server.lock().unwrap()
+    }
+    fn pass(&self, local: bool, remote: bool) -> Result<()> {
+        let w = Workspace::open(&self.root, &self.temp.path().join("state"))?;
+        let scope = Scope {
+            root_id: ROOT.to_owned(),
+            drive_id: None,
+        };
+        let account = self.client.account_id()?;
+        assert_eq!(account, ACCOUNT);
+        sync_once(&self.client, &w, &scope, &account, local, remote)
+    }
+}
+
+#[test]
+fn folders_binary_transfers_and_updates_keep_ids_across_restarts() -> Result<()> {
+    let f = Fixture::new();
+    let source = f.root.join("local/a.bin");
+    let target = f.root.join("remote/b.bin");
+    fs::create_dir(f.root.join("local"))?;
+    fs::write(&source, b"\0\xff\r\n")?;
+    f.drive().insert("folder2", ROOT, "remote", None);
+    f.drive()
+        .insert("file1", "folder2", "b.bin", Some(b"from Drive"));
+    f.pass(false, false)?;
+    let created = f.drive().id("a.bin");
+    {
+        let d = f.drive();
+        assert_eq!(d.files[&created]["parents"][0], d.id("local"));
+        assert_eq!(d.content[&created], b"\0\xff\r\n");
+        assert_eq!(fs::read(&target)?, b"from Drive");
+    }
+    fs::write(&source, b"")?;
+    f.drive().edit("file1", b"remote edit");
+    f.pass(false, false)?;
+    assert!(f.drive().content[&created].is_empty());
+    assert_eq!(fs::read(&target)?, b"remote edit");
+    let writes = f.drive().writes;
+    f.pass(false, false)?;
+    assert_eq!(f.drive().writes, writes, "unchanged pass wrote to Drive");
+    Ok(())
+}
+
+#[test]
+fn moves_in_either_direction_preserve_the_original_drive_file() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("folder2", ROOT, "dir", None);
+    f.drive().insert("file1", ROOT, "original", Some(b"data"));
+    f.pass(false, false)?;
+    fs::rename(f.root.join("original"), f.root.join("dir/moved"))?;
+    f.pass(false, false)?;
+    {
+        let mut d = f.drive();
+        assert_eq!(d.files["file1"]["name"], "moved");
+        assert_eq!(d.files["file1"]["parents"][0], "folder2");
+        assert_eq!(d.writes, 1);
+        let meta = d.bump("file1");
+        meta["name"] = json!("back");
+        meta["parents"] = json!([ROOT]);
+    }
+    f.pass(false, false)?;
+    assert!(!f.root.join("dir/moved").exists());
+    assert_eq!(fs::read(f.root.join("back"))?, b"data");
+    assert_eq!(f.drive().writes, 1);
+    Ok(())
+}
+
+#[test]
+fn trash_requires_opt_in_and_missing_access_does_not_delete_locally() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("file1", ROOT, "a", Some(b"a"));
+    f.drive().insert("file2", ROOT, "b", Some(b"b"));
+    f.pass(false, false)?;
+    fs::remove_file(f.root.join("a"))?;
+    f.drive().bump("file2")["trashed"] = json!(true);
+    f.pass(false, false)?;
+    assert_eq!(f.drive().files["file1"]["trashed"], false);
+    assert_eq!(fs::read(f.root.join("b"))?, b"b");
+    f.pass(true, true)?;
+    assert_eq!(f.drive().files["file1"]["trashed"], true);
+    assert!(!f.root.join("b").exists());
+    f.drive().insert("file3", ROOT, "c", Some(b"keep"));
+    f.pass(true, true)?;
+    f.drive().files.remove("file3");
+    assert!(f.pass(true, true).is_err());
+    assert_eq!(fs::read(f.root.join("c"))?, b"keep");
+    Ok(())
+}
+
+#[test]
+fn concurrent_edits_are_not_overwritten() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("file1", ROOT, "a", Some(b"initial"));
+    f.pass(false, false)?;
+    fs::write(f.root.join("a"), b"mine")?;
+    f.drive().edit("file1", b"theirs");
+    for _ in 0..2 {
+        assert!(f.pass(true, true).is_err());
+        assert_eq!(f.drive().writes, 0);
+        assert_eq!(fs::read(f.root.join("a"))?, b"mine");
+        assert_eq!(f.drive().content["file1"], b"theirs");
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_and_ambiguous_listings_abort_before_mutations() -> Result<()> {
+    let f = Fixture::new();
+    fs::write(f.root.join("upload"), b"local")?;
+    f.drive().insert("file1", ROOT, "same", Some(b"a"));
+    f.drive().incomplete = true;
+    assert!(f.pass(true, true).is_err());
+    f.drive().incomplete = false;
+    f.drive().insert("file2", ROOT, "same", Some(b"b"));
+    assert!(f.pass(true, true).is_err());
+    assert_eq!(f.drive().writes, 0);
+    assert!(!f.root.join("same").exists());
+    Ok(())
+}
+
+#[test]
+fn shared_drive_listing_stays_in_the_selected_drive() -> Result<()> {
+    let f = Fixture::new();
+    {
+        let mut drive = f.drive();
+        drive.insert("file1", ROOT, "shared", Some(b"binary"));
+        for meta in drive.files.values_mut() {
+            meta["driveId"] = json!("shared-drive");
+        }
+    }
+    let mut scope = Scope {
+        root_id: ROOT.into(),
+        drive_id: Some("shared-drive".into()),
+    };
+    assert_eq!(f.client.list_tree(&scope)?["shared"].id, "file1");
+    scope.drive_id = None;
+    assert!(f.client.list_tree(&scope).is_err());
+    Ok(())
+}
+
+#[test]
+fn corrupt_media_is_never_published_and_can_be_retried() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("file1", ROOT, "blob", Some(b"old"));
+    f.pass(false, false)?;
+    f.drive().edit("file1", b"new");
+    f.drive().content.insert("file1".into(), b"bad".to_vec());
+    assert!(f.pass(false, false).is_err());
+    assert_eq!(fs::read(f.root.join("blob"))?, b"old");
+    f.drive().content.insert("file1".into(), b"new".to_vec());
+    f.pass(false, false)?;
+    assert_eq!(fs::read(f.root.join("blob"))?, b"new");
+    assert_eq!(f.drive().writes, 0);
+    Ok(())
+}
+
+#[test]
+fn lost_create_response_does_not_create_a_duplicate_after_restart() -> Result<()> {
+    let f = Fixture::new();
+    fs::write(f.root.join("new"), b"contents")?;
+    f.drive().lose_reply = true;
+    assert!(f.pass(false, false).is_err());
+    let id = f.drive().id("new");
+    f.pass(false, false)?;
+    let d = f.drive();
+    assert_eq!(d.writes, 1);
+    assert_eq!(d.generated, 1);
+    assert_eq!(d.content[&id], b"contents");
+    Ok(())
+}
+
+#[test]
+fn folder_renames_move_descendants_without_reuploading() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("parent", ROOT, "parent", None);
+    f.drive().insert("dir", ROOT, "original", None);
+    f.drive().insert("child", "dir", "file", Some(b"untouched"));
+    f.pass(false, false)?;
+    fs::rename(f.root.join("original"), f.root.join("parent/renamed"))?;
+    f.pass(false, false)?;
+    {
+        let mut d = f.drive();
+        assert_eq!(d.files["dir"]["name"], "renamed");
+        assert_eq!(d.files["dir"]["parents"][0], "parent");
+        assert_eq!(d.files["child"]["parents"][0], "dir");
+        assert_eq!(d.writes, 1);
+        let folder = d.bump("dir");
+        folder["name"] = json!("returned");
+        folder["parents"] = json!([ROOT]);
+    }
+    f.pass(false, false)?;
+    assert!(!f.root.join("parent/renamed").exists());
+    assert_eq!(fs::read(f.root.join("returned/file"))?, b"untouched");
+    assert_eq!(f.drive().writes, 1);
+    Ok(())
+}
+
+#[test]
+fn external_edit_before_trash_is_preserved() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("file1", ROOT, "item", Some(b"original"));
+    f.pass(false, false)?;
+    fs::remove_file(f.root.join("item"))?;
+    f.drive().edit_on_get = Some("file1".into());
+    assert!(f.pass(false, true).is_err());
+    let d = f.drive();
+    assert_eq!(d.files["file1"]["trashed"], false);
+    assert_eq!(d.content["file1"], b"external update");
+    assert_eq!(d.writes, 0);
+    Ok(())
+}
+
+#[test]
+fn parent_moved_outside_the_scope_cannot_receive_a_new_child() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("dir", ROOT, "folder", None);
+    f.pass(false, false)?;
+    fs::write(f.root.join("folder/new"), b"private")?;
+    f.drive().move_on_get = Some("dir".into());
+    assert!(f.pass(false, false).is_err());
+    assert_eq!(f.drive().writes, 0);
+    Ok(())
+}
+
+#[test]
+fn shared_store_roundtrip_and_boundaries() -> Result<()> {
+    let f = Fixture::new();
+    let drive = super::Drive {
+        client: f.client,
+        account: ACCOUNT.into(),
+        scope: Scope {
+            root_id: ROOT.into(),
+            drive_id: None,
+        },
+    };
+    drive.store_mkdir("nest")?;
+    let src1 = f.temp.path().join("src1.bin");
+    fs::write(&src1, b"abcde")?;
+    drive.store_publish("nest/item", &src1)?;
+    let id = f.server.lock().unwrap().id("item");
+    assert_eq!(drive.store_list("nest")?, [("nest/item".into(), false)]);
+    assert_eq!(drive.store_read("nest/item", 1, 3)?, b"bcd");
+    assert_eq!(drive.store_read("nest/item", 0, 5)?, b"abcde");
+    assert!(drive.store_stat("nest/item")?.unwrap().modified.is_some());
+    assert!(drive.store_delete("nest", true).is_err());
+    let src2 = f.temp.path().join("src2.bin");
+    fs::write(&src2, b"other")?;
+    drive.store_publish("nest/item", &src2)?;
+    assert_eq!(f.server.lock().unwrap().id("item"), id);
+    let mut out = Vec::new();
+    let content = drive.store_copy("nest/item", 5, &mut out)?;
+    assert_eq!(out, b"other");
+    assert_eq!(content.digest, crate::model::digest(b"other"));
+    drive.store_delete("nest/item", false)?;
+    assert!(drive.store_stat("nest/item")?.is_none());
+    assert_eq!(f.server.lock().unwrap().files[&id]["trashed"], true);
+    Ok(())
+}
+
+#[test]
+fn google_documents_and_exclusions_are_not_uploaded_over_or_removed() -> Result<()> {
+    let f = Fixture::new();
+    {
+        let mut d = f.drive();
+        d.insert("doc", ROOT, "Native", None);
+        d.files.get_mut("doc").unwrap()["mimeType"] = json!("application/vnd.google-apps.document");
+        d.insert("skip", ROOT, "remote.tmp", Some(b"untouched"));
+    }
+    fs::write(f.root.join("local.tmp"), b"temporary")?;
+    f.pass(true, true)?;
+    assert!(!f.root.join("Native").exists());
+    assert!(!f.root.join("remote.tmp").exists());
+    fs::write(f.root.join("Native"), b"local")?;
+    assert!(f.pass(true, true).is_err());
+    assert_eq!(f.drive().writes, 0);
+    Ok(())
+}
+
+#[test]
+fn a_new_parent_is_created_before_a_native_move() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("item", ROOT, "old", Some(b"bytes"));
+    f.pass(false, false)?;
+    fs::create_dir_all(f.root.join("new/parent"))?;
+    fs::rename(f.root.join("old"), f.root.join("new/parent/file"))?;
+    f.pass(false, false)?;
+    let d = f.drive();
+    assert_eq!(d.files["item"]["parents"][0], d.id("parent"));
+    assert_eq!(d.files["item"]["name"], "file");
+    assert_eq!(d.generated, 2);
+    Ok(())
+}
+
+#[test]
+fn storage_quota_reports_personal_my_drive_and_over_quota_honestly() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().storage_quota = Some(json!({
+        "storageQuota": {
+            "limit": "16106127360",
+            "usage": "5368709120",
+            "usageInDrive": "4294967296",
+            "usageInDriveTrash": "1073741824"
+        }
+    }));
+    let quota = f.client.storage_usage(false)?;
+    assert_eq!(
+        quota,
+        QuotaUsage {
+            total_bytes: Some(16_106_127_360),
+            used_bytes: Some(5_368_709_120),
+            free_bytes: Some(16_106_127_360 - 5_368_709_120),
+            drive_used_bytes: Some(4_294_967_296),
+            trash_bytes: Some(1_073_741_824),
+            is_shared_drive: false,
+        }
+    );
+
+    // Over-quota My Drive: free_bytes saturates to 0 using total `usage`
+    // (not `usageInDrive`), preserving `free == total.saturating_sub(used)`.
+    f.drive().storage_quota = Some(json!({
+        "storageQuota": {
+            "limit": "16106127360",
+            "usage": "17179869184",
+            "usageInDrive": "10000000000",
+            "usageInDriveTrash": "500000000"
+        }
+    }));
+    let over = f.client.storage_usage(false)?;
+    assert_eq!(
+        over,
+        QuotaUsage {
+            total_bytes: Some(16_106_127_360),
+            used_bytes: Some(17_179_869_184),
+            free_bytes: Some(0),
+            drive_used_bytes: Some(10_000_000_000),
+            trash_bytes: Some(500_000_000),
+            is_shared_drive: false,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn storage_quota_handles_unlimited_workspace_and_shared_drives_honestly() -> Result<()> {
+    let f = Fixture::new();
+    // Unlimited Google Workspace My Drive (limit absent).
+    f.drive().storage_quota = Some(json!({
+        "storageQuota": {
+            "usage": "9876543210",
+            "usageInDrive": "8000000000",
+            "usageInDriveTrash": "123456"
+        }
+    }));
+    let unlimited = f.client.storage_usage(false)?;
+    assert_eq!(
+        unlimited,
+        QuotaUsage {
+            total_bytes: None,
+            used_bytes: Some(9_876_543_210),
+            free_bytes: None,
+            drive_used_bytes: Some(8_000_000_000),
+            trash_bytes: Some(123_456),
+            is_shared_drive: false,
+        }
+    );
+
+    // Unlimited Google Workspace My Drive (limit == "0").
+    f.drive().storage_quota = Some(json!({
+        "storageQuota": {
+            "limit": "0",
+            "usage": "42"
+        }
+    }));
+    let zero_limit = f.client.storage_usage(false)?;
+    assert_eq!(
+        zero_limit,
+        QuotaUsage {
+            total_bytes: None,
+            used_bytes: Some(42),
+            free_bytes: None,
+            drive_used_bytes: None,
+            trash_bytes: None,
+            is_shared_drive: false,
+        }
+    );
+
+    // Shared Drive must NEVER report the caller's personal My Drive quota.
+    let calls_before = f.drive().about_calls.len();
+    f.drive().storage_quota = Some(json!({
+        "storageQuota": {
+            "limit": "16106127360",
+            "usage": "5368709120",
+            "usageInDrive": "4294967296",
+            "usageInDriveTrash": "1073741824"
+        }
+    }));
+    let shared = f.client.storage_usage(true)?;
+    assert_eq!(
+        shared,
+        QuotaUsage {
+            total_bytes: None,
+            used_bytes: None,
+            free_bytes: None,
+            drive_used_bytes: None,
+            trash_bytes: None,
+            is_shared_drive: true,
+        }
+    );
+    assert_eq!(
+        f.drive().about_calls.len(),
+        calls_before,
+        "Shared Drive quota probe must not query personal /about quota"
+    );
+
+    // Public storage_usage(config) also returns honest Shared Drive report
+    // without touching the network once config/credentials validate.
+    let env_key = "CLOUDSYNC_TEST_GDRIVE_SHARED_QUOTA_TOK";
+    std::env::set_var(env_key, "dummy-token-value");
+    let cfg = Config {
+        backend: "google-drive".into(),
+        options: [
+            ("root_id".into(), "folder123".into()),
+            ("drive_id".into(), "shared123".into()),
+        ]
+        .into(),
+        credentials: [("access_token".into(), env_key.into())].into(),
+    };
+    let public_shared = super::storage_usage(&cfg)?;
+    std::env::remove_var(env_key);
+    assert_eq!(public_shared, shared);
+    Ok(())
+}
+
+#[test]
+fn storage_quota_rejects_invalid_or_oversized_values_fail_closed() {
+    let f = Fixture::new();
+    let bad_payloads = [
+        json!({}),
+        json!({"storageQuota": {}}),
+        json!({"storageQuota": {"limit": "1000"}}),
+        json!({"storageQuota": {"limit": "-1", "usage": "10"}}),
+        json!({"storageQuota": {"limit": "1000", "usage": "-5"}}),
+        json!({"storageQuota": {"limit": "1000", "usage": "not-a-number"}}),
+        json!({"storageQuota": {"limit": "abc", "usage": "10"}}),
+        json!({"storageQuota": {"limit": "1000", "usage": ""}}),
+        json!({"storageQuota": {"limit": "1000", "usage": " 10 "}}),
+        json!({"storageQuota": {"limit": "1000", "usage": "10", "usageInDrive": "-1"}}),
+        json!({"storageQuota": {"limit": "1000", "usage": "10", "usageInDriveTrash": "1.5"}}),
+        // Exceeds 2^53 - 1 (9_007_199_254_740_991)
+        json!({"storageQuota": {"limit": "9007199254740992", "usage": "10"}}),
+        json!({"storageQuota": {"limit": "1000", "usage": "9007199254740992"}}),
+        json!({"storageQuota": {"limit": 1000, "usage": "10"}}),
+    ];
+    for payload in bad_payloads {
+        f.drive().storage_quota = Some(payload.clone());
+        let err = f.client.storage_usage(false).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("not-a-number") && !msg.contains("9007199254740992"),
+            "error leaked raw server value for payload {payload}: {msg}"
+        );
+    }
+    // Boundary: exactly 2^53 - 1 is accepted.
+    f.drive().storage_quota = Some(json!({
+        "storageQuota": {
+            "limit": "9007199254740991",
+            "usage": "9007199254740991"
+        }
+    }));
+    let max_ok = f.client.storage_usage(false).unwrap();
+    assert_eq!(max_ok.total_bytes, Some(9_007_199_254_740_991));
+    assert_eq!(max_ok.used_bytes, Some(9_007_199_254_740_991));
+    assert_eq!(max_ok.free_bytes, Some(0));
+}
+
+#[test]
+fn storage_quota_retries_once_after_401_token_refresh_without_leaking_secrets() -> Result<()> {
+    let f = Fixture::new();
+    {
+        let mut d = f.drive();
+        d.expected_token = Some("fresh-token-v2".into());
+        d.refreshed_token = Some("fresh-token-v2".into());
+        d.storage_quota = Some(json!({
+            "storageQuota": {
+                "limit": "10737418240",
+                "usage": "2147483648",
+                "usageInDrive": "1073741824",
+                "usageInDriveTrash": "0"
+            }
+        }));
+    }
+    let offline = Client::for_test_offline(&f.base, Some("stale-token-v1"));
+    let quota = offline.storage_usage(false)?;
+    assert_eq!(
+        quota,
+        QuotaUsage {
+            total_bytes: Some(10_737_418_240),
+            used_bytes: Some(2_147_483_648),
+            free_bytes: Some(10_737_418_240 - 2_147_483_648),
+            drive_used_bytes: Some(1_073_741_824),
+            trash_bytes: Some(0),
+            is_shared_drive: false,
+        }
+    );
+    {
+        let d = f.drive();
+        assert_eq!(
+            d.about_calls,
+            vec![
+                "Bearer stale-token-v1".to_string(),
+                "Bearer fresh-token-v2".to_string()
+            ]
+        );
+        assert_eq!(d.token_requests.len(), 1);
+        assert!(d.token_requests[0].contains("grant_type=refresh_token"));
+        assert!(d.token_requests[0].contains("client_secret=test-client-secret"));
+        assert!(d.token_requests[0].contains("refresh_token=test-refresh-token"));
+    }
+
+    // If token refresh fails, fail closed without leaking secrets or server body.
+    {
+        let mut d = f.drive();
+        d.expected_token = Some("never-matched".into());
+        d.fail_token_refresh = true;
+    }
+    let failing = Client::for_test_offline(&f.base, Some("stale-token-v1"));
+    let err = format!("{:#}", failing.storage_usage(false).unwrap_err());
+    for secret in [
+        "test-client-secret",
+        "test-refresh-token",
+        "stale-token-v1",
+        "sensitive-oauth-body",
+        "invalid-credentials-sensitive-body",
+    ] {
+        assert!(!err.contains(secret), "error leaked {secret}: {err}");
+    }
+
+    // If a second 401 happens after refresh, fail closed after exactly 1 retry.
+    {
+        let mut d = f.drive();
+        d.fail_token_refresh = false;
+        d.reject_after_refresh = true;
+        d.refreshed_token = Some("still-revoked".into());
+        d.expected_token = Some("different-server-token".into());
+        d.about_calls.clear();
+        d.token_requests.clear();
+    }
+    let double_401 = Client::for_test_offline(&f.base, Some("stale-token-v1"));
+    let err = format!("{:#}", double_401.storage_usage(false).unwrap_err());
+    assert!(err.contains("HTTP 401"));
+    assert!(!err.contains("still-revoked") && !err.contains("test-client-secret"));
+    {
+        let d = f.drive();
+        assert_eq!(d.token_requests.len(), 1);
+        assert_eq!(
+            d.about_calls,
+            vec![
+                "Bearer stale-token-v1".to_string(),
+                "Bearer still-revoked".to_string()
+            ]
+        );
+    }
+
+    // Static access token never retries on 401.
+    f.drive().about_calls.clear();
+    let static_client = Client::for_test(&f.base);
+    let err = format!("{:#}", static_client.storage_usage(false).unwrap_err());
+    assert!(err.contains("HTTP 401"));
+    assert!(!err.contains("test-token"));
+    assert!(!err.contains("invalid-credentials-sensitive-body"));
+    assert_eq!(f.drive().about_calls.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn replacing_a_tracked_destination_is_not_an_upload_and_trash() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("a", ROOT, "a", Some(b"one"));
+    f.drive().insert("b", ROOT, "b", Some(b"two"));
+    f.pass(true, true)?;
+    fs::remove_file(f.root.join("b"))?;
+    fs::rename(f.root.join("a"), f.root.join("b"))?;
+    assert!(f.pass(true, true).is_err());
+    assert_eq!(f.drive().writes, 0);
+    Ok(())
+}
+
+#[test]
+fn a_file_trashed_outside_the_bound_folder_is_retained() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("a", ROOT, "a", Some(b"one"));
+    f.pass(true, true)?;
+    {
+        let mut d = f.drive();
+        let changed = d.bump("a");
+        changed["parents"] = json!(["elsewhere"]);
+        changed["trashed"] = json!(true);
+    }
+    assert!(f.pass(true, true).is_err());
+    assert_eq!(fs::read(f.root.join("a"))?, b"one");
+    Ok(())
+}
+
+#[test]
+fn replacing_a_local_folder_does_not_authorize_recursive_deletion() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("dir", ROOT, "dir", None);
+    f.drive().insert("file", "dir", "leaf", Some(b"keep"));
+    f.pass(true, true)?;
+    fs::rename(f.root.join("dir"), f.temp.path().join("retained"))?;
+    fs::create_dir(f.root.join("dir"))?;
+    assert!(f.pass(true, true).is_err());
+    assert_eq!(f.drive().writes, 0);
+    Ok(())
+}
+
+#[test]
+fn multipart_upload_retries_429_and_streams_cleanly() -> Result<()> {
+    let f = Fixture::new();
+    fs::write(f.root.join("retried.bin"), b"rate-limited payload")?;
+    f.drive().rate_limit_writes = 2;
+    f.pass(false, false)?;
+    let d = f.drive();
+    let id = d.id("retried.bin");
+    assert_eq!(d.content[&id], b"rate-limited payload");
+    assert_eq!(d.writes, 1);
+    assert_eq!(d.generated, 1);
+    Ok(())
+}
+
+#[test]
+fn orphaned_create_reservation_clears_after_local_delete_and_remote_404() -> Result<()> {
+    let f = Fixture::new();
+    fs::write(f.root.join("draft.txt"), b"ephemeral")?;
+    // Simulate a failed upload where reservation persisted but 429 exhausted before commit.
+    f.drive().rate_limit_writes = 10;
+    assert!(f.pass(false, false).is_err());
+    f.drive().rate_limit_writes = 0;
+    // User deletes the local file before the next sync pass.
+    fs::remove_file(f.root.join("draft.txt"))?;
+    f.pass(false, false)?;
+    // Another client creates a different Drive object at the same name; sync must succeed.
+    f.drive()
+        .insert("remote_other", ROOT, "draft.txt", Some(b"from peer"));
+    f.pass(false, false)?;
+    assert_eq!(fs::read(f.root.join("draft.txt"))?, b"from peer");
+    Ok(())
+}
+
+#[test]
+fn resumable_upload_streams_chunks_with_308_and_resumes_after_503_status_query() -> Result<()> {
+    let mut f = Fixture::new();
+    // Exercise multi-chunk resumable protocol with small test buffers.
+    f.client.set_resumable_params(1024, 1024);
+    let payload: Vec<u8> = (0..3500u32).map(|i| (i % 251) as u8).collect();
+    fs::write(f.root.join("large.bin"), &payload)?;
+    {
+        let mut d = f.drive();
+        // Force partial chunk acceptance (600 bytes per non-final PUT) + mid-upload 503.
+        d.partial_commit_cap = Some(600);
+        d.faults.push_back(InjectedFault {
+            path_prefix: "/upload/drive/v3/resumable/".into(),
+            method: Some(Method::PUT),
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers: vec![("retry-after".into(), "0".into())],
+            body: String::new(),
+        });
+    }
+    f.pass(false, false)?;
+    let id = f.drive().id("large.bin");
+    {
+        let d = f.drive();
+        assert_eq!(d.content[&id], payload);
+        assert_eq!(d.resumable_inits, 1);
+        assert!(d.resumable_puts >= 4, "expected chunked 308 PUT stream");
+        assert_eq!(d.resumable_probes, 1, "expected bytes */total status probe");
+        assert!(d.files[&id].get("modifiedTime").is_some());
+    }
+
+    // Now update the same file via resumable PATCH (verifying If-Match + version bump).
+    let updated: Vec<u8> = (0..2600u32).map(|i| ((i * 7) % 251) as u8).collect();
+    fs::write(f.root.join("large.bin"), &updated)?;
+    f.drive().partial_commit_cap = None;
+    f.pass(false, false)?;
+    {
+        let d = f.drive();
+        assert_eq!(d.content[&id], updated);
+        assert_eq!(d.resumable_inits, 2);
+        assert_eq!(d.cancelled_sessions, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn resumable_upload_cancels_session_on_unrecoverable_error() -> Result<()> {
+    let mut f = Fixture::new();
+    f.client.set_resumable_params(512, 512);
+    fs::write(f.root.join("abort.bin"), vec![0x5a; 1600])?;
+    f.drive().faults.push_back(InjectedFault {
+        path_prefix: "/upload/drive/v3/resumable/".into(),
+        method: Some(Method::PUT),
+        status: StatusCode::BAD_REQUEST,
+        headers: Vec::new(),
+        body: String::new(),
+    });
+    assert!(f.pass(false, false).is_err());
+    let d = f.drive();
+    assert_eq!(d.resumable_inits, 1);
+    assert_eq!(d.cancelled_sessions, 1);
+    assert_eq!(d.writes, 0);
+    Ok(())
+}
+
+#[test]
+fn persisted_changes_cursor_avoids_full_tree_scan_and_applies_incremental_file_changes() -> Result<()>
+{
+    let f = Fixture::new();
+    f.drive().insert("dir", ROOT, "sub", None);
+    f.drive().insert("file1", "dir", "a.txt", Some(b"v1"));
+    // Pass 1: initial bind performs full list_tree and persists startPageToken.
+    f.pass(false, false)?;
+    let lists_after_bind = f.drive().list_calls;
+    assert!(lists_after_bind >= 2);
+    assert_eq!(f.drive().change_calls, 0);
+
+    // Pass 2 (idle across Workspace/Index reopen): 0 files.list calls!
+    f.pass(false, false)?;
+    assert_eq!(f.drive().list_calls, lists_after_bind);
+    assert_eq!(f.drive().change_calls, 1);
+
+    // Pass 3: remote file create + edit + unrelated out-of-scope Drive item.
+    {
+        let mut d = f.drive();
+        d.edit("file1", b"v2");
+        d.insert("file2", "dir", "b.txt", Some(b"new file"));
+        // Out-of-scope change with malformed local filename must be safely ignored.
+        d.extra_changes.push(json!({
+            "changeType": "file",
+            "fileId": "outside-file",
+            "removed": false,
+            "file": {
+                "id": "outside-file",
+                "name": "CON/invalid",
+                "mimeType": "text/plain",
+                "version": "1",
+                "trashed": false,
+                "parents": ["unrelated-parent"]
+            }
+        }));
+    }
+    f.pass(false, false)?;
+    assert_eq!(fs::read(f.root.join("sub/a.txt"))?, b"v2");
+    assert_eq!(fs::read(f.root.join("sub/b.txt"))?, b"new file");
+    assert_eq!(f.drive().change_calls, 2);
+
+    // Pass 4: steady-state after incremental sync does ZERO files.list calls!
+    let lists_before_idle = f.drive().list_calls;
+    f.pass(false, false)?;
+    assert_eq!(f.drive().list_calls, lists_before_idle);
+    assert_eq!(f.drive().change_calls, 3);
+    Ok(())
+}
+
+#[test]
+fn changes_sync_falls_back_fail_closed_on_expired_token_and_folder_structure_change() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("file1", ROOT, "one.txt", Some(b"1"));
+    f.pass(false, false)?;
+    let lists_after_bind = f.drive().list_calls;
+
+    // 1. Expired change token (410 Gone) triggers fail-closed full list_tree fallback.
+    {
+        let mut d = f.drive();
+        d.expire_change_token = true;
+        d.edit("file1", b"after-expire");
+    }
+    f.pass(false, false)?;
+    assert!(f.drive().list_calls > lists_after_bind);
+    assert_eq!(fs::read(f.root.join("one.txt"))?, b"after-expire");
+
+    // 2. Subsequent idle pass uses the newly persisted cursor with 0 list_tree calls.
+    let lists_after_recovery = f.drive().list_calls;
+    f.pass(false, false)?;
+    assert_eq!(f.drive().list_calls, lists_after_recovery);
+
+    // 3. New remote folder with pre-existing child triggers fail-closed full tree fallback.
+    {
+        let mut d = f.drive();
+        d.insert("dir2", ROOT, "incoming", None);
+        d.insert("child2", "dir2", "nested.txt", Some(b"inside"));
+    }
+    f.pass(false, false)?;
+    assert!(f.drive().list_calls > lists_after_recovery);
+    assert_eq!(fs::read(f.root.join("incoming/nested.txt"))?, b"inside");
+    Ok(())
+}
+
+#[test]
+fn modified_time_preserved_natively_on_upload_and_download() -> Result<()> {
+    let f = Fixture::new();
+    // 1. Download preserves remote modifiedTime on the local file.
+    let remote_ts = "2024-05-10T14:22:33.500Z";
+    {
+        let mut d = f.drive();
+        d.insert("rfile", ROOT, "remote.txt", Some(b"from remote"));
+        d.files.get_mut("rfile").unwrap()["modifiedTime"] = json!(remote_ts);
+    }
+    // 2. Upload sends local file's mtime natively as RFC 3339 modifiedTime.
+    let local_path = f.root.join("local.txt");
+    fs::write(&local_path, b"from local")?;
+    let expected_local_mtime = parse_rfc3339("2025-03-15T09:08:07.250Z").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&local_path)?
+        .set_modified(expected_local_mtime)?;
+
+    f.pass(false, false)?;
+
+    // Check downloaded file preserved remote_ts (within millisecond precision).
+    let downloaded_mtime = fs::metadata(f.root.join("remote.txt"))?.modified()?;
+    let expected_remote_mtime = parse_rfc3339(remote_ts).unwrap();
+    let diff = downloaded_mtime
+        .duration_since(expected_remote_mtime)
+        .or_else(|_| expected_remote_mtime.duration_since(downloaded_mtime))
+        .unwrap();
+    assert!(
+        diff < Duration::from_millis(10),
+        "downloaded mtime diverged by {diff:?}"
+    );
+
+    // Check uploaded file sent native modifiedTime matching local_mtime.
+    let uploaded_id = f.drive().id("local.txt");
+    let uploaded_ts = f.drive().files[&uploaded_id]["modifiedTime"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let uploaded_mtime = parse_rfc3339(&uploaded_ts).unwrap();
+    let local_secs = expected_local_mtime.duration_since(UNIX_EPOCH)?.as_secs();
+    let remote_secs = uploaded_mtime.duration_since(UNIX_EPOCH)?.as_secs();
+    assert_eq!(local_secs, remote_secs);
+    Ok(())
+}
+
+#[test]
+fn retries_429_403_rate_limit_and_503_with_retry_after_but_not_403_forbidden() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("file1", ROOT, "throttled.txt", Some(b"ok"));
+    {
+        let mut d = f.drive();
+        // 1. 429 Too Many Requests with Retry-After on files.list (Read)
+        d.faults.push_back(InjectedFault {
+            path_prefix: "/drive/v3/files".into(),
+            method: Some(Method::GET),
+            status: StatusCode::TOO_MANY_REQUESTS,
+            headers: vec![("retry-after".into(), "0".into())],
+            body: String::new(),
+        });
+        // 2. 503 Service Unavailable with Retry-After on files.list (Read)
+        d.faults.push_back(InjectedFault {
+            path_prefix: "/drive/v3/files".into(),
+            method: Some(Method::GET),
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers: vec![("retry-after".into(), "0".into())],
+            body: String::new(),
+        });
+        // 3. 403 userRateLimitExceeded on files.get (Read)
+        d.faults.push_back(InjectedFault {
+            path_prefix: "/drive/v3/files/file1".into(),
+            method: Some(Method::GET),
+            status: StatusCode::FORBIDDEN,
+            headers: Vec::new(),
+            body: r#"{"error":{"code":403,"errors":[{"reason":"userRateLimitExceeded"}]}}"#.into(),
+        });
+        // 4. 403 userRateLimitExceeded on upload POST (Write)
+        d.faults.push_back(InjectedFault {
+            path_prefix: "/upload/drive/v3/files".into(),
+            method: Some(Method::POST),
+            status: StatusCode::FORBIDDEN,
+            headers: vec![("retry-after".into(), "0".into())],
+            body: r#"{"error":{"code":403,"errors":[{"reason":"userRateLimitExceeded"}]}}"#.into(),
+        });
+    }
+    fs::write(f.root.join("up.txt"), b"upload-after-rate-limit")?;
+    f.pass(false, false)?;
+    assert_eq!(fs::read(f.root.join("throttled.txt"))?, b"ok");
+    let up_id = f.drive().id("up.txt");
+    assert_eq!(f.drive().content[&up_id], b"upload-after-rate-limit");
+
+    // 5. Single-shot write MUST NOT blindly replay on 503 Service Unavailable.
+    fs::write(f.root.join("no_replay.txt"), b"must-not-replay-503")?;
+    f.drive().faults.push_back(InjectedFault {
+        path_prefix: "/upload/drive/v3/files".into(),
+        method: Some(Method::POST),
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        headers: vec![("retry-after".into(), "0".into())],
+        body: String::new(),
+    });
+    let err_503 = format!("{:#}", f.pass(false, false).unwrap_err());
+    assert!(err_503.contains("HTTP 503"), "expected HTTP 503, got {err_503}");
+
+    // 6. Non-rate-limit 403 insufficientFilePermissions MUST fail immediately without leaking body.
+    f.drive().faults.push_back(InjectedFault {
+        path_prefix: "/drive/v3/files/file1".into(),
+        method: Some(Method::GET),
+        status: StatusCode::FORBIDDEN,
+        headers: Vec::new(),
+        body: r#"{"error":{"code":403,"message":"secret-details","errors":[{"reason":"insufficientFilePermissions"}]}}"#.into(),
+    });
+    let err = f.client.get("file1").unwrap_err().to_string();
+    assert_eq!(err, "Google Drive returned HTTP 403");
+    assert!(!err.contains("secret-details"));
+    Ok(())
+}

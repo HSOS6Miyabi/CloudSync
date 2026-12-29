@@ -1,0 +1,726 @@
+//! Native Drive mutations: single-shot multipart (<= 5 MiB with CSPRNG
+//! collision-checked boundaries), chunked resumable uploads (> 5 MiB with
+//! `Location`, `Content-Range`, `308 Resume Incomplete`, `Range` resume,
+//! `bytes */total` status probe, and `DELETE` abort cleanup), ID-addressed
+//! moves/renames, and single-file trash.
+use super::{
+    http::{is_retryable_403, json, parse_retry_after, Client, RetryPolicy},
+    listing::{validate_metadata, FIELDS},
+    parse_rfc3339, valid_id, Item, FOLDER,
+};
+use anyhow::{bail, ensure, Context, Result};
+use reqwest::{
+    blocking::Body,
+    header::{HeaderMap, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, IF_MATCH, LOCATION, RANGE},
+    Method, StatusCode,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    fs::File,
+    io::{self, Cursor, Read, Seek, SeekFrom},
+};
+
+const WRITE_QUERY: [(&str, &str); 2] = [("supportsAllDrives", "true"), ("fields", FIELDS)];
+const BOUNDARY_SCAN_CHUNK: usize = 64 * 1024;
+const MAX_BOUNDARY_ATTEMPTS: usize = 8;
+
+/// Google Drive API v3 recommends resumable uploads for files larger than 5 MiB.
+pub(super) const RESUMABLE_THRESHOLD: u64 = 5 * 1024 * 1024;
+/// Drive API v3 requires non-final resumable chunks to be multiples of 256 KiB.
+pub(super) const RESUMABLE_CHUNK_GRANULARITY: usize = 256 * 1024;
+pub(super) const RESUMABLE_CHUNK_SIZE: usize = 32 * RESUMABLE_CHUNK_GRANULARITY;
+
+fn check_target(id: &str, parent: &str, name: &str) -> Result<()> {
+    ensure!(
+        valid_id(id) && id != "root" && valid_id(parent) && parent != id,
+        "invalid Google Drive mutation target"
+    );
+    ensure!(
+        !name.contains('/') && crate::model::valid_path(name),
+        "invalid Google Drive child name"
+    );
+    Ok(())
+}
+
+fn verify_location(item: &Item, id: &str, parent: &str, name: &str) -> Result<()> {
+    ensure!(
+        item.id == id && item.name == name && item.parents == [parent] && !item.trashed,
+        "Google Drive object identity or location changed"
+    );
+    Ok(())
+}
+
+fn verify_revision(result: &Item, previous: Option<&Item>) -> Result<()> {
+    validate_metadata(result)?;
+    if let Some(old) = previous {
+        ensure!(
+            result.drive_id == old.drive_id
+                && result.version.parse::<u64>()? > old.version.parse::<u64>()?,
+            "Google Drive did not confirm a new revision in the same drive"
+        );
+    }
+    Ok(())
+}
+
+fn verify_metadata_change(result: &Item, old: &Item) -> Result<()> {
+    verify_revision(result, Some(old))?;
+    ensure!(
+        result.id == old.id
+            && result.mime_type == old.mime_type
+            && result.size == old.size
+            && result.sha256_checksum == old.sha256_checksum
+            && result.md5_checksum == old.md5_checksum,
+        "Google Drive object or content changed during metadata update"
+    );
+    Ok(())
+}
+
+fn check_mime(mime: &str) -> Result<()> {
+    ensure!(
+        !mime.trim().is_empty()
+            && mime.len() <= 255
+            && mime.bytes().all(|b| b == b' ' || b.is_ascii_graphic()),
+        "invalid Google Drive media type"
+    );
+    Ok(())
+}
+
+fn generate_boundary() -> Result<String> {
+    let mut raw = [0u8; 24];
+    getrandom::fill(&mut raw).map_err(|_| anyhow::anyhow!("random boundary unavailable"))?;
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Streams through `source` with O(1) memory and an overlap window so a
+/// boundary straddling a read chunk edge cannot escape detection.
+fn file_contains_bytes(source: &mut File, size: u64, needle: &[u8]) -> Result<bool> {
+    if needle.is_empty() || size < needle.len() as u64 {
+        return Ok(false);
+    }
+    source.rewind()?;
+    let overlap = needle.len() - 1;
+    let mut buf = vec![0u8; overlap + BOUNDARY_SCAN_CHUNK];
+    let mut carried = 0usize;
+    let mut left = size;
+    while left > 0 {
+        let want = (left as usize).min(BOUNDARY_SCAN_CHUNK);
+        let n = match source.read(&mut buf[carried..carried + want]) {
+            Ok(0) => bail!("upload source truncated during boundary scan"),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        left -= n as u64;
+        let total = carried + n;
+        if contains_bytes(&buf[..total], needle) {
+            return Ok(true);
+        }
+        if total >= overlap {
+            buf.copy_within(total - overlap..total, 0);
+            carried = overlap;
+        } else {
+            carried = total;
+        }
+    }
+    Ok(false)
+}
+
+fn choose_boundary(
+    source: &mut File,
+    size: u64,
+    metadata_bytes: &[u8],
+    mut next_boundary: impl FnMut() -> Result<String>,
+) -> Result<String> {
+    for _ in 0..MAX_BOUNDARY_ATTEMPTS {
+        let boundary = next_boundary()?;
+        ensure!(
+            !boundary.is_empty()
+                && boundary.len() <= 70
+                && boundary.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "invalid Google Drive multipart boundary"
+        );
+        let marker = format!("--{boundary}");
+        if !contains_bytes(metadata_bytes, marker.as_bytes())
+            && !file_contains_bytes(source, size, marker.as_bytes())?
+        {
+            return Ok(boundary);
+        }
+    }
+    bail!("cannot generate collision-free Google Drive multipart boundary")
+}
+
+/// Parse Drive v3's `Range: bytes=0-<last>` header on `308 Resume Incomplete`
+/// responses into the next byte offset (`last + 1`). Absence of `Range` means
+/// zero bytes have been committed so far.
+fn parse_committed_range(headers: &HeaderMap, total: u64) -> Result<u64> {
+    let Some(raw) = headers.get(RANGE) else {
+        return Ok(0);
+    };
+    let text = raw
+        .to_str()
+        .map_err(|_| anyhow::anyhow!("invalid Google Drive upload Range header"))?
+        .trim();
+    let rest = text
+        .strip_prefix("bytes=0-")
+        .context("unexpected Google Drive upload Range header")?;
+    let last: u64 = rest
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid Google Drive upload Range offset"))?;
+    ensure!(
+        last < total,
+        "Google Drive upload Range offset exceeds total size"
+    );
+    Ok(last + 1)
+}
+
+// reqwest's form helper writes multipart/form-data. Drive instead needs
+// multipart/related with JSON first, followed by the unencoded file bytes.
+fn multipart_with(
+    mut source: File,
+    size: u64,
+    metadata: &Value,
+    mime: &str,
+    next_boundary: impl FnMut() -> Result<String>,
+) -> Result<(String, Body)> {
+    check_mime(mime)?;
+    ensure!(
+        source.metadata()?.len() == size,
+        "upload source size changed"
+    );
+    let metadata_json = serde_json::to_string(metadata)?;
+    let boundary = choose_boundary(&mut source, size, metadata_json.as_bytes(), next_boundary)?;
+    source.rewind()?;
+    let prefix = format!(
+        "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata_json}\r\n\
+         --{boundary}\r\nContent-Type: {mime}\r\n\r\n"
+    );
+    let suffix = format!("\r\n--{boundary}--\r\n");
+    let length = size
+        .checked_add((prefix.len() + suffix.len()) as u64)
+        .context("Google Drive upload too large")?;
+    let reader = Cursor::new(prefix)
+        .chain(source.take(size))
+        .chain(Cursor::new(suffix));
+    Ok((
+        format!("multipart/related; boundary={boundary}"),
+        Body::sized(reader, length),
+    ))
+}
+
+fn multipart(source: File, size: u64, metadata: &Value, mime: &str) -> Result<(String, Body)> {
+    multipart_with(source, size, metadata, mime, generate_boundary)
+}
+
+enum ProbeResult {
+    Complete(Item),
+    ResumeAt(u64),
+    Expired,
+    Retryable(Option<std::time::Duration>),
+}
+
+impl Client {
+    pub(super) fn generate_id(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Generated {
+            ids: Vec<String>,
+        }
+        let response = self.send_with_retry(RetryPolicy::Read, || {
+            Ok(self
+                .request(Method::GET, "/drive/v3/files/generateIds")?
+                .query(&[("count", "1"), ("space", "drive")]))
+        })?;
+        let Generated { mut ids } = json(response)?;
+        let id = ids.pop().context("missing generated Google Drive ID")?;
+        ensure!(
+            ids.is_empty() && valid_id(&id) && id != "root",
+            "invalid generated Google Drive ID"
+        );
+        Ok(id)
+    }
+
+    pub(super) fn create_folder(&self, id: &str, parent: &str, name: &str) -> Result<Item> {
+        check_target(id, parent, name)?;
+        let body = json!({"id": id, "name": name, "parents": [parent], "mimeType": FOLDER});
+        let response = self.send_with_retry(RetryPolicy::Write, || {
+            Ok(self
+                .request(Method::POST, "/drive/v3/files")?
+                .query(&WRITE_QUERY)
+                .json(&body))
+        })?;
+        let folder = json(response)?;
+        verify_location(&folder, id, parent, name)?;
+        verify_revision(&folder, None)?;
+        ensure!(folder.folder(), "Google Drive did not create a folder");
+        Ok(folder)
+    }
+
+    // v3's version is a revision counter, not an HTTP validator. The fresh
+    // read cannot guarantee atomic exclusion against another Drive writer, but
+    // supplies the latest strong ETag for native If-Match enforcement.
+    fn prepare_patch(&self, item: &Item) -> Result<Option<String>> {
+        ensure!(
+            item.parents.len() == 1 && !item.trashed && !item.unsupported(),
+            "unsupported Google Drive mutation"
+        );
+        check_target(&item.id, &item.parents[0], &item.name)?;
+        validate_metadata(item)?;
+        let current = self.get(&item.id)?;
+        ensure!(
+            item.same(&current),
+            "Google Drive object changed before update"
+        );
+        Ok(current.etag)
+    }
+
+    fn cancel_resumable(&self, session_uri: &str) {
+        if let Ok(req) = self.session_request(Method::DELETE, session_uri) {
+            let _ = self.send_raw(req);
+        }
+    }
+
+    /// Native Drive v3 resumable upload status check:
+    /// `PUT <session_uri>` with `Content-Length: 0` and `Content-Range: bytes */<size>`.
+    fn probe_resumable_status(&self, session_uri: &str, size: u64) -> Result<ProbeResult> {
+        let req = self
+            .session_request(Method::PUT, session_uri)?
+            .header(CONTENT_LENGTH, "0")
+            .header(CONTENT_RANGE, format!("bytes */{size}"))
+            .body(Vec::new());
+        let response = match self.send_raw(req) {
+            Ok(resp) => resp,
+            Err(_) => return Ok(ProbeResult::Retryable(None)),
+        };
+        let status = response.status();
+        if status == StatusCode::OK || status == StatusCode::CREATED {
+            return Ok(ProbeResult::Complete(json(response)?));
+        }
+        if status == StatusCode::PERMANENT_REDIRECT {
+            return Ok(ProbeResult::ResumeAt(parse_committed_range(
+                response.headers(),
+                size,
+            )?));
+        }
+        if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+            return Ok(ProbeResult::Expired);
+        }
+        let retry_after = parse_retry_after(response.headers());
+        let retryable = match status {
+            StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT => true,
+            StatusCode::FORBIDDEN => is_retryable_403(response, true),
+            _ => false,
+        };
+        if retryable {
+            return Ok(ProbeResult::Retryable(retry_after));
+        }
+        bail!("Google Drive returned HTTP {}", status.as_u16());
+    }
+
+    fn upload_resumable(
+        &self,
+        existing: Option<&Item>,
+        etag: Option<&str>,
+        metadata: &Value,
+        mime: &str,
+        mut source: File,
+        size: u64,
+    ) -> Result<Item> {
+        check_mime(mime)?;
+        ensure!(
+            source.metadata()?.len() == size,
+            "upload source size changed"
+        );
+        let init_route = match existing {
+            Some(item) => format!("/upload/drive/v3/files/{}", item.id),
+            None => "/upload/drive/v3/files".to_owned(),
+        };
+        let init_method = if existing.is_some() {
+            Method::PATCH
+        } else {
+            Method::POST
+        };
+        let meta_bytes = serde_json::to_vec(metadata)?;
+        let size_header = size.to_string();
+        let init_response = self.send_with_retry(RetryPolicy::Write, || {
+            let mut req = self
+                .request(init_method.clone(), &init_route)?
+                .query(&WRITE_QUERY)
+                .query(&[("uploadType", "resumable")])
+                .header(CONTENT_TYPE, "application/json; charset=UTF-8")
+                .header("X-Upload-Content-Type", mime)
+                .header("X-Upload-Content-Length", &size_header)
+                .body(meta_bytes.clone());
+            if let Some(tag) = etag {
+                req = req.header(IF_MATCH, tag);
+            }
+            Ok(req)
+        })?;
+        let session_uri = init_response
+            .headers()
+            .get(LOCATION)
+            .context("missing Google Drive resumable upload Location header")?
+            .to_str()
+            .map_err(|_| anyhow::anyhow!("invalid Google Drive resumable Location header"))?
+            .to_owned();
+        self.validate_session_uri(&session_uri)?;
+
+        let result = self.stream_resumable_chunks(&session_uri, mime, &mut source, size);
+        if result.is_err() {
+            self.cancel_resumable(&session_uri);
+        }
+        result
+    }
+
+    fn stream_resumable_chunks(
+        &self,
+        session_uri: &str,
+        mime: &str,
+        source: &mut File,
+        size: u64,
+    ) -> Result<Item> {
+        let chunk_size = self.resumable_chunk_size().max(1);
+        let max_retries = self.max_retries();
+        let mut offset: u64 = 0;
+        let mut retries: usize = 0;
+        let mut buf = vec![0u8; (size as usize).min(chunk_size)];
+
+        // Handle 0-byte edge case if ever routed through resumable.
+        if size == 0 {
+            let req = self
+                .session_request(Method::PUT, session_uri)?
+                .header(CONTENT_TYPE, mime)
+                .header(CONTENT_LENGTH, "0")
+                .header(CONTENT_RANGE, "bytes */0")
+                .body(Vec::new());
+            let resp = self.send_raw(req)?;
+            ensure!(
+                resp.status() == StatusCode::OK || resp.status() == StatusCode::CREATED,
+                "Google Drive returned HTTP {}",
+                resp.status().as_u16()
+            );
+            return json(resp);
+        }
+
+        while offset < size {
+            let len = (chunk_size as u64).min(size - offset) as usize;
+            let end = offset + len as u64 - 1;
+            source.seek(SeekFrom::Start(offset))?;
+            source.read_exact(&mut buf[..len])?;
+            let req = self
+                .session_request(Method::PUT, session_uri)?
+                .header(CONTENT_TYPE, mime)
+                .header(CONTENT_LENGTH, len.to_string())
+                .header(CONTENT_RANGE, format!("bytes {offset}-{end}/{size}"))
+                .body(buf[..len].to_vec());
+
+            let retry_after = match self.send_raw(req) {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status == StatusCode::OK || status == StatusCode::CREATED {
+                        return json(resp);
+                    }
+                    if status == StatusCode::PERMANENT_REDIRECT {
+                        let next = parse_committed_range(resp.headers(), size)?;
+                        ensure!(
+                            next < size,
+                            "Google Drive returned 308 Resume Incomplete after final byte"
+                        );
+                        if next > offset {
+                            offset = next;
+                            retries = 0;
+                            continue;
+                        }
+                        retries += 1;
+                        ensure!(
+                            retries <= max_retries,
+                            "Google Drive resumable upload made no progress"
+                        );
+                        std::thread::sleep(self.backoff_delay(retries - 1, None));
+                        offset = next;
+                        continue;
+                    }
+                    let ra = parse_retry_after(resp.headers());
+                    let transient = match status {
+                        StatusCode::TOO_MANY_REQUESTS
+                        | StatusCode::INTERNAL_SERVER_ERROR
+                        | StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT => true,
+                        StatusCode::FORBIDDEN => is_retryable_403(resp, true),
+                        _ => false,
+                    };
+                    if !transient {
+                        bail!("Google Drive returned HTTP {}", status.as_u16());
+                    }
+                    ra
+                }
+                Err(_) => None,
+            };
+
+            // Native Drive v3 recovery: backoff, then query exact server offset
+            // with `PUT <session_uri>` + `Content-Range: bytes */<size>`.
+            retries += 1;
+            ensure!(
+                retries <= max_retries,
+                "Google Drive resumable upload retries exhausted"
+            );
+            std::thread::sleep(self.backoff_delay(retries - 1, retry_after));
+            loop {
+                match self.probe_resumable_status(session_uri, size)? {
+                    ProbeResult::Complete(item) => return Ok(item),
+                    ProbeResult::ResumeAt(next) => {
+                        ensure!(
+                            next < size,
+                            "Google Drive resumable status returned full offset without completion"
+                        );
+                        if next > offset {
+                            retries = 0;
+                        }
+                        offset = next;
+                        break;
+                    }
+                    ProbeResult::Expired => {
+                        bail!("Google Drive resumable upload session expired");
+                    }
+                    ProbeResult::Retryable(ra) => {
+                        retries += 1;
+                        ensure!(
+                            retries <= max_retries,
+                            "Google Drive resumable status retries exhausted"
+                        );
+                        std::thread::sleep(self.backoff_delay(retries - 1, ra));
+                    }
+                }
+            }
+        }
+        bail!("Google Drive resumable upload ended without completion receipt")
+    }
+
+    pub(super) fn upload(
+        &self,
+        id: &str,
+        parent: &str,
+        name: &str,
+        existing: Option<&Item>,
+        source: File,
+        size: u64,
+        modified_time: Option<&str>,
+    ) -> Result<Item> {
+        check_target(id, parent, name)?;
+        if let Some(mt) = modified_time {
+            ensure!(
+                parse_rfc3339(mt).is_some(),
+                "invalid Google Drive upload modifiedTime"
+            );
+        }
+        let (mut metadata, mime) = if let Some(item) = existing {
+            verify_location(item, id, parent, name)?;
+            ensure!(
+                !item.folder() && !item.unsupported(),
+                "not a Google Drive binary file"
+            );
+            (json!({}), item.mime_type.as_str())
+        } else {
+            (
+                json!({"id": id, "name": name, "parents": [parent]}),
+                "application/octet-stream",
+            )
+        };
+        if let Some(mt) = modified_time {
+            metadata["modifiedTime"] = json!(mt);
+        }
+        let etag = match existing {
+            Some(item) => self.prepare_patch(item)?,
+            None => None,
+        };
+        let uploaded: Item = if size > self.resumable_threshold() {
+            self.upload_resumable(existing, etag.as_deref(), &metadata, mime, source, size)?
+        } else {
+            let route = match existing {
+                Some(item) => format!("/upload/drive/v3/files/{}", item.id),
+                None => "/upload/drive/v3/files".to_owned(),
+            };
+            let method = if existing.is_some() {
+                Method::PATCH
+            } else {
+                Method::POST
+            };
+            let response = self.send_with_retry(RetryPolicy::Write, || {
+                let handle = source.try_clone()?;
+                let (content_type, body) = multipart(handle, size, &metadata, mime)?;
+                let mut req = self
+                    .request(method.clone(), &route)?
+                    .query(&WRITE_QUERY)
+                    .query(&[("uploadType", "multipart")])
+                    .header(CONTENT_TYPE, content_type)
+                    .body(body);
+                if let Some(tag) = etag.as_deref() {
+                    req = req.header(IF_MATCH, tag);
+                }
+                Ok(req)
+            })?;
+            json(response)?
+        };
+        verify_location(&uploaded, id, parent, name)?;
+        verify_revision(&uploaded, existing)?;
+        ensure!(
+            !uploaded.folder()
+                && !uploaded.unsupported()
+                && uploaded
+                    .size
+                    .as_deref()
+                    .context("Google Drive upload size missing")?
+                    .parse::<u64>()?
+                    == size,
+            "Google Drive did not confirm uploaded binary size"
+        );
+        Ok(uploaded)
+    }
+
+    pub(super) fn move_item(&self, item: &Item, parent: &str, name: &str) -> Result<Item> {
+        check_target(&item.id, parent, name)?;
+        let etag = self.prepare_patch(item)?;
+        let route = format!("/drive/v3/files/{}", item.id);
+        let body = json!({"name": name});
+        let response = self.send_with_retry(RetryPolicy::Write, || {
+            let mut request = self.request(Method::PATCH, &route)?.query(&WRITE_QUERY);
+            if let Some(tag) = etag.as_deref() {
+                request = request.header(IF_MATCH, tag);
+            }
+            if item.parents[0] != parent {
+                request =
+                    request.query(&[("addParents", parent), ("removeParents", &item.parents[0])]);
+            }
+            Ok(request.json(&body))
+        })?;
+        let moved = json(response)?;
+        verify_location(&moved, &item.id, parent, name)?;
+        verify_metadata_change(&moved, item)?;
+        Ok(moved)
+    }
+
+    pub(super) fn trash(&self, item: &Item) -> Result<()> {
+        ensure!(!item.folder(), "refusing recursive Google Drive trash");
+        let etag = self.prepare_patch(item)?;
+        let route = format!("/drive/v3/files/{}", item.id);
+        let body = json!({"trashed": true});
+        let response = self.send_with_retry(RetryPolicy::Write, || {
+            let mut request = self.request(Method::PATCH, &route)?.query(&WRITE_QUERY);
+            if let Some(tag) = etag.as_deref() {
+                request = request.header(IF_MATCH, tag);
+            }
+            Ok(request.json(&body))
+        })?;
+        let trashed: Item = json(response)?;
+        ensure!(trashed.trashed, "Google Drive trash not confirmed");
+        verify_metadata_change(&trashed, item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn related_body_streams_exact_bytes_from_start() -> Result<()> {
+        for data in [b"".as_slice(), b"\0\xff\r\n"] {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(data)?;
+            let metadata = json!({"name":"文.txt"});
+            let (content_type, mut body) =
+                multipart(file, data.len() as u64, &metadata, "text/plain")?;
+            let boundary = content_type
+                .strip_prefix("multipart/related; boundary=")
+                .unwrap();
+            assert!(body.as_bytes().is_none());
+            let expected = [
+                format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: text/plain\r\n\r\n").into_bytes(),
+                data.to_vec(),
+                format!("\r\n--{boundary}--\r\n").into_bytes(),
+            ].concat();
+            assert_eq!(body.buffer()?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_changed_size_and_malformed_media_header() -> Result<()> {
+        assert!(multipart(tempfile::tempfile()?, 1, &json!({}), "image/png").is_err());
+        assert!(multipart(tempfile::tempfile()?, 0, &json!({}), "image/png\r\nX: y").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_patch_requires_new_version_and_unchanged_content() -> Result<()> {
+        let original: Item = serde_json::from_value(json!({
+            "id":"one", "name":"old", "parents":["rootFolder"], "version":"9",
+            "trashed": false, "mimeType":"text/plain", "size":"123",
+            "md5Checksum":"a".repeat(32)
+        }))?;
+        let mut moved = original.clone();
+        moved.name = "new".into();
+        assert!(verify_metadata_change(&moved, &original).is_err());
+        moved.version = "11".into();
+        verify_metadata_change(&moved, &original)?;
+        moved.md5_checksum = Some("b".repeat(32));
+        assert!(verify_metadata_change(&moved, &original).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn multipart_detects_boundary_collision_across_chunk_edge_and_regenerates() -> Result<()> {
+        // Place `--collide1` straddling the 64 KiB boundary scan chunk edge,
+        // and `--collide2` inside the metadata JSON.
+        let mut payload = vec![b'A'; BOUNDARY_SCAN_CHUNK - 4];
+        payload.extend_from_slice(b"--collide1");
+        payload.extend_from_slice(b"tail");
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&payload)?;
+        let metadata = json!({"name": "contains--collide2"});
+        let mut candidates = ["collide1", "collide2", "safeboundary3"].into_iter();
+        let (content_type, mut body) = multipart_with(
+            file,
+            payload.len() as u64,
+            &metadata,
+            "application/octet-stream",
+            || Ok(candidates.next().unwrap().to_owned()),
+        )?;
+        assert_eq!(content_type, "multipart/related; boundary=safeboundary3");
+        let raw = body.buffer()?;
+        assert!(contains_bytes(&raw, &payload));
+        assert!(raw.ends_with(b"\r\n--safeboundary3--\r\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn committed_range_header_validates_bounds_and_format() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_committed_range(&headers, 1024).unwrap(), 0);
+        headers.insert(RANGE, "bytes=0-255".parse().unwrap());
+        assert_eq!(parse_committed_range(&headers, 1024).unwrap(), 256);
+        headers.insert(RANGE, "bytes=0-1023".parse().unwrap());
+        assert_eq!(parse_committed_range(&headers, 1024).unwrap(), 1024);
+        for bad in ["bytes=0-1024", "bytes=10-20", "items=0-10", "bytes=0-abc"] {
+            headers.insert(RANGE, bad.parse().unwrap());
+            assert!(
+                parse_committed_range(&headers, 1024).is_err(),
+                "expected invalid Range: {bad}"
+            );
+        }
+        assert_eq!(RESUMABLE_CHUNK_SIZE % RESUMABLE_CHUNK_GRANULARITY, 0);
+    }
+}
