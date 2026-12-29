@@ -839,9 +839,11 @@ func (v *VFS) rangeRead(ctx context.Context, rel string, size, off int64, p []by
 	if n == 0 {
 		return 0, err
 	}
-	direct.off = off
-	direct.data = buf[:n]
-	got := copy(p, direct.data)
+	if n == len(buf) {
+		direct.off = off
+		direct.data = buf
+	}
+	got := copy(p, buf[:n])
 	if got < len(p) {
 		return got, io.EOF
 	}
@@ -858,9 +860,9 @@ func (v *VFS) fetchDirect(rel string, size, off int64, p []byte, direct *directR
 		return 0, mapBackendError(err)
 	}
 	defer rc.Close()
-	n, err := io.ReadFull(rc, p[:length])
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return n, err
+	n, err := readRange(rc, p[:length])
+	if err != nil {
+		return n, fmt.Errorf("mount: read %s at %d: %w", rel, off, err)
 	}
 	if int64(n) < int64(len(p)) {
 		// Caller may have had p truncated to available bytes above.

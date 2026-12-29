@@ -720,6 +720,24 @@ func (c *rangeCache) runFlight(fl *rangeBlockFlight, fetch rangeFetchFunc) {
 	close(fl.done)
 }
 
+// readRange fills buf or returns a short count on clean EOF. Unlike
+// io.ReadFull it preserves the distinction between a short source and an
+// interrupted response (the reader itself returned io.ErrUnexpectedEOF).
+func readRange(r io.Reader, buf []byte) (int, error) {
+	n := 0
+	for n < len(buf) {
+		got, err := r.Read(buf[n:])
+		n += got
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
 // fetchBlock performs the network fetch for one flight using the cache
 // lifetime context. It reads exactly want bytes or returns the shorter data
 // and error. A short reader (EOF before want bytes) is reported as nil error
@@ -743,16 +761,12 @@ func (c *rangeCache) fetchBlock(fl *rangeBlockFlight, fetch rangeFetchFunc) (dat
 
 	// blockSize is capped at 256 MiB, so int(fl.want) always fits.
 	buf := make([]byte, int(fl.want))
-	n, rerr := io.ReadFull(rc, buf)
+	n, rerr := readRange(rc, buf)
 	data = buf[:n]
-	switch rerr {
-	case nil:
-		return data, true, nil
-	case io.EOF, io.ErrUnexpectedEOF:
-		return data, false, nil
-	default:
+	if rerr != nil {
 		return data, false, fmt.Errorf("mount: range cache: read block %d: %w", fl.block, rerr)
 	}
+	return data, n == len(buf), nil
 }
 
 // commitBlock writes a fully fetched block to the session directory and

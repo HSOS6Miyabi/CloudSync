@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	stdpath "path"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -262,6 +265,67 @@ func TestVFSReadMultipleModesAcrossChunkBoundaries(t *testing.T) {
 				t.Fatalf("tail=%q err=%v", tail, err)
 			}
 		})
+	}
+}
+
+func TestVFSBridgeShortRead(t *testing.T) {
+	for _, mode := range []CacheMode{CacheModeOff, CacheModeFull} {
+		for _, tc := range []struct {
+			name, length, body string
+			wantErr            error
+		}{
+			{"interrupted", "4", "ab", io.ErrUnexpectedEOF},
+			{"empty", "4", "", io.ErrUnexpectedEOF},
+			{"clean", "2", "ab", io.EOF},
+		} {
+			t.Run(string(mode)+"/"+tc.name, func(t *testing.T) {
+				var healthy atomic.Bool
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/vfs/stat":
+						io.WriteString(w, `{"name":"file","size":4}`)
+					case "/vfs/read":
+						if healthy.Load() {
+							io.WriteString(w, "WXYZ")
+							return
+						}
+						w.Header().Set("Content-Length", tc.length)
+						w.WriteHeader(http.StatusOK)
+						io.WriteString(w, tc.body)
+					case "/vfs/close":
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer server.Close()
+				b := &bridgeBackend{base: server.URL, client: server.Client()}
+				v, err := NewVFS(b, testEffective(mode, t.TempDir()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer v.Close()
+				f, err := v.OpenFile("/file", os.O_RDONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				buf := make([]byte, 4)
+				n, err := f.ReadAt(buf, 0)
+				if !errors.Is(err, tc.wantErr) || (tc.wantErr == io.EOF && string(buf[:n]) != tc.body) {
+					t.Errorf("ReadAt = (%d, %v), want %v", n, err, tc.wantErr)
+				}
+				if tc.wantErr != io.EOF {
+					if n, err := f.Read(buf); !errors.Is(err, tc.wantErr) || errors.Is(err, io.EOF) {
+						t.Errorf("Read = (%d, %v), want %v", n, err, tc.wantErr)
+					}
+				}
+				// Even a request inside the short prefix must fetch again.
+				healthy.Store(true)
+				if n, err := f.ReadAt(buf[:1], 0); err != nil || n != 1 || buf[0] != 'W' {
+					t.Errorf("retry = (%q, %v), want fresh prefix", buf[:n], err)
+				}
+			})
+		}
 	}
 }
 
