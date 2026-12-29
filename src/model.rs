@@ -131,7 +131,8 @@ pub(crate) fn prepare_state_directory(root:&Path,state:&Path,allow_create:bool)-
         ordinary_directory(&expected)?;
         ensure!(expected.canonicalize()?==expected,"internal index path is not canonical");
         internal_marker(&expected,allow_create)?;
-        #[cfg(windows)]{
+        #[cfg(windows)]
+        if allow_create{
             crate::cloud::hide_local_directory(&work)?;
             crate::cloud::hide_local_directory(&expected)?;
         }
@@ -140,7 +141,7 @@ pub(crate) fn prepare_state_directory(root:&Path,state:&Path,allow_create:bool)-
     // Reject other overlapping paths before creating anything in the workspace.
     let proposed=proposed_path(&state)?;
     ensure!(!proposed.starts_with(root),"state must be outside workspace or its reserved .cloudsync-work/index");
-    fs::create_dir_all(&state)?;
+    if allow_create{fs::create_dir_all(&state)?;}else{ordinary_directory(&state)?;}
     let state=state.canonicalize()?;
     ensure!(!state.starts_with(root),"state must be outside workspace or its reserved .cloudsync-work/index");
     Ok((state,false))
@@ -251,7 +252,7 @@ impl Workspace {
         ensure!(root.is_dir(),"workspace must be a directory");
         let (state,internal)=prepare_state_directory(&root,state,!shared)?;
         let work=root.join(WORK);
-        make_directory(&work)?;
+        if !shared{make_directory(&work)?;}
         let m=ordinary_directory(&work)?;
         let internal_state_identity=if internal{
             let m=ordinary_directory(&state)?;
@@ -348,6 +349,10 @@ impl Workspace {
         let state_lock=wps_session_lock_name_lease(&state.join("instance.lock"),&locks.1)?;
         let owner=WpsSessionCacheOwner{workspace:self.clone(),root_id,work_id,state_id,leases,work_lock,state_lock};
         owner.verify()?;Ok(owner)
+    }
+    pub(crate) fn require_exclusive_owner(&self)->Result<()>{
+        ensure!(self._locks.is_some(),"exclusive workspace owner required; shared reader cannot recover");
+        self.verify()
     }
     pub fn verify(&self)->Result<()> {
         let m=fs::metadata(&self.root)?;

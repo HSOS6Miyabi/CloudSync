@@ -100,12 +100,124 @@ async fn managed_thumbnail_admission_holds_cancelled_read_and_finish_until_natur
     Ok(())
 }
 
+// A shared reader retains an existing index identity. Windows denies
+// pathname deletion/rename but shares reads/writes with the exclusive owner.
+// On Unix the open inode and current named identity are rechecked; no atomic
+// hostile filesystem snapshot is claimed.
+struct SharedIndexLease{path:std::path::PathBuf,file:File,id:String}
+impl SharedIndexLease{
+    fn open(path:&Path)->Result<Self>{
+        let mut options=OpenOptions::new();options.read(true);
+        #[cfg(windows)]{
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
+            options.share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|0x00100000);
+        }
+        let named=fs::symlink_metadata(path)?;
+        ensure!(named.is_file()&&!named.file_type().is_symlink(),"shared index requires existing ordinary file");
+        let file=options.open(path)?;
+        #[cfg(windows)] let id=crate::managed_local_security::locked_id(&file)?;
+        #[cfg(not(windows))] let id=file_key(path,&file.metadata()?);
+        let out=Self{path:path.to_owned(),file,id};out.verify()?;Ok(out)
+    }
+    fn existing_sqlite_sidecars(&self)->Result<Vec<Self>>{
+        use std::io::{Read,Seek,SeekFrom};
+        self.verify()?;
+        let mut file=self.file.try_clone()?;let mut header=[0u8;100];
+        file.seek(SeekFrom::Start(0))?;file.read_exact(&mut header)?;
+        ensure!(&header[..16]==b"SQLite format 3\0"&&header[18]==header[19]&&matches!(header[18],1|2),
+            "shared SQLite header unqualified");
+        let mut held=Vec::new();
+        for suffix in ["-wal","-shm","-journal"]{
+            let mut name=self.path.as_os_str().to_owned();name.push(suffix);
+            let p=std::path::PathBuf::from(name);
+            let exists=match fs::symlink_metadata(&p){Ok(_)=>true,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
+                Err(e)=>return Err(e.into())};
+            let expected=header[18]==2&&suffix!="-journal";
+            ensure!(exists==expected,"shared SQLite sidecar set unavailable; no reader bootstrap");
+            if exists{held.push(Self::open(&p)?);}
+        }
+        self.verify()?;Ok(held)
+    }
+    fn verify(&self)->Result<()>{
+        let named=fs::symlink_metadata(&self.path)?;let held=self.file.metadata()?;
+        ensure!(named.is_file()&&!named.file_type().is_symlink()&&held.is_file()&&!self.id.is_empty(),"shared index identity unavailable");
+        #[cfg(windows)]{
+            use std::os::windows::fs::MetadataExt;
+            ensure!((named.file_attributes()|held.file_attributes())&(0x400|0x1000|0x40000|0x400000)==0,"shared index not ordinary resident");
+            ensure!(crate::managed_local_security::locked_id(&self.file)?==self.id
+                &&crate::managed_local_security::identity(&self.path,false)?==self.id,"shared index physical identity changed");
+            crate::managed_local_security::locked_path_matches(&self.file,&self.path)?;
+        }
+        #[cfg(not(windows))]
+        ensure!(file_key(&self.path,&named)==self.id&&file_key(&self.path,&held)==self.id,"shared index physical identity changed");
+        Ok(())
+    }
+}
+// WPS companion view is process-local only. The existing ordinary index,
+// when present, remains an independent owner-pending barrier, not a source.
+struct WpsMemoryView{
+    baseline:SharedIndexLease,ordinary_path:std::path::PathBuf,
+    seal:Mutex<String>,valid:std::sync::atomic::AtomicBool,
+}
+impl WpsMemoryView{
+    fn owner_barrier(&self,w:&Workspace)->Result<()>{
+        match fs::symlink_metadata(&self.ordinary_path){
+            Ok(_)=>{let lease=SharedIndexLease::open(&self.ordinary_path)?;
+                let sidecars=lease.existing_sqlite_sidecars()?;
+                let db=Index::open_shared_readonly(&self.ordinary_path,w)?;
+                db.with_shared_snapshot(w,|_|Ok(()))?;lease.verify()?;for f in &sidecars{f.verify()?;}},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                for suffix in ["-wal","-shm","-journal"]{
+                    let p=w.state.join(format!("index.db{suffix}"));
+                    ensure!(matches!(fs::symlink_metadata(p),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+                        "ordinary owner index sidecar without main database");
+                }
+            },
+            Err(e)=>return Err(e.into()),
+        }Ok(())
+    }
+    fn baseline_connection(&self)->Result<(rusqlite::Connection,Vec<SharedIndexLease>)>{
+        let sidecars=self.baseline.existing_sqlite_sidecars()?;
+        let db=rusqlite::Connection::open_with_flags(&self.baseline.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        db.execute_batch("PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")?;
+        self.baseline.verify()?;for f in &sidecars{f.verify()?;}Ok((db,sidecars))
+    }
+    fn observe(&self,w:&Workspace)->Result<crate::wps::sync::media_observation::WpsMediaObservation>{
+        self.owner_barrier(w)?;
+        let (db,sidecars)=self.baseline_connection()?;
+        let observed=crate::wps::sync::media_observation::observe_shared_wps_media(w,&db)?;
+        for f in &sidecars{f.verify()?;}self.verify_seal(w,observed.baseline_digest())?;Ok(observed)
+    }
+    fn verify_seal(&self,w:&Workspace,seal:&str)->Result<()>{
+        self.owner_barrier(w)?;
+        let (db,sidecars)=self.baseline_connection()?;
+        ensure!(crate::wps::sync::media_observation::current_shared_wps_media_digest(&db)?==seal,
+            "WPS committed baseline changed; refresh required");
+        self.baseline.verify()?;for f in &sidecars{f.verify()?;}w.verify()?;self.owner_barrier(w)
+    }
+    fn open(w:&Workspace)->Result<(Index,Arc<Self>)>{
+        let view=Arc::new(Self{baseline:SharedIndexLease::open(&w.state.join("wps-sync.db"))?,
+            ordinary_path:w.state.join("index.db"),seal:Mutex::new(String::new()),valid:std::sync::atomic::AtomicBool::new(false)});
+        let obs=view.observe(w)?;let seal=obs.baseline_digest().to_owned();
+        let mut db=Index::memory_observation(&w.root)?;
+        db.observe_scan(obs.into_entries())?;
+        crate::range_tree::server_summary(&db)?; // only process-local derived groups
+        db.db.execute_batch("PRAGMA query_only=ON;")?;
+        view.verify_seal(w,&seal)?;*view.seal.lock().unwrap()=seal;view.valid.store(true,std::sync::atomic::Ordering::Release);
+        Ok((db,view))
+    }
+}
 #[derive(Clone)]
 pub struct Server{
     pub w:Workspace,
     /// Opened next to an exclusive workspace owner (desktop WPS cloud-media
     /// server). Stop through `cloud-media.stop.request` or process shutdown.
     shared_workspace:bool,
+    shared_index:Option<Arc<SharedIndexLease>>,
+    shared_sidecars:Arc<Vec<SharedIndexLease>>,
+    wps_memory:Option<Arc<WpsMemoryView>>,
     pub(crate) document_indexer:Option<Arc<crate::document_indexer::DocumentIndexer>>,
     /// Optional WPS native cloud thumbnail / cloud properties service. Absent
     /// means `/v1/thumbnail` stays local-only and `/v1/wps/properties` is 503.
@@ -182,7 +294,10 @@ fn download_manifest_cache_bounds_aggregate_and_replaces_without_unrelated_evict
 fn bad(e:impl std::fmt::Display)->ApiError{ApiError(StatusCode::CONFLICT,e.to_string())}
 fn internal(e:impl std::fmt::Display)->ApiError{ApiError(StatusCode::INTERNAL_SERVER_ERROR,e.to_string())}
 async fn blocking<T:Send+'static>(f:impl FnOnce()->Result<T>+Send+'static)->Api<T>{
-    tokio::task::spawn_blocking(f).await.map_err(internal)?.map_err(bad)
+    tokio::task::spawn_blocking(f).await.map_err(internal)?.map_err(|e|{
+        if e.downcast_ref::<crate::index::SharedIndexUnavailable>().is_some(){ApiError(StatusCode::SERVICE_UNAVAILABLE,crate::index::SharedIndexUnavailable.to_string())}
+        else{bad(e)}
+    })
 }
 #[derive(Deserialize)]
 struct ChangesQuery{epoch:String,after:u64}
@@ -316,6 +431,275 @@ fn expired_upload_cleanup_preserves_descriptions_until_data_is_cleared(){
         assert_eq!(decision(Ok(true),true,Ok(()),Err(Error::from(kind))), (false,vec!["expiry","data","info"]));
     }
 }
+#[cfg(test)]
+#[test]
+fn shared_wps_memory_existing_baseline_missing_and_pending_never_bootstrap()->Result<()>{
+    let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+    fs::create_dir(&root)?;let owner=Workspace::open(&root,&state)?;
+    let open=||Server::open_with_policy_mode_inner(&root,&state,"owned-wps-memory-fixture".into(),
+        crate::storage::Policy::default(),true,true);
+    let path=owner.state.join("wps-sync.db");let index=owner.state.join("index.db");
+    ensure!(open().is_err()&&!path.exists()&&!index.exists(),"missing baseline created an owner DB");
+    let bytes=b"owned WPS resident media";
+    let file=owner.root.join("media.txt");fs::write(&file,bytes)?;
+    let m=fs::metadata(&file)?;
+    let modified=m.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos().min(u64::MAX as u128) as u64;
+    let key=file_key(&file,&m);
+    let wps=rusqlite::Connection::open(&path)?;
+    wps.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,confirmed_id INTEGER,confirmed_ver INTEGER);")?;
+    let baseline=serde_json::json!({"kind":"file","hash":digest(bytes),"size":bytes.len(),"local_mtime":modified,
+        "local_file_key":key,"group_id":1,"remote_id":2,"parent_id":0,"remote_name":"media.txt","fver":1,
+        "remote_mtime":0,"remote_size":bytes.len(),"fsha":""}).to_string();
+    wps.execute("INSERT INTO wps_meta VALUES('binding',?1)",[digest(b"synthetic WPS baseline")])?;
+    wps.execute("INSERT INTO wps_base VALUES('media.txt',?1)",[&baseline])?;
+    let wal=owner.state.join("wps-sync.db-wal");let shm=owner.state.join("wps-sync.db-shm");
+    let before=fs::read(&path)?;let before_wal=fs::read(&wal)?;
+    ensure!(shm.is_file(),"owned WPS active WAL sidecars unavailable");
+    let shared=open()?;
+    ensure!(!index.exists()&&shared.read_index(|db|db.entry("media.txt"))?.hash==digest(bytes),
+        "WPS committed baseline not available in memory");
+    ensure!(shared.db.lock().unwrap().db.execute("INSERT INTO meta VALUES('test-mutation','no')",[]).is_err(),
+        "WPS shared memory unexpectedly mutable");
+    shared.refresh(true)?;
+    ensure!(fs::read(&path)?==before&&fs::read(&wal)?==before_wal&&!index.exists()&&fs::read(&file)?==bytes,"memory read changed owner data");
+    wps.execute("INSERT INTO wps_upload_revision VALUES('pending',NULL,NULL)",[])?;
+    let pending=fs::read(&path)?;let pending_wal=fs::read(&wal)?;
+    ensure!(shared.refresh(true).is_err()&&shared.read_index(|db|db.snapshot()).is_err()&&open().is_err(),
+        "unconfirmed WPS upload did not HOLD");
+    ensure!(fs::read(&path)?==pending&&fs::read(&wal)?==pending_wal&&!index.exists()&&fs::read(&file)?==bytes,"WPS HOLD changed owner data");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn shared_companion_existing_readonly_snapshot_never_recovers_owner_pending()->Result<()>{
+    let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+    fs::create_dir(&root)?;fs::write(root.join("owner.txt"),b"owner prior")?;
+    let unavailable=Server::open_with_policy_mode(&root,&state,"owned-shared-reader-fixture".into(),crate::storage::Policy::default(),true).err()
+        .context("shared missing snapshot unexpectedly initialized")?;
+    ensure!(unavailable.downcast_ref::<crate::index::SharedIndexUnavailable>().is_some()
+        &&!state.exists()&&!root.join(crate::model::WORK).exists(),"shared unavailable changed missing metadata");
+    let owner=Server::open(&root,&state,"owned-exclusive-fixture".into())?;
+    let shared=Server::open_with_policy_mode(&root,&state,"owned-shared-reader-fixture".into(),crate::storage::Policy::default(),true)?;
+    ensure!(shared.shared_workspace&&shared.read_index(|db|db.entry("owner.txt"))?.hash==digest(b"owner prior"),
+        "shared committed owner snapshot unavailable");
+    let first=shared.read_index(|db|db.seq())?;
+    ensure!(shared.db.lock().unwrap().db.execute("INSERT INTO meta VALUES('shared-must-not-write','1')",[]).is_err(),
+        "shared SQLite accepted durable mutation");
+    let bytes=b"owned staged recovery";
+    let stage=format!("download-{}",digest(b"owned shared pending fixture"));
+    let staged=owner.w.work.join(&stage);
+    let mut f=OpenOptions::new().write(true).create_new(true).open(&staged)?;
+    std::io::Write::write_all(&mut f,bytes)?;f.sync_all()?;drop(f);
+    let pending=Pending{apply:Apply{path:"recovered.bin".into(),old:Entry::default(),new:manifest(&bytes[..])?.entry(),stage,
+        backup:format!("retired-{}",new_id())},mutation:None};
+    let raw={
+        let db=owner.db.lock().unwrap();db.prepare(&pending)?;
+        db.db.query_row("SELECT value FROM meta WHERE key='pending'",[],|r|r.get::<_,String>(0))?
+    };
+    ensure!(shared.refresh(true).err().is_some_and(|e|e.downcast_ref::<crate::index::SharedIndexUnavailable>().is_some())
+        &&shared.read_index(|db|db.snapshot()).err().is_some_and(|e|e.downcast_ref::<crate::index::SharedIndexUnavailable>().is_some()),
+        "shared pending must be unavailable, not recovered");
+    let second=Server::open_with_policy_mode(&root,&state,"owned-second-shared-fixture".into(),crate::storage::Policy::default(),true)?;
+    ensure!(second.refresh(false).is_err()&&!root.join("recovered.bin").exists()&&fs::read(&staged)?==bytes,
+        "shared startup or refresh changed owner pending bytes");
+    {
+        let db=owner.db.lock().unwrap();
+        ensure!(db.db.query_row("SELECT value FROM meta WHERE key='pending'",[],|r|r.get::<_,String>(0))?==raw
+            &&db.seq()?==first&&fs::read(root.join("owner.txt"))?==b"owner prior","owner pending identity or visible prior changed");
+    }
+    // The actual exclusive owner (not the companion) may settle its exact
+    // prepared operation. The live reader must see a new committed snapshot.
+    owner.db.lock().unwrap().recover(&owner.w)?;
+    owner.refresh(true)?;
+    ensure!(fs::read(root.join("recovered.bin"))?==bytes&&owner.db.lock().unwrap().pending()?.is_none(),"exclusive owner recovery failed");
+    shared.refresh(false)?;
+    ensure!(shared.read_index(|db|db.entry("recovered.bin"))?.hash==digest(bytes)&&shared.read_index(|db|db.seq())?>first,
+        "shared did not observe owner's newly committed snapshot");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn shared_companion_http_readonly_snapshot_and_portal_pending_hold()->Result<()>{
+    use tower::ServiceExt;
+    let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+    fs::create_dir(&root)?;fs::write(root.join("owner.txt"),b"owner http prior")?;
+    let token="owned-http-companion-token";
+    let owner=Server::open(&root,&state,token.into())?;
+    owner.refresh(true)?;
+    let shared=Server::open_with_policy_mode(&root,&state,token.into(),crate::storage::Policy::default(),true)?;
+    let app=shared.router();
+    let rt=tokio::runtime::Runtime::new()?;
+    let call=|method:&str,uri:&str|->StatusCode{
+        let req=Request::builder().method(method).uri(uri)
+            .header("authorization",format!("Bearer {token}"))
+            .body(Body::empty()).unwrap();
+        rt.block_on(app.clone().oneshot(req)).unwrap().status()
+    };
+
+    // Clean committed snapshot: read endpoints including web portal succeed; writes are 403.
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/ranges"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/tree"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/thumbnail/version?path=owner.txt"),StatusCode::OK);
+    assert_eq!(call("GET","/"),StatusCode::OK);
+    assert_eq!(call("POST","/v1/commit"),StatusCode::FORBIDDEN);
+    assert_eq!(call("POST","/v1/move"),StatusCode::FORBIDDEN);
+    assert_eq!(call("POST","/v1/upload"),StatusCode::FORBIDDEN);
+    assert_eq!(call("PUT","/dav/unauthorized.txt"),StatusCode::FORBIDDEN);
+
+    // Owner prepares a durable pending transaction on disk.
+    let bytes=b"pending http recovery bytes";
+    let stage=format!("download-{}",digest(b"shared-http-pending-stage"));
+    let staged=owner.w.work.join(&stage);
+    fs::write(&staged,bytes)?;
+    let pending=Pending{apply:Apply{path:"settled.bin".into(),old:Entry::default(),new:manifest(&bytes[..])?.entry(),
+        stage,backup:format!("retired-{}",new_id())},mutation:None};
+    owner.db.lock().unwrap().prepare(&pending)?;
+
+    // Every read endpoint including `/` web portal MUST return 503 while pending exists.
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/v1/ranges"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/v1/tree"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/v1/thumbnail/version?path=owner.txt"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/"),StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!root.join("settled.bin").exists());
+    assert_eq!(fs::read(&staged)?,bytes);
+
+    // Only exclusive owner settles and summarizes; shared HTTP immediately observes 200 OK.
+    owner.db.lock().unwrap().recover(&owner.w)?;
+    owner.refresh(true)?;
+    shared.refresh(false)?;
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/ranges"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/tree"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/thumbnail/version?path=settled.bin"),StatusCode::OK);
+    assert_eq!(call("GET","/"),StatusCode::OK);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn shared_wps_memory_http_no_durable_index_no_hydration_and_hold_lifecycle()->Result<()>{
+    use tower::ServiceExt;
+    let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+    fs::create_dir(&root)?;let owner=Workspace::open(&root,&state)?;
+    let token="owned-wps-http-memory-token";
+    let wps_path=owner.state.join("wps-sync.db");
+    let index_path=owner.state.join("index.db");
+    let file=owner.root.join("media.txt");
+    let v1=b"owned WPS resident v1";
+    fs::write(&file,v1)?;
+    let write_row=|wps:&rusqlite::Connection,name:&str,path:&Path,bytes:&[u8],fver:i64|->Result<()>{
+        let m=fs::metadata(path)?;
+        let modified=m.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos().min(u64::MAX as u128) as u64;
+        let key=file_key(path,&m);
+        let row=serde_json::json!({"kind":"file","hash":digest(bytes),"size":bytes.len(),"local_mtime":modified,
+            "local_file_key":key,"group_id":1,"remote_id":2,"parent_id":0,"remote_name":name,"fver":fver,
+            "remote_mtime":0,"remote_size":bytes.len(),"fsha":""}).to_string();
+        wps.execute("INSERT OR REPLACE INTO wps_base VALUES(?1,?2)",[name,&row])?;
+        Ok(())
+    };
+    let wps=rusqlite::Connection::open(&wps_path)?;
+    wps.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,confirmed_id INTEGER,confirmed_ver INTEGER);")?;
+    wps.execute("INSERT INTO wps_meta VALUES('binding',?1)",[digest(b"synthetic WPS http baseline")])?;
+    write_row(&wps,"media.txt",&file,v1,1)?;
+
+    let open=||Server::open_with_policy_mode_inner(&root,&state,token.into(),
+        crate::storage::Policy::default(),true,true);
+    let shared=open()?;
+    assert!(!index_path.exists());
+    let epoch1=shared.read_index(|db|db.epoch())?;
+    let app=shared.router();
+    let rt=tokio::runtime::Runtime::new()?;
+    let call=|method:&str,uri:&str|->StatusCode{
+        let req=Request::builder().method(method).uri(uri)
+            .header("authorization",format!("Bearer {token}"))
+            .body(Body::empty()).unwrap();
+        rt.block_on(app.clone().oneshot(req)).unwrap().status()
+    };
+
+    // Committed resident baseline readable in-memory; transfer routes 503; writes 403; never creates index.db.
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/ranges"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/tree"),StatusCode::OK);
+    assert_eq!(call("GET","/v1/thumbnail/version?path=media.txt"),StatusCode::OK);
+    assert_eq!(call("GET","/"),StatusCode::OK);
+    assert_eq!(call("GET","/dav/media.txt"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/v1/manifest?path=media.txt&hash=0000000000000000000000000000000000000000000000000000000000000000"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/v1/chunk?path=media.txt&hash=0000000000000000000000000000000000000000000000000000000000000000&offset=0&len=1&chunk_hash=0000000000000000000000000000000000000000000000000000000000000000"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/v1/history/file?id=00000000000000000000000000000000"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("POST","/v1/commit"),StatusCode::FORBIDDEN);
+    assert!(!index_path.exists());
+
+    // Owner advances committed baseline: stale seal immediately yields 503; refresh builds fresh epoch.
+    let v2=b"owned WPS resident v2 updated";
+    fs::write(&file,v2)?;
+    write_row(&wps,"media.txt",&file,v2,2)?;
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/"),StatusCode::SERVICE_UNAVAILABLE);
+    shared.refresh(true)?;
+    let epoch2=shared.read_index(|db|db.epoch())?;
+    assert_ne!(epoch1,epoch2);
+    assert_eq!(shared.read_index(|db|db.entry("media.txt"))?.hash,digest(v2));
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    assert_eq!(call("GET","/"),StatusCode::OK);
+    assert!(!index_path.exists());
+
+    // Unconfirmed WPS upload -> HOLD (503); once confirmed -> resumes 200 OK.
+    wps.execute("INSERT INTO wps_upload_revision VALUES('pending-op',NULL,NULL)",[])?;
+    assert!(shared.refresh(true).is_err());
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call("GET","/"),StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!index_path.exists());
+    wps.execute("UPDATE wps_upload_revision SET confirmed_id=2, confirmed_ver=2 WHERE id='pending-op'",[])?;
+    shared.refresh(true)?;
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    assert!(!index_path.exists());
+
+    // Windows recall/offline attribute MUST HOLD without opening or hydrating the file.
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW,FILE_ATTRIBUTE_NORMAL,FILE_ATTRIBUTE_OFFLINE};
+        let offline=owner.root.join("offline.bin");
+        let offline_bytes=b"must-not-hydrate-offline-file";
+        fs::write(&offline,offline_bytes)?;
+        write_row(&wps,"offline.bin",&offline,offline_bytes,1)?;
+        let wide:Vec<u16>=offline.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        ensure!(unsafe{SetFileAttributesW(wide.as_ptr(),FILE_ATTRIBUTE_OFFLINE)}!=0,"failed to mark offline fixture");
+        assert!(shared.refresh(true).is_err());
+        assert_eq!(call("GET","/v1/snapshot"),StatusCode::SERVICE_UNAVAILABLE);
+        assert!(open().is_err());
+        assert!(!index_path.exists());
+        // Clean up offline attribute and row so subsequent barrier test runs cleanly.
+        ensure!(unsafe{SetFileAttributesW(wide.as_ptr(),FILE_ATTRIBUTE_NORMAL)}!=0,"failed to clear offline attribute");
+        wps.execute("DELETE FROM wps_base WHERE path='offline.bin'",[])?;
+        fs::remove_file(&offline)?;
+        shared.refresh(true)?;
+        assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    }
+
+    // Orphan ordinary index sidecar without index.db acts as an independent owner barrier -> HOLD.
+    let orphan_wal=owner.state.join("index.db-wal");
+    fs::write(&orphan_wal,b"orphan")?;
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::SERVICE_UNAVAILABLE);
+    assert!(shared.refresh(true).is_err());
+    assert!(!index_path.exists());
+    fs::remove_file(&orphan_wal)?;
+    shared.refresh(true)?;
+    assert_eq!(call("GET","/v1/snapshot"),StatusCode::OK);
+    assert!(!index_path.exists());
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn shared_full_refresh_does_not_prune_owner_history(){
@@ -535,31 +919,71 @@ impl Server{
     /// run alongside the WPS sync agent (which keeps the locks). The desktop
     /// uses this only for its loopback, token-authenticated cloud-media reads.
     pub fn open_with_policy_mode(root:&Path,state:&Path,token:String,storage:crate::storage::Policy,shared_workspace:bool)->Result<Self>{
+        Self::open_with_policy_mode_inner(root,state,token,storage,shared_workspace,
+            shared_workspace&&std::env::var_os("CLOUDSYNC_WPS_STORAGE").is_some_and(|p|!p.is_empty()))
+    }
+    fn open_with_policy_mode_inner(root:&Path,state:&Path,token:String,storage:crate::storage::Policy,shared_workspace:bool,wps_memory_mode:bool)->Result<Self>{
+        ensure!(!wps_memory_mode||shared_workspace,"WPS memory companion must be shared");
         storage.validate()?;
         ensure!(token.len()>=16,"token must contain at least 16 characters");
         let startup=std::time::Instant::now();
-        let w=if shared_workspace{Workspace::open_shared(root,state)?}else{Workspace::open(root,state)?};
-        let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
-        db.recover(&w)?;
-        // Subscribe before the initial observation so that changes made during
-        // startup are retained without immediately rescanning the entire tree.
-        let (tx,rx)=tokio::sync::mpsc::channel(1);
-        let startup_observer=match crate::observer::Observer::start(&w.root,move||{let _=tx.try_send(());}){
-            Ok(observer)=>{let _=observer.take(false);Some((observer,rx))}
-            Err(e)=>{eprintln!("Filesystem notifications unavailable: {e:#}");None}
+        let w=if shared_workspace{Workspace::open_shared(root,state).context(crate::index::SharedIndexUnavailable)?}else{Workspace::open(root,state)?};
+        let path=w.state.join("index.db");
+        let (db,shared_index,shared_sidecars,wps_memory,startup_observer)=if wps_memory_mode{
+            let (db,view)=WpsMemoryView::open(&w).context(crate::index::SharedIndexUnavailable)?;
+            (db,None,Vec::new(),Some(view),None)
+        }else if shared_workspace{
+            // Another process owns the instance locks and may have a
+            // durable pending transaction. Never bootstrap or replay it.
+            let lease=Arc::new(SharedIndexLease::open(&path).context(crate::index::SharedIndexUnavailable)?);
+            let sidecars=lease.existing_sqlite_sidecars().context(crate::index::SharedIndexUnavailable)?;
+            let db=Index::open_shared_readonly(&path,&w)?;
+            lease.verify().context(crate::index::SharedIndexUnavailable)?;
+            (db,Some(lease),sidecars,None,None)
+        }else{
+            let mut db=Index::open(&path,&w.root)?;
+            w.require_exclusive_owner()?;db.recover(&w)?;
+            // Subscribe before the initial observation so that changes made
+            // during startup are retained without immediate rescanning.
+            let (tx,rx)=tokio::sync::mpsc::channel(1);
+            let observer=match crate::observer::Observer::start(&w.root,move||{let _=tx.try_send(());}){
+                Ok(observer)=>{let _=observer.take(false);Some((observer,rx))}
+                Err(e)=>{eprintln!("Filesystem notifications unavailable: {e:#}");None}
+            };
+            eprintln!("INDEX STARTUP notifications_ready_ms={}",startup.elapsed().as_millis());
+            let (mode,cursor)=crate::journal::plan_server(&w,&db,crate::observer::Scan::Full(true),true)?;
+            Self::observe_mode(&w,&mut db,mode)?;
+            crate::journal::save(&db,cursor.as_ref())?;
+            crate::catalog::prune(&db.db)?;crate::storage::prune_history(&w,&db,&storage)?;
+            (db,None,Vec::new(),None,observer)
         };
-        eprintln!("INDEX STARTUP notifications_ready_ms={}",startup.elapsed().as_millis());
-        let (mode,cursor)=crate::journal::plan_server(&w,&db,crate::observer::Scan::Full(true),true)?;
-        Self::observe_mode(&w,&mut db,mode)?;
-        crate::journal::save(&db,cursor.as_ref())?;
-        if !shared_workspace{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&w,&db,&storage)?;}
         eprintln!("INDEX STARTUP ready_ms={}",startup.elapsed().as_millis());
         let history_list_plan=if shared_workspace{crate::storage::HistoryListPlan::Legacy}
             else{crate::storage::exclusive_history_list_plan(&db)};
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,shared_workspace,document_indexer:None,wps_media:None,managed_preview:None,managed_thumbnail_budget:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),history_list_plan,staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
+        Ok(Self{w,shared_workspace,shared_index,shared_sidecars:Arc::new(shared_sidecars),wps_memory,document_indexer:None,wps_media:None,managed_preview:None,managed_thumbnail_budget:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),history_list_plan,staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
+    }
+    pub(crate) fn read_index<T>(&self,read:impl FnOnce(&Index)->Result<T>)->Result<T>{
+        let db=self.db.lock().unwrap();
+        ensure!(self.shared_workspace==(self.shared_index.is_some()||self.wps_memory.is_some())
+            &&!(self.shared_index.is_some()&&self.wps_memory.is_some()),"shared index lease binding changed");
+        if let Some(view)=&self.wps_memory{
+            let seal=view.seal.lock().unwrap();
+            ensure!(view.valid.load(std::sync::atomic::Ordering::Acquire),crate::index::SharedIndexUnavailable);
+            view.verify_seal(&self.w,&seal).context(crate::index::SharedIndexUnavailable)?;
+            let result=db.with_shared_snapshot(&self.w,read);
+            view.verify_seal(&self.w,&seal).context(crate::index::SharedIndexUnavailable)?;
+            result
+        }else if let Some(lease)=&self.shared_index{
+            lease.verify().context(crate::index::SharedIndexUnavailable)?;
+            for f in self.shared_sidecars.iter(){f.verify().context(crate::index::SharedIndexUnavailable)?;}
+            let result=db.with_shared_snapshot(&self.w,read);
+            lease.verify().context(crate::index::SharedIndexUnavailable)?;
+            for f in self.shared_sidecars.iter(){f.verify().context(crate::index::SharedIndexUnavailable)?;}
+            result
+        }else{read(&db)}
     }
     pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
     pub fn refresh_paths(&self,paths:std::collections::BTreeMap<String,bool>)->Result<()>{
@@ -578,6 +1002,30 @@ impl Server{
         }
     }
     fn refresh_scan(&self,mode:crate::observer::Scan,resume:bool)->Result<()>{
+        if let Some(view)=&self.wps_memory{
+            let mut memory=self.db.lock().unwrap();let mut seal=view.seal.lock().unwrap();
+            view.valid.store(false,std::sync::atomic::Ordering::Release);
+            let observed=view.observe(&self.w).context(crate::index::SharedIndexUnavailable)?;
+            let fresh=observed.baseline_digest().to_owned();
+            if fresh!=*seal{
+                // A changed baseline gets a fresh process-local epoch, never
+                // a fabricated continuation of an owner's durable sync index.
+                let mut next=Index::memory_observation(&self.w.root)?;
+                next.observe_scan(observed.into_entries())?;
+                crate::range_tree::server_summary(&next)?;
+                next.db.execute_batch("PRAGMA query_only=ON;")?;
+                view.verify_seal(&self.w,&fresh).context(crate::index::SharedIndexUnavailable)?;
+                *memory=next;*seal=fresh;
+            }else{view.verify_seal(&self.w,&fresh).context(crate::index::SharedIndexUnavailable)?;}
+            view.valid.store(true,std::sync::atomic::Ordering::Release);
+            self.notice.send_replace(memory.seq()?);return Ok(())
+        }
+        if self.shared_workspace{
+            let seq=self.read_index(|db|db.seq())?;
+            if seq!=*self.notice.borrow(){self.notice.send_replace(seq);}
+            return Ok(())
+        }
+        self.w.require_exclusive_owner()?;
         let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
         let (mode,cursor)=crate::journal::plan_server(&self.w,&db,mode,resume)?;
         let scrub=Self::observe_mode(&self.w,&mut db,mode)?;
@@ -716,14 +1164,14 @@ impl Server{
     }
     fn manifest(&self,path:&str,hash:&str)->Result<Manifest>{
         ensure!(valid_hash(hash),"invalid hash");
-        let e=self.db.lock().unwrap().entry(path)?;
+        let e=self.read_index(|db|db.entry(path))?;
         ensure!(e.kind=="file"&&e.hash==hash,"version unavailable");
         if let Some(m)=self.manifests.lock().unwrap().get(hash).cloned(){return Ok(m);}
-        let persisted=crate::catalog::manifest_for(&self.db.lock().unwrap().db,hash)?;
+        let persisted=self.read_index(|db|crate::catalog::manifest_for(&db.db,hash))?;
         let m=if let Some(m)=persisted{m}else{
             let m=manifest(File::open(self.w.path(path)?)?)?;
             ensure!(m.hash==hash&&m.size==e.size,"file changed");
-            crate::catalog::store(&self.db.lock().unwrap().db,std::slice::from_ref(&m))?;m
+            if !self.shared_workspace{crate::catalog::store(&self.db.lock().unwrap().db,std::slice::from_ref(&m))?;}m
         };
         ensure!(m.hash==hash&&m.size==e.size,"file changed");
         let mut cache=self.manifests.lock().unwrap();remember_file_manifest(&mut cache,&m,DOWNLOAD_MANIFEST_CACHE_ENTRIES,DOWNLOAD_MANIFEST_CACHE_CHUNKS);Ok(m)
@@ -839,6 +1287,7 @@ impl Server{
         self.prepare_upload_with_basis_hook(u,||Ok(()))
     }
     fn prepare_upload_with_basis_hook(&self,u:Upload,before_basis:impl FnOnce()->Result<()>)->Result<Missing>{
+        self.w.require_exclusive_owner()?;
         let _upload=self.upload_lock(&u.mutation.id)?.write().unwrap();
         ensure!(u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"invalid manifest");
         let db=self.db.lock().unwrap();
@@ -895,6 +1344,7 @@ impl Server{
         Ok(Missing{missing,committed:None})
     }
     fn accept_chunk(&self,id:&str,index:usize,body:&[u8],compressed:bool)->Result<()>{
+        self.w.require_exclusive_owner()?;
         let _upload=self.upload_lock(id)?.read().unwrap();
         ensure!(committed_stage_presence(&self.w,&self.upload_info(id)?)?,"upload stage description absent; retain");
         let u=self.load_upload(id)?;
@@ -923,6 +1373,7 @@ impl Server{
         Ok(crate::storage::version(&db,&q.id)?.path)
     }
     fn restore_version(&self,q:RestoreQuery,name:String)->Result<Entry>{
+        self.w.require_exclusive_owner()?;
         self.w.verify()?;
         let mut db=self.db.lock().unwrap();
         q.validate(&db.epoch()?)?;
@@ -951,6 +1402,7 @@ impl Server{
         let _=fs::remove_file(target);self.notice.send_replace(db.seq()?);Ok(e.wire())
     }
     fn commit_mutation(&self,m:Mutation)->Result<Entry>{
+        self.w.require_exclusive_owner()?;
         let _upload=self.upload_lock(&m.id)?.write().unwrap();
         let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
         if let Some(e)=db.receipt(&m)?{return Ok(e);}
@@ -1012,9 +1464,10 @@ async fn authorize(State(s):State<Server>,req:Request<Body>,next:Next)->Response
         let Ok(seq)=parts[1].parse::<u64>()else{return bad("invalid history sequence").into_response();};
         let epoch=parts[0].to_owned();let hash=parts[2].to_owned();
         if let Err(error)=blocking(move||{
-            let db=s.db.lock().unwrap();
-            ensure!(db.epoch()?==epoch&&db.history_checkpoint(seq)?.as_deref()==Some(hash.as_str()),"remote history changed");
-            Ok(())
+            s.read_index(|db|{
+                ensure!(db.epoch()?==epoch&&db.history_checkpoint(seq)?.as_deref()==Some(hash.as_str()),"remote history changed");
+                Ok(())
+            })
         }).await{return error.into_response();}
     }
     next.run(req).await
@@ -1029,10 +1482,17 @@ async fn shared_read_only(State(s):State<Server>,req:Request<Body>,next:Next)->R
     if s.shared_workspace{
         let method=req.method().as_str();
         let path=req.uri().path();
+        if s.wps_memory.is_some()&&(path.starts_with("/dav")||matches!(path,"/v1/chunk"|"/v1/manifest"|"/v1/history/file")){
+            return (StatusCode::SERVICE_UNAVAILABLE,"WPS media-only observation has no local file transfer authority").into_response();
+        }
         let read_post=matches!(path,"/v1/tree/branches"|"/v1/tree/leaves"|"/v1/sketch/lookup"|"/v1/index/search");
         let read_dav=path.starts_with("/dav")&&matches!(method,"PROPFIND"|"REPORT");
         if !(matches!(method,"GET"|"HEAD"|"OPTIONS")||read_post||read_dav){
             return (StatusCode::FORBIDDEN,"shared workspace server is read-only").into_response();
+        }
+        let reader=s.clone();
+        if blocking(move||reader.read_index(|db|db.seq())).await.is_err(){
+            return (StatusCode::SERVICE_UNAVAILABLE,crate::index::SharedIndexUnavailable.to_string()).into_response();
         }
     }
     next.run(req).await
@@ -1047,39 +1507,38 @@ async fn native_preview_item(State(s):State<Server>,Query(q):Query<NativePreview
         let v=db.native_indexed_preview(&q)?;s.w.verify()?;Ok(v)
     }).await.map(Json)
 }
-async fn snapshot(State(s):State<Server>)->Api<Json<Snapshot>>{blocking(move||s.db.lock().unwrap().snapshot()).await.map(Json)}
-async fn snapshot_page(State(s):State<Server>,Query(q):Query<SnapshotQuery>)->Api<Json<SnapshotPage>>{blocking(move||s.db.lock().unwrap().snapshot_page(&q.epoch,q.seq,&q.after,q.limit)).await.map(Json)}
-async fn changes(State(s):State<Server>,Query(q):Query<ChangesQuery>)->Api<Json<Page>>{blocking(move||s.db.lock().unwrap().page(&q.epoch,q.after)).await.map(Json)}
-async fn ranges(State(s):State<Server>)->Api<Json<Ranges>>{blocking(move||s.db.lock().unwrap().ranges()).await.map(Json)}
-async fn bucket(State(s):State<Server>,Query(q):Query<BucketQuery>)->Api<Json<Entries>>{blocking(move||s.db.lock().unwrap().bucket(&q.epoch,q.seq,q.bucket)).await.map(Json)}
+async fn snapshot(State(s):State<Server>)->Api<Json<Snapshot>>{blocking(move||s.read_index(|db|db.snapshot())).await.map(Json)}
+async fn snapshot_page(State(s):State<Server>,Query(q):Query<SnapshotQuery>)->Api<Json<SnapshotPage>>{blocking(move||s.read_index(|db|db.snapshot_page(&q.epoch,q.seq,&q.after,q.limit))).await.map(Json)}
+async fn changes(State(s):State<Server>,Query(q):Query<ChangesQuery>)->Api<Json<Page>>{blocking(move||s.read_index(|db|db.page(&q.epoch,q.after))).await.map(Json)}
+async fn ranges(State(s):State<Server>)->Api<Json<Ranges>>{blocking(move||s.read_index(|db|if s.shared_workspace{db.shared_ranges_readonly()}else{db.ranges()})).await.map(Json)}
+async fn bucket(State(s):State<Server>,Query(q):Query<BucketQuery>)->Api<Json<Entries>>{blocking(move||s.read_index(|db|db.bucket(&q.epoch,q.seq,q.bucket))).await.map(Json)}
 async fn tree_summary(State(s):State<Server>)->Api<Json<crate::range_tree::TreeSummary>>{
-    blocking(move||crate::range_tree::server_summary(&s.db.lock().unwrap())).await.map(Json)
+    blocking(move||s.read_index(|db|if s.shared_workspace{crate::range_tree::server_summary_shared_readonly(db)}else{crate::range_tree::server_summary(db)})).await.map(Json)
 }
 async fn tree_branches(State(s):State<Server>,Json(q):Json<crate::range_tree::BranchRequest>)->Api<Json<BTreeMap<u16,String>>>{
-    blocking(move||crate::range_tree::server_branches(&s.db.lock().unwrap(),&q)).await.map(Json)
+    blocking(move||s.read_index(|db|if s.shared_workspace{crate::range_tree::server_branches_shared_readonly(db,&q)}else{crate::range_tree::server_branches(db,&q)})).await.map(Json)
 }
 async fn tree_entries(State(s):State<Server>,Json(q):Json<crate::range_tree::LeafRequest>)->Api<Json<Entries>>{
-    blocking(move||crate::range_tree::server_entries(&s.db.lock().unwrap(),&q)).await.map(Json)
+    blocking(move||s.read_index(|db|crate::range_tree::server_entries(db,&q))).await.map(Json)
 }
 async fn sketch(State(s):State<Server>,Query(q):Query<crate::sketch::SketchQuery>)->Api<Response>{
     let b=blocking(move||{
         ensure!(q.count>0&&q.start.checked_add(q.count).is_some_and(|n|n<=crate::sketch::MAX_CELLS),"invalid sketch range");
         let mut cache=s.sketch.lock().unwrap();
-        {
-            let db=s.db.lock().unwrap();
+        s.read_index(|db|{
             ensure!(q.epoch==db.epoch()?&&q.seq==db.seq()?,"snapshot changed");
-            if !cache.as_ref().is_some_and(|c|c.matches(&q)){*cache=Some(crate::sketch::SketchCache::new(&db)?);}
-        }
-        cache.as_mut().unwrap().get(&q)
+            if !cache.as_ref().is_some_and(|c|c.matches(&q)){*cache=Some(crate::sketch::SketchCache::new(db)?);}
+            cache.as_mut().unwrap().get(&q)
+        })
     }).await?;
     Ok(([("content-type","application/octet-stream"),("cache-control","no-store")],b).into_response())
 }
 async fn sketch_lookup(State(s):State<Server>,Json(q):Json<crate::sketch::Lookup>)->Api<Json<Entries>>{
-    blocking(move||crate::sketch::lookup(&s.db.lock().unwrap(),q)).await.map(Json)
+    blocking(move||s.read_index(|db|crate::sketch::lookup(db,q))).await.map(Json)
 }
 async fn file_manifest(State(s):State<Server>,Query(q):Query<FileQuery>)->Api<Json<Manifest>>{
     blocking(move||{
-        let (path,_)=s.db.lock().unwrap().resolve_file(&q.path,&q.hash,q.object_id.as_deref())?;
+        let (path,_)=s.read_index(|db|db.resolve_file(&q.path,&q.hash,q.object_id.as_deref()))?;
         s.manifest(&path,&q.hash)
     }).await.map(Json)
 }
@@ -1087,7 +1546,7 @@ async fn chunk(State(s):State<Server>,Query(q):Query<ChunkQuery>,headers:HeaderM
     let compress=headers.get("x-cloudsync-accept-encoding").is_some_and(|v|v=="zstd");
     let (b,compressed)=blocking(move||{
         ensure!(q.len>0&&q.len as usize<=MAX_CHUNK&&valid_hash(&q.chunk_hash),"invalid chunk range");
-        let (path,e)=s.db.lock().unwrap().resolve_file(&q.path,&q.hash,q.object_id.as_deref())?;
+        let (path,e)=s.read_index(|db|db.resolve_file(&q.path,&q.hash,q.object_id.as_deref()))?;
         ensure!(q.offset.checked_add(q.len as u64).is_some_and(|n|n<=e.size),"version unavailable");
         let b=read_chunk(&mut File::open(s.w.path(&path)?)?,&Chunk{offset:q.offset,len:q.len,hash:q.chunk_hash})?;
         if compress&&b.len()>=1024{
@@ -1140,15 +1599,17 @@ struct HistoryFileQuery{id:String}
 #[derive(Deserialize)]
 struct RestoreInput{id:String,operation:String,epoch:String,basis:u64,path:Option<String>}
 async fn history_list(State(s):State<Server>,Query(q):Query<HistoryQuery>)->Api<Json<Vec<crate::storage::Version>>>{
-    blocking(move||crate::storage::list_with_plan(&s.db.lock().unwrap(),q.path.as_deref(),q.before.as_deref(),q.limit,s.history_list_plan)).await.map(Json)
+    blocking(move||s.read_index(|db|crate::storage::list_with_plan(db,q.path.as_deref(),q.before.as_deref(),q.limit,s.history_list_plan))).await.map(Json)
 }
 async fn storage_usage(State(s):State<Server>)->Api<Json<crate::storage::Usage>>{
-    blocking(move||crate::storage::usage(&s.w,&s.db.lock().unwrap())).await.map(Json)
+    blocking(move||s.read_index(|db|crate::storage::usage(&s.w,db))).await.map(Json)
 }
 async fn history_file(State(s):State<Server>,Query(q):Query<HistoryFileQuery>)->Api<Response>{
     let (file,size)=blocking(move||{
-        let db=s.db.lock().unwrap();let v=crate::storage::version(&db,&q.id)?;
-        Ok((crate::storage::download_file(&s.w,&v)?,v.entry.size))
+        s.read_index(|db|{
+            let v=crate::storage::version(db,&q.id)?;
+            Ok((crate::storage::download_file(&s.w,&v)?,v.entry.size))
+        })
     }).await?;
     let stream=tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
     Ok(([("content-type","application/octet-stream".to_string()),("content-length",size.to_string()),("cache-control","no-store".into()),("content-disposition","attachment".into())],Body::from_stream(stream)).into_response())

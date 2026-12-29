@@ -67,14 +67,15 @@ pub(super) async fn portal(State(server): State<Server>, Query(query): Query<Por
         if !query.path.is_empty() {
             ensure!(server.w.inspect(&query.path, None, false)?.kind == "dir", "not a directory");
         }
-        let db = server.db.lock().map_err(|_| anyhow::anyhow!("index unavailable"))?;
-        let epoch = db.epoch()?;
-        let seq = db.seq()?;
-        if !query.after.is_empty() || query.seq.is_some() || !query.epoch.is_empty() {
-            ensure!(query.epoch == epoch && query.seq == Some(seq), "folder changed; refresh its first page");
-        }
-        let (entries, next) = children(&db.db, &query.path, &query.after, PAGE_SIZE)?;
-        drop(db);
+        let (epoch, seq, entries, next) = server.read_index(|db| {
+            let epoch = db.epoch()?;
+            let seq = db.seq()?;
+            if !query.after.is_empty() || query.seq.is_some() || !query.epoch.is_empty() {
+                ensure!(query.epoch == epoch && query.seq == Some(seq), "folder changed; refresh its first page");
+            }
+            let (entries, next) = children(&db.db, &query.path, &query.after, PAGE_SIZE)?;
+            Ok((epoch, seq, entries, next))
+        })?;
         let prefix = if query.path.is_empty() { String::new() } else { format!("{}/", query.path) };
         let mut body = String::from(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CloudSync files</title><style>body{font:15px system-ui;background:#f5f7fa;color:#1f2937;margin:0}main{max-width:950px;margin:40px auto;background:white;border:1px solid #dbe0e8;border-radius:14px;padding:26px}h1{font-size:24px;color:#176dc0}a{color:#155da5;text-decoration:none}a:hover{text-decoration:underline}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:13px;border-bottom:1px solid #edf0f5;overflow-wrap:anywhere}td:last-child{text-align:right;color:#667085}nav{display:flex;justify-content:space-between;gap:16px;margin-top:20px}small{color:#667085}@media(max-width:650px){main{margin:12px;padding:16px}th,td{padding:10px}}@media(prefers-color-scheme:dark){body{background:#14171b;color:#edf0f5}main{background:#20242a;border-color:#3c444d}a{color:#77b8ff}h1{color:#77b8ff}th,td{border-color:#3c444d}}</style></head><body><main><h1>CloudSync</h1><h2>My files</h2>"#);
         body.push_str(&format!("<p><a href=\"?\">Files</a> / {}</p>", html(&query.path)));
