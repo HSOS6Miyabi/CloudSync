@@ -18,6 +18,7 @@
 //!   (`"CloudSync.Joint.v3"` + fresh GUID generation + physical root ID).
 //!   Existing legacy / V2 (`CloudSync.Joint.v2`) roots are never auto-upgraded.
 
+#[path="explorer_joint_v3_direct_provenance.rs"] mod direct_provenance;
 use crate::allow_roots::Binding;
 use crate::cloud::{self, CustomStateEntry};
 use crate::large_file_chunk_local::RootLease;
@@ -1401,7 +1402,8 @@ impl JointV3RootOwner {
     /// Strictly refuses non-empty directories, `AppData` descendants, existing V3
     /// roots, and existing legacy / V2 (`CloudSync.Joint.v2`) roots (never auto-upgrades).
     pub fn register_fresh_root(state_dir: &Path, sync_root: &Path) -> Result<Self> {
-        Self::register_fresh_root_inner(state_dir, sync_root, None)
+        Self::reject_direct_binding_markers(state_dir)?;
+        Self::register_fresh_root_inner_with_credential(state_dir, sync_root, None)
     }
 
     /// Registers a fresh Joint V3 SyncRoot bound to a salted credential commitment
@@ -1416,10 +1418,17 @@ impl JointV3RootOwner {
             !credential.trim().is_empty(),
             "Joint V3 credential must be non-empty"
         );
-        Self::register_fresh_root_inner(state_dir, sync_root, Some(credential))
+        Self::reject_direct_binding_markers(state_dir)?;
+        Self::register_fresh_root_inner_with_credential(state_dir, sync_root, Some(credential))
     }
 
-    fn register_fresh_root_inner(
+    // Direct's private concrete fresh wrapper has already armed and holds its
+    // own admission marker. Existing public legacy callers cannot use it.
+    fn register_fresh_root_inner(state_dir: &Path, sync_root: &Path) -> Result<Self> {
+        Self::register_fresh_root_inner_with_credential(state_dir, sync_root, None)
+    }
+
+    fn register_fresh_root_inner_with_credential(
         state_dir: &Path,
         sync_root: &Path,
         credential: Option<&str>,
@@ -1620,7 +1629,16 @@ impl JointV3RootOwner {
 
     /// Reopens an existing registered Joint V3 SyncRoot from its durable owner state.
     /// Rejects sticky uncertain states, stopped roots, retired roots, V2 roots, or generation drift.
+    fn reject_direct_binding_markers(state_dir:&Path)->Result<()>{
+        for leaf in ["joint-v3-direct-v2-registration.pending","joint-v3-direct-v2-registration.complete",
+            "joint-v3-direct-v2-projection-v1.binding"]{
+            ensure!(fs::symlink_metadata(state_dir.join(leaf)).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+                "Direct V2 dedicated projection cannot use the ordinary V3 owner route; HOLD");
+        }
+        Ok(())
+    }
     pub fn open_existing_root(state_dir: &Path, sync_root: &Path) -> Result<Self> {
+        Self::reject_direct_binding_markers(state_dir)?;
         ensure!(
             state_dir.is_absolute()
                 && sync_root.is_absolute()
@@ -4684,13 +4702,21 @@ impl JointV3RootOwner {
         projection_intent::check_idle(&self.db, &self.state_dir)?;
         Ok(())
     }
-    pub fn retire_and_unregister(mut self) -> Result<JointV3RetirementReceipt> {
+    pub fn retire_and_unregister(self) -> Result<JointV3RetirementReceipt> {
+        self.retire_and_unregister_inner(None)
+    }
+    // Dedicated Direct already owns held ordinary resident display bytes;
+    // never invoke the generic recursive revert on that private domain.
+    // Recheck its exact tree immediately around native unregister.
+    fn retire_and_unregister_inner(mut self,mut direct_plain_fence:Option<&mut dyn FnMut()->Result<()>>) -> Result<JointV3RetirementReceipt> {
         self.projection_retirement_ready()?;
         self.disconnect_cf()?;
         self.verify_live_owner()?;
 
-        let reverted_placeholders = revert_placeholders_preserving_content(&self.sync_root)?;
+        let reverted_placeholders = if let Some(fence)=direct_plain_fence.as_deref_mut(){fence()?;0}
+            else{revert_placeholders_preserving_content(&self.sync_root)?};
         cloud::ensure_plain_tree(&self.sync_root)?;
+        if let Some(fence)=direct_plain_fence.as_deref_mut(){fence()?;}
         let (before_files, before_tree_digest) = snapshot_plain_tree_content(&self.sync_root)?;
 
         let retire_attempt = hex_bytes(&fresh_token_16()?);
@@ -4703,6 +4729,14 @@ impl JointV3RootOwner {
             params![&retire_attempt, now_unix_ms(), &self.root_physical_id, &gen_hex],
         )?;
         ensure!(armed == 1, "Joint V3 retirement durable CAS arm failed");
+        if let Some(fence)=direct_plain_fence.as_deref_mut(){
+            if let Err(e)=fence(){
+                let _=self.db.execute("UPDATE joint_v3_root_lifecycle SET state='StickyUncertain',updated_ms=?1,
+                    note='direct pre-unregister exact tree proof changed after durable arm' WHERE singleton=1 AND attempt_token=?2 AND state='ArmedRetire'",
+                    params![now_unix_ms(),&retire_attempt]);
+                return Err(e)
+            }
+        }
 
         let raw = unsafe {
             cs_shell_unregister_joint_v3(
@@ -4752,6 +4786,15 @@ impl JointV3RootOwner {
             bail!("Joint V3 post-unregister 4-way absence verification failed");
         }
 
+        if let Some(fence)=direct_plain_fence.as_deref_mut(){
+            if let Err(e)=(||->Result<()>{fence()?;ensure!(security::identity(&self.sync_root,true)?==self.root_physical_id,
+                "direct retired root physical identity changed");Ok(())})(){
+                let _=self.db.execute("UPDATE joint_v3_root_lifecycle SET state='StickyUncertain',updated_ms=?1,
+                    note='direct post-unregister exact tree proof incomplete' WHERE singleton=1 AND attempt_token=?2",
+                    params![now_unix_ms(),&retire_attempt]);
+                return Err(e)
+            }
+        }
         cloud::ensure_plain_tree(&self.sync_root)?;
         security::private_dir(&self.sync_root)?;
         let (after_files, after_tree_digest) = snapshot_plain_tree_content(&self.sync_root)?;

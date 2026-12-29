@@ -12,7 +12,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 mod physical_v2;
 use physical_v2::{PhysicalJournalV2,PhaseV2};
 pub(crate) use physical_v2::{ActiveS3GrantV2,qualify_owned_loopback_v2,PhysicalWitnessRef,CatalogCreatedWitness,
-    SessionPlannedWitness,SessionCreatedWitness,DispatchArmedWitness,PublicationVerifiedWitness,HostAckWitness,ReadonlyS3ProcessorGrant,ReadonlySessionWitness};
+    SessionPlannedWitness,SessionCreatedWitness,DispatchArmedWitness,PublicationVerifiedWitness,HostAckWitness,ReadonlyS3ProcessorGrant,ReadonlySessionWitness,CurrentDirectV2Layout,DirectV2ProjectionAnchor,DirectV2AnchorRole};
 
 const JOURNAL:&str="direct-s3-qualification-v1.intent";
 const OWNER_KEY:&str=".cloudsync-direct/processor-v1/owner";

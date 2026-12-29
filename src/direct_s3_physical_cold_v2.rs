@@ -373,3 +373,6 @@ impl ReadonlySessionWitness<'_>{
 #[path="direct_s3_physical_cold_pass_v2.rs"]
 mod cold_pass_v2;
 pub(crate) use cold_pass_v2::{ReadonlyV2PassReceipt,ReadonlyV2SourceRow};
+#[path="direct_s3_physical_projection_v2.rs"]
+mod projection_v2;
+pub(crate) use projection_v2::{CurrentDirectV2Layout,DirectV2ProjectionAnchor,DirectV2AnchorRole};

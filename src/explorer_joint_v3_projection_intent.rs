@@ -27,6 +27,18 @@ pub(super) struct Plan {
     pub(super) prior_baseline:String,pub(super) next_baseline:String,
     pub(super) old:Payload,pub(super) new:Payload,
 }
+pub(super) struct ProjectionAckFields<'a>{
+    pub(super) root_physical_id:&'a str,pub(super) registration_generation_hex:&'a str,
+    pub(super) item_physical_id:&'a str,pub(super) source_physical_id:&'a str,
+    pub(super) relative_path:&'a str,pub(super) catalog_generation:u64,
+    pub(super) layout_tag:&'a str,pub(super) ack_digest:&'a str,
+}
+impl<'a> From<&'a JointV3PublicationReceipt> for ProjectionAckFields<'a>{
+    fn from(r:&'a JointV3PublicationReceipt)->Self{Self{
+        root_physical_id:&r.root_physical_id,registration_generation_hex:&r.registration_generation_hex,
+        item_physical_id:&r.item_physical_id,source_physical_id:&r.source_physical_id,
+        relative_path:&r.relative_path,catalog_generation:r.catalog_generation,layout_tag:r.layout_mode.tag(),ack_digest:&r.ack_digest}}
+}
 pub(super) struct Pending {
     plan:Plan,raw:Vec<u8>,seal:String,lease:RootLease,
     old:File,new:File,written:bool,created_id:Option<String>,
@@ -270,16 +282,22 @@ impl Pending {
         fence()?;self.check(db)?;Ok(self)
     }
     pub(super) fn require_ack_row(&self,row:&StoredItemRow,receipt:&JointV3PublicationReceipt)->Result<()>{
+        self.require_ack_fields(row,&ProjectionAckFields::from(receipt))
+    }
+    pub(super) fn require_ack_fields(&self,row:&StoredItemRow,receipt:&ProjectionAckFields<'_>)->Result<()>{
         ensure!(row.state=="Acknowledged"&&row.relative_path==self.plan.relative
             &&row.catalog_generation==self.plan.next_generation
             &&row.source_digest==self.plan.new.digest
             &&row.catalog_digest==self.plan.next_catalog&&row.baseline_digest==self.plan.next_baseline
-            &&row.layout_tag==receipt.layout_mode.tag()
-            &&row.ack_digest.as_deref()==Some(receipt.ack_digest.as_str()),
+            &&row.layout_tag==receipt.layout_tag
+            &&row.ack_digest.as_deref()==Some(receipt.ack_digest),
             "projection exact durable ACK/next catalog/source changed");
         Ok(())
     }
-    pub(super) fn finish(mut self,db:&Connection,target:&mut File,receipt:&JointV3PublicationReceipt,fence:&dyn Fn()->Result<()>)->Result<()>{
+    pub(super) fn finish(self,db:&Connection,target:&mut File,receipt:&JointV3PublicationReceipt,fence:&dyn Fn()->Result<()>)->Result<()>{
+        self.finish_fields(db,target,&ProjectionAckFields::from(receipt),fence)
+    }
+    pub(super) fn finish_fields(mut self,db:&Connection,target:&mut File,receipt:&ProjectionAckFields<'_>,fence:&dyn Fn()->Result<()>)->Result<()>{
         self.check(db)?;full(db)?;fence()?;ensure!(self.written,"projection write not issued");
         ensure!(receipt.root_physical_id==self.plan.root_id&&receipt.registration_generation_hex==self.plan.registration
             &&receipt.item_physical_id==self.item_id()?&&receipt.source_physical_id==self.plan.source_id
