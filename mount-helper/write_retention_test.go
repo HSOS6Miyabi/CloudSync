@@ -17,11 +17,15 @@ import (
 // copy of newly written data.
 type flakyBackend struct {
 	*memBackend
+	root       string
+	failRel    string
 	failCreate atomic.Bool
 }
 
+func (b *flakyBackend) Root() string { return b.root }
+
 func (b *flakyBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
-	if b.failCreate.Load() {
+	if b.failCreate.Load() && (b.failRel == "" || rel == b.failRel) {
 		return errors.New("injected upload failure")
 	}
 	return b.memBackend.Create(ctx, rel, r, size, modTime, overwrite)
@@ -29,7 +33,7 @@ func (b *flakyBackend) Create(ctx context.Context, rel string, r io.Reader, size
 
 func newFlakyVFS(t *testing.T, mode CacheMode, cacheDir string) (*VFS, *flakyBackend) {
 	t.Helper()
-	b := &flakyBackend{memBackend: newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})}
+	b := &flakyBackend{memBackend: newMemBackend(Capabilities{RangeReads: true, RandomWrites: true}), root: "mem:/"}
 	v, err := NewVFS(b, testEffective(mode, cacheDir))
 	if err != nil {
 		t.Fatal(err)
@@ -393,4 +397,228 @@ func TestVFSDiscardStagedDescendants(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVFSRetainedVisibleAndTruncated(t *testing.T) {
+	v, b := newFlakyVFS(t, CacheModeWrites, t.TempDir())
+	defer v.Close()
+	f := stageFile(t, v, "new", strings.Repeat("x", 100), os.O_CREATE|os.O_WRONLY)
+	b.failCreate.Store(true)
+	if err := f.Close(); err == nil {
+		t.Fatal("expected failed upload")
+	}
+	if st, err := v.Stat("new"); err != nil || st.Size() != 100 {
+		t.Errorf("retained Stat = %v, %v; want 100 bytes", st, err)
+	}
+	dir, err := v.OpenFile("/", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infos, err := dir.Readdir(-1)
+	_ = dir.Close()
+	if err != nil || len(infos) != 1 || infos[0].Name() != "new" || infos[0].Size() != 100 {
+		t.Errorf("retained Readdir = %v, %v", infos, err)
+	}
+	f = stageFile(t, v, "new", "ok", os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
+	if _, err := os.Stat(v.recoveryManifestPath()); err != nil {
+		t.Errorf("reopen lost the manifest before upload: %v", err)
+	}
+	b.failCreate.Store(false)
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(b.files["new"]); got != "ok" {
+		t.Fatalf("uploaded %d bytes after O_TRUNC, want just 'ok'", len(got))
+	}
+	checkNoStaging(t, v)
+}
+
+func TestVFSRetainedReadOnlyOpen(t *testing.T) {
+	v, b := newFlakyVFS(t, CacheModeFull, t.TempDir())
+	defer v.Close()
+	b.files["file"] = []byte("remote")
+	f := stageFile(t, v, "file", "pending", os.O_WRONLY|os.O_TRUNC)
+	b.failCreate.Store(true)
+	if err := f.Close(); err == nil {
+		t.Fatal("expected failed upload")
+	}
+	reader, err := v.OpenFile("file", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil || string(data) != "pending" {
+		t.Errorf("read retained file = %q, %v", data, err)
+	}
+	b.failCreate.Store(false)
+	if err := reader.Close(); err != nil || string(b.files["file"]) != "pending" {
+		t.Fatalf("retry on close = %q, %v", b.files["file"], err)
+	}
+	checkNoStaging(t, v)
+}
+
+func TestVFSRecoveryAcrossRemounts(t *testing.T) {
+	cacheDir := t.TempDir()
+	v, b := newFlakyVFS(t, CacheModeWrites, cacheDir)
+	b.failRel = "pending"
+	b.failCreate.Store(true)
+	f := stageFile(t, v, "pending", "survive", os.O_CREATE|os.O_RDWR)
+	if err := v.Close(); err == nil {
+		t.Fatal("expected failed unmount")
+	}
+	staged := stagingFiles(t, cacheDir)
+	if len(staged) != 1 {
+		t.Fatalf("staging files = %v", staged)
+	}
+	remount := func() *VFS {
+		t.Helper()
+		v, err := NewVFS(b, testEffective(CacheModeWrites, cacheDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	v = remount()
+	other := stageFile(t, v, "other", "unrelated", os.O_CREATE|os.O_RDWR)
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(readManifest(t, cacheDir), `"rel": "pending"`) {
+		t.Fatal("unrelated close lost recovery record")
+	}
+	if err := v.Close(); err == nil {
+		t.Fatal("expected failed retry on second unmount")
+	}
+	if !strings.Contains(readManifest(t, cacheDir), filepath.Base(staged[0])) {
+		t.Fatal("unmount lost recovery record")
+	}
+	if data, err := os.ReadFile(staged[0]); err != nil || string(data) != "survive" {
+		t.Fatalf("retained bytes = %q, %v", data, err)
+	}
+	b.failCreate.Store(false)
+	v = remount()
+	if err := v.Close(); err != nil || string(b.files["pending"]) != "survive" {
+		t.Fatalf("third unmount = %q, %v", b.files["pending"], err)
+	}
+	_ = f.Close() // A late close from the first mount must not restore its old manifest.
+	checkNoStaging(t, v)
+}
+
+func TestVFSRecoveryUnclaimed(t *testing.T) {
+	for _, root := range []string{"", "other:/"} {
+		cacheDir := t.TempDir()
+		v, b := newFlakyVFS(t, CacheModeWrites, cacheDir)
+		b.root = root // No stable identity (legacy/bridge), or another mount.
+		b.failCreate.Store(true)
+		f := stageFile(t, v, "pending", "keep", os.O_CREATE|os.O_WRONLY)
+		if f.Close() == nil || v.Close() == nil {
+			t.Fatal("expected failed uploads")
+		}
+		manifest := readManifest(t, cacheDir)
+		v, b = newFlakyVFS(t, CacheModeWrites, cacheDir)
+		// Force a manifest rewrite even when the same name is used again.
+		b.failCreate.Store(true)
+		f = stageFile(t, v, "pending", "other", os.O_CREATE|os.O_WRONLY)
+		if f.Close() == nil || len(stagingFiles(t, cacheDir)) != 2 {
+			t.Fatal("expected independent staging files")
+		}
+		b.failCreate.Store(false)
+		if err := v.Close(); err != nil || string(b.files["pending"]) != "other" {
+			t.Fatalf("unverified retry: files=%q, err=%v", b.files, err)
+		}
+		if readManifest(t, cacheDir) != manifest || len(stagingFiles(t, cacheDir)) != 1 {
+			t.Fatal("lost unclaimed recovery data")
+		}
+	}
+}
+
+func TestVFSRecoveryMissingStaging(t *testing.T) {
+	cacheDir := t.TempDir()
+	v, b := newFlakyVFS(t, CacheModeWrites, cacheDir)
+	b.failCreate.Store(true)
+	f := stageFile(t, v, "pending", "lost", os.O_CREATE|os.O_WRONLY)
+	if f.Close() == nil || v.Close() == nil {
+		t.Fatal("expected failed uploads")
+	}
+	if err := os.Remove(stagingFiles(t, cacheDir)[0]); err != nil {
+		t.Fatal(err)
+	}
+	v, b = newFlakyVFS(t, CacheModeWrites, cacheDir)
+	if err := v.Close(); err != nil || len(b.files) != 0 {
+		t.Fatalf("retry of missing file: files=%q, err=%v", b.files, err)
+	}
+	checkNoStaging(t, v)
+}
+
+func TestVFSRecoveryCorruptManifest(t *testing.T) {
+	cacheDir := t.TempDir()
+	dir := filepath.Join(cacheDir, "cloudsync-vfs-writes")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "recovery.json"), []byte("broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := newFlakyVFS(t, CacheModeWrites, cacheDir)
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected preserved manifest: %v, %v", files, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, files[0].Name())); err != nil || string(data) != "broken" {
+		t.Fatalf("corrupt manifest was overwritten: %q, %v", data, err)
+	}
+}
+
+func TestVFSRecoveryLocalRoot(t *testing.T) {
+	root, cacheDir := t.TempDir(), t.TempDir()
+	mount := func(readOnly bool) *VFS {
+		t.Helper()
+		b, err := NewLocalBackend(root, readOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := NewVFS(b, testEffective(CacheModeOff, cacheDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	v := mount(false)
+	if err := v.Mkdir("dir", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := stageFile(t, v, "dir/new", "saved", os.O_CREATE|os.O_RDWR)
+	// Lose the destination directory while the write is still staged.
+	if err := os.Remove(filepath.Join(root, "dir")); err != nil {
+		t.Fatal(err)
+	}
+	if f.Close() == nil || v.Close() == nil {
+		t.Fatal("expected failed uploads")
+	}
+	if err := os.Mkdir(filepath.Join(root, "dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := mount(true).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "dir", "new")); !os.IsNotExist(err) {
+		t.Fatalf("read-only mount retried upload: %v", err)
+	}
+	v = mount(false)
+	if err := v.Rename("dir/new", "final"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(readManifest(t, cacheDir), `"rel": "final"`) {
+		t.Fatal("retained rename did not update recovery record")
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "final")); err != nil || string(got) != "saved" {
+		t.Fatalf("local retry = %q, %v", got, err)
+	}
+	checkNoStaging(t, v)
 }

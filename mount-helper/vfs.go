@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	stdpath "path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -82,6 +83,9 @@ type VFS struct {
 	// recovery records upload failures whose staged data is intentionally
 	// retained on disk for retry/recovery; guarded by writeMu.
 	recovery map[string]recoveryEntry
+	// Preserve records we cannot safely associate with this backend, even
+	// when another mount has a pending upload with the same relative path.
+	unclaimed []recoveryEntry
 
 	closeOnce sync.Once
 	closed    atomic.Bool
@@ -104,6 +108,12 @@ func NewVFS(backend Backend, opts EffectiveOptions) (*VFS, error) {
 		cacheKeys: make(map[string]struct{}),
 		writes:    make(map[string]*writeSession),
 		recovery:  make(map[string]recoveryEntry),
+	}
+	if !v.readOnly() {
+		if err := v.loadRecovery(); err != nil {
+			cancel()
+			return nil, fmt.Errorf("mount: load recovery manifest: %w", err)
+		}
 	}
 	if opts.CacheMode == CacheModeFull {
 		block := opts.ReadChunkSize
@@ -141,6 +151,7 @@ func (v *VFS) Close() error {
 		// retained in the writes directory with a recovery manifest and
 		// reported in the returned error.
 		v.writeMu.Lock()
+		hadRecovery := len(v.recovery) != 0
 		for rel, s := range v.writes {
 			s.mu.Lock()
 			// A previous close attempt may have retained the staged file and
@@ -192,7 +203,9 @@ func (v *VFS) Close() error {
 			}
 			s.mu.Unlock()
 		}
-		v.writeRecoveryLocked()
+		if hadRecovery || len(v.recovery) != 0 {
+			v.writeRecoveryLocked()
+		}
 		v.writeMu.Unlock()
 		v.namespaceMu.Unlock()
 		v.cancel()
@@ -337,6 +350,18 @@ func (v *VFS) listDir(ctx context.Context, rel string) ([]Entry, error) {
 	return v.overlayActiveWrites(rel, entries), nil
 }
 
+func (s *writeSession) stat() (os.FileInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.f != nil {
+		return s.f.Stat()
+	}
+	if s.retained || s.dirty {
+		return os.Stat(s.path)
+	}
+	return nil, os.ErrClosed
+}
+
 // sessionEntry returns the live metadata of a staged writable file. Pending
 // writes must be visible even before WinFsp dispatches the final Close callback
 // that uploads them to the backend.
@@ -347,15 +372,9 @@ func (v *VFS) sessionEntry(rel string) (Entry, bool) {
 		v.writeMu.Unlock()
 		return Entry{}, false
 	}
-	s.mu.Lock()
-	var st os.FileInfo
-	var err error
-	if s.f != nil {
-		st, err = s.f.Stat()
-	}
-	s.mu.Unlock()
+	st, err := s.stat()
 	v.writeMu.Unlock()
-	if err != nil || st == nil {
+	if err != nil {
 		return Entry{}, false
 	}
 	return Entry{Name: stdpath.Base(rel), Size: st.Size(), ModTime: st.ModTime()}, true
@@ -376,14 +395,8 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 		if stdpath.Dir(p) != rel {
 			continue
 		}
-		s.mu.Lock()
-		var st os.FileInfo
-		var err error
-		if s.f != nil {
-			st, err = s.f.Stat()
-		}
-		s.mu.Unlock()
-		if err != nil || st == nil {
+		st, err := s.stat()
+		if err != nil {
 			continue
 		}
 		e := Entry{Name: stdpath.Base(p), Size: st.Size(), ModTime: st.ModTime()}
@@ -570,6 +583,12 @@ type recoveryEntry struct {
 	Staging   string `json:"staging"`
 	Error     string `json:"error"`
 	UpdatedAt int64  `json:"updated_at"`
+	Root      string `json:"root,omitempty"`
+}
+
+type recoveryManifest struct {
+	Version int             `json:"version"`
+	Entries []recoveryEntry `json:"entries"`
 }
 
 func (v *VFS) writesDir() string {
@@ -584,23 +603,88 @@ func (v *VFS) recoveryManifestPath() string {
 	return stdpath.Join(v.writesDir(), "recovery.json")
 }
 
+// A cache directory can be reused for a different mount. Only retry when
+// the backend exposes a stable root (localBackend does; the loopback bridge
+// does not). Legacy records without a root remain available for recovery.
+func (v *VFS) recoveryRoot() string {
+	if b, ok := v.backend.(interface{ Root() string }); ok {
+		return b.Root()
+	}
+	return ""
+}
+
+// Only consider the helper's own <sha256>.tmp names directly inside the
+// writes directory. Do not follow symlinks from a recovery record.
+func (v *VFS) statRecoveryFile(staging string) (os.FileInfo, error) {
+	base := filepath.Base(staging)
+	if filepath.FromSlash(staging) != filepath.Join(v.writesDir(), base) || !strings.HasSuffix(base, ".tmp") {
+		return nil, os.ErrInvalid
+	}
+	if hash, err := hex.DecodeString(strings.TrimSuffix(base, ".tmp")); err != nil || len(hash) != sha256.Size {
+		return nil, os.ErrInvalid
+	}
+	return os.Lstat(staging)
+}
+
+func (v *VFS) loadRecovery() error {
+	manifest := v.recoveryManifestPath()
+	data, err := os.ReadFile(manifest)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var payload recoveryManifest
+	if json.Unmarshal(data, &payload) != nil || payload.Version != 1 || payload.Entries == nil {
+		aside := fmt.Sprintf("%s.corrupt-%d", manifest, time.Now().UnixNano())
+		if err := os.Rename(manifest, aside); err != nil {
+			return err
+		}
+		log.Printf("mount: unrecognized recovery manifest preserved at %s", aside)
+		return nil
+	}
+	root := v.recoveryRoot()
+	for _, e := range payload.Entries {
+		st, err := v.statRecoveryFile(e.Staging)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		rel, rerr := cleanRel(e.Rel)
+		if err != nil || !st.Mode().IsRegular() || root == "" || e.Root != root ||
+			rerr != nil || rel != e.Rel || rel == "." || strings.ContainsAny(rel, ":\x00") || v.writes[rel] != nil {
+			v.unclaimed = append(v.unclaimed, e)
+			continue
+		}
+		v.recovery[rel] = e
+		v.writes[rel] = &writeSession{v: v, rel: rel, path: e.Staging, dirty: true, retained: true}
+	}
+	if len(v.recovery)+len(v.unclaimed) < len(payload.Entries) {
+		// Prune confirmed missing files before the new VFS is published.
+		v.writeMu.Lock()
+		v.writeRecoveryLocked()
+		v.writeMu.Unlock()
+	}
+	return nil
+}
+
 // writeRecoveryLocked rewrites (or removes) the recovery manifest. Callers
 // must hold v.writeMu.
 func (v *VFS) writeRecoveryLocked() {
 	manifest := v.recoveryManifestPath()
-	if len(v.recovery) == 0 {
+	if len(v.recovery) == 0 && len(v.unclaimed) == 0 {
 		_ = os.Remove(manifest)
 		return
 	}
-	entries := make([]recoveryEntry, 0, len(v.recovery))
+	entries := make([]recoveryEntry, 0, len(v.recovery)+len(v.unclaimed))
+	entries = append(entries, v.unclaimed...)
+	root := v.recoveryRoot()
 	for _, e := range v.recovery {
+		e.Root = root
 		entries = append(entries, e)
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Rel < entries[j].Rel })
-	payload := struct {
-		Version int             `json:"version"`
-		Entries []recoveryEntry `json:"entries"`
-	}{Version: 1, Entries: entries}
+	payload := recoveryManifest{Version: 1, Entries: entries}
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		log.Printf("mount: encode recovery manifest %s: %v", manifest, err)
@@ -671,34 +755,8 @@ func (v *VFS) afterMutationWrite(rel string, size int64) {
 func (v *VFS) acquireWrite(rel string, e Entry, materialize bool) (*writeSession, error) {
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
-	if s := v.writes[rel]; s != nil {
-		s.mu.Lock()
-		if s.f != nil {
-			s.refs++
-			s.mu.Unlock()
-			return s, nil
-		}
-		if s.retained || s.dirty {
-			// A previous close failed and retained this staging file. Reopen
-			// it so retries/further writes continue from the retained bytes;
-			// if it vanished, fall through to a fresh session.
-			if f, err := os.OpenFile(s.path, os.O_RDWR, 0o600); err == nil {
-				s.f = f
-				s.refs++
-				s.retained = false
-				s.dirty = true
-				s.mu.Unlock()
-				delete(v.recovery, rel)
-				v.writeRecoveryLocked()
-				return s, nil
-			}
-		}
-		s.mu.Unlock()
-		if v.writes[rel] == s {
-			delete(v.writes, rel)
-		}
-		delete(v.recovery, rel)
-		v.writeRecoveryLocked()
+	if s, err := v.retainWriteSessionLocked(rel); s != nil || err != nil {
+		return s, err
 	}
 	writeDir := v.writesDir()
 	if err := os.MkdirAll(writeDir, 0o700); err != nil {
@@ -952,7 +1010,6 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 		return nil, os.ErrPermission
 	}
 	allowRead := flag&(os.O_RDONLY|os.O_RDWR) != 0 || !writeIntent
-	allowWrite := writeIntent
 	if exists && e.IsDir {
 		entries, derr := v.listDir(v.ctx, actual)
 		if derr != nil {
@@ -966,19 +1023,16 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 		sort.Slice(infos, func(i, j int) bool { return strings.ToLower(infos[i].Name()) < strings.ToLower(infos[j].Name()) })
 		return &vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), dir: true, dirEnts: infos, allowRead: true}, nil
 	}
-	if exists && flag&os.O_TRUNC != 0 {
-		// truncate is a write even if an unusual caller combined O_RDONLY.
-		allowWrite = true
-	}
 	if !exists {
 		e = Entry{Name: stdpath.Base(actual), ModTime: time.Now()}
 	}
-	if allowWrite {
-		s, aerr := v.acquireWrite(actual, e, !(exists && flag&os.O_TRUNC != 0))
+	if writeIntent {
+		truncate := flag&os.O_TRUNC != 0
+		s, aerr := v.acquireWrite(actual, e, !truncate)
 		if aerr != nil {
 			return nil, aerr
 		}
-		if exists && flag&os.O_TRUNC != 0 {
+		if truncate {
 			s.mu.Lock()
 			var err error
 			if s.f == nil {
@@ -1000,22 +1054,13 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 		}
 		return &vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: true, appendMode: flag&os.O_APPEND != 0, session: s}, nil
 	}
-	info := v.infoFor(actual, e)
-	if s := v.retainWriteSession(actual); s != nil {
-		s.mu.Lock()
-		var st os.FileInfo
-		serr := os.ErrClosed
-		if s.f != nil {
-			st, serr = s.f.Stat()
-		}
-		s.mu.Unlock()
-		if serr == nil {
-			live := Entry{Name: stdpath.Base(actual), Size: st.Size(), ModTime: st.ModTime()}
-			return &vfsFile{v: v, rel: actual, entry: live, info: v.infoFor(actual, live), allowRead: allowRead, allowWrite: false, session: s}, nil
-		}
-		_ = v.releaseWrite(s, false)
+	v.writeMu.Lock()
+	s, err := v.retainWriteSessionLocked(actual)
+	v.writeMu.Unlock()
+	if err != nil {
+		return nil, err
 	}
-	return &vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: false}, nil
+	return &vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), allowRead: allowRead, allowWrite: false, session: s}, nil
 }
 
 func (v *VFS) lookupEntry(rel string) (Entry, error) {
@@ -1023,27 +1068,41 @@ func (v *VFS) lookupEntry(rel string) (Entry, error) {
 	return e, err
 }
 
-func (v *VFS) retainWriteSession(rel string) *writeSession {
-	v.writeMu.Lock()
-	defer v.writeMu.Unlock()
-	if s := v.writes[rel]; s != nil {
-		s.mu.Lock()
-		active := s.f != nil
-		if active {
-			s.refs++
-		}
-		s.mu.Unlock()
-		if active {
-			return s
-		}
+// Readers and writers share the staged bytes, including after a failed
+// upload. Keep the manifest until success, not just until reopen. Caller
+// holds writeMu.
+func (v *VFS) retainWriteSessionLocked(rel string) (*writeSession, error) {
+	if v.closed.Load() {
+		return nil, os.ErrClosed
 	}
-	return nil
+	s := v.writes[rel]
+	if s == nil {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.f == nil {
+		f, err := os.OpenFile(s.path, os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		s.f = f
+		s.retained = false
+	}
+	s.refs++
+	return s, nil
 }
 
 func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
 	s.mu.Lock()
+	if v.closed.Load() && !s.discarded {
+		// Unmount already closed this session. A late handle close must
+		// not rewrite the recovery state of a subsequent mount.
+		s.mu.Unlock()
+		return os.ErrClosed
+	}
 	var upErr error
 	if upload {
 		upErr = s.syncLocked()
@@ -1075,8 +1134,10 @@ func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 		_ = os.Remove(s.path)
 		if v.writes[s.rel] == s {
 			delete(v.writes, s.rel)
-			delete(v.recovery, s.rel)
-			v.writeRecoveryLocked()
+			if _, ok := v.recovery[s.rel]; ok {
+				delete(v.recovery, s.rel)
+				v.writeRecoveryLocked()
+			}
 		}
 		s.mu.Unlock()
 		return upErr
@@ -1514,14 +1575,16 @@ func (v *VFS) discardWriteSessionsLocked(rel string, dir bool) bool {
 			continue
 		}
 		delete(v.writes, key)
-		delete(v.recovery, key)
+		if _, ok := v.recovery[key]; ok {
+			delete(v.recovery, key)
+			changed = true
+		}
 		s.mu.Lock()
 		s.dirty, s.retained, s.discarded = false, false, true
 		if s.refs == 0 {
 			_ = os.Remove(s.path)
 		}
 		s.mu.Unlock()
-		changed = true
 	}
 	return changed
 }
@@ -1553,8 +1616,8 @@ func (v *VFS) remapWriteSessions(oldRel, newRel string, dir bool) {
 			delete(v.recovery, rel)
 			e.Rel = newKey
 			v.recovery[newKey] = e
+			changed = true
 		}
-		changed = true
 	}
 	if changed {
 		v.writeRecoveryLocked()
