@@ -14,6 +14,7 @@ import java.net.URI;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.AccessMode;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.CopyOption;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.DirectoryStream;
@@ -578,9 +579,9 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
                 if (o == StandardOpenOption.READ) read = true;
                 else if (o == StandardOpenOption.WRITE) write = true;
                 else if (o == StandardOpenOption.APPEND) { append = true; write = true; }
-                else if (o == StandardOpenOption.TRUNCATE_EXISTING) { truncate = true; write = true; }
+                else if (o == StandardOpenOption.TRUNCATE_EXISTING) truncate = true;
                 else if (o == StandardOpenOption.CREATE) create = true;
-                else if (o == StandardOpenOption.CREATE_NEW) { create = true; createNew = true; write = true; }
+                else if (o == StandardOpenOption.CREATE_NEW) { create = true; createNew = true; }
                 else if (o == StandardOpenOption.DELETE_ON_CLOSE) deleteOnClose = true;
                 else if (o == StandardOpenOption.SYNC || o == StandardOpenOption.DSYNC || o == StandardOpenOption.SPARSE) {
                     // no-op durability hints
@@ -592,6 +593,7 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
             }
         }
         if (!read && !write) read = true;
+        if (append && truncate) throw new IllegalArgumentException("APPEND and TRUNCATE_EXISTING are incompatible");
         Resolved target = tryResolve(abs,write&&deleteOnClose);
         if(write&&target==null)target=tryResolve(abs,true); // absence-sensitive creation
         if (read && !write) {
@@ -717,6 +719,11 @@ public final class Wps365FileSystemProvider extends FileSystemProvider {
         checkCopyOptions(options);
         Wps365Path srcAbs = absolute(source);
         Wps365Path tgtAbs = absolute(target);
+        // Even a rename needs separate path-to-ID lookups; WPS cannot condition the move on both paths.
+        if (hasOption(options, StandardCopyOption.ATOMIC_MOVE)) {
+            throw new AtomicMoveNotSupportedException(srcAbs.toString(), tgtAbs.toString(),
+                    "WPS does not support atomic path moves");
+        }
         boolean replace = hasOption(options, StandardCopyOption.REPLACE_EXISTING);
         Resolved src = resolveResolved(srcAbs,true);
         if (src.root || src.groupRoot) throw new FileSystemException(srcAbs.toString(), null, "Cannot move a space/filesystem root");

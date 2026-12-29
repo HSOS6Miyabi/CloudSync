@@ -30,6 +30,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
@@ -40,6 +41,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
@@ -152,6 +154,8 @@ public final class AllTests {
         test("nio: legacy delete-on-close exact opened object (loopback)", () -> WpsNioDeleteOnCloseTest.main(new String[0]));
         test("nio: root spaces, wps365 URI, authority form and ServiceLoader installation", AllTests::nioRootSpacesAndServiceLoader);
         test("nio: fixed sub-folder root", AllTests::nioFixedSubfolderRoot);
+        test("nio: read-only create and truncate options", AllTests::nioReadOnlyOptions);
+        test("nio: reject atomic moves before requests", AllTests::nioAtomicMove);
         test("sync: download mirror, idempotence and extraneous deletion", AllTests::syncDownloadMirror);
         test("sync: upload mirror, idempotence and extraneous deletion", AllTests::syncUploadMirror);
         test("sync: two-way changes, deletions, KEEP_BOTH, ERROR and PREFER_REMOTE", AllTests::syncTwoWay);
@@ -436,6 +440,64 @@ public final class AllTests {
     }
 
     // ------------------------------------------------------------------ NIO
+
+    private static void nioReadOnlyOptions() throws Exception {
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            long id = srv.seedFile(g, 0, "doc", utf8("original"));
+            try (var fs = Wps365FileSystems.installDefault(srv.config().toBuilder().groupId(g).build())) {
+                for (var option : List.of(StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.CREATE_NEW,
+                        StandardOpenOption.CREATE)) {
+                    try (var channel = Files.newByteChannel(fs.getPath("/doc"), StandardOpenOption.READ, option)) {
+                        eq(8L, channel.size(), "read must ignore " + option);
+                    }
+                    eq("original", text(srv.content(id)), "close retains original");
+                    try (var channel = Files.newByteChannel(fs.getPath("/missing"), option)) {
+                        throw new AssertionError(option + " granted write access");
+                    } catch (NoSuchFileException expected) {
+                        // No WRITE or APPEND: default is READ.
+                    }
+                }
+                try (var channel = Files.newByteChannel(fs.getPath("/doc"), StandardOpenOption.APPEND,
+                        StandardOpenOption.TRUNCATE_EXISTING)) {
+                    throw new AssertionError("append must not truncate");
+                } catch (IllegalArgumentException expected) {
+                    // Mutually exclusive options.
+                }
+                eq(1L, Files.readAttributes(fs.getPath("/doc"), Wps365FileAttributes.class).fver(),
+                        "read-only close did not upload a revision");
+            }
+        }
+    }
+
+    private static void nioAtomicMove() throws Exception {
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            long dir = srv.seedFolder(g, 0, "dir");
+            long src = srv.seedFile(g, 0, "source", utf8("original"));
+            long dst = srv.seedFile(g, dir, "target", utf8("keep"));
+            try (var fs = Wps365FileSystems.installDefault(srv.config().toBuilder().groupId(g).build())) {
+                int requests = srv.requestLog().size();
+                Path source = fs.getPath("/source");
+                try {
+                    Files.move(source, fs.getPath("/dir/target"), StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING);
+                    throw new AssertionError("atomic replacement accepted");
+                } catch (AtomicMoveNotSupportedException expected) {
+                    eq(src, srv.fileId(g, 0, "source"), "source not moved");
+                    eq(dst, srv.fileId(g, dir, "target"), "destination not deleted");
+                }
+                for (String path : List.of("/renamed", "/dir/source", "/dir/renamed")) {
+                    try {
+                        Files.move(source, fs.getPath(path), StandardCopyOption.ATOMIC_MOVE);
+                        throw new AssertionError("atomic path move accepted: " + path);
+                    } catch (AtomicMoveNotSupportedException expected) {
+                        eq(requests, srv.requestLog().size(), "atomic move rejected before lookup");
+                    }
+                }
+            }
+        }
+    }
 
     private static void nioFixedGroup() throws Exception {
         try (MockWpsServer srv = new MockWpsServer()) {
