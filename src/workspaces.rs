@@ -79,15 +79,33 @@ fn identity(p:&Path)->Result<String>{
     ensure!(!id.is_empty(),"cannot identify workspace directory");Ok(id)
 }
 fn overlap(a:&Path,b:&Path)->bool{
-    // canonical paths normally preserve on-disk casing. Windows also compares
+    // canonical paths normally preserve on-disk casing. Windows and macOS also compare
     // case-insensitively to catch roots entered with alternate casing.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let a=a.to_string_lossy().to_lowercase();let b=b.to_string_lossy().to_lowercase();
         let a=Path::new(&a);let b=Path::new(&b);a.starts_with(b)||b.starts_with(a)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {a.starts_with(b)||b.starts_with(a)}
+}
+/// Check before registration so the provider config cannot enter a new sync tree.
+pub fn check_google_drive_storage(root:&Path,storage:&Path)->Result<()>{
+    let root=root.canonicalize()?;
+    ensure!(root.is_dir(),"Google Drive workspace must be an existing directory");
+    ensure!(!overlap(&root,&storage.canonicalize()?),"keep Google Drive storage configuration outside the workspace");
+    Ok(())
+}
+pub fn check_onedrive_storage(root:&Path,state:&Path,storage:&Path)->Result<()>{
+    let root=root.canonicalize()?;
+    let state=crate::model::proposed_path(state)?;
+    let storage=storage.canonicalize()?;
+    ensure!(root.is_dir()&&!overlap(&root,&state),"OneDrive requires a separate external state directory");
+    ensure!(!overlap(&root,&storage)&&!overlap(&state,&storage),"keep OneDrive configuration outside the workspace and index");
+    Ok(())
+}
+fn valid_mode(mode:&str,cloud:bool)->bool{
+    matches!(mode,"native"|"direct"|"restic"|"wps")||(matches!(mode,"google-drive"|"onedrive")&&!cloud)
 }
 // A rename changes the canonical path but preserves the directory identity.
 // Check ancestors too, so a new profile cannot adopt a subtree of a moved
@@ -157,7 +175,7 @@ impl Registry{
             let m=p.metadata()?;ensure!(p.file_type()?.is_file()&&m.len()<=65536,"invalid workspace record");
             let v:Registration=serde_json::from_reader(File::open(&path)?)?;
             ensure!(valid_profile(&v.profile)&&path.file_stem().and_then(|s|s.to_str())==Some(&v.profile),"invalid profile record");
-        ensure!(matches!(v.mode.as_str(),"native"|"direct"|"restic"|"wps"),"invalid profile mode");
+            ensure!(valid_mode(&v.mode,v.cloud),"invalid profile mode");
             out.push(v);
         }
         Ok(out)
@@ -399,7 +417,7 @@ impl Registry{
         let locks=Self::lock_detach_pair(&record.root,&record.state)?;
         if locks.unstarted{
             // Direct publishes its registration only after successful open.
-            ensure!(matches!(record.mode.as_str(),"native"|"wps"|"restic"),
+            ensure!(matches!(record.mode.as_str(),"native"|"wps"|"restic"|"google-drive"|"onedrive"),
                 "registered workspace has lost its instance locks");
         }else{
             crate::cloud::ensure_retirement_unregistered_root(&record.root)?;
@@ -610,8 +628,22 @@ impl Registry{
         let record=self.prepare_registration(profile,root,state,"direct",false)?;
         Ok(PendingDirectRegistration{registry:self,record,_lock:lock})
     }
+    pub fn open_onedrive(&self,profile:&str,root:&Path,state:&Path,drive:crate::onedrive::Drive)->Result<crate::onedrive::Sync>{
+        ensure!(valid_profile(profile),"invalid OneDrive profile");
+        let _lock=self.lock()?;
+        let previous=self.list_unlocked()?.into_iter().find(|r|r.profile==profile);
+        let record=self.prepare_registration(profile,root,state,"onedrive",false)?;
+        let fresh=!record.state.join("onedrive-v1.json").try_exists()?;
+        if let Some(old)=previous.filter(|r|r.mode=="onedrive"){
+            ensure!(!fresh&&old.root_id==record.root_id&&old.state_id==record.state_id,
+                "OneDrive profile lost its index or workspace binding");
+        }
+        let sync=crate::onedrive::Sync::with_drive(root,state,drive,fresh)?;
+        self.save(&record)?;
+        Ok(sync)
+    }
     pub fn register(&self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool)->Result<()>{
-        ensure!(valid_profile(profile)&&matches!(mode,"native"|"direct"|"restic"|"wps"),"invalid desktop profile");
+        ensure!(valid_profile(profile)&&valid_mode(mode,cloud),"invalid desktop profile");
         let _lock=self.lock()?;
         self.save(&self.prepare_registration(profile,root,state,mode,cloud)?)
     }
@@ -796,6 +828,41 @@ impl Registry{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn onedrive_requires_ordinary_workspace_and_external_config(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");
+        let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();
+        let inside=root.join("storage.json");
+        let outside=t.path().join("storage.json");
+        fs::write(&inside,b"{}").unwrap();
+        fs::write(&outside,b"{}").unwrap();
+        assert!(check_onedrive_storage(&root,&state,&inside).is_err());
+        assert!(check_onedrive_storage(&root,&root.join("index"),&outside).is_err());
+        check_onedrive_storage(&root,&state,&outside).unwrap();
+        assert!(valid_mode("onedrive",false)&&!valid_mode("onedrive",true));
+    }
+    #[test]
+    fn google_drive_registry_is_ordinary_and_storage_stays_outside(){
+        let t=tempfile::tempdir().unwrap();
+        let reg=Registry{directory:t.path().join("registry")};
+        let root=t.path().join("root");
+        let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();
+        let storage=t.path().join("storage.json");
+        let inside=root.join("config.json");
+        fs::write(&storage,b"{}").unwrap();
+        fs::write(&inside,b"{}").unwrap();
+        assert!(check_google_drive_storage(&root,&inside).is_err());
+        check_google_drive_storage(&root,&storage).unwrap();
+        assert!(reg.register("drive",&root,&state,"google-drive",true).is_err());
+        reg.register("drive",&root,&state,"google-drive",false).unwrap();
+        let record=reg.select(&inside).unwrap().workspace;
+        assert_eq!(record.mode,"google-drive");
+        assert!(!record.cloud);
+        assert!(reg.register("other",&root,&t.path().join("other"),"wps",false).is_err());
+    }
     #[test]
     fn exact_internal_index_is_only_overlap_exception(){
         let t=tempfile::tempdir().unwrap();

@@ -56,6 +56,21 @@ impl Config{
     pub fn destination_fingerprint(&self)->Result<String>{
         let mut options=BTreeMap::new();
         let mut credentials=BTreeMap::new();
+        if self.backend=="google-drive"{
+            // The "root" alias is account-relative. Only the native sync
+            // command resolves and binds that alias to a Google account.
+            let id=self.options.get("root_id").filter(|v|!v.is_empty()&&*v!="root")
+                .context("Google Drive shared storage requires an explicit folder ID")?;
+            options.insert("root_id",id);
+            if let Some(drive)=self.options.get("drive_id"){options.insert("drive_id",drive);}
+        }
+        if self.backend=="onedrive"{
+            // /me can silently change accounts when a token rotates. Generic
+            // stores need a stable target before opening a cache or a journal.
+            let id=self.options.get("drive_id").filter(|v|!v.trim().is_empty())
+                .context("OneDrive shared storage requires an explicit drive_id; use storage-test to discover it")?;
+            options.insert("drive_id",id);
+        }
         for key in ["endpoint","root","bucket"]{
             if let Some(value)=self.options.get(key){options.insert(key,value);}
             if let Some(value)=self.credentials.get(key){credentials.insert(key,value);}
@@ -72,6 +87,16 @@ impl Config{
     }
     fn open_for_report(&self,direct:bool,report:bool,previous:Option<&Sftp>)->Result<Store>{
         if direct{self.require_ordinary_direct_admission()?;}
+        if self.backend=="onedrive"{
+            ensure!(!direct,"use the native onedrive command for OneDrive synchronization");
+            self.destination_fingerprint()?;
+            return Ok(Store::OneDrive(Arc::new(crate::onedrive::Drive::open(self)?)));
+        }
+        if self.backend=="google-drive"{
+            ensure!(!direct,"use the native google-drive command for Google Drive synchronization");
+            self.destination_fingerprint()?;
+            return Ok(Store::GoogleDrive(Arc::new(crate::google_drive::Drive::open(self)?)));
+        }
         // Strict lexical mapping validation precedes credential resolution and
         // connection. The mapping is saved only; ordinary SFTP stays in use.
         let mapping=sftp_path_mapping::LexicalMapping::from_options(&self.backend,&self.options,&self.credentials)?;
@@ -483,6 +508,8 @@ pub enum Store{
     Local(PathBuf),
     Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,multipart:Option<Multipart>,webdav_empty:Option<Arc<webdav_empty::EmptyCollection>>,webdav_trust:Option<(String,bool)>,s3_condition_qualification:Arc<std::sync::Mutex<S3ConditionQualification>>},
     Sftp(Arc<Sftp>),
+    GoogleDrive(Arc<crate::google_drive::Drive>),
+    OneDrive(Arc<crate::onedrive::Drive>),
     Ftp(Arc<Ftp>),
 }
 // A prepared local Direct removal owns the exact open regular file and
@@ -1460,6 +1487,8 @@ impl Store{
                 Ok(Some(Stat{file:m.is_file(),size:m.len(),modified}))
             }
             Self::Sftp(s)=>s.stat(p),
+            Self::GoogleDrive(d)=>d.store_stat(p),
+            Self::OneDrive(d)=>d.store_stat(p),
             Self::Ftp(ftp)=>ftp.stat_native(p),
             Self::Remote{op,runtime,..}=>{
                 match runtime.block_on(op.stat(p)){
@@ -1509,6 +1538,8 @@ impl Store{
         match self{
             Self::Local(root)=>{fs::create_dir_all(local_path(root,p)?)?;Ok(())}
             Self::Sftp(s)=>s.mkdir(p),
+            Self::GoogleDrive(d)=>d.store_mkdir(p),
+            Self::OneDrive(d)=>d.store_mkdir(p),
             Self::Ftp(ftp)=>ftp.mkdir_native(p),
             Self::Remote{op,runtime,..}=>{
                 if op.info().capability().create_dir {
@@ -1566,6 +1597,8 @@ impl Store{
                     Ok(if p.is_empty(){name.into()}else{format!("{p}/{name}")})
                 }).collect()
             }
+            Self::GoogleDrive(d)=>Ok(d.store_list(p)?.into_iter().map(|(path,_)|path).collect()),
+            Self::OneDrive(d)=>Ok(d.store_list(p)?.into_iter().map(|(path,_)|path).collect()),
             Self::Ftp(ftp)=>Ok(ftp.list_native(p)?.into_iter().map(|(path,_)|path).collect()),
             Self::Remote{op,runtime,..}=>{
                 let path=if p.is_empty(){String::new()}else{format!("{p}/")};
@@ -1593,6 +1626,8 @@ impl Store{
                 f.seek(SeekFrom::Start(offset))?;
                 let mut b=vec![0;len as usize];f.read_exact(&mut b)?;b
             }
+            Self::GoogleDrive(d)=>d.store_read(p,offset,len)?,
+            Self::OneDrive(d)=>d.store_read(p,offset,len)?,
             Self::Ftp(ftp)=>ftp.read(p,offset,len)?,
             Self::Remote{op,runtime,..}=>runtime.block_on(async{op.read_with(p).range(offset..end).await})?.to_vec(),
         };
@@ -1608,6 +1643,8 @@ impl Store{
         checked_relative(p)?;
         match self{
             Self::Local(root)=>match fs::remove_file(local_path(root,p)?){Ok(())=>Ok(()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e.into())},
+            Self::GoogleDrive(d)=>d.store_delete(p,false),
+            Self::OneDrive(d)=>d.store_delete(p,false),
             Self::Sftp(s)=>match s.session.unlink(&s.path(p)){Ok(())=>Ok(()),Err(e) if e.code()==ssh2::ErrorCode::SFTP(2)=>Ok(()),Err(e)=>Err(e.into())},
             Self::Ftp(ftp)=>{
                 if let Some(stat)=self.stat(p)?{
@@ -1625,6 +1662,8 @@ impl Store{
     /// interrupted part-way can be retried. Symbolic links are never followed.
     pub fn delete_dir(&self,p:&str)->Result<()>{
         checked_relative(p)?;
+        if let Self::GoogleDrive(d)=self{return d.store_delete(p,true)}
+        if let Self::OneDrive(d)=self{return d.store_delete(p,true)}
         self.delete_dir_at(p,0)
     }
     fn delete_dir_at(&self,p:&str,depth:usize)->Result<()>{
@@ -1649,6 +1688,7 @@ impl Store{
     /// other remote schemes keep data rather than risk deleting descendants.
     pub(crate) fn direct_nonrecursive_remove_supported(&self)->bool{
         match self{
+            Self::OneDrive(_)|Self::GoogleDrive(_)=>false,
             Self::Local(_)|Self::Sftp(_)|Self::Ftp(_)=>true,
             Self::Remote{op,runtime,webdav_empty,..}=>{let scheme=op.info().scheme();scheme=="s3"||webdav_empty.as_ref().is_some_and(|v|v.supported(runtime))}
         }
@@ -1674,6 +1714,8 @@ impl Store{
         match self{
             Self::Local(root)=>match fs::remove_dir(local_path(root,p)?){Ok(())=>Ok(()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e.into())},
             Self::Sftp(s)=>match s.session.rmdir(&s.path(p)){Ok(())=>Ok(()),Err(e) if e.code()==ssh2::ErrorCode::SFTP(2)=>Ok(()),Err(e)=>Err(e.into())},
+            Self::GoogleDrive(_)=>bail!("Google Drive lacks atomic empty-directory removal"),
+            Self::OneDrive(_)=>bail!("OneDrive lacks atomic empty-directory removal"),
             Self::Ftp(ftp)=>ftp.remove_empty_native(p),
             Self::Remote{op,runtime,..}=>{
                 // FTP needs the trailing slash to choose RMD rather than DELE.
@@ -1722,6 +1764,28 @@ impl Store{
                     Ok((rel,Stat{file:m.is_file(),size:if m.is_file(){m.size.unwrap_or(0)}else{0},modified:m.mtime.map(|t|t.to_string())}))
                 }).collect()
             }
+            Self::GoogleDrive(d)=>{
+                let mut out=Vec::new();
+                for (name,is_dir) in d.store_list(p)?{
+                    if is_dir{
+                        out.push((name,Stat{file:false,size:0,modified:None}));
+                    }else if let Some(stat)=d.store_stat(&name)?{
+                        out.push((name,stat));
+                    }
+                }
+                Ok(out)
+            }
+            Self::OneDrive(d)=>{
+                let mut out=Vec::new();
+                for (name,is_dir) in d.store_list(p)?{
+                    if is_dir{
+                        out.push((name,Stat{file:false,size:0,modified:None}));
+                    }else if let Some(stat)=d.store_stat(&name)?{
+                        out.push((name,stat));
+                    }
+                }
+                Ok(out)
+            }
             Self::Ftp(ftp)=>ftp.list_detailed_native(p),
             Self::Remote{op,runtime,..}=>{
                 let path=if p.is_empty(){String::new()}else{format!("{p}/")};
@@ -1762,6 +1826,8 @@ impl Store{
                     Ok((if p.is_empty(){name.into()}else{format!("{p}/{name}")},m.is_dir()))
                 }).collect()
             }
+            Self::GoogleDrive(d)=>d.store_list(p),
+            Self::OneDrive(d)=>d.store_list(p),
             Self::Ftp(ftp)=>ftp.list_native(p),
             Self::Remote{op,runtime,..}=>{
                 let path=if p.is_empty(){String::new()}else{format!("{p}/")};
@@ -1962,6 +2028,8 @@ impl Store{
                 let observed=ftp.copy_full_checked(&name,expected.size,&mut std::io::sink());
                 publish_verified_ftp_stage(&expected,observed,||ftp.rename(&name,p))
             }
+            Self::GoogleDrive(d)=>d.store_publish(p,source),
+            Self::OneDrive(d)=>d.store_publish(p,source),
             Self::Remote{op,runtime,multipart,webdav_empty,..}=>{
                 let cap=op.info().capability();
                 // S3 object replacement is atomic on completion of PUT/multipart.
@@ -2444,6 +2512,8 @@ impl Store{
          let mut f=s.session.open(&s.path(p))?;
          crate::ordinary_file::copy_checked(&mut f,out,size)?
       },
+      Self::GoogleDrive(d)=>d.store_copy(p,size,out)?,
+      Self::OneDrive(d)=>d.store_copy(p,size,out)?,
       Self::Ftp(ftp)=>ftp.copy_full_checked(p,size,out)?,
       Self::Remote{..}=>unreachable!("HTTP read handled above"),
     };
@@ -2949,6 +3019,8 @@ impl Store{
                 ensure!(self.stat(p)?.is_none(),"remote object still present after delete: {p}");
                 Ok(())
             }
+            Self::GoogleDrive(_)=>bail!("use the native google-drive command for Google Drive synchronization"),
+            Self::OneDrive(_)=>bail!("use the native onedrive command for OneDrive synchronization"),
             Self::Ftp(_)=>bail!("Direct bidirectional delete is unsupported on FTP/FTPS"),
         }
     }
@@ -3852,3 +3924,67 @@ mod s3_direct_read;
 pub mod s3_data_pack_scope;
 #[path="direct_s3_pack_split.rs"]
 pub mod direct_s3_pack_split;
+
+#[cfg(test)]
+mod od_gd_destination_tests {
+    use super::*;
+
+    #[test]
+    fn google_drive_destination_fingerprint_requires_explicit_folder_and_refuses_direct() {
+        let mut cfg = Config {
+            backend: "google-drive".into(),
+            options: BTreeMap::new(),
+            credentials: BTreeMap::from([("access_token".into(), "GD_OLD".into())]),
+        };
+        assert!(cfg.destination_fingerprint().is_err());
+        assert!(cfg.open().is_err());
+
+        cfg.options.insert("root_id".into(), "root".into());
+        assert!(cfg.destination_fingerprint().is_err());
+        assert!(cfg.open().is_err());
+
+        cfg.options.insert("root_id".into(), "folder-123".into());
+        let fp1 = cfg.destination_fingerprint().unwrap();
+        cfg.credentials.insert("access_token".into(), "GD_NEW".into());
+        assert_eq!(fp1, cfg.destination_fingerprint().unwrap());
+
+        cfg.options.insert("drive_id".into(), "shared-drive-1".into());
+        let fp2 = cfg.destination_fingerprint().unwrap();
+        assert_ne!(fp1, fp2);
+
+        cfg.options.insert("root_id".into(), "folder-456".into());
+        assert_ne!(fp2, cfg.destination_fingerprint().unwrap());
+
+        let err = cfg.open_direct().err().unwrap().to_string();
+        assert!(err.contains("native google-drive"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn onedrive_destination_fingerprint_requires_drive_id_and_refuses_direct() {
+        let mut cfg = Config {
+            backend: "onedrive".into(),
+            options: BTreeMap::new(),
+            credentials: BTreeMap::from([("access_token".into(), "OD_OLD".into())]),
+        };
+        assert!(cfg.destination_fingerprint().is_err());
+        assert!(cfg.open().is_err());
+
+        cfg.options.insert("drive_id".into(), "   ".into());
+        assert!(cfg.destination_fingerprint().is_err());
+
+        cfg.options.insert("drive_id".into(), "drive-abc".into());
+        let fp1 = cfg.destination_fingerprint().unwrap();
+        cfg.credentials.insert("access_token".into(), "OD_NEW".into());
+        assert_eq!(fp1, cfg.destination_fingerprint().unwrap());
+
+        cfg.options.insert("drive_id".into(), "drive-def".into());
+        assert_ne!(fp1, cfg.destination_fingerprint().unwrap());
+
+        cfg.options.insert("drive_id".into(), "drive-abc".into());
+        cfg.options.insert("root".into(), "docs".into());
+        assert_ne!(fp1, cfg.destination_fingerprint().unwrap());
+
+        let err = cfg.open_direct().err().unwrap().to_string();
+        assert!(err.contains("native onedrive"), "unexpected error: {err}");
+    }
+}

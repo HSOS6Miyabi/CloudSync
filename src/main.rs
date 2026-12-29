@@ -89,6 +89,23 @@ enum Command{
     WpsTestStatus{#[arg(long)]storage:PathBuf,#[arg(long)]name:String},
     /// Check a storage destination without initializing a workspace.
     StorageTest{#[arg(long)]storage:PathBuf,#[arg(long)]write:bool,#[arg(long,hide=true)]saved_card_mode:Option<String>},
+    /// Synchronize ordinary files with Microsoft OneDrive Personal or Business via Graph.
+    #[command(name="onedrive",alias="one-drive")]
+    OneDrive{
+        #[arg(long)]root:PathBuf,
+        #[arg(long)]state:PathBuf,
+        #[arg(long)]storage:PathBuf,
+        /// Sign in interactively with a Microsoft device code for this process.
+        #[arg(long)]sign_in:bool,
+        /// Bind a new index to this local directory and OneDrive folder.
+        #[arg(long)]initialize:bool,
+        #[arg(long)]once:bool,
+        #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u64).range(1..))]interval:u64,
+        /// Archive unchanged local files removed from OneDrive.
+        #[arg(long)]delete_local:bool,
+        /// Recycle unchanged OneDrive files removed locally.
+        #[arg(long)]delete_remote:bool,
+    },
     /// Remove an abandoned storage mutex after every destination client stops.
     StorageUnlock{#[arg(long)]storage:PathBuf,#[arg(long,default_value=".cloudsync-direct/write.lock")]path:String,#[arg(long)]all_clients_stopped:bool},
     /// Locate the workspace containing a Shell selection.
@@ -169,6 +186,18 @@ enum Command{
     DirectSelect{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:Option<PathBuf>,#[command(subcommand)]command:DirectSelectCommand},
     /// Explicitly enable, qualify, inspect, cold-read, or disable Direct S3 Pack/Split processor routing.
     DirectS3Route(cloudsync::direct_s3_route_cli::DirectS3RouteArgs),
+    /// Synchronize an existing local folder with Google Drive using the native Drive API.
+    GoogleDrive{
+        #[arg(long)]root:PathBuf,
+        #[arg(long)]state:PathBuf,
+        #[arg(long)]storage:PathBuf,
+        #[arg(long)]once:bool,
+        #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u64).range(1..=86400))]interval:u64,
+        /// Propagate verified Drive deletions to unchanged local files.
+        #[arg(long)]delete_local:bool,
+        /// Move unchanged Drive files to trash after local deletion.
+        #[arg(long)]delete_remote:bool,
+    },
     /// Synchronize WPS 365 spaces or selected folders bidirectionally.
     Wps{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[arg(long,hide=true)]desktop_startup_stop_pipe_handle:Option<usize>,#[arg(long)]once:bool,#[arg(long,requires="once",help="Explicit dedicated ordinary saved-seed test pass; no session cache or renewal")]seed_only_ephemeral:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_metadata_only:bool,#[arg(long,requires="seed_only_ephemeral")]seed_only_file:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_id:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_remote_version:Option<i64>,#[arg(long,requires="seed_only_ephemeral")]seed_only_scope_digest:Option<String>,#[arg(long,requires="seed_only_ephemeral")]seed_only_storage_authority:Vec<String>,#[arg(long,requires="seed_only_ephemeral",conflicts_with="seed_only_storage_authority",help="Explicit isolated signed-storage addresses returned by this authenticated WPS operation; no caller URL")]seed_only_provider_signed_storage:bool,#[arg(long,default_value_t=60)]interval:u64,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy},
     /// Restore online-only WPS files locally and remove their Cloud Filter registration.
@@ -759,16 +788,66 @@ fn saved_card_test_guard(backend:&str,write:bool,mode:Option<&str>)->Result<bool
             ensure!(backend=="wps"&&!write,"Saved WPS card requires read-only WPS verification");
             Ok(true)
         }
+        Some("onedrive")=>{
+            ensure!(backend=="onedrive"&&!write,"Saved OneDrive card requires read-only OneDrive verification");
+            Ok(true)
+        }
+        Some("google-drive")=>{
+            ensure!(backend=="google-drive"&&!write,"Saved Google Drive card requires read-only Google Drive verification");
+            Ok(true)
+        }
         Some("other")=>{
-            ensure!(backend!="wps"&&write,"Saved storage card does not authorize WPS writes");
+            ensure!(backend!="onedrive","Use the OneDrive connection test for this configuration");
+            ensure!(!matches!(backend,"wps"|"google-drive")&&write,"Saved storage card does not authorize WPS or Google Drive writes");
             Ok(false)
         }
         _=>anyhow::bail!("Unknown saved storage card mode"),
     }
 }
+fn google_drive_connection_test(config:&cloudsync::remote_store::Config,write:bool)->Result<()>{
+    ensure!(!write,"Google Drive storage-test is read-only. Omit --write.");
+    cloudsync::google_drive::test_connection(config)?;
+    println!("Google Drive storage connection test passed");
+    Ok(())
+}
 #[cfg(test)]
 mod saved_card_test_guard_tests{
     use super::saved_card_test_guard;
+    // Match main's stack for the full debug clap tree on Windows.
+    fn parse_cli(args:impl IntoIterator<Item=&'static str>)->Result<super::Args,clap::Error>{
+        use clap::Parser;
+        let args:Vec<_>=args.into_iter().collect();
+        std::thread::Builder::new().stack_size(32*1024*1024)
+            .spawn(move||super::Args::try_parse_from(args)).unwrap().join().unwrap()
+    }
+    #[test]
+    fn onedrive_cli_and_saved_card_defaults(){
+        let args=["cloudsync","onedrive","--root","documents","--state","index","--storage","drive.json"];
+        let parsed=parse_cli(args).unwrap();
+        assert!(matches!(parsed.command,super::Command::OneDrive{interval:60,delete_local:false,delete_remote:false,sign_in:false,once:false,..}));
+        assert!(saved_card_test_guard("onedrive",false,Some("onedrive")).unwrap());
+        assert!(saved_card_test_guard("onedrive",true,Some("onedrive")).is_err());
+        assert!(saved_card_test_guard("onedrive",true,Some("other")).is_err());
+        assert!(saved_card_test_guard("local",false,Some("onedrive")).is_err());
+    }
+    #[test]
+    fn google_drive_cli_defaults_to_non_deleting_sync(){
+        let args=["cloudsync","google-drive","--root","documents","--state","index","--storage","drive.json"];
+        let parsed=parse_cli(args).unwrap();
+        assert!(matches!(parsed.command,super::Command::GoogleDrive{interval:60,delete_local:false,delete_remote:false,once:false,..}));
+        let parsed=parse_cli(args.into_iter().chain(["--delete-remote","--once"])).unwrap();
+        assert!(matches!(parsed.command,super::Command::GoogleDrive{delete_local:false,delete_remote:true,once:true,..}));
+        assert!(parse_cli(args.into_iter().chain(["--interval","0"])).is_err());
+    }
+    #[test]
+    fn google_drive_saved_card_is_readonly_and_backend_bound(){
+        assert!(saved_card_test_guard("google-drive",false,Some("google-drive")).unwrap());
+        assert!(saved_card_test_guard("google-drive",true,Some("google-drive")).is_err());
+        assert!(saved_card_test_guard("google-drive",true,Some("other")).is_err());
+        assert!(saved_card_test_guard("google-drive",false,Some("wps")).is_err());
+        assert!(saved_card_test_guard("wps",false,Some("google-drive")).is_err());
+        assert!(saved_card_test_guard("local",false,Some("google-drive")).is_err());
+    }
     #[test]
     fn saved_wps_card_is_readonly_and_backend_bound(){
         assert_eq!(saved_card_test_guard("wps",false,Some("wps")).unwrap(),true);
@@ -887,12 +966,14 @@ fn run()->Result<()>{
         cloudsync::wps::startup::install_desktop_stop_handle(*handle)?;
         if cloudsync::wps::startup::desktop_stop_requested()?{return Ok(())}
     }
-    // Saved WPS card is a read-only probe. Do not initialize workspace
+    // Saved native provider cards use read-only probes. Do not initialize workspace
     // placeholder exposure or registration merely to read account/space metadata.
     if let Command::StorageTest{storage,write,saved_card_mode:Some(mode)}=&a.command{
-        if mode=="wps"{
+        if matches!(mode.as_str(),"wps"|"google-drive"|"onedrive"){
             let config=cloudsync::remote_store::Config::read(storage)?;
-            ensure!(saved_card_test_guard(&config.backend,*write,Some(mode.as_str()))?,"WPS saved-card admission unavailable");
+            ensure!(saved_card_test_guard(&config.backend,*write,Some(mode.as_str()))?,"saved-card admission unavailable");
+            if config.backend=="onedrive"{return cloudsync::onedrive::Drive::open(&config)?.connection_test(false)}
+            if config.backend=="google-drive"{return google_drive_connection_test(&config,*write)}
             return cloudsync::wps::ops::saved_card_readonly_connection_test(&config);
         }
     }
@@ -1242,7 +1323,7 @@ fn run()->Result<()>{
     // virtual drive helper; existing concurrent helper behavior stays intact.
     #[cfg(windows)]
     let _desktop_lease=if let Some(profile)=&a.desktop_profile{
-        let primary=matches!(&a.command,Command::Client{..}|Command::Direct{..}|Command::Wps{seed_only_ephemeral:false,..}
+        let primary=matches!(&a.command,Command::Client{..}|Command::Direct{..}|Command::OneDrive{..}|Command::GoogleDrive{..}|Command::Wps{seed_only_ephemeral:false,..}
             |Command::Detach{..}|Command::WpsDetach{..}
             |Command::Restic{command:ResticCommand::Mount{..}|ResticCommand::DetachWorkspace{..},..});
         let auxiliary=matches!(&a.command,Command::Mount(_)|Command::Server{shared_workspace:true,..});
@@ -1345,9 +1426,24 @@ fn run()->Result<()>{
             return Ok(());
         }
 
+        Command::OneDrive{root,state,storage,sign_in,initialize,once,interval,delete_local,delete_remote}=>{
+            ensure!(a.desktop_profile.is_none()||!(sign_in||initialize||delete_local||delete_remote),
+                "Desktop OneDrive requires configured credentials and non-deleting sync");
+            cloudsync::workspaces::check_onedrive_storage(&root,&state,&storage)?;
+            let config=cloudsync::remote_store::Config::read(&storage)?;
+            let drive=if sign_in{cloudsync::onedrive::Drive::sign_in(&config)?}else{cloudsync::onedrive::Drive::open(&config)?};
+            let mut sync=if let Some(profile)=&a.desktop_profile{
+                cloudsync::workspaces::Registry::user()?.open_onedrive(profile,&root,&state,drive)?
+            }else{cloudsync::onedrive::Sync::with_drive(&root,&state,drive,initialize)?};
+            sync.set_deletions(delete_local,delete_remote);
+            sync.run(once,interval)
+        }
         Command::StorageTest{storage,write,saved_card_mode}=>{
             let config=cloudsync::remote_store::Config::read(&storage)?;
-            if saved_card_test_guard(&config.backend,write,saved_card_mode.as_deref())?{
+            let saved_readonly=saved_card_test_guard(&config.backend,write,saved_card_mode.as_deref())?;
+            if config.backend=="onedrive"{return cloudsync::onedrive::Drive::open(&config)?.connection_test(write)}
+            if config.backend=="google-drive"{return google_drive_connection_test(&config,write)}
+            if saved_readonly{
                 return cloudsync::wps::ops::saved_card_readonly_connection_test(&config);
             }
             if config.backend=="wps"{
@@ -1516,6 +1612,14 @@ fn run()->Result<()>{
             }
         }
         Command::DirectS3Route(args)=>cloudsync::direct_s3_route_cli::run(args),
+        Command::GoogleDrive{root,state,storage,once,interval,delete_local,delete_remote}=>{
+            cloudsync::workspaces::check_google_drive_storage(&root,&storage)?;
+            let config=cloudsync::remote_store::Config::read(&storage)?;
+            ensure!(config.backend=="google-drive","google-drive requires a Google Drive storage configuration");
+            let drive=cloudsync::google_drive::Drive::open(&config)?;
+            register(&root,&state,"google-drive",false)?;
+            drive.run(&root,&state,once,interval,delete_local,delete_remote)
+        }
         #[cfg(windows)]
         Command::WpsRestoreObservedOriginal{root,state,storage,path,nonce,receipt_digest,execute}=>{
             ensure!(execute==(nonce.is_some()&&receipt_digest.is_some())&&(execute||nonce.is_none()&&receipt_digest.is_none()),

@@ -1113,6 +1113,28 @@ pub fn qualify_direct_pack_split_store(
                 reason: "SFTP v3/OpenSSH lacks HTTP strong-ETag If-None-Match/If-Match head CAS and conditional 206 Content-Range validators; kept explicitly disabled while preserving ordinary Direct SFTP sync".into(),
             },
         },
+        Store::GoogleDrive(_) => DirectBackendMatrixRow {
+            backend_label: backend_label.to_owned(),
+            backend_scheme: "google-drive".into(),
+            remote_pack_enabled: false,
+            remote_split_enabled: false,
+            ordinary_sync_preserved: true,
+            implicit_raw_fallback: false,
+            support: DirectPackSplitSupport::ExplicitlyUnsupported {
+                reason: "Google Drive uses native item IDs and the Drive change feed".into(),
+            },
+        },
+        Store::OneDrive(_) => DirectBackendMatrixRow {
+            backend_label: backend_label.to_owned(),
+            backend_scheme: "onedrive".into(),
+            remote_pack_enabled: false,
+            remote_split_enabled: false,
+            ordinary_sync_preserved: true,
+            implicit_raw_fallback: false,
+            support: DirectPackSplitSupport::ExplicitlyUnsupported {
+                reason: "OneDrive uses native Graph items and delta synchronization".into(),
+            },
+        },
         Store::Ftp(_) => DirectBackendMatrixRow {
             backend_label: backend_label.to_owned(),
             backend_scheme: "ftp_ftps".into(),
