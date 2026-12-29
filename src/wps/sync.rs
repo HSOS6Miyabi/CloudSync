@@ -1535,6 +1535,56 @@ fn scope_binding(info: &wps365_sdk::client::LoginInfo, options: &Options, roots:
     }))?))
 }
 
+#[derive(Serialize,Deserialize)]
+struct LocalRootBinding { identity:String, path:String }
+
+// Return whether the row needs writing. Like desktop registration, follow a
+// directory rename by identity; the path is only for diagnostics.
+fn check_local_root(db:&Connection,root:&Path,identity:&str)->Result<bool>{
+    ensure!(!identity.is_empty(),"cannot determine WPS local root identity");
+    let raw:Option<String>=db.query_row("SELECT value FROM wps_meta WHERE key='local_root_v1'",[],|r|r.get(0)).optional()?;
+    if let Some(raw)=raw{
+        let saved:LocalRootBinding=serde_json::from_str(&raw).context("decode WPS local root binding")?;
+        if saved.identity!=identity{
+            return Err(super::startup::local_root_mismatch(format!("WPS local root identity changed; original path: {}",saved.path)))
+        }
+        return Ok(saved.path!=root.to_string_lossy())
+    }
+    // Legacy index: one tracked, same-kind item under this root is enough.
+    // Do not create selected directories, walk the tree or read file bytes.
+    let mut query=db.prepare("SELECT path,data FROM wps_base")?;
+    let mut rows=query.query([])?;
+    let mut empty=true;
+    while let Some(row)=rows.next()?{
+        empty=false;
+        let relative:String=row.get(0)?;
+        ensure!(model::valid_path(&relative),"invalid WPS baseline path");
+        let mut item=root.to_owned();item.extend(relative.split('/'));
+        let m=match fs::symlink_metadata(&item){
+            Ok(m)=>m,
+            Err(e) if matches!(e.kind(),std::io::ErrorKind::NotFound|std::io::ErrorKind::NotADirectory)=>continue,
+            Err(e)=>return Err(e.into()),
+        };
+        let base:Baseline=serde_json::from_str(&row.get::<_,String>(1)?)?;
+        if ((m.is_file()&&base.kind=="file")||(m.is_dir()&&base.kind=="dir"))&&item.canonicalize()?==item{return Ok(true)}
+    }
+    if !empty{return Err(super::startup::local_root_mismatch("WPS legacy local root identity cannot be established; no tracked items remain".into()))}
+    Ok(true)
+}
+
+// Workspace::open creates the work directory and lock. If they are missing,
+// refuse a replacement before even those writes. This unlocked read never
+// authorizes sync: repeat the check under both locks in the binding transaction.
+fn preflight_local_root(root:&Path,state:&Path)->Result<()>{
+    if root.join(model::WORK).join("instance.lock").try_exists()?||!state.join("wps-sync.db").try_exists()?{return Ok(())}
+    let root=root.canonicalize()?;
+    let (state,_)=model::prepare_state_directory(&root,state,false)?;
+    let db=Connection::open_with_flags(state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // A crash during first schema creation can leave an uninitialized DB.
+    let ready:bool=db.query_row("SELECT COUNT(*)=2 FROM main.sqlite_master WHERE type='table' AND name IN ('wps_meta','wps_base')",[],|r|r.get(0))?;
+    if ready{check_local_root(&db,&root,&model::file_key(&root,&fs::metadata(&root)?))?;}
+    Ok(())
+}
 
 // Future read-only fresh per-path admission; not ordinary Workspace open,
 // not a mutation/activation permit. Explicit opt-in and exact positive
@@ -2635,6 +2685,8 @@ impl WpsSync {
             ensure!(root.is_dir()&&state.is_dir(),"saved-seed test requires existing dedicated workspace and state");
         }
         enter(Stage::Workspace)?;
+        // Seed and explicit restore must qualify their existing owners before index access.
+        if !seed_only_ephemeral&&!original_restore_only{preflight_local_root(root,state)?;}
         #[cfg(windows)]
         let (w,seed_only_owner)=if seed_only_ephemeral{
             let (workspace,owner)=Workspace::open_existing_wps_seed_only(root,state)?;
@@ -2713,7 +2765,7 @@ impl WpsSync {
                 Err(e)=>return Err(e.into()),
             }
         }else{None};
-        let db=if original_restore_only{Connection::open_with_flags(w.state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)}else{Connection::open(w.state.join("wps-sync.db"))}.context("open WPS sync state")?;
+        let mut db=if original_restore_only{Connection::open_with_flags(w.state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)}else{Connection::open(w.state.join("wps-sync.db"))}.context("open WPS sync state")?;
         ensure!(!original_restore_only||LocalRecycleShield::load(&db)?.active()||remote_original_receipt::has_terminal(&db)?,"existing WPS original restore index changed before open");
         super::local_replace_guard::require_sync_clear(&db)?;
         db.execute_batch(
@@ -2722,23 +2774,25 @@ impl WpsSync {
              CREATE TABLE IF NOT EXISTS wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;",
         )?;
-        remote_namespace::require_clear(&db)?;
-        let _pending_delete = remote_delete::Intent::load(&db)?;
-        let previous: Option<String> = db.query_row("SELECT value FROM wps_meta WHERE key='binding'", [], |r| r.get(0)).optional()?;
+        let tx=db.transaction()?;
+        remote_namespace::require_clear(&tx)?;
+        let _pending_delete = remote_delete::Intent::load(&tx)?;
+        let previous: Option<String> = tx.query_row("SELECT value FROM wps_meta WHERE key='binding'", [], |r| r.get(0)).optional()?;
         if let Some(previous) = previous {
             if reporting&&previous!=binding{return Err(startup::explicit(Stage::Binding,Code::StateBindingMismatch))}
             ensure!(previous == binding, "WPS sync state belongs to a different account or folder selection; use a new index directory or the original selection");
         } else {
             ensure!(!original_restore_only,"original restore requires existing authenticated binding");
-            let recycle_table_exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE lower(name) IN ('wps_local_recycle_intent_v1','wps_local_restore_verified_v1'))",[],|r|r.get(0))?;
+            let recycle_table_exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE lower(name) IN ('wps_local_recycle_intent_v1','wps_local_restore_verified_v1'))",[],|r|r.get(0))?;
             ensure!(!recycle_table_exists,"WPS recycle journal lacks original authenticated binding; refusing to initialize it");
-            db.execute("INSERT INTO wps_meta VALUES('binding',?1)", [&binding])?;
+            tx.execute("INSERT INTO wps_meta VALUES('binding',?1)", [&binding])?;
         }
-        let startup_recycle_active=LocalRecycleShield::load(&db)?.active();
-        let startup_original_deleted=remote_original_receipt::has_deleted(&db)?;
-        let startup_original_receipts=remote_original_receipt::has_receipts(&db)?;
+        let record_root=check_local_root(&tx,&w.root,w.root_identity())?;
+        let startup_recycle_active=LocalRecycleShield::load(&tx)?.active();
+        let startup_original_deleted=remote_original_receipt::has_deleted(&tx)?;
+        let startup_original_receipts=remote_original_receipt::has_receipts(&tx)?;
         ensure!(!startup_original_receipts||!options.cloud_files&&!transforms_active&&!seed_only_ephemeral,"existing WPS original receipts require original ordinary workspace");
-        ensure!(!original_restore_only||startup_recycle_active||remote_original_receipt::has_terminal(&db)?,"existing observed WPS original journal changed");
+        ensure!(!original_restore_only||startup_recycle_active||remote_original_receipt::has_terminal(&tx)?,"existing observed WPS original journal changed");
         // The ordinary scoped planner is reached later. An options change
         // must not connect/hydrate/revert/unregister an existing Cloud Filter
         // root before pending original-object recovery is qualified.
@@ -2752,7 +2806,7 @@ impl WpsSync {
         // changed key/mode cannot silently mix plaintext and ciphertext objects.
         enter(Stage::Transforms)?;
         let transform_fingerprint = client.transform_fingerprint().unwrap_or_else(|| "off".to_owned());
-        let previous_transform: Option<String> = db.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'", [], |r| r.get(0)).optional()?;
+        let previous_transform: Option<String> = tx.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'", [], |r| r.get(0)).optional()?;
         if let Some(previous) = previous_transform {
             if reporting&&previous!=transform_fingerprint{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
             ensure!(
@@ -2761,18 +2815,26 @@ impl WpsSync {
             );
         } else {
             ensure!(!original_restore_only,"original restore requires existing transform binding");
-            let history_present=missing_transform_fingerprint_has_history(&db)?||startup_recycle_active;
+            let history_present=missing_transform_fingerprint_has_history(&tx)?||startup_recycle_active;
             if reporting&&history_present{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
             ensure!(!history_present,"WPS transform provenance is missing for existing upload history; retain the original index");
-            let baseline_count: i64 = db.query_row("SELECT COUNT(*) FROM wps_base", [], |r| r.get(0))?;
+            let baseline_count: i64 = tx.query_row("SELECT COUNT(*) FROM wps_base", [], |r| r.get(0))?;
             if reporting&&baseline_count!=0&&transform_fingerprint!="off"{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
             ensure!(
                 baseline_count == 0 || transform_fingerprint == "off",
                 "enabling transparent transform on an existing plaintext WPS workspace requires a new index directory or a fresh full upload"
             );
-            db.execute("INSERT INTO wps_meta VALUES('transform_fingerprint',?1)", [&transform_fingerprint])?;
+            tx.execute("INSERT INTO wps_meta VALUES('transform_fingerprint',?1)", [&transform_fingerprint])?;
         }
         enter(Stage::Index)?;
+        // Every mode here can publish a baseline, including original restore.
+        if record_root{
+            let local=LocalRootBinding{identity:w.root_identity().to_owned(),path:w.root.to_string_lossy().into_owned()};
+            ensure!(tx.execute("INSERT INTO wps_meta VALUES('local_root_v1',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [serde_json::to_string(&local)?])?==1,"cannot record WPS local root binding");
+        }
+        w.verify()?;
+        tx.commit()?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL CHECK(size>=0),confirmed_id INTEGER,confirmed_ver INTEGER); CREATE INDEX IF NOT EXISTS wps_upload_revision_pending ON wps_upload_revision(path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) WHERE confirmed_id IS NULL; CREATE INDEX IF NOT EXISTS wps_upload_revision_adopt ON wps_upload_revision(path,group_id,parent_id,remote_name,hash,size,confirmed_ver DESC,id);")?;
         let mut baseline = BTreeMap::new();
         {
