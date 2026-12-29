@@ -2,6 +2,7 @@
 mod auth;
 mod delta;
 mod download;
+mod hashes;
 mod http;
 mod items;
 mod local;
@@ -16,10 +17,16 @@ pub use sync::Sync;
 
 use crate::remote_store::Config;
 use anyhow::{bail, ensure, Context, Result};
+use hashes::FileHashes;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, io::Read};
+use std::{
+    collections::HashMap,
+    ops::{Deref, DerefMut},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use zeroize::Zeroize;
 
 const MAX_SAFE_JSON_BYTES: u64 = 9_007_199_254_740_991;
 
@@ -49,6 +56,8 @@ struct Item {
     folder: bool,
     size: u64,
     modified: i64,
+    #[serde(default)]
+    hashes: FileHashes,
 }
 
 // Encode exactly one path component. Keep the Graph path delimiters outside it.
@@ -73,6 +82,27 @@ fn validate_name(name: &str) -> Result<()> {
             && !name.eq_ignore_ascii_case(".lock")
             && !name.to_ascii_lowercase().contains("_vti_"),
         "unsafe or unsupported OneDrive name: {name:?}"
+    );
+    // Additional Windows reserved device name checks (e.g. spaces before an
+    // extension like "CON .txt", COM0/LPT0, CLOCK$, CONIN$/CONOUT$, and
+    // superscript COM¹..³/LPT¹..³).
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    let is_reserved_port = |prefix: &str| {
+        upper.strip_prefix(prefix).is_some_and(|rest| {
+            matches!(
+                rest,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    };
+    ensure!(
+        !matches!(
+            upper.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+        ) && !is_reserved_port("COM")
+            && !is_reserved_port("LPT"),
+        "unsafe or reserved Windows OneDrive name: {name:?}"
     );
     Ok(())
 }
@@ -126,9 +156,22 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
 /// Parse an RFC3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`)
 /// into whole UTC Unix seconds without external date/time dependencies.
-fn parse_rfc3339_unix_timestamp(input: &str) -> Result<i64> {
+pub(super) fn parse_rfc3339(input: &str) -> Result<i64> {
     let bytes = input.as_bytes();
     ensure!(
         bytes.len() >= 20 && bytes.len() <= 64,
@@ -187,6 +230,41 @@ fn parse_rfc3339_unix_timestamp(input: &str) -> Result<i64> {
     Ok(days * 86_400 + secs_of_day - offset_secs)
 }
 
+pub(super) fn format_rfc3339(unix_secs: i64) -> Result<String> {
+    let days = unix_secs.div_euclid(86_400);
+    let rem = unix_secs.rem_euclid(86_400) as u32;
+    let (year, month, day) = civil_from_days(days);
+    ensure!(
+        (0..=9999).contains(&year),
+        "OneDrive timestamp year out of RFC3339 range"
+    );
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    Ok(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
+}
+
+pub(super) fn system_time_to_unix(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(err) => {
+            let d = err.duration();
+            let secs = d.as_secs() + u64::from(d.subsec_nanos() > 0);
+            i64::try_from(secs).ok().and_then(i64::checked_neg)
+        }
+    }
+}
+
+pub(super) fn unix_to_system_time(unix_secs: i64) -> Option<SystemTime> {
+    if unix_secs >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_secs(unix_secs as u64))
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_secs(unix_secs.unsigned_abs()))
+    }
+}
+
 fn parse_item(value: Value) -> Result<Item> {
     let folder = value["folder"].is_object();
     ensure!(
@@ -205,11 +283,19 @@ fn parse_item(value: Value) -> Result<Item> {
         !etag.trim().is_empty() && etag.trim() != "*" && !etag.chars().any(char::is_control),
         "invalid OneDrive eTag"
     );
-    let modified = value["lastModifiedDateTime"]
+    // Prefer native Graph fileSystemInfo.lastModifiedDateTime (client mtime),
+    // falling back to driveItem.lastModifiedDateTime when absent.
+    let modified = value["fileSystemInfo"]["lastModifiedDateTime"]
         .as_str()
-        .map(parse_rfc3339_unix_timestamp)
+        .or_else(|| value["lastModifiedDateTime"].as_str())
+        .map(parse_rfc3339)
         .transpose()?
         .unwrap_or_default();
+    let hashes = if folder {
+        FileHashes::default()
+    } else {
+        FileHashes::parse(&value)?
+    };
     Ok(Item {
         id: id(&value["id"])?,
         parent_id: if folder && value["root"].is_object() {
@@ -232,10 +318,36 @@ fn parse_item(value: Value) -> Result<Item> {
                 .as_u64()
                 .context("missing OneDrive file size")?
         },
+        hashes,
     })
 }
 
-fn options(config: &Config) -> Result<HashMap<String, String>> {
+/// Resolved OneDrive option map that zeroizes every value on drop so resolved
+/// OAuth secrets never linger in heap memory after `Http::new`.
+struct Options(HashMap<String, String>);
+
+impl Deref for Options {
+    type Target = HashMap<String, String>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for Options {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Options {
+    fn drop(&mut self) {
+        for value in self.0.values_mut() {
+            value.zeroize();
+        }
+    }
+}
+
+fn options(config: &Config) -> Result<Options> {
     ensure!(config.backend == "onedrive", "expected onedrive backend");
     for key in config.options.keys() {
         ensure!(
@@ -250,7 +362,7 @@ fn options(config: &Config) -> Result<HashMap<String, String>> {
             "unknown OneDrive option or inline secret (use credentials for tokens)"
         );
     }
-    let mut options: HashMap<_, _> = config.options.clone().into_iter().collect();
+    let mut options = Options(config.options.clone().into_iter().collect());
     ensure!(
         matches!(
             options.get("account_type").map(String::as_str),
@@ -283,17 +395,6 @@ fn options(config: &Config) -> Result<HashMap<String, String>> {
     Ok(options)
 }
 
-fn read_bounded_json(response: reqwest::blocking::Response, context: &'static str) -> Result<Value> {
-    const LIMIT: u64 = 1024 * 1024;
-    let mut data = Vec::new();
-    response
-        .take(LIMIT + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| anyhow::anyhow!("{context}"))?;
-    ensure!(data.len() as u64 <= LIMIT, "{context}");
-    serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("{context}"))
-}
-
 fn fetch_drive_info(
     http: &http::Http,
     requested: Option<&str>,
@@ -311,7 +412,7 @@ fn fetch_drive_info(
         "{operation} failed ({})",
         response.status()
     );
-    let info = read_bounded_json(response, invalid_response)?;
+    let info: Value = http::read_json_bounded(response, http::MAX_META_JSON, invalid_response)?;
     let drive_id = id(&info["id"])?;
     ensure!(
         requested.is_none_or(|s| s == &drive_id),
@@ -373,7 +474,8 @@ fn parse_quota(info: &Value, drive_type: String) -> Result<QuotaUsage> {
                 ensure!(rem <= total_bytes, "OneDrive quota remaining exceeds total");
             }
             if let Some(used_bytes) = used {
-                ensure!(used_bytes <= total_bytes, "OneDrive quota used exceeds total");
+                // Over-quota (`used > total`) is valid for provider-quota and
+                // reports `free_bytes = Some(0)` via `total.saturating_sub(used)`.
                 Ok(QuotaUsage {
                     total_bytes: Some(total_bytes),
                     used_bytes: Some(used_bytes),
@@ -440,7 +542,7 @@ impl Drive {
         Self::connect(options)
     }
 
-    fn connect(options: HashMap<String, String>) -> Result<Self> {
+    fn connect(options: Options) -> Result<Self> {
         crate::remote_store::initialize_tls();
         let http = http::Http::new(&options)?;
         let requested = options.get("drive_id").map(String::as_str);
@@ -462,7 +564,11 @@ impl Drive {
             "OneDrive discovery failed ({})",
             root_response.status()
         );
-        let root = read_bounded_json(root_response, "invalid OneDrive discovery response")?;
+        let root: Value = http::read_json_bounded(
+            root_response,
+            http::MAX_META_JSON,
+            "invalid OneDrive discovery response",
+        )?;
         ensure!(
             root["folder"].is_object(),
             "OneDrive root is not a directory"
@@ -524,18 +630,16 @@ mod tests {
 
     #[test]
     fn rfc3339_parses_utc_offsets_fractional_and_leap_years() {
-        assert_eq!(parse_rfc3339_unix_timestamp("1970-01-01T00:00:00Z").unwrap(), 0);
-        assert_eq!(parse_rfc3339_unix_timestamp("1970-01-01t00:00:00z").unwrap(), 0);
-        assert_eq!(parse_rfc3339_unix_timestamp("1969-12-31T23:59:59Z").unwrap(), -1);
-        assert_eq!(
-            parse_rfc3339_unix_timestamp("1969-12-31T23:59:59.999Z").unwrap(),
-            -1
-        );
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z").unwrap(), 0);
+        assert_eq!(parse_rfc3339("1970-01-01t00:00:00z").unwrap(), 0);
+        assert_eq!(parse_rfc3339("1969-12-31T23:59:59Z").unwrap(), -1);
+        assert_eq!(parse_rfc3339("1969-12-31T23:59:59.999Z").unwrap(), -1);
         // 2026-01-02T03:04:05Z = 1767323045
         assert_eq!(
-            parse_rfc3339_unix_timestamp("2026-01-02T03:04:05Z").unwrap(),
+            parse_rfc3339("2026-01-02T03:04:05Z").unwrap(),
             1_767_323_045
         );
+        assert_eq!(format_rfc3339(1_767_323_045).unwrap(), "2026-01-02T03:04:05Z");
         // Fractional seconds (1 digit, 3 digits, 7 digits as returned by Graph, 9 digits)
         for ts in [
             "2026-01-02T03:04:05.1Z",
@@ -543,37 +647,38 @@ mod tests {
             "2026-01-02T03:04:05.1234567Z",
             "2026-01-02T03:04:05.999999999Z",
         ] {
-            assert_eq!(parse_rfc3339_unix_timestamp(ts).unwrap(), 1_767_323_045, "{ts}");
+            assert_eq!(parse_rfc3339(ts).unwrap(), 1_767_323_045, "{ts}");
         }
         // Positive and negative timezone offsets representing the same instant
         assert_eq!(
-            parse_rfc3339_unix_timestamp("2026-01-02T05:04:05+02:00").unwrap(),
+            parse_rfc3339("2026-01-02T05:04:05+02:00").unwrap(),
             1_767_323_045
         );
         assert_eq!(
-            parse_rfc3339_unix_timestamp("2026-01-02T08:34:05+05:30").unwrap(),
+            parse_rfc3339("2026-01-02T08:34:05+05:30").unwrap(),
             1_767_323_045
         );
         assert_eq!(
-            parse_rfc3339_unix_timestamp("2026-01-01T22:04:05-05:00").unwrap(),
+            parse_rfc3339("2026-01-01T22:04:05-05:00").unwrap(),
             1_767_323_045
         );
         assert_eq!(
-            parse_rfc3339_unix_timestamp("2026-01-01T15:34:05.5-11:30").unwrap(),
+            parse_rfc3339("2026-01-01T15:34:05.5-11:30").unwrap(),
             1_767_323_045
         );
         assert_eq!(
-            parse_rfc3339_unix_timestamp("2026-01-02T03:04:05-00:00").unwrap(),
+            parse_rfc3339("2026-01-02T03:04:05-00:00").unwrap(),
             1_767_323_045
         );
         // Leap years: 2000 (divisible by 400), 2024 (divisible by 4)
-        let feb29_2000 = parse_rfc3339_unix_timestamp("2000-02-29T00:00:00Z").unwrap();
-        let mar01_2000 = parse_rfc3339_unix_timestamp("2000-03-01T00:00:00Z").unwrap();
+        let feb29_2000 = parse_rfc3339("2000-02-29T00:00:00Z").unwrap();
+        let mar01_2000 = parse_rfc3339("2000-03-01T00:00:00Z").unwrap();
         assert_eq!(feb29_2000, 951_782_400);
         assert_eq!(mar01_2000 - feb29_2000, 86_400);
-        let feb29_2024 = parse_rfc3339_unix_timestamp("2024-02-29T23:59:59Z").unwrap();
-        let mar01_2024 = parse_rfc3339_unix_timestamp("2024-03-01T00:00:00Z").unwrap();
+        let feb29_2024 = parse_rfc3339("2024-02-29T23:59:59Z").unwrap();
+        let mar01_2024 = parse_rfc3339("2024-03-01T00:00:00Z").unwrap();
         assert_eq!(mar01_2024 - feb29_2024, 1);
+        assert_eq!(format_rfc3339(feb29_2024).unwrap(), "2024-02-29T23:59:59Z");
 
         // Verify parse_item integrates the zero-dep RFC3339 parser.
         let item = parse_item(json!({
@@ -598,6 +703,29 @@ mod tests {
             "lastModifiedDateTime": "2026-02-29T00:00:00Z"
         }))
         .is_err());
+    }
+
+    #[test]
+    fn parse_item_prefers_filesysteminfo_mtime_and_parses_hashes() {
+        let item = parse_item(json!({
+            "id": "f1",
+            "name": "doc.txt",
+            "parentReference": {"id": "root"},
+            "eTag": "\"v1\"",
+            "file": {"hashes": {"quickXorHash": "aCgDG9jwBgAAAAAABQAAAAAAAAA="}},
+            "size": 5,
+            "lastModifiedDateTime": "2026-05-01T00:00:00Z",
+            "fileSystemInfo": {"lastModifiedDateTime": "2024-06-15T12:30:45Z"}
+        }))
+        .unwrap();
+        assert_eq!(
+            format_rfc3339(item.modified).unwrap(),
+            "2024-06-15T12:30:45Z"
+        );
+        assert_eq!(
+            item.hashes.quick_xor.as_deref(),
+            Some("aCgDG9jwBgAAAAAABQAAAAAAAAA=")
+        );
     }
 
     #[test]
@@ -627,10 +755,7 @@ mod tests {
             "202a-01-02T03:04:05Z",           // non-digit year
             "2026/01/02T03:04:05Z",           // wrong date separator
         ] {
-            assert!(
-                parse_rfc3339_unix_timestamp(bad).is_err(),
-                "expected error for {bad:?}"
-            );
+            assert!(parse_rfc3339(bad).is_err(), "expected error for {bad:?}");
         }
     }
 
@@ -651,6 +776,23 @@ mod tests {
                 free_bytes: Some(700),
                 state: Some("normal".into()),
                 drive_type: "business".into(),
+            }
+        );
+
+        // Over-quota (`used > total`) is reported honestly with `free_bytes = Some(0)`.
+        let over = parse_quota(
+            &json!({"quota":{"total":1000,"used":1250,"remaining":0,"state":"exceeded"}}),
+            "personal".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            over,
+            QuotaUsage {
+                total_bytes: Some(1000),
+                used_bytes: Some(1250),
+                free_bytes: Some(0),
+                state: Some("exceeded".into()),
+                drive_type: "personal".into(),
             }
         );
 
@@ -686,7 +828,6 @@ mod tests {
             json!({"quota":null}),
             json!({"quota":{}}),
             json!({"quota":{"total":0}}),
-            json!({"quota":{"total":100,"used":101}}),
             json!({"quota":{"total":100,"used":50,"remaining":101}}),
             json!({"quota":{"total":-1,"used":0}}),
             json!({"quota":{"total":100,"used":-5}}),

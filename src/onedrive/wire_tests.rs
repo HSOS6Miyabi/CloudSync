@@ -23,19 +23,30 @@ const ITEMS: &str = "/v1.0/drives/drive/items/";
 const WHEN: &str = "2026-01-02T03:04:05Z";
 
 #[derive(Default)]
+enum QuotaMode {
+    #[default]
+    Default,
+    Omitted,
+    Custom(Value),
+}
+
+#[derive(Default)]
 struct Graph {
     origin: String,
     account: &'static str,
     files: BTreeMap<String, (Value, Vec<u8>)>,
     changes: Vec<Value>,
+    rev: usize,
     polls: Vec<Option<usize>>,
     downloads: usize,
     fail_page: bool,
     expire: bool,
+    nested_resync: bool,
     upload_differences: bool,
     reject_write: bool,
     sparse: bool,
-    quota: Option<Value>,
+    corrupt_download: bool,
+    quota: QuotaMode,
     expected_bearer: Option<String>,
     token_refreshes: usize,
     fail_token_refresh: bool,
@@ -47,15 +58,31 @@ fn root() -> Value {
 }
 
 impl Graph {
+    fn next_etag(&mut self) -> String {
+        let tag = format!("\"v{}\"", self.rev);
+        self.rev += 1;
+        tag
+    }
+
     fn put(&mut self, id: &str, name: &str, data: &[u8]) -> Value {
         self.put_in("root", id, name, data)
     }
 
-    fn put_in(&mut self, parent: &str, id: &str, name: &str, data: &[u8]) -> Value {
+    fn put_with_mtime(
+        &mut self,
+        parent: &str,
+        id: &str,
+        name: &str,
+        data: &[u8],
+        mtime: &str,
+    ) -> Value {
+        let etag = self.next_etag();
         let item = json!({
             "id":id,"name":name,"parentReference":{"id":parent,"driveId":"drive"},
-            "eTag":format!("\"v{}\"",self.changes.len()),"file":{},"size":data.len(),
-            "lastModifiedDateTime":WHEN,"cTag":format!("\"{}\"",blake3::hash(data)),
+            "eTag":etag,"file":{"hashes":super::hashes::compute_all(data)},"size":data.len(),
+            "lastModifiedDateTime":WHEN,
+            "fileSystemInfo":{"lastModifiedDateTime":mtime},
+            "cTag":format!("\"{}\"",blake3::hash(data)),
         });
         self.changes.push(item.clone());
         self.files
@@ -63,10 +90,15 @@ impl Graph {
         item
     }
 
+    fn put_in(&mut self, parent: &str, id: &str, name: &str, data: &[u8]) -> Value {
+        self.put_with_mtime(parent, id, name, data, WHEN)
+    }
+
     fn folder(&mut self, parent: &str, id: &str, name: &str) -> Value {
+        let etag = self.next_etag();
         let item = json!({
             "id":id,"name":name,"parentReference":{"id":parent,"driveId":"drive"},
-            "eTag":format!("\"v{}\"",self.changes.len()),"folder":{},
+            "eTag":etag,"folder":{},
             "lastModifiedDateTime":WHEN,
         });
         self.changes.push(item.clone());
@@ -109,11 +141,17 @@ impl Graph {
         self.polls.push(cursor);
         let values = if let Some(n) = cursor {
             if std::mem::take(&mut self.expire) {
-                return (
-                    Status::GONE,
-                    Json(json!({"error":{"code":if self.upload_differences {"resyncChangesUploadDifferences"}else{"resyncChangesApplyDifferences"}}})),
-                )
-                    .into_response();
+                let code = if self.upload_differences {
+                    "resyncChangesUploadDifferences"
+                } else {
+                    "resyncChangesApplyDifferences"
+                };
+                let body = if self.nested_resync {
+                    json!({"error":{"code":"resyncRequired","innerError":{"code":code}}})
+                } else {
+                    json!({"error":{"code":code}})
+                };
+                return (Status::GONE, Json(body)).into_response();
             }
             self.changes[n..].to_vec()
         } else {
@@ -134,7 +172,11 @@ impl Graph {
         if let Some(id) = path.strip_prefix("/cdn/") {
             assert!(auth.is_none(), "Graph bearer leaked to download URL");
             self.downloads += 1;
-            return self.files[id].1.clone().into_response();
+            let mut bytes = self.files[id].1.clone();
+            if self.corrupt_download && !bytes.is_empty() {
+                bytes[0] ^= 0xff;
+            }
+            return bytes.into_response();
         }
         if path == "/oauth2/v2.0/token" {
             assert_eq!(method, Method::POST);
@@ -170,8 +212,22 @@ impl Graph {
         match path {
             "/v1.0/me/drive" | "/v1.0/drives/drive" => {
                 let mut drive = json!({"id":"drive","driveType":self.account});
-                if let Some(quota) = &self.quota {
-                    drive["quota"] = quota.clone();
+                match &self.quota {
+                    QuotaMode::Default => {
+                        let used: u64 = self.files.values().map(|(_, b)| b.len() as u64).sum();
+                        let total: u64 = 1_099_511_627_776;
+                        drive["quota"] = json!({
+                            "total": total,
+                            "used": used,
+                            "remaining": total.saturating_sub(used),
+                            "deleted": 0,
+                            "state": "normal"
+                        });
+                    }
+                    QuotaMode::Omitted => {}
+                    QuotaMode::Custom(quota) => {
+                        drive["quota"] = quota.clone();
+                    }
                 }
                 return Json(drive).into_response();
             }
@@ -263,6 +319,24 @@ impl Graph {
             }
             Method::PATCH => {
                 let patch: Value = serde_json::from_slice(&data).unwrap();
+                if let Some(mtime) = patch["fileSystemInfo"]["lastModifiedDateTime"].as_str() {
+                    let etag = self.next_etag();
+                    let entry = self.files.get_mut(id).unwrap();
+                    entry.0["eTag"] = json!(etag);
+                    entry.0["fileSystemInfo"] = json!({"lastModifiedDateTime": mtime});
+                    let updated = entry.0.clone();
+                    if self.changes.last().is_some_and(|c| c["id"] == id) {
+                        *self.changes.last_mut().unwrap() = updated.clone();
+                    } else {
+                        self.changes.push(updated.clone());
+                    }
+                    return Json(if self.sparse {
+                        json!({"id":id})
+                    } else {
+                        updated
+                    })
+                    .into_response();
+                }
                 let parent = patch["parentReference"]["id"].as_str().unwrap();
                 assert_eq!(patch["@microsoft.graph.conflictBehavior"], "fail");
                 let name = patch["name"].as_str().unwrap();
@@ -721,7 +795,7 @@ fn local_nested_folders_upload_and_recycle_leaf_first() -> Result<()> {
 fn quota_wire_personal_and_business_finite() -> Result<()> {
     // Personal drive via /me/drive (drive_id omitted)
     let personal = Fixture::new("personal")?;
-    personal.remote().quota = Some(json!({
+    personal.remote().quota = QuotaMode::Custom(json!({
         "total": 5_368_709_120u64,
         "used": 1_073_741_824u64,
         "remaining": 4_294_967_296u64,
@@ -739,12 +813,30 @@ fn quota_wire_personal_and_business_finite() -> Result<()> {
         }
     );
 
+    // Over-quota (`used > total`) reports honestly with `free_bytes = Some(0)`.
+    personal.remote().quota = QuotaMode::Custom(json!({
+        "total": 1_000_000u64,
+        "used": 1_250_000u64,
+        "remaining": 0u64,
+        "state": "exceeded"
+    }));
+    assert_eq!(
+        storage_usage(&personal.config)?,
+        QuotaUsage {
+            total_bytes: Some(1_000_000),
+            used_bytes: Some(1_250_000),
+            free_bytes: Some(0),
+            state: Some("exceeded".into()),
+            drive_type: "personal".into(),
+        }
+    );
+
     // Business drive via /drives/{drive_id} and Drive::quota(), verifying that
     // free_bytes is always computed as total.saturating_sub(used) even when
     // Graph reports a smaller `remaining` (e.g. recycle bin overhead).
     let mut business = Fixture::new("business")?;
     business.config.options.insert("drive_id".into(), "drive".into());
-    business.remote().quota = Some(json!({
+    business.remote().quota = QuotaMode::Custom(json!({
         "total": 1_099_511_627_776u64,
         "used": 250_000_000_000u64,
         "remaining": 800_000_000_000u64,
@@ -766,7 +858,7 @@ fn quota_wire_personal_and_business_finite() -> Result<()> {
 fn quota_wire_unlimited_or_missing_total_never_fabricates_total() -> Result<()> {
     let f = Fixture::new("business")?;
     // Absent `total`
-    f.remote().quota = Some(json!({
+    f.remote().quota = QuotaMode::Custom(json!({
         "used": 987_654_321u64,
         "state": "normal"
     }));
@@ -782,7 +874,7 @@ fn quota_wire_unlimited_or_missing_total_never_fabricates_total() -> Result<()> 
     );
 
     // Zero `total` with bogus `remaining` still yields None total & free
-    f.remote().quota = Some(json!({
+    f.remote().quota = QuotaMode::Custom(json!({
         "total": 0,
         "used": 123_456u64,
         "remaining": 999_999u64
@@ -804,19 +896,19 @@ fn quota_wire_unlimited_or_missing_total_never_fabricates_total() -> Result<()> 
 fn quota_wire_malformed_or_inconsistent_fails_closed() -> Result<()> {
     let f = Fixture::new("personal")?;
     // Missing quota object altogether
-    f.remote().quota = None;
+    f.remote().quota = QuotaMode::Omitted;
     assert!(storage_usage(&f.config).is_err());
 
     for bad in [
-        json!({"total": 1000, "used": 1001, "remaining": 0}),
         json!({"total": 1000, "used": 100, "remaining": 1001}),
         json!({"total": -10, "used": 5}),
+        json!({"total": 1000, "used": -5}),
         json!({"total": 1000, "used": "500"}),
         json!({"total": 1000, "used": 12.5}),
         json!({"total": 9_007_199_254_740_992u64, "used": 1}),
         json!({}),
     ] {
-        f.remote().quota = Some(bad.clone());
+        f.remote().quota = QuotaMode::Custom(bad.clone());
         assert!(
             storage_usage(&f.config).is_err(),
             "expected fail-closed for {bad}"
@@ -832,7 +924,7 @@ fn quota_wire_401_triggers_token_refresh_and_retry_without_leaking_tokens() -> R
     {
         let mut graph = f.remote();
         graph.expected_bearer = Some("Bearer refreshed-access-token".into());
-        graph.quota = Some(json!({
+        graph.quota = QuotaMode::Custom(json!({
             "total": 10_000_000u64,
             "used": 2_500_000u64,
             "remaining": 7_500_000u64,
@@ -879,5 +971,123 @@ fn quota_wire_401_triggers_token_refresh_and_retry_without_leaking_tokens() -> R
             "error leaked secret {secret:?}: {rendered}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn case_only_file_rename_converges_both_ways_while_true_collision_fails_closed() -> Result<()> {
+    let f = Fixture::new("personal")?;
+    f.remote().put("a", "note.txt", b"hello");
+    let mut sync = f.open(true)?;
+    sync.sync_once()?;
+    assert_eq!(f.remote().downloads, 1);
+
+    // Remote case-only rename converges without re-downloading.
+    f.remote().put("a", "Note.txt", b"hello");
+    sync.sync_once()?;
+    assert_eq!(f.remote().downloads, 1);
+    assert_eq!(fs::read(f.root.join("Note.txt"))?, b"hello");
+
+    // Local case-only rename preserves remote item ID.
+    fs::rename(f.root.join("Note.txt"), f.root.join("NOTE.txt"))?;
+    sync.sync_once()?;
+    {
+        let graph = f.remote();
+        assert_eq!(graph.files.len(), 1);
+        assert_eq!(graph.files["a"].0["name"], "NOTE.txt");
+    }
+
+    // Independent case collision (two distinct new files) still fails closed.
+    fs::write(f.root.join("clash.txt"), b"local")?;
+    f.remote().put("b", "Clash.txt", b"remote");
+    let err = sync.sync_once().unwrap_err();
+    assert!(format!("{err:#}").contains("case collision"));
+    assert_eq!(fs::read(f.root.join("clash.txt"))?, b"local");
+    assert_eq!(f.remote().files["b"].1, b"remote");
+    Ok(())
+}
+
+#[test]
+fn download_verifies_native_hashes_and_rejects_corrupted_cdn_bytes() -> Result<()> {
+    let f = Fixture::new("business")?;
+    f.remote().put("h1", "verified.txt", b"authentic payload");
+    f.remote().corrupt_download = true;
+    let mut sync = f.open(true)?;
+    let err = sync.sync_once().unwrap_err();
+    assert!(
+        format!("{err:#}").contains("Hash verification failed"),
+        "unexpected error: {err:#}"
+    );
+    assert!(!f.root.join("verified.txt").exists());
+    f.remote().corrupt_download = false;
+    sync.sync_once()?;
+    assert_eq!(fs::read(f.root.join("verified.txt"))?, b"authentic payload");
+    Ok(())
+}
+
+#[test]
+fn filesysteminfo_timestamps_preserved_across_upload_and_download() -> Result<()> {
+    let f = Fixture::new("personal")?;
+    let remote_mtime = "2023-11-10T09:08:07Z";
+    f.remote()
+        .put_with_mtime("root", "r1", "from_cloud.txt", b"cloud", remote_mtime);
+    let local_file = f.root.join("from_local.txt");
+    fs::write(&local_file, b"local")?;
+    let local_mtime = "2022-04-05T06:07:08Z";
+    fs::File::options()
+        .write(true)
+        .open(&local_file)?
+        .set_modified(
+            super::unix_to_system_time(super::parse_rfc3339(local_mtime)?).unwrap(),
+        )?;
+    let mut sync = f.open(true)?;
+    sync.sync_once()?;
+    // Downloaded file restores remote fileSystemInfo.lastModifiedDateTime.
+    let downloaded_mtime =
+        super::system_time_to_unix(fs::metadata(f.root.join("from_cloud.txt"))?.modified()?)
+            .unwrap();
+    assert_eq!(super::format_rfc3339(downloaded_mtime)?, remote_mtime);
+    // Uploaded file preserves local fileSystemInfo.lastModifiedDateTime on Graph.
+    let graph = f.remote();
+    let uploaded = graph.child("root", "from_local.txt").unwrap();
+    assert_eq!(
+        uploaded["fileSystemInfo"]["lastModifiedDateTime"],
+        local_mtime
+    );
+    Ok(())
+}
+
+#[test]
+fn nested_resync_required_410_gone_recovers_cleanly() -> Result<()> {
+    let f = Fixture::new("business")?;
+    f.remote().put("a", "a.txt", b"v1");
+    let mut sync = f.open(true)?;
+    sync.set_deletions(true, true);
+    sync.sync_once()?;
+    assert_eq!(fs::read(f.root.join("a.txt"))?, b"v1");
+    // Simulate Graph's nested resyncRequired -> resyncChangesApplyDifferences.
+    f.remote().put("a", "a.txt", b"v2");
+    f.remote().expire = true;
+    f.remote().nested_resync = true;
+    sync.sync_once()?;
+    assert_eq!(fs::read(f.root.join("a.txt"))?, b"v2");
+    // Because ApplyDifferences was recognized, no spurious conflict copy was created.
+    assert_eq!(f.remote().files.len(), 1);
+    assert!(f.remote().polls.ends_with(&[Some(1), None]));
+    Ok(())
+}
+
+#[test]
+fn native_quota_reads_graph_drive_quota_facet() -> Result<()> {
+    let f = Fixture::new("personal")?;
+    f.remote().put("q1", "sample.bin", &[0u8; 4096]);
+    let drive = Drive::open(&f.config)?;
+    let quota = drive.quota()?;
+    assert_eq!(quota.total_bytes, Some(1_099_511_627_776));
+    assert_eq!(quota.used_bytes, Some(4096));
+    assert_eq!(quota.free_bytes, Some(1_099_511_627_776 - 4096));
+    assert_eq!(quota.state.as_deref(), Some("normal"));
+    assert_eq!(quota.drive_type, "personal");
+    assert_eq!(drive.store_quota()?, Some((4096, 1_099_511_627_776)));
     Ok(())
 }

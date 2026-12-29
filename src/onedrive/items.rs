@@ -1,16 +1,29 @@
 //! Address every child relative to its observed parent. Never interpret a
 //! relative key as a path from the drive root or follow shortcuts as folders.
-use super::{parse_item, segment, validate_name, Drive, Item};
+use super::{http, parse_item, segment, validate_name, Drive, Item};
 use anyhow::{ensure, Context, Result};
 use reqwest::{blocking::Response, header::IF_MATCH, Method, StatusCode};
 use serde_json::{json, Value};
-use std::{collections::HashSet, io::BufReader};
+use std::collections::HashSet;
+
+const MAX_PAGES: usize = 10_000;
 
 fn metadata_json(response: Response) -> Result<Value> {
     // Neither the URL of a failed continuation nor service-provided content
     // (which may contain temporary download URLs) belongs in diagnostics.
-    serde_json::from_reader(BufReader::new(response))
-        .map_err(|_| anyhow::anyhow!("Invalid or incomplete OneDrive metadata"))
+    http::read_json_bounded(
+        response,
+        http::MAX_META_JSON,
+        "Invalid or incomplete OneDrive metadata",
+    )
+}
+
+fn page_json(response: Response) -> Result<Value> {
+    http::read_json_bounded(
+        response,
+        http::MAX_PAGE_JSON,
+        "Invalid or incomplete OneDrive metadata",
+    )
 }
 
 fn components(path: &str) -> Result<impl Iterator<Item = &str>> {
@@ -163,7 +176,7 @@ impl Drive {
                 status == StatusCode::OK,
                 "OneDrive list children failed ({status})"
             );
-            let mut page = metadata_json(response)?;
+            let mut page = page_json(response)?;
             let entries = page
                 .get_mut("value")
                 .and_then(Value::as_array_mut)
@@ -186,8 +199,8 @@ impl Drive {
                 .context("Invalid OneDrive child continuation")?;
             self.http.validate_link(link)?;
             ensure!(
-                pages.insert(link.to_owned()),
-                "OneDrive child pagination cycle"
+                pages.len() < MAX_PAGES && pages.insert(link.to_owned()),
+                "OneDrive child pagination limit or cycle"
             );
             url = link.to_owned();
         }
@@ -266,6 +279,36 @@ impl Drive {
             "OneDrive did not confirm the requested move"
         );
         Ok((moved, verify))
+    }
+
+    /// Update native `fileSystemInfo.lastModifiedDateTime` via conditional PATCH.
+    pub(super) fn set_modified(&self, item: &Item, modified_rfc3339: &str) -> Result<(Item, bool)> {
+        self.check_mutation(item)?;
+        let body = json!({
+            "fileSystemInfo": {
+                "lastModifiedDateTime": modified_rfc3339
+            }
+        });
+        let response = self
+            .http
+            .request(Method::PATCH, &self.item_url(&item.id), |r| {
+                r.header(IF_MATCH, &item.etag).json(&body)
+            })?;
+        let status = response.status();
+        ensure!(
+            status == StatusCode::OK,
+            "OneDrive fileSystemInfo update failed ({status})"
+        );
+        let (updated, verify) = self.receipt(metadata_json(response)?)?;
+        ensure!(
+            updated.id == item.id
+                && updated.parent_id == item.parent_id
+                && updated.name == item.name
+                && updated.folder == item.folder
+                && (item.folder || updated.size == item.size),
+            "OneDrive did not confirm the requested timestamp update"
+        );
+        Ok((updated, verify))
     }
 }
 

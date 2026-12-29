@@ -1,12 +1,16 @@
 //! Graph authenticates /content and redirects to a short-lived download URL.
 //! Only the second request carries Range. Never forward Graph credentials.
-use super::{Drive, Item};
+use super::{
+    hashes::{FileHashes, Verifier, VerifyingWriter},
+    Drive, Item,
+};
 use anyhow::{anyhow, ensure, Context, Result};
 use reqwest::{
     header::{self, HeaderMap, HeaderName},
     Method, StatusCode,
 };
 use std::io::{Read, Write};
+use zeroize::Zeroizing;
 
 fn single(headers: &HeaderMap, name: HeaderName) -> Result<Option<&str>> {
     let mut values = headers.get_all(name).iter();
@@ -39,7 +43,7 @@ fn copy_exact(mut body: impl Read, out: &mut impl Write, mut left: u64) -> Resul
 }
 
 impl Drive {
-    fn check_download_version(&self, item: &Item) -> Result<()> {
+    fn check_download_version(&self, item: &Item) -> Result<FileHashes> {
         let current = self.get(&item.id)?.context("OneDrive file disappeared")?;
         ensure!(
             !current.folder
@@ -50,11 +54,12 @@ impl Drive {
                 && current.parent_id == item.parent_id,
             "OneDrive file changed during download"
         );
-        Ok(())
+        item.hashes.merge(&current.hashes)
     }
 
     /// Write to an unpublished stage. Discard the bytes if any check fails,
-    /// including the metadata comparison after EOF.
+    /// including native Graph content hash verification and the metadata
+    /// comparison after EOF.
     pub(super) fn download(
         &self,
         item: &Item,
@@ -70,8 +75,11 @@ impl Drive {
             offset <= item.size && len <= item.size - offset,
             "invalid OneDrive range"
         );
-        self.check_download_version(item)?;
+        let hashes = self.check_download_version(item)?;
         if len == 0 {
+            if offset == 0 && item.size == 0 && hashes.any() {
+                Verifier::new(&hashes).verify()?;
+            }
             return Ok(());
         }
         let partial = len != item.size;
@@ -80,10 +88,18 @@ impl Drive {
         let response = self.http.request(Method::GET, &path, |r| {
             r.header(header::ACCEPT_ENCODING, "identity")
         })?;
-        let response = if response.status() == StatusCode::FOUND {
-            let url = single(response.headers(), header::LOCATION)?
-                .context("OneDrive omitted the download URL")?;
-            self.http.external(Method::GET, url, |r| {
+        let response = if matches!(
+            response.status(),
+            StatusCode::FOUND | StatusCode::TEMPORARY_REDIRECT
+        ) {
+            let url = Zeroizing::new(
+                single(response.headers(), header::LOCATION)?
+                    .context("OneDrive omitted the download URL")?
+                    .to_owned(),
+            );
+            // Release the Graph connection back to the pool before streaming content.
+            drop(response);
+            self.http.external_stream(Method::GET, url.as_str(), |r| {
                 let r = r.header(header::ACCEPT_ENCODING, "identity");
                 if partial {
                     r.header(header::RANGE, format!("bytes={offset}-{end}"))
@@ -118,8 +134,15 @@ impl Drive {
                 "invalid OneDrive download length"
             );
         }
-        copy_exact(response, out, len)?;
-        self.check_download_version(item)
+        if !partial && hashes.any() {
+            let mut verified = VerifyingWriter::new(out, &hashes);
+            copy_exact(response, &mut verified, len)?;
+            verified.finish()?;
+        } else {
+            copy_exact(response, out, len)?;
+        }
+        self.check_download_version(item)?;
+        Ok(())
     }
 }
 
@@ -229,5 +252,144 @@ mod tests {
         assert!(!format!("{err:#}").contains("private"));
         assert!(stage.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 11);
+    }
+
+    #[test]
+    fn temporary_redirect_works_and_chained_redirect_is_refused() {
+        crate::remote_store::initialize_tls();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let metadata = serde_json::json!({
+            "id":"f", "name":"file.txt", "file":{}, "size":4, "eTag":"\"v1\"",
+            "lastModifiedDateTime":"2025-01-01T00:00:00Z",
+            "parentReference":{"id":"r","driveId":"d"}
+        });
+        let item = parse_item(metadata.clone()).unwrap();
+        let mode = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback({
+            let mode = mode.clone();
+            let signed = format!("{base}/signed?tok=secret");
+            let chain = format!("{base}/chain?tok=secret2");
+            move |req: Request| {
+                let value = metadata.clone();
+                let signed = signed.clone();
+                let chain = chain.clone();
+                let cur_mode = mode.load(Ordering::SeqCst);
+                async move {
+                    let headers = req.headers();
+                    let path = req.uri().path();
+                    let reply = Response::builder();
+                    if path == "/signed" {
+                        assert!(!headers.contains_key(header::AUTHORIZATION));
+                        if cur_mode == 1 {
+                            return reply
+                                .status(302)
+                                .header("location", chain)
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        return reply.status(200).body(Body::from("good")).unwrap();
+                    }
+                    if path == "/chain" {
+                        panic!("chained redirect must never be followed");
+                    }
+                    assert_eq!(headers[header::AUTHORIZATION], "Bearer test");
+                    if path.ends_with("/content") {
+                        return reply
+                            .status(307)
+                            .header("location", signed)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    reply.body(Body::from(value.to_string())).unwrap()
+                }
+            }
+        });
+        runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let drive = Drive {
+            http: Http::new(&HashMap::from([
+                ("access_token".into(), "test".into()),
+                ("test_endpoint".into(), format!("{base}/v1.0")),
+            ]))
+            .unwrap(),
+            drive_id: "d".into(),
+            root_id: "r".into(),
+            drive_root_id: "r".into(),
+        };
+        let mut out = Vec::new();
+        drive.download(&item, 0, 4, &mut out).unwrap();
+        assert_eq!(out, b"good");
+        mode.store(1, Ordering::SeqCst);
+        out.clear();
+        let err = drive.download(&item, 0, 4, &mut out).unwrap_err();
+        assert!(!format!("{err:#}").contains("secret"));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn full_download_verifies_native_file_hashes_and_rejects_corruption() {
+        crate::remote_store::initialize_tls();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let good = b"hello world";
+        let metadata = serde_json::json!({
+            "id":"h", "name":"hashed.txt",
+            "file":{"hashes": crate::onedrive::hashes::compute_all(good)},
+            "size": good.len(), "eTag":"\"v1\"",
+            "lastModifiedDateTime":"2025-01-01T00:00:00Z",
+            "parentReference":{"id":"r","driveId":"d"}
+        });
+        let item = parse_item(metadata.clone()).unwrap();
+        let corrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let app = Router::new().fallback({
+            let corrupt = corrupt.clone();
+            let signed = format!("{base}/cdn");
+            move |req: Request| {
+                let value = metadata.clone();
+                let url = signed.clone();
+                let corrupt = corrupt.load(Ordering::SeqCst);
+                async move {
+                    let path = req.uri().path();
+                    let reply = Response::builder();
+                    if path == "/cdn" {
+                        let body: &'static [u8] =
+                            if corrupt { b"hello Xorld" } else { b"hello world" };
+                        return reply.status(200).body(Body::from(body)).unwrap();
+                    }
+                    if path.ends_with("/content") {
+                        return reply
+                            .status(302)
+                            .header("location", url)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    reply.body(Body::from(value.to_string())).unwrap()
+                }
+            }
+        });
+        runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let drive = Drive {
+            http: Http::new(&HashMap::from([
+                ("access_token".into(), "test".into()),
+                ("test_endpoint".into(), format!("{base}/v1.0")),
+            ]))
+            .unwrap(),
+            drive_id: "d".into(),
+            root_id: "r".into(),
+            drive_root_id: "r".into(),
+        };
+        let mut stage = Vec::new();
+        drive.download(&item, 0, item.size, &mut stage).unwrap();
+        assert_eq!(stage, good);
+        corrupt.store(true, Ordering::SeqCst);
+        stage.clear();
+        let err = drive.download(&item, 0, item.size, &mut stage).unwrap_err();
+        assert!(err.to_string().contains("Hash verification failed"));
     }
 }

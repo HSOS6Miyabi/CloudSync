@@ -8,7 +8,7 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(super) struct Auth {
     endpoint: String,
@@ -22,6 +22,7 @@ struct Tokens {
     access: Option<Zeroizing<String>>,
     refresh: Option<Zeroizing<String>>,
     refresh_at: Option<Instant>,
+    generation: u64,
 }
 
 #[derive(Deserialize)]
@@ -30,6 +31,13 @@ struct DeviceCode {
     user_code: String,
     interval: Option<u64>,
     expires_in: u64,
+}
+
+impl Drop for DeviceCode {
+    fn drop(&mut self) {
+        self.device_code.zeroize();
+        self.user_code.zeroize();
+    }
 }
 
 #[derive(Deserialize)]
@@ -70,6 +78,15 @@ struct Grant {
     refresh_token: Option<String>,
 }
 
+impl Drop for Grant {
+    fn drop(&mut self) {
+        self.access_token.zeroize();
+        if let Some(refresh) = &mut self.refresh_token {
+            refresh.zeroize();
+        }
+    }
+}
+
 fn valid_token(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic())
 }
@@ -101,6 +118,9 @@ impl Auth {
         }
         for token in access.iter().chain(refresh.iter()) {
             ensure!(valid_token(token), "invalid OneDrive token");
+        }
+        if let Some(id) = client_id.as_deref() {
+            ensure!(valid_token(id), "invalid OneDrive client_id");
         }
         if refresh.is_some() || pending_device {
             ensure!(
@@ -141,26 +161,37 @@ impl Auth {
                 access,
                 refresh,
                 refresh_at: None,
+                generation: 0,
             }),
         })
     }
 
     /// Use the Graph client's no-redirect policy also for confidential POSTs.
-    pub(super) fn token(&self, client: &Client, force_refresh: bool) -> Result<String> {
+    /// Pass `stale_generation` from a prior 401 so concurrent callers share a
+    /// single refresh instead of racing refresh-token rotation.
+    pub(super) fn token(
+        &self,
+        client: &Client,
+        stale_generation: Option<u64>,
+    ) -> Result<(Zeroizing<String>, u64)> {
         // Serialize exchanges so a concurrent request cannot lose a rotated grant.
         let mut tokens = self
             .tokens
             .lock()
             .map_err(|_| anyhow!("OneDrive token cache unavailable"))?;
         let now = Instant::now();
+        let force_refresh = stale_generation == Some(tokens.generation);
         if !force_refresh && tokens.refresh_at.is_none_or(|at| now < at) {
             if let Some(token) = &tokens.access {
-                return Ok(token.to_string());
+                return Ok((
+                    Zeroizing::new(token.as_str().to_owned()),
+                    tokens.generation,
+                ));
             }
         }
         tokens.access = None;
         // A declined or expired interactive attempt must not trigger another prompt.
-        let (issued, grant) = if std::mem::take(&mut tokens.pending_device) {
+        let (issued, mut grant) = if std::mem::take(&mut tokens.pending_device) {
             self.device_grant(client)?
         } else {
             let refresh = tokens.refresh.as_ref().context(
@@ -181,11 +212,14 @@ impl Auth {
                 .checked_add(Duration::from_secs(lifetime))
                 .context("invalid OneDrive token lifetime")?,
         );
-        if let Some(rotated) = grant.refresh_token {
+        if let Some(rotated) = grant.refresh_token.take() {
             tokens.refresh = Some(Zeroizing::new(rotated));
         }
-        tokens.access = Some(Zeroizing::new(grant.access_token.clone()));
-        Ok(grant.access_token)
+        let access = Zeroizing::new(std::mem::take(&mut grant.access_token));
+        let returned = Zeroizing::new(access.as_str().to_owned());
+        tokens.access = Some(access);
+        tokens.generation = tokens.generation.wrapping_add(1);
+        Ok((returned, tokens.generation))
     }
 
     fn refresh_grant(&self, client: &Client, refresh: &str) -> Result<Grant> {
@@ -223,8 +257,14 @@ impl Auth {
             .as_deref()
             .context("missing OneDrive client_id")?;
         let start = Instant::now();
+        let device_endpoint = format!(
+            "{}/devicecode",
+            self.endpoint
+                .strip_suffix("/token")
+                .context("invalid OneDrive token endpoint")?
+        );
         let response = client
-            .post(self.endpoint.replace("/token", "/devicecode"))
+            .post(&device_endpoint)
             .timeout(Duration::from_secs(30))
             .form(&[
                 ("client_id", id),
@@ -237,9 +277,9 @@ impl Auth {
             "OneDrive sign-in returned HTTP {}. Check public client registration",
             response.status().as_u16()
         );
-        let challenge: DeviceCode = parse(response)?;
-        let device = Zeroizing::new(challenge.device_code);
-        let code = Zeroizing::new(challenge.user_code);
+        let mut challenge: DeviceCode = parse(response)?;
+        let device = Zeroizing::new(std::mem::take(&mut challenge.device_code));
+        let code = Zeroizing::new(std::mem::take(&mut challenge.user_code));
         let mut interval = Duration::from_secs(challenge.interval.unwrap_or(5).max(1));
         let lifetime = Duration::from_secs(challenge.expires_in.min(900));
         ensure!(
@@ -400,8 +440,15 @@ mod tests {
             );
         });
         let client = client();
-        assert_eq!(auth.token(&client, false).unwrap(), "a1");
-        assert_eq!(auth.token(&client, true).unwrap(), "a2");
+        let (first, gen1) = auth.token(&client, None).unwrap();
+        assert_eq!(first.as_str(), "a1");
+        let (second, gen2) = auth.token(&client, Some(gen1)).unwrap();
+        assert_eq!(second.as_str(), "a2");
+        assert_ne!(gen1, gen2);
+        // A concurrent caller reporting the already-superseded generation reuses a2.
+        let (deduped, gen3) = auth.token(&client, Some(gen1)).unwrap();
+        assert_eq!(deduped.as_str(), "a2");
+        assert_eq!(gen3, gen2);
         server.join().unwrap();
     }
 
@@ -409,8 +456,9 @@ mod tests {
     fn access_only_and_invalid_options() {
         let auth = Auth::new(&options(&[("access_token", "opaque")])).unwrap();
         let client = client();
-        assert_eq!(auth.token(&client, false).unwrap(), "opaque");
-        assert!(auth.token(&client, true).is_err());
+        let (tok, gen0) = auth.token(&client, None).unwrap();
+        assert_eq!(tok.as_str(), "opaque");
+        assert!(auth.token(&client, Some(gen0)).is_err());
         assert_eq!(
             auth.endpoint,
             "https://login.microsoftonline.com/common/oauth2/v2.0/token"
@@ -418,6 +466,7 @@ mod tests {
         assert!(Auth::new(&options(&[])).is_err());
         assert!(Auth::new(&options(&[("refresh_token", "r")])).is_err());
         assert!(Auth::new(&options(&[("access_token", "b\r\nx: y")])).is_err());
+        assert!(Auth::new(&options(&[("access_token", "a"), ("client_id", "bad id")])).is_err());
         for tenant in [
             "consumers",
             "organizations",
@@ -467,12 +516,21 @@ mod tests {
             }
         });
         let client = client();
-        assert_eq!(auth.token(&client, false).unwrap(), "a1");
-        assert_eq!(auth.token(&client, false).unwrap(), "a1");
-        assert_eq!(auth.token(&client, true).unwrap(), "a2");
+        let (t1, g1) = auth.token(&client, None).unwrap();
+        assert_eq!(t1.as_str(), "a1");
+        let (t1_cached, g1_cached) = auth.token(&client, None).unwrap();
+        assert_eq!(t1_cached.as_str(), "a1");
+        assert_eq!(g1, g1_cached);
+        let (t2, g2) = auth.token(&client, Some(g1)).unwrap();
+        assert_eq!(t2.as_str(), "a2");
+        assert_ne!(g1, g2);
+        // Stale generation from before rotation must not trigger another refresh.
+        let (t2_dedup, g2_dedup) = auth.token(&client, Some(g1)).unwrap();
+        assert_eq!(t2_dedup.as_str(), "a2");
+        assert_eq!(g2, g2_dedup);
         auth.tokens.lock().unwrap().refresh_at = Some(Instant::now());
         for _ in 0..2 {
-            let err = auth.token(&client, false).unwrap_err();
+            let err = auth.token(&client, None).unwrap_err();
             assert!(!format!("{err:#}").contains("sensitive"));
         }
         server.join().unwrap();

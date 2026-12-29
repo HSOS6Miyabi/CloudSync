@@ -10,7 +10,6 @@ use crate::remote_store::Config;
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    io::Seek,
     path::Path,
 };
 
@@ -69,6 +68,68 @@ fn check_paths(local: &Files, remote: &Remote, baseline: &Files) -> Result<()> {
             baseline.get(path).is_none_or(|b| b.folder == folder),
             "OneDrive file type changed: {path}"
         );
+    }
+    Ok(())
+}
+
+/// Pre-move path validation: strictly enforces per-side case uniqueness and
+/// type consistency while allowing a verified single-file case-only rename
+/// (same remote ID or same local file identity) to converge in the move phase.
+fn check_paths_pre_moves(
+    local: &Files,
+    remote: &Remote,
+    baseline: &Files,
+    old: &Remote,
+    resync_upload: bool,
+) -> Result<()> {
+    let mut local_lower = HashMap::new();
+    for (path, entry) in local {
+        ensure!(crate::model::valid_path(path), "invalid OneDrive path");
+        ensure!(
+            local_lower.insert(path.to_lowercase(), path).is_none(),
+            "OneDrive local case collision: {path}"
+        );
+        ensure!(
+            baseline.get(path).is_none_or(|b| b.folder == entry.folder),
+            "OneDrive file type changed: {path}"
+        );
+    }
+    let mut remote_lower = HashSet::new();
+    for (path, item) in remote {
+        ensure!(crate::model::valid_path(path), "invalid OneDrive path");
+        ensure!(
+            remote_lower.insert(path.to_lowercase()),
+            "OneDrive remote case collision: {path}"
+        );
+        ensure!(
+            baseline.get(path).is_none_or(|b| b.folder == item.folder),
+            "OneDrive file type changed: {path}"
+        );
+        if let Some(&lp) = local_lower.get(&path.to_lowercase()) {
+            let le = &local[lp];
+            ensure!(
+                le.folder == item.folder,
+                "OneDrive file/directory conflict: {path}"
+            );
+            if lp != path {
+                let remote_case_rename = !le.folder
+                    && !remote.contains_key(lp)
+                    && old.get(lp).is_some_and(|o| o.id == item.id);
+                let local_case_rename = !resync_upload
+                    && !le.folder
+                    && !local.contains_key(path)
+                    && baseline
+                        .get(path)
+                        .is_some_and(|b| b.local_id == le.local_id && *b == *le)
+                    && old
+                        .get(path)
+                        .is_some_and(|o| o.id == item.id && o.etag == item.etag);
+                ensure!(
+                    remote_case_rename || local_case_rename,
+                    "OneDrive case collision: {lp}, {path}"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -168,13 +229,19 @@ impl Sync {
         }
         baseline.retain(|path, _| !rules.excludes(path));
         old.retain(|path, _| baseline.contains_key(path));
-        let ignored: Vec<_> = remote
-            .extract_if(.., |path, _| rules.excludes(path))
-            .collect();
+        let mut ignored = Vec::new();
+        remote.retain(|path, item| {
+            if rules.excludes(path) {
+                ignored.push((path.clone(), item.clone()));
+                false
+            } else {
+                true
+            }
+        });
         let ignored_ids: HashSet<_> = ignored.iter().map(|(_, item)| item.id.as_str()).collect();
         ensure!(!old.values().any(|item|ignored_ids.contains(item.id.as_str())),
             "OneDrive item moved into an excluded path. Review both paths and adjust exclusions before resuming");
-        check_paths(&local, &remote, &baseline)?;
+        check_paths_pre_moves(&local, &remote, &baseline, &old, snapshot.resync_upload)?;
 
         // First create the destination of any remote moves. Children of
         // renamed folders need no individual change records from Graph.
@@ -182,16 +249,20 @@ impl Sync {
             .iter()
             .map(|(p, r)| (r.id.as_str(), p.as_str()))
             .collect();
+        let local_lower: HashSet<String> = local.keys().map(|p| p.to_lowercase()).collect();
         let mut moves = Vec::new();
         let mut moved_dirs = HashSet::new();
         for (from, item) in &old {
             let Some(&to) = by_id.get(item.id.as_str()) else {
                 continue;
             };
+            let to_lower = to.to_lowercase();
+            let same_case_slot = from.to_lowercase() == to_lower;
             if from == to
                 || remote.contains_key(from)
                 || baseline.contains_key(to)
                 || local.contains_key(to)
+                || (!same_case_slot && local_lower.contains(&to_lower))
             {
                 continue;
             }
@@ -247,8 +318,8 @@ impl Sync {
                 &protected,
                 &rules,
             )?;
-            check_paths(&local, &remote, &baseline)?;
         }
+        check_paths(&local, &remote, &baseline)?;
 
         let paths: BTreeSet<_> = local.keys().chain(remote.keys()).cloned().collect();
         let mut retire = HashSet::new();
@@ -332,7 +403,12 @@ impl Sync {
                 }
                 (_, Some(item)) => self
                     .local
-                    .receive(path, l, |out| self.drive.download(item, 0, item.size, out))
+                    .receive(
+                        path,
+                        l,
+                        (item.modified != 0).then_some(item.modified),
+                        |out| self.drive.download(item, 0, item.size, out),
+                    )
                     .with_context(|| format!("download {path}"))?,
                 (_, None) => unreachable!("local-only paths are uploaded above"),
             };
@@ -433,7 +509,7 @@ impl Sync {
                     "local directory changed before move"
                 );
             } else {
-                self.local.stage(&to, &local[&to])?;
+                self.local.verify_file(&to, &local[&to])?;
             }
             let (item, verify) =
                 self.drive
@@ -462,14 +538,6 @@ impl Sync {
     }
 
     fn merge(&self, path: &str, entry: &Entry, item: &Item) -> Result<Entry> {
-        let mut stage = tempfile::tempfile_in(&self.state.workspace.work)?;
-        self.drive.download(item, 0, item.size, &mut stage)?;
-        stage.rewind()?;
-        let mut digest = blake3::Hasher::new();
-        std::io::copy(&mut stage, &mut digest)?;
-        if digest.finalize().to_hex().as_str() == entry.hash {
-            return Ok(entry.clone());
-        }
         let (parent, name) = split(path);
         let prefix = if parent.is_empty() {
             String::new()
@@ -481,15 +549,13 @@ impl Sync {
             name.chars().take(90).collect::<String>(),
             crate::model::new_id()
         );
-        self.local.rename(path, &conflict, entry)?;
-        stage.rewind()?;
-        self.local.receive(path, None, |out| {
-            ensure!(
-                std::io::copy(&mut stage, out)? == item.size,
-                "incomplete conflict stage"
-            );
-            Ok(())
-        })
+        self.local.receive_conflict(
+            path,
+            entry,
+            &conflict,
+            (item.modified != 0).then_some(item.modified),
+            |out| self.drive.download(item, 0, item.size, out),
+        )
     }
 }
 

@@ -13,6 +13,7 @@ use std::{
 
 const INDEX: &str = "onedrive-v1.json";
 const TEMP: &str = ".onedrive-v1-stage-";
+const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 type Baseline = BTreeMap<String, Entry>;
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +36,7 @@ pub(super) struct State {
 }
 
 fn separate(a: &Path, b: &Path) -> Result<()> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let (a, b) = (
         PathBuf::from(a.to_string_lossy().to_lowercase()),
         PathBuf::from(b.to_string_lossy().to_lowercase()),
@@ -45,6 +46,53 @@ fn separate(a: &Path, b: &Path) -> Result<()> {
         "OneDrive requires a separate external state directory"
     );
     Ok(())
+}
+
+fn open_state_file(path: &Path) -> Result<File> {
+    ordinary(path, false)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
+            .share_mode(FILE_SHARE_READ);
+    }
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        crate::model::ordinary_handle_identity(&file, false)?;
+        crate::managed_local_security::locked_path_matches(&file, path)?;
+        ensure!(
+            file.metadata()?.file_attributes() & (0x40 | 0x400 | 0x1000 | 0x40000 | 0x100000 | 0x400000)
+                == 0,
+            "unexpected OneDrive state file attributes"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        ensure!(
+            m.is_file() && m.nlink() == 1,
+            "unexpected linked OneDrive state file"
+        );
+    }
+    ensure!(
+        file.metadata()?.len() <= MAX_INDEX_BYTES,
+        "oversized OneDrive index"
+    );
+    Ok(file)
 }
 
 fn ordinary(path: &Path, dir: bool) -> Result<fs::Metadata> {
@@ -191,9 +239,7 @@ impl State {
             // Establish ownership even if the first network pass is interrupted.
             owner.publish(None, &owner.baseline, true)?;
         } else {
-            let file = File::open(state.join(INDEX))?;
-            #[cfg(windows)]
-            crate::model::ordinary_handle_identity(&file, false)?;
+            let file = open_state_file(&state.join(INDEX))?;
             type Saved = (String, (Binding, Option<Snapshot>, Baseline));
             let (digest, data): Saved =
                 serde_json::from_reader(BufReader::new(file)).context("invalid OneDrive index")?;

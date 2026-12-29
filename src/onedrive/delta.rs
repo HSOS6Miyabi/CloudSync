@@ -1,11 +1,13 @@
 //! Graph returns changes to drive items, not a list of path operations.
 //! A parent rename may be the only event for an entire subtree.
-use super::{parse_item, segment, validate_name, Drive, Item};
+use super::{http, parse_item, segment, validate_name, Drive, Item};
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+const MAX_DELTA_PAGES: usize = 10_000;
 
 /// Only the chosen subtree is persisted. The cursor and item table form a unit.
 #[derive(Clone, Serialize, Deserialize)]
@@ -78,6 +80,7 @@ impl Changes {
                             | "root"
                             | "folder"
                             | "file"
+                            | "fileSystemInfo"
                             | "package"
                             | "remoteItem"
                             | "name"
@@ -221,6 +224,17 @@ impl Changes {
     }
 }
 
+fn is_apply_differences(body: &Value) -> bool {
+    let mut current = &body["error"];
+    while current.is_object() {
+        if current["code"] == "resyncChangesApplyDifferences" {
+            return true;
+        }
+        current = &current["innerError"];
+    }
+    false
+}
+
 impl Drive {
     pub(super) fn delta(&self, mut previous: Option<&Snapshot>) -> Result<Snapshot> {
         let mut resync_upload = previous.is_some_and(|old| old.resync_upload);
@@ -234,7 +248,10 @@ impl Drive {
             let mut seen = HashSet::new();
             let mut changes = Changes::default();
             let cursor = loop {
-                ensure!(seen.insert(link.clone()), "repeated OneDrive delta page");
+                ensure!(
+                    seen.len() < MAX_DELTA_PAGES && seen.insert(link.clone()),
+                    "repeated or excessive OneDrive delta pages"
+                );
                 let response = self.http.request(Method::GET, &link, |r| r)?;
                 let status = response.status();
                 if status == StatusCode::GONE && previous.is_some() {
@@ -242,16 +259,21 @@ impl Drive {
                     // not need to trust a Location supplied in an error.
                     // Only an explicit ApplyDifferences response authorizes
                     // normal baseline comparisons after cursor expiration.
-                    resync_upload |= !response
-                        .json::<Value>()
-                        .is_ok_and(|body| body["error"]["code"] == "resyncChangesApplyDifferences");
+                    resync_upload |= !http::read_json_bounded::<Value>(
+                        response,
+                        http::MAX_META_JSON,
+                        "invalid OneDrive delta error response",
+                    )
+                    .is_ok_and(|body| is_apply_differences(&body));
                     previous = None;
                     continue 'enumerate;
                 }
                 ensure!(status == StatusCode::OK, "OneDrive delta failed ({status})");
-                let page: Page = response
-                    .json()
-                    .map_err(|_| anyhow::anyhow!("invalid OneDrive delta response"))?;
+                let page: Page = http::read_json_bounded(
+                    response,
+                    http::MAX_PAGE_JSON,
+                    "invalid OneDrive delta response",
+                )?;
                 changes.add(page.value)?;
                 match (page.next, page.delta) {
                     (Some(next), None) => {
@@ -408,5 +430,27 @@ mod tests {
         )?;
         assert!(wrong_parent.paths("root").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn resync_error_recognizes_flat_and_nested_graph_codes() {
+        assert!(is_apply_differences(&json!({
+            "error": {"code": "resyncChangesApplyDifferences"}
+        })));
+        assert!(is_apply_differences(&json!({
+            "error": {
+                "code": "resyncRequired",
+                "innerError": {"code": "resyncChangesApplyDifferences"}
+            }
+        })));
+        assert!(!is_apply_differences(&json!({
+            "error": {
+                "code": "resyncRequired",
+                "innerError": {"code": "resyncChangesUploadDifferences"}
+            }
+        })));
+        assert!(!is_apply_differences(&json!({
+            "error": {"code": "resyncTokenInvalid"}
+        })));
     }
 }

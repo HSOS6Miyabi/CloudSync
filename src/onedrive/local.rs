@@ -16,6 +16,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(windows)]
+const UNSUPPORTED_WINDOWS_ATTRS: u32 = 0x40 | 0x400 | 0x1000 | 0x40000 | 0x100000 | 0x400000;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Entry {
     pub(super) local_id: String,
@@ -49,7 +52,11 @@ impl Entry {
         #[cfg(windows)]
         let local_id = crate::model::ordinary_handle_identity(file, false)?;
         #[cfg(not(windows))]
-        let local_id = file_key(Path::new(""), &before);
+        let local_id = {
+            let key = file_key(Path::new(""), &before);
+            ensure!(!key.is_empty(), "cannot verify file identity");
+            key
+        };
         Ok(Self {
             local_id,
             folder: false,
@@ -69,9 +76,9 @@ fn ordinary(path: &Path) -> Result<fs::Metadata> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        // Reparse points (including junctions), offline and recall-on-access.
+        // Device, reparse points (including junctions), offline, unpinned and recall-on-access.
         ensure!(
-            m.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) == 0,
+            m.file_attributes() & UNSUPPORTED_WINDOWS_ATTRS == 0,
             "OneDrive sync requires ordinary local files"
         );
     }
@@ -99,15 +106,22 @@ fn read_file(path: &Path) -> Result<File> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
         };
         options
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
             .share_mode(FILE_SHARE_READ);
     }
     let file = options.open(path)?;
     #[cfg(windows)]
-    crate::model::ordinary_handle_identity(&file, false)?;
+    {
+        use std::os::windows::fs::MetadataExt;
+        crate::model::ordinary_handle_identity(&file, false)?;
+        ensure!(
+            file.metadata()?.file_attributes() & UNSUPPORTED_WINDOWS_ATTRS == 0,
+            "OneDrive sync requires ordinary local files"
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -138,6 +152,8 @@ fn verify_stage(stage: &tempfile::NamedTempFile) -> Result<()> {
             "download stage changed"
         );
     }
+    #[cfg(not(any(windows, unix)))]
+    anyhow::bail!("unsupported platform for stage verification");
     Ok(())
 }
 
@@ -305,14 +321,28 @@ impl Local {
         Entry::directory(&dest.path)
     }
 
+    pub(super) fn verify_file(&self, path: &str, expected: &Entry) -> Result<()> {
+        let source = self.target(path)?;
+        let mut file = read_file(&source.path)?;
+        ensure!(
+            Entry::read(&mut file, &mut io::sink())? == *expected,
+            "local file changed: {path}"
+        );
+        Ok(())
+    }
+
     pub(super) fn stage(&self, path: &str, expected: &Entry) -> Result<File> {
         let source = self.target(path)?;
         let mut file = read_file(&source.path)?;
+        let modified = file.metadata()?.modified().ok();
         let mut stage = tempfile::tempfile_in(&self.work.path)?;
         ensure!(
             Entry::read(&mut file, &mut stage)? == *expected,
             "upload source changed: {path}"
         );
+        if let Some(mtime) = modified {
+            let _ = stage.set_modified(mtime);
+        }
         stage.rewind()?;
         Ok(stage)
     }
@@ -321,6 +351,7 @@ impl Local {
         &self,
         path: &str,
         expected: Option<&Entry>,
+        modified: Option<i64>,
         download: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<Entry> {
         ensure!(
@@ -331,6 +362,12 @@ impl Local {
         let mut stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
         download(stage.as_file_mut())?;
         stage.as_file().sync_all()?;
+        if let Some(mtime) = modified.and_then(super::unix_to_system_time) {
+            stage
+                .as_file()
+                .set_modified(mtime)
+                .context("restore OneDrive local modification time")?;
+        }
         let entry = Entry::read(stage.as_file_mut(), &mut io::sink())?;
         // Recheck all local preconditions after network I/O.
         let dest = self.target(path)?;
@@ -351,6 +388,54 @@ impl Local {
         ensure!(
             Entry::read(&mut read_file(&dest.path)?, &mut io::sink())? == entry,
             "published file changed"
+        );
+        Ok(entry)
+    }
+
+    /// Download once into a verified stage, preserve the divergent local file
+    /// at `conflict_path`, and atomically publish the downloaded file to `path`.
+    /// If the downloaded bytes match `expected.hash`, skip both rename and replace.
+    pub(super) fn receive_conflict(
+        &self,
+        path: &str,
+        expected: &Entry,
+        conflict_path: &str,
+        modified: Option<i64>,
+        download: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<Entry> {
+        ensure!(!expected.folder, "cannot replace directory with file");
+        self.target(path)?;
+        self.target(conflict_path)?;
+        let mut stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
+        download(stage.as_file_mut())?;
+        stage.as_file().sync_all()?;
+        if let Some(mtime) = modified.and_then(super::unix_to_system_time) {
+            stage
+                .as_file()
+                .set_modified(mtime)
+                .context("restore OneDrive local modification time")?;
+        }
+        let entry = Entry::read(stage.as_file_mut(), &mut io::sink())?;
+        if entry.hash == expected.hash && entry.size == expected.size {
+            return Ok(expected.clone());
+        }
+        let dest = self.target(path)?;
+        let conflict = self.target(conflict_path)?;
+        verify_stage(&stage)?;
+        move_file(&dest.path, &conflict.path, expected)?;
+        if let Err(e) = stage.persist_noclobber(&dest.path) {
+            move_file(&conflict.path, &dest.path, expected).with_context(|| {
+                format!(
+                    "conflict publication failed, local copy retained at {}",
+                    conflict.path.display()
+                )
+            })?;
+            return Err(e.error.into());
+        }
+        sync_dir(dest.path.parent().context("missing parent")?)?;
+        ensure!(
+            Entry::read(&mut read_file(&dest.path)?, &mut io::sink())? == entry,
+            "published conflict file changed"
         );
         Ok(entry)
     }
@@ -412,7 +497,15 @@ fn require_empty(path: &Path) -> Result<()> {
 fn move_file(from: &Path, to: &Path, expected: &Entry) -> Result<()> {
     ensure!(!expected.folder, "expected file to move");
     #[cfg(windows)]
-    let mut file = crate::managed_local_security::open_move_locked(from, false)?;
+    let mut file = {
+        use std::os::windows::fs::MetadataExt;
+        let f = crate::managed_local_security::open_move_locked(from, false)?;
+        ensure!(
+            f.metadata()?.file_attributes() & UNSUPPORTED_WINDOWS_ATTRS == 0,
+            "OneDrive sync requires ordinary local files"
+        );
+        f
+    };
     #[cfg(not(windows))]
     let mut file = read_file(from)?;
     ensure!(
@@ -420,7 +513,11 @@ fn move_file(from: &Path, to: &Path, expected: &Entry) -> Result<()> {
         "local file changed before move"
     );
     #[cfg(windows)]
-    crate::managed_local_security::rename_locked(&file, to)?;
+    {
+        crate::managed_local_security::rename_locked(&file, to)?;
+        sync_dir(from.parent().context("missing move source parent")?)?;
+        sync_dir(to.parent().context("missing move destination parent")?)?;
+    }
     #[cfg(not(windows))]
     {
         ensure!(
@@ -447,10 +544,25 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let local = Local::open(dir.path())?;
         local.mkdir("docs")?;
-        let first = local.receive("docs/文档", None, |f| Ok(f.write_all(b"first")?))?;
+        let mtime = super::super::parse_rfc3339("2024-06-15T12:30:45Z")?;
+        let first = local.receive("docs/文档", None, Some(mtime), |f| {
+            Ok(f.write_all(b"first")?)
+        })?;
+        assert_eq!(
+            super::super::system_time_to_unix(
+                fs::metadata(dir.path().join("docs/文档"))?.modified()?
+            ),
+            Some(mtime)
+        );
         assert_eq!(first.hash, blake3::hash(b"first").to_hex().to_string());
         let mut staged = local.stage("docs/文档", &first)?;
-        let second = local.receive("docs/文档", Some(&first), |f| Ok(f.write_all(b"next")?))?;
+        assert_eq!(
+            super::super::system_time_to_unix(staged.metadata()?.modified()?),
+            Some(mtime)
+        );
+        let second = local.receive("docs/文档", Some(&first), None, |f| {
+            Ok(f.write_all(b"next")?)
+        })?;
         let mut bytes = Vec::new();
         staged.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"first");
@@ -486,23 +598,23 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let local = Local::open(dir.path())?;
         let path = dir.path().join("a");
-        let old = local.receive("a", None, |f| Ok(f.write_all(b"old")?))?;
+        let old = local.receive("a", None, None, |f| Ok(f.write_all(b"old")?))?;
         assert!(local
-            .receive("a", Some(&old), |f| {
+            .receive("a", Some(&old), None, |f| {
                 f.write_all(b"truncated")?;
                 anyhow::bail!("synthetic connection failure")
             })
             .is_err());
         assert_eq!(fs::read(&path)?, b"old");
         assert!(local
-            .receive("a", Some(&old), |f| {
+            .receive("a", Some(&old), None, |f| {
                 fs::write(&path, b"new")?;
                 Ok(f.write_all(b"other side")?)
             })
             .is_err());
-        assert!(local.receive("a", None, |_| Ok(())).is_err());
+        assert!(local.receive("a", None, None, |_| Ok(())).is_err());
         assert!(local.retire("a", &old).is_err());
-        let empty = local.receive("b", None, |_| Ok(()))?;
+        let empty = local.receive("b", None, None, |_| Ok(()))?;
         assert!(local.rename("b", "a", &empty).is_err());
         assert_eq!(fs::read(&path)?, b"new");
         assert_eq!(fs::read(dir.path().join("b"))?, b"");
@@ -522,7 +634,7 @@ mod tests {
             "X:stream",
         ] {
             assert!(local
-                .receive(path, None, |_| panic!("download started for unsafe path"))
+                .receive(path, None, None, |_| panic!("download started for unsafe path"))
                 .is_err());
         }
         let outside = tempfile::tempdir_in(dir.path().parent().unwrap())?;
@@ -530,6 +642,56 @@ mod tests {
         fs::hard_link(outside.path().join("secret"), dir.path().join("alias"))?;
         assert!(local.scan().is_err());
         assert_eq!(fs::read(outside.path().join("secret"))?, b"private");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_extended_windows_reserved_names_and_verifies_without_staging() -> Result<()> {
+        for bad in [
+            "CON .txt",
+            "NUL  .log",
+            "COM0",
+            "COM0.txt",
+            "LPT0",
+            "LPT0.dat",
+            "COM1 .txt",
+            "COM¹",
+            "COM².txt",
+            "LPT³.log",
+            "CLOCK$",
+            "CLOCK$.txt",
+        ] {
+            assert!(validate_name(bad).is_err(), "should reject {bad:?}");
+        }
+        for good in ["console.txt", "com10.txt", "nul_backup.txt", "clock.txt"] {
+            assert!(validate_name(good).is_ok(), "should accept {good:?}");
+        }
+        let dir = tempfile::tempdir()?;
+        let local = Local::open(dir.path())?;
+        let entry = local.receive("doc.txt", None, None, |f| Ok(f.write_all(b"payload")?))?;
+        let work_before = fs::read_dir(dir.path().join(WORK))?.count();
+        local.verify_file("doc.txt", &entry)?;
+        assert_eq!(fs::read_dir(dir.path().join(WORK))?.count(), work_before);
+
+        // Identical conflict fast path leaves no conflict file behind.
+        let same = local.receive_conflict("doc.txt", &entry, "doc (conflict).txt", None, |f| {
+            Ok(f.write_all(b"payload")?)
+        })?;
+        assert_eq!(same, entry);
+        assert!(!dir.path().join("doc (conflict).txt").exists());
+
+        // Divergent conflict preserves local bytes at conflict_path and publishes new bytes.
+        let updated =
+            local.receive_conflict("doc.txt", &entry, "doc (conflict).txt", None, |f| {
+                Ok(f.write_all(b"remote")?)
+            })?;
+        assert_eq!(fs::read(dir.path().join("doc (conflict).txt"))?, b"payload");
+        assert_eq!(fs::read(dir.path().join("doc.txt"))?, b"remote");
+        assert_eq!(updated.size, 6);
+
+        // Case-only rename on Windows/Unix preserves content cleanly.
+        local.rename("doc.txt", "Doc.txt", &updated)?;
+        assert_eq!(local.scan()?["Doc.txt"].hash, updated.hash);
         Ok(())
     }
 
@@ -541,7 +703,7 @@ mod tests {
         let local = Local::open(dir.path())?;
         local.mkdir("docs")?;
         assert!(local
-            .receive("docs/a", None, |_| {
+            .receive("docs/a", None, None, |_| {
                 fs::remove_dir(dir.path().join("docs"))?;
                 std::os::unix::fs::symlink(outside.path(), dir.path().join("docs"))?;
                 Ok(())

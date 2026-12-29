@@ -1,6 +1,6 @@
 //! Path-based storage and the connection probe share the native Graph client.
 //! The synchronization engine itself works with stable item IDs and delta.
-use super::{Drive, Item};
+use super::{http, validate_name, Drive, Item};
 use crate::{ordinary_file::Identity, remote_store::Stat};
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -8,6 +8,19 @@ use std::{
     io::{self, Seek, Write},
     path::Path,
 };
+
+fn allocate_read_buffer(size: u64, offset: u64, len: u64) -> Result<Vec<u8>> {
+    ensure!(
+        offset <= size && len <= size - offset,
+        "invalid OneDrive read range"
+    );
+    let capacity = usize::try_from(len).context("OneDrive read length exceeds memory")?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .context("unable to allocate OneDrive read buffer")?;
+    Ok(bytes)
+}
 
 impl Drive {
     pub fn connection_test(&self, write: bool) -> Result<()> {
@@ -23,8 +36,11 @@ impl Drive {
             "OneDrive connection test listing failed ({})",
             response.status()
         );
-        let page: serde_json::Value = serde_json::from_reader(io::BufReader::new(response))
-            .map_err(|_| anyhow::anyhow!("invalid OneDrive connection test response"))?;
+        let page: serde_json::Value = http::read_json_bounded(
+            response,
+            http::MAX_META_JSON,
+            "invalid OneDrive connection test response",
+        )?;
         ensure!(
             page["value"].is_array(),
             "missing OneDrive connection test listing"
@@ -63,6 +79,11 @@ impl Drive {
         Ok(())
     }
 
+    pub(crate) fn store_quota(&self) -> Result<Option<(u64, u64)>> {
+        let q = self.quota()?;
+        Ok(q.used_bytes.zip(q.total_bytes))
+    }
+
     pub(crate) fn store_stat(&self, path: &str) -> Result<Option<Stat>> {
         Ok(self.lookup(path)?.map(|item| Stat {
             file: !item.folder,
@@ -90,7 +111,7 @@ impl Drive {
         let mut entries = Vec::with_capacity(children.len());
         for item in children {
             ensure!(item.parent_id == parent, "unexpected OneDrive item parent");
-            super::validate_name(&item.name)?;
+            validate_name(&item.name)?;
             let name = if path.is_empty() {
                 item.name
             } else {
@@ -109,7 +130,7 @@ impl Drive {
 
     pub(crate) fn store_read(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         let item = self.store_file(path)?;
-        let mut bytes = Vec::with_capacity(len as usize);
+        let mut bytes = allocate_read_buffer(item.size, offset, len)?;
         self.download(&item, offset, len, &mut bytes)?;
         Ok(bytes)
     }
@@ -142,7 +163,7 @@ impl Drive {
 
     pub(crate) fn store_publish(&self, path: &str, source: &Path) -> Result<()> {
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-        super::validate_name(name)?;
+        validate_name(name)?;
         let parent_id = if parent.is_empty() {
             self.root_id.clone()
         } else {
@@ -242,5 +263,14 @@ mod tests {
         assert_eq!(sink.write(b"abc").unwrap(), 2);
         assert_eq!(sink.written, 2);
         assert_eq!(sink.hash.finalize(), blake3::hash(b"ab"));
+    }
+
+    #[test]
+    fn store_read_buffer_rejects_unbounded_or_out_of_range_lengths() {
+        assert!(allocate_read_buffer(16, 0, u64::MAX).is_err());
+        assert!(allocate_read_buffer(16, 10, 7).is_err());
+        assert!(allocate_read_buffer(16, 17, 0).is_err());
+        let buf = allocate_read_buffer(16, 4, 12).unwrap();
+        assert!(buf.capacity() >= 12);
     }
 }
