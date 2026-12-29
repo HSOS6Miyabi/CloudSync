@@ -125,6 +125,7 @@ public final class WpsFolderSync {
     private static final class RemoteScan {
         final LinkedHashMap<String, RemoteFile> files = new LinkedHashMap<>();
         final LinkedHashMap<String, Long> dirs = new LinkedHashMap<>();
+        final Set<String> protectedDirs = new LinkedHashSet<>();
     }
 
     private final class Run {
@@ -228,7 +229,8 @@ public final class WpsFolderSync {
             if (mode == SyncMode.UPLOAD_MIRROR && options.propagateDeletes()) {
                 List<String> extra = new ArrayList<>();
                 for (String rel : remote.dirs.keySet()) {
-                    if (!rel.isEmpty() && !local.dirs.containsKey(rel) && !isBlocked(rel, blocked)) extra.add(rel);
+                    if (!rel.isEmpty() && !local.dirs.containsKey(rel) && !isBlocked(rel, blocked)
+                            && !remote.protectedDirs.contains(rel)) extra.add(rel);
                 }
                 extra.sort(Comparator.comparingInt(WpsFolderSync::depth).reversed().thenComparing(Comparator.naturalOrder()));
                 for (String rel : extra) {
@@ -322,7 +324,11 @@ public final class WpsFolderSync {
                 public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                     if (dir.equals(activeLocalRoot)) return FileVisitResult.CONTINUE;
                     String rel = rel(dir);
-                    if (excluded(rel) || hasDotSegment(rel)) return FileVisitResult.CONTINUE;
+                    if (excluded(rel)) return FileVisitResult.SKIP_SUBTREE;
+                    if (hasDotSegment(rel)) {
+                        skipped(rel, "local dot-prefixed directory skipped (WPS name limitation)");
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
                     scan.dirs.put(rel, dir);
                     return FileVisitResult.CONTINUE;
                 }
@@ -342,7 +348,11 @@ public final class WpsFolderSync {
                     String name = f.name();
                     if (name.isEmpty() || name.equals(".") || name.equals("..")) continue;
                     String rel = dirRel.isEmpty() ? name : dirRel + "/" + name;
-                    if (excluded(rel)) continue;
+                    if (excluded(rel) || hasDotSegment(rel)) {
+                        // A remote directory delete can also remove its excluded descendants.
+                        for (String p = dirRel; !p.isEmpty(); p = parent(p)) scan.protectedDirs.add(p);
+                        continue;
+                    }
                     if (f.isFolder()) {
                         if (scan.files.containsKey(rel) || scan.dirs.containsKey(rel)) {
                             throw new Wps365Exception("WPS listing returned duplicate remote name '" + rel + "'");

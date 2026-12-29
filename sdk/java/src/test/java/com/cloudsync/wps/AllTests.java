@@ -159,6 +159,7 @@ public final class AllTests {
         test("sync: reject foreign or unsupported baselines", AllTests::syncStateIdentity);
         test("sync: retire only observed double deletions", AllTests::syncDoubleDeletion);
         test("sync: missing and linked local roots", AllTests::syncLocalRoot);
+        test("sync: symmetric subtree exclusions", AllTests::syncExcludedTrees);
         test("nwafu: TOTP RFC vector, CAS AES password encryption and config env", AllTests::nwafuCryptoAndConfig);
         test("nwafu: pure-HTTP auto-login flow through Wps365Client", AllTests::nwafuAutoLoginFlow);
         test("nwafu: rejected TOTP waits for a fresh 30s window and retries", AllTests::nwafuTotpRetry);
@@ -936,6 +937,35 @@ public final class AllTests {
             check(srv.hasNode(doc), "linked root did not cause remote deletion");
         } finally {
             deleteTree(dir);
+        }
+    }
+
+    private static void syncExcludedTrees() throws Exception {
+        Path local = Files.createTempDirectory("wps365-sdk-exclude-");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            long archive = srv.seedFolder(g, 0, "archive");
+            srv.seedFile(g, archive, "notes.txt", utf8("notes"));
+            WpsFolderSync sync = new WpsFolderSync(new Wps365Client(srv.config()), g, 0, local);
+            sync.sync(null);
+            Map<String, Object> before = syncEntries(local);
+            Files.createDirectory(local.resolve(".private"));
+            Files.writeString(local.resolve(".private/doc"), "mine");
+            long dot = srv.seedFolder(g, 0, ".private");
+            srv.seedFile(g, dot, "doc", utf8("theirs"));
+            SyncReport report = sync.sync(SyncOptions.builder().exclude("archive"::equals).build());
+            eq(0L, report.deletedLocal(), "excluded descendants are not remote deletions");
+            eq("notes", Files.readString(local.resolve("archive/notes.txt")), "excluded bytes retained");
+            eq("mine", Files.readString(local.resolve(".private/doc")), "dot subtree retained");
+            eq(before, syncEntries(local), "excluded baseline unchanged");
+            check(!report.hasChanges() && report.skipped() > 0, "dot directory reported and skipped");
+
+            long extra = srv.seedFolder(g, 0, "extra");
+            long keep = srv.seedFolder(g, extra, "keep");
+            sync.sync(SyncOptions.builder().mode(SyncMode.UPLOAD_MIRROR).exclude("extra/keep"::equals).build());
+            check(srv.hasNode(keep), "deleting an ancestor must not delete an excluded subtree");
+        } finally {
+            deleteTree(local);
         }
     }
 
