@@ -194,3 +194,30 @@ fn pack_replacements_stop_before_unreadable_baseline() -> Result<()> {
     }
     panic!("expected a capacity hold");
 }
+
+#[test]
+fn pack_output_failure_preserves_previous_destination() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("destination");
+    fs::write(&dest, b"sentinel")?;
+    let failure = publish_pack_output(&dest, |f| {
+        f.write_all(b"partial")?;
+        Err(std::io::Error::other("injected write failure"))
+    });
+    assert_eq!(failure.unwrap_err().to_string(), "injected write failure");
+    assert_eq!(fs::read(&dest)?, b"sentinel");
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    publish_pack_output(&dest, |f| {
+        f.write_all(b"new")?;
+        assert_eq!(fs::read(&dest)?, b"sentinel");
+        f.write_all(b" bytes")
+    })?;
+    assert_eq!(fs::read(&dest)?, b"new bytes");
+    let blocked = dir.path().join("directory");
+    fs::create_dir(&blocked)?;
+    let failure = publish_pack_output(&blocked, |f| f.write_all(b"cannot replace directory"));
+    assert!(failure.is_err());
+    assert!(blocked.is_dir());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+    Ok(())
+}

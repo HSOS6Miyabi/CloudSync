@@ -1077,6 +1077,19 @@ fn active_journal_files_present(state_root: &Path) -> Vec<&'static str> {
     active
 }
 
+fn publish_pack_output(
+    output_path: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<()> {
+    let parent = output_path.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut stage = tempfile::NamedTempFile::new_in(parent)?;
+    write(stage.as_file_mut())?;
+    stage.as_file().sync_all()?;
+    stage.persist(output_path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
     fn verify_owner_snapshot(&self, owner: &RouteOwnerSnapshot) -> Result<()> {
         owner.validate()?;
@@ -1499,13 +1512,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                     "Data Pack cold-read digest mismatch for {}",
                     record.relative_path
                 );
-                let mut f = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(output_path)?;
-                f.write_all(&cold.plaintext)?;
-                f.sync_all()?;
+                publish_pack_output(output_path, |f| f.write_all(&cold.plaintext))?;
                 Ok(ColdReadVerificationReceipt {
                     relative_path: record.relative_path.clone(),
                     layout: "data_pack".into(),
