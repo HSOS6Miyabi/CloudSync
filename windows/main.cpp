@@ -1858,7 +1858,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     ComboBox languagePicker{nullptr};
     UIElement syncWelcomeCard{nullptr},syncOverviewCard{nullptr};StackPanel syncConfiguredContent{nullptr};TextBlock syncPageState{nullptr},syncPageDetail{nullptr};Button syncPageNow{nullptr},syncPagePause{nullptr},syncPageFolder{nullptr};
     bool notificationSaving=false,notifyErrorSaved=true,notifyCompleteSaved=false;
-    ListBox workspaceList{nullptr};Expander workspaceAddExpander{nullptr},workspaceDetailsExpander{nullptr};TextBlock workspaceCurrentStatus{nullptr},workspaceCurrentMode{nullptr};
+    ListView workspaceList{nullptr};Expander workspaceAddExpander{nullptr},workspaceDetailsExpander{nullptr};TextBlock workspaceCurrentStatus{nullptr},workspaceCurrentMode{nullptr};
     int connectedWorkspaceMode=-1,savedWorkspaceMode=0;bool savedWorkspaceConfigured=false,workspaceConnectGuided=false,workspaceConnectReady=false;
     #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
     std::wstring testWorkspaceLaunchIntent;uint64_t testWorkspaceLaunchCount=0;
@@ -1898,7 +1898,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     Grid panelHeaderContent{nullptr},panelQuickActions{nullptr};
     ScrollViewer panelFooterScroll{nullptr};
     int panelActionColumns=4;bool panelFitQueued=false;
-    ListBox navigation{nullptr};
+    ListView navigation{nullptr};
     ContentControl pageHost{nullptr};
     std::vector<UIElement> pages;
     Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr};
@@ -2429,7 +2429,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(syncPageFolder){syncPageFolder.Visibility(child?Visibility::Visible:Visibility::Collapsed);syncPageFolder.IsEnabled(child&&!activeRoot.empty()&&!quitting);}
     }
     void open_current_connection_settings(){
-        show_settings(1);if(!workspaceList)return;for(uint32_t i=0;i<workspaceList.Items().Size();++i){auto item=workspaceList.Items().GetAt(i).try_as<ListBoxItem>();if(item&&item.Tag()&&std::wstring(unbox_value<hstring>(item.Tag()))==profileId){workspaceList.SelectedIndex(static_cast<int>(i));break;}}
+        show_settings(1);if(!workspaceList)return;for(uint32_t i=0;i<workspaceList.Items().Size();++i){auto item=workspaceList.Items().GetAt(i).try_as<ListViewItem>();if(item&&item.Tag()&&std::wstring(unbox_value<hstring>(item.Tag()))==profileId){workspaceList.SelectedIndex(static_cast<int>(i));break;}}
     }
     void save_notification_preference(ToggleSwitch const& control,bool& saved,wchar_t const* key){
         if(notificationSaving||rebuilding||!control)return;bool next=control.IsOn();if(next==saved)return;
@@ -2898,13 +2898,27 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(apply){auto label=ui::htr(child?L"Save and reconnect":L"Save settings");apply.Content(box_value(label));Automation::AutomationProperties::SetName(apply,label);}
     }
     std::wstring selected_workspace_id() const{
-        if(!workspaceList)return {};auto item=workspaceList.SelectedItem().try_as<ListBoxItem>();return item&&item.Tag()?std::wstring(unbox_value<hstring>(item.Tag())):std::wstring{};
+        if(!workspaceList)return {};auto item=workspaceList.SelectedItem().try_as<ListViewItem>();return item&&item.Tag()?std::wstring(unbox_value<hstring>(item.Tag())):std::wstring{};
     }
     void refresh_workspace_list(){
         if(!workspaceList)return;auto selected=selected_workspace_id();if(selected.empty())selected=profileId;
         auto ids=profile_ids();if(std::find(ids.begin(),ids.end(),profileId)==ids.end())ids.push_back(profileId);
         int current=0,previous=-1;workspaceList.Items().Clear();
-        for(auto const& id:ids){ListBoxItem item;auto line=StackPanel();line.Spacing(2);auto name=id==L"default"?ui::htr(L"Default workspace"):hstring(workspace_label(id));auto title=raw_text(name,14);title.TextWrapping(TextWrapping::Wrap);line.Children().Append(title);auto hint=subdued(id==profileId?L"Current workspace":L"Open to view its current status",12);hint.TextWrapping(TextWrapping::Wrap);line.Children().Append(hint);item.Content(line);item.Tag(box_value(hstring(id)));item.MinHeight(44);item.HorizontalContentAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetName(item,hstring(std::wstring(name)+L", "+ui::tr(id==profileId?L"Current workspace":L"Open to view its current status")));if(id==profileId)current=static_cast<int>(workspaceList.Items().Size());if(id==selected)previous=static_cast<int>(workspaceList.Items().Size());workspaceList.Items().Append(item);}
+        for(auto const& id:ids){
+            ListViewItem item;
+            auto row=Grid();row.ColumnSpacing(10);col_def(row,GridUnitType::Auto);col_def(row,GridUnitType::Star);
+            auto ic=glyph(id==profileId?L"\uE77B":L"\uE8B7",16);ic.VerticalAlignment(VerticalAlignment::Center);ic.Opacity(id==profileId?0.95:0.72);row.Children().Append(ic);
+            auto line=StackPanel();line.Spacing(2);
+            auto name=id==L"default"?ui::htr(L"Default workspace"):hstring(workspace_label(id));
+            auto title=raw_text(name,14,id==profileId);title.TextWrapping(TextWrapping::Wrap);line.Children().Append(title);
+            auto hint=subdued(id==profileId?L"Current workspace":L"Open to view its current status",12);hint.TextWrapping(TextWrapping::Wrap);line.Children().Append(hint);
+            Grid::SetColumn(line,1);row.Children().Append(line);
+            item.Content(row);item.Tag(box_value(hstring(id)));item.MinHeight(48);item.Padding({12,8,12,8});item.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+            Automation::AutomationProperties::SetName(item,hstring(std::wstring(name)+L", "+ui::tr(id==profileId?L"Current workspace":L"Open to view its current status")));
+            if(id==profileId)current=static_cast<int>(workspaceList.Items().Size());
+            if(id==selected)previous=static_cast<int>(workspaceList.Items().Size());
+            workspaceList.Items().Append(item);
+        }
         workspaceList.SelectedIndex(previous>=0?previous:current);
     }
     winrt::fire_and_forget create_replacement(std::wstring name){
@@ -8807,11 +8821,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         });
         auto sidebar=StackPanel();sidebar.Padding({16,22,10,14});sidebar.Spacing(17);
         auto heading=StackPanel();heading.Orientation(Orientation::Horizontal);heading.Spacing(10);auto logo=glyph(L"\uE753",27);settingsLogoIcon=logo;logo.Foreground(accent_brush(settings_theme()));heading.Children().Append(logo);heading.Children().Append(text(L"CloudSync",21,true));sidebar.Children().Append(heading);
-        navigation=ListBox();navigation.Background(brush(0,0,0,0));navigation.BorderThickness({0,0,0,0});
+        navigation=ListView();navigation.SelectionMode(ListViewSelectionMode::Single);navigation.IsItemClickEnabled(false);navigation.Background(brush(0,0,0,0));navigation.BorderThickness({0,0,0,0});navigation.Padding({0,0,0,0});
         auto nav=[&](hstring const& name,hstring const& symbol){
-            ListBoxItem i;auto row=Grid();row.ColumnSpacing(10);col_def(row,GridUnitType::Auto);col_def(row,GridUnitType::Star);
-            row.Children().Append(glyph(symbol,17));auto label=text(name,14);Grid::SetColumn(label,1);row.Children().Append(label);
-            i.HorizontalContentAlignment(HorizontalAlignment::Stretch);i.Content(row);i.Padding({10,12,10,12});
+            ListViewItem i;auto row=Grid();row.ColumnSpacing(12);col_def(row,GridUnitType::Auto);col_def(row,GridUnitType::Star);
+            auto ic=glyph(symbol,16);ic.VerticalAlignment(VerticalAlignment::Center);row.Children().Append(ic);
+            auto label=text(name,14);label.VerticalAlignment(VerticalAlignment::Center);Grid::SetColumn(label,1);row.Children().Append(label);
+            i.HorizontalContentAlignment(HorizontalAlignment::Stretch);i.VerticalContentAlignment(VerticalAlignment::Center);i.MinHeight(40);i.Padding({12,8,12,8});i.Content(row);
             Automation::AutomationProperties::SetName(i,hstring(ui::tr(std::wstring(name))));navigation.Items().Append(i);
         };
         nav(L"Sync and backup",L"\uE895");nav(L"Workspaces",L"\uE77B");nav(L"Notifications",L"\uEA8F");nav(L"About and updates",L"\uE946");sidebar.Children().Append(navigation);
@@ -8820,7 +8835,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         ToolTipService::SetToolTip(setupButton,box_value(ui::htr(L"Set up CloudSync in a few steps")));
         setupButton.Click([this](auto&&,auto&&){safe([this]{open_setup_wizard();});});sidebar.Children().Append(setupButton);
         auto sidebarLayout=Grid();row_def(sidebarLayout,GridUnitType::Star);row_def(sidebarLayout,GridUnitType::Auto);sidebarLayout.Children().Append(sidebar);
-        auto capacityFooter=Border();capacityFooter.Padding({10,4,10,6});capacityFooter.Margin({8,0,6,4});capacityFooter.Background(brush(128,128,128,10));capacityFooter.Child(make_capacity_view(capacitySettings,true,true));Automation::AutomationProperties::SetAutomationId(capacityFooter,L"WorkspaceCapacityFooter");Grid::SetRow(capacityFooter,1);sidebarLayout.Children().Append(capacityFooter);
+        auto capacityFooter=Border();capacityFooter.CornerRadius({8,8,8,8});capacityFooter.BorderThickness({1,1,1,1});capacityFooter.BorderBrush(brush(128,128,128,32));capacityFooter.Padding({10,8,10,8});capacityFooter.Margin({12,0,10,8});capacityFooter.Background(brush(128,128,128,13));capacityFooter.Child(make_capacity_view(capacitySettings,true,true));Automation::AutomationProperties::SetAutomationId(capacityFooter,L"WorkspaceCapacityFooter");Grid::SetRow(capacityFooter,1);sidebarLayout.Children().Append(capacityFooter);
         // One bounded, keyboard-reachable scroll surface. Fill the viewport when content fits
         // so capacity stays at the bottom; overflow (including enlarged text/details) scrolls
         // both navigation and capacity instead of hiding the only capacity controls.
@@ -8911,7 +8926,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto profiles=StackPanel();profiles.Spacing(10);auto currentHeading=raw_text(hstring(ui::tr(L"Current workspace")+L": "+(profileId==L"default"?ui::tr(L"Default workspace"):workspace_label(profileId))),16);currentHeading.TextWrapping(TextWrapping::Wrap);profiles.Children().Append(currentHeading);
         workspaceCurrentStatus=subdued(L"Not connected");workspaceCurrentStatus.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(workspaceCurrentStatus,L"CurrentWorkspaceStatus");profiles.Children().Append(workspaceCurrentStatus);
         workspaceCurrentMode=subdued(L"");workspaceCurrentMode.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(workspaceCurrentMode,L"CurrentWorkspaceMode");profiles.Children().Append(workspaceCurrentMode);
-        workspaceList=ListBox();workspaceList.MaxHeight(220);workspaceList.HorizontalContentAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(workspaceList,L"WorkspaceList");Automation::AutomationProperties::SetName(workspaceList,ui::htr(L"Workspaces"));profiles.Children().Append(workspaceList);
+        workspaceList=ListView();workspaceList.SelectionMode(ListViewSelectionMode::Single);workspaceList.IsItemClickEnabled(false);workspaceList.MaxHeight(220);workspaceList.Padding({0,2,0,2});workspaceList.HorizontalContentAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(workspaceList,L"WorkspaceList");Automation::AutomationProperties::SetName(workspaceList,ui::htr(L"Workspaces"));profiles.Children().Append(workspaceList);
         auto chooserEntry=button(hstring(ui::chinese()?L"工作区选择器 / 待处理工作区":L"Workspace chooser / pending workspaces"));
         Automation::AutomationProperties::SetAutomationId(chooserEntry,L"OpenWorkspaceChooser");
         chooserEntry.Click([this](auto&&,auto&&){if(!quitting&&!wizardActive&&!workspaceRetireBusy)safe([this]{open_workspace_chooser_process();});});profiles.Children().Append(chooserEntry);
@@ -9261,6 +9276,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     }
                     if(page.ActualWidth()<=0||page.ActualHeight()<=0||scroll.ViewportWidth()<=0||scroll.ViewportHeight()<=0)
                         throw std::runtime_error("Settings page has no usable viewport");
+                    co_await winrt::resume_after(std::chrono::milliseconds(150));co_await ui;
                     auto prefix=theme.second+L"-"+viewport.second+L"-"+names[i];
                     capture_visual(settings,directory,prefix+L"-top",false,&setup);
                     if(i==0&&viewport.first==940){
@@ -11384,7 +11400,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(!workspaceList||!workspaceDetailsExpander||pages.size()<=1)throw std::runtime_error("SMOKE_ACCOUNT_CONTROLS_MISSING");
                 int currentIndex=-1;
                 for(uint32_t i=0;i<workspaceList.Items().Size();++i){
-                    auto item=workspaceList.Items().GetAt(i).try_as<ListBoxItem>();
+                    auto item=workspaceList.Items().GetAt(i).try_as<ListViewItem>();
                     if(item&&item.Tag()&&std::wstring(unbox_value<hstring>(item.Tag()))==profileId){
                         if(currentIndex>=0)throw std::runtime_error("SMOKE_ACCOUNT_CURRENT_DUPLICATE");
                         currentIndex=static_cast<int>(i);
@@ -12098,26 +12114,84 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     struct ChooserState{
         std::atomic<bool> closed{false};
         bool busy=false;
-        winrt::weak_ref<ListBox> list,pending;
+        winrt::weak_ref<ListView> list,pending;
         winrt::weak_ref<TextBox> name;
-        winrt::weak_ref<Button> open,review,add;
-        winrt::weak_ref<TextBlock> status;
+        winrt::weak_ref<Button> open,review,add,addM2;
+        winrt::weak_ref<InfoBar> statusBar;
+        winrt::weak_ref<TextBlock> nameHint,emptySavedHint;
+        winrt::weak_ref<UIElement> pendingCard;
     };
-    static void refresh_chooser_actions(std::shared_ptr<ChooserState> const& state){
-        auto list=state->list.get();auto pending=state->pending.get();auto name=state->name.get();
-        auto item=pending?pending.SelectedItem().try_as<ListBoxItem>():ListBoxItem{nullptr};
-        if(auto b=state->open.get())b.IsEnabled(!state->busy&&list&&list.SelectedItem()!=nullptr);
-        if(auto b=state->review.get())b.IsEnabled(!state->busy&&item&&item.Tag()!=nullptr);
-        if(auto b=state->add.get())b.IsEnabled(!state->busy&&name&&workspace_name_ui::valid_syntax(std::wstring(name.Text()))&&name.Text()!=L"default");
+    static ListViewItem make_chooser_saved_item(std::wstring const& id){
+        ListViewItem item;
+        auto row=Grid();row.ColumnSpacing(12);col_def(row,GridUnitType::Auto);col_def(row,GridUnitType::Star);
+        auto ic=glyph(id==L"default"?L"\uE77B":L"\uE8B7",16);ic.VerticalAlignment(VerticalAlignment::Center);ic.Opacity(0.85);row.Children().Append(ic);
+        auto line=StackPanel();line.Spacing(2);
+        auto display=id==L"default"?(ui::chinese()?L"默认工作区":L"Default workspace"):workspace_label(id);
+        auto title=raw_text(hstring(display),14,true);title.TextWrapping(TextWrapping::Wrap);line.Children().Append(title);
+        auto sub=raw_subdued(hstring(id==L"default"?(ui::chinese()?L"默认工作区 · 双击或按 Enter 打开":L"Default workspace · double-click or press Enter to open"):(ui::chinese()?L"独立工作区 · 双击或按 Enter 打开":L"Independent workspace · double-click or press Enter to open")),12);
+        sub.TextWrapping(TextWrapping::Wrap);line.Children().Append(sub);
+        Grid::SetColumn(line,1);row.Children().Append(line);
+        item.Content(row);item.Tag(box_value(hstring(id)));item.MinHeight(48);item.Padding({12,8,12,8});
+        item.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetName(item,hstring(display));
+        return item;
     }
-    winrt::fire_and_forget perform_chooser_action(ChooserAction action,std::wstring id,std::shared_ptr<ChooserState> state){
-        if(state->busy||state->closed.load()||quitting||!workspace_name_ui::valid_syntax(id))co_return;
+    static ListViewItem make_chooser_pending_item(std::wstring const& id,std::wstring const& caption,bool enabled){
+        ListViewItem item;
+        auto row=Grid();row.ColumnSpacing(12);col_def(row,GridUnitType::Auto);col_def(row,GridUnitType::Star);
+        auto ic=glyph(L"\uE7BA",16);ic.VerticalAlignment(VerticalAlignment::Center);ic.Opacity(enabled?0.9:0.5);row.Children().Append(ic);
+        auto label=raw_text(hstring(caption),13);label.TextWrapping(TextWrapping::Wrap);label.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(label,1);row.Children().Append(label);
+        item.Content(row);if(enabled)item.Tag(box_value(hstring(id)));item.IsEnabled(enabled);item.MinHeight(46);item.Padding({12,8,12,8});
+        item.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetName(item,hstring(caption));
+        return item;
+    }
+    static void set_chooser_status(std::shared_ptr<ChooserState> const& chooserState,std::wstring const& message,InfoBarSeverity severity){
+        if(auto bar=chooserState->statusBar.get()){
+            if(message.empty()){bar.IsOpen(false);return;}
+            bar.Severity(severity);bar.Message(hstring(message));bar.IsOpen(true);
+        }
+    }
+    static void refresh_chooser_actions(std::shared_ptr<ChooserState> const& chooserState){
+        auto listView=chooserState->list.get();auto pendingView=chooserState->pending.get();auto nameBox=chooserState->name.get();
+        auto item=pendingView?pendingView.SelectedItem().try_as<ListViewItem>():ListViewItem{nullptr};
+        if(auto b=chooserState->open.get())b.IsEnabled(!chooserState->busy&&listView&&listView.SelectedItem()!=nullptr);
+        if(auto b=chooserState->review.get())b.IsEnabled(!chooserState->busy&&item&&item.Tag()!=nullptr);
+        auto rawId=nameBox?std::wstring(nameBox.Text()):std::wstring{};
+        bool syntaxOk=!rawId.empty()&&rawId!=L"default"&&workspace_name_ui::valid_syntax(rawId);
+        bool exists=syntaxOk&&profile_exists(rawId);
+        bool canAddM2=syntaxOk&&managed_master_cache::valid_profile(rawId)&&!exists;
+        if(auto b=chooserState->add.get())b.IsEnabled(!chooserState->busy&&syntaxOk);
+        if(auto b=chooserState->addM2.get())b.IsEnabled(!chooserState->busy&&canAddM2);
+        if(auto hint=chooserState->nameHint.get()){
+            auto theme=hint.ActualTheme();
+            if(rawId.empty()){
+                hint.Text(hstring(ui::chinese()?L"名称使用 1–64 个小写英文字母、数字或短横线（不能为 default）。":L"Use 1–64 lowercase English letters, digits, or hyphens (cannot be \"default\")."));
+                hint.Foreground(subdued_brush(theme));
+            }else if(rawId==L"default"){
+                hint.Text(hstring(ui::chinese()?L"“default” 为系统保留名称，请输入其他名称。":L"\"default\" is reserved. Choose a different name."));
+                hint.Foreground(critical_brush(theme));
+            }else if(!workspace_name_ui::valid_syntax(rawId)){
+                hint.Text(hstring(ui::chinese()?L"名称格式无效：仅支持 1–64 个小写英文字母 (a-z)、数字 (0-9) 或短横线 (-)。":L"Invalid name: use 1–64 lowercase English letters (a-z), digits (0-9), or hyphens (-)."));
+                hint.Foreground(critical_brush(theme));
+            }else if(exists){
+                hint.Text(hstring(ui::chinese()?L"该名称已存在于本地配置；若对应旧工作区已移除，可点击“创建新工作区”复用名称。":L"This name already exists locally. If retired, click Create new workspace to reuse the name."));
+                hint.Foreground(warning_brush(theme));
+            }else{
+                hint.Text(hstring(ui::chinese()?L"名称格式有效，可创建普通工作区或打包工作区 (Data Pack)。":L"Name looks good — ready to create a standard or Data Pack workspace."));
+                hint.Foreground(success_brush(theme));
+            }
+        }
+    }
+    winrt::fire_and_forget perform_chooser_action(ChooserAction action,std::wstring id,std::shared_ptr<ChooserState> chooserState){
+        if(chooserState->busy||chooserState->closed.load()||quitting||!workspace_name_ui::valid_syntax(id))co_return;
         if(action==ChooserAction::create&&id==L"default")co_return;
-        auto lifetime=get_strong();winrt::apartment_context ui;state->busy=true;refresh_chooser_actions(state);
+        auto lifetime=get_strong();winrt::apartment_context ui;chooserState->busy=true;refresh_chooser_actions(chooserState);
         bool done=false,restored=false;auto result=WorkspaceRetireStatus::unknown;
         co_await winrt::resume_background();
         try{
-            result=query_workspace_retirement(id); if(state->closed.load())throw std::runtime_error("Workspace chooser closed");
+            result=query_workspace_retirement(id); if(chooserState->closed.load())throw std::runtime_error("Workspace chooser closed");
             if(action==ChooserAction::create){
                 if(result==WorkspaceRetireStatus::unregistered&&strictly_absent_workspace_name(id)){open_new_named_workspace(id);done=true;}
                 else if(result==WorkspaceRetireStatus::retired){open_replacement_workspace(id);done=true;}
@@ -12127,25 +12201,29 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }else if(result==WorkspaceRetireStatus::retired_pending){open_pending_workspace_profile(id);done=true;}
             else if(result==WorkspaceRetireStatus::active||result==WorkspaceRetireStatus::unregistered){open_profile(id);done=true;}
         }catch(...){}
-        co_await ui;if(state->closed.load()||quitting)co_return;state->busy=false;
+        co_await ui;if(chooserState->closed.load()||quitting)co_return;chooserState->busy=false;
         if(restored){
-            if(auto pending=state->pending.get()){
-                auto items=pending.Items();
+            if(auto pendingView=chooserState->pending.get()){
+                auto items=pendingView.Items();
                 for(uint32_t i=0;i<items.Size();++i){
-                    auto item=items.GetAt(i).try_as<ListBoxItem>();
+                    auto item=items.GetAt(i).try_as<ListViewItem>();
                     if(item&&item.Tag()&&std::wstring(unbox_value<hstring>(item.Tag()))==id){items.RemoveAt(i);break;}
                 }
+                if(items.Size()==0)if(auto pc=chooserState->pendingCard.get())pc.Visibility(Visibility::Collapsed);
             }
-            if(auto list=state->list.get()){
-                ListBoxItem item;item.Content(box_value(hstring(workspace_label(id))));item.Tag(box_value(hstring(id)));item.MinHeight(44);list.Items().Append(item);
+            if(auto listView=chooserState->list.get()){
+                listView.Items().Append(make_chooser_saved_item(id));
+                listView.Visibility(Visibility::Visible);
+                if(listView.SelectedIndex()<0)listView.SelectedIndex(0);
+                if(auto emptyHint=chooserState->emptySavedHint.get())emptyHint.Visibility(Visibility::Collapsed);
             }
-            if(auto status=state->status.get())status.Text(hstring(ui::chinese()?L"已确认工作区未移除。自动启动已关闭，可手动打开。":L"Removal did not commit. Automatic startup is off. You can open the workspace manually."));
-        }else if(auto status=state->status.get())if(!done){
-            if(action==ChooserAction::create)status.Text(hstring(ui::chinese()?L"名称不可用或尚未确认注册状态，请选择不同名称。":L"Name unavailable or registration state unconfirmed; choose a different name."));
-            else if(result==WorkspaceRetireStatus::retired)status.Text(hstring(ui::chinese()?L"该工作区已移除，不会重新打开。":L"This workspace was removed and will not reopen."));
-            else status.Text(hstring(ui::chinese()?L"无法确认工作区操作；保持停用，不会自动连接。":L"Workspace action could not be confirmed; it stays inactive without automatic connection."));
+            set_chooser_status(chooserState,ui::chinese()?L"已确认工作区未移除。自动启动已关闭，可手动打开。":L"Removal did not commit. Automatic startup is off. You can open the workspace manually.",InfoBarSeverity::Success);
+        }else if(!done){
+            if(action==ChooserAction::create)set_chooser_status(chooserState,ui::chinese()?L"名称不可用或尚未确认注册状态，请选择不同名称。":L"Name unavailable or registration state unconfirmed; choose a different name.",InfoBarSeverity::Warning);
+            else if(result==WorkspaceRetireStatus::retired)set_chooser_status(chooserState,ui::chinese()?L"该工作区已移除，不会重新打开。":L"This workspace was removed and will not reopen.",InfoBarSeverity::Warning);
+            else set_chooser_status(chooserState,ui::chinese()?L"无法确认工作区操作；保持停用，不会自动连接。":L"Workspace action could not be confirmed; it stays inactive without automatic connection.",InfoBarSeverity::Error);
         }
-        refresh_chooser_actions(state);
+        refresh_chooser_actions(chooserState);
     }
     static void clear_retired_settings(std::wstring const& id){
         workspace_cleanup::check(id!=L"default"&&workspace_name_ui::valid_syntax(id));
@@ -12253,7 +12331,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(n&&n<32768){std::ofstream out(fs::path(path),std::ios::trunc);out<<(passed?"PASS: retired settings cleanup":"FAIL: retired settings cleanup")<<"\n";}
         smokePassed=passed;settings.Close();
     }
-    winrt::fire_and_forget populate_workspace_chooser(ListBox list,ListBox pending,TextBlock status,Expander cleanup,
+    winrt::fire_and_forget populate_workspace_chooser(ListView listView,ListView pendingView,UIElement pendingCard,TextBlock emptyHint,Expander cleanup,
             StackPanel retired,TextBlock feedback,std::shared_ptr<ChooserState> chooser){
         auto lifetime=get_strong();winrt::apartment_context ui;std::vector<std::wstring> candidates,marked,removed;bool incomplete=false;
         co_await winrt::resume_background();
@@ -12270,7 +12348,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
         }catch(...){incomplete=true;}
         co_await ui;if(quitting)co_return;
-        for(auto const& id:candidates){ListBoxItem item;item.Content(box_value(hstring(workspace_label(id))));item.Tag(box_value(hstring(id)));item.MinHeight(44);list.Items().Append(item);}
+        for(auto const& id:candidates){listView.Items().Append(make_chooser_saved_item(id));}
+        if(candidates.empty()){
+            listView.Visibility(Visibility::Collapsed);
+            emptyHint.Text(hstring(ui::chinese()?L"暂无已保存的工作区，请在下方新建独立工作区。":L"No saved workspaces yet. Create an independent workspace below."));
+            emptyHint.Visibility(Visibility::Visible);
+        }else{
+            emptyHint.Visibility(Visibility::Collapsed);
+            listView.Visibility(Visibility::Visible);
+            if(listView.SelectedIndex()<0)listView.SelectedIndex(0);
+        }
+        refresh_chooser_actions(chooser);
         for(auto const& id:removed){
             auto caption=workspace_label(id);
             if(caption!=id)caption+=L" ["+id+L"]";
@@ -12286,53 +12374,162 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // Normal names are displayed from local metadata only. Exact paired CLI
         // status is checked lazily on selection; a backend-only tombstone still
         // blocks open_profile and is routed to pending review, never ordinary startup.
-        status.Text(hstring(incomplete?(ui::chinese()?L"部分工作区登记无法读取；已显示可读取的名称，打开前会核对状态。":L"Some workspace metadata was unreadable. Available names are shown; status is checked before opening."):(ui::chinese()?L"选择已保存工作区，打开时核对实际状态；或创建独立的新工作区。":L"Select a saved workspace; its actual status is checked on open, or create an independent new one.")));
+        if(incomplete){
+            set_chooser_status(chooser,ui::chinese()?L"部分工作区登记无法读取；已显示可读取的名称，打开前会核对状态。":L"Some workspace metadata was unreadable. Available names are shown; status is checked before opening.",InfoBarSeverity::Warning);
+        }
         // Only durable pending markers need background status probes. Render
         // each result incrementally; ordinary profiles do not spawn CLI probes.
         for(auto const& id:marked){
-            co_await winrt::resume_background();auto state=query_workspace_retirement(id);bool reviewable=state==WorkspaceRetireStatus::active&&guarded_pending_value(id);co_await ui;if(quitting)co_return;
-            if(state==WorkspaceRetireStatus::retired_pending){
-                ListBoxItem item;item.Content(box_value(hstring(workspace_label(id)+(ui::chinese()?L" · 仍有按需文件待处理":L" · remaining on-demand files pending"))));item.Tag(box_value(hstring(id)));item.MinHeight(44);pending.Items().Append(item);
-             }else if(reviewable){
-                ListBoxItem item;item.Content(box_value(hstring(workspace_label(id)+(ui::chinese()?L" · 复核未完成的移除（不连接）":L" · recheck interrupted removal without connecting"))));item.Tag(box_value(hstring(id)));item.MinHeight(44);pending.Items().Append(item);
-            }else if(state!=WorkspaceRetireStatus::retired){
-                ListBoxItem item;item.Content(box_value(hstring(workspace_label(id)+(ui::chinese()?L" · 移除状态待复核，不连接":L" · removal status unconfirmed; inactive"))));item.IsEnabled(false);item.MinHeight(44);pending.Items().Append(item);
+            co_await winrt::resume_background();auto retireState=query_workspace_retirement(id);bool reviewable=retireState==WorkspaceRetireStatus::active&&guarded_pending_value(id);co_await ui;if(quitting)co_return;
+            if(retireState==WorkspaceRetireStatus::retired_pending){
+                pendingView.Items().Append(make_chooser_pending_item(id,workspace_label(id)+(ui::chinese()?L" · 仍有按需文件待处理":L" · remaining on-demand files pending"),true));
+                pendingCard.Visibility(Visibility::Visible);
+            }else if(reviewable){
+                pendingView.Items().Append(make_chooser_pending_item(id,workspace_label(id)+(ui::chinese()?L" · 复核未完成的移除（不连接）":L" · recheck interrupted removal without connecting"),true));
+                pendingCard.Visibility(Visibility::Visible);
+            }else if(retireState!=WorkspaceRetireStatus::retired){
+                pendingView.Items().Append(make_chooser_pending_item(id,workspace_label(id)+(ui::chinese()?L" · 移除状态待复核，不连接":L" · removal status unconfirmed; inactive"),false));
+                pendingCard.Visibility(Visibility::Visible);
             }
         }
     }
     void open_workspace_chooser(){
-        settings=Window();settings.Title(hstring(ui::chinese()?L"CloudSync 工作区":L"CloudSync workspaces"));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,620,560);auto chooser=std::make_shared<ChooserState>();auto weakApp=get_weak();settings.AppWindow().Closing([chooser](auto&&,auto const& e){if(chooser->busy)e.Cancel(true);});settings.Closed([weakApp,chooser](auto&&,auto&&){chooser->closed.store(true);if(auto self=weakApp.get())self->quitting=true;Application::Current().Exit();});
-        auto body=StackPanel();body.Padding({24,20,24,20});body.Spacing(12);
-        body.Children().Append(text(hstring(ui::chinese()?L"工作区":L"Workspaces"),24,true));
-        auto status=raw_text(hstring(ui::chinese()?L"正在读取工作区状态…":L"Reading workspace status…"));status.TextWrapping(TextWrapping::Wrap);body.Children().Append(status);
-        ListBox list;list.MaxHeight(180);Automation::AutomationProperties::SetAutomationId(list,L"WorkspaceChooserList");body.Children().Append(list);
-        auto open=button(hstring(ui::chinese()?L"打开选中工作区":L"Open selected workspace"));Automation::AutomationProperties::SetAutomationId(open,L"WorkspaceChooserOpen");open.IsEnabled(false);
-        chooser->list=winrt::make_weak(list);chooser->open=winrt::make_weak(open);chooser->status=winrt::make_weak(status);list.SelectionChanged([chooser](auto&&,auto&&){refresh_chooser_actions(chooser);});
-        open.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto list=chooser->list.get())if(auto item=list.SelectedItem().try_as<ListBoxItem>())self->perform_chooser_action(ChooserAction::open,std::wstring(unbox_value<hstring>(item.Tag())),chooser);}catch(...){}});body.Children().Append(open);
-        body.Children().Append(text(hstring(ui::chinese()?L"待处理工作区（不连接）":L"Pending workspaces (not connected)"),16,true));
-        ListBox pending;pending.MaxHeight(140);Automation::AutomationProperties::SetAutomationId(pending,L"WorkspaceChooserPendingList");body.Children().Append(pending);
-        auto review=button(hstring(ui::chinese()?L"复核待处理工作区":L"Recheck pending workspace"));Automation::AutomationProperties::SetAutomationId(review,L"WorkspaceChooserPendingReview");review.IsEnabled(false);
-        chooser->pending=winrt::make_weak(pending);chooser->review=winrt::make_weak(review);pending.SelectionChanged([chooser](auto&&,auto&&){refresh_chooser_actions(chooser);});
-        review.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto pending=chooser->pending.get())if(auto item=pending.SelectedItem().try_as<ListBoxItem>();item&&item.Tag())self->perform_chooser_action(ChooserAction::review,std::wstring(unbox_value<hstring>(item.Tag())),chooser);}catch(...){}});body.Children().Append(review);
-        TextBox name;name.Header(box_value(ui::htr(L"Workspace name")));Automation::AutomationProperties::SetAutomationId(name,L"WorkspaceChooserNewName");Automation::AutomationProperties::SetName(name,ui::htr(L"Workspace name"));body.Children().Append(name);
-        auto add=button(hstring(ui::chinese()?L"创建新工作区":L"Create new workspace"));Automation::AutomationProperties::SetAutomationId(add,L"WorkspaceChooserCreate");add.IsEnabled(false);
-        chooser->name=winrt::make_weak(name);chooser->add=winrt::make_weak(add);name.TextChanged([chooser](auto&&,auto&&){refresh_chooser_actions(chooser);});
+        settings=Window();settings.Title(hstring(ui::chinese()?L"CloudSync 工作区":L"CloudSync workspaces"));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,680,720);auto chooser=std::make_shared<ChooserState>();auto weakApp=get_weak();settings.AppWindow().Closing([chooser](auto&&,auto const& e){if(chooser->busy)e.Cancel(true);});settings.Closed([weakApp,chooser](auto&&,auto&&){chooser->closed.store(true);if(auto self=weakApp.get())self->quitting=true;Application::Current().Exit();});
+        auto body=StackPanel();body.Padding({24,20,24,22});body.Spacing(14);body.MaxWidth(640);body.HorizontalAlignment(HorizontalAlignment::Stretch);
+
+        // Top brand header: CloudSync icon badge + title + subtitle
+        auto headerRow=StackPanel();headerRow.Orientation(Orientation::Horizontal);headerRow.Spacing(14);headerRow.VerticalAlignment(VerticalAlignment::Center);
+        auto logoBadge=Border();logoBadge.Width(44);logoBadge.Height(44);logoBadge.CornerRadius({10,10,10,10});logoBadge.Background(brush(0,103,192,28));
+        auto logoIcon=glyph(L"\uE753",22);logoIcon.HorizontalAlignment(HorizontalAlignment::Center);logoIcon.VerticalAlignment(VerticalAlignment::Center);logoIcon.Foreground(accent_brush(ElementTheme::Default));
+        logoBadge.Child(logoIcon);headerRow.Children().Append(logoBadge);
+        auto headerText=StackPanel();headerText.Spacing(2);headerText.VerticalAlignment(VerticalAlignment::Center);
+        headerText.Children().Append(raw_text(L"CloudSync",24,true));
+        headerText.Children().Append(raw_subdued(hstring(ui::chinese()?L"选择已保存工作区继续同步，或新建独立工作区":L"Choose a saved workspace to continue syncing, or create an independent workspace."),13));
+        headerRow.Children().Append(headerText);
+        body.Children().Append(headerRow);
+
+        // Contextual status InfoBar (shown only on warnings, errors, or state feedback)
+        InfoBar statusBar;statusBar.IsClosable(false);statusBar.IsOpen(false);
+        chooser->statusBar=winrt::make_weak(statusBar);
+        body.Children().Append(statusBar);
+
+        // Card 1: Saved workspaces
+        auto savedContent=StackPanel();savedContent.Spacing(10);
+        auto emptySavedHint=raw_subdued(hstring(ui::chinese()?L"暂无已保存的工作区，请在下方新建独立工作区。":L"No saved workspaces yet. Create an independent workspace below."),13);
+        emptySavedHint.TextWrapping(TextWrapping::Wrap);emptySavedHint.Visibility(Visibility::Collapsed);
+        chooser->emptySavedHint=winrt::make_weak(emptySavedHint);
+        savedContent.Children().Append(emptySavedHint);
+
+        ListView list;list.SelectionMode(ListViewSelectionMode::Single);list.IsItemClickEnabled(false);list.MaxHeight(164);list.HorizontalContentAlignment(HorizontalAlignment::Stretch);list.Padding({0,2,0,2});list.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(list,L"WorkspaceChooserList");
+        Automation::AutomationProperties::SetName(list,hstring(ui::chinese()?L"已保存工作区":L"Saved workspaces"));
+        savedContent.Children().Append(list);
+
+        auto triggerOpenSelected=[weakApp,chooser]{
+            try{
+                if(auto self=weakApp.get();self&&!self->quitting&&!chooser->busy)
+                    if(auto listView=chooser->list.get())
+                        if(auto item=listView.SelectedItem().try_as<ListViewItem>();item&&item.Tag())
+                            self->perform_chooser_action(ChooserAction::open,std::wstring(unbox_value<hstring>(item.Tag())),chooser);
+            }catch(...){}
+        };
+        list.DoubleTapped([triggerOpenSelected](auto&&,auto&&){triggerOpenSelected();});
+        list.KeyDown([triggerOpenSelected](auto&&,Input::KeyRoutedEventArgs const& e){
+            if(!e.Handled()&&e.Key()==Windows::System::VirtualKey::Enter){e.Handled(true);triggerOpenSelected();}
+        });
+
+        auto open=button(hstring(ui::chinese()?L"打开选中工作区":L"Open selected workspace"));
+        apply_accent_button(open);open.HorizontalAlignment(HorizontalAlignment::Left);open.MinWidth(168);open.Padding({18,9,18,9});
+        Automation::AutomationProperties::SetAutomationId(open,L"WorkspaceChooserOpen");open.IsEnabled(false);
+        chooser->list=winrt::make_weak(list);chooser->open=winrt::make_weak(open);
+        list.SelectionChanged([chooser](auto&&,auto&&){refresh_chooser_actions(chooser);});
+        open.Click([triggerOpenSelected](auto&&,auto&&){triggerOpenSelected();});
+        savedContent.Children().Append(open);
+        body.Children().Append(setting_card(
+            hstring(ui::chinese()?L"已保存的工作区":L"Saved workspaces"),
+            hstring(ui::chinese()?L"打开前会自动核对工作区的本地状态，不会静默改动文件。":L"Workspace status is verified before opening; local files are never silently changed."),
+            savedContent));
+
+        // Card 2: Create a new workspace
+        auto createContent=StackPanel();createContent.Spacing(10);
+        TextBox name;name.Header(box_value(ui::htr(L"Workspace name")));
+        name.PlaceholderText(hstring(ui::chinese()?L"输入名称，如：work、photos、backup":L"e.g. work, photos, backup"));
+        Automation::AutomationProperties::SetAutomationId(name,L"WorkspaceChooserNewName");
+        Automation::AutomationProperties::SetName(name,ui::htr(L"Workspace name"));
+        createContent.Children().Append(name);
+
+        auto nameHint=raw_subdued(hstring(ui::chinese()?L"名称使用 1–64 个小写英文字母、数字或短横线（不能为 default）。":L"Use 1–64 lowercase English letters, digits, or hyphens (cannot be \"default\")."),12);
+        nameHint.TextWrapping(TextWrapping::Wrap);
+        Automation::AutomationProperties::SetHelpText(name,nameHint.Text());
+        chooser->nameHint=winrt::make_weak(nameHint);
+        createContent.Children().Append(nameHint);
+
+        auto createButtons=Grid();createButtons.ColumnSpacing(10);createButtons.RowSpacing(8);
+        col_def(createButtons,GridUnitType::Star);col_def(createButtons,GridUnitType::Star);
+        auto add=button(hstring(ui::chinese()?L"创建新工作区":L"Create new workspace"));
+        add.HorizontalAlignment(HorizontalAlignment::Stretch);add.Padding({14,9,14,9});
+        Automation::AutomationProperties::SetAutomationId(add,L"WorkspaceChooserCreate");add.IsEnabled(false);
+        createButtons.Children().Append(add);
+
+        auto addM2=button(hstring(ui::chinese()?L"创建打包工作区 (Data Pack)":L"Create Data Pack workspace"));
+        addM2.HorizontalAlignment(HorizontalAlignment::Stretch);addM2.Padding({14,9,14,9});
+        Automation::AutomationProperties::SetAutomationId(addM2,L"WorkspaceChooserCreateMarker2");addM2.IsEnabled(false);
+        ToolTipService::SetToolTip(addM2,box_value(hstring(ui::chinese()?L"创建采用不可变打包对象与认证清单的受管理本地工作区":L"Create a managed workspace using immutable packed objects and an authenticated manifest")));
+        Grid::SetColumn(addM2,1);createButtons.Children().Append(addM2);
+        createContent.Children().Append(createButtons);
+
+        chooser->name=winrt::make_weak(name);chooser->add=winrt::make_weak(add);chooser->addM2=winrt::make_weak(addM2);
+        name.TextChanged([chooser](auto&&,auto&&){refresh_chooser_actions(chooser);});
         bind_enter_key(name,[weakApp,chooser]{try{if(auto self=weakApp.get();self&&!self->quitting&&!chooser->busy)if(auto box=chooser->name.get()){auto id=std::wstring(box.Text());if(id!=L"default"&&workspace_name_ui::valid_syntax(id))self->perform_chooser_action(ChooserAction::create,id,chooser);}}catch(...){}});
-        add.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto name=chooser->name.get())self->perform_chooser_action(ChooserAction::create,std::wstring(name.Text()),chooser);}catch(...){}});body.Children().Append(add);
-        auto addM2=button(hstring(ui::chinese()?L"创建新 Data Pack 工作区（marker2）":L"Create Data Pack workspace (marker2)"));Automation::AutomationProperties::SetAutomationId(addM2,L"WorkspaceChooserCreateMarker2");
-        addM2.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto n=chooser->name.get()){auto id=std::wstring(n.Text());if(managed_master_cache::valid_profile(id)&&!profile_exists(id))open_packed_marker2_profile(id,true);}}catch(...){}});body.Children().Append(addM2);
+        add.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto nameBox=chooser->name.get())self->perform_chooser_action(ChooserAction::create,std::wstring(nameBox.Text()),chooser);}catch(...){}});
+        addM2.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto n=chooser->name.get()){auto id=std::wstring(n.Text());if(id!=L"default"&&managed_master_cache::valid_profile(id)&&!profile_exists(id))open_packed_marker2_profile(id,true);}}catch(...){}});
+        body.Children().Append(setting_card(
+            hstring(ui::chinese()?L"新建独立工作区":L"Create a new workspace"),
+            hstring(ui::chinese()?L"每个工作区拥有独立的目录、连接配置与同步状态。":L"Each workspace has its own folder, connection settings, and sync state."),
+            createContent));
+
+        // Card 3: Pending workspaces (collapsed by default; shown only when pending items exist)
+        auto pendingContent=StackPanel();pendingContent.Spacing(10);
+        ListView pendingView;pendingView.SelectionMode(ListViewSelectionMode::Single);pendingView.IsItemClickEnabled(false);pendingView.MaxHeight(150);pendingView.HorizontalContentAlignment(HorizontalAlignment::Stretch);pendingView.Padding({0,2,0,2});
+        Automation::AutomationProperties::SetAutomationId(pendingView,L"WorkspaceChooserPendingList");
+        Automation::AutomationProperties::SetName(pendingView,hstring(ui::chinese()?L"待处理工作区":L"Pending workspaces"));
+        pendingContent.Children().Append(pendingView);
+        auto review=button(hstring(ui::chinese()?L"复核待处理工作区":L"Recheck pending workspace"));
+        review.HorizontalAlignment(HorizontalAlignment::Left);review.Padding({16,8,16,8});
+        Automation::AutomationProperties::SetAutomationId(review,L"WorkspaceChooserPendingReview");review.IsEnabled(false);
+        chooser->pending=winrt::make_weak(pendingView);chooser->review=winrt::make_weak(review);
+        pendingView.SelectionChanged([chooser](auto&&,auto&&){refresh_chooser_actions(chooser);});
+        review.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto pendingList=chooser->pending.get())if(auto item=pendingList.SelectedItem().try_as<ListViewItem>();item&&item.Tag())self->perform_chooser_action(ChooserAction::review,std::wstring(unbox_value<hstring>(item.Tag())),chooser);}catch(...){}});
+        pendingContent.Children().Append(review);
+        auto pendingCard=setting_card(
+            hstring(ui::chinese()?L"待处理工作区（不连接）":L"Pending workspaces (not connected)"),
+            hstring(ui::chinese()?L"以下工作区有未完成的移除或按需文件清理，不会自动连接。":L"These workspaces have pending removal or on-demand cleanup and will not connect automatically."),
+            pendingContent);
+        pendingCard.Visibility(Visibility::Collapsed);
+        chooser->pendingCard=winrt::make_weak(pendingCard);
+        body.Children().Append(pendingCard);
+
+        // Card 4: Removed workspace settings cleanup (collapsed Expander, shown only when retired profiles have leftover settings)
         Expander cleanup;cleanup.Header(box_value(hstring(ui::chinese()?L"已移除工作区的设置":L"Removed workspace settings")));
         cleanup.HorizontalAlignment(HorizontalAlignment::Stretch);cleanup.HorizontalContentAlignment(HorizontalAlignment::Stretch);
-        StackPanel retired;retired.Spacing(8);
-        auto feedback=raw_text(hstring(ui::chinese()?L"仅列出仍有设置的已移除命名工作区。清除前会再次核对状态。":L"Only removed named workspaces with saved settings are listed. Status is checked before clearing."));
+        cleanup.CornerRadius({12,12,12,12});
+        StackPanel retired;retired.Spacing(8);retired.Padding({4,4,4,4});
+        auto feedback=raw_subdued(hstring(ui::chinese()?L"仅列出仍有设置的已移除命名工作区。清除前会再次核对状态。":L"Only removed named workspaces with saved settings are listed. Status is checked before clearing."),13);
         feedback.TextWrapping(TextWrapping::Wrap);retired.Children().Append(feedback);
         cleanup.Content(retired);cleanup.Visibility(Visibility::Collapsed);body.Children().Append(cleanup);
-        auto scroll=ScrollViewer();scroll.Content(body);settings.Content(scroll);
+
+        auto scroll=ScrollViewer();scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);scroll.HorizontalContentAlignment(HorizontalAlignment::Stretch);scroll.Content(body);settings.Content(scroll);
         apply_window_icon(settings);apply_title_theme(settings,scroll.ActualTheme());
-        scroll.ActualThemeChanged([weakApp](FrameworkElement const& el,auto&&){if(auto self=weakApp.get();self&&!self->quitting&&self->settings)apply_title_theme(self->settings,el.ActualTheme());});
+        logoIcon.Foreground(accent_brush(scroll.ActualTheme()));
+        scroll.ActualThemeChanged([weakApp,weakLogo=winrt::make_weak(logoIcon),chooser](FrameworkElement const& el,auto&&){
+            if(auto self=weakApp.get();self&&!self->quitting&&self->settings)apply_title_theme(self->settings,el.ActualTheme());
+            if(auto ic=weakLogo.get())ic.Foreground(accent_brush(el.ActualTheme()));
+            refresh_chooser_actions(chooser);
+        });
         bind_escape_key(scroll,[weakApp,chooser]{if(auto self=weakApp.get();self&&!self->quitting&&!chooser->busy&&self->settings)self->settings.Close();});
+        refresh_chooser_actions(chooser);
         settings.Activate();
-        populate_workspace_chooser(list,pending,status,cleanup,retired,feedback,chooser);
+        populate_workspace_chooser(list,pendingView,pendingCard,emptySavedHint,cleanup,retired,feedback,chooser);
         if(smokeCleanup)smoke_cleanup_chooser(cleanup,retired,chooser);
     }
     winrt::fire_and_forget finish_pending_keep_local(Button finish,Button back,TextBlock status){
@@ -12368,23 +12565,62 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         else status.Text(hstring(ui::chinese()?L"剩余按需文件仍保留。原配置或完成能力无法确认；不会下载或重新连接。":L"Remaining on-demand files are preserved. Original configuration or finish capability is unconfirmed; no download or reconnect."));
     }
     void open_pending_recovery_window(){
-        settings=Window();settings.Title(hstring(pending_window_title()));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,580,460);
+        settings=Window();settings.Title(hstring(pending_window_title()));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,620,520);
         auto weakApp=get_weak();
         settings.AppWindow().Closing([weakApp](auto&&,auto const& e){if(auto self=weakApp.get();self&&(self->workspaceRetireBusy||self->workspaceRetireProbeBusy||desktop_ipc::retirement_waiting()))e.Cancel(true);});
         settings.Closed([weakApp](auto&&,auto&&){bool busy=false;if(auto self=weakApp.get()){self->quitting=true;busy=self->workspaceRetireBusy;}if(!busy)Application::Current().Exit();});
-        auto body=StackPanel();body.Padding({24,20,24,20});body.Spacing(12);
-        body.Children().Append(text(hstring(ui::chinese()?L"剩余按需文件待处理":L"Remaining on-demand files pending"),22,true));
-        body.Children().Append(text(hstring(ui::chinese()?L"同步已停止，不会自动重新连接。未下载的在线文件和不能核实的本地文件仍在原作用域。此前移动数量如果未保存在本次结果中，须查看原目录和恢复目录，不能假定已删除或释放空间。":L"Synchronization is stopped and cannot reconnect automatically. Online-only and unverified local files remain in the original scope. If previous move counts were not confirmed in this result, inspect the original and recovery folders; do not assume deletion or freed space.")));
-        auto status=raw_text(hstring(ui::chinese()?L"正在核对待处理状态…":L"Checking pending status…"));Automation::AutomationProperties::SetAutomationId(status,L"PendingWorkspaceStatus");body.Children().Append(status);
-        auto finish=button(hstring(ui::chinese()?L"保留剩余文件并完成移除":L"Keep remaining files and finish removal"));Automation::AutomationProperties::SetAutomationId(finish,L"PendingWorkspaceKeepLocalFinish");finish.IsEnabled(false);finish.Visibility(Visibility::Collapsed);
-        auto back=button(hstring(ui::chinese()?L"返回工作区选择器":L"Back to workspace chooser"));Automation::AutomationProperties::SetAutomationId(back,L"PendingWorkspaceBack");
-        auto weakFinish=winrt::make_weak(finish),weakBack=winrt::make_weak(back);auto weakStatus=winrt::make_weak(status);finish.Click([weakApp,weakFinish,weakBack,weakStatus](auto&&,auto&&){if(auto self=weakApp.get())if(auto f=weakFinish.get())if(auto b=weakBack.get())if(auto s=weakStatus.get())self->finish_pending_keep_local(f,b,s);});
+        auto body=StackPanel();body.Padding({28,24,28,28});body.Spacing(16);body.MaxWidth(580);body.HorizontalAlignment(HorizontalAlignment::Stretch);
+
+        // Top header with warning icon badge
+        auto headerRow=StackPanel();headerRow.Orientation(Orientation::Horizontal);headerRow.Spacing(14);headerRow.VerticalAlignment(VerticalAlignment::Center);
+        auto badge=Border();badge.Width(44);badge.Height(44);badge.CornerRadius({10,10,10,10});badge.Background(brush(255,185,0,34));
+        auto badgeIcon=glyph(L"\uE7BA",22);badgeIcon.HorizontalAlignment(HorizontalAlignment::Center);badgeIcon.VerticalAlignment(VerticalAlignment::Center);
+        badge.Child(badgeIcon);headerRow.Children().Append(badge);
+        auto headerText=StackPanel();headerText.Spacing(2);headerText.VerticalAlignment(VerticalAlignment::Center);
+        headerText.Children().Append(raw_text(hstring(ui::chinese()?L"剩余按需文件待处理":L"Remaining on-demand files pending"),22,true));
+        headerText.Children().Append(raw_subdued(hstring(workspace_label(profileId)),13));
+        headerRow.Children().Append(headerText);
+        body.Children().Append(headerRow);
+
+        // High-visibility safety InfoBar
+        InfoBar noticeBar;noticeBar.IsClosable(false);noticeBar.IsOpen(true);noticeBar.Severity(InfoBarSeverity::Warning);
+        noticeBar.Title(hstring(ui::chinese()?L"同步已停止，不会自动重新连接":L"Synchronization stopped; will not reconnect automatically"));
+        noticeBar.Message(hstring(ui::chinese()?L"未下载的在线文件和不能核实的本地文件仍在原作用域。此前移动数量如果未保存在本次结果中，须查看原目录和恢复目录，不能假定已删除或释放空间。":L"Online-only and unverified local files remain in the original scope. If previous move counts were not confirmed in this result, inspect the original and recovery folders; do not assume deletion or freed space."));
+        body.Children().Append(noticeBar);
+
+        // Fluent card for live recovery status & actions
+        auto actionContent=StackPanel();actionContent.Spacing(12);
+        auto statusBlock=raw_text(hstring(ui::chinese()?L"正在核对待处理状态…":L"Checking pending status…"),14);
+        statusBlock.TextWrapping(TextWrapping::Wrap);
+        Automation::AutomationProperties::SetAutomationId(statusBlock,L"PendingWorkspaceStatus");
+        actionContent.Children().Append(statusBlock);
+
+        auto actionsRow=StackPanel();actionsRow.Spacing(10);
+        auto finish=button(hstring(ui::chinese()?L"保留剩余文件并完成移除":L"Keep remaining files and finish removal"));
+        apply_accent_button(finish);finish.HorizontalAlignment(HorizontalAlignment::Stretch);finish.Padding({16,10,16,10});
+        Automation::AutomationProperties::SetAutomationId(finish,L"PendingWorkspaceKeepLocalFinish");finish.IsEnabled(false);finish.Visibility(Visibility::Collapsed);
+        auto back=button(hstring(ui::chinese()?L"返回工作区选择器":L"Back to workspace chooser"));
+        back.HorizontalAlignment(HorizontalAlignment::Stretch);back.Padding({16,10,16,10});
+        Automation::AutomationProperties::SetAutomationId(back,L"PendingWorkspaceBack");
+        auto weakFinish=winrt::make_weak(finish),weakBack=winrt::make_weak(back);auto weakStatus=winrt::make_weak(statusBlock);
+        finish.Click([weakApp,weakFinish,weakBack,weakStatus](auto&&,auto&&){if(auto self=weakApp.get())if(auto f=weakFinish.get())if(auto b=weakBack.get())if(auto s=weakStatus.get())self->finish_pending_keep_local(f,b,s);});
         back.Click([weakApp,weakStatus](auto&&,auto&&){if(auto self=weakApp.get()){if(self->workspaceRetireBusy||self->workspaceRetireProbeBusy||desktop_ipc::retirement_waiting()){if(auto s=weakStatus.get())s.Text(hstring(ui::chinese()?L"请等待本地通信自然结束，未启动其他操作。":L"Wait for natural desktop IPC exit; no further action started."));return;}try{open_workspace_chooser_process();self->settings.Close();}catch(...){if(auto s=weakStatus.get())s.Text(hstring(ui::chinese()?L"无法打开选择器，请关闭后重试。":L"Cannot open chooser; close and try again."));}}});
-        body.Children().Append(finish);body.Children().Append(back);auto scroll=ScrollViewer();scroll.Content(body);settings.Content(scroll);
+        actionsRow.Children().Append(finish);actionsRow.Children().Append(back);
+        actionContent.Children().Append(actionsRow);
+        body.Children().Append(setting_card(
+            hstring(ui::chinese()?L"待处理恢复与后续操作":L"Pending recovery & next steps"),
+            hstring(ui::chinese()?L"选择保留剩余文件并完成移除，或返回工作区选择器处理其他工作区。":L"Keep remaining files and finish removal, or return to the workspace chooser."),
+            actionContent));
+
+        auto scroll=ScrollViewer();scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);scroll.HorizontalContentAlignment(HorizontalAlignment::Stretch);scroll.Content(body);settings.Content(scroll);
         apply_window_icon(settings);apply_title_theme(settings,scroll.ActualTheme());
-        scroll.ActualThemeChanged([weakApp](FrameworkElement const& el,auto&&){if(auto self=weakApp.get();self&&!self->quitting&&self->settings)apply_title_theme(self->settings,el.ActualTheme());});
+        badgeIcon.Foreground(warning_brush(scroll.ActualTheme()));
+        scroll.ActualThemeChanged([weakApp,weakIcon=winrt::make_weak(badgeIcon)](FrameworkElement const& el,auto&&){
+            if(auto self=weakApp.get();self&&!self->quitting&&self->settings)apply_title_theme(self->settings,el.ActualTheme());
+            if(auto ic=weakIcon.get())ic.Foreground(warning_brush(el.ActualTheme()));
+        });
         bind_escape_key(scroll,[weakApp]{if(auto self=weakApp.get();self&&!self->quitting&&!self->workspaceRetireBusy&&!self->workspaceRetireProbeBusy&&!desktop_ipc::retirement_waiting()&&self->settings)self->settings.Close();});
-        settings.Activate();load_pending_recovery_action(finish,status);
+        settings.Activate();load_pending_recovery_action(finish,statusBlock);
     }
     void OnLaunched(LaunchActivatedEventArgs const&){
       try{
