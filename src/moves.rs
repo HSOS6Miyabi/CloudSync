@@ -84,6 +84,7 @@ fn verify_source(w:&Workspace,db:&Index,m:&MoveRequest)->Result<(Entries,Entries
     let indexed=db.subtree_entries(&m.source)?;
     if indexed.is_empty()||digest_tree(&indexed,&m.source,true)!=m.basis{return Err(ObservedMoveRefusal("stale move revision").into());}
     if !db.subtree_entries(&m.destination)?.is_empty(){return Err(ObservedMoveRefusal("indexed move destination exists").into());}
+    if db.has_case_collision(&m.destination)?{return Err(ObservedMoveRefusal("case collision in move destination").into());}
     // An absent leaf does not establish that its parent can accept a rename.
     if let Some((parent,_))=m.destination.rsplit_once('/'){
         if w.inspect(parent,None,true)?.kind!="dir"||db.entry(parent)?.kind!="dir"{
@@ -231,6 +232,21 @@ mod tests{
         db.recover(&w)?;
         assert_eq!(db.seq()?,seq);assert_eq!(fs::read(w.root.join(&m.source))?,b"note");
         assert!(!w.root.join("Filed").exists());
+        Ok(())
+    }
+    #[test]
+    fn move_destination_case_collision_refused_before_prepare()->Result<()>{
+        let (_t,w,mut db,m)=filed_move()?;
+        fs::create_dir(w.root.join("Filed"))?;
+        fs::write(w.root.join("Filed/NOTE.txt"),b"existing")?;
+        db.observe_scan(w.scan(&Entries::new(),true)?)?;
+        let before=db.db.total_changes();
+        let err=execute(&w,&mut db,m.clone()).unwrap_err();
+        assert!(err.is::<ObservedMoveRefusal>(),"{err:#}");
+        assert_eq!(db.db.total_changes(),before);
+        assert!(db.pending_move()?.is_none()&&db.move_receipt(&m)?.is_none());
+        assert_eq!(fs::read(w.root.join(&m.source))?,b"note");
+        assert_eq!(fs::read(w.root.join("Filed/NOTE.txt"))?,b"existing");
         Ok(())
     }
     #[cfg(any(windows,target_os="linux",target_os="macos"))]

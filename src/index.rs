@@ -5,6 +5,7 @@ use serde::{Deserialize,Serialize};
 use std::{collections::BTreeMap,path::Path};
 
 pub const RETENTION:u64=65536;
+const ADMISSION_COLLISION_SQL:&str="SELECT EXISTS(SELECT 1 FROM entries WHERE cloudsync_fold(path)=?1 AND path<>?2)";
 const PARTIAL_COLLISION_SQL:&str="SELECT EXISTS(SELECT 1 FROM entries e
     WHERE cloudsync_fold(e.path)=?1 AND e.path<>?2
     AND NOT EXISTS(SELECT 1 FROM scan_remove r WHERE r.path=e.path AND NOT EXISTS(SELECT 1 FROM scan_stage v WHERE v.path=e.path)))";
@@ -324,6 +325,15 @@ impl Index{
         t.commit()?;Ok(epoch)
     }
     pub fn entry(&self,p:&str)->Result<Entry>{get_entry(&self.db,p)}
+    pub(crate) fn has_case_collision(&self,path:&str)->Result<bool>{
+        let mut check=self.db.prepare_cached(ADMISSION_COLLISION_SQL)?;
+        // Probe each ancestor and the leaf with the same fold as scan_stage.
+        for end in path.match_indices('/').map(|(i,_)|i).chain([path.len()]){
+            let p=&path[..end];
+            if check.query_row(params![p.to_lowercase(),p],|r|r.get(0))?{return Ok(true);}
+        }
+        Ok(false)
+    }
     pub fn resolve_file(&self,path:&str,hash:&str,object_id:Option<&str>)->Result<(String,Entry)>{
         ensure!(valid_path(path)&&valid_hash(hash),"invalid file locator");
         let object=object_id.filter(|id|!id.is_empty());
@@ -1207,6 +1217,8 @@ mod indexed_observation_tests{
         };
         let collision=plan(PARTIAL_COLLISION_SQL,&[&"a",&"A"]);
         assert!(collision.iter().any(|s|s.contains("SEARCH")&&s.contains("entries_folded_path")),"{collision:?}");
+        let admission=plan(ADMISSION_COLLISION_SQL,&[&"a",&"A"]);
+        assert!(admission.iter().any(|s|s.contains("SEARCH")&&s.contains("entries_folded_path")),"{admission:?}");
         for sql in [PARTIAL_MOVE_SQL,FULL_MOVE_SQL]{
             let move_plan=plan(sql,&[&"a:1"]);
             assert!(move_plan.iter().any(|s|s.contains("SEARCH")&&s.contains("entries_file_key")),"{move_plan:?}");

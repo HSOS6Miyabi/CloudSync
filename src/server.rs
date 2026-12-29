@@ -1181,6 +1181,7 @@ impl Server{
         ensure!(m.epoch==db.epoch()?,"remote history changed");
         let old=db.entry(&m.path)?;
         ensure!(old.revision==m.basis,"stale revision");
+        if !old.exists()&&m.entry.exists(){ensure!(!db.has_case_collision(&m.path)?,"case collision in mutation path");}
         let actual=self.w.inspect(&m.path,None,true)?;
         // Equal bytes can belong to a newly replaced file. Reject a stale
         // indexed identity before reserving quota or journaling a restore.
@@ -1728,16 +1729,35 @@ async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
     // have completed, even when the HTTP caller disconnects.
     let guard=s.writes.clone().lock_owned().await;
     let task=tokio::spawn(async move{
+        let quota=writable&&s.storage.workspace_bytes!=0;
+        // Refresh quota-enabled writes before checking names, but keep name
+        // conflicts out of the quota error (507) path.
+        if quota{
+            let v=s.clone();
+            if let Err(e)=blocking(move||v.refresh(false)).await{return (StatusCode::INSUFFICIENT_STORAGE,e.1).into_response();}
+        }
+        let create=match req.method().as_str(){
+            "MKCOL"|"LOCK"=>Some(source.clone()), // LOCK can create a missing resource.
+            "PUT" if quota=>Some(source.clone()), // Otherwise checked in PUT preflight.
+            "COPY"|"MOVE"=>target.clone(),
+            _=>None,
+        };
+        if let Some(path)=create{
+            let v=s.clone();
+            if let Err(e)=blocking(move||{
+                ensure!(!v.db.lock().unwrap().has_case_collision(&path)?,"case collision in WebDAV destination");
+                Ok(())
+            }).await{return e.into_response();}
+        }
         if req.method()==axum::http::Method::PUT{
             return dav_put_stage::handle_dav_put(s,source,req,guard).await;
         }
-        if writable&&s.storage.workspace_bytes!=0{
+        if quota{
             let v=s.clone();let method=req.method().as_str().to_string();
             let dest=req.headers().get("destination").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<axum::http::Uri>().ok()).and_then(|u|dav_path(&s,u.path()).ok());
             let len=req.headers().get("content-length").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok());
             let source_name=dav_path(&s,req.uri().path()).ok();
             let checked=blocking(move||{
-                v.refresh(false)?;
                 let db=v.db.lock().unwrap();
                 match method.as_str(){
                     "PUT"=>{
