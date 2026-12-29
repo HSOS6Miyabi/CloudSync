@@ -13356,7 +13356,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void open_workspace_chooser(){
         settings=Window();settings.Title(hstring(ui::chinese()?L"CloudSync 工作区":L"CloudSync workspaces"));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,660,720,true);auto chooser=std::make_shared<ChooserState>();auto weakApp=get_weak();settings.AppWindow().Closing([chooser](auto&&,auto const& e){if(chooser->busy)e.Cancel(true);});settings.Closed([weakApp,chooser](auto&&,auto&&){chooser->closed.store(true);if(auto self=weakApp.get())self->quitting=true;Application::Current().Exit();});
-        auto body=StackPanel();body.Padding({20,18,20,20});body.Spacing(12);body.HorizontalAlignment(HorizontalAlignment::Stretch);
+        auto body=StackPanel();body.Padding({20,18,20,20});body.Spacing(12);body.HorizontalAlignment(HorizontalAlignment::Stretch);body.MaxWidth(800);
 
         // Top brand header: responsive 2-column Grid(Auto, Star) with accent-harmonized badge
         auto headerRow=Grid();headerRow.ColumnSpacing(14);col_def(headerRow,GridUnitType::Auto);col_def(headerRow,GridUnitType::Star);
