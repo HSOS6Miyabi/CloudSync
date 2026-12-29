@@ -44,15 +44,49 @@ inline std::wstring summary(Draft const& d,bool zh){
 }
 inline TextBlock label(std::wstring const& s,double size=14){TextBlock x;x.Text(hstring(s));x.FontSize(size);x.TextWrapping(TextWrapping::Wrap);return x;}
 template<class T> T id(T const& c,wchar_t const* s){AutomationProperties::SetAutomationId(c,hstring(s));return c;}
+inline ListView make_list_view(wchar_t const* automationId,std::wstring const& accessibleName,double maxHeight){
+ ListView lv=id(ListView(),automationId);
+ lv.SelectionMode(ListViewSelectionMode::Single);
+ lv.MaxHeight(maxHeight);
+ lv.Padding({0,2,0,2});
+ lv.CornerRadius({8,8,8,8});
+ lv.HorizontalAlignment(HorizontalAlignment::Stretch);
+ lv.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+ AutomationProperties::SetName(lv,hstring(accessibleName));
+ return lv;
+}
+inline ListViewItem make_list_item(std::wstring const& text){
+ ListViewItem item;
+ auto content=label(text,14);
+ content.Margin({0,2,0,2});
+ item.Content(content);
+ item.MinHeight(38);
+ item.Padding({10,4,10,4});
+ item.Margin({0,2,0,2});
+ item.CornerRadius({6,6,6,6});
+ item.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+ AutomationProperties::SetName(item,hstring(text));
+ return item;
+}
+inline void apply_accent_style(Button const& target) noexcept{
+ try{
+  if(auto app=Application::Current()){
+   if(auto found=app.Resources().TryLookup(box_value(L"AccentButtonStyle"))){
+    if(auto style=found.try_as<Style>())target.Style(style);
+   }
+  }
+ }catch(...){}
+}
 struct Dialog{
- bool zh;Draft draft;ScrollViewer view;ListBox backend,scope;RadioButton legacy,twoWay,managed;StackPanel twoWayOptions;
+ bool zh;Draft draft;ScrollViewer view;ListView backend,scope;RadioButton legacy,twoWay,managed;StackPanel twoWayOptions;
  CheckBox localDeletion,remoteDeletion;TextBlock review,explanation;Button reviewButton,connectDisabled,cancelButton;unsigned reviews=0;bool updating=false,cancelled=false;
  explicit Dialog(bool cn):zh(cn){
   // Native standalone scrollable page; no modal acrylic resource dependency.
   StackPanel body;body.Spacing(12);body.Padding({22,18,22,22});body.MaxWidth(760);body.HorizontalAlignment(HorizontalAlignment::Center);body.Children().Append(label(l(zh,L"Synchronization direction — proposal",L"同步方向 · 设计预览"),24));
   body.Children().Append(label(l(zh,L"Existing configurations stay one-way. This separate mode does not automatically upgrade or migrate them.",L"原有配置继续单向同步。新双向模式是独立方案，不自动升级或迁移。"),13));
-  body.Children().Append(label(l(zh,L"Storage provider (preview)",L"存储类型（预览）"),16));backend=id(ListBox(),L"OrdinaryPreviewBackend");backend.MaxHeight(160);backend.HorizontalAlignment(HorizontalAlignment::Stretch);
-  for(auto name:zh?names_zh:names)backend.Items().Append(box_value(hstring(name)));backend.SelectedIndex(0);body.Children().Append(backend);
+  auto backendHeading=l(zh,L"Storage provider (preview)",L"存储类型（预览）");
+  body.Children().Append(label(backendHeading,16));backend=make_list_view(L"OrdinaryPreviewBackend",backendHeading,220);
+  for(auto name:zh?names_zh:names)backend.Items().Append(make_list_item(name));backend.SelectedIndex(0);body.Children().Append(backend);
   legacy=id(RadioButton(),L"OrdinaryPreviewLegacy");legacy.GroupName(L"OrdinaryDirection");legacy.IsChecked(true);
   legacy.Content(box_value(hstring(l(zh,L"Existing one-way mirror (local → destination)",L"原有单向镜像（本地 → 目标）"))));body.Children().Append(legacy);
   twoWay=id(RadioButton(),L"OrdinaryPreviewTwoWay");twoWay.GroupName(L"OrdinaryDirection");
@@ -61,14 +95,15 @@ struct Dialog{
   twoWayOptions=StackPanel();twoWayOptions.Spacing(9);
   twoWayOptions.Children().Append(label(l(zh,L"Initial scan and conflicts",L"首次扫描与冲突处理"),16));
   explanation=label(L"",13);twoWayOptions.Children().Append(explanation);
-  twoWayOptions.Children().Append(label(l(zh,L"Selective sync scope",L"选择性同步范围"),16));scope=id(ListBox(),L"OrdinaryPreviewScope");scope.MaxHeight(90);
-  scope.Items().Append(box_value(hstring(l(zh,L"Entire explicitly authorized root",L"整个明确授权的根目录"))));
-  scope.Items().Append(box_value(hstring(l(zh,L"Choose folders before connecting",L"连接前选择目录"))));scope.SelectedIndex(0);scope.HorizontalAlignment(HorizontalAlignment::Stretch);twoWayOptions.Children().Append(scope);
+  auto scopeHeading=l(zh,L"Selective sync scope",L"选择性同步范围");
+  twoWayOptions.Children().Append(label(scopeHeading,16));scope=make_list_view(L"OrdinaryPreviewScope",scopeHeading,110);
+  scope.Items().Append(make_list_item(l(zh,L"Entire explicitly authorized root",L"整个明确授权的根目录")));
+  scope.Items().Append(make_list_item(l(zh,L"Choose folders before connecting",L"连接前选择目录")));scope.SelectedIndex(0);twoWayOptions.Children().Append(scope);
   twoWayOptions.Children().Append(label(l(zh,L"Deletion protection (both off by default)",L"删除保护（两个方向默认关闭）"),16));
   localDeletion=id(CheckBox(),L"OrdinaryPreviewLocalDelete");localDeletion.IsChecked(false);localDeletion.Content(box_value(hstring(l(zh,L"Local deletion may remove the destination copy",L"本地删除后可删除远端副本"))));twoWayOptions.Children().Append(localDeletion);
   remoteDeletion=id(CheckBox(),L"OrdinaryPreviewRemoteDelete");remoteDeletion.IsChecked(false);remoteDeletion.Content(box_value(hstring(l(zh,L"Destination deletion may remove the local copy",L"远端删除后可删除本地副本"))));twoWayOptions.Children().Append(remoteDeletion);
   twoWayOptions.Children().Append(label(l(zh,L"Deletion requires confirmed baseline and safe preconditions. Scope changes never delete excluded data.",L"删除须确认基线和安全条件。改变同步范围不会删除未选数据。"),13));body.Children().Append(twoWayOptions);
-  reviewButton=id(Button(),L"OrdinaryPreviewReview");reviewButton.Content(box_value(hstring(l(zh,L"Review proposed settings",L"核对方案"))));body.Children().Append(reviewButton);
+  reviewButton=id(Button(),L"OrdinaryPreviewReview");reviewButton.Content(box_value(hstring(l(zh,L"Review proposed settings",L"核对方案"))));apply_accent_style(reviewButton);body.Children().Append(reviewButton);
   review=id(label(L"",13),L"OrdinaryPreviewSummary");body.Children().Append(review);
   connectDisabled=id(Button(),L"OrdinaryPreviewUnavailableConnect");connectDisabled.Content(box_value(hstring(l(zh,L"Connect (not available in this preview)",L"连接（能力尚未验证）"))));connectDisabled.IsEnabled(false);body.Children().Append(connectDisabled);
   cancelButton=id(Button(),L"OrdinaryPreviewCancel");cancelButton.Content(box_value(hstring(l(zh,L"Cancel proposal",L"取消方案"))));body.Children().Append(cancelButton);view.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);view.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);view.Content(body);
@@ -79,7 +114,7 @@ struct Dialog{
  }
  void capture(){
   updating=true;draft.set_direction(managed.IsChecked()&&managed.IsChecked().Value()?Direction::ManagedPreview:twoWay.IsChecked()&&twoWay.IsChecked().Value()?Direction::TwoWayPreview:Direction::LegacyOneWay);
-  draft.backend=backend.SelectedIndex();draft.scope=scope.SelectedIndex()==1?Scope::SelectedFolders:Scope::AuthorizedRoot;
+  int selectedBackend=backend.SelectedIndex();draft.backend=(selectedBackend>=0&&selectedBackend<6)?selectedBackend:0;draft.scope=scope.SelectedIndex()==1?Scope::SelectedFolders:Scope::AuthorizedRoot;
   bool selected=draft.direction!=Direction::LegacyOneWay;twoWayOptions.Visibility(selected?Visibility::Visible:Visibility::Collapsed);
   explanation.Text(hstring(draft.direction==Direction::ManagedPreview?l(zh,L"CS-managed coordination stores immutable objects and an authenticated manifest. It differs from the ordinary visible file tree and requires explicit selection. New empty Local profiles are the first planned target; existing data migration requires separate confirmation. Encryption and self-hosted previews require a shared master key. Both confirmed conflict revisions are retained.",L"CS 受管理协调保存不可变对象和认证清单，底层表示区别于普通可见文件树，须明确选择。全新空本地配置优先；已有数据迁移须单独确认。加密与自托管预览须有共享密钥。保留双方已确认的冲突版本。"):l(zh,L"Verify both sides independently. Unobserved items are not deletions. If both sides changed, retain both existing versions in place for review.",L"独立确认两端。未观察的对象不视为删除。两端均有修改时，双方版本原位保留并标记待处理。")));
   localDeletion.IsEnabled(selected);remoteDeletion.IsEnabled(selected);

@@ -608,7 +608,7 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
     Button saveRuleBtn{nullptr};
     Button resetRuleBtn{nullptr};
 
-    ListBox ruleList{nullptr};
+    ListView ruleList{nullptr};
     Button removeSelectedBtn{nullptr};
 
     void clear_controls() noexcept {
@@ -726,7 +726,7 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
 
                 StackPanel rowBody;
                 rowBody.Spacing(2);
-                rowBody.Padding({0, 4, 0, 4});
+                rowBody.Padding({0, 2, 0, 2});
                 TextBlock titleBlock;
                 titleBlock.Text(hstring(titleStr));
                 titleBlock.FontSize(13);
@@ -743,8 +743,12 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
                 apply_secondary_foreground(detailBlock);
                 rowBody.Children().Append(detailBlock);
 
-                ListBoxItem row;
+                ListViewItem row;
                 row.Content(rowBody);
+                row.MinHeight(44);
+                row.Padding({10, 6, 10, 6});
+                row.Margin({0, 2, 0, 2});
+                row.CornerRadius({6, 6, 6, 6});
                 row.HorizontalContentAlignment(HorizontalAlignment::Stretch);
                 ToolTipService::SetToolTip(row, box_value(hstring(fullStr)));
                 Automation::AutomationProperties::SetName(row, hstring(fullStr));
@@ -1365,8 +1369,12 @@ inline winrt::fire_and_forget show_dialog(
     listSection.Children().Append(raw_text(hstring(tr_text(
         L"3. Configured subfolder and file rules",
         L"3. 已配置的子文件夹与单文件规则列表")), 15, true));
-    state->ruleList = ListBox();
+    state->ruleList = ListView();
+    state->ruleList.SelectionMode(ListViewSelectionMode::Single);
     state->ruleList.MaxHeight(190);
+    state->ruleList.Padding({0, 2, 0, 2});
+    state->ruleList.CornerRadius({8, 8, 8, 8});
+    state->ruleList.HorizontalAlignment(HorizontalAlignment::Stretch);
     state->ruleList.HorizontalContentAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(state->ruleList, L"ProcessorPolicyRuleList");
     Automation::AutomationProperties::SetName(state->ruleList, hstring(tr_text(
