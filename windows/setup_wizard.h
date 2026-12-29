@@ -10,6 +10,7 @@
 #include "wizard_footer_layout.h"
 #include "wizard_close_gate.h"
 #include "direct_deletion_notice.h"
+#include "cloud_drive_config_ui.h"
 #include <cstddef>
 #include <cwctype>
 #include <filesystem>
@@ -19,10 +20,12 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifndef CLOUDSYNC_CLOUD_DRIVE_CONFIG_PURE_TEST
 #include <winhttp.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <winrt/Windows.System.h>
+#endif
 
 namespace setup_ui {
 namespace fs=std::filesystem;
@@ -53,12 +56,36 @@ inline std::optional<bool> wps_cloud_config(Options const& options) {
 // Read status must be supplied by the typed registry boundary, never by a
 // generic fallback. Confirmed missing preserves the original default.
 enum class PersistedModeRead { Missing, Present, Unreadable };
+// Cloud Drive providers (Google Drive = 5, OneDrive = 6). Registry value 4
+// remains unsupported.
+constexpr int google_drive_mode=5;
+constexpr int google_drive_combo_index=4;
+constexpr int onedrive_mode=6;
+constexpr int onedrive_combo_index=5;
+constexpr int settings_combo_index(int mode) noexcept {
+    if(mode==onedrive_mode)return onedrive_combo_index;
+    return mode==google_drive_mode?google_drive_combo_index:mode;
+}
+constexpr int mode_for_combo(int index) noexcept {
+    if(index==onedrive_combo_index)return onedrive_mode;
+    return index==google_drive_combo_index?google_drive_mode:index;
+}
 constexpr std::optional<int> checked_persisted_mode(PersistedModeRead state,std::wstring_view raw={}) noexcept {
     if(state==PersistedModeRead::Missing)return 0;
     if(state!=PersistedModeRead::Present)return std::nullopt;
+    if(raw==L"5")return google_drive_mode;
+    if(raw==L"6")return onedrive_mode;
     if(raw.size()!=1||raw[0]<L'0'||raw[0]>L'3')return std::nullopt;
     return int(raw[0]-L'0');
 }
+static_assert(!checked_persisted_mode(PersistedModeRead::Present,L"4"));
+static_assert(checked_persisted_mode(PersistedModeRead::Present,L"5")==google_drive_mode);
+static_assert(mode_for_combo(settings_combo_index(google_drive_mode))==google_drive_mode);
+static_assert(!checked_persisted_mode(PersistedModeRead::Present,L"05"));
+static_assert(checked_persisted_mode(PersistedModeRead::Present,L"6")==onedrive_mode);
+static_assert(mode_for_combo(settings_combo_index(onedrive_mode))==onedrive_mode);
+static_assert(!checked_persisted_mode(PersistedModeRead::Present,L"06"));
+static_assert(!checked_persisted_mode(PersistedModeRead::Present,L"7"));
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 static_assert(checked_persisted_mode(PersistedModeRead::Missing)==0);
 static_assert(!checked_persisted_mode(PersistedModeRead::Unreadable));
@@ -67,24 +94,30 @@ static_assert(checked_persisted_mode(PersistedModeRead::Present,L"1")==1);
 static_assert(checked_persisted_mode(PersistedModeRead::Present,L"2")==2);
 static_assert(checked_persisted_mode(PersistedModeRead::Present,L"3")==3);
 static_assert(!checked_persisted_mode(PersistedModeRead::Present,L""));
-static_assert(!checked_persisted_mode(PersistedModeRead::Present,L"4"));
 static_assert(!checked_persisted_mode(PersistedModeRead::Present,L"-1"));
 static_assert(!checked_persisted_mode(PersistedModeRead::Present,L"1extra"));
 static_assert(!checked_persisted_mode(PersistedModeRead::Present,L"ordinary-local"));
 static_assert(!checked_persisted_mode(PersistedModeRead::Present,L" 0"));
 static_assert(!checked_persisted_mode(PersistedModeRead::Present,L"00"));
 #endif
-enum class Mode { Server=0, Direct=1, Wps=2, Restic=3 };
+enum class Mode { Server=0, Direct=1, Wps=2, Restic=3, GoogleDrive=4, OneDrive=5 };
 enum class Step { Welcome=0, Configure=1, Folder=2, Safety=3, Review=4, Result=5 };
+// Preserve mode_count = 4 for the primary 2x2 grid (mode_card(0..3), mode_button(0..3));
+// Google Drive & OneDrive live in the dedicated Cloud Drives section below them.
 constexpr int mode_count=4;
 constexpr int last_form_step=static_cast<int>(Step::Review); // 4
 constexpr int wizard_step_count=5;                            // Welcome..Review
+constexpr bool is_cloud_drive_mode(Mode mode) noexcept {
+    return mode==Mode::GoogleDrive||mode==Mode::OneDrive;
+}
 
 inline int settings_mode_index(Mode mode){
     switch(mode){
         case Mode::Direct:return 1;
         case Mode::Restic:return 2;
         case Mode::Wps:return 3;
+        case Mode::GoogleDrive:return google_drive_mode;
+        case Mode::OneDrive:return onedrive_mode;
         default:return 0;
     }
 }
@@ -93,6 +126,8 @@ inline Mode mode_from_settings_index(int index){
         case 1:return Mode::Direct;
         case 2:return Mode::Restic;
         case 3:return Mode::Wps;
+        case google_drive_mode:return Mode::GoogleDrive;
+        case onedrive_mode:return Mode::OneDrive;
         default:return Mode::Server;
     }
 }
@@ -101,6 +136,8 @@ inline wchar_t const* mode_key(Mode mode){
         case Mode::Direct:return L"direct";
         case Mode::Wps:return L"wps";
         case Mode::Restic:return L"restic";
+        case Mode::GoogleDrive:return L"google-drive";
+        case Mode::OneDrive:return L"onedrive";
         default:return L"server";
     }
 }
@@ -108,6 +145,8 @@ inline Mode mode_from_key(std::wstring_view key){
     if(key==L"direct")return Mode::Direct;
     if(key==L"wps")return Mode::Wps;
     if(key==L"restic")return Mode::Restic;
+    if(key==L"google-drive")return Mode::GoogleDrive;
+    if(key==L"onedrive")return Mode::OneDrive;
     return Mode::Server;
 }
 inline wchar_t const* mode_title(Mode mode){
@@ -115,6 +154,8 @@ inline wchar_t const* mode_title(Mode mode){
         case Mode::Direct:return L"Direct storage";
         case Mode::Wps:return L"WPS 365";
         case Mode::Restic:return L"Restic (advanced)";
+        case Mode::GoogleDrive:return L"Google Drive";
+        case Mode::OneDrive:return L"Microsoft OneDrive (Personal & Business)";
         default:return L"CloudSync Server";
     }
 }
@@ -123,15 +164,19 @@ inline wchar_t const* mode_card_description(Mode mode){
         case Mode::Direct:return L"One workspace mirrors local files to local storage, S3, WebDAV, FTP, FTPS or SFTP. This is one-way, not multi-device sync.";
         case Mode::Wps:return L"Sync with your WPS 365 cloud drive. Guided WPS sign-in opens in CloudSync and stays in charge of the WPS cookie.";
         case Mode::Restic:return L"Advanced: attach an existing encrypted Restic repository as a versioned, snapshot-backed workspace.";
+        case Mode::GoogleDrive:return L"Two-way ordinary-file sync with Google Drive using OAuth credentials referenced by environment variable name. Deletion propagation stays off.";
+        case Mode::OneDrive:return L"Two-way ordinary-file sync with Microsoft OneDrive (Personal & Business) using OAuth credentials referenced by environment variable name. Deletion propagation stays off.";
         default:return L"Sync a local folder with a CloudSync server that you or your team run. Best when you already have a server address and access token.";
     }
 }
 inline wchar_t const* mode_card_glyph(Mode mode){
     switch(mode){
-        case Mode::Direct:return L"\uE7F4"; // storage/drive
-        case Mode::Wps:return L"\uE8A5";    // cloud document
-        case Mode::Restic:return L"\uE81C"; // history
-        default:return L"\uE968";           // server
+        case Mode::Direct:return L"\uE7F4";      // storage/drive
+        case Mode::Wps:return L"\uE8A5";         // cloud document
+        case Mode::Restic:return L"\uE81C";      // history
+        case Mode::GoogleDrive:return L"\uE753"; // cloud
+        case Mode::OneDrive:return L"\uE753";    // cloud
+        default:return L"\uE968";                // server
     }
 }
 inline wchar_t const* step_title(Step step){
@@ -351,6 +396,14 @@ inline std::wstring configure_problem(Values const& values){
             auto label=restic_label_problem(values.restic_label);if(!label.empty())return label;
             return restic_password_problem(values.restic_password);
         }
+        case Mode::OneDrive:
+            if(trim_copy(values.storage_config).empty())
+                return L"Import an existing OneDrive JSON configuration, or create one visually.";
+            return {};
+        case Mode::GoogleDrive:
+            if(trim_copy(values.storage_config).empty())
+                return L"Import an existing Google Drive JSON configuration, or create one visually.";
+            return {};
     }
     return {};
 }
@@ -369,6 +422,23 @@ inline std::wstring folder_problem(Values const& values){
         return inner?path:value.wstring();
     };
     auto canonicalFolder=canon(folder),canonicalState=canon(state);
+    if(values.mode==Mode::OneDrive){
+        if(cloud_drive_config_ui::paths_overlap(state,folder))
+            return L"Choose a separate external index directory outside the OneDrive local sync folder.";
+        auto cfg=trim_copy(values.storage_config);
+        if(!cfg.empty()){
+            if(auto overlap=cloud_drive_config_ui::validate_config_output_path(cfg,folder,state);!overlap.empty())
+                return overlap;
+        }
+        return {};
+    }
+    if(values.mode==Mode::GoogleDrive){
+        auto cfg=trim_copy(values.storage_config);
+        if(!cfg.empty()){
+            if(auto overlap=cloud_drive_config_ui::validate_config_output_path(cfg,folder,state);!overlap.empty())
+                return overlap;
+        }
+    }
     if(exact_internal_index_path(folder,state)){
         if(!safe_internal_index_directories(folder))return L"The recommended index must not be a file or a reparse point.";
         // The backend verifies ownership and creates its hidden marker and lock.
@@ -415,14 +485,23 @@ inline std::wstring deletion_effect(Mode mode,bool propagate){
                 :L"Off — counterpart copies are retained. Deleted items may reappear on the side where they were deleted during the next sync.";
         case Mode::Restic:
             return L"Off — snapshots are never overwritten. Deleting a local file only omits it from future snapshots; earlier snapshots still contain it.";
+        case Mode::GoogleDrive:
+        case Mode::OneDrive:
+            return L"Off (fixed) — two-way ordinary-file sync retains counterpart copies and does not propagate deletions.";
     }
     return {};
 }
 inline std::wstring on_demand_effect(Mode mode,bool supported,bool on){
     if(mode==Mode::Direct)
         return L"Files On-Demand is unavailable for one-way direct storage.";
+    if(is_cloud_drive_mode(mode))
+        return L"Off — ordinary local files are synchronized directly without Windows Cloud Filter placeholders.";
     if(mode==Mode::Restic)
+#ifndef CLOUDSYNC_CLOUD_DRIVE_CONFIG_PURE_TEST
         return ui::chinese()?L"Restic 工作区基于快照，必须使用 NTFS 和 Windows Cloud Filter 按需还原文件。连接时验证实际支持，不能关闭按需文件。":L"Restic workspaces require NTFS and Windows Cloud Filter to materialize snapshot-backed files on demand. Support is verified when connecting; Files On-Demand cannot be turned off in Restic mode.";
+#else
+        return L"Restic workspaces require NTFS and Windows Cloud Filter to materialize snapshot-backed files on demand. Support is verified when connecting; Files On-Demand cannot be turned off in Restic mode.";
+#endif
     if(!supported)
         return L"Unavailable on this PC (requires NTFS and Windows Cloud Filter) — files download normally.";
     return on
@@ -449,10 +528,14 @@ inline std::wstring endpoint_summary(Mode mode,std::wstring const& target,bool e
             return target;
         case Mode::Restic:
             return target+L" · "+secret_effect(entered,remember,true);
+        case Mode::GoogleDrive:
+        case Mode::OneDrive:
+            return target;
     }
     return target;
 }
 
+#ifndef CLOUDSYNC_CLOUD_DRIVE_CONFIG_PURE_TEST
 // ---- Server access test (WinHTTP) ---------------------------------------
 inline std::wstring winhttp_problem_key(DWORD error){
     switch(error){
@@ -541,6 +624,7 @@ struct Initial{
     bool remember_token=false,cloud_on=false,direct_delete=false,direct_initialize=false;
     bool native_cloud=false,wps_conflict_keep_both=true,wps_delete=false,wps_cloud_on=false;
     bool preselect_explicit_fresh_wps=false;
+    std::wstring profile_id;
 };
 struct Final{
     int mode_index=0;
@@ -565,6 +649,10 @@ struct Host{
     std::function<void()> mount;
     std::function<void()> open_folder;
     std::function<void(bool,bool)> closed;
+    // Optional hooks for OneDrive / Google Drive visual JSON builder & index recommendation.
+    // Safe defaults are used automatically when omitted so existing callers compile unchanged.
+    std::function<void(int,std::wstring const&,std::wstring const&,std::wstring const&,std::function<void(std::wstring const&)>)> open_cloud_drive_config;
+    std::function<std::wstring(int,std::wstring const&)> recommended_index;
 };
 
 class WizardUi:public std::enable_shared_from_this<WizardUi>{
@@ -575,7 +663,6 @@ public:
         theme_=host_.theme?host_.theme():ElementTheme::Light;
         root_=Grid();root_.Visibility(Visibility::Collapsed);root_.IsTabStop(false);
         root_.TabFocusNavigation(Microsoft::UI::Xaml::Input::KeyboardNavigationMode::Cycle);
-        root_.Background(brush(243,243,243));
         Automation::AutomationProperties::SetAutomationId(root_,hstring(L"SetupWizardOverlay"));
         root_.PreviewKeyDown([weak=weak_from_this()](auto&&,Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const& args){
             auto self=weak.lock();
@@ -667,8 +754,14 @@ public:
     Button choose_config_button() const{return chooseConfigBtn_;}
     Button edit_config_button() const{return editConfigBtn_;}
     Button open_wps_button() const{return openWpsBtn_;}
+    Button create_cloud_drive_config_button() const{return createCloudDriveBtn_;}
+    Button recheck_cloud_drive_env_button() const{return recheckCloudDriveEnvBtn_;}
     RadioButton mode_button(int index) const{return index>=0&&index<mode_count?modeButtons_[index]:nullptr;}
     Border mode_card(int index) const{return index>=0&&index<mode_count?modeCards_[index]:nullptr;}
+    RadioButton onedrive_button() const{return oneDriveBtn_;}
+    RadioButton google_drive_button() const{return googleDriveBtn_;}
+    Border onedrive_card() const{return oneDriveCard_;}
+    Border google_drive_card() const{return googleDriveCard_;}
     RadioButton conflict_keep_button() const{return conflictKeepBtn_;}
     RadioButton conflict_latest_button() const{return conflictLatestBtn_;}
     ToggleSwitch delete_toggle() const{return deleteToggle_;}
@@ -688,9 +781,9 @@ public:
         if(!root_)return;
         root_.RequestedTheme(theme);
         bool dark=theme==ElementTheme::Dark;
-        root_.Background(brush(dark?24:243,dark?24:243,dark?24:243));
-        panel_.Background(brush(dark?38:252,dark?38:252,dark?38:252));
-        panel_.BorderBrush(brush(dark?72:212,dark?72:212,dark?72:212));
+        root_.Background(lookup_theme_brush(L"SolidBackgroundFillColorBaseBrush",theme_,dark?brush(24,24,24):brush(243,243,243)));
+        panel_.Background(lookup_theme_brush(L"LayerFillColorDefaultBrush",theme_,dark?brush(38,38,38):brush(252,252,252)));
+        panel_.BorderBrush(lookup_theme_brush(L"CardStrokeColorDefaultBrush",theme_,dark?brush(72,72,72):brush(212,212,212)));
         footer_.BorderBrush(brush(128,128,128,dark?55:45));
         auto accentText=accent_text_brush(theme_);
         auto accentFill=accent_fill_brush(theme_);
@@ -715,6 +808,7 @@ public:
             cardItem.Background(cardBg);
             cardItem.BorderBrush(cardBorder);
         }
+        if(cloudDriveEnvPanel_)refresh_cloud_drive_env_panel();
         if(deleteNote_)update_safety_notes();
         style_mode_cards();
     }
@@ -730,8 +824,8 @@ public:
         server_url_=initial.server_url;token_=initial.token;storage_config_=initial.storage_config;
         restic_password_=initial.restic_password;restic_label_=initial.restic_label;
         local_folder_=initial.root;state_folder_=initial.state;
-        automatic_state_=default_index_selected(local_folder_,state_folder_);
-        if(automatic_state_)state_folder_=default_index_directory(local_folder_);
+        automatic_state_=is_recommended_state_selected(local_folder_,state_folder_);
+        if(automatic_state_)state_folder_=recommended_index_directory();
         remember_token_=initial.remember_token||(initial.token.empty()&&initial.restic_password.empty());
         conflict_keep_both_=true;delete_propagation_=false;on_demand_=false;mount_after_=false;mount_requested_=false;
         direct_choice_=DirectStartChoice::Unchosen;direct_choice_config_.clear();direct_choice_root_.clear();direct_choice_state_.clear();
@@ -756,7 +850,15 @@ public:
     }
     void choose_mode(Mode mode){
         if(!active_||testing_||connecting_||connected_)return;
+        const bool wasOneDrive=mode_==Mode::OneDrive;
         if(mode_!=mode)direct_choice_=DirectStartChoice::Unchosen;mode_=mode;mode_chosen_=true;
+        if(automatic_state_||(mode_==Mode::OneDrive&&(trim_copy(state_folder_).empty()||default_index_selected(local_folder_,state_folder_)))){
+            automatic_state_=true;
+            state_folder_=recommended_index_directory();
+        }else if(wasOneDrive&&mode_!=Mode::OneDrive&&normalized_path_key(trim_copy(state_folder_))==normalized_path_key(recommended_onedrive_index_directory())){
+            automatic_state_=true;
+            state_folder_=recommended_index_directory();
+        }
         error_.clear();status_.clear();test_message_.clear();test_passed_=false;status_kind_=0;test_status_kind_=0;
         apply_mode_defaults();
         if(errorText_){errorText_.Text(L"");errorText_.Visibility(Visibility::Collapsed);}
@@ -838,7 +940,13 @@ public:
         if(!problem.empty()){error_=ui::tr(problem);test_passed_=false;test_message_.clear();test_status_kind_=0;render();return;}
         error_.clear();status_.clear();status_kind_=0;test_passed_=false;test_status_kind_=0;
         testing_=true;
-        test_message_=ui::tr(mode_==Mode::Server?L"Connecting to the server…":mode_==Mode::Direct?L"Testing storage access — creates, reads back and attempts to remove one temporary test object…":mode_==Mode::Wps?(ui::chinese()?L"正在只读验证 WPS 365 登录和空间列表…":L"Checking WPS 365 sign-in and space listing (read-only)…"):L"Testing the Restic repository — listing snapshots…");
+        test_message_=ui::tr(
+            mode_==Mode::Server?L"Connecting to the server…":
+            mode_==Mode::Direct?L"Testing storage access — creates, reads back and attempts to remove one temporary test object…":
+            mode_==Mode::Wps?(ui::chinese()?L"正在只读验证 WPS 365 登录和空间列表…":L"Checking WPS 365 sign-in and space listing (read-only)…"):
+            mode_==Mode::OneDrive?(ui::chinese()?L"正在只读验证 OneDrive 访问权限…":L"Checking OneDrive access in read-only mode…"):
+            mode_==Mode::GoogleDrive?(ui::chinese()?L"正在只读验证 Google Drive 访问权限…":L"Checking Google Drive access in read-only mode…"):
+            L"Testing the Restic repository — listing snapshots…");
         render();
         test_access_async();
     }
@@ -1113,7 +1221,9 @@ private:
         eyebrowIcon_=nullptr;eyebrowText_=nullptr;testSpinner_=nullptr;statusSpinner_=nullptr;
         nextBtn_=nullptr;backBtn_=nullptr;skipBtn_=nullptr;cancelBtn_=nullptr;testBtn_=nullptr;doneBtn_=nullptr;mountBtn_=nullptr;openFolderBtn_=nullptr;
         chooseConfigBtn_=nullptr;editConfigBtn_=nullptr;openWpsBtn_=nullptr;applyWpsPathBtn_=nullptr;deleteBothOffBtn_=nullptr;
+        createCloudDriveBtn_=nullptr;recheckCloudDriveEnvBtn_=nullptr;cloudDriveEnvPanel_=nullptr;
         for(auto& button:modeButtons_)button=nullptr;for(auto& card:modeCards_)card=nullptr;for(auto& icon:modeIcons_)icon=nullptr;
+        oneDriveBtn_=nullptr;googleDriveBtn_=nullptr;oneDriveCard_=nullptr;googleDriveCard_=nullptr;oneDriveIcon_=nullptr;googleDriveIcon_=nullptr;
         conflictKeepBtn_=nullptr;conflictLatestBtn_=nullptr;deleteToggle_=nullptr;onDemandToggle_=nullptr;mountToggle_=nullptr;rememberToggle_=nullptr;
         directExistingBtn_=nullptr;directInitializeBtn_=nullptr;
         serverUrlBox_=nullptr;tokenBox_=nullptr;rootBox_=nullptr;stateBox_=nullptr;storagePathBox_=nullptr;resticPasswordBox_=nullptr;resticLabelBox_=nullptr;
@@ -1169,6 +1279,17 @@ private:
                 }else name+=ui::tr(L"Entire WPS drive");
                 if(wps_cloud_config(options).value_or(false))name+=ui::tr(L" · Files On-Demand");
                 name+=ui::tr(options.contains(L"conflict_policy")&&options.at(L"conflict_policy")==L"latest"?L" · Conflicts: latest":L" · Conflicts: copies");
+                storageCache_.description=std::move(name);
+            }else if(backend==L"onedrive"){
+                std::wstring name=L"Microsoft OneDrive";
+                if(options.contains(L"account_type")&&!options.at(L"account_type").empty())name+=L" · "+options.at(L"account_type");
+                if(options.contains(L"root")&&!options.at(L"root").empty())name+=L" · "+options.at(L"root");
+                else name+=ui::chinese()?L" · 整个云盘":L" · Entire drive";
+                storageCache_.description=std::move(name);
+            }else if(backend==L"google-drive"){
+                std::wstring name=L"Google Drive";
+                if(options.contains(L"root_id")&&!options.at(L"root_id").empty())name+=L" · root_id: "+options.at(L"root_id");
+                if(options.contains(L"drive_id")&&!options.at(L"drive_id").empty())name+=L" · Shared Drive";
                 storageCache_.description=std::move(name);
             }else{
                 std::wstring name;
@@ -1236,6 +1357,22 @@ private:
             if(backend!=L"wps")return L"The selected configuration must be a WPS 365 configuration. Complete the WPS 365 guided setup first.";
             return {};
         }
+        if(mode_==Mode::OneDrive){
+            std::wstring err;
+            auto raw=cloud_drive_config_ui::read_json_file(fs::path(path),err);
+            if(!raw)return err.empty()?L"The selected OneDrive JSON configuration could not be read.":err;
+            if(!cloud_drive_config_ui::parse_onedrive_json(*raw,&err))
+                return err.empty()?L"Choose a Microsoft OneDrive JSON configuration with backend onedrive.":err;
+            return {};
+        }
+        if(mode_==Mode::GoogleDrive){
+            std::wstring err;
+            auto raw=cloud_drive_config_ui::read_json_file(fs::path(path),err);
+            if(!raw)return err.empty()?L"The selected Google Drive JSON configuration could not be read.":err;
+            if(!cloud_drive_config_ui::parse_google_drive_json(*raw,&err))
+                return err.empty()?L"Choose a Google Drive JSON configuration with backend google-drive.":err;
+            return {};
+        }
         if(mode_==Mode::Restic){if(backend.empty())return L"The selected file is not a valid CloudSync storage configuration.";return {};}
         return {};
     }
@@ -1283,7 +1420,7 @@ private:
         if(resticLabelBox_)restic_label_=trim_copy(std::wstring(resticLabelBox_.Text()));
         if(rootBox_)local_folder_=folder_path_input::unwrap_explorer_copy(trim_copy(std::wstring(rootBox_.Text())));
         if(stateBox_)state_folder_=folder_path_input::unwrap_explorer_copy(trim_copy(std::wstring(stateBox_.Text())));
-        if(automatic_state_)state_folder_=default_index_directory(local_folder_);
+        if(automatic_state_)state_folder_=recommended_index_directory();
         if(rememberToggle_)remember_token_=rememberToggle_.IsOn();
         if(mode_==Mode::Wps&&conflictLatestBtn_)conflict_keep_both_=!(conflictLatestBtn_.IsChecked()&&conflictLatestBtn_.IsChecked().Value());
         if(mode_==Mode::Direct&&deleteToggle_&&direct_deletion_ui::can_request(cached_direct_backend()))delete_propagation_=deleteToggle_.IsOn();
@@ -1322,6 +1459,16 @@ private:
             modeCards_[i].Background(selected?selectedBg:idleBg);
             modeCards_[i].BorderThickness({selected?2.0:1.0,selected?2.0:1.0,selected?2.0:1.0,selected?2.0:1.0});
         }
+        auto styleCloudCard=[&](Border const& card,FontIcon const& icon,Mode target){
+            if(icon)icon.Foreground(accentText);
+            if(!card)return;
+            bool selected=mode_chosen_&&mode_==target;
+            card.BorderBrush(selected?accentFill:idleBorder);
+            card.Background(selected?selectedBg:idleBg);
+            card.BorderThickness({selected?2.0:1.0,selected?2.0:1.0,selected?2.0:1.0,selected?2.0:1.0});
+        };
+        styleCloudCard(oneDriveCard_,oneDriveIcon_,Mode::OneDrive);
+        styleCloudCard(googleDriveCard_,googleDriveIcon_,Mode::GoogleDrive);
     }
     void set_button_label(Button const& target,std::wstring const& english,bool dynamic=false){
         auto shown=dynamic?english:ui::tr(english);
@@ -1411,10 +1558,15 @@ private:
                 self->bodyScroll_.UpdateLayout();
                 Control target{nullptr};
                 switch(self->step_){
-                    case Step::Welcome:target=self->modeButtons_[self->mode_chosen_?static_cast<int>(self->mode_):0];break;
+                    case Step::Welcome:
+                        if(self->mode_chosen_&&self->mode_==Mode::OneDrive)target=self->oneDriveBtn_;
+                        else if(self->mode_chosen_&&self->mode_==Mode::GoogleDrive)target=self->googleDriveBtn_;
+                        else target=self->modeButtons_[self->mode_chosen_?static_cast<int>(self->mode_):0];
+                        break;
                     case Step::Configure:
                         if(self->mode_==Mode::Server)target=self->serverUrlBox_;
                         else if(self->mode_==Mode::Wps)target=self->storage_config_.empty()?self->openWpsBtn_:self->chooseConfigBtn_;
+                        else if(is_cloud_drive_mode(self->mode_))target=self->storage_config_.empty()&&self->createCloudDriveBtn_&&self->createCloudDriveBtn_.IsEnabled()?self->createCloudDriveBtn_:self->chooseConfigBtn_;
                         else target=self->storage_config_.empty()&&self->editConfigBtn_&&self->editConfigBtn_.IsEnabled()?self->editConfigBtn_:self->chooseConfigBtn_;
                         break;
                     case Step::Folder:target=self->rootBox_;break;
@@ -1525,6 +1677,59 @@ private:
             cards[index]=border;modeButtons_[index]=radio;modeIcons_[index]=symbol;
         }
         body_.Children().Append(grid);
+
+        auto cloudHeading=text(hstring(ui::chinese()?L"云盘同步":L"Cloud Drives"),15,true);
+        cloudHeading.Margin({0,6,0,0});
+        body_.Children().Append(cloudHeading);
+        auto cloudGrid=Grid();cloudGrid.ColumnSpacing(12);cloudGrid.RowSpacing(12);cloudGrid.VerticalAlignment(VerticalAlignment::Top);
+        row_def(cloudGrid,GridUnitType::Auto);
+        col_def(cloudGrid,GridUnitType::Star);col_def(cloudGrid,GridUnitType::Star);
+        cloudGrid.SizeChanged([](auto const& sender,SizeChangedEventArgs const& args){
+            auto cardsGrid=sender.template try_as<Grid>();
+            auto width=args.NewSize().Width;if(!cardsGrid||width<=0)return;
+            auto columns=width<560?1u:2u;
+            if(cardsGrid.ColumnDefinitions().Size()==columns)return;
+            cardsGrid.ColumnDefinitions().Clear();cardsGrid.RowDefinitions().Clear();
+            for(uint32_t i=0;i<columns;++i)col_def(cardsGrid,GridUnitType::Star);
+            auto children=cardsGrid.Children();
+            for(uint32_t i=0;i<(children.Size()+columns-1)/columns;++i)row_def(cardsGrid,GridUnitType::Auto);
+            for(uint32_t i=0;i<children.Size();++i){auto cardItem=children.GetAt(i).template try_as<FrameworkElement>();if(!cardItem)continue;Grid::SetRow(cardItem,static_cast<int>(i/columns));Grid::SetColumn(cardItem,static_cast<int>(i%columns));}
+        });
+        auto makeCloudDriveCard=[&](Mode mode,wchar_t const* automationId,std::wstring const& titleText,std::wstring const& descText,int col,Border& outCard,RadioButton& outBtn,FontIcon& outIcon){
+            auto border=Border();border.CornerRadius({8,8,8,8});border.Padding({2,2,2,2});
+            auto radio=RadioButton();radio.GroupName(L"SetupWizardMode");radio.HorizontalAlignment(HorizontalAlignment::Stretch);
+            radio.HorizontalContentAlignment(HorizontalAlignment::Stretch);radio.VerticalContentAlignment(VerticalAlignment::Top);radio.Padding({14,14,14,14});
+            radio.VerticalAlignment(VerticalAlignment::Stretch);
+            auto inner=Grid();inner.ColumnSpacing(10);inner.RowSpacing(6);inner.VerticalAlignment(VerticalAlignment::Top);
+            col_def(inner,GridUnitType::Auto);col_def(inner,GridUnitType::Star);
+            row_def(inner,GridUnitType::Auto);row_def(inner,GridUnitType::Auto);
+            auto symbol=glyph(mode_card_glyph(mode),20);symbol.Foreground(accent_text_brush(theme_));symbol.VerticalAlignment(VerticalAlignment::Top);inner.Children().Append(symbol);
+            auto title=raw_text(hstring(titleText),16,true);title.TextWrapping(TextWrapping::Wrap);title.VerticalAlignment(VerticalAlignment::Top);Grid::SetColumn(title,1);inner.Children().Append(title);
+            auto description=raw_subdued(hstring(descText),13);description.TextWrapping(TextWrapping::Wrap);Grid::SetRow(description,1);Grid::SetColumn(description,1);inner.Children().Append(description);
+            radio.Content(inner);radio.IsChecked(mode_chosen_&&mode_==mode);
+            radio.Checked([weak=weak_from_this(),mode](auto&&,auto&&){
+                auto self=weak.lock();
+                if(!self||!self->active_||self->testing_||self->connecting_||self->connected_)return;
+                self->choose_mode(mode);
+            });
+            Automation::AutomationProperties::SetAutomationId(radio,hstring(automationId));
+            Automation::AutomationProperties::SetName(radio,hstring(titleText+L" — "+descText));
+            border.Child(radio);
+            Grid::SetRow(border,0);Grid::SetColumn(border,col);cloudGrid.Children().Append(border);
+            outCard=border;outBtn=radio;outIcon=symbol;
+        };
+        makeCloudDriveCard(
+            Mode::OneDrive,L"WizardChoiceOneDrive",
+            ui::chinese()?L"Microsoft OneDrive（个人版和企业版）":L"Microsoft OneDrive (Personal & Business)",
+            ui::chinese()?L"通过 Microsoft Graph 双向同步普通文件，使用环境变量名引用 OAuth 凭据。默认不传播删除。":L"Two-way ordinary-file sync via Microsoft Graph using OAuth credentials referenced by environment variable name. Deletion propagation stays off.",
+            0,oneDriveCard_,oneDriveBtn_,oneDriveIcon_);
+        makeCloudDriveCard(
+            Mode::GoogleDrive,L"WizardChoiceGoogleDrive",
+            L"Google Drive",
+            ui::chinese()?L"与 Google Drive 双向同步普通文件，使用环境变量名引用 OAuth 凭据。默认不传播删除。":L"Two-way ordinary-file sync with Google Drive using OAuth credentials referenced by environment variable name. Deletion propagation stays off.",
+            1,googleDriveCard_,googleDriveBtn_,googleDriveIcon_);
+        body_.Children().Append(cloudGrid);
+
         style_mode_cards();
         body_.Children().Append(subdued(L"Not sure? CloudSync Server is for a server you or your team run. Direct storage works without a CloudSync server. WPS 365 uses your WPS account. Restic is for existing snapshot repositories."));
         append_error(body_);append_status(body_);
@@ -1728,8 +1933,172 @@ private:
                 body_.Children().Append(make_section_card(credCardBody));
                 break;
             }
+            case Mode::OneDrive:
+            case Mode::GoogleDrive:{
+                const bool isOneDrive=mode_==Mode::OneDrive;
+                body_.Children().Append(raw_subdued(hstring(isOneDrive
+                    ?(ui::chinese()?L"Microsoft OneDrive 通过 Microsoft Graph 双向同步普通文件。请在同步目录和索引目录之外保存 JSON 配置，仅在 JSON 中填写环境变量名称，不保存明文 OAuth 令牌。":L"Microsoft OneDrive syncs ordinary files in both directions via Microsoft Graph. Store the JSON configuration outside the sync and index folders and reference OAuth credentials by environment variable name only.")
+                    :(ui::chinese()?L"Google Drive 双向同步普通文件。请在同步目录和索引目录之外保存 JSON 配置，仅在 JSON 中填写环境变量名称，不保存明文 OAuth 令牌。":L"Google Drive syncs ordinary files in both directions. Store the JSON configuration outside the sync and index folders and reference OAuth credentials by environment variable name only.")),13));
+
+                auto cfgCardBody=StackPanel();cfgCardBody.Spacing(10);
+                auto summary=raw_text(hstring(describe_storage()),15,true);summary.TextWrapping(TextWrapping::Wrap);
+                cfgCardBody.Children().Append(summary);
+
+                auto actionsGrid=Grid();actionsGrid.ColumnSpacing(8);col_def(actionsGrid,GridUnitType::Star);col_def(actionsGrid,GridUnitType::Star);
+                createCloudDriveBtn_=action_button(
+                    storage_config_.empty()
+                        ?(ui::chinese()?L"可视化创建 JSON…":L"Create JSON visually…")
+                        :(ui::chinese()?L"可视化编辑 JSON…":L"Edit JSON visually…"),
+                    L"WizardCreateCloudDriveConfig",
+                    storage_config_.empty()&&!connectedNote);
+                createCloudDriveBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);
+                createCloudDriveBtn_.IsEnabled(!connectedNote&&!testing_&&!connecting_);
+                createCloudDriveBtn_.Click([weak=weak_from_this()](auto&&,auto&&){
+                    if(auto self=weak.lock())self->open_cloud_drive_builder();
+                });
+                chooseConfigBtn_=action_button(
+                    ui::chinese()?L"导入现有 JSON…":L"Import existing JSON…",
+                    L"WizardChooseConfig");
+                chooseConfigBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);
+                chooseConfigBtn_.IsEnabled(!testing_&&!connecting_);
+                chooseConfigBtn_.Click([weak=weak_from_this()](auto&&,auto&&){
+                    if(auto self=weak.lock())self->browse_current_configuration();
+                });
+                actionsGrid.Children().Append(createCloudDriveBtn_);
+                Grid::SetColumn(chooseConfigBtn_,1);actionsGrid.Children().Append(chooseConfigBtn_);
+                cfgCardBody.Children().Append(actionsGrid);
+
+                storagePathBox_=path_box(storage_config_,L"WizardStorageConfigPath",false);
+                storagePathBox_.Header(box_value(ui::tr(L"Configuration file")));
+                storagePathBox_.PlaceholderText(hstring(isOneDrive
+                    ?(ui::chinese()?L"例如 C:\\Users\\You\\AppData\\Local\\CloudSync\\configs\\onedrive.json":L"e.g. C:\\Users\\You\\AppData\\Local\\CloudSync\\configs\\onedrive.json")
+                    :(ui::chinese()?L"例如 C:\\Users\\You\\AppData\\Local\\CloudSync\\configs\\google-drive.json":L"e.g. C:\\Users\\You\\AppData\\Local\\CloudSync\\configs\\google-drive.json")));
+                storagePathBox_.MinHeight(44);
+                Automation::AutomationProperties::SetName(storagePathBox_,ui::htr(L"Configuration file"));
+                storagePathBox_.TextChanged([weak=weak_from_this(),rendered](auto const& sender,auto&&){
+                    auto self=weak.lock();
+                    if(!self||!self->active_||self->render_generation_!=rendered||!self->storagePathBox_||sender!=self->storagePathBox_)return;
+                    self->storage_config_=trim_copy(std::wstring(self->storagePathBox_.Text()));
+                    self->storageCache_.valid=false;
+                    self->on_edit();
+                    self->refresh_cloud_drive_env_panel();
+                });
+                cfgCardBody.Children().Append(storagePathBox_);
+                if(connectedNote)cfgCardBody.Children().Append(subdued(L"Disconnect before creating or editing the JSON configuration. Choosing an existing JSON still works.",13));
+                body_.Children().Append(make_section_card(cfgCardBody));
+
+                auto envCardBody=StackPanel();envCardBody.Spacing(8);
+                envCardBody.Children().Append(raw_text(hstring(ui::chinese()?L"环境变量凭据状态":L"Live environment variable status"),15,true));
+                cloudDriveEnvPanel_=StackPanel();cloudDriveEnvPanel_.Spacing(4);
+                Automation::AutomationProperties::SetAutomationId(cloudDriveEnvPanel_,hstring(L"WizardCloudDriveEnvStatus"));
+                envCardBody.Children().Append(cloudDriveEnvPanel_);
+                refresh_cloud_drive_env_panel();
+
+                auto envActions=StackPanel();envActions.Orientation(Orientation::Horizontal);envActions.Spacing(10);
+                recheckCloudDriveEnvBtn_=action_button(ui::chinese()?L"重新检测环境变量":L"Re-check environment",L"WizardRecheckCloudDriveEnv");
+                recheckCloudDriveEnvBtn_.IsEnabled(!testing_&&!connecting_);
+                recheckCloudDriveEnvBtn_.Click([weak=weak_from_this()](auto&&,auto&&){
+                    if(auto self=weak.lock())self->refresh_cloud_drive_env_panel();
+                });
+                envActions.Children().Append(recheckCloudDriveEnvBtn_);
+
+                testBtn_=action_button(ui::chinese()?L"只读测试连接":L"Test access (read-only)",L"WizardTestAccess");
+                testBtn_.IsEnabled(!testing_&&!connecting_);
+                testBtn_.Click([weak=weak_from_this()](auto&&,auto&&){if(auto self=weak.lock())self->test_access();});
+                envActions.Children().Append(testBtn_);
+                envCardBody.Children().Append(envActions);
+                envCardBody.Children().Append(raw_subdued(hstring(ui::chinese()?L"仅检测环境变量是否存在，绝不读取、显示或记录密钥内容。":L"Checks environment variable presence only. Secret values are never displayed or logged."),12));
+                body_.Children().Append(make_section_card(envCardBody));
+                break;
+            }
         }
         append_error(body_);append_status(body_);
+    }
+    void open_cloud_drive_builder(){
+        if(!active_||!is_cloud_drive_mode(mode_)||testing_||connecting_||connected_||initial_.connected)return;
+        capture_controls();
+        const int modeId=settings_mode_index(mode_);
+        const auto currentPath=storage_config_;
+        const auto rootDir=local_folder_;
+        const auto stateDir=state_folder_;
+        auto onSaved=[weak=weak_from_this(),expectedMode=mode_](std::wstring const& savedPath){
+            auto self=weak.lock();
+            if(!self||!self->active_||self->mode_!=expectedMode||self->testing_||self->connecting_||self->connected_)return;
+            self->storage_config_=trim_copy(savedPath);
+            self->storageCache_.valid=false;
+            self->invalidate_test();
+            self->error_.clear();
+            self->status_=ui::chinese()?L"JSON 配置已保存。请继续确认文件夹与安全默认项。":L"JSON configuration saved. Continue to review folders and safety defaults.";
+            self->status_kind_=1;
+            self->render();
+        };
+        if(host_.open_cloud_drive_config){
+            host_.open_cloud_drive_config(modeId,currentPath,rootDir,stateDir,std::move(onSaved));
+            return;
+        }
+        if(root_&&root_.XamlRoot()){
+            cloud_drive_config_ui::show_cloud_drive_config_dialog(
+                root_.XamlRoot(),modeId,currentPath,rootDir,stateDir,std::move(onSaved));
+        }
+    }
+    void refresh_cloud_drive_env_panel(){
+        if(!cloudDriveEnvPanel_||!is_cloud_drive_mode(mode_))return;
+        auto path=trim_copy(storage_config_);
+        std::vector<cloud_drive_config_ui::EnvVarStatus> statuses;
+        std::wstring parseErr;
+        if(!path.empty()){
+            statuses=cloud_drive_config_ui::inspect_config_file_env_vars(settings_mode_index(mode_),fs::path(path),&parseErr);
+        }
+        if(statuses.empty()){
+            if(!path.empty()&&!parseErr.empty()){
+                cloudDriveEnvPanel_.Children().Clear();
+                auto note=raw_subdued(hstring(parseErr),12);
+                note.Foreground(warning_brush(theme_));
+                cloudDriveEnvPanel_.Children().Append(note);
+                return;
+            }
+            if(mode_==Mode::OneDrive)statuses=cloud_drive_config_ui::inspect_onedrive_env_vars(cloud_drive_config_ui::OneDriveConfigDraft{});
+            else statuses=cloud_drive_config_ui::inspect_google_drive_env_vars(cloud_drive_config_ui::GoogleDriveConfigDraft{});
+        }
+        cloud_drive_config_ui::ui_dialog_detail::populate_env_status_panel(cloudDriveEnvPanel_,statuses,theme_);
+    }
+    std::wstring cloud_drive_env_summary() const{
+        auto path=trim_copy(storage_config_);
+        if(path.empty())return ui::chinese()?L"尚未选择 JSON 配置":L"No JSON configuration selected";
+        std::wstring parseErr;
+        auto statuses=cloud_drive_config_ui::inspect_config_file_env_vars(settings_mode_index(mode_),fs::path(path),&parseErr);
+        if(statuses.empty())return parseErr.empty()?(ui::chinese()?L"无法读取凭据环境变量引用":L"Could not inspect credential environment variables"):parseErr;
+        size_t presentCount=0;
+        for(auto const& s:statuses)if(s.present)++presentCount;
+        if(ui::chinese()){
+            return L"仅引用环境变量（JSON 不含密钥）· "+std::to_wstring(presentCount)+L"/"+std::to_wstring(statuses.size())+L" 个环境变量已设置";
+        }
+        return L"Environment variable references only (no secrets in JSON) · "+std::to_wstring(presentCount)+L"/"+std::to_wstring(statuses.size())+L" set in environment";
+    }
+    std::wstring recommended_onedrive_index_directory() const{
+        if(host_.recommended_index){
+            auto custom=trim_copy(host_.recommended_index(onedrive_mode,local_folder_));
+            if(!custom.empty())return custom;
+        }
+        auto localAppData=cloud_drive_config_ui::ui_dialog_detail::local_app_data_safe();
+        return cloud_drive_config_ui::default_onedrive_index_directory(localAppData,initial_.profile_id);
+    }
+    std::wstring recommended_index_directory() const{
+        if(host_.recommended_index){
+            auto custom=trim_copy(host_.recommended_index(settings_mode_index(mode_),local_folder_));
+            if(!custom.empty())return custom;
+        }
+        if(mode_==Mode::OneDrive)return recommended_onedrive_index_directory();
+        return default_index_directory(local_folder_);
+    }
+    bool is_recommended_state_selected(std::wstring const& folder,std::wstring const& state) const{
+        auto trimmedState=trim_copy(state);
+        if(trimmedState.empty())return true;
+        if(mode_==Mode::OneDrive){
+            auto rec=recommended_onedrive_index_directory();
+            return !rec.empty()&&normalized_path_key(fs::path(trimmedState).lexically_normal().wstring())==normalized_path_key(rec);
+        }
+        return default_index_selected(folder,state);
     }
     void browse_current_configuration(){
         if(!active_||step_!=Step::Configure||mode_==Mode::Server||browsing_||testing_||connecting_||connected_||
@@ -1758,7 +2127,7 @@ private:
     }
     void refresh_automatic_state(){
         if(!automatic_state_)return;
-        state_folder_=default_index_directory(local_folder_);
+        state_folder_=recommended_index_directory();
         if(stateBox_){updating_state_=true;stateBox_.Text(hstring(state_folder_));updating_state_=false;}
     }
     bool folder_error_is_index() const{
@@ -1791,7 +2160,9 @@ private:
     void render_folder(){
         refresh_automatic_state();
         const auto rendered=render_generation_;
-        body_.Children().Append(subdued(L"Pick an existing local folder CloudSync may synchronize. The recommended index is hidden inside that folder and never synchronized. You can choose an external index if needed."));
+        body_.Children().Append(mode_==Mode::OneDrive
+            ?raw_subdued(hstring(ui::chinese()?L"选择本地普通文件同步目录。OneDrive 必须使用独立的外部索引目录（推荐使用 %LOCALAPPDATA%\\CloudSync\\OneDrive\\<工作区>），并且 JSON 配置文件必须位于这两个目录之外。":L"Pick an existing local folder for ordinary files. OneDrive requires a separate external index directory (recommended: %LOCALAPPDATA%\\CloudSync\\OneDrive\\<profile>), and the JSON configuration file must stay outside both folders."),13)
+            :subdued(L"Pick an existing local folder CloudSync may synchronize. The recommended index is hidden inside that folder and never synchronized. You can choose an external index if needed."));
         auto folderCardBody=StackPanel();folderCardBody.Spacing(10);
         rootBox_=path_box(local_folder_,L"WizardLocalFolder",false);rootBox_.Header(box_value(ui::tr(L"Local sync folder")));rootBox_.PlaceholderText(L"C:\\Users\\You\\Documents\\CloudSync");
         qualify_folder_box(rootBox_);
@@ -1839,7 +2210,7 @@ private:
             auto display=normalized?*normalized:*acceptedState;
             if(display!=raw){*sanitizingState=true;try{sender.Text(hstring(display));}catch(...){*sanitizingState=false;throw;}*sanitizingState=false;}
             if(!normalized)return;
-            *acceptedState=display;self->state_folder_=folder_path_input::wizard_folder_value(display);if(!self->updating_state_)self->automatic_state_=default_index_selected(self->local_folder_,self->state_folder_);
+            *acceptedState=display;self->state_folder_=folder_path_input::wizard_folder_value(display);if(!self->updating_state_)self->automatic_state_=self->is_recommended_state_selected(self->local_folder_,self->state_folder_);
         });
         stateBox_.TextChanged([weak=weak_from_this(),rendered](auto&& sender,auto&&){
             auto self=weak.lock();
@@ -1859,13 +2230,15 @@ private:
             self->automatic_state_=true;self->refresh_automatic_state();self->on_edit();
         });
         indexBody.Children().Append(recommended);
-        indexBody.Children().Append(subdued(L"CloudSync creates the recommended hidden index automatically. Only the reserved .cloudsync-work/index may be inside the sync folder; an external custom index is also supported.",13));
+        indexBody.Children().Append(mode_==Mode::OneDrive
+            ?raw_subdued(hstring(ui::chinese()?L"OneDrive 需要将索引目录放在同步文件夹之外（例如 %LOCALAPPDATA%\\CloudSync\\OneDrive\\<工作区>）。CloudSync 会自动创建该目录。":L"OneDrive requires an external index directory outside the local sync folder (for example %LOCALAPPDATA%\\CloudSync\\OneDrive\\<profile>). CloudSync creates it automatically."),13)
+            :subdued(L"CloudSync creates the recommended hidden index automatically. Only the reserved .cloudsync-work/index may be inside the sync folder; an external custom index is also supported.",13));
         auto indexExpander=Expander();
         indexExpander.Header(box_value(ui::htr(L"Advanced: Index directory")));
         indexExpander.HorizontalAlignment(HorizontalAlignment::Stretch);
         indexExpander.HorizontalContentAlignment(HorizontalAlignment::Stretch);
         indexExpander.CornerRadius({8,8,8,8});
-        indexExpander.IsExpanded(!automatic_state_||(!error_.empty()&&folder_error_is_index()));
+        indexExpander.IsExpanded(mode_==Mode::OneDrive||!automatic_state_||(!error_.empty()&&folder_error_is_index()));
         indexExpander.Content(indexBody);
         body_.Children().Append(indexExpander);
         append_error(body_);append_status(body_);
@@ -1935,7 +2308,7 @@ private:
                 if(self->conflictNote_)self->conflictNote_.Text(hstring(ui::tr(conflict_effect(self->mode_,self->conflict_keep_both_))));
             }
         });
-        if(mode_==Mode::Direct||mode_==Mode::Restic){
+        if(mode_==Mode::Direct||mode_==Mode::Restic||is_cloud_drive_mode(mode_)){
             conflictKeepBtn_.Visibility(Visibility::Collapsed);
             conflictLatestBtn_.Visibility(Visibility::Collapsed);
         }else{
@@ -1949,7 +2322,7 @@ private:
 
         auto deletionCard=StackPanel();deletionCard.Spacing(8);
         deletionCard.Children().Append(text(L"Deleting files",15,true));
-        auto effectiveDelete=mode_==Mode::Server?true:(mode_==Mode::Restic?false:delete_propagation_);
+        auto effectiveDelete=mode_==Mode::Server?true:((mode_==Mode::Restic||is_cloud_drive_mode(mode_))?false:delete_propagation_);
         deleteToggle_=make_toggle(mode_==Mode::Direct?L"Propagate local file deletions":L"Propagate deletions",effectiveDelete);
         Automation::AutomationProperties::SetAutomationId(deleteToggle_,hstring(L"WizardDeletePropagation"));
         deleteToggle_.IsEnabled((mode_==Mode::Direct&&direct_deletion_ui::can_request(cached_direct_backend()))||(mode_==Mode::Wps&&wpsDeletion_&&!wpsDeletion_->unsupported));
@@ -2038,7 +2411,7 @@ private:
             deleteBothOffBtn_.IsEnabled(available&&active_&&!testing_&&!connecting_&&!connected_);
         }
         if(deleteNote_){
-            bool effective=mode_==Mode::Server?true:(mode_==Mode::Restic?false:delete_propagation_);
+            bool effective=mode_==Mode::Server?true:((mode_==Mode::Restic||is_cloud_drive_mode(mode_))?false:delete_propagation_);
             bool unknown=mode_==Mode::Wps&&(!wpsDeletion_||wpsDeletion_->unsupported);
             bool preserveMixed=mode_==Mode::Wps&&wpsDeletion_&&!wpsDeletion_->unsupported&&!wpsDeletionEdited_&&wpsDeletion_->asymmetrical();
             auto backend=mode_==Mode::Direct?cached_direct_backend():std::wstring{};
@@ -2094,6 +2467,10 @@ private:
         }else if(mode_==Mode::Wps){
             add_review_row(rows,L"WPS 365",describe_storage());
             add_review_row(rows,L"Sign-in",ui::tr(L"Stored encrypted with Windows DPAPI in the WPS configuration"));
+        }else if(is_cloud_drive_mode(mode_)){
+            add_review_row(rows,mode_==Mode::OneDrive?L"Microsoft OneDrive":L"Google Drive",describe_storage(),false);
+            add_review_row(rows,L"Configuration file",storage_config_,false);
+            add_review_row(rows,L"Credentials",cloud_drive_env_summary(),false);
         }else{
             add_review_row(rows,L"Repository",describe_storage());
             add_review_row(rows,L"Workspace label",restic_label_,false);
@@ -2102,7 +2479,7 @@ private:
         add_review_row(rows,L"Local folder",local_folder_,false);
         add_review_row(rows,L"Index directory",state_folder_,false);
         add_review_row(rows,L"Conflicts",ui::tr(conflict_effect(mode_,conflict_keep_both_)));
-        bool effectiveDelete=mode_==Mode::Server?true:(mode_==Mode::Restic?false:delete_propagation_);
+        bool effectiveDelete=mode_==Mode::Server?true:((mode_==Mode::Restic||is_cloud_drive_mode(mode_))?false:delete_propagation_);
         bool deletionUnknown=mode_==Mode::Wps&&(!wpsDeletion_||wpsDeletion_->unsupported);
         bool preserveMixed=mode_==Mode::Wps&&wpsDeletion_&&!wpsDeletion_->unsupported&&!wpsDeletionEdited_&&wpsDeletion_->asymmetrical();
         auto directBackend=mode_==Mode::Direct?cached_direct_backend():std::wstring{};
@@ -2131,6 +2508,8 @@ private:
         testCardBody.Children().Append(testActionRow);
         wchar_t const* explanation=mode_==Mode::Direct?L"Optional. Creates one temporary test object, reads it back and attempts to remove it. A cleanup failure may leave the test object.":
             mode_==Mode::Wps?(ui::chinese()?L"可选。仅验证 WPS 365 登录和空间列表，不写入任何文件。":L"Optional. Checks WPS 365 sign-in and lists spaces without writing any files."):
+            mode_==Mode::OneDrive?(ui::chinese()?L"可选。仅只读检查 OneDrive 访问权限与目标目录，不写入任何文件。":L"Optional. Checks OneDrive access and target folder in read-only mode without writing any files."):
+            mode_==Mode::GoogleDrive?(ui::chinese()?L"可选。仅只读检查 Google Drive 访问权限与根目录，不写入任何文件。":L"Optional. Checks Google Drive access and root folder in read-only mode without writing any files."):
             mode_==Mode::Restic?L"Optional. Opens the repository and reads its snapshot list; does not start synchronization.":
             L"Optional. Checks the server connection and sign-in; does not start synchronization.";
         auto note=subdued(explanation,12);Automation::AutomationProperties::SetAutomationId(note,hstring(L"WizardReviewTestExplanation"));testCardBody.Children().Append(note);
@@ -2368,6 +2747,12 @@ private:
                     }else if(mode==Mode::Wps){
                         run_agent(L"storage-test --storage "+quote(config)+L" --saved-card-mode wps",L"",config);
                         ok=true;message=ui::chinese()?L"WPS 登录和空间列表验证通过。未写入任何文件。":L"WPS sign-in and space listing verified. No files were written.";
+                    }else if(mode==Mode::OneDrive){
+                        run_agent(L"storage-test --storage "+quote(config)+L" --saved-card-mode onedrive",L"",config);
+                        ok=true;message=ui::chinese()?L"OneDrive 访问验证通过，未写入文件。":L"OneDrive access verified. No files were written.";
+                    }else if(mode==Mode::GoogleDrive){
+                        run_agent(L"storage-test --storage "+quote(config)+L" --saved-card-mode google-drive",L"",config);
+                        ok=true;message=ui::chinese()?L"Google Drive 访问验证通过，未写入文件。":L"Google Drive access verified. No files were written.";
                     }else{
                         auto pass=password;
                         run_agent(L"restic --storage "+quote(config)+L" snapshots",pass,config);
@@ -2401,14 +2786,19 @@ private:
     ProgressRing testSpinner_{nullptr},statusSpinner_{nullptr};
     FontIcon eyebrowIcon_{nullptr},resultSuccessIcon_{nullptr};
     FontIcon modeIcons_[mode_count]{nullptr,nullptr,nullptr,nullptr};
+    FontIcon oneDriveIcon_{nullptr},googleDriveIcon_{nullptr};
     TextBlock eyebrowText_{nullptr};
     TextBlock titleBlock_{nullptr},stepBlock_{nullptr},errorText_{nullptr},testStatus_{nullptr},statusText_{nullptr},reviewBlock_{nullptr},conflictNote_{nullptr},deleteNote_{nullptr},onDemandNote_{nullptr};
     TextBlock folderWarning_{nullptr},wpsPathPendingHint_{nullptr},reviewWarning_{nullptr},reviewDeletionValue_{nullptr},resultWarning_{nullptr},resultNotice_{nullptr},resultMountNote_{nullptr};
     Button nextBtn_{nullptr},backBtn_{nullptr},skipBtn_{nullptr},cancelBtn_{nullptr},testBtn_{nullptr},doneBtn_{nullptr},mountBtn_{nullptr},openFolderBtn_{nullptr},
-        chooseConfigBtn_{nullptr},editConfigBtn_{nullptr},openWpsBtn_{nullptr},applyWpsPathBtn_{nullptr},deleteBothOffBtn_{nullptr};
+        chooseConfigBtn_{nullptr},editConfigBtn_{nullptr},openWpsBtn_{nullptr},applyWpsPathBtn_{nullptr},deleteBothOffBtn_{nullptr},
+        createCloudDriveBtn_{nullptr},recheckCloudDriveEnvBtn_{nullptr};
+    StackPanel cloudDriveEnvPanel_{nullptr};
     RadioButton modeButtons_[mode_count]{nullptr,nullptr,nullptr,nullptr},conflictKeepBtn_{nullptr},conflictLatestBtn_{nullptr};
+    RadioButton oneDriveBtn_{nullptr},googleDriveBtn_{nullptr};
     RadioButton directExistingBtn_{nullptr},directInitializeBtn_{nullptr};
     Border modeCards_[mode_count]{nullptr,nullptr,nullptr,nullptr};
+    Border oneDriveCard_{nullptr},googleDriveCard_{nullptr};
     std::vector<Border> themedCards_;
     ToggleSwitch deleteToggle_{nullptr},onDemandToggle_{nullptr},mountToggle_{nullptr},rememberToggle_{nullptr};
     TextBox serverUrlBox_{nullptr},rootBox_{nullptr},stateBox_{nullptr},storagePathBox_{nullptr},resticLabelBox_{nullptr};
@@ -2433,4 +2823,5 @@ private:
     std::wstring server_url_,token_,storage_config_,restic_password_,restic_label_,local_folder_,state_folder_,completion_notice_,completion_recording_warning_;
     std::wstring error_,status_,test_message_,review_text_;
 };
+#endif // CLOUDSYNC_CLOUD_DRIVE_CONFIG_PURE_TEST
 } // namespace setup_ui
