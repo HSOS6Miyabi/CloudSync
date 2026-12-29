@@ -11,7 +11,7 @@ fn ticket(name: &str) -> Option<(u64, &str)> {
     (number != 0).then_some((number, id))
 }
 fn choosing(name: &str) -> bool { name.strip_prefix("choosing-").is_some_and(claim_id) }
-fn staging(name: &str) -> bool { name.strip_prefix(".cloudsync-upload-").is_some_and(claim_id) }
+pub(crate) fn staging(name: &str) -> bool { name.strip_prefix(".cloudsync-upload-").is_some_and(claim_id) }
 
 // A lock owner token must be the whole observed object. A ranged read of a
 // declared length can match a prefix without proving actual EOF or retaining

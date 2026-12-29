@@ -37,15 +37,78 @@ pub fn unlock(config:&Config,all_clients_stopped:bool)->Result<()> {
         let _writer=store.lock("cloudsync/writer.lock")?;
         return Ok(())
     }
+    // Validate the entire reader listing before releasing either lock. A failed
+    // publication can leave a sibling upload stage instead of a reader record.
+    let readers=store.direct_list_children("cloudsync/readers")?;
+    for (path,is_dir) in &readers {
+        let unexpected=||format!("unexpected repository access record: {path}");
+        let name=path.strip_prefix("cloudsync/readers/").filter(|_|!is_dir).with_context(unexpected)?;
+        if crate::remote_store::is_upload_stage(name){continue}
+        let id=name.strip_suffix(".json").with_context(unexpected)?;
+        ensure!(id.len()==32&&id.bytes().all(|v|v.is_ascii_hexdigit()),"invalid repository access record");
+    }
     // The caller has explicitly confirmed that no process can still use these
     // claims. No age-based takeover is performed during normal operations.
     store.unlock("cloudsync/coordination.lock",true)?;
     store.unlock("cloudsync/writer.lock",true)?;
-    for path in store.list("cloudsync/readers")? {
-        let Some(id)=path.strip_prefix("cloudsync/readers/").and_then(|v|v.strip_suffix(".json")) else { anyhow::bail!("unexpected repository access record: {path}"); };
-        ensure!(id.len()==32&&id.bytes().all(|v|v.is_ascii_hexdigit()),"invalid repository access record");
-        store.delete_file(&path)?;
-    }
+    for (path,_) in readers { store.delete_file(&path)?; }
     store.delete_file("cloudsync/maintenance.json")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const READER:&str="cloudsync/readers/0123456789abcdef0123456789abcdef.json";
+    const STAGE:&str="cloudsync/readers/.cloudsync-upload-abcdef0123456789abcdef0123456789";
+    const MAINTENANCE:&str="cloudsync/maintenance.json";
+
+    fn webdav()->Result<(tokio::runtime::Runtime,Config)>{
+        let dav=dav_server::DavHandler::builder().filesystem(dav_server::memfs::MemFs::new()).build_handler();
+        let router=axum::Router::new().fallback(move|req:axum::extract::Request|{
+            let dav=dav.clone();
+            async move{dav.handle(req).await.map(axum::body::Body::new)}
+        });
+        let runtime=tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let listener=runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let endpoint=format!("http://{}",listener.local_addr()?);
+        runtime.spawn(async move{axum::serve(listener,router).await.unwrap()});
+        Ok((runtime,Config{backend:"webdav".into(),options:[("endpoint".into(),endpoint)].into(),credentials:Default::default()}))
+    }
+
+    #[test]
+    fn unlock_recovers_staged_reader()->Result<()>{
+        let (_server,config)=webdav()?;
+        let store=config.open()?;
+        store.put_bytes(STAGE,b"partial")?;
+        let error=RemoteAccess::acquire(&store,true).err().expect("stage must block maintenance");
+        assert_eq!(error.to_string(),"repository has active or unrecovered readers");
+        store.put_bytes(READER,b"reader")?;
+        store.put_bytes(MAINTENANCE,b"maintenance")?;
+        unlock(&config,true)?;
+        assert!(store.list("cloudsync/readers")?.is_empty());
+        assert!(store.stat(MAINTENANCE)?.is_none());
+        RemoteAccess::acquire(&store,true)?.release()
+    }
+
+    #[test]
+    fn unlock_rejects_unexpected_reader_before_removing_any_claims()->Result<()>{
+        let records=["cloudsync/coordination.lock/owner.json","cloudsync/writer.lock/owner.json",READER,STAGE,MAINTENANCE];
+        for (unexpected,dir) in [
+            ("cloudsync/readers/note.txt",false),
+            ("cloudsync/readers/.cloudsync-upload-1234",false),
+            ("cloudsync/readers/.cloudsync-upload-ABCDEF0123456789abcdef0123456789",false),
+            ("cloudsync/readers/.cloudsync-upload-00000000000000000000000000000000",true),
+        ]{
+            let (_server,config)=webdav()?;
+            let store=config.open()?;
+            for path in records{store.put_bytes(path,b"claim")?;}
+            if dir{store.mkdir(unexpected)?;}else{store.put_bytes(unexpected,b"keep")?;}
+            let error=unlock(&config,true).unwrap_err();
+            for path in records{assert!(store.stat(path)?.is_some(),"unlock deleted {path}");}
+            assert_eq!(error.to_string(),format!("unexpected repository access record: {unexpected}"));
+            assert!(store.list("cloudsync/readers")?.iter().any(|p|p==unexpected));
+        }
+        Ok(())
+    }
 }

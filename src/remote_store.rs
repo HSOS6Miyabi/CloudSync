@@ -2103,6 +2103,7 @@ impl Store{
 #[path="storage_lock.rs"]
 mod storage_lock;
 pub use storage_lock::StorageLock;
+pub(crate) use storage_lock::staging as is_upload_stage;
 
 #[cfg(test)]
 mod multipart_tests{
