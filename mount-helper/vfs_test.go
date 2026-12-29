@@ -25,6 +25,7 @@ type memBackend struct {
 	dirsTime map[string]time.Time
 	caps     Capabilities
 	reads    []memRead
+	creates  atomic.Int32
 }
 
 type memRead struct {
@@ -113,6 +114,7 @@ func (m *memBackend) OpenRange(_ context.Context, rel string, offset, length int
 }
 
 func (m *memBackend) Create(_ context.Context, rel string, r io.Reader, size int64, _ time.Time, overwrite bool) error {
+	m.creates.Add(1)
 	if m.caps.ReadOnly {
 		return os.ErrPermission
 	}
@@ -370,6 +372,88 @@ func TestVFSWriteUploadsOnCloseForEveryMode(t *testing.T) {
 			if err != nil || string(got2) != "hello world" {
 				t.Fatalf("fresh read=%q err=%v", got2, err)
 			}
+		})
+	}
+}
+
+func TestVFSUnmodifiedWriteSession(t *testing.T) {
+	for _, tc := range []struct {
+		name, initial string
+		flag          int
+	}{
+		{"close", "original", os.O_RDWR},
+		{"sync", "", os.O_WRONLY | os.O_CREATE},
+		{"unmount", "original", os.O_WRONLY | os.O_APPEND},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, b := newTestVFS(t, CacheModeWrites, Capabilities{RangeReads: true})
+			b.files["file"] = []byte(tc.initial)
+			f, err := v.OpenFile("file", tc.flag, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.files["file"] = []byte("newer")
+			if tc.name == "sync" {
+				if err := f.Sync(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "unmount" {
+				err = v.Close()
+			} else {
+				err = f.Close()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(b.files["file"]); got != "newer" || b.creates.Load() != 0 {
+				t.Errorf("backend = %q, Create calls = %d; want newer, 0", got, b.creates.Load())
+			}
+			if len(v.writes) != 0 || len(v.recovery) != 0 {
+				t.Error("clean session still retained")
+			}
+			checkNoStaging(t, v)
+		})
+	}
+}
+
+func TestVFSWriteSessionMutations(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		flag int
+		want string
+	}{
+		{"new-empty", os.O_CREATE | os.O_RDWR, ""},
+		{"open-truncate", os.O_WRONLY | os.O_TRUNC, ""},
+		{"truncate", os.O_RDWR, "ab"},
+		{"write", os.O_RDWR, "Xbc"},
+		{"append", os.O_WRONLY | os.O_APPEND, "abcX"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, b := newTestVFS(t, CacheModeWrites, Capabilities{RangeReads: true})
+			if tc.flag&os.O_CREATE == 0 {
+				b.files["file"] = []byte("abc")
+			}
+			f, err := v.OpenFile("file", tc.flag, 0o666)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tc.name {
+			case "truncate":
+				err = f.Truncate(2)
+			case "write", "append":
+				_, err = f.Write([]byte("X"))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := b.files["file"]; !ok || string(got) != tc.want || b.creates.Load() != 1 {
+				t.Errorf("backend = %q, exists = %v, Create calls = %d; want %q, true, 1", got, ok, b.creates.Load(), tc.want)
+			}
+			checkNoStaging(t, v)
 		})
 	}
 }

@@ -778,7 +778,9 @@ func (v *VFS) acquireWrite(rel string, e Entry, materialize bool) (*writeSession
 			return cleanup(err)
 		}
 	}
-	s := &writeSession{v: v, rel: rel, f: f, path: tmpPath, refs: 1, dirty: true}
+	// A materialized snapshot is clean, even for a zero-byte file. Only
+	// creation and O_TRUNC require an upload without a subsequent write.
+	s := &writeSession{v: v, rel: rel, f: f, path: tmpPath, refs: 1, dirty: !materialize}
 	v.writes[rel] = s
 	return s, nil
 }
@@ -1028,7 +1030,7 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 	}
 	if writeIntent {
 		truncate := flag&os.O_TRUNC != 0
-		s, aerr := v.acquireWrite(actual, e, !truncate)
+		s, aerr := v.acquireWrite(actual, e, exists && !truncate)
 		if aerr != nil {
 			return nil, aerr
 		}
