@@ -1,5 +1,9 @@
 //! Drive v3 loopback tests. Each pass reopens the workspace and its on-disk
-//! baseline. The fake service accepts only ID-addressed writes.
+//! baseline. The fake service accepts only ID-addressed writes and implements
+//! Drive v3 multipart, chunked resumable (`uploadType=resumable`, `308`, `Range`,
+//! `bytes */total`, `DELETE`), Changes API (`startPageToken` + `changes.list`),
+//! `about.storageQuota`, OAuth `/token` refresh, `If-Match` ETags,
+//! `modifiedTime`, and rate-limit error envelopes.
 use super::*;
 use crate::model::Workspace;
 use axum::{
@@ -12,23 +16,50 @@ use axum::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     fs,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::{Duration, UNIX_EPOCH},
 };
 
 const ROOT: &str = "folder1";
 const ACCOUNT: &str = "1234567890";
 type Server = Arc<Mutex<Drive>>;
 
+struct ResumableSession {
+    method: Method,
+    target_id: Option<String>,
+    meta: Value,
+    total_size: u64,
+    buffer: Vec<u8>,
+    committed_id: Option<String>,
+}
+
+struct InjectedFault {
+    path_prefix: String,
+    method: Option<Method>,
+    status: StatusCode,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
 #[derive(Default)]
 struct Drive {
+    base_url: String,
     files: BTreeMap<String, Value>,
     content: BTreeMap<String, Vec<u8>>,
     generated: u32,
     writes: usize,
+    list_calls: usize,
+    change_calls: usize,
+    resumable_inits: usize,
+    resumable_puts: usize,
+    resumable_probes: usize,
+    cancelled_sessions: usize,
     incomplete: bool,
     lose_reply: bool,
+    rate_limit_writes: usize,
     move_on_get: Option<String>,
     edit_on_get: Option<String>,
     storage_quota: Option<Value>,
@@ -38,6 +69,15 @@ struct Drive {
     reject_after_refresh: bool,
     about_calls: Vec<String>,
     token_requests: Vec<String>,
+    changes_snapshots: Vec<BTreeMap<String, Value>>,
+    expire_change_token: bool,
+    extra_changes: Vec<Value>,
+    sessions: BTreeMap<String, ResumableSession>,
+    next_session: u32,
+    /// When set, each chunk PUT commits at most this many bytes on non-final
+    /// chunks to test partial `308 Resume Incomplete` `Range` progression.
+    partial_commit_cap: Option<usize>,
+    faults: VecDeque<InjectedFault>,
 }
 
 impl Drive {
@@ -77,6 +117,59 @@ impl Drive {
         assert!(matching.next().is_none());
         id
     }
+
+    fn commit_write(
+        &mut self,
+        method: &Method,
+        id: &str,
+        meta: &Value,
+        data: Option<&[u8]>,
+        q: &BTreeMap<String, String>,
+    ) -> String {
+        self.writes += 1;
+        if *method == Method::POST {
+            assert!(id.is_empty());
+            let new = meta["id"].as_str().unwrap().to_owned();
+            assert!(new.starts_with("generated"));
+            if data.is_none() {
+                assert_eq!(meta["mimeType"], FOLDER);
+            }
+            self.insert(
+                &new,
+                meta["parents"][0].as_str().unwrap(),
+                meta["name"].as_str().unwrap(),
+                data,
+            );
+            if let Some(mt) = meta.get("modifiedTime") {
+                self.files.get_mut(&new).unwrap()["modifiedTime"] = mt.clone();
+            }
+            new
+        } else {
+            assert_eq!(*method, Method::PATCH);
+            if let Some(bytes) = data {
+                self.edit(id, bytes);
+                if let Some(mt) = meta.get("modifiedTime") {
+                    self.files.get_mut(id).unwrap()["modifiedTime"] = mt.clone();
+                }
+            } else {
+                let target = self.bump(id);
+                if let Some(name) = meta.get("name") {
+                    target["name"] = name.clone();
+                }
+                if let Some(parent) = q.get("addParents") {
+                    assert_eq!(target["parents"][0], q["removeParents"]);
+                    target["parents"] = json!([parent]);
+                }
+                if let Some(trashed) = meta.get("trashed") {
+                    target["trashed"] = trashed.clone();
+                }
+                if let Some(mt) = meta.get("modifiedTime") {
+                    target["modifiedTime"] = mt.clone();
+                }
+            }
+            id.to_owned()
+        }
+    }
 }
 
 // Split on MIME boundaries without decoding the binary file part as text.
@@ -109,6 +202,18 @@ fn multipart<'a>(headers: &HeaderMap, body: &'a [u8]) -> (Value, &'a [u8]) {
     )
 }
 
+fn take_fault(d: &mut Drive, method: &Method, path: &str) -> Option<Response> {
+    let pos = d.faults.iter().position(|f| {
+        path.starts_with(&f.path_prefix) && f.method.as_ref().is_none_or(|m| m == method)
+    })?;
+    let fault = d.faults.remove(pos)?;
+    let mut builder = axum::http::Response::builder().status(fault.status);
+    for (k, v) in fault.headers {
+        builder = builder.header(k, v);
+    }
+    Some(builder.body(axum::body::Body::from(fault.body)).unwrap())
+}
+
 async fn drive_api(
     State(server): State<Server>,
     method: Method,
@@ -119,6 +224,7 @@ async fn drive_api(
 ) -> Response {
     let mut d = server.lock().unwrap();
     let path = uri.path();
+
     if path == "/token" {
         assert_eq!(method, Method::POST);
         d.token_requests
@@ -144,6 +250,7 @@ async fn drive_api(
         }))
         .into_response();
     }
+
     let expected = format!(
         "Bearer {}",
         d.expected_token.as_deref().unwrap_or("test-token")
@@ -163,6 +270,11 @@ async fn drive_api(
         )
             .into_response();
     }
+
+    if let Some(resp) = take_fault(&mut d, &method, path) {
+        return resp;
+    }
+
     if path == "/drive/v3/about" {
         return match q.get("fields").map(String::as_str) {
             Some("user(permissionId)") => {
@@ -178,6 +290,146 @@ async fn drive_api(
             _ => StatusCode::BAD_REQUEST.into_response(),
         };
     }
+
+    if path == "/drive/v3/changes/startPageToken" {
+        assert_eq!(method, Method::GET);
+        assert_eq!(q["supportsAllDrives"], "true");
+        let snapshot = d.files.clone();
+        d.changes_snapshots.push(snapshot);
+        let token = format!("tok{}", d.changes_snapshots.len());
+        return Json(json!({"startPageToken": token})).into_response();
+    }
+
+    if path == "/drive/v3/changes" {
+        assert_eq!(method, Method::GET);
+        assert_eq!(q["supportsAllDrives"], "true");
+        assert_eq!(q["spaces"], "drive");
+        assert_eq!(q["includeRemoved"], "true");
+        d.change_calls += 1;
+        if d.expire_change_token {
+            d.expire_change_token = false;
+            return StatusCode::GONE.into_response();
+        }
+        let cursor = &q["pageToken"];
+        let idx: usize = cursor
+            .strip_prefix("tok")
+            .and_then(|s| s.parse().ok())
+            .unwrap();
+        let prev = d.changes_snapshots[idx - 1].clone();
+        let mut changes = Vec::new();
+        for (id, old_meta) in &prev {
+            match d.files.get(id) {
+                None => changes.push(json!({
+                    "changeType": "file",
+                    "fileId": id,
+                    "removed": true
+                })),
+                Some(cur) if cur != old_meta => changes.push(json!({
+                    "changeType": "file",
+                    "fileId": id,
+                    "removed": false,
+                    "file": cur.clone()
+                })),
+                _ => {}
+            }
+        }
+        for (id, cur) in &d.files {
+            if !prev.contains_key(id) {
+                changes.push(json!({
+                    "changeType": "file",
+                    "fileId": id,
+                    "removed": false,
+                    "file": cur.clone()
+                }));
+            }
+        }
+        changes.extend(std::mem::take(&mut d.extra_changes));
+        let next_token = if changes.is_empty() {
+            cursor.clone()
+        } else {
+            let snap = d.files.clone();
+            d.changes_snapshots.push(snap);
+            format!("tok{}", d.changes_snapshots.len())
+        };
+        return Json(json!({
+            "changes": changes,
+            "newStartPageToken": next_token
+        }))
+        .into_response();
+    }
+
+    // Native Drive v3 resumable session endpoints (`PUT` chunks / status probe, `DELETE` cancel).
+    if let Some(sid) = path.strip_prefix("/upload/drive/v3/resumable/") {
+        if method == Method::DELETE {
+            d.sessions.remove(sid);
+            d.cancelled_sessions += 1;
+            return StatusCode::from_u16(499).unwrap().into_response();
+        }
+        assert_eq!(method, Method::PUT);
+        let cr = headers["content-range"].to_str().unwrap().to_owned();
+        let Some((total, committed_id, current_len)) = d
+            .sessions
+            .get(sid)
+            .map(|s| (s.total_size, s.committed_id.clone(), s.buffer.len()))
+        else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if let Some(probe_total) = cr.strip_prefix("bytes */") {
+            d.resumable_probes += 1;
+            assert_eq!(probe_total.parse::<u64>().unwrap(), total);
+            if let Some(committed) = committed_id {
+                return Json(d.files[&committed].clone()).into_response();
+            }
+            if current_len == 0 {
+                return StatusCode::PERMANENT_REDIRECT.into_response();
+            }
+            return (
+                StatusCode::PERMANENT_REDIRECT,
+                [("range", format!("bytes=0-{}", current_len - 1))],
+            )
+                .into_response();
+        }
+        d.resumable_puts += 1;
+        let (range_part, total_part) = cr
+            .strip_prefix("bytes ")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        assert_eq!(total_part.parse::<u64>().unwrap(), total);
+        let (start_s, end_s) = range_part.split_once('-').unwrap();
+        let start: usize = start_s.parse().unwrap();
+        let end: usize = end_s.parse().unwrap();
+        assert_eq!(end - start + 1, body.len());
+
+        let cap = d.partial_commit_cap;
+        let session = d.sessions.get_mut(sid).unwrap();
+        assert_eq!(start, session.buffer.len());
+        let is_final = (end as u64 + 1) == total;
+        let accept = if !is_final {
+            cap.map_or(body.len(), |c| c.min(body.len()))
+        } else {
+            body.len()
+        };
+        session.buffer.extend_from_slice(&body[..accept]);
+        let committed_len = session.buffer.len() as u64;
+        if committed_len < total {
+            return (
+                StatusCode::PERMANENT_REDIRECT,
+                [("range", format!("bytes=0-{}", committed_len - 1))],
+            )
+                .into_response();
+        }
+        let method_used = session.method.clone();
+        let target_id = session.target_id.clone().unwrap_or_default();
+        let meta = session.meta.clone();
+        let full_bytes = session.buffer.clone();
+        let written = d.commit_write(&method_used, &target_id, &meta, Some(&full_bytes), &q);
+        if let Some(s) = d.sessions.get_mut(sid) {
+            s.committed_id = Some(written.clone());
+        }
+        return Json(d.files[&written].clone()).into_response();
+    }
+
     let route = path.strip_prefix("/upload").unwrap_or(path);
     let suffix = route.strip_prefix("/drive/v3/files").unwrap();
     let id = suffix.trim_start_matches('/');
@@ -189,6 +441,7 @@ async fn drive_api(
                 return Json(json!({"ids":[format!("generated{}",d.generated)]})).into_response();
             }
             "" => {
+                d.list_calls += 1;
                 let query = &q["q"];
                 assert!(query.contains("in parents") && query.contains("trashed"));
                 let parent = query.split('\'').nth(1).unwrap();
@@ -231,6 +484,11 @@ async fn drive_api(
                     return StatusCode::NOT_FOUND.into_response();
                 };
                 if q.get("alt").is_some_and(|a| a == "media") {
+                    if let Some(etag) = headers.get("if-match") {
+                        if etag.to_str().unwrap() != file["version"].to_string() {
+                            return StatusCode::PRECONDITION_FAILED.into_response();
+                        }
+                    }
                     if let Some(range) = headers.get("range") {
                         let (a, b) = range
                             .to_str()
@@ -255,6 +513,49 @@ async fn drive_api(
             }
         }
     }
+
+    // Native Drive v3 resumable upload session initiation.
+    if route != path && q.get("uploadType").is_some_and(|t| t == "resumable") {
+        if method == Method::PATCH {
+            if let Some(etag) = headers.get("if-match") {
+                if etag.to_str().unwrap() != d.files[id]["version"].to_string() {
+                    return StatusCode::PRECONDITION_FAILED.into_response();
+                }
+            }
+        }
+        assert!(headers.contains_key("x-upload-content-type"));
+        let total_size: u64 = headers["x-upload-content-length"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        d.next_session += 1;
+        d.resumable_inits += 1;
+        let sid = format!("sess{}", d.next_session);
+        let location = format!("{}/upload/drive/v3/resumable/{sid}", d.base_url);
+        d.sessions.insert(
+            sid,
+            ResumableSession {
+                method: method.clone(),
+                target_id: (!id.is_empty()).then(|| id.to_owned()),
+                meta,
+                total_size,
+                buffer: Vec::new(),
+                committed_id: None,
+            },
+        );
+        return (StatusCode::OK, [("location", location)]).into_response();
+    }
+
+    if method == Method::PATCH {
+        if let Some(etag) = headers.get("if-match") {
+            if etag.to_str().unwrap() != d.files[id]["version"].to_string() {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            }
+        }
+    }
+
     let (meta, data) = if route != path {
         assert_eq!(q["uploadType"], "multipart");
         let (meta, bytes) = multipart(&headers, &body);
@@ -262,48 +563,21 @@ async fn drive_api(
     } else {
         (serde_json::from_slice::<Value>(&body).unwrap(), None)
     };
-    d.writes += 1;
-    let written = if method == Method::POST {
-        assert!(id.is_empty());
-        let new = meta["id"].as_str().unwrap();
-        assert!(new.starts_with("generated"));
-        if data.is_none() {
-            assert_eq!(meta["mimeType"], FOLDER);
-        }
-        d.insert(
-            new,
-            meta["parents"][0].as_str().unwrap(),
-            meta["name"].as_str().unwrap(),
-            data,
-        );
-        new
-    } else {
-        assert_eq!(method, Method::PATCH);
-        if let Some(etag) = headers.get("if-match") {
-            assert_eq!(etag.to_str().unwrap(), d.files[id]["version"].to_string());
-        }
-        if let Some(bytes) = data {
-            d.edit(id, bytes);
-        } else {
-            let target = d.bump(id);
-            if let Some(name) = meta.get("name") {
-                target["name"] = name.clone();
-            }
-            if let Some(parent) = q.get("addParents") {
-                assert_eq!(target["parents"][0], q["removeParents"]);
-                target["parents"] = json!([parent]);
-            }
-            if let Some(trashed) = meta.get("trashed") {
-                target["trashed"] = trashed.clone();
-            }
-        }
-        id
-    };
+    if d.rate_limit_writes > 0 {
+        d.rate_limit_writes -= 1;
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", "0")],
+            "rate limited",
+        )
+            .into_response();
+    }
+    let written = d.commit_write(&method, id, &meta, data, &q);
     if std::mem::take(&mut d.lose_reply) {
         // The write committed but the client never received the acknowledgement.
         return StatusCode::BAD_GATEWAY.into_response();
     }
-    Json(d.files[written].clone()).into_response()
+    Json(d.files[&written].clone()).into_response()
 }
 
 struct Fixture {
@@ -331,6 +605,7 @@ impl Fixture {
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        server.lock().unwrap().base_url = base.clone();
         let client = Client::for_test(&base);
         rt.spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
@@ -586,6 +861,7 @@ fn shared_store_roundtrip_and_boundaries() -> Result<()> {
     assert_eq!(drive.store_list("nest")?, [("nest/item".into(), false)]);
     assert_eq!(drive.store_read("nest/item", 1, 3)?, b"bcd");
     assert_eq!(drive.store_read("nest/item", 0, 5)?, b"abcde");
+    assert!(drive.store_stat("nest/item")?.unwrap().modified.is_some());
     assert!(drive.store_delete("nest", true).is_err());
     let src2 = f.temp.path().join("src2.bin");
     fs::write(&src2, b"other")?;
@@ -955,5 +1231,303 @@ fn replacing_a_local_folder_does_not_authorize_recursive_deletion() -> Result<()
     fs::create_dir(f.root.join("dir"))?;
     assert!(f.pass(true, true).is_err());
     assert_eq!(f.drive().writes, 0);
+    Ok(())
+}
+
+#[test]
+fn multipart_upload_retries_429_and_streams_cleanly() -> Result<()> {
+    let f = Fixture::new();
+    fs::write(f.root.join("retried.bin"), b"rate-limited payload")?;
+    f.drive().rate_limit_writes = 2;
+    f.pass(false, false)?;
+    let d = f.drive();
+    let id = d.id("retried.bin");
+    assert_eq!(d.content[&id], b"rate-limited payload");
+    assert_eq!(d.writes, 1);
+    assert_eq!(d.generated, 1);
+    Ok(())
+}
+
+#[test]
+fn orphaned_create_reservation_clears_after_local_delete_and_remote_404() -> Result<()> {
+    let f = Fixture::new();
+    fs::write(f.root.join("draft.txt"), b"ephemeral")?;
+    // Simulate a failed upload where reservation persisted but 429 exhausted before commit.
+    f.drive().rate_limit_writes = 10;
+    assert!(f.pass(false, false).is_err());
+    f.drive().rate_limit_writes = 0;
+    // User deletes the local file before the next sync pass.
+    fs::remove_file(f.root.join("draft.txt"))?;
+    f.pass(false, false)?;
+    // Another client creates a different Drive object at the same name; sync must succeed.
+    f.drive()
+        .insert("remote_other", ROOT, "draft.txt", Some(b"from peer"));
+    f.pass(false, false)?;
+    assert_eq!(fs::read(f.root.join("draft.txt"))?, b"from peer");
+    Ok(())
+}
+
+#[test]
+fn resumable_upload_streams_chunks_with_308_and_resumes_after_503_status_query() -> Result<()> {
+    let mut f = Fixture::new();
+    // Exercise multi-chunk resumable protocol with small test buffers.
+    f.client.set_resumable_params(1024, 1024);
+    let payload: Vec<u8> = (0..3500u32).map(|i| (i % 251) as u8).collect();
+    fs::write(f.root.join("large.bin"), &payload)?;
+    {
+        let mut d = f.drive();
+        // Force partial chunk acceptance (600 bytes per non-final PUT) + mid-upload 503.
+        d.partial_commit_cap = Some(600);
+        d.faults.push_back(InjectedFault {
+            path_prefix: "/upload/drive/v3/resumable/".into(),
+            method: Some(Method::PUT),
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers: vec![("retry-after".into(), "0".into())],
+            body: String::new(),
+        });
+    }
+    f.pass(false, false)?;
+    let id = f.drive().id("large.bin");
+    {
+        let d = f.drive();
+        assert_eq!(d.content[&id], payload);
+        assert_eq!(d.resumable_inits, 1);
+        assert!(d.resumable_puts >= 4, "expected chunked 308 PUT stream");
+        assert_eq!(d.resumable_probes, 1, "expected bytes */total status probe");
+        assert!(d.files[&id].get("modifiedTime").is_some());
+    }
+
+    // Now update the same file via resumable PATCH (verifying If-Match + version bump).
+    let updated: Vec<u8> = (0..2600u32).map(|i| ((i * 7) % 251) as u8).collect();
+    fs::write(f.root.join("large.bin"), &updated)?;
+    f.drive().partial_commit_cap = None;
+    f.pass(false, false)?;
+    {
+        let d = f.drive();
+        assert_eq!(d.content[&id], updated);
+        assert_eq!(d.resumable_inits, 2);
+        assert_eq!(d.cancelled_sessions, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn resumable_upload_cancels_session_on_unrecoverable_error() -> Result<()> {
+    let mut f = Fixture::new();
+    f.client.set_resumable_params(512, 512);
+    fs::write(f.root.join("abort.bin"), vec![0x5a; 1600])?;
+    f.drive().faults.push_back(InjectedFault {
+        path_prefix: "/upload/drive/v3/resumable/".into(),
+        method: Some(Method::PUT),
+        status: StatusCode::BAD_REQUEST,
+        headers: Vec::new(),
+        body: String::new(),
+    });
+    assert!(f.pass(false, false).is_err());
+    let d = f.drive();
+    assert_eq!(d.resumable_inits, 1);
+    assert_eq!(d.cancelled_sessions, 1);
+    assert_eq!(d.writes, 0);
+    Ok(())
+}
+
+#[test]
+fn persisted_changes_cursor_avoids_full_tree_scan_and_applies_incremental_file_changes() -> Result<()>
+{
+    let f = Fixture::new();
+    f.drive().insert("dir", ROOT, "sub", None);
+    f.drive().insert("file1", "dir", "a.txt", Some(b"v1"));
+    // Pass 1: initial bind performs full list_tree and persists startPageToken.
+    f.pass(false, false)?;
+    let lists_after_bind = f.drive().list_calls;
+    assert!(lists_after_bind >= 2);
+    assert_eq!(f.drive().change_calls, 0);
+
+    // Pass 2 (idle across Workspace/Index reopen): 0 files.list calls!
+    f.pass(false, false)?;
+    assert_eq!(f.drive().list_calls, lists_after_bind);
+    assert_eq!(f.drive().change_calls, 1);
+
+    // Pass 3: remote file create + edit + unrelated out-of-scope Drive item.
+    {
+        let mut d = f.drive();
+        d.edit("file1", b"v2");
+        d.insert("file2", "dir", "b.txt", Some(b"new file"));
+        // Out-of-scope change with malformed local filename must be safely ignored.
+        d.extra_changes.push(json!({
+            "changeType": "file",
+            "fileId": "outside-file",
+            "removed": false,
+            "file": {
+                "id": "outside-file",
+                "name": "CON/invalid",
+                "mimeType": "text/plain",
+                "version": "1",
+                "trashed": false,
+                "parents": ["unrelated-parent"]
+            }
+        }));
+    }
+    f.pass(false, false)?;
+    assert_eq!(fs::read(f.root.join("sub/a.txt"))?, b"v2");
+    assert_eq!(fs::read(f.root.join("sub/b.txt"))?, b"new file");
+    assert_eq!(f.drive().change_calls, 2);
+
+    // Pass 4: steady-state after incremental sync does ZERO files.list calls!
+    let lists_before_idle = f.drive().list_calls;
+    f.pass(false, false)?;
+    assert_eq!(f.drive().list_calls, lists_before_idle);
+    assert_eq!(f.drive().change_calls, 3);
+    Ok(())
+}
+
+#[test]
+fn changes_sync_falls_back_fail_closed_on_expired_token_and_folder_structure_change() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("file1", ROOT, "one.txt", Some(b"1"));
+    f.pass(false, false)?;
+    let lists_after_bind = f.drive().list_calls;
+
+    // 1. Expired change token (410 Gone) triggers fail-closed full list_tree fallback.
+    {
+        let mut d = f.drive();
+        d.expire_change_token = true;
+        d.edit("file1", b"after-expire");
+    }
+    f.pass(false, false)?;
+    assert!(f.drive().list_calls > lists_after_bind);
+    assert_eq!(fs::read(f.root.join("one.txt"))?, b"after-expire");
+
+    // 2. Subsequent idle pass uses the newly persisted cursor with 0 list_tree calls.
+    let lists_after_recovery = f.drive().list_calls;
+    f.pass(false, false)?;
+    assert_eq!(f.drive().list_calls, lists_after_recovery);
+
+    // 3. New remote folder with pre-existing child triggers fail-closed full tree fallback.
+    {
+        let mut d = f.drive();
+        d.insert("dir2", ROOT, "incoming", None);
+        d.insert("child2", "dir2", "nested.txt", Some(b"inside"));
+    }
+    f.pass(false, false)?;
+    assert!(f.drive().list_calls > lists_after_recovery);
+    assert_eq!(fs::read(f.root.join("incoming/nested.txt"))?, b"inside");
+    Ok(())
+}
+
+#[test]
+fn modified_time_preserved_natively_on_upload_and_download() -> Result<()> {
+    let f = Fixture::new();
+    // 1. Download preserves remote modifiedTime on the local file.
+    let remote_ts = "2024-05-10T14:22:33.500Z";
+    {
+        let mut d = f.drive();
+        d.insert("rfile", ROOT, "remote.txt", Some(b"from remote"));
+        d.files.get_mut("rfile").unwrap()["modifiedTime"] = json!(remote_ts);
+    }
+    // 2. Upload sends local file's mtime natively as RFC 3339 modifiedTime.
+    let local_path = f.root.join("local.txt");
+    fs::write(&local_path, b"from local")?;
+    let expected_local_mtime = parse_rfc3339("2025-03-15T09:08:07.250Z").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&local_path)?
+        .set_modified(expected_local_mtime)?;
+
+    f.pass(false, false)?;
+
+    // Check downloaded file preserved remote_ts (within millisecond precision).
+    let downloaded_mtime = fs::metadata(f.root.join("remote.txt"))?.modified()?;
+    let expected_remote_mtime = parse_rfc3339(remote_ts).unwrap();
+    let diff = downloaded_mtime
+        .duration_since(expected_remote_mtime)
+        .or_else(|_| expected_remote_mtime.duration_since(downloaded_mtime))
+        .unwrap();
+    assert!(
+        diff < Duration::from_millis(10),
+        "downloaded mtime diverged by {diff:?}"
+    );
+
+    // Check uploaded file sent native modifiedTime matching local_mtime.
+    let uploaded_id = f.drive().id("local.txt");
+    let uploaded_ts = f.drive().files[&uploaded_id]["modifiedTime"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let uploaded_mtime = parse_rfc3339(&uploaded_ts).unwrap();
+    let local_secs = expected_local_mtime.duration_since(UNIX_EPOCH)?.as_secs();
+    let remote_secs = uploaded_mtime.duration_since(UNIX_EPOCH)?.as_secs();
+    assert_eq!(local_secs, remote_secs);
+    Ok(())
+}
+
+#[test]
+fn retries_429_403_rate_limit_and_503_with_retry_after_but_not_403_forbidden() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("file1", ROOT, "throttled.txt", Some(b"ok"));
+    {
+        let mut d = f.drive();
+        // 1. 429 Too Many Requests with Retry-After on files.list (Read)
+        d.faults.push_back(InjectedFault {
+            path_prefix: "/drive/v3/files".into(),
+            method: Some(Method::GET),
+            status: StatusCode::TOO_MANY_REQUESTS,
+            headers: vec![("retry-after".into(), "0".into())],
+            body: String::new(),
+        });
+        // 2. 503 Service Unavailable with Retry-After on files.list (Read)
+        d.faults.push_back(InjectedFault {
+            path_prefix: "/drive/v3/files".into(),
+            method: Some(Method::GET),
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers: vec![("retry-after".into(), "0".into())],
+            body: String::new(),
+        });
+        // 3. 403 userRateLimitExceeded on files.get (Read)
+        d.faults.push_back(InjectedFault {
+            path_prefix: "/drive/v3/files/file1".into(),
+            method: Some(Method::GET),
+            status: StatusCode::FORBIDDEN,
+            headers: Vec::new(),
+            body: r#"{"error":{"code":403,"errors":[{"reason":"userRateLimitExceeded"}]}}"#.into(),
+        });
+        // 4. 403 userRateLimitExceeded on upload POST (Write)
+        d.faults.push_back(InjectedFault {
+            path_prefix: "/upload/drive/v3/files".into(),
+            method: Some(Method::POST),
+            status: StatusCode::FORBIDDEN,
+            headers: vec![("retry-after".into(), "0".into())],
+            body: r#"{"error":{"code":403,"errors":[{"reason":"userRateLimitExceeded"}]}}"#.into(),
+        });
+    }
+    fs::write(f.root.join("up.txt"), b"upload-after-rate-limit")?;
+    f.pass(false, false)?;
+    assert_eq!(fs::read(f.root.join("throttled.txt"))?, b"ok");
+    let up_id = f.drive().id("up.txt");
+    assert_eq!(f.drive().content[&up_id], b"upload-after-rate-limit");
+
+    // 5. Single-shot write MUST NOT blindly replay on 503 Service Unavailable.
+    fs::write(f.root.join("no_replay.txt"), b"must-not-replay-503")?;
+    f.drive().faults.push_back(InjectedFault {
+        path_prefix: "/upload/drive/v3/files".into(),
+        method: Some(Method::POST),
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        headers: vec![("retry-after".into(), "0".into())],
+        body: String::new(),
+    });
+    let err_503 = format!("{:#}", f.pass(false, false).unwrap_err());
+    assert!(err_503.contains("HTTP 503"), "expected HTTP 503, got {err_503}");
+
+    // 6. Non-rate-limit 403 insufficientFilePermissions MUST fail immediately without leaking body.
+    f.drive().faults.push_back(InjectedFault {
+        path_prefix: "/drive/v3/files/file1".into(),
+        method: Some(Method::GET),
+        status: StatusCode::FORBIDDEN,
+        headers: Vec::new(),
+        body: r#"{"error":{"code":403,"message":"secret-details","errors":[{"reason":"insufficientFilePermissions"}]}}"#.into(),
+    });
+    let err = f.client.get("file1").unwrap_err().to_string();
+    assert_eq!(err, "Google Drive returned HTTP 403");
+    assert!(!err.contains("secret-details"));
     Ok(())
 }

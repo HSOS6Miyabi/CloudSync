@@ -60,8 +60,8 @@ cloudsync google-drive --storage .\drive.json --root .\documents --state .\drive
 
 ## 同步行为与恢复
 
-- **身份与变更**。CloudSync 使用 Drive 文件 ID 跟踪修改、改名和移动。常驻模式把 [Drive 变更列表](https://developers.google.com/workspace/drive/api/guides/manage-changes)作为提前检查的信号，仍会分页遍历所选目录核对状态。失去访问权限、收到 404 或列表不完整都不能单独授权删除本地文件。
-- **传输**。本地文件使用 BLAKE3 记录内容，传输时核对 Drive 返回的文件大小和所有可用校验值（SHA-256、MD5），至少需要其中一种校验值。上传采用单次 [multipart 请求](https://developers.google.com/workspace/drive/api/guides/manage-uploads)，不支持断点续传。大文件在弱网下可能超时。
+- **身份与增量变更**。CloudSync 使用 Drive 文件 ID 跟踪修改、改名和移动，并在本地索引中持久化 [Drive 变更列表](https://developers.google.com/workspace/drive/api/guides/manage-changes) 的 `startPageToken` 游标与远端树快照，稳态下直接应用 `changes.list` 增量变更。在首次绑定、游标过期/失效、目录结构变更或周期性核验时，自动安全回退到全量目录树扫描。失去访问权限、收到 404 或列表不完整都不能单独授权删除本地文件。
+- **传输与断点续传**。本地文件使用 BLAKE3 记录内容，传输时核对 Drive 返回的文件大小和所有可用校验值（SHA-256、MD5），至少需要其中一种校验值，并在上传与下载时原生保留 `modifiedTime` 修改时间。小于等于 5 MiB 的文件采用单次 `multipart` 请求；大于 5 MiB 的大文件自动使用 Drive API v3 [分块可恢复上传（`uploadType=resumable`）](https://developers.google.com/workspace/drive/api/guides/manage-uploads)，以 8 MiB 分块传输，遇到瞬态中断或限流（`429` / `403 *RateLimitExceeded` / `503` 及 `Retry-After`）时按 `308 Resume Incomplete` 与 `Content-Range: bytes */total` 查询服务端已提交偏移续传，失败时主动发送 `DELETE` 清理未完成会话。
 - **文件类型与名称**。跳过 Google 文档、表格、幻灯片等原生对象和快捷方式。目录内的重名、仅大小写不同的名称或本地无法安全表示的路径会阻止同步。请先在 Drive 中消除歧义。
 - **并发与冲突**。一个同步范围只运行一个写入端。写入前会重新核对远端版本，但检查和写入之间仍可能发生并发修改。检测到双方各自修改且内容不同时，保留两份内容并报告冲突。先在同步目录外备份双方版本，合并或手动使两端内容一致后再运行同步。
 - **远端存储配额**。个人“我的云端硬盘”通过 `GET /drive/v3/about?fields=storageQuota` 获取总配额与已用空间（按账号总用量 `usage` 计算可用空间，超额时可用空间归零）；无上限企业账号（无 `limit` 或 `limit` 为 `"0"`）仅如实报告已用空间而不虚构总量；共享云端硬盘（配置了 `drive_id`）不借用个人账号配额，如实报告无配额信息。

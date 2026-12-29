@@ -1,17 +1,35 @@
 //! Drive names are not unique. Build an unambiguous view of the whole scope
 //! before interpreting any missing path as a removal.
 use super::{
-    http::{json, send, Client},
-    valid_id, Item, QuotaUsage, Scope, Tree,
+    http::{json, Client, RetryPolicy},
+    parse_rfc3339, valid_id, Item, QuotaUsage, Scope, Tree,
 };
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::{header::ETAG, Method};
 use serde::Deserialize;
 use std::collections::HashSet;
 
 pub(super) const FIELDS: &str =
-    "id,name,mimeType,version,trashed,parents,size,sha256Checksum,md5Checksum,driveId";
+    "id,name,mimeType,version,trashed,parents,size,sha256Checksum,md5Checksum,driveId,modifiedTime";
+const MAX_LIST_PAGES: usize = 1024;
+const MAX_TREE_DEPTH: usize = 128;
 const MAX_QUOTA_BYTES: u64 = 9_007_199_254_740_991;
+
+/// Escapes a string literal for Google Drive API v3 `q=` single-quoted strings.
+pub(super) fn escape_query_literal(value: &str) -> Result<String> {
+    ensure!(
+        !value.chars().any(|c| c.is_control()),
+        "invalid Google Drive query literal"
+    );
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '\'') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    Ok(escaped)
+}
 
 fn parse_quota_bytes(raw: &str) -> Result<u64> {
     ensure!(
@@ -42,7 +60,12 @@ pub(super) fn validate_metadata(item: &Item) -> Result<()> {
             && item.drive_id.as_deref().is_none_or(valid_id)
             && item.parents.iter().all(|p| valid_id(p))
             && !item.name.is_empty()
-            && !item.mime_type.trim().is_empty(),
+            && !item.mime_type.trim().is_empty()
+            && item.mime_type.len() <= 255
+            && item
+                .mime_type
+                .bytes()
+                .all(|b| b == b' ' || b.is_ascii_graphic()),
         "invalid Google Drive file metadata"
     );
     let decimal = |s: &str| s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok();
@@ -51,7 +74,16 @@ pub(super) fn validate_metadata(item: &Item) -> Result<()> {
         "invalid Google Drive version"
     );
     if let Some(size) = &item.size {
-        ensure!(decimal(size), "invalid Google Drive file size");
+        ensure!(
+            decimal(size) && (size == "0" || !size.starts_with('0')),
+            "invalid Google Drive file size"
+        );
+    }
+    if let Some(mt) = &item.modified_time {
+        ensure!(
+            parse_rfc3339(mt).is_some(),
+            "invalid Google Drive modifiedTime"
+        );
     }
     for (hash, len) in [(&item.sha256_checksum, 64), (&item.md5_checksum, 32)] {
         if let Some(value) = hash {
@@ -85,10 +117,11 @@ impl Client {
         struct User {
             permission_id: String,
         }
-        let response = send(
-            self.request(Method::GET, "/drive/v3/about")?
-                .query(&[("fields", "user(permissionId)")]),
-        )?;
+        let response = self.send_with_retry(RetryPolicy::Read, || {
+            Ok(self
+                .request(Method::GET, "/drive/v3/about")?
+                .query(&[("fields", "user(permissionId)")]))
+        })?;
         let about: About = json(response)?;
         ensure!(
             valid_id(&about.user.permission_id),
@@ -168,18 +201,22 @@ impl Client {
     // metadata here. The live listing below explicitly rejects it.
     pub(super) fn get(&self, id: &str) -> Result<Item> {
         ensure!(valid_id(id), "invalid Google Drive file ID");
-        let response = send(
-            self.request(Method::GET, &format!("/drive/v3/files/{id}"))?
-                .query(&[("supportsAllDrives", "true"), ("fields", FIELDS)]),
-        )?;
+        let route = format!("/drive/v3/files/{id}");
+        let response = self.send_with_retry(RetryPolicy::Read, || {
+            Ok(self
+                .request(Method::GET, &route)?
+                .query(&[("supportsAllDrives", "true"), ("fields", FIELDS)]))
+        })?;
         let etag = response
             .headers()
             .get(ETAG)
             .and_then(|value| value.to_str().ok())
             .filter(|tag| {
                 tag.len() >= 2
+                    && tag.len() <= 512
                     && tag.starts_with('"')
                     && tag.ends_with('"')
+                    && tag.bytes().all(|b| b.is_ascii_graphic())
                     && !tag[1..tag.len() - 1].contains('"')
             })
             .map(str::to_owned);
@@ -193,32 +230,59 @@ impl Client {
         Ok(item)
     }
 
+    /// Returns `Ok(false)` only when Google Drive explicitly returns HTTP 404.
+    pub(super) fn exists_id(&self, id: &str) -> Result<bool> {
+        ensure!(valid_id(id) && id != "root", "invalid Google Drive file ID");
+        let route = format!("/drive/v3/files/{id}");
+        let Some(response) = self.send_optional_read(|| {
+            Ok(self
+                .request(Method::GET, &route)?
+                .query(&[("supportsAllDrives", "true"), ("fields", "id")]))
+        })?
+        else {
+            return Ok(false);
+        };
+        #[derive(Deserialize)]
+        struct IdOnly {
+            id: String,
+        }
+        let observed: IdOnly = json(response)?;
+        ensure!(observed.id == id, "Google Drive file ID changed");
+        Ok(true)
+    }
+
     pub(super) fn children(&self, scope: &Scope, parent: &str) -> Result<Vec<Item>> {
         ensure!(valid_id(parent), "invalid Google Drive parent ID");
-        let q = format!("'{parent}' in parents and trashed = false");
+        let q = format!(
+            "'{}' in parents and trashed = false",
+            escape_query_literal(parent)?
+        );
         let fields = format!("nextPageToken,incompleteSearch,files({FIELDS})");
         let mut page_token: Option<String> = None;
         let mut tokens = HashSet::new();
         let mut names = HashSet::new();
         let mut ids = HashSet::new();
         let mut children = Vec::new();
-        loop {
-            let mut request = self.request(Method::GET, "/drive/v3/files")?.query(&[
-                ("q", q.as_str()),
-                ("fields", fields.as_str()),
-                ("pageSize", "1000"),
-                ("spaces", "drive"),
-                ("supportsAllDrives", "true"),
-                ("includeItemsFromAllDrives", "true"),
-            ]);
-            request = match scope.drive_id.as_deref() {
-                Some(id) => request.query(&[("corpora", "drive"), ("driveId", id)]),
-                None => request.query(&[("corpora", "user")]),
-            };
-            if let Some(token) = &page_token {
-                request = request.query(&[("pageToken", token)]);
-            }
-            let page: Page = json(send(request)?)?;
+        for _ in 0..MAX_LIST_PAGES {
+            let response = self.send_with_retry(RetryPolicy::Read, || {
+                let mut request = self.request(Method::GET, "/drive/v3/files")?.query(&[
+                    ("q", q.as_str()),
+                    ("fields", fields.as_str()),
+                    ("pageSize", "1000"),
+                    ("spaces", "drive"),
+                    ("supportsAllDrives", "true"),
+                    ("includeItemsFromAllDrives", "true"),
+                ]);
+                request = match scope.drive_id.as_deref() {
+                    Some(id) => request.query(&[("corpora", "drive"), ("driveId", id)]),
+                    None => request.query(&[("corpora", "user")]),
+                };
+                if let Some(token) = &page_token {
+                    request = request.query(&[("pageToken", token)]);
+                }
+                Ok(request)
+            })?;
+            let page: Page = json(response)?;
             ensure!(!page.incomplete_search, "incomplete Google Drive listing");
             for item in page.files {
                 validate_metadata(&item)?;
@@ -242,15 +306,18 @@ impl Client {
             }
             // Drive may return a partial or empty intermediate page.
             let Some(token) = page.next_page_token else {
-                break;
+                return Ok(children);
             };
             ensure!(
-                !token.is_empty() && tokens.insert(token.clone()),
+                !token.is_empty()
+                    && token.len() <= 4096
+                    && token.bytes().all(|b| b.is_ascii_graphic())
+                    && tokens.insert(token.clone()),
                 "invalid or repeated Google Drive page token"
             );
             page_token = Some(token);
         }
-        Ok(children)
+        bail!("Google Drive listing page limit exceeded")
     }
 
     pub(super) fn child(&self, scope: &Scope, parent: &str, name: &str) -> Result<Option<Item>> {
@@ -268,9 +335,13 @@ impl Client {
             "Google Drive root is unavailable or belongs to a different drive"
         );
         let mut ids = HashSet::from([root.id.clone()]);
-        let mut pending = vec![(String::new(), root.id)];
+        let mut pending = vec![(String::new(), root.id, 0usize)];
         let mut tree = Tree::new();
-        while let Some((prefix, parent)) = pending.pop() {
+        while let Some((prefix, parent, depth)) = pending.pop() {
+            ensure!(
+                depth <= MAX_TREE_DEPTH,
+                "Google Drive folder depth limit exceeded"
+            );
             for item in self.children(scope, &parent)? {
                 ensure!(
                     ids.insert(item.id.clone()),
@@ -279,7 +350,7 @@ impl Client {
                 let path = format!("{prefix}{}", item.name);
                 ensure!(crate::model::valid_path(&path), "invalid Google Drive path");
                 if item.folder() {
-                    pending.push((format!("{path}/"), item.id.clone()));
+                    pending.push((format!("{path}/"), item.id.clone(), depth + 1));
                 }
                 // Keep shortcuts and Docs in the namespace to prevent uploads
                 // to their paths. Never follow their targets.
@@ -312,11 +383,43 @@ mod tests {
         item.sha256_checksum = None;
         item.version = "-1".into();
         assert!(validate_metadata(&item).is_err());
+        item.version = "1".into();
+        item.modified_time = Some("2026-01-02T03:04:05.678Z".into());
+        assert!(validate_metadata(&item).is_ok());
+        item.modified_time = Some("not-a-timestamp".into());
+        assert!(validate_metadata(&item).is_err());
     }
 
     #[test]
     fn missing_page_data_is_not_empty() {
         assert!(serde_json::from_str::<Page>(r#"{"incompleteSearch":false}"#).is_err());
         assert!(serde_json::from_str::<Page>(r#"{"files":[]}"#).is_err());
+    }
+
+    #[test]
+    fn escape_query_literal_escapes_quotes_backslashes_and_rejects_controls() {
+        assert_eq!(escape_query_literal("plain-id_1").unwrap(), "plain-id_1");
+        assert_eq!(
+            escape_query_literal(r"o'reilly\path\'x").unwrap(),
+            r"o\'reilly\\path\\\'x"
+        );
+        assert!(escape_query_literal("bad\nid").is_err());
+        assert!(escape_query_literal("bad\0id").is_err());
+    }
+
+    #[test]
+    fn rejects_header_injection_mime_type_and_noncanonical_size() {
+        let mut item: Item = serde_json::from_value(serde_json::json!({
+            "id":"id", "name":"a", "version":"1", "trashed":false,
+            "mimeType":"text/plain\r\nX-Inject: 1", "size":"0",
+            "md5Checksum":"0".repeat(32)
+        }))
+        .unwrap();
+        assert!(validate_metadata(&item).is_err());
+        item.mime_type = "text/plain".into();
+        item.size = Some("01".into());
+        assert!(validate_metadata(&item).is_err());
+        item.size = Some("1".into());
+        assert!(validate_metadata(&item).is_ok());
     }
 }

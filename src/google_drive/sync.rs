@@ -1,6 +1,12 @@
 //! Reconcile stable Drive objects and local file identities before comparing
-//! paths. An omitted object, a lost permission and a trashed object differ.
-use super::{http::Client, index::Index, media, Item, Record, Scope, Tree};
+//! paths. Uses persisted `startPageToken` + native `changes.list` for
+//! steady-state incremental sync, falling back fail-closed to full `files.list`
+//! inventory whenever a token is absent/expired, a folder structure changes,
+//! or periodic verification is due.
+use super::{
+    changes::Change, format_rfc3339, http::Client, index::Index, listing::validate_metadata, media,
+    valid_id, Item, Record, Scope, Tree,
+};
 use crate::{
     exclusions::Rules,
     model::{self, Apply, Entries, Entry, Workspace},
@@ -9,11 +15,190 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
 };
 
 type Baseline = BTreeMap<String, Record>;
+
+/// Force a full-tree verification scan periodically even when incremental
+/// changes succeed cleanly.
+const MAX_INCREMENTAL_PASSES: u64 = 64;
+
+/// Apply a Drive v3 `changes.list` batch to the cached remote tree.
+/// Returns `None` (triggering fail-closed fallback to full `list_tree`)
+/// whenever any change affects folder structure, root identity, ambiguous
+/// naming, invalid metadata, or non-file drive state.
+fn apply_changes_to_tree(scope: &Scope, mut tree: Tree, changes: Vec<Change>) -> Option<Tree> {
+    let mut id_to_path: HashMap<String, String> = tree
+        .iter()
+        .map(|(p, item)| (item.id.clone(), p.clone()))
+        .collect();
+    let mut folder_ids: HashSet<String> = tree
+        .values()
+        .filter(|item| item.folder())
+        .map(|item| item.id.clone())
+        .collect();
+    folder_ids.insert(scope.root_id.clone());
+    let mut folded_paths: HashMap<String, String> = tree
+        .iter()
+        .map(|(p, item)| (p.to_lowercase(), item.id.clone()))
+        .collect();
+
+    for change in changes {
+        if change.change_type.as_deref().is_some_and(|t| t != "file") {
+            return None;
+        }
+        let file_id = change.file_id.as_deref().filter(|id| valid_id(id))?;
+        if file_id == scope.root_id {
+            return None;
+        }
+        let was_in_scope = id_to_path.get(file_id).cloned();
+
+        if change.removed {
+            if let Some(old_path) = was_in_scope {
+                if tree.get(&old_path).is_some_and(Item::folder) {
+                    return None;
+                }
+                tree.remove(&old_path);
+                id_to_path.remove(file_id);
+                folded_paths.remove(&old_path.to_lowercase());
+            }
+            continue;
+        }
+
+        let raw = change.file?;
+        let raw_parents_in_scope = raw
+            .get("parents")
+            .and_then(|p| p.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .any(|p| folder_ids.contains(p))
+            });
+
+        if was_in_scope.is_none() && !raw_parents_in_scope {
+            // Unrelated Drive item outside our bound folder scope.
+            continue;
+        }
+
+        let item: Item = serde_json::from_value(raw).ok()?;
+        if item.id != file_id {
+            return None;
+        }
+
+        let leaving_scope =
+            item.trashed || item.drive_id != scope.drive_id || !raw_parents_in_scope;
+        if leaving_scope {
+            if let Some(old_path) = was_in_scope {
+                if tree.get(&old_path).is_some_and(Item::folder) {
+                    return None;
+                }
+                tree.remove(&old_path);
+                id_to_path.remove(file_id);
+                folded_paths.remove(&old_path.to_lowercase());
+            }
+            continue;
+        }
+
+        if validate_metadata(&item).is_err() || item.parents.len() != 1 {
+            return None;
+        }
+
+        // Folder metadata-only echo (unchanged name & parent) is safe to update
+        // in place; any new, renamed, moved, or type-changed folder falls back
+        // fail-closed to a full tree scan (since Drive does not emit changes for
+        // pre-existing children of a folder moved into scope).
+        if item.folder() {
+            let old_path = was_in_scope?;
+            let existing = tree.get(&old_path)?;
+            if existing.folder()
+                && existing.name == item.name
+                && existing.parents == item.parents
+                && existing.drive_id == item.drive_id
+            {
+                tree.insert(old_path, item);
+                continue;
+            }
+            return None;
+        }
+        if was_in_scope
+            .as_ref()
+            .is_some_and(|p| tree.get(p).is_some_and(Item::folder))
+        {
+            return None;
+        }
+
+        if item.name.contains('/') || !model::valid_path(&item.name) {
+            return None;
+        }
+        let parent_id = &item.parents[0];
+        let new_path = if parent_id == &scope.root_id {
+            item.name.clone()
+        } else {
+            let parent_path = id_to_path.get(parent_id)?;
+            format!("{parent_path}/{}", item.name)
+        };
+        if !model::valid_path(&new_path) {
+            return None;
+        }
+
+        if let Some(old_path) = was_in_scope {
+            tree.remove(&old_path);
+            folded_paths.remove(&old_path.to_lowercase());
+        }
+        let folded = new_path.to_lowercase();
+        if folded_paths
+            .get(&folded)
+            .is_some_and(|other| other != &item.id)
+        {
+            return None;
+        }
+        id_to_path.insert(item.id.clone(), new_path.clone());
+        folded_paths.insert(folded, item.id.clone());
+        tree.insert(new_path, item);
+    }
+
+    Some(tree)
+}
+
+fn load_remote_tree(
+    client: &Client,
+    scope: &Scope,
+    index: &Index,
+) -> Result<(Tree, Option<String>, u64)> {
+    if let Some((saved_token, inc_passes, cached_tree)) = index.load_change_state()? {
+        if inc_passes < MAX_INCREMENTAL_PASSES {
+            let root = client.get(&scope.root_id)?;
+            ensure!(
+                root.folder() && !root.trashed && root.drive_id == scope.drive_id,
+                "Google Drive root is unavailable or belongs to a different drive"
+            );
+            match client.list_changes(scope, &saved_token) {
+                Ok(batch) => {
+                    if let Some(updated) = apply_changes_to_tree(scope, cached_tree, batch.changes)
+                    {
+                        return Ok((
+                            updated,
+                            Some(batch.new_start_page_token),
+                            inc_passes + 1,
+                        ));
+                    }
+                }
+                Err(_) => {
+                    // Expired, invalid, or malformed change cursor: drop stale
+                    // state and fall back fail-closed to a full tree scan.
+                    let _ = index.clear_change_state();
+                }
+            }
+        }
+    }
+    // Capture startPageToken BEFORE crawling the tree so no concurrent remote
+    // change during list_tree can ever be skipped by the next incremental pass.
+    let token_before = client.start_token(scope).ok();
+    let remote = client.list_tree(scope)?;
+    Ok((remote, token_before, 0))
+}
 
 pub(super) fn sync_once(
     client: &Client,
@@ -26,6 +211,7 @@ pub(super) fn sync_once(
     let index = Index::open(w, scope, account)?;
     let rules = Rules::read(&w.state)?;
     index.recover_apply(w)?;
+    let (remote, next_token, next_inc_passes) = load_remote_tree(client, scope, &index)?;
     let mut pass = Pass {
         w,
         client,
@@ -34,7 +220,7 @@ pub(super) fn sync_once(
         rules,
         delete_local,
         delete_remote,
-        remote: client.list_tree(scope)?,
+        remote,
         local: scan(w)?,
         pending: BTreeMap::new(),
     };
@@ -63,7 +249,12 @@ pub(super) fn sync_once(
             pass.reconcile(&path, row)
                 .with_context(|| format!("Google Drive sync at {path}"))?;
         }
-        return w.verify();
+        w.verify()?;
+        if let Some(token) = next_token {
+            pass.index
+                .save_change_state(&token, next_inc_passes, &pass.remote)?;
+        }
+        return Ok(());
     }
 }
 
@@ -92,7 +283,7 @@ fn scan(w: &Workspace) -> Result<Entries> {
         );
         let md = fs::symlink_metadata(entry.path())?;
         ensure!(
-            md.is_file() || md.is_dir(),
+            !md.file_type().is_symlink() && (md.is_file() || md.is_dir()),
             "unsupported link or special file at {path}"
         );
         #[cfg(windows)]
@@ -215,13 +406,19 @@ impl Pass<'_> {
             }
             bail!("local destination changed during Google Drive transfer");
         }
-        self.index.set_apply(&Apply {
+        let apply = Apply {
             path: path.into(),
             old: old.clone(),
             new,
-            stage,
+            stage: stage.clone(),
             backup: format!("drive-backup-{}", model::new_id()),
-        })?;
+        };
+        if let Err(e) = self.index.set_apply(&apply) {
+            if !stage.is_empty() {
+                let _ = fs::remove_file(self.w.work.join(&stage));
+            }
+            return Err(e);
+        }
         self.index.recover_apply(self.w)?;
         self.w.inspect(path, None, true)
     }
@@ -247,9 +444,16 @@ impl Pass<'_> {
             "local source changed before upload"
         );
         let result = if let Some((source, hashes)) = snapshot {
-            let uploaded =
-                self.client
-                    .upload(&id, &parent, leaf(path), existing, source, local.size)?;
+            let modified_time = format_rfc3339(local.modified);
+            let uploaded = self.client.upload(
+                &id,
+                &parent,
+                leaf(path),
+                existing,
+                source,
+                local.size,
+                modified_time.as_deref(),
+            )?;
             ensure!(
                 hashes.matches(&uploaded),
                 "Google Drive upload checksum mismatch"
@@ -305,7 +509,15 @@ impl Pass<'_> {
             );
         }
         match (local.exists(), remote.as_ref(), base) {
-            (false, None, None) => return Ok(()),
+            (false, None, None) => {
+                if let Some(id) = self.pending.get(path).cloned() {
+                    if !self.client.exists_id(&id)? {
+                        self.index.unreserve(path, &id)?;
+                        self.pending.remove(path);
+                    }
+                }
+                return Ok(());
+            }
             (false, None, Some(_)) => return self.index.remove(path),
             (true, None, None) => remote = Some(self.upload(path, &local, None)?),
             (false, Some(item), None) => local = self.pull(path, &local, item)?,
@@ -327,6 +539,7 @@ impl Pass<'_> {
                         "Drive trash not confirmed"
                     );
                     self.index.remove(path)?;
+                    self.remote.remove(path);
                 }
                 return Ok(());
             }
@@ -352,6 +565,7 @@ impl Pass<'_> {
                     );
                     self.apply(path, &local, Entry::default(), String::new())?;
                     self.index.remove(path)?;
+                    self.local.remove(path);
                 }
                 return Ok(());
             }

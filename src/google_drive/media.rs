@@ -1,16 +1,17 @@
 //! Stream the same bytes through the Drive checksums and the workspace digest.
 use super::{
-    http::{send, Client},
-    valid_id, Item,
+    http::{Client, RetryPolicy},
+    parse_rfc3339, valid_id, Item,
 };
 use crate::model::{Entry, Workspace};
 use anyhow::{ensure, Context, Result};
 use md5::Md5;
-use reqwest::{Method, StatusCode};
+use reqwest::{header, Method, StatusCode};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
+    path::Path,
 };
 
 pub(super) struct Hashes {
@@ -44,12 +45,12 @@ pub(super) fn transfer(mut src: impl Read, mut dst: impl Write, size: u64) -> Re
     let mut left = size;
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = src
-            .read(&mut buf)
-            .map_err(|_| anyhow::anyhow!("Google Drive transfer read failed"))?;
-        if n == 0 {
-            break;
-        }
+        let n = match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => anyhow::bail!("Google Drive transfer read failed"),
+        };
         left = left
             .checked_sub(n as u64)
             .context("Google Drive transfer exceeds expected size")?;
@@ -72,11 +73,8 @@ pub(super) fn transfer(mut src: impl Read, mut dst: impl Write, size: u64) -> Re
     })
 }
 
-fn read_local(w: &Workspace, path: &str, expected: &Entry, dst: impl Write) -> Result<Hashes> {
-    ensure!(
-        expected.kind == "file" && expected.valid(),
-        "expected an ordinary local file"
-    );
+/// Opens a regular local file without following symlinks, FIFOs, or Windows reparse points.
+pub(super) fn open_ordinary_file(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -89,11 +87,11 @@ fn read_local(w: &Workspace, path: &str, expected: &Entry, dst: impl Write) -> R
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let src = options.open(w.path(path)?)?;
+    let src = options.open(path)?;
     let metadata = src.metadata()?;
     ensure!(
-        metadata.is_file() && metadata.len() == expected.size,
-        "local Google Drive source changed"
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "expected an ordinary regular file"
     );
     #[cfg(windows)]
     {
@@ -103,6 +101,41 @@ fn read_local(w: &Workspace, path: &str, expected: &Entry, dst: impl Write) -> R
             "Google Drive refuses reparse points"
         );
     }
+    Ok(src)
+}
+
+fn verify_ordinary_ancestors(w: &Workspace, target: &Path) -> Result<()> {
+    for parent in target.ancestors().skip(1).take_while(|p| *p != w.root) {
+        let md = fs::symlink_metadata(parent)?;
+        ensure!(
+            md.is_dir() && !md.file_type().is_symlink(),
+            "Google Drive ancestor is not an ordinary directory"
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                md.file_attributes() & 0x400 == 0,
+                "Google Drive refuses reparse point ancestors"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn read_local(w: &Workspace, path: &str, expected: &Entry, dst: impl Write) -> Result<Hashes> {
+    ensure!(
+        expected.kind == "file" && expected.valid(),
+        "expected an ordinary local file"
+    );
+    let target = w.path(path)?;
+    verify_ordinary_ancestors(w, &target)?;
+    let src = open_ordinary_file(&target)?;
+    let metadata = src.metadata()?;
+    ensure!(
+        metadata.len() == expected.size,
+        "local Google Drive source changed"
+    );
     let hashes = transfer(src, dst, expected.size)?;
     ensure!(
         hashes.entry.same(expected),
@@ -131,8 +164,10 @@ pub(super) fn snapshot(w: &Workspace, path: &str, expected: &Entry) -> Result<(F
 }
 
 /// Ownership of the stage passes to the caller only after both metadata and
-/// bytes agree. Workspace::apply verifies the BLAKE3 again before publication.
+/// bytes agree. Workspace::apply verifies the BLAKE3 again before publication,
+/// and hard-linking preserves the native remote `modifiedTime` applied below.
 pub(super) fn download(client: &Client, w: &Workspace, item: &Item) -> Result<(String, Entry)> {
+    super::listing::validate_metadata(item)?;
     ensure!(
         valid_id(&item.id)
             && !item.trashed
@@ -146,17 +181,37 @@ pub(super) fn download(client: &Client, w: &Workspace, item: &Item) -> Result<(S
         .as_ref()
         .context("missing Google Drive file size")?
         .parse()?;
+    let current = client.get(&item.id)?;
     ensure!(
-        client.get(&item.id)?.same(item),
+        current.same(item),
         "Google Drive file changed before download"
     );
-    let request = client
-        .request(Method::GET, &format!("/drive/v3/files/{}", item.id))?
-        .query(&[("alt", "media"), ("supportsAllDrives", "true")])
-        .header(reqwest::header::ACCEPT_ENCODING, "identity");
-    let response = send(request)?;
+    let route = format!("/drive/v3/files/{}", item.id);
+    let etag = current.etag.as_deref();
+    let response = client.send_with_retry(RetryPolicy::Read, || {
+        let mut request = client
+            .request(Method::GET, &route)?
+            .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+            .header(header::ACCEPT_ENCODING, "identity");
+        if let Some(tag) = etag {
+            request = request.header(header::IF_MATCH, tag);
+        }
+        Ok(request)
+    })?;
     ensure!(
-        response.status() == StatusCode::OK && response.content_length().is_none_or(|n| n == size),
+        response.status() == StatusCode::OK
+            && response.content_length().is_none_or(|n| n == size)
+            && response
+                .headers()
+                .get_all(header::CONTENT_ENCODING)
+                .iter()
+                .all(|v| v == "identity")
+            && response
+                .headers()
+                .get_all(header::CONTENT_RANGE)
+                .iter()
+                .next()
+                .is_none(),
         "unexpected Google Drive media response"
     );
     w.verify()?;
@@ -169,6 +224,9 @@ pub(super) fn download(client: &Client, w: &Workspace, item: &Item) -> Result<(S
         hashes.matches(item),
         "Google Drive download checksum mismatch"
     );
+    if let Some(modified) = item.modified_time.as_deref().and_then(parse_rfc3339) {
+        stage.as_file().set_modified(modified)?;
+    }
     stage.as_file().sync_all()?;
     ensure!(
         client.get(&item.id)?.same(item),
@@ -229,6 +287,43 @@ mod tests {
         stage.read_to_end(&mut copied)?;
         assert_eq!(copied, original);
         assert!(snapshot(&w, "example.bin", &expected).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn transfer_retries_interrupted_reads_and_open_ordinary_rejects_dirs() -> Result<()> {
+        struct FlakyReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            interrupted: bool,
+        }
+        impl Read for FlakyReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
+                }
+                let n = buf.len().min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let mut out = Vec::new();
+        let h = transfer(
+            FlakyReader {
+                data: b"hello",
+                pos: 0,
+                interrupted: false,
+            },
+            &mut out,
+            5,
+        )?;
+        assert_eq!(out, b"hello");
+        assert_eq!(h.entry.size, 5);
+
+        let dir = tempfile::tempdir()?;
+        assert!(open_ordinary_file(dir.path()).is_err());
         Ok(())
     }
 }

@@ -1,9 +1,17 @@
-//! Local-only identity baseline and restart journal. Workspace holds both locks.
-use super::{valid_id, Item, Record, Scope};
+//! Local-only identity baseline, durable Drive change cursor + remote tree
+//! snapshot, and restart journal. Workspace holds both locks.
+use super::{
+    changes::check_token, listing::validate_metadata, valid_id, Item, Record, Scope, Tree,
+};
 use crate::model::{self, valid_path, Apply, Workspace};
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use std::{collections::BTreeMap, fs, io, path::Path};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs, io,
+    path::Path,
+    time::Duration,
+};
 
 const DB: &str = "google-drive.db";
 
@@ -16,7 +24,7 @@ fn ordinary(path: &Path, directory: bool) -> Result<bool> {
         Err(e) => return Err(e.into()),
     };
     ensure!(
-        if directory { m.is_dir() } else { m.is_file() },
+        !m.file_type().is_symlink() && if directory { m.is_dir() } else { m.is_file() },
         "unexpected Drive metadata file type"
     );
     #[cfg(windows)]
@@ -32,7 +40,7 @@ fn ordinary(path: &Path, directory: bool) -> Result<bool> {
 
 fn check_record(path: &str, row: &Record) -> Result<()> {
     let item = &row.remote;
-    super::listing::validate_metadata(item)?;
+    validate_metadata(item)?;
     ensure!(
         valid_path(path)
             && path.rsplit('/').next() == Some(item.name.as_str())
@@ -94,23 +102,89 @@ impl Index {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
-        let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        db.busy_timeout(Duration::from_secs(10))?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE;",
+        )?;
+        let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         ensure!(
-            mode == "delete" || mode == "wal",
+            mode.eq_ignore_ascii_case("wal") || mode.eq_ignore_ascii_case("delete"),
             "unsafe Drive index journal mode"
         );
-        let tx = db.transaction()?;
+        let integrity: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        ensure!(integrity == "ok", "Google Drive index failed integrity check");
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if tx.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
             r.get::<_, i64>(0)
         })? == 0
         {
-            tx.execute_batch("
-                CREATE TABLE binding(singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
+            tx.execute_batch(
+                "CREATE TABLE binding(singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
                 CREATE TABLE baseline(path TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, record TEXT NOT NULL);
                 CREATE TABLE creates(path TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE);
-                CREATE TABLE journal(singleton INTEGER PRIMARY KEY CHECK(singleton=1), pending TEXT NOT NULL);")?;
+                CREATE TABLE journal(singleton INTEGER PRIMARY KEY CHECK(singleton=1), pending TEXT NOT NULL);
+                CREATE TABLE change_state(
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    token TEXT NOT NULL,
+                    incremental_passes INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE remote_cache(
+                    path TEXT PRIMARY KEY,
+                    id TEXT NOT NULL UNIQUE,
+                    item TEXT NOT NULL
+                );",
+            )?;
             tx.execute("INSERT INTO binding VALUES(1, ?1)", [&binding])?;
+        } else {
+            let mut stmt = tx.prepare(
+                "SELECT type, name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut tables = HashSet::new();
+            while let Some(row) = rows.next()? {
+                let kind: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                ensure!(
+                    kind == "table",
+                    "unexpected object in Google Drive index schema"
+                );
+                tables.insert(name);
+            }
+            drop(rows);
+            drop(stmt);
+            let legacy: HashSet<String> = ["binding", "baseline", "creates", "journal"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let current: HashSet<String> = [
+                "binding",
+                "baseline",
+                "creates",
+                "journal",
+                "change_state",
+                "remote_cache",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            ensure!(
+                tables == current || tables == legacy,
+                "unexpected tables in Google Drive index schema"
+            );
+            if tables == legacy {
+                tx.execute_batch(
+                    "CREATE TABLE change_state(
+                        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                        token TEXT NOT NULL,
+                        incremental_passes INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE remote_cache(
+                        path TEXT PRIMARY KEY,
+                        id TEXT NOT NULL UNIQUE,
+                        item TEXT NOT NULL
+                    );",
+                )?;
+            }
         }
         let saved: String =
             tx.query_row("SELECT identity FROM binding WHERE singleton=1", [], |r| {
@@ -124,12 +198,103 @@ impl Index {
         Ok(Self(db))
     }
 
+    pub(super) fn load_change_state(&self) -> Result<Option<(String, u64, Tree)>> {
+        let row: Option<(String, i64)> = self
+            .0
+            .query_row(
+                "SELECT token, incremental_passes FROM change_state WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((token, passes)) = row else {
+            return Ok(None);
+        };
+        if check_token(&token).is_err() || passes < 0 {
+            return Ok(None);
+        }
+        let mut q = self.0.prepare("SELECT path, id, item FROM remote_cache")?;
+        let mut rows = q.query([])?;
+        let mut tree = Tree::new();
+        let mut folded = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            let raw: String = row.get(2)?;
+            if !folded.insert(path.to_lowercase()) {
+                return Ok(None);
+            }
+            let Ok(item) = serde_json::from_str::<Item>(&raw) else {
+                return Ok(None);
+            };
+            if !valid_path(&path)
+                || path.rsplit('/').next() != Some(item.name.as_str())
+                || item.id != id
+                || item.trashed
+                || item.parents.len() != 1
+                || validate_metadata(&item).is_err()
+            {
+                return Ok(None);
+            }
+            tree.insert(path, item);
+        }
+        Ok(Some((token, passes as u64, tree)))
+    }
+
+    pub(super) fn save_change_state(
+        &self,
+        token: &str,
+        incremental_passes: u64,
+        remote: &Tree,
+    ) -> Result<()> {
+        check_token(token)?;
+        let passes = i64::try_from(incremental_passes).context("invalid incremental pass count")?;
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("DELETE FROM remote_cache", [])?;
+        {
+            let mut stmt =
+                tx.prepare("INSERT INTO remote_cache(path, id, item) VALUES(?1, ?2, ?3)")?;
+            for (path, item) in remote {
+                ensure!(
+                    valid_path(path)
+                        && path.rsplit('/').next() == Some(item.name.as_str())
+                        && !item.trashed
+                        && item.parents.len() == 1,
+                    "invalid Google Drive remote cache entry"
+                );
+                validate_metadata(item)?;
+                stmt.execute(params![path, &item.id, serde_json::to_string(item)?])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO change_state(singleton, token, incremental_passes)
+             VALUES(1, ?1, ?2)
+             ON CONFLICT(singleton) DO UPDATE SET token=excluded.token, incremental_passes=excluded.incremental_passes",
+            params![token, passes],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn clear_change_state(&self) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("DELETE FROM change_state", [])?;
+        tx.execute("DELETE FROM remote_cache", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(super) fn load(&self) -> Result<BTreeMap<String, Record>> {
         let mut q = self.0.prepare("SELECT path,id,record FROM baseline")?;
         let mut rows = q.query([])?;
         let mut out = BTreeMap::new();
+        let mut folded = HashSet::new();
         while let Some(row) = rows.next()? {
             let path: String = row.get(0)?;
+            ensure!(
+                folded.insert(path.to_lowercase()),
+                "case-insensitive collision in Google Drive baseline"
+            );
             let item: Record = serde_json::from_str(&row.get::<_, String>(2)?)?;
             check_record(&path, &item)?;
             ensure!(
@@ -172,10 +337,7 @@ impl Index {
     /// Move the entire prefix in one transaction, without treating user names
     /// as SQL LIKE patterns. Descendant IDs and parent IDs stay unchanged.
     pub(super) fn relocate(&self, old: &str, new: &str, remote: &Item) -> Result<()> {
-        ensure!(
-            valid_path(old) && valid_path(new) && !new.starts_with(&format!("{old}/")),
-            "invalid Drive relocation"
-        );
+        crate::moves::validate_paths(old, new)?;
         let tx = self.0.unchecked_transaction()?;
         let raw: String = tx.query_row(
             "SELECT record FROM baseline WHERE path=?1 AND id=?2",
@@ -240,6 +402,18 @@ impl Index {
             )? == 1,
             "Drive creation would replace an existing object"
         );
+        Ok(())
+    }
+
+    pub(super) fn unreserve(&self, path: &str, id: &str) -> Result<()> {
+        ensure!(
+            valid_path(path) && valid_id(id),
+            "invalid Drive reservation removal"
+        );
+        self.0.execute(
+            "DELETE FROM creates WHERE path=?1 AND id=?2",
+            params![path, id],
+        )?;
         Ok(())
     }
 
@@ -344,6 +518,25 @@ mod tests {
     }
 
     #[test]
+    fn change_cursor_and_remote_cache_survive_reopen_and_clear() -> Result<()> {
+        let (_tmp, w, scope) = fixture()?;
+        let db = Index::open(&w, &scope, "account")?;
+        assert!(db.load_change_state()?.is_none());
+        let mut tree = Tree::new();
+        tree.insert("dir".into(), folder("id1", "dir").remote);
+        db.save_change_state("token-42", 3, &tree)?;
+        drop(db);
+        let db = Index::open(&w, &scope, "account")?;
+        let (tok, passes, loaded) = db.load_change_state()?.unwrap();
+        assert_eq!(tok, "token-42");
+        assert_eq!(passes, 3);
+        assert_eq!(loaded, tree);
+        db.clear_change_state()?;
+        assert!(db.load_change_state()?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn folder_move_is_literal_and_atomic() -> Result<()> {
         let (_tmp, w, scope) = fixture()?;
         let db = Index::open(&w, &scope, "account")?;
@@ -402,6 +595,38 @@ mod tests {
         db.recover_apply(&w)?;
         assert!(!dest.exists());
         assert_eq!(fs::read(w.work.join(&a.backup))?, b"new");
+        Ok(())
+    }
+
+    #[test]
+    fn index_enables_wal_foreign_keys_and_rejects_tampered_schema_and_case_collisions() -> Result<()>
+    {
+        let (_tmp, w, scope) = fixture()?;
+        let db = Index::open(&w, &scope, "account")?;
+        let mode: String = db.0.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        let fk: i64 = db.0.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        assert_eq!(fk, 1);
+
+        // Self-relocation and case-insensitive overlap must be rejected.
+        db.put("Dir", &folder("d1", "Dir"))?;
+        assert!(db.relocate("Dir", "Dir", &folder("d1", "Dir").remote).is_err());
+        assert!(db.relocate("Dir", "dir/sub", &folder("d1", "sub").remote).is_err());
+
+        // Case-insensitive collision in baseline must be caught by load().
+        let row2 = folder("d2", "dir");
+        db.0.execute(
+            "INSERT INTO baseline(path,id,record) VALUES(?1,?2,?3)",
+            params!["dir", "d2", serde_json::to_string(&row2)?],
+        )?;
+        assert!(db.load().is_err());
+        db.0.execute("DELETE FROM baseline WHERE path='dir'", [])?;
+        assert!(db.load().is_ok());
+
+        // Tampered schema (injected view) must be rejected on reopen.
+        db.0.execute_batch("CREATE VIEW rogue AS SELECT 1")?;
+        drop(db);
+        assert!(Index::open(&w, &scope, "account").is_err());
         Ok(())
     }
 }

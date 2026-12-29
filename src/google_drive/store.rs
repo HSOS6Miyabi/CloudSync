@@ -2,14 +2,15 @@
 //! Drive allows duplicate names. Every path component must resolve exactly,
 //! and successful writes must still resolve to the expected object afterwards.
 use super::{
-    http::{send, Client},
-    media::transfer,
+    format_system_time_rfc3339,
+    http::{Client, RetryPolicy},
+    media::{open_ordinary_file, transfer},
     Item, Scope,
 };
 use crate::{model::valid_path, ordinary_file::Identity, remote_store::Stat};
 use anyhow::{ensure, Context, Result};
 use reqwest::{header, Method, StatusCode};
-use std::{collections::HashSet, fs::File, io::Write, path::Path};
+use std::{collections::HashSet, io::Write, path::Path};
 
 pub struct Drive {
     pub(super) client: Client,
@@ -111,7 +112,7 @@ impl Drive {
         Ok(Some(Stat {
             file: !item.folder(),
             size: if item.folder() { 0 } else { file_size(&item)? },
-            modified: None,
+            modified: item.modified_time,
         }))
     }
 
@@ -165,23 +166,27 @@ impl Drive {
         );
         let current = self.client.get(&item.id)?;
         ensure!(current.same(&item), "Google Drive file changed before read");
-        let mut request = self
-            .client
-            .request(Method::GET, &format!("/drive/v3/files/{}", item.id))?
-            .query(&[("alt", "media"), ("supportsAllDrives", "true")])
-            .header(header::ACCEPT_ENCODING, "identity");
-        if let Some(tag) = current.etag {
-            request = request.header(header::IF_MATCH, tag);
-        }
         let partial = len != size;
         if partial {
             ensure!(len != 0, "empty Google Drive range");
-            request = request.header(
-                header::RANGE,
-                format!("bytes={offset}-{}", offset + len - 1),
-            );
         }
-        let response = send(request)?;
+        let route = format!("/drive/v3/files/{}", item.id);
+        let etag = current.etag.as_deref();
+        let range_header = partial.then(|| format!("bytes={offset}-{}", offset + len - 1));
+        let response = self.client.send_with_retry(RetryPolicy::Read, || {
+            let mut request = self
+                .client
+                .request(Method::GET, &route)?
+                .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+                .header(header::ACCEPT_ENCODING, "identity");
+            if let Some(tag) = etag {
+                request = request.header(header::IF_MATCH, tag);
+            }
+            if let Some(range) = &range_header {
+                request = request.header(header::RANGE, range);
+            }
+            Ok(request)
+        })?;
         ensure!(
             response.content_length().is_none_or(|n| n == len)
                 && response
@@ -223,7 +228,7 @@ impl Drive {
             len <= 128 * 1024 * 1024,
             "Google Drive read exceeds memory limit"
         );
-        let mut bytes = Vec::with_capacity(len as usize);
+        let mut bytes = Vec::new();
         if len != 0 {
             self.download(path, offset, len, false, &mut bytes)?;
         }
@@ -259,9 +264,10 @@ impl Drive {
         } else {
             self.client.generate_id()?
         };
-        let file = File::open(source)?;
+        let file = open_ordinary_file(source)?;
         let metadata = file.metadata()?;
         ensure!(metadata.is_file(), "expected a regular upload source");
+        let modified_time = metadata.modified().ok().and_then(format_system_time_rfc3339);
         let mut stage = tempfile::tempfile()?;
         let hashes = transfer(file, &mut stage, metadata.len())?;
         self.verify_path(parent, &dir)?;
@@ -269,9 +275,15 @@ impl Drive {
             self.client.child(&self.scope, &dir.id, name)? == prior,
             "Google Drive publication destination changed"
         );
-        let uploaded =
-            self.client
-                .upload(&id, &dir.id, name, prior.as_ref(), stage, metadata.len())?;
+        let uploaded = self.client.upload(
+            &id,
+            &dir.id,
+            name,
+            prior.as_ref(),
+            stage,
+            metadata.len(),
+            modified_time.as_deref(),
+        )?;
         ensure!(
             hashes.matches(&uploaded),
             "Google Drive upload checksum mismatch"
