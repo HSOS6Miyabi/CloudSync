@@ -31,7 +31,8 @@ constexpr bool safety_invariants_hold(DecisionRoute const& d) noexcept {
     return !d.allow_blind_auto_retry &&
            !d.allow_silent_index_delete &&
            !d.implies_global_sync_success &&
-           d.requires_settle_confirmation;
+           d.requires_settle_confirmation &&
+           d.requires_local_resolution_confirmation;
 }
 
 constexpr WorkspaceFacts make_healthy_facts() noexcept {
@@ -252,6 +253,220 @@ static_assert(!is_valid_cli_path_arg(L"C:\\bad\nnewline"));
 static_assert(is_valid_read_budget(default_wps_max_bytes));
 static_assert(!is_valid_read_budget(0));
 static_assert(!is_valid_read_budget(max_wps_read_budget_bytes + 1));
+
+// 1l. Mode 5 (Google Drive) & Mode 6 (Microsoft OneDrive) routing & action availability
+static_assert(provider_kind_for_mode(mode_google_drive_value) == CloudProviderKind::google_drive);
+static_assert(provider_kind_for_mode(mode_onedrive_value) == CloudProviderKind::onedrive);
+static_assert(provider_kind_for_mode(mode_server_value) == CloudProviderKind::other);
+static_assert(provider_kind_for_mode(mode_direct_value) == CloudProviderKind::other);
+static_assert(provider_kind_for_mode(mode_restic_value) == CloudProviderKind::other);
+static_assert(provider_kind_for_mode(mode_wps_value) == CloudProviderKind::other);
+static_assert(is_cloud_drive_mode(5) && is_cloud_drive_mode(6));
+static_assert(!is_cloud_drive_mode(0) && !is_cloud_drive_mode(1) && !is_cloud_drive_mode(2) && !is_cloud_drive_mode(3));
+
+// Healthy synced OneDrive / Google Drive with only routine historical archives stays collapsed
+constexpr auto r_od_healthy = []() constexpr {
+    auto f = make_healthy_facts();
+    f.workspace_mode = mode_onedrive_value;
+    f.supports_version_history = false;
+    f.has_cloud_work_archives = true;
+    return classify(f);
+}();
+static_assert(r_od_healthy.situation == SituationKind::none);
+static_assert(!r_od_healthy.panel_visible);
+static_assert(safety_invariants_hold(r_od_healthy));
+
+constexpr auto r_gd_healthy = []() constexpr {
+    auto f = make_healthy_facts();
+    f.workspace_mode = mode_google_drive_value;
+    f.supports_version_history = false;
+    f.has_cloud_work_archives = true;
+    return classify(f);
+}();
+static_assert(r_gd_healthy.situation == SituationKind::none);
+static_assert(!r_gd_healthy.panel_visible);
+static_assert(safety_invariants_hold(r_gd_healthy));
+
+// OneDrive (mode 6) conflict copy while workspace is running (even if sync pass finished SYNC OK):
+// shows direct open/archive/copy-out/online-recycle actions, but requires disconnect before Keep local/cloud.
+constexpr auto r_od_conflict_running = []() constexpr {
+    auto f = make_healthy_facts();
+    f.workspace_mode = mode_onedrive_value;
+    f.panel_status_state = state_synced_value;
+    f.workspace_running = true;
+    f.has_cloud_conflict_copies = true;
+    f.has_cloud_work_archives = true;
+    f.has_selected_conflict_item = true;
+    f.selected_item_is_conflict_copy = true;
+    f.selected_item_has_original_file = true;
+    f.selected_item_has_known_original_path = true;
+    f.selected_item_has_artifact_file = true;
+    return classify(f);
+}();
+static_assert(r_od_conflict_running.situation == SituationKind::onedrive_conflict_pending);
+static_assert(r_od_conflict_running.cloud_provider == CloudProviderKind::onedrive);
+static_assert(r_od_conflict_running.panel_visible);
+static_assert(!r_od_conflict_running.is_protective_hold);
+static_assert(r_od_conflict_running.deletion_propagation_off_notice);
+static_assert(r_od_conflict_running.allow_open_online_recycle_bin);
+static_assert(r_od_conflict_running.allow_open_local_folder);
+static_assert(r_od_conflict_running.allow_open_original_file);
+static_assert(r_od_conflict_running.allow_open_conflict_copy);
+static_assert(r_od_conflict_running.allow_open_work_archive_folder);
+static_assert(r_od_conflict_running.allow_copy_out_to_inspect);
+static_assert(r_od_conflict_running.allow_disconnect_normal);
+static_assert(r_od_conflict_running.requires_stop_before_local_resolution);
+static_assert(!r_od_conflict_running.allow_safe_keep_local);
+static_assert(!r_od_conflict_running.allow_safe_keep_cloud);
+static_assert(!r_od_conflict_running.allow_wps_inspect);
+static_assert(!r_od_conflict_running.allow_wps_explicit_settle);
+static_assert(safety_invariants_hold(r_od_conflict_running));
+
+// OneDrive (mode 6) conflict copy when stopped -> Keep local & Keep cloud enabled with confirmation
+constexpr auto r_od_conflict_stopped = []() constexpr {
+    auto f = make_healthy_facts();
+    f.workspace_mode = mode_onedrive_value;
+    f.panel_status_state = state_synced_value;
+    f.workspace_running = false;
+    f.has_cloud_conflict_copies = true;
+    f.has_cloud_work_archives = true;
+    f.has_selected_conflict_item = true;
+    f.selected_item_is_conflict_copy = true;
+    f.selected_item_has_original_file = true;
+    f.selected_item_has_known_original_path = true;
+    f.selected_item_has_artifact_file = true;
+    return classify(f);
+}();
+static_assert(r_od_conflict_stopped.situation == SituationKind::onedrive_conflict_pending);
+static_assert(!r_od_conflict_stopped.requires_stop_before_local_resolution);
+static_assert(r_od_conflict_stopped.allow_safe_keep_local);
+static_assert(r_od_conflict_stopped.allow_safe_keep_cloud);
+static_assert(r_od_conflict_stopped.allow_copy_out_to_inspect);
+static_assert(safety_invariants_hold(r_od_conflict_stopped));
+
+// OneDrive (mode 6) .cloudsync-work/onedrive-previous-<id>/ archive selected (stopped):
+// Keep local (restore from archive) enabled, Keep cloud disabled (already archived)
+constexpr auto r_od_archive_selected = []() constexpr {
+    auto f = make_healthy_facts();
+    f.workspace_mode = mode_onedrive_value;
+    f.panel_status_state = state_error_value;
+    f.workspace_running = false;
+    f.has_cloud_work_archives = true;
+    f.has_selected_conflict_item = true;
+    f.selected_item_is_work_archive = true;
+    f.selected_item_has_original_file = true;
+    f.selected_item_has_known_original_path = true;
+    f.selected_item_has_artifact_file = true;
+    return classify(f);
+}();
+static_assert(r_od_archive_selected.situation == SituationKind::onedrive_conflict_pending);
+static_assert(r_od_archive_selected.allow_open_work_archive_folder);
+static_assert(r_od_archive_selected.allow_safe_keep_local);
+static_assert(!r_od_archive_selected.allow_safe_keep_cloud);
+static_assert(r_od_archive_selected.allow_copy_out_to_inspect);
+static_assert(safety_invariants_hold(r_od_archive_selected));
+
+// Google Drive (mode 5) conflict error with flat .cloudsync-work/drive-backup-<id> selected (no known original path)
+constexpr auto r_gd_flat_backup = []() constexpr {
+    auto f = make_healthy_facts();
+    f.workspace_mode = mode_google_drive_value;
+    f.panel_status_state = state_error_value;
+    f.cloud_conflict_or_pending_error = true;
+    f.workspace_running = false;
+    f.has_cloud_work_archives = true;
+    f.has_selected_conflict_item = true;
+    f.selected_item_is_work_archive = true;
+    f.selected_item_has_original_file = false;
+    f.selected_item_has_known_original_path = false;
+    f.selected_item_has_artifact_file = true;
+    return classify(f);
+}();
+static_assert(r_gd_flat_backup.situation == SituationKind::google_drive_conflict_pending);
+static_assert(r_gd_flat_backup.cloud_provider == CloudProviderKind::google_drive);
+static_assert(r_gd_flat_backup.panel_visible);
+static_assert(r_gd_flat_backup.deletion_propagation_off_notice);
+static_assert(r_gd_flat_backup.allow_open_online_recycle_bin);
+static_assert(r_gd_flat_backup.allow_open_work_archive_folder);
+static_assert(r_gd_flat_backup.allow_open_conflict_copy);
+static_assert(r_gd_flat_backup.allow_copy_out_to_inspect);
+static_assert(!r_gd_flat_backup.allow_open_original_file);
+static_assert(!r_gd_flat_backup.allow_safe_keep_local);
+static_assert(!r_gd_flat_backup.allow_safe_keep_cloud);
+static_assert(!r_gd_flat_backup.allow_wps_inspect);
+static_assert(!r_gd_flat_backup.allow_wps_explicit_settle);
+static_assert(safety_invariants_hold(r_gd_flat_backup));
+
+// Google Drive (mode 5) conflict copy selected when stopped -> Keep local & Keep cloud enabled
+constexpr auto r_gd_conflict_stopped = []() constexpr {
+    auto f = make_healthy_facts();
+    f.workspace_mode = mode_google_drive_value;
+    f.panel_status_state = state_conflict_value;
+    f.workspace_running = false;
+    f.has_cloud_conflict_copies = true;
+    f.has_selected_conflict_item = true;
+    f.selected_item_is_conflict_copy = true;
+    f.selected_item_has_original_file = true;
+    f.selected_item_has_known_original_path = true;
+    f.selected_item_has_artifact_file = true;
+    return classify(f);
+}();
+static_assert(r_gd_conflict_stopped.situation == SituationKind::google_drive_conflict_pending);
+static_assert(r_gd_conflict_stopped.allow_safe_keep_local);
+static_assert(r_gd_conflict_stopped.allow_safe_keep_cloud);
+static_assert(r_gd_conflict_stopped.allow_open_original_file);
+static_assert(r_gd_conflict_stopped.allow_open_conflict_copy);
+static_assert(r_gd_conflict_stopped.allow_copy_out_to_inspect);
+static_assert(!r_gd_conflict_stopped.allow_open_work_archive_folder);
+static_assert(safety_invariants_hold(r_gd_conflict_stopped));
+
+// 1m. Compile-time safe path guards & conflict detail matchers
+static_assert(is_valid_32_hex(L"0123456789abcdef0123456789abcdef"));
+static_assert(is_valid_32_hex(L"0123456789ABCDEF0123456789abcdef"));
+static_assert(!is_valid_32_hex(L"0123456789abcdef"));
+static_assert(!is_valid_32_hex(L"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+
+static_assert(is_safe_relative_workspace_path(L"docs/report.docx"));
+static_assert(is_safe_relative_workspace_path(L"docs\\sub\\report.docx"));
+static_assert(is_safe_workspace_data_rel_path(L"docs/report.docx"));
+static_assert(!is_safe_workspace_data_rel_path(L".cloudsync-work/secret"));
+static_assert(!is_safe_workspace_data_rel_path(L".CloudSync-Work\\onedrive-previous-0123456789abcdef0123456789abcdef\\a.txt"));
+static_assert(!is_safe_relative_workspace_path(L"../escape.txt"));
+static_assert(!is_safe_relative_workspace_path(L"docs/../../escape.txt"));
+static_assert(!is_safe_relative_workspace_path(L"docs/./a.txt"));
+static_assert(!is_safe_relative_workspace_path(L"/leading.txt"));
+static_assert(!is_safe_relative_workspace_path(L"\\leading.txt"));
+static_assert(!is_safe_relative_workspace_path(L"docs//double.txt"));
+static_assert(!is_safe_relative_workspace_path(L"docs/file.txt:ads"));
+static_assert(!is_safe_relative_workspace_path(L"docs/CON.txt"));
+static_assert(!is_safe_relative_workspace_path(L"docs/NUL"));
+static_assert(!is_safe_relative_workspace_path(L"docs/COM1.log"));
+static_assert(!is_safe_relative_workspace_path(L"docs/LPT9"));
+static_assert(!is_safe_relative_workspace_path(L"docs/trailing "));
+static_assert(!is_safe_relative_workspace_path(L"docs/trailing."));
+
+static_assert(is_path_strictly_inside_root(L"C:\\Sync", L"C:\\Sync\\docs\\report.docx"));
+static_assert(is_path_strictly_inside_root(L"C:\\Sync\\", L"c:\\sync\\docs\\report.docx"));
+static_assert(is_path_strictly_inside_root(L"C:\\Sync", L"C:\\Sync\\.cloudsync-work\\onedrive-previous-0123456789abcdef0123456789abcdef\\a.txt"));
+static_assert(!is_path_strictly_inside_root(L"C:\\Sync", L"C:\\Sync"));
+static_assert(!is_path_strictly_inside_root(L"C:\\Sync", L"C:\\Sync2\\docs\\report.docx"));
+static_assert(!is_path_strictly_inside_root(L"C:\\Sync", L"C:\\Sync\\..\\Other\\report.docx"));
+static_assert(!is_path_strictly_inside_root(L"C:\\Sync", L"C:\\Sync\\docs\\a.txt:stream"));
+static_assert(!is_path_strictly_inside_root(L"C:\\Sync", L"C:\\Sync\\docs\\bad\"quote.txt"));
+
+static_assert(is_cloud_provider_conflict_or_pending_detail(
+    CloudProviderKind::google_drive, L"Google Drive sync at docs/a.txt: content conflict, both versions retained"));
+static_assert(is_cloud_provider_conflict_or_pending_detail(
+    CloudProviderKind::google_drive, L"Drive local apply unresolved, retained for recovery"));
+static_assert(is_cloud_provider_conflict_or_pending_detail(
+    CloudProviderKind::google_drive, L"local deletion conflicts with remote change"));
+static_assert(!is_cloud_provider_conflict_or_pending_detail(
+    CloudProviderKind::google_drive, L"network timeout while listing"));
+static_assert(is_cloud_provider_conflict_or_pending_detail(
+    CloudProviderKind::onedrive, L"OneDrive case collision: Docs/A.txt, docs/a.txt"));
+static_assert(is_cloud_provider_conflict_or_pending_detail(
+    CloudProviderKind::onedrive, L"publication failed, original retained at C:\\Sync\\.cloudsync-work\\onedrive-previous-0123456789abcdef0123456789abcdef\\a.txt"));
+static_assert(!is_cloud_provider_conflict_or_pending_detail(
+    CloudProviderKind::onedrive, L"SYNC OK"));
 
 // ============================================================================
 // 2. Runtime JSON Parser & CLI Argument Builder Contract Tests
@@ -583,6 +798,259 @@ void test_cli_arg_builders() {
     assert(*customBudget == L"wps-local-replace-inspect --root \"C:\\Root\" --state \"C:\\State\" --inspect --max-bytes 65536");
 }
 
+void test_onedrive_and_google_drive_conflict_and_archive_detection() {
+    constexpr std::wstring_view kId32 = L"0123456789abcdef0123456789abcdef";
+
+    // OneDrive conflict copy: exact Rust sync.rs format
+    {
+        std::wstring rel = L"docs/report.docx (OneDrive conflict ";
+        rel += kId32;
+        rel += L")";
+        auto p = parse_workspace_conflict_copy(CloudProviderKind::onedrive, rel);
+        assert(p.valid());
+        assert(p.kind == CloudArtifactKind::onedrive_conflict_copy);
+        assert(p.provider == CloudProviderKind::onedrive);
+        assert(p.is_conflict_copy() && !p.is_work_archive());
+        assert(p.artifact_id == kId32);
+        assert(p.original_rel_path == L"docs/report.docx");
+        assert(!p.original_name_possibly_truncated);
+
+        // Must not be misclassified as Google Drive
+        assert(!parse_workspace_conflict_copy(CloudProviderKind::google_drive, rel).valid());
+    }
+
+    // OneDrive 90-char truncated conflict copy (including Unicode and root-level file)
+    {
+        std::wstring base90(90, L'a');
+        std::wstring rel = base90 + L" (OneDrive conflict " + std::wstring(kId32) + L")";
+        auto p = parse_workspace_conflict_copy(CloudProviderKind::onedrive, rel);
+        assert(p.valid());
+        assert(p.kind == CloudArtifactKind::onedrive_conflict_copy);
+        assert(p.original_name_possibly_truncated);
+        assert(p.original_rel_path == base90);
+
+        // 90-char prefix ending in trailing space -> recognized as truncated, original_rel_path left empty for safe sibling lookup
+        std::wstring base90Space = std::wstring(89, L'b') + L" ";
+        std::wstring relSpace = base90Space + L" (OneDrive conflict " + std::wstring(kId32) + L")";
+        auto pSpace = parse_workspace_conflict_copy(CloudProviderKind::onedrive, relSpace);
+        assert(pSpace.valid());
+        assert(pSpace.original_name_possibly_truncated);
+        assert(pSpace.original_rel_path.empty());
+    }
+
+    // Reject malformed OneDrive conflict names & .cloudsync-work escapes
+    {
+        assert(!parse_workspace_conflict_copy(CloudProviderKind::onedrive, L"report.docx (OneDrive conflict short)").valid());
+        assert(!parse_workspace_conflict_copy(CloudProviderKind::onedrive, L".cloudsync-work/report.docx (OneDrive conflict 0123456789abcdef0123456789abcdef)").valid());
+        assert(!parse_workspace_conflict_copy(CloudProviderKind::onedrive, L"../report.docx (OneDrive conflict 0123456789abcdef0123456789abcdef)").valid());
+        assert(!parse_workspace_conflict_copy(CloudProviderKind::onedrive, L" (OneDrive conflict 0123456789abcdef0123456789abcdef)").valid());
+    }
+
+    // Google Drive conflict copies (both after-name and before-extension formats)
+    {
+        std::wstring rel1 = L"projects/notes.txt (Google Drive conflict " + std::wstring(kId32) + L")";
+        auto p1 = parse_workspace_conflict_copy(CloudProviderKind::google_drive, rel1);
+        assert(p1.valid());
+        assert(p1.kind == CloudArtifactKind::google_drive_conflict_copy);
+        assert(p1.provider == CloudProviderKind::google_drive);
+        assert(p1.is_conflict_copy());
+        assert(p1.original_rel_path == L"projects/notes.txt");
+
+        std::wstring rel2 = L"projects/notes (Google Drive conflict " + std::wstring(kId32) + L").txt";
+        auto p2 = parse_workspace_conflict_copy(CloudProviderKind::google_drive, rel2);
+        assert(p2.valid());
+        assert(p2.kind == CloudArtifactKind::google_drive_conflict_copy);
+        assert(p2.original_rel_path == L"projects/notes.txt");
+
+        std::wstring rel3 = L"sheet.xlsx (Drive conflict " + std::wstring(kId32) + L")";
+        auto p3 = parse_workspace_conflict_copy(CloudProviderKind::google_drive, rel3);
+        assert(p3.valid());
+        assert(p3.original_rel_path == L"sheet.xlsx");
+
+        // Must not be misclassified as OneDrive
+        assert(!parse_workspace_conflict_copy(CloudProviderKind::onedrive, rel1).valid());
+    }
+
+    // OneDrive .cloudsync-work/onedrive-previous-<32-hex>/<rel-path> local recovery archive
+    {
+        std::wstring inWork = L"onedrive-previous-" + std::wstring(kId32) + L"/docs/预算表.xlsx";
+        auto p = parse_work_archive_entry(CloudProviderKind::onedrive, inWork);
+        assert(p.valid());
+        assert(p.kind == CloudArtifactKind::onedrive_work_previous_archive);
+        assert(p.provider == CloudProviderKind::onedrive);
+        assert(p.is_work_archive() && !p.is_conflict_copy());
+        assert(p.artifact_id == kId32);
+        assert(p.original_rel_path == L"docs/预算表.xlsx");
+
+        // Reject missing child path, bad ID, traversal, nested .cloudsync-work, or wrong provider
+        assert(!parse_work_archive_entry(CloudProviderKind::onedrive, L"onedrive-previous-" + std::wstring(kId32)).valid());
+        assert(!parse_work_archive_entry(CloudProviderKind::onedrive, L"onedrive-previous-short/a.txt").valid());
+        assert(!parse_work_archive_entry(CloudProviderKind::onedrive, L"onedrive-previous-" + std::wstring(kId32) + L"/../escape.txt").valid());
+        assert(!parse_work_archive_entry(CloudProviderKind::onedrive, L"onedrive-previous-" + std::wstring(kId32) + L"/.cloudsync-work/nested").valid());
+        assert(!parse_work_archive_entry(CloudProviderKind::google_drive, inWork).valid());
+    }
+
+    // Google Drive .cloudsync-work/drive-backup-<32-hex> & google-drive-previous-<32-hex>/<rel-path>
+    {
+        std::wstring flat = L"drive-backup-" + std::wstring(kId32);
+        auto pFlat = parse_work_archive_entry(CloudProviderKind::google_drive, flat);
+        assert(pFlat.valid());
+        assert(pFlat.kind == CloudArtifactKind::google_drive_work_backup_file);
+        assert(pFlat.provider == CloudProviderKind::google_drive);
+        assert(pFlat.is_work_archive());
+        assert(pFlat.artifact_id == kId32);
+        assert(pFlat.original_rel_path.empty());
+
+        // Must ignore internal lock, index, and download stage files
+        assert(!parse_work_archive_entry(CloudProviderKind::google_drive, L"instance.lock").valid());
+        assert(!parse_work_archive_entry(CloudProviderKind::google_drive, L"index/google-drive.db").valid());
+        assert(!parse_work_archive_entry(CloudProviderKind::google_drive, L"google-drive-download-0123456789abcdef0123456789abcdef").valid());
+        assert(!parse_work_archive_entry(CloudProviderKind::google_drive, flat + L"/unexpected-child").valid());
+        assert(!parse_work_archive_entry(CloudProviderKind::onedrive, flat).valid());
+
+        std::wstring nested = L"google-drive-previous-" + std::wstring(kId32) + L"/notes/todo.md";
+        auto pNested = parse_work_archive_entry(CloudProviderKind::google_drive, nested);
+        assert(pNested.valid());
+        assert(pNested.kind == CloudArtifactKind::google_drive_work_previous_archive);
+        assert(pNested.original_rel_path == L"notes/todo.md");
+    }
+
+    // Shared conflict-decision-archive-<batch-id>/<rel-path>
+    {
+        auto pOd = parse_work_archive_entry(
+            CloudProviderKind::onedrive,
+            L"conflict-decision-archive-00001234abcd-0001/docs/report.docx");
+        assert(pOd.valid());
+        assert(pOd.kind == CloudArtifactKind::conflict_decision_archive);
+        assert(pOd.original_rel_path == L"docs/report.docx");
+
+        auto pGd = parse_work_archive_entry(
+            CloudProviderKind::google_drive,
+            L"conflict-decision-archive-00001234abcd-0001/docs/report.docx");
+        assert(pGd.valid());
+        assert(pGd.kind == CloudArtifactKind::conflict_decision_archive);
+    }
+}
+
+void test_safe_local_resolution_planners_and_guards() {
+    constexpr std::wstring_view kRoot = L"C:\\Users\\demo\\OneDriveSync";
+    constexpr std::wstring_view kBatch = L"0000000001234567-1234-0001";
+    constexpr std::wstring_view kConflictRel =
+        L"docs/report.docx (OneDrive conflict 0123456789abcdef0123456789abcdef)";
+    constexpr std::wstring_view kOrigRel = L"docs/report.docx";
+
+    // 1. Keep local copy (conflict copy + existing original) -> archive original first, move conflict copy
+    {
+        auto plan = plan_cloud_local_resolution(
+            LocalResolutionKind::keep_local_copy,
+            kRoot,
+            kConflictRel,
+            kOrigRel,
+            /*original_exists=*/true,
+            /*artifact_is_work_archive=*/false,
+            kBatch);
+        assert(plan.valid);
+        assert(!plan.copy_primary_instead_of_move);
+        assert(plan.archive_source_path == L"C:\\Users\\demo\\OneDriveSync\\docs\\report.docx");
+        assert(plan.archive_target_path ==
+               L"C:\\Users\\demo\\OneDriveSync\\.cloudsync-work\\conflict-decision-archive-0000000001234567-1234-0001\\docs\\report.docx");
+        assert(plan.primary_source_path ==
+               L"C:\\Users\\demo\\OneDriveSync\\docs\\report.docx (OneDrive conflict 0123456789abcdef0123456789abcdef)");
+        assert(plan.primary_target_path == L"C:\\Users\\demo\\OneDriveSync\\docs\\report.docx");
+    }
+
+    // 2. Keep local copy (restore from .cloudsync-work/onedrive-previous-<id>/) -> archive original first, COPY archive
+    {
+        auto plan = plan_cloud_local_resolution(
+            LocalResolutionKind::keep_local_copy,
+            kRoot,
+            L".cloudsync-work/onedrive-previous-0123456789abcdef0123456789abcdef/docs/report.docx",
+            kOrigRel,
+            /*original_exists=*/true,
+            /*artifact_is_work_archive=*/true,
+            kBatch);
+        assert(plan.valid);
+        assert(plan.copy_primary_instead_of_move);
+        assert(!plan.archive_target_path.empty());
+        assert(is_path_strictly_inside_root(kRoot, plan.archive_target_path));
+        assert(plan.primary_target_path == L"C:\\Users\\demo\\OneDriveSync\\docs\\report.docx");
+    }
+
+    // 3. Keep cloud copy -> original untouched, conflict copy archived to .cloudsync-work
+    {
+        auto plan = plan_cloud_local_resolution(
+            LocalResolutionKind::keep_cloud_copy,
+            kRoot,
+            kConflictRel,
+            kOrigRel,
+            /*original_exists=*/true,
+            /*artifact_is_work_archive=*/false,
+            kBatch);
+        assert(plan.valid);
+        assert(plan.primary_source_path.empty() && plan.primary_target_path.empty());
+        assert(plan.archive_source_path ==
+               L"C:\\Users\\demo\\OneDriveSync\\docs\\report.docx (OneDrive conflict 0123456789abcdef0123456789abcdef)");
+        assert(plan.archive_target_path ==
+               L"C:\\Users\\demo\\OneDriveSync\\.cloudsync-work\\conflict-decision-archive-0000000001234567-1234-0001\\docs\\report.docx (OneDrive conflict 0123456789abcdef0123456789abcdef)");
+
+        // Must refuse keep_cloud_copy if original does not exist or artifact is already in .cloudsync-work
+        assert(!plan_cloud_local_resolution(
+            LocalResolutionKind::keep_cloud_copy, kRoot, kConflictRel, kOrigRel, false, false, kBatch).valid);
+        assert(!plan_cloud_local_resolution(
+            LocalResolutionKind::keep_cloud_copy, kRoot,
+            L".cloudsync-work/onedrive-previous-0123456789abcdef0123456789abcdef/docs/report.docx",
+            kOrigRel, true, true, kBatch).valid);
+    }
+
+    // 4. Copy out to inspect -> must land outside sync root and reject escapes/collisions
+    {
+        auto ok = plan_cloud_local_resolution(
+            LocalResolutionKind::copy_out_to_inspect,
+            kRoot,
+            L".cloudsync-work/drive-backup-0123456789abcdef0123456789abcdef",
+            L"",
+            false,
+            true,
+            kBatch,
+            L"C:\\Users\\demo\\InspectOut",
+            L"backup-copy.bin");
+        assert(ok.valid);
+        assert(ok.copy_primary_instead_of_move);
+        assert(ok.primary_target_path == L"C:\\Users\\demo\\InspectOut\\backup-copy.bin");
+
+        // Reject destination inside or equal to sync root (would trigger accidental cloud upload!)
+        assert(!plan_cloud_local_resolution(
+            LocalResolutionKind::copy_out_to_inspect, kRoot, kConflictRel, kOrigRel, true, false, kBatch,
+            L"C:\\Users\\demo\\OneDriveSync\\sub", L"out.docx").valid);
+        assert(!plan_cloud_local_resolution(
+            LocalResolutionKind::copy_out_to_inspect, kRoot, kConflictRel, kOrigRel, true, false, kBatch,
+            kRoot, L"out.docx").valid);
+        // Reject unsafe filename
+        assert(!plan_cloud_local_resolution(
+            LocalResolutionKind::copy_out_to_inspect, kRoot, kConflictRel, kOrigRel, true, false, kBatch,
+            L"C:\\Users\\demo\\InspectOut", L"..\\escape.docx").valid);
+        assert(!plan_cloud_local_resolution(
+            LocalResolutionKind::copy_out_to_inspect, kRoot, kConflictRel, kOrigRel, true, false, kBatch,
+            L"C:\\Users\\demo\\InspectOut", L"CON.txt").valid);
+    }
+
+    // 5. Reject traversal, unsafe batch IDs, and Explorer path escapes
+    {
+        assert(!plan_cloud_local_resolution(
+            LocalResolutionKind::keep_local_copy, kRoot, L"../evil.txt", kOrigRel, true, false, kBatch).valid);
+        assert(!plan_cloud_local_resolution(
+            LocalResolutionKind::keep_local_copy, kRoot, kConflictRel, L".cloudsync-work/bad", true, false, kBatch).valid);
+        assert(!plan_cloud_local_resolution(
+            LocalResolutionKind::keep_local_copy, kRoot, kConflictRel, kOrigRel, true, false, L"../bad").valid);
+
+        auto selOk = build_explorer_select_args(kRoot, L"C:\\Users\\demo\\OneDriveSync\\docs\\report.docx");
+        assert(selOk.has_value());
+        assert(*selOk == L"/select,\"C:\\Users\\demo\\OneDriveSync\\docs\\report.docx\"");
+        assert(!build_explorer_select_args(kRoot, L"C:\\Users\\demo\\OneDriveSync2\\docs\\report.docx").has_value());
+        assert(!build_explorer_select_args(kRoot, L"C:\\Users\\demo\\OneDriveSync\\..\\secret.txt").has_value());
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -591,6 +1059,7 @@ void test_cli_arg_builders() {
 #ifdef CLOUDSYNC_VERIFY_CONFLICT_DECISION_UI_HEADER
 
 #include <windows.h>
+#include <shellapi.h>
 #ifdef GetCurrentTime
 #undef GetCurrentTime
 #endif
@@ -691,6 +1160,7 @@ struct MockApp : std::enable_shared_from_this<MockApp> {
     void add_log(std::wstring const&) {}
     winrt::fire_and_forget choose_history_source(int) { co_return; }
     void stop_agent(bool) {}
+    bool browse(TextBox const&, bool = true) { return false; }
     void safe(std::function<void()> f, bool = false) { f(); }
 
 #include "conflict_pending_decision_ui.h"
@@ -703,6 +1173,8 @@ int main() {
     test_inspect_pending_eligible_and_non_eligible();
     test_settle_parsing_and_cross_verification();
     test_cli_arg_builders();
+    test_onedrive_and_google_drive_conflict_and_archive_detection();
+    test_safe_local_resolution_planners_and_guards();
     std::puts("conflict_pending_decision_test: ALL PASS");
     return 0;
 }

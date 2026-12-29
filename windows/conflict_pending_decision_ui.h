@@ -33,7 +33,20 @@ struct ConflictDecisionExecOutput {
     std::wstring diag;
 };
 
+struct ConflictDecisionCloudItem {
+    conflict_pending_decision_route::ParsedCloudArtifact artifact{};
+    fs::path fullArtifactPath;
+    fs::path fullOriginalPath;
+    std::wstring relArtifactPath;
+    std::wstring resolvedOriginalRelPath;
+    bool artifactExists = false;
+    bool originalExists = false;
+    std::uint64_t artifactSize = 0;
+    std::uint64_t originalSize = 0;
+};
+
 bool conflictDecisionBusy = false;
+bool conflictDecisionUpdatingList = false;
 wps_watch_ui::Attention conflictDecisionWpsAttention = wps_watch_ui::Attention::None;
 bool conflictDecisionDirectS3Hold = false;
 conflict_pending_decision_route::WpsInspectResult conflictDecisionLastInspect{};
@@ -43,11 +56,24 @@ fs::path conflictDecisionInspectedRoot;
 fs::path conflictDecisionInspectedState;
 std::wstring conflictDecisionCopyableSummary;
 
+// Mode 5 (Google Drive) & Mode 6 (Microsoft OneDrive) local conflict/archive scan cache.
+std::vector<ConflictDecisionCloudItem> conflictDecisionCloudItems;
+int conflictDecisionSelectedCloudIndex = -1;
+fs::path conflictDecisionLastCloudScanRoot;
+int conflictDecisionLastCloudScanMode = -1;
+int conflictDecisionLastCloudScanPanelState = -1;
+ULONGLONG conflictDecisionLastCloudScanTick = 0;
+bool conflictDecisionCloudScanTruncated = false;
+bool conflictDecisionCloudArchiveReviewRequested = false;
+std::wstring conflictDecisionLastCloudActionNotice;
+std::uint32_t conflictDecisionBatchCounter = 0;
+
 // WinUI 3 controls owned by the on-demand decision card (all dedicated AutomationIds).
 Border conflictDecisionCard{nullptr};
 InfoBar conflictDecisionInfoBar{nullptr};
 ProgressRing conflictDecisionProgress{nullptr};
 TextBlock conflictDecisionStatusText{nullptr};
+TextBlock conflictDecisionProviderNoteText{nullptr};
 Button conflictDecisionOpenFolderBtn{nullptr};
 Button conflictDecisionHistoryBtn{nullptr};
 Button conflictDecisionRecheckBtn{nullptr};
@@ -57,10 +83,17 @@ Button conflictDecisionDisconnectBtn{nullptr};
 Button conflictDecisionActivityBtn{nullptr};
 Button conflictDecisionSettingsBtn{nullptr};
 Button conflictDecisionCopyResultBtn{nullptr};
+Button conflictDecisionOpenOriginalBtn{nullptr};
+Button conflictDecisionOpenConflictCopyBtn{nullptr};
+Button conflictDecisionOpenWorkArchiveBtn{nullptr};
+Button conflictDecisionKeepLocalBtn{nullptr};
+Button conflictDecisionKeepCloudBtn{nullptr};
+Button conflictDecisionCopyOutBtn{nullptr};
+Button conflictDecisionOnlineRecycleBtn{nullptr};
 ListView conflictDecisionResultList{nullptr};
 
-std::wstring conflict_decision_tr(wchar_t const* en, wchar_t const* zh) const {
-    return ui::chinese() ? zh : en;
+std::wstring conflict_decision_tr(std::wstring_view en, std::wstring_view zh) const {
+    return std::wstring(ui::chinese() ? zh : en);
 }
 
 std::wstring conflict_decision_pick(
@@ -90,6 +123,337 @@ void conflict_decision_note_wps_attention(wps_watch_ui::Attention attention) {
 void conflict_decision_note_direct_s3_hold(bool active) {
     conflictDecisionDirectS3Hold = active;
     conflict_decision_sync_from_app();
+}
+
+void conflict_decision_request_cloud_archive_review(bool active) {
+    conflictDecisionCloudArchiveReviewRequested = active;
+    conflictDecisionLastCloudScanTick = 0;
+    conflict_decision_sync_from_app();
+}
+
+static bool conflict_decision_is_ordinary_non_reparse(
+    fs::path const& path,
+    bool expectDirectory) noexcept {
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return false;
+    const bool isDir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    return isDir == expectDirectory;
+}
+
+static bool conflict_decision_all_ancestors_ordinary(
+    fs::path const& rootDir,
+    fs::path const& candidate) noexcept {
+    if (!conflict_pending_decision_route::is_path_strictly_inside_root(
+            rootDir.wstring(), candidate.wstring())) {
+        return false;
+    }
+    if (!conflict_decision_is_ordinary_non_reparse(rootDir, true)) {
+        return false;
+    }
+    std::error_code ec;
+    fs::path rel = candidate.lexically_relative(rootDir);
+    if (rel.empty()) return false;
+    fs::path cur = rootDir;
+    for (auto it = rel.begin(); it != rel.end(); ++it) {
+        auto nextIt = it;
+        ++nextIt;
+        if (nextIt == rel.end()) break;
+        cur /= *it;
+        if (!conflict_decision_is_ordinary_non_reparse(cur, true)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::wstring conflict_decision_format_bytes(std::uint64_t bytes) {
+    wchar_t buf[64]{};
+    if (bytes < 1024ull) {
+        swprintf_s(buf, L"%llu B", static_cast<unsigned long long>(bytes));
+    } else if (bytes < 1024ull * 1024ull) {
+        swprintf_s(buf, L"%.1f KiB", static_cast<double>(bytes) / 1024.0);
+    } else if (bytes < 1024ull * 1024ull * 1024ull) {
+        swprintf_s(buf, L"%.1f MiB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    } else {
+        swprintf_s(buf, L"%.2f GiB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+    return buf;
+}
+
+static std::vector<ConflictDecisionCloudItem> conflict_decision_scan_cloud_items(
+    fs::path const& rootDir,
+    conflict_pending_decision_route::CloudProviderKind provider,
+    bool& truncatedOut) {
+    using namespace conflict_pending_decision_route;
+    truncatedOut = false;
+    std::vector<ConflictDecisionCloudItem> items;
+    if (provider == CloudProviderKind::other ||
+        !is_valid_cli_path_arg(rootDir.wstring()) ||
+        !conflict_decision_is_ordinary_non_reparse(rootDir, true)) {
+        return items;
+    }
+
+    constexpr std::size_t kMaxVisitedEntries = 2048;
+    constexpr std::size_t kMaxCollectedItems = 128;
+    constexpr int kMaxDepth = 16;
+    std::size_t visited = 0;
+
+    auto resolve_original_file = [&](
+        ConflictDecisionCloudItem& item,
+        fs::path const& conflictParent,
+        std::wstring_view maybeTruncatedLeaf) {
+        std::error_code ec;
+        if (!item.artifact.original_rel_path.empty()) {
+            item.resolvedOriginalRelPath = item.artifact.original_rel_path;
+            fs::path cand = rootDir / fs::path(item.resolvedOriginalRelPath);
+            if (conflict_decision_all_ancestors_ordinary(rootDir, cand) &&
+                conflict_decision_is_ordinary_non_reparse(cand, false)) {
+                item.fullOriginalPath = cand;
+                item.originalExists = true;
+                const auto sz = fs::file_size(cand, ec);
+                item.originalSize = ec ? 0 : static_cast<std::uint64_t>(sz);
+                return;
+            }
+            item.fullOriginalPath = cand;
+        }
+        // Handle OneDrive 90-character prefix truncation unambiguously if exact match was absent.
+        if (item.artifact.original_name_possibly_truncated &&
+            !maybeTruncatedLeaf.empty() &&
+            conflict_decision_is_ordinary_non_reparse(conflictParent, true)) {
+            fs::path uniqueMatch;
+            std::wstring uniqueRel;
+            int matches = 0;
+            for (auto const& sib : fs::directory_iterator(conflictParent, fs::directory_options::skip_permission_denied, ec)) {
+                if (ec) break;
+                const auto sibPath = sib.path();
+                if (!conflict_decision_is_ordinary_non_reparse(sibPath, false)) continue;
+                const auto sibName = sibPath.filename().wstring();
+                if (sibName.size() <= maybeTruncatedLeaf.size()) continue;
+                if (sibName.compare(0, maybeTruncatedLeaf.size(), maybeTruncatedLeaf) != 0) continue;
+                const auto sibRel = sibPath.lexically_relative(rootDir).generic_wstring();
+                if (parse_workspace_conflict_copy(provider, sibRel).valid()) continue;
+                if (!is_safe_workspace_data_rel_path(sibRel)) continue;
+                uniqueMatch = sibPath;
+                uniqueRel = sibRel;
+                ++matches;
+                if (matches > 1) break;
+            }
+            if (matches == 1) {
+                item.resolvedOriginalRelPath = uniqueRel;
+                item.fullOriginalPath = uniqueMatch;
+                item.originalExists = true;
+                ec.clear();
+                const auto sz = fs::file_size(uniqueMatch, ec);
+                item.originalSize = ec ? 0 : static_cast<std::uint64_t>(sz);
+            }
+        }
+    };
+
+    // 1. Bounded non-reparse walk of workspace data tree for active conflict copies.
+    {
+        std::vector<std::pair<fs::path, int>> stack;
+        stack.emplace_back(rootDir, 0);
+        while (!stack.empty() && items.size() < kMaxCollectedItems) {
+            auto [dir, depth] = std::move(stack.back());
+            stack.pop_back();
+            std::error_code ec;
+            for (auto const& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+                if (ec) break;
+                if (++visited > kMaxVisitedEntries) {
+                    truncatedOut = true;
+                    break;
+                }
+                const auto p = entry.path();
+                const DWORD attrs = GetFileAttributesW(p.c_str());
+                if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    continue;
+                }
+                const bool isDir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                const auto name = p.filename().wstring();
+                if (depth == 0 && cloud_detail::ascii_iequals(name, work_dir_name)) {
+                    continue;
+                }
+                if (isDir) {
+                    if (depth + 1 < kMaxDepth) {
+                        stack.emplace_back(p, depth + 1);
+                    }
+                    continue;
+                }
+                const auto rel = p.lexically_relative(rootDir).generic_wstring();
+                auto parsed = parse_workspace_conflict_copy(provider, rel);
+                if (!parsed.valid()) continue;
+                ConflictDecisionCloudItem item{};
+                item.artifact = std::move(parsed);
+                item.fullArtifactPath = p;
+                item.relArtifactPath = rel;
+                item.artifactExists = true;
+                std::error_code szEc;
+                const auto sz = fs::file_size(p, szEc);
+                item.artifactSize = szEc ? 0 : static_cast<std::uint64_t>(sz);
+                std::wstring_view truncPrefix;
+                if (item.artifact.original_name_possibly_truncated && name.size() >= 90) {
+                    truncPrefix = std::wstring_view(name).substr(0, 90);
+                }
+                resolve_original_file(item, p.parent_path(), truncPrefix);
+                items.push_back(std::move(item));
+                if (items.size() >= kMaxCollectedItems) {
+                    truncatedOut = true;
+                    break;
+                }
+            }
+            if (truncatedOut) break;
+        }
+    }
+
+    // 2. Bounded non-reparse walk of <root>\.cloudsync-work for local recovery archives.
+    const fs::path workDir = rootDir / fs::path(work_dir_name);
+    if (items.size() < kMaxCollectedItems &&
+        conflict_decision_is_ordinary_non_reparse(workDir, true)) {
+        std::size_t workVisited = 0;
+        constexpr std::size_t kMaxWorkVisited = 1024;
+        std::vector<std::pair<fs::path, int>> stack;
+        stack.emplace_back(workDir, 0);
+        while (!stack.empty() && items.size() < kMaxCollectedItems) {
+            auto [dir, depth] = std::move(stack.back());
+            stack.pop_back();
+            std::error_code ec;
+            for (auto const& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+                if (ec) break;
+                if (++workVisited > kMaxWorkVisited) {
+                    truncatedOut = true;
+                    break;
+                }
+                const auto p = entry.path();
+                const DWORD attrs = GetFileAttributesW(p.c_str());
+                if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    continue;
+                }
+                const bool isDir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                const auto name = p.filename().wstring();
+                if (depth == 0) {
+                    // Never descend into internal index or lock/download staging artifacts.
+                    if (cloud_detail::ascii_iequals(name, L"index") ||
+                        cloud_detail::ascii_iequals(name, L"instance.lock")) {
+                        continue;
+                    }
+                    if (isDir) {
+                        const bool knownArchiveDir =
+                            (provider == CloudProviderKind::onedrive && name.starts_with(L"onedrive-previous-")) ||
+                            (provider == CloudProviderKind::google_drive && name.starts_with(L"google-drive-previous-")) ||
+                            name.starts_with(L"conflict-decision-archive-");
+                        if (!knownArchiveDir) continue;
+                    }
+                }
+                if (isDir) {
+                    if (depth + 1 < kMaxDepth) {
+                        stack.emplace_back(p, depth + 1);
+                    }
+                    continue;
+                }
+                const auto relInWork = p.lexically_relative(workDir).generic_wstring();
+                auto parsed = parse_work_archive_entry(provider, relInWork);
+                if (!parsed.valid()) continue;
+                ConflictDecisionCloudItem item{};
+                item.artifact = std::move(parsed);
+                item.fullArtifactPath = p;
+                item.relArtifactPath = std::wstring(work_dir_name) + L"/" + relInWork;
+                item.artifactExists = true;
+                std::error_code szEc;
+                const auto sz = fs::file_size(p, szEc);
+                item.artifactSize = szEc ? 0 : static_cast<std::uint64_t>(sz);
+                resolve_original_file(item, fs::path{}, L"");
+                items.push_back(std::move(item));
+                if (items.size() >= kMaxCollectedItems) {
+                    truncatedOut = true;
+                    break;
+                }
+            }
+            if (truncatedOut) break;
+        }
+    }
+
+    // Sort active conflict copies ahead of .cloudsync-work archives for clearest decision order.
+    std::stable_sort(items.begin(), items.end(), [](ConflictDecisionCloudItem const& a, ConflictDecisionCloudItem const& b) {
+        if (a.artifact.is_conflict_copy() != b.artifact.is_conflict_copy()) {
+            return a.artifact.is_conflict_copy();
+        }
+        return a.relArtifactPath < b.relArtifactPath;
+    });
+    return items;
+}
+
+void conflict_decision_refresh_cloud_items_if_needed(
+    fs::path const& resolvedRoot,
+    int currentMode,
+    bool forceScan) {
+    using namespace conflict_pending_decision_route;
+    const auto provider = provider_kind_for_mode(currentMode);
+    if (provider == CloudProviderKind::other || resolvedRoot.empty()) {
+        conflictDecisionCloudItems.clear();
+        conflictDecisionSelectedCloudIndex = -1;
+        conflictDecisionLastCloudScanRoot.clear();
+        conflictDecisionLastCloudScanMode = -1;
+        conflictDecisionLastCloudScanPanelState = -1;
+        conflictDecisionCloudScanTruncated = false;
+        conflictDecisionLastCloudActionNotice.clear();
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    const bool contextChanged =
+        resolvedRoot != conflictDecisionLastCloudScanRoot ||
+        currentMode != conflictDecisionLastCloudScanMode ||
+        panelStatusState != conflictDecisionLastCloudScanPanelState;
+    const bool workspaceSwitched =
+        resolvedRoot != conflictDecisionLastCloudScanRoot ||
+        currentMode != conflictDecisionLastCloudScanMode;
+    const bool stale =
+        conflictDecisionLastCloudScanTick == 0 ||
+        (now >= conflictDecisionLastCloudScanTick && (now - conflictDecisionLastCloudScanTick) >= 5000ull);
+
+    if (!forceScan && !contextChanged && !stale) {
+        return;
+    }
+    if (workspaceSwitched) {
+        conflictDecisionLastCloudActionNotice.clear();
+    }
+
+    std::wstring previouslySelectedRel;
+    if (conflictDecisionSelectedCloudIndex >= 0 &&
+        static_cast<std::size_t>(conflictDecisionSelectedCloudIndex) < conflictDecisionCloudItems.size()) {
+        previouslySelectedRel = conflictDecisionCloudItems[static_cast<std::size_t>(conflictDecisionSelectedCloudIndex)].relArtifactPath;
+    }
+
+    conflictDecisionCloudItems =
+        conflict_decision_scan_cloud_items(resolvedRoot, provider, conflictDecisionCloudScanTruncated);
+    conflictDecisionLastCloudScanRoot = resolvedRoot;
+    conflictDecisionLastCloudScanMode = currentMode;
+    conflictDecisionLastCloudScanPanelState = panelStatusState;
+    conflictDecisionLastCloudScanTick = now;
+
+    if (conflictDecisionCloudItems.empty()) {
+        conflictDecisionSelectedCloudIndex = -1;
+    } else {
+        int restoredIdx = 0;
+        if (!previouslySelectedRel.empty()) {
+            for (std::size_t i = 0; i < conflictDecisionCloudItems.size(); ++i) {
+                if (conflictDecisionCloudItems[i].relArtifactPath == previouslySelectedRel) {
+                    restoredIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        conflictDecisionSelectedCloudIndex = restoredIdx;
+    }
+}
+
+ConflictDecisionCloudItem const* conflict_decision_selected_cloud_item() const noexcept {
+    if (conflictDecisionSelectedCloudIndex < 0 ||
+        static_cast<std::size_t>(conflictDecisionSelectedCloudIndex) >= conflictDecisionCloudItems.size()) {
+        return nullptr;
+    }
+    return &conflictDecisionCloudItems[static_cast<std::size_t>(conflictDecisionSelectedCloudIndex)];
 }
 
 std::pair<fs::path, fs::path> conflict_decision_resolve_workspace_paths() const {
@@ -134,7 +498,29 @@ conflict_pending_decision_route::WorkspaceFacts conflict_decision_collect_facts(
     f.exact_companion_pair = fs::is_regular_file(executable_dir() / L"cloudsync.exe", ec) && !ec;
 
     const int currentMode = child ? connectedWorkspaceMode : mode();
+    f.workspace_mode = currentMode;
     f.supports_version_history = (currentMode == 2 || currentMode == 3);
+
+    // Mode 5 (Google Drive) & Mode 6 (Microsoft OneDrive) conflict / .cloudsync-work archive facts.
+    const auto cloudProvider = provider_kind_for_mode(currentMode);
+    if (cloudProvider != CloudProviderKind::other) {
+        f.cloud_conflict_or_pending_error =
+            is_cloud_provider_conflict_or_pending_detail(cloudProvider, panelStatusDetail) ||
+            is_cloud_provider_conflict_or_pending_detail(cloudProvider, panelStatusTitle);
+        f.cloud_recovery_archive_review_requested = conflictDecisionCloudArchiveReviewRequested;
+        for (auto const& item : conflictDecisionCloudItems) {
+            if (item.artifact.is_conflict_copy()) f.has_cloud_conflict_copies = true;
+            if (item.artifact.is_work_archive()) f.has_cloud_work_archives = true;
+        }
+        if (auto const* sel = conflict_decision_selected_cloud_item()) {
+            f.has_selected_conflict_item = true;
+            f.selected_item_is_conflict_copy = sel->artifact.is_conflict_copy();
+            f.selected_item_is_work_archive = sel->artifact.is_work_archive();
+            f.selected_item_has_original_file = sel->originalExists;
+            f.selected_item_has_known_original_path = !sel->resolvedOriginalRelPath.empty();
+            f.selected_item_has_artifact_file = sel->artifactExists;
+        }
+    }
 
     // Direct HOLDs: live hold handles + startup hold diagnostics + explicit note.
     f.direct_sftp_identity_hold =
@@ -441,9 +827,10 @@ static bool conflict_decision_copy_to_clipboard(std::wstring const& textToCopy) 
     return true;
 }
 
-void conflict_decision_populate_result_rows(std::vector<std::wstring> const& rows) {
+void conflict_decision_populate_result_rows(std::vector<std::wstring> const& rows, int selectIndex = -1) {
     conflictDecisionCopyableSummary.clear();
     if (!conflictDecisionResultList) return;
+    conflictDecisionUpdatingList = true;
     conflictDecisionResultList.Items().Clear();
     for (std::size_t i = 0; i < rows.size(); ++i) {
         if (i > 0) conflictDecisionCopyableSummary += L"\r\n";
@@ -454,12 +841,58 @@ void conflict_decision_populate_result_rows(std::vector<std::wstring> const& row
         rowText.IsTextSelectionEnabled(true);
         conflictDecisionResultList.Items().Append(rowText);
     }
+    if (selectIndex >= 0 && static_cast<std::size_t>(selectIndex) < rows.size()) {
+        conflictDecisionResultList.SelectedIndex(selectIndex);
+    }
+    conflictDecisionUpdatingList = false;
     const bool hasRows = !rows.empty();
     conflictDecisionResultList.Visibility(hasRows ? Visibility::Visible : Visibility::Collapsed);
     if (conflictDecisionCopyResultBtn) {
         conflictDecisionCopyResultBtn.Visibility(hasRows ? Visibility::Visible : Visibility::Collapsed);
         conflictDecisionCopyResultBtn.IsEnabled(!conflictDecisionBusy && hasRows);
     }
+}
+
+void conflict_decision_render_cloud_item_rows() {
+    using namespace conflict_pending_decision_route;
+    std::vector<std::wstring> rows;
+    rows.reserve(conflictDecisionCloudItems.size());
+    for (auto const& item : conflictDecisionCloudItems) {
+        std::wstring line;
+        switch (item.artifact.kind) {
+        case CloudArtifactKind::onedrive_conflict_copy:
+            line += conflict_decision_tr(L"[OneDrive conflict copy] ", L"[OneDrive 冲突副本] ");
+            break;
+        case CloudArtifactKind::onedrive_work_previous_archive:
+            line += conflict_decision_tr(L"[.cloudsync-work previous version] ", L"[.cloudsync-work 覆盖前归档] ");
+            break;
+        case CloudArtifactKind::google_drive_conflict_copy:
+            line += conflict_decision_tr(L"[Google Drive conflict copy] ", L"[Google Drive 冲突副本] ");
+            break;
+        case CloudArtifactKind::google_drive_work_backup_file:
+            line += conflict_decision_tr(L"[.cloudsync-work retained backup] ", L"[.cloudsync-work 保留副本] ");
+            break;
+        case CloudArtifactKind::google_drive_work_previous_archive:
+            line += conflict_decision_tr(L"[.cloudsync-work previous version] ", L"[.cloudsync-work 覆盖前归档] ");
+            break;
+        case CloudArtifactKind::conflict_decision_archive:
+            line += conflict_decision_tr(L"[.cloudsync-work decision archive] ", L"[.cloudsync-work 决策归档] ");
+            break;
+        case CloudArtifactKind::none:
+            break;
+        }
+        if (!item.resolvedOriginalRelPath.empty()) {
+            line += conflict_decision_tr(L"Original: ", L"原路径：") + item.resolvedOriginalRelPath;
+            line += item.originalExists
+                ? (L" (" + conflict_decision_format_bytes(item.originalSize) + L")")
+                : conflict_decision_tr(L" (not present locally)", L"（本地当前不存在）");
+            line += L" | ";
+        }
+        line += conflict_decision_tr(L"Copy: ", L"副本：") + item.relArtifactPath +
+            L" (" + conflict_decision_format_bytes(item.artifactSize) + L")";
+        rows.push_back(std::move(line));
+    }
+    conflict_decision_populate_result_rows(rows, conflictDecisionSelectedCloudIndex);
 }
 
 void conflict_decision_render_wps_inspect_rows(
@@ -583,6 +1016,9 @@ void conflict_decision_apply_button_visibility_and_state() {
     const bool isConflict = (r.situation == conflict_pending_decision_route::SituationKind::ordinary_conflict);
     const bool isWpsReconcile =
         (r.situation == conflict_pending_decision_route::SituationKind::wps_reconcile_pending);
+    const bool isCloudDecision =
+        r.situation == conflict_pending_decision_route::SituationKind::google_drive_conflict_pending ||
+        r.situation == conflict_pending_decision_route::SituationKind::onedrive_conflict_pending;
     const bool isHold =
         r.situation == conflict_pending_decision_route::SituationKind::direct_s3_hold ||
         r.situation == conflict_pending_decision_route::SituationKind::direct_webdav_move_hold ||
@@ -590,12 +1026,38 @@ void conflict_decision_apply_button_visibility_and_state() {
 
     setBtn(conflictDecisionOpenFolderBtn, r.allow_open_local_folder, r.allow_open_local_folder);
     setBtn(conflictDecisionHistoryBtn, isConflict, r.allow_view_restore_history);
-    setBtn(conflictDecisionRecheckBtn, isConflict, r.allow_readonly_recheck);
+    setBtn(conflictDecisionRecheckBtn, isConflict || isCloudDecision, r.allow_readonly_recheck);
     setBtn(conflictDecisionWpsInspectBtn, isWpsReconcile, r.allow_wps_inspect);
     setBtn(conflictDecisionWpsSettleBtn, isWpsReconcile, r.allow_wps_explicit_settle);
     setBtn(conflictDecisionDisconnectBtn, r.allow_disconnect_normal, r.allow_disconnect_normal);
-    setBtn(conflictDecisionActivityBtn, isHold || isWpsReconcile || isConflict, r.allow_open_activity_details);
+    setBtn(conflictDecisionActivityBtn, isHold || isWpsReconcile || isConflict || isCloudDecision, r.allow_open_activity_details);
     setBtn(conflictDecisionSettingsBtn, r.allow_open_connection_settings, r.allow_open_connection_settings);
+
+    // Mode 5 (Google Drive) & Mode 6 (Microsoft OneDrive) direct Explorer & safe resolution buttons.
+    setBtn(conflictDecisionOpenOriginalBtn, isCloudDecision, r.allow_open_original_file);
+    setBtn(conflictDecisionOpenConflictCopyBtn, isCloudDecision, r.allow_open_conflict_copy);
+    setBtn(conflictDecisionOpenWorkArchiveBtn, isCloudDecision, r.allow_open_work_archive_folder);
+    setBtn(conflictDecisionKeepLocalBtn, isCloudDecision, r.allow_safe_keep_local);
+    setBtn(conflictDecisionKeepCloudBtn, isCloudDecision, r.allow_safe_keep_cloud);
+    setBtn(conflictDecisionCopyOutBtn, isCloudDecision, r.allow_copy_out_to_inspect);
+    setBtn(conflictDecisionOnlineRecycleBtn, isCloudDecision && r.allow_open_online_recycle_bin, r.allow_open_online_recycle_bin);
+    if (conflictDecisionOnlineRecycleBtn && isCloudDecision) {
+        const auto label = (r.cloud_provider == conflict_pending_decision_route::CloudProviderKind::onedrive)
+            ? conflict_decision_tr(L"Open OneDrive Recycle Bin online", L"在线打开 OneDrive 回收站")
+            : conflict_decision_tr(L"Open Google Drive Trash online", L"在线打开 Google Drive 回收站");
+        conflictDecisionOnlineRecycleBtn.Content(box_value(hstring(label)));
+    }
+    if (conflictDecisionProviderNoteText) {
+        if (isCloudDecision && r.deletion_propagation_off_notice) {
+            conflictDecisionProviderNoteText.Text(hstring(conflict_decision_pick(
+                conflict_pending_decision_route::provider_deletion_off_notice(r.cloud_provider))));
+            conflictDecisionProviderNoteText.Visibility(Visibility::Visible);
+        } else {
+            conflictDecisionProviderNoteText.Text(L"");
+            conflictDecisionProviderNoteText.Visibility(Visibility::Collapsed);
+        }
+    }
+
     if (conflictDecisionCopyResultBtn) {
         const bool hasSummary = !conflictDecisionCopyableSummary.empty();
         conflictDecisionCopyResultBtn.Visibility(hasSummary ? Visibility::Visible : Visibility::Collapsed);
@@ -608,6 +1070,35 @@ void conflict_decision_apply_button_visibility_and_state() {
             statusMsg = conflict_decision_tr(
                 L"Running isolated read-only check / decision command…",
                 L"正在后台执行隔离检查或显式决策命令…");
+        } else if (isCloudDecision) {
+            std::size_t conflictCount = 0;
+            std::size_t archiveCount = 0;
+            for (auto const& item : conflictDecisionCloudItems) {
+                if (item.artifact.is_conflict_copy()) ++conflictCount;
+                if (item.artifact.is_work_archive()) ++archiveCount;
+            }
+            if (!conflictDecisionLastCloudActionNotice.empty()) {
+                statusMsg = conflictDecisionLastCloudActionNotice;
+            } else if (r.requires_stop_before_local_resolution) {
+                statusMsg = conflict_decision_tr(
+                    L"Workspace is running. You can open files, inspect .cloudsync-work archives, or copy out to inspect now. Disconnect first before running Keep local / Keep cloud so sync cannot race with local replacement.",
+                    L"当前工作区正在运行。您现在可以直接打开文件、浏览 .cloudsync-work 归档或复制出独立副本核对；如需执行「保留本地副本」或「保留云端副本」，请先点击「断开同步」避免与同步进程竞争。");
+            } else if (conflictCount > 0 || archiveCount > 0) {
+                statusMsg = conflict_decision_tr(
+                    L"Detected " + std::to_wstring(conflictCount) + L" conflict copy item(s) and " +
+                        std::to_wstring(archiveCount) + L" .cloudsync-work recovery archive(s). Select an item below to inspect or resolve safely (replaced files are archived to .cloudsync-work, never silently deleted).",
+                    L"已识别 " + std::to_wstring(conflictCount) + L" 个冲突副本与 " +
+                        std::to_wstring(archiveCount) + L" 个 .cloudsync-work 本地恢复归档。请在下方选择条目核对或安全决策（被替换文件会先归档到 .cloudsync-work，绝不静默删除）。");
+            } else {
+                statusMsg = conflict_decision_tr(
+                    L"Conflict or pending sync issue reported. No conflict copy file was found locally yet — open the local folder or Activity details to review, or run Read-only recheck.",
+                    L"检测到冲突或待处理同步状态，本地暂未扫描到冲突副本文件。请打开本地同步目录或查看活动详情核对，或点击「只读重新核查」。");
+            }
+            if (conflictDecisionCloudScanTruncated) {
+                statusMsg += conflict_decision_tr(
+                    L" (Showing first bounded batch; open the folder to inspect additional files.)",
+                    L"（仅展示有界扫描的首批条目，更多文件请直接打开目录查看。）");
+            }
         } else if (isWpsReconcile && r.requires_stop_before_wps_inspect) {
             statusMsg = conflict_decision_tr(
                 L"Workspace is currently running. Disconnect first so the index is cold before running read-only WPS inspection.",
@@ -630,14 +1121,37 @@ void conflict_decision_apply_button_visibility_and_state() {
     }
 }
 
-void conflict_decision_sync_from_app() {
+void conflict_decision_sync_from_app(bool forceCloudRescan = false) {
+    auto [resolvedRoot, resolvedState] = conflict_decision_resolve_workspace_paths();
+    const int currentMode = child ? connectedWorkspaceMode : mode();
+    conflict_decision_refresh_cloud_items_if_needed(resolvedRoot, currentMode, forceCloudRescan);
+
     auto facts = conflict_decision_collect_facts();
     conflictDecisionRoute = conflict_pending_decision_route::classify(facts);
-    if (!conflictDecisionRoute.panel_visible && !conflictDecisionBusy) {
-        conflictDecisionCopyableSummary.clear();
-        if (conflictDecisionResultList) {
+
+    const bool isCloudDecision =
+        conflictDecisionRoute.situation ==
+            conflict_pending_decision_route::SituationKind::google_drive_conflict_pending ||
+        conflictDecisionRoute.situation ==
+            conflict_pending_decision_route::SituationKind::onedrive_conflict_pending;
+
+    if (isCloudDecision && !conflictDecisionBusy) {
+        if (!conflictDecisionCloudItems.empty()) {
+            conflict_decision_render_cloud_item_rows();
+        } else if (conflictDecisionResultList) {
+            conflictDecisionUpdatingList = true;
             conflictDecisionResultList.Items().Clear();
             conflictDecisionResultList.Visibility(Visibility::Collapsed);
+            conflictDecisionUpdatingList = false;
+            conflictDecisionCopyableSummary.clear();
+        }
+    } else if (!conflictDecisionRoute.panel_visible && !conflictDecisionBusy) {
+        conflictDecisionCopyableSummary.clear();
+        if (conflictDecisionResultList) {
+            conflictDecisionUpdatingList = true;
+            conflictDecisionResultList.Items().Clear();
+            conflictDecisionResultList.Visibility(Visibility::Collapsed);
+            conflictDecisionUpdatingList = false;
         }
     }
     conflict_decision_apply_button_visibility_and_state();
@@ -646,6 +1160,27 @@ void conflict_decision_sync_from_app() {
 void conflict_decision_run_ordinary_readonly_recheck() {
     if (conflictDecisionBusy || quitting) return;
     auto [resolvedRoot, resolvedState] = conflict_decision_resolve_workspace_paths();
+    const int currentMode = child ? connectedWorkspaceMode : mode();
+    if (conflict_pending_decision_route::is_cloud_drive_mode(currentMode)) {
+        conflictDecisionLastCloudActionNotice.clear();
+        conflict_decision_sync_from_app(/*forceCloudRescan=*/true);
+        std::size_t conflictCount = 0;
+        std::size_t archiveCount = 0;
+        for (auto const& item : conflictDecisionCloudItems) {
+            if (item.artifact.is_conflict_copy()) ++conflictCount;
+            if (item.artifact.is_work_archive()) ++archiveCount;
+        }
+        conflictDecisionLastCloudActionNotice = conflict_decision_tr(
+            L"Read-only rescan completed (no files or index modified; not global sync success): " +
+                std::to_wstring(conflictCount) + L" conflict copy item(s), " +
+                std::to_wstring(archiveCount) + L" .cloudsync-work archive(s).",
+            L"只读重新扫描已完成（未修改任何文件或索引，不代表全局同步成功）：共发现 " +
+                std::to_wstring(conflictCount) + L" 个冲突副本、" +
+                std::to_wstring(archiveCount) + L" 个 .cloudsync-work 归档。");
+        conflict_decision_apply_button_visibility_and_state();
+        add_log(conflictDecisionLastCloudActionNotice);
+        return;
+    }
     std::vector<std::wstring> rows;
     std::error_code ec;
     const bool rootOk = !resolvedRoot.empty() && fs::is_directory(resolvedRoot, ec) && !ec;
@@ -671,6 +1206,506 @@ void conflict_decision_run_ordinary_readonly_recheck() {
         L"Conflict decision panel: read-only recheck refreshed workspace state.",
         L"冲突决策面板：已完成只读重新核查，未触发自动重试或删除索引。"));
     conflict_decision_sync_from_app();
+}
+
+void conflict_decision_reveal_path_in_explorer(fs::path const& rootDir, fs::path const& targetPath) {
+    auto argsOpt = conflict_pending_decision_route::build_explorer_select_args(
+        rootDir.wstring(),
+        targetPath.wstring());
+    if (!argsOpt ||
+        !conflict_decision_all_ancestors_ordinary(rootDir, targetPath) ||
+        !conflict_decision_is_ordinary_non_reparse(targetPath, false)) {
+        settings_message(
+            conflict_decision_tr(
+                L"Refused to open path: target is missing, outside the workspace root, or a symbolic link / reparse point.",
+                L"已拒绝打开路径：目标文件不存在、超出工作区根目录，或为符号链接/重解析点。"),
+            2);
+        return;
+    }
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(
+            nullptr, L"open", L"explorer.exe", argsOpt->c_str(), nullptr, SW_SHOWNORMAL)) <= 32) {
+        settings_message(
+            conflict_decision_tr(
+                L"Could not reveal the file in File Explorer.",
+                L"无法在资源管理器中定位该文件。"),
+            2);
+    }
+}
+
+void conflict_decision_open_work_archive_in_explorer() {
+    auto [resolvedRoot, resolvedState] = conflict_decision_resolve_workspace_paths();
+    if (resolvedRoot.empty()) return;
+    fs::path targetFolder = resolvedRoot / fs::path(conflict_pending_decision_route::work_dir_name);
+    if (auto const* sel = conflict_decision_selected_cloud_item();
+        sel && sel->artifact.is_work_archive() && sel->fullArtifactPath.has_parent_path()) {
+        fs::path parentFolder = sel->fullArtifactPath.parent_path();
+        if (conflict_decision_all_ancestors_ordinary(resolvedRoot, parentFolder) &&
+            conflict_decision_is_ordinary_non_reparse(parentFolder, true)) {
+            targetFolder = parentFolder;
+        }
+    }
+    if (!conflict_decision_all_ancestors_ordinary(resolvedRoot, targetFolder) ||
+        !conflict_decision_is_ordinary_non_reparse(targetFolder, true)) {
+        settings_message(
+            conflict_decision_tr(
+                L".cloudsync-work archive folder is unavailable or not an ordinary directory.",
+                L".cloudsync-work 归档目录不存在或不是普通本地文件夹。"),
+            2);
+        return;
+    }
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(
+            nullptr, L"open", targetFolder.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+        settings_message(
+            conflict_decision_tr(
+                L"Could not open the .cloudsync-work archive folder in File Explorer.",
+                L"无法在资源管理器中打开 .cloudsync-work 归档目录。"),
+            2);
+    }
+}
+
+void conflict_decision_open_online_recycle_in_browser() {
+    const auto url =
+        conflict_pending_decision_route::provider_online_recycle_url(conflictDecisionRoute.cloud_provider);
+    if (url.empty() || !url.starts_with(L"https://")) return;
+    std::wstring urlCopy(url);
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(
+            nullptr, L"open", urlCopy.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+        settings_message(
+            conflict_decision_tr(
+                L"Could not open the provider online recycle bin / trash URL in your browser.",
+                L"无法在浏览器中打开云端回收站页面。"),
+            2);
+    }
+}
+
+std::wstring conflict_decision_next_archive_batch_id() {
+    ++conflictDecisionBatchCounter;
+    wchar_t buf[64]{};
+    swprintf_s(
+        buf,
+        L"%016llx-%04lx-%04x",
+        static_cast<unsigned long long>(GetTickCount64()),
+        static_cast<unsigned long>(GetCurrentProcessId() & 0xFFFFul),
+        static_cast<unsigned int>(conflictDecisionBatchCounter & 0xFFFFu));
+    return buf;
+}
+
+static bool conflict_decision_ensure_dirs_non_reparse(
+    fs::path const& anchorDir,
+    fs::path const& targetFile,
+    std::wstring& errOut) {
+    if (!conflict_decision_is_ordinary_non_reparse(anchorDir, true)) {
+        errOut = L"anchor-dir-invalid";
+        return false;
+    }
+    fs::path relParent = targetFile.parent_path().lexically_relative(anchorDir);
+    if (relParent.empty() || relParent == L".") return true;
+    fs::path cur = anchorDir;
+    for (auto const& part : relParent) {
+        cur /= part;
+        const DWORD attrs = GetFileAttributesW(cur.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            if (!CreateDirectoryW(cur.c_str(), nullptr)) {
+                const DWORD createErr = GetLastError();
+                if (createErr != ERROR_ALREADY_EXISTS) {
+                    errOut = L"mkdir-failed-" + std::to_wstring(createErr);
+                    return false;
+                }
+            }
+        }
+        if (!conflict_decision_is_ordinary_non_reparse(cur, true)) {
+            errOut = L"dir-reparse-or-non-dir";
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool conflict_decision_execute_safe_plan(
+    conflict_pending_decision_route::SafeLocalResolutionPlan const& plan,
+    fs::path const& rootDir,
+    std::wstring& errOut) {
+    using namespace conflict_pending_decision_route;
+    if (!plan.valid) {
+        errOut = L"invalid-plan";
+        return false;
+    }
+    if (!conflict_decision_is_ordinary_non_reparse(rootDir, true)) {
+        errOut = L"root-unavailable";
+        return false;
+    }
+
+    if (plan.action == LocalResolutionKind::copy_out_to_inspect) {
+        const fs::path src(plan.primary_source_path);
+        const fs::path dst(plan.primary_target_path);
+        const fs::path dstDir = dst.parent_path();
+        if (!conflict_decision_all_ancestors_ordinary(rootDir, src) ||
+            !conflict_decision_is_ordinary_non_reparse(src, false)) {
+            errOut = L"source-invalid-or-reparse";
+            return false;
+        }
+        if (GetFileAttributesW(dstDir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            std::error_code ec;
+            fs::create_directories(dstDir, ec);
+            if (ec) {
+                errOut = L"inspect-dir-create-failed";
+                return false;
+            }
+        }
+        if (!conflict_decision_is_ordinary_non_reparse(dstDir, true)) {
+            errOut = L"inspect-dir-reparse";
+            return false;
+        }
+        if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            errOut = L"inspect-target-already-exists";
+            return false;
+        }
+        if (!CopyFileW(src.c_str(), dst.c_str(), TRUE)) {
+            errOut = L"copy-out-failed-" + std::to_wstring(GetLastError());
+            return false;
+        }
+        return true;
+    }
+
+    if (plan.action == LocalResolutionKind::keep_cloud_copy) {
+        const fs::path src(plan.archive_source_path);
+        const fs::path dst(plan.archive_target_path);
+        if (!conflict_decision_all_ancestors_ordinary(rootDir, src) ||
+            !conflict_decision_is_ordinary_non_reparse(src, false)) {
+            errOut = L"conflict-copy-invalid-or-reparse";
+            return false;
+        }
+        if (!conflict_decision_ensure_dirs_non_reparse(rootDir, dst, errOut)) {
+            return false;
+        }
+        if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            errOut = L"archive-target-exists";
+            return false;
+        }
+        if (!MoveFileExW(src.c_str(), dst.c_str(), 0)) {
+            errOut = L"archive-move-failed-" + std::to_wstring(GetLastError());
+            return false;
+        }
+        return true;
+    }
+
+    // LocalResolutionKind::keep_local_copy:
+    // Step 1: Archive replaced original into .cloudsync-work first (never delete!).
+    // Step 2: Move conflict copy (or copy .cloudsync-work archive) into original path.
+    // On Step 2 failure, roll back Step 1 so zero data is ever lost.
+    const fs::path primarySrc(plan.primary_source_path);
+    const fs::path primaryDst(plan.primary_target_path);
+    if (!conflict_decision_all_ancestors_ordinary(rootDir, primarySrc) ||
+        !conflict_decision_is_ordinary_non_reparse(primarySrc, false)) {
+        errOut = L"local-copy-invalid-or-reparse";
+        return false;
+    }
+
+    bool archivedOriginal = false;
+    fs::path archSrc;
+    fs::path archDst;
+    if (!plan.archive_source_path.empty()) {
+        archSrc = fs::path(plan.archive_source_path);
+        archDst = fs::path(plan.archive_target_path);
+        if (!conflict_decision_all_ancestors_ordinary(rootDir, archSrc) ||
+            !conflict_decision_is_ordinary_non_reparse(archSrc, false)) {
+            errOut = L"original-invalid-or-reparse";
+            return false;
+        }
+        if (!conflict_decision_ensure_dirs_non_reparse(rootDir, archDst, errOut)) {
+            return false;
+        }
+        if (GetFileAttributesW(archDst.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            errOut = L"archive-target-exists";
+            return false;
+        }
+        if (!MoveFileExW(archSrc.c_str(), archDst.c_str(), 0)) {
+            errOut = L"archive-original-failed-" + std::to_wstring(GetLastError());
+            return false;
+        }
+        archivedOriginal = true;
+    }
+
+    if (!conflict_decision_ensure_dirs_non_reparse(rootDir, primaryDst, errOut)) {
+        if (archivedOriginal) {
+            MoveFileExW(archDst.c_str(), archSrc.c_str(), 0);
+        }
+        return false;
+    }
+    if (GetFileAttributesW(primaryDst.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (archivedOriginal) {
+            MoveFileExW(archDst.c_str(), archSrc.c_str(), 0);
+        }
+        errOut = L"original-target-occupied";
+        return false;
+    }
+
+    BOOL step2Ok = FALSE;
+    if (plan.copy_primary_instead_of_move) {
+        step2Ok = CopyFileW(primarySrc.c_str(), primaryDst.c_str(), TRUE);
+    } else {
+        step2Ok = MoveFileExW(primarySrc.c_str(), primaryDst.c_str(), 0);
+    }
+    if (!step2Ok) {
+        const DWORD step2Err = GetLastError();
+        if (archivedOriginal) {
+            const BOOL rbOk = MoveFileExW(archDst.c_str(), archSrc.c_str(), 0);
+            errOut = rbOk
+                ? (L"promote-failed-rolled-back-" + std::to_wstring(step2Err))
+                : (L"promote-failed-original-archived-" + std::to_wstring(step2Err));
+        } else {
+            errOut = L"promote-failed-" + std::to_wstring(step2Err);
+        }
+        return false;
+    }
+    return true;
+}
+
+static fs::path conflict_decision_default_inspect_dir(fs::path const& rootDir) {
+    if (rootDir.has_parent_path()) {
+        fs::path parent = rootDir.parent_path();
+        if (!parent.empty() && parent != rootDir) {
+            fs::path cand = parent / L"CloudSync-Conflict-Inspect";
+            if (!conflict_pending_decision_route::is_path_strictly_inside_root(
+                    rootDir.wstring(), cand.wstring())) {
+                return cand;
+            }
+        }
+    }
+    wchar_t tempBuf[MAX_PATH + 2]{};
+    const DWORD len = GetTempPathW(MAX_PATH, tempBuf);
+    if (len > 0 && len < MAX_PATH) {
+        return fs::path(tempBuf) / L"CloudSync-Conflict-Inspect";
+    }
+    return fs::path(L"C:\\CloudSync-Conflict-Inspect");
+}
+
+winrt::fire_and_forget conflict_decision_confirm_and_run_cloud_resolution_async(
+    conflict_pending_decision_route::LocalResolutionKind action) {
+    using namespace conflict_pending_decision_route;
+    if (conflictDecisionBusy || modalDialogOpen || quitting || rebuilding) co_return;
+    if (action != LocalResolutionKind::copy_out_to_inspect && child != nullptr) {
+        conflict_decision_sync_from_app();
+        co_return;
+    }
+    auto const* selectedPtr = conflict_decision_selected_cloud_item();
+    if (!selectedPtr) {
+        conflict_decision_sync_from_app();
+        co_return;
+    }
+    const ConflictDecisionCloudItem selected = *selectedPtr;
+    auto [resolvedRoot, resolvedState] = conflict_decision_resolve_workspace_paths();
+    if (resolvedRoot.empty()) co_return;
+
+    const std::wstring batchId = conflict_decision_next_archive_batch_id();
+    fs::path inspectDir = conflict_decision_default_inspect_dir(resolvedRoot);
+    std::wstring inspectLeaf = selected.fullArtifactPath.filename().wstring();
+    if (inspectLeaf.size() > 160) {
+        inspectLeaf = inspectLeaf.substr(0, 160);
+    }
+    while (!inspectLeaf.empty() && (inspectLeaf.back() == L' ' || inspectLeaf.back() == L'.')) {
+        inspectLeaf.pop_back();
+    }
+    if (inspectLeaf.empty()) {
+        inspectLeaf = L"inspect-copy";
+    }
+    inspectLeaf = batchId.substr(0, 8) + L"-" + inspectLeaf;
+
+    auto owner = settings;
+    if (!owner || !owner.Content()) co_return;
+    auto contentRoot = owner.Content().try_as<FrameworkElement>();
+    if (!contentRoot || !contentRoot.XamlRoot()) co_return;
+
+    SafeLocalResolutionPlan plan{};
+    if (action != LocalResolutionKind::copy_out_to_inspect) {
+        plan = plan_cloud_local_resolution(
+            action,
+            resolvedRoot.wstring(),
+            selected.relArtifactPath,
+            selected.resolvedOriginalRelPath,
+            selected.originalExists,
+            selected.artifact.is_work_archive(),
+            batchId);
+        if (!plan.valid) {
+            settings_message(
+                conflict_decision_tr(
+                    L"Cannot run this local resolution safely (path validation failed): ",
+                    L"无法安全执行此本地决策（路径校验未通过）：") +
+                    widen_text(plan.diagnostic_code),
+                2);
+            co_return;
+        }
+    }
+
+    auto weak = get_weak();
+    ContentDialogResult choice = ContentDialogResult::None;
+    TextBox inspectDirBox{nullptr};
+    {
+        ModalDialogGuard modal{modalDialogOpen};
+        if (!modal) co_return;
+
+        ContentDialog dialog;
+        dialog.XamlRoot(contentRoot.XamlRoot());
+        dialog.RequestedTheme(contentRoot.ActualTheme());
+        dialog.CloseButtonText(ui::htr(L"Cancel"));
+        dialog.DefaultButton(ContentDialogButton::Close);
+
+        StackPanel body;
+        body.Spacing(8);
+
+        auto addLine = [&](std::wstring const& line) {
+            auto t = raw_text(hstring(line), 12);
+            t.TextWrapping(TextWrapping::Wrap);
+            t.IsTextSelectionEnabled(true);
+            body.Children().Append(t);
+        };
+
+        if (action == LocalResolutionKind::keep_local_copy) {
+            dialog.Title(box_value(hstring(conflict_decision_tr(
+                L"Confirm: Keep local copy (archive replaced file)",
+                L"确认：保留本地副本（原文件将先归档）"))));
+            dialog.PrimaryButtonText(hstring(conflict_decision_tr(
+                L"Keep local copy", L"确认保留本地副本")));
+            addLine(conflict_decision_tr(
+                L"This action promotes the selected local conflict/archived copy to the original workspace path. The replaced file is NEVER deleted — it is archived first into .cloudsync-work.",
+                L"此操作会将选中的本地冲突副本/归档副本恢复到原路径。被替换的文件绝不会被删除，而是先完整归档到 .cloudsync-work 目录。"));
+            addLine(conflict_decision_tr(L"Source (kept): ", L"保留来源：") + plan.primary_source_path);
+            addLine(conflict_decision_tr(L"Target path: ", L"恢复目标：") + plan.primary_target_path);
+            if (!plan.archive_target_path.empty()) {
+                addLine(conflict_decision_tr(L"Replaced file archived to: ", L"被替换文件归档至：") +
+                        plan.archive_target_path);
+            }
+        } else if (action == LocalResolutionKind::keep_cloud_copy) {
+            dialog.Title(box_value(hstring(conflict_decision_tr(
+                L"Confirm: Keep cloud copy (archive conflict copy)",
+                L"确认：保留云端副本（冲突副本将归档）"))));
+            dialog.PrimaryButtonText(hstring(conflict_decision_tr(
+                L"Keep cloud copy", L"确认保留云端副本")));
+            addLine(conflict_decision_tr(
+                L"This action keeps the cloud file at the original path untouched and safely moves the conflict copy into .cloudsync-work so zero data is lost.",
+                L"此操作会保持原路径上的云端文件不变，并将冲突副本安全移入 .cloudsync-work 归档目录，确保零静默数据丢失。"));
+            addLine(conflict_decision_tr(L"Original kept untouched: ", L"保持不变的原文件：") +
+                    selected.fullOriginalPath.wstring());
+            addLine(conflict_decision_tr(L"Conflict copy archived to: ", L"冲突副本归档至：") +
+                    plan.archive_target_path);
+        } else {
+            dialog.Title(box_value(hstring(conflict_decision_tr(
+                L"Copy out to inspect (read-only)",
+                L"复制副本以便独立核对（只读）"))));
+            dialog.PrimaryButtonText(hstring(conflict_decision_tr(
+                L"Copy out", L"确认复制")));
+            addLine(conflict_decision_tr(
+                L"Copies the selected file to a folder OUTSIDE your synchronized workspace so you can open and compare it without modifying the workspace or triggering an upload.",
+                L"将选中文件复制到同步工作区之外的独立文件夹，便于安全打开对比，不会修改工作区文件也不会触发同步上传。"));
+            addLine(conflict_decision_tr(L"Source file: ", L"源文件：") + selected.fullArtifactPath.wstring());
+
+            StackPanel dirRow;
+            dirRow.Orientation(Orientation::Horizontal);
+            dirRow.Spacing(8);
+            inspectDirBox = TextBox();
+            inspectDirBox.Text(hstring(inspectDir.wstring()));
+            inspectDirBox.MinWidth(280);
+            Automation::AutomationProperties::SetAutomationId(
+                inspectDirBox, L"ConflictDecisionCopyOutDirBox");
+            dirRow.Children().Append(inspectDirBox);
+
+            auto browseBtn = button(hstring(conflict_decision_tr(L"Browse…", L"浏览…")));
+            browseBtn.Click([weak, inspectDirBox](auto&&, auto&&) {
+                if (auto self = weak.get(); self && !self->quitting && inspectDirBox) {
+                    self->safe([self, inspectDirBox] { self->browse(inspectDirBox, true); });
+                }
+            });
+            dirRow.Children().Append(browseBtn);
+            body.Children().Append(dirRow);
+            addLine(conflict_decision_tr(L"Output filename: ", L"输出文件名：") + inspectLeaf);
+        }
+
+        auto note = raw_text(hstring(conflict_decision_pick(
+            provider_deletion_off_notice(conflictDecisionRoute.cloud_provider))), 12);
+        note.TextWrapping(TextWrapping::Wrap);
+        note.Foreground(warning_brush(contentRoot.ActualTheme()));
+        body.Children().Append(note);
+
+        dialog.Content(dialog_scroll(body, contentRoot, 420.0));
+        choice = co_await dialog.ShowAsync();
+    }
+
+    auto selfAfterDialog = weak.get();
+    if (!selfAfterDialog || selfAfterDialog->quitting || selfAfterDialog->rebuilding) co_return;
+    if (choice != ContentDialogResult::Primary) co_return;
+
+    if (action == LocalResolutionKind::copy_out_to_inspect) {
+        const std::wstring chosenDir = inspectDirBox ? std::wstring(inspectDirBox.Text()) : inspectDir.wstring();
+        plan = plan_cloud_local_resolution(
+            action,
+            resolvedRoot.wstring(),
+            selected.relArtifactPath,
+            selected.resolvedOriginalRelPath,
+            selected.originalExists,
+            selected.artifact.is_work_archive(),
+            batchId,
+            chosenDir,
+            inspectLeaf);
+        if (!plan.valid) {
+            selfAfterDialog->settings_message(
+                selfAfterDialog->conflict_decision_tr(
+                    L"Choose a valid local destination folder OUTSIDE the sync root (",
+                    L"请选择位于同步根目录之外的有效本地文件夹（") +
+                    widen_text(plan.diagnostic_code) + L").",
+                2);
+            co_return;
+        }
+    } else if (selfAfterDialog->child != nullptr) {
+        selfAfterDialog->conflict_decision_sync_from_app();
+        co_return;
+    }
+
+    selfAfterDialog->conflictDecisionBusy = true;
+    selfAfterDialog->conflict_decision_apply_button_visibility_and_state();
+
+    winrt::apartment_context uiCtx;
+    bool execOk = false;
+    std::wstring execErr;
+    co_await winrt::resume_background();
+    try {
+        execOk = conflict_decision_execute_safe_plan(plan, resolvedRoot, execErr);
+    } catch (...) {
+        execOk = false;
+        execErr = L"resolution-exception";
+    }
+    co_await uiCtx;
+
+    auto self = weak.get();
+    if (!self || self->quitting || self->rebuilding) co_return;
+    self->conflictDecisionBusy = false;
+
+    if (execOk) {
+        if (action == LocalResolutionKind::keep_local_copy) {
+            self->conflictDecisionLastCloudActionNotice = self->conflict_decision_tr(
+                L"Kept local copy at original path. Replaced file was archived safely under .cloudsync-work. Reconnect sync when ready; this does not imply global sync success yet.",
+                L"已将本地副本恢复至原路径，被替换文件已安全归档到 .cloudsync-work。确认无误后可重新连接同步；当前操作不代表全局同步已完成。");
+        } else if (action == LocalResolutionKind::keep_cloud_copy) {
+            self->conflictDecisionLastCloudActionNotice = self->conflict_decision_tr(
+                L"Kept cloud copy untouched and archived the conflict copy safely under .cloudsync-work.",
+                L"已保持云端原文件不变，并将冲突副本安全归档到 .cloudsync-work 目录。");
+        } else {
+            self->conflictDecisionLastCloudActionNotice = self->conflict_decision_tr(
+                L"Copied file out for independent inspection: ",
+                L"已复制出独立核对副本：") + plan.primary_target_path;
+            const std::wstring selectArg = L"/select,\"" + plan.primary_target_path + L"\"";
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", selectArg.c_str(), nullptr, SW_SHOWNORMAL);
+        }
+        self->add_log(self->conflictDecisionLastCloudActionNotice);
+        self->settings_message(self->conflictDecisionLastCloudActionNotice, 0);
+    } else {
+        const std::wstring failMsg = self->conflict_decision_tr(
+            L"Safe local resolution did not complete (no silent data loss): ",
+            L"安全本地决策未能完成（未发生静默数据丢失）：") + execErr;
+        self->conflictDecisionLastCloudActionNotice = failMsg;
+        self->add_log(failMsg);
+        self->settings_message(failMsg, 2);
+    }
+    self->conflict_decision_sync_from_app(/*forceCloudRescan=*/true);
 }
 
 winrt::fire_and_forget conflict_decision_run_wps_inspect_async() {
@@ -940,6 +1975,14 @@ UIElement conflict_decision_build_card() {
     statusRow.Children().Append(conflictDecisionStatusText);
     body.Children().Append(statusRow);
 
+    conflictDecisionProviderNoteText = raw_text(L"", 12);
+    conflictDecisionProviderNoteText.TextWrapping(TextWrapping::Wrap);
+    conflictDecisionProviderNoteText.IsTextSelectionEnabled(true);
+    conflictDecisionProviderNoteText.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionProviderNoteText, L"ConflictDecisionProviderNoteText");
+    body.Children().Append(conflictDecisionProviderNoteText);
+
     // Primary & secondary decision buttons (WinUI 3 AccentButtonStyle for key actions).
     StackPanel actionsRow;
     actionsRow.Orientation(Orientation::Horizontal);
@@ -1058,6 +2101,105 @@ UIElement conflict_decision_build_card() {
     });
     actionsRow.Children().Append(conflictDecisionCopyResultBtn);
 
+    // Mode 5 (Google Drive) & Mode 6 (Microsoft OneDrive) direct Explorer & safe resolution buttons.
+    conflictDecisionOpenOriginalBtn = button(hstring(conflict_decision_tr(
+        L"Open original file", L"定位原文件")));
+    conflictDecisionOpenOriginalBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionOpenOriginalBtn, L"ConflictDecisionOpenOriginalBtn");
+    conflictDecisionOpenOriginalBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->safe([self] {
+                auto [r, s] = self->conflict_decision_resolve_workspace_paths();
+                if (auto const* sel = self->conflict_decision_selected_cloud_item(); sel && sel->originalExists) {
+                    self->conflict_decision_reveal_path_in_explorer(r, sel->fullOriginalPath);
+                }
+            });
+        }
+    });
+    actionsRow.Children().Append(conflictDecisionOpenOriginalBtn);
+
+    conflictDecisionOpenConflictCopyBtn = button(hstring(conflict_decision_tr(
+        L"Open conflict / archived copy", L"定位冲突/归档副本")));
+    conflictDecisionOpenConflictCopyBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionOpenConflictCopyBtn, L"ConflictDecisionOpenConflictCopyBtn");
+    conflictDecisionOpenConflictCopyBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->safe([self] {
+                auto [r, s] = self->conflict_decision_resolve_workspace_paths();
+                if (auto const* sel = self->conflict_decision_selected_cloud_item(); sel && sel->artifactExists) {
+                    self->conflict_decision_reveal_path_in_explorer(r, sel->fullArtifactPath);
+                }
+            });
+        }
+    });
+    actionsRow.Children().Append(conflictDecisionOpenConflictCopyBtn);
+
+    conflictDecisionOpenWorkArchiveBtn = button(hstring(conflict_decision_tr(
+        L"Open .cloudsync-work archive folder", L"打开 .cloudsync-work 归档目录")));
+    conflictDecisionOpenWorkArchiveBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionOpenWorkArchiveBtn, L"ConflictDecisionOpenWorkArchiveBtn");
+    conflictDecisionOpenWorkArchiveBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->safe([self] { self->conflict_decision_open_work_archive_in_explorer(); });
+        }
+    });
+    actionsRow.Children().Append(conflictDecisionOpenWorkArchiveBtn);
+
+    conflictDecisionKeepLocalBtn = button(hstring(conflict_decision_tr(
+        L"Keep local copy…", L"保留本地副本…")));
+    apply_accent_button(conflictDecisionKeepLocalBtn);
+    conflictDecisionKeepLocalBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionKeepLocalBtn, L"ConflictDecisionKeepLocalBtn");
+    conflictDecisionKeepLocalBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->conflict_decision_confirm_and_run_cloud_resolution_async(
+                conflict_pending_decision_route::LocalResolutionKind::keep_local_copy);
+        }
+    });
+    actionsRow.Children().Append(conflictDecisionKeepLocalBtn);
+
+    conflictDecisionKeepCloudBtn = button(hstring(conflict_decision_tr(
+        L"Keep cloud copy…", L"保留云端副本…")));
+    conflictDecisionKeepCloudBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionKeepCloudBtn, L"ConflictDecisionKeepCloudBtn");
+    conflictDecisionKeepCloudBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->conflict_decision_confirm_and_run_cloud_resolution_async(
+                conflict_pending_decision_route::LocalResolutionKind::keep_cloud_copy);
+        }
+    });
+    actionsRow.Children().Append(conflictDecisionKeepCloudBtn);
+
+    conflictDecisionCopyOutBtn = button(hstring(conflict_decision_tr(
+        L"Copy out to inspect…", L"复制出独立核对副本…")));
+    conflictDecisionCopyOutBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionCopyOutBtn, L"ConflictDecisionCopyOutBtn");
+    conflictDecisionCopyOutBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->conflict_decision_confirm_and_run_cloud_resolution_async(
+                conflict_pending_decision_route::LocalResolutionKind::copy_out_to_inspect);
+        }
+    });
+    actionsRow.Children().Append(conflictDecisionCopyOutBtn);
+
+    conflictDecisionOnlineRecycleBtn = button(hstring(conflict_decision_tr(
+        L"Open online Recycle Bin / Trash", L"在线打开云端回收站")));
+    conflictDecisionOnlineRecycleBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionOnlineRecycleBtn, L"ConflictDecisionOnlineRecycleBtn");
+    conflictDecisionOnlineRecycleBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->safe([self] { self->conflict_decision_open_online_recycle_in_browser(); });
+        }
+    });
+    actionsRow.Children().Append(conflictDecisionOnlineRecycleBtn);
+
     ScrollViewer actionsScroll;
     actionsScroll.HorizontalScrollMode(ScrollMode::Auto);
     actionsScroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Auto);
@@ -1078,6 +2220,25 @@ UIElement conflict_decision_build_card() {
         hstring(conflict_decision_tr(
             L"Read-only inspection and settlement results",
             L"只读检查与显式结算结果列表")));
+    conflictDecisionResultList.SelectionChanged([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting && !self->conflictDecisionUpdatingList) {
+            const bool isCloudDecision =
+                self->conflictDecisionRoute.situation ==
+                    conflict_pending_decision_route::SituationKind::google_drive_conflict_pending ||
+                self->conflictDecisionRoute.situation ==
+                    conflict_pending_decision_route::SituationKind::onedrive_conflict_pending;
+            if (!isCloudDecision || self->conflictDecisionCloudItems.empty()) return;
+            const int idx = self->conflictDecisionResultList.SelectedIndex();
+            if (idx >= 0 && static_cast<std::size_t>(idx) < self->conflictDecisionCloudItems.size() &&
+                idx != self->conflictDecisionSelectedCloudIndex) {
+                self->conflictDecisionSelectedCloudIndex = idx;
+                self->conflictDecisionLastCloudActionNotice.clear();
+                auto facts = self->conflict_decision_collect_facts();
+                self->conflictDecisionRoute = conflict_pending_decision_route::classify(facts);
+                self->conflict_decision_apply_button_visibility_and_state();
+            }
+        }
+    });
     body.Children().Append(conflictDecisionResultList);
 
     conflictDecisionCard = card(body);
