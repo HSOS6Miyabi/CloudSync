@@ -2067,6 +2067,45 @@ mod namespace_case_collisions{
         assert!(!s.w.root.join(path).exists());
     }
     #[tokio::test]
+    async fn dav_exact_name_with_legacy_case_collision(){
+        for workspace_bytes in [0,64]{
+            let t=tempfile::tempdir().unwrap();let root=t.path().join("root");fs::create_dir(&root).unwrap();
+            let policy=Policy{workspace_bytes,..Policy::default()};
+            let s=Server::open_with_policy(&root,&t.path().join("state"),TOKEN.into(),policy).unwrap();let app=s.router();
+            let mut entries=Entries::new();
+            for path in ["File","file"]{
+                fs::write(root.join(path),path).unwrap();
+                entries.insert(path.into(),s.w.inspect(path,None,true).unwrap());
+            }
+            s.db.lock().unwrap().observe_scan(entries).unwrap();
+            let (epoch,basis)={let db=s.db.lock().unwrap();(db.epoch().unwrap(),db.entry("File").unwrap().revision)};
+            let update=Mutation{id:digest(b"exact"),epoch,path:"File".into(),basis,entry:manifest(&b"updated"[..]).unwrap().entry()};
+            assert_eq!(upload(&app,update,b"updated").await,StatusCode::OK);
+            assert_eq!(fs::read(root.join("File")).unwrap(),b"updated");
+            assert_eq!(fs::read(root.join("file")).unwrap(),b"file");
+            let dav=|method:&str,path:&str|Request::builder().method(method).uri(format!("/dav/{path}")).header("authorization",format!("Bearer {TOKEN}"));
+            let lock=|path:&str|dav("LOCK",path).header("depth","0").header("content-type","application/xml")
+                .body(Body::from(r#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#)).unwrap();
+            // Quota refresh cannot scan two live spellings. Leave both indexed,
+            // but remove the alias on disk before the first mandatory scan.
+            if workspace_bytes!=0{fs::remove_file(root.join("file")).unwrap();}
+            let locked=app.clone().oneshot(lock("File")).await.unwrap();
+            assert_eq!(locked.status(),StatusCode::OK);
+            assert_eq!(app.clone().oneshot(lock("FILE")).await.unwrap().status(),StatusCode::CONFLICT);
+            assert!(!root.join("FILE").exists());
+            let unlock=dav("UNLOCK","File").header("lock-token",&locked.headers()["lock-token"]).body(Body::empty()).unwrap();
+            assert!(app.clone().oneshot(unlock).await.unwrap().status().is_success());
+            if workspace_bytes==0{
+                assert_eq!(fs::read(root.join("file")).unwrap(),b"file");
+                fs::remove_file(root.join("file")).unwrap(); // PUT preflight also scans.
+            }
+            let put=dav("PUT","File").header("content-length","3").body(Body::from("new")).unwrap();
+            assert!(app.oneshot(put).await.unwrap().status().is_success());
+            assert_eq!(fs::read(root.join("File")).unwrap(),b"new");
+            assert_eq!(s.db.lock().unwrap().entry("File").unwrap().hash,digest(b"new"));
+        }
+    }
+    #[tokio::test]
     async fn dav_unicode_collision_precedes_quota_error(){
         let t=tempfile::tempdir().unwrap();let root=t.path().join("root");fs::create_dir(&root).unwrap();
         fs::write(root.join("É"),b"x").unwrap();

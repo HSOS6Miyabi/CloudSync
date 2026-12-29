@@ -1745,7 +1745,8 @@ async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
         if let Some(path)=create{
             let v=s.clone();
             if let Err(e)=blocking(move||{
-                ensure!(!v.db.lock().unwrap().has_case_collision(&path)?,"case collision in WebDAV destination");
+                let db=v.db.lock().unwrap();
+                if !db.entry(&path)?.exists(){ensure!(!db.has_case_collision(&path)?,"case collision in WebDAV destination");}
                 Ok(())
             }).await{return e.into_response();}
         }
