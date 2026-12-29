@@ -2,7 +2,7 @@
 #include "provider_recycle_capability_view_r2.h"
 #include <string>
 // Detached WinUI helper, intended include after existing ui_language/text helpers.
-// No caller, no config reads, no buttons or new capability publication.
+// Read-only capability summary only: no config reads, no buttons or new capability publication.
 inline winrt::Microsoft::UI::Xaml::Controls::StackPanel provider_recycle_readonly_row(
     provider_recycle::Scope scope,const provider_recycle::ActiveEvidence& evidence){
     using namespace winrt::Microsoft::UI::Xaml;
@@ -17,4 +17,8 @@ inline winrt::Microsoft::UI::Xaml::Controls::StackPanel provider_recycle_readonl
     add(ui::chinese()?L"对端回收":L"Other-side recycle",direction_copy(scope,Direction::remote,evidence),L"ProviderRecycleOtherSide");
     add(ui::chinese()?L"双向原对象恢复":L"Two-way original restore",restore_copy(scope,evidence),L"ProviderRecycleOriginalRestore");
     return row;
+}
+inline winrt::Microsoft::UI::Xaml::Controls::StackPanel provider_recycle_readonly_row_for_mode(
+    int workspace_mode,provider_recycle::Storage storage,const provider_recycle::ActiveEvidence& evidence){
+    return provider_recycle_readonly_row(provider_recycle::scope_for_workspace_mode(workspace_mode,storage),evidence);
 }
