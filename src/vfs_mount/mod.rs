@@ -130,9 +130,15 @@ pub struct StorageUsageArgs {
     #[arg(long)]
     pub storage: Option<PathBuf>,
     /// Local workspace/root directory; may be used alone for local volume
-    /// quota, or with --storage for workspace_bytes.
+    /// quota, or with --storage / --server / --restic-repo for workspace_bytes.
     #[arg(long)]
     pub root: Option<PathBuf>,
+    /// CloudSync Server base URL (queries authenticated GET /v1/storage/usage).
+    #[arg(long, value_name = "URL")]
+    pub server: Option<String>,
+    /// Restic repository target (local directory path, storage config JSON, or remote repo URI).
+    #[arg(long, value_name = "REPO")]
+    pub restic_repo: Option<String>,
     /// Workspace state directory (accepted; optional).
     #[arg(long)]
     pub state: Option<PathBuf>,
@@ -924,11 +930,25 @@ pub fn run_status(args: StatusArgs) -> Result<()> {
 }
 
 pub fn run_storage_usage(args: StorageUsageArgs) -> Result<()> {
+    run_storage_usage_with_token(args, std::env::var("CLOUDSYNC_TOKEN").ok())
+}
+
+pub fn run_storage_usage_with_token(args: StorageUsageArgs, token: Option<String>) -> Result<()> {
     let _ = args.state;
-    if args.storage.is_none() && args.root.is_none() {
-        bail!("storage-usage requires --storage <config.json> or --root <directory>");
+    if args.server.is_none()
+        && args.restic_repo.is_none()
+        && args.storage.is_none()
+        && args.root.is_none()
+    {
+        bail!("storage-usage requires --server <url>, --storage <config.json>, --restic-repo <repo>, or --root <directory>");
     }
-    let report = capacity::report(args.root.as_deref(), args.storage.as_deref());
+    let report = if let Some(server) = args.server.as_deref() {
+        capacity::report_server(server, token.as_deref(), args.root.as_deref())
+    } else if let Some(repo) = args.restic_repo.as_deref() {
+        capacity::report_restic(repo, args.storage.as_deref(), args.root.as_deref())
+    } else {
+        capacity::report(args.root.as_deref(), args.storage.as_deref())
+    };
     if args.json {
         println!("{}", serde_json::to_string(&report)?);
     } else {
@@ -957,6 +977,33 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         mount: MountArgs,
+    }
+
+    #[derive(Debug, Parser)]
+    struct TestUsageCli {
+        #[command(flatten)]
+        usage: StorageUsageArgs,
+    }
+
+    #[test]
+    fn storage_usage_flags_parse_all_modes() {
+        let a = TestUsageCli::try_parse_from([
+            "t", "--server", "http://127.0.0.1:8080", "--json",
+        ]).unwrap();
+        assert_eq!(a.usage.server.as_deref(), Some("http://127.0.0.1:8080"));
+        assert!(a.usage.json);
+
+        let b = TestUsageCli::try_parse_from([
+            "t", "--restic-repo", "D:\\backups\\repo", "--json",
+        ]).unwrap();
+        assert_eq!(b.usage.restic_repo.as_deref(), Some("D:\\backups\\repo"));
+        assert!(b.usage.json);
+
+        let c = TestUsageCli::try_parse_from([
+            "t", "--storage", "s3.json", "--root", "D:\\sync", "--json",
+        ]).unwrap();
+        assert_eq!(c.usage.storage, Some(PathBuf::from("s3.json")));
+        assert_eq!(c.usage.root, Some(PathBuf::from("D:\\sync")));
     }
 
     #[test]
