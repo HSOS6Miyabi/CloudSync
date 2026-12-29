@@ -1257,6 +1257,9 @@ async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
     // have completed, even when the HTTP caller disconnects.
     let guard=s.writes.clone().lock_owned().await;
     let task=tokio::spawn(async move{
+        if req.method()==axum::http::Method::PUT{
+            return dav_put_stage::handle_dav_put(s,source,req,guard).await;
+        }
         if writable&&s.storage.workspace_bytes!=0{
             let v=s.clone();let method=req.method().as_str().to_string();
             let dest=req.headers().get("destination").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<axum::http::Uri>().ok()).and_then(|u|dav_path(&s,u.path()).ok());
@@ -1306,6 +1309,9 @@ async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
     });
     match task.await{Ok(r)=>r,Err(e)=>internal(e).into_response()}
 }
+
+#[path="server_dav_put_stage.rs"]
+mod dav_put_stage;
 
 #[path="web_portal.rs"]
 mod web_portal;

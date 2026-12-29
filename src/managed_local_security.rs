@@ -776,6 +776,244 @@
    if !valid{return Err(std::io::Error::other("ordinary server upload name refused"));}
    create_native_fresh_child(p,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL)
   }
+  // Request-scoped DAV PUT private stage: always protected private DACL
+  // regardless of workspace root inheritance so unpublished bytes are never
+  // exposed to other principals before durable commit.
+  pub(crate) fn create_dav_private_stage(p:&Path)->std::io::Result<File>{
+   use std::{io,os::windows::io::FromRawHandle};
+   use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,FILE_GENERIC_READ,FILE_GENERIC_WRITE,FILE_SHARE_READ,FILE_SHARE_WRITE}};
+   let invalid=||io::Error::other("DAV private stage qualification failed");
+   let valid=p.is_absolute()&&p.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("upload-")).is_some_and(crate::model::valid_hash);
+   if !valid{return Err(io::Error::other("DAV private stage name refused"));}
+   let parent=p.parent().ok_or_else(invalid)?;
+   ordinary(parent,true).map_err(|_|invalid())?;
+   let user=sid_string().map_err(|_|invalid())?;
+   let sddl:Vec<u16>=format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)").encode_utf16().chain(Some(0)).collect();
+   let file=unsafe{
+    let mut sd=null_mut();
+    if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())==0||sd.is_null(){
+     return Err(invalid());
+    }
+    let _descriptor=Local(sd);
+    let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};
+    let h=CreateFileW(wide(p).as_ptr(),FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,&attrs,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL,null_mut());
+    if h==INVALID_HANDLE_VALUE{return Err(io::Error::last_os_error())}
+    File::from_raw_handle(h as _)
+   };
+   let verified=(||->Result<()>{
+    ensure!(file.metadata()?.len()==0,"DAV private stage not empty");
+    private_file_locked(&file)?;locked_path_matches(&file,p)?;Ok(())
+   })();
+   verified.map_err(|_|invalid())?;
+   Ok(file)
+  }
+  fn sd_to_sddl(sd:*mut c_void,flags:u32)->Result<String>{
+   use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+   unsafe{
+    ensure!(!sd.is_null(),"security descriptor unavailable");
+    let mut text=null_mut();let mut len=0;
+    ensure!(ConvertSecurityDescriptorToStringSecurityDescriptorW(sd,SDDL_REVISION_1,flags,&mut text,&mut len)!=0&&!text.is_null(),"cannot encode security descriptor");
+    let _free=Local(text.cast());
+    ensure!(len>0&&len<=65536,"security descriptor length bound");
+    let slice=std::slice::from_raw_parts(text,len as usize);
+    let end=slice.iter().position(|&c|c==0).unwrap_or(slice.len());
+    Ok(String::from_utf16(&slice[..end])?)
+   }
+  }
+  pub(crate) fn security_descriptor_sddl_handle(f:&File)->Result<String>{
+   use windows_sys::Win32::Security::GROUP_SECURITY_INFORMATION;
+   unsafe{
+    let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());
+    let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
+    let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut owner,&mut group,&mut acl,null_mut(),&mut sd);
+    let _descriptor=Local(sd);
+    ensure!(err==0&&!sd.is_null()&&!owner.is_null()&&!group.is_null()&&!acl.is_null(),"file security descriptor unavailable");
+    sd_to_sddl(sd,flags)
+   }
+  }
+  #[cfg(test)]
+  pub(crate) fn security_descriptor_sddl(p:&Path)->Result<String>{
+   ordinary(p,false)?;
+   security_descriptor_sddl_handle(&handle(p)?)
+  }
+  fn impersonation_token()->Result<Handle>{
+   use windows_sys::Win32::Security::{DuplicateToken,SecurityImpersonation,TOKEN_DUPLICATE};
+   unsafe{
+    let mut proc_token:HANDLE=null_mut();
+    ensure!(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_DUPLICATE,&mut proc_token)!=0,"cannot open process token");
+    let proc_token=Handle(proc_token);
+    let mut imp:HANDLE=null_mut();
+    ensure!(DuplicateToken(proc_token.0,SecurityImpersonation,&mut imp)!=0,"cannot duplicate process token");
+    Ok(Handle(imp))
+   }
+  }
+  fn file_generic_mapping()->windows_sys::Win32::Security::GENERIC_MAPPING{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS,FILE_GENERIC_EXECUTE,FILE_GENERIC_READ,FILE_GENERIC_WRITE};
+   windows_sys::Win32::Security::GENERIC_MAPPING{
+    GenericRead:FILE_GENERIC_READ,GenericWrite:FILE_GENERIC_WRITE,
+    GenericExecute:FILE_GENERIC_EXECUTE,GenericAll:FILE_ALL_ACCESS,
+   }
+  }
+  // Enforce actual OS write permission (both READONLY attribute and DACL) on
+  // an existing regular file without modifying bytes or timestamps.
+  pub(crate) fn verify_existing_file_writable(p:&Path)->std::io::Result<()>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE};
+   ordinary(p,false).map_err(|_|std::io::Error::new(std::io::ErrorKind::PermissionDenied,"unsafe existing file"))?;
+   let f=fs::OpenOptions::new().write(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+   let m=f.metadata()?;
+   if !m.is_file()||m.file_attributes()&0x400!=0{
+    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"unsafe existing file handle"));
+   }
+   Ok(())
+  }
+  fn check_parent_add_file_sd(parent_sd:*mut c_void,imp_token:HANDLE)->Result<()>{
+   use windows_sys::Win32::Security::{AccessCheck,PRIVILEGE_SET};
+   use windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE;
+   let mapping=file_generic_mapping();
+   let mut priv_set:PRIVILEGE_SET=unsafe{std::mem::zeroed()};
+   let mut priv_len=size_of::<PRIVILEGE_SET>() as u32;
+   let mut granted=0u32;let mut status=0i32;
+   let ok=unsafe{AccessCheck(parent_sd,imp_token,FILE_ADD_FILE,&mapping,&mut priv_set,&mut priv_len,&mut granted,&mut status)};
+   ensure!(ok!=0&&status!=0&&(granted&FILE_ADD_FILE)!=0,"parent directory denies file creation");
+   Ok(())
+  }
+  pub(crate) fn verify_parent_dir_creatable(parent:&Path)->Result<()>{
+   use windows_sys::Win32::Security::GROUP_SECURITY_INFORMATION;
+   ordinary(parent,true)?;
+   let dir=handle(parent)?;
+   let imp=impersonation_token()?;
+   unsafe{
+    let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());
+    let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
+    let err=GetSecurityInfo(dir.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut owner,&mut group,&mut acl,null_mut(),&mut sd);
+    let _descriptor=Local(sd);
+    ensure!(err==0&&!sd.is_null()&&!owner.is_null()&&!group.is_null()&&!acl.is_null(),"parent security descriptor unavailable");
+    check_parent_add_file_sd(sd,imp.0)
+   }
+  }
+  fn create_exclusive_dav_publish_leaf(p:&Path)->Result<File>{
+   use std::os::windows::io::FromRawHandle;
+   use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,DELETE,FILE_ATTRIBUTE_NORMAL,FILE_GENERIC_READ,FILE_GENERIC_WRITE,WRITE_DAC,WRITE_OWNER}};
+   ensure!(p.is_absolute()&&p.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("publish-")).is_some_and(crate::model::valid_hash),"DAV publish candidate name refused");
+   ordinary(p.parent().context("DAV publish parent")?,true)?;
+   let user=sid_string()?;
+   let sddl:Vec<u16>=format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)").encode_utf16().chain(Some(0)).collect();
+   let file=unsafe{
+    let mut sd=null_mut();
+    ensure!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())!=0&&!sd.is_null(),"cannot prepare DAV publish candidate ACL");
+    let _descriptor=Local(sd);
+    let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};
+    let access=FILE_GENERIC_READ|FILE_GENERIC_WRITE|READ_CONTROL|WRITE_DAC|WRITE_OWNER|DELETE;
+    let h=CreateFileW(wide(p).as_ptr(),access,0,&attrs,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL,null_mut());
+    if h==INVALID_HANDLE_VALUE{return Err(std::io::Error::last_os_error().into());}
+    File::from_raw_handle(h as _)
+   };
+   let _=locked_id(&file)?;locked_path_matches(&file,p)?;
+   ensure!(file.metadata()?.len()==0,"DAV publish candidate not empty");
+   Ok(file)
+  }
+  unsafe fn enable_auto_inherit_req_if_inherited(sd:*mut c_void)->Result<()>{
+   use windows_sys::Win32::Security::{SetSecurityDescriptorControl,SE_DACL_AUTO_INHERITED,SE_DACL_AUTO_INHERIT_REQ};
+   let(mut control,mut revision)=(0u16,0u32);
+   ensure!(GetSecurityDescriptorControl(sd,&mut control,&mut revision)!=0,"cannot inspect security descriptor control");
+   if control&SE_DACL_AUTO_INHERITED!=0{
+    ensure!(SetSecurityDescriptorControl(sd,SE_DACL_AUTO_INHERIT_REQ|SE_DACL_AUTO_INHERITED,SE_DACL_AUTO_INHERIT_REQ|SE_DACL_AUTO_INHERITED)!=0,"cannot preserve auto-inherited DACL control");
+   }
+   Ok(())
+  }
+  // Create a fresh publish-<id> candidate whose Owner, Group, Control flags,
+  // and DACL match the exact held predecessor file bit-for-bit. Fails closed
+  // (removing the newly created empty leaf) if exact preservation fails.
+  pub(crate) fn create_dav_publish_candidate_for_replace(original:&File,candidate:&Path)->Result<(File,String)>{
+   use windows_sys::Win32::Security::{GROUP_SECURITY_INFORMATION,SetKernelObjectSecurity};
+   let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
+   unsafe{
+    let(mut old_owner,mut old_group,mut old_acl,mut old_sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());
+    let err=GetSecurityInfo(original.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut old_owner,&mut old_group,&mut old_acl,null_mut(),&mut old_sd);
+    let _old_desc=Local(old_sd);
+    ensure!(err==0&&!old_sd.is_null()&&!old_owner.is_null()&&!old_group.is_null()&&!old_acl.is_null(),"predecessor security descriptor unavailable");
+    let expected_sddl=sd_to_sddl(old_sd,flags)?;
+    enable_auto_inherit_req_if_inherited(old_sd)?;
+    let file=create_exclusive_dav_publish_leaf(candidate)?;
+    let applied=(||->Result<()>{
+     let(mut cur_owner,mut cur_group,mut cur_sd):(PSID,PSID,*mut c_void)=(null_mut(),null_mut(),null_mut());
+     let err=GetSecurityInfo(file.as_raw_handle() as _,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION,&mut cur_owner,&mut cur_group,null_mut(),null_mut(),&mut cur_sd);
+     let _cur_desc=Local(cur_sd);
+     ensure!(err==0&&!cur_sd.is_null()&&!cur_owner.is_null()&&!cur_group.is_null(),"candidate owner/group unavailable");
+     let mut set_flags=DACL_SECURITY_INFORMATION;
+     if EqualSid(old_owner,cur_owner)==0{set_flags|=OWNER_SECURITY_INFORMATION;}
+     if EqualSid(old_group,cur_group)==0{set_flags|=GROUP_SECURITY_INFORMATION;}
+     if SetKernelObjectSecurity(file.as_raw_handle() as _,set_flags,old_sd)==0{
+      return Err(std::io::Error::last_os_error()).context("cannot preserve predecessor ACL/owner/group");
+     }
+     let actual_sddl=security_descriptor_sddl_handle(&file)?;
+     ensure!(actual_sddl==expected_sddl,"DAV PUT replacement security descriptor mismatch: actual={actual_sddl} expected={expected_sddl}");
+     Ok(())
+    })();
+    if let Err(err)=applied{
+     let _=delete_locked(&file);
+     return Err(err);
+    }
+    Ok((file,expected_sddl))
+   }
+  }
+  // Create a fresh publish-<id> candidate whose Owner is TokenUser and whose
+  // Group + auto-inherited DACL match creating a new file directly inside
+  // target_parent (never inheriting private work-directory ACLs).
+  pub(crate) fn create_dav_publish_candidate_for_create(target_parent:&Path,candidate:&Path)->Result<(File,String)>{
+   use windows_sys::Win32::Security::{CreatePrivateObjectSecurityEx,DestroyPrivateObjectSecurity,GROUP_SECURITY_INFORMATION,SEF_DACL_AUTO_INHERIT,SetKernelObjectSecurity};
+   struct PrivateSd(*mut c_void);
+   impl Drop for PrivateSd{fn drop(&mut self){if !self.0.is_null(){unsafe{let _=DestroyPrivateObjectSecurity(&self.0);}}}}
+   ordinary(target_parent,true)?;
+   let parent_id=identity(target_parent,true)?;
+   let parent_lease=wps_replace_directory_lease(target_parent)?;
+   let imp=impersonation_token()?;
+   let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
+   let user=sid_string()?;
+   let creator_sddl:Vec<u16>=format!("O:{user}").encode_utf16().chain(Some(0)).collect();
+   unsafe{
+    let(mut p_owner,mut p_group,mut p_acl,mut parent_sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());
+    let err=GetSecurityInfo(parent_lease.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut p_owner,&mut p_group,&mut p_acl,null_mut(),&mut parent_sd);
+    let _p_desc=Local(parent_sd);
+    ensure!(err==0&&!parent_sd.is_null()&&!p_owner.is_null()&&!p_group.is_null()&&!p_acl.is_null(),"target parent security descriptor unavailable");
+    check_parent_add_file_sd(parent_sd,imp.0)?;
+    let mut creator_sd=null_mut();
+    ensure!(ConvertStringSecurityDescriptorToSecurityDescriptorW(creator_sddl.as_ptr(),SDDL_REVISION_1,&mut creator_sd,null_mut())!=0&&!creator_sd.is_null(),"cannot prepare new DAV creator owner");
+    let _c_desc=Local(creator_sd);
+    let mapping=file_generic_mapping();
+    let mut new_sd=null_mut();
+    ensure!(CreatePrivateObjectSecurityEx(parent_sd,creator_sd,&mut new_sd,std::ptr::null(),0,SEF_DACL_AUTO_INHERIT,imp.0,&mapping)!=0&&!new_sd.is_null(),"cannot compute target parent inherited ACL");
+    let new_sd=PrivateSd(new_sd);
+    // Match NTFS SeAssignSecurityEx: propagate SE_DACL_AUTO_INHERITED to the
+    // child only when the target parent itself carries SE_DACL_AUTO_INHERITED.
+    let(mut parent_control,mut parent_rev)=(0u16,0u32);
+    ensure!(GetSecurityDescriptorControl(parent_sd,&mut parent_control,&mut parent_rev)!=0,"cannot inspect target parent DACL control");
+    {
+     use windows_sys::Win32::Security::{SetSecurityDescriptorControl,SE_DACL_AUTO_INHERITED,SE_DACL_AUTO_INHERIT_REQ};
+     if parent_control&SE_DACL_AUTO_INHERITED==0{
+      ensure!(SetSecurityDescriptorControl(new_sd.0,SE_DACL_AUTO_INHERITED|SE_DACL_AUTO_INHERIT_REQ,0)!=0,"cannot align new file DACL control with parent");
+     }
+    }
+    let expected_sddl=sd_to_sddl(new_sd.0,flags)?;
+    enable_auto_inherit_req_if_inherited(new_sd.0)?;
+    let file=create_exclusive_dav_publish_leaf(candidate)?;
+    let applied=(||->Result<()>{
+     if SetKernelObjectSecurity(file.as_raw_handle() as _,DACL_SECURITY_INFORMATION,new_sd.0)==0{
+      return Err(std::io::Error::last_os_error()).context("cannot apply target parent inherited ACL");
+     }
+     let actual_sddl=security_descriptor_sddl_handle(&file)?;
+     ensure!(actual_sddl==expected_sddl,"DAV PUT new file inherited security descriptor mismatch: actual={actual_sddl} expected={expected_sddl}");
+     ensure!(preview_directory_handle_id(&parent_lease)?==parent_id&&identity(target_parent,true)?==parent_id,"target parent identity changed");
+     Ok(())
+    })();
+    if let Err(err)=applied{
+     let _=delete_locked(&file);
+     return Err(err);
+    }
+    Ok((file,expected_sddl))
+   }
+  }
   pub(crate) fn create_server_upload_candidate(p:&Path)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE,FILE_ATTRIBUTE_TEMPORARY};
    let valid=p.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("history-copy-")&&s.len()>"history-copy-".len());

@@ -723,6 +723,29 @@ impl ScopedUploadStage {
         let stage=Self{file,path:path.to_owned(),key,#[cfg(windows)] _parent:parent};
         stage.verify(w)?;Ok(stage)
     }
+    pub(crate) fn open_private(w:&Workspace,path:&Path)->Result<Self>{
+        w.verify()?;
+        ensure!(path.parent()==Some(w.work.as_path())&&
+            path.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("upload-")).is_some_and(valid_hash),
+            "upload stage outside workspace");
+        #[cfg(windows)]
+        let parent=ordinary_directory_lease(&w.work).ok();
+        w.verify()?;
+        #[cfg(windows)]
+        let file=crate::managed_local_security::create_dav_private_stage(path)?;
+        #[cfg(unix)]
+        let file={
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?
+        };
+        #[cfg(not(any(windows,unix)))]
+        let file=fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+        #[cfg(windows)] let _=ordinary_handle_identity(&file,false)?;
+        let (key,links)=history_handle_key(&file)?;
+        ensure!(!key.is_empty()&&links==1,"upload stage identity changed or linked");
+        let stage=Self{file,path:path.to_owned(),key,#[cfg(windows)] _parent:parent};
+        stage.verify(w)?;Ok(stage)
+    }
     pub(crate) fn verify(&self,w:&Workspace)->Result<()>{
         w.verify()?;
         ensure!(self.path.parent()==Some(w.work.as_path()),"upload stage parent changed");
