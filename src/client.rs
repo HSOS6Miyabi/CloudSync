@@ -970,6 +970,8 @@ impl Client{
         let stage=if e.kind=="file"{self.download(p,e,l,progress,interrupt)?}else{String::new()};
         check_watch_interrupt(interrupt)?;
         let op=Pending{apply:Apply{path:p.into(),old:l.clone(),new:e.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:None};
+        // A file moved away during download would leave recovery waiting for the missing original.
+        ensure!(self.w.inspect(p,None,true)?.same(l),"local file changed");
         self.db.prepare(&op)?;
         #[cfg(windows)]
         if l.kind=="file"&&e.kind=="file"{self.w.apply_fresh_client_download(&op.apply)?;}
