@@ -118,6 +118,18 @@ english.BusyAdmission=CloudSync is in use or its machine admission lock is not r
 chinesesimplified.BusyAdmission=CloudSync 正在使用，或计算机级准入锁尚未就绪。请正常退出后重试。
 english.GenerationPreflight=Machine generation preflight failed. Close CloudSync normally or resolve conflicting runtime files.
 chinesesimplified.GenerationPreflight=安装代际预检失败。请正常退出 CloudSync 或处理冲突的运行时文件。
+english.OccupancyPromptHeader=The following running processes or file locks are occupying CloudSync (%1 found):
+chinesesimplified.OccupancyPromptHeader=检测到以下正在运行或占用 CloudSync 文件的进程（共 %1 个）：
+english.OccupancyPromptAsk=Do you want to terminate all killable processes listed above at once and continue installing CloudSync?%n%nClick "Yes" to close/kill them automatically and continue.%nClick "No" to cancel setup.
+chinesesimplified.OccupancyPromptAsk=是否立即一次性结束以上全部可终止的占用进程并继续安装？%n%n点击“是”将自动关闭/强杀上述进程并继续安装；点击“否”将中止安装。
+english.OccupancyNonKillNote=(System process such as explorer.exe will not be auto-killed; please close its open folder or restart it if needed.)
+chinesesimplified.OccupancyNonKillNote=（注：explorer.exe 等系统进程不会自动强杀，如仅其占用请先关闭对应文件夹窗口或手动处理。）
+english.OccupancyUserDeclined=Installation canceled because occupying processes are still running:
+chinesesimplified.OccupancyUserDeclined=已取消安装，以下占用进程仍在运行：
+english.OccupancyKillFailed=Some occupying processes could not be terminated automatically. Please close them manually and retry:
+chinesesimplified.OccupancyKillFailed=以下占用进程未能自动结束，请手动关闭后重试：
+english.PreflightDetailPrefix=Details:
+chinesesimplified.PreflightDetailPrefix=详细原因：
 english.RootCrtTransition=This installer contains a different app-local Visual C++ runtime from the existing installation. Setup has not overwritten it. Closing CloudSync and retrying alone will not resolve this mismatch. Use a matching installer or request a supported runtime transition.
 chinesesimplified.RootCrtTransition=此安装包的应用专用 Visual C++ 运行库与现有安装不同。安装程序未覆盖该运行库；仅退出 CloudSync 后重试无法解决此差异。请使用匹配的安装包，或申请受支持的运行库过渡方案。
 english.BeginMaintenance=Could not safely enter machine maintenance.
@@ -240,6 +252,10 @@ var
   MachineRemovalStarted: Boolean;
   SetupFailureHelper: String;
   SetupFailureChildExit: Integer;
+  SetupFailureDetail: String;
+
+function CSGetCurrentProcessId(): DWORD;
+external 'GetCurrentProcessId@kernel32.dll stdcall';
 
 function CSCreateFile(Name: String; DesiredAccess, ShareMode: DWORD; SecurityAttributes: THandle; CreationDisposition, Flags: DWORD; TemplateFile: THandle): THandle;
 external 'CreateFileW@kernel32.dll stdcall';
@@ -335,6 +351,7 @@ procedure ResetSetupFailure();
 begin
   SetupFailureHelper := 'none';
   SetupFailureChildExit := -1;
+  SetupFailureDetail := '';
 end;
 
 procedure LogSetupBlocked(Stage: String);
@@ -342,17 +359,245 @@ begin
   Log('CS_SETUP blocked stage=' + Stage + ' helper=' + SetupFailureHelper + ' child_exit=' + IntToStr(SetupFailureChildExit));
 end;
 
+procedure CaptureSetupHelperLine(const S: String; const Error, FirstLine: Boolean);
+var
+  Trimmed: String;
+begin
+  Log(S);
+  Trimmed := Trim(S);
+  if (Trimmed <> '') and (SetupFailureDetail = '') then
+  begin
+    if Error or (Pos('CS_GENERATION_VERIFY_FAILURE', Trimmed) > 0) or (Pos('At ', Trimmed) <> 1) then
+      SetupFailureDetail := Trimmed;
+  end;
+end;
+
 function RunSetupHelper(Args, Helper: String): Boolean;
 var ExitCode: Integer; Started: Boolean;
 begin
   ExitCode := -1;
+  SetupFailureDetail := '';
   Started := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
-    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil);
+    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, @CaptureSetupHelperLine);
   Result := Started and (ExitCode = 0);
   if not Result and (SetupFailureHelper = 'none') then
   begin
     SetupFailureHelper := Helper;
     if Started then SetupFailureChildExit := ExitCode;
+  end;
+end;
+
+function WriteOccupancyHelperScript(ScriptPath: String): Boolean;
+var
+  S: String;
+begin
+  S :=
+    'param([string]$Action="Scan",[string]$InstallDir="",[string]$Pids="",[int]$InstallerPid=0)' + #13#10 +
+    '$ErrorActionPreference="SilentlyContinue"' + #13#10 +
+    '$critical=@("system","idle","smss","csrss","wininit","winlogon","services","lsass","svchost","dwm","registry","memory compression")' + #13#10 +
+    '$ownNames=@("cloudsyncdesktop","cloudsyncshellhost","cloudsync","cloudsync-mount-helper","nwafu-captcha","cloudsyncselectionsettings","cloudsyncresidentworker")' + #13#10 +
+    'if($Action -eq "Kill"){' + #13#10 +
+    '  $targets=@($Pids.Split(",") | ForEach-Object { $n=0; if([int]::TryParse($_.Trim(),[ref]$n) -and $n -gt 4 -and $n -ne $PID -and $n -ne $InstallerPid){ $n } } | Sort-Object -Unique)' + #13#10 +
+    '  $procs=@()' + #13#10 +
+    '  foreach($id in $targets){' + #13#10 +
+    '    $p=Get-Process -Id $id -ErrorAction SilentlyContinue' + #13#10 +
+    '    if($p -and ($critical -notcontains $p.ProcessName.ToLowerInvariant()) -and $p.ProcessName.ToLowerInvariant() -ne "explorer"){' + #13#10 +
+    '      try{ [void]$p.CloseMainWindow() }catch{}' + #13#10 +
+    '      $procs+=$p' + #13#10 +
+    '    }' + #13#10 +
+    '  }' + #13#10 +
+    '  if($procs.Count){ Start-Sleep -Milliseconds 1200 }' + #13#10 +
+    '  foreach($p in $procs){' + #13#10 +
+    '    try{ if(-not $p.HasExited){ Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }catch{}' + #13#10 +
+    '  }' + #13#10 +
+    '  $deadline=[DateTime]::UtcNow.AddSeconds(5)' + #13#10 +
+    '  while([DateTime]::UtcNow -lt $deadline){' + #13#10 +
+    '    $alive=@($procs | Where-Object { try{ -not $_.HasExited }catch{ $false } })' + #13#10 +
+    '    if($alive.Count -eq 0){ break }' + #13#10 +
+    '    Start-Sleep -Milliseconds 200' + #13#10 +
+    '  }' + #13#10 +
+    '  $left=@($targets | Where-Object { $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue) })' + #13#10 +
+    '  if($left.Count -eq 0){ Write-Output "KILLED_OK" } else { Write-Output ("STILL_ALIVE|" + ($left -join ",")) }' + #13#10 +
+    '  exit 0' + #13#10 +
+    '}' + #13#10 +
+    '$found=@{}' + #13#10 +
+    'function Add-Hit([int]$id,[string]$name,[string]$tag,[string]$path){' + #13#10 +
+    '  if($id -le 4 -or $id -eq $PID -or $id -eq $InstallerPid){ return }' + #13#10 +
+    '  $low=if($name){ $name.ToLowerInvariant() }else{ "" }' + #13#10 +
+    '  if($critical -contains $low){ return }' + #13#10 +
+    '  if(-not $path){ try{ $p=Get-Process -Id $id -ErrorAction SilentlyContinue; if($p){ if(-not $name){$name=$p.ProcessName}; $path=$p.MainModule.FileName } }catch{} }' + #13#10 +
+    '  if(-not $name){ $name="pid-$id" }' + #13#10 +
+    '  $killable=if($name.ToLowerInvariant() -eq "explorer"){"NONKILL"}else{"KILLABLE"}' + #13#10 +
+    '  $cleanPath=if($path){ ($path -replace "[\r\n|]"," ") }else{ "" }' + #13#10 +
+    '  if($found.ContainsKey($id)){' + #13#10 +
+    '    if($found[$id].Tags -notcontains $tag){ $found[$id].Tags += $tag }' + #13#10 +
+    '    if((-not $found[$id].Path) -and $cleanPath){ $found[$id].Path = $cleanPath }' + #13#10 +
+    '  }else{' + #13#10 +
+    '    $found[$id]=[pscustomobject]@{ Id=$id; Name=($name -replace "[\r\n|]"," "); Killable=$killable; Tags=@($tag); Path=$cleanPath }' + #13#10 +
+    '  }' + #13#10 +
+    '}' + #13#10 +
+    'foreach($p in @(Get-Process -Name "CloudSyncDesktop","CloudSyncShellHost","cloudsync","cloudsync-mount-helper","nwafu-captcha","CloudSyncSelectionSettings","CloudSyncResidentWorker" -ErrorAction SilentlyContinue)){' + #13#10 +
+    '  $ep=""; try{$ep=$p.MainModule.FileName}catch{}' + #13#10 +
+    '  Add-Hit $p.Id $p.ProcessName "CLOUDSYNC" $ep' + #13#10 +
+    '}' + #13#10 +
+    '$base=if($InstallDir){ [IO.Path]::GetFullPath($InstallDir).TrimEnd("\") }else{ "" }' + #13#10 +
+    '$lockFiles=[Collections.Generic.List[string]]::new()' + #13#10 +
+    'if($base -and (Test-Path -LiteralPath $base -PathType Container)){' + #13#10 +
+    '  foreach($f in @(Get-ChildItem -LiteralPath $base -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 256)){ $lockFiles.Add($f.FullName) }' + #13#10 +
+    '  foreach($w in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)){' + #13#10 +
+    '    if($w.ExecutablePath -and $w.ExecutablePath.StartsWith($base + "\", [StringComparison]::OrdinalIgnoreCase)){' + #13#10 +
+    '      Add-Hit ([int]$w.ProcessId) ([IO.Path]::GetFileNameWithoutExtension($w.Name)) "INSTALL_DIR" $w.ExecutablePath' + #13#10 +
+    '    }' + #13#10 +
+    '  }' + #13#10 +
+    '}' + #13#10 +
+    '$admLock=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "CloudSync\MachineRegistrationV1\admission.lock"' + #13#10 +
+    'if(Test-Path -LiteralPath $admLock -PathType Leaf){ $lockFiles.Add($admLock) }' + #13#10 +
+    'if($lockFiles.Count -gt 0){' + #13#10 +
+    '  try{' + #13#10 +
+    '    $rmSrc=@"' + #13#10 +
+    'using System; using System.Collections.Generic; using System.Runtime.InteropServices;' + #13#10 +
+    'public static class CsRmProbe {' + #13#10 +
+    '  [StructLayout(LayoutKind.Sequential)] struct RM_UNIQUE_PROCESS { public int dwProcessId; public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime; }' + #13#10 +
+    '  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct RM_PROCESS_INFO { public RM_UNIQUE_PROCESS Process; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=256)] public string strAppName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst=64)] public string strServiceShortName; public int ApplicationType; public uint AppStatus; public uint TSSessionId; [MarshalAs(UnmanagedType.Bool)] public bool bRestartable; }' + #13#10 +
+    '  [DllImport("rstrtmgr.dll", CharSet=CharSet.Unicode)] static extern int RmStartSession(out uint h, int f, string k);' + #13#10 +
+    '  [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint h);' + #13#10 +
+    '  [DllImport("rstrtmgr.dll", CharSet=CharSet.Unicode)] static extern int RmRegisterResources(uint h, uint nFiles, string[] rgsFilenames, uint nApps, RM_UNIQUE_PROCESS[] rgApps, uint nSvc, string[] rgsSvc);' + #13#10 +
+    '  [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint h, out uint needed, ref uint count, [In, Out] RM_PROCESS_INFO[] info, ref uint reasons);' + #13#10 +
+    '  public static int[] FindLockers(string[] paths){' + #13#10 +
+    '    uint h=0; if(RmStartSession(out h,0,Guid.NewGuid().ToString("N"))!=0) return new int[0];' + #13#10 +
+    '    try{' + #13#10 +
+    '      if(RmRegisterResources(h,(uint)paths.Length,paths,0,null,0,null)!=0) return new int[0];' + #13#10 +
+    '      uint needed=0,count=0,reasons=0; int rc=RmGetList(h,out needed,ref count,null,ref reasons);' + #13#10 +
+    '      if(rc==234 && needed>0){ count=needed; var arr=new RM_PROCESS_INFO[count]; if(RmGetList(h,out needed,ref count,arr,ref reasons)==0){ var list=new List<int>(); for(int i=0;i<count;i++) list.Add(arr[i].Process.dwProcessId); return list.ToArray(); } }' + #13#10 +
+    '      return new int[0];' + #13#10 +
+    '    }finally{ RmEndSession(h); }' + #13#10 +
+    '  }' + #13#10 +
+    '}' + #13#10 +
+    '"@' + #13#10 +
+    '    Add-Type -TypeDefinition $rmSrc -ErrorAction Stop' + #13#10 +
+    '    foreach($lid in [CsRmProbe]::FindLockers($lockFiles.ToArray())){' + #13#10 +
+    '      $p=Get-Process -Id $lid -ErrorAction SilentlyContinue' + #13#10 +
+    '      $nm=if($p){$p.ProcessName}else{"pid-$lid"}' + #13#10 +
+    '      $ep=""; try{if($p){$ep=$p.MainModule.FileName}}catch{}' + #13#10 +
+    '      Add-Hit $lid $nm "FILE_LOCK" $ep' + #13#10 +
+    '    }' + #13#10 +
+    '  }catch{}' + #13#10 +
+    '}' + #13#10 +
+    'if($found.Count -eq 0){ Write-Output "NONE"; exit 0 }' + #13#10 +
+    'foreach($item in ($found.Values | Sort-Object { if($_.Killable -eq "KILLABLE"){0}else{1} }, Name, Id)){' + #13#10 +
+    '  Write-Output ("{0}|{1}|{2}|{3}|{4}" -f $item.Id,$item.Name,$item.Killable,($item.Tags -join ","),$item.Path)' + #13#10 +
+    '}' + #13#10 +
+    'exit 0' + #13#10;
+  Result := SaveStringToFile(ScriptPath, S, False);
+end;
+
+procedure ParseOccupancyLines(const Lines: TArrayOfString; var Count: Integer; var KillablePids, DisplayList: String; var HasNonKill: Boolean);
+var
+  I, P1, P2, P3, P4, Shown: Integer;
+  Line, Rest, PidStr, NameStr, KillFlag, TagStr, PathStr: String;
+begin
+  Count := 0;
+  Shown := 0;
+  KillablePids := '';
+  DisplayList := '';
+  HasNonKill := False;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    Line := Trim(Lines[I]);
+    if (Line = '') or (Line = 'NONE') then continue;
+    P1 := Pos('|', Line);
+    if P1 <= 0 then continue;
+    PidStr := Copy(Line, 1, P1 - 1);
+    Rest := Copy(Line, P1 + 1, Length(Line));
+    P2 := Pos('|', Rest);
+    if P2 <= 0 then continue;
+    NameStr := Copy(Rest, 1, P2 - 1);
+    Rest := Copy(Rest, P2 + 1, Length(Rest));
+    P3 := Pos('|', Rest);
+    if P3 <= 0 then continue;
+    KillFlag := Copy(Rest, 1, P3 - 1);
+    Rest := Copy(Rest, P3 + 1, Length(Rest));
+    P4 := Pos('|', Rest);
+    if P4 <= 0 then continue;
+    TagStr := Copy(Rest, 1, P4 - 1);
+    PathStr := Copy(Rest, P4 + 1, Length(Rest));
+    Count := Count + 1;
+    if KillFlag = 'KILLABLE' then
+    begin
+      if KillablePids <> '' then KillablePids := KillablePids + ',';
+      KillablePids := KillablePids + PidStr;
+    end else
+      HasNonKill := True;
+    if Shown < 15 then
+    begin
+      Shown := Shown + 1;
+      if DisplayList <> '' then DisplayList := DisplayList + #13#10;
+      DisplayList := DisplayList + '• ' + NameStr + ' (PID ' + PidStr + ') [' + TagStr + ']';
+      if PathStr <> '' then
+        DisplayList := DisplayList + #13#10 + '   ' + PathStr;
+    end;
+  end;
+  if Count > Shown then
+    DisplayList := DisplayList + #13#10 + '... (+' + IntToStr(Count - Shown) + ')';
+end;
+
+function ResolveOccupyingProcessesInteractive(var AbortReason: String): Boolean;
+var
+  ScriptPath, Args, KillablePids, DisplayList, PromptText: String;
+  ExitCode, FoundCount, AfterCount: Integer;
+  HasNonKill, AfterNonKill: Boolean;
+  Output: TExecOutput;
+begin
+  Result := True;
+  AbortReason := '';
+  if WizardSilent then exit;
+  ScriptPath := ExpandConstant('{tmp}\cs-occupancy-check.ps1');
+  if not WriteOccupancyHelperScript(ScriptPath) then exit;
+  try
+    Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath +
+      '" -Action Scan -InstallDir "' + ExpandConstant('{app}') + '" -InstallerPid ' + IntToStr(CSGetCurrentProcessId());
+    ExitCode := -1;
+    if not ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output) or (ExitCode <> 0) then exit;
+    ParseOccupancyLines(Output.StdOut, FoundCount, KillablePids, DisplayList, HasNonKill);
+    if FoundCount = 0 then exit;
+    if KillablePids = '' then
+    begin
+      AbortReason := CustomMessage('OccupancyKillFailed') + #13#10#13#10 + DisplayList + #13#10#13#10 + CustomMessage('OccupancyNonKillNote');
+      Result := False;
+      exit;
+    end;
+    PromptText := FmtMessage(CustomMessage('OccupancyPromptHeader'), [IntToStr(FoundCount)]) + #13#10#13#10 +
+      DisplayList + #13#10#13#10 + CustomMessage('OccupancyPromptAsk');
+    if HasNonKill then
+      PromptText := PromptText + #13#10#13#10 + CustomMessage('OccupancyNonKillNote');
+    if MsgBox(PromptText, mbConfirmation, MB_YESNO) <> IDYES then
+    begin
+      AbortReason := CustomMessage('OccupancyUserDeclined') + #13#10#13#10 + DisplayList;
+      Result := False;
+      exit;
+    end;
+    Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath +
+      '" -Action Kill -Pids "' + KillablePids + '" -InstallerPid ' + IntToStr(CSGetCurrentProcessId());
+    ExitCode := -1;
+    ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output);
+    Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath +
+      '" -Action Scan -InstallDir "' + ExpandConstant('{app}') + '" -InstallerPid ' + IntToStr(CSGetCurrentProcessId());
+    ExitCode := -1;
+    if ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output) and (ExitCode = 0) then
+    begin
+      ParseOccupancyLines(Output.StdOut, AfterCount, KillablePids, DisplayList, AfterNonKill);
+      if KillablePids <> '' then
+      begin
+        AbortReason := CustomMessage('OccupancyKillFailed') + #13#10#13#10 + DisplayList;
+        Result := False;
+        exit;
+      end;
+    end;
+  finally
+    DeleteFile(ScriptPath);
   end;
 end;
 
@@ -481,6 +726,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExitCode: Integer;
+  OccupancyAbort: String;
 begin
   Result := '';
   ResetSetupFailure();
@@ -488,6 +734,11 @@ begin
   begin
     LogSetupBlocked('protected_path');
     Result := CustomMessage('ProtectedPath');
+    exit;
+  end;
+  if not ResolveOccupyingProcessesInteractive(OccupancyAbort) then
+  begin
+    Result := OccupancyAbort;
     exit;
   end;
   MachineExisting := RegKeyExists(HKLM64, 'Software\CloudSync\MachineInstallV1') and FileExists(ExpandConstant('{commonappdata}\CloudSync\MachineRegistrationV1\admission.lock'));
@@ -515,6 +766,8 @@ begin
     LogSetupBlocked('generation_preflight');
     if (SetupFailureHelper = 'generation_verify') and (SetupFailureChildExit = 23) then
       Result := CustomMessage('RootCrtTransition')
+    else if (not WizardSilent) and (SetupFailureDetail <> '') then
+      Result := CustomMessage('GenerationPreflight') + #13#10#13#10 + CustomMessage('PreflightDetailPrefix') + ' ' + SetupFailureDetail
     else Result := CustomMessage('GenerationPreflight');
     exit;
   end;
