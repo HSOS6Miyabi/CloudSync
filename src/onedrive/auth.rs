@@ -1,0 +1,480 @@
+//! Microsoft delegated grants. Tokens are opaque, including on personal drives.
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use reqwest::blocking::{Client, Response};
+use serde::{de::DeserializeOwned, Deserialize};
+use std::{
+    collections::HashMap,
+    io::Read,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+pub(super) struct Auth {
+    endpoint: String,
+    client_id: Option<String>,
+    client_secret: Option<Zeroizing<String>>,
+    tokens: Mutex<Tokens>,
+}
+
+struct Tokens {
+    pending_device: bool,
+    access: Option<Zeroizing<String>>,
+    refresh: Option<Zeroizing<String>>,
+    refresh_at: Option<Instant>,
+}
+
+#[derive(Deserialize)]
+struct DeviceCode {
+    device_code: String,
+    user_code: String,
+    interval: Option<u64>,
+    expires_in: u64,
+}
+
+#[derive(Deserialize)]
+struct PollError {
+    error: String,
+}
+
+fn poll_delay(error: &str, interval: Duration) -> Result<Duration> {
+    match error {
+        "authorization_pending" => Ok(interval),
+        "slow_down" => Ok(interval.saturating_add(Duration::from_secs(5))),
+        "expired_token" => bail!("OneDrive sign-in expired"),
+        "access_denied" | "authorization_declined" => bail!("OneDrive sign-in declined"),
+        _ => bail!("OneDrive sign-in failed. Check app registration and tenant policy"),
+    }
+}
+
+// Neither OAuth error descriptions nor malformed fields are safe to log.
+fn parse<T: DeserializeOwned>(response: Response) -> Result<T> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    const LIMIT: u64 = 1024 * 1024;
+    response
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow!("cannot read OneDrive token response"))?;
+    ensure!(
+        bytes.len() as u64 <= LIMIT,
+        "oversize OneDrive token response"
+    );
+    serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid OneDrive token response"))
+}
+
+#[derive(Deserialize)]
+struct Grant {
+    token_type: String,
+    access_token: String,
+    expires_in: u64,
+    refresh_token: Option<String>,
+}
+
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
+impl Auth {
+    pub(super) fn new(options: &HashMap<String, String>) -> Result<Self> {
+        let tenant = options.get("tenant").map_or("common", String::as_str);
+        ensure!(
+            matches!(tenant, "common" | "consumers" | "organizations")
+                || (tenant.len() == 36 && uuid::Uuid::parse_str(tenant).is_ok()),
+            "OneDrive tenant must be common, consumers, organizations or a tenant GUID"
+        );
+        let secret = |key: &str| options.get(key).cloned().map(Zeroizing::new);
+        let access = secret("access_token");
+        let refresh = secret("refresh_token");
+        let client_id = options.get("client_id").cloned();
+        let client_secret = secret("client_secret");
+        let pending_device = options.contains_key("device_login");
+        if pending_device {
+            ensure!(
+                access.is_none() && refresh.is_none() && client_secret.is_none(),
+                "OneDrive --sign-in requires a public app with no configured credentials"
+            );
+        } else {
+            ensure!(
+                access.is_some() || refresh.is_some(),
+                "OneDrive requires access_token, refresh_token or --sign-in"
+            );
+        }
+        for token in access.iter().chain(refresh.iter()) {
+            ensure!(valid_token(token), "invalid OneDrive token");
+        }
+        if refresh.is_some() || pending_device {
+            ensure!(
+                client_id.as_deref().is_some_and(valid_token),
+                "OneDrive refresh_token and --sign-in require client_id"
+            );
+        }
+        if let Some(secret) = &client_secret {
+            ensure!(
+                refresh.is_some() && !secret.trim().is_empty(),
+                "OneDrive client_secret must be nonempty and requires refresh_token"
+            );
+        }
+        let endpoint = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
+        #[cfg(test)]
+        let endpoint = if let Some(test_endpoint) = options.get("test_token_endpoint") {
+            let url = reqwest::Url::parse(test_endpoint)
+                .map_err(|_| anyhow!("invalid OneDrive test token endpoint"))?;
+            ensure!(
+                url.scheme() == "http"
+                    && url.host_str() == Some("127.0.0.1")
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "expected loopback token fixture"
+            );
+            test_endpoint.clone()
+        } else {
+            endpoint
+        };
+        Ok(Self {
+            endpoint,
+            client_id,
+            client_secret,
+            tokens: Mutex::new(Tokens {
+                pending_device,
+                access,
+                refresh,
+                refresh_at: None,
+            }),
+        })
+    }
+
+    /// Use the Graph client's no-redirect policy also for confidential POSTs.
+    pub(super) fn token(&self, client: &Client, force_refresh: bool) -> Result<String> {
+        // Serialize exchanges so a concurrent request cannot lose a rotated grant.
+        let mut tokens = self
+            .tokens
+            .lock()
+            .map_err(|_| anyhow!("OneDrive token cache unavailable"))?;
+        let now = Instant::now();
+        if !force_refresh && tokens.refresh_at.is_none_or(|at| now < at) {
+            if let Some(token) = &tokens.access {
+                return Ok(token.to_string());
+            }
+        }
+        tokens.access = None;
+        // A declined or expired interactive attempt must not trigger another prompt.
+        let (issued, grant) = if std::mem::take(&mut tokens.pending_device) {
+            self.device_grant(client)?
+        } else {
+            let refresh = tokens.refresh.as_ref().context(
+                "OneDrive access unavailable. Sign in again or configure refresh_token and client_id",
+            )?;
+            (now, self.refresh_grant(client, refresh)?)
+        };
+        ensure!(
+            grant.token_type.eq_ignore_ascii_case("bearer")
+                && valid_token(&grant.access_token)
+                && grant.refresh_token.as_deref().is_none_or(valid_token)
+                && grant.expires_in > 0,
+            "invalid OneDrive token response"
+        );
+        let lifetime = grant.expires_in - (grant.expires_in / 10).min(60);
+        tokens.refresh_at = Some(
+            issued
+                .checked_add(Duration::from_secs(lifetime))
+                .context("invalid OneDrive token lifetime")?,
+        );
+        if let Some(rotated) = grant.refresh_token {
+            tokens.refresh = Some(Zeroizing::new(rotated));
+        }
+        tokens.access = Some(Zeroizing::new(grant.access_token.clone()));
+        Ok(grant.access_token)
+    }
+
+    fn refresh_grant(&self, client: &Client, refresh: &str) -> Result<Grant> {
+        // Omitting scope preserves the permissions of the original Graph grant.
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            (
+                "client_id",
+                self.client_id
+                    .as_deref()
+                    .context("missing OneDrive client_id")?,
+            ),
+            ("refresh_token", refresh),
+        ];
+        if let Some(secret) = &self.client_secret {
+            form.push(("client_secret", secret.as_str()));
+        }
+        let response = client
+            .post(&self.endpoint)
+            .timeout(Duration::from_secs(30))
+            .form(&form)
+            .send()
+            .map_err(|_| anyhow!("OneDrive token exchange failed"))?;
+        ensure!(
+            response.status().is_success(),
+            "OneDrive token exchange returned HTTP {}. Check app credentials and sign-in",
+            response.status().as_u16()
+        );
+        parse(response)
+    }
+
+    fn device_grant(&self, client: &Client) -> Result<(Instant, Grant)> {
+        let id = self
+            .client_id
+            .as_deref()
+            .context("missing OneDrive client_id")?;
+        let start = Instant::now();
+        let response = client
+            .post(self.endpoint.replace("/token", "/devicecode"))
+            .timeout(Duration::from_secs(30))
+            .form(&[
+                ("client_id", id),
+                ("scope", "offline_access Files.ReadWrite"),
+            ])
+            .send()
+            .map_err(|_| anyhow!("cannot start OneDrive sign-in"))?;
+        ensure!(
+            response.status().is_success(),
+            "OneDrive sign-in returned HTTP {}. Check public client registration",
+            response.status().as_u16()
+        );
+        let challenge: DeviceCode = parse(response)?;
+        let device = Zeroizing::new(challenge.device_code);
+        let code = Zeroizing::new(challenge.user_code);
+        let mut interval = Duration::from_secs(challenge.interval.unwrap_or(5).max(1));
+        let lifetime = Duration::from_secs(challenge.expires_in.min(900));
+        ensure!(
+            valid_token(&device)
+                && (1..=32).contains(&code.len())
+                && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && lifetime > start.elapsed().saturating_add(interval),
+            "invalid or expired OneDrive sign-in challenge"
+        );
+        // Do not echo remote messages, arbitrary URLs, or the private device code.
+        eprintln!("https://microsoft.com/devicelogin  {}", code.as_str());
+        loop {
+            ensure!(
+                lifetime > start.elapsed().saturating_add(interval),
+                "OneDrive sign-in expired"
+            );
+            std::thread::sleep(interval);
+            let issued = Instant::now();
+            let remaining = lifetime.saturating_sub(issued.duration_since(start));
+            ensure!(!remaining.is_zero(), "OneDrive sign-in expired");
+            let response = client
+                .post(&self.endpoint)
+                .timeout(remaining.min(Duration::from_secs(30)))
+                .form(&[
+                    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                    ("client_id", id),
+                    ("device_code", device.as_str()),
+                ])
+                .send();
+            let response = match response {
+                Ok(response) => response,
+                Err(err) if err.is_timeout() => {
+                    interval = interval.saturating_mul(2);
+                    continue;
+                }
+                Err(_) => bail!("OneDrive sign-in polling failed"),
+            };
+            if response.status().is_success() {
+                return Ok((issued, parse(response)?));
+            }
+            interval = poll_delay(&parse::<PollError>(response)?.error, interval)?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    fn options(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    fn client() -> Client {
+        Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+    }
+
+    fn reply(listener: &TcpListener, path: &str, expected: &str, status: &str, body: &str) {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut input = BufReader::new(&stream);
+        let mut first = String::new();
+        input.read_line(&mut first).unwrap();
+        assert_eq!(first, format!("POST /{path} HTTP/1.1\r\n"));
+        let mut length = None;
+        for line in input.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut form = vec![0; length.unwrap()];
+        input.read_exact(&mut form).unwrap();
+        assert_eq!(String::from_utf8(form).unwrap(), expected);
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn sign_in_requires_public_client_and_stops_on_denial() {
+        assert!(Auth::new(&options(&[("device_login", "true")])).is_err());
+        for key in ["access_token", "refresh_token", "client_secret"] {
+            assert!(Auth::new(&options(&[
+                ("client_id", "app"),
+                ("device_login", "true"),
+                (key, "secret")
+            ]))
+            .is_err());
+        }
+        let interval = Duration::from_secs(5);
+        assert_eq!(
+            poll_delay("authorization_pending", interval).unwrap(),
+            interval
+        );
+        assert_eq!(
+            poll_delay("slow_down", interval).unwrap(),
+            Duration::from_secs(10)
+        );
+        for error in ["expired_token", "authorization_declined", "unexpected"] {
+            assert!(poll_delay(error, interval).is_err());
+        }
+    }
+
+    #[test]
+    fn device_login_is_lazy_and_transitions_to_refresh() {
+        let mut auth =
+            Auth::new(&options(&[("client_id", "app"), ("device_login", "true")])).unwrap();
+        assert!(auth.tokens.lock().unwrap().pending_device);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        auth.endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            reply(
+                &listener,
+                "devicecode",
+                "client_id=app&scope=offline_access+Files.ReadWrite",
+                "200 OK",
+                r#"{"device_code":"private","user_code":"TEST123","interval":1,"expires_in":60}"#,
+            );
+            let form = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=app&device_code=private";
+            reply(
+                &listener,
+                "token",
+                form,
+                "400 Bad Request",
+                r#"{"error":"authorization_pending"}"#,
+            );
+            reply(
+                &listener,
+                "token",
+                form,
+                "200 OK",
+                r#"{"access_token":"a1","token_type":"Bearer","expires_in":3600,"refresh_token":"r"}"#,
+            );
+            reply(
+                &listener,
+                "token",
+                "grant_type=refresh_token&client_id=app&refresh_token=r",
+                "200 OK",
+                r#"{"access_token":"a2","token_type":"Bearer","expires_in":3600}"#,
+            );
+        });
+        let client = client();
+        assert_eq!(auth.token(&client, false).unwrap(), "a1");
+        assert_eq!(auth.token(&client, true).unwrap(), "a2");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn access_only_and_invalid_options() {
+        let auth = Auth::new(&options(&[("access_token", "opaque")])).unwrap();
+        let client = client();
+        assert_eq!(auth.token(&client, false).unwrap(), "opaque");
+        assert!(auth.token(&client, true).is_err());
+        assert_eq!(
+            auth.endpoint,
+            "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+        );
+        assert!(Auth::new(&options(&[])).is_err());
+        assert!(Auth::new(&options(&[("refresh_token", "r")])).is_err());
+        assert!(Auth::new(&options(&[("access_token", "b\r\nx: y")])).is_err());
+        for tenant in [
+            "consumers",
+            "organizations",
+            "00000000-0000-0000-0000-000000000001",
+        ] {
+            assert!(Auth::new(&options(&[("access_token", "a"), ("tenant", tenant)])).is_ok());
+        }
+        for tenant in ["", "../test", "common?sensitive", "@example.com"] {
+            assert!(Auth::new(&options(&[("access_token", "a"), ("tenant", tenant)])).is_err());
+        }
+    }
+
+    #[test]
+    fn exchange_caches_rotates_refreshes_and_redacts() {
+        let mut auth = Auth::new(&options(&[
+            ("client_id", "app"),
+            ("client_secret", "s+/="),
+            ("refresh_token", "r&1"),
+        ]))
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        auth.endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (token, status, body) in [
+                (
+                    "r%261",
+                    "200 OK",
+                    r#"{"access_token":"a1","token_type":"Bearer","expires_in":3600,"refresh_token":"r2"}"#,
+                ),
+                (
+                    "r2",
+                    "200 OK",
+                    r#"{"access_token":"a2","token_type":"Bearer","expires_in":3600}"#,
+                ),
+                (
+                    "r2",
+                    "400 Bad Request",
+                    r#"{"error_description":"sensitive"}"#,
+                ),
+                ("r2", "200 OK", r#"{"expires_in":"sensitive"}"#),
+            ] {
+                let expected = format!(
+                    "grant_type=refresh_token&client_id=app&refresh_token={token}\
+                     &client_secret=s%2B%2F%3D"
+                );
+                reply(&listener, "token", &expected, status, body);
+            }
+        });
+        let client = client();
+        assert_eq!(auth.token(&client, false).unwrap(), "a1");
+        assert_eq!(auth.token(&client, false).unwrap(), "a1");
+        assert_eq!(auth.token(&client, true).unwrap(), "a2");
+        auth.tokens.lock().unwrap().refresh_at = Some(Instant::now());
+        for _ in 0..2 {
+            let err = auth.token(&client, false).unwrap_err();
+            assert!(!format!("{err:#}").contains("sensitive"));
+        }
+        server.join().unwrap();
+    }
+}
