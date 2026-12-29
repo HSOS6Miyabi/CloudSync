@@ -130,6 +130,14 @@ english.OccupancyKillFailed=Some occupying processes could not be terminated aut
 chinesesimplified.OccupancyKillFailed=以下占用进程未能自动结束，请手动关闭后重试：
 english.PreflightDetailPrefix=Details:
 chinesesimplified.PreflightDetailPrefix=详细原因：
+english.AclPromptHeader=The following installation paths allow write access by non-administrator accounts or have an unexpected owner (%1 issue(s)):
+chinesesimplified.AclPromptHeader=检测到以下安装路径存在非管理员可写权限或异常所有者（共 %1 项），出于全局安全要求需要收紧权限后才能安装：
+english.AclPromptAsk=Do you want Setup to automatically tighten these permissions now (removing write/delete permissions from non-administrator accounts while preserving normal read/execute access) and continue installing?%n%nClick "Yes" to fix automatically and continue.%nClick "No" to leave permissions unchanged and cancel setup.
+chinesesimplified.AclPromptAsk=是否由安装程序现在自动修复以上权限（移除这些非管理员账号的写/改/删权限，保留正常读取和执行权限，并将异常所有者恢复为管理员）并立即继续安装？%n%n点击“是”将自动修复并继续安装；点击“否”将保持原样并中止安装。
+english.AclUserDeclined=Installation canceled because the following path permission issues were not fixed:
+chinesesimplified.AclUserDeclined=已取消安装，以下安装路径权限问题尚未修复：
+english.AclFixFailed=Setup could not automatically fix all path permission issues:
+chinesesimplified.AclFixFailed=安装程序未能自动修复全部路径权限问题：
 english.RootCrtTransition=This installer contains a different app-local Visual C++ runtime from the existing installation. Setup has not overwritten it. Closing CloudSync and retrying alone will not resolve this mismatch. Use a matching installer or request a supported runtime transition.
 chinesesimplified.RootCrtTransition=此安装包的应用专用 Visual C++ 运行库与现有安装不同。安装程序未覆盖该运行库；仅退出 CloudSync 后重试无法解决此差异。请使用匹配的安装包，或申请受支持的运行库过渡方案。
 english.BeginMaintenance=Could not safely enter machine maintenance.
@@ -601,6 +609,282 @@ begin
   end;
 end;
 
+function WriteAclPreflightHelperScript(ScriptPath: String): Boolean;
+var
+  S: String;
+begin
+  S :=
+    'param([string]$Action="Scan",[string]$InstallDir="")' + #13#10 +
+    '$ErrorActionPreference="Stop"' + #13#10 +
+    '$trusted=@("S-1-5-18","S-1-5-32-544","S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")' + #13#10 +
+    '$adminSid=[Security.Principal.SecurityIdentifier]::new("S-1-5-32-544")' + #13#10 +
+    '$systemSid=[Security.Principal.SecurityIdentifier]::new("S-1-5-18")' + #13#10 +
+    '$usersSid=[Security.Principal.SecurityIdentifier]::new("S-1-5-32-545")' + #13#10 +
+    '$writeMask=[Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership' + #13#10 +
+    '$writeBits=([int]$writeMask) -bor 0x50000000' + #13#10 +
+    '$readExec=[Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [Security.AccessControl.FileSystemRights]::Synchronize' + #13#10 +
+    '$secAll=[Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group -bor [Security.AccessControl.AccessControlSections]::Access' + #13#10 +
+    '$secOwner=[Security.AccessControl.AccessControlSections]::Owner' + #13#10 +
+    '$secAccess=[Security.AccessControl.AccessControlSections]::Access' + #13#10 +
+    '$base=[IO.Path]::GetFullPath($InstallDir).TrimEnd("\")' + #13#10 +
+    '$parent=[IO.Path]::GetDirectoryName($base)' + #13#10 +
+    '$shortcutPaths=@((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)) "CloudSync.lnk"),(Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonDesktopDirectory)) "CloudSync.lnk"))' + #13#10 +
+    '$paths=[Collections.Generic.List[string]]::new()' + #13#10 +
+    '$seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)' + #13#10 +
+    'function Add-Target([string]$tp){ if($tp -and (Test-Path -LiteralPath $tp) -and $seen.Add($tp)){ $paths.Add($tp) } }' + #13#10 +
+    'Add-Target $parent' + #13#10 +
+    'Add-Target $base' + #13#10 +
+    'if(Test-Path -LiteralPath $base -PathType Container){' + #13#10 +
+    '  foreach($m in @(Get-ChildItem -LiteralPath $base -Force -ErrorAction SilentlyContinue)){' + #13#10 +
+    '    if(-not ($m.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not [string]::Equals($m.Name,"shell-generations",[StringComparison]::OrdinalIgnoreCase)){ Add-Target $m.FullName }' + #13#10 +
+    '  }' + #13#10 +
+    '}' + #13#10 +
+    '$genRoot=Join-Path $base "shell-generations"' + #13#10 +
+    'Add-Target $genRoot' + #13#10 +
+    'if(Test-Path -LiteralPath $genRoot -PathType Container){' + #13#10 +
+    '  foreach($g in @(Get-ChildItem -LiteralPath $genRoot -Force -ErrorAction SilentlyContinue)){' + #13#10 +
+    '    if(-not ($g.Attributes -band [IO.FileAttributes]::ReparsePoint)){' + #13#10 +
+    '      Add-Target $g.FullName' + #13#10 +
+    '      if($g.PSIsContainer){' + #13#10 +
+    '        foreach($f in @(Get-ChildItem -LiteralPath $g.FullName -Force -ErrorAction SilentlyContinue)){' + #13#10 +
+    '          if(-not ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)){ Add-Target $f.FullName }' + #13#10 +
+    '        }' + #13#10 +
+    '      }' + #13#10 +
+    '    }' + #13#10 +
+    '  }' + #13#10 +
+    '}' + #13#10 +
+    'foreach($sp in $shortcutPaths){ Add-Target $sp }' + #13#10 +
+    'function Get-PathAcl($item,$sec){' + #13#10 +
+    '  if($PSVersionTable.PSEdition -eq "Desktop"){ return $item.GetAccessControl($sec) }' + #13#10 +
+    '  return [IO.FileSystemAclExtensions]::GetAccessControl($item,$sec)' + #13#10 +
+    '}' + #13#10 +
+    'function Set-PathAcl($item,$acl){' + #13#10 +
+    '  if($PSVersionTable.PSEdition -eq "Desktop"){ $item.SetAccessControl($acl) }' + #13#10 +
+    '  else{ [IO.FileSystemAclExtensions]::SetAccessControl($item,$acl) }' + #13#10 +
+    '}' + #13#10 +
+    'function Test-BadAce($ace){' + #13#10 +
+    '  if($ace.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow){ return $false }' + #13#10 +
+    '  $sid=$ace.IdentityReference.Value' + #13#10 +
+    '  if($trusted -contains $sid){ return $false }' + #13#10 +
+    '  $inhOnly=($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0' + #13#10 +
+    '  if($inhOnly -and $sid -eq "S-1-3-0"){ return $false }' + #13#10 +
+    '  return (([int]$ace.FileSystemRights) -band $writeBits) -ne 0' + #13#10 +
+    '}' + #13#10 +
+    'function Find-Issues([string]$p){' + #13#10 +
+    '  $out=[Collections.Generic.List[string]]::new()' + #13#10 +
+    '  $item=Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue' + #13#10 +
+    '  if($null -eq $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){ return $out }' + #13#10 +
+    '  $acl=Get-PathAcl $item $secAll' + #13#10 +
+    '  $owner=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value' + #13#10 +
+    '  if($trusted -notcontains $owner){' + #13#10 +
+    '    $nm=try{ ([Security.Principal.SecurityIdentifier]::new($owner)).Translate([Security.Principal.NTAccount]).Value }catch{ $owner }' + #13#10 +
+    '    $out.Add(("OWNER|{0}|{1} ({2})|Owner" -f $p,$nm,$owner))' + #13#10 +
+    '  }' + #13#10 +
+    '  foreach($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){' + #13#10 +
+    '    if(Test-BadAce $ace){' + #13#10 +
+    '      $sid=$ace.IdentityReference.Value' + #13#10 +
+    '      $nm=try{ $ace.IdentityReference.Translate([Security.Principal.NTAccount]).Value }catch{ $sid }' + #13#10 +
+    '      $out.Add(("WRITE|{0}|{1} ({2})|{3}" -f $p,$nm,$sid,$ace.FileSystemRights))' + #13#10 +
+    '    }' + #13#10 +
+    '  }' + #13#10 +
+    '  return $out' + #13#10 +
+    '}' + #13#10 +
+    'if($Action -eq "Scan"){' + #13#10 +
+    '  $all=[Collections.Generic.List[string]]::new()' + #13#10 +
+    '  foreach($p in $paths){ foreach($line in (Find-Issues $p)){ $all.Add($line) } }' + #13#10 +
+    '  if($all.Count -eq 0){ Write-Output "CLEAN" } else { foreach($l in $all){ Write-Output $l } }' + #13#10 +
+    '  exit 0' + #13#10 +
+    '}' + #13#10 +
+    '$privSrc=@"' + #13#10 +
+    'using System; using System.Runtime.InteropServices;' + #13#10 +
+    'public static class CsAclPriv {' + #13#10 +
+    '  [StructLayout(LayoutKind.Sequential, Pack=1)] struct LUID { public uint Low; public int High; }' + #13#10 +
+    '  [StructLayout(LayoutKind.Sequential, Pack=1)] struct TP { public int Count; public LUID Luid; public int Attr; }' + #13#10 +
+    '  [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr p, uint acc, out IntPtr tok);' + #13#10 +
+    '  [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool LookupPrivilegeValue(string host, string name, out LUID luid);' + #13#10 +
+    '  [DllImport("advapi32.dll", SetLastError=true)] static extern bool AdjustTokenPrivileges(IntPtr tok, bool dis, ref TP tp, int len, IntPtr prev, IntPtr ret);' + #13#10 +
+    '  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();' + #13#10 +
+    '  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);' + #13#10 +
+    '  public static void Enable(string name){' + #13#10 +
+    '    IntPtr tok; if(!OpenProcessToken(GetCurrentProcess(), 0x28, out tok)) return;' + #13#10 +
+    '    try { LUID l; if(!LookupPrivilegeValue(null, name, out l)) return; TP tp = new TP{ Count=1, Luid=l, Attr=2 }; AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero); }' + #13#10 +
+    '    finally { CloseHandle(tok); }' + #13#10 +
+    '  }' + #13#10 +
+    '}' + #13#10 +
+    '"@' + #13#10 +
+    'try{ Add-Type -TypeDefinition $privSrc -ErrorAction Stop; [CsAclPriv]::Enable("SeTakeOwnershipPrivilege"); [CsAclPriv]::Enable("SeRestorePrivilege"); [CsAclPriv]::Enable("SeSecurityPrivilege") }catch{}' + #13#10 +
+    '$targetExe=Join-Path $base "CloudSyncDesktop.exe"' + #13#10 +
+    'function Test-OwnedShortcut([string]$sp){' + #13#10 +
+    '  $isShort=$false; foreach($cand in $shortcutPaths){ if([string]::Equals($cand,$sp,[StringComparison]::OrdinalIgnoreCase)){ $isShort=$true; break } }' + #13#10 +
+    '  if(-not $isShort){ return $false }' + #13#10 +
+    '  try{' + #13#10 +
+    '    $ws=New-Object -ComObject WScript.Shell' + #13#10 +
+    '    try{' + #13#10 +
+    '      $lnk=$ws.CreateShortcut($sp)' + #13#10 +
+    '      try{ return ([string]::Equals($lnk.TargetPath,$targetExe,[StringComparison]::OrdinalIgnoreCase) -and -not $lnk.Arguments) }' + #13#10 +
+    '      finally{ [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($lnk) }' + #13#10 +
+    '    }finally{ [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($ws) }' + #13#10 +
+    '  }catch{ return $false }' + #13#10 +
+    '}' + #13#10 +
+    'foreach($p in $paths){' + #13#10 +
+    '  if((Find-Issues $p).Count -eq 0){ continue }' + #13#10 +
+    '  try{' + #13#10 +
+    '    $item=Get-Item -LiteralPath $p -Force' + #13#10 +
+    '    if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){ continue }' + #13#10 +
+    '    $origOwner=(Get-PathAcl $item $secOwner).GetOwner([Security.Principal.SecurityIdentifier])' + #13#10 +
+    '    $restoreOwner=if($trusted -contains $origOwner.Value){ $origOwner }else{ $adminSid }' + #13#10 +
+    '    $tookOwner=$false' + #13#10 +
+    '    if($origOwner.Value -ne $adminSid.Value){' + #13#10 +
+    '      try{' + #13#10 +
+    '        $ownAcl=if($item.PSIsContainer){ [Security.AccessControl.DirectorySecurity]::new() }else{ [Security.AccessControl.FileSecurity]::new() }' + #13#10 +
+    '        $ownAcl.SetOwner($adminSid)' + #13#10 +
+    '        Set-PathAcl $item $ownAcl' + #13#10 +
+    '        $tookOwner=$true' + #13#10 +
+    '      }catch{}' + #13#10 +
+    '    }' + #13#10 +
+    '    if(-not $item.PSIsContainer -and (Test-OwnedShortcut $p)){' + #13#10 +
+    '      $newSec=[Security.AccessControl.FileSecurity]::new()' + #13#10 +
+    '      $newSec.SetAccessRuleProtection($true,$false)' + #13#10 +
+    '      foreach($entry in @(@($systemSid,0x1f01ff),@($adminSid,0x1f01ff),@($usersSid,0x1200a9))){' + #13#10 +
+    '        $newSec.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($entry[0],[Security.AccessControl.FileSystemRights]$entry[1],[Security.AccessControl.InheritanceFlags]::None,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))' + #13#10 +
+    '      }' + #13#10 +
+    '      Set-PathAcl $item $newSec' + #13#10 +
+    '    }else{' + #13#10 +
+    '      $dacl=Get-PathAcl $item $secAccess' + #13#10 +
+    '      $inhBad=@($dacl.GetAccessRules($false,$true,[Security.Principal.SecurityIdentifier]) | Where-Object { Test-BadAce $_ })' + #13#10 +
+    '      if($inhBad.Count -gt 0 -and -not $dacl.AreAccessRulesProtected){' + #13#10 +
+    '        $dacl.SetAccessRuleProtection($true,$true)' + #13#10 +
+    '        Set-PathAcl $item $dacl' + #13#10 +
+    '        $dacl=Get-PathAcl $item $secAccess' + #13#10 +
+    '      }' + #13#10 +
+    '      $expBad=@($dacl.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier]) | Where-Object { Test-BadAce $_ })' + #13#10 +
+    '      if($expBad.Count -gt 0){' + #13#10 +
+    '        $needUsersRead=$false' + #13#10 +
+    '        foreach($br in $expBad){' + #13#10 +
+    '          [void]$dacl.RemoveAccessRuleSpecific($br)' + #13#10 +
+    '          $raw=[int]$br.FileSystemRights' + #13#10 +
+    '          $hadRead=(($raw -band 0x30020089) -ne 0) -or ($raw -lt 0)' + #13#10 +
+    '          if($hadRead){' + #13#10 +
+    '            if($br.IdentityReference.Value -in @("S-1-5-32-545","S-1-15-2-1","S-1-15-2-2")){' + #13#10 +
+    '              $ro=[Security.AccessControl.FileSystemAccessRule]::new($br.IdentityReference,$readExec,$br.InheritanceFlags,$br.PropagationFlags,[Security.AccessControl.AccessControlType]::Allow)' + #13#10 +
+    '              $dacl.AddAccessRule($ro)' + #13#10 +
+    '            }else{ $needUsersRead=$true }' + #13#10 +
+    '          }' + #13#10 +
+    '        }' + #13#10 +
+    '        if($needUsersRead){' + #13#10 +
+    '          $hasUsers=@($dacl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and $_.IdentityReference.Value -eq "S-1-5-32-545" -and -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and (([int]$_.FileSystemRights) -band 0x1200a9) -eq 0x1200a9 }).Count -gt 0' + #13#10 +
+    '          if(-not $hasUsers){' + #13#10 +
+    '            $iflags=if($item.PSIsContainer){ [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit }else{ [Security.AccessControl.InheritanceFlags]::None }' + #13#10 +
+    '            $dacl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($usersSid,$readExec,$iflags,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))' + #13#10 +
+    '          }' + #13#10 +
+    '        }' + #13#10 +
+    '        Set-PathAcl $item $dacl' + #13#10 +
+    '      }' + #13#10 +
+    '    }' + #13#10 +
+    '    if($tookOwner -and $restoreOwner.Value -ne $adminSid.Value){' + #13#10 +
+    '      try{' + #13#10 +
+    '        $ownBack=if($item.PSIsContainer){ [Security.AccessControl.DirectorySecurity]::new() }else{ [Security.AccessControl.FileSecurity]::new() }' + #13#10 +
+    '        $ownBack.SetOwner($restoreOwner)' + #13#10 +
+    '        Set-PathAcl $item $ownBack' + #13#10 +
+    '      }catch{}' + #13#10 +
+    '    }' + #13#10 +
+    '  }catch{' + #13#10 +
+    '    $msg=($_.Exception.Message -replace "[\r\n|]+"," ")' + #13#10 +
+    '    Write-Output ("ERR|{0}|FixError|{1}" -f $p,$msg)' + #13#10 +
+    '  }' + #13#10 +
+    '}' + #13#10 +
+    '$rem=[Collections.Generic.List[string]]::new()' + #13#10 +
+    'foreach($p in $paths){ foreach($line in (Find-Issues $p)){ $rem.Add($line) } }' + #13#10 +
+    'if($rem.Count -eq 0){ Write-Output "FIXED_OK" } else { foreach($l in $rem){ Write-Output $l } }' + #13#10 +
+    'exit 0' + #13#10;
+  Result := SaveStringToFile(ScriptPath, S, False);
+end;
+
+procedure ParseAclIssueLines(const Lines: TArrayOfString; var Count: Integer; var DisplayList: String);
+var
+  I, P1, P2, P3, Shown: Integer;
+  Line, Rest, KindStr, PathStr, AcctStr, RightsStr: String;
+begin
+  Count := 0;
+  Shown := 0;
+  DisplayList := '';
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    Line := Trim(Lines[I]);
+    if (Line = '') or (Line = 'CLEAN') or (Line = 'FIXED_OK') then continue;
+    P1 := Pos('|', Line);
+    if P1 <= 0 then continue;
+    KindStr := Copy(Line, 1, P1 - 1);
+    Rest := Copy(Line, P1 + 1, Length(Line));
+    P2 := Pos('|', Rest);
+    if P2 <= 0 then continue;
+    PathStr := Copy(Rest, 1, P2 - 1);
+    Rest := Copy(Rest, P2 + 1, Length(Rest));
+    P3 := Pos('|', Rest);
+    if P3 <= 0 then continue;
+    AcctStr := Copy(Rest, 1, P3 - 1);
+    RightsStr := Copy(Rest, P3 + 1, Length(Rest));
+    Count := Count + 1;
+    if Shown < 15 then
+    begin
+      Shown := Shown + 1;
+      if DisplayList <> '' then DisplayList := DisplayList + #13#10;
+      DisplayList := DisplayList + '• ' + PathStr + #13#10 + '   [' + KindStr + '] ' + AcctStr + ' — ' + RightsStr;
+    end;
+  end;
+  if Count > Shown then
+    DisplayList := DisplayList + #13#10 + '... (+' + IntToStr(Count - Shown) + ')';
+end;
+
+function ResolveMachineAclIssuesInteractive(var AbortReason: String): Boolean;
+var
+  ScriptPath, Args, DisplayList, PromptText: String;
+  ExitCode, IssueCount, AfterCount: Integer;
+  Output: TExecOutput;
+begin
+  Result := True;
+  AbortReason := '';
+  if WizardSilent then exit;
+  ScriptPath := ExpandConstant('{tmp}\cs-acl-check.ps1');
+  if not WriteAclPreflightHelperScript(ScriptPath) then exit;
+  try
+    Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath +
+      '" -Action Scan -InstallDir "' + ExpandConstant('{app}') + '"';
+    ExitCode := -1;
+    if not ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output) or (ExitCode <> 0) then exit;
+    ParseAclIssueLines(Output.StdOut, IssueCount, DisplayList);
+    if IssueCount = 0 then exit;
+    PromptText := FmtMessage(CustomMessage('AclPromptHeader'), [IntToStr(IssueCount)]) + #13#10#13#10 +
+      DisplayList + #13#10#13#10 + CustomMessage('AclPromptAsk');
+    if MsgBox(PromptText, mbConfirmation, MB_YESNO) <> IDYES then
+    begin
+      AbortReason := CustomMessage('AclUserDeclined') + #13#10#13#10 + DisplayList;
+      Result := False;
+      exit;
+    end;
+    Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath +
+      '" -Action Fix -InstallDir "' + ExpandConstant('{app}') + '"';
+    ExitCode := -1;
+    if not ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output) or (ExitCode <> 0) then
+    begin
+      AbortReason := CustomMessage('AclFixFailed') + #13#10#13#10 + DisplayList;
+      Result := False;
+      exit;
+    end;
+    ParseAclIssueLines(Output.StdOut, AfterCount, DisplayList);
+    if AfterCount > 0 then
+    begin
+      AbortReason := CustomMessage('AclFixFailed') + #13#10#13#10 + DisplayList;
+      Result := False;
+      exit;
+    end;
+  finally
+    DeleteFile(ScriptPath);
+  end;
+end;
+
 function VerifyShellGeneration(Preflight: Boolean): Boolean;
 var
   Args, Script, Manifest: String;
@@ -737,6 +1021,11 @@ begin
     exit;
   end;
   if not ResolveOccupyingProcessesInteractive(OccupancyAbort) then
+  begin
+    Result := OccupancyAbort;
+    exit;
+  end;
+  if not ResolveMachineAclIssuesInteractive(OccupancyAbort) then
   begin
     Result := OccupancyAbort;
     exit;
