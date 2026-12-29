@@ -1,0 +1,722 @@
+//! The sync owner holds Workspace's instance locks. Local operations work on
+//! ordinary files only. Never stream into a visible destination, and never
+//! overwrite the path of a concurrent writer, including on rollback.
+use super::validate_name;
+use crate::{
+    model::{file_key, new_id, sync_dir, valid_path, WORK},
+    moves::rename_no_replace,
+    ordinary_file::copy_checked,
+};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, File},
+    io::{self, Seek, Write},
+    path::{Path, PathBuf},
+};
+
+#[cfg(windows)]
+const UNSUPPORTED_WINDOWS_ATTRS: u32 = 0x40 | 0x400 | 0x1000 | 0x40000 | 0x100000 | 0x400000;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct Entry {
+    pub(super) local_id: String,
+    pub(super) folder: bool,
+    pub(super) hash: String,
+    pub(super) size: u64,
+}
+
+impl Entry {
+    fn directory(path: &Path) -> Result<Self> {
+        Ok(Self {
+            local_id: directory_key(path)?,
+            folder: true,
+            hash: String::new(),
+            size: 0,
+        })
+    }
+
+    fn read(file: &mut File, out: &mut impl Write) -> Result<Self> {
+        file.rewind()?;
+        let before = file.metadata()?;
+        ensure!(before.is_file(), "expected ordinary file");
+        let id = copy_checked(file, out, before.len())?;
+        let after = file.metadata()?;
+        ensure!(
+            id.size == before.len()
+                && after.len() == id.size
+                && before.modified()? == after.modified()?,
+            "file changed while reading"
+        );
+        #[cfg(windows)]
+        let local_id = crate::model::ordinary_handle_identity(file, false)?;
+        #[cfg(not(windows))]
+        let local_id = {
+            let key = file_key(Path::new(""), &before);
+            ensure!(!key.is_empty(), "cannot verify file identity");
+            key
+        };
+        Ok(Self {
+            local_id,
+            folder: false,
+            hash: id.digest,
+            size: id.size,
+        })
+    }
+}
+
+fn ordinary(path: &Path) -> Result<fs::Metadata> {
+    let m = fs::symlink_metadata(path)?;
+    ensure!(
+        m.is_dir() || m.is_file(),
+        "unsupported local item {}",
+        path.display()
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Device, reparse points (including junctions), offline, unpinned and recall-on-access.
+        ensure!(
+            m.file_attributes() & UNSUPPORTED_WINDOWS_ATTRS == 0,
+            "OneDrive sync requires ordinary local files"
+        );
+    }
+    Ok(m)
+}
+
+fn directory_key(path: &Path) -> Result<String> {
+    let m = ordinary(path)?;
+    ensure!(m.is_dir(), "expected directory {}", path.display());
+    let key = file_key(path, &m);
+    ensure!(!key.is_empty(), "cannot verify directory identity");
+    Ok(key)
+}
+
+fn read_file(path: &Path) -> Result<File> {
+    ensure!(ordinary(path)?.is_file(), "expected regular file");
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
+            .share_mode(FILE_SHARE_READ);
+    }
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        crate::model::ordinary_handle_identity(&file, false)?;
+        ensure!(
+            file.metadata()?.file_attributes() & UNSUPPORTED_WINDOWS_ATTRS == 0,
+            "OneDrive sync requires ordinary local files"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        ensure!(
+            m.is_file() && m.nlink() == 1 && file_key(path, &m) == file_key(path, &ordinary(path)?),
+            "linked or substituted local file"
+        );
+    }
+    Ok(file)
+}
+
+// A named download can be open for a long time. Confirm that the name still
+// denotes the file we wrote before moving the original out of the way.
+fn verify_stage(stage: &tempfile::NamedTempFile) -> Result<()> {
+    let opened = stage.as_file();
+    #[cfg(windows)]
+    {
+        crate::model::ordinary_handle_identity(opened, false)?;
+        crate::managed_local_security::locked_path_matches(opened, stage.path())?;
+    }
+    #[cfg(unix)]
+    {
+        let named = read_file(stage.path())?;
+        ensure!(
+            file_key(stage.path(), &opened.metadata()?)
+                == file_key(stage.path(), &named.metadata()?),
+            "download stage changed"
+        );
+    }
+    #[cfg(not(any(windows, unix)))]
+    anyhow::bail!("unsupported platform for stage verification");
+    Ok(())
+}
+
+// Keep Windows parent directories pinned through child reads and moves.
+struct Target {
+    path: PathBuf,
+    #[cfg(windows)]
+    leases: Vec<File>,
+}
+
+impl Target {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            #[cfg(windows)]
+            leases: Vec::new(),
+        }
+    }
+    fn hold_directory(&mut self) -> Result<()> {
+        ensure!(
+            ordinary(&self.path)?.is_dir(),
+            "local parent isn't a directory"
+        );
+        #[cfg(windows)]
+        self.leases
+            .push(crate::model::ordinary_directory_lease(&self.path)?);
+        Ok(())
+    }
+}
+
+pub(super) struct Local {
+    root: Target,
+    work: Target,
+    root_key: String,
+    work_key: String,
+}
+
+impl Local {
+    pub(super) fn open(root: &Path) -> Result<Self> {
+        let root_key = directory_key(root)?;
+        let mut root = Target::new(root.canonicalize()?);
+        root.hold_directory()?;
+        let mut work = Target::new(root.path.join(WORK));
+        match fs::create_dir(&work.path) {
+            Ok(()) => sync_dir(&root.path)?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+        work.hold_directory()?;
+        let work_key = directory_key(&work.path)?;
+        let local = Self {
+            root,
+            work,
+            root_key,
+            work_key,
+        };
+        local.verify()?;
+        Ok(local)
+    }
+
+    fn verify(&self) -> Result<()> {
+        ensure!(
+            directory_key(&self.root.path)? == self.root_key
+                && directory_key(&self.work.path)? == self.work_key,
+            "OneDrive local workspace changed"
+        );
+        Ok(())
+    }
+
+    fn target(&self, path: &str) -> Result<Target> {
+        self.verify()?;
+        ensure!(valid_path(path), "invalid local OneDrive path");
+        let mut target = Target::new(self.root.path.clone());
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            validate_name(part)?;
+            target.path.push(part);
+            if parts.peek().is_some() {
+                target.hold_directory()?;
+            }
+        }
+        Ok(target)
+    }
+
+    #[cfg(test)]
+    pub(super) fn scan(&self) -> Result<BTreeMap<String, Entry>> {
+        self.scan_included(&crate::exclusions::Rules::default())
+    }
+
+    pub(super) fn scan_included(
+        &self,
+        rules: &crate::exclusions::Rules,
+    ) -> Result<BTreeMap<String, Entry>> {
+        self.verify()?;
+        let mut entries = BTreeMap::new();
+        let mut pending = vec![String::new()];
+        while let Some(parent) = pending.pop() {
+            let dir = if parent.is_empty() {
+                Target::new(self.root.path.clone())
+            } else {
+                let mut dir = self.target(&parent)?;
+                dir.hold_directory()?;
+                dir
+            };
+            let mut names = HashSet::new();
+            for child in fs::read_dir(&dir.path)? {
+                let child = child?;
+                let name = child
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("non-Unicode local file name"))?;
+                if parent.is_empty() && name.eq_ignore_ascii_case(WORK) {
+                    ensure!(
+                        directory_key(&child.path())? == self.work_key,
+                        "reserved work directory collision"
+                    );
+                    continue;
+                }
+                // Shell folder settings and Office lock files cannot be
+                // published to OneDrive. Do not traverse directories or links
+                // that happen to have one of these names.
+                if (name.eq_ignore_ascii_case("desktop.ini") || name.starts_with("~$"))
+                    && ordinary(&child.path())?.is_file()
+                {
+                    continue;
+                }
+                validate_name(&name)?;
+                ensure!(
+                    names.insert(name.to_lowercase()),
+                    "OneDrive case collision at {}",
+                    child.path().display()
+                );
+                let path = if parent.is_empty() {
+                    name
+                } else {
+                    format!("{parent}/{name}")
+                };
+                ensure!(valid_path(&path), "invalid local path: {path}");
+                if rules.excludes(&path) {
+                    continue;
+                }
+                let entry = if ordinary(&child.path())?.is_dir() {
+                    pending.push(path.clone());
+                    Entry::directory(&child.path())?
+                } else {
+                    let mut file =
+                        read_file(&child.path()).with_context(|| format!("open {path}"))?;
+                    Entry::read(&mut file, &mut io::sink())?
+                };
+                entries.insert(path, entry);
+            }
+        }
+        self.verify()?;
+        Ok(entries)
+    }
+
+    pub(super) fn directory(&self, path: &str) -> Result<Entry> {
+        Entry::directory(&self.target(path)?.path)
+    }
+
+    pub(super) fn mkdir(&self, path: &str) -> Result<Entry> {
+        let dest = self.target(path)?;
+        fs::create_dir(&dest.path)?;
+        sync_dir(dest.path.parent().context("missing parent")?)?;
+        Entry::directory(&dest.path)
+    }
+
+    pub(super) fn verify_file(&self, path: &str, expected: &Entry) -> Result<()> {
+        let source = self.target(path)?;
+        let mut file = read_file(&source.path)?;
+        ensure!(
+            Entry::read(&mut file, &mut io::sink())? == *expected,
+            "local file changed: {path}"
+        );
+        Ok(())
+    }
+
+    pub(super) fn stage(&self, path: &str, expected: &Entry) -> Result<File> {
+        let source = self.target(path)?;
+        let mut file = read_file(&source.path)?;
+        let modified = file.metadata()?.modified().ok();
+        let mut stage = tempfile::tempfile_in(&self.work.path)?;
+        ensure!(
+            Entry::read(&mut file, &mut stage)? == *expected,
+            "upload source changed: {path}"
+        );
+        if let Some(mtime) = modified {
+            let _ = stage.set_modified(mtime);
+        }
+        stage.rewind()?;
+        Ok(stage)
+    }
+
+    pub(super) fn receive(
+        &self,
+        path: &str,
+        expected: Option<&Entry>,
+        modified: Option<i64>,
+        download: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<Entry> {
+        ensure!(
+            !expected.is_some_and(|e| e.folder),
+            "cannot replace directory with file"
+        );
+        self.target(path)?;
+        let mut stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
+        download(stage.as_file_mut())?;
+        stage.as_file().sync_all()?;
+        if let Some(mtime) = modified.and_then(super::unix_to_system_time) {
+            stage
+                .as_file()
+                .set_modified(mtime)
+                .context("restore OneDrive local modification time")?;
+        }
+        let entry = Entry::read(stage.as_file_mut(), &mut io::sink())?;
+        // Recheck all local preconditions after network I/O.
+        let dest = self.target(path)?;
+        verify_stage(&stage)?;
+        let archive = expected.map(|old| self.archive(path, old)).transpose()?;
+        if let Err(e) = stage.persist_noclobber(&dest.path) {
+            if let (Some(old), Some(archive)) = (expected, &archive) {
+                move_file(&archive.path, &dest.path, old).with_context(|| {
+                    format!(
+                        "publication failed, original retained at {}",
+                        archive.path.display()
+                    )
+                })?;
+            }
+            return Err(e.error.into());
+        }
+        sync_dir(dest.path.parent().context("missing parent")?)?;
+        ensure!(
+            Entry::read(&mut read_file(&dest.path)?, &mut io::sink())? == entry,
+            "published file changed"
+        );
+        Ok(entry)
+    }
+
+    /// Download once into a verified stage, preserve the divergent local file
+    /// at `conflict_path`, and atomically publish the downloaded file to `path`.
+    /// If the downloaded bytes match `expected.hash`, skip both rename and replace.
+    pub(super) fn receive_conflict(
+        &self,
+        path: &str,
+        expected: &Entry,
+        conflict_path: &str,
+        modified: Option<i64>,
+        download: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<Entry> {
+        ensure!(!expected.folder, "cannot replace directory with file");
+        self.target(path)?;
+        self.target(conflict_path)?;
+        let mut stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
+        download(stage.as_file_mut())?;
+        stage.as_file().sync_all()?;
+        if let Some(mtime) = modified.and_then(super::unix_to_system_time) {
+            stage
+                .as_file()
+                .set_modified(mtime)
+                .context("restore OneDrive local modification time")?;
+        }
+        let entry = Entry::read(stage.as_file_mut(), &mut io::sink())?;
+        if entry.hash == expected.hash && entry.size == expected.size {
+            return Ok(expected.clone());
+        }
+        let dest = self.target(path)?;
+        let conflict = self.target(conflict_path)?;
+        verify_stage(&stage)?;
+        move_file(&dest.path, &conflict.path, expected)?;
+        if let Err(e) = stage.persist_noclobber(&dest.path) {
+            move_file(&conflict.path, &dest.path, expected).with_context(|| {
+                format!(
+                    "conflict publication failed, local copy retained at {}",
+                    conflict.path.display()
+                )
+            })?;
+            return Err(e.error.into());
+        }
+        sync_dir(dest.path.parent().context("missing parent")?)?;
+        ensure!(
+            Entry::read(&mut read_file(&dest.path)?, &mut io::sink())? == entry,
+            "published conflict file changed"
+        );
+        Ok(entry)
+    }
+
+    fn archive(&self, path: &str, expected: &Entry) -> Result<Target> {
+        let source = self.target(path)?;
+        let mut dest = Target::new(
+            self.work
+                .path
+                .join(format!("onedrive-previous-{}", new_id())),
+        );
+        // Preserve the relative path so every retained version can be identified
+        // independently of the index, including after a crash.
+        for part in path.split('/') {
+            fs::create_dir(&dest.path)?;
+            dest.hold_directory()?;
+            sync_dir(dest.path.parent().context("missing archive parent")?)?;
+            dest.path.push(part);
+        }
+        if expected.folder {
+            ensure!(
+                *expected == Entry::directory(&source.path)?,
+                "directory identity changed"
+            );
+            require_empty(&source.path)?;
+            rename_no_replace(&source.path, &dest.path)?;
+            if let Err(e) = require_empty(&dest.path) {
+                rename_no_replace(&dest.path, &source.path).with_context(|| {
+                    format!("folder changed, retained at {}", dest.path.display())
+                })?;
+                return Err(e);
+            }
+        } else {
+            move_file(&source.path, &dest.path, expected)?;
+        }
+        Ok(dest)
+    }
+
+    pub(super) fn retire(&self, path: &str, expected: &Entry) -> Result<()> {
+        self.archive(path, expected)?;
+        Ok(())
+    }
+
+    pub(super) fn rename(&self, from: &str, to: &str, expected: &Entry) -> Result<()> {
+        let source = self.target(from)?;
+        let dest = self.target(to)?;
+        move_file(&source.path, &dest.path, expected)
+    }
+}
+
+fn require_empty(path: &Path) -> Result<()> {
+    ensure!(
+        ordinary(path)?.is_dir() && fs::read_dir(path)?.next().transpose()?.is_none(),
+        "can retire only an empty directory"
+    );
+    Ok(())
+}
+
+fn move_file(from: &Path, to: &Path, expected: &Entry) -> Result<()> {
+    ensure!(!expected.folder, "expected file to move");
+    #[cfg(windows)]
+    let mut file = {
+        use std::os::windows::fs::MetadataExt;
+        let f = crate::managed_local_security::open_move_locked(from, false)?;
+        ensure!(
+            f.metadata()?.file_attributes() & UNSUPPORTED_WINDOWS_ATTRS == 0,
+            "OneDrive sync requires ordinary local files"
+        );
+        f
+    };
+    #[cfg(not(windows))]
+    let mut file = read_file(from)?;
+    ensure!(
+        Entry::read(&mut file, &mut io::sink())? == *expected,
+        "local file changed before move"
+    );
+    #[cfg(windows)]
+    {
+        crate::managed_local_security::rename_locked(&file, to)?;
+        sync_dir(from.parent().context("missing move source parent")?)?;
+        sync_dir(to.parent().context("missing move destination parent")?)?;
+    }
+    #[cfg(not(windows))]
+    {
+        ensure!(
+            file_key(from, &file.metadata()?) == file_key(from, &ordinary(from)?),
+            "move source changed"
+        );
+        rename_no_replace(from, to)?;
+        if !matches!(read_file(to).and_then(|mut f| Entry::read(&mut f, &mut io::sink())), Ok(e) if e == *expected)
+        {
+            rename_no_replace(to, from).context("changed file could not be restored")?;
+            anyhow::bail!("file changed during move");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn round_trip_retains_previous_versions_with_original_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let local = Local::open(dir.path())?;
+        local.mkdir("docs")?;
+        let mtime = super::super::parse_rfc3339("2024-06-15T12:30:45Z")?;
+        let first = local.receive("docs/文档", None, Some(mtime), |f| {
+            Ok(f.write_all(b"first")?)
+        })?;
+        assert_eq!(
+            super::super::system_time_to_unix(
+                fs::metadata(dir.path().join("docs/文档"))?.modified()?
+            ),
+            Some(mtime)
+        );
+        assert_eq!(first.hash, blake3::hash(b"first").to_hex().to_string());
+        let mut staged = local.stage("docs/文档", &first)?;
+        assert_eq!(
+            super::super::system_time_to_unix(staged.metadata()?.modified()?),
+            Some(mtime)
+        );
+        let second = local.receive("docs/文档", Some(&first), None, |f| {
+            Ok(f.write_all(b"next")?)
+        })?;
+        let mut bytes = Vec::new();
+        staged.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"first");
+        assert!(local.stage("docs/文档", &first).is_err());
+        assert!(local.retire("docs", &local.directory("docs")?).is_err());
+        local.rename("docs/文档", "docs/report", &second)?;
+        assert_eq!(local.scan()?["docs/report"], second);
+        local.retire("docs/report", &second)?;
+        local.retire("docs", &local.directory("docs")?)?;
+        assert!(local.scan()?.is_empty());
+        let mut retained = Vec::new();
+        for archive in fs::read_dir(dir.path().join(WORK))? {
+            let path = archive?.path();
+            for name in ["docs/文档", "docs/report"] {
+                if path.join(name).is_file() {
+                    retained.push((name, fs::read(path.join(name))?));
+                }
+            }
+        }
+        retained.sort();
+        assert_eq!(
+            retained,
+            vec![
+                ("docs/report", b"next".to_vec()),
+                ("docs/文档", b"first".to_vec())
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn download_failure_or_concurrent_change_preserves_local_writer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let local = Local::open(dir.path())?;
+        let path = dir.path().join("a");
+        let old = local.receive("a", None, None, |f| Ok(f.write_all(b"old")?))?;
+        assert!(local
+            .receive("a", Some(&old), None, |f| {
+                f.write_all(b"truncated")?;
+                anyhow::bail!("synthetic connection failure")
+            })
+            .is_err());
+        assert_eq!(fs::read(&path)?, b"old");
+        assert!(local
+            .receive("a", Some(&old), None, |f| {
+                fs::write(&path, b"new")?;
+                Ok(f.write_all(b"other side")?)
+            })
+            .is_err());
+        assert!(local.receive("a", None, None, |_| Ok(())).is_err());
+        assert!(local.retire("a", &old).is_err());
+        let empty = local.receive("b", None, None, |_| Ok(()))?;
+        assert!(local.rename("b", "a", &empty).is_err());
+        assert_eq!(fs::read(&path)?, b"new");
+        assert_eq!(fs::read(dir.path().join("b"))?, b"");
+        Ok(())
+    }
+
+    #[test]
+    fn cannot_escape_workspace_or_sync_linked_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let local = Local::open(dir.path())?;
+        for path in [
+            "../a",
+            "/a",
+            "a\\b",
+            "x/..",
+            ".cloudsync-work/secret",
+            "X:stream",
+        ] {
+            assert!(local
+                .receive(path, None, None, |_| panic!("download started for unsafe path"))
+                .is_err());
+        }
+        let outside = tempfile::tempdir_in(dir.path().parent().unwrap())?;
+        fs::write(outside.path().join("secret"), b"private")?;
+        fs::hard_link(outside.path().join("secret"), dir.path().join("alias"))?;
+        assert!(local.scan().is_err());
+        assert_eq!(fs::read(outside.path().join("secret"))?, b"private");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_extended_windows_reserved_names_and_verifies_without_staging() -> Result<()> {
+        for bad in [
+            "CON .txt",
+            "NUL  .log",
+            "COM0",
+            "COM0.txt",
+            "LPT0",
+            "LPT0.dat",
+            "COM1 .txt",
+            "COM¹",
+            "COM².txt",
+            "LPT³.log",
+            "CLOCK$",
+            "CLOCK$.txt",
+        ] {
+            assert!(validate_name(bad).is_err(), "should reject {bad:?}");
+        }
+        for good in ["console.txt", "com10.txt", "nul_backup.txt", "clock.txt"] {
+            assert!(validate_name(good).is_ok(), "should accept {good:?}");
+        }
+        let dir = tempfile::tempdir()?;
+        let local = Local::open(dir.path())?;
+        let entry = local.receive("doc.txt", None, None, |f| Ok(f.write_all(b"payload")?))?;
+        let work_before = fs::read_dir(dir.path().join(WORK))?.count();
+        local.verify_file("doc.txt", &entry)?;
+        assert_eq!(fs::read_dir(dir.path().join(WORK))?.count(), work_before);
+
+        // Identical conflict fast path leaves no conflict file behind.
+        let same = local.receive_conflict("doc.txt", &entry, "doc (conflict).txt", None, |f| {
+            Ok(f.write_all(b"payload")?)
+        })?;
+        assert_eq!(same, entry);
+        assert!(!dir.path().join("doc (conflict).txt").exists());
+
+        // Divergent conflict preserves local bytes at conflict_path and publishes new bytes.
+        let updated =
+            local.receive_conflict("doc.txt", &entry, "doc (conflict).txt", None, |f| {
+                Ok(f.write_all(b"remote")?)
+            })?;
+        assert_eq!(fs::read(dir.path().join("doc (conflict).txt"))?, b"payload");
+        assert_eq!(fs::read(dir.path().join("doc.txt"))?, b"remote");
+        assert_eq!(updated.size, 6);
+
+        // Case-only rename on Windows/Unix preserves content cleanly.
+        local.rename("doc.txt", "Doc.txt", &updated)?;
+        assert_eq!(local.scan()?["Doc.txt"].hash, updated.hash);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_substitution_and_case_collisions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let local = Local::open(dir.path())?;
+        local.mkdir("docs")?;
+        assert!(local
+            .receive("docs/a", None, None, |_| {
+                fs::remove_dir(dir.path().join("docs"))?;
+                std::os::unix::fs::symlink(outside.path(), dir.path().join("docs"))?;
+                Ok(())
+            })
+            .is_err());
+        assert!(!outside.path().join("a").exists());
+        assert!(local.scan().is_err());
+        fs::remove_file(dir.path().join("docs"))?;
+        fs::write(dir.path().join("a"), b"one")?;
+        if !dir.path().join("A").exists() {
+            fs::write(dir.path().join("A"), b"two")?;
+            assert!(local.scan().is_err());
+        }
+        Ok(())
+    }
+}

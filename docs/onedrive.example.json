@@ -1,0 +1,9 @@
+{
+  "backend": "onedrive",
+  "options": {
+    "account_type": "auto",
+    "tenant": "common",
+    "client_id": "YOUR-APPLICATION-ID",
+    "root": "CloudSync"
+  }
+}

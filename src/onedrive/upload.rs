@@ -1,0 +1,724 @@
+//! Graph content publication. Session URLs are capabilities and must never
+//! receive Graph authorization or appear in diagnostics.
+use super::{
+    format_rfc3339, hashes::Verifier, http, segment, system_time_to_unix, validate_name, Drive,
+    Item,
+};
+use anyhow::{bail, ensure, Context, Result};
+use bytes::Bytes;
+use reqwest::{blocking::Response, header, Method, StatusCode};
+use serde_json::{json, Value};
+use std::{
+    fs::{File, Metadata},
+    io::{Read, Seek},
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+// Graph simple upload (/content PUT) is universally bounded to 4 MiB.
+const SIMPLE_UPLOAD_LIMIT: u64 = 4 * 1024 * 1024;
+// All non-final fragments must be multiples of 320 KiB and under 60 MiB.
+const CHUNK: u64 = 32 * 320 * 1024;
+
+fn read_block(file: &mut File, size: u64) -> Result<Bytes> {
+    let mut data = vec![0; size.min(CHUNK) as usize];
+    file.read_exact(&mut data)?;
+    Ok(data.into())
+}
+
+fn check_source(file: &File, before: &Metadata) -> Result<()> {
+    let after = file.metadata()?;
+    ensure!(
+        after.len() == before.len() && after.modified()? == before.modified()?,
+        "OneDrive upload source changed"
+    );
+    Ok(())
+}
+
+fn response_json(response: Response) -> Result<Value> {
+    http::read_json_bounded(response, 1024 * 1024, "invalid OneDrive upload response")
+}
+
+// Only sequential uploads are created here. An unexpected gap, an overlapping
+// range, or a server offset beyond the attempted bytes cannot safely be resumed.
+fn next_offset(status: &Value, total: u64) -> Result<u64> {
+    let ranges = status["nextExpectedRanges"]
+        .as_array()
+        .context("missing OneDrive upload ranges")?;
+    ensure!(ranges.len() == 1, "unexpected OneDrive upload gaps");
+    let (start, end) = ranges[0]
+        .as_str()
+        .and_then(|s| s.split_once('-'))
+        .context("invalid OneDrive upload range")?;
+    let offset = start.parse::<u64>()?;
+    ensure!(
+        offset < total && (end.is_empty() || end.parse::<u64>()? == total - 1),
+        "unexpected OneDrive upload range"
+    );
+    Ok(offset)
+}
+
+impl Drive {
+    fn check_upload_target(&self, existing: Option<&Item>) -> Result<()> {
+        if let Some(old) = existing {
+            let now = self
+                .get(&old.id)?
+                .context("OneDrive upload target disappeared")?;
+            ensure!(
+                now.id == old.id
+                    && now.etag == old.etag
+                    && now.name == old.name
+                    && now.parent_id == old.parent_id
+                    && now.size == old.size
+                    && !now.folder,
+                "OneDrive upload target changed"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn upload(
+        &self,
+        parent_id: &str,
+        name: &str,
+        existing: Option<&Item>,
+        file: &mut File,
+    ) -> Result<Item> {
+        validate_name(name)?;
+        ensure!(!parent_id.is_empty(), "missing OneDrive upload parent");
+        let before = file.metadata()?;
+        ensure!(before.is_file(), "OneDrive upload requires a regular file");
+        let local_mtime = before
+            .modified()
+            .ok()
+            .and_then(system_time_to_unix)
+            .and_then(|secs| format_rfc3339(secs).ok().map(|rfc| (secs, rfc)));
+        file.rewind()?;
+        let target = match existing {
+            Some(old) => {
+                ensure!(
+                    !old.folder
+                        && old.id != parent_id
+                        && old.parent_id == parent_id
+                        && old.name == name
+                        && !old.etag.trim().is_empty()
+                        && old.etag.trim() != "*",
+                    "OneDrive replacement requires a matching file and eTag"
+                );
+                self.item_url(&old.id)
+            }
+            None => format!("{}:/{}:", self.item_url(parent_id), segment(name)),
+        };
+        let simple = before.len() <= SIMPLE_UPLOAD_LIMIT;
+        let response = if simple {
+            let bytes = read_block(file, before.len())?;
+            self.check_upload_target(existing)?;
+            check_source(file, &before)?;
+            // Content PUT defaults to replacing a namesake. Opt out explicitly,
+            // including for empty files which have no uploadable byte ranges.
+            let url = if existing.is_some() {
+                format!("{target}/content")
+            } else {
+                format!("{target}/content?@microsoft.graph.conflictBehavior=fail")
+            };
+            self.http.request(Method::PUT, &url, |request| {
+                let request = match existing {
+                    Some(old) => request.header(header::IF_MATCH, &old.etag),
+                    None => request.header(header::IF_NONE_MATCH, "*"),
+                };
+                request
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_LENGTH, bytes.len())
+                    .body(bytes.clone())
+            })?
+        } else {
+            let url = format!("{target}/createUploadSession");
+            self.check_upload_target(existing)?;
+            let mut item_meta = serde_json::Map::new();
+            if existing.is_none() {
+                item_meta.insert("name".into(), json!(name));
+                item_meta.insert("@microsoft.graph.conflictBehavior".into(), json!("fail"));
+            }
+            if let Some((_, ref rfc)) = local_mtime {
+                item_meta.insert(
+                    "fileSystemInfo".into(),
+                    json!({ "lastModifiedDateTime": rfc }),
+                );
+            }
+            let session_body = if item_meta.is_empty() {
+                json!({})
+            } else {
+                json!({ "item": Value::Object(item_meta) })
+            };
+            let start = self
+                .http
+                .request(Method::POST, &url, |request| match existing {
+                    Some(old) => request
+                        .header(header::IF_MATCH, &old.etag)
+                        .json(&session_body),
+                    None => request.json(&session_body),
+                })?;
+            ensure!(
+                start.status() == StatusCode::OK,
+                "OneDrive upload session creation failed ({})",
+                start.status()
+            );
+            let session = response_json(start)?;
+            let signed = Zeroizing::new(
+                session["uploadUrl"]
+                    .as_str()
+                    .context("missing OneDrive upload URL")?
+                    .to_owned(),
+            );
+            drop(session);
+            self.http.validate_external(signed.as_str())?;
+            match self.upload_fragments(signed.as_str(), file, &before, existing) {
+                Ok(response) => response,
+                Err(err) => {
+                    // Cancel only this private session, never the target item.
+                    let _ = self.http.external(Method::DELETE, signed.as_str(), |r| r);
+                    return Err(err);
+                }
+            }
+        };
+        ensure!(
+            matches!(response.status(), StatusCode::OK | StatusCode::CREATED),
+            "OneDrive upload failed ({})",
+            response.status()
+        );
+        let (mut item, mut verify) = self.receipt(response_json(response)?)?;
+        ensure!(
+            !item.folder
+                && item.id != parent_id
+                && item.parent_id == parent_id
+                && item.name == name
+                && item.size == before.len()
+                && existing.is_none_or(|old| item.id == old.id),
+            "OneDrive upload returned a different item or size"
+        );
+        // Simple PUT /content cannot carry fileSystemInfo in its raw body.
+        // Preserve native fileSystemInfo.lastModifiedDateTime via conditional PATCH.
+        if simple {
+            if let Some((mtime_secs, ref mtime_rfc)) = local_mtime {
+                if item.modified != mtime_secs {
+                    let prior_hashes = item.hashes.clone();
+                    let (mut patched, patch_verify) = self.set_modified(&item, mtime_rfc)?;
+                    patched.hashes = prior_hashes.merge(&patched.hashes)?;
+                    item = patched;
+                    verify |= patch_verify;
+                }
+            }
+        }
+        if item.hashes.any() {
+            file.rewind()?;
+            Verifier::verify_reader(&item.hashes, &mut *file)?;
+        }
+        if verify {
+            let mut remote = blake3::Hasher::new();
+            self.download(&item, 0, item.size, &mut remote)?;
+            let mut source = blake3::Hasher::new();
+            file.rewind()?;
+            std::io::copy(file, &mut source)?;
+            ensure!(
+                source.finalize() == remote.finalize(),
+                "OneDrive upload readback differs"
+            );
+        }
+        check_source(file, &before)?;
+        Ok(item)
+    }
+
+    fn upload_fragments(
+        &self,
+        signed: &str,
+        file: &mut File,
+        before: &Metadata,
+        existing: Option<&Item>,
+    ) -> Result<Response> {
+        let total = before.len();
+        let mut offset = 0;
+        while offset < total {
+            let data = read_block(file, total - offset)?;
+            let next = offset + data.len() as u64;
+            let range = format!("bytes {offset}-{}/{total}", next - 1);
+            let mut retries = 0;
+            loop {
+                if next == total {
+                    // If-Match applies to session creation. Recheck the
+                    // revision immediately before the auto-committing PUT.
+                    self.check_upload_target(existing)?;
+                    check_source(file, before)?;
+                }
+                let result = self.http.external(Method::PUT, signed, |r| {
+                    r.header(header::CONTENT_RANGE, &range)
+                        .header(header::CONTENT_LENGTH, data.len())
+                        .body(data.clone())
+                });
+                match result {
+                    Ok(r) if matches!(r.status(), StatusCode::OK | StatusCode::CREATED) => {
+                        ensure!(next == total, "premature OneDrive upload completion");
+                        return Ok(r);
+                    }
+                    Ok(r) if r.status() == StatusCode::ACCEPTED => {
+                        ensure!(
+                            next_offset(&response_json(r)?, total)? == next,
+                            "unexpected OneDrive upload position"
+                        );
+                        break;
+                    }
+                    Ok(r)
+                        if !r.status().is_server_error()
+                            && r.status() != StatusCode::RANGE_NOT_SATISFIABLE =>
+                    {
+                        bail!("OneDrive upload fragment failed ({})", r.status());
+                    }
+                    _ => {}
+                }
+                // Never replay an ambiguous commit blindly. Recover only from
+                // a live session confirming exactly what remains to send.
+                ensure!(retries < 2, "OneDrive upload retry limit reached");
+                std::thread::sleep(Duration::from_millis(500 << retries));
+                retries += 1;
+                let status = self.http.external(Method::GET, signed, |r| r)?;
+                ensure!(
+                    status.status() == StatusCode::OK,
+                    "OneDrive upload outcome unknown ({})",
+                    status.status()
+                );
+                let resume = next_offset(&response_json(status)?, total)?;
+                if resume == next {
+                    break;
+                }
+                ensure!(resume == offset, "inconsistent OneDrive upload status");
+            }
+            offset = next;
+        }
+        bail!("missing OneDrive upload completion")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::io::Write;
+
+    fn fixture_item(tag: &str) -> Value {
+        json!({
+            "id":"item", "name":"data.bin", "size": CHUNK+1, "file":{},
+            "eTag":tag, "parentReference":{"driveId":"drive","id":"root"},
+            "lastModifiedDateTime":"2026-01-02T03:04:05Z"
+        })
+    }
+
+    #[test]
+    fn upload_session_separates_credentials_and_cancels_stale_replacement() -> Result<()> {
+        use super::super::http::Http;
+        use axum::{
+            extract::DefaultBodyLimit,
+            http::{HeaderMap, Uri},
+            Json, Router,
+        };
+        use std::{
+            collections::HashMap,
+            io::SeekFrom,
+            sync::{Arc, Mutex},
+        };
+
+        crate::remote_store::initialize_tls();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let socket = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))?;
+        let origin = format!("http://{}", socket.local_addr()?);
+        let http = Http::new(&HashMap::from([
+            ("test_endpoint".into(), format!("{origin}/v1.0")),
+            ("access_token".into(), "test".into()),
+        ]))?;
+        let drive = Drive {
+            http,
+            drive_id: "drive".into(),
+            root_id: "root".into(),
+            drive_root_id: "root".into(),
+        };
+        let calls = Arc::new(Mutex::new(0));
+        let received = calls.clone();
+        let router = Router::new()
+            .fallback(
+                move |method: Method, uri: Uri, headers: HeaderMap, data: Bytes| {
+                    let received = received.clone();
+                    let signed = format!("{origin}/upload?token=private");
+                    async move {
+                        let mut count = received.lock().unwrap();
+                        *count += 1;
+                        let path = uri.path();
+                        if path == "/upload" {
+                            assert_eq!(uri.query(), Some("token=private"));
+                            assert!(!headers.contains_key(header::AUTHORIZATION));
+                        } else {
+                            assert_eq!(headers[header::AUTHORIZATION], "Bearer test");
+                        }
+                        let (status, value) = match *count {
+                            1 => {
+                                assert_eq!(method, Method::POST);
+                                assert_eq!(
+                                    path,
+                                    "/v1.0/drives/drive/items/root:/data.bin:/createUploadSession"
+                                );
+                                let body: Value = serde_json::from_slice(&data).unwrap();
+                                assert_eq!(
+                                    body["item"]["@microsoft.graph.conflictBehavior"],
+                                    "fail"
+                                );
+                                assert_eq!(body["item"]["name"], "data.bin");
+                                assert_eq!(
+                                    body["item"]["fileSystemInfo"]["lastModifiedDateTime"],
+                                    "2024-06-15T12:30:45Z"
+                                );
+                                (StatusCode::OK, json!({"uploadUrl":signed}))
+                            }
+                            2 | 6 => {
+                                assert_eq!(method, Method::PUT);
+                                assert_eq!(path, "/upload");
+                                assert_eq!(
+                                    headers[header::CONTENT_RANGE],
+                                    "bytes 0-10485759/10485761"
+                                );
+                                assert_eq!(headers[header::CONTENT_LENGTH], "10485760");
+                                assert_eq!(data.len(), CHUNK as usize);
+                                assert!(data.iter().all(|b| *b == 0));
+                                (
+                                    StatusCode::ACCEPTED,
+                                    json!({"nextExpectedRanges":["10485760-"]}),
+                                )
+                            }
+                            3 => {
+                                assert_eq!(method, Method::PUT);
+                                assert_eq!(path, "/upload");
+                                assert_eq!(
+                                    headers[header::CONTENT_RANGE],
+                                    "bytes 10485760-10485760/10485761"
+                                );
+                                assert_eq!(headers[header::CONTENT_LENGTH], "1");
+                                assert_eq!(data.as_ref(), b"!");
+                                (StatusCode::CREATED, fixture_item("\"v1\""))
+                            }
+                            4 | 7 | 9 => {
+                                assert_eq!(method, Method::GET);
+                                assert_eq!(path, "/v1.0/drives/drive/items/item");
+                                let tag = if *count == 4 { "\"v1\"" } else { "\"v2\"" };
+                                (StatusCode::OK, fixture_item(tag))
+                            }
+                            5 => {
+                                assert_eq!(method, Method::POST);
+                                assert_eq!(
+                                    path,
+                                    "/v1.0/drives/drive/items/item/createUploadSession"
+                                );
+                                assert_eq!(headers[header::IF_MATCH], "\"v1\"");
+                                let body: Value = serde_json::from_slice(&data).unwrap();
+                                assert_eq!(
+                                    body["item"]["fileSystemInfo"]["lastModifiedDateTime"],
+                                    "2024-06-15T12:30:45Z"
+                                );
+                                (StatusCode::OK, json!({"uploadUrl":signed}))
+                            }
+                            8 => {
+                                assert_eq!(method, Method::DELETE);
+                                assert_eq!(path, "/upload");
+                                (StatusCode::OK, json!({}))
+                            }
+                            _ => panic!("unexpected upload request"),
+                        };
+                        (status, Json(value))
+                    }
+                },
+            )
+            .layer(DefaultBodyLimit::max(CHUNK as usize));
+        runtime.spawn(async move { axum::serve(socket, router).await.unwrap() });
+
+        let mut source = tempfile::tempfile()?;
+        source.seek(SeekFrom::Start(CHUNK))?;
+        source.write_all(b"!")?;
+        source.set_modified(
+            super::super::unix_to_system_time(
+                super::super::parse_rfc3339("2024-06-15T12:30:45Z")?,
+            )
+            .unwrap(),
+        )?;
+        let item = drive.upload("root", "data.bin", None, &mut source)?;
+        assert_eq!(item.etag, "\"v1\"");
+        for expected_calls in [8, 9] {
+            let err = drive
+                .upload("root", "data.bin", Some(&item), &mut source)
+                .unwrap_err();
+            assert!(err.to_string().contains("target changed"));
+            assert_eq!(*calls.lock().unwrap(), expected_calls);
+            source.set_len(0)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fragment_source_is_bounded_and_detects_changes() -> Result<()> {
+        let mut f = tempfile::tempfile()?;
+        f.set_len(CHUNK + 1)?;
+        let before = f.metadata()?;
+        assert_eq!(read_block(&mut f, before.len())?.len() as u64, CHUNK);
+        assert_eq!(read_block(&mut f, 1)?.len(), 1);
+        assert!(read_block(&mut f, 1).is_err());
+        check_source(&f, &before)?;
+        f.write_all(&[1])?;
+        assert!(check_source(&f, &before).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn accept_only_a_single_remaining_suffix() {
+        for valid in ["16-", "16-31"] {
+            assert_eq!(
+                next_offset(&json!({"nextExpectedRanges": [valid]}), 32).unwrap(),
+                16
+            );
+        }
+        for invalid in [
+            json!([]),
+            json!(["16-17", "19-"]),
+            json!(["32-"]),
+            json!(["bad"]),
+            json!(["16-10"]),
+            json!(["16-32"]),
+            json!([16]),
+        ] {
+            assert!(next_offset(&json!({"nextExpectedRanges": invalid}), 32).is_err());
+        }
+    }
+
+    #[test]
+    fn upload_session_rejects_untrusted_upload_url_without_leaking_secret() -> Result<()> {
+        use super::super::http::Http;
+        use axum::{Json, Router};
+        use std::collections::HashMap;
+
+        crate::remote_store::initialize_tls();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let socket = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))?;
+        let origin = format!("http://{}", socket.local_addr()?);
+        let router = Router::new().fallback(|| async {
+            (
+                StatusCode::OK,
+                Json(json!({"uploadUrl": "https://169.254.169.254/upload?cap=topsecret"})),
+            )
+        });
+        runtime.spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let drive = Drive {
+            http: Http::new(&HashMap::from([
+                ("test_endpoint".into(), format!("{origin}/v1.0")),
+                ("access_token".into(), "test".into()),
+            ]))?,
+            drive_id: "drive".into(),
+            root_id: "root".into(),
+            drive_root_id: "root".into(),
+        };
+        let mut source = tempfile::tempfile()?;
+        source.set_len(SIMPLE_UPLOAD_LIMIT + 1)?;
+        let err = drive
+            .upload("root", "large.bin", None, &mut source)
+            .unwrap_err();
+        assert!(!format!("{err:#}").contains("topsecret"));
+        Ok(())
+    }
+
+    #[test]
+    fn files_over_4_mib_use_upload_session_and_verify_returned_hashes() -> Result<()> {
+        use super::super::http::Http;
+        use axum::{
+            extract::DefaultBodyLimit,
+            http::{HeaderMap, Uri},
+            Json, Router,
+        };
+        use std::{
+            collections::HashMap,
+            io::SeekFrom,
+            sync::{Arc, Mutex},
+        };
+
+        crate::remote_store::initialize_tls();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let socket = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))?;
+        let origin = format!("http://{}", socket.local_addr()?);
+        let drive = Drive {
+            http: Http::new(&HashMap::from([
+                ("test_endpoint".into(), format!("{origin}/v1.0")),
+                ("access_token".into(), "test".into()),
+            ]))?,
+            drive_id: "drive".into(),
+            root_id: "root".into(),
+            drive_root_id: "root".into(),
+        };
+        let total = SIMPLE_UPLOAD_LIMIT + 1;
+        let bad_hash = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(0usize));
+        let router = Router::new()
+            .fallback({
+                let bad_hash = bad_hash.clone();
+                let calls = calls.clone();
+                move |method: Method, uri: Uri, headers: HeaderMap, data: Bytes| {
+                    let signed = format!("{origin}/session");
+                    let bad = bad_hash.load(std::sync::atomic::Ordering::SeqCst);
+                    let calls = calls.clone();
+                    async move {
+                        *calls.lock().unwrap() += 1;
+                        if method == Method::POST {
+                            assert_eq!(
+                                uri.path(),
+                                "/v1.0/drives/drive/items/root:/five.bin:/createUploadSession"
+                            );
+                            return (StatusCode::OK, Json(json!({"uploadUrl": signed})));
+                        }
+                        assert_eq!(method, Method::PUT);
+                        assert_eq!(uri.path(), "/session");
+                        assert_eq!(
+                            headers[header::CONTENT_RANGE],
+                            format!("bytes 0-{}/{total}", total - 1)
+                        );
+                        let hashes = if bad {
+                            json!({"quickXorHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAA="})
+                        } else {
+                            super::super::hashes::compute_all(&data)
+                        };
+                        (
+                            StatusCode::CREATED,
+                            Json(json!({
+                                "id": "five",
+                                "name": "five.bin",
+                                "size": total,
+                                "file": {"hashes": hashes},
+                                "eTag": "\"v1\"",
+                                "parentReference": {"driveId": "drive", "id": "root"},
+                                "fileSystemInfo": {"lastModifiedDateTime": "2026-01-02T03:04:05Z"}
+                            })),
+                        )
+                    }
+                }
+            })
+            .layer(DefaultBodyLimit::max(CHUNK as usize));
+        runtime.spawn(async move { axum::serve(socket, router).await.unwrap() });
+
+        let mut source = tempfile::tempfile()?;
+        source.seek(SeekFrom::Start(SIMPLE_UPLOAD_LIMIT))?;
+        source.write_all(b"X")?;
+        let item = drive.upload("root", "five.bin", None, &mut source)?;
+        assert_eq!(item.id, "five");
+        assert!(item.hashes.quick_xor.is_some());
+        assert_eq!(*calls.lock().unwrap(), 2);
+
+        bad_hash.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = drive
+            .upload("root", "five.bin", None, &mut source)
+            .unwrap_err();
+        assert!(err.to_string().contains("quickXorHash"));
+        Ok(())
+    }
+
+    #[test]
+    fn upload_session_resumes_from_next_expected_ranges_after_503() -> Result<()> {
+        use super::super::http::Http;
+        use axum::{
+            extract::DefaultBodyLimit,
+            http::{HeaderMap, Uri},
+            Json, Router,
+        };
+        use std::{
+            collections::HashMap,
+            io::SeekFrom,
+            sync::{Arc, Mutex},
+        };
+
+        crate::remote_store::initialize_tls();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let socket = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))?;
+        let origin = format!("http://{}", socket.local_addr()?);
+        let drive = Drive {
+            http: Http::new(&HashMap::from([
+                ("test_endpoint".into(), format!("{origin}/v1.0")),
+                ("access_token".into(), "test".into()),
+            ]))?,
+            drive_id: "drive".into(),
+            root_id: "root".into(),
+            drive_root_id: "root".into(),
+        };
+        let total = CHUNK + 1;
+        let step = Arc::new(Mutex::new(0usize));
+        let router = Router::new()
+            .fallback({
+                let step = step.clone();
+                move |method: Method, uri: Uri, headers: HeaderMap, data: Bytes| {
+                    let signed = format!("{origin}/resume-session");
+                    let step = step.clone();
+                    async move {
+                        let mut s = step.lock().unwrap();
+                        *s += 1;
+                        match *s {
+                            1 => {
+                                assert_eq!(method, Method::POST);
+                                (StatusCode::OK, Json(json!({"uploadUrl": signed})))
+                            }
+                            // First fragment fails with 503 after server actually received it.
+                            2 => {
+                                assert_eq!(method, Method::PUT);
+                                assert_eq!(uri.path(), "/resume-session");
+                                assert_eq!(
+                                    headers[header::CONTENT_RANGE],
+                                    format!("bytes 0-{}/{total}", CHUNK - 1)
+                                );
+                                (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})))
+                            }
+                            // Client queries session status via GET {uploadUrl}; server confirms offset CHUNK.
+                            3 => {
+                                assert_eq!(method, Method::GET);
+                                assert_eq!(uri.path(), "/resume-session");
+                                assert!(!headers.contains_key(header::AUTHORIZATION));
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({"nextExpectedRanges": [format!("{CHUNK}-")]})),
+                                )
+                            }
+                            // Client resumes cleanly at final 1-byte fragment without replaying chunk 0!
+                            4 => {
+                                assert_eq!(method, Method::PUT);
+                                assert_eq!(uri.path(), "/resume-session");
+                                assert_eq!(
+                                    headers[header::CONTENT_RANGE],
+                                    format!("bytes {CHUNK}-{CHUNK}/{total}")
+                                );
+                                assert_eq!(data.as_ref(), b"Z");
+                                (StatusCode::CREATED, Json(fixture_item("\"resumed-v1\"")))
+                            }
+                            n => panic!("unexpected upload resume step {n}: {method} {uri}"),
+                        }
+                    }
+                }
+            })
+            .layer(DefaultBodyLimit::max(CHUNK as usize));
+        runtime.spawn(async move { axum::serve(socket, router).await.unwrap() });
+
+        let mut source = tempfile::tempfile()?;
+        source.seek(SeekFrom::Start(CHUNK))?;
+        source.write_all(b"Z")?;
+        let item = drive.upload("root", "data.bin", None, &mut source)?;
+        assert_eq!(item.etag, "\"resumed-v1\"");
+        assert_eq!(*step.lock().unwrap(), 4);
+        Ok(())
+    }
+}
