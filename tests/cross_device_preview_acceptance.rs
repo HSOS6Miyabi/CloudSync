@@ -8,15 +8,16 @@ use cloudsync::{
     desktop_preview::Source,
     immutable_pack::{self, Domain, Format, GroupMode, PackBuilder, Placement},
     local_managed_repository::{preview_access_telemetry, reset_preview_access_telemetry},
-    managed_local_profile::{
-        resident_owner::{
-            ReadOnlyResidentPreviewHost, RevocationGate, SharedNativePublicationGrant,
-        },
-        run, Action, Compression as ManagedCompression, ManagedSession, MASTER_ENV,
-    },
     processor_policy::{self, Compression, Effective, Kind, NameMode, Patch, Policy, Rule},
     repository_key_codec::{pack_binding, KeySuite, PublicParameters},
     server::Server,
+};
+#[cfg(windows)]
+use cloudsync::managed_local_profile::{
+    resident_owner::{
+        ReadOnlyResidentPreviewHost, RevocationGate, SharedNativePublicationGrant,
+    },
+    run, Action, Compression as ManagedCompression, ManagedSession, MASTER_ENV,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -683,6 +684,7 @@ fn verify_http_206_pack_range_fetch(
     Ok((range_body, final_obs))
 }
 
+#[cfg(windows)]
 fn with_master<T>(master: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
     std::env::set_var(MASTER_ENV, master);
     f()
@@ -987,6 +989,7 @@ const ORDERED_ACCEPTANCE_FILES: [(&str, &str); 6] = [
     ("PPTX", "roadmap.pptx"),
 ];
 
+#[cfg(windows)]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct PublishedFileExpectation {
     format: String,
@@ -1003,6 +1006,7 @@ struct PublishedFileExpectation {
     pack_record_stored_bytes: u64,
 }
 
+#[cfg(windows)]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct DeviceABundleManifest {
     schema: u32,
