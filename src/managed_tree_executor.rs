@@ -24,7 +24,7 @@ impl RemoteExecutor{
    plain(state,true)?;
    #[cfg(windows)] crate::managed_local_security::private_dir(state)?;
    let state=state.canonicalize()?;ensure!(!state.starts_with(&root)&&!root.starts_with(&state),"state/workspace overlap");
-   let path=state.join("remote-outbox.sqlite");if initialize{fs::OpenOptions::new().create_new(true).write(true).open(&path)?;fs::create_dir(state.join("objects"))?;}else{plain(&path,false)?;plain(&state.join("objects"),true)?;}
+   let path=state.join("remote-outbox.sqlite");if initialize{#[cfg(windows)]{drop(crate::managed_local_security::open_move_locked(&path,true)?);crate::managed_local_security::create_private(&state.join("objects"))?;}#[cfg(not(windows))]{fs::OpenOptions::new().create_new(true).write(true).open(&path)?;fs::create_dir(state.join("objects"))?;}}else{plain(&path,false)?;plain(&state.join("objects"),true)?;}
    let db=Connection::open(path)?;db.busy_timeout(std::time::Duration::from_secs(10))?;db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;")?;
    let root_key=model::file_key(&root,&plain(&root,true)?);let state_key=model::file_key(&state,&plain(&state,true)?);ensure!(!root_key.is_empty()&&!state_key.is_empty(),"executor root identity unavailable");
    let binding=serde_json::to_string(&(root.to_str().context("invalid root")?,scope,owner,authority_id,&root_key,&state_key))?;
@@ -69,7 +69,15 @@ impl RemoteExecutor{
    let condition=match action{TreeAction::DeleteRemote{path,..}=>Some(LocalCondition::Missing{path:path.clone()}),TreeAction::MoveRemote{from,to,bytes,..}=>Some(LocalCondition::Moved{from:from.clone(),to:to.clone(),digest:bytes.digest.clone(),size:bytes.size}),_=>None};
    if let Some(check)=condition.as_ref(){if !self.condition_holds(check)?{return Ok(Apply::Deferred)}}
    let stage_id=if let Some(content)=content{
-      ensure!(content.size<=self.limit,"planned object exceeds budget");let source=self.source(path)?;let temp=tempfile::tempdir_in(&self.state)?;let area=StagingArea::create(&temp.path().join("staging"))?;let st=area.snapshot(&source,self.limit)?;ensure!(st.identity()==content,"local changed after planning");let sid=uuid::Uuid::new_v4().simple().to_string();let archive=self.state.join("objects").join(&sid);let mut t=tempfile::NamedTempFile::new_in(self.state.join("objects"))?;st.read_verified(&mut t)?;t.as_file().sync_all()?;#[cfg(windows)] crate::managed_local_security::private_file(t.path())?;t.persist_noclobber(&archive).map_err(|e|anyhow::anyhow!("durable stage publication: {}",e.error))?;Some(sid)
+      ensure!(content.size<=self.limit,"planned object exceeds budget");let source=self.source(path)?;let temp=tempfile::tempdir_in(&self.state)?;let area=StagingArea::create(&temp.path().join("staging"))?;let st=area.snapshot(&source,self.limit)?;ensure!(st.identity()==content,"local changed after planning");let sid=uuid::Uuid::new_v4().simple().to_string();let archive=self.state.join("objects").join(&sid);
+      #[cfg(windows)]{
+       let tmp=self.state.join("objects").join(format!(".tmp-{}",uuid::Uuid::new_v4().simple()));
+       let mut t=crate::managed_local_security::open_move_locked(&tmp,true)?;
+       let published=(||->Result<()>{st.read_verified(&mut t)?;t.sync_all()?;crate::managed_local_security::private_file_locked(&t)?;crate::managed_local_security::rename_locked(&t,&archive)?;Ok(())})();
+       if let Err(err)=published{let _=crate::managed_local_security::delete_locked(&t);return Err(err);}
+      }
+      #[cfg(not(windows))]{let mut t=tempfile::NamedTempFile::new_in(self.state.join("objects"))?;st.read_verified(&mut t)?;t.as_file().sync_all()?;t.persist_noclobber(&archive).map_err(|e|anyhow::anyhow!("durable stage publication: {}",e.error))?;}
+      Some(sid)
    }else{None};
    let rid=uuid::Uuid::new_v4().simple().to_string();let r=c.prepare(lease,&rid,&id,expected,intent,content.map_or("",|x|x.digest.as_str()),content.map(|x|x.size),path,a)?;
    self.db.execute("INSERT INTO op VALUES(?1,?2,?3,?4,?5,'pending')",params![r.request,serde_json::to_string(&r)?,stage_id,condition.as_ref().map(serde_json::to_string).transpose()?,policy])?;

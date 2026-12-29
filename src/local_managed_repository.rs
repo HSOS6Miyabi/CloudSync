@@ -238,12 +238,35 @@ fn digest_copy(source:&Path,cap:u64,to:&mut dyn Write)->Result<(String,u64)>{
  let(mut h,mut n,mut buf)=(blake3::Hasher::new(),0u64,[0;65536]);loop{let k=f.read(&mut buf)?;if k==0{break}n=n.checked_add(k as u64).context("size overflow")?;ensure!(n<=cap,"object size");to.write_all(&buf[..k])?;h.update(&buf[..k]);}
  ensure!(id(source)?==before&&n==meta.len(),"source changed");Ok((h.finalize().to_hex().to_string(),n))
 }
+#[cfg(windows)]
+struct OwnedStageFile{path:PathBuf,file:Option<File>}
+#[cfg(windows)]
+impl OwnedStageFile{
+ fn new_in(dir:&Path)->Result<Self>{
+  let path=dir.join(format!(".staging-{}",uuid::Uuid::new_v4().simple()));
+  let file=crate::managed_local_security::create_owned_staging_file(&path)?;
+  Ok(Self{path,file:Some(file)})
+ }
+ fn path(&self)->&Path{&self.path}
+ fn as_file(&self)->&File{self.file.as_ref().expect("owned stage handle")}
+}
+#[cfg(windows)]
+impl Write for OwnedStageFile{
+ fn write(&mut self,buf:&[u8])->std::io::Result<usize>{self.file.as_mut().expect("owned stage handle").write(buf)}
+ fn flush(&mut self)->std::io::Result<()>{self.file.as_mut().expect("owned stage handle").flush()}
+}
+#[cfg(windows)]
+impl Drop for OwnedStageFile{
+ fn drop(&mut self){drop(self.file.take());let _=fs::remove_file(&self.path);}
+}
 fn create_verified(dst:&Path,source:&Path,hash:&str,size:u64,cap:u64,guard:impl Fn()->Result<()>)->Result<()>{
  ensure!(opaque(hash)&&size<=cap,"invalid immutable reference");guard()?;let parent=dst.parent().context("parent")?;
- let mut stage=tempfile::Builder::new().prefix(".staging-").tempfile_in(parent)?;
+ #[cfg(windows)] let mut stage=OwnedStageFile::new_in(parent)?;
+ #[cfg(not(windows))] let mut stage=tempfile::Builder::new().prefix(".staging-").tempfile_in(parent)?;
  ensure!(digest_copy(source,size,&mut stage)?==(hash.to_owned(),size),"source integrity");stage.as_file().sync_all()?;
  ensure!(digest_copy(stage.path(),size,&mut std::io::sink())?==(hash.to_owned(),size),"stage integrity");guard()?;
  match fs::hard_link(stage.path(),dst){Ok(())=>{},Err(e)if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.into())}
+ drop(stage);
  guard()?;ensure!(digest_copy(dst,size,&mut std::io::sink())?==(hash.to_owned(),size),"immutable collision");sync_parent(parent)
 }
 fn gen(dir:&Path,n:u64)->PathBuf{dir.join(format!("generation-{n:020}"))}
@@ -253,8 +276,10 @@ fn latest(dir:&Path)->Result<u64>{let(mut max,mut count)=(0,0u64);for e in fs::r
  let n=n.parse::<u64>()?;ensure!(n>0,"zero generation");ordinary(&e.path(),false)?;max=max.max(n);count+=1;}ensure!(max==count,"generation gap");Ok(max)}
 fn publish(dir:&Path,expected:u64,sealed:&[u8],cap:usize,guard:impl Fn()->Result<()>)->Result<()>{
  ensure!(!sealed.is_empty()&&sealed.len()<=cap,"metadata size");guard()?;ensure!(latest(dir)?==expected,"generation conflict");
- let mut stage=tempfile::Builder::new().prefix(".staging-").tempfile_in(dir)?;stage.write_all(sealed)?;stage.as_file().sync_all()?;guard()?;
- fs::hard_link(stage.path(),gen(dir,expected.checked_add(1).context("generation overflow")?))?;sync_parent(dir)
+ #[cfg(windows)] let mut stage=OwnedStageFile::new_in(dir)?;
+ #[cfg(not(windows))] let mut stage=tempfile::Builder::new().prefix(".staging-").tempfile_in(dir)?;
+ stage.write_all(sealed)?;stage.as_file().sync_all()?;guard()?;
+ fs::hard_link(stage.path(),gen(dir,expected.checked_add(1).context("generation overflow")?))?;drop(stage);sync_parent(dir)
 }
 pub struct LocalManagedRepository<'a,A:Authority>{root:PathBuf,identity:String,marker:Marker,dirs:[String;5],authority:&'a A}
 impl<'a,A:Authority> LocalManagedRepository<'a,A>{

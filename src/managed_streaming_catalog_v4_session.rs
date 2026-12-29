@@ -250,12 +250,12 @@ fn managed_streaming_v4_explicit_owner_first_put_cold_no_replay()->Result<()>{
     // No process-global env writes: these are the same private owned
     // implementations called by CLI wrappers after reading local secrets.
     let base=std::env::temp_dir().canonicalize()?;
-    let owned=base.join(format!("v4o-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+    let owned=base.join(format!("o-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
     security::create_private(&owned)?;let lease=RootLease::open(&owned)?;
     let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
     for p in [&w,&s,&o]{security::create_private(p)?;}
     let source=w.join("a.bin");let expected=vec![0x4bu8;4*1024*1024+17];
-    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;f.write_all(&expected)?;f.sync_all()?;drop(f);
+    let mut f=security::open_move_locked(&source,true)?;f.write_all(&expected)?;f.sync_all()?;drop(f);
     let secret="synthetic-owned-v4-master";
     assert!(init_owned(&s,&w,&r,"a.bin","off",false,4194304,false,secret,None).is_err());
     assert!(absent(&r).is_ok());exact_names(&s,&[])?;
@@ -400,12 +400,12 @@ fn second_selected_fixture(fault:u8)->Result<()>{
         assert_eq!(classify_second_result(true,Ok(SecondOutcome::CommittedGeneration2))?,SecondOutcome::CommittedGeneration2);
     }
     let base=std::env::temp_dir().canonicalize()?;
-    let owned=base.join(format!("v4n-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+    let owned=base.join(format!("n-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
     security::create_private(&owned)?;let lease=RootLease::open(&owned)?;
     let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
     for p in [&w,&s,&o]{security::create_private(p)?;}
     let source=w.join("a.bin");let mut first=vec![0x4bu8;4*1024*1024+17];
-    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;
+    let mut f=security::open_move_locked(&source,true)?;
     f.write_all(&first)?;f.sync_all()?;drop(f);
     let secret="synthetic-v4-next-master";init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
     let(owner,key,codec)=open_owner(&s,secret)?;
@@ -421,7 +421,7 @@ fn second_selected_fixture(fault:u8)->Result<()>{
     // Same selected path, different physical file is not authority for a
     // successor. Replace/restore only this synthetic fixture before any state write.
     let saved_source=w.join("fixture-original.bin");fs::rename(&source,&saved_source)?;
-    let mut replacement=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;
+    let mut replacement=security::open_move_locked(&source,true)?;
     replacement.write_all(&first)?;replacement.sync_all()?;drop(replacement);
     assert!(sync_next_owned(&owner,&key,&codec,"a.bin",1,None,0).is_err());
     assert!(absent(&journal.join("next")).is_ok());fs::remove_file(&source)?;fs::rename(&saved_source,&source)?;
@@ -521,13 +521,13 @@ fn managed_streaming_v4_second_split_to_nonsplit_current_proof()->Result<()>{
     // committed primary split, then same physical source becomes smaller.
     // No native registration, ID7 publication/clear or ordinary sync entry.
     let base=std::env::temp_dir().canonicalize()?;
-    let owned=base.join(format!("v4sn-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+    let owned=base.join(format!("sn-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
     security::create_private(&owned)?;let lease=RootLease::open(&owned)?;
     let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
     for p in [&w,&s,&o]{security::create_private(p)?;}
     let source=w.join("a.bin");let first=vec![0x4bu8;4*1024*1024+17];
     let smaller=vec![0xd3u8;4095];
-    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;
+    let mut f=security::open_move_locked(&source,true)?;
     f.write_all(&first)?;f.sync_all()?;drop(f);
     let secret="synthetic-v4-split-to-single-master";
     let init=init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
@@ -613,12 +613,12 @@ fn managed_streaming_v4_second_split_to_nonsplit_current_proof()->Result<()>{
 fn managed_streaming_v4_chain_seed_and_prepare_third_from_actual_history()->Result<()>{
     use super::successor::chain::PreparedThirdOutcome;
     let base=std::env::temp_dir().canonicalize()?;
-    let owned=base.join(format!("v4cseed-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+    let owned=base.join(format!("c-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
     security::create_private(&owned)?;let lease=RootLease::open(&owned)?;
     let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
     for p in [&w,&s,&o]{security::create_private(p)?;}
     let source=w.join("a.bin");let mut expected=vec![0x6du8;4*1024*1024+17];
-    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;f.write_all(&expected)?;f.sync_all()?;drop(f);
+    let mut f=security::open_move_locked(&source,true)?;f.write_all(&expected)?;f.sync_all()?;drop(f);
     let secret="synthetic-real-v4-chain-seed-master";init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
     let(owner,key,codec)=open_owner(&s,secret)?;
     assert_eq!(put_owned(&owner,&key,&codec,"a.bin",None)?["generation"],1);
@@ -785,12 +785,12 @@ fn third_transaction_fixture(fault:u8)->Result<()>{
         Ok(out)
     }
     let base=std::env::temp_dir().canonicalize()?;
-    let owned=base.join(format!("v4c3tx-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+    let owned=base.join(format!("t-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
     security::create_private(&owned)?;let lease=RootLease::open(&owned)?;
     let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
     for dir in [&w,&s,&o]{security::create_private(dir)?;}
     let source=w.join("a.bin");let mut expected=vec![0x9du8;4*1024*1024+11];
-    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;f.write_all(&expected)?;f.sync_all()?;drop(f);
+    let mut f=security::open_move_locked(&source,true)?;f.write_all(&expected)?;f.sync_all()?;drop(f);
     let secret="synthetic-v4-third-transaction";init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
     let(owner,key,codec)=open_owner(&s,secret)?;
     assert_eq!(put_owned(&owner,&key,&codec,"a.bin",None)?["generation"],1);

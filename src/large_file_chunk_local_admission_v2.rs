@@ -1040,8 +1040,8 @@ mod tests {
         let workspace = private(&temp.path().join("workspace"))?;
         let state = private(&temp.path().join("v3-state"))?;
         let data: Vec<u8> = (0..4 * 1024 * 1024 + 17).map(|i| (i % 251) as u8).collect();
-        let file = workspace.join("fresh.bin"); fs::write(&file, &data)?;
-        let excluded = workspace.join("excluded.bin"); fs::write(&excluded,b"owned excluded sibling")?;
+        let file = workspace.join("fresh.bin"); security::fixture_write_owned_file(&file, &data)?;
+        let excluded = workspace.join("excluded.bin"); security::fixture_write_owned_file(&excluded,b"owned excluded sibling")?;
         let before = (security::identity(&excluded,false)?,fs::read(&excluded)?);
         let revision = Cell::new(1u64);
         let observe = || Ok(SelectionObservationV3 { binding: ctx.binding.clone(), repo_id: ctx.repo_id.clone(), profile_scope: "a".repeat(64), selection_revision: revision.get(), selection: crate::allow_roots::Selection::Only(vec!["fresh.bin".into()]), policy_revision: 1, excluded: false });
@@ -1082,7 +1082,7 @@ mod tests {
         let state=private(&temp.path().join("v3-state"))?;
         let file=workspace.join("fresh.bin");
         let data=vec![31u8;4*1024*1024+17];
-        fs::write(&file,&data)?;
+        security::fixture_write_owned_file(&file,&data)?;
         let identity=security::identity(&file,false)?;
         let revision=Cell::new(1u64);
         let mut selected=SelectedSourceV3::begin(&workspace,&state,&ctx,&key,||
@@ -1132,10 +1132,10 @@ mod tests {
     fn v3_explicit_profile_authenticated_selection_and_first_baseline() -> Result<()> {
         use super::super::split_catalog_v3::{attachment::selection::session::{FirstSessionOutcomeV3, FirstV3Session}, SplitCatalogOptInV3};
         let temp=tempfile::tempdir()?; let (authority,_)=fixture(temp.path())?;
-        let workspace=private(&temp.path().join("workspace"))?;let state=private(&temp.path().join("v3-profile"))?;
+        let workspace=private(&temp.path().join("w"))?;let state=private(&temp.path().join("s"))?;
         let data:Vec<u8>=(0..4*1024*1024+17).map(|i|(i%251) as u8).collect();
-        let file=workspace.join("fresh.bin");fs::write(&file,&data)?;
-        let excluded=workspace.join("excluded.bin");fs::write(&excluded,b"selected profile exclusion fixture")?;
+        let file=workspace.join("fresh.bin");security::fixture_write_owned_file(&file,&data)?;
+        let excluded=workspace.join("excluded.bin");security::fixture_write_owned_file(&excluded,b"selected profile exclusion fixture")?;
         let source_before=security::identity(&file,false)?;let excluded_before=(security::identity(&excluded,false)?,fs::read(&excluded)?);
         let selection=crate::allow_roots::Selection::Only(vec!["fresh.bin".into()]);
         let opt=SplitCatalogOptInV3::FreshInternalRepository;let master="synthetic-v3-real-profile-master";
@@ -1197,12 +1197,12 @@ mod tests {
         };
         let temp=tempfile::tempdir()?;
         let (authority,_)=fixture(temp.path())?;
-        let workspace=private(&temp.path().join("workspace"))?;
-        let state=private(&temp.path().join("profile"))?;
-        let output_root=private(&temp.path().join("output"))?;
+        let workspace=private(&temp.path().join("w"))?;
+        let state=private(&temp.path().join("s"))?;
+        let output_root=private(&temp.path().join("o"))?;
         let source=workspace.join("fresh.bin");
         let size=8*1024*1024+17u64;
-        let mut file=fs::OpenOptions::new().create_new(true).write(true).open(&source)?;
+        let mut file=security::open_move_locked(&source,true)?;
         let mut remaining=size; let mut offset=0u64; let mut block=[0u8;64*1024];
         let mut expected=blake3::Hasher::new();
         while remaining>0 {

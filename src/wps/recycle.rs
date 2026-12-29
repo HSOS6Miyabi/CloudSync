@@ -862,14 +862,6 @@ mod tests {
 
     #[test]
     fn guarded_restore_qualifies_exact_generation_verifies_bytes_and_refuses_conflict_or_replay() {
-        let now_ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let ts_gen1 = now_ts - 600;
-        let ts_gen2 = now_ts - 590;
-        let ts_restored = now_ts - 550;
-        let ts_conflict = now_ts - 500;
         let payload_gen1 = b"exact original generation 1 v2 payload";
         let sha1_gen1 = sha1_hex(payload_gen1);
         let sha256_gen1 = sha256_hex(payload_gen1);
@@ -904,29 +896,34 @@ mod tests {
                 }
                 ["GET", p] if p.starts_with("/api/v5/groups/100/files?") => {
                     if conflict_srv.load(Ordering::SeqCst) {
+                        let m_conflict = now_unix_secs().unwrap_or(1700000100) - 100;
                         http_json(&format!(
-                            r#"{{"result":"ok","files":[{{"id":999,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":1,"fsize":12,"fsha":"0123456789abcdef0123456789abcdef01234567","mtime":{ts_conflict},"deleted":false}}],"next_offset":-1}}"#
+                            r#"{{"result":"ok","files":[{{"id":999,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":1,"fsize":12,"fsha":"0123456789abcdef0123456789abcdef01234567","mtime":{m_conflict},"deleted":false}}],"next_offset":-1}}"#,
                         ))
                     } else if restored_srv.load(Ordering::SeqCst) {
+                        let m_restored = now_unix_secs().unwrap_or(1700000050) - 50;
                         http_json(&format!(
-                            r#"{{"result":"ok","files":[{{"id":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":{ts_restored},"deleted":false}}],"next_offset":-1}}"#
+                            r#"{{"result":"ok","files":[{{"id":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":{m_restored},"deleted":false}}],"next_offset":-1}}"#
                         ))
                     } else {
                         http_json(r#"{"result":"ok","files":[],"next_offset":-1}"#)
                     }
                 }
                 ["GET", p] if p.starts_with("/api/v5/recycles?") => {
+                    let now = now_unix_secs().unwrap_or(1700000600);
+                    let m1 = now - 600;
+                    let m2 = now - 590;
                     if restored_srv.load(Ordering::SeqCst) {
                         http_json(&format!(
                             r#"{{"result":"ok","expire":7776000,"recycles":[
-                                {{"fileid":602,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":1,"fsize":{size_gen2},"fsha":"{sha1_g2_srv}","mtime":{ts_gen2},"deleted":true}}
+                                {{"fileid":602,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":1,"fsize":{size_gen2},"fsha":"{sha1_g2_srv}","mtime":{m2},"deleted":true}}
                             ]}}"#
                         ))
                     } else {
                         http_json(&format!(
                             r#"{{"result":"ok","expire":7776000,"recycles":[
-                                {{"fileid":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":{ts_gen1},"deleted":true}},
-                                {{"fileid":602,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":1,"fsize":{size_gen2},"fsha":"{sha1_g2_srv}","mtime":{ts_gen2},"deleted":true}}
+                                {{"fileid":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":{m1},"deleted":true}},
+                                {{"fileid":602,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":1,"fsize":{size_gen2},"fsha":"{sha1_g2_srv}","mtime":{m2},"deleted":true}}
                             ]}}"#
                         ))
                     }
@@ -938,9 +935,12 @@ mod tests {
                     restored_srv.store(true, Ordering::SeqCst);
                     http_json(r#"{"result":"ok","groupid":100,"parentid":300,"dest":"probe"}"#)
                 }
-                ["GET", p] if p.starts_with("/api/v5/files/601/metadata") => http_json(&format!(
-                    r#"{{"result":"ok","fileinfo":{{"id":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":{ts_restored},"deleted":false}}}}"#
-                )),
+                ["GET", p] if p.starts_with("/api/v5/files/601/metadata") => {
+                    let m_restored = now_unix_secs().unwrap_or(1700000050) - 50;
+                    http_json(&format!(
+                        r#"{{"result":"ok","fileinfo":{{"id":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":{m_restored},"deleted":false}}}}"#
+                    ))
+                }
                 ["GET", "/blob/601"] => http_response("200 OK", "application/octet-stream", payload_gen1),
                 _ => http_json(r#"{"result":"unexpected"}"#),
             }
@@ -1039,13 +1039,6 @@ mod tests {
 
     #[test]
     fn postflight_detects_toctou_server_auto_rename_and_holds_journal() {
-        let now_ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let ts_deleted = now_ts - 600;
-        let ts_conflict = now_ts - 550;
-        let ts_renamed = now_ts - 549;
         let payload = b"toctou payload";
         let sha1 = sha1_hex(payload);
         let size = payload.len() as i64;
@@ -1060,29 +1053,38 @@ mod tests {
                 ["POST", "/passport/secure/api/grant_token"] => http_json(r#"{"result":"ok","exp":3600}"#),
                 ["GET", p] if p.starts_with("/api/v5/groups/100/files?") => {
                     if restored_srv.load(Ordering::SeqCst) {
+                        let now = now_unix_secs().unwrap_or(1700000600);
+                        let m_occ = now - 50;
+                        let m_ren = now - 49;
                         // Simulate concurrent writer taking "doc.txt" right before recover so WPS renamed 601 -> "doc(1).txt"
                         http_json(&format!(
                             r#"{{"result":"ok","files":[
-                                {{"id":888,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":1,"fsize":4,"fsha":"0000000000000000000000000000000000000000","mtime":{ts_conflict},"deleted":false}},
-                                {{"id":601,"groupid":100,"parentid":300,"fname":"doc(1).txt","ftype":"file","fver":1,"fsize":{size},"fsha":"{sha1_srv}","mtime":{ts_renamed},"deleted":false}}
+                                {{"id":888,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":1,"fsize":4,"fsha":"0000000000000000000000000000000000000000","mtime":{m_occ},"deleted":false}},
+                                {{"id":601,"groupid":100,"parentid":300,"fname":"doc(1).txt","ftype":"file","fver":1,"fsize":{size},"fsha":"{sha1_srv}","mtime":{m_ren},"deleted":false}}
                             ],"next_offset":-1}}"#
                         ))
                     } else {
                         http_json(r#"{"result":"ok","files":[],"next_offset":-1}"#)
                     }
                 }
-                ["GET", p] if p.starts_with("/api/v5/recycles?") => http_json(&format!(
-                    r#"{{"result":"ok","expire":7776000,"recycles":[
-                        {{"fileid":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":1,"fsize":{size},"fsha":"{sha1_srv}","mtime":{ts_deleted},"deleted":true}}
-                    ]}}"#
-                )),
+                ["GET", p] if p.starts_with("/api/v5/recycles?") => {
+                    let m_del = now_unix_secs().unwrap_or(1700000600) - 600;
+                    http_json(&format!(
+                        r#"{{"result":"ok","expire":7776000,"recycles":[
+                            {{"fileid":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":1,"fsize":{size},"fsha":"{sha1_srv}","mtime":{m_del},"deleted":true}}
+                        ]}}"#
+                    ))
+                }
                 ["POST", "/api/v3/recycles/batch/recover"] => {
                     restored_srv.store(true, Ordering::SeqCst);
                     http_json(r#"{"result":"ok","groupid":100,"parentid":300,"dest":"probe"}"#)
                 }
-                ["GET", p] if p.starts_with("/api/v5/files/601/metadata") => http_json(&format!(
-                    r#"{{"result":"ok","fileinfo":{{"id":601,"groupid":100,"parentid":300,"fname":"doc(1).txt","ftype":"file","fver":1,"fsize":{size},"fsha":"{sha1_srv}","mtime":{ts_renamed},"deleted":false}}}}"#
-                )),
+                ["GET", p] if p.starts_with("/api/v5/files/601/metadata") => {
+                    let m_ren = now_unix_secs().unwrap_or(1700000600) - 49;
+                    http_json(&format!(
+                        r#"{{"result":"ok","fileinfo":{{"id":601,"groupid":100,"parentid":300,"fname":"doc(1).txt","ftype":"file","fver":1,"fsize":{size},"fsha":"{sha1_srv}","mtime":{m_ren},"deleted":false}}}}"#
+                    ))
+                }
                 _ => http_json(r#"{"result":"unexpected"}"#),
             }
         });

@@ -1039,7 +1039,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    ensure!(fs::symlink_metadata(&candidate).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound)&&
        fs::symlink_metadata(&retained).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"fixture names occupied");
    let bytes=fs::read(&dest)?;ensure!(bytes.len() as u64==r.after.size,"fixture bytes changed");
-   let mut out=fs::OpenOptions::new().write(true).create_new(true).open(&candidate)?;
+   let mut out=security::open_move_locked(&candidate,true)?;
    out.write_all(&bytes)?;out.sync_all()?;drop(out);
    let candidate_id=security::identity(&candidate,false)?;
    ensure!(candidate_id!=expected_id&&security::acl_fingerprint(&candidate)?==a.fingerprint&&

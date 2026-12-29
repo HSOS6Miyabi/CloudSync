@@ -790,7 +790,7 @@ mod tests{
     use super::*;
     #[test]
     fn managed_streaming_v4_watch_control_durable_request_observation_no_restart()->Result<()>{
-        let base=std::env::temp_dir().canonicalize()?;let owned=base.join(format!("v4wc-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let base=std::env::temp_dir().canonicalize()?;let owned=base.join(format!("wc-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
         security::create_private(&owned)?;let root=RootLease::open(&owned)?;
         let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");
         for p in [&w,&s]{security::create_private(p)?;}
@@ -883,12 +883,12 @@ mod tests{
 
     #[test]
     fn managed_streaming_v4_watch_controlled_real_poll_pause_wake_stop_no_restart()->Result<()>{
-        let base=std::env::temp_dir().canonicalize()?;let owned=base.join(format!("v4wca-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let base=std::env::temp_dir().canonicalize()?;let owned=base.join(format!("wa-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
         security::create_private(&owned)?;let root=RootLease::open(&owned)?;
         let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let out=owned.join("o");
         for p in [&w,&s,&out]{security::create_private(p)?;}
         let source=w.join("a.bin");let mut bytes=vec![0x31u8;4*1024*1024+9];
-        let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;file.write_all(&bytes)?;file.sync_all()?;drop(file);
+        let mut file=security::open_move_locked(&source,true)?;file.write_all(&bytes)?;file.sync_all()?;drop(file);
         let source_id=security::identity(&source,false)?;let secret="synthetic-v4-controlled-watch-real";
         init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
         let(owner,key,codec)=open_owner(&s,secret)?;let c=fixed_path(&owner)?;initialize(&owner,&key,&c)?;
@@ -956,12 +956,12 @@ mod tests{
             }
             let mut out=std::collections::BTreeMap::new();walk(root,root,&mut out)?;Ok(out)
         }
-        let base=std::env::temp_dir().canonicalize()?;let owned=base.join(format!("v4wcr-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let base=std::env::temp_dir().canonicalize()?;let owned=base.join(format!("wr-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
         security::create_private(&owned)?;let root=RootLease::open(&owned)?;
         let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let out=owned.join("o");
         for p in [&w,&s,&out]{security::create_private(p)?;}
         let source=w.join("a.bin");let renamed=w.join("renamed.bin");let bytes=vec![0x47u8;4*1024*1024+13];
-        let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;
+        let mut file=security::open_move_locked(&source,true)?;
         file.write_all(&bytes)?;file.sync_all()?;drop(file);
         let original_id=security::identity(&source,false)?;let secret="synthetic-v4-paused-rename";
         init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
@@ -1001,12 +1001,12 @@ mod tests{
 
     #[test]
     fn managed_streaming_v4_control_explicit_rearm_retains_old_epoch_and_actual_history()->Result<()>{
-        let base=std::env::temp_dir().canonicalize()?;let owned=base.join(format!("v4wre-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let base=std::env::temp_dir().canonicalize()?;let owned=base.join(format!("we-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
         security::create_private(&owned)?;let root=RootLease::open(&owned)?;
         let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
         for dir in [&w,&s,&o]{security::create_private(dir)?;}
         let source=w.join("a.bin");let mut expected=vec![0x39u8;4*1024*1024+7];
-        let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;file.write_all(&expected)?;file.sync_all()?;drop(file);
+        let mut file=security::open_move_locked(&source,true)?;file.write_all(&expected)?;file.sync_all()?;drop(file);
         let source_id=security::identity(&source,false)?;let secret="synthetic-v4-explicit-rearm";
         init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
         let(owner,key,codec)=open_owner(&s,secret)?;let path=fixed_path(&owner)?;initialize(&owner,&key,&path)?;
@@ -1078,12 +1078,12 @@ mod tests{
             }
             let mut out=std::collections::BTreeMap::new();walk(root,&mut out)?;Ok(out)
         }
-        let base=std::env::temp_dir().canonicalize()?;let owned=base.join(format!("v4wrl-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let base=std::env::temp_dir().canonicalize()?;let owned=base.join(format!("wl-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
         security::create_private(&owned)?;let root=RootLease::open(&owned)?;
         let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
         for dir in [&w,&s,&o]{security::create_private(dir)?;}
         let source=w.join("a.bin");let mut bytes=vec![0x41u8;4*1024*1024+5];
-        let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;file.write_all(&bytes)?;file.sync_all()?;drop(file);
+        let mut file=security::open_move_locked(&source,true)?;file.write_all(&bytes)?;file.sync_all()?;drop(file);
         let id=security::identity(&source,false)?;let secret="synthetic-v4-explicit-later-rearm";
         let change=|value:u8|->Result<()>{
             let mut file=fs::OpenOptions::new().write(true).open(&source)?;file.write_all(&[value])?;file.sync_all()?;drop(file);

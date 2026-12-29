@@ -96,7 +96,8 @@ pub(in super::super) fn settle_with_hooks(root:&Path,state:&Path,execute:bool,ma
     let stage=r.stage.as_ref().context("WPS replacement stage fact missing")?;
     let mut remaining=max_bytes;
     let mut current=observe(&names.active,&[(stage,"recorded_download")],&mut remaining)?;
-    let mut original=observe(&names.old,&[(&r.old,"recorded_original")],&mut remaining)?;
+    let quarantined_old=r.quarantined_old();
+    let mut original=observe(&names.old,&[(&quarantined_old,"recorded_original")],&mut remaining)?;
     ensure!(current.status=="recorded_download"&&original.status=="recorded_original"&&absent(&names.stage),
         "WPS replacement not exact already-published; all files and pending retained");
     let mut proof=proposed_baseline(&db,&state,&r,&mut remaining)?;

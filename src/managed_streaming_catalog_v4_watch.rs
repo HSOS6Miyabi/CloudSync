@@ -341,7 +341,7 @@ mod tests{
         let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
         for p in [&w,&s,&o]{security::create_private(p)?;}
         let source=w.join("a.bin");let initial=vec![0x55;4*1024*1024+17];
-        let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;
+        let mut f=security::open_move_locked(&source,true)?;
         f.write_all(&initial)?;f.sync_all()?;drop(f);
         let init=init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,SECRET,None)?;
         assert_eq!(init["generation"],0);assert_eq!(init["automatic_sync"],false);
@@ -411,13 +411,13 @@ mod tests{
         exact_names(&f.s.join(JOURNAL),&[])?;
         // Explicit new watch of the same selected path in a still-empty
         // marker4 profile. This first generation captures the real new ID.
-        let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&f.source)?;
+        let mut file=security::open_move_locked(&f.source,true)?;
         file.write_all(&f.initial)?;file.sync_all()?;drop(file);
         let result=watch_owned(&f.s,"a.bin",SECRET,None,2,1,Some(pinned.clone()),|_|anyhow::bail!("must not wait"))?;
         assert_eq!(statuses(&result)?,vec!["committed_first"]);assert_eq!(result["status"],"poll_budget_complete");
         assert_eq!(result["terminal_hold"],false);let old_head=fs::read(gen(&f.r.join(DIRS[1]),1))?;
         let old_id=file_id(&f.source)?;let saved=f.w.join("fixture-original.bin");fs::rename(&f.source,&saved)?;
-        let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&f.source)?;
+        let mut file=security::open_move_locked(&f.source,true)?;
         file.write_all(&f.initial)?;file.sync_all()?;drop(file);assert_ne!(file_id(&f.source)?,old_id);
         let conflict=watch_owned(&f.s,"a.bin",SECRET,None,2,4,Some(pinned),|_|anyhow::bail!("must not wait"))?;
         assert_eq!(statuses(&conflict)?,vec!["source_identity_conflict"]);assert_eq!(conflict["generation"],1);

@@ -1312,7 +1312,7 @@ mod tests{
         let(template,route,binding,repo)=crate::managed_streaming_catalog_v4_model::fixture_first_wire_v4();
         let template_row=template.first_row_scope()?;
         let base=std::env::temp_dir().canonicalize()?;
-        let owned=base.join(format!("v4c3-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
+        let owned=base.join(format!("c3-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
         security::create_private(&owned)?;let lease=RootLease::open(&owned)?;
         let w=owned.join("w");let r=owned.join("r");let j=owned.join("j");
         for p in [&w,&r,&j]{security::create_private(p)?;}

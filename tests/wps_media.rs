@@ -21,14 +21,19 @@ const TOKEN: &str = "cloudsync-wps-media-integration-token";
 const GROUP: i64 = 2_522_670_793;
 
 fn jpeg(width: u16, height: u16) -> Vec<u8> {
-    let mut b = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x10];
-    b.extend_from_slice(&[0u8; 14]);
-    b.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
-    b.extend_from_slice(&height.to_be_bytes());
-    b.extend_from_slice(&width.to_be_bytes());
-    b.extend_from_slice(&[0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
-    b.extend_from_slice(&[0xFF, 0xD9]);
-    b
+    let pixels = image::RgbImage::from_fn(width as u32, height as u32, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, 120])
+    });
+    let mut bytes = Vec::new();
+    image::ImageEncoder::write_image(
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes),
+        pixels.as_raw(),
+        width as u32,
+        height as u32,
+        image::ExtendedColorType::Rgb8,
+    )
+    .unwrap();
+    bytes
 }
 
 fn png(width: u32, height: u32) -> Vec<u8> {
@@ -122,9 +127,14 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
         .route("/api/v5/files/{file_id}/metadata", get({
             move |State(c): State<WpsCounters>, Path(file_id): Path<i64>| async move {
                 c.metadata.fetch_add(1, Ordering::SeqCst);
+                let (fname, fsize, fsha) = if file_id == 501 {
+                    ("cloud-only.jpg", 18, "2222222222222222222222222222222222222222")
+                } else {
+                    ("photo.jpg", 17, "1111111111111111111111111111111111111111")
+                };
                 Json(json!({
                     "result":"ok",
-                    "fileinfo":{"fileid":file_id,"groupid":GROUP,"parentid":0,"fname":"photo.jpg","fsize":17,"physical_size":17,"fsha":"abc123","ftype":"file","fver":1,"ctime":1776329719i64,"mtime":1776329719i64,"user_nickname":"Test Owner","link_id":"linkid","link_url":"https://www.kdocs.cn/l/linkid"},
+                    "fileinfo":{"fileid":file_id,"groupid":GROUP,"parentid":0,"fname":fname,"fsize":fsize,"physical_size":fsize,"fsha":fsha,"ftype":"file","fver":1,"ctime":1776329719i64,"mtime":1776329719i64,"user_nickname":"Test Owner","link_id":"linkid","link_url":"https://www.kdocs.cn/l/linkid"},
                     "groupinfo":{"groupid":GROUP,"name":"Test Space","type":"corpspecial","ctime":1745816112i64,"mtime":1745816112i64,"corpid":619603640i64},
                     "file_zone":{"bucket":"wps-file","region":"beijing","vendor":"obscn"},
                     "file_acl":{"modify":"1"},
@@ -175,8 +185,11 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
         conn.execute("CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID", []).unwrap();
         // Real sync initialization persists this exact marker even with no transforms.
         conn.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); INSERT INTO wps_meta VALUES('transform_fingerprint','off');").unwrap();
-        for (path, remote_id, entry) in [("photo.jpg", 502i64, &photo), ("cloud-only.jpg", 501i64, &cloud_only)] {
-            let row = json!({"kind":"file","hash":entry.hash,"size":entry.size,"group_id":GROUP,"remote_id":remote_id,"fver":1,"remote_size":entry.size,"fsha":"abc123"});
+        for (path, remote_id, fsha, entry) in [
+            ("photo.jpg", 502i64, "1111111111111111111111111111111111111111", &photo),
+            ("cloud-only.jpg", 501i64, "2222222222222222222222222222222222222222", &cloud_only),
+        ] {
+            let row = json!({"kind":"file","hash":entry.hash,"size":entry.size,"group_id":GROUP,"remote_id":remote_id,"fver":1,"remote_mtime":1776329719i64,"remote_size":entry.size,"fsha":fsha});
             conn.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2)", rusqlite::params![path, row.to_string()]).unwrap();
         }
         drop(conn);
@@ -242,7 +255,7 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
         assert_eq!(source,None);
         assert_eq!(local_calls.load(Ordering::SeqCst),0);
         assert!(counters.race.lock().unwrap().is_none(),"race hook must actually run");
-        assert_eq!((counters.thumbnail.load(Ordering::SeqCst),counters.signed.load(Ordering::SeqCst),counters.metadata.load(Ordering::SeqCst)),(calls_before.0+1,calls_before.1+1,calls_before.2));
+        assert_eq!((counters.thumbnail.load(Ordering::SeqCst),counters.signed.load(Ordering::SeqCst),counters.metadata.load(Ordering::SeqCst)),(calls_before.0+1,calls_before.1+1,calls_before.2+2));
     }
 
     // An independently configured media companion must not consult the vendor

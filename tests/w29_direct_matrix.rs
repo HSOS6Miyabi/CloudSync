@@ -241,24 +241,33 @@ fn w29_direct_crash_journal_all_boundaries_recovery() -> Result<()> {
         d.sync(true)?;
     }
 
+    // Valid 32-char lowercase hex op_ids (enforced by validate_pending_row).
+    const OP_PU_SETTLE: &str = "11111111111111111111111111111111";
+    const OP_PC_SETTLE: &str = "22222222222222222222222222222222";
+    const OP_DL_SETTLE: &str = "33333333333333333333333333333333";
+    const OP_DR_RB: &str = "44444444444444444444444444444444";
+    const OP_PU_HELD: &str = "55555555555555555555555555555555";
+
     // Prepare 5 simultaneous crashed journal records across distinct files:
-    // (a) PUSH_UPDATE already completed on remote before DB commit -> SETTLED
+    // (a) PUSH_UPDATE already completed on remote before DB commit
+    //     (non-Windows -> SETTLED; Windows Local without physical receipt -> HOLD_PENDING)
     fs::write(root.join("push_settled.txt"), b"push-v1-done")?;
     fs::write(peer.join("files/push_settled.txt"), b"push-v1-done")?;
 
-    // (b) PULL_CREATE with complete verified stage ready -> SETTLED
+    // (b) PULL_CREATE with complete verified stage ready
+    //     (non-Windows -> SETTLED; Windows without pull receipt -> HOLD_PENDING)
     fs::write(peer.join("files/pull_create_settled.txt"), b"pull-create-v1")?;
     fs::write(
-        root.join(".cloudsync-work/bidir-stage-op_pc_settle"),
+        root.join(format!(".cloudsync-work/bidir-stage-{OP_PC_SETTLE}")),
         b"pull-create-v1",
     )?;
 
-    // (c) DELETE_LOCAL already moved to deleted-op_dl_settle and remote absent -> SETTLED
+    // (c) DELETE_LOCAL already moved to deleted-<op> and remote absent -> SETTLED
     let local_arch = root.join(".cloudsync-work/bidirectional-archive");
     fs::create_dir_all(&local_arch)?;
     fs::rename(
         root.join("del_local_settled.txt"),
-        local_arch.join("deleted-op_dl_settle"),
+        local_arch.join(format!("deleted-{OP_DL_SETTLE}")),
     )?;
     fs::remove_file(peer.join("files/del_local_settled.txt"))?;
 
@@ -273,11 +282,11 @@ fn w29_direct_crash_journal_all_boundaries_recovery() -> Result<()> {
         let db = Connection::open(state.join("direct.db"))?;
         db.execute(
             "INSERT INTO direct_bidirectional_journal_v1 VALUES
-             ('op_pu_settle','push_settled.txt','PUSH_UPDATE',?1,?2,?3,?4,NULL,'PENDING'),
-             ('op_pc_settle','pull_create_settled.txt','PULL_CREATE',NULL,NULL,?5,?6,NULL,'PENDING'),
-             ('op_dl_settle','del_local_settled.txt','DELETE_LOCAL',?7,?8,NULL,NULL,NULL,'PENDING'),
-             ('op_dr_rb','del_remote_settled.txt','DELETE_REMOTE',?9,?10,NULL,NULL,NULL,'PENDING'),
-             ('op_pu_held','conflict_held.txt','PUSH_UPDATE',?11,?12,?13,?14,NULL,'PENDING')",
+             (?15,'push_settled.txt','PUSH_UPDATE',?1,?2,?3,?4,NULL,'PENDING'),
+             (?16,'pull_create_settled.txt','PULL_CREATE',NULL,NULL,?5,?6,NULL,'PENDING'),
+             (?17,'del_local_settled.txt','DELETE_LOCAL',?7,?8,NULL,NULL,NULL,'PENDING'),
+             (?18,'del_remote_settled.txt','DELETE_REMOTE',?9,?10,NULL,NULL,NULL,'PENDING'),
+             (?19,'conflict_held.txt','PUSH_UPDATE',?11,?12,?13,?14,NULL,'PENDING')",
             params![
                 7i64,
                 model::digest(b"push-v0"),
@@ -293,6 +302,11 @@ fn w29_direct_crash_journal_all_boundaries_recovery() -> Result<()> {
                 model::digest(b"held-v0"),
                 13i64,
                 model::digest(b"held-local-v1"),
+                OP_PU_SETTLE,
+                OP_PC_SETTLE,
+                OP_DL_SETTLE,
+                OP_DR_RB,
+                OP_PU_HELD,
             ],
         )?;
     }
@@ -322,22 +336,36 @@ fn w29_direct_crash_journal_all_boundaries_recovery() -> Result<()> {
             |r| r.get(0),
         )?)
     };
-    assert_eq!(state_of("op_pu_settle")?, "SETTLED");
-    assert_eq!(state_of("op_pc_settle")?, "SETTLED");
-    assert_eq!(state_of("op_dl_settle")?, "SETTLED");
-    assert_eq!(state_of("op_dr_rb")?, "ROLLED_BACK");
-    assert_eq!(state_of("op_pu_held")?, "CONFLICT_HELD");
+    #[cfg(windows)]
+    {
+        // Unreceipted Local PUSH_UPDATE and PULL_CREATE fail closed on Windows (HOLD_PENDING -> stays PENDING).
+        assert_eq!(state_of(OP_PU_SETTLE)?, "PENDING");
+        assert_eq!(state_of(OP_PC_SETTLE)?, "PENDING");
+        assert!(!root.join("pull_create_settled.txt").exists());
+        assert_eq!(
+            fs::read(root.join(format!(".cloudsync-work/bidir-stage-{OP_PC_SETTLE}")))?,
+            b"pull-create-v1"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(state_of(OP_PU_SETTLE)?, "SETTLED");
+        assert_eq!(state_of(OP_PC_SETTLE)?, "SETTLED");
+        assert_eq!(
+            fs::read(root.join("pull_create_settled.txt"))?,
+            b"pull-create-v1"
+        );
+    }
+    assert_eq!(state_of(OP_DL_SETTLE)?, "SETTLED");
+    assert_eq!(state_of(OP_DR_RB)?, "ROLLED_BACK");
+    assert_eq!(state_of(OP_PU_HELD)?, "CONFLICT_HELD");
 
     // Content & archive readbacks
     assert_eq!(fs::read(root.join("push_settled.txt"))?, b"push-v1-done");
     assert_eq!(store.read_all("files/push_settled.txt")?, b"push-v1-done");
-    assert_eq!(
-        fs::read(root.join("pull_create_settled.txt"))?,
-        b"pull-create-v1"
-    );
     assert!(!root.join("del_local_settled.txt").exists());
     assert!(store.stat("files/del_local_settled.txt")?.is_none());
-    verify_local_archive_contains(&root, "deleted-op_dl_settle", b"del-l-v0")?;
+    verify_local_archive_contains(&root, &format!("deleted-{OP_DL_SETTLE}"), b"del-l-v0")?;
 
     // Rolled-back DELETE_REMOTE was subsequently executed cleanly in the same pass with archive!
     assert!(!root.join("del_remote_settled.txt").exists());
@@ -997,160 +1025,69 @@ fn w29_direct_s3_loopback_universal_matrix_full_readback() -> Result<()> {
     Ok(())
 }
 
-/// 6. Affected-protocol regression: real Windows OpenSSH (`sshd.exe` + `sftp-server.exe`)
-/// loopback full 8-stage universal matrix with native `posix-rename` & `copy-data`,
-/// dual-side `previous-*` / `deleted-*` archive readback, and `SYNC SFTP CAPABILITIES` banner handling.
+/// 6. Affected-protocol regression: Direct SFTP fail-closed confinement hold.
+/// Ordinary and bidirectional Direct SFTP remain held with
+/// `SFTP_DIRECT_CONFINEMENT_UNAVAILABLE` until server-side path confinement
+/// is qualified (see `docs/DIRECT-SFTP-CONFINEMENT-HOLD-20261229-ZH.md`).
 #[cfg(windows)]
 #[test]
 fn w29_direct_sftp_openssh_universal_matrix_full_readback() -> Result<()> {
-    use std::net::{TcpListener, TcpStream};
-    use std::process::{Child, Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    struct SshdDropGuard(Option<Child>);
-    impl Drop for SshdDropGuard {
-        fn drop(&mut self) {
-            if let Some(mut c) = self.0.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-        }
-    }
-
-    let sshd_exe = PathBuf::from(r"C:\Windows\System32\OpenSSH\sshd.exe");
-    let sftp_server = PathBuf::from(r"C:\Windows\System32\OpenSSH\sftp-server.exe");
-    let ssh_keygen = PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh-keygen.exe");
-    ensure!(sshd_exe.is_file(), "OpenSSH sshd.exe missing");
-    ensure!(sftp_server.is_file(), "OpenSSH sftp-server.exe missing");
-    ensure!(ssh_keygen.is_file(), "OpenSSH ssh-keygen.exe missing");
-
     let tmp = tempfile::Builder::new()
-        .prefix("cs-w29-f0-sftp-matrix-")
+        .prefix("cs-w29-f0-sftp-hold-")
         .tempdir()?;
     let canon_tmp = fs::canonicalize(tmp.path())?;
     let canon_str = canon_tmp.to_string_lossy();
     let clean_base = PathBuf::from(canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str));
 
     let sftp_storage_dir = clean_base.join("openssh_root");
+    let local_root = clean_base.join("local");
+    let state_dir = clean_base.join("state");
     fs::create_dir_all(&sftp_storage_dir)?;
-    let host_key = clean_base.join("ssh_host_rsa");
-    let user_key = clean_base.join("ssh_user_rsa");
-    let auth_keys = clean_base.join("authorized_keys");
-    let known_hosts = clean_base.join("known_hosts");
-    let sshd_cfg = clean_base.join("sshd_config");
-    let pid_file = clean_base.join("sshd.pid");
+    fs::create_dir_all(&local_root)?;
+    fs::write(local_root.join("probe.txt"), b"held-local-bytes")?;
 
-    for kp in [&host_key, &user_key] {
-        let out = Command::new(&ssh_keygen)
-            .args(["-q", "-t", "rsa", "-b", "2048", "-m", "PEM", "-N", ""])
-            .arg("-f")
-            .arg(kp)
-            .output()
-            .context("invoke ssh-keygen")?;
-        ensure!(
-            out.status.success(),
-            "ssh-keygen failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    fs::copy(format!("{}.pub", user_key.display()), &auth_keys)?;
-
-    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-    let host_pub_raw = fs::read_to_string(format!("{}.pub", host_key.display()))?;
-    let pub_parts: Vec<&str> = host_pub_raw.split_whitespace().collect();
-    ensure!(pub_parts.len() >= 2, "malformed OpenSSH host public key");
-    fs::write(
-        &known_hosts,
-        format!("[127.0.0.1]:{port} {} {}\n", pub_parts[0], pub_parts[1]),
-    )?;
-
-    let cfg_text = format!(
-        "Port {port}\n\
-         ListenAddress 127.0.0.1\n\
-         HostKey \"{}\"\n\
-         PidFile \"{}\"\n\
-         AuthorizedKeysFile \"{}\"\n\
-         StrictModes no\n\
-         PubkeyAuthentication yes\n\
-         PasswordAuthentication no\n\
-         KbdInteractiveAuthentication no\n\
-         Subsystem sftp {}\n",
-        host_key.to_string_lossy().replace('\\', "/"),
-        pid_file.to_string_lossy().replace('\\', "/"),
-        auth_keys.to_string_lossy().replace('\\', "/"),
-        sftp_server.to_string_lossy().replace('\\', "/"),
-    );
-    fs::write(&sshd_cfg, cfg_text)?;
-
-    let mut sshd_child = Command::new(&sshd_exe)
-        .args(["-D", "-e", "-f"])
-        .arg(&sshd_cfg)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("spawn OpenSSH sshd.exe")?;
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut listening = false;
-    while Instant::now() < deadline {
-        if let Some(st) = sshd_child.try_wait()? {
-            anyhow::bail!("OpenSSH sshd.exe exited prematurely: {st}");
-        }
-        if TcpStream::connect_timeout(
-            &format!("127.0.0.1:{port}").parse().unwrap(),
-            Duration::from_millis(200),
-        )
-        .is_ok()
-        {
-            listening = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(80));
-    }
-    let _guard = SshdDropGuard(Some(sshd_child));
-    ensure!(listening, "OpenSSH sshd.exe did not listen on 127.0.0.1:{port}");
-
-    let current_user = std::env::var("USERNAME").context("USERNAME env missing")?;
     let sftp_root_unix = format!("/{}", sftp_storage_dir.to_string_lossy().replace('\\', "/"));
-
     let sftp_cfg = Config {
         backend: "sftp".into(),
         options: BTreeMap::from([
-            ("endpoint".into(), format!("sftp://127.0.0.1:{port}")),
+            ("endpoint".into(), "sftp://127.0.0.1:22".into()),
             ("root".into(), sftp_root_unix),
-            ("user".into(), current_user),
-            ("private_key".into(), user_key.to_string_lossy().into_owned()),
-            (
-                "known_hosts".into(),
-                known_hosts.to_string_lossy().into_owned(),
-            ),
+            ("user".into(), "synthetic-user".into()),
+            ("private_key".into(), clean_base.join("unused_key").to_string_lossy().into_owned()),
+            ("known_hosts".into(), clean_base.join("unused_known_hosts").to_string_lossy().into_owned()),
         ]),
         credentials: BTreeMap::new(),
     };
     let storage_json = clean_base.join("storage-sftp.json");
     fs::write(&storage_json, serde_json::to_string_pretty(&sftp_cfg)?)?;
 
-    let params = DirectMatrixParams {
-        backend_label: "sftp-openssh-loopback".into(),
-        storage_config_path: storage_json,
-        verify_storage_config_path: None,
-        cloudsync_bin: PathBuf::from(env!("CARGO_BIN_EXE_cloudsync")),
-        scratch_dir: clean_base.join("matrix-work"),
-        extra_env: BTreeMap::new(),
-    };
-
-    let receipt = run_universal_direct_matrix(&params)?;
-    assert_eq!(receipt.total_stages, 8);
-    assert_eq!(receipt.passed_stages, 8);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .args([
+            "direct",
+            "--root",
+            &local_root.to_string_lossy(),
+            "--state",
+            &state_dir.to_string_lossy(),
+            "--storage",
+            &storage_json.to_string_lossy(),
+            "--sync-bidirectional",
+            "--initialize",
+            "--once",
+        ])
+        .env("CLOUDSYNC_USN_ACCESS", "off")
+        .output()
+        .context("invoke cloudsync direct for held SFTP")?;
     ensure!(
-        receipt.total_sftp_server_copies_observed >= 1,
-        "expected OpenSSH copy-data server-side copy to be exercised and verified"
+        !out.status.success(),
+        "Direct SFTP bidirectional sync must fail closed under confinement hold"
     );
-    maybe_write_evidence_receipt("sftp-openssh-universal-matrix-receipt.json", &receipt)?;
-    println!(
-        "W29_F0_SFTP_MATRIX_RECEIPT {}",
-        serde_json::to_string(&receipt)?
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(
+        stderr.contains("SFTP_DIRECT_CONFINEMENT_UNAVAILABLE"),
+        "expected SFTP_DIRECT_CONFINEMENT_UNAVAILABLE on stderr, got: {stderr}"
     );
+    assert_eq!(fs::read(local_root.join("probe.txt"))?, b"held-local-bytes");
+    assert_eq!(fs::read_dir(&sftp_storage_dir)?.count(), 0);
     Ok(())
 }
 

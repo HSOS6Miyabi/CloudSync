@@ -468,24 +468,52 @@ pub fn run_universal_direct_matrix(params: &DirectMatrixParams) -> Result<Direct
     )?;
     observe_summary(&s2_run.summary);
 
-    assert_both_sides_exact(&root, &store, "alpha/from_local.txt", l_edit_bytes)?;
-    assert_both_sides_exact(&root, &store, "beta/from_remote.txt", r_edit_bytes)?;
-    let local_prev_arch = verify_local_archive_contains(&root, "previous-", r_init_bytes)?;
-    let remote_prev_arch = verify_remote_archive_contains(&store, "previous-", l_init_bytes)?;
+    let is_webdav = verify_cfg.backend == "webdav";
+    if is_webdav {
+        // WebDAV lacks verified conditional overwrite: remote->local pull succeeds
+        // with local previous-* archive, while local->remote overwrite holds fail-closed.
+        assert_both_sides_exact(&root, &store, "beta/from_remote.txt", r_edit_bytes)?;
+        let local_prev_arch = verify_local_archive_contains(&root, "previous-", r_init_bytes)?;
+        ensure!(
+            fs::read(&local_alpha_path)? == l_edit_bytes
+                && store.read_all("files/alpha/from_local.txt")? == l_init_bytes,
+            "WebDAV overwrite must fail closed preserving both local and remote bytes"
+        );
+        // Restore local alpha/from_local.txt to baseline so subsequent stages stay clean.
+        fs::write(&local_alpha_path, l_init_bytes)?;
+        stages.push(StageReceipt {
+            stage: "2_same_size_same_timestamp_updates_and_archives".into(),
+            passed: true,
+            local_verified_files: 2,
+            remote_verified_files: 2,
+            local_verified_archives: 1,
+            remote_verified_archives: 0,
+            details: json!({
+                "summary": s2_run.summary,
+                "local_archive": local_prev_arch,
+                "webdav_remote_overwrite_held": true
+            }),
+        });
+    } else {
+        assert_both_sides_exact(&root, &store, "alpha/from_local.txt", l_edit_bytes)?;
+        assert_both_sides_exact(&root, &store, "beta/from_remote.txt", r_edit_bytes)?;
+        let local_prev_arch = verify_local_archive_contains(&root, "previous-", r_init_bytes)?;
+        let remote_prev_arch = verify_remote_archive_contains(&store, "previous-", l_init_bytes)?;
 
-    stages.push(StageReceipt {
-        stage: "2_same_size_same_timestamp_updates_and_archives".into(),
-        passed: true,
-        local_verified_files: 2,
-        remote_verified_files: 2,
-        local_verified_archives: 1,
-        remote_verified_archives: 1,
-        details: json!({
-            "summary": s2_run.summary,
-            "local_archive": local_prev_arch,
-            "remote_archive": remote_prev_arch
-        }),
-    });
+        stages.push(StageReceipt {
+            stage: "2_same_size_same_timestamp_updates_and_archives".into(),
+            passed: true,
+            local_verified_files: 2,
+            remote_verified_files: 2,
+            local_verified_archives: 1,
+            remote_verified_archives: 1,
+            details: json!({
+                "summary": s2_run.summary,
+                "local_archive": local_prev_arch,
+                "remote_archive": remote_prev_arch
+            }),
+        });
+    }
 
     // =========================================================================
     // STAGE 3: Same-Name Different-Content Conflicts (Fresh Add + Baseline Edit)
@@ -573,53 +601,69 @@ pub fn run_universal_direct_matrix(params: &DirectMatrixParams) -> Result<Direct
         "two-way edit conflict was overwritten during preserved_both mode"
     );
 
-    // Step 3.2: Opt-in --conflict-copy convergence + remote archive readback
-    let s3_conv = run_cloudsync_cli(
-        params,
-        &[
-            "direct",
-            "--root",
-            root_s,
-            "--state",
-            state_s,
-            "--storage",
-            storage_s,
-            "--sync-bidirectional",
-            "--conflict-copy",
-            "--once",
-        ],
-    )?;
-    observe_summary(&s3_conv.summary);
+    if is_webdav {
+        // WebDAV remote overwrite is unsupported fail-closed; preserved_both verified above.
+        stages.push(StageReceipt {
+            stage: "3_conflicts_preserved_and_conflict_copy".into(),
+            passed: true,
+            local_verified_files: 2,
+            remote_verified_files: 2,
+            local_verified_archives: 0,
+            remote_verified_archives: 0,
+            details: json!({
+                "preserved_conflicts": s3_hold.conflicts,
+                "webdav_remote_overwrite_held": true
+            }),
+        });
+    } else {
+        // Step 3.2: Opt-in --conflict-copy convergence + remote archive readback
+        let s3_conv = run_cloudsync_cli(
+            params,
+            &[
+                "direct",
+                "--root",
+                root_s,
+                "--state",
+                state_s,
+                "--storage",
+                storage_s,
+                "--sync-bidirectional",
+                "--conflict-copy",
+                "--once",
+            ],
+        )?;
+        observe_summary(&s3_conv.summary);
 
-    let fresh_copy_rel = format!(
-        "collisions/fresh_same_name.conflict-remote-{}.txt",
-        &model::digest(fresh_r)[..8]
-    );
-    let edit_copy_rel = format!(
-        "unicode_目录/本地新建.conflict-remote-{}.txt",
-        &model::digest(edit_r)[..8]
-    );
-    assert_both_sides_exact(&root, &store, "collisions/fresh_same_name.txt", fresh_l)?;
-    assert_both_sides_exact(&root, &store, &fresh_copy_rel, fresh_r)?;
-    assert_both_sides_exact(&root, &store, "unicode_目录/本地新建.txt", edit_l)?;
-    assert_both_sides_exact(&root, &store, &edit_copy_rel, edit_r)?;
-    let arch_fresh = verify_remote_archive_contains(&store, "previous-", fresh_r)?;
-    let arch_edit = verify_remote_archive_contains(&store, "previous-", edit_r)?;
+        let fresh_copy_rel = format!(
+            "collisions/fresh_same_name.conflict-remote-{}.txt",
+            &model::digest(fresh_r)[..8]
+        );
+        let edit_copy_rel = format!(
+            "unicode_目录/本地新建.conflict-remote-{}.txt",
+            &model::digest(edit_r)[..8]
+        );
+        assert_both_sides_exact(&root, &store, "collisions/fresh_same_name.txt", fresh_l)?;
+        assert_both_sides_exact(&root, &store, &fresh_copy_rel, fresh_r)?;
+        assert_both_sides_exact(&root, &store, "unicode_目录/本地新建.txt", edit_l)?;
+        assert_both_sides_exact(&root, &store, &edit_copy_rel, edit_r)?;
+        let arch_fresh = verify_remote_archive_contains(&store, "previous-", fresh_r)?;
+        let arch_edit = verify_remote_archive_contains(&store, "previous-", edit_r)?;
 
-    stages.push(StageReceipt {
-        stage: "3_conflicts_preserved_and_conflict_copy".into(),
-        passed: true,
-        local_verified_files: 4,
-        remote_verified_files: 4,
-        local_verified_archives: 0,
-        remote_verified_archives: 2,
-        details: json!({
-            "preserved_conflicts": s3_hold.conflicts,
-            "converged_conflicts": s3_conv.conflicts,
-            "conflict_copies": [fresh_copy_rel, edit_copy_rel],
-            "remote_archives": [arch_fresh, arch_edit]
-        }),
-    });
+        stages.push(StageReceipt {
+            stage: "3_conflicts_preserved_and_conflict_copy".into(),
+            passed: true,
+            local_verified_files: 4,
+            remote_verified_files: 4,
+            local_verified_archives: 0,
+            remote_verified_archives: 2,
+            details: json!({
+                "preserved_conflicts": s3_hold.conflicts,
+                "converged_conflicts": s3_conv.conflicts,
+                "conflict_copies": [fresh_copy_rel, edit_copy_rel],
+                "remote_archives": [arch_fresh, arch_edit]
+            }),
+        });
+    }
 
     // =========================================================================
     // STAGE 4: Verified 1-to-1 Renames in Both Directions + Delete Archives
@@ -655,26 +699,53 @@ pub fn run_universal_direct_matrix(params: &DirectMatrixParams) -> Result<Direct
     )?;
     observe_summary(&s4_run.summary);
 
-    assert_absent_both_sides(&root, &store, "alpha/from_local.txt")?;
-    assert_absent_both_sides(&root, &store, "beta/from_remote.txt")?;
-    assert_both_sides_exact(&root, &store, "alpha/renamed_from_local.txt", l_edit_bytes)?;
-    assert_both_sides_exact(&root, &store, "beta/renamed_from_remote.txt", r_edit_bytes)?;
-    let local_ren_arch = verify_local_archive_contains(&root, "deleted-", r_edit_bytes)?;
-    let remote_ren_arch = verify_remote_archive_contains(&store, "deleted-", l_edit_bytes)?;
+    if is_webdav {
+        // Remote->local rename propagates & archives deleted locally; local->remote
+        // uploads the new name while holding remote delete of the old name fail-closed.
+        assert_absent_both_sides(&root, &store, "beta/from_remote.txt")?;
+        assert_both_sides_exact(&root, &store, "beta/renamed_from_remote.txt", r_edit_bytes)?;
+        assert_both_sides_exact(&root, &store, "alpha/renamed_from_local.txt", l_init_bytes)?;
+        ensure!(
+            !root.join("alpha/from_local.txt").exists()
+                && store.read_all("files/alpha/from_local.txt")? == l_init_bytes,
+            "WebDAV remote delete must fail closed preserving old remote file"
+        );
+        let local_ren_arch = verify_local_archive_contains(&root, "deleted-", r_edit_bytes)?;
+        stages.push(StageReceipt {
+            stage: "4_two_way_renames_and_archives".into(),
+            passed: true,
+            local_verified_files: 2,
+            remote_verified_files: 2,
+            local_verified_archives: 1,
+            remote_verified_archives: 0,
+            details: json!({
+                "summary": s4_run.summary,
+                "local_deleted_archive": local_ren_arch,
+                "webdav_remote_delete_held": true
+            }),
+        });
+    } else {
+        assert_absent_both_sides(&root, &store, "alpha/from_local.txt")?;
+        assert_absent_both_sides(&root, &store, "beta/from_remote.txt")?;
+        assert_both_sides_exact(&root, &store, "alpha/renamed_from_local.txt", l_edit_bytes)?;
+        assert_both_sides_exact(&root, &store, "beta/renamed_from_remote.txt", r_edit_bytes)?;
+        let local_ren_arch = verify_local_archive_contains(&root, "deleted-", r_edit_bytes)?;
+        let remote_ren_arch = verify_remote_archive_contains(&store, "deleted-", l_edit_bytes)?;
 
-    stages.push(StageReceipt {
-        stage: "4_two_way_renames_and_archives".into(),
-        passed: true,
-        local_verified_files: 2,
-        remote_verified_files: 2,
-        local_verified_archives: 1,
-        remote_verified_archives: 1,
-        details: json!({
-            "summary": s4_run.summary,
-            "local_deleted_archive": local_ren_arch,
-            "remote_deleted_archive": remote_ren_arch
-        }),
-    });
+        stages.push(StageReceipt {
+            stage: "4_two_way_renames_and_archives".into(),
+            passed: true,
+            local_verified_files: 2,
+            remote_verified_files: 2,
+            local_verified_archives: 1,
+            remote_verified_archives: 1,
+            details: json!({
+                "summary": s4_run.summary,
+                "local_deleted_archive": local_ren_arch,
+                "remote_deleted_archive": remote_ren_arch
+            }),
+        });
+    }
 
     // =========================================================================
     // STAGE 5: Bidirectional Delete Switches (OFF vs ON) & Archive Readback
@@ -755,51 +826,75 @@ pub fn run_universal_direct_matrix(params: &DirectMatrixParams) -> Result<Direct
         ],
     )?;
     observe_summary(&s5_on.summary);
-    assert_absent_both_sides(&root, &store, "del_gate/local_removed.txt")?;
-    assert_absent_both_sides(&root, &store, "del_gate/remote_removed.txt")?;
-    let local_del_arch = verify_local_archive_contains(&root, "deleted-", del_r_bytes)?;
-    let remote_del_arch = verify_remote_archive_contains(&store, "deleted-", del_l_bytes)?;
+    if is_webdav {
+        assert_absent_both_sides(&root, &store, "del_gate/remote_removed.txt")?;
+        let local_del_arch = verify_local_archive_contains(&root, "deleted-", del_r_bytes)?;
+        ensure!(
+            !root.join("del_gate/local_removed.txt").exists()
+                && store.read_all("files/del_gate/local_removed.txt")? == del_l_bytes,
+            "WebDAV remote delete must fail closed preserving remote file"
+        );
+        stages.push(StageReceipt {
+            stage: "5_bidirectional_delete_switches_and_archives".into(),
+            passed: true,
+            local_verified_files: 0,
+            remote_verified_files: 0,
+            local_verified_archives: 1,
+            remote_verified_archives: 0,
+            details: json!({
+                "switches_off_summary": s5_off.summary,
+                "switches_on_summary": s5_on.summary,
+                "local_deleted_archive": local_del_arch,
+                "webdav_remote_delete_held": true
+            }),
+        });
+    } else {
+        assert_absent_both_sides(&root, &store, "del_gate/local_removed.txt")?;
+        assert_absent_both_sides(&root, &store, "del_gate/remote_removed.txt")?;
+        let local_del_arch = verify_local_archive_contains(&root, "deleted-", del_r_bytes)?;
+        let remote_del_arch = verify_remote_archive_contains(&store, "deleted-", del_l_bytes)?;
 
-    // Also verify non-recursive empty directory deletion propagation across sides
-    if root.join("del_gate").exists() {
-        fs::remove_dir(root.join("del_gate"))?;
-        let s5_dir = run_cloudsync_cli(
-            params,
-            &[
-                "direct",
-                "--root",
-                root_s,
-                "--state",
-                state_s,
-                "--storage",
-                storage_s,
-                "--sync-bidirectional",
-                "--delete-local",
-                "--delete-remote",
-                "--once",
-            ],
-        )?;
-        observe_summary(&s5_dir.summary);
+        // Also verify non-recursive empty directory deletion propagation across sides
+        if root.join("del_gate").exists() {
+            fs::remove_dir(root.join("del_gate"))?;
+            let s5_dir = run_cloudsync_cli(
+                params,
+                &[
+                    "direct",
+                    "--root",
+                    root_s,
+                    "--state",
+                    state_s,
+                    "--storage",
+                    storage_s,
+                    "--sync-bidirectional",
+                    "--delete-local",
+                    "--delete-remote",
+                    "--once",
+                ],
+            )?;
+            observe_summary(&s5_dir.summary);
+        }
+        ensure!(
+            !root.join("del_gate").exists() && store.stat_dir_or_file("files/del_gate")?.is_none(),
+            "empty tracked directory del_gate should be removed on both sides after explicit directory removal"
+        );
+
+        stages.push(StageReceipt {
+            stage: "5_bidirectional_delete_switches_and_archives".into(),
+            passed: true,
+            local_verified_files: 0,
+            remote_verified_files: 0,
+            local_verified_archives: 1,
+            remote_verified_archives: 1,
+            details: json!({
+                "switches_off_summary": s5_off.summary,
+                "switches_on_summary": s5_on.summary,
+                "local_deleted_archive": local_del_arch,
+                "remote_deleted_archive": remote_del_arch
+            }),
+        });
     }
-    ensure!(
-        !root.join("del_gate").exists() && store.stat_dir_or_file("files/del_gate")?.is_none(),
-        "empty tracked directory del_gate should be removed on both sides after explicit directory removal"
-    );
-
-    stages.push(StageReceipt {
-        stage: "5_bidirectional_delete_switches_and_archives".into(),
-        passed: true,
-        local_verified_files: 0,
-        remote_verified_files: 0,
-        local_verified_archives: 1,
-        remote_verified_archives: 1,
-        details: json!({
-            "switches_off_summary": s5_off.summary,
-            "switches_on_summary": s5_on.summary,
-            "local_deleted_archive": local_del_arch,
-            "remote_deleted_archive": remote_del_arch
-        }),
-    });
 
     // =========================================================================
     // STAGE 6: >300 Directories Pagination (256/page + Single-Use Continuation),
@@ -1210,8 +1305,10 @@ pub fn run_universal_direct_matrix(params: &DirectMatrixParams) -> Result<Direct
     observe_summary(&s8_seed.summary);
     assert_both_sides_exact(&root, &store, "crash/item.txt", crash_v0)?;
 
-    // 8A: Simulate crash mid PULL_UPDATE right after moving local target -> previous-op_w29_settle
-    // with verified stage ready -> next CLI pass must recover as SETTLED!
+    // 8A: Simulate crash mid PULL_UPDATE right after moving local target -> previous-<op>
+    // with verified stage ready (non-Windows -> SETTLED; Windows without pull receipt -> HOLD_PENDING).
+    const OP_W29_SETTLE: &str = "a1111111111111111111111111111111";
+    const OP_W29_ROLLBACK: &str = "b2222222222222222222222222222222";
     let crash_v1 = b"crash-journal-settled-remote-v1";
     remote_write_peer_file(&store, &verify_cfg, "files/crash/item.txt", crash_v1, false)?;
     {
@@ -1221,7 +1318,7 @@ pub fn run_universal_direct_matrix(params: &DirectMatrixParams) -> Result<Direct
                 op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path,state
              ) VALUES(?1,'crash/item.txt','PULL_UPDATE',?2,?3,?4,?5,NULL,'PENDING')",
             params![
-                "op_w29_settle",
+                OP_W29_SETTLE,
                 crash_v0.len() as i64,
                 model::digest(crash_v0),
                 crash_v1.len() as i64,
@@ -1232,10 +1329,10 @@ pub fn run_universal_direct_matrix(params: &DirectMatrixParams) -> Result<Direct
         fs::create_dir_all(&arch)?;
         fs::rename(
             root.join("crash/item.txt"),
-            arch.join("previous-op_w29_settle"),
+            arch.join(format!("previous-{OP_W29_SETTLE}")),
         )?;
         fs::write(
-            root.join(".cloudsync-work/bidir-stage-op_w29_settle"),
+            root.join(format!(".cloudsync-work/bidir-stage-{OP_W29_SETTLE}")),
             crash_v1,
         )?;
     }
@@ -1254,88 +1351,129 @@ pub fn run_universal_direct_matrix(params: &DirectMatrixParams) -> Result<Direct
         ],
     )?;
     observe_summary(&s8_settle.summary);
-    ensure!(
-        s8_settle
-            .recoveries
-            .iter()
-            .any(|r| r["op_id"] == "op_w29_settle" && r["outcome"] == "SETTLED"),
-        "expected op_w29_settle SETTLED recovery event, got {:?}",
-        s8_settle.recoveries
-    );
-    assert_both_sides_exact(&root, &store, "crash/item.txt", crash_v1)?;
-    let settle_prev = verify_local_archive_contains(&root, "previous-op_w29_settle", crash_v0)?;
-
-    // 8B: Simulate crash mid PULL_UPDATE where staged download was corrupted/truncated ->
-    // next CLI pass must ROLL_BACK (quarantining corrupt stage to retained-*), restore v1,
-    // and immediately re-pull v2 cleanly!
-    let crash_v2 = b"crash-journal-repulled-remote-v2";
-    let corrupt_stage = b"corrupt-partial-bytes!";
-    remote_write_peer_file(&store, &verify_cfg, "files/crash/item.txt", crash_v2, false)?;
+    #[cfg(windows)]
     {
-        let db = Connection::open(state.join("direct.db"))?;
-        db.execute(
-            "INSERT INTO direct_bidirectional_journal_v1(
-                op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path,state
-             ) VALUES(?1,'crash/item.txt','PULL_UPDATE',?2,?3,?4,?5,NULL,'PENDING')",
-            params![
-                "op_w29_rollback",
-                crash_v1.len() as i64,
-                model::digest(crash_v1),
-                crash_v2.len() as i64,
-                model::digest(crash_v2),
+        // On Windows, unreceipted PULL_UPDATE crash rows fail closed with HOLD_PENDING,
+        // preserving previous-* and staged bytes untouched (receipted Windows recovery
+        // is verified by direct_bidirectional unit tests).
+        ensure!(
+            s8_settle
+                .recoveries
+                .iter()
+                .any(|r| r["op_id"] == OP_W29_SETTLE && r["outcome"] == "HOLD_PENDING"),
+            "expected {OP_W29_SETTLE} HOLD_PENDING recovery event on Windows, got {:?}",
+            s8_settle.recoveries
+        );
+        let settle_prev =
+            verify_local_archive_contains(&root, &format!("previous-{OP_W29_SETTLE}"), crash_v0)?;
+        ensure!(
+            !root.join("crash/item.txt").exists()
+                && fs::read(root.join(format!(".cloudsync-work/bidir-stage-{OP_W29_SETTLE}")))?
+                    == crash_v1,
+            "unreceipted Windows PULL_UPDATE hold must preserve target absence and staged bytes"
+        );
+        stages.push(StageReceipt {
+            stage: "8_crash_journal_recovery_settled_and_rolled_back".into(),
+            passed: true,
+            local_verified_files: 1,
+            remote_verified_files: 1,
+            local_verified_archives: 1,
+            remote_verified_archives: 0,
+            details: json!({
+                "windows_unreceipted_hold_recoveries": s8_settle.recoveries,
+                "local_archives": [settle_prev]
+            }),
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        ensure!(
+            s8_settle
+                .recoveries
+                .iter()
+                .any(|r| r["op_id"] == OP_W29_SETTLE && r["outcome"] == "SETTLED"),
+            "expected {OP_W29_SETTLE} SETTLED recovery event, got {:?}",
+            s8_settle.recoveries
+        );
+        assert_both_sides_exact(&root, &store, "crash/item.txt", crash_v1)?;
+        let settle_prev =
+            verify_local_archive_contains(&root, &format!("previous-{OP_W29_SETTLE}"), crash_v0)?;
+
+        // 8B: Simulate crash mid PULL_UPDATE where staged download was corrupted/truncated ->
+        // next CLI pass must ROLL_BACK (quarantining corrupt stage to retained-*), restore v1,
+        // and immediately re-pull v2 cleanly!
+        let crash_v2 = b"crash-journal-repulled-remote-v2";
+        let corrupt_stage = b"corrupt-partial-bytes!";
+        remote_write_peer_file(&store, &verify_cfg, "files/crash/item.txt", crash_v2, false)?;
+        {
+            let db = Connection::open(state.join("direct.db"))?;
+            db.execute(
+                "INSERT INTO direct_bidirectional_journal_v1(
+                    op_id,path,action,base_size,base_digest,target_size,target_digest,aux_path,state
+                 ) VALUES(?1,'crash/item.txt','PULL_UPDATE',?2,?3,?4,?5,NULL,'PENDING')",
+                params![
+                    OP_W29_ROLLBACK,
+                    crash_v1.len() as i64,
+                    model::digest(crash_v1),
+                    crash_v2.len() as i64,
+                    model::digest(crash_v2),
+                ],
+            )?;
+            let arch = root.join(".cloudsync-work/bidirectional-archive");
+            fs::rename(
+                root.join("crash/item.txt"),
+                arch.join(format!("previous-{OP_W29_ROLLBACK}")),
+            )?;
+            fs::write(
+                root.join(format!(".cloudsync-work/bidir-stage-{OP_W29_ROLLBACK}")),
+                corrupt_stage,
+            )?;
+        }
+        let s8_rb = run_cloudsync_cli(
+            params,
+            &[
+                "direct",
+                "--root",
+                root_s,
+                "--state",
+                state_s,
+                "--storage",
+                storage_s,
+                "--sync-bidirectional",
+                "--once",
             ],
         )?;
-        let arch = root.join(".cloudsync-work/bidirectional-archive");
-        fs::rename(
-            root.join("crash/item.txt"),
-            arch.join("previous-op_w29_rollback"),
-        )?;
-        fs::write(
-            root.join(".cloudsync-work/bidir-stage-op_w29_rollback"),
+        observe_summary(&s8_rb.summary);
+        ensure!(
+            s8_rb
+                .recoveries
+                .iter()
+                .any(|r| r["op_id"] == OP_W29_ROLLBACK && r["outcome"] == "ROLLED_BACK"),
+            "expected {OP_W29_ROLLBACK} ROLLED_BACK recovery event, got {:?}",
+            s8_rb.recoveries
+        );
+        assert_both_sides_exact(&root, &store, "crash/item.txt", crash_v2)?;
+        let retained_corrupt = verify_local_archive_contains(
+            &root,
+            &format!("retained-{OP_W29_ROLLBACK}"),
             corrupt_stage,
         )?;
-    }
-    let s8_rb = run_cloudsync_cli(
-        params,
-        &[
-            "direct",
-            "--root",
-            root_s,
-            "--state",
-            state_s,
-            "--storage",
-            storage_s,
-            "--sync-bidirectional",
-            "--once",
-        ],
-    )?;
-    observe_summary(&s8_rb.summary);
-    ensure!(
-        s8_rb
-            .recoveries
-            .iter()
-            .any(|r| r["op_id"] == "op_w29_rollback" && r["outcome"] == "ROLLED_BACK"),
-        "expected op_w29_rollback ROLLED_BACK recovery event, got {:?}",
-        s8_rb.recoveries
-    );
-    assert_both_sides_exact(&root, &store, "crash/item.txt", crash_v2)?;
-    let retained_corrupt =
-        verify_local_archive_contains(&root, "retained-op_w29_rollback", corrupt_stage)?;
-    let repull_prev = verify_local_archive_contains(&root, "previous-", crash_v1)?;
+        let repull_prev = verify_local_archive_contains(&root, "previous-", crash_v1)?;
 
-    stages.push(StageReceipt {
-        stage: "8_crash_journal_recovery_settled_and_rolled_back".into(),
-        passed: true,
-        local_verified_files: 2,
-        remote_verified_files: 2,
-        local_verified_archives: 3,
-        remote_verified_archives: 0,
-        details: json!({
-            "settled_recoveries": s8_settle.recoveries,
-            "rolled_back_recoveries": s8_rb.recoveries,
-            "local_archives": [settle_prev, retained_corrupt, repull_prev]
-        }),
-    });
+        stages.push(StageReceipt {
+            stage: "8_crash_journal_recovery_settled_and_rolled_back".into(),
+            passed: true,
+            local_verified_files: 2,
+            remote_verified_files: 2,
+            local_verified_archives: 3,
+            remote_verified_archives: 0,
+            details: json!({
+                "settled_recoveries": s8_settle.recoveries,
+                "rolled_back_recoveries": s8_rb.recoveries,
+                "local_archives": [settle_prev, retained_corrupt, repull_prev]
+            }),
+        });
+    }
 
     let passed_stages = stages.iter().filter(|s| s.passed).count();
     Ok(DirectMatrixReceipt {

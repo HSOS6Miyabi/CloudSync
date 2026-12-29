@@ -160,10 +160,10 @@ mod actual_local_apply {
   fn intent(&self,expected:Expected,desired:Desired,remove:bool)->Result<LocalIntent>{
    Ok(LocalIntent{id:"1".repeat(64),binding:"a".repeat(64),relative:"file.txt".into(),revision:7,parent_id:security::identity(self.scope.root(),true)?,expected,desired,remove_approved:remove})
   }
-  fn old(&self)->Result<LocalExact>{fs::write(self.root.join("file.txt"),OLD)?;match self.scope.observe("file.txt",LIM,&allow)?{LocalObservation::Exact(x)=>Ok(x),_=>anyhow::bail!("old unobservable")}}
+  fn old(&self)->Result<LocalExact>{security::fixture_write_owned_file(&self.root.join("file.txt"),OLD)?;match self.scope.observe("file.txt",LIM,&allow)?{LocalObservation::Exact(x)=>Ok(x),_=>anyhow::bail!("old unobservable")}}
   fn stage(&self)->Result<VerifiedStage>{
    let id="2".repeat(64);let p=self.scope.incoming_path(&id,&allow,"file.txt")?;
-   let mut f=fs::OpenOptions::new().create_new(true).write(true).open(&p)?;f.write_all(NEW)?;f.sync_all()?;drop(f);
+   let mut f=security::open_move_locked(&p,true)?;f.write_all(NEW)?;f.sync_all()?;drop(f);
    self.scope.accept_stage(&id,"file.txt",&bytes(NEW),&allow)
   }
   fn run(&self,intent:&LocalIntent,stage:Option<&VerifiedStage>,kind:RunKind)->Result<ApplyReceipt>{

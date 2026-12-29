@@ -1311,11 +1311,7 @@ fn copy_staged_file_create_new(src: &Path, dst: &Path, expected_bytes: u64, expe
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(src)?;
-    let mut writer = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(dst)?;
+    let mut writer = security::open_move_locked(dst, true)?;
     let mut b3 = blake3::Hasher::new();
     let mut total = 0u64;
     loop {
@@ -1350,18 +1346,14 @@ fn publish_role_from_journal(
         let dir_path = dest_root.join(folder);
         if allow_reuse_existing_parts {
             if !dir_path.exists() {
-                fs::create_dir(&dir_path)?;
+                security::create_private(&dir_path)?;
             } else {
                 security::ordinary(&dir_path, true)?;
             }
+        } else if fs::symlink_metadata(&dir_path).is_ok() {
+            return Ok(Err((0, Some(folder.clone()))));
         } else {
-            match fs::create_dir(&dir_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    return Ok(Err((0, Some(folder.clone()))));
-                }
-                Err(e) => return Err(e.into()),
-            }
+            security::create_private(&dir_path)?;
         }
     }
 
@@ -1442,14 +1434,12 @@ fn publish_role_from_journal(
     };
     for marker in &role.markers {
         let dst = dest_root.join(&marker.relative_path);
-        let mut f = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&dst)
-        {
+        let mut f = match security::open_move_locked(&dst, true) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == io::ErrorKind::AlreadyExists) =>
+            {
                 if allow_reuse_existing_parts {
                     if let Some(id) = verify_existing_file_digests(
                         &dst,
@@ -2919,11 +2909,7 @@ pub fn import_large_streaming_logical(
         &random_proposal_id()?[..16]
     ));
     let stream_res = (|| -> Result<(String, String, String, String, String)> {
-        let mut out_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&tmp_out)?;
+        let mut out_file = security::open_move_locked(&tmp_out, true)?;
 
         struct LogicalVerifyWriter<W> {
             inner: W,
@@ -3341,11 +3327,7 @@ pub fn decode_verified_v4_stream_to_path(
     ));
 
     let stream_res = (|| -> Result<(String, String, String, String, String)> {
-        let mut out_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&tmp_out)?;
+        let mut out_file = security::open_move_locked(&tmp_out, true)?;
 
         struct LogicalVerifyWriter<W> {
             inner: W,

@@ -643,7 +643,7 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
 }
 
 #[test]fn managed_sync_real_two_device_baseline_update_recovery_conflict(){
- let r=root();worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");fs::create_dir(a.parent().unwrap()).unwrap();fs::create_dir(r.join("workspace-a/empty")).unwrap();
+ let r=fixture_root(true);worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");fs::create_dir(a.parent().unwrap()).unwrap();fs::create_dir(r.join("workspace-a/empty")).unwrap();
  let first=bytes("first",1024*1024+13);write_owned(&a,&first).unwrap();let first_sync=worker(&r,"sync-a");assert_eq!(first_sync["uploaded"],1);assert_eq!(first_sync["remote_directories"],2);
  let ai=r.join("workspace-a/.cloudsync-managed-state");managed_local_security::private_dir(&ai).unwrap();managed_local_security::ensure_hidden(&ai).unwrap();assert!(ai.join("index.sqlite").is_file());
  assert_eq!(worker(&r,"reserved-put")["rejected"],true);let alias=worker(&r,"reserved-alias");if alias["alias_available"]==true{assert_eq!(alias["rejected"],true);}println!("MANAGED_ALIAS_FIXTURE={alias}");let list=worker(&r,"list-a");assert_eq!(list["files"].as_array().unwrap().len(),1);assert_eq!(list["directories"].as_array().unwrap().len(),2);
@@ -667,7 +667,7 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
 
 fn own_inventory(dir:&Path)->Vec<(String,String)>{let mut out=vec![];for e in fs::read_dir(dir).unwrap(){let e=e.unwrap();let p=e.path();if p.is_dir(){out.extend(own_inventory(&p));}else{out.push((p.to_string_lossy().into_owned(),blake3::hash(&fs::read(p).unwrap()).to_hex().to_string()));}}out.sort();out}
 #[test]fn managed_sync_unknown_and_excluded_outbox_survives_reopen_once(){
- let r=root();worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");fs::create_dir(a.parent().unwrap()).unwrap();
+ let r=fixture_root(true);worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");fs::create_dir(a.parent().unwrap()).unwrap();
  let first=bytes("old retained",32768+17);let newer=bytes("new held",32768+29);write_owned(&a,&first).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],1);assert_eq!(fs::read(&b).unwrap(),first);
  let generation=worker(&r,"list-a")["profile"]["generation"].as_u64().unwrap();let old_objects=own_inventory(&r.join("repo/logical"));
  write_owned(&a,&newer).unwrap();assert_eq!(worker(&r,"stage-before-candidate-a")["staged"],true);
@@ -729,7 +729,7 @@ fn managed_sync_unknown_frozen_recipe_preserves_prepared_candidate_and_outbox(){
 }
 
 fn check_legacy_recipe_absent_candidate(candidate:bool){
- let r=root();worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");
+ let r=fixture_root(true);worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");
  fs::create_dir(a.parent().unwrap()).unwrap();let old=bytes("legacy old committed",32768+17);let next=bytes("legacy pending content",32768+29);
  write_owned(&a,&old).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],1);
  let generation=worker(&r,"list-a")["profile"]["generation"].as_u64().unwrap();assert_eq!(fs::read(&b).unwrap(),old);
@@ -807,7 +807,7 @@ fn managed_sync_legacy_recipe_absent_without_candidate_holds(){check_legacy_reci
  let db=rusqlite::Connection::open(a.join(".cloudsync-managed-state/index.sqlite")).unwrap();let anchor:String=db.query_row("SELECT local_id FROM baseline WHERE path='first-new.txt'",[],|r|r.get(0)).unwrap();assert_eq!(anchor,file_id);let count:i64=db.query_row("SELECT count(*) FROM upload_outbox",[],|r|r.get(0)).unwrap();assert_eq!(count,0);println!("MANAGED_FIRST_UPLOAD_MOVE_REAL root={}",r.display());
 }
 #[test]fn managed_private_history_hardlink_reparse_refuses_then_recovers(){
- let r=root();worker(&r,"init-a");worker(&r,"attach-b");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");fs::create_dir(a.parent().unwrap()).unwrap();let first=b"private original bytes";let second=b"new remote after original hardlink";let third=b"third remote after legacy history interruption";write_owned(&a,first).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);assert_eq!(worker(&r,"sync-b")["downloaded"],1);let acl=managed_local_security::acl_fingerprint(&b).unwrap();managed_local_security::private_file(&b).unwrap();let alias=r.join("outside-own-workspace-alias.bin");fs::hard_link(&b,&alias).unwrap();write_owned(&a,second).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);let result=worker(&r,"sync-b");assert!(result["deferred"].as_array().unwrap().iter().any(|x|x=="course/file.txt")||result["conflicts"].as_array().unwrap().iter().any(|x|x=="course/file.txt"));assert_eq!(fs::read(&b).unwrap(),first);assert_eq!(fs::read(&alias).unwrap(),first);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);
+ let r=fixture_root(true);worker(&r,"init-a");worker(&r,"attach-b");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");fs::create_dir(a.parent().unwrap()).unwrap();let first=b"private original bytes";let second=b"new remote after original hardlink";let third=b"third remote after legacy history interruption";write_owned(&a,first).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);assert_eq!(worker(&r,"sync-b")["downloaded"],1);let acl=managed_local_security::acl_fingerprint(&b).unwrap();managed_local_security::private_file(&b).unwrap();let alias=r.join("outside-own-workspace-alias.bin");fs::hard_link(&b,&alias).unwrap();write_owned(&a,second).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);let result=worker(&r,"sync-b");assert!(result["deferred"].as_array().unwrap().iter().any(|x|x=="course/file.txt")||result["conflicts"].as_array().unwrap().iter().any(|x|x=="course/file.txt"));assert_eq!(fs::read(&b).unwrap(),first);assert_eq!(fs::read(&alias).unwrap(),first);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);
  let history=r.join("workspace-b/.cloudsync-managed-state/history");assert_eq!(fs::read_dir(&history).unwrap().count(),0);fs::remove_file(&alias).unwrap();assert_eq!(worker(&r,"sync-b")["local_updates"],1);assert_eq!(fs::read(&b).unwrap(),second);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);let old_archive=fs::read_dir(&history).unwrap().next().unwrap().unwrap().path();let _single=managed_local_security::private_archive_locked(&old_archive).unwrap();drop(_single);assert_eq!(fs::read(&old_archive).unwrap(),first);write_owned(&b,b"unrelated active edit").unwrap();assert_eq!(fs::read(&old_archive).unwrap(),first);write_owned(&b,second).unwrap();
  // Legacy journal compatibility: modified older installations may contain a
  // moved-inode history. Reject aliased or reparse archive reads without touching it.

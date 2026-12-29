@@ -267,7 +267,7 @@ mod tests {
     fn streaming_v4_same_id_size_output_requires_full_digest()->Result<()>{
         let root=std::env::temp_dir().canonicalize()?.join(format!("v4h-{}",&uuid::Uuid::new_v4().simple().to_string()[..12]));
         security::create_private(&root)?;let root=root.canonicalize()?;let lease=RootLease::open(&root)?;
-        let path=root.join("output.bin");let mut f=OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let path=root.join("output.bin");let mut f=security::open_move_locked(&path,true)?;
         f.write_all(b"abcd")?;f.sync_all()?;drop(f);let original=OpenOptions::new().read(true).share_mode(1).custom_flags(0x00200000).open(&path)?;let old_id=security::locked_id(&original)?;drop(original);
         let mut f=OpenOptions::new().write(true).open(&path)?;f.write_all(b"efgh")?;f.sync_all()?;drop(f);
         let held=OpenOptions::new().read(true).share_mode(1).custom_flags(0x00200000).open(&path)?;
@@ -281,7 +281,7 @@ mod tests {
         security::create_private(&root)?;let lease=RootLease::open(&root)?;
         let src=root.join("s");let dest=root.join("d");let journal=root.join("j");let scratch=root.join("i");
         for p in [&src,&dest,&journal,&scratch]{security::create_private(p)?;}
-        let source=src.join("sample.bin");let mut f=OpenOptions::new().write(true).create_new(true).open(&source)?;
+        let source=src.join("sample.bin");let mut f=security::open_move_locked(&source,true)?;
         let block=vec![0x35u8;64*1024];let mut hash=blake3::Hasher::new();
         for _ in 0..64{f.write_all(&block)?;hash.update(&block);}f.write_all(&[0x7b])?;hash.update(&[0x7b]);f.sync_all()?;drop(f);
         let expected=hash.finalize().to_hex().to_string();let bytes=4*1024*1024+1;

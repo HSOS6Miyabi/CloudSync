@@ -637,7 +637,7 @@ mod tests {
             let mut random=blake3::Hasher::new();random.update(b"owned-v4-actual-synthetic");let mut xof=random.finalize_xof();
             xof.fill(&mut body[2*1024*1024..]);
         }
-        let mut source_file=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;
+        let mut source_file=security::open_move_locked(&source,true)?;
         source_file.write_all(&body)?;source_file.sync_all()?;drop(source_file);
         let grant=Grant{root:root.clone(),binding:binding.clone(),repo:repo.clone()};
         let params=PublicParameters::generate(1)?;let key=CatalogKey::new("synthetic-v4-actual-key",&params,&binding,&repo)?;
