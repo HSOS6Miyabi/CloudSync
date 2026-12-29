@@ -157,6 +157,7 @@ public final class AllTests {
         test("sync: two-way changes, deletions, KEEP_BOTH, ERROR and PREFER_REMOTE", AllTests::syncTwoWay);
         test("sync: NEWER_WINS conflict policy", AllTests::syncNewerWins);
         test("sync: reject foreign or unsupported baselines", AllTests::syncStateIdentity);
+        test("sync: retire only observed double deletions", AllTests::syncDoubleDeletion);
         test("nwafu: TOTP RFC vector, CAS AES password encryption and config env", AllTests::nwafuCryptoAndConfig);
         test("nwafu: pure-HTTP auto-login flow through Wps365Client", AllTests::nwafuAutoLoginFlow);
         test("nwafu: rejected TOTP waits for a fresh 30s window and retries", AllTests::nwafuTotpRetry);
@@ -862,6 +863,46 @@ public final class AllTests {
                 }
             }
             eq(requests, srv.requestLog().size(), "state checked before remote requests");
+        } finally {
+            deleteTree(local);
+        }
+    }
+
+    private static Map<String, Object> syncEntries(Path local) throws IOException {
+        return Json.map(Json.parseObject(Files.readString(local.resolve(".wps365-sync-state.json"))).get("entries"));
+    }
+
+    private static void syncDoubleDeletion() throws Exception {
+        Path local = Files.createTempDirectory("wps365-sdk-retire-");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            Wps365Client client = new Wps365Client(srv.config());
+            WpsFolderSync sync = new WpsFolderSync(client, g, 0, local);
+            long doc = srv.seedFile(g, 0, "doc", utf8("restore"));
+            long hidden = srv.seedFolder(g, 0, "hidden");
+            srv.seedFile(g, hidden, "a", utf8("excluded"));
+            long clash = srv.seedFolder(g, 0, "clash");
+            long child = srv.seedFile(g, clash, "b", utf8("blocked"));
+            sync.sync(null);
+            Map<String, Object> before = syncEntries(local);
+            Files.delete(local.resolve("doc"));
+            client.delete(g, doc);
+            deleteTree(local.resolve("hidden"));
+            client.delete(g, hidden);
+            deleteTree(local.resolve("clash"));
+            Files.writeString(local.resolve("clash"), "file vs directory");
+            client.delete(g, child);
+            SyncOptions opts = SyncOptions.builder().exclude("hidden"::equals).build();
+            eq(1L, sync.sync(opts).unresolvedConflicts(), "type conflict reported");
+            Files.writeString(local.resolve("doc"), "restore");
+            SyncReport restored = sync.sync(opts);
+            eq(0L, restored.deletedLocal(), "restored content must not be deleted");
+            eq(1L, restored.uploaded(), "restore is new content");
+            eq("restore", text(srv.content(srv.fileId(g, 0, "doc"))), "restored bytes uploaded");
+            before.remove("doc");
+            Map<String, Object> after = syncEntries(local);
+            after.remove("doc");
+            eq(before, after, "unobserved entries preserved");
         } finally {
             deleteTree(local);
         }

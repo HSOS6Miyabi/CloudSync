@@ -118,6 +118,7 @@ public final class WpsFolderSync {
     private static final class LocalScan {
         final LinkedHashMap<String, LocalFile> files = new LinkedHashMap<>();
         final LinkedHashMap<String, Path> dirs = new LinkedHashMap<>();
+        final Set<String> skipped = new LinkedHashSet<>();
     }
 
     private static final class RemoteScan {
@@ -175,6 +176,7 @@ public final class WpsFolderSync {
             for (String rel : local.files.keySet()) {
                 if (remote.dirs.containsKey(rel)) typeConflict(rel, "local file vs remote directory", blocked);
             }
+            if (twoWay) baseline.keySet().removeIf(rel -> absentOnBothSides(rel, local, remote, blocked));
 
             if (uploadDirs) {
                 List<String> rels = new ArrayList<>(local.dirs.keySet());
@@ -262,6 +264,16 @@ public final class WpsFolderSync {
             return (stateRel != null && rel.equals(stateRel)) || options.exclude().test(rel);
         }
 
+        private boolean absentOnBothSides(String rel, LocalScan local, RemoteScan remote, Set<String> blocked) {
+            if (local.files.containsKey(rel) || remote.files.containsKey(rel)
+                    || local.dirs.containsKey(rel) || remote.dirs.containsKey(rel) || hasDotSegment(rel)) return false;
+            // Even a missing ancestor can be excluded by an exact-match predicate.
+            for (String p = rel; !p.isEmpty(); p = parent(p)) {
+                if (excluded(p) || local.skipped.contains(p) || blocked.contains(p)) return false;
+            }
+            return true;
+        }
+
         private boolean isBlocked(String rel, Set<String> blocked) {
             for (String b : blocked) {
                 if (rel.equals(b) || rel.startsWith(b + "/")) return true;
@@ -289,7 +301,10 @@ public final class WpsFolderSync {
                         }
                         return FileVisitResult.CONTINUE;
                     }
-                    if (!attrs.isRegularFile()) return FileVisitResult.CONTINUE;
+                    if (!attrs.isRegularFile()) {
+                        scan.skipped.add(rel);
+                        return FileVisitResult.CONTINUE;
+                    }
                     String sha1 = Checksums.digest(file).sha1();
                     scan.files.put(rel, new LocalFile(rel, file, attrs.size(),
                             attrs.lastModifiedTime().toMillis(), sha1));
