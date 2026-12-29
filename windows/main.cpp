@@ -5398,16 +5398,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void refresh_provider_recycle_capability(){
         if(!providerRecycleContent)return;
-        using namespace provider_recycle;
-        Scope scope{Mode::unknown,Storage::unknown};
-        switch(storageMode?mode():-1){
-            case 0:scope={Mode::native,Storage::unknown};break;
-            case 1:scope={Mode::direct,providerRecycleStorage};break;
-            case 2:scope={Mode::restic,providerRecycleStorage};break;
-            case 3:scope={Mode::wps,Storage::unknown};break;
-        }
         // No active host recycle descriptor exists. Never infer from provider/config/Core5.
-        providerRecycleContent.Content(provider_recycle_readonly_row(scope,ActiveEvidence{}));
+        providerRecycleContent.Content(provider_recycle_readonly_row_for_mode(
+            storageMode?mode():-1,providerRecycleStorage,provider_recycle::ActiveEvidence{}));
     }
     void refresh_direct_delete_control(){
         if(!storageMode||!storageConfig||!deleteRemote||!directDeleteNote)return;
