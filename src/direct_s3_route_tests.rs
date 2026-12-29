@@ -7,6 +7,7 @@ use axum::{body::{to_bytes, Body}, extract::Request, http::{Method, Response}, R
 struct Oracle {
     objects: BTreeMap<String, (Vec<u8>, String)>,
     puts: usize,
+    pack_puts: usize,
     long_tags: bool,
 }
 
@@ -23,6 +24,9 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
     let res = Response::builder();
     if parts.method == Method::PUT {
         s.puts += 1;
+        if key.contains("/data-pack/") {
+            s.pack_puts += 1;
+        }
     }
     if header("if-none-match") == Some("*") && s.objects.contains_key(key)
         || header("if-match").is_some_and(|t| s.objects.get(key).is_none_or(|(_, e)| e != t))
@@ -294,5 +298,95 @@ fn pack_source_path_replacement_is_held() -> Result<()> {
     AFTER_FIRST_READ.set(Some(Box::new(move || fs::rename(replacement, source).unwrap())));
     let result = hold_and_stage_local_source(root, root, &hash_b3(b"binding"), "a", 100, 1);
     assert!(result.err().is_some_and(|e| e.to_string().contains("drifted during staging")));
+    Ok(())
+}
+
+fn reopen(adapter: &P6SessionCatalogAdapter) -> Result<P6SessionCatalogAdapter> {
+    P6SessionCatalogAdapter::new_with_qualified(adapter.store.clone(), adapter.config.clone(),
+        adapter.state_root.parent().unwrap(), adapter.master_key.clone(), true)
+}
+
+fn write_pair(root: &Path, folder: &str) -> Result<Vec<String>> {
+    fs::create_dir_all(root.join(folder))?;
+    let files = vec![format!("{folder}/a"), format!("{folder}/b")];
+    for name in &files {
+        fs::write(root.join(name), name.as_bytes())?;
+    }
+    Ok(files)
+}
+
+#[test]
+fn pack_catalog_reopens_with_single_and_legacy_validators() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root");
+    let (adapter, _) = fixture(&dir.path().join("state"))?;
+    let adapter = Arc::new(adapter);
+    let mut files = Vec::new();
+    for i in 0..12 {
+        files.extend(write_pair(&root, &format!("group{i:02}"))?);
+    }
+    assert_eq!(pass(&adapter, &root, &files)?.packed_files, 24);
+    let fresh = reopen(&adapter)?;
+    let records = fresh.list_committed()?;
+    assert_eq!(records.len(), files.len());
+    let (_, head) = fresh.open_pack_session()?.observe_remote_head_readonly()?.unwrap();
+    assert_eq!(head.pack_etags.len(), 12);
+    for r in &records {
+        let CommittedLayoutPointer::DataPack { pack_id, pack_etags, .. } = &r.layout else { panic!() };
+        assert_eq!(pack_etags.len(), 1, "{} copied unrelated validators", r.relative_path);
+        assert_eq!(pack_etags[pack_id], head.pack_etags[pack_id]);
+    }
+    let out = dir.path().join("out");
+    for r in [&records[0], records.last().unwrap()] {
+        fresh.cold_read_committed(r, &out)?;
+        assert_eq!(fs::read(&out)?, r.relative_path.as_bytes());
+    }
+    // Re-create the old last generation's full map on disk and bypass the cache.
+    let mut cat: PersistedAdapterCatalog = read_json_bounded(&fresh.catalog_path())?;
+    let last = files.last().unwrap();
+    let CommittedLayoutPointer::DataPack { pack_etags, .. } = &mut cat.records.get_mut(last).unwrap().layout else { panic!() };
+    *pack_etags = head.pack_etags;
+    write_json_atomic_replace(&fresh.catalog_path(), &cat)?;
+    let legacy = reopen(&fresh)?;
+    legacy.cold_read_committed(&legacy.lookup_committed(last)?.unwrap(), &out)?;
+    assert_eq!(fs::read(&out)?, last.as_bytes());
+    Ok(())
+}
+
+#[test]
+fn pack_catalog_capacity_holds_before_publish() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root");
+    let (adapter, oracle) = fixture(&dir.path().join("state"))?;
+    let adapter = Arc::new(adapter);
+    let files = write_pair(&root, "old")?;
+    assert_eq!(pass(&adapter, &root, &files)?.packed_files, 2);
+    let session = adapter.open_pack_session()?;
+    let head = session.observe_remote_head_readonly()?;
+    let puts = oracle.lock().unwrap().pack_puts;
+    let path = adapter.catalog_path();
+    let mut cat: PersistedAdapterCatalog = read_json_bounded(&path)?;
+    // Fill the reader's budget exactly with synthetic revision-map padding.
+    cat.pack_revisions.insert(String::new(), 1);
+    let slack = MAX_JSON_FILE_BYTES as usize - serde_json::to_vec_pretty(&cat)?.len();
+    cat.pack_revisions.remove("");
+    cat.pack_revisions.insert("x".repeat(slack), 1);
+    write_json_atomic_replace(&path, &cat)?;
+    let before = fs::read(&path)?;
+    assert_eq!(before.len() as u64, MAX_JSON_FILE_BYTES);
+    let new_files = write_pair(&root, "new")?;
+    let report = pass(&adapter, &root, &new_files)?;
+    assert_eq!(oracle.lock().unwrap().pack_puts, puts, "catalog overflow after remote publish");
+    assert_eq!(report.held_other, 2);
+    assert!(report.file_outcomes.iter().all(|o| matches!(o, FileRouteOutcome::Held {
+        hold: Hold::BatchLimit, reason, ..
+    } if reason.contains("catalog") && reason.contains("16777216"))));
+    assert_eq!(session.observe_remote_head_readonly()?, head);
+    assert!(adapter.inspect_unresolved_hold()?.is_none());
+    assert!(fs::read(&path)? == before);
+    cat.pack_revisions.insert(hash_b3(b"overflow"), 1);
+    assert!(write_json_atomic_replace(&path, &cat).is_err());
+    assert!(fs::read(&path)? == before);
+    assert_eq!(reopen(&adapter)?.list_committed()?.len(), 2);
     Ok(())
 }

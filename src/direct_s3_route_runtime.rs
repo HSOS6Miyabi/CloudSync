@@ -27,7 +27,7 @@ use crate::large_file_chunk_policy::{
 use crate::model::valid_path;
 use crate::processor_policy::{Compression, Effective, NameMode, Policy as ProcessorPolicy};
 use crate::remote_store::direct_s3_pack_split::{
-    qualify_direct_pack_split_store, DirectBackendMatrixRow, DirectPackSplitSupport,
+    max_json_etag, qualify_direct_pack_split_store, DirectBackendMatrixRow, DirectPackSplitSupport,
     DirectS3DataPackSession, LogicalPackInput, PackCapacityHold, PackFaultBoundary, PackPublishOutcome,
     PackReopenStatus,
 };
@@ -149,6 +149,7 @@ fn write_json_atomic_replace<T: Serialize>(path: &Path, value: &T) -> Result<Str
         .context("atomic json target requires parent directory")?;
     fs::create_dir_all(parent)?;
     let bytes = serde_json::to_vec_pretty(value)?;
+    PackCapacityHold::check("route JSON", bytes.len() as u64, MAX_JSON_FILE_BYTES)?;
     let digest = hash_b3(&bytes);
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(&bytes)?;
@@ -832,9 +833,73 @@ struct PersistedAdapterCatalog {
     pack_revisions: BTreeMap<String, u64>,
 }
 
+// Size a standalone one-record catalog in the writer's encoding. Summing these
+// with the current catalog overcounts headers, replacements and any rollover
+// singletons, so even a partial group retaining old full-map records fits.
+fn catalog_record_bound(
+    relative: &str,
+    canonical: &str,
+    directory_id: &str,
+    logical_id: &str,
+    source_identity: &str,
+    split_name: Option<&str>,
+) -> Result<u64> {
+    let hex = "f".repeat(64);
+    let seal = HistoricalSeal {
+        generation: u64::MAX, digest: hex.clone(), bytes: u64::MAX, etag: max_json_etag(),
+    };
+    let mut delta = PersistedAdapterCatalog::default();
+    let layout = if let Some(name) = split_name {
+        CommittedLayoutPointer::DataSplitV4 {
+            logical_id: logical_id.into(), logical_name: name.into(), generation: u64::MAX,
+            proposal_id: hex.clone(), data_parts_count: usize::MAX, sidecar_present: false,
+            head_etag: max_json_etag(), envelope_seal: seal, format: Format::Zstd,
+            encrypted: false, key_version: Some(u32::MAX),
+        }
+    } else {
+        delta.pack_revisions.insert(logical_id.into(), u64::MAX);
+        CommittedLayoutPointer::DataPack {
+            logical_id: logical_id.into(), logical_revision: u64::MAX, generation: u64::MAX,
+            pack_id: hex.clone(), offset: u64::MAX, stored_len: u64::MAX,
+            head_etag: max_json_etag(), manifest_seal: seal,
+            pack_etags: BTreeMap::from([(hex.clone(), max_json_etag())]),
+            format: Format::Zstd, encrypted: false, key_version: Some(u32::MAX),
+        }
+    };
+    delta.records.insert(canonical.into(), CommittedRouteRecord {
+        relative_path: relative.into(), canonical_path: canonical.into(),
+        directory_id: directory_id.into(), logical_id: logical_id.into(),
+        source_identity_digest: source_identity.into(), logical_bytes: u64::MAX,
+        logical_blake3: hex.clone(), logical_sha256: hex, wire_bytes: u64::MAX,
+        selection_revision: u64::MAX, policy_revision: u64::MAX, split_revision: u64::MAX,
+        layout,
+    });
+    Ok(serde_json::to_vec_pretty(&delta)?.len() as u64)
+}
+
 struct CachedAdapterCatalog {
     stamp: Option<(u64, std::time::SystemTime)>,
     catalog: PersistedAdapterCatalog,
+}
+
+// Keep the same catalog snapshot locked from the capacity check through CAS
+// and local replacement. Dropping a non-committed proposal changes no state.
+struct CatalogUpdate<'a> {
+    cache: std::sync::MutexGuard<'a, Option<CachedAdapterCatalog>>,
+    path: PathBuf,
+    catalog: PersistedAdapterCatalog,
+}
+
+impl CatalogUpdate<'_> {
+    fn commit(mut self, apply: impl FnOnce(&mut PersistedAdapterCatalog) -> Result<()>) -> Result<()> {
+        apply(&mut self.catalog)?;
+        write_json_atomic_replace(&self.path, &self.catalog)?;
+        *self.cache = Some(CachedAdapterCatalog {
+            stamp: P6SessionCatalogAdapter::file_stamp(&self.path),
+            catalog: self.catalog,
+        });
+        Ok(())
+    }
 }
 
 /// Default R2-3 adapter backed strictly by P6 `DirectS3DataPackSession`
@@ -944,14 +1009,11 @@ impl P6SessionCatalogAdapter {
         Ok(out)
     }
 
-    fn mutate_catalog_locked<T>(
-        &self,
-        f: impl FnOnce(&mut PersistedAdapterCatalog) -> Result<T>,
-    ) -> Result<T> {
-        let mut cache_guard = self.catalog_cache.lock().map_err(|_| anyhow::anyhow!("direct s3 catalog cache lock poisoned"))?;
+    fn reserve_catalog_update(&self, growth: u64) -> Result<CatalogUpdate<'_>> {
+        let cache_guard = self.catalog_cache.lock().map_err(|_| anyhow::anyhow!("direct s3 catalog cache lock poisoned"))?;
         let p = self.catalog_path();
         let bind_digest = pack_binding(&self.config.binding)?;
-        let mut cat = if !p.exists() {
+        let cat = if !p.exists() {
             PersistedAdapterCatalog {
                 schema: ROUTE_CATALOG_SCHEMA,
                 binding_digest: bind_digest,
@@ -985,14 +1047,9 @@ impl P6SessionCatalogAdapter {
                 loaded
             }
         };
-        let res = f(&mut cat)?;
-        write_json_atomic_replace(&p, &cat)?;
-        let new_stamp = Self::file_stamp(&p);
-        *cache_guard = Some(CachedAdapterCatalog {
-            stamp: new_stamp,
-            catalog: cat,
-        });
-        Ok(res)
+        let bytes = serde_json::to_vec_pretty(&cat)?.len() as u64;
+        PackCapacityHold::check("committed catalog", bytes.saturating_add(growth), MAX_JSON_FILE_BYTES)?;
+        Ok(CatalogUpdate { cache: cache_guard, path: p, catalog: cat })
     }
 
     fn require_key_material(&self) -> Result<(&str, &PublicParameters)> {
@@ -1185,6 +1242,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
         let codec = self.build_pack_codec()?;
         let session = self.open_pack_session()?;
 
+        let mut growth = 0u64;
         let mut inputs = Vec::with_capacity(group.members.len());
         for m in &group.members {
             let bytes = fs::read(&m.held_source_path).with_context(|| {
@@ -1197,6 +1255,10 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                 "held source drifted before Pack publication: {}",
                 m.relative_path
             );
+            growth = growth.saturating_add(catalog_record_bound(
+                &m.relative_path, &m.canonical_path, &m.directory_id, &m.logical_id,
+                &m.source_identity_digest, None,
+            )?);
             inputs.push(LogicalPackInput {
                 relative_path: m.relative_path.clone(),
                 directory_id: m.directory_id.clone(),
@@ -1208,6 +1270,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             });
         }
 
+        let update = self.reserve_catalog_update(growth)?;
         let outcome = session.publish_directory_batch(
             &inputs,
             group.desired_format,
@@ -1252,7 +1315,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                     .map(|p| p.to_lowercase())
                     .collect();
                 let mut committed = Vec::new();
-                self.mutate_catalog_locked(|cat| {
+                update.commit(|cat| {
                     for m in &group.members {
                         if held_set.contains(&m.canonical_path) {
                             continue;
@@ -1266,6 +1329,8 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                                     m.logical_id
                                 )
                             })?;
+                        let tag = receipt.pack_etags.get(&entry.pack_id)
+                            .context("committed Data Pack missing selected pack ETag")?;
                         let record = CommittedRouteRecord {
                             relative_path: m.relative_path.clone(),
                             canonical_path: m.canonical_path.clone(),
@@ -1288,7 +1353,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                                 stored_len: entry.stored_len,
                                 head_etag: receipt.head.etag.clone(),
                                 manifest_seal: receipt.head.manifest.clone(),
-                                pack_etags: receipt.pack_etags.clone(),
+                                pack_etags: BTreeMap::from([(entry.pack_id.clone(), tag.clone())]),
                                 format: entry.identity.format,
                                 encrypted: entry.identity.encrypted,
                                 key_version: entry.identity.key_version,
@@ -1378,6 +1443,10 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             };
             let limits = file.limits.to_large_scale_limits()?;
             let session = self.open_split_session()?;
+            let update = self.reserve_catalog_update(catalog_record_bound(
+                &file.relative_path, &file.canonical_path, &file.directory_id, &file.logical_id,
+                &file.source_identity_digest, Some(&file.logical_name),
+            )?)?;
             let outcome = session.publish_large_file_split_v4(
                 &file.held_source_path,
                 &file.logical_name,
@@ -1445,7 +1514,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                             key_version: file.key_version,
                         },
                     };
-                    self.mutate_catalog_locked(|cat| {
+                    update.commit(|cat| {
                         cat.records
                             .insert(file.canonical_path.clone(), record.clone());
                         Ok(())
@@ -2553,10 +2622,17 @@ pub fn execute_opted_in_direct_s3_pass(
                         limits: cfg.limits,
                         held_source_path: item.held.held_stage_path.clone(),
                     };
-                    match attachment
-                        .adapter
-                        .publish_split_file(&owner_snapshot, &prepared)?
-                    {
+                    let result = attachment.adapter.publish_split_file(&owner_snapshot, &prepared);
+                    if let Some(hold) = result.as_ref().err().and_then(|e| e.downcast_ref::<PackCapacityHold>()) {
+                        held_other += 1;
+                        outcomes.push(FileRouteOutcome::Held {
+                            relative_path: prepared.relative_path,
+                            hold: Hold::BatchLimit,
+                            reason: hold.to_string(),
+                        });
+                        continue;
+                    }
+                    match result? {
                         SplitFileCommitOutcome::Committed { record } => {
                             let (generation, data_parts_count) = match &record.layout {
                                 CommittedLayoutPointer::DataSplitV4 {
