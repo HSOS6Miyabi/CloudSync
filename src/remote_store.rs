@@ -2977,7 +2977,9 @@ impl Store{
         ensure!(st.file&&st.size==expected.identity.size,"remote file size changed after download: {p}");
         Ok(DirectRemoteObservation{identity,strong_etag:None,modified:st.modified,local_file_id:expected.local_file_id.clone()})
     }
-    pub(crate) fn delete_direct_bidirectional_file(&self,p:&str,expected:&crate::ordinary_file::Identity,op_id:&str,original_tag:Option<&str>)->Result<()>{
+    // A refused Local archive is a conflict (false), not a completed delete
+    // or an uncertain I/O outcome (Err).
+    pub(crate) fn delete_direct_bidirectional_file(&self,p:&str,expected:&crate::ordinary_file::Identity,op_id:&str,original_tag:Option<&str>)->Result<bool>{
         checked_relative(p)?;
         ensure!(p.starts_with("files/"),"Direct bidirectional delete outside files namespace");
         let _=self.sftp_validate_mapped_relative(p)?;
@@ -2991,10 +2993,32 @@ impl Store{
                 }
                 #[cfg(not(windows))]
                 {
-                    let obs=self.observe_direct_verified(p,expected.size)?.context("Local peer file missing")?;
-                    ensure!(obs.identity==*expected,"Local peer content changed before delete");
-                    fs::remove_file(&path)?;
-                    return Ok(());
+                    ensure!(op_id.len()==32&&op_id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
+                        "invalid Local peer deletion scope");
+                    let dir=".cloudsync-direct/bidirectional-archive";
+                    self.mkdir(dir)?;
+                    crate::model::sync_dir(&root.join(".cloudsync-direct"))?;
+                    let key=format!("{dir}/deleted-{op_id}");
+                    let verified=|name:&str|->Result<bool>{
+                        if !self.stat(name)?.is_some_and(|s|s.file&&s.size==expected.size){return Ok(false)}
+                        Ok(self.observe_direct_verified(name,expected.size)?.is_some_and(|o|o.identity==*expected))
+                    };
+                    if !verified(p)?{return Ok(false)}
+                    let archive=local_path(root,&key)?;
+                    // No-replace also syncs both parents. Other errors (including sync
+                    // failures after rename) must leave the journal pending.
+                    if let Err(e)=crate::moves::rename_no_replace(&path,&archive){
+                        if e.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::AlreadyExists){return Ok(false)}
+                        return Err(e)
+                    }
+                    // A pathname can change during verification. Restore a raced
+                    // version only if that cannot overwrite a recreated live file.
+                    let archive_matches=verified(&key)?;
+                    if self.stat(p)?.is_some(){return Ok(false)}
+                    if !archive_matches{
+                        crate::moves::rename_no_replace(&archive,&path).context("changed Local peer file could not be restored")?;
+                    }
+                    return Ok(archive_matches);
                 }
             }
             Self::Sftp(s)=>{
@@ -3022,7 +3046,8 @@ impl Store{
             Self::GoogleDrive(_)=>bail!("use the native google-drive command for Google Drive synchronization"),
             Self::OneDrive(_)=>bail!("use the native onedrive command for OneDrive synchronization"),
             Self::Ftp(_)=>bail!("Direct bidirectional delete is unsupported on FTP/FTPS"),
-        }
+        }?;
+        Ok(true)
     }
 }
 

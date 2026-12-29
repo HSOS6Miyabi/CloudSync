@@ -1076,6 +1076,21 @@ impl Direct {
                         classify_remote_delete_recovery(self.store.is_s3()||self.store.is_webdav(),
                             local_obs.is_none(),remote_obs.as_ref().map(|r|&r.identity),base_id.as_ref())
                     };
+                    #[cfg(not(windows))]
+                    let disposition=if matches!(self.store,Store::Local(_)){
+                        // An occupied archive rules out rollback and a fresh delete of
+                        // a surviving or recreated peer. Only settle a verified move.
+                        let key=format!(".cloudsync-direct/bidirectional-archive/deleted-{}",row.op_id);
+                        match self.store.stat(&key)?{
+                            None=>disposition, // pre-move or legacy unarchived delete
+                            Some(s) if matches!(disposition,RemoteDeleteRecovery::Settled)
+                                &&s.file&&Some(s.size)==row.base_size
+                                &&self.store.observe_direct_verified(&key,MAX_BIDIR_FILE_BYTES)?
+                                    .as_ref().map(|a|&a.identity)==base_id.as_ref()
+                                &&self.store.stat(&remote_key)?.is_none()=>disposition,
+                            Some(_)=>RemoteDeleteRecovery::ConflictHeld,
+                        }
+                    }else{disposition};
                     match disposition{
                         RemoteDeleteRecovery::Settled=>{
                             self.remove_baseline_row(&row.path,Some(&row.op_id))?;
@@ -1849,8 +1864,10 @@ impl Direct {
                 &format!("deleted-{op_id}"),
             )?;
         }
-        self.store
-            .delete_direct_bidirectional_file(&remote_key, expected, &op_id, original_tag)?;
+        if !self.store.delete_direct_bidirectional_file(&remote_key, expected, &op_id, original_tag)? {
+            self.mark_journal_state(&op_id, "CONFLICT_HELD")?;
+            return Ok(false);
+        }
         self.remove_baseline_row(path, Some(&op_id))?;
         Ok(true)
     }
@@ -2049,6 +2066,9 @@ impl Direct {
                                     && self.delete_remote_bidirectional(old_p,&remote_scan.files[old_p])? {
                                     applied += 1;
                                     handled_files.insert(old_p.clone());
+                                } else if cfg!(not(windows)) && matches!(self.store, Store::Local(_)) {
+                                    // Do not retry a refused archive with a new op_id below.
+                                    conflict_paths.insert(old_p.clone());
                                 }
                             } else {
                                 handled_files.insert(old_p.clone());
@@ -2920,6 +2940,60 @@ mod tests {
         let (op,status):(String,String)=d.db.db.query_row("SELECT op_id,state FROM direct_bidirectional_journal_v1 WHERE path='item' AND action='PULL_UPDATE'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         assert_eq!(status,"CONFLICT_HELD");
         assert_eq!(fs::read(d.w.work.join(format!("bidir-stage-{op}")))?,b"remote-new");
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn bidirectional_local_peer_delete_archives_only_verified_bytes_without_clobber() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        for dir in [&root, &state, &peer] { fs::create_dir(dir)?; }
+        let cfg = local_cfg(&peer);
+        let opts = BidirectionalOptions { delete_remote: true, ..Default::default() };
+        let names = ["moved", "edited", "occupied"];
+        for name in names { fs::write(root.join(name), b"prior")?; }
+        let mut d = open_bidir(&root, &state, &cfg, true, opts)?;
+        d.sync(true)?;
+        for name in names { fs::remove_file(root.join(name))?; }
+        let base = d.store.observe_direct_verified("files/moved", 64)?.context("missing peer file")?.identity;
+        let begin = |name| d.record_journal_begin(name, "DELETE_REMOTE", Some(&base), None, None);
+        let archive = |op: &str| peer.join(format!(".cloudsync-direct/bidirectional-archive/deleted-{op}"));
+
+        let moved = begin("moved")?;
+        assert!(d.store.delete_direct_bidirectional_file("files/moved", &base, &moved, None)?);
+        assert!(!peer.join("files/moved").exists());
+        assert_eq!(fs::read(archive(&moved))?, b"prior");
+
+        let edited = begin("edited")?;
+        fs::write(peer.join("files/edited"), b"other")?;
+        assert!(!d.store.delete_direct_bidirectional_file("files/edited", &base, &edited, None)?);
+        assert_eq!(fs::read(peer.join("files/edited"))?, b"other");
+        assert!(!archive(&edited).exists());
+
+        let occupied = begin("occupied")?;
+        fs::write(archive(&occupied), b"saved")?;
+        assert!(!d.store.delete_direct_bidirectional_file("files/occupied", &base, &occupied, None)?);
+        assert_eq!(fs::read(peer.join("files/occupied"))?, b"prior");
+        assert_eq!(fs::read(archive(&occupied))?, b"saved");
+
+        // Restart before any of the three journal dispositions were committed.
+        drop(d);
+        let mut d = open_bidir(&root, &state, &cfg, false, opts)?;
+        d.sync(true)?;
+        for (op, expected) in [(&moved, "SETTLED"), (&edited, "CONFLICT_HELD"), (&occupied, "CONFLICT_HELD")] {
+            let (status, baseline): (String, bool) = d.db.db.query_row(
+                "SELECT state, path IN (SELECT path FROM direct_bidirectional_baseline_v1)
+                 FROM direct_bidirectional_journal_v1 WHERE op_id=?1", [op], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            assert_eq!(status, expected);
+            assert_eq!(baseline, expected == "CONFLICT_HELD");
+        }
+        assert!(!root.join("moved").exists() && !peer.join("files/moved").exists());
+        assert_eq!(fs::read(archive(&moved))?, b"prior");
+        assert_eq!(fs::read(peer.join("files/occupied"))?, b"prior");
+        assert_eq!(fs::read(archive(&occupied))?, b"saved");
         Ok(())
     }
 
