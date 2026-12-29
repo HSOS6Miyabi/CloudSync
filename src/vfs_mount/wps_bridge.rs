@@ -681,24 +681,22 @@ fn resolve_or_create_subpath(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState
     Ok((group, parent))
 }
 
-fn logical_size(ops: &Arc<dyn WpsMountOps>, group: i64, file: &WpsFile) -> u64 {
+fn logical_size(ops: &Arc<dyn WpsMountOps>, group: i64, file: &WpsFile) -> Result<u64, ApiError> {
     if file.is_folder() {
-        return 0;
+        return Ok(0);
     }
-    match ops.logical_size(group, file) {
-        Ok(size) => size,
-        Err(err) => {
-            eprintln!("warning: WPS mount could not determine the logical size of {} (id {}): {err:#}; falling back to the stored size", file.fname, file.id);
-            file.fsize.max(0) as u64
-        }
+    if !ops.transform_active() {
+        return Ok(file.fsize.max(0) as u64);
     }
+    // The helper uses this size to materialize the entire plaintext before editing.
+    ops.logical_size(group, file).map_err(ApiError::from_wps)
 }
 
-fn node_json(ops: &Arc<dyn WpsMountOps>, loc: &Located) -> Value {
+fn node_json(ops: &Arc<dyn WpsMountOps>, loc: &Located) -> Result<Value, ApiError> {
     let name = if loc.file.fname.is_empty() { String::new() } else { loc.file.fname.clone() };
     let is_dir = loc.file.is_folder();
-    let size = if is_dir { 0 } else { logical_size(ops, loc.group, &loc.file) };
-    entry_json(&name, hash_id(&["wps", &loc.group.to_string(), &loc.file.id.to_string()]), size, modified_unix(&loc.file), is_dir)
+    let size = logical_size(ops, loc.group, &loc.file)?;
+    Ok(entry_json(&name, hash_id(&["wps", &loc.group.to_string(), &loc.file.id.to_string()]), size, modified_unix(&loc.file), is_dir))
 }
 
 fn virtual_entry_json(e: &VirtualEntry) -> Value {
@@ -718,7 +716,7 @@ fn list_dir_entries(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: 
     for file in &children {
         let actual = if file.groupid != 0 { file.groupid } else { group };
         let is_dir = file.is_folder();
-        let size = if is_dir { 0 } else { logical_size(ops, actual, file) };
+        let size = logical_size(ops, actual, file)?;
         out.push(entry_json(&file.fname, hash_id(&["wps", &actual.to_string(), &file.id.to_string()]), size, modified_unix(file), is_dir));
     }
     Ok(out)
@@ -741,7 +739,7 @@ impl WpsBridgeCore {
             None => Err(ApiError::new(StatusCode::NOT_FOUND, format!("not found: {raw}"))),
             Some(Resolved::Root) => Ok(self.root_entry(&state)),
             Some(Resolved::VirtualEntry { index }) => Ok(virtual_entry_json(virtual_entry(&state, index)?)),
-            Some(Resolved::Node(loc)) => Ok(node_json(&self.ops, &loc)),
+            Some(Resolved::Node(loc)) => node_json(&self.ops, &loc),
         }
     }
 
@@ -803,7 +801,7 @@ impl WpsBridgeCore {
                 return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("{raw} is a directory")));
             }
             let stored_size = located.file.fsize.max(0) as u64;
-            let logical = logical_size(&self.ops, located.group, &located.file);
+            let logical = logical_size(&self.ops, located.group, &located.file)?;
             if offset >= logical {
                 return Ok(Vec::new());
             }

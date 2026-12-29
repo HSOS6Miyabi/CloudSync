@@ -19,10 +19,12 @@ struct FNode {
 
 struct FState {
     nodes: HashMap<i64, FNode>,
+    decoded: HashMap<i64, Vec<u8>>,
     next_id: i64,
     spaces: Vec<WpsSpace>,
     read_calls: Vec<(i64, u64, usize)>,
     delete_calls: Vec<i64>,
+    fail_logical_size_once: bool,
     fail_reads_once: bool,
     fail_uploads_once: bool,
     fail_renames_once: bool,
@@ -70,6 +72,7 @@ impl FakeWps {
         Self {
             state: Mutex::new(FState {
                 nodes: HashMap::new(),
+                decoded: HashMap::new(),
                 next_id: 1000,
                 spaces: spaces
                     .iter()
@@ -77,6 +80,7 @@ impl FakeWps {
                     .collect(),
                 read_calls: Vec::new(),
                 delete_calls: Vec::new(),
+                fail_logical_size_once: false,
                 fail_reads_once: false,
                 fail_uploads_once: false,
                 fail_renames_once: false,
@@ -171,6 +175,19 @@ impl WpsMountOps for FakeWps {
         Ok(f)
     }
 
+    fn transform_active(&self) -> bool {
+        !self.state.lock().unwrap().decoded.is_empty()
+    }
+
+    fn logical_size(&self, _group_id: i64, file: &WpsFile) -> Result<u64> {
+        let mut st = self.state.lock().unwrap();
+        if st.fail_logical_size_once {
+            st.fail_logical_size_once = false;
+            return Err(wps_err(500, "decodeFailed", "simulated logical size failure"));
+        }
+        Ok(st.decoded.get(&file.id).map_or(file.fsize.max(0) as u64, |bytes| bytes.len() as u64))
+    }
+
     fn read_range(&self, group_id: i64, file_id: i64, offset: u64, len: usize, expected_size: Option<u64>) -> Result<Vec<u8>> {
         let mut st = self.state.lock().unwrap();
         st.read_calls.push((file_id, offset, len));
@@ -191,12 +208,13 @@ impl WpsMountOps for FakeWps {
                 return Err(anyhow!("WPS range expected size {expected} differs from expected file size {actual}"));
             }
         }
+        let content = st.decoded.get(&file_id).unwrap_or(&n.content);
         let start = offset as usize;
-        if start >= n.content.len() {
+        if start >= content.len() {
             return Ok(Vec::new());
         }
-        let end = (start + len).min(n.content.len());
-        Ok(n.content[start..end].to_vec())
+        let end = (start + len).min(content.len());
+        Ok(content[start..end].to_vec())
     }
 
     fn create_folder(&self, group_id: i64, parent_id: i64, name: &str) -> Result<WpsFile> {
@@ -397,6 +415,48 @@ fn drive_root_lists_spaces_and_ranges_are_bounded() {
     }
     assert_eq!(core.read("Team", 0, None).unwrap_err().status, StatusCode::BAD_REQUEST);
     assert_eq!(core.stat("").unwrap()["is_dir"], true);
+}
+
+fn transformed_file_with_size_failure() -> (Arc<FakeWps>, WpsBridgeCore) {
+    let fake = Arc::new(FakeWps::new(&[(1, "Team")]));
+    let id = fake.add_file(1, 0, "data.bin", b"zip");
+    fake.state.lock().unwrap().decoded.insert(id, b"plaintext".to_vec());
+    fake.state.lock().unwrap().fail_logical_size_once = true;
+    let core = make_core(&fake, "drive", "", "Team", false).unwrap();
+    (fake, core)
+}
+
+#[test]
+fn logical_size_failure_on_stat() {
+    let (_, core) = transformed_file_with_size_failure();
+    assert_eq!(core.stat("data.bin").unwrap_err().status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(core.stat("data.bin").unwrap()["size"], 9);
+}
+
+#[test]
+fn logical_size_failure_on_list() {
+    let (_, core) = transformed_file_with_size_failure();
+    assert_eq!(core.list(".").unwrap_err().status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(core.list(".").unwrap()["entries"][0]["size"], 9);
+}
+
+#[test]
+fn logical_size_failure_on_read() {
+    let (fake, core) = transformed_file_with_size_failure();
+    assert_eq!(core.read("data.bin", 0, None).unwrap_err().status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(fake.read_calls().is_empty());
+    assert_eq!(core.read("data.bin", 0, None).unwrap(), b"plaintext");
+}
+
+#[test]
+fn logical_size_without_transforms_is_stored_size() {
+    let fake = Arc::new(FakeWps::new(&[(1, "Team")]));
+    fake.add_file(1, 0, "data.bin", b"raw");
+    fake.state.lock().unwrap().fail_logical_size_once = true;
+    let core = make_core(&fake, "drive", "", "Team", false).unwrap();
+    assert_eq!(core.stat("data.bin").unwrap()["size"], 3);
+    assert_eq!(core.list(".").unwrap()["entries"][0]["size"], 3);
+    assert_eq!(core.read("data.bin", 0, None).unwrap(), b"raw");
 }
 
 #[test]
