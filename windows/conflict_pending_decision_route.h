@@ -51,9 +51,32 @@ inline constexpr int state_paused_value = 4;
 inline constexpr int state_permanent_error_value = 5;
 inline constexpr int state_conflict_value = 6;
 
+inline constexpr int mode_server_value = 0;
+inline constexpr int mode_direct_value = 1;
+inline constexpr int mode_restic_value = 2;
+inline constexpr int mode_wps_value = 3;
+inline constexpr int mode_google_drive_value = 5;
+inline constexpr int mode_onedrive_value = 6;
+
 inline constexpr std::uint64_t default_wps_max_bytes = 1073741824ull; // 1 GiB
 inline constexpr std::uint64_t max_wps_read_budget_bytes = (1ull << 40);
 inline constexpr std::size_t max_cli_json_bytes = 1024u * 1024u; // 1 MiB
+
+enum class CloudProviderKind : std::uint8_t {
+    other = 0,
+    google_drive,
+    onedrive,
+};
+
+[[nodiscard]] constexpr CloudProviderKind provider_kind_for_mode(int workspace_mode) noexcept {
+    if (workspace_mode == mode_google_drive_value) return CloudProviderKind::google_drive;
+    if (workspace_mode == mode_onedrive_value) return CloudProviderKind::onedrive;
+    return CloudProviderKind::other;
+}
+
+[[nodiscard]] constexpr bool is_cloud_drive_mode(int workspace_mode) noexcept {
+    return provider_kind_for_mode(workspace_mode) != CloudProviderKind::other;
+}
 
 enum class SituationKind : std::uint8_t {
     none = 0,
@@ -63,6 +86,8 @@ enum class SituationKind : std::uint8_t {
     direct_s3_hold,
     direct_webdav_move_hold,
     direct_sftp_identity_hold,
+    google_drive_conflict_pending,
+    onedrive_conflict_pending,
 };
 
 enum class WpsInspectOutcome : std::uint8_t {
@@ -94,6 +119,19 @@ struct WorkspaceFacts {
     bool exact_companion_pair = false;
     WpsInspectOutcome wps_inspect_outcome = WpsInspectOutcome::not_inspected;
     WpsSettleOutcome wps_settle_outcome = WpsSettleOutcome::not_attempted;
+
+    // Mode 5 (Google Drive) & Mode 6 (Microsoft OneDrive) conflict & .cloudsync-work archive facts.
+    int workspace_mode = -1;
+    bool cloud_conflict_or_pending_error = false;
+    bool has_cloud_conflict_copies = false;
+    bool has_cloud_work_archives = false;
+    bool has_selected_conflict_item = false;
+    bool selected_item_is_conflict_copy = false;
+    bool selected_item_is_work_archive = false;
+    bool selected_item_has_original_file = false;
+    bool selected_item_has_known_original_path = false;
+    bool selected_item_has_artifact_file = false;
+    bool cloud_recovery_archive_review_requested = false;
 };
 
 struct DecisionRoute {
@@ -117,6 +155,19 @@ struct DecisionRoute {
     bool allow_open_connection_settings = false;
     bool allow_disconnect_normal = false;
 
+    // Mode 5 (Google Drive) & Mode 6 (Microsoft OneDrive) direct decision actions
+    CloudProviderKind cloud_provider = CloudProviderKind::other;
+    bool allow_open_original_file = false;
+    bool allow_open_conflict_copy = false;
+    bool allow_open_work_archive_folder = false;
+    bool allow_safe_keep_local = false;
+    bool allow_safe_keep_cloud = false;
+    bool allow_copy_out_to_inspect = false;
+    bool allow_open_online_recycle_bin = false;
+    bool requires_stop_before_local_resolution = false;
+    bool requires_local_resolution_confirmation = true;
+    bool deletion_propagation_off_notice = false;
+
     // Hard safety invariants — MUST remain false in every route.
     bool allow_blind_auto_retry = false;
     bool allow_silent_index_delete = false;
@@ -133,6 +184,8 @@ struct DecisionRoute {
     case SituationKind::none:
     case SituationKind::ordinary_conflict:
     case SituationKind::wps_sign_in_required:
+    case SituationKind::google_drive_conflict_pending:
+    case SituationKind::onedrive_conflict_pending:
         return false;
     }
     return true;
@@ -141,6 +194,7 @@ struct DecisionRoute {
 [[nodiscard]] constexpr DecisionRoute classify(WorkspaceFacts const& f) noexcept {
     DecisionRoute d{};
     d.requires_settle_confirmation = true;
+    d.requires_local_resolution_confirmation = true;
     d.allow_blind_auto_retry = false;
     d.allow_silent_index_delete = false;
     d.implies_global_sync_success = false;
@@ -185,7 +239,61 @@ struct DecisionRoute {
         return d;
     }
 
-    // 3. Ordinary sync conflict (state_conflict).
+    // 3. Mode 5 (Google Drive) & Mode 6 (Microsoft OneDrive) first-class conflict & recovery decision UI.
+    const auto cloud_provider = provider_kind_for_mode(f.workspace_mode);
+    if (cloud_provider != CloudProviderKind::other) {
+        const bool error_with_archives =
+            f.has_cloud_work_archives &&
+            (f.panel_status_state == state_error_value ||
+             f.panel_status_state == state_permanent_error_value ||
+             f.cloud_recovery_archive_review_requested);
+        const bool cloud_attention =
+            f.panel_status_state == state_conflict_value ||
+            f.cloud_conflict_or_pending_error ||
+            f.has_cloud_conflict_copies ||
+            error_with_archives;
+        if (cloud_attention) {
+            d.situation = (cloud_provider == CloudProviderKind::google_drive)
+                ? SituationKind::google_drive_conflict_pending
+                : SituationKind::onedrive_conflict_pending;
+            d.cloud_provider = cloud_provider;
+            d.panel_visible = true;
+            d.is_protective_hold = false;
+            d.deletion_propagation_off_notice = true;
+            d.allow_open_online_recycle_bin = true;
+            d.allow_open_local_folder = f.has_local_root;
+            d.allow_open_activity_details = true;
+            d.allow_readonly_recheck = f.has_local_root;
+            d.allow_open_work_archive_folder = f.has_local_root && f.has_cloud_work_archives;
+            d.allow_disconnect_normal = f.workspace_running;
+
+            const bool selected_ready = f.has_local_root && f.has_selected_conflict_item;
+            d.allow_open_original_file = selected_ready && f.selected_item_has_original_file;
+            d.allow_open_conflict_copy = selected_ready && f.selected_item_has_artifact_file;
+            d.allow_copy_out_to_inspect =
+                selected_ready &&
+                (f.selected_item_has_artifact_file || f.selected_item_has_original_file);
+
+            const bool can_keep_local_candidate =
+                selected_ready &&
+                f.selected_item_has_artifact_file &&
+                f.selected_item_has_known_original_path &&
+                (f.selected_item_is_conflict_copy || f.selected_item_is_work_archive);
+            const bool can_keep_cloud_candidate =
+                selected_ready &&
+                f.selected_item_is_conflict_copy &&
+                f.selected_item_has_artifact_file &&
+                f.selected_item_has_original_file;
+
+            d.requires_stop_before_local_resolution =
+                f.workspace_running && (can_keep_local_candidate || can_keep_cloud_candidate);
+            d.allow_safe_keep_local = !f.workspace_running && can_keep_local_candidate;
+            d.allow_safe_keep_cloud = !f.workspace_running && can_keep_cloud_candidate;
+            return d;
+        }
+    }
+
+    // 4. Ordinary sync conflict (state_conflict) for modes 0..3.
     if (f.panel_status_state == state_conflict_value) {
         d.situation = SituationKind::ordinary_conflict;
         d.panel_visible = true;
@@ -197,7 +305,7 @@ struct DecisionRoute {
         return d;
     }
 
-    // 4. WPS Sign-In renewal attention (distinct from reconcile; never exposes settle).
+    // 5. WPS Sign-In renewal attention (distinct from reconcile; never exposes settle).
     if (f.wps_sign_in_attention) {
         d.situation = SituationKind::wps_sign_in_required;
         d.panel_visible = true;
@@ -1055,11 +1163,685 @@ struct SituationBannerCopy {
             {L"SFTP server host fingerprint is unverified or changed. Connection stopped before sign-in with no automatic trust change. Verify the fingerprint independently and update known_hosts in settings.",
              L"SFTP 服务器指纹未验证或已变更，已在登录前停止连接且不会自动信任。请独立核实主机指纹后，前往连接设置更新已验证的 known_hosts 文件。"}
         };
+    case SituationKind::google_drive_conflict_pending:
+        return {
+            {L"Google Drive conflict or retained copy needs your decision", L"Google Drive 冲突或保留副本需要您决策"},
+            {L"Conflicting versions and .cloudsync-work retained local copies were preserved without overwriting data. Inspect files in Explorer or choose a safe local resolution (replaced files are archived into .cloudsync-work, never silently deleted). Desktop keeps deletion propagation OFF — use Google Drive Trash online for cloud deletion recovery.",
+             L"冲突版本与 .cloudsync-work 中的保留本地副本均已安全保留，不会自动覆盖或静默删除。请在资源管理器中核对文件，或选择安全的本地决策（被替换文件会先归档到 .cloudsync-work）。桌面端默认关闭删除传播；如需恢复云端已删除文件，请在线前往 Google Drive 回收站。"}
+        };
+    case SituationKind::onedrive_conflict_pending:
+        return {
+            {L"OneDrive conflict copy or recovery archive needs your decision", L"OneDrive 冲突副本或恢复归档需要您决策"},
+            {L"OneDrive preserved conflicting edits as conflict copies and retained previous local versions under .cloudsync-work\\onedrive-previous-<id>\\. Compare files in Explorer or choose a safe local resolution (replaced files are archived into .cloudsync-work, never silently deleted). Desktop keeps deletion propagation OFF — use OneDrive Recycle Bin online for cloud deletion recovery.",
+             L"OneDrive 已将冲突修改保留为冲突副本，并将覆盖前的本地版本归档在 .cloudsync-work\\onedrive-previous-<id>\\。请在资源管理器中对比文件，或选择安全的本地决策（被替换文件会先归档到 .cloudsync-work）。桌面端默认关闭删除传播；如需恢复云端已删除文件，请在线前往 OneDrive 回收站。"}
+        };
     case SituationKind::none:
         return {{L"", L""}, {L"", L""}};
     }
     return {{L"", L""}, {L"", L""}};
 }
+
+// ============================================================================
+// Mode 5 (Google Drive) & Mode 6 (Microsoft OneDrive) Safe Path Guards,
+// Conflict Copy / .cloudsync-work Archive Classifiers & Resolution Planners
+// ============================================================================
+
+inline constexpr std::wstring_view work_dir_name = L".cloudsync-work";
+inline constexpr std::wstring_view onedrive_recycle_bin_url =
+    L"https://onedrive.live.com/?id=root&qt=recyclebin";
+inline constexpr std::wstring_view google_drive_trash_url =
+    L"https://drive.google.com/drive/trash";
+
+[[nodiscard]] constexpr std::wstring_view provider_online_recycle_url(
+    CloudProviderKind provider) noexcept {
+    switch (provider) {
+    case CloudProviderKind::onedrive:
+        return onedrive_recycle_bin_url;
+    case CloudProviderKind::google_drive:
+        return google_drive_trash_url;
+    case CloudProviderKind::other:
+        return L"";
+    }
+    return L"";
+}
+
+[[nodiscard]] constexpr BilingualCopy provider_deletion_off_notice(
+    CloudProviderKind provider) noexcept {
+    switch (provider) {
+    case CloudProviderKind::onedrive:
+        return {
+            L"Deletion propagation is OFF in Desktop: local deletions never remove OneDrive cloud files, and cloud deletions never remove local files. If you need to restore a file deleted online, open the OneDrive Recycle Bin in your browser. Local replaced/previous versions stay in .cloudsync-work\\onedrive-previous-<id>\\.",
+            L"桌面端保持「关闭删除传播」：本地删除不会删除 OneDrive 云端文件，云端删除也不会移除本地文件。如需恢复云端已删除文件，请在线打开 OneDrive 回收站；本地被覆盖的旧版本保留在 .cloudsync-work\\onedrive-previous-<id>\\。"
+        };
+    case CloudProviderKind::google_drive:
+        return {
+            L"Deletion propagation is OFF in Desktop: local deletions never trash Google Drive cloud files, and remote Trash never removes local files. If you need to restore a file trashed online, open Google Drive Trash in your browser. Retained local copies stay in .cloudsync-work\\drive-backup-<id>.",
+            L"桌面端保持「关闭删除传播」：本地删除不会将 Google Drive 云端文件移入回收站，云端移入回收站也不会移除本地文件。如需恢复云端已删除文件，请在线打开 Google Drive 回收站；本地保留副本位于 .cloudsync-work\\drive-backup-<id>。"
+        };
+    case CloudProviderKind::other:
+        return {L"", L""};
+    }
+    return {L"", L""};
+}
+
+namespace cloud_detail {
+
+[[nodiscard]] constexpr wchar_t ascii_lower(wchar_t c) noexcept {
+    return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c;
+}
+
+[[nodiscard]] constexpr bool ascii_iequals(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (ascii_lower(a[i]) != ascii_lower(b[i])) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr bool ascii_icontains(std::wstring_view haystack, std::wstring_view needle) noexcept {
+    if (needle.empty()) return true;
+    if (needle.size() > haystack.size()) return false;
+    for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (std::size_t j = 0; j < needle.size(); ++j) {
+            if (ascii_lower(haystack[i + j]) != ascii_lower(needle[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool is_path_sep(wchar_t c) noexcept {
+    return c == L'/' || c == L'\\';
+}
+
+[[nodiscard]] constexpr bool is_windows_reserved_device_name(std::wstring_view seg) noexcept {
+    std::wstring_view stem = seg;
+    const auto dot = seg.find(L'.');
+    if (dot != std::wstring_view::npos) {
+        stem = seg.substr(0, dot);
+    }
+    if (stem.size() == 3) {
+        return ascii_iequals(stem, L"CON") ||
+               ascii_iequals(stem, L"PRN") ||
+               ascii_iequals(stem, L"AUX") ||
+               ascii_iequals(stem, L"NUL");
+    }
+    if (stem.size() == 4) {
+        const wchar_t last = stem[3];
+        if (last >= L'1' && last <= L'9') {
+            return ascii_iequals(stem.substr(0, 3), L"COM") ||
+                   ascii_iequals(stem.substr(0, 3), L"LPT");
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr bool is_safe_segment(std::wstring_view seg) noexcept {
+    if (seg.empty() || seg.size() > 255) return false;
+    if (seg == L"." || seg == L"..") return false;
+    if (seg.back() == L' ' || seg.back() == L'.') return false;
+    if (is_windows_reserved_device_name(seg)) return false;
+    for (wchar_t c : seg) {
+        if (c < 0x20 || c == L'<' || c == L'>' || c == L':' ||
+            c == L'"' || c == L'/' || c == L'\\' || c == L'|' ||
+            c == L'?' || c == L'*') {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline std::wstring normalize_rel_slashes(std::wstring_view rel) {
+    std::wstring out;
+    out.reserve(rel.size());
+    for (wchar_t c : rel) {
+        out.push_back(c == L'\\' ? L'/' : c);
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::wstring join_windows_path(std::wstring_view base, std::wstring_view rel) {
+    while (!base.empty() && is_path_sep(base.back())) {
+        base.remove_suffix(1);
+    }
+    std::wstring out;
+    out.reserve(base.size() + 1 + rel.size());
+    for (wchar_t c : base) {
+        out.push_back(c == L'/' ? L'\\' : c);
+    }
+    out.push_back(L'\\');
+    for (wchar_t c : rel) {
+        out.push_back(c == L'/' ? L'\\' : c);
+    }
+    return out;
+}
+
+} // namespace cloud_detail
+
+[[nodiscard]] constexpr bool is_valid_32_hex(std::wstring_view s) noexcept {
+    if (s.size() != 32) return false;
+    for (wchar_t c : s) {
+        const bool ok =
+            (c >= L'0' && c <= L'9') ||
+            (c >= L'a' && c <= L'f') ||
+            (c >= L'A' && c <= L'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr bool is_valid_archive_batch_id(std::wstring_view s) noexcept {
+    if (s.size() < 8 || s.size() > 64) return false;
+    for (wchar_t c : s) {
+        const bool ok =
+            (c >= L'0' && c <= L'9') ||
+            (c >= L'a' && c <= L'z') ||
+            (c >= L'A' && c <= L'Z') ||
+            c == L'-' || c == L'_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr bool is_safe_relative_workspace_path(std::wstring_view rel) noexcept {
+    if (rel.empty() || rel.size() > 4096) return false;
+    if (cloud_detail::is_path_sep(rel.front()) || cloud_detail::is_path_sep(rel.back())) {
+        return false;
+    }
+    std::size_t pos = 0;
+    std::size_t depth = 0;
+    while (pos < rel.size()) {
+        std::size_t next = pos;
+        while (next < rel.size() && !cloud_detail::is_path_sep(rel[next])) {
+            ++next;
+        }
+        const auto seg = rel.substr(pos, next - pos);
+        if (!cloud_detail::is_safe_segment(seg)) return false;
+        ++depth;
+        if (depth > 64) return false;
+        if (next == rel.size()) break;
+        pos = next + 1;
+    }
+    return depth > 0;
+}
+
+[[nodiscard]] constexpr bool is_safe_workspace_data_rel_path(std::wstring_view rel) noexcept {
+    if (!is_safe_relative_workspace_path(rel)) return false;
+    std::size_t sep = 0;
+    while (sep < rel.size() && !cloud_detail::is_path_sep(rel[sep])) {
+        ++sep;
+    }
+    const auto first = rel.substr(0, sep);
+    return !cloud_detail::ascii_iequals(first, work_dir_name);
+}
+
+[[nodiscard]] constexpr bool is_path_strictly_inside_root(
+    std::wstring_view root_dir,
+    std::wstring_view candidate_path) noexcept {
+    if (!is_valid_cli_path_arg(root_dir) || !is_valid_cli_path_arg(candidate_path)) {
+        return false;
+    }
+    while (root_dir.size() > 3 && cloud_detail::is_path_sep(root_dir.back())) {
+        root_dir.remove_suffix(1);
+    }
+    while (candidate_path.size() > 3 && cloud_detail::is_path_sep(candidate_path.back())) {
+        candidate_path.remove_suffix(1);
+    }
+    if (candidate_path.size() <= root_dir.size()) return false;
+
+    for (std::size_t i = 0; i < root_dir.size(); ++i) {
+        const wchar_t a = cloud_detail::is_path_sep(root_dir[i])
+            ? L'\\'
+            : cloud_detail::ascii_lower(root_dir[i]);
+        const wchar_t b = cloud_detail::is_path_sep(candidate_path[i])
+            ? L'\\'
+            : cloud_detail::ascii_lower(candidate_path[i]);
+        if (a != b) return false;
+    }
+
+    std::size_t rel_start = root_dir.size();
+    if (root_dir.size() > 3) {
+        if (!cloud_detail::is_path_sep(candidate_path[rel_start])) return false;
+        ++rel_start;
+    }
+    if (rel_start >= candidate_path.size()) return false;
+    return is_safe_relative_workspace_path(candidate_path.substr(rel_start));
+}
+
+[[nodiscard]] constexpr bool is_cloud_provider_conflict_or_pending_detail(
+    CloudProviderKind provider,
+    std::wstring_view detail) noexcept {
+    if (detail.empty()) return false;
+    if (provider == CloudProviderKind::google_drive) {
+        return cloud_detail::ascii_icontains(detail, L"content conflict") ||
+               cloud_detail::ascii_icontains(detail, L"both versions retained") ||
+               cloud_detail::ascii_icontains(detail, L"file and directory conflict") ||
+               cloud_detail::ascii_icontains(detail, L"local deletion conflicts with remote change") ||
+               cloud_detail::ascii_icontains(detail, L"remote removal conflicts with local change") ||
+               cloud_detail::ascii_icontains(detail, L"conflicting google drive moves") ||
+               cloud_detail::ascii_icontains(detail, L"removal conflicts with move") ||
+               cloud_detail::ascii_icontains(detail, L"move conflicts with an edit") ||
+               cloud_detail::ascii_icontains(detail, L"google drive name collision") ||
+               cloud_detail::ascii_icontains(detail, L"drive local apply unresolved") ||
+               cloud_detail::ascii_icontains(detail, L"retained for recovery") ||
+               cloud_detail::ascii_icontains(detail, L"unsupported native google object collides") ||
+               cloud_detail::ascii_icontains(detail, L"synchronized folder was replaced");
+    }
+    if (provider == CloudProviderKind::onedrive) {
+        return cloud_detail::ascii_icontains(detail, L"onedrive conflict") ||
+               cloud_detail::ascii_icontains(detail, L"onedrive case collision") ||
+               cloud_detail::ascii_icontains(detail, L"onedrive file/directory conflict") ||
+               cloud_detail::ascii_icontains(detail, L"onedrive file type changed") ||
+               cloud_detail::ascii_icontains(detail, L"onedrive move collision") ||
+               cloud_detail::ascii_icontains(detail, L"publication failed, original retained") ||
+               cloud_detail::ascii_icontains(detail, L"folder changed, retained at") ||
+               cloud_detail::ascii_icontains(detail, L"moved into an excluded path") ||
+               cloud_detail::ascii_icontains(detail, L"directory move crosses an exclusion");
+    }
+    return false;
+}
+
+enum class CloudArtifactKind : std::uint8_t {
+    none = 0,
+    onedrive_conflict_copy,              // <name> (OneDrive conflict <32-hex>)
+    onedrive_work_previous_archive,      // .cloudsync-work/onedrive-previous-<32-hex>/<rel-path>
+    google_drive_conflict_copy,          // <name> (Google Drive conflict <32-hex>) or (Drive conflict <32-hex>)
+    google_drive_work_backup_file,       // .cloudsync-work/drive-backup-<32-hex>
+    google_drive_work_previous_archive,  // .cloudsync-work/google-drive-previous-<32-hex>/<rel-path>
+    conflict_decision_archive,           // .cloudsync-work/conflict-decision-archive-<id>/<rel-path>
+};
+
+struct ParsedCloudArtifact {
+    CloudArtifactKind kind = CloudArtifactKind::none;
+    CloudProviderKind provider = CloudProviderKind::other;
+    std::wstring artifact_id;
+    std::wstring original_rel_path;
+    bool original_name_possibly_truncated = false;
+
+    [[nodiscard]] constexpr bool valid() const noexcept {
+        return kind != CloudArtifactKind::none;
+    }
+
+    [[nodiscard]] constexpr bool is_conflict_copy() const noexcept {
+        return kind == CloudArtifactKind::onedrive_conflict_copy ||
+               kind == CloudArtifactKind::google_drive_conflict_copy;
+    }
+
+    [[nodiscard]] constexpr bool is_work_archive() const noexcept {
+        return kind == CloudArtifactKind::onedrive_work_previous_archive ||
+               kind == CloudArtifactKind::google_drive_work_backup_file ||
+               kind == CloudArtifactKind::google_drive_work_previous_archive ||
+               kind == CloudArtifactKind::conflict_decision_archive;
+    }
+};
+
+// Recognizes OneDrive & Google Drive conflict copies located inside the workspace data tree
+// (outside .cloudsync-work).
+[[nodiscard]] inline ParsedCloudArtifact parse_workspace_conflict_copy(
+    CloudProviderKind provider,
+    std::wstring_view rel_path) {
+    ParsedCloudArtifact out{};
+    if (provider == CloudProviderKind::other || !is_safe_workspace_data_rel_path(rel_path)) {
+        return out;
+    }
+
+    const std::wstring normalized = cloud_detail::normalize_rel_slashes(rel_path);
+    const std::size_t slash = normalized.rfind(L'/');
+    const std::wstring_view parent =
+        (slash == std::wstring::npos) ? std::wstring_view{} : std::wstring_view(normalized).substr(0, slash);
+    const std::wstring_view leaf =
+        (slash == std::wstring::npos) ? std::wstring_view(normalized) : std::wstring_view(normalized).substr(slash + 1);
+
+    auto build_original = [&](std::wstring_view reconstructed_leaf, bool allow_truncated) -> bool {
+        if (reconstructed_leaf.empty()) return false;
+        std::wstring candidate;
+        if (!parent.empty()) {
+            candidate.append(parent);
+            candidate.push_back(L'/');
+        }
+        candidate.append(reconstructed_leaf);
+        if (is_safe_workspace_data_rel_path(candidate)) {
+            out.original_rel_path = std::move(candidate);
+            return true;
+        }
+        // OneDrive truncates names at 90 chars before appending " (OneDrive conflict <id>)";
+        // if truncation fell on a trailing space/dot, keep the conflict recognized but clear
+        // original_rel_path so the caller resolves via prefix match without guessing unsafe names.
+        if (allow_truncated) {
+            out.original_rel_path.clear();
+            return true;
+        }
+        return false;
+    };
+
+    if (provider == CloudProviderKind::onedrive) {
+        // Exact Rust format in src/onedrive/sync.rs:
+        //   "{prefix}{} (OneDrive conflict {})", name.chars().take(90), new_id()
+        constexpr std::wstring_view marker = L" (OneDrive conflict ";
+        constexpr std::size_t suffix_len = marker.size() + 32 + 1; // marker + 32 hex + ')'
+        if (leaf.size() <= suffix_len || leaf.back() != L')') return out;
+        const std::size_t marker_pos = leaf.size() - suffix_len;
+        if (leaf.substr(marker_pos, marker.size()) != marker) return out;
+        const std::wstring_view id = leaf.substr(marker_pos + marker.size(), 32);
+        if (!is_valid_32_hex(id)) return out;
+        const std::wstring_view base = leaf.substr(0, marker_pos);
+        if (base.empty()) return out;
+        const bool maybe_truncated = (base.size() == 90);
+        if (!build_original(base, maybe_truncated)) return out;
+        out.kind = CloudArtifactKind::onedrive_conflict_copy;
+        out.provider = CloudProviderKind::onedrive;
+        out.artifact_id = std::wstring(id);
+        out.original_name_possibly_truncated = maybe_truncated;
+        return out;
+    }
+
+    if (provider == CloudProviderKind::google_drive) {
+        constexpr std::wstring_view markers[] = {
+            L" (Google Drive conflict ",
+            L" (Drive conflict ",
+        };
+        for (std::wstring_view marker : markers) {
+            const std::size_t pos = leaf.rfind(marker);
+            if (pos == std::wstring_view::npos || pos == 0) continue;
+            const std::size_t id_start = pos + marker.size();
+            if (id_start + 33 > leaf.size()) continue;
+            const std::wstring_view id = leaf.substr(id_start, 32);
+            if (!is_valid_32_hex(id) || leaf[id_start + 32] != L')') continue;
+            const std::wstring_view tail = leaf.substr(id_start + 33);
+            std::wstring reconstructed_leaf(leaf.substr(0, pos));
+            if (!tail.empty()) {
+                // Allow extension suffix only (e.g. "report (Google Drive conflict <id>).docx").
+                if (tail.front() != L'.' || tail.size() < 2 || tail.find(L' ') != std::wstring_view::npos) {
+                    continue;
+                }
+                reconstructed_leaf.append(tail);
+            }
+            if (!build_original(reconstructed_leaf, false)) continue;
+            out.kind = CloudArtifactKind::google_drive_conflict_copy;
+            out.provider = CloudProviderKind::google_drive;
+            out.artifact_id = std::wstring(id);
+            return out;
+        }
+    }
+
+    return out;
+}
+
+// Recognizes retained local recovery copies inside <root>\.cloudsync-work:
+// - OneDrive: onedrive-previous-<32-hex>/<original-rel-path>
+// - Google Drive: drive-backup-<32-hex> (flat file) and google-drive-previous-<32-hex>/<rel-path>
+// - Shared safe resolution archive: conflict-decision-archive-<batch-id>/<rel-path>
+// Ignores instance.lock, index/, google-drive-download-*, and temporary staging files.
+[[nodiscard]] inline ParsedCloudArtifact parse_work_archive_entry(
+    CloudProviderKind provider,
+    std::wstring_view rel_inside_work) {
+    ParsedCloudArtifact out{};
+    if (provider == CloudProviderKind::other || !is_safe_relative_workspace_path(rel_inside_work)) {
+        return out;
+    }
+
+    const std::wstring normalized = cloud_detail::normalize_rel_slashes(rel_inside_work);
+    const std::size_t slash = normalized.find(L'/');
+    const std::wstring_view top =
+        (slash == std::wstring::npos) ? std::wstring_view(normalized) : std::wstring_view(normalized).substr(0, slash);
+    const std::wstring_view rest =
+        (slash == std::wstring::npos) ? std::wstring_view{} : std::wstring_view(normalized).substr(slash + 1);
+
+    // OneDrive: .cloudsync-work/onedrive-previous-<32-hex>/<rel-path>
+    constexpr std::wstring_view od_prefix = L"onedrive-previous-";
+    if (provider == CloudProviderKind::onedrive &&
+        top.size() == od_prefix.size() + 32 &&
+        top.substr(0, od_prefix.size()) == od_prefix &&
+        !rest.empty()) {
+        const auto id = top.substr(od_prefix.size());
+        if (is_valid_32_hex(id) && is_safe_workspace_data_rel_path(rest)) {
+            out.kind = CloudArtifactKind::onedrive_work_previous_archive;
+            out.provider = CloudProviderKind::onedrive;
+            out.artifact_id = std::wstring(id);
+            out.original_rel_path = std::wstring(rest);
+            return out;
+        }
+    }
+
+    // Google Drive flat retained copy: .cloudsync-work/drive-backup-<32-hex>
+    constexpr std::wstring_view gd_backup_prefix = L"drive-backup-";
+    if (provider == CloudProviderKind::google_drive &&
+        rest.empty() &&
+        top.size() == gd_backup_prefix.size() + 32 &&
+        top.substr(0, gd_backup_prefix.size()) == gd_backup_prefix) {
+        const auto id = top.substr(gd_backup_prefix.size());
+        if (is_valid_32_hex(id)) {
+            out.kind = CloudArtifactKind::google_drive_work_backup_file;
+            out.provider = CloudProviderKind::google_drive;
+            out.artifact_id = std::wstring(id);
+            return out;
+        }
+    }
+
+    // Google Drive structured archive: .cloudsync-work/google-drive-previous-<32-hex>/<rel-path>
+    constexpr std::wstring_view gd_prev_prefix = L"google-drive-previous-";
+    if (provider == CloudProviderKind::google_drive &&
+        top.size() == gd_prev_prefix.size() + 32 &&
+        top.substr(0, gd_prev_prefix.size()) == gd_prev_prefix &&
+        !rest.empty()) {
+        const auto id = top.substr(gd_prev_prefix.size());
+        if (is_valid_32_hex(id) && is_safe_workspace_data_rel_path(rest)) {
+            out.kind = CloudArtifactKind::google_drive_work_previous_archive;
+            out.provider = CloudProviderKind::google_drive;
+            out.artifact_id = std::wstring(id);
+            out.original_rel_path = std::wstring(rest);
+            return out;
+        }
+    }
+
+    // Decision-archived copies created by safe local resolution:
+    //   .cloudsync-work/conflict-decision-archive-<batch-id>/<rel-path>
+    constexpr std::wstring_view dec_prefix = L"conflict-decision-archive-";
+    if (top.size() > dec_prefix.size() &&
+        top.substr(0, dec_prefix.size()) == dec_prefix &&
+        !rest.empty()) {
+        const auto id = top.substr(dec_prefix.size());
+        if (is_valid_archive_batch_id(id) && is_safe_workspace_data_rel_path(rest)) {
+            out.kind = CloudArtifactKind::conflict_decision_archive;
+            out.provider = provider;
+            out.artifact_id = std::wstring(id);
+            out.original_rel_path = std::wstring(rest);
+            return out;
+        }
+    }
+
+    return out;
+}
+
+enum class LocalResolutionKind : std::uint8_t {
+    keep_local_copy = 0,
+    keep_cloud_copy,
+    copy_out_to_inspect,
+};
+
+struct SafeLocalResolutionPlan {
+    bool valid = false;
+    LocalResolutionKind action = LocalResolutionKind::copy_out_to_inspect;
+    bool copy_primary_instead_of_move = false;
+    std::wstring primary_source_path;
+    std::wstring primary_target_path;
+    std::wstring archive_source_path;
+    std::wstring archive_target_path;
+    std::string diagnostic_code;
+};
+
+// Plans a zero-silent-data-loss local resolution for OneDrive / Google Drive.
+// - Keep local copy: archives existing original (if present) into .cloudsync-work first,
+//   then moves conflict copy (or copies archive file) to the original workspace path.
+// - Keep cloud copy: keeps original untouched and archives the conflict copy into .cloudsync-work.
+// - Copy out to inspect: copies selected artifact outside the sync root so no upload is triggered.
+[[nodiscard]] inline SafeLocalResolutionPlan plan_cloud_local_resolution(
+    LocalResolutionKind action,
+    std::wstring_view root_dir,
+    std::wstring_view artifact_rel_from_root,
+    std::wstring_view original_rel_from_root,
+    bool original_exists,
+    bool artifact_is_work_archive,
+    std::wstring_view archive_batch_id,
+    std::wstring_view copy_out_dir = L"",
+    std::wstring_view copy_out_leaf_name = L"") {
+    SafeLocalResolutionPlan plan{};
+    plan.action = action;
+
+    if (!is_valid_cli_path_arg(root_dir)) {
+        plan.diagnostic_code = "invalid_root_dir";
+        return plan;
+    }
+    if (!is_safe_relative_workspace_path(artifact_rel_from_root)) {
+        plan.diagnostic_code = "invalid_artifact_rel_path";
+        return plan;
+    }
+
+    const std::wstring artifact_full =
+        cloud_detail::join_windows_path(root_dir, artifact_rel_from_root);
+    if (!is_path_strictly_inside_root(root_dir, artifact_full)) {
+        plan.diagnostic_code = "artifact_outside_root";
+        return plan;
+    }
+
+    if (action == LocalResolutionKind::copy_out_to_inspect) {
+        if (!is_valid_cli_path_arg(copy_out_dir)) {
+            plan.diagnostic_code = "invalid_copy_out_dir";
+            return plan;
+        }
+        // Prevent copying inspection files back inside the synchronized workspace root.
+        if (is_path_strictly_inside_root(root_dir, copy_out_dir)) {
+            plan.diagnostic_code = "copy_out_inside_sync_root";
+            return plan;
+        }
+        std::wstring_view trimmed_root = root_dir;
+        std::wstring_view trimmed_out = copy_out_dir;
+        while (trimmed_root.size() > 3 && cloud_detail::is_path_sep(trimmed_root.back())) {
+            trimmed_root.remove_suffix(1);
+        }
+        while (trimmed_out.size() > 3 && cloud_detail::is_path_sep(trimmed_out.back())) {
+            trimmed_out.remove_suffix(1);
+        }
+        if (cloud_detail::ascii_iequals(trimmed_root, trimmed_out)) {
+            plan.diagnostic_code = "copy_out_equals_sync_root";
+            return plan;
+        }
+        if (!cloud_detail::is_safe_segment(copy_out_leaf_name)) {
+            plan.diagnostic_code = "invalid_copy_out_filename";
+            return plan;
+        }
+        const std::wstring target_full =
+            cloud_detail::join_windows_path(copy_out_dir, copy_out_leaf_name);
+        if (!is_path_strictly_inside_root(copy_out_dir, target_full)) {
+            plan.diagnostic_code = "copy_out_target_escape";
+            return plan;
+        }
+        plan.valid = true;
+        plan.copy_primary_instead_of_move = true;
+        plan.primary_source_path = artifact_full;
+        plan.primary_target_path = target_full;
+        plan.diagnostic_code = "ok_copy_out";
+        return plan;
+    }
+
+    if (!is_valid_archive_batch_id(archive_batch_id)) {
+        plan.diagnostic_code = "invalid_archive_batch_id";
+        return plan;
+    }
+
+    auto make_archive_target = [&](std::wstring_view rel_data_path) -> std::optional<std::wstring> {
+        if (!is_safe_workspace_data_rel_path(rel_data_path)) return std::nullopt;
+        std::wstring rel_archive(work_dir_name);
+        rel_archive += L"\\conflict-decision-archive-";
+        rel_archive.append(archive_batch_id);
+        rel_archive.push_back(L'\\');
+        rel_archive.append(rel_data_path);
+        auto full = cloud_detail::join_windows_path(root_dir, rel_archive);
+        if (!is_path_strictly_inside_root(root_dir, full)) return std::nullopt;
+        return full;
+    };
+
+    if (action == LocalResolutionKind::keep_cloud_copy) {
+        if (artifact_is_work_archive) {
+            plan.diagnostic_code = "archive_already_in_work_dir";
+            return plan;
+        }
+        if (!original_exists || !is_safe_workspace_data_rel_path(original_rel_from_root)) {
+            plan.diagnostic_code = "missing_cloud_original";
+            return plan;
+        }
+        auto archive_dst = make_archive_target(artifact_rel_from_root);
+        if (!archive_dst) {
+            plan.diagnostic_code = "unsafe_archive_destination";
+            return plan;
+        }
+        plan.valid = true;
+        plan.archive_source_path = artifact_full;
+        plan.archive_target_path = *archive_dst;
+        plan.diagnostic_code = "ok_keep_cloud_archive_conflict";
+        return plan;
+    }
+
+    // LocalResolutionKind::keep_local_copy
+    if (!is_safe_workspace_data_rel_path(original_rel_from_root)) {
+        plan.diagnostic_code = "missing_or_unsafe_original_path";
+        return plan;
+    }
+    const std::wstring original_full =
+        cloud_detail::join_windows_path(root_dir, original_rel_from_root);
+    if (!is_path_strictly_inside_root(root_dir, original_full)) {
+        plan.diagnostic_code = "original_outside_root";
+        return plan;
+    }
+    if (cloud_detail::ascii_iequals(artifact_full, original_full)) {
+        plan.diagnostic_code = "source_equals_target";
+        return plan;
+    }
+    if (original_exists) {
+        auto archive_dst = make_archive_target(original_rel_from_root);
+        if (!archive_dst) {
+            plan.diagnostic_code = "unsafe_archive_destination";
+            return plan;
+        }
+        plan.archive_source_path = original_full;
+        plan.archive_target_path = *archive_dst;
+    }
+    plan.valid = true;
+    plan.copy_primary_instead_of_move = artifact_is_work_archive;
+    plan.primary_source_path = artifact_full;
+    plan.primary_target_path = original_full;
+    plan.diagnostic_code = artifact_is_work_archive ? "ok_restore_archive_to_original" : "ok_keep_local_promote_conflict";
+    return plan;
+}
+
+// Builds safe Explorer `/select,"<path>"` arguments after verifying the path is
+// strictly inside `root_dir` (or matches `root_dir\.cloudsync-work`).
+[[nodiscard]] inline std::optional<std::wstring> build_explorer_select_args(
+    std::wstring_view root_dir,
+    std::wstring_view target_path) {
+    if (!is_path_strictly_inside_root(root_dir, target_path)) {
+        return std::nullopt;
+    }
+    std::wstring args = L"/select,";
+    args += detail::quote_windows_arg(target_path);
+    return args;
+}
+
+// Compile-time safety assertions on honest Mode 5 / Mode 6 provider copy.
+static_assert(provider_deletion_off_notice(CloudProviderKind::onedrive).en.find(L"Deletion propagation is OFF") != std::wstring_view::npos);
+static_assert(provider_deletion_off_notice(CloudProviderKind::onedrive).en.find(L"OneDrive Recycle Bin") != std::wstring_view::npos);
+static_assert(provider_deletion_off_notice(CloudProviderKind::onedrive).zh.find(L"关闭删除传播") != std::wstring_view::npos);
+static_assert(provider_deletion_off_notice(CloudProviderKind::onedrive).zh.find(L"OneDrive 回收站") != std::wstring_view::npos);
+static_assert(provider_deletion_off_notice(CloudProviderKind::google_drive).en.find(L"Deletion propagation is OFF") != std::wstring_view::npos);
+static_assert(provider_deletion_off_notice(CloudProviderKind::google_drive).en.find(L"Google Drive Trash") != std::wstring_view::npos);
+static_assert(provider_deletion_off_notice(CloudProviderKind::google_drive).zh.find(L"关闭删除传播") != std::wstring_view::npos);
+static_assert(provider_deletion_off_notice(CloudProviderKind::google_drive).zh.find(L"Google Drive 回收站") != std::wstring_view::npos);
+static_assert(provider_online_recycle_url(CloudProviderKind::onedrive).starts_with(L"https://"));
+static_assert(provider_online_recycle_url(CloudProviderKind::google_drive).starts_with(L"https://"));
 
 [[nodiscard]] constexpr BilingualCopy inspect_outcome_summary(WpsInspectOutcome outcome) noexcept {
     switch (outcome) {
