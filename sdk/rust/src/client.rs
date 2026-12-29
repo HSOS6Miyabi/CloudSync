@@ -7612,21 +7612,23 @@ mod tests {
     }
     #[test]
     fn saved_seed_only_transform_check_never_reads_dormant_key_sources(){
-        struct ModeOnly(bool);
+        struct ModeOnly{compress:bool,rules:Option<&'static str>}
         impl WpsConfig for ModeOnly{
             fn backend(&self)->&str{"wps"}
             fn option(&self,key:&str)->Option<&str>{
                 match key{
                     "transform_encrypt"=>Some("false"),
-                    "transform_compress"=>if self.0{Some("gzip")}else{None},
+                    "transform_compress"=>if self.compress{Some("gzip")}else{None},
                     "transform_compress_level"=>None,
-                    _=>panic!("seed-only transform check accessed unrelated option"),
+                    "transform_rules"=>self.rules,
+                    _=>panic!("seed-only transform check accessed unrelated option: {key}"),
                 }
             }
             fn credential(&self,_:&str)->Option<&str>{panic!("seed-only transform check accessed a credential getter")}
         }
-        assert!(ensure_seed_only_transform_disabled(&ModeOnly(false)).is_ok());
-        assert!(ensure_seed_only_transform_disabled(&ModeOnly(true)).is_err());
+        assert!(ensure_seed_only_transform_disabled(&ModeOnly{compress:false,rules:None}).is_ok());
+        assert!(ensure_seed_only_transform_disabled(&ModeOnly{compress:true,rules:None}).is_err());
+        assert!(ensure_seed_only_transform_disabled(&ModeOnly{compress:false,rules:Some("[{\"prefix\":\"a\"}]")}).is_err());
     }
     #[test]
     fn saved_seed_only_storage_authority_is_closed_without_exact_approval(){

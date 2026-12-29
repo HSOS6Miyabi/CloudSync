@@ -882,6 +882,7 @@ mod tests {
 
         let srv_holder: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
         let srv_holder_cb = Arc::clone(&srv_holder);
+        let recent_mtime = now_unix_secs().unwrap().saturating_sub(120);
 
         let srv = LoopbackServer::spawn(move |req_line, body| {
             let parts: Vec<&str> = req_line.split_whitespace().take(2).collect();
@@ -896,12 +897,14 @@ mod tests {
                 }
                 ["GET", p] if p.starts_with("/api/v5/groups/100/files?") => {
                     if conflict_srv.load(Ordering::SeqCst) {
-                        http_json(
-                            r#"{"result":"ok","files":[{"id":999,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":1,"fsize":12,"fsha":"0123456789abcdef0123456789abcdef01234567","mtime":1700000100,"deleted":false}],"next_offset":-1}"#,
-                        )
+                        http_json(&format!(
+                            r#"{{"result":"ok","files":[{{"id":999,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":1,"fsize":12,"fsha":"0123456789abcdef0123456789abcdef01234567","mtime":{},"deleted":false}}],"next_offset":-1}}"#,
+                            recent_mtime + 90
+                        ))
                     } else if restored_srv.load(Ordering::SeqCst) {
                         http_json(&format!(
-                            r#"{{"result":"ok","files":[{{"id":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":1700000050,"deleted":false}}],"next_offset":-1}}"#
+                            r#"{{"result":"ok","files":[{{"id":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":{},"deleted":false}}],"next_offset":-1}}"#,
+                            recent_mtime + 40
                         ))
                     } else {
                         http_json(r#"{"result":"ok","files":[],"next_offset":-1}"#)
@@ -911,15 +914,18 @@ mod tests {
                     if restored_srv.load(Ordering::SeqCst) {
                         http_json(&format!(
                             r#"{{"result":"ok","expire":7776000,"recycles":[
-                                {{"fileid":602,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":1,"fsize":{size_gen2},"fsha":"{sha1_g2_srv}","mtime":1700000020,"deleted":true}}
-                            ]}}"#
+                                {{"fileid":602,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":1,"fsize":{size_gen2},"fsha":"{sha1_g2_srv}","mtime":{},"deleted":true}}
+                            ]}}"#,
+                            recent_mtime + 10
                         ))
                     } else {
                         http_json(&format!(
                             r#"{{"result":"ok","expire":7776000,"recycles":[
-                                {{"fileid":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":1700000010,"deleted":true}},
-                                {{"fileid":602,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":1,"fsize":{size_gen2},"fsha":"{sha1_g2_srv}","mtime":1700000020,"deleted":true}}
-                            ]}}"#
+                                {{"fileid":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":{},"deleted":true}},
+                                {{"fileid":602,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":1,"fsize":{size_gen2},"fsha":"{sha1_g2_srv}","mtime":{},"deleted":true}}
+                            ]}}"#,
+                            recent_mtime,
+                            recent_mtime + 10
                         ))
                     }
                 }
@@ -931,7 +937,8 @@ mod tests {
                     http_json(r#"{"result":"ok","groupid":100,"parentid":300,"dest":"probe"}"#)
                 }
                 ["GET", p] if p.starts_with("/api/v5/files/601/metadata") => http_json(&format!(
-                    r#"{{"result":"ok","fileinfo":{{"id":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":1700000050,"deleted":false}}}}"#
+                    r#"{{"result":"ok","fileinfo":{{"id":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":{},"deleted":false}}}}"#,
+                    recent_mtime + 40
                 )),
                 ["GET", "/blob/601"] => http_response("200 OK", "application/octet-stream", payload_gen1),
                 _ => http_json(r#"{"result":"unexpected"}"#),
@@ -1037,6 +1044,7 @@ mod tests {
         let restored = Arc::new(AtomicBool::new(false));
         let restored_srv = Arc::clone(&restored);
         let sha1_srv = sha1.clone();
+        let recent_mtime = now_unix_secs().unwrap().saturating_sub(120);
 
         let srv = LoopbackServer::spawn(move |req_line, _| {
             let parts: Vec<&str> = req_line.split_whitespace().take(2).collect();
@@ -1048,9 +1056,11 @@ mod tests {
                         // Simulate concurrent writer taking "doc.txt" right before recover so WPS renamed 601 -> "doc(1).txt"
                         http_json(&format!(
                             r#"{{"result":"ok","files":[
-                                {{"id":888,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":1,"fsize":4,"fsha":"0000000000000000000000000000000000000000","mtime":1700000050,"deleted":false}},
-                                {{"id":601,"groupid":100,"parentid":300,"fname":"doc(1).txt","ftype":"file","fver":1,"fsize":{size},"fsha":"{sha1_srv}","mtime":1700000051,"deleted":false}}
-                            ],"next_offset":-1}}"#
+                                {{"id":888,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":1,"fsize":4,"fsha":"0000000000000000000000000000000000000000","mtime":{},"deleted":false}},
+                                {{"id":601,"groupid":100,"parentid":300,"fname":"doc(1).txt","ftype":"file","fver":1,"fsize":{size},"fsha":"{sha1_srv}","mtime":{},"deleted":false}}
+                            ],"next_offset":-1}}"#,
+                            recent_mtime + 40,
+                            recent_mtime + 41
                         ))
                     } else {
                         http_json(r#"{"result":"ok","files":[],"next_offset":-1}"#)
@@ -1058,15 +1068,17 @@ mod tests {
                 }
                 ["GET", p] if p.starts_with("/api/v5/recycles?") => http_json(&format!(
                     r#"{{"result":"ok","expire":7776000,"recycles":[
-                        {{"fileid":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":1,"fsize":{size},"fsha":"{sha1_srv}","mtime":1700000010,"deleted":true}}
-                    ]}}"#
+                        {{"fileid":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"delfile","fver":1,"fsize":{size},"fsha":"{sha1_srv}","mtime":{},"deleted":true}}
+                    ]}}"#,
+                    recent_mtime
                 )),
                 ["POST", "/api/v3/recycles/batch/recover"] => {
                     restored_srv.store(true, Ordering::SeqCst);
                     http_json(r#"{"result":"ok","groupid":100,"parentid":300,"dest":"probe"}"#)
                 }
                 ["GET", p] if p.starts_with("/api/v5/files/601/metadata") => http_json(&format!(
-                    r#"{{"result":"ok","fileinfo":{{"id":601,"groupid":100,"parentid":300,"fname":"doc(1).txt","ftype":"file","fver":1,"fsize":{size},"fsha":"{sha1_srv}","mtime":1700000051,"deleted":false}}}}"#
+                    r#"{{"result":"ok","fileinfo":{{"id":601,"groupid":100,"parentid":300,"fname":"doc(1).txt","ftype":"file","fver":1,"fsize":{size},"fsha":"{sha1_srv}","mtime":{},"deleted":false}}}}"#,
+                    recent_mtime + 41
                 )),
                 _ => http_json(r#"{"result":"unexpected"}"#),
             }
