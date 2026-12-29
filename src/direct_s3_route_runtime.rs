@@ -28,7 +28,7 @@ use crate::model::valid_path;
 use crate::processor_policy::{Compression, Effective, NameMode, Policy as ProcessorPolicy};
 use crate::remote_store::direct_s3_pack_split::{
     qualify_direct_pack_split_store, DirectBackendMatrixRow, DirectPackSplitSupport,
-    DirectS3DataPackSession, LogicalPackInput, PackFaultBoundary, PackPublishOutcome,
+    DirectS3DataPackSession, LogicalPackInput, PackCapacityHold, PackFaultBoundary, PackPublishOutcome,
     PackReopenStatus,
 };
 #[cfg(windows)]
@@ -2627,10 +2627,19 @@ pub fn execute_opted_in_direct_s3_pass(
                         pack_target_bytes: cfg.pack_target_bytes,
                         members,
                     };
-                    match attachment
-                        .adapter
-                        .publish_pack_group(&owner_snapshot, &group)?
-                    {
+                    let result = attachment.adapter.publish_pack_group(&owner_snapshot, &group);
+                    if let Some(hold) = result.as_ref().err().and_then(|e| e.downcast_ref::<PackCapacityHold>()) {
+                        held_other += group.members.len();
+                        for member in group.members {
+                            outcomes.push(FileRouteOutcome::Held {
+                                relative_path: member.relative_path,
+                                hold: Hold::BatchLimit,
+                                reason: hold.to_string(),
+                            });
+                        }
+                        continue;
+                    }
+                    match result? {
                         PackGroupCommitOutcome::Committed {
                             generation,
                             records,
@@ -2866,3 +2875,7 @@ pub fn disable_workspace_route(
     fs::remove_file(path)?;
     Ok(true)
 }
+
+#[cfg(test)]
+#[path = "direct_s3_route_tests.rs"]
+mod tests;

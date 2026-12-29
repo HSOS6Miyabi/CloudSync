@@ -3482,8 +3482,9 @@ pub(crate) struct S3PreviewNamespace {
     pub(crate) head:Option<S3PreviewHead>,
 }
 fn s3_preview_opaque(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_hexdigit())}
+const S3_STRONG_ETAG_MAX_BYTES:usize=256;
 fn s3_preview_strong_etag(s:&str)->bool{
-    s.len()>2&&s.len()<=256&&s.starts_with('"')&&s.ends_with('"')&&
+    s.len()>2&&s.len()<=S3_STRONG_ETAG_MAX_BYTES&&s.starts_with('"')&&s.ends_with('"')&&
         s.as_bytes()[1..s.len()-1].iter().all(|b|(0x21..=0x7e).contains(b)&&*b!=b'"'&&*b!=b','&&*b!=b'*')
 }
 const S3_PREVIEW_MANIFEST_MAX:u64=16*1024*1024+65536;
