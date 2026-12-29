@@ -733,3 +733,172 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
     temp.disable_cleanup(false);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires interactive owned Explorer visual controller for same-FileID Split clear without F5"]
+fn joint_v3_same_fid_split_clear_no_f5_visual_actual() -> Result<()> {
+    ensure!(
+        ensure_explorer_test_env(),
+        "CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1, and CLOUDSYNC_DESKTOP_ICON_EXE required"
+    );
+    let mut temp = cloud::sync_root_tempdir("p2-v3-nof5-")?;
+    temp.disable_cleanup(true);
+    let base = temp.path().canonicalize()?;
+
+    let v3_owner_state = base.join("v3-owner-state");
+    let v3_root = base.join("v3-sync-root");
+    let workspace = base.join("workspace");
+    let trans_state = base.join("v4-trans-state");
+    let repos_parent = base.join("repos-parent");
+    for d in [&v3_owner_state, &v3_root, &workspace, &trans_state, &repos_parent] {
+        create_private_ntfs_dir(d)?;
+    }
+
+    let mut owner = JointV3RootOwner::register_fresh_root(&v3_owner_state, &v3_root)?;
+    owner.connect_cf()?;
+
+    let master = "p2-v3-nof5-master-secret-20261229";
+    let f_trans = workspace.join("01-split-transition.bin");
+    let d_trans = v3_root.join("01-split-transition.bin");
+    let gen1_bytes = uncompressible_bytes(5 * 1024 * 1024 + 33, 0x1234_5678_9ABC_DEF0);
+    fs::write(&f_trans, &gen1_bytes)?;
+
+    let trans_repo = repos_parent.join("v4-trans-repo");
+    std::env::set_var("CLOUDSYNC_MANAGED_MASTER", master);
+    managed_streaming_v4_init(
+        &trans_state,
+        &workspace,
+        &trans_repo,
+        "01-split-transition.bin",
+        "off",
+        false,
+        4_194_304,
+        true,
+    )?;
+    std::env::set_var("CLOUDSYNC_MANAGED_MASTER", master);
+    managed_streaming_v4_put_first(&trans_state, "01-split-transition.bin", true)?;
+
+    let plain_policy = JointV3ConfiguredPolicy::included_plain();
+    let r1 = owner.publish_streaming_v4_state(
+        &trans_state,
+        &workspace,
+        "01-split-transition.bin",
+        1,
+        master,
+        None,
+        true,
+        &plain_policy,
+        None,
+    )?;
+    ensure!(r1.id7_published, "gen1 must publish ID7 Split");
+    let pkey_before = read_joint_v3_custom_states_strict(&v3_root, &d_trans)?;
+    ensure!(
+        pkey_before.iter().map(|e| e.id).collect::<Vec<_>>() == vec![7],
+        "gen1 PKEY readback must be exactly [7] (no default +)"
+    );
+
+    let visual_hold = std::env::var("CLOUDSYNC_NO_F5_VISUAL_HOLD").as_deref() == Ok("1");
+    if visual_hold {
+        println!(
+            "NO_F5_VISUAL_JSON:{}",
+            serde_json::json!({
+                "stage": "before_transition",
+                "sync_root": v3_root,
+                "target": d_trans,
+                "generation": owner.registration_generation_hex(),
+                "item_fid": r1.item_physical_id,
+                "ack_digest": r1.ack_digest,
+                "pkey_before": pkey_before,
+            })
+        );
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        ensure!(
+            line.trim_start_matches('\u{feff}').trim() == "proceed-transition",
+            "unexpected no-f5 stage1 signal: {line:?}"
+        );
+    }
+
+    // Gen1 Split -> Gen2 NonSplit on the EXACT SAME physical FileID!
+    let gen2_bytes = vec![0xABu8; 128 * 1024];
+    fs::write(&f_trans, &gen2_bytes)?;
+    std::env::set_var("CLOUDSYNC_MANAGED_MASTER", master);
+    let g2 = managed_streaming_v4_sync_next(&trans_state, "01-split-transition.bin", 1, true)?;
+    ensure!(g2["generation"] == 2, "gen2 successor not committed");
+    let r2 = owner.publish_streaming_v4_state(
+        &trans_state,
+        &workspace,
+        "01-split-transition.bin",
+        2,
+        master,
+        None,
+        false,
+        &plain_policy,
+        None,
+    )?;
+    ensure!(!r2.id7_published, "gen2 NonSplit must clear ID7");
+    ensure!(
+        r1.item_physical_id == r2.item_physical_id,
+        "FileID drifted across Split -> NonSplit transition ({} != {})",
+        r1.item_physical_id,
+        r2.item_physical_id
+    );
+    let pkey_after = read_joint_v3_custom_states_strict(&v3_root, &d_trans)?;
+    ensure!(
+        pkey_after.is_empty(),
+        "gen2 PKEY readback must be empty [], got {pkey_after:?}"
+    );
+
+    if visual_hold {
+        println!(
+            "NO_F5_VISUAL_JSON:{}",
+            serde_json::json!({
+                "stage": "after_transition",
+                "sync_root": v3_root,
+                "target": d_trans,
+                "item_fid_before": r1.item_physical_id,
+                "item_fid_after": r2.item_physical_id,
+                "same_fid": r1.item_physical_id == r2.item_physical_id,
+                "ack_digest_before": r1.ack_digest,
+                "ack_digest_after": r2.ack_digest,
+                "pkey_after": pkey_after,
+            })
+        );
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        ensure!(
+            line.trim_start_matches('\u{feff}').trim() == "capture-complete",
+            "unexpected no-f5 stage2 signal: {line:?}"
+        );
+    }
+
+    let retired = owner.retire_and_unregister()?;
+    ensure!(
+        retired.registry_absent
+            && retired.winrt_by_id_absent
+            && retired.winrt_by_folder_absent
+            && retired.cf_definitely_absent
+            && retired.plain_tree_verified,
+        "no-f5 visual test retirement incomplete"
+    );
+    ensure!(
+        blake3_hex(&fs::read(&d_trans)?) == blake3_hex(&gen2_bytes),
+        "gen2 bytes corrupted after retirement"
+    );
+
+    if visual_hold {
+        println!(
+            "NO_F5_VISUAL_JSON:{}",
+            serde_json::json!({
+                "stage": "retired",
+                "retirement": retired,
+            })
+        );
+        std::io::stdout().flush()?;
+    }
+
+    temp.disable_cleanup(false);
+    Ok(())
+}

@@ -551,6 +551,25 @@ mod tests{
         let again=owner.publish_selected(&grant,&held,pack,&master)?;
         ensure!(!again.native_write&&again.item_fid==a.item_fid&&again.ack_digest==a.ack_digest
             &&again.provenance_digest==a.provenance_digest,"same-gen Direct idempotence changed");
+        if std::env::var("CLOUDSYNC_DIRECT_V2_VISUAL_HOLD").as_deref()==Ok("1"){
+            use std::io::{BufRead,Write};
+            println!("DIRECT_V2_VISUAL_JSON:{}",serde_json::json!({
+                "stage":"ready",
+                "sync_root":root,
+                "generation":owner.owner.registration_generation_hex(),
+                "pack_file":root.join(pack.replace('/',"\\")),
+                "split_file":root.join(split.replace('/',"\\")),
+                "pack_fid":a.item_fid,
+                "split_fid":b.item_fid,
+                "pack_entries":pack_entries,
+                "split_entries":split_entries
+            }));
+            std::io::stdout().flush()?;
+            let mut line=String::new();
+            std::io::stdin().lock().read_line(&mut line)?;
+            ensure!(line.trim_start_matches('\u{feff}').trim()=="capture-complete",
+                "unexpected direct v2 visual controller signal: {line:?}");
+        }
         held.verify()?;grant.verify_local()?;
         let retired=owner.retire()?;
         ensure!(retired.registry_absent&&retired.winrt_by_id_absent&&retired.winrt_by_folder_absent
