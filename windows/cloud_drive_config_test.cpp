@@ -269,11 +269,14 @@ void test_secret_in_env_field_rejection() {
         auto problem = env_var_name_problem(bad);
         TEST_CHECK(!problem.empty());
         TEST_CHECK(!is_valid_env_var_name(bad));
-        // Error message must NEVER echo a secret back to the user or logs
-        if (bad.size() >= 6) {
+        // Error message must NEVER echo a literal secret back to the user or logs
+        // (known constant reserved identifier CLOUDSYNC_MANAGED_MASTER is named explicitly to match ui_language.h).
+        if (bad.size() >= 6 && bad != L"CLOUDSYNC_MANAGED_MASTER") {
             TEST_CHECK(problem.find(bad) == std::wstring::npos);
         }
     }
+    TEST_CHECK(env_var_name_problem(L"CLOUDSYNC_MANAGED_MASTER") ==
+               L"CLOUDSYNC_MANAGED_MASTER is reserved and cannot be used for cloud drive credentials.");
 
     // 13. Valid env var names accepted
     for (wchar_t const* good : {
@@ -524,6 +527,30 @@ void test_live_env_var_presence_and_file_round_trip() {
 
     // After ScopedEnvVar destructs, variable is gone
     TEST_CHECK(!check_env_var_present(varName));
+
+    // 28b. Live registry fallback reads HKCU/HKLM environment key and propagates into process PEB
+    {
+        const std::wstring regVar = L"CLOUDSYNC_UI1_UNIT_TEST_REG_FALLBACK";
+        const std::wstring tmpSubKey = L"Software\\CloudSyncUnitTestEnvFallbackTmp";
+        ::SetEnvironmentVariableW(regVar.c_str(), nullptr);
+        HKEY hKey = nullptr;
+        if (::RegCreateKeyExW(HKEY_CURRENT_USER, tmpSubKey.c_str(), 0, nullptr, 0,
+                              KEY_WRITE | KEY_READ, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+            const std::wstring dummyVal = L"dummy-registry-token";
+            const DWORD byteLen = static_cast<DWORD>((dummyVal.size() + 1) * sizeof(wchar_t));
+            ::RegSetValueExW(hKey, regVar.c_str(), 0, REG_SZ,
+                             reinterpret_cast<BYTE const*>(dummyVal.c_str()), byteLen);
+            ::RegCloseKey(hKey);
+
+            TEST_CHECK(::GetEnvironmentVariableW(regVar.c_str(), nullptr, 0) == 0);
+            TEST_CHECK(detail::sync_registry_env_var_into_process(
+                regVar, HKEY_CURRENT_USER, tmpSubKey.c_str(), nullptr, nullptr));
+            TEST_CHECK(::GetEnvironmentVariableW(regVar.c_str(), nullptr, 0) > 1);
+
+            ::SetEnvironmentVariableW(regVar.c_str(), nullptr);
+            ::RegDeleteKeyW(HKEY_CURRENT_USER, tmpSubKey.c_str());
+        }
+    }
 }
 
 void test_safety_defaults_copy() {

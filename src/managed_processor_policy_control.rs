@@ -282,10 +282,17 @@ fn build_snapshot_json(
         }));
     }
 
+    let is_managed = execution_scope == "managed_local_sync_and_put";
+    let is_wps = execution_scope == "wps_storage_transforms";
+    let is_direct_s3 = execution_scope == "direct_s3_pack_split_route";
+    let split_configured = !matches!(split.default_setting(), SplitSettingV2::Off)
+        || split.rules().iter().any(|r| !matches!(r.setting, SplitSettingV2::Off));
+    let resolve_key_ready = if is_managed { key_ready } else { true };
+
     let target_json = if let Some(raw_target) = target.filter(|s| !s.trim().is_empty()) {
         let (rel, observed) = canonical_relative_rule_path(workspace_root, raw_target)?;
         if rel.is_empty() {
-            let preview_route = split.default_setting().preview_route(def, key_ready)?;
+            let preview_route = split.default_setting().preview_route(def, resolve_key_ready)?;
             serde_json::json!({
                 "requested": raw_target,
                 "relative_path": "",
@@ -315,10 +322,10 @@ fn build_snapshot_json(
                 (None, None) => (Kind::Directory, false),
             };
             let eff = policy
-                .resolve(policy.binding(), &rel, true, key_ready)
+                .resolve(policy.binding(), &rel, true, resolve_key_ready)
                 .map_err(|e| anyhow::anyhow!("resolve processor policy for {rel}: {e}"))?;
             let eff_split = split.resolve(split.binding(), &rel)?;
-            let preview_route = eff_split.preview_route(eff, key_ready)?;
+            let preview_route = eff_split.preview_route(eff, resolve_key_ready)?;
             let (sp_mode, sp_thresh, sp_part) = split_fields(eff_split);
             serde_json::json!({
                 "requested": raw_target,
@@ -347,18 +354,13 @@ fn build_snapshot_json(
         "surface": surface,
         "execution_scope": execution_scope,
         "configuration_saved": activated,
-        "activated": execution_scope == "managed_local_sync_and_put" && control_generation > 0,
-        // The V2 split settings are durable configuration/preview only. The
-        // managed writer currently freezes compression/crypt, not split V2.
-        "processor_write_active": execution_scope == "managed_local_sync_and_put" && control_generation > 0,
-        "split_configured": !matches!(split.default_setting(),SplitSettingV2::Off) ||
-            split.rules().iter().any(|r| !matches!(r.setting,SplitSettingV2::Off)),
-        "split_execution_active": false,
-        "split_execution_scope": "configuration_only",
-        // Ordinary preview allows evaluation of desired encrypted rules, but
-        // no live transform key/consumer has been qualified by this reader.
-        "key_ready": execution_scope == "managed_local_sync_and_put" && key_ready,
-        "preview_key_assumed": execution_scope != "managed_local_sync_and_put",
+        "activated": (is_managed && control_generation > 0) || (is_wps && activated) || is_direct_s3,
+        "processor_write_active": (is_managed && control_generation > 0) || (is_wps && activated) || is_direct_s3,
+        "split_configured": split_configured,
+        "split_execution_active": is_direct_s3 && split_configured,
+        "split_execution_scope": if is_direct_s3 { "direct_s3_pack_split_route" } else { "configuration_only" },
+        "key_ready": (is_managed || is_wps || is_direct_s3) && key_ready,
+        "preview_key_assumed": !(is_managed || is_wps || is_direct_s3),
         "policy_revision": policy.revision(),
         "policy_digest": policy_digest,
         "control_generation": control_generation,
@@ -948,8 +950,18 @@ impl ManagedSession {
     }
 
     pub fn processor_policy_set_rule(&self, edit: ProcessorRuleEditInput, target: Option<&str>) -> Result<serde_json::Value> {
+        self.processor_policy_set_rule_with_pack(edit, TriBoolChoice::Inherit, target)
+    }
+
+    pub fn processor_policy_set_rule_with_pack(
+        &self,
+        edit: ProcessorRuleEditInput,
+        pack: TriBoolChoice,
+        target: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let (cur_v1, _, cur_v2) = self.load_managed_policy_state()?;
-        let (next_v1, next_v2) = upsert_rules(&self.profile.public.binding, &cur_v1, &cur_v2, &self.profile.workspace, &edit)?;
+        let (next_v1, next_v2) =
+            upsert_rules_with_pack(&self.profile.public.binding, &cur_v1, &cur_v2, &self.profile.workspace, &edit, pack)?;
         self.commit_managed_policy_pair(edit.expected_revision, next_v1, edit.expected_split_revision, next_v2, target)
     }
 
@@ -976,61 +988,345 @@ impl ManagedSession {
     }
 
     pub fn processor_policy_set_default(&self, input: ProcessorDefaultEditInput, target: Option<&str>) -> Result<serde_json::Value> {
+        self.processor_policy_set_default_with_pack(input, TriBoolChoice::Inherit, target)
+    }
+
+    pub fn processor_policy_set_default_with_pack(
+        &self,
+        input: ProcessorDefaultEditInput,
+        pack: TriBoolChoice,
+        target: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let (cur_v1, _, cur_v2) = self.load_managed_policy_state()?;
-        ensure!(cur_v1.revision() == input.expected_revision, "processor policy revision conflict");
-        ensure!(cur_v2.revision() == input.expected_split_revision, "split policy revision conflict");
-        let next_def = Effective {
-            content_crypt: input.content_crypt,
-            name: NameMode::Plain,
-            compress: input.compression,
-            pack: false,
-            self_preview: input.self_preview,
-        };
-        let next_v1 = Policy::new(self.profile.public.binding.clone(), next_def, cur_v1.rules().to_vec())
-            .map_err(|e| anyhow::anyhow!("invalid default processor policy: {e}"))?;
-        let next_v2_rev = if cur_v2.default_setting() == input.split {
-            cur_v2.revision()
-        } else {
-            cur_v2.revision().checked_add(1).context("split revision overflow")?
-        };
-        let next_v2 = LargeFileSplitPolicyV2::new(
-            self.profile.public.binding.clone(),
-            next_v2_rev,
-            input.split,
-            cur_v2.rules().to_vec(),
-        )?;
+        let next_pack = pack.into_option().unwrap_or(cur_v1.default_effective().pack);
+        let (next_v1, next_v2) =
+            default_rules_with_pack(&self.profile.public.binding, &cur_v1, &cur_v2, &input, next_pack)?;
         self.commit_managed_policy_pair(input.expected_revision, next_v1, input.expected_split_revision, next_v2, target)
     }
 }
 
 // ---- Ordinary desktop workspace Explorer processor policy controller ----
 
-fn load_workspace_explorer_state(
+enum StorageBinding {
+    None,
+    Wps {
+        path: PathBuf,
+        doc: serde_json::Value,
+        options: BTreeMap<String, String>,
+        credentials: BTreeMap<String, String>,
+        key_ready: bool,
+    },
+    DirectS3Route {
+        route: crate::direct_s3_processor_route::DirectS3RouteConfig,
+        key_ready: bool,
+    },
+    Other,
+}
+
+fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("atomic json target requires parent directory")?;
+    fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::Write::write_all(&mut tmp, &bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| anyhow::anyhow!("atomic persist {}: {}", path.display(), e.error))?;
+    Ok(())
+}
+
+fn policy_with_revision(policy: &Policy, revision: u64) -> Result<Policy> {
+    let wire = serde_json::json!({
+        "binding": policy.binding(),
+        "revision": revision,
+        "default": policy.default_effective(),
+        "rules": policy.rules(),
+    });
+    serde_json::from_value(wire).context("materialize processor policy revision")
+}
+
+fn extract_string_map(val: Option<&serde_json::Value>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = val.and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                out.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn inspect_storage_binding(state_canon: &Path, storage: Option<&Path>) -> Result<StorageBinding> {
+    let Some(storage_path) = storage else {
+        return Ok(StorageBinding::None);
+    };
+    let meta = fs::symlink_metadata(storage_path)
+        .with_context(|| format!("read storage configuration {}", storage_path.display()))?;
+    ensure!(
+        meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= 1024 * 1024,
+        "storage configuration must be an ordinary file <= 1 MiB: {}",
+        storage_path.display()
+    );
+    let raw = fs::read(storage_path)
+        .with_context(|| format!("read storage configuration {}", storage_path.display()))?;
+    let doc: serde_json::Value = serde_json::from_slice(&raw)
+        .with_context(|| format!("parse storage configuration {}", storage_path.display()))?;
+    let backend = doc
+        .get("backend")
+        .and_then(|v| v.as_str())
+        .context("storage configuration missing backend field")?
+        .trim()
+        .to_ascii_lowercase();
+    match backend.as_str() {
+        "wps" => {
+            let options = extract_string_map(doc.get("options"));
+            let credentials = extract_string_map(doc.get("credentials"));
+            let key_ready = credentials
+                .get("transform_crypt_password")
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .is_some_and(|env_name| std::env::var(env_name).ok().is_some_and(|v| !v.is_empty()))
+                || options
+                    .get("transform_crypt_password")
+                    .is_some_and(|v| !v.is_empty());
+            Ok(StorageBinding::Wps {
+                path: storage_path.to_path_buf(),
+                doc,
+                options,
+                credentials,
+                key_ready,
+            })
+        }
+        "s3" => {
+            if let Some(route) =
+                crate::direct_s3_processor_route::DirectS3RouteConfig::load_if_present(state_canon)?
+            {
+                let key_ready = route.key_params.is_some();
+                Ok(StorageBinding::DirectS3Route { route, key_ready })
+            } else {
+                Ok(StorageBinding::Other)
+            }
+        }
+        _ => Ok(StorageBinding::Other),
+    }
+}
+
+fn seed_policy_from_wps_options(
+    binding: Binding,
+    options: &BTreeMap<String, String>,
+) -> Result<(Policy, bool)> {
+    use wps365_sdk::transform::{CompressModeV2, TransformPolicyV2, TransformRuleKindV2};
+    let encrypt = match options
+        .get("transform_encrypt")
+        .map(|v| v.trim().to_ascii_lowercase())
+    {
+        None => false,
+        Some(v) if matches!(v.as_str(), "true" | "1" | "yes" | "on") => true,
+        Some(v) if matches!(v.as_str(), "false" | "0" | "no" | "off" | "") => false,
+        Some(other) => {
+            anyhow::bail!("WPS option transform_encrypt must be true or false, got {other:?}")
+        }
+    };
+    let compress = match options
+        .get("transform_compress")
+        .map(|v| v.trim().to_ascii_lowercase())
+    {
+        None => PCompression::Off,
+        Some(v) if matches!(v.as_str(), "" | "off" | "false" | "0" | "no") => PCompression::Off,
+        Some(v) if matches!(v.as_str(), "gzip" | "true" | "on" | "yes" | "1") => PCompression::Gzip,
+        Some(v) if v == "zstd" => PCompression::Zstd,
+        Some(other) => {
+            anyhow::bail!("WPS option transform_compress must be off, gzip, or zstd, got {other:?}")
+        }
+    };
+    let wps_rules =
+        TransformPolicyV2::parse_rules_json(options.get("transform_rules").map(String::as_str))?;
+    let rules: Vec<Rule> = wps_rules
+        .into_iter()
+        .map(|r| Rule {
+            kind: match r.kind {
+                TransformRuleKindV2::Directory => Kind::Directory,
+                TransformRuleKindV2::File => Kind::File,
+            },
+            path: r.path,
+            patch: Patch {
+                content_crypt: r.patch.encrypt,
+                name: None,
+                compress: r.patch.compress.map(|c| match c {
+                    CompressModeV2::Off => PCompression::Off,
+                    CompressModeV2::Gzip => PCompression::Gzip,
+                    CompressModeV2::Zstd => PCompression::Zstd,
+                }),
+                pack: None,
+                self_preview: None,
+            },
+        })
+        .collect();
+    let has_saved = options.contains_key("transform_encrypt")
+        || options.contains_key("transform_compress")
+        || !rules.is_empty();
+    let default = Effective {
+        content_crypt: encrypt,
+        name: NameMode::Plain,
+        compress,
+        pack: false,
+        self_preview: false,
+    };
+    let policy = Policy::new(binding, default, rules)
+        .map_err(|e| anyhow::anyhow!("seed WPS processor policy: {e}"))?;
+    Ok((policy, has_saved))
+}
+
+fn save_wps_storage_transforms(
+    storage_path: &Path,
+    original_doc: &serde_json::Value,
+    options: &BTreeMap<String, String>,
+    credentials: &BTreeMap<String, String>,
+    policy: &Policy,
+) -> Result<()> {
+    use wps365_sdk::transform::{
+        CompressModeV2, TransformPathRuleV2, TransformPolicyV2, TransformRuleKindV2,
+        TransformRulePatchV2,
+    };
+    let def = policy.default_effective();
+    let mut wps_rules: Vec<TransformPathRuleV2> = Vec::new();
+    for r in policy.rules() {
+        let patch = TransformRulePatchV2 {
+            encrypt: r.patch.content_crypt,
+            compress: r.patch.compress.map(|c| match c {
+                PCompression::Off => CompressModeV2::Off,
+                PCompression::Gzip => CompressModeV2::Gzip,
+                PCompression::Zstd => CompressModeV2::Zstd,
+            }),
+        };
+        if !patch.is_empty() {
+            wps_rules.push(TransformPathRuleV2 {
+                kind: match r.kind {
+                    Kind::Directory => TransformRuleKindV2::Directory,
+                    Kind::File => TransformRuleKindV2::File,
+                },
+                path: r.path.clone(),
+                patch,
+            });
+        }
+    }
+
+    let mut updated_options = options.clone();
+    updated_options.insert(
+        "transform_encrypt".into(),
+        if def.content_crypt { "true" } else { "false" }.into(),
+    );
+    updated_options.insert(
+        "transform_compress".into(),
+        compression_str(def.compress).into(),
+    );
+    if wps_rules.is_empty() {
+        updated_options.remove("transform_rules");
+    } else {
+        updated_options.insert("transform_rules".into(), serde_json::to_string(&wps_rules)?);
+    }
+
+    // Validate the resulting WPS transform configuration with TransformPolicyV2.
+    // Handle credential env-var bindings gracefully when the short-lived CLI process
+    // does not have the daemon's env var exported, while still rejecting configs
+    // that request encryption with no password source configured at all.
+    let mut validate_opts = updated_options.clone();
+    let mut validate_creds = BTreeMap::new();
+    for cred_key in ["transform_crypt_password", "transform_crypt_password2"] {
+        if let Some(env_name) = credentials
+            .get(cred_key)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+        {
+            if std::env::var(env_name).ok().is_some_and(|v| !v.is_empty()) {
+                validate_creds.insert(cred_key.to_owned(), env_name.to_owned());
+            } else if cred_key == "transform_crypt_password" {
+                validate_opts.insert(cred_key.to_owned(), "configured-via-credential-env".into());
+            }
+        }
+    }
+    TransformPolicyV2::from_options(&validate_opts, &validate_creds)?;
+
+    // Preserve all other keys and credentials in the storage JSON untouched.
+    let mut doc = original_doc.clone();
+    let root_obj = doc
+        .as_object_mut()
+        .context("WPS storage configuration must be a JSON object")?;
+    if !root_obj.contains_key("options") || !root_obj["options"].is_object() {
+        root_obj.insert("options".into(), serde_json::Value::Object(serde_json::Map::new()));
+    }
+    let opts_obj = root_obj["options"]
+        .as_object_mut()
+        .context("WPS storage configuration options must be a JSON object")?;
+    opts_obj.insert(
+        "transform_encrypt".into(),
+        serde_json::Value::String(if def.content_crypt { "true" } else { "false" }.into()),
+    );
+    opts_obj.insert(
+        "transform_compress".into(),
+        serde_json::Value::String(compression_str(def.compress).into()),
+    );
+    if wps_rules.is_empty() {
+        opts_obj.remove("transform_rules");
+    } else {
+        opts_obj.insert(
+            "transform_rules".into(),
+            serde_json::Value::String(serde_json::to_string(&wps_rules)?),
+        );
+    }
+    atomic_write_json(storage_path, &doc)
+}
+
+fn load_workspace_explorer_state_with_storage(
     workspace_root: &Path,
     state_dir: &Path,
-) -> Result<(Binding, Policy, u64, LargeFileSplitPolicyV2)> {
+    storage: Option<&Path>,
+) -> Result<(StorageBinding, Binding, Policy, u64, LargeFileSplitPolicyV2, bool)> {
     let root_canon = security::existing_dir(workspace_root)?;
     let state_canon = security::existing_dir(state_dir)?;
     ensure!(disjoint(&root_canon, &state_canon), "workspace and state must be disjoint");
+    let storage_binding = inspect_storage_binding(&state_canon, storage)?;
+
+    if let StorageBinding::DirectS3Route { ref route, .. } = storage_binding {
+        let ctrl_gen = crate::cloud::load_verified_explorer_processor_policy(&state_canon)?
+            .map_or(route.expected_policy_revision.max(1), |cfg| cfg.control_generation);
+        let binding = route.binding.clone();
+        let policy = route.policy.clone();
+        let split = route.split.clone();
+        return Ok((storage_binding, binding, policy, ctrl_gen, split, true));
+    }
+
     let root_id = blake3::hash(security::identity(&root_canon, true)?.as_bytes()).to_hex().to_string();
     let state_id = blake3::hash(security::identity(&state_canon, true)?.as_bytes()).to_hex().to_string();
     let default_binding = Binding::new("cloudsync-workspace", &state_id, &root_id)
         .map_err(|_| anyhow::anyhow!("invalid workspace policy binding"))?;
 
+    let mut wps_seeded_saved = false;
     let (binding, policy, ctrl_gen) = match crate::cloud::load_verified_explorer_processor_policy(&state_canon)? {
         Some(cfg) => (cfg.policy.binding().clone(), cfg.policy, cfg.control_generation),
-        None => {
-            let p = Policy::new(default_binding.clone(), Effective::default(), vec![])
-                .map_err(|e| anyhow::anyhow!("init explorer policy: {e}"))?;
-            (default_binding, p, 0)
-        }
+        None => match &storage_binding {
+            StorageBinding::Wps { options, .. } => {
+                let (p, has_saved) = seed_policy_from_wps_options(default_binding.clone(), options)?;
+                wps_seeded_saved = has_saved;
+                (default_binding, p, 0)
+            }
+            _ => {
+                let p = Policy::new(default_binding.clone(), Effective::default(), vec![])
+                    .map_err(|e| anyhow::anyhow!("init explorer policy: {e}"))?;
+                (default_binding, p, 0)
+            }
+        },
     };
 
     let split_path = state_canon.join(EXPLORER_SPLIT_POLICY_FILE);
     let split = match fs::read(&split_path) {
         Ok(bytes) => {
             ensure!(bytes.len() <= 1024 * 1024, "explorer split policy too large");
-            let sp: LargeFileSplitPolicyV2 = serde_json::from_slice(&bytes).context("parse explorer-split-policy-v2.json")?;
+            let sp: LargeFileSplitPolicyV2 =
+                serde_json::from_slice(&bytes).context("parse explorer-split-policy-v2.json")?;
             ensure!(sp.binding() == &binding, "explorer split policy binding mismatch");
             sp
         }
@@ -1038,37 +1334,170 @@ fn load_workspace_explorer_state(
         Err(e) => return Err(e.into()),
     };
 
-    Ok((binding, policy, ctrl_gen, split))
+    Ok((storage_binding, binding, policy, ctrl_gen, split, wps_seeded_saved))
 }
 
 fn save_workspace_explorer_state(
-    _workspace_root: &Path,
-    _state_dir: &Path,
-    _expected_revision: u64,
-    _next_v1: Policy,
-    _expected_split_revision: u64,
-    _next_v2: LargeFileSplitPolicyV2,
-    _target: Option<&str>,
+    workspace_root: &Path,
+    state_dir: &Path,
+    storage_binding: StorageBinding,
+    cur_v1: &Policy,
+    cur_ctrl_gen: u64,
+    cur_v2: &LargeFileSplitPolicyV2,
+    expected_revision: u64,
+    next_v1: Policy,
+    expected_split_revision: u64,
+    next_v2: LargeFileSplitPolicyV2,
+    target: Option<&str>,
 ) -> Result<serde_json::Value> {
-    // Existing WPS storage Config transform_rules are consumed separately
-    // under its transform fingerprint. This ordinary editor does not own
-    // a storage Config or the unique durable pair activation authority.
-    // Do not publish desired UI policy as actual, write either policy file,
-    // or signal sync. Existing preview/readback stays available unchanged.
-    anyhow::bail!("ordinary processor policy is configuration-preview only; use an explicitly bound storage configuration; no changes saved")
-}
-
-pub fn workspace_explorer_policy_get(workspace_root: &Path, state_dir: &Path, target: Option<&str>) -> Result<serde_json::Value> {
     let root_canon = security::existing_dir(workspace_root)?;
     let state_canon = security::existing_dir(state_dir)?;
-    let (_, policy, ctrl_gen, split) = load_workspace_explorer_state(&root_canon, &state_canon)?;
-    let digest = ManagedWriteRecipe::policy_digest(&policy)
+    ensure!(disjoint(&root_canon, &state_canon), "workspace and state must be disjoint");
+    ensure!(cur_v1.revision() == expected_revision, "processor policy revision conflict");
+    ensure!(cur_v2.revision() == expected_split_revision, "split policy revision conflict");
+    ensure!(
+        next_v1.binding() == cur_v1.binding() && next_v2.binding() == cur_v2.binding(),
+        "processor policy binding conflict"
+    );
+
+    let policy_changed = cur_v1.default_effective() != next_v1.default_effective()
+        || cur_v1.rules() != next_v1.rules();
+    let next_v1_rev = if cur_v1.revision() == 0 || policy_changed {
+        cur_v1
+            .revision()
+            .checked_add(1)
+            .context("policy revision overflow")?
+    } else {
+        cur_v1.revision()
+    };
+    let saved_v1 = policy_with_revision(&next_v1, next_v1_rev)?;
+    let next_ctrl_gen = cur_ctrl_gen
+        .checked_add(1)
+        .context("control generation overflow")?;
+    let policy_digest = ManagedWriteRecipe::policy_digest(&saved_v1)
         .map_err(|e| anyhow::anyhow!("compute policy digest: {e}"))?;
+
+    let (execution_scope, key_ready) = match storage_binding {
+        StorageBinding::Wps {
+            path,
+            doc,
+            options,
+            credentials,
+            key_ready,
+        } => {
+            save_wps_storage_transforms(&path, &doc, &options, &credentials, &saved_v1)?;
+            crate::cloud::write_verified_explorer_processor_policy(
+                &state_canon,
+                saved_v1.binding().clone(),
+                saved_v1.revision(),
+                saved_v1.default_effective(),
+                saved_v1.rules().to_vec(),
+                next_ctrl_gen,
+                key_ready,
+            )?;
+            atomic_write_json(&state_canon.join(EXPLORER_SPLIT_POLICY_FILE), &next_v2)?;
+            ("wps_storage_transforms", key_ready)
+        }
+        StorageBinding::DirectS3Route {
+            mut route,
+            key_ready,
+        } => {
+            // Preserve repo_id, owner_incarnation, remote_epoch, binding, destination_digest,
+            // limits, key_params, and master_key_env in-place (avoid catalog owner mismatch).
+            route.policy = saved_v1.clone();
+            route.expected_policy_revision = saved_v1.revision();
+            route.split = next_v2.clone();
+            route.expected_split_revision = next_v2.revision();
+            route.save_atomic(&state_canon)?;
+            crate::cloud::write_verified_explorer_processor_policy(
+                &state_canon,
+                saved_v1.binding().clone(),
+                saved_v1.revision(),
+                saved_v1.default_effective(),
+                saved_v1.rules().to_vec(),
+                next_ctrl_gen,
+                key_ready,
+            )?;
+            atomic_write_json(&state_canon.join(EXPLORER_SPLIT_POLICY_FILE), &next_v2)?;
+            ("direct_s3_pack_split_route", key_ready)
+        }
+        StorageBinding::None | StorageBinding::Other => {
+            crate::cloud::write_verified_explorer_processor_policy(
+                &state_canon,
+                saved_v1.binding().clone(),
+                saved_v1.revision(),
+                saved_v1.default_effective(),
+                saved_v1.rules().to_vec(),
+                next_ctrl_gen,
+                false,
+            )?;
+            atomic_write_json(&state_canon.join(EXPLORER_SPLIT_POLICY_FILE), &next_v2)?;
+            ("workspace_policy_saved", false)
+        }
+    };
+
     build_snapshot_json(
         "workspace_explorer",
-        "ordinary_configuration_preview_only",
-        ctrl_gen > 0 || split.revision() > 0,
+        execution_scope,
         true,
+        key_ready,
+        &saved_v1,
+        &policy_digest,
+        next_ctrl_gen,
+        &next_v2,
+        0,
+        &root_canon,
+        target,
+    )
+}
+
+pub fn workspace_explorer_policy_get(
+    workspace_root: &Path,
+    state_dir: &Path,
+    target: Option<&str>,
+) -> Result<serde_json::Value> {
+    workspace_explorer_policy_get_with_storage(workspace_root, state_dir, None, target)
+}
+
+pub fn workspace_explorer_policy_get_with_storage(
+    workspace_root: &Path,
+    state_dir: &Path,
+    storage: Option<&Path>,
+    target: Option<&str>,
+) -> Result<serde_json::Value> {
+    let root_canon = security::existing_dir(workspace_root)?;
+    let state_canon = security::existing_dir(state_dir)?;
+    let (storage_binding, _, policy, ctrl_gen, split, wps_seeded_saved) =
+        load_workspace_explorer_state_with_storage(&root_canon, &state_canon, storage)?;
+    let digest = ManagedWriteRecipe::policy_digest(&policy)
+        .map_err(|e| anyhow::anyhow!("compute policy digest: {e}"))?;
+    let (execution_scope, saved, key_ready) = match storage_binding {
+        StorageBinding::Wps { key_ready, .. } => (
+            "wps_storage_transforms",
+            ctrl_gen > 0 || split.revision() > 0 || wps_seeded_saved,
+            key_ready,
+        ),
+        StorageBinding::DirectS3Route { key_ready, .. } => {
+            ("direct_s3_pack_split_route", true, key_ready)
+        }
+        StorageBinding::None | StorageBinding::Other => {
+            let is_saved = ctrl_gen > 0 || split.revision() > 0;
+            (
+                if is_saved {
+                    "workspace_policy_saved"
+                } else {
+                    "ordinary_configuration_preview_only"
+                },
+                is_saved,
+                false,
+            )
+        }
+    };
+    build_snapshot_json(
+        "workspace_explorer",
+        execution_scope,
+        saved,
+        key_ready,
         &policy,
         &digest,
         ctrl_gen,
@@ -1085,10 +1514,42 @@ pub fn workspace_explorer_policy_set_rule(
     edit: ProcessorRuleEditInput,
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
+    workspace_explorer_policy_set_rule_with_storage(
+        workspace_root,
+        state_dir,
+        None,
+        edit,
+        TriBoolChoice::Inherit,
+        target,
+    )
+}
+
+pub fn workspace_explorer_policy_set_rule_with_storage(
+    workspace_root: &Path,
+    state_dir: &Path,
+    storage: Option<&Path>,
+    edit: ProcessorRuleEditInput,
+    pack: TriBoolChoice,
+    target: Option<&str>,
+) -> Result<serde_json::Value> {
     let root_canon = security::existing_dir(workspace_root)?;
-    let (binding, cur_v1, _, cur_v2) = load_workspace_explorer_state(&root_canon, state_dir)?;
-    let (next_v1, next_v2) = upsert_rules(&binding, &cur_v1, &cur_v2, &root_canon, &edit)?;
-    save_workspace_explorer_state(&root_canon, state_dir, edit.expected_revision, next_v1, edit.expected_split_revision, next_v2, target)
+    let (storage_binding, binding, cur_v1, cur_ctrl_gen, cur_v2, _) =
+        load_workspace_explorer_state_with_storage(&root_canon, state_dir, storage)?;
+    let (next_v1, next_v2) =
+        upsert_rules_with_pack(&binding, &cur_v1, &cur_v2, &root_canon, &edit, pack)?;
+    save_workspace_explorer_state(
+        &root_canon,
+        state_dir,
+        storage_binding,
+        &cur_v1,
+        cur_ctrl_gen,
+        &cur_v2,
+        edit.expected_revision,
+        next_v1,
+        edit.expected_split_revision,
+        next_v2,
+        target,
+    )
 }
 
 pub fn workspace_explorer_policy_remove_rule(
@@ -1100,10 +1561,54 @@ pub fn workspace_explorer_policy_remove_rule(
     path: &str,
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
+    workspace_explorer_policy_remove_rule_with_storage(
+        workspace_root,
+        state_dir,
+        None,
+        expected_revision,
+        expected_split_revision,
+        kind,
+        path,
+        target,
+    )
+}
+
+pub fn workspace_explorer_policy_remove_rule_with_storage(
+    workspace_root: &Path,
+    state_dir: &Path,
+    storage: Option<&Path>,
+    expected_revision: u64,
+    expected_split_revision: u64,
+    kind: Kind,
+    path: &str,
+    target: Option<&str>,
+) -> Result<serde_json::Value> {
     let root_canon = security::existing_dir(workspace_root)?;
-    let (binding, cur_v1, _, cur_v2) = load_workspace_explorer_state(&root_canon, state_dir)?;
-    let (next_v1, next_v2) = remove_rule_pair(&binding, &cur_v1, &cur_v2, &root_canon, expected_revision, expected_split_revision, kind, path)?;
-    save_workspace_explorer_state(&root_canon, state_dir, expected_revision, next_v1, expected_split_revision, next_v2, target)
+    let (storage_binding, binding, cur_v1, cur_ctrl_gen, cur_v2, _) =
+        load_workspace_explorer_state_with_storage(&root_canon, state_dir, storage)?;
+    let (next_v1, next_v2) = remove_rule_pair(
+        &binding,
+        &cur_v1,
+        &cur_v2,
+        &root_canon,
+        expected_revision,
+        expected_split_revision,
+        kind,
+        path,
+    )?;
+    save_workspace_explorer_state(
+        &root_canon,
+        state_dir,
+        storage_binding,
+        &cur_v1,
+        cur_ctrl_gen,
+        &cur_v2,
+        expected_revision,
+        next_v1,
+        expected_split_revision,
+        next_v2,
+        target,
+    )
 }
 
 pub fn workspace_explorer_policy_set_default(
@@ -1112,26 +1617,43 @@ pub fn workspace_explorer_policy_set_default(
     input: ProcessorDefaultEditInput,
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
+    workspace_explorer_policy_set_default_with_storage(
+        workspace_root,
+        state_dir,
+        None,
+        input,
+        TriBoolChoice::Inherit,
+        target,
+    )
+}
+
+pub fn workspace_explorer_policy_set_default_with_storage(
+    workspace_root: &Path,
+    state_dir: &Path,
+    storage: Option<&Path>,
+    input: ProcessorDefaultEditInput,
+    pack: TriBoolChoice,
+    target: Option<&str>,
+) -> Result<serde_json::Value> {
     let root_canon = security::existing_dir(workspace_root)?;
-    let (binding, cur_v1, _, cur_v2) = load_workspace_explorer_state(&root_canon, state_dir)?;
-    ensure!(cur_v1.revision() == input.expected_revision, "processor policy revision conflict");
-    ensure!(cur_v2.revision() == input.expected_split_revision, "split policy revision conflict");
-    let next_def = Effective {
-        content_crypt: input.content_crypt,
-        name: NameMode::Plain,
-        compress: input.compression,
-        pack: false,
-        self_preview: input.self_preview,
-    };
-    let next_v1 = Policy::new(binding.clone(), next_def, cur_v1.rules().to_vec())
-        .map_err(|e| anyhow::anyhow!("invalid default processor policy: {e}"))?;
-    let next_v2_rev = if cur_v2.default_setting() == input.split {
-        cur_v2.revision()
-    } else {
-        cur_v2.revision().checked_add(1).context("split revision overflow")?
-    };
-    let next_v2 = LargeFileSplitPolicyV2::new(binding, next_v2_rev, input.split, cur_v2.rules().to_vec())?;
-    save_workspace_explorer_state(&root_canon, state_dir, input.expected_revision, next_v1, input.expected_split_revision, next_v2, target)
+    let (storage_binding, binding, cur_v1, cur_ctrl_gen, cur_v2, _) =
+        load_workspace_explorer_state_with_storage(&root_canon, state_dir, storage)?;
+    let next_pack = pack.into_option().unwrap_or(cur_v1.default_effective().pack);
+    let (next_v1, next_v2) =
+        default_rules_with_pack(&binding, &cur_v1, &cur_v2, &input, next_pack)?;
+    save_workspace_explorer_state(
+        &root_canon,
+        state_dir,
+        storage_binding,
+        &cur_v1,
+        cur_ctrl_gen,
+        &cur_v2,
+        input.expected_revision,
+        next_v1,
+        input.expected_split_revision,
+        next_v2,
+        target,
+    )
 }
 
 #[cfg(test)]
@@ -1186,21 +1708,377 @@ mod tests {
     use crate::local_managed_repository::ProcessorCompressionObserved;
 
     #[test]
-    fn ordinary_processor_preview_refuses_mutation_without_bound_transport() -> Result<()> {
-        let temp=tempfile::tempdir()?;let base=temp.path().canonicalize()?;
-        let workspace=base.join("w");let state=base.join("s");
-        security::create_private(&workspace)?;security::create_private(&state)?;
-        let before=workspace_explorer_policy_get(&workspace,&state,None)?;
-        assert_eq!(before["activated"],false);assert_eq!(before["processor_write_active"],false);
-        assert_eq!(before["configuration_saved"],false);assert_eq!(before["key_ready"],false);
-        assert_eq!(before["split_execution_active"],false);
-        let denied=workspace_explorer_policy_set_default(&workspace,&state,ProcessorDefaultEditInput{
-            expected_revision:0,expected_split_revision:0,compression:PCompression::Gzip,content_crypt:false,
-            self_preview:false,split:SplitSettingV2::Off},None);
-        assert!(denied.is_err());
-        assert_eq!(workspace_explorer_policy_get(&workspace,&state,None)?,before);
-        assert!(fs::read_dir(&state)?.next().is_none());
-        assert!(fs::symlink_metadata(state.join("sync.request")).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));
+    fn ordinary_workspace_processor_policy_saves_atomically_with_cas() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let workspace = base.join("w");
+        let state = base.join("s");
+        security::create_private(&workspace)?;
+        security::create_private(&state)?;
+        fs::create_dir(workspace.join("Docs"))?;
+
+        let before = workspace_explorer_policy_get(&workspace, &state, None)?;
+        assert_eq!(before["execution_scope"], "ordinary_configuration_preview_only");
+        assert_eq!(before["activated"], false);
+        assert_eq!(before["processor_write_active"], false);
+        assert_eq!(before["configuration_saved"], false);
+        assert_eq!(before["key_ready"], false);
+        assert_eq!(before["split_execution_active"], false);
+
+        let saved = workspace_explorer_policy_set_default_with_storage(
+            &workspace,
+            &state,
+            None,
+            ProcessorDefaultEditInput {
+                expected_revision: 0,
+                expected_split_revision: 0,
+                compression: PCompression::Gzip,
+                content_crypt: false,
+                self_preview: false,
+                split: SplitSettingV2::Off,
+            },
+            TriBoolChoice::On,
+            None,
+        )?;
+        assert_eq!(saved["execution_scope"], "workspace_policy_saved");
+        assert_eq!(saved["configuration_saved"], true);
+        assert_eq!(saved["activated"], false);
+        assert_eq!(saved["processor_write_active"], false);
+        assert_eq!(saved["policy_revision"], 1);
+        assert_eq!(saved["default"]["compression"], "gzip");
+        assert_eq!(saved["default"]["pack"], true);
+
+        // Stale CAS revision 0 must fail closed.
+        assert!(workspace_explorer_policy_set_rule_with_storage(
+            &workspace,
+            &state,
+            None,
+            ProcessorRuleEditInput {
+                expected_revision: 0,
+                expected_split_revision: 0,
+                kind: Kind::Directory,
+                path: "Docs".into(),
+                compression: CompressionChoice::Set(PCompression::Zstd),
+                content_crypt: TriBoolChoice::Inherit,
+                self_preview: TriBoolChoice::Inherit,
+                split: SplitChoice::Inherit,
+            },
+            TriBoolChoice::Off,
+            None,
+        )
+        .is_err());
+
+        // Valid CAS revision 1 saves rule & pack override.
+        let s2 = workspace_explorer_policy_set_rule_with_storage(
+            &workspace,
+            &state,
+            None,
+            ProcessorRuleEditInput {
+                expected_revision: 1,
+                expected_split_revision: 0,
+                kind: Kind::Directory,
+                path: "Docs".into(),
+                compression: CompressionChoice::Set(PCompression::Zstd),
+                content_crypt: TriBoolChoice::Inherit,
+                self_preview: TriBoolChoice::Inherit,
+                split: SplitChoice::Set(SplitSettingV2::Configured {
+                    format: SplitFormatV2::RcloneSimpleJson,
+                    threshold_bytes: DEFAULT_SPLIT_THRESHOLD_BYTES,
+                    part_bytes: DEFAULT_SPLIT_PART_BYTES,
+                }),
+            },
+            TriBoolChoice::Off,
+            Some("Docs"),
+        )?;
+        assert_eq!(s2["policy_revision"], 2);
+        assert_eq!(s2["split_revision"], 1);
+        assert_eq!(s2["target"]["effective"]["compression"], "zstd");
+        assert_eq!(s2["target"]["effective"]["pack"], false);
+        assert_eq!(s2["target"]["effective"]["split_mode"], "rclone_simple_json");
+
+        let reread = workspace_explorer_policy_get(&workspace, &state, Some("Docs"))?;
+        assert_eq!(reread["execution_scope"], "workspace_policy_saved");
+        assert_eq!(reread["configuration_saved"], true);
+        assert_eq!(reread["policy_revision"], 2);
+        assert_eq!(reread["split_revision"], 1);
+        assert_eq!(reread["default"]["pack"], true);
+        assert_eq!(reread["target"]["effective"]["pack"], false);
+        assert!(fs::symlink_metadata(state.join("sync.request")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+        Ok(())
+    }
+
+    #[test]
+    fn wps_storage_processor_policy_seeds_and_updates_storage_json_atomically() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let workspace = base.join("w");
+        let state = base.join("s");
+        security::create_private(&workspace)?;
+        security::create_private(&state)?;
+        fs::create_dir(workspace.join("Docs"))?;
+
+        let storage_path = base.join("wps.json");
+        let initial_storage = serde_json::json!({
+            "backend": "wps",
+            "options": {
+                "drive_id": "drv-123",
+                "transform_encrypt": "false",
+                "transform_compress": "gzip",
+                "transform_crypt_password": "synthetic-wps-test-key",
+                "transform_rules": serde_json::to_string(&vec![
+                    wps365_sdk::transform::TransformPathRuleV2 {
+                        kind: wps365_sdk::transform::TransformRuleKindV2::Directory,
+                        path: "Docs".into(),
+                        patch: wps365_sdk::transform::TransformRulePatchV2 {
+                            encrypt: Some(true),
+                            compress: Some(wps365_sdk::transform::CompressModeV2::Zstd),
+                        },
+                    }
+                ])?
+            },
+            "credentials": {
+                "cookie": "WPS_COOKIE_ENV"
+            }
+        });
+        fs::write(&storage_path, serde_json::to_vec_pretty(&initial_storage)?)?;
+
+        // First get without explorer-processor-policy.json seeds from WPS storage JSON!
+        let seeded = workspace_explorer_policy_get_with_storage(
+            &workspace,
+            &state,
+            Some(&storage_path),
+            Some("Docs"),
+        )?;
+        assert_eq!(seeded["execution_scope"], "wps_storage_transforms");
+        assert_eq!(seeded["configuration_saved"], true);
+        assert_eq!(seeded["activated"], true);
+        assert_eq!(seeded["key_ready"], true);
+        assert_eq!(seeded["policy_revision"], 0);
+        assert_eq!(seeded["default"]["compression"], "gzip");
+        assert_eq!(seeded["default"]["content_crypt"], false);
+        assert_eq!(seeded["target"]["effective"]["compression"], "zstd");
+        assert_eq!(seeded["target"]["effective"]["content_crypt"], true);
+
+        // Update default via set-default; existing Docs rule and unrelated keys/credentials stay preserved!
+        let updated = workspace_explorer_policy_set_default_with_storage(
+            &workspace,
+            &state,
+            Some(&storage_path),
+            ProcessorDefaultEditInput {
+                expected_revision: 0,
+                expected_split_revision: 0,
+                compression: PCompression::Zstd,
+                content_crypt: true,
+                self_preview: false,
+                split: SplitSettingV2::Off,
+            },
+            TriBoolChoice::Inherit,
+            None,
+        )?;
+        assert_eq!(updated["execution_scope"], "wps_storage_transforms");
+        assert_eq!(updated["policy_revision"], 1);
+        assert_eq!(updated["default"]["compression"], "zstd");
+        assert_eq!(updated["default"]["content_crypt"], true);
+
+        let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(&storage_path)?)?;
+        assert_eq!(on_disk["backend"], "wps");
+        assert_eq!(on_disk["options"]["drive_id"], "drv-123");
+        assert_eq!(on_disk["options"]["transform_crypt_password"], "synthetic-wps-test-key");
+        assert_eq!(on_disk["options"]["transform_encrypt"], "true");
+        assert_eq!(on_disk["options"]["transform_compress"], "zstd");
+        assert_eq!(on_disk["credentials"]["cookie"], "WPS_COOKIE_ENV");
+        let parsed_rules = wps365_sdk::transform::TransformPolicyV2::parse_rules_json(
+            on_disk["options"]["transform_rules"].as_str(),
+        )?;
+        assert_eq!(parsed_rules.len(), 1);
+        assert_eq!(parsed_rules[0].path, "docs");
+
+        // Remove Docs rule and verify transform_rules is cleaned up in storage JSON.
+        let removed = workspace_explorer_policy_remove_rule_with_storage(
+            &workspace,
+            &state,
+            Some(&storage_path),
+            1,
+            0,
+            Kind::Directory,
+            "Docs",
+            None,
+        )?;
+        assert_eq!(removed["policy_revision"], 2);
+        let on_disk2: serde_json::Value = serde_json::from_slice(&fs::read(&storage_path)?)?;
+        assert!(on_disk2["options"].get("transform_rules").is_none());
+        assert_eq!(on_disk2["options"]["drive_id"], "drv-123");
+        assert_eq!(on_disk2["credentials"]["cookie"], "WPS_COOKIE_ENV");
+        Ok(())
+    }
+
+    #[test]
+    fn direct_s3_route_processor_policy_updates_in_place_preserving_owner_identity() -> Result<()> {
+        use crate::direct_s3_processor_route::{DirectS3RouteConfig, RouteLimitsConfig};
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let workspace = base.join("w");
+        let state = base.join("s");
+        security::create_private(&workspace)?;
+        security::create_private(&state)?;
+        fs::create_dir(workspace.join("Big"))?;
+
+        let storage_path = base.join("s3.json");
+        fs::write(
+            &storage_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "backend": "s3",
+                "options": { "bucket": "test-bucket", "endpoint": "https://s3.example.test" }
+            }))?,
+        )?;
+
+        let binding = Binding::new("direct-s3", "inst-1", "root-1")
+            .map_err(|_| anyhow::anyhow!("binding"))?;
+        let initial_policy = policy_with_revision(
+            &Policy::new(binding.clone(), Effective::default(), vec![])
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            1,
+        )?;
+        let initial_split = LargeFileSplitPolicyV2::off(binding.clone());
+        let repo_id = "1".repeat(64);
+        let owner_incarnation = "2".repeat(64);
+        let remote_epoch = "3".repeat(64);
+        let dest_digest = "4".repeat(64);
+        let route = DirectS3RouteConfig {
+            schema: 1,
+            enabled: true,
+            binding: binding.clone(),
+            destination_digest: dest_digest.clone(),
+            repo_id: repo_id.clone(),
+            owner_incarnation: owner_incarnation.clone(),
+            remote_epoch: remote_epoch.clone(),
+            expected_selection_revision: 0,
+            expected_policy_revision: 1,
+            expected_split_revision: 0,
+            pack_target_bytes: 16 * 1024 * 1024,
+            limits: RouteLimitsConfig::standard_large(),
+            policy: initial_policy,
+            split: initial_split,
+            key_params: None,
+            master_key_env: None,
+        };
+        route.save_atomic(&state)?;
+
+        let got = workspace_explorer_policy_get_with_storage(
+            &workspace,
+            &state,
+            Some(&storage_path),
+            None,
+        )?;
+        assert_eq!(got["execution_scope"], "direct_s3_pack_split_route");
+        assert_eq!(got["activated"], true);
+        assert_eq!(got["policy_revision"], 1);
+        assert_eq!(got["split_revision"], 0);
+
+        let updated = workspace_explorer_policy_set_rule_with_storage(
+            &workspace,
+            &state,
+            Some(&storage_path),
+            ProcessorRuleEditInput {
+                expected_revision: 1,
+                expected_split_revision: 0,
+                kind: Kind::Directory,
+                path: "Big".into(),
+                compression: CompressionChoice::Set(PCompression::Zstd),
+                content_crypt: TriBoolChoice::Inherit,
+                self_preview: TriBoolChoice::Inherit,
+                split: SplitChoice::Set(SplitSettingV2::Configured {
+                    format: SplitFormatV2::RcloneSimpleJson,
+                    threshold_bytes: DEFAULT_SPLIT_THRESHOLD_BYTES,
+                    part_bytes: DEFAULT_SPLIT_PART_BYTES,
+                }),
+            },
+            TriBoolChoice::On,
+            Some("Big"),
+        )?;
+        assert_eq!(updated["execution_scope"], "direct_s3_pack_split_route");
+        assert_eq!(updated["policy_revision"], 2);
+        assert_eq!(updated["split_revision"], 1);
+        assert_eq!(updated["split_execution_active"], true);
+        assert_eq!(updated["target"]["effective"]["pack"], true);
+        assert_eq!(updated["target"]["effective"]["compression"], "zstd");
+
+        let reloaded = DirectS3RouteConfig::load_if_present(&state)?.expect("route present");
+        assert_eq!(reloaded.repo_id, repo_id);
+        assert_eq!(reloaded.owner_incarnation, owner_incarnation);
+        assert_eq!(reloaded.remote_epoch, remote_epoch);
+        assert_eq!(reloaded.destination_digest, dest_digest);
+        assert_eq!(reloaded.expected_policy_revision, 2);
+        assert_eq!(reloaded.policy.revision(), 2);
+        assert_eq!(reloaded.expected_split_revision, 1);
+        assert_eq!(reloaded.split.revision(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_outbox_refreezes_stale_recipe_after_policy_edit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?.join("root");
+        crate::managed_local_security::create_private(&base)?;
+        let ws = base.join("ws");
+        let repo_dir = base.join("repo");
+        let state = base.join("state");
+        fs::create_dir(&ws)?;
+
+        let master = Zeroizing::new("synthetic-outbox-refreeze-master-key-2026".to_owned());
+        std::env::set_var(MASTER_ENV, master.as_str());
+        run(&state, Action::Init {
+            workspace: ws.clone(),
+            repository: repo_dir.clone(),
+            compression: Compression::Raw,
+            content_crypt: false,
+        })?;
+        let session = ManagedSession::open_owned_master(&state, master)?;
+        let payload = b"queued before policy edit; should re-freeze cleanly ".repeat(128);
+        fs::write(ws.join("queued.txt"), &payload)?;
+
+        // Stage a pending upload under the legacy (revision 1) recipe.
+        session.fixture_stage_new_upload_before_candidate("queued.txt")?;
+
+        // User edits processor policy while upload is still queued in outbox!
+        let edited = session.processor_policy_set_default(
+            ProcessorDefaultEditInput {
+                expected_revision: 0,
+                expected_split_revision: 0,
+                compression: PCompression::Zstd,
+                content_crypt: true,
+                self_preview: false,
+                split: SplitSettingV2::Off,
+            },
+            None,
+        )?;
+        assert_eq!(edited["policy_revision"], 1);
+
+        // Next sync_once must re-freeze the queued upload against the active policy
+        // instead of permanently wedging `queued.txt`!
+        let report = session.sync_once()?;
+        assert_eq!(report.uploaded, 1);
+        assert!(report.deferred.is_empty());
+        assert!(report.conflicts.is_empty());
+
+        let repo = LocalManagedRepository::open(
+            &session.profile.repository,
+            session.profile.public.binding.clone(),
+            &session.profile.public.repo_id,
+            &session.authority,
+        )?;
+        let g = repo.catalog_latest(&session.keys.catalog)?;
+        let cat = repo.read_catalog(g, &session.keys.catalog)?;
+        let file = cat.file_by_path("queued.txt").context("queued.txt committed")?;
+        let out = repo.current_processor_outcome(
+            &file.id,
+            &file.path,
+            &session.keys.manifest,
+            &session.keys.catalog,
+        )?;
+        assert_eq!(out.compression, ProcessorCompressionObserved::Zstd);
+        assert!(out.content_encrypted);
+        assert_eq!(out.record_policy_revision, 2);
         Ok(())
     }
 

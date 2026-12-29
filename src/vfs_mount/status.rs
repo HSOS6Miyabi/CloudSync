@@ -95,7 +95,9 @@ pub fn normalize_mountpoint(raw: &str) -> Result<(String, bool)> {
         if rest.is_empty() || rest.trim_matches(|c| c == '\\' || c == '/').is_empty() {
             return Ok((format!("{}:", (b[0] as char).to_ascii_uppercase()), true));
         }
-        anyhow::bail!("{raw:?} is a drive-relative path; use a drive letter such as R: or an absolute directory path");
+        if !rest.starts_with('\\') && !rest.starts_with('/') {
+            anyhow::bail!("{raw:?} is a drive-relative path; use a drive letter such as R: or an absolute directory path");
+        }
     }
     if s.starts_with(r"\\") || s.starts_with("//") {
         anyhow::bail!("{raw:?} is a UNC path; WinFsp mounts need a free drive letter (for example R:) or a local directory path");
@@ -114,7 +116,12 @@ pub fn normalize_mountpoint(raw: &str) -> Result<(String, bool)> {
     } else {
         path
     };
-    let text = cleaned.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+    let raw_text = cleaned.to_string_lossy();
+    let stripped = raw_text.strip_prefix(r"\\?\").unwrap_or(&raw_text);
+    #[cfg(windows)]
+    let text = stripped.replace('/', "\\").trim_end_matches('\\').to_string();
+    #[cfg(not(windows))]
+    let text = stripped.trim_end_matches(['\\', '/']).to_string();
     anyhow::ensure!(!text.is_empty(), "{raw:?} is not a usable directory mount point");
     Ok((text, false))
 }
@@ -314,9 +321,12 @@ mod tests {
         assert_eq!(normalize_mountpoint("R:\\").unwrap(), ("R:".into(), true));
         assert_eq!(normalize_mountpoint(" R:/ ").unwrap(), ("R:".into(), true));
         assert_eq!(normalize_mountpoint("\\\\?\\R:").unwrap(), ("R:".into(), true));
+        assert_eq!(normalize_mountpoint(r"C:\mnt\cloud").unwrap(), (r"C:\mnt\cloud".into(), false));
+        assert_eq!(normalize_mountpoint("D:/mnt/cloud").unwrap(), (r"D:\mnt\cloud".into(), false));
         assert!(normalize_mountpoint("").is_err());
         assert!(normalize_mountpoint("\\\\server\\share").is_err());
         assert!(normalize_mountpoint("R:relative").is_err());
+        assert!(normalize_mountpoint("C:relative").is_err());
     }
 
     #[test]

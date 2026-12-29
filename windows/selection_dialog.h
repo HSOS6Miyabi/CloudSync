@@ -321,6 +321,37 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
     static HWND native_handle(ux::Window const& w){
         HWND out{};winrt::check_hresult(w.as<::IWindowNative>()->get_WindowHandle(&out));return out;
     }
+    static void apply_window_icon(HWND h) noexcept {
+        if(!h)return;
+        try{
+            auto icon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(101));
+            if(icon){
+                SendMessageW(h,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(icon));
+                SendMessageW(h,WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(icon));
+            }
+        }catch(...){}
+    }
+    static void apply_title_theme(ux::Window const& w,HWND h,ux::ElementTheme theme) noexcept {
+        try{
+            using winrt::Microsoft::UI::Windowing::AppWindowTitleBar;
+            using winrt::Microsoft::UI::Windowing::TitleBarTheme;
+            if(w&&AppWindowTitleBar::IsCustomizationSupported()){
+                w.AppWindow().TitleBar().PreferredTheme(theme==ux::ElementTheme::Dark?TitleBarTheme::Dark:TitleBarTheme::Light);
+            }
+            if(h){
+                HMODULE dwm=GetModuleHandleW(L"dwmapi.dll");
+                if(!dwm)dwm=LoadLibraryW(L"dwmapi.dll");
+                if(dwm){
+                    using DwmSetFn=HRESULT(WINAPI*)(HWND,DWORD,LPCVOID,DWORD);
+                    if(auto fn=reinterpret_cast<DwmSetFn>(GetProcAddress(dwm,"DwmSetWindowAttribute"))){
+                        BOOL dark=theme==ux::ElementTheme::Dark;
+                        constexpr DWORD kImmersiveDarkMode=20;
+                        fn(h,kImmersiveDarkMode,&dark,sizeof(dark));
+                    }
+                }
+            }
+        }catch(...){}
+    }
     void set_primary(std::wstring_view text){
         primary_.Content(box_value(label(text)));auto_ui::AutomationProperties::SetName(primary_,label(text));
     }
@@ -745,17 +776,24 @@ public:
             winrt::throw_last_error();
         auto aw=window_.AppWindow();
         auto dpi=GetDpiForWindow(owner_);if(!dpi)dpi=96;
-        if(auto presenter=aw.Presenter().try_as<winrt::Microsoft::UI::Windowing::OverlappedPresenter>()){
-            presenter.IsResizable(true);presenter.IsMinimizable(false);
-            presenter.PreferredMinimumWidth(box_value(static_cast<int32_t>(MulDiv(520,static_cast<int>(dpi),96))).as<winrt::Windows::Foundation::IReference<int32_t>>());
-            presenter.PreferredMinimumHeight(box_value(static_cast<int32_t>(MulDiv(480,static_cast<int>(dpi),96))).as<winrt::Windows::Foundation::IReference<int32_t>>());
-        }
         RECT parent{};
         MONITORINFO monitor{sizeof(monitor)};
-        if(GetWindowRect(owner_,&parent)&&GetMonitorInfoW(MonitorFromWindow(owner_,MONITOR_DEFAULTTONEAREST),&monitor)){
+        const bool hasMonitor=GetMonitorInfoW(MonitorFromWindow(owner_,MONITOR_DEFAULTTONEAREST),&monitor)!=0;
+        const int workWidth=hasMonitor?std::max<int>(1,monitor.rcWork.right-monitor.rcWork.left):0;
+        const int workHeight=hasMonitor?std::max<int>(1,monitor.rcWork.bottom-monitor.rcWork.top):0;
+        if(auto presenter=aw.Presenter().try_as<winrt::Microsoft::UI::Windowing::OverlappedPresenter>()){
+            presenter.IsResizable(true);presenter.IsMinimizable(false);
+            int minW=MulDiv(520,static_cast<int>(dpi),96);
+            int minH=MulDiv(480,static_cast<int>(dpi),96);
+            if(workWidth>0)minW=std::min(minW,workWidth);
+            if(workHeight>0)minH=std::min(minH,workHeight);
+            presenter.PreferredMinimumWidth(box_value(static_cast<int32_t>(minW)).as<winrt::Windows::Foundation::IReference<int32_t>>());
+            presenter.PreferredMinimumHeight(box_value(static_cast<int32_t>(minH)).as<winrt::Windows::Foundation::IReference<int32_t>>());
+        }
+        if(GetWindowRect(owner_,&parent)&&hasMonitor){
             auto const& work=monitor.rcWork;
-            int w=std::min<int>(MulDiv(740,static_cast<int>(dpi),96),work.right-work.left);
-            int h=std::min<int>(MulDiv(700,static_cast<int>(dpi),96),work.bottom-work.top);
+            int w=std::min<int>(MulDiv(740,static_cast<int>(dpi),96),workWidth);
+            int h=std::min<int>(MulDiv(700,static_cast<int>(dpi),96),workHeight);
             int x=std::clamp<int>(parent.left+(parent.right-parent.left-w)/2,work.left,work.right-w);
             int y=std::clamp<int>(parent.top+(parent.bottom-parent.top-h)/2,work.top,work.bottom-h);
             aw.MoveAndResize({x,y,w,h});
@@ -765,6 +803,13 @@ public:
         if(auto ownerRoot=owner.Content().try_as<ux::FrameworkElement>()){
             grid.RequestedTheme(ownerRoot.ActualTheme());
         }
+        apply_window_icon(handle_);
+        apply_title_theme(window_,handle_,grid.ActualTheme());
+        grid.ActualThemeChanged([weak](ux::FrameworkElement const& el,auto&&){
+            if(auto self=weak.lock();self&&!self->closed_&&self->window_){
+                apply_title_theme(self->window_,self->handle_,el.ActualTheme());
+            }
+        });
         for(auto type:{ux::GridUnitType::Auto,ux::GridUnitType::Auto,ux::GridUnitType::Star,ux::GridUnitType::Auto,ux::GridUnitType::Auto}){
             controls::RowDefinition row;row.Height({1,type});grid.RowDefinitions().Append(row);
         }

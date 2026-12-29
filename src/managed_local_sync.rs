@@ -150,6 +150,7 @@
   fn clear_pending(&self,path:&str)->Result<()>{self.db.execute("DELETE FROM pending WHERE k=?1",[key(path)])?;Ok(())}
   fn pendings(&self)->Result<Vec<Pending>>{read_pending_rows(&self.db)}
   fn save_upload(&self,r:&Upload)->Result<()>{validate_upload(r)?;self.db.execute("INSERT INTO upload_outbox VALUES(?1,?2,'pending')",params![key(&r.path),serde_json::to_string(r)?])?;Ok(())}
+  fn update_upload(&self,old:&Upload,new:&Upload)->Result<()>{validate_upload(new)?;let n=self.db.execute("UPDATE upload_outbox SET body=?2 WHERE k=?1 AND body=?3 AND status='pending'",params![key(&old.path),serde_json::to_string(new)?,serde_json::to_string(old)?])?;ensure!(n==1,"upload changed before recipe re-freeze");Ok(())}
   fn upload_status(&self,r:&Upload,status:&str)->Result<()>{ensure!(status=="conflict","invalid upload status");let n=self.db.execute("UPDATE upload_outbox SET status=?2 WHERE k=?1 AND body=?3",params![key(&r.path),status,serde_json::to_string(r)?])?;ensure!(n==1,"upload changed");Ok(())}
   fn clear_upload(&self,r:&Upload)->Result<()>{let n=self.db.execute("DELETE FROM upload_outbox WHERE k=?1 AND body=?2",params![key(&r.path),serde_json::to_string(r)?])?;ensure!(n==1,"upload changed");Ok(())}
   fn commit_upload_anchor(&mut self,r:&Upload)->Result<bool>{let Some(local_id)=r.local_id.as_deref()else{return Ok(false)};validate_upload(r)?;let tx=self.db.transaction()?;tx.execute("INSERT INTO baseline(k,path,logical_id,digest,size,local_id) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(k) DO UPDATE SET path=excluded.path,logical_id=excluded.logical_id,digest=excluded.digest,size=excluded.size,local_id=excluded.local_id",params![key(&r.path),r.path,r.logical_id,r.content.digest,i64::try_from(r.content.size)?,local_id])?;let n=tx.execute("DELETE FROM upload_outbox WHERE k=?1 AND body=?2",params![key(&r.path),serde_json::to_string(r)?])?;ensure!(n==1,"upload changed before anchor");tx.commit()?;Ok(true)}
@@ -440,11 +441,27 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    Ok(Some(object.put_catalog(r.expected,&r.logical_id,&r.path,&r.proposal,&prep,content_key,&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?))
   }
   fn process_upload(&self,db:&mut IndexDb,r:&Upload,report:&mut SyncReport)->Result<()> {
-   let result=self.try_upload(r,None)?;
+   let mut active=r.clone();
+   if let Some(old_recipe)=r.recipe.as_ref(){
+    let (current_recipe,active_rev)=self.active_write_recipe(&r.path,&r.logical_id)?;
+    if active_rev.is_some()
+     && old_recipe!=&current_recipe
+     && old_recipe.binding==current_recipe.binding
+     && old_recipe.path==current_recipe.path
+     && old_recipe.policy_revision<current_recipe.policy_revision
+    {
+     let mut refreshed=r.clone();
+     refreshed.recipe=Some(current_recipe);
+     refreshed.proposal=random_id()?;
+     db.update_upload(r,&refreshed)?;
+     active=refreshed;
+    }
+   }
+   let result=self.try_upload(&active,None)?;
    match result{
-    Some(PutOutcome::Committed{..})=>{if self.finish_sync(db,&r.path)?{db.clear_upload(r)?;report.uploaded+=1}else{let _=db.commit_upload_anchor(r)?;report.deferred.push(r.path.clone());}},
-    Some(PutOutcome::ConflictRetained{proposal_id,..})=>{db.upload_status(r,"conflict")?;report.conflict_proposals.insert(r.path.clone(),proposal_id);report.conflicts.push(r.path.clone());},
-    None=>{db.clear_upload(r)?;report.deferred.push(r.path.clone());}
+    Some(PutOutcome::Committed{..})=>{if self.finish_sync(db,&active.path)?{db.clear_upload(&active)?;report.uploaded+=1}else{let _=db.commit_upload_anchor(&active)?;report.deferred.push(active.path.clone());}},
+    Some(PutOutcome::ConflictRetained{proposal_id,..})=>{db.upload_status(&active,"conflict")?;report.conflict_proposals.insert(active.path.clone(),proposal_id);report.conflicts.push(active.path.clone());},
+    None=>{db.clear_upload(&active)?;report.deferred.push(active.path.clone());}
    }Ok(())
   }
   // Existing proof payload and active history are distinct. The review never

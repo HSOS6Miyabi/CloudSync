@@ -188,14 +188,33 @@ async function decodeImagesViaCanvas(page, bgBuf, sliceBuf) {
   return res;
 }
 
+const captureRoot = process.env.WPS_LOGIN_CAPTURE_DIR ? path.resolve(process.env.WPS_LOGIN_CAPTURE_DIR) : null;
+
+function createCaptureDir(prefix) {
+  if (!captureRoot) return null;
+  try {
+    const dir = path.join(captureRoot, `${prefix}-${Date.now()}`);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  } catch {
+    return null;
+  }
+}
+
+function writeCaptureFile(dir, name, data) {
+  if (!dir) return;
+  try {
+    fs.writeFileSync(path.join(dir, name), data);
+  } catch {}
+}
+
 async function computeOffset(page, bgUrl, sliceUrl, ypos, bgDisplayWidth) {
-  const capDir = path.join(HERE, 'captures', `run-${Date.now()}`);
-  fs.mkdirSync(capDir, { recursive: true });
+  const capDir = createCaptureDir('run');
   const [rb, rs] = await Promise.all([fetch(bgUrl), fetch(sliceUrl)]);
   if (!rb.ok || !rs.ok) throw new Error(`image fetch failed bg=${rb.status} slice=${rs.status}`);
   const bgBuf = Buffer.from(await rb.arrayBuffer()), sliceBuf = Buffer.from(await rs.arrayBuffer());
-  fs.writeFileSync(path.join(capDir, 'geetest_bg.png'), bgBuf);
-  fs.writeFileSync(path.join(capDir, 'geetest_slice.png'), sliceBuf);
+  writeCaptureFile(capDir, 'geetest_bg.png', bgBuf);
+  writeCaptureFile(capDir, 'geetest_slice.png', sliceBuf);
   const imgs = await decodeImagesViaCanvas(page, bgBuf, sliceBuf);
   const W = imgs.bg.w, H = imgs.bg.h, SW = imgs.slice.w, SH = imgs.slice.h;
   const bgGray = grayFromRGBA(imgs.bg.data), sliceGray = grayFromRGBA(imgs.slice.data);
@@ -230,7 +249,7 @@ async function computeOffset(page, bgUrl, sliceUrl, ypos, bgDisplayWidth) {
         if (snap.changed) { chosen = snap.dx; source = source === 'ml' ? 'ml+silhouette' : source + '+silhouette'; }
       } catch (e) { ml.snap_error = e.message; }
       ml.final_dx = chosen;
-      fs.writeFileSync(path.join(capDir, 'ml.json'), JSON.stringify(ml, null, 2));
+      writeCaptureFile(capDir, 'ml.json', JSON.stringify(ml, null, 2));
       console.error(JSON.stringify({ ml: { dx_natural: ml.dx, final_dx: chosen, prob: ml.prob, soft: ml.soft, ms: ml.ms, snap: ml.snap, candidates: ml.candidates } }));
     } catch (e) {
       console.error(JSON.stringify({ ml_error: e.message, fallback: 'legacy_cv' }));
@@ -243,10 +262,10 @@ async function computeOffset(page, bgUrl, sliceUrl, ypos, bgDisplayWidth) {
   const j = { shape: shapes, correlation: corrs, recommended_source: source, recommended_dx_natural: chosen, recommended_drag_dx_css: chosen == null ? null : Math.round(chosen * bgDisplayWidth / 300 * 10) / 10 };
   if (ml) j.ml = { dx_natural: ml.dx, final_dx: ml.final_dx, prob: ml.prob, soft: ml.soft, ms: ml.ms, snap: ml.snap, candidates: ml.candidates };
   if (chosen == null) j.warning = 'no confident match; inspect images/candidates manually';
-  fs.writeFileSync(path.join(capDir, 'offset.json'), JSON.stringify(j, null, 2));
+  writeCaptureFile(capDir, 'offset.json', JSON.stringify(j, null, 2));
   console.error(JSON.stringify({ cv: { recommended_source: j.recommended_source, recommended_dx_natural: j.recommended_dx_natural, recommended_drag_dx_css: j.recommended_drag_dx_css, shape_top: j.shape?.[0], correlation_top: j.correlation?.[0], capture_dir: capDir } }));
   lastSolver = source;
-  if (j.recommended_drag_dx_css == null) throw new Error('CV could not confidently locate the gap; inspect ' + capDir);
+  if (j.recommended_drag_dx_css == null) throw new Error(capDir ? 'CV could not confidently locate the gap; inspect ' + capDir : 'CV could not confidently locate the gap');
   return Number(j.recommended_drag_dx_css);
 }
 
@@ -342,9 +361,17 @@ async function runOnce(headlessMode) {
       if (Date.now() > after - 26000) console.error(JSON.stringify({ progress: { url: page.url().slice(0, 160), text: lastTxt.replace(/\s+/g, ' ').slice(-220) } }));
     }
     if (!logged) {
-      const ss = path.join(HERE, 'captures', `timeout-${Date.now()}.png`);
-      await page.screenshot({ path: ss }).catch(() => {});
-      throw new Error('Captcha drag completed but WPS login did not finish (url=' + page.url() + '; screenshot=' + ss + '; text=' + lastTxt.replace(/\s+/g, ' ').slice(-240) + ')');
+      let ss = null;
+      if (captureRoot) {
+        try {
+          fs.mkdirSync(captureRoot, { recursive: true });
+          ss = path.join(captureRoot, `timeout-${Date.now()}.png`);
+          await page.screenshot({ path: ss }).catch(() => { ss = null; });
+        } catch {
+          ss = null;
+        }
+      }
+      throw new Error('Captcha drag completed but WPS login did not finish (url=' + page.url() + (ss ? '; screenshot=' + ss : '') + '; text=' + lastTxt.replace(/\s+/g, ' ').slice(-240) + ')');
     }
     return { ctx, browser, logged, captchaSolved: true, pageUrl: page.url() };
   } catch (e) {

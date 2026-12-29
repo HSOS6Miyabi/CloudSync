@@ -30,6 +30,7 @@ struct DualCapacitySlotControls {
     StackPanel container{nullptr};
     FontIcon icon{nullptr};
     TextBlock title{nullptr};
+    TextBlock percent{nullptr};
     TextBlock summary{nullptr};
     ProgressBar bar{nullptr};
     TextBlock inlineMeta{nullptr};
@@ -39,9 +40,11 @@ struct DualCapacitySlotControls {
 
 struct DualCapacityView {
     Border card{nullptr};
+    Border divider{nullptr};
     TextBlock headerTitle{nullptr};
     ProgressRing progress{nullptr};
     Button refresh{nullptr};
+    FontIcon refreshIcon{nullptr};
     DualCapacitySlotControls remote{};
     DualCapacitySlotControls local{};
     Expander detailsExpander{nullptr};
@@ -50,12 +53,57 @@ struct DualCapacityView {
     bool sidebarView = false;
 };
 
+struct DualCapacityBackendCache {
+    std::wstring path;
+    uint64_t size = 0;
+    uint64_t writeTime = 0;
+    std::wstring backend;
+};
+
 DualCapacityView dualCapacitySettings{}, dualCapacityPanel{};
 dual_capacity::DualSlotFence dualCapacityFence{};
 dual_capacity::DualCapacityScope dualCapacityScope{};
 dual_capacity::SlotReport dualRemoteReport{}, dualLocalReport{};
 bool dualRemoteBusy = false, dualLocalBusy = false;
 uint64_t nextDualRemotePoll = 0, nextDualLocalPoll = 0;
+mutable DualCapacityBackendCache dualCapacityBackendCache{};
+
+static Brush dual_capacity_theme_brush(
+    wchar_t const* resourceKey,
+    ElementTheme theme,
+    winrt::Windows::UI::Color darkFallback,
+    winrt::Windows::UI::Color lightFallback) {
+    try {
+        if (auto app = Application::Current()) {
+            auto themeKey = box_value(hstring(theme == ElementTheme::Dark ? L"Dark" : L"Light"));
+            auto resKey = box_value(hstring(resourceKey));
+            auto tryDict = [&](ResourceDictionary const& dict) -> Brush {
+                if (!dict) return nullptr;
+                if (auto td = dict.ThemeDictionaries()) {
+                    if (auto foundTheme = td.TryLookup(themeKey)) {
+                        if (auto themeDict = foundTheme.try_as<ResourceDictionary>()) {
+                            if (auto found = themeDict.TryLookup(resKey)) {
+                                if (auto b = found.try_as<Brush>()) return b;
+                            }
+                        }
+                    }
+                }
+                if (auto found = dict.TryLookup(resKey)) {
+                    if (auto b = found.try_as<Brush>()) return b;
+                }
+                return nullptr;
+            };
+            auto resources = app.Resources();
+            if (auto b = tryDict(resources)) return b;
+            if (auto merged = resources.MergedDictionaries()) {
+                for (auto const& dict : merged) {
+                    if (auto b = tryDict(dict)) return b;
+                }
+            }
+        }
+    } catch (...) {}
+    return SolidColorBrush(theme == ElementTheme::Dark ? darkFallback : lightFallback);
+}
 
 static dual_capacity::SlotReport dual_capacity_from_info(CapacityInfo const& info) {
     dual_capacity::SlotReport r{};
@@ -148,17 +196,30 @@ std::string dual_capacity_run_agent(
     passwordSecret.clear();
 
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HandleGuard reader, writer;
+    HandleGuard reader, writer, nulErr;
     if (!CreatePipe(&reader.value, &writer.value, &sa, 0)) {
         throw std::runtime_error("quota-command");
     }
     SetHandleInformation(reader.value, HANDLE_FLAG_INHERIT, 0);
+    // Keep stderr separate from stdout so Rust `Error: ...` messages never
+    // corrupt or displace the structured JSON report printed on stdout.
+    HANDLE hNulErr = CreateFileW(
+        L"NUL",
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa,
+        OPEN_EXISTING,
+        0,
+        nullptr);
+    if (hNulErr != INVALID_HANDLE_VALUE) {
+        nulErr.value = hNulErr;
+    }
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = writer.value;
-    si.hStdError = writer.value;
+    si.hStdError = nulErr.value ? nulErr.value : writer.value;
 
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessW(
@@ -176,6 +237,10 @@ std::string dual_capacity_run_agent(
     env.clear();
     CloseHandle(writer.value);
     writer.value = nullptr;
+    if (nulErr.value) {
+        CloseHandle(nulErr.value);
+        nulErr.value = nullptr;
+    }
 
     if (!ok) {
         throw std::runtime_error("quota-command");
@@ -215,11 +280,17 @@ std::string dual_capacity_run_agent(
     }
     DWORD exitCode = 1;
     GetExitCodeProcess(process.value, &exitCode);
-    if (exitCode != 0) {
-        throw std::runtime_error(out.empty() ? "quota-command" : out);
-    }
     if (truncated) {
         throw std::runtime_error("quota-command");
+    }
+    if (exitCode != 0) {
+        // Preserve structured JSON error reports emitted on stdout even when
+        // cloudsync.exe exits non-zero (e.g. wps-auth, quota-timeout).
+        auto jsonLine = dual_capacity_extract_json_line(out);
+        if (!jsonLine.empty() && jsonLine.front() == '{') {
+            return jsonLine;
+        }
+        throw std::runtime_error(out.empty() ? "quota-command" : out);
     }
     return out;
 }
@@ -231,11 +302,16 @@ dual_capacity::DualCapacityScope capture_dual_capacity_scope() const {
     scope.connected = hasChild && capacityConnectionConfirmed;
     scope.connecting = hasChild && !capacityConnectionConfirmed;
 
-    // Local workspace root is resolved independently of remote connection state.
+    // Local workspace root and state directory are resolved independently of remote connection state.
     if (hasChild && !activeRoot.empty()) {
         scope.workspace_root = activeRoot.wstring();
     } else if (root) {
         scope.workspace_root = trim_copy(std::wstring(root.Text()));
+    }
+    if (hasChild && !activeState.empty()) {
+        scope.state_dir = activeState.wstring();
+    } else if (state) {
+        scope.state_dir = trim_copy(std::wstring(state.Text()));
     }
 
     if (scope.mode == 0) {
@@ -269,13 +345,30 @@ dual_capacity::DualCapacityScope capture_dual_capacity_scope() const {
         } else if (scope.mode == dual_capacity::onedrive_mode) {
             scope.remote_backend = L"onedrive";
         } else if (!scope.storage_config.empty()) {
-            try {
-                std::error_code ec;
-                if (fs::is_regular_file(fs::path(scope.storage_config), ec) && !ec) {
-                    auto json = read_storage_json(fs::path(scope.storage_config));
-                    scope.remote_backend = std::wstring(json.GetNamedString(L"backend"));
+            // Cache backend lookup by (path, size, mtime) to avoid 4 Hz UI-thread JSON reads.
+            WIN32_FILE_ATTRIBUTE_DATA attrs{};
+            if (GetFileAttributesExW(scope.storage_config.c_str(), GetFileExInfoStandard, &attrs) &&
+                !(attrs.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                const uint64_t sz = (uint64_t(attrs.nFileSizeHigh) << 32) | attrs.nFileSizeLow;
+                const uint64_t wt = (uint64_t(attrs.ftLastWriteTime.dwHighDateTime) << 32) |
+                                    attrs.ftLastWriteTime.dwLowDateTime;
+                if (dualCapacityBackendCache.path == scope.storage_config &&
+                    dualCapacityBackendCache.size == sz &&
+                    dualCapacityBackendCache.writeTime == wt) {
+                    scope.remote_backend = dualCapacityBackendCache.backend;
+                } else {
+                    std::wstring parsedBackend;
+                    try {
+                        auto json = read_storage_json(fs::path(scope.storage_config));
+                        parsedBackend = std::wstring(json.GetNamedString(L"backend"));
+                    } catch (...) {
+                    }
+                    dualCapacityBackendCache = DualCapacityBackendCache{
+                        scope.storage_config, sz, wt, parsedBackend};
+                    scope.remote_backend = std::move(parsedBackend);
                 }
-            } catch (...) {
+            } else if (dualCapacityBackendCache.path == scope.storage_config) {
+                dualCapacityBackendCache = DualCapacityBackendCache{};
             }
         }
     }
@@ -289,12 +382,28 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
     const ElementTheme initialTheme = (compact && !sidebarView) ? panel_theme() : settings_theme();
     const bool zh = ui::chinese();
 
-    // Native Windows 11 WinUI 3 Fluent 8px rounded card with theme-adaptive translucent surface.
+    auto cardBg = dual_capacity_theme_brush(
+        L"CardBackgroundFillColorDefaultBrush", initialTheme,
+        {14, 255, 255, 255}, {180, 255, 255, 255});
+    auto cardStroke = dual_capacity_theme_brush(
+        L"CardStrokeColorDefaultBrush", initialTheme,
+        {26, 255, 255, 255}, {18, 0, 0, 0});
+    auto dividerBrush = dual_capacity_theme_brush(
+        L"DividerStrokeColorDefaultBrush", initialTheme,
+        {22, 255, 255, 255}, {16, 0, 0, 0});
+    auto accentFill = dual_capacity_theme_brush(
+        L"AccentFillColorDefaultBrush", initialTheme,
+        {255, 96, 205, 255}, {255, 0, 103, 192});
+    auto secondaryText = dual_capacity_theme_brush(
+        L"TextFillColorSecondaryBrush", initialTheme,
+        {255, 196, 196, 196}, {255, 96, 96, 96});
+
+    // Single flat Windows 11 WinUI 3 Fluent card surface (theme & system-accent aware).
     auto outer = Border();
     outer.CornerRadius({8, 8, 8, 8});
     outer.BorderThickness({1, 1, 1, 1});
-    outer.BorderBrush(brush(128, 128, 128, 36));
-    outer.Background(brush(128, 128, 128, 10));
+    outer.BorderBrush(cardStroke);
+    outer.Background(cardBg);
     outer.Padding(compact ? Thickness{10, 8, 10, 8} : Thickness{12, 10, 12, 10});
     Automation::AutomationProperties::SetAutomationId(outer, dual_capacity::automation_ids::card);
     view.card = outer;
@@ -302,14 +411,14 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
     auto content = StackPanel();
     content.Spacing(compact ? 6 : 8);
 
-    // Compact card header: title + loading ring + refresh button.
+    // Compact card header: title + loading ring + ghost 24x24 refresh button.
     auto header = Grid();
     header.ColumnSpacing(6);
     col_def(header, GridUnitType::Star);
     col_def(header, GridUnitType::Auto);
     col_def(header, GridUnitType::Auto);
 
-    view.headerTitle = raw_text(hstring(zh ? L"存储空间" : L"Storage"), compact ? 12 : 14, true);
+    view.headerTitle = raw_text(hstring(zh ? L"存储空间" : L"Storage"), compact ? 12 : 13, true);
     view.headerTitle.VerticalAlignment(VerticalAlignment::Center);
     ellipsis(view.headerTitle);
     Automation::AutomationProperties::SetAutomationId(
@@ -320,17 +429,33 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
     header.Children().Append(view.headerTitle);
 
     view.progress = ProgressRing();
-    view.progress.Width(compact ? 14 : 16);
-    view.progress.Height(compact ? 14 : 16);
+    view.progress.Width(compact ? 12 : 14);
+    view.progress.Height(compact ? 12 : 14);
     view.progress.IsActive(false);
     view.progress.Visibility(Visibility::Collapsed);
     view.progress.VerticalAlignment(VerticalAlignment::Center);
     Grid::SetColumn(view.progress, 1);
     header.Children().Append(view.progress);
 
-    view.refresh = icon_button(L"Refresh storage usage", L"\uE72C");
-    view.refresh.Padding(compact ? Thickness{5, 4, 5, 4} : Thickness{8, 6, 8, 6});
+    view.refreshIcon = glyph(L"\uE72C", 12);
+    view.refreshIcon.Foreground(secondaryText);
+
+    view.refresh = Button();
+    view.refresh.Content(view.refreshIcon);
+    view.refresh.Width(24);
+    view.refresh.Height(24);
+    view.refresh.MinWidth(24);
+    view.refresh.MinHeight(24);
+    view.refresh.Padding(Thickness{0, 0, 0, 0});
+    view.refresh.BorderThickness(Thickness{0, 0, 0, 0});
+    view.refresh.Background(brush(0, 0, 0, 0));
+    view.refresh.CornerRadius({4, 4, 4, 4});
     view.refresh.VerticalAlignment(VerticalAlignment::Center);
+    view.refresh.HorizontalContentAlignment(HorizontalAlignment::Center);
+    view.refresh.VerticalContentAlignment(VerticalAlignment::Center);
+    auto refreshLabel = ui::htr(L"Refresh storage usage");
+    Automation::AutomationProperties::SetName(view.refresh, refreshLabel);
+    ToolTipService::SetToolTip(view.refresh, box_value(refreshLabel));
     Grid::SetColumn(view.refresh, 2);
     Automation::AutomationProperties::SetAutomationId(
         view.refresh,
@@ -350,53 +475,70 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
                         wchar_t const* rowId,
                         wchar_t const* iconId,
                         wchar_t const* titleId,
+                        wchar_t const* percentId,
                         wchar_t const* summaryId,
                         wchar_t const* barId,
                         wchar_t const* metaId) {
         slot.container = StackPanel();
-        slot.container.Spacing(compact ? 2 : 4);
+        slot.container.Spacing(0);
         Automation::AutomationProperties::SetAutomationId(slot.container, rowId);
 
+        // Header row Grid(Auto, Star, Auto): 12px icon + concise title + right-aligned percentage.
         auto top = Grid();
         top.ColumnSpacing(6);
         col_def(top, GridUnitType::Auto);
         col_def(top, GridUnitType::Star);
+        col_def(top, GridUnitType::Auto);
 
-        slot.icon = glyph(iconGlyph, compact ? 13 : 15);
+        slot.icon = glyph(iconGlyph, 12);
         slot.icon.VerticalAlignment(VerticalAlignment::Center);
-        slot.icon.Foreground(accent_brush(initialTheme));
+        slot.icon.Foreground(accentFill);
         Automation::AutomationProperties::SetAutomationId(slot.icon, iconId);
         top.Children().Append(slot.icon);
 
-        slot.title = raw_text(L"", compact ? 11.5 : 13, true);
+        slot.title = raw_text(L"", 12, true);
         slot.title.VerticalAlignment(VerticalAlignment::Center);
         ellipsis(slot.title);
         Grid::SetColumn(slot.title, 1);
         Automation::AutomationProperties::SetAutomationId(slot.title, titleId);
         top.Children().Append(slot.title);
+
+        slot.percent = raw_text(L"", 11, false);
+        slot.percent.VerticalAlignment(VerticalAlignment::Center);
+        slot.percent.HorizontalAlignment(HorizontalAlignment::Right);
+        slot.percent.Foreground(secondaryText);
+        slot.percent.Visibility(Visibility::Collapsed);
+        ellipsis(slot.percent);
+        Grid::SetColumn(slot.percent, 2);
+        Automation::AutomationProperties::SetAutomationId(slot.percent, percentId);
+        top.Children().Append(slot.percent);
         slot.container.Children().Append(top);
 
-        slot.summary = raw_text(L"", compact ? 11 : 12, false);
-        slot.summary.TextWrapping(TextWrapping::Wrap);
-        if (compact) {
-            slot.summary.MaxLines(2);
-            slot.summary.TextTrimming(TextTrimming::CharacterEllipsis);
-        }
-        Automation::AutomationProperties::SetAutomationId(slot.summary, summaryId);
-        slot.container.Children().Append(slot.summary);
-
+        // Slim Fluent ProgressBar (4px tall, 2px radius).
         slot.bar = ProgressBar();
         slot.bar.Minimum(0);
         slot.bar.Maximum(100);
         slot.bar.Value(0);
-        slot.bar.Height(compact ? 4 : 6);
-        slot.bar.Foreground(accent_brush(initialTheme));
+        slot.bar.Height(4);
+        slot.bar.MinHeight(4);
+        slot.bar.CornerRadius({2, 2, 2, 2});
+        slot.bar.Foreground(accentFill);
         slot.bar.Visibility(Visibility::Collapsed);
-        slot.bar.Margin(Thickness{0, 2, 0, 1});
+        slot.bar.Margin(Thickness{0, 4, 0, 3});
         Automation::AutomationProperties::SetAutomationId(slot.bar, barId);
         slot.container.Children().Append(slot.bar);
 
-        slot.inlineMeta = raw_subdued(L"", compact ? 10.5 : 11.5);
+        // Clean single-line metrics (11pt subdued, ellipsis).
+        slot.summary = raw_text(L"", 11, false);
+        slot.summary.Foreground(secondaryText);
+        slot.summary.Margin(Thickness{0, 2, 0, 0});
+        ellipsis(slot.summary);
+        Automation::AutomationProperties::SetAutomationId(slot.summary, summaryId);
+        slot.container.Children().Append(slot.summary);
+
+        slot.inlineMeta = raw_text(L"", 11, false);
+        slot.inlineMeta.Foreground(secondaryText);
+        slot.inlineMeta.Margin(Thickness{0, 1, 0, 0});
         ellipsis(slot.inlineMeta);
         slot.inlineMeta.Visibility(Visibility::Collapsed);
         Automation::AutomationProperties::SetAutomationId(slot.inlineMeta, metaId);
@@ -412,16 +554,17 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
         dual_capacity::automation_ids::remote_row,
         dual_capacity::automation_ids::remote_icon,
         dual_capacity::automation_ids::remote_title,
+        dual_capacity::automation_ids::remote_percent,
         dual_capacity::automation_ids::remote_summary,
         dual_capacity::automation_ids::remote_bar,
         dual_capacity::automation_ids::remote_meta);
 
     // Subtle theme-adaptive divider between Remote and Local rows.
-    auto divider = Border();
-    divider.Height(1);
-    divider.Background(brush(128, 128, 128, 28));
-    divider.Margin(Thickness{0, 1, 0, 1});
-    content.Children().Append(divider);
+    view.divider = Border();
+    view.divider.Height(1);
+    view.divider.Background(dividerBrush);
+    view.divider.Margin(Thickness{0, 2, 0, 2});
+    content.Children().Append(view.divider);
 
     // Row 2: Local Disk (HardDrive glyph U+EDA2).
     makeSlot(
@@ -430,16 +573,18 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
         dual_capacity::automation_ids::local_row,
         dual_capacity::automation_ids::local_icon,
         dual_capacity::automation_ids::local_title,
+        dual_capacity::automation_ids::local_percent,
         dual_capacity::automation_ids::local_summary,
         dual_capacity::automation_ids::local_bar,
         dual_capacity::automation_ids::local_workspace);
 
     // Collapsible details section (sidebar keeps legacy `SettingsStorageDetails` Expander).
     auto detailHost = sidebarView ? StackPanel() : content;
-    if (sidebarView) detailHost.Spacing(4);
+    if (sidebarView) detailHost.Spacing(3);
 
     auto makeDetailBlock = [&](wchar_t const* id) {
-        auto tb = raw_subdued(L"", compact ? 11 : 12);
+        auto tb = raw_text(L"", 11, false);
+        tb.Foreground(secondaryText);
         tb.TextWrapping(TextWrapping::Wrap);
         tb.Visibility(Visibility::Collapsed);
         Automation::AutomationProperties::SetAutomationId(tb, id);
@@ -452,7 +597,8 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
     view.local.detail = makeDetailBlock(dual_capacity::automation_ids::local_detail);
     view.local.source = makeDetailBlock(dual_capacity::automation_ids::local_source);
 
-    view.status = raw_subdued(L"", compact ? 11 : 12);
+    view.status = raw_text(L"", 11, false);
+    view.status.Foreground(secondaryText);
     view.status.TextWrapping(TextWrapping::Wrap);
     view.status.Visibility(Visibility::Collapsed);
     Automation::AutomationProperties::SetAutomationId(view.status, dual_capacity::automation_ids::status_text);
@@ -463,14 +609,18 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
         auto more = Expander();
         auto expHeader = TextBlock();
         expHeader.Text(ui::htr(L"Storage details"));
-        expHeader.FontSize(11.5);
+        expHeader.FontSize(11);
+        expHeader.Foreground(secondaryText);
         expHeader.TextWrapping(TextWrapping::Wrap);
         expHeader.TextTrimming(TextTrimming::None);
         more.Header(expHeader);
         more.HorizontalAlignment(HorizontalAlignment::Stretch);
         more.HorizontalContentAlignment(HorizontalAlignment::Stretch);
         more.IsExpanded(false);
-        more.Padding(Thickness{6, 4, 6, 4});
+        more.BorderThickness(Thickness{0, 0, 0, 0});
+        more.Background(brush(0, 0, 0, 0));
+        more.Padding(Thickness{4, 4, 4, 4});
+        more.Margin(Thickness{0, 2, 0, 0});
         Automation::AutomationProperties::SetAutomationId(more, dual_capacity::automation_ids::details_expander);
         Automation::AutomationProperties::SetName(more, ui::htr(L"Storage details"));
         ToolTipService::SetToolTip(more, box_value(ui::htr(L"Storage details")));
@@ -480,21 +630,19 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
     }
 
     outer.Child(content);
+    outer.ActualThemeChanged([weak = get_weak()](FrameworkElement const&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->apply_dual_capacity();
+        }
+    });
     return outer;
 }
 
 static std::wstring dual_capacity_slot_heading(
-    dual_capacity::DualCapacityScope const& scope,
+    dual_capacity::DualCapacityScope const& /*scope*/,
     dual_capacity::SlotDisplayModel const& model,
-    bool isRemote,
-    bool zh) {
-    if (isRemote) {
-        return model.title;
-    }
-    if (scope.mode == dual_capacity::google_drive_mode ||
-        scope.mode == dual_capacity::onedrive_mode) {
-        return std::wstring(dual_capacity::local_slot_subtitle(zh));
-    }
+    bool /*isRemote*/,
+    bool /*zh*/) {
     return model.title;
 }
 
@@ -504,6 +652,33 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
     const bool zh = ui::chinese();
     const bool traySurface = (v.compact && !v.sidebarView);
     const bool hasLocalRoot = dual_capacity::valid_cli_arg_chars(dualCapacityScope.workspace_root);
+
+    auto cardBg = dual_capacity_theme_brush(
+        L"CardBackgroundFillColorDefaultBrush", theme,
+        {14, 255, 255, 255}, {180, 255, 255, 255});
+    auto cardStroke = dual_capacity_theme_brush(
+        L"CardStrokeColorDefaultBrush", theme,
+        {26, 255, 255, 255}, {18, 0, 0, 0});
+    auto dividerBrush = dual_capacity_theme_brush(
+        L"DividerStrokeColorDefaultBrush", theme,
+        {22, 255, 255, 255}, {16, 0, 0, 0});
+    auto accentFill = dual_capacity_theme_brush(
+        L"AccentFillColorDefaultBrush", theme,
+        {255, 96, 205, 255}, {255, 0, 103, 192});
+    auto cautionFill = dual_capacity_theme_brush(
+        L"SystemFillColorCautionBrush", theme,
+        {255, 252, 225, 0}, {255, 157, 93, 0});
+    auto criticalFill = dual_capacity_theme_brush(
+        L"SystemFillColorCriticalBrush", theme,
+        {255, 255, 153, 164}, {255, 196, 43, 28});
+    auto secondaryText = dual_capacity_theme_brush(
+        L"TextFillColorSecondaryBrush", theme,
+        {255, 196, 196, 196}, {255, 96, 96, 96});
+
+    v.card.Background(cardBg);
+    v.card.BorderBrush(cardStroke);
+    if (v.divider) v.divider.Background(dividerBrush);
+    if (v.refreshIcon) v.refreshIcon.Foreground(secondaryText);
 
     auto remoteDisplay = dual_capacity::format_remote_slot(dualCapacityScope, dualRemoteReport, dualRemoteBusy, zh);
     auto localDisplay = dual_capacity::format_local_slot(hasLocalRoot, dualLocalReport, dualLocalBusy, zh);
@@ -519,51 +694,54 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
         ctrl.title.Text(hstring(heading));
         ctrl.summary.Text(hstring(model.summary));
 
-        // Icon and summary foreground strictly use theme-adaptive semantic brushes.
+        // Right-aligned percentage on the row header when a progress bar is shown.
+        if (ctrl.percent) {
+            const bool showPct = model.show_bar && !model.percent_label.empty();
+            ctrl.percent.Text(showPct ? hstring(model.percent_label) : hstring(L""));
+            ctrl.percent.Visibility(showPct ? Visibility::Visible : Visibility::Collapsed);
+            ctrl.percent.Foreground(
+                model.is_over_quota ? criticalFill
+                                    : (model.is_warning ? cautionFill : secondaryText));
+        }
+
+        // Icon and summary foreground strictly use theme-adaptive WinUI 3 semantic brushes.
         if (model.is_error || model.is_over_quota) {
-            ctrl.icon.Foreground(critical_brush(theme));
-            ctrl.summary.Foreground(critical_brush(theme));
+            ctrl.icon.Foreground(criticalFill);
+            ctrl.summary.Foreground(criticalFill);
         } else if (model.is_warning) {
-            ctrl.icon.Foreground(warning_brush(theme));
-            ctrl.summary.ClearValue(TextBlock::ForegroundProperty());
+            ctrl.icon.Foreground(cautionFill);
+            ctrl.summary.Foreground(secondaryText);
         } else if (model.is_muted) {
-            ctrl.icon.Foreground(subdued_brush(theme));
-            ctrl.summary.Foreground(subdued_brush(theme));
+            ctrl.icon.Foreground(secondaryText);
+            ctrl.summary.Foreground(secondaryText);
         } else {
-            ctrl.icon.Foreground(isRemote ? accent_brush(theme) : subdued_brush(theme));
-            ctrl.summary.ClearValue(TextBlock::ForegroundProperty());
+            ctrl.icon.Foreground(isRemote ? accentFill : secondaryText);
+            ctrl.summary.Foreground(secondaryText);
         }
 
         // ProgressBar: strictly hidden when backend doesn't report total_bytes (no fake bar!).
         ctrl.bar.Visibility(model.show_bar ? Visibility::Visible : Visibility::Collapsed);
         ctrl.bar.Value(model.show_bar ? model.bar_percent : 0.0);
         ctrl.bar.Foreground(
-            model.is_over_quota ? critical_brush(theme)
-                                : (model.is_warning ? warning_brush(theme) : accent_brush(theme)));
+            model.is_over_quota ? criticalFill
+                                : (model.is_warning ? cautionFill : accentFill));
         Automation::AutomationProperties::SetName(ctrl.bar, hstring(heading));
         Automation::AutomationProperties::SetHelpText(ctrl.bar, hstring(model.summary));
 
         // Inline meta (e.g., local workspace footprint or remote over-quota/scope badge).
         ctrl.inlineMeta.Text(hstring(model.inline_meta));
         ctrl.inlineMeta.Visibility(!model.inline_meta.empty() ? Visibility::Visible : Visibility::Collapsed);
-        if (model.is_over_quota) {
-            ctrl.inlineMeta.Foreground(critical_brush(theme));
-        } else {
-            ctrl.inlineMeta.ClearValue(TextBlock::ForegroundProperty());
-        }
+        ctrl.inlineMeta.Foreground(model.is_over_quota ? criticalFill : secondaryText);
 
         // Full details shown inside SettingsStorageDetails expander (or full view), collapsed in compact tray.
         const bool showDetailRows = !traySurface;
         ctrl.detail.Text(hstring(model.detail));
         ctrl.detail.Visibility((showDetailRows && !model.detail.empty()) ? Visibility::Visible : Visibility::Collapsed);
-        if (model.is_error) {
-            ctrl.detail.Foreground(critical_brush(theme));
-        } else {
-            ctrl.detail.ClearValue(TextBlock::ForegroundProperty());
-        }
+        ctrl.detail.Foreground(model.is_error ? criticalFill : secondaryText);
 
         ctrl.source.Text(hstring(model.source_line));
         ctrl.source.Visibility((showDetailRows && !model.source_line.empty()) ? Visibility::Visible : Visibility::Collapsed);
+        ctrl.source.Foreground(secondaryText);
 
         auto tip = hstring(model.tooltip);
         Automation::AutomationProperties::SetName(ctrl.container, hstring(heading));
@@ -585,6 +763,7 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
     }
     v.status.Text(hstring(statusText));
     v.status.Visibility((!traySurface && !statusText.empty()) ? Visibility::Visible : Visibility::Collapsed);
+    v.status.Foreground(secondaryText);
 
     auto combinedTip = hstring(dual_capacity::build_combined_tooltip(remoteDisplay, localDisplay));
     if (v.headerTitle) {
@@ -596,7 +775,10 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
     v.progress.IsActive(anyLoading);
     v.progress.Visibility(anyLoading ? Visibility::Visible : Visibility::Collapsed);
 
-    const bool canRefreshRemote = dualCapacityScope.connected && !dualRemoteBusy;
+    const bool canProbeRemote =
+        dualCapacityScope.connected ||
+        (!dualCapacityScope.connecting && dual_capacity::has_saved_remote_config(dualCapacityScope));
+    const bool canRefreshRemote = canProbeRemote && !dualRemoteBusy;
     const bool canRefreshLocal = hasLocalRoot && !dualLocalBusy;
     v.refresh.IsEnabled(!quitting && (canRefreshRemote || canRefreshLocal));
 }
@@ -633,7 +815,7 @@ void reset_dual_capacity_connection(bool awaitingConnection = false) {
     }
 }
 
-winrt::fire_and_forget refresh_dual_remote_async(bool announce = false) {
+winrt::fire_and_forget refresh_dual_remote_async(bool announce = false, bool allowDisconnectedProbe = false) {
     if (dualRemoteBusy || quitting) co_return;
     auto weak = get_weak();
     winrt::apartment_context ui;
@@ -641,7 +823,11 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false) {
     auto scope = capture_dual_capacity_scope();
     dualCapacityScope = scope;
 
-    if (!child || !scope.connected) {
+    const bool disconnectedProbe =
+        (allowDisconnectedProbe || announce) && !scope.connected && !scope.connecting &&
+        dual_capacity::has_saved_remote_config(scope);
+
+    if (!disconnectedProbe && (!child || !scope.connected)) {
         dualRemoteReport = dual_capacity::SlotReport{};
         dualRemoteReport.state = (child && scope.connecting) ? L"connecting" : L"disconnected";
         nextDualRemotePoll = unix_time() + 30;
@@ -649,17 +835,19 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false) {
         co_return;
     }
 
-    if (auto phase = CapacityRequestFence::unavailable_child_phase(
-            capacityConnectionConfirmed, WaitForSingleObject(child, 0))) {
-        dualRemoteReport = dual_capacity::SlotReport{};
-        dualRemoteReport.state = phase;
-        nextDualRemotePoll = unix_time() + 30;
-        apply_dual_capacity();
-        co_return;
+    if (!disconnectedProbe) {
+        if (auto phase = CapacityRequestFence::unavailable_child_phase(
+                capacityConnectionConfirmed, WaitForSingleObject(child, 0))) {
+            dualRemoteReport = dual_capacity::SlotReport{};
+            dualRemoteReport.state = phase;
+            nextDualRemotePoll = unix_time() + 30;
+            apply_dual_capacity();
+            co_return;
+        }
     }
 
     // Reuse fresh SFTP volume snapshot observed by the live agent when available.
-    if (scope.mode == 1 && scope.remote_backend == L"sftp" && !announce) {
+    if (!disconnectedProbe && scope.mode == 1 && scope.remote_backend == L"sftp" && !announce) {
         auto sample = sftpVolumeSnapshot.current(capacityFence.generation, currentChildPid);
         if (sample && sample->observedAt + 300 > unix_time() && sample->observedAt >= dualRemoteReport.collected_at) {
             dual_capacity::SlotReport initial{};
@@ -682,10 +870,10 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false) {
         }
     }
 
-    auto plan = dual_capacity::build_remote_query_plan(scope, true);
+    auto plan = dual_capacity::build_remote_query_plan(scope, /*require_connected=*/!disconnectedProbe);
     if (!plan.executable) {
         dualRemoteReport = dual_capacity::SlotReport{};
-        dualRemoteReport.state = L"unsupported";
+        dualRemoteReport.state = disconnectedProbe ? L"disconnected" : L"unsupported";
         dualRemoteReport.backend = plan.expected_backend;
         dualRemoteReport.detail = ui::chinese() ? plan.unavailable_reason_zh : plan.unavailable_reason_en;
         nextDualRemotePoll = unix_time() + 60;
@@ -731,7 +919,7 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false) {
                 failureCode = L"quota-config-invalid";
             } else {
                 pinnedConfig.attach(h);
-                if (!scopeCopy.config.empty() && scopeCopy.config == plan.config_path && !scopeCopy.stable()) {
+                if (!disconnectedProbe && !scopeCopy.config.empty() && scopeCopy.config == plan.config_path && !scopeCopy.stable()) {
                     configPinOk = false;
                     failureCode = L"quota-config-invalid";
                 }
@@ -751,6 +939,8 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false) {
             failureCode = L"quota-timeout";
         } else if (reason == "quota-auth-failed") {
             failureCode = L"quota-auth-failed";
+        } else if (reason == "wps-auth") {
+            failureCode = L"wps-auth";
         } else if (reason == "onedrive-auth") {
             failureCode = L"onedrive-auth";
         } else if (reason == "google-drive-auth") {
@@ -771,7 +961,7 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false) {
     if (!self || self->quitting || !self->dualCapacityFence.remote.accepts(ticket)) co_return;
     self->dualRemoteBusy = false;
 
-    if (!self->child || !self->capacityConnectionConfirmed) {
+    if (!disconnectedProbe && (!self->child || !self->capacityConnectionConfirmed)) {
         self->dualRemoteReport = dual_capacity::SlotReport{};
         self->dualRemoteReport.state = self->child ? L"connecting" : L"disconnected";
         self->nextDualRemotePoll = unix_time() + 30;
@@ -791,7 +981,7 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false) {
             dual_capacity::SlotReport err{};
             err.state = L"error";
             err.backend = plan.expected_backend;
-            err.detail = report.detail.empty() ? L"quota-invalid" : report.detail;
+            err.detail = !report.detail.empty() ? report.detail : (!report.error.empty() ? report.error : L"quota-invalid");
             self->dualRemoteReport = std::move(err);
         } else {
             self->dualRemoteReport = std::move(report);
@@ -881,7 +1071,7 @@ winrt::fire_and_forget refresh_dual_local_async(bool announce = false) {
 void refresh_dual_capacity(bool announce = false, bool refreshRemote = true, bool refreshLocal = true) {
     if (quitting) return;
     dualCapacityScope = capture_dual_capacity_scope();
-    if (refreshRemote) refresh_dual_remote_async(announce);
+    if (refreshRemote) refresh_dual_remote_async(announce, announce);
     if (refreshLocal) refresh_dual_local_async(announce);
 }
 
@@ -903,6 +1093,12 @@ void poll_dual_capacity(bool visible) {
         dualCapacityScope.mode == dual_capacity::onedrive_mode;
     if (wantRemotePoll && dualCapacityScope.connected && !dualRemoteBusy && now >= nextDualRemotePoll) {
         nextDualRemotePoll = now + 300;
-        refresh_dual_remote_async(false);
+        refresh_dual_remote_async(false, false);
+    } else if (visible && !dualCapacityScope.connected && !dualCapacityScope.connecting &&
+               !dualRemoteBusy && dualRemoteReport.collected_at == 0 &&
+               dualRemoteReport.state != L"error" && dualRemoteReport.state != L"unsupported" &&
+               dual_capacity::has_saved_remote_config(dualCapacityScope) && now >= nextDualRemotePoll) {
+        nextDualRemotePoll = now + 300;
+        refresh_dual_remote_async(false, true);
     }
 }

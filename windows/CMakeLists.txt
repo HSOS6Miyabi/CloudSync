@@ -195,7 +195,7 @@ endif()
 # Separate normal selection settings helper candidate. It is not a fixture and
 # is not a dependency of the existing default Desktop/package. A future
 # approved normal install includes it only with its exact protected receipt.
-add_executable(CloudSyncSelectionSettings WIN32 EXCLUDE_FROM_ALL managed_selection_settings_main.cpp app.manifest)
+add_executable(CloudSyncSelectionSettings WIN32 EXCLUDE_FROM_ALL managed_selection_settings_main.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
 target_compile_definitions(CloudSyncSelectionSettings PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_features(CloudSyncSelectionSettings PRIVATE cxx_std_20)
 target_compile_options(CloudSyncSelectionSettings PRIVATE /bigobj /utf-8 /W4)

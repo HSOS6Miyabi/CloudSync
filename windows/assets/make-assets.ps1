@@ -23,8 +23,73 @@ function New-CloudPath {
     $p.CloseFigure()
     return $p
 }
+$script:CloudIconBitmapCache = @{}
+function Get-CloudIconSourceBitmap([string]$Kind) {
+    if ($script:CloudIconBitmapCache.ContainsKey($Kind)) {
+        return $script:CloudIconBitmapCache[$Kind]
+    }
+    $primary = if ($Kind -eq 'small') { Join-Path $PSScriptRoot 'cloudsync-icon-small.png' } else { Join-Path $PSScriptRoot 'cloudsync-icon-master.png' }
+    $fallback = if ($Kind -eq 'small') { Join-Path $PSScriptRoot 'cloudsync-icon-master.png' } else { Join-Path $PSScriptRoot 'cloudsync-icon-small.png' }
+    $srcPath = if (Test-Path $primary) { $primary } elseif (Test-Path $fallback) { $fallback } else { $null }
+    if ($null -eq $srcPath) {
+        $script:CloudIconBitmapCache[$Kind] = $null
+        return $null
+    }
+    $bytes = [IO.File]::ReadAllBytes($srcPath)
+    $ms = [IO.MemoryStream]::new($bytes)
+    $img = $null
+    try {
+        $img = [Drawing.Image]::FromStream($ms)
+        $copy = [Drawing.Bitmap]::new($img.Width, $img.Height, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $cg = [Drawing.Graphics]::FromImage($copy)
+        try {
+            $cg.CompositingMode = [Drawing.Drawing2D.CompositingMode]::SourceCopy
+            $cg.DrawImage($img, 0, 0, $img.Width, $img.Height)
+        } finally { $cg.Dispose() }
+        $script:CloudIconBitmapCache[$Kind] = $copy
+        return $copy
+    } finally {
+        if ($null -ne $img) { $img.Dispose() }
+        $ms.Dispose()
+    }
+}
+function Draw-BitmapTileFlip([Drawing.Graphics]$Graphics,[Drawing.Bitmap]$Source,[single]$X,[single]$Y,[single]$Width,[single]$Height) {
+    $ia = [Drawing.Imaging.ImageAttributes]::new()
+    try {
+        $ia.SetWrapMode([Drawing.Drawing2D.WrapMode]::TileFlipXY)
+        $destPts = [Drawing.PointF[]]@(
+            [Drawing.PointF]::new($X, $Y),
+            [Drawing.PointF]::new(($X + $Width), $Y),
+            [Drawing.PointF]::new($X, ($Y + $Height))
+        )
+        $srcRect = [Drawing.RectangleF]::new(0, 0, [single]$Source.Width, [single]$Source.Height)
+        $Graphics.DrawImage($Source, $destPts, $srcRect, [Drawing.GraphicsUnit]::Pixel, $ia)
+    } finally {
+        $ia.Dispose()
+    }
+}
 function New-CloudIcon([int]$Size) {
-    # Use the same 24-unit design at all sizes, with one arrow at 16 and 20 px.
+    $srcKind = if ($Size -le 24) { 'small' } else { 'master' }
+    $src = Get-CloudIconSourceBitmap $srcKind
+    if ($null -ne $src) {
+        $bmp = [Drawing.Bitmap]::new($Size,$Size,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $tg = [Drawing.Graphics]::FromImage($bmp)
+        $ia = [Drawing.Imaging.ImageAttributes]::new()
+        try {
+            $tg.Clear([Drawing.Color]::Transparent)
+            $tg.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::HighQuality
+            $tg.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $tg.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+            $tg.CompositingQuality = [Drawing.Drawing2D.CompositingQuality]::HighQuality
+            $ia.SetWrapMode([Drawing.Drawing2D.WrapMode]::TileFlipXY)
+            $tg.DrawImage($src, [Drawing.Rectangle]::new(0,0,$Size,$Size), 0, 0, $src.Width, $src.Height, [Drawing.GraphicsUnit]::Pixel, $ia)
+        } finally {
+            $ia.Dispose()
+            $tg.Dispose()
+        }
+        return $bmp
+    }
+    # Procedural fallback when Fluent master PNG assets are absent.
     $canvas = $Size * 6
     $big = [Drawing.Bitmap]::new($canvas,$canvas,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [Drawing.Graphics]::FromImage($big)
@@ -209,27 +274,154 @@ function StateCircle($g,$color){
   $b=[Drawing.SolidBrush]::new((StateColor $color));try{$g.FillEllipse($b,1.5,1.5,17,17)}finally{$b.Dispose()}
 }
 function New-StateIcon([string]$State,[int]$Size){
-  $c=$Size*5;$bmp=[Drawing.Bitmap]::new($c,$c,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
-  $g=[Drawing.Graphics]::FromImage($bmp);$g.Clear([Drawing.Color]::Transparent);$g.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias;$g.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-  $g.ScaleTransform([single]($c/20),[single]($c/20))
-  switch($State){
-    'excluded' {StateCircle $g '#6D7786';StateStroke $g '#FFFFFF' 2.2 @((StatePoint 6.1 10),(StatePoint 13.9 10))}
-    'permanent-error' {StateCircle $g '#C42B39';StateStroke $g '#FFFFFF' 2 @((StatePoint 6.5 6.5),(StatePoint 13.5 13.5));StateStroke $g '#FFFFFF' 2 @((StatePoint 13.5 6.5),(StatePoint 6.5 13.5))}
-    'conflict' {
-      $b=[Drawing.SolidBrush]::new((StateColor '#FFC83D'));$p=[Drawing.Drawing2D.GraphicsPath]::new()
-      try{$p.AddBezier((StatePoint 8.7 2.5),(StatePoint 9.3 1.4),(StatePoint 10.7 1.4),(StatePoint 11.3 2.5));$p.AddLine((StatePoint 11.3 2.5),(StatePoint 18.6 15.7));$p.AddBezier((StatePoint 18.6 15.7),(StatePoint 19.2 16.9),(StatePoint 18.4 18),(StatePoint 17 18));$p.AddLine((StatePoint 17 18),(StatePoint 3 18));$p.AddBezier((StatePoint 3 18),(StatePoint 1.6 18),(StatePoint 0.8 16.9),(StatePoint 1.4 15.7));$p.AddLine((StatePoint 1.4 15.7),(StatePoint 8.7 2.5));$p.CloseFigure();$g.FillPath($b,$p)}finally{$b.Dispose();$p.Dispose()}
-      StateStroke $g '#342A12' 1.8 @((StatePoint 10 6.6),(StatePoint 10 11.3));$b=[Drawing.SolidBrush]::new((StateColor '#342A12'));$g.FillEllipse($b,9.05,13.2,1.9,1.9);$b.Dispose()
-    }
-    'retry' {StateCircle $g '#48687F';StateStroke $g '#FFFFFF' 1.7 @((StatePoint 10 5.6),(StatePoint 10 10.2),(StatePoint 13 12.3))}
-    'syncing' {StateCircle $g '#1664AE';StateStroke $g '#FFFFFF' 1.48 @((StatePoint 5.08 7.81),(StatePoint 14.45 7.81));StateStroke $g '#FFFFFF' 1.48 @((StatePoint 11.8 5.16),(StatePoint 14.45 7.81),(StatePoint 11.8 10.47));StateStroke $g '#FFFFFF' 1.48 @((StatePoint 14.92 12.19),(StatePoint 5.55 12.19));StateStroke $g '#FFFFFF' 1.48 @((StatePoint 8.2 9.53),(StatePoint 5.55 12.19),(StatePoint 8.2 14.84))}
-    'paused' {StateCircle $g '#6D7786';StateStroke $g '#FFFFFF' 2.2 @((StatePoint 7.2 6.1),(StatePoint 7.2 13.9));StateStroke $g '#FFFFFF' 2.2 @((StatePoint 12.8 6.1),(StatePoint 12.8 13.9))}
-    'synced' {StateCircle $g '#16764C';StateStroke $g '#FFFFFF' 2 @((StatePoint 5.9 10),(StatePoint 8.9 13),(StatePoint 14 7.5))}
-    'offline' {StateCircle $g '#6D7786';StateStroke $g '#FFFFFF' 2.1 @((StatePoint 6.8 13.2),(StatePoint 13.2 6.8))}
-    default {throw 'unknown state'}
+  $validStates = @('excluded','permanent-error','conflict','retry','syncing','paused','synced','offline')
+  if ($State -notin $validStates) { throw 'unknown state' }
+
+  $super = if ($Size -le 48) { 6 } elseif ($Size -le 128) { 4 } else { 2 }
+  $c = $Size * $super
+  $bmp = [Drawing.Bitmap]::new($c,$c,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+  $g = [Drawing.Graphics]::FromImage($bmp)
+  $g.Clear([Drawing.Color]::Transparent)
+  $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+  $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+  $g.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+  $g.CompositingQuality = [Drawing.Drawing2D.CompositingQuality]::HighQuality
+
+  # Layer 1: Fluent CloudSync silhouette scaled cleanly to ~88% shifted slightly upper-left.
+  $cloudSrcKind = if ($Size -le 32) { 'small' } else { 'master' }
+  $cloudSrc = Get-CloudIconSourceBitmap $cloudSrcKind
+  $cloudOwned = $false
+  if ($null -eq $cloudSrc) {
+      $cloudSrc = New-CloudIcon ([Math]::Max(64, $Size))
+      $cloudOwned = $true
   }
-  $g.Dispose()
-  $r=[Drawing.Bitmap]::new($Size,$Size,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
-  $t=[Drawing.Graphics]::FromImage($r);$t.InterpolationMode=[Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic;$t.DrawImage($bmp,0,0,$Size,$Size);$t.Dispose();$bmp.Dispose();return $r
+  try {
+      $cloudDim = [single]($c * 0.88)
+      $cloudX = [single]($c * 0.01)
+      $cloudY = [single](-$c * 0.02)
+      Draw-BitmapTileFlip $g $cloudSrc $cloudX $cloudY $cloudDim $cloudDim
+  } finally {
+      if ($cloudOwned -and $null -ne $cloudSrc) { $cloudSrc.Dispose() }
+  }
+
+  # Layer 2: Crisp high-contrast circular status badge in bottom-right corner (24-unit coordinate space).
+  $g.ScaleTransform([single]($c/24.0),[single]($c/24.0))
+  $isSmall = ($Size -le 20)
+  $cx = [single]$(if ($isSmall) { 17.35 } else { 17.75 })
+  $cy = [single]$(if ($isSmall) { 17.35 } else { 17.75 })
+  $rOuter = [single]$(if ($isSmall) { 6.35 } else { 5.95 })
+  $rRing  = [single]$(if ($isSmall) { 5.95 } else { 5.60 })
+  $rFill  = [single]$(if ($isSmall) { 5.00 } else { 4.70 })
+
+  $badgeHex = switch ($State) {
+      'synced'          { '#13894E' }
+      'syncing'         { '#0067C0' }
+      'paused'          { '#D97706' }
+      'conflict'        { '#EA580C' }
+      'retry'           { '#E07000' }
+      'permanent-error' { '#C42B1C' }
+      'excluded'        { '#64748B' }
+      'offline'         { '#576577' }
+  }
+
+  $shadowBrush = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(72, 7, 25, 52))
+  $ringBrush   = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(255, 255, 255, 255))
+  $fillBrush   = [Drawing.SolidBrush]::new((StateColor $badgeHex))
+  $glyphBrush  = [Drawing.SolidBrush]::new([Drawing.Color]::White)
+  try {
+      # Subtle dark separation halo + crisp white knockout ring + vibrant semantic fill.
+      $g.FillEllipse($shadowBrush, ($cx - $rOuter), ($cy - $rOuter), ($rOuter * 2), ($rOuter * 2))
+      $g.FillEllipse($ringBrush,   ($cx - $rRing),  ($cy - $rRing),  ($rRing * 2),  ($rRing * 2))
+      $g.FillEllipse($fillBrush,   ($cx - $rFill),  ($cy - $rFill),  ($rFill * 2),  ($rFill * 2))
+
+      $r = $rFill
+      $sw = [single]$(if ($isSmall) { $r * 0.35 } else { $r * 0.32 })
+      switch ($State) {
+          'synced' {
+              StateStroke $g '#FFFFFF' $sw @(
+                  (StatePoint ($cx - 0.45 * $r) ($cy + 0.03 * $r)),
+                  (StatePoint ($cx - 0.11 * $r) ($cy + 0.37 * $r)),
+                  (StatePoint ($cx + 0.48 * $r) ($cy - 0.31 * $r))
+              )
+          }
+          'syncing' {
+              $arcSw = [single]$(if ($isSmall) { $r * 0.26 } else { $r * 0.26 })
+              $arcR = [single]$(if ($isSmall) { $r * 0.54 } else { $r * 0.50 })
+              $sweep = [single]$(if ($isSmall) { 114 } else { 128 })
+              $arcPen = [Drawing.Pen]::new([Drawing.Color]::White, $arcSw)
+              $arcPen.StartCap = [Drawing.Drawing2D.LineCap]::Round
+              $arcPen.EndCap = [Drawing.Drawing2D.LineCap]::Round
+              $arcPen.LineJoin = [Drawing.Drawing2D.LineJoin]::Round
+              try {
+                  $rect = [Drawing.RectangleF]::new(($cx - $arcR), ($cy - $arcR), ($arcR * 2), ($arcR * 2))
+                  # Upper clockwise arc + crisp arrowhead at upper-right
+                  $g.DrawArc($arcPen, $rect, [single]212, $sweep)
+                  $g.DrawLines($arcPen, [Drawing.PointF[]]@(
+                      (StatePoint ($cx + 0.22 * $r) ($cy - 0.20 * $r)),
+                      (StatePoint ($cx + 0.48 * $r) ($cy - 0.21 * $r)),
+                      (StatePoint ($cx + 0.49 * $r) ($cy - 0.48 * $r))
+                  ))
+                  # Lower clockwise arc + crisp arrowhead at lower-left
+                  $g.DrawArc($arcPen, $rect, [single]32, $sweep)
+                  $g.DrawLines($arcPen, [Drawing.PointF[]]@(
+                      (StatePoint ($cx - 0.22 * $r) ($cy + 0.20 * $r)),
+                      (StatePoint ($cx - 0.48 * $r) ($cy + 0.21 * $r)),
+                      (StatePoint ($cx - 0.49 * $r) ($cy + 0.48 * $r))
+                  ))
+              } finally { $arcPen.Dispose() }
+          }
+          'paused' {
+              $barSw = [single]$(if ($isSmall) { $r * 0.34 } else { $r * 0.31 })
+              $dx = [single]($r * 0.27)
+              $dy = [single]($r * 0.36)
+              StateStroke $g '#FFFFFF' $barSw @((StatePoint ($cx - $dx) ($cy - $dy)), (StatePoint ($cx - $dx) ($cy + $dy)))
+              StateStroke $g '#FFFFFF' $barSw @((StatePoint ($cx + $dx) ($cy - $dy)), (StatePoint ($cx + $dx) ($cy + $dy)))
+          }
+          {$_ -eq 'conflict' -or $_ -eq 'retry'} {
+              $exSw = [single]$(if ($isSmall) { $r * 0.34 } else { $r * 0.31 })
+              StateStroke $g '#FFFFFF' $exSw @((StatePoint $cx ($cy - 0.43 * $r)), (StatePoint $cx ($cy + 0.05 * $r)))
+              $dotD = [single]$(if ($isSmall) { $r * 0.36 } else { $r * 0.33 })
+              $g.FillEllipse($glyphBrush, ($cx - $dotD / 2), ($cy + 0.42 * $r - $dotD / 2), $dotD, $dotD)
+          }
+          'permanent-error' {
+              $d = [single]($r * 0.34)
+              StateStroke $g '#FFFFFF' $sw @((StatePoint ($cx - $d) ($cy - $d)), (StatePoint ($cx + $d) ($cy + $d)))
+              StateStroke $g '#FFFFFF' $sw @((StatePoint ($cx + $d) ($cy - $d)), (StatePoint ($cx - $d) ($cy + $d)))
+          }
+          'excluded' {
+              $d = [single]($r * 0.37)
+              StateStroke $g '#FFFFFF' $sw @((StatePoint ($cx - $d) ($cy + $d)), (StatePoint ($cx + $d) ($cy - $d)))
+          }
+          'offline' {
+              $dotD = [single]$(if ($isSmall) { $r * 0.56 } else { $r * 0.52 })
+              $g.FillEllipse($glyphBrush, ($cx - $dotD / 2), ($cy - $dotD / 2), $dotD, $dotD)
+          }
+      }
+  } finally {
+      $glyphBrush.Dispose()
+      $fillBrush.Dispose()
+      $ringBrush.Dispose()
+      $shadowBrush.Dispose()
+      $g.Dispose()
+  }
+
+  $res = [Drawing.Bitmap]::new($Size,$Size,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+  $t = [Drawing.Graphics]::FromImage($res)
+  $ia = [Drawing.Imaging.ImageAttributes]::new()
+  try {
+      $t.Clear([Drawing.Color]::Transparent)
+      $t.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::HighQuality
+      $t.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+      $t.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+      $t.CompositingQuality = [Drawing.Drawing2D.CompositingQuality]::HighQuality
+      $ia.SetWrapMode([Drawing.Drawing2D.WrapMode]::TileFlipXY)
+      $t.DrawImage($bmp, [Drawing.Rectangle]::new(0,0,$Size,$Size), 0, 0, $bmp.Width, $bmp.Height, [Drawing.GraphicsUnit]::Pixel, $ia)
+  } finally {
+      $ia.Dispose()
+      $t.Dispose()
+      $bmp.Dispose()
+  }
+  return $res
 }
 
 function EPoint($x,$y){[Drawing.PointF]::new($x,$y)}
@@ -400,29 +592,172 @@ foreach($processor in @('crypt','compress','pack','preview')){
 & (Join-Path $PSScriptRoot 'make-large-file-split-icon.ps1') -OutputPath (Join-Path $OutputDirectory 'processor-large-file-split.ico')
 
 function New-WizardImage([int]$Width,[int]$Height,[string]$Name,[bool]$Large) {
-    $bmp = [Drawing.Bitmap]::new($Width,$Height,[Drawing.Imaging.PixelFormat]::Format24bppRgb)
-    $g = [Drawing.Graphics]::FromImage($bmp)
+    $scale = 2
+    $sw = $Width * $scale
+    $sh = $Height * $scale
+    $hi = [Drawing.Bitmap]::new($sw,$sh,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [Drawing.Graphics]::FromImage($hi)
     $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.CompositingQuality = [Drawing.Drawing2D.CompositingQuality]::HighQuality
     $g.TextRenderingHint = [Drawing.Text.TextRenderingHint]::AntiAliasGridFit
-    $bg = [Drawing.Drawing2D.LinearGradientBrush]::new([Drawing.Rectangle]::new(0,0,$Width,$Height),
-        [Drawing.Color]::FromArgb(15,42,79),[Drawing.Color]::FromArgb(28,105,179),[single]60)
-    $g.FillRectangle($bg,0,0,$Width,$Height)
-    $glow = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(24,255,255,255))
-    $g.FillEllipse($glow,[single](-$Width/2),[single](-$Height/5),[single]($Width*2),[single]($Width*2))
-    $g.FillEllipse($glow,[single]($Width/3),[single]($Height/2),[single]($Width*2),[single]($Width*2))
+
+    # Windows 11 Fluent cobalt-to-azure aurora backdrop
+    $bg = [Drawing.Drawing2D.LinearGradientBrush]::new(
+        [Drawing.Rectangle]::new(0, 0, $sw, $sh),
+        [Drawing.Color]::FromArgb(7, 34, 78),
+        [Drawing.Color]::FromArgb(36, 134, 224),
+        [single]76
+    )
+    $blend = [Drawing.Drawing2D.ColorBlend]::new()
+    $blend.Colors = [Drawing.Color[]]@(
+        [Drawing.Color]::FromArgb(7, 34, 78),
+        [Drawing.Color]::FromArgb(10, 56, 122),
+        [Drawing.Color]::FromArgb(16, 94, 182),
+        [Drawing.Color]::FromArgb(38, 138, 226)
+    )
+    $blend.Positions = [single[]]@(0.0, 0.38, 0.74, 1.0)
+    $bg.InterpolationColors = $blend
+
     $icon = New-CloudIcon 256
-    if ($Large) {
-        $g.DrawImage($icon,36,72,92,92)
-        $font = [Drawing.Font]::new('Segoe UI Semibold',17,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
-        $small = [Drawing.Font]::new('Segoe UI',11,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
-        $g.DrawString('CloudSync',$font,[Drawing.Brushes]::White,24,185)
-        $g.DrawString('Your files.',$small,[Drawing.Brushes]::White,24,211)
-        $g.DrawString('Where you work.',$small,[Drawing.Brushes]::White,24,225)
-        $font.Dispose();$small.Dispose()
-    } else {
-        $g.DrawImage($icon,3,3,($Width-6),($Height-6))
+    try {
+        $g.FillRectangle($bg, 0, 0, $sw, $sh)
+
+        # Soft upper-left cyan aurora bloom
+        $auroraPath = [Drawing.Drawing2D.GraphicsPath]::new()
+        try {
+            $ax = [single](-$sw * 0.35)
+            $ay = [single](-$sh * 0.14)
+            $aw = [single]($sw * 1.45)
+            $ah = [single]$(if ($Large) { $sw * 1.45 } else { $sh * 1.35 })
+            $auroraPath.AddEllipse($ax, $ay, $aw, $ah)
+            $auroraBrush = [Drawing.Drawing2D.PathGradientBrush]::new($auroraPath)
+            try {
+                $auroraBrush.CenterPoint = [Drawing.PointF]::new([single]($sw * 0.24), [single]($sh * 0.15))
+                $auroraBrush.CenterColor = [Drawing.Color]::FromArgb(76, 54, 202, 246)
+                $auroraBrush.SurroundColors = [Drawing.Color[]]@([Drawing.Color]::FromArgb(0, 54, 202, 246))
+                $g.FillPath($auroraBrush, $auroraPath)
+            } finally { $auroraBrush.Dispose() }
+        } finally { $auroraPath.Dispose() }
+
+        # Luminous soft halo behind the Fluent cloud mark
+        $haloPath = [Drawing.Drawing2D.GraphicsPath]::new()
+        try {
+            $hcx = [single]($sw * 0.50)
+            $hcy = [single]$(if ($Large) { $sh * 0.38 } else { $sh * 0.50 })
+            $hr = [single]$(if ($Large) { $sw * 0.58 } else { $sw * 0.65 })
+            $haloPath.AddEllipse(($hcx - $hr), ($hcy - $hr), ($hr * 2), ($hr * 2))
+            $haloBrush = [Drawing.Drawing2D.PathGradientBrush]::new($haloPath)
+            try {
+                $haloBrush.CenterPoint = [Drawing.PointF]::new($hcx, $hcy)
+                $haloBrush.CenterColor = [Drawing.Color]::FromArgb(62, 80, 212, 255)
+                $haloBrush.SurroundColors = [Drawing.Color[]]@([Drawing.Color]::FromArgb(0, 80, 212, 255))
+                $g.FillPath($haloBrush, $haloPath)
+            } finally { $haloBrush.Dispose() }
+        } finally { $haloPath.Dispose() }
+
+        # Subtle lower Fluent glass arc highlight
+        $arcRect = if ($Large) {
+            [Drawing.RectangleF]::new([single](-$sw * 0.55), [single]($sh * 0.755), [single]($sw * 2.10), [single]($sh * 0.96))
+        } else {
+            [Drawing.RectangleF]::new([single](-$sw * 0.55), [single]($sh * 0.68), [single]($sw * 2.10), [single]($sh * 1.20))
+        }
+        $arcFill = [Drawing.Drawing2D.LinearGradientBrush]::new(
+            [Drawing.PointF]::new(0, $arcRect.Top),
+            [Drawing.PointF]::new(0, [single]$sh),
+            [Drawing.Color]::FromArgb(34, 215, 244, 255),
+            [Drawing.Color]::FromArgb(8, 120, 210, 255)
+        )
+        $arcRimBrush = [Drawing.Drawing2D.LinearGradientBrush]::new(
+            [Drawing.PointF]::new(0, $arcRect.Top),
+            [Drawing.PointF]::new([single]$sw, $arcRect.Top),
+            [Drawing.Color]::FromArgb(0, 190, 238, 255),
+            [Drawing.Color]::FromArgb(0, 190, 238, 255)
+        )
+        $rimBlend = [Drawing.Drawing2D.ColorBlend]::new()
+        $rimBlend.Colors = [Drawing.Color[]]@(
+            [Drawing.Color]::FromArgb(0, 190, 238, 255),
+            [Drawing.Color]::FromArgb(92, 224, 248, 255),
+            [Drawing.Color]::FromArgb(0, 190, 238, 255)
+        )
+        $rimBlend.Positions = [single[]]@(0.0, 0.5, 1.0)
+        $arcRimBrush.InterpolationColors = $rimBlend
+        $arcPen = [Drawing.Pen]::new($arcRimBrush, [single]$(if ($Large) { 2.0 } else { 1.6 }))
+        try {
+            $g.FillEllipse($arcFill, $arcRect)
+            $g.DrawEllipse($arcPen, $arcRect)
+        } finally {
+            $arcPen.Dispose()
+            $arcRimBrush.Dispose()
+            $arcFill.Dispose()
+        }
+
+        if ($Large) {
+            $iconSize = [single](96 * $scale)
+            $iconX = [single](($sw - $iconSize) / 2.0)
+            $iconY = [single](68 * $scale)
+            Draw-BitmapTileFlip $g $icon $iconX $iconY $iconSize $iconSize
+
+            # Clean language-neutral "CloudSync" wordmark + Fluent cyan accent bar
+            $font = [Drawing.Font]::new('Segoe UI Semibold', [single](20 * $scale), [Drawing.FontStyle]::Regular, [Drawing.GraphicsUnit]::Pixel)
+            $sf = [Drawing.StringFormat]::new()
+            $sf.Alignment = [Drawing.StringAlignment]::Center
+            $sf.LineAlignment = [Drawing.StringAlignment]::Near
+            $shadowTxt = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(72, 4, 22, 54))
+            $accentBrush = [Drawing.Drawing2D.LinearGradientBrush]::new(
+                [Drawing.PointF]::new([single](($sw - 30 * $scale) / 2.0), 0),
+                [Drawing.PointF]::new([single](($sw + 30 * $scale) / 2.0), 0),
+                [Drawing.Color]::FromArgb(180, 56, 189, 248),
+                [Drawing.Color]::FromArgb(180, 56, 189, 248)
+            )
+            $accentBlend = [Drawing.Drawing2D.ColorBlend]::new()
+            $accentBlend.Colors = [Drawing.Color[]]@(
+                [Drawing.Color]::FromArgb(165, 56, 189, 248),
+                [Drawing.Color]::FromArgb(255, 130, 236, 255),
+                [Drawing.Color]::FromArgb(165, 56, 189, 248)
+            )
+            $accentBlend.Positions = [single[]]@(0.0, 0.5, 1.0)
+            $accentBrush.InterpolationColors = $accentBlend
+            $barPath = New-RoundedRectPath ([single](($sw - 30 * $scale) / 2.0)) ([single](211 * $scale)) ([single](30 * $scale)) ([single](2.6 * $scale)) ([single](1.3 * $scale))
+            try {
+                $textRectShadow = [Drawing.RectangleF]::new(0, [single](177.5 * $scale), [single]$sw, [single](40 * $scale))
+                $textRect = [Drawing.RectangleF]::new(0, [single](176 * $scale), [single]$sw, [single](40 * $scale))
+                $g.DrawString('CloudSync', $font, $shadowTxt, $textRectShadow, $sf)
+                $g.DrawString('CloudSync', $font, [Drawing.Brushes]::White, $textRect, $sf)
+                $g.FillPath($accentBrush, $barPath)
+            } finally {
+                $barPath.Dispose()
+                $accentBrush.Dispose()
+                $shadowTxt.Dispose()
+                $sf.Dispose()
+                $font.Dispose()
+            }
+        } else {
+            $pad = [single](5 * $scale)
+            Draw-BitmapTileFlip $g $icon $pad $pad ([single]($sw - 2 * $pad)) ([single]($sh - 2 * $pad))
+        }
+    } finally {
+        $icon.Dispose()
+        $bg.Dispose()
+        $g.Dispose()
     }
-    $icon.Dispose();$glow.Dispose();$bg.Dispose();$g.Dispose()
+
+    $bmp = [Drawing.Bitmap]::new($Width,$Height,[Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    $dg = [Drawing.Graphics]::FromImage($bmp)
+    $ia = [Drawing.Imaging.ImageAttributes]::new()
+    try {
+        $dg.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::HighQuality
+        $dg.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $dg.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        $dg.CompositingQuality = [Drawing.Drawing2D.CompositingQuality]::HighQuality
+        $ia.SetWrapMode([Drawing.Drawing2D.WrapMode]::TileFlipXY)
+        $dg.DrawImage($hi, [Drawing.Rectangle]::new(0,0,$Width,$Height), 0, 0, $hi.Width, $hi.Height, [Drawing.GraphicsUnit]::Pixel, $ia)
+    } finally {
+        $ia.Dispose()
+        $dg.Dispose()
+        $hi.Dispose()
+    }
     $bmp.Save((Join-Path $OutputDirectory $Name),[Drawing.Imaging.ImageFormat]::Bmp)
     $bmp.Dispose()
 }
@@ -434,3 +769,5 @@ foreach ($size in 44,50,150) {
     try { $bitmap.Save((Join-Path $OutputDirectory "Logo$size.png"),[Drawing.Imaging.ImageFormat]::Png) }
     finally { $bitmap.Dispose() }
 }
+
+foreach ($v in $script:CloudIconBitmapCache.Values) { if ($null -ne $v) { $v.Dispose() } }

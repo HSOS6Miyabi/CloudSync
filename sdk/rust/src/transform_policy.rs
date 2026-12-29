@@ -78,6 +78,23 @@ fn canonicalize_transform_rel_path(raw: &str) -> Result<String> {
     Ok(raw.to_lowercase())
 }
 
+fn canonicalize_transform_target_path(raw: &str) -> Result<String> {
+    ensure!(
+        !raw.is_empty() && raw.len() <= 4096 && !raw.starts_with('/') && !raw.ends_with('/') && !raw.contains('\\'),
+        "invalid transform relative path: {raw:?}"
+    );
+    for segment in raw.split('/') {
+        ensure!(
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && !segment.chars().any(|c| c.is_control()),
+            "invalid transform path segment in {raw:?}"
+        );
+    }
+    Ok(raw.to_lowercase())
+}
+
 /// Workspace-scoped transparent transform policy supporting default settings plus
 /// nested directory-subtree (`Directory`) and exact-file (`File`) overrides.
 ///
@@ -258,7 +275,7 @@ impl TransformPolicyV2 {
     }
 
     fn resolve_inner(&self, relative_path: &str, is_directory: bool) -> Result<TransformEffectiveV2> {
-        let target = canonicalize_transform_rel_path(relative_path)?;
+        let target = canonicalize_transform_target_path(relative_path)?;
         let mut out = TransformEffectiveV2 { encrypt: self.base.encrypt, compress: self.base.compress };
         // Sorted exact ancestor lookups avoid a full rule scan for each file.
         let mut apply = |path: &str, kind: TransformRuleKindV2| {
@@ -375,5 +392,64 @@ mod transform_policy_tests {
             patch: TransformRulePatchV2 { encrypt: Some(true), compress: None },
         }];
         assert!(TransformPolicyV2::new(base, rules).is_err());
+    }
+
+    #[test]
+    fn resolve_allows_dotfiles_and_dotdirs_while_rejecting_traversal() {
+        let base = TransformConfigV2 {
+            encrypt: false,
+            compress: CompressModeV2::Gzip,
+            crypt_password: "dotfile-secret-key".into(),
+            crypt_password2: None,
+            gzip_level: 3,
+        };
+        let rules = vec![TransformPathRuleV2 {
+            kind: TransformRuleKindV2::Directory,
+            path: "Docs".into(),
+            patch: TransformRulePatchV2 { encrypt: Some(true), compress: Some(CompressModeV2::Zstd) },
+        }];
+        let policy = TransformPolicyV2::new(base, rules).unwrap();
+
+        // Root-level dotfiles & dotdirs resolve cleanly against workspace default.
+        assert_eq!(
+            policy.resolve(".gitignore").unwrap(),
+            TransformEffectiveV2 { encrypt: false, compress: CompressModeV2::Gzip }
+        );
+        assert_eq!(
+            policy.resolve(".env").unwrap(),
+            TransformEffectiveV2 { encrypt: false, compress: CompressModeV2::Gzip }
+        );
+        assert_eq!(
+            policy.resolve(".github/ci.yml").unwrap(),
+            TransformEffectiveV2 { encrypt: false, compress: CompressModeV2::Gzip }
+        );
+        assert_eq!(
+            policy.resolve(".github/workflows/ci.yml").unwrap(),
+            TransformEffectiveV2 { encrypt: false, compress: CompressModeV2::Gzip }
+        );
+        assert_eq!(
+            policy.resolve_directory(".github").unwrap(),
+            TransformEffectiveV2 { encrypt: false, compress: CompressModeV2::Gzip }
+        );
+
+        // Dotfiles & dotdirs under a ruled ancestor inherit the ancestor rule.
+        assert_eq!(
+            policy.resolve("Docs/.gitignore").unwrap(),
+            TransformEffectiveV2 { encrypt: true, compress: CompressModeV2::Zstd }
+        );
+        assert_eq!(
+            policy.resolve("Docs/.github/ci.yml").unwrap(),
+            TransformEffectiveV2 { encrypt: true, compress: CompressModeV2::Zstd }
+        );
+
+        // Traversal segments and invalid characters are still strictly rejected.
+        assert!(policy.resolve(".").is_err());
+        assert!(policy.resolve("..").is_err());
+        assert!(policy.resolve("./.gitignore").is_err());
+        assert!(policy.resolve("../.gitignore").is_err());
+        assert!(policy.resolve("Docs/../secret.txt").is_err());
+        assert!(policy.resolve("Docs/./a.txt").is_err());
+        assert!(policy.resolve("Docs\\.gitignore").is_err());
+        assert!(policy.resolve("Docs/\0.env").is_err());
     }
 }

@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cwchar>
@@ -47,7 +48,7 @@ struct CapacityInfo{
 };
 struct ShellSelection{
     bool valid=false;
-    std::wstring profile,root,state,mode,rootId,stateId,relative,repositoryPath;
+    std::wstring profile,root,state,mode,rootId,stateId,relative,repositoryPath,error;
     bool cloud=false,excluded=false;
 };
 
@@ -76,6 +77,7 @@ inline HANDLE g_event=nullptr;
 inline std::wstring g_pipe_name;
 inline Stats g_stats;
 inline bool g_retirement_quiesced=false;
+inline std::atomic<bool> g_retirement_waiting{false};
 inline unsigned g_external_commands=0;
 // Dedicated retirement I/O owns its buffer, OVERLAPPED and event until
 // completion is observed. A timeout never frees a live overlapped request.
@@ -121,6 +123,14 @@ inline void close_retirement_transport_locked(){
     if(g_process){CloseHandle(g_process);g_process=nullptr;}
     if(g_event){CloseHandle(g_event);g_event=nullptr;}
     g_pipe_name.clear(); // g_job remains owned by the desktop.
+}
+inline void update_retirement_waiting_locked(){
+    bool waiting=false;
+    if(g_retirement_quiesced){
+        if(!reap_retirement_io_locked())waiting=true;
+        else waiting=g_process&&WaitForSingleObject(g_process,0)!=WAIT_OBJECT_0;
+    }
+    g_retirement_waiting.store(waiting,std::memory_order_release);
 }
 
 inline bool utf8_to_wide(const std::string& value,std::wstring& out){
@@ -189,7 +199,10 @@ inline std::vector<wchar_t> sanitized_environment(){
             if(_wcsicmp(name.c_str(),L"CLOUDSYNC_TOKEN")==0||_wcsicmp(name.c_str(),L"RESTIC_PASSWORD")==0||
                _wcsicmp(name.c_str(),L"CLOUDSYNC_WPS_STORAGE")==0||_wcsicmp(name.c_str(),L"CLOUDSYNC_WPS_THUMBNAIL_POLICY")==0||
                _wcsicmp(name.c_str(),L"CLOUDSYNC_MANAGED_MASTER")==0||
-               _wcsnicmp(name.c_str(),L"CLOUDSYNC_UI_STORAGE_",wcslen(L"CLOUDSYNC_UI_STORAGE_"))==0){
+               _wcsicmp(name.c_str(),L"AWS_SECRET_ACCESS_KEY")==0||_wcsicmp(name.c_str(),L"AWS_SESSION_TOKEN")==0||
+               _wcsnicmp(name.c_str(),L"CLOUDSYNC_UI_STORAGE_",wcslen(L"CLOUDSYNC_UI_STORAGE_"))==0||
+               _wcsnicmp(name.c_str(),L"CLOUDSYNC_ONEDRIVE_",wcslen(L"CLOUDSYNC_ONEDRIVE_"))==0||
+               _wcsnicmp(name.c_str(),L"CLOUDSYNC_DRIVE_",wcslen(L"CLOUDSYNC_DRIVE_"))==0){
                 SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));continue;
             }
         }
@@ -212,7 +225,7 @@ inline bool write_all_locked(const uint8_t* data,size_t len,DWORD timeout_ms){
             DWORD error=GetLastError();
             if(error!=ERROR_IO_PENDING)return false;
             DWORD wait=WaitForSingleObject(g_event,timeout_ms);
-            if(wait!=WAIT_OBJECT_0){CancelIoEx(g_pipe,&ov);return false;}
+            if(wait!=WAIT_OBJECT_0){CancelIoEx(g_pipe,&ov);DWORD ignored=0;(void)GetOverlappedResult(g_pipe,&ov,&ignored,TRUE);return false;}
             if(!GetOverlappedResult(g_pipe,&ov,&written,FALSE))return false;
         }
         if(!written)return false;
@@ -231,9 +244,9 @@ inline bool read_exact_locked(uint8_t* data,size_t len,DWORD timeout_ms){
             DWORD error=GetLastError();
             if(error!=ERROR_IO_PENDING)return false;
             auto remaining=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();
-            if(remaining<=0){CancelIoEx(g_pipe,&ov);return false;}
+            if(remaining<=0){CancelIoEx(g_pipe,&ov);DWORD ignored=0;(void)GetOverlappedResult(g_pipe,&ov,&ignored,TRUE);return false;}
             DWORD wait=WaitForSingleObject(g_event,static_cast<DWORD>(remaining));
-            if(wait!=WAIT_OBJECT_0){CancelIoEx(g_pipe,&ov);return false;}
+            if(wait!=WAIT_OBJECT_0){CancelIoEx(g_pipe,&ov);DWORD ignored=0;(void)GetOverlappedResult(g_pipe,&ov,&ignored,TRUE);return false;}
             if(!GetOverlappedResult(g_pipe,&ov,&got,FALSE))return false;
         }
         if(!got)return false;
@@ -271,6 +284,7 @@ inline void reset_locked(){
         if(WaitForSingleObject(g_process,100)==WAIT_TIMEOUT){TerminateProcess(g_process,1);WaitForSingleObject(g_process,500);}
         CloseHandle(g_process);g_process=nullptr;
     }
+    g_pipe_name.clear();
 }
 enum class Rpc{Ok,ServerError,Transport};
 inline Rpc rpc_once_locked(uint8_t op,const std::vector<uint8_t>& payload,std::vector<uint8_t>& response,std::wstring& error,DWORD timeout_ms){
@@ -448,7 +462,7 @@ inline bool shell_lookup(std::wstring const& path,ShellSelection& out){
     {
         std::lock_guard<std::mutex> guard(detail::g_mutex);
         if(ok){detail::g_stats.binary_ok++;detail::g_stats.shell_lookup++;}
-        else if(!error.empty())out.relative=error;
+        else if(!error.empty())out.error=error;
     }
     detail::trace(std::wstring(L"ipc shell_lookup ")+(ok?L"hit":L"miss")+L" "+std::to_wstring(detail::now_ms()-started)+L"ms");
     return ok;
@@ -466,9 +480,11 @@ public:
 enum class retirement_quiesce_result{ready,busy,uncertain};
 inline retirement_quiesce_result quiesce_for_retirement(){
     using namespace detail;std::lock_guard<std::mutex> guard(g_mutex);
-    if(g_retirement_quiesced)return retirement_quiesce_result::uncertain;
+    if(g_retirement_quiesced){update_retirement_waiting_locked();return retirement_quiesce_result::uncertain;}
     if(g_external_commands)return retirement_quiesce_result::busy;
     g_retirement_quiesced=true;
+    g_retirement_waiting.store(true,std::memory_order_release);
+    struct WaitingSync{~WaitingSync(){update_retirement_waiting_locked();}} sync;
     if(!g_process){
         if(g_pipe!=INVALID_HANDLE_VALUE||g_retirement_io)return retirement_quiesce_result::uncertain;
         return retirement_quiesce_result::ready;
@@ -488,6 +504,7 @@ inline retirement_quiesce_result quiesce_for_retirement(){
 }
 inline bool resume_after_active_readback(bool* failedPriorProcess=nullptr){
     using namespace detail;std::lock_guard<std::mutex> guard(g_mutex);
+    struct WaitingSync{~WaitingSync(){update_retirement_waiting_locked();}} sync;
     if(failedPriorProcess)*failedPriorProcess=false;if(!g_retirement_quiesced)return true;
     if(!reap_retirement_io_locked())return false;
     if(g_process){
@@ -498,10 +515,12 @@ inline bool resume_after_active_readback(bool* failedPriorProcess=nullptr){
     close_retirement_transport_locked();g_retirement_quiesced=false;return true;
 }
 inline bool retirement_waiting(){
-    using namespace detail;std::lock_guard<std::mutex> guard(g_mutex);
-    if(!g_retirement_quiesced)return false;
-    if(!reap_retirement_io_locked())return true;
-    return g_process&&WaitForSingleObject(g_process,0)!=WAIT_OBJECT_0;
+    using namespace detail;
+    if(!g_retirement_waiting.load(std::memory_order_acquire))return false;
+    std::unique_lock<std::mutex> guard(g_mutex,std::try_to_lock);
+    if(!guard.owns_lock())return true;
+    update_retirement_waiting_locked();
+    return g_retirement_waiting.load(std::memory_order_acquire);
 }
 inline void shutdown(){
     using namespace detail;
@@ -509,6 +528,7 @@ inline void shutdown(){
     if(g_retirement_quiesced){
         // Retirement callers hold the close fence while a live process or
         // outstanding I/O exists; never fall into the ordinary force path.
+        struct WaitingSync{~WaitingSync(){update_retirement_waiting_locked();}} sync;
         if(!reap_retirement_io_locked()||(g_process&&WaitForSingleObject(g_process,0)!=WAIT_OBJECT_0))return;
         close_retirement_transport_locked();g_job=nullptr;return;
     }

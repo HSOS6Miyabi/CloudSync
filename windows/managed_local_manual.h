@@ -77,11 +77,35 @@ inline Result run(Action action,Record const& requested,std::wstring master){
     DWORD spawnError=started?0:GetLastError();SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));SecureZeroMemory(variable.data(),variable.size()*sizeof(wchar_t));for(auto& entry:entries)if(!entry.empty())SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));SecureZeroMemory(master.data(),master.size()*sizeof(wchar_t));
     if(!started)return failure(L"child-start-"+std::to_wstring(spawnError));child.value=pi.hProcess;thread.value=pi.hThread;CloseHandle(writer.value);writer.value=nullptr;
     auto deadline=GetTickCount64()+(is_sync_action(action)?1800000:120000);std::string raw;bool readFailed=false,tooLarge=false,timedOut=false;
-    for(;;){if(GetTickCount64()>=deadline){timedOut=true;break;}DWORD available=0;if(PeekNamedPipe(reader.value,nullptr,0,nullptr,&available,nullptr)&&available){
-            char chunk[4096]{};DWORD n=0;if(!ReadFile(reader.value,chunk,std::min<DWORD>(available,sizeof(chunk)),&n,nullptr)){readFailed=true;break;}
-            if(raw.size()+n<=4u*1024u*1024u&&!tooLarge)raw.append(chunk,n);else tooLarge=true;SecureZeroMemory(chunk,sizeof(chunk));continue;
+    auto drain_available=[&](){
+        for(;;){
+            DWORD available=0;
+            if(!PeekNamedPipe(reader.value,nullptr,0,nullptr,&available,nullptr)){
+                if(GetLastError()!=ERROR_BROKEN_PIPE)readFailed=true;
+                return;
+            }
+            if(!available)return;
+            char chunk[4096]{};DWORD n=0;
+            if(!ReadFile(reader.value,chunk,std::min<DWORD>(available,sizeof(chunk)),&n,nullptr)){
+                if(GetLastError()!=ERROR_BROKEN_PIPE)readFailed=true;
+                return;
+            }
+            if(!n)return;
+            if(raw.size()+n<=4u*1024u*1024u&&!tooLarge)raw.append(chunk,n);else tooLarge=true;
+            SecureZeroMemory(chunk,sizeof(chunk));
         }
-        if(WaitForSingleObject(child.value,0)==WAIT_OBJECT_0)break;if(GetTickCount64()>=deadline){timedOut=true;break;}Sleep(15);}
+    };
+    for(;;){
+        if(GetTickCount64()>=deadline){timedOut=true;break;}
+        drain_available();
+        if(readFailed)break;
+        if(WaitForSingleObject(child.value,0)==WAIT_OBJECT_0){
+            drain_available();
+            break;
+        }
+        if(GetTickCount64()>=deadline){timedOut=true;break;}
+        Sleep(15);
+    }
     if(readFailed||timedOut){TerminateProcess(child.value,1);WaitForSingleObject(child.value,5000);}
     DWORD exitCode=1;if(!GetExitCodeProcess(child.value,&exitCode))readFailed=true;
     struct RawWipe{std::string& value;~RawWipe(){if(!value.empty())SecureZeroMemory(value.data(),value.size());}} rawWipe{raw};

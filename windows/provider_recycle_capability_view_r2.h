@@ -17,12 +17,13 @@ constexpr bool equal(Scope a,Scope b){return a.mode==b.mode&&a.storage==b.storag
 constexpr bool valid_scope(Scope s){
     if(s.mode==Mode::wps||s.mode==Mode::google_drive||s.mode==Mode::onedrive)return s.storage==Storage::unknown; // provider-managed, no borrowed Direct transport
     if(s.mode==Mode::managed_local)return s.storage==Storage::local;
-    if(s.mode==Mode::direct||s.mode==Mode::native||s.mode==Mode::restic)return s.storage!=Storage::unknown;
+    if(s.mode==Mode::native)return true; // server-hosted native mode has no Direct storage JSON unless server storage is specified
+    if(s.mode==Mode::direct||s.mode==Mode::restic)return s.storage!=Storage::unknown;
     return false;
 }
 constexpr Scope scope_for_workspace_mode(int workspace_mode,Storage storage=Storage::unknown) noexcept {
     switch(workspace_mode){
-        case 0:return {Mode::native,Storage::unknown};
+        case 0:return {Mode::native,storage};
         case 1:return {Mode::direct,storage};
         case 2:return {Mode::restic,storage};
         case 3:return {Mode::wps,Storage::unknown};

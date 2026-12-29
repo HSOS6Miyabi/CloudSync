@@ -808,10 +808,26 @@ private:
 }
 
 [[nodiscard]] inline std::wstring quote_windows_arg(std::wstring_view raw) {
+    // Match Windows CommandLineToArgvW rules: double backslashes immediately
+    // preceding a quote or the closing delimiter.
     std::wstring out;
-    out.reserve(raw.size() + 2);
+    out.reserve(raw.size() + 4);
     out.push_back(L'"');
-    out.append(raw);
+    std::size_t backslashes = 0;
+    for (wchar_t ch : raw) {
+        if (ch == L'\\') {
+            ++backslashes;
+        } else if (ch == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(ch);
+            backslashes = 0;
+        }
+    }
+    out.append(backslashes * 2, L'\\');
     out.push_back(L'"');
     return out;
 }

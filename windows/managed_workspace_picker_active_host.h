@@ -144,16 +144,56 @@ class Host : public std::enable_shared_from_this<Host>{
             redraw();
         }
     }catch(...){hold();}}
+    static void apply_window_icon(HWND h) noexcept {
+        if(!h)return;
+        try{
+            auto icon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(101));
+            if(icon){
+                SendMessageW(h,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(icon));
+                SendMessageW(h,WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(icon));
+            }
+        }catch(...){}
+    }
+    static void apply_title_theme(ux::Window const& w,HWND h,ux::ElementTheme theme) noexcept {
+        try{
+            using winrt::Microsoft::UI::Windowing::AppWindowTitleBar;
+            using winrt::Microsoft::UI::Windowing::TitleBarTheme;
+            if(w&&AppWindowTitleBar::IsCustomizationSupported()){
+                w.AppWindow().TitleBar().PreferredTheme(theme==ux::ElementTheme::Dark?TitleBarTheme::Dark:TitleBarTheme::Light);
+            }
+            if(h){
+                HMODULE dwm=GetModuleHandleW(L"dwmapi.dll");
+                if(!dwm)dwm=LoadLibraryW(L"dwmapi.dll");
+                if(dwm){
+                    using DwmSetFn=HRESULT(WINAPI*)(HWND,DWORD,LPCVOID,DWORD);
+                    if(auto fn=reinterpret_cast<DwmSetFn>(GetProcAddress(dwm,"DwmSetWindowAttribute"))){
+                        BOOL dark=theme==ux::ElementTheme::Dark;
+                        constexpr DWORD kImmersiveDarkMode=20;
+                        fn(h,kImmersiveDarkMode,&dark,sizeof(dark));
+                    }
+                }
+            }
+        }catch(...){}
+    }
     void wire(){
         auto weak=weak_from_this();
+        HWND nativeHwnd{};
         try{
-            HWND nativeHwnd{};
             if(SUCCEEDED(window_.as<::IWindowNative>()->get_WindowHandle(&nativeHwnd))&&nativeHwnd){
                 auto dpi=GetDpiForWindow(nativeHwnd);if(!dpi)dpi=96;
+                MONITORINFO monitor{sizeof(monitor)};
+                const bool hasMonitor=GetMonitorInfoW(MonitorFromWindow(nativeHwnd,MONITOR_DEFAULTTONEAREST),&monitor)!=0;
+                const int workWidth=hasMonitor?std::max<int>(1,monitor.rcWork.right-monitor.rcWork.left):0;
+                const int workHeight=hasMonitor?std::max<int>(1,monitor.rcWork.bottom-monitor.rcWork.top):0;
                 if(auto presenter=window_.AppWindow().Presenter().try_as<winrt::Microsoft::UI::Windowing::OverlappedPresenter>()){
-                    presenter.PreferredMinimumWidth(winrt::box_value(static_cast<int32_t>(MulDiv(520,static_cast<int>(dpi),96))).as<winrt::Windows::Foundation::IReference<int32_t>>());
-                    presenter.PreferredMinimumHeight(winrt::box_value(static_cast<int32_t>(MulDiv(480,static_cast<int>(dpi),96))).as<winrt::Windows::Foundation::IReference<int32_t>>());
+                    int minW=MulDiv(520,static_cast<int>(dpi),96);
+                    int minH=MulDiv(480,static_cast<int>(dpi),96);
+                    if(workWidth>0)minW=std::min(minW,workWidth);
+                    if(workHeight>0)minH=std::min(minH,workHeight);
+                    presenter.PreferredMinimumWidth(winrt::box_value(static_cast<int32_t>(minW)).as<winrt::Windows::Foundation::IReference<int32_t>>());
+                    presenter.PreferredMinimumHeight(winrt::box_value(static_cast<int32_t>(minH)).as<winrt::Windows::Foundation::IReference<int32_t>>());
                 }
+                apply_window_icon(nativeHwnd);
             }
         }catch(...){}
         root_=controls::Grid();
@@ -171,6 +211,12 @@ class Host : public std::enable_shared_from_this<Host>{
         window_.Closed([weak](auto&&,auto&&){if(auto h=weak.lock()){h->closed_=true;h->picker_.clear_name_cipher();h->sync_timer();}});
         timer_=window_.DispatcherQueue().CreateTimer();timer_.Interval(std::chrono::milliseconds(100));timer_.Tick([weak](auto&&,auto&&){if(auto h=weak.lock())h->poll();});
         window_.Content(root_);
+        apply_title_theme(window_,nativeHwnd,root_.ActualTheme());
+        root_.ActualThemeChanged([weak,nativeHwnd](ux::FrameworkElement const& el,auto&&){
+            if(auto h=weak.lock();h&&!h->closed_&&h->window_){
+                apply_title_theme(h->window_,nativeHwnd,el.ActualTheme());
+            }
+        });
     }
  public:
     static std::shared_ptr<Host> attach(ux::Window window,tr::Binding binding,std::shared_ptr<tr::InheritanceGate> gate,std::shared_ptr<tr::CompanionAdmission> pair,std::function<std::optional<std::wstring>()> secret,bool chinese){

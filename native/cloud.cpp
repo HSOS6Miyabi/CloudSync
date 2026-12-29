@@ -732,7 +732,15 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,int32_t reject_
         // Do not create a new Cloud Filter root after a possibly mutating
         // WinRT attempt or conflicting registration. Existing exact Cloud
         // Filter ownership above is a separate reconnection authority.
-        if(shell_fallback_safe!=1)return shell;
+        if(shell_fallback_safe!=1){
+            bool cf_absent=false;
+            if(new_scope_registration==0||new_scope_registration==1){
+                std::vector<uint8_t> data(8192);DWORD used=0;
+                auto q=CfGetSyncRootInfoByPath(root,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
+                cf_absent=no_sync_root(q);
+            }
+            if(!cf_absent)return shell;
+        }
         hr=CfRegisterSyncRoot(root,&reg,&pol,CF_REGISTER_FLAG_NONE);
         if(FAILED(hr))return hr;
         // The initial driver registration can attach Cloud Filter to a volume.

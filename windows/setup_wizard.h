@@ -681,7 +681,15 @@ public:
                 if(focused&&(focused.try_as<TextBox>()||focused.try_as<PasswordBox>())){
                     args.Handled(true);
                     if(self->step_==Step::Result)self->finish();
-                    else if(!self->testing_&&!self->connecting_&&!self->connected_)self->next();
+                    else if(!self->testing_&&!self->connecting_&&!self->connected_){
+                        if(self->step_==Step::Configure&&self->mode_==Mode::Wps&&self->storagePathBox_&&
+                           focused==self->storagePathBox_&&
+                           trim_copy(std::wstring(self->storagePathBox_.Text()))!=self->storage_config_){
+                            self->accept_wps_configuration_path(std::wstring(self->storagePathBox_.Text()));
+                        }else{
+                            self->next();
+                        }
+                    }
                 }
             }
         });
@@ -851,7 +859,17 @@ public:
     void choose_mode(Mode mode){
         if(!active_||testing_||connecting_||connected_)return;
         const bool wasOneDrive=mode_==Mode::OneDrive;
-        if(mode_!=mode)direct_choice_=DirectStartChoice::Unchosen;mode_=mode;mode_chosen_=true;
+        if(mode_!=mode){
+            direct_choice_=DirectStartChoice::Unchosen;
+            if(mode==mode_from_settings_index(initial_.mode_index)&&!initial_.storage_config.empty()){
+                storage_config_=initial_.storage_config;
+            }else{
+                storage_config_.clear();
+            }
+            storageCache_.valid=false;
+            wpsDeletion_.reset();wpsDeletionPath_.clear();wpsDeletionEdited_=false;
+        }
+        mode_=mode;mode_chosen_=true;
         if(automatic_state_||(mode_==Mode::OneDrive&&(trim_copy(state_folder_).empty()||default_index_selected(local_folder_,state_folder_)))){
             automatic_state_=true;
             state_folder_=recommended_index_directory();
@@ -1281,15 +1299,23 @@ private:
                 name+=ui::tr(options.contains(L"conflict_policy")&&options.at(L"conflict_policy")==L"latest"?L" · Conflicts: latest":L" · Conflicts: copies");
                 storageCache_.description=std::move(name);
             }else if(backend==L"onedrive"){
-                std::wstring name=L"Microsoft OneDrive";
-                if(options.contains(L"account_type")&&!options.at(L"account_type").empty())name+=L" · "+options.at(L"account_type");
+                std::wstring name=ui::tr(L"Microsoft OneDrive");
+                if(options.contains(L"account_type")&&!options.at(L"account_type").empty()){
+                    auto const& acct=options.at(L"account_type");
+                    if(acct==L"personal")name+=L" · "+ui::tr(L"OneDrive Personal");
+                    else if(acct==L"business")name+=L" · "+ui::tr(L"OneDrive for Business");
+                    else name+=L" · "+acct;
+                }
                 if(options.contains(L"root")&&!options.at(L"root").empty())name+=L" · "+options.at(L"root");
-                else name+=ui::chinese()?L" · 整个云盘":L" · Entire drive";
+                else name+=ui::tr(L" · Entire drive");
                 storageCache_.description=std::move(name);
             }else if(backend==L"google-drive"){
-                std::wstring name=L"Google Drive";
-                if(options.contains(L"root_id")&&!options.at(L"root_id").empty())name+=L" · root_id: "+options.at(L"root_id");
-                if(options.contains(L"drive_id")&&!options.at(L"drive_id").empty())name+=L" · Shared Drive";
+                std::wstring name=ui::tr(L"Google Drive");
+                if(options.contains(L"root_id")&&!options.at(L"root_id").empty()){
+                    auto const& rid=options.at(L"root_id");
+                    name+=rid==L"root"?(L" · "+ui::tr(L"My Drive")):(ui::tr(L" · Folder ")+rid);
+                }
+                if(options.contains(L"drive_id")&&!options.at(L"drive_id").empty())name+=L" · "+ui::tr(L"Shared drive");
                 storageCache_.description=std::move(name);
             }else{
                 std::wstring name;
@@ -1450,7 +1476,7 @@ private:
         auto accentText=accent_text_brush(theme_);
         auto idleBorder=card_border_brush(theme_);
         auto idleBg=card_bg_brush(theme_);
-        auto selectedBg=theme_==ElementTheme::Dark?brush(96,205,255,34):brush(0,103,192,24);
+        auto selectedBg=lookup_theme_brush(L"SubtleFillColorSecondaryBrush",theme_,theme_==ElementTheme::Dark?brush(255,255,255,20):brush(0,0,0,14));
         for(int i=0;i<mode_count;++i){
             if(modeIcons_[i])modeIcons_[i].Foreground(accentText);
             if(!modeCards_[i])continue;
@@ -1731,7 +1757,7 @@ private:
         body_.Children().Append(cloudGrid);
 
         style_mode_cards();
-        body_.Children().Append(subdued(L"Not sure? CloudSync Server is for a server you or your team run. Direct storage works without a CloudSync server. WPS 365 uses your WPS account. Restic is for existing snapshot repositories."));
+        body_.Children().Append(subdued(L"Not sure? CloudSync Server is for a server you or your team run. Direct storage works without a CloudSync server. WPS 365, OneDrive and Google Drive sync with your cloud drives. Restic is for existing snapshot repositories."));
         append_error(body_);append_status(body_);
     }
     TextBox path_box(std::wstring const& value,std::wstring const& id,bool read_only=false){
@@ -1811,8 +1837,21 @@ private:
                 chooseConfigBtn_.IsEnabled(!testing_&&!connecting_);
                 chooseConfigBtn_.MinHeight(44);chooseConfigBtn_.VerticalAlignment(VerticalAlignment::Bottom);
                 chooseConfigBtn_.Click([weak=weak_from_this()](auto&&,auto&&){if(auto self=weak.lock())self->browse_current_configuration();});
-                auto pathRow=Grid();pathRow.ColumnSpacing(8);col_def(pathRow,GridUnitType::Star);col_def(pathRow,GridUnitType::Auto);
+                auto pathRow=Grid();pathRow.ColumnSpacing(8);pathRow.RowSpacing(8);
+                col_def(pathRow,GridUnitType::Star);col_def(pathRow,GridUnitType::Auto);
+                row_def(pathRow,GridUnitType::Auto);row_def(pathRow,GridUnitType::Auto);
                 pathRow.Children().Append(storagePathBox_);Grid::SetColumn(chooseConfigBtn_,1);pathRow.Children().Append(chooseConfigBtn_);
+                pathRow.SizeChanged([](auto const& sender,SizeChangedEventArgs const& args){
+                    auto row=sender.template try_as<Grid>();if(!row||row.Children().Size()<2)return;
+                    auto btn=row.Children().GetAt(1).template try_as<Button>();if(!btn)return;
+                    bool stack=args.NewSize().Width>0&&args.NewSize().Width<520.0f;
+                    if(Grid::GetRow(btn)==(stack?1:0))return;
+                    row.ColumnDefinitions().GetAt(1).Width(stack?GridLength{0,GridUnitType::Pixel}:GridLength{1,GridUnitType::Auto});
+                    row.ColumnSpacing(stack?0:8);
+                    Grid::SetRow(btn,stack?1:0);Grid::SetColumn(btn,stack?0:1);
+                    btn.HorizontalAlignment(stack?HorizontalAlignment::Stretch:HorizontalAlignment::Left);
+                    btn.VerticalAlignment(stack?VerticalAlignment::Top:VerticalAlignment::Bottom);
+                });
                 directCardBody.Children().Append(pathRow);
                 if(!freshDirectConfig)directCardBody.Children().Append(editConfigBtn_);
                 if(connectedNote)directCardBody.Children().Append(subdued(L"Disconnect before using Configure storage. Choosing an existing configuration still works.",13));
@@ -1853,8 +1892,19 @@ private:
                     if(!self||!self->active_||!self->storagePathBox_)return;
                     self->accept_wps_configuration_path(std::wstring(self->storagePathBox_.Text()));
                 });
-                auto wpsPathActions=Grid();wpsPathActions.ColumnSpacing(8);col_def(wpsPathActions,GridUnitType::Star);col_def(wpsPathActions,GridUnitType::Star);
+                auto wpsPathActions=Grid();wpsPathActions.ColumnSpacing(8);wpsPathActions.RowSpacing(8);
+                col_def(wpsPathActions,GridUnitType::Star);col_def(wpsPathActions,GridUnitType::Star);
+                row_def(wpsPathActions,GridUnitType::Auto);row_def(wpsPathActions,GridUnitType::Auto);
                 wpsPathActions.Children().Append(applyWpsPathBtn_);Grid::SetColumn(chooseConfigBtn_,1);wpsPathActions.Children().Append(chooseConfigBtn_);
+                wpsPathActions.SizeChanged([](auto const& sender,SizeChangedEventArgs const& args){
+                    auto row=sender.template try_as<Grid>();if(!row||row.Children().Size()<2)return;
+                    auto second=row.Children().GetAt(1).template try_as<FrameworkElement>();if(!second)return;
+                    bool stack=args.NewSize().Width>0&&args.NewSize().Width<480.0f;
+                    if(Grid::GetRow(second)==(stack?1:0))return;
+                    row.ColumnDefinitions().GetAt(1).Width(stack?GridLength{0,GridUnitType::Pixel}:GridLength{1,GridUnitType::Star});
+                    row.ColumnSpacing(stack?0:8);
+                    Grid::SetRow(second,stack?1:0);Grid::SetColumn(second,stack?0:1);
+                });
                 existingCardBody.Children().Append(wpsPathActions);
                 wpsPathPendingHint_=text(L"Confirm the entered WPS configuration path before continuing.",12);
                 wpsPathPendingHint_.Foreground(warning_brush(theme_));
@@ -1889,8 +1939,21 @@ private:
                 chooseConfigBtn_=action_button(L"Choose existing configuration…",L"WizardChooseConfig");chooseConfigBtn_.IsEnabled(!testing_&&!connecting_);
                 chooseConfigBtn_.MinHeight(44);chooseConfigBtn_.VerticalAlignment(VerticalAlignment::Bottom);
                 chooseConfigBtn_.Click([weak=weak_from_this()](auto&&,auto&&){if(auto self=weak.lock())self->browse_current_configuration();});
-                auto pathRow=Grid();pathRow.ColumnSpacing(8);col_def(pathRow,GridUnitType::Star);col_def(pathRow,GridUnitType::Auto);
+                auto pathRow=Grid();pathRow.ColumnSpacing(8);pathRow.RowSpacing(8);
+                col_def(pathRow,GridUnitType::Star);col_def(pathRow,GridUnitType::Auto);
+                row_def(pathRow,GridUnitType::Auto);row_def(pathRow,GridUnitType::Auto);
                 pathRow.Children().Append(storagePathBox_);Grid::SetColumn(chooseConfigBtn_,1);pathRow.Children().Append(chooseConfigBtn_);
+                pathRow.SizeChanged([](auto const& sender,SizeChangedEventArgs const& args){
+                    auto row=sender.template try_as<Grid>();if(!row||row.Children().Size()<2)return;
+                    auto btn=row.Children().GetAt(1).template try_as<Button>();if(!btn)return;
+                    bool stack=args.NewSize().Width>0&&args.NewSize().Width<520.0f;
+                    if(Grid::GetRow(btn)==(stack?1:0))return;
+                    row.ColumnDefinitions().GetAt(1).Width(stack?GridLength{0,GridUnitType::Pixel}:GridLength{1,GridUnitType::Auto});
+                    row.ColumnSpacing(stack?0:8);
+                    Grid::SetRow(btn,stack?1:0);Grid::SetColumn(btn,stack?0:1);
+                    btn.HorizontalAlignment(stack?HorizontalAlignment::Stretch:HorizontalAlignment::Left);
+                    btn.VerticalAlignment(stack?VerticalAlignment::Top:VerticalAlignment::Bottom);
+                });
                 storageCardBody.Children().Append(pathRow);
                 editConfigBtn_=action_button(L"Configure storage…",L"WizardConfigureStorage",storage_config_.empty()&&!connectedNote);
                 editConfigBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);editConfigBtn_.IsEnabled(!connectedNote&&!testing_&&!connecting_);
@@ -1929,7 +1992,7 @@ private:
                     self->remember_token_=self->rememberToggle_.IsOn();
                 });
                 credCardBody.Children().Append(rememberToggle_);
-                credCardBody.Children().Append(subdued(L"The repository must already exist. To create a new empty repository, finish this wizard and use Account → Initialize Restic repository, or initialize it with the restic command line.",13));
+                credCardBody.Children().Append(subdued(L"The repository must already exist. To create a new empty repository, finish this wizard and use Workspaces → Initialize Restic repository, or initialize it with the restic command line.",13));
                 body_.Children().Append(make_section_card(credCardBody));
                 break;
             }
@@ -1944,7 +2007,9 @@ private:
                 auto summary=raw_text(hstring(describe_storage()),15,true);summary.TextWrapping(TextWrapping::Wrap);
                 cfgCardBody.Children().Append(summary);
 
-                auto actionsGrid=Grid();actionsGrid.ColumnSpacing(8);col_def(actionsGrid,GridUnitType::Star);col_def(actionsGrid,GridUnitType::Star);
+                auto actionsGrid=Grid();actionsGrid.ColumnSpacing(8);actionsGrid.RowSpacing(8);
+                col_def(actionsGrid,GridUnitType::Star);col_def(actionsGrid,GridUnitType::Star);
+                row_def(actionsGrid,GridUnitType::Auto);row_def(actionsGrid,GridUnitType::Auto);
                 createCloudDriveBtn_=action_button(
                     storage_config_.empty()
                         ?(ui::chinese()?L"可视化创建 JSON…":L"Create JSON visually…")
@@ -1966,6 +2031,15 @@ private:
                 });
                 actionsGrid.Children().Append(createCloudDriveBtn_);
                 Grid::SetColumn(chooseConfigBtn_,1);actionsGrid.Children().Append(chooseConfigBtn_);
+                actionsGrid.SizeChanged([](auto const& sender,SizeChangedEventArgs const& args){
+                    auto row=sender.template try_as<Grid>();if(!row||row.Children().Size()<2)return;
+                    auto second=row.Children().GetAt(1).template try_as<FrameworkElement>();if(!second)return;
+                    bool stack=args.NewSize().Width>0&&args.NewSize().Width<460.0f;
+                    if(Grid::GetRow(second)==(stack?1:0))return;
+                    row.ColumnDefinitions().GetAt(1).Width(stack?GridLength{0,GridUnitType::Pixel}:GridLength{1,GridUnitType::Star});
+                    row.ColumnSpacing(stack?0:8);
+                    Grid::SetRow(second,stack?1:0);Grid::SetColumn(second,stack?0:1);
+                });
                 cfgCardBody.Children().Append(actionsGrid);
 
                 storagePathBox_=path_box(storage_config_,L"WizardStorageConfigPath",false);
@@ -1994,8 +2068,11 @@ private:
                 envCardBody.Children().Append(cloudDriveEnvPanel_);
                 refresh_cloud_drive_env_panel();
 
-                auto envActions=StackPanel();envActions.Orientation(Orientation::Horizontal);envActions.Spacing(10);
+                auto envActions=Grid();envActions.ColumnSpacing(8);envActions.RowSpacing(8);
+                col_def(envActions,GridUnitType::Star);col_def(envActions,GridUnitType::Star);
+                row_def(envActions,GridUnitType::Auto);row_def(envActions,GridUnitType::Auto);
                 recheckCloudDriveEnvBtn_=action_button(ui::chinese()?L"重新检测环境变量":L"Re-check environment",L"WizardRecheckCloudDriveEnv");
+                recheckCloudDriveEnvBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);
                 recheckCloudDriveEnvBtn_.IsEnabled(!testing_&&!connecting_);
                 recheckCloudDriveEnvBtn_.Click([weak=weak_from_this()](auto&&,auto&&){
                     if(auto self=weak.lock())self->refresh_cloud_drive_env_panel();
@@ -2003,9 +2080,19 @@ private:
                 envActions.Children().Append(recheckCloudDriveEnvBtn_);
 
                 testBtn_=action_button(ui::chinese()?L"只读测试连接":L"Test access (read-only)",L"WizardTestAccess");
+                testBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);
                 testBtn_.IsEnabled(!testing_&&!connecting_);
                 testBtn_.Click([weak=weak_from_this()](auto&&,auto&&){if(auto self=weak.lock())self->test_access();});
-                envActions.Children().Append(testBtn_);
+                Grid::SetColumn(testBtn_,1);envActions.Children().Append(testBtn_);
+                envActions.SizeChanged([](auto const& sender,SizeChangedEventArgs const& args){
+                    auto row=sender.template try_as<Grid>();if(!row||row.Children().Size()<2)return;
+                    auto second=row.Children().GetAt(1).template try_as<FrameworkElement>();if(!second)return;
+                    bool stack=args.NewSize().Width>0&&args.NewSize().Width<460.0f;
+                    if(Grid::GetRow(second)==(stack?1:0))return;
+                    row.ColumnDefinitions().GetAt(1).Width(stack?GridLength{0,GridUnitType::Pixel}:GridLength{1,GridUnitType::Star});
+                    row.ColumnSpacing(stack?0:8);
+                    Grid::SetRow(second,stack?1:0);Grid::SetColumn(second,stack?0:1);
+                });
                 envCardBody.Children().Append(envActions);
                 envCardBody.Children().Append(raw_subdued(hstring(ui::chinese()?L"仅检测环境变量是否存在，绝不读取、显示或记录密钥内容。":L"Checks environment variable presence only. Secret values are never displayed or logged."),12));
                 body_.Children().Append(make_section_card(envCardBody));
@@ -2052,7 +2139,7 @@ private:
         if(statuses.empty()){
             if(!path.empty()&&!parseErr.empty()){
                 cloudDriveEnvPanel_.Children().Clear();
-                auto note=raw_subdued(hstring(parseErr),12);
+                auto note=raw_subdued(hstring(ui::tr(parseErr)),12);
                 note.Foreground(warning_brush(theme_));
                 cloudDriveEnvPanel_.Children().Append(note);
                 return;
@@ -2064,16 +2151,13 @@ private:
     }
     std::wstring cloud_drive_env_summary() const{
         auto path=trim_copy(storage_config_);
-        if(path.empty())return ui::chinese()?L"尚未选择 JSON 配置":L"No JSON configuration selected";
+        if(path.empty())return ui::tr(L"No JSON configuration selected");
         std::wstring parseErr;
         auto statuses=cloud_drive_config_ui::inspect_config_file_env_vars(settings_mode_index(mode_),fs::path(path),&parseErr);
-        if(statuses.empty())return parseErr.empty()?(ui::chinese()?L"无法读取凭据环境变量引用":L"Could not inspect credential environment variables"):parseErr;
+        if(statuses.empty())return parseErr.empty()?ui::tr(L"Could not inspect credential environment variables"):ui::tr(parseErr);
         size_t presentCount=0;
         for(auto const& s:statuses)if(s.present)++presentCount;
-        if(ui::chinese()){
-            return L"仅引用环境变量（JSON 不含密钥）· "+std::to_wstring(presentCount)+L"/"+std::to_wstring(statuses.size())+L" 个环境变量已设置";
-        }
-        return L"Environment variable references only (no secrets in JSON) · "+std::to_wstring(presentCount)+L"/"+std::to_wstring(statuses.size())+L" set in environment";
+        return ui::tr(L"Environment variable references only (no secrets in JSON) · ")+std::to_wstring(presentCount)+L"/"+std::to_wstring(statuses.size())+ui::tr(L" set in environment");
     }
     std::wstring recommended_onedrive_index_directory() const{
         if(host_.recommended_index){
@@ -2654,7 +2738,10 @@ private:
         }catch(...){}
         if(!styled){
             value.Background(accent_fill_brush(theme_));
-            value.Foreground(brush(255,255,255));
+            value.Foreground(lookup_theme_brush(
+                L"TextOnAccentFillColorPrimaryBrush",
+                theme_,
+                theme_==ElementTheme::Dark?brush(0,0,0):brush(255,255,255)));
         }
     }
     void update_wps_apply_highlight(){
@@ -2665,6 +2752,10 @@ private:
     }
     Button action_button(std::wstring const& english,std::wstring const& id,bool primary=false){
         auto value=button(hstring(english));
+        if(auto label=value.Content().try_as<TextBlock>()){
+            label.TextWrapping(TextWrapping::Wrap);
+            label.TextAlignment(TextAlignment::Center);
+        }
         if(primary)apply_primary_button_style(value,true);
         value.Padding({16,9,16,9});Automation::AutomationProperties::SetAutomationId(value,hstring(id));return value;
     }

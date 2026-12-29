@@ -908,7 +908,7 @@ impl P6SessionCatalogAdapter {
         &self,
         f: impl FnOnce(&PersistedAdapterCatalog) -> T,
     ) -> Result<T> {
-        let mut cache_guard = self.catalog_cache.lock().unwrap();
+        let mut cache_guard = self.catalog_cache.lock().map_err(|_| anyhow::anyhow!("direct s3 catalog cache lock poisoned"))?;
         let p = self.catalog_path();
         if !p.exists() {
             let bind_digest = pack_binding(&self.config.binding)?;
@@ -948,7 +948,7 @@ impl P6SessionCatalogAdapter {
         &self,
         f: impl FnOnce(&mut PersistedAdapterCatalog) -> Result<T>,
     ) -> Result<T> {
-        let mut cache_guard = self.catalog_cache.lock().unwrap();
+        let mut cache_guard = self.catalog_cache.lock().map_err(|_| anyhow::anyhow!("direct s3 catalog cache lock poisoned"))?;
         let p = self.catalog_path();
         let bind_digest = pack_binding(&self.config.binding)?;
         let mut cat = if !p.exists() {
@@ -1444,13 +1444,13 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
     }
 
     fn record_runtime_status(&self, status: &DirectS3RouteRuntimeStatus) -> Result<()> {
-        let _guard = self.catalog_cache.lock().unwrap();
+        let _guard = self.catalog_cache.lock().map_err(|_| anyhow::anyhow!("direct s3 catalog cache lock poisoned"))?;
         write_json_atomic_replace(&self.status_path(), status)?;
         Ok(())
     }
 
     fn load_runtime_status(&self) -> Result<Option<DirectS3RouteRuntimeStatus>> {
-        let _guard = self.catalog_cache.lock().unwrap();
+        let _guard = self.catalog_cache.lock().map_err(|_| anyhow::anyhow!("direct s3 catalog cache lock poisoned"))?;
         let p = self.status_path();
         if !p.exists() {
             return Ok(None);

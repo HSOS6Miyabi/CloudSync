@@ -24,6 +24,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -37,6 +38,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "advapi32.lib")
+#endif
 
 #ifndef CLOUDSYNC_CLOUD_DRIVE_CONFIG_PURE_TEST
 #include <shobjidl.h>
@@ -46,6 +50,7 @@
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.UI.h>
 #endif
@@ -570,7 +575,7 @@ inline std::wstring env_var_name_problem(std::wstring_view raw) {
         }
     }
     if (detail::equals_ascii_ci(raw, L"CLOUDSYNC_MANAGED_MASTER")) {
-        return L"This environment variable name is reserved by CloudSync and cannot be used for cloud drive credentials.";
+        return L"CLOUDSYNC_MANAGED_MASTER is reserved and cannot be used for cloud drive credentials.";
     }
     return {};
 }
@@ -1045,17 +1050,111 @@ inline bool save_json_file(
     }
 }
 
-// --- Live env-var presence checker (NEVER reads, returns, or logs secrets) --
+// --- Live env-var presence checker (NEVER logs or exposes secrets) ----------
+namespace detail {
+
+struct ScopedWStringWipe {
+    std::wstring& value;
+    ~ScopedWStringWipe() noexcept {
+        if (!value.empty()) {
+            ::SecureZeroMemory(value.data(), value.size() * sizeof(wchar_t));
+        }
+    }
+};
+
+inline bool read_registry_env_var_from_key(
+    HKEY rootKey,
+    wchar_t const* subKey,
+    std::wstring const& name,
+    std::wstring& valueOut) noexcept {
+    try {
+        valueOut.clear();
+        DWORD type = 0;
+        DWORD bytes = 0;
+        LSTATUS rc = ::RegGetValueW(
+            rootKey, subKey, name.c_str(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+            &type, nullptr, &bytes);
+        if (rc != ERROR_SUCCESS || bytes <= sizeof(wchar_t) || bytes > 65536) {
+            return false;
+        }
+        std::wstring raw(bytes / sizeof(wchar_t) + 1, L'\0');
+        ScopedWStringWipe rawWipe{raw};
+        rc = ::RegGetValueW(
+            rootKey, subKey, name.c_str(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+            &type, raw.data(), &bytes);
+        if (rc != ERROR_SUCCESS || bytes <= sizeof(wchar_t)) {
+            return false;
+        }
+        raw.resize(bytes / sizeof(wchar_t));
+        while (!raw.empty() && raw.back() == L'\0') raw.pop_back();
+        if (raw.empty()) return false;
+
+        if (type == REG_EXPAND_SZ) {
+            DWORD expandedLen = ::ExpandEnvironmentStringsW(raw.c_str(), nullptr, 0);
+            if (expandedLen > 1 && expandedLen <= 32768) {
+                std::wstring expanded(expandedLen, L'\0');
+                ScopedWStringWipe expandedWipe{expanded};
+                DWORD written = ::ExpandEnvironmentStringsW(raw.c_str(), expanded.data(), expandedLen);
+                if (written > 1 && written <= expandedLen) {
+                    expanded.resize(written - 1);
+                    while (!expanded.empty() && expanded.back() == L'\0') expanded.pop_back();
+                    if (!expanded.empty()) {
+                        valueOut = expanded;
+                        return true;
+                    }
+                }
+            }
+        }
+        valueOut = raw;
+        return !valueOut.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+inline bool sync_registry_env_var_into_process(
+    std::wstring const& key,
+    HKEY userRoot = HKEY_CURRENT_USER,
+    wchar_t const* userSubKey = L"Environment",
+    HKEY machineRoot = HKEY_LOCAL_MACHINE,
+    wchar_t const* machineSubKey = L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment") noexcept {
+    try {
+        std::wstring liveValue;
+        ScopedWStringWipe valueWipe{liveValue};
+        bool found = read_registry_env_var_from_key(userRoot, userSubKey, key, liveValue);
+        if (!found && machineRoot && machineSubKey) {
+            found = read_registry_env_var_from_key(machineRoot, machineSubKey, key, liveValue);
+        }
+        if (!found || liveValue.empty()) return false;
+        ::SetEnvironmentVariableW(key.c_str(), liveValue.c_str());
+        return ::GetEnvironmentVariableW(key.c_str(), nullptr, 0) > 1;
+    } catch (...) {
+        return false;
+    }
+}
+
+} // namespace detail
+
 inline bool check_env_var_present(std::wstring_view name) noexcept {
     try {
         if (!is_valid_env_var_name(name)) return false;
         std::wstring key(name);
-        // GetEnvironmentVariableW(..., nullptr, 0) returns the required buffer
-        // length including the NUL terminator without copying any secret bytes:
+        // Fast path: GetEnvironmentVariableW(..., nullptr, 0) checks the process
+        // PEB without copying any secret bytes:
         //   0 -> variable not present
         //   1 -> variable exists but is empty
         // > 1 -> variable is present and non-empty
-        return ::GetEnvironmentVariableW(key.c_str(), nullptr, 0) > 1;
+        if (::GetEnvironmentVariableW(key.c_str(), nullptr, 0) > 1) {
+            return true;
+        }
+        // Fallback for live "Re-check environment": if the user defined the
+        // variable via System Settings or `setx` after CloudSync started, read
+        // HKCU\Environment and HKLM\...\Environment and propagate into the
+        // current process (wiping temporary buffers with SecureZeroMemory) so
+        // Test & Connect immediately see it without restarting CloudSync.
+        return detail::sync_registry_env_var_into_process(key);
     } catch (...) {
         return false;
     }
@@ -1237,7 +1336,8 @@ inline std::wstring local_app_data_safe() {
 
 inline std::optional<std::wstring> pick_json_save_path(
     std::wstring const& suggestedPath,
-    int mode) {
+    int mode,
+    HWND ownerHwnd = nullptr) {
     using namespace winrt;
     try {
         com_ptr<IFileSaveDialog> dialog;
@@ -1269,7 +1369,7 @@ inline std::optional<std::wstring> pick_json_save_path(
                 }
             }
         }
-        HWND owner = ::GetActiveWindow();
+        HWND owner = ownerHwnd ? ownerHwnd : ::GetActiveWindow();
         hr = dialog->Show(owner);
         if (FAILED(hr)) return std::nullopt;
         com_ptr<IShellItem> item;
@@ -1352,6 +1452,30 @@ inline void populate_env_status_panel(
     }
 }
 
+inline std::wstring translate_dialog_error(std::wstring const& msg) {
+    try {
+        constexpr std::wstring_view prefixes[] = {
+            L"Access token env var: ",
+            L"Refresh token env var: ",
+            L"Client secret env var: ",
+            L"Client ID env var: ",
+        };
+        for (auto pfx : prefixes) {
+            if (msg.size() > pfx.size() && std::wstring_view(msg).substr(0, pfx.size()) == pfx) {
+                return ui::tr(std::wstring(pfx)) + ui::tr(msg.substr(pfx.size()));
+            }
+        }
+        return ui::tr(msg);
+    } catch (...) {
+        return msg;
+    }
+}
+
+inline double compute_dialog_scroll_max_height(double ownerHeightDip) noexcept {
+    if (!(ownerHeightDip > 0.0)) return 420.0;
+    return std::clamp(ownerHeightDip - 220.0, 180.0, 500.0);
+}
+
 } // namespace ui_dialog_detail
 
 inline winrt::fire_and_forget show_cloud_drive_config_dialog(
@@ -1360,23 +1484,115 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
     std::wstring const& currentPath,
     std::wstring const& rootDir,
     std::wstring const& stateDir,
-    std::function<void(std::wstring const& savedPath)> onSaved) {
+    std::function<void(std::wstring const& savedPath)> onSaved,
+    HWND ownerHwnd = nullptr,
+    std::function<void()> onClosed = nullptr) {
     using namespace winrt;
     using namespace winrt::Microsoft::UI::Xaml;
     using namespace winrt::Microsoft::UI::Xaml::Controls;
     using namespace winrt::Microsoft::UI::Xaml::Automation;
 
+    struct OnClosedGuard {
+        std::function<void()> cb;
+        ~OnClosedGuard() {
+            if (cb) {
+                try { cb(); } catch (...) {}
+            }
+        }
+    } closedGuard{std::move(onClosed)};
+
     if (!xamlRoot || (mode != onedrive_mode && mode != google_drive_mode)) co_return;
-    const bool isOneDrive = (mode == onedrive_mode);
-    // Copy reference parameters into the coroutine frame before any suspension point.
-    const std::wstring rootDirOwned = rootDir;
-    const std::wstring stateDirOwned = stateDir;
+
+    struct DialogState {
+        int mode = 0;
+        bool isOneDrive = false;
+        ElementTheme theme = ElementTheme::Default;
+        HWND ownerHwnd = nullptr;
+        std::wstring rootDirOwned;
+        std::wstring stateDirOwned;
+        std::wstring savedPath;
+
+        ComboBox odAccountType{nullptr};
+        TextBox odTenantBox{nullptr};
+        TextBox odClientIdBox{nullptr};
+        TextBox odRootBox{nullptr};
+        TextBox odDriveIdBox{nullptr};
+        TextBox gdRootIdBox{nullptr};
+        TextBox gdDriveIdBox{nullptr};
+        RadioButton authRefresh{nullptr};
+        RadioButton authAccess{nullptr};
+        TextBox refreshEnvBox{nullptr};
+        TextBox accessEnvBox{nullptr};
+        TextBox clientIdEnvBox{nullptr};
+        TextBox clientSecretEnvBox{nullptr};
+        StackPanel envStatusPanel{nullptr};
+        TextBox savePathBox{nullptr};
+        InfoBar errorBar{nullptr};
+        ScrollViewer scroller{nullptr};
+
+        OneDriveConfigDraft collect_od() const {
+            OneDriveConfigDraft d;
+            int idx = odAccountType ? odAccountType.SelectedIndex() : 0;
+            d.account_type = (idx == 1) ? L"personal" : (idx == 2) ? L"business" : L"auto";
+            d.tenant = odTenantBox ? detail::trim_ws(std::wstring(odTenantBox.Text())) : L"";
+            d.client_id = odClientIdBox ? detail::trim_ws(std::wstring(odClientIdBox.Text())) : L"";
+            d.root = odRootBox ? detail::trim_ws(std::wstring(odRootBox.Text())) : L"";
+            d.drive_id = odDriveIdBox ? detail::trim_ws(std::wstring(odDriveIdBox.Text())) : L"";
+            d.use_access_token = authAccess && authAccess.IsChecked() && authAccess.IsChecked().Value();
+            d.refresh_token_env = refreshEnvBox ? detail::trim_ws(std::wstring(refreshEnvBox.Text())) : L"";
+            d.access_token_env = accessEnvBox ? detail::trim_ws(std::wstring(accessEnvBox.Text())) : L"";
+            d.client_secret_env = clientSecretEnvBox ? detail::trim_ws(std::wstring(clientSecretEnvBox.Text())) : L"";
+            return d;
+        }
+
+        GoogleDriveConfigDraft collect_gd() const {
+            GoogleDriveConfigDraft d;
+            d.root_id = gdRootIdBox ? detail::trim_ws(std::wstring(gdRootIdBox.Text())) : L"";
+            d.drive_id = gdDriveIdBox ? detail::trim_ws(std::wstring(gdDriveIdBox.Text())) : L"";
+            d.use_access_token = authAccess && authAccess.IsChecked() && authAccess.IsChecked().Value();
+            d.client_id_env = clientIdEnvBox ? detail::trim_ws(std::wstring(clientIdEnvBox.Text())) : L"";
+            d.client_secret_env = clientSecretEnvBox ? detail::trim_ws(std::wstring(clientSecretEnvBox.Text())) : L"";
+            d.refresh_token_env = refreshEnvBox ? detail::trim_ws(std::wstring(refreshEnvBox.Text())) : L"";
+            d.access_token_env = accessEnvBox ? detail::trim_ws(std::wstring(accessEnvBox.Text())) : L"";
+            return d;
+        }
+
+        void update_auth_visibility_and_badges() const {
+            const bool useAccess = authAccess && authAccess.IsChecked() && authAccess.IsChecked().Value();
+            if (isOneDrive) {
+                if (refreshEnvBox) refreshEnvBox.Visibility(useAccess ? Visibility::Collapsed : Visibility::Visible);
+                if (clientSecretEnvBox) clientSecretEnvBox.Visibility(useAccess ? Visibility::Collapsed : Visibility::Visible);
+                if (accessEnvBox) accessEnvBox.Visibility(useAccess ? Visibility::Visible : Visibility::Collapsed);
+                if (envStatusPanel) {
+                    ui_dialog_detail::populate_env_status_panel(
+                        envStatusPanel, inspect_onedrive_env_vars(collect_od()), theme);
+                }
+            } else {
+                if (clientIdEnvBox) clientIdEnvBox.Visibility(useAccess ? Visibility::Collapsed : Visibility::Visible);
+                if (clientSecretEnvBox) clientSecretEnvBox.Visibility(useAccess ? Visibility::Collapsed : Visibility::Visible);
+                if (refreshEnvBox) refreshEnvBox.Visibility(useAccess ? Visibility::Collapsed : Visibility::Visible);
+                if (accessEnvBox) accessEnvBox.Visibility(useAccess ? Visibility::Visible : Visibility::Collapsed);
+                if (envStatusPanel) {
+                    ui_dialog_detail::populate_env_status_panel(
+                        envStatusPanel, inspect_google_drive_env_vars(collect_gd()), theme);
+                }
+            }
+        }
+    };
+
+    auto state = std::make_shared<DialogState>();
+    state->mode = mode;
+    state->isOneDrive = (mode == onedrive_mode);
+    state->ownerHwnd = ownerHwnd;
+    state->rootDirOwned = rootDir;
+    state->stateDirOwned = stateDir;
     auto onSavedOwned = std::move(onSaved);
 
-    ElementTheme theme = ElementTheme::Default;
+    FrameworkElement ownerRoot{nullptr};
     try {
-        if (auto fe = xamlRoot.Content().try_as<FrameworkElement>()) {
-            theme = fe.ActualTheme();
+        ownerRoot = xamlRoot.Content().try_as<FrameworkElement>();
+        if (ownerRoot) {
+            state->theme = ownerRoot.ActualTheme();
         }
     } catch (...) {}
 
@@ -1386,7 +1602,7 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
     if (!initialSavePath.empty()) {
         std::wstring readErr;
         if (auto raw = read_json_file(std::filesystem::path(initialSavePath), readErr)) {
-            if (isOneDrive) {
+            if (state->isOneDrive) {
                 if (auto parsed = parse_onedrive_json(*raw)) odDraft = std::move(*parsed);
             } else {
                 if (auto parsed = parse_google_drive_json(*raw)) gdDraft = std::move(*parsed);
@@ -1399,8 +1615,8 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
 
     ContentDialog dialog;
     dialog.XamlRoot(xamlRoot);
-    if (theme != ElementTheme::Default) dialog.RequestedTheme(theme);
-    dialog.Title(box_value(isOneDrive
+    if (state->theme != ElementTheme::Default) dialog.RequestedTheme(state->theme);
+    dialog.Title(box_value(state->isOneDrive
         ? ui_dialog_detail::pick_copy(L"Microsoft OneDrive JSON Configuration", L"Microsoft OneDrive JSON 配置")
         : ui_dialog_detail::pick_copy(L"Google Drive JSON Configuration", L"Google Drive JSON 配置")));
     dialog.PrimaryButtonText(ui_dialog_detail::pick_copy(L"Save JSON", L"保存 JSON"));
@@ -1410,7 +1626,7 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
 
     StackPanel body;
     body.Spacing(12);
-    body.MinWidth(440);
+    body.HorizontalAlignment(HorizontalAlignment::Stretch);
 
     InfoBar securityNotice;
     securityNotice.Severity(InfoBarSeverity::Informational);
@@ -1428,70 +1644,64 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
     scopeSection.Children().Append(ui_dialog_detail::section_heading(
         ui_dialog_detail::pick_copy(L"1. Account & remote folder", L"1. 账号与云端目录")));
 
-    ComboBox odAccountType{nullptr};
-    TextBox odTenantBox{nullptr};
-    TextBox odClientIdBox{nullptr};
-    TextBox odRootBox{nullptr};
-    TextBox odDriveIdBox{nullptr};
-    TextBox gdRootIdBox{nullptr};
-    TextBox gdDriveIdBox{nullptr};
+    if (state->isOneDrive) {
+        state->odAccountType = ComboBox();
+        state->odAccountType.HorizontalAlignment(HorizontalAlignment::Stretch);
+        state->odAccountType.Header(box_value(ui_dialog_detail::pick_copy(L"Account type", L"账号类型")));
+        state->odAccountType.Items().Append(box_value(ui_dialog_detail::pick_copy(L"Auto-detect (auto)", L"自动识别 (auto)")));
+        state->odAccountType.Items().Append(box_value(ui_dialog_detail::pick_copy(L"Personal (personal)", L"个人版 (personal)")));
+        state->odAccountType.Items().Append(box_value(ui_dialog_detail::pick_copy(L"Business / SharePoint (business)", L"企业版 (business)")));
+        state->odAccountType.SelectedIndex(odDraft.account_type == L"personal" ? 1 : odDraft.account_type == L"business" ? 2 : 0);
+        AutomationProperties::SetAutomationId(state->odAccountType, L"CloudDriveAccountType");
+        scopeSection.Children().Append(state->odAccountType);
 
-    if (isOneDrive) {
-        odAccountType = ComboBox();
-        odAccountType.HorizontalAlignment(HorizontalAlignment::Stretch);
-        odAccountType.Header(box_value(ui_dialog_detail::pick_copy(L"Account type", L"账号类型")));
-        odAccountType.Items().Append(box_value(ui_dialog_detail::pick_copy(L"Auto-detect (auto)", L"自动识别 (auto)")));
-        odAccountType.Items().Append(box_value(ui_dialog_detail::pick_copy(L"Personal (personal)", L"个人版 (personal)")));
-        odAccountType.Items().Append(box_value(ui_dialog_detail::pick_copy(L"Business / SharePoint (business)", L"企业版 (business)")));
-        odAccountType.SelectedIndex(odDraft.account_type == L"personal" ? 1 : odDraft.account_type == L"business" ? 2 : 0);
-        AutomationProperties::SetAutomationId(odAccountType, L"CloudDriveAccountType");
-        scopeSection.Children().Append(odAccountType);
+        state->odTenantBox = TextBox();
+        state->odTenantBox.Header(box_value(ui_dialog_detail::pick_copy(L"Tenant", L"租户 (Tenant)")));
+        state->odTenantBox.PlaceholderText(ui_dialog_detail::pick_copy(
+            L"common, consumers, organizations, or Tenant GUID",
+            L"common、consumers、organizations 或租户 GUID"));
+        state->odTenantBox.Text(hstring(odDraft.tenant));
+        AutomationProperties::SetAutomationId(state->odTenantBox, L"CloudDriveTenant");
+        scopeSection.Children().Append(state->odTenantBox);
 
-        odTenantBox = TextBox();
-        odTenantBox.Header(box_value(ui_dialog_detail::pick_copy(L"Tenant", L"租户 (Tenant)")));
-        odTenantBox.PlaceholderText(L"common, consumers, organizations, or Tenant GUID");
-        odTenantBox.Text(hstring(odDraft.tenant));
-        AutomationProperties::SetAutomationId(odTenantBox, L"CloudDriveTenant");
-        scopeSection.Children().Append(odTenantBox);
-
-        odClientIdBox = TextBox();
-        odClientIdBox.Header(box_value(ui_dialog_detail::pick_copy(L"Application (client) ID", L"应用客户端 ID (client_id)")));
-        odClientIdBox.PlaceholderText(ui_dialog_detail::pick_copy(
+        state->odClientIdBox = TextBox();
+        state->odClientIdBox.Header(box_value(ui_dialog_detail::pick_copy(L"Application (client) ID", L"应用客户端 ID (client_id)")));
+        state->odClientIdBox.PlaceholderText(ui_dialog_detail::pick_copy(
             L"Required for refresh_token sign-in", L"使用 refresh_token 时必填"));
-        odClientIdBox.Text(hstring(odDraft.client_id));
-        AutomationProperties::SetAutomationId(odClientIdBox, L"CloudDriveClientId");
-        scopeSection.Children().Append(odClientIdBox);
+        state->odClientIdBox.Text(hstring(odDraft.client_id));
+        AutomationProperties::SetAutomationId(state->odClientIdBox, L"CloudDriveClientId");
+        scopeSection.Children().Append(state->odClientIdBox);
 
-        odRootBox = TextBox();
-        odRootBox.Header(box_value(ui_dialog_detail::pick_copy(L"Remote subfolder (optional)", L"云端子目录（可选）")));
-        odRootBox.PlaceholderText(ui_dialog_detail::pick_copy(
+        state->odRootBox = TextBox();
+        state->odRootBox.Header(box_value(ui_dialog_detail::pick_copy(L"Remote subfolder (optional)", L"云端子目录（可选）")));
+        state->odRootBox.PlaceholderText(ui_dialog_detail::pick_copy(
             L"Leave blank for entire drive, e.g. Documents/CloudSync", L"留空同步整个云盘，例如 Documents/CloudSync"));
-        odRootBox.Text(hstring(odDraft.root));
-        AutomationProperties::SetAutomationId(odRootBox, L"CloudDriveRootPath");
-        scopeSection.Children().Append(odRootBox);
+        state->odRootBox.Text(hstring(odDraft.root));
+        AutomationProperties::SetAutomationId(state->odRootBox, L"CloudDriveRootPath");
+        scopeSection.Children().Append(state->odRootBox);
 
-        odDriveIdBox = TextBox();
-        odDriveIdBox.Header(box_value(ui_dialog_detail::pick_copy(L"Drive ID (optional)", L"云盘 ID（可选）")));
-        odDriveIdBox.PlaceholderText(ui_dialog_detail::pick_copy(L"Leave blank for default /me/drive", L"留空使用默认 /me/drive"));
-        odDriveIdBox.Text(hstring(odDraft.drive_id));
-        AutomationProperties::SetAutomationId(odDriveIdBox, L"CloudDriveDriveId");
-        scopeSection.Children().Append(odDriveIdBox);
+        state->odDriveIdBox = TextBox();
+        state->odDriveIdBox.Header(box_value(ui_dialog_detail::pick_copy(L"Drive ID (optional)", L"云盘 ID（可选）")));
+        state->odDriveIdBox.PlaceholderText(ui_dialog_detail::pick_copy(L"Leave blank for default /me/drive", L"留空使用默认 /me/drive"));
+        state->odDriveIdBox.Text(hstring(odDraft.drive_id));
+        AutomationProperties::SetAutomationId(state->odDriveIdBox, L"CloudDriveDriveId");
+        scopeSection.Children().Append(state->odDriveIdBox);
     } else {
-        gdRootIdBox = TextBox();
-        gdRootIdBox.Header(box_value(ui_dialog_detail::pick_copy(L"Root folder ID", L"根目录 ID (root_id)")));
-        gdRootIdBox.PlaceholderText(L"root");
-        gdRootIdBox.Text(hstring(gdDraft.root_id));
-        AutomationProperties::SetAutomationId(gdRootIdBox, L"CloudDriveRootId");
-        scopeSection.Children().Append(gdRootIdBox);
+        state->gdRootIdBox = TextBox();
+        state->gdRootIdBox.Header(box_value(ui_dialog_detail::pick_copy(L"Root folder ID", L"根目录 ID (root_id)")));
+        state->gdRootIdBox.PlaceholderText(L"root");
+        state->gdRootIdBox.Text(hstring(gdDraft.root_id));
+        AutomationProperties::SetAutomationId(state->gdRootIdBox, L"CloudDriveRootId");
+        scopeSection.Children().Append(state->gdRootIdBox);
 
-        gdDriveIdBox = TextBox();
-        gdDriveIdBox.Header(box_value(ui_dialog_detail::pick_copy(L"Shared Drive ID (optional)", L"共享云端硬盘 ID（可选）")));
-        gdDriveIdBox.PlaceholderText(ui_dialog_detail::pick_copy(L"Leave blank for My Drive", L"留空使用“我的云端硬盘”"));
-        gdDriveIdBox.Text(hstring(gdDraft.drive_id));
-        AutomationProperties::SetAutomationId(gdDriveIdBox, L"CloudDriveDriveId");
-        scopeSection.Children().Append(gdDriveIdBox);
+        state->gdDriveIdBox = TextBox();
+        state->gdDriveIdBox.Header(box_value(ui_dialog_detail::pick_copy(L"Shared Drive ID (optional)", L"共享云端硬盘 ID（可选）")));
+        state->gdDriveIdBox.PlaceholderText(ui_dialog_detail::pick_copy(L"Leave blank for My Drive", L"留空使用“我的云端硬盘”"));
+        state->gdDriveIdBox.Text(hstring(gdDraft.drive_id));
+        AutomationProperties::SetAutomationId(state->gdDriveIdBox, L"CloudDriveDriveId");
+        scopeSection.Children().Append(state->gdDriveIdBox);
     }
-    body.Children().Append(ui_dialog_detail::fluent_card(scopeSection, theme));
+    body.Children().Append(ui_dialog_detail::fluent_card(scopeSection, state->theme));
 
     // --- Section 2: Credential Env-Var Names + Live Badges ------------------
     StackPanel credSection;
@@ -1499,85 +1709,80 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
     credSection.Children().Append(ui_dialog_detail::section_heading(
         ui_dialog_detail::pick_copy(L"2. Credential environment variable names", L"2. 凭据环境变量名称")));
 
-    RadioButton authRefresh;
-    authRefresh.GroupName(L"CloudDriveAuthMode");
-    authRefresh.Content(box_value(ui_dialog_detail::pick_copy(
+    state->authRefresh = RadioButton();
+    state->authRefresh.GroupName(L"CloudDriveAuthMode");
+    state->authRefresh.Content(box_value(ui_dialog_detail::pick_copy(
         L"OAuth refresh token (recommended)", L"OAuth 刷新令牌（推荐）")));
-    AutomationProperties::SetAutomationId(authRefresh, L"CloudDriveAuthRefresh");
+    AutomationProperties::SetAutomationId(state->authRefresh, L"CloudDriveAuthRefresh");
 
-    RadioButton authAccess;
-    authAccess.GroupName(L"CloudDriveAuthMode");
-    authAccess.Content(box_value(ui_dialog_detail::pick_copy(
+    state->authAccess = RadioButton();
+    state->authAccess.GroupName(L"CloudDriveAuthMode");
+    state->authAccess.Content(box_value(ui_dialog_detail::pick_copy(
         L"Short-lived access token", L"短期访问令牌 (access_token)")));
-    AutomationProperties::SetAutomationId(authAccess, L"CloudDriveAuthAccess");
+    AutomationProperties::SetAutomationId(state->authAccess, L"CloudDriveAuthAccess");
 
-    const bool initialUseAccess = isOneDrive ? odDraft.use_access_token : gdDraft.use_access_token;
-    authRefresh.IsChecked(!initialUseAccess);
-    authAccess.IsChecked(initialUseAccess);
-    credSection.Children().Append(authRefresh);
-    credSection.Children().Append(authAccess);
+    const bool initialUseAccess = state->isOneDrive ? odDraft.use_access_token : gdDraft.use_access_token;
+    state->authRefresh.IsChecked(!initialUseAccess);
+    state->authAccess.IsChecked(initialUseAccess);
+    credSection.Children().Append(state->authRefresh);
+    credSection.Children().Append(state->authAccess);
 
-    TextBox refreshEnvBox{nullptr};
-    TextBox accessEnvBox{nullptr};
-    TextBox clientIdEnvBox{nullptr};
-    TextBox clientSecretEnvBox{nullptr};
+    if (state->isOneDrive) {
+        state->refreshEnvBox = TextBox();
+        state->refreshEnvBox.Header(box_value(ui_dialog_detail::pick_copy(L"Refresh token env var", L"刷新令牌环境变量名")));
+        state->refreshEnvBox.Text(hstring(odDraft.refresh_token_env));
+        AutomationProperties::SetAutomationId(state->refreshEnvBox, L"CloudDriveRefreshTokenEnv");
+        credSection.Children().Append(state->refreshEnvBox);
 
-    if (isOneDrive) {
-        refreshEnvBox = TextBox();
-        refreshEnvBox.Header(box_value(ui_dialog_detail::pick_copy(L"Refresh token env var", L"刷新令牌环境变量名")));
-        refreshEnvBox.Text(hstring(odDraft.refresh_token_env));
-        AutomationProperties::SetAutomationId(refreshEnvBox, L"CloudDriveRefreshTokenEnv");
-        credSection.Children().Append(refreshEnvBox);
-
-        clientSecretEnvBox = TextBox();
-        clientSecretEnvBox.Header(box_value(ui_dialog_detail::pick_copy(
+        state->clientSecretEnvBox = TextBox();
+        state->clientSecretEnvBox.Header(box_value(ui_dialog_detail::pick_copy(
             L"Client secret env var (optional, confidential apps only)",
             L"客户端密钥环境变量名（可选，仅机密应用）")));
-        clientSecretEnvBox.Text(hstring(odDraft.client_secret_env));
-        AutomationProperties::SetAutomationId(clientSecretEnvBox, L"CloudDriveClientSecretEnv");
-        credSection.Children().Append(clientSecretEnvBox);
+        state->clientSecretEnvBox.Text(hstring(odDraft.client_secret_env));
+        AutomationProperties::SetAutomationId(state->clientSecretEnvBox, L"CloudDriveClientSecretEnv");
+        credSection.Children().Append(state->clientSecretEnvBox);
 
-        accessEnvBox = TextBox();
-        accessEnvBox.Header(box_value(ui_dialog_detail::pick_copy(L"Access token env var", L"访问令牌环境变量名")));
-        accessEnvBox.Text(hstring(odDraft.access_token_env));
-        AutomationProperties::SetAutomationId(accessEnvBox, L"CloudDriveAccessTokenEnv");
-        credSection.Children().Append(accessEnvBox);
+        state->accessEnvBox = TextBox();
+        state->accessEnvBox.Header(box_value(ui_dialog_detail::pick_copy(L"Access token env var", L"访问令牌环境变量名")));
+        state->accessEnvBox.Text(hstring(odDraft.access_token_env));
+        AutomationProperties::SetAutomationId(state->accessEnvBox, L"CloudDriveAccessTokenEnv");
+        credSection.Children().Append(state->accessEnvBox);
     } else {
-        clientIdEnvBox = TextBox();
-        clientIdEnvBox.Header(box_value(ui_dialog_detail::pick_copy(L"Client ID env var", L"客户端 ID 环境变量名")));
-        clientIdEnvBox.Text(hstring(gdDraft.client_id_env));
-        AutomationProperties::SetAutomationId(clientIdEnvBox, L"CloudDriveClientIdEnv");
-        credSection.Children().Append(clientIdEnvBox);
+        state->clientIdEnvBox = TextBox();
+        state->clientIdEnvBox.Header(box_value(ui_dialog_detail::pick_copy(L"Client ID env var", L"客户端 ID 环境变量名")));
+        state->clientIdEnvBox.Text(hstring(gdDraft.client_id_env));
+        AutomationProperties::SetAutomationId(state->clientIdEnvBox, L"CloudDriveClientIdEnv");
+        credSection.Children().Append(state->clientIdEnvBox);
 
-        clientSecretEnvBox = TextBox();
-        clientSecretEnvBox.Header(box_value(ui_dialog_detail::pick_copy(L"Client secret env var", L"客户端密钥环境变量名")));
-        clientSecretEnvBox.Text(hstring(gdDraft.client_secret_env));
-        AutomationProperties::SetAutomationId(clientSecretEnvBox, L"CloudDriveClientSecretEnv");
-        credSection.Children().Append(clientSecretEnvBox);
+        state->clientSecretEnvBox = TextBox();
+        state->clientSecretEnvBox.Header(box_value(ui_dialog_detail::pick_copy(L"Client secret env var", L"客户端密钥环境变量名")));
+        state->clientSecretEnvBox.Text(hstring(gdDraft.client_secret_env));
+        AutomationProperties::SetAutomationId(state->clientSecretEnvBox, L"CloudDriveClientSecretEnv");
+        credSection.Children().Append(state->clientSecretEnvBox);
 
-        refreshEnvBox = TextBox();
-        refreshEnvBox.Header(box_value(ui_dialog_detail::pick_copy(L"Refresh token env var", L"刷新令牌环境变量名")));
-        refreshEnvBox.Text(hstring(gdDraft.refresh_token_env));
-        AutomationProperties::SetAutomationId(refreshEnvBox, L"CloudDriveRefreshTokenEnv");
-        credSection.Children().Append(refreshEnvBox);
+        state->refreshEnvBox = TextBox();
+        state->refreshEnvBox.Header(box_value(ui_dialog_detail::pick_copy(L"Refresh token env var", L"刷新令牌环境变量名")));
+        state->refreshEnvBox.Text(hstring(gdDraft.refresh_token_env));
+        AutomationProperties::SetAutomationId(state->refreshEnvBox, L"CloudDriveRefreshTokenEnv");
+        credSection.Children().Append(state->refreshEnvBox);
 
-        accessEnvBox = TextBox();
-        accessEnvBox.Header(box_value(ui_dialog_detail::pick_copy(L"Access token env var", L"访问令牌环境变量名")));
-        accessEnvBox.Text(hstring(gdDraft.access_token_env));
-        AutomationProperties::SetAutomationId(accessEnvBox, L"CloudDriveAccessTokenEnv");
-        credSection.Children().Append(accessEnvBox);
+        state->accessEnvBox = TextBox();
+        state->accessEnvBox.Header(box_value(ui_dialog_detail::pick_copy(L"Access token env var", L"访问令牌环境变量名")));
+        state->accessEnvBox.Text(hstring(gdDraft.access_token_env));
+        AutomationProperties::SetAutomationId(state->accessEnvBox, L"CloudDriveAccessTokenEnv");
+        credSection.Children().Append(state->accessEnvBox);
     }
 
-    StackPanel envStatusPanel;
-    envStatusPanel.Spacing(4);
-    AutomationProperties::SetAutomationId(envStatusPanel, L"CloudDriveEnvStatusPanel");
-    credSection.Children().Append(envStatusPanel);
+    state->envStatusPanel = StackPanel();
+    state->envStatusPanel.Spacing(4);
+    AutomationProperties::SetAutomationId(state->envStatusPanel, L"CloudDriveEnvStatusPanel");
+    credSection.Children().Append(state->envStatusPanel);
 
     Button recheckBtn;
     recheckBtn.Content(box_value(ui_dialog_detail::pick_copy(L"Re-check environment", L"重新检测环境变量")));
     AutomationProperties::SetAutomationId(recheckBtn, L"CloudDriveRecheckEnv");
     credSection.Children().Append(recheckBtn);
-    body.Children().Append(ui_dialog_detail::fluent_card(credSection, theme));
+    body.Children().Append(ui_dialog_detail::fluent_card(credSection, state->theme));
 
     // --- Section 3: Save JSON Outside Sync Folder ---------------------------
     StackPanel saveSection;
@@ -1585,11 +1790,11 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
     saveSection.Children().Append(ui_dialog_detail::section_heading(
         ui_dialog_detail::pick_copy(L"3. Save JSON outside sync & index folders", L"3. 将 JSON 保存到同步目录和索引目录之外")));
 
-    TextBox savePathBox;
-    savePathBox.Header(box_value(ui_dialog_detail::pick_copy(L"Output JSON file path", L"JSON 输出路径")));
-    savePathBox.Text(hstring(initialSavePath));
-    savePathBox.TextWrapping(TextWrapping::Wrap);
-    AutomationProperties::SetAutomationId(savePathBox, L"CloudDriveSavePath");
+    state->savePathBox = TextBox();
+    state->savePathBox.Header(box_value(ui_dialog_detail::pick_copy(L"Output JSON file path", L"JSON 输出路径")));
+    state->savePathBox.Text(hstring(initialSavePath));
+    state->savePathBox.TextWrapping(TextWrapping::Wrap);
+    AutomationProperties::SetAutomationId(state->savePathBox, L"CloudDriveSavePath");
 
     Button browseSaveBtn;
     browseSaveBtn.Content(box_value(ui_dialog_detail::pick_copy(L"Browse…", L"浏览…")));
@@ -1607,7 +1812,7 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
         saveRow.ColumnDefinitions().Append(c0);
         saveRow.ColumnDefinitions().Append(c1);
     }
-    saveRow.Children().Append(savePathBox);
+    saveRow.Children().Append(state->savePathBox);
     Grid::SetColumn(browseSaveBtn, 1);
     saveRow.Children().Append(browseSaveBtn);
     saveSection.Children().Append(saveRow);
@@ -1615,108 +1820,98 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
         ui_dialog_detail::pick_copy(
             L"Keep the configuration JSON outside both the local sync folder and the index directory.",
             L"请将 JSON 配置文件保存在本地同步目录和索引目录之外，避免被同步或损坏。"),
-        theme));
-    body.Children().Append(ui_dialog_detail::fluent_card(saveSection, theme));
+        state->theme));
+    body.Children().Append(ui_dialog_detail::fluent_card(saveSection, state->theme));
 
-    InfoBar errorBar;
-    errorBar.Severity(InfoBarSeverity::Error);
-    errorBar.IsClosable(false);
-    errorBar.IsOpen(false);
-    errorBar.Visibility(Visibility::Collapsed);
-    AutomationProperties::SetAutomationId(errorBar, L"CloudDriveDialogError");
-    body.Children().Append(errorBar);
+    state->errorBar = InfoBar();
+    state->errorBar.Severity(InfoBarSeverity::Error);
+    state->errorBar.IsClosable(false);
+    state->errorBar.IsOpen(false);
+    state->errorBar.Visibility(Visibility::Collapsed);
+    AutomationProperties::SetAutomationId(state->errorBar, L"CloudDriveDialogError");
+    body.Children().Append(state->errorBar);
 
-    auto collect_od = [&]() -> OneDriveConfigDraft {
-        OneDriveConfigDraft d;
-        int idx = odAccountType ? odAccountType.SelectedIndex() : 0;
-        d.account_type = (idx == 1) ? L"personal" : (idx == 2) ? L"business" : L"auto";
-        d.tenant = detail::trim_ws(std::wstring(odTenantBox.Text()));
-        d.client_id = detail::trim_ws(std::wstring(odClientIdBox.Text()));
-        d.root = detail::trim_ws(std::wstring(odRootBox.Text()));
-        d.drive_id = detail::trim_ws(std::wstring(odDriveIdBox.Text()));
-        d.use_access_token = authAccess.IsChecked() && authAccess.IsChecked().Value();
-        d.refresh_token_env = detail::trim_ws(std::wstring(refreshEnvBox.Text()));
-        d.access_token_env = detail::trim_ws(std::wstring(accessEnvBox.Text()));
-        d.client_secret_env = detail::trim_ws(std::wstring(clientSecretEnvBox.Text()));
-        return d;
-    };
-
-    auto collect_gd = [&]() -> GoogleDriveConfigDraft {
-        GoogleDriveConfigDraft d;
-        d.root_id = detail::trim_ws(std::wstring(gdRootIdBox.Text()));
-        d.drive_id = detail::trim_ws(std::wstring(gdDriveIdBox.Text()));
-        d.use_access_token = authAccess.IsChecked() && authAccess.IsChecked().Value();
-        d.client_id_env = detail::trim_ws(std::wstring(clientIdEnvBox.Text()));
-        d.client_secret_env = detail::trim_ws(std::wstring(clientSecretEnvBox.Text()));
-        d.refresh_token_env = detail::trim_ws(std::wstring(refreshEnvBox.Text()));
-        d.access_token_env = detail::trim_ws(std::wstring(accessEnvBox.Text()));
-        return d;
-    };
-
-    auto update_auth_visibility_and_badges = [&]() {
-        const bool useAccess = authAccess.IsChecked() && authAccess.IsChecked().Value();
-        if (isOneDrive) {
-            refreshEnvBox.Visibility(useAccess ? Visibility::Collapsed : Visibility::Visible);
-            clientSecretEnvBox.Visibility(useAccess ? Visibility::Collapsed : Visibility::Visible);
-            accessEnvBox.Visibility(useAccess ? Visibility::Visible : Visibility::Collapsed);
-            ui_dialog_detail::populate_env_status_panel(
-                envStatusPanel, inspect_onedrive_env_vars(collect_od()), theme);
-        } else {
-            clientIdEnvBox.Visibility(useAccess ? Visibility::Collapsed : Visibility::Visible);
-            clientSecretEnvBox.Visibility(useAccess ? Visibility::Collapsed : Visibility::Visible);
-            refreshEnvBox.Visibility(useAccess ? Visibility::Collapsed : Visibility::Visible);
-            accessEnvBox.Visibility(useAccess ? Visibility::Visible : Visibility::Collapsed);
-            ui_dialog_detail::populate_env_status_panel(
-                envStatusPanel, inspect_google_drive_env_vars(collect_gd()), theme);
-        }
-    };
-
-    authRefresh.Checked([&](auto&&, auto&&) { update_auth_visibility_and_badges(); });
-    authAccess.Checked([&](auto&&, auto&&) { update_auth_visibility_and_badges(); });
-    recheckBtn.Click([&](auto&&, auto&&) { update_auth_visibility_and_badges(); });
-    if (refreshEnvBox) refreshEnvBox.TextChanged([&](auto&&, auto&&) { update_auth_visibility_and_badges(); });
-    if (accessEnvBox) accessEnvBox.TextChanged([&](auto&&, auto&&) { update_auth_visibility_and_badges(); });
-    if (clientIdEnvBox) clientIdEnvBox.TextChanged([&](auto&&, auto&&) { update_auth_visibility_and_badges(); });
-    if (clientSecretEnvBox) clientSecretEnvBox.TextChanged([&](auto&&, auto&&) { update_auth_visibility_and_badges(); });
-    browseSaveBtn.Click([&](auto&&, auto&&) {
-        if (auto picked = ui_dialog_detail::pick_json_save_path(std::wstring(savePathBox.Text()), mode)) {
-            savePathBox.Text(hstring(*picked));
+    // Every event lambda captures `state` by value (std::shared_ptr<DialogState>)
+    // with ZERO coroutine-frame `[&]` captures to eliminate UAF during teardown.
+    state->authRefresh.Checked([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
+    state->authAccess.Checked([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
+    recheckBtn.Click([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
+    if (state->refreshEnvBox) {
+        state->refreshEnvBox.TextChanged([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
+    }
+    if (state->accessEnvBox) {
+        state->accessEnvBox.TextChanged([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
+    }
+    if (state->clientIdEnvBox) {
+        state->clientIdEnvBox.TextChanged([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
+    }
+    if (state->clientSecretEnvBox) {
+        state->clientSecretEnvBox.TextChanged([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
+    }
+    browseSaveBtn.Click([state](auto&&, auto&&) {
+        if (!state->savePathBox) return;
+        if (auto picked = ui_dialog_detail::pick_json_save_path(
+                std::wstring(state->savePathBox.Text()), state->mode, state->ownerHwnd)) {
+            state->savePathBox.Text(hstring(*picked));
         }
     });
-    update_auth_visibility_and_badges();
+    state->update_auth_visibility_and_badges();
 
-    ScrollViewer scroller;
-    scroller.Content(body);
-    scroller.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
-    scroller.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
-    scroller.MaxHeight(520);
-    dialog.Content(scroller);
+    state->scroller = ScrollViewer();
+    state->scroller.Content(body);
+    state->scroller.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+    state->scroller.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+    const double initialOwnerHeight = ownerRoot ? ownerRoot.ActualHeight() : 0.0;
+    state->scroller.MaxHeight(ui_dialog_detail::compute_dialog_scroll_max_height(initialOwnerHeight));
+    dialog.Content(state->scroller);
 
-    std::wstring savedPath;
-    dialog.PrimaryButtonClick([&](ContentDialog const&, ContentDialogButtonClickEventArgs const& args) {
-        auto showError = [&](std::wstring const& msg) {
-            errorBar.Title(ui_dialog_detail::pick_copy(L"Check configuration", L"请检查配置"));
-            errorBar.Message(hstring(msg));
-            errorBar.IsOpen(true);
-            errorBar.Visibility(Visibility::Visible);
+    // Dynamically adjust scroller MaxHeight on DPI / window resize using weak_ref.
+    struct SizeChangedRevoker {
+        FrameworkElement owner{nullptr};
+        winrt::event_token token{};
+        ~SizeChangedRevoker() {
+            if (owner && token.value != 0) {
+                try { owner.SizeChanged(token); } catch (...) {}
+            }
+        }
+    } sizeChangedRevoker{};
+    if (ownerRoot) {
+        sizeChangedRevoker.owner = ownerRoot;
+        auto weakScroller = winrt::make_weak(state->scroller);
+        sizeChangedRevoker.token = ownerRoot.SizeChanged(
+            [weakScroller](winrt::Windows::Foundation::IInspectable const&, SizeChangedEventArgs const& args) {
+                if (auto sc = weakScroller.get()) {
+                    sc.MaxHeight(ui_dialog_detail::compute_dialog_scroll_max_height(args.NewSize().Height));
+                }
+            });
+    }
+
+    dialog.PrimaryButtonClick([state](ContentDialog const&, ContentDialogButtonClickEventArgs const& args) {
+        auto showError = [&state, &args](std::wstring const& msg) {
+            if (state->errorBar) {
+                state->errorBar.Title(ui_dialog_detail::pick_copy(L"Check configuration", L"请检查配置"));
+                state->errorBar.Message(hstring(ui_dialog_detail::translate_dialog_error(msg)));
+                state->errorBar.IsOpen(true);
+                state->errorBar.Visibility(Visibility::Visible);
+            }
             args.Cancel(true);
         };
-        auto outPath = detail::trim_ws(std::wstring(savePathBox.Text()));
-        if (auto pathErr = validate_config_output_path(outPath, rootDirOwned, stateDirOwned); !pathErr.empty()) {
+        auto outPath = state->savePathBox ? detail::trim_ws(std::wstring(state->savePathBox.Text())) : std::wstring{};
+        if (auto pathErr = validate_config_output_path(outPath, state->rootDirOwned, state->stateDirOwned); !pathErr.empty()) {
             showError(pathErr);
             return;
         }
         std::string jsonText;
         try {
-            if (isOneDrive) {
-                auto draft = collect_od();
+            if (state->isOneDrive) {
+                auto draft = state->collect_od();
                 if (auto err = validate_onedrive_draft(draft); !err.empty()) {
                     showError(err);
                     return;
                 }
                 jsonText = build_onedrive_json(draft);
             } else {
-                auto draft = collect_gd();
+                auto draft = state->collect_gd();
                 if (auto err = validate_google_drive_draft(draft); !err.empty()) {
                     showError(err);
                     return;
@@ -1733,13 +1928,13 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
             showError(ioErr);
             return;
         }
-        savedPath = std::move(outPath);
+        state->savedPath = std::move(outPath);
     });
 
     try {
         auto result = co_await dialog.ShowAsync();
-        if (result == ContentDialogResult::Primary && !savedPath.empty() && onSavedOwned) {
-            onSavedOwned(savedPath);
+        if (result == ContentDialogResult::Primary && !state->savedPath.empty() && onSavedOwned) {
+            onSavedOwned(state->savedPath);
         }
     } catch (...) {}
 }

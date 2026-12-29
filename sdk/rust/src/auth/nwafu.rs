@@ -518,13 +518,36 @@ fn parse_image_helper_output(stdout: &[u8]) -> Result<String> {
     Ok(raw.to_owned())
 }
 
+fn resolve_image_captcha_cmd_in(env_cmd: Option<&str>, exe_dir: Option<&std::path::Path>) -> Result<String> {
+    if let Some(cmd) = env_cmd.map(str::trim).filter(|s| !s.is_empty()) {
+        ensure!(
+            std::path::Path::new(cmd).is_file(),
+            "NWAFU_CAPTCHA_YOLO_CMD points to a missing file: {cmd}"
+        );
+        return Ok(cmd.to_owned());
+    }
+    if let Some(dir) = exe_dir {
+        let bin_dir = dir.join("tools").join("captcha-yolo").join("bin");
+        for name in ["nwafu-captcha-yolo.exe", "nwafu-captcha-yolo.cmd"] {
+            let candidate = bin_dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    bail!(
+        "CAS asks for the legacy image captcha (captchaSwitch=1) but NWAFU_CAPTCHA_YOLO_CMD is not set and no bundled helper was found; \
+         point NWAFU_CAPTCHA_YOLO_CMD at tools/captcha-yolo/bin/nwafu-captcha-yolo.exe, sdk/captcha-yolo/bin/nwafu-captcha-yolo.cmd, or sdk/captcha-yolo/scripts/predict.py"
+    )
+}
+
 /// Solve the legacy 4-character image captcha (`captchaSwitch=1`).
 ///
 /// Fetches `GET /authserver/getCaptcha.htl` on the same CAS session, writes the
 /// 80x30 JPEG to a temporary file and runs the offline YOLO helper named by
-/// `NWAFU_CAPTCHA_YOLO_CMD` (`.cmd`/`.bat` wrapper, `.py` script run with
-/// `NWAFU_CAPTCHA_YOLO_PYTHON` or `python`, or a native executable). The
-/// helper prints `{"text":"abcd","confidence":...}`; its answer is returned
+/// `NWAFU_CAPTCHA_YOLO_CMD` (or auto-discovered under
+/// `<current_exe_dir>/tools/captcha-yolo/bin/nwafu-captcha-yolo.{exe,cmd}`).
+/// The helper prints `{"text":"abcd","confidence":...}`; its answer is returned
 /// for the `captcha` form field of the following password POST. The temporary
 /// image contains no credentials and is removed before returning.
 fn solve_image_captcha(session: &mut BrowserSession, referer: &str) -> Result<String> {
@@ -543,18 +566,11 @@ fn solve_image_captcha(session: &mut BrowserSession, referer: &str) -> Result<St
         "NWAFU getCaptcha did not return a JPEG ({} bytes)",
         bytes.len()
     );
-    let cmd = std::env::var("NWAFU_CAPTCHA_YOLO_CMD")
+    let env_cmd = std::env::var("NWAFU_CAPTCHA_YOLO_CMD").ok();
+    let exe_dir = std::env::current_exe()
         .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .context(
-            "CAS asks for the legacy image captcha (captchaSwitch=1) but NWAFU_CAPTCHA_YOLO_CMD is not set; \
-             point it at sdk/captcha-yolo/bin/nwafu-captcha-yolo.cmd or sdk/captcha-yolo/scripts/predict.py",
-        )?;
-    ensure!(
-        std::path::Path::new(&cmd).is_file(),
-        "NWAFU_CAPTCHA_YOLO_CMD points to a missing file: {cmd}"
-    );
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let cmd = resolve_image_captcha_cmd_in(env_cmd.as_deref(), exe_dir.as_deref())?;
     let tmp = std::env::temp_dir().join(format!("nwafu-captcha-image-{}-{}.jpg", std::process::id(), now_millis()));
     std::fs::write(&tmp, &bytes).with_context(|| format!("write captcha temp file {}", tmp.display()))?;
     let output = (|| -> Result<std::process::Output> {
@@ -943,6 +959,42 @@ mod tests {
         assert!(parse_image_helper_output(br#"{"text":"ab3\u4e2d"}"#).is_err());
         assert!(parse_image_helper_output(br#"{"confidence":0.9}"#).is_err());
         assert!(parse_image_helper_output(b"not json").is_err());
+    }
+
+    #[test]
+    fn image_captcha_helper_auto_discovers_bundled_binary_when_env_unset() {
+        let dir = std::env::temp_dir().join(format!("nwafu-captcha-autodiscover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("tools").join("captcha-yolo").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // Neither env nor bundled helper -> error.
+        assert!(resolve_image_captcha_cmd_in(None, Some(&dir)).is_err());
+        assert!(resolve_image_captcha_cmd_in(Some("   "), Some(&dir)).is_err());
+        // Only .cmd present -> discovered.
+        let cmd_path = bin.join("nwafu-captcha-yolo.cmd");
+        std::fs::write(&cmd_path, b"@echo off\n").unwrap();
+        assert_eq!(
+            resolve_image_captcha_cmd_in(None, Some(&dir)).unwrap(),
+            cmd_path.to_string_lossy()
+        );
+        // Both .exe and .cmd present -> .exe takes precedence.
+        let exe_path = bin.join("nwafu-captcha-yolo.exe");
+        std::fs::write(&exe_path, b"MZ").unwrap();
+        assert_eq!(
+            resolve_image_captcha_cmd_in(None, Some(&dir)).unwrap(),
+            exe_path.to_string_lossy()
+        );
+        // Explicit env var overrides bundled discovery.
+        let override_path = dir.join("custom-helper.cmd");
+        std::fs::write(&override_path, b"@echo off\n").unwrap();
+        assert_eq!(
+            resolve_image_captcha_cmd_in(Some(&override_path.to_string_lossy()), Some(&dir)).unwrap(),
+            override_path.to_string_lossy()
+        );
+        // Missing explicit env path fails instead of silently falling back.
+        let missing = dir.join("does-not-exist.exe");
+        assert!(resolve_image_captcha_cmd_in(Some(&missing.to_string_lossy()), Some(&dir)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

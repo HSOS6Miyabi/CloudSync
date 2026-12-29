@@ -44,7 +44,7 @@ struct ModuleData {
     }
 };
 bool same_path(std::wstring const& a,std::wstring const& b){
-    return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,FALSE)==CSTR_EQUAL;
+    return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_EQUAL;
 }
 std::wstring final_name(HANDLE h){
     wchar_t out[32768]{};

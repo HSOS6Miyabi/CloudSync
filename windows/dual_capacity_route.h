@@ -39,6 +39,7 @@ inline constexpr wchar_t const* details_expander = L"SettingsStorageDetails";
 inline constexpr wchar_t const* remote_row = L"DualCapacityRemoteRow";
 inline constexpr wchar_t const* remote_icon = L"DualCapacityRemoteIcon";
 inline constexpr wchar_t const* remote_title = L"DualCapacityRemoteTitle";
+inline constexpr wchar_t const* remote_percent = L"DualCapacityRemotePercent";
 inline constexpr wchar_t const* remote_summary = L"DualCapacityRemoteSummary";
 inline constexpr wchar_t const* remote_bar = L"DualCapacityRemoteBar";
 inline constexpr wchar_t const* remote_meta = L"DualCapacityRemoteMeta";
@@ -48,6 +49,7 @@ inline constexpr wchar_t const* remote_source = L"DualCapacityRemoteSource";
 inline constexpr wchar_t const* local_row = L"DualCapacityLocalRow";
 inline constexpr wchar_t const* local_icon = L"DualCapacityLocalIcon";
 inline constexpr wchar_t const* local_title = L"DualCapacityLocalTitle";
+inline constexpr wchar_t const* local_percent = L"DualCapacityLocalPercent";
 inline constexpr wchar_t const* local_summary = L"DualCapacityLocalSummary";
 inline constexpr wchar_t const* local_bar = L"DualCapacityLocalBar";
 inline constexpr wchar_t const* local_workspace = L"DualCapacityLocalWorkspace";
@@ -186,55 +188,55 @@ enum class SlotPresentationKind : std::uint8_t {
     std::wstring_view backend,
     bool zh) noexcept {
     if (mode == 3) {
-        return zh ? L"远端 · WPS 365" : L"Remote · WPS 365";
+        return L"WPS 365";
     }
     if (mode == 0) {
-        return zh ? L"远端 · CloudSync 服务" : L"Remote · CloudSync Server";
+        return zh ? L"CloudSync 服务" : L"CloudSync Server";
     }
     if (mode == 2) {
-        return zh ? L"远端 · Restic" : L"Remote · Restic";
+        return L"Restic";
     }
     if (mode == google_drive_mode) {
-        return zh ? L"Google Drive 云端空间" : L"Google Drive cloud space";
+        return L"Google Drive";
     }
     if (mode == onedrive_mode) {
-        return zh ? L"OneDrive 云端空间" : L"OneDrive cloud space";
+        return L"OneDrive";
     }
     auto b = normalize_backend_for_mode(mode, backend);
     if (b == L"google-drive" || b == L"google_drive") {
-        return zh ? L"Google Drive 云端空间" : L"Google Drive cloud space";
+        return L"Google Drive";
     }
     if (b == L"onedrive") {
-        return zh ? L"OneDrive 云端空间" : L"OneDrive cloud space";
+        return L"OneDrive";
     }
     if (b == L"wps") {
-        return zh ? L"远端 · WPS 365" : L"Remote · WPS 365";
+        return L"WPS 365";
     }
     if (b == L"server" || b == L"cloudsync-server") {
-        return zh ? L"远端 · CloudSync 服务" : L"Remote · CloudSync Server";
+        return zh ? L"CloudSync 服务" : L"CloudSync Server";
     }
     if (b == L"webdav") {
-        return zh ? L"远端 · WebDAV" : L"Remote · WebDAV";
+        return L"WebDAV";
     }
     if (b == L"sftp") {
-        return zh ? L"远端 · SFTP" : L"Remote · SFTP";
+        return L"SFTP";
     }
     if (b == L"s3") {
-        return zh ? L"远端 · S3" : L"Remote · S3";
+        return L"S3";
     }
     if (b == L"restic") {
-        return zh ? L"远端 · Restic" : L"Remote · Restic";
+        return L"Restic";
     }
     if (b == L"ftp") {
-        return zh ? L"远端 · FTP" : L"Remote · FTP";
+        return L"FTP";
     }
     if (b == L"ftps") {
-        return zh ? L"远端 · FTPS" : L"Remote · FTPS";
+        return L"FTPS";
     }
     if (b == L"local") {
-        return zh ? L"远端 · 目标目录" : L"Remote · Target Folder";
+        return zh ? L"目标目录" : L"Target Folder";
     }
-    return zh ? L"远端空间" : L"Remote space";
+    return zh ? L"云端空间" : L"Cloud space";
 }
 
 [[nodiscard]] constexpr std::wstring_view local_slot_title(bool zh) noexcept {
@@ -242,7 +244,7 @@ enum class SlotPresentationKind : std::uint8_t {
 }
 
 [[nodiscard]] constexpr std::wstring_view local_slot_subtitle(bool zh) noexcept {
-    return zh ? L"本地磁盘空间" : L"Local disk space";
+    return zh ? L"本地磁盘" : L"Local disk";
 }
 
 [[nodiscard]] constexpr bool valid_cli_arg_chars(std::wstring_view value) noexcept {
@@ -313,11 +315,19 @@ struct DualCapacityScope {
     bool connected = false;
     bool connecting = false;
     std::wstring workspace_root;
+    std::wstring state_dir;
     std::wstring server_url;
     std::wstring storage_config;
     std::wstring restic_repo;
     std::wstring remote_backend;
 };
+
+[[nodiscard]] inline bool has_saved_remote_config(DualCapacityScope const& scope) noexcept {
+    const bool has_server = valid_http_server_url(scope.server_url);
+    const bool has_config = valid_cli_arg_chars(scope.storage_config);
+    const bool has_repo = valid_cli_arg_chars(scope.restic_repo);
+    return classify_remote_query_kind(scope.mode, has_server, has_config, has_repo) != RemoteQueryKind::None;
+}
 
 struct RemoteQueryPlan {
     RemoteQueryKind kind = RemoteQueryKind::None;
@@ -366,6 +376,7 @@ struct SlotReport {
 struct SlotDisplayModel {
     SlotPresentationKind kind = SlotPresentationKind::Unavailable;
     std::wstring title;
+    std::wstring percent_label;
     std::wstring summary;
     std::wstring inline_meta;
     std::wstring detail;
@@ -410,20 +421,26 @@ struct SlotDisplayModel {
     RemoteQueryPlan plan{};
     plan.expected_backend = std::wstring(normalize_backend_for_mode(scope.mode, scope.remote_backend));
 
-    if (require_connected && !scope.connected) {
-        plan.unavailable_reason_zh = scope.connecting
-            ? L"正在等待连接确认"
-            : L"连接后查看远端空间";
-        plan.unavailable_reason_en = scope.connecting
-            ? L"Waiting for connection"
-            : L"Connect to view remote space";
-        return plan;
-    }
-
     const bool has_server = valid_http_server_url(scope.server_url);
     const bool has_config = valid_cli_arg_chars(scope.storage_config);
     const bool has_repo = valid_cli_arg_chars(scope.restic_repo);
-    plan.kind = classify_remote_query_kind(scope.mode, has_server, has_config, has_repo);
+    const auto classified = classify_remote_query_kind(scope.mode, has_server, has_config, has_repo);
+
+    if (require_connected && !scope.connected) {
+        if (scope.connecting) {
+            plan.unavailable_reason_zh = L"连接后自动刷新";
+            plan.unavailable_reason_en = L"Waiting for connection";
+        } else if (classified != RemoteQueryKind::None) {
+            plan.unavailable_reason_zh = L"点击右上角刷新可查询云端空间";
+            plan.unavailable_reason_en = L"Click refresh to check cloud space";
+        } else {
+            plan.unavailable_reason_zh = L"连接后自动刷新";
+            plan.unavailable_reason_en = L"Refreshes when connected";
+        }
+        return plan;
+    }
+
+    plan.kind = classified;
 
     switch (plan.kind) {
     case RemoteQueryKind::ServerApi:
@@ -437,7 +454,11 @@ struct SlotDisplayModel {
         plan.executable = true;
         plan.pass_restic_password_env = remote_uses_restic_password_env(scope.mode, plan.kind);
         plan.config_path = scope.storage_config;
-        plan.arguments = L"storage-usage --storage " + quote_cli_arg(scope.storage_config) + L" --json";
+        plan.arguments = L"storage-usage --storage " + quote_cli_arg(scope.storage_config);
+        if ((scope.mode == 3 || plan.expected_backend == L"wps") && valid_cli_arg_chars(scope.state_dir)) {
+            plan.arguments += L" --state " + quote_cli_arg(scope.state_dir);
+        }
+        plan.arguments += L" --json";
         break;
     case RemoteQueryKind::ResticRepo:
         // Security invariant: password is passed ONLY via RESTIC_PASSWORD env var.
@@ -534,6 +555,12 @@ struct SlotDisplayModel {
         if (code == L"server-quota") return zh ? L"CloudSync 服务端配额" : L"CloudSync server quota";
         if (code == L"s3-usage") return zh ? L"S3 对象存储统计" : L"S3 object storage usage";
         if (code == L"restic-usage") return zh ? L"Restic 仓库统计" : L"Restic repository usage";
+        if (code == L"CloudSync server remote volume") {
+            return zh ? L"CloudSync 服务端远端卷" : L"CloudSync server remote volume";
+        }
+        if (code.starts_with(L"Remote object storage used bytes")) {
+            return zh ? L"S3 远端对象已用统计（不含账户总配额）" : L"Remote object storage used bytes (total quota not reported)";
+        }
         return {};
     }
     if (code == L"quota-credential") {
@@ -581,11 +608,29 @@ struct SlotDisplayModel {
     if (code == L"quota-unsupported") {
         return zh ? L"服务端未提供容量查询能力。" : L"Server does not report capacity.";
     }
+    if (code == L"quota-truncated") {
+        return zh ? L"远端对象数量过多，容量统计已截断。" : L"Too many remote objects; usage count was truncated.";
+    }
+    if (code == L"quota-unavailable") {
+        return zh ? L"远端存储暂未提供空间配额。" : L"Remote storage quota is currently unavailable.";
+    }
+    if (code == L"sftp-requires-storage-config") {
+        return zh ? L"SFTP 容量查询需要有效的存储配置文件。" : L"SFTP capacity query requires a storage configuration file.";
+    }
     if (code == L"wps-no-quota") {
         return zh ? L"WPS 未返回可核实的空间用量。" : L"WPS did not report usable quota values.";
     }
     if (code == L"quota-invalid") {
         return zh ? L"容量响应不完整或格式错误。" : L"Incomplete or invalid capacity response.";
+    }
+    if (code.starts_with(L"Remote volume usage is unavailable")) {
+        return zh ? L"无法获取远端服务器卷容量。" : L"Remote volume usage is unavailable.";
+    }
+    if (code.starts_with(L"Local volume usage is unavailable")) {
+        return zh ? L"无法获取本地磁盘卷容量。" : L"Local volume usage is unavailable.";
+    }
+    if (code.find(L"does not expose a standard storage quota") != std::wstring_view::npos) {
+        return zh ? L"此存储后端未提供标准空间配额接口。" : L"This backend does not expose a standard storage quota.";
     }
     return {};
 }
@@ -623,6 +668,12 @@ struct SlotDisplayModel {
     std::wstring_view backend,
     std::wstring_view source,
     bool zh) {
+    if (backend == L"local" && source == L"local-volume") {
+        return zh ? L"来源：本机磁盘卷" : L"Source: Local disk volume";
+    }
+    if ((backend == L"server" || backend == L"cloudsync-server") && source == L"remote-volume") {
+        return zh ? L"来源：CloudSync 服务端卷" : L"Source: CloudSync server volume";
+    }
     auto b_label = [&]() -> std::wstring {
         if (backend == L"wps") return L"WPS 365";
         if (backend == L"google-drive" || backend == L"google_drive") return L"Google Drive";
@@ -632,7 +683,7 @@ struct SlotDisplayModel {
         if (backend == L"sftp") return L"SFTP";
         if (backend == L"s3") return zh ? L"S3 对象存储" : L"S3 object storage";
         if (backend == L"restic") return L"Restic";
-        if (backend == L"local") return zh ? L"本地卷" : L"Local disk";
+        if (backend == L"local") return zh ? L"本机磁盘" : L"Local disk";
         if (backend == L"ftp") return L"FTP";
         if (backend == L"ftps") return L"FTPS";
         return backend.empty() ? (zh ? L"存储后端" : L"Storage") : std::wstring(backend);
@@ -690,29 +741,31 @@ struct SlotDisplayModel {
     if (loading) {
         out.kind = SlotPresentationKind::Loading;
         out.is_loading = true;
-        out.summary = zh ? L"正在查询远端空间…" : L"Checking remote space…";
-        out.detail = zh ? L"正在向远端存储查询空间占用，本地磁盘显示不受影响。"
-                        : L"Querying the remote backend; local disk reporting remains independent.";
+        out.summary = zh ? L"正在查询云端空间…" : L"Checking cloud space…";
         out.tooltip = build_slot_tooltip(out);
         return out;
     }
 
-    if (report.state == L"disconnected" || (!scope.connected && !scope.connecting && report.state != L"ok")) {
+    const bool has_probe_outcome =
+        report.state == L"ok" || report.state == L"error" || report.state == L"unsupported" ||
+        !report.detail.empty() || !report.error.empty();
+
+    if (report.state == L"disconnected" || (!scope.connected && !scope.connecting && !has_probe_outcome)) {
         out.kind = SlotPresentationKind::Disconnected;
         out.is_muted = true;
-        out.summary = zh ? L"连接后查看远端空间" : L"Connect to view remote space";
-        out.detail = zh ? L"当前未连接远端，本地磁盘占用仍可独立查看。"
-                        : L"Not connected to remote; local disk usage is shown independently.";
+        if (has_saved_remote_config(scope)) {
+            out.summary = zh ? L"点击右上角刷新可查询云端空间" : L"Click refresh to check cloud space";
+        } else {
+            out.summary = zh ? L"连接后自动刷新" : L"Refreshes when connected";
+        }
         out.tooltip = build_slot_tooltip(out);
         return out;
     }
 
-    if (report.state == L"connecting" || (!scope.connected && scope.connecting)) {
+    if (report.state == L"connecting" || (!scope.connected && scope.connecting && !has_probe_outcome)) {
         out.kind = SlotPresentationKind::Connecting;
         out.is_muted = true;
-        out.summary = zh ? L"正在等待连接确认" : L"Waiting for connection";
-        out.detail = zh ? L"连接确认后将自动查询远端空间。"
-                        : L"Remote space will load once the connection is confirmed.";
+        out.summary = zh ? L"连接后自动刷新" : L"Waiting for connection";
         out.tooltip = build_slot_tooltip(out);
         return out;
     }
@@ -724,11 +777,11 @@ struct SlotDisplayModel {
             out.kind = SlotPresentationKind::SftpVolume;
             out.show_bar = false;
             out.summary = zh
-                ? (L"可用 " + format_size(report.free) + L" / 共 " + format_size(report.total))
-                : (format_size(report.free) + L" available / " + format_size(report.total) + L" total");
+                ? (L"可用 " + format_size(report.free) + L" / " + format_size(report.total))
+                : (format_size(report.free) + L" free / " + format_size(report.total));
             out.detail = zh
-                ? L"远端文件系统卷报告（不代表账户配额）。"
-                : L"Remote filesystem volume report (not an account quota).";
+                ? L"远端文件系统卷（非账户配额）"
+                : L"Remote filesystem volume (not an account quota)";
             out.tooltip = build_slot_tooltip(out);
             return out;
         }
@@ -740,17 +793,16 @@ struct SlotDisplayModel {
                 ? report.percent
                 : (100.0 * static_cast<double>(report.used) / static_cast<double>(report.total));
             out.bar_percent = std::clamp(reported_pct, 0.0, 100.0);
+            out.percent_label = format_percent_1dp(reported_pct);
             out.is_over_quota = is_over_quota_usage(
                 SlotKind::Remote, report.has_total, report.has_used, report.total, report.used, report.source);
             out.is_warning = !out.is_over_quota && (out.bar_percent >= 90.0);
 
-            std::wstring base = zh
-                ? (L"已用 " + format_size(report.used) + L" / 共 " + format_size(report.total))
-                : (format_size(report.used) + L" / " + format_size(report.total) + L" used");
+            std::wstring base = format_size(report.used) + L" / " + format_size(report.total);
             if (out.is_over_quota) {
                 const auto excess = report.used - report.total;
                 out.summary = (zh ? L"超配额 " : L"Over quota by ") + format_size(excess) + L" \u00b7 " + base;
-                out.inline_meta = (zh ? L"已超出远端配额 " : L"Exceeds remote quota by ") + format_size(excess);
+                out.inline_meta = (zh ? L"超出配额 " : L"Exceeds quota by ") + format_size(excess);
             } else {
                 out.summary = std::move(base);
             }
@@ -758,7 +810,6 @@ struct SlotDisplayModel {
             std::wstring detail = report.has_free
                 ? (zh ? (L"可用 " + format_size(report.free)) : (format_size(report.free) + L" free"))
                 : (zh ? L"未报告可用空间" : L"Free space not reported");
-            detail += L" \u00b7 " + format_percent_1dp(reported_pct);
             if (!report.detail.empty()) {
                 auto translated = translate_quota_code(report.detail, zh, true);
                 if (!translated.empty()) {
@@ -779,14 +830,18 @@ struct SlotDisplayModel {
             out.kind = SlotPresentationKind::UsedOnly;
             out.show_bar = false;
             out.summary = zh
-                ? (L"远端已用 " + format_size(report.used) + L"（后端未报告总配额）")
-                : (L"Remote used " + format_size(report.used) + L" (total quota not reported)");
+                ? (L"已用 " + format_size(report.used) + L"（无总配额）")
+                : (L"Used " + format_size(report.used) + L" (no total quota)");
             out.detail = zh
-                ? L"该后端仅统计远端已用字节，未提供总配额上限。"
-                : L"This backend reports remote used bytes only without a total quota.";
+                ? L"仅统计远端已用空间，未报告总配额上限。"
+                : L"Reports remote used bytes only without a total quota.";
             if (!report.detail.empty()) {
                 auto translated = translate_quota_code(report.detail, zh, true);
-                out.status_line = translated.empty() ? cap_copy(report.detail, 240) : translated;
+                if (!translated.empty()) {
+                    out.status_line = std::move(translated);
+                } else {
+                    out.status_line = cap_copy(report.detail, 240);
+                }
             }
             out.tooltip = build_slot_tooltip(out);
             return out;
@@ -796,7 +851,7 @@ struct SlotDisplayModel {
             out.kind = SlotPresentationKind::TotalOnly;
             out.show_bar = false;
             out.summary = zh
-                ? (L"共 " + format_size(report.total) + L"（未报告已用）")
+                ? (L"总容量 " + format_size(report.total) + L"（未报告已用）")
                 : (L"Total " + format_size(report.total) + L" (used not reported)");
             out.detail = report.has_free
                 ? (zh ? (L"可用 " + format_size(report.free)) : (format_size(report.free) + L" free"))
@@ -807,8 +862,8 @@ struct SlotDisplayModel {
 
         out.kind = SlotPresentationKind::Unavailable;
         out.is_muted = true;
-        out.summary = zh ? L"远端空间不可用" : L"Remote space unavailable";
-        out.detail = zh ? L"远端未返回可核实的容量数据。" : L"Remote backend did not report verifiable usage data.";
+        out.summary = zh ? L"云端空间不可用" : L"Cloud space unavailable";
+        out.detail = zh ? L"未返回可核实的容量数据。" : L"Backend did not report verifiable usage data.";
         out.tooltip = build_slot_tooltip(out);
         return out;
     }
@@ -817,8 +872,8 @@ struct SlotDisplayModel {
         out.kind = SlotPresentationKind::Unavailable;
         out.is_muted = true;
         out.summary = (report.state == L"unsupported")
-            ? (zh ? L"远端配额不可用" : L"Remote quota unavailable")
-            : (zh ? L"远端空间暂不可用" : L"Remote space unavailable");
+            ? (zh ? L"暂不支持配额查询" : L"Quota unavailable")
+            : (zh ? L"云端空间暂不可用" : L"Cloud space unavailable");
         auto translated = translate_quota_code(report.detail, zh, false);
         if (!translated.empty()) {
             out.detail = std::move(translated);
@@ -832,8 +887,8 @@ struct SlotDisplayModel {
                             : L"Select a OneDrive configuration file first";
         } else {
             out.detail = (report.state == L"unsupported")
-                ? (zh ? L"此远端后端未提供容量配额接口。" : L"This remote backend does not report quota.")
-                : (zh ? L"暂无法核实远端空间用量，可点击刷新重试。" : L"Remote usage could not be verified. Refresh to retry.");
+                ? (zh ? L"此存储后端未提供容量配额接口。" : L"This backend does not report quota.")
+                : (zh ? L"暂无法核实云端空间，可点击刷新重试。" : L"Could not verify cloud space. Refresh to retry.");
         }
         out.tooltip = build_slot_tooltip(out);
         return out;
@@ -842,8 +897,11 @@ struct SlotDisplayModel {
     // Error state — honest reason, never breaks local disk row.
     out.kind = SlotPresentationKind::Error;
     out.is_error = true;
-    out.summary = zh ? L"无法加载远端空间" : L"Couldn't load remote space";
+    out.summary = zh ? L"无法加载云端空间" : L"Couldn't load cloud space";
     auto translated = translate_quota_code(report.detail, zh, false);
+    if (translated.empty() && !report.error.empty()) {
+        translated = translate_quota_code(report.error, zh, false);
+    }
     if (!translated.empty()) {
         out.detail = std::move(translated);
     } else {
@@ -854,10 +912,9 @@ struct SlotDisplayModel {
             reason += cap_copy(report.error, 240);
         }
         out.detail = reason.empty()
-            ? (zh ? L"请检查远端连接并点击刷新重试。" : L"Check your remote connection and refresh to retry.")
+            ? (zh ? L"请检查网络连接后点击刷新重试。" : L"Check your connection and refresh to retry.")
             : std::move(reason);
     }
-    out.status_line = zh ? L"本地磁盘用量仍独立显示。" : L"Local disk usage remains available independently.";
     out.tooltip = build_slot_tooltip(out);
     return out;
 }
@@ -874,7 +931,6 @@ struct SlotDisplayModel {
         out.kind = SlotPresentationKind::Loading;
         out.is_loading = true;
         out.summary = zh ? L"正在检查本地磁盘…" : L"Checking local disk…";
-        out.detail = zh ? L"正在读取工作区所在磁盘卷容量。" : L"Reading volume capacity for the local workspace folder.";
         out.tooltip = build_slot_tooltip(out);
         return out;
     }
@@ -902,19 +958,16 @@ struct SlotDisplayModel {
                 ? report.percent
                 : (100.0 * static_cast<double>(report.used) / static_cast<double>(report.total));
             out.bar_percent = std::clamp(reported_pct, 0.0, 100.0);
+            out.percent_label = format_percent_1dp(reported_pct);
             out.is_warning = out.bar_percent >= 90.0;
-            out.summary = zh
-                ? (L"已用 " + format_size(report.used) + L" / 共 " + format_size(report.total))
-                : (format_size(report.used) + L" / " + format_size(report.total) + L" used");
+            out.summary = format_size(report.used) + L" / " + format_size(report.total);
 
             std::wstring detail = report.has_free
                 ? (zh ? (L"可用 " + format_size(report.free)) : (format_size(report.free) + L" free"))
                 : (zh ? L"未报告可用空间" : L"Free space not reported");
-            detail += L" \u00b7 " + format_percent_1dp(reported_pct);
             if (report.has_workspace) {
-                std::wstring ws = (zh ? L"当前工作区占 " : L"Workspace uses ") + format_size(report.workspace);
+                std::wstring ws = (zh ? L"当前工作区 " : L"Workspace ") + format_size(report.workspace);
                 out.inline_meta = ws;
-                detail += L" \u00b7 " + ws;
             }
             out.detail = std::move(detail);
             out.tooltip = build_slot_tooltip(out);
@@ -924,7 +977,7 @@ struct SlotDisplayModel {
         if (report.has_workspace) {
             out.kind = SlotPresentationKind::UsedOnly;
             out.show_bar = false;
-            out.summary = (zh ? L"当前工作区占 " : L"Workspace uses ") + format_size(report.workspace);
+            out.summary = (zh ? L"当前工作区 " : L"Workspace ") + format_size(report.workspace);
             out.inline_meta = out.summary;
             out.detail = zh ? L"未获取到磁盘卷总容量。" : L"Local volume total capacity was not reported.";
             out.tooltip = build_slot_tooltip(out);
@@ -936,9 +989,14 @@ struct SlotDisplayModel {
         out.kind = SlotPresentationKind::Unavailable;
         out.is_muted = true;
         out.summary = zh ? L"本地磁盘用量暂不可用" : L"Local disk usage unavailable";
-        out.detail = !report.detail.empty()
-            ? cap_copy(report.detail, 240)
-            : (zh ? L"无法读取当前工作区所在本地卷容量。" : L"Could not read local volume capacity for this workspace.");
+        auto translated = translate_quota_code(report.detail, zh, false);
+        if (!translated.empty()) {
+            out.detail = std::move(translated);
+        } else {
+            out.detail = !report.detail.empty()
+                ? cap_copy(report.detail, 240)
+                : (zh ? L"无法读取当前工作区所在本地卷容量。" : L"Could not read local volume capacity for this workspace.");
+        }
         out.tooltip = build_slot_tooltip(out);
         return out;
     }
@@ -946,11 +1004,17 @@ struct SlotDisplayModel {
     out.kind = SlotPresentationKind::Error;
     out.is_error = true;
     out.summary = zh ? L"无法读取本地磁盘用量" : L"Couldn't read local disk usage";
-    out.detail = !report.error.empty()
-        ? cap_copy(report.error, 240)
-        : (!report.detail.empty()
-               ? cap_copy(report.detail, 240)
-               : (zh ? L"请确认本地工作区目录可访问后刷新重试。" : L"Verify the local workspace folder is accessible and refresh."));
+    auto translated = translate_quota_code(report.detail, zh, false);
+    if (translated.empty() && !report.error.empty()) {
+        translated = translate_quota_code(report.error, zh, false);
+    }
+    out.detail = !translated.empty()
+        ? std::move(translated)
+        : (!report.error.empty()
+               ? cap_copy(report.error, 240)
+               : (!report.detail.empty()
+                      ? cap_copy(report.detail, 240)
+                      : (zh ? L"请确认本地工作区目录可访问后刷新重试。" : L"Verify the local workspace folder is accessible and refresh.")));
     out.tooltip = build_slot_tooltip(out);
     return out;
 }
@@ -984,12 +1048,12 @@ static_assert(should_show_progress_bar(SlotKind::Local, true, true, 100, L"local
 static_assert(is_over_quota_usage(SlotKind::Remote, true, true, 100, 150, L"provider-quota"));
 static_assert(!is_over_quota_usage(SlotKind::Remote, true, true, 100, 100, L"provider-quota"));
 static_assert(!is_over_quota_usage(SlotKind::Local, true, true, 100, 150, L"local-volume"));
-static_assert(remote_backend_title(3, L"wps", true) == L"远端 · WPS 365");
-static_assert(remote_backend_title(0, L"", true) == L"远端 · CloudSync 服务");
-static_assert(remote_backend_title(1, L"webdav", true) == L"远端 · WebDAV");
-static_assert(remote_backend_title(1, L"sftp", true) == L"远端 · SFTP");
-static_assert(remote_backend_title(1, L"s3", true) == L"远端 · S3");
-static_assert(remote_backend_title(2, L"restic", true) == L"远端 · Restic");
+static_assert(remote_backend_title(3, L"wps", true) == L"WPS 365");
+static_assert(remote_backend_title(0, L"", true) == L"CloudSync 服务");
+static_assert(remote_backend_title(1, L"webdav", true) == L"WebDAV");
+static_assert(remote_backend_title(1, L"sftp", true) == L"SFTP");
+static_assert(remote_backend_title(1, L"s3", true) == L"S3");
+static_assert(remote_backend_title(2, L"restic", true) == L"Restic");
 static_assert(local_slot_title(true) == L"本地磁盘");
 static_assert(valid_http_server_url(L"https://sync.example.com"));
 static_assert(!valid_http_server_url(L"https://sync.example.com --token bad"));
@@ -1004,12 +1068,12 @@ static_assert(!remote_uses_restic_password_env(google_drive_mode, RemoteQueryKin
 static_assert(!remote_uses_restic_password_env(onedrive_mode, RemoteQueryKind::StorageConfig));
 static_assert(normalize_backend_for_mode(google_drive_mode, L"") == L"google-drive");
 static_assert(normalize_backend_for_mode(onedrive_mode, L"") == L"onedrive");
-static_assert(remote_backend_title(google_drive_mode, L"", true) == L"Google Drive 云端空间");
-static_assert(remote_backend_title(google_drive_mode, L"", false) == L"Google Drive cloud space");
-static_assert(remote_backend_title(onedrive_mode, L"", true) == L"OneDrive 云端空间");
-static_assert(remote_backend_title(onedrive_mode, L"", false) == L"OneDrive cloud space");
-static_assert(local_slot_subtitle(true) == L"本地磁盘空间");
-static_assert(local_slot_subtitle(false) == L"Local disk space");
+static_assert(remote_backend_title(google_drive_mode, L"", true) == L"Google Drive");
+static_assert(remote_backend_title(google_drive_mode, L"", false) == L"Google Drive");
+static_assert(remote_backend_title(onedrive_mode, L"", true) == L"OneDrive");
+static_assert(remote_backend_title(onedrive_mode, L"", false) == L"OneDrive");
+static_assert(local_slot_subtitle(true) == L"本地磁盘");
+static_assert(local_slot_subtitle(false) == L"Local disk");
 
 } // namespace dual_capacity
 

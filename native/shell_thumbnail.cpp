@@ -206,23 +206,28 @@ bool diag_enabled() {
 // Optional diagnostics for live Explorer/thumbcache debugging. Enable with
 // HKCU\Software\CloudSync\Thumbnail\Diag = 1; messages never include tokens.
 void diag_write(const std::wstring& message) {
-    // Written beside the provider DLL so it is visible from every host
-    // process context; failure to write is ignored.
+    // Try beside the provider DLL first; fall back to the temp directory when
+    // installed in a read-only location such as Program Files.
     std::vector<wchar_t> buf(32768, L'\0');
+    const auto open_diag = [](const std::wstring& path) {
+        return CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    WinHandle handle;
     const auto module_length = GetModuleFileNameW(g_module, buf.data(), static_cast<DWORD>(buf.size()));
-    std::wstring file;
     if (module_length && module_length < buf.size()) {
-        file.assign(buf.data(), module_length);
+        std::wstring file(buf.data(), module_length);
         auto slash = file.rfind(L'\\');
         if (slash != std::wstring::npos) file.resize(slash + 1);
         file += L"cloudsync-thumbnail-diag.log";
-    } else {
+        handle.value = open_diag(file);
+    }
+    if (!handle) {
         const auto n = GetTempPathW(static_cast<DWORD>(buf.size()), buf.data());
         if (!n || n >= buf.size()) return;
-        file.assign(buf.data(), n);
+        std::wstring file(buf.data(), n);
         file += L"cloudsync-thumbnail-diag.log";
+        handle.value = open_diag(file);
     }
-    WinHandle handle(CreateFileW(file.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (!handle) return;
     std::wstring line = message + L"\r\n";
     DWORD written = 0;

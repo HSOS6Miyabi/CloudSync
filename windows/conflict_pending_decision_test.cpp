@@ -796,6 +796,21 @@ void test_cli_arg_builders() {
     auto customBudget = build_wps_inspect_args(L"C:\\Root", L"C:\\State", 65536);
     assert(customBudget.has_value());
     assert(*customBudget == L"wps-local-replace-inspect --root \"C:\\Root\" --state \"C:\\State\" --inspect --max-bytes 65536");
+
+    // Trailing backslashes and embedded quotes follow Windows CommandLineToArgvW rules
+    assert(detail::quote_windows_arg(L"C:\\Users\\demo\\Sync\\") == L"\"C:\\Users\\demo\\Sync\\\\\"");
+    assert(detail::quote_windows_arg(L"C:\\") == L"\"C:\\\\\"");
+    assert(detail::quote_windows_arg(L"C:\\a\\\\") == L"\"C:\\a\\\\\\\\\"");
+    assert(detail::quote_windows_arg(L"a\\\"b") == L"\"a\\\\\\\"b\"");
+
+    auto trailingInspect = build_wps_inspect_args(L"C:\\Users\\demo\\Sync\\", L"D:\\State\\");
+    assert(trailingInspect.has_value());
+    assert(*trailingInspect ==
+           L"wps-local-replace-inspect --root \"C:\\Users\\demo\\Sync\\\\\" --state \"D:\\State\\\\\" --inspect");
+
+    auto trailingSelect = build_explorer_select_args(L"C:\\Users\\demo\\Sync", L"C:\\Users\\demo\\Sync\\docs\\report.docx");
+    assert(trailingSelect.has_value());
+    assert(*trailingSelect == L"/select,\"C:\\Users\\demo\\Sync\\docs\\report.docx\"");
 }
 
 void test_onedrive_and_google_drive_conflict_and_archive_detection() {
@@ -1159,6 +1174,7 @@ struct MockApp : std::enable_shared_from_this<MockApp> {
     void settings_message(std::wstring const&, int = 0) {}
     void add_log(std::wstring const&) {}
     winrt::fire_and_forget choose_history_source(int) { co_return; }
+    void hold_automatic_connection() {}
     void stop_agent(bool) {}
     bool browse(TextBox const&, bool = true) { return false; }
     void safe(std::function<void()> f, bool = false) { f(); }

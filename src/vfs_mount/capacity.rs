@@ -112,8 +112,12 @@ fn dir_size(root: &Path) -> Option<u64> {
 }
 
 pub fn report(root: Option<&Path>, storage: Option<&Path>) -> UsageReport {
+    report_with_state(root, storage, None)
+}
+
+pub fn report_with_state(root: Option<&Path>, storage: Option<&Path>, state: Option<&Path>) -> UsageReport {
     match storage {
-        Some(config_path) => report_storage(config_path, root),
+        Some(config_path) => report_storage_with_state(config_path, root, state),
         None => {
             let Some(root) = root else {
                 let mut r = UsageReport::base("");
@@ -345,7 +349,7 @@ fn parse_restic_s3_uri(raw: &str) -> Result<Config> {
 
 pub fn report_restic(repo: &str, storage: Option<&Path>, root: Option<&Path>) -> UsageReport {
     if let Some(config_path) = storage {
-        return report_storage_with_mode(config_path, root, true);
+        return report_storage_with_mode(config_path, root, None, true);
     }
     let trimmed = repo.trim();
     if trimmed.is_empty() {
@@ -357,7 +361,7 @@ pub fn report_restic(repo: &str, storage: Option<&Path>, root: Option<&Path>) ->
     }
     if trimmed.starts_with("s3:") {
         return match parse_restic_s3_uri(trimmed) {
-            Ok(config) => report_storage_config(&config, root, true),
+            Ok(config) => report_storage_config(&config, root, None, true),
             Err(e) => {
                 let mut r = UsageReport::base("s3");
                 r.state = "error".into();
@@ -397,7 +401,7 @@ pub fn report_restic(repo: &str, storage: Option<&Path>, root: Option<&Path>) ->
             options,
             credentials: BTreeMap::new(),
         };
-        return report_storage_config(&config, root, true);
+        return report_storage_config(&config, root, None, true);
     }
     let local_raw = trimmed.strip_prefix("local:").unwrap_or(trimmed);
     let repo_path = PathBuf::from(local_raw);
@@ -406,7 +410,7 @@ pub fn report_restic(repo: &str, storage: Option<&Path>, root: Option<&Path>) ->
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
     {
-        return report_storage_with_mode(&repo_path, root, true);
+        return report_storage_with_mode(&repo_path, root, None, true);
     }
     let mut r = UsageReport::base("restic");
     r.source = "local-volume".into();
@@ -429,10 +433,14 @@ pub fn report_restic(repo: &str, storage: Option<&Path>, root: Option<&Path>) ->
 }
 
 pub fn report_storage(config_path: &Path, root: Option<&Path>) -> UsageReport {
-    report_storage_with_mode(config_path, root, false)
+    report_storage_with_state(config_path, root, None)
 }
 
-fn report_storage_with_mode(config_path: &Path, root: Option<&Path>, is_restic: bool) -> UsageReport {
+pub fn report_storage_with_state(config_path: &Path, root: Option<&Path>, state: Option<&Path>) -> UsageReport {
+    report_storage_with_mode(config_path, root, state, false)
+}
+
+fn report_storage_with_mode(config_path: &Path, root: Option<&Path>, state: Option<&Path>, is_restic: bool) -> UsageReport {
     let config = match Config::read(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -443,10 +451,10 @@ fn report_storage_with_mode(config_path: &Path, root: Option<&Path>, is_restic: 
             return r;
         }
     };
-    report_storage_config(&config, root, is_restic)
+    report_storage_config(&config, root, state, is_restic)
 }
 
-fn report_storage_config(config: &Config, root: Option<&Path>, is_restic: bool) -> UsageReport {
+fn report_storage_config(config: &Config, root: Option<&Path>, state: Option<&Path>, is_restic: bool) -> UsageReport {
     let backend = config.backend.clone();
     let mut r = UsageReport::base(&backend);
     r.workspace_bytes = root.and_then(dir_size);
@@ -522,7 +530,7 @@ fn report_storage_config(config: &Config, root: Option<&Path>, is_restic: bool) 
                 r
             }
         },
-        "wps" => report_wps(config, r),
+        "wps" => report_wps(config, state, r),
         "onedrive" => match crate::onedrive::storage_usage(config) {
             Ok(q) => apply_cloud_quota(
                 r,
@@ -625,9 +633,9 @@ fn quota_fields(v:&serde_json::Value)->Option<(u64,u64)>{
         })
 }
 
-fn fetch_wps_quota(config:&Config)->std::result::Result<(u64,u64,&'static str),&'static str>{
+fn fetch_wps_quota(config:&Config,state_dir:Option<&Path>)->std::result::Result<(u64,u64,&'static str),&'static str>{
     use std::io::Read;
-    let client=wps365_sdk::WpsClient::from_config(config,None).map_err(|_|"quota-config-invalid")?;
+    let client=wps365_sdk::WpsClient::from_config(config,state_dir).map_err(|_|"quota-config-invalid")?;
     let info=client.login_info().map_err(|err|{
         if let Some(api)=err.downcast_ref::<wps365_sdk::ApiError>(){
             if matches!(api.result.as_str(),"TokenInvalid"|"InvalidWpssid"|"userNotLogin"|"SessionIDNotExist"|"TokenExpired"){"wps-auth"}
@@ -816,8 +824,8 @@ fn classify_provider_quota_error(err: &anyhow::Error, auth_code: &'static str) -
     "quota-network"
 }
 
-fn report_wps(config:&Config,mut r:UsageReport)->UsageReport{
-    match fetch_wps_quota(config){
+fn report_wps(config:&Config,state_dir:Option<&Path>,mut r:UsageReport)->UsageReport{
+    match fetch_wps_quota(config,state_dir){
         Ok((total,used,scope))=>{
             r.state="ok".into();r.source="provider-quota".into();
             r.total_bytes=Some(total);r.used_bytes=Some(used);r.free_bytes=Some(total.saturating_sub(used));
@@ -1092,7 +1100,7 @@ mod tests {
                 "CLOUDSYNC_NONEXISTENT_OD_SECRET_VAR".into(),
             )]),
         };
-        let od_rep = report_storage_config(&od_cfg, None, false);
+        let od_rep = report_storage_config(&od_cfg, None, None, false);
         assert_eq!(od_rep.backend, "onedrive");
         assert_eq!(od_rep.state, "unknown");
         assert_eq!(od_rep.source, "none");
@@ -1113,7 +1121,7 @@ mod tests {
                 "CLOUDSYNC_NONEXISTENT_GD_SECRET_VAR".into(),
             )]),
         };
-        let gd_rep = report_storage_config(&gd_cfg, None, false);
+        let gd_rep = report_storage_config(&gd_cfg, None, None, false);
         assert_eq!(gd_rep.backend, "google-drive");
         assert_eq!(gd_rep.state, "unknown");
         assert_eq!(gd_rep.source, "none");
@@ -1125,5 +1133,25 @@ mod tests {
             gd_rep.detail.as_str(),
             "quota-credential" | "google-drive-auth" | "quota-invalid" | "quota-network"
         ));
+    }
+
+    #[test]
+    fn report_with_state_passes_state_dir_for_wps_config() {
+        let dir = std::env::temp_dir().join(format!("cs-cap-wps-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("wps.json");
+        std::fs::write(&cfg, br#"{"backend":"wps","options":{},"credentials":{}}"#).unwrap();
+        // Without a saved session or env cookie, WPS quota reports config invalid.
+        let without_state = report_with_state(None, Some(&cfg), None);
+        assert_eq!(without_state.backend, "wps");
+        assert_eq!(without_state.state, "unknown");
+        assert_eq!(without_state.detail, "quota-config-invalid");
+        // With an empty state dir (no wps-session.json), still fails cleanly without crashing.
+        let with_empty_state = report_with_state(None, Some(&cfg), Some(&dir));
+        assert_eq!(with_empty_state.backend, "wps");
+        assert_eq!(with_empty_state.state, "unknown");
+        assert_eq!(with_empty_state.detail, "quota-config-invalid");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

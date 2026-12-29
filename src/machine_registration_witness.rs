@@ -91,6 +91,12 @@ impl MachineWitness{
         Ok(())
     }
     pub(super) fn arm(base:&Path,sid:&str,root:&Path,root_already_registered:bool,fresh_admit:impl FnOnce(&Path,&File)->Result<()>)->Result<Self>{
+        Self::arm_inner(base,sid,root,root_already_registered,false,fresh_admit)
+    }
+    pub(super) fn arm_adopting_verified_owned(base:&Path,sid:&str,root:&Path,root_already_registered:bool,fresh_admit:impl FnOnce(&Path,&File)->Result<()>)->Result<Self>{
+        Self::arm_inner(base,sid,root,root_already_registered,true,fresh_admit)
+    }
+    fn arm_inner(base:&Path,sid:&str,root:&Path,root_already_registered:bool,adopt_verified_owned:bool,fresh_admit:impl FnOnce(&Path,&File)->Result<()>)->Result<Self>{
         let mut witness=Self::scope(base,sid,root)?;
         witness.verify_root()?;
         if !root_already_registered{
@@ -112,7 +118,13 @@ impl MachineWitness{
                 pending_content(&mut f)?;f
             }
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
-                ensure!(!root_already_registered,"registered root has no machine witness; recover without creating a new binding");
+                if root_already_registered{
+                    ensure!(adopt_verified_owned,"registered root has no machine witness; recover without creating a new binding");
+                    witness.verify_root()?;
+                    security::ordinary(root,true)?;
+                    ensure!(witness.root_handle.metadata()?.file_attributes()&0x400==0,"registered root directory reparse");
+                    ensure!(root_identity(&directory_handle(root)?)?==witness.id,"registered root identity changed");
+                }
                 let mut f=security::create_machine_pending_child(&witness.marker)
                     .context("create and verify current-user machine pending marker")?;
                 security::private_file_locked(&f)?;
@@ -131,6 +143,12 @@ impl MachineWitness{
         Ok(witness)
     }
     pub(super) fn terminal_begin(base:&Path,sid:&str,root:&Path,registration_present:bool)->Result<Self>{
+        Self::terminal_begin_inner(base,sid,root,registration_present,false)
+    }
+    pub(super) fn terminal_begin_adopting_verified_owned(base:&Path,sid:&str,root:&Path,registration_present:bool)->Result<Self>{
+        Self::terminal_begin_inner(base,sid,root,registration_present,true)
+    }
+    fn terminal_begin_inner(base:&Path,sid:&str,root:&Path,registration_present:bool,adopt_verified_owned:bool)->Result<Self>{
         let mut witness=Self::scope(base,sid,root)?;
         witness.verify_root()?;
         match fs::symlink_metadata(&witness.marker){
@@ -139,7 +157,7 @@ impl MachineWitness{
                 pending_content(&mut f)?;witness.marker_handle=Some(f);
             }
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
-                ensure!(!registration_present,"registered root has no machine witness; recover without guessing");
+                ensure!(!registration_present||adopt_verified_owned,"registered root has no machine witness; recover without guessing");
             }
             Err(e)=>return Err(e.into()),
         }
@@ -152,7 +170,24 @@ impl MachineWitness{
         self.verify_root()?;verify_absence(&self.root)?;self.verify_root()?;
         if let Some(file)=self.marker_handle.take(){
             security::private_file_locked(&file)?;
-            security::delete_locked(&file)?;drop(file);
+            if let Err(err)=security::delete_locked(&file){
+                let access_denied=err.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e|e.kind()==std::io::ErrorKind::PermissionDenied);
+                if !access_denied{return Err(err);}
+                // An armed handle opened without DELETE right (fresh arm rollback
+                // after confirmed CF/Shell absence) is upgraded to a locked
+                // DELETE handle while admission, owner, and root remain held.
+                let prior_id=security::locked_id(&file)?;
+                drop(file);
+                let mut deletable=security::open_move_locked(&self.marker,false)?;
+                ensure!(security::locked_id(&deletable)?==prior_id,"machine witness identity changed");
+                pending_content(&mut deletable)?;
+                security::private_file_locked(&deletable)?;
+                security::delete_locked(&deletable)?;
+                drop(deletable);
+            }else{
+                drop(file);
+            }
             ensure!(!self.marker.try_exists()?,"machine witness removal unconfirmed");
         }
         Ok(())
@@ -211,5 +246,37 @@ mod tests{
         fs2::FileExt::try_lock_exclusive(&stop).unwrap();
         assert!(MachineWitness::arm(&base,sid,&root,false,|_,_|Ok(())).is_err());
         drop(stop);
+    }
+    #[test]
+    fn machine_witness_adopts_verified_owned_root_and_clears_failed_fresh_arm(){
+        let t=tempfile::tempdir().unwrap();let base=t.path().join("machine");let root=t.path().join("root");
+        fs::create_dir(&base).unwrap();fs::create_dir(&root).unwrap();
+        File::create(base.join("admission.lock")).unwrap();
+        let sid="S-1-5-21-1-2-3-5";
+        // Strict entrypoints still refuse registered root without witness.
+        assert!(MachineWitness::arm(&base,sid,&root,true,|_,_|panic!("must not call fresh_admit")).is_err());
+        assert!(MachineWitness::terminal_begin(&base,sid,&root,true).is_err());
+        // Verified-owned terminal begin proceeds without a marker while still
+        // requiring absence verification in finish_terminal.
+        let adopt_term=MachineWitness::terminal_begin_adopting_verified_owned(&base,sid,&root,true).unwrap();
+        assert!(adopt_term.finish_terminal(|_|anyhow::bail!("still registered")).is_err());
+        let adopt_term=MachineWitness::terminal_begin_adopting_verified_owned(&base,sid,&root,true).unwrap();
+        adopt_term.finish_terminal(|_|Ok(())).unwrap();
+        // Verified-owned arm creates the missing .pending witness without running fresh_admit.
+        let adopted=MachineWitness::arm_adopting_verified_owned(&base,sid,&root,true,|_,_|panic!("existing root must not use fresh admission")).unwrap();
+        let marker=adopted.marker.clone();
+        assert!(marker.exists());
+        assert_eq!(fs::read(&marker).unwrap(),PENDING);
+        drop(adopted);
+        // Once adopted, both reconnect and terminal_begin see and clear the witness cleanly.
+        let term=MachineWitness::terminal_begin_adopting_verified_owned(&base,sid,&root,true).unwrap();
+        term.finish_terminal(|_|Ok(())).unwrap();
+        assert!(!marker.exists());
+        // Failed fresh registration can clean up its newly created .pending
+        // marker via finish_terminal when absence is proven.
+        let fresh=MachineWitness::arm_adopting_verified_owned(&base,sid,&root,false,|_,_|Ok(())).unwrap();
+        assert!(marker.exists());
+        fresh.finish_terminal(|_|Ok(())).unwrap();
+        assert!(!marker.exists());
     }
 }

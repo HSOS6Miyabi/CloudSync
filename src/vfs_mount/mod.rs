@@ -934,7 +934,6 @@ pub fn run_storage_usage(args: StorageUsageArgs) -> Result<()> {
 }
 
 pub fn run_storage_usage_with_token(args: StorageUsageArgs, token: Option<String>) -> Result<()> {
-    let _ = args.state;
     if args.server.is_none()
         && args.restic_repo.is_none()
         && args.storage.is_none()
@@ -947,7 +946,7 @@ pub fn run_storage_usage_with_token(args: StorageUsageArgs, token: Option<String
     } else if let Some(repo) = args.restic_repo.as_deref() {
         capacity::report_restic(repo, args.storage.as_deref(), args.root.as_deref())
     } else {
-        capacity::report(args.root.as_deref(), args.storage.as_deref())
+        capacity::report_with_state(args.root.as_deref(), args.storage.as_deref(), args.state.as_deref())
     };
     if args.json {
         println!("{}", serde_json::to_string(&report)?);

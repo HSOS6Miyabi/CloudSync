@@ -1,7 +1,8 @@
 #pragma once
-// Bilingual WinUI 3 per-subfolder and per-file Transparent Preprocessor Policy
-// editor shared by both Managed Local repositories and ordinary Desktop
-// workspaces (Settings -> Sync and backup, and Explorer Shell verb 7a48).
+// Bilingual WinUI 3 Fluent Transparent Preprocessor Policy Page & Editor
+// shared by:
+//   1. Top-level Settings tab ("Preprocessors" / "前处理器") via build_embedded_page(...)
+//   2. Managed Local repository & File Explorer shell verb 7a48 modal dialog via show_dialog(...)
 namespace processor_policy_ui {
 
 using JsonObj = winrt::Windows::Data::Json::JsonObject;
@@ -11,10 +12,13 @@ using JsonType = winrt::Windows::Data::Json::JsonValueType;
 
 enum class Surface { ManagedLocal, OrdinaryWorkspace };
 enum class CliVerb { Get, SetDefault, SetRule, RemoveRule };
+enum class BackendKind { ManagedLocal, Wps365, DirectS3, Other };
+enum class PillTone { Neutral, Accent, Success, Warning };
 
 struct EffectiveView {
     std::wstring compression = L"off";
     bool contentCrypt = false;
+    bool pack = false;
     bool selfPreview = false;
     std::wstring previewRoute = L"provider";
     std::wstring splitMode = L"off";
@@ -27,6 +31,7 @@ struct RuleItem {
     std::wstring path;
     std::wstring compression = L"inherit";
     std::wstring contentCrypt = L"inherit";
+    std::wstring pack = L"inherit";
     std::wstring selfPreview = L"inherit";
     std::wstring splitMode = L"inherit";
     uint64_t splitThresholdBytes = 1073741824ULL;
@@ -48,8 +53,12 @@ struct PolicySnapshot {
     std::wstring failure = L"not-run";
     std::wstring surface;
     std::wstring executionScope;
+    bool configurationSaved = false;
     bool activated = false;
+    bool processorWriteActive = false;
+    bool splitExecutionActive = false;
     bool keyReady = false;
+    bool previewKeyAssumed = false;
     uint64_t policyRevision = 0;
     uint64_t controlGeneration = 0;
     uint64_t splitRevision = 0;
@@ -66,12 +75,14 @@ struct CliRequest {
     CliVerb verb = CliVerb::Get;
     fs::path workspace;
     fs::path state;
+    std::wstring storageConfig;
     uint64_t expectedRevision = 0;
     uint64_t expectedSplitRevision = 0;
     std::wstring kind = L"directory";
     std::wstring path;
     std::wstring compression = L"inherit";
     std::wstring contentCrypt = L"inherit";
+    std::wstring pack = L"inherit";
     std::wstring selfPreview = L"inherit";
     std::wstring splitMode = L"inherit";
     std::wstring target;
@@ -83,33 +94,54 @@ inline std::wstring tr_text(wchar_t const* en, wchar_t const* zh) {
 
 inline uint64_t json_u64(JsonObj const& obj, wchar_t const* key, uint64_t fallback = 0) {
     if (!obj.HasKey(key)) return fallback;
-    double n = obj.GetNamedNumber(key);
+    auto val = obj.GetNamedValue(key);
+    if (val.ValueType() != JsonType::Number) return fallback;
+    double n = val.GetNumber();
     if (!std::isfinite(n) || n < 0 || n > 9007199254740991.0 || std::floor(n) != n)
         throw std::runtime_error("Invalid preprocessor policy integer");
     return static_cast<uint64_t>(n);
 }
 
+inline bool json_bool(JsonObj const& obj, wchar_t const* key, bool fallback = false) {
+    if (!obj.HasKey(key)) return fallback;
+    auto val = obj.GetNamedValue(key);
+    if (val.ValueType() != JsonType::Boolean) return fallback;
+    return val.GetBoolean();
+}
+
+inline std::wstring json_str(JsonObj const& obj, wchar_t const* key, std::wstring fallback = L"") {
+    if (!obj.HasKey(key)) return fallback;
+    auto val = obj.GetNamedValue(key);
+    if (val.ValueType() != JsonType::String) return fallback;
+    return std::wstring(val.GetString());
+}
+
 inline std::wstring safe_cli_error(std::string const& raw, DWORD exitCode) {
     if (raw.find("managed profile shared master required") != std::string::npos) return L"master-required";
+    if (raw.find("configuration-preview only") != std::string::npos) return L"ordinary-preview-only";
     if (raw.find("revision conflict") != std::string::npos || raw.find("generation") != std::string::npos) return L"revision-conflict";
     if (raw.find("outside workspace root") != std::string::npos || raw.find("escaped workspace root") != std::string::npos) return L"outside-workspace";
     if (raw.find("differs from on-disk item kind") != std::string::npos) return L"kind-mismatch";
     if (raw.find("reparse point") != std::string::npos || raw.find("symlink") != std::string::npos) return L"reparse-point";
     if (raw.find("set-default") != std::string::npos) return L"root-needs-default";
+    if (raw.find("storage") != std::string::npos && (raw.find("not found") != std::string::npos || raw.find("no such file") != std::string::npos)) return L"storage-unavailable";
     if (raw.find("invalid") != std::string::npos || raw.find("reserved") != std::string::npos) return L"invalid-path-or-rule";
     return L"cli-exit-" + std::to_wstring(exitCode);
 }
 
 inline std::wstring friendly_error(std::wstring const& code) {
     if (code == L"ordinary-preview-only")
-        return tr_text(L"Read-only policy preview. This workspace has no verified transfer integration.",
-                       L"仅可预览策略：此工作区尚未验证传输集成。");
+        return tr_text(L"This storage configuration currently supports policy preview only. Bind a supported storage backend or update the companion to save changes.",
+                       L"当前存储配置仅支持策略预览。请绑定受支持的存储后端或更新配套程序后再保存修改。");
+    if (code == L"storage-unavailable")
+        return tr_text(L"The bound storage configuration file was not found. Re-save your workspace settings and refresh.",
+                       L"未找到当前工作区绑定的存储配置文件，请在工作区设置中重新保存连接配置后刷新。");
     if (code == L"master-required")
         return tr_text(L"The protected shared master key is unavailable. Enter the shared master key in the Managed Local window first.",
                        L"未找到本机受保护的共享主密钥，请先在受管理本地仓库窗口输入共享主密钥。");
     if (code == L"revision-conflict")
-        return tr_text(L"Policy revision changed concurrently. Select 'Refresh policy' above to load the latest rules before saving again.",
-                       L"预处理策略版本已并发变更，请点击上方“刷新策略”加载最新规则后再重新保存。");
+        return tr_text(L"Policy revision changed concurrently. Select 'Refresh policy' to load the latest rules before saving again.",
+                       L"预处理策略版本已并发变更，请点击“刷新策略”加载最新规则后再重新保存。");
     if (code == L"outside-workspace")
         return tr_text(L"The selected folder or file must be inside the current workspace root.",
                        L"所选子文件夹或文件必须位于当前工作区根目录之内。");
@@ -135,28 +167,77 @@ inline std::wstring friendly_error(std::wstring const& code) {
         return tr_text(L"The policy query timed out and was stopped. Select 'Refresh policy' to try again.",
                        L"策略查询超时并已中止，请点击“刷新策略”重试。");
     if (code == L"mutation-uncertain")
-        return tr_text(L"The save operation timed out and its outcome is uncertain. Select 'Refresh policy' or close and reopen to verify the saved rules.",
-                       L"保存操作超时，无法确认是否已写入。请点击“刷新策略”或关闭后重新打开，以核对当前策略。");
+        return tr_text(L"The save operation timed out and its outcome is uncertain. Select 'Refresh policy' to verify the saved rules.",
+                       L"保存操作超时，无法确认是否已写入。请点击“刷新策略”核对当前保存的规则。");
     if (code == L"child-read-failed" || code == L"invalid-receipt")
         return tr_text(L"Could not read a valid response from the companion process. Select 'Refresh policy' to retry.",
                        L"无法读取配套程序返回的有效策略结果，请点击“刷新策略”重试。");
     if (code == L"result-too-large")
         return tr_text(L"The policy response exceeded the display size limit. Select 'Refresh policy' or inspect the workspace configuration.",
                        L"策略响应超出显示大小限制，请点击“刷新策略”或检查工作区配置。");
-    return tr_text(L"Preprocessor policy command did not complete. Select 'Refresh policy' to retry. Diagnostic code: ",
-                   L"透明预处理策略操作未完成，请点击“刷新策略”重试。诊断代码：") + code;
+    if (code.starts_with(L"child-start-"))
+        return tr_text(L"Could not start the paired CloudSync companion. Verify the installation and select 'Refresh policy' to retry.",
+                       L"无法启动配套的 CloudSync 服务程序，请检查安装完整性后点击“刷新策略”重试。");
+    return tr_text(L"The preprocessor policy operation did not complete. Select 'Refresh policy' to retry.",
+                   L"透明预处理策略操作未能完成，请点击“刷新策略”重试。");
 }
 
 inline EffectiveView parse_effective(JsonObj const& eff) {
     EffectiveView out;
-    if (eff.HasKey(L"compression")) out.compression = std::wstring(eff.GetNamedString(L"compression"));
-    if (eff.HasKey(L"content_crypt")) out.contentCrypt = eff.GetNamedBoolean(L"content_crypt");
-    if (eff.HasKey(L"self_preview")) out.selfPreview = eff.GetNamedBoolean(L"self_preview");
-    if (eff.HasKey(L"preview_route")) out.previewRoute = std::wstring(eff.GetNamedString(L"preview_route"));
-    if (eff.HasKey(L"split_mode")) out.splitMode = std::wstring(eff.GetNamedString(L"split_mode"));
+    out.compression = json_str(eff, L"compression", L"off");
+    out.contentCrypt = json_bool(eff, L"content_crypt", false);
+    out.pack = json_bool(eff, L"pack", false);
+    out.selfPreview = json_bool(eff, L"self_preview", false);
+    if (eff.HasKey(L"preview_route") && eff.GetNamedValue(L"preview_route").ValueType() == JsonType::String) {
+        out.previewRoute = std::wstring(eff.GetNamedString(L"preview_route"));
+    } else if (out.selfPreview) {
+        out.previewRoute = L"encrypted_self_hosted";
+    }
+    out.splitMode = json_str(eff, L"split_mode", L"off");
     out.splitThresholdBytes = json_u64(eff, L"split_threshold_bytes", 1073741824ULL);
     out.splitPartBytes = json_u64(eff, L"split_part_bytes", 268435456ULL);
     return out;
+}
+
+inline JsonObj effective_to_json(EffectiveView const& eff) {
+    JsonObj obj;
+    obj.Insert(L"compression", JsonVal::CreateStringValue(hstring(eff.compression)));
+    obj.Insert(L"content_crypt", JsonVal::CreateBooleanValue(eff.contentCrypt));
+    obj.Insert(L"pack", JsonVal::CreateBooleanValue(eff.pack));
+    obj.Insert(L"self_preview", JsonVal::CreateBooleanValue(eff.selfPreview));
+    obj.Insert(L"preview_route", JsonVal::CreateStringValue(hstring(eff.previewRoute)));
+    obj.Insert(L"split_mode", JsonVal::CreateStringValue(hstring(eff.splitMode)));
+    obj.Insert(L"split_threshold_bytes", JsonVal::CreateNumberValue(static_cast<double>(eff.splitThresholdBytes)));
+    obj.Insert(L"split_part_bytes", JsonVal::CreateNumberValue(static_cast<double>(eff.splitPartBytes)));
+    return obj;
+}
+
+inline RuleItem parse_rule(JsonObj const& r) {
+    RuleItem item;
+    item.kind = json_str(r, L"kind", L"directory");
+    item.path = json_str(r, L"path", L"");
+    item.compression = json_str(r, L"compression", L"inherit");
+    item.contentCrypt = json_str(r, L"content_crypt", L"inherit");
+    item.pack = json_str(r, L"pack", L"inherit");
+    item.selfPreview = json_str(r, L"self_preview", L"inherit");
+    item.splitMode = json_str(r, L"split_mode", L"inherit");
+    item.splitThresholdBytes = json_u64(r, L"split_threshold_bytes", 1073741824ULL);
+    item.splitPartBytes = json_u64(r, L"split_part_bytes", 268435456ULL);
+    return item;
+}
+
+inline JsonObj rule_to_json(RuleItem const& item) {
+    JsonObj obj;
+    obj.Insert(L"kind", JsonVal::CreateStringValue(hstring(item.kind)));
+    obj.Insert(L"path", JsonVal::CreateStringValue(hstring(item.path)));
+    obj.Insert(L"compression", JsonVal::CreateStringValue(hstring(item.compression)));
+    obj.Insert(L"content_crypt", JsonVal::CreateStringValue(hstring(item.contentCrypt)));
+    obj.Insert(L"pack", JsonVal::CreateStringValue(hstring(item.pack)));
+    obj.Insert(L"self_preview", JsonVal::CreateStringValue(hstring(item.selfPreview)));
+    obj.Insert(L"split_mode", JsonVal::CreateStringValue(hstring(item.splitMode)));
+    obj.Insert(L"split_threshold_bytes", JsonVal::CreateNumberValue(static_cast<double>(item.splitThresholdBytes)));
+    obj.Insert(L"split_part_bytes", JsonVal::CreateNumberValue(static_cast<double>(item.splitPartBytes)));
+    return obj;
 }
 
 inline PolicySnapshot fail_snapshot(std::wstring code) {
@@ -174,19 +255,7 @@ inline bool valid_cli_token(std::wstring const& token) {
     return true;
 }
 
-inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") {
-    if(req.surface==Surface::OrdinaryWorkspace&&req.verb!=CliVerb::Get)return fail_snapshot(L"ordinary-preview-only");
-    managed_master_cache::Wipe masterWipe{master};
-    if (!managed_local_manual::valid_path_text(req.state) ||
-        (req.surface == Surface::OrdinaryWorkspace && !managed_local_manual::valid_path_text(req.workspace))) {
-        return fail_snapshot(L"invalid-local-path");
-    }
-    if (req.surface == Surface::ManagedLocal && (master.empty() || master.size() > 1024 || master.find(L'\0') != std::wstring::npos)) {
-        return fail_snapshot(L"master-required");
-    }
-    auto executable = executable_dir() / L"cloudsync.exe";
-    if (!fs::is_regular_file(executable)) return fail_snapshot(L"companion-unavailable");
-
+inline std::wstring build_cli_command(fs::path const& executable, CliRequest const& req) {
     std::wstring command = quote(executable.wstring());
     if (req.surface == Surface::ManagedLocal) {
         command += L" managed-local --state " + quote(req.state.wstring());
@@ -198,6 +267,9 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
         }
     } else {
         command += L" processor-policy --root " + quote(req.workspace.wstring()) + L" --state " + quote(req.state.wstring());
+        if (!req.storageConfig.empty()) {
+            command += L" --storage " + quote(req.storageConfig);
+        }
         switch (req.verb) {
             case CliVerb::Get: command += L" get"; break;
             case CliVerb::SetDefault: command += L" set-default"; break;
@@ -211,32 +283,64 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
         command += L" --expected-split-revision " + std::to_wstring(req.expectedSplitRevision);
     }
     if (req.verb == CliVerb::SetDefault) {
-        if (!valid_cli_token(req.compression) || !valid_cli_token(req.contentCrypt) ||
-            !valid_cli_token(req.selfPreview) || !valid_cli_token(req.splitMode))
-            return fail_snapshot(L"invalid-path-or-rule");
         command += L" --compression " + req.compression +
                    L" --content-crypt " + req.contentCrypt +
                    L" --self-preview " + req.selfPreview +
                    L" --split " + req.splitMode;
+        if (!req.pack.empty() && req.pack != L"inherit") {
+            command += L" --pack " + req.pack;
+        }
     } else if (req.verb == CliVerb::SetRule) {
-        if (!valid_cli_token(req.kind) || req.path.empty() || req.path.find(L'\0') != std::wstring::npos ||
-            !valid_cli_token(req.compression) || !valid_cli_token(req.contentCrypt) ||
-            !valid_cli_token(req.selfPreview) || !valid_cli_token(req.splitMode))
-            return fail_snapshot(L"invalid-path-or-rule");
         command += L" --kind " + req.kind +
                    L" --path " + quote(req.path) +
                    L" --compression " + req.compression +
                    L" --content-crypt " + req.contentCrypt +
                    L" --self-preview " + req.selfPreview +
                    L" --split " + req.splitMode;
+        if (!req.pack.empty() && (req.surface == Surface::OrdinaryWorkspace || req.pack != L"inherit")) {
+            command += L" --pack " + req.pack;
+        }
     } else if (req.verb == CliVerb::RemoveRule) {
-        if (!valid_cli_token(req.kind) || req.path.empty() || req.path.find(L'\0') != std::wstring::npos)
-            return fail_snapshot(L"invalid-path-or-rule");
         command += L" --kind " + req.kind + L" --path " + quote(req.path);
     }
     if (!req.target.empty() && req.target.find(L'\0') == std::wstring::npos) {
         command += L" --target " + quote(req.target);
     }
+    return command;
+}
+
+inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") {
+    managed_master_cache::Wipe masterWipe{master};
+    if (!managed_local_manual::valid_path_text(req.state) ||
+        (req.surface == Surface::OrdinaryWorkspace && !managed_local_manual::valid_path_text(req.workspace))) {
+        return fail_snapshot(L"invalid-local-path");
+    }
+    if (!req.storageConfig.empty() && !managed_local_manual::valid_path_text(fs::path(req.storageConfig))) {
+        return fail_snapshot(L"invalid-local-path");
+    }
+    if (req.surface == Surface::ManagedLocal && (master.empty() || master.size() > 1024 || master.find(L'\0') != std::wstring::npos)) {
+        return fail_snapshot(L"master-required");
+    }
+    if (req.verb == CliVerb::SetDefault) {
+        if (!valid_cli_token(req.compression) || !valid_cli_token(req.contentCrypt) ||
+            !valid_cli_token(req.selfPreview) || !valid_cli_token(req.splitMode) ||
+            (!req.pack.empty() && !valid_cli_token(req.pack)))
+            return fail_snapshot(L"invalid-path-or-rule");
+    } else if (req.verb == CliVerb::SetRule) {
+        if (!valid_cli_token(req.kind) || req.path.empty() || req.path.find(L'\0') != std::wstring::npos ||
+            !valid_cli_token(req.compression) || !valid_cli_token(req.contentCrypt) ||
+            !valid_cli_token(req.selfPreview) || !valid_cli_token(req.splitMode) ||
+            (!req.pack.empty() && !valid_cli_token(req.pack)))
+            return fail_snapshot(L"invalid-path-or-rule");
+    } else if (req.verb == CliVerb::RemoveRule) {
+        if (!valid_cli_token(req.kind) || req.path.empty() || req.path.find(L'\0') != std::wstring::npos)
+            return fail_snapshot(L"invalid-path-or-rule");
+    }
+
+    auto executable = executable_dir() / L"cloudsync.exe";
+    if (!fs::is_regular_file(executable)) return fail_snapshot(L"companion-unavailable");
+
+    std::wstring command = build_cli_command(executable, req);
 
     auto ordinary = child_environment(L"");
     managed_local_manual::BlockWipe ordinaryWipe{ordinary};
@@ -327,25 +431,45 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
     auto deadline = GetTickCount64() + 60000ULL;
     std::string raw;
     bool readFailed = false, tooLarge = false, timedOut = false;
+
+    auto drain_available = [&]() -> bool {
+        for (;;) {
+            DWORD available = 0;
+            if (!PeekNamedPipe(reader.value, nullptr, 0, nullptr, &available, nullptr)) {
+                DWORD err = GetLastError();
+                if (err != ERROR_BROKEN_PIPE && err != ERROR_PIPE_NOT_CONNECTED) {
+                    readFailed = true;
+                }
+                return false;
+            }
+            if (available == 0) return true;
+            char chunk[4096]{};
+            DWORD n = 0;
+            if (!ReadFile(reader.value, chunk, std::min<DWORD>(available, sizeof(chunk)), &n, nullptr)) {
+                DWORD err = GetLastError();
+                if (err != ERROR_BROKEN_PIPE) readFailed = true;
+                return false;
+            }
+            if (n == 0) return true;
+            if (raw.size() + n <= 2u * 1024u * 1024u && !tooLarge) raw.append(chunk, n);
+            else tooLarge = true;
+            SecureZeroMemory(chunk, sizeof(chunk));
+        }
+    };
+
     for (;;) {
         if (GetTickCount64() >= deadline) {
             timedOut = true;
             break;
         }
-        DWORD available = 0;
-        if (PeekNamedPipe(reader.value, nullptr, 0, nullptr, &available, nullptr) && available) {
-            char chunk[4096]{};
-            DWORD n = 0;
-            if (!ReadFile(reader.value, chunk, std::min<DWORD>(available, sizeof(chunk)), &n, nullptr)) {
-                readFailed = true;
-                break;
-            }
-            if (raw.size() + n <= 2u * 1024u * 1024u && !tooLarge) raw.append(chunk, n);
-            else tooLarge = true;
-            SecureZeroMemory(chunk, sizeof(chunk));
-            continue;
+        if (!drain_available() && readFailed) break;
+        if (WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0) {
+            // Fast-exit pipe-drain fix: child may have written and closed its stdout
+            // between the previous PeekNamedPipe and WaitForSingleObject. Drain every
+            // remaining readable byte until PeekNamedPipe reports 0 bytes available.
+            drain_available();
+            break;
         }
-        if (WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0) break;
         Sleep(12);
     }
     bool mutationUncertain = false;
@@ -354,7 +478,6 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
             TerminateProcess(child.value, 1);
             WaitForSingleObject(child.value, 2000);
         } else {
-            // Bound wait so Closing is never trapped forever; report uncertain outcome.
             WaitForSingleObject(child.value, 2000);
             mutationUncertain = true;
         }
@@ -378,39 +501,33 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
         PolicySnapshot snap;
         snap.success = true;
         snap.failure.clear();
-        snap.surface = std::wstring(json.GetNamedString(L"surface"));
-        snap.executionScope = std::wstring(json.GetNamedString(L"execution_scope"));
-        snap.activated = json.GetNamedBoolean(L"activated");
-        snap.keyReady = json.GetNamedBoolean(L"key_ready");
+        snap.surface = json_str(json, L"surface");
+        snap.executionScope = json_str(json, L"execution_scope");
+        snap.configurationSaved = json_bool(json, L"configuration_saved", false);
+        snap.activated = json_bool(json, L"activated", false);
+        snap.processorWriteActive = json_bool(json, L"processor_write_active", snap.activated);
+        snap.splitExecutionActive = json_bool(json, L"split_execution_active", false);
+        snap.keyReady = json_bool(json, L"key_ready", false);
+        snap.previewKeyAssumed = json_bool(json, L"preview_key_assumed", false);
         snap.policyRevision = json_u64(json, L"policy_revision");
         snap.controlGeneration = json_u64(json, L"control_generation");
         snap.splitRevision = json_u64(json, L"split_revision");
         snap.catalogGeneration = json_u64(json, L"catalog_generation");
-        snap.policyDigest = std::wstring(json.GetNamedString(L"policy_digest"));
-        snap.workspaceRoot = std::wstring(json.GetNamedString(L"workspace_root"));
+        snap.policyDigest = json_str(json, L"policy_digest");
+        snap.workspaceRoot = json_str(json, L"workspace_root");
         snap.defaults = parse_effective(json.GetNamedObject(L"default"));
         auto arr = json.GetNamedArray(L"rules");
         for (uint32_t i = 0; i < arr.Size(); ++i) {
-            auto r = arr.GetObjectAt(i);
-            RuleItem item;
-            item.kind = std::wstring(r.GetNamedString(L"kind"));
-            item.path = std::wstring(r.GetNamedString(L"path"));
-            item.compression = std::wstring(r.GetNamedString(L"compression"));
-            item.contentCrypt = std::wstring(r.GetNamedString(L"content_crypt"));
-            item.selfPreview = std::wstring(r.GetNamedString(L"self_preview"));
-            item.splitMode = std::wstring(r.GetNamedString(L"split_mode"));
-            item.splitThresholdBytes = json_u64(r, L"split_threshold_bytes", 1073741824ULL);
-            item.splitPartBytes = json_u64(r, L"split_part_bytes", 268435456ULL);
-            snap.rules.push_back(std::move(item));
+            snap.rules.push_back(parse_rule(arr.GetObjectAt(i)));
         }
         if (json.HasKey(L"target") && json.GetNamedValue(L"target").ValueType() == JsonType::Object) {
             auto t = json.GetNamedObject(L"target");
             snap.target.present = true;
-            snap.target.requested = std::wstring(t.GetNamedString(L"requested"));
-            snap.target.relativePath = std::wstring(t.GetNamedString(L"relative_path"));
-            snap.target.isRoot = t.GetNamedBoolean(L"is_root");
-            snap.target.kind = std::wstring(t.GetNamedString(L"kind"));
-            snap.target.existsLocally = t.GetNamedBoolean(L"exists_locally");
+            snap.target.requested = json_str(t, L"requested");
+            snap.target.relativePath = json_str(t, L"relative_path");
+            snap.target.isRoot = json_bool(t, L"is_root", false);
+            snap.target.kind = json_str(t, L"kind", L"directory");
+            snap.target.existsLocally = json_bool(t, L"exists_locally", false);
             snap.target.effective = parse_effective(t.GetNamedObject(L"effective"));
         }
         return snap;
@@ -474,6 +591,25 @@ inline std::wstring split_rule_token(int idx) {
     return L"inherit";
 }
 
+inline std::wstring format_byte_size(uint64_t bytes) {
+    constexpr uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t MiB = 1024ULL * 1024ULL;
+    constexpr uint64_t KiB = 1024ULL;
+    if (bytes >= GiB && (bytes % GiB) == 0) return std::to_wstring(bytes / GiB) + L" GiB";
+    if (bytes >= MiB && (bytes % MiB) == 0) return std::to_wstring(bytes / MiB) + L" MiB";
+    if (bytes >= KiB && (bytes % KiB) == 0) return std::to_wstring(bytes / KiB) + L" KiB";
+    wchar_t buf[64]{};
+    if (bytes >= GiB) {
+        swprintf_s(buf, L"%.1f GiB", static_cast<double>(bytes) / static_cast<double>(GiB));
+        return buf;
+    }
+    if (bytes >= MiB) {
+        swprintf_s(buf, L"%.1f MiB", static_cast<double>(bytes) / static_cast<double>(MiB));
+        return buf;
+    }
+    return std::to_wstring(bytes) + L" B";
+}
+
 inline std::wstring format_split_label(std::wstring const& mode) {
     if (mode == L"rclone_simple_json" || mode == L"rclone") return L"rclone";
     if (mode == L"open_list_folder" || mode == L"openlist") return L"OpenList";
@@ -493,35 +629,127 @@ inline std::wstring format_tri_label(std::wstring const& v) {
 }
 
 inline std::wstring format_preview_route(std::wstring const& route) {
-    if (route == L"provider") return tr_text(L"Provider", L"存储服务提供方");
-    if (route == L"self_hosted" || route == L"self-hosted") return tr_text(L"Self-hosted", L"自托管缩略图");
+    if (route == L"provider") return tr_text(L"Storage provider", L"存储服务提供方");
+    if (route == L"encrypted_self_hosted" || route == L"self_hosted" || route == L"self-hosted")
+        return tr_text(L"Encrypted self-hosted", L"加密缩略图自托管");
+    if (route == L"unavailable_missing_key")
+        return tr_text(L"Unavailable (encryption key required)", L"暂不可用（缺少加密密钥）");
     if (route == L"local") return tr_text(L"Local", L"本地");
     if (route == L"none" || route == L"off" || route == L"disabled") return tr_text(L"Off", L"关闭");
     return route;
 }
 
+inline BackendKind classify_backend(Surface surface, std::wstring const& modeLabel, std::wstring const& executionScope) {
+    if (surface == Surface::ManagedLocal || executionScope.find(L"managed_local") != std::wstring::npos)
+        return BackendKind::ManagedLocal;
+    auto contains_ci = [](std::wstring const& haystack, wchar_t const* needle) {
+        if (haystack.empty() || !needle || !*needle) return false;
+        std::wstring h = haystack;
+        std::wstring n = needle;
+        std::transform(h.begin(), h.end(), h.begin(), towlower);
+        std::transform(n.begin(), n.end(), n.begin(), towlower);
+        return h.find(n) != std::wstring::npos;
+    };
+    if (contains_ci(modeLabel, L"wps") || contains_ci(modeLabel, L"金山") || contains_ci(executionScope, L"wps"))
+        return BackendKind::Wps365;
+    if (contains_ci(modeLabel, L"s3") || contains_ci(executionScope, L"s3"))
+        return BackendKind::DirectS3;
+    return BackendKind::Other;
+}
+
+inline std::wstring format_backend_badge(Surface surface, std::wstring const& modeLabel, std::wstring const& executionScope, bool isConnected) {
+    std::wstring label = modeLabel;
+    if (label.empty()) {
+        switch (classify_backend(surface, modeLabel, executionScope)) {
+            case BackendKind::ManagedLocal: label = tr_text(L"Managed Local", L"受管理本地仓库"); break;
+            case BackendKind::Wps365: label = L"WPS 365"; break;
+            case BackendKind::DirectS3: label = L"Direct S3"; break;
+            case BackendKind::Other: label = tr_text(L"Workspace", L"当前工作区"); break;
+        }
+    }
+    if (surface == Surface::ManagedLocal) return label;
+    return label + L" · " + (isConnected ? tr_text(L"Connected", L"已连接") : tr_text(L"Offline", L"未连接"));
+}
+
+inline std::wstring format_execution_scope_message(
+    Surface surface,
+    std::wstring const& modeLabel,
+    std::wstring const& storageConfig,
+    std::wstring const& executionScope)
+{
+    switch (classify_backend(surface, modeLabel, executionScope)) {
+        case BackendKind::ManagedLocal:
+            return tr_text(
+                L"Managed Local repository encryption and compression take effect immediately. Split and preview settings are persisted alongside policy.",
+                L"受管理本地仓库加密与压缩实时生效，分块与缩略图策略同步保存。");
+        case BackendKind::Wps365:
+            if (!storageConfig.empty()) {
+                return tr_text(
+                    L"Bound to WPS 365 transparent encryption and compression configuration; changes are written directly to storage config on save.",
+                    L"已绑定 WPS 365 透明加密与压缩配置，保存后立即写入存储配置。");
+            }
+            return tr_text(
+                L"WPS 365 workspace preprocessor policy loaded. Bind a storage configuration to write changes directly on save.",
+                L"WPS 365 工作区预处理策略已加载，绑定存储配置后保存将立即写入存储配置。");
+        case BackendKind::DirectS3:
+            return tr_text(
+                L"Bound to Direct S3 small-file packing and large-file split routing; saved rules update workspace preprocessor routing.",
+                L"已绑定 Direct S3 打包与分块路由，保存后将同步更新工作区预处理策略。");
+        case BackendKind::Other:
+        default:
+            return tr_text(
+                L"Workspace preprocessor policy is saved with live effective pipeline preview and File Explorer status badges.",
+                L"工作区预处理策略已保存，可实时预览路径生效规则与资源管理器状态角标。");
+    }
+}
+
+inline std::wstring format_expected_explorer_glyphs(EffectiveView const& e) {
+    std::vector<std::wstring> glyphs;
+    if (e.compression == L"gzip") glyphs.push_back(tr_text(L"Compressed (Gzip)", L"已压缩 (Gzip)"));
+    else if (e.compression == L"zstd") glyphs.push_back(tr_text(L"Compressed (Zstd)", L"已压缩 (Zstd)"));
+    if (e.contentCrypt) glyphs.push_back(tr_text(L"Encrypted (Crypt)", L"已加密 (Crypt)"));
+    if (e.pack) glyphs.push_back(tr_text(L"Packed (Data Pack)", L"小文件打包 (Pack)"));
+    if (e.splitMode == L"rclone_simple_json" || e.splitMode == L"rclone")
+        glyphs.push_back(tr_text(L"Split (rclone)", L"大文件分块 (rclone)"));
+    else if (e.splitMode == L"open_list_folder" || e.splitMode == L"openlist")
+        glyphs.push_back(tr_text(L"Split (OpenList)", L"大文件分块 (OpenList)"));
+    if (e.selfPreview) glyphs.push_back(tr_text(L"Self-Hosted Preview", L"加密缩略图自托管"));
+    if (glyphs.empty()) {
+        return tr_text(L"No extra preprocessor badges (raw passthrough)", L"无额外预处理角标（原始直传）");
+    }
+    std::wstring joined;
+    for (size_t i = 0; i < glyphs.size(); ++i) {
+        if (i) joined += L" · ";
+        joined += glyphs[i];
+    }
+    return joined;
+}
+
 inline std::wstring format_defaults_summary(EffectiveView const& e) {
     return tr_text(L"Compression: ", L"默认压缩：") + format_comp_label(e.compression) +
-        tr_text(L" · Content encryption: ", L" · 内容加密：") + (e.contentCrypt ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
-        tr_text(L" · Thumbnail route: ", L" · 缩略图路由：") + format_preview_route(e.previewRoute) +
-        tr_text(L" · Large-file split: ", L" · 大文件切块：") + format_split_label(e.splitMode);
+        tr_text(L" · Encryption: ", L" · 内容加密：") + (e.contentCrypt ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
+        tr_text(L" · Data Pack: ", L" · 小文件打包：") + (e.pack ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
+        tr_text(L" · Preview: ", L" · 缩略图路由：") + format_preview_route(e.previewRoute) +
+        tr_text(L" · Split: ", L" · 大文件分块：") + format_split_label(e.splitMode);
 }
 
 inline std::wstring format_effective_summary(TargetView const& t) {
     if (!t.present) {
         return tr_text(
-            L"Enter or pick a subfolder / file above and select 'Check effective policy' (or save a rule) to inspect the resolved preprocessor pipeline.",
-            L"在上方输入或选择子文件夹 / 单文件，点击“查询当前生效策略”（或保存规则）即可查看继承合并后的最终生效流水线。");
+            L"Enter a relative path above and select 'Check effective policy' (or press Enter) to preview the resolved pipeline, thumbnail route, and File Explorer badges.",
+            L"在上方输入工作区相对路径并点击“检查生效策略”（或按回车），即可查看继承合并后的最终流水线、缩略图路由与资源管理器预期角标。");
     }
     std::wstring subject = t.isRoot
         ? tr_text(L"[Workspace root] ", L"【工作区根目录】")
         : ((t.kind == L"file" ? tr_text(L"[File] ", L"【单文件】") : tr_text(L"[Subfolder] ", L"【子文件夹】")) + t.relativePath + L" — ");
     auto const& e = t.effective;
     return subject +
-        tr_text(L"Resolved compression policy: ", L"解析后的压缩策略：") + format_comp_label(e.compression) +
-        tr_text(L" · Content encryption: ", L" · 内容加密：") + (e.contentCrypt ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
-        tr_text(L" · Thumbnail route: ", L" · 缩略图路由：") + format_preview_route(e.previewRoute) +
-        tr_text(L" · Large-file split: ", L" · 大文件切块：") + format_split_label(e.splitMode);
+        tr_text(L"Compression: ", L"压缩：") + format_comp_label(e.compression) +
+        tr_text(L" → Encryption: ", L" → 加密：") + (e.contentCrypt ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
+        tr_text(L" → Pack: ", L" → 打包：") + (e.pack ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
+        tr_text(L" · Split: ", L" · 分块：") + format_split_label(e.splitMode) +
+        tr_text(L" · Preview: ", L" · 缩略图：") + format_preview_route(e.previewRoute) +
+        tr_text(L" · Explorer badges: ", L" · 资源管理器角标：") + format_expected_explorer_glyphs(e);
 }
 
 inline std::wstring format_rule_title(RuleItem const& r) {
@@ -532,19 +760,51 @@ inline std::wstring format_rule_title(RuleItem const& r) {
 inline std::wstring format_rule_detail(RuleItem const& r) {
     return tr_text(L"Compression: ", L"压缩：") + format_comp_label(r.compression) +
         tr_text(L" · Crypt: ", L" · 加密：") + format_tri_label(r.contentCrypt) +
-        tr_text(L" · Thumbnail: ", L" · 缩略图：") + format_tri_label(r.selfPreview) +
-        tr_text(L" · Split: ", L" · 切块：") + format_split_label(r.splitMode);
+        tr_text(L" · Pack: ", L" · 打包：") + format_tri_label(r.pack) +
+        tr_text(L" · Preview: ", L" · 缩略图：") + format_tri_label(r.selfPreview) +
+        tr_text(L" · Split: ", L" · 分块：") + format_split_label(r.splitMode);
 }
 
 inline std::wstring format_rule_row(RuleItem const& r) {
     return format_rule_title(r) + L"  →  " + format_rule_detail(r);
 }
 
+inline std::vector<std::pair<std::wstring, PillTone>> rule_badge_tokens(RuleItem const& r) {
+    std::vector<std::pair<std::wstring, PillTone>> out;
+    if (r.compression == L"gzip") out.emplace_back(L"Gzip", PillTone::Accent);
+    else if (r.compression == L"zstd") out.emplace_back(L"Zstd", PillTone::Accent);
+    else if (r.compression == L"off" || r.compression == L"raw")
+        out.emplace_back(tr_text(L"Raw", L"关闭压缩"), PillTone::Neutral);
+
+    if (r.contentCrypt == L"on") out.emplace_back(tr_text(L"Crypt", L"加密"), PillTone::Success);
+    else if (r.contentCrypt == L"off") out.emplace_back(tr_text(L"Plaintext", L"明文"), PillTone::Neutral);
+
+    if (r.pack == L"on") out.emplace_back(tr_text(L"Pack", L"打包"), PillTone::Accent);
+    else if (r.pack == L"off") out.emplace_back(tr_text(L"No pack", L"不打包"), PillTone::Neutral);
+
+    if (r.selfPreview == L"on") out.emplace_back(tr_text(L"Self-Preview", L"自托管缩略图"), PillTone::Success);
+    else if (r.selfPreview == L"off") out.emplace_back(tr_text(L"No preview", L"关闭缩略图"), PillTone::Neutral);
+
+    if (r.splitMode == L"rclone_simple_json" || r.splitMode == L"rclone")
+        out.emplace_back(L"rclone", PillTone::Warning);
+    else if (r.splitMode == L"open_list_folder" || r.splitMode == L"openlist")
+        out.emplace_back(L"OpenList", PillTone::Warning);
+    else if (r.splitMode == L"off")
+        out.emplace_back(tr_text(L"No split", L"关闭分块"), PillTone::Neutral);
+
+    if (out.empty()) out.emplace_back(tr_text(L"Inherit", L"继承默认"), PillTone::Neutral);
+    return out;
+}
+
+// Theme-aware WinUI 3 brush helpers (zero hardcoded Light-only colors).
 inline void apply_accent_style(Button const& target) noexcept {
     try {
         if (auto app = Application::Current()) {
             if (auto found = app.Resources().TryLookup(box_value(L"AccentButtonStyle"))) {
-                if (auto style = found.try_as<Style>()) target.Style(style);
+                if (auto style = found.try_as<Style>()) {
+                    target.Style(style);
+                    return;
+                }
             }
         }
     } catch (...) {}
@@ -561,26 +821,180 @@ inline void apply_secondary_foreground(TextBlock const& target) noexcept {
             }
         }
     } catch (...) {}
-    target.Opacity(0.75);
+    target.Opacity(0.74);
 }
 
-struct DialogState : std::enable_shared_from_this<DialogState> {
+inline Media::Brush lookup_theme_brush(wchar_t const* resourceKey, Media::Brush fallback) noexcept {
+    try {
+        if (auto app = Application::Current()) {
+            if (auto found = app.Resources().TryLookup(box_value(resourceKey))) {
+                if (auto b = found.try_as<Media::Brush>()) return b;
+            }
+        }
+    } catch (...) {}
+    return fallback;
+}
+
+inline void style_pill(Border const& border, TextBlock const& label, PillTone tone, ElementTheme theme) {
+    if (!border || !label) return;
+    bool dark = (theme == ElementTheme::Dark);
+    switch (tone) {
+        case PillTone::Accent:
+            border.Background(dark ? brush(96, 205, 255, 34) : brush(0, 103, 192, 22));
+            border.BorderBrush(dark ? brush(96, 205, 255, 92) : brush(0, 103, 192, 68));
+            label.Foreground(accent_brush(theme));
+            break;
+        case PillTone::Success:
+            border.Background(dark ? brush(112, 225, 158, 32) : brush(20, 122, 62, 22));
+            border.BorderBrush(dark ? brush(112, 225, 158, 92) : brush(20, 122, 62, 68));
+            label.Foreground(success_brush(theme));
+            break;
+        case PillTone::Warning:
+            border.Background(dark ? brush(255, 205, 128, 32) : brush(148, 82, 0, 22));
+            border.BorderBrush(dark ? brush(255, 205, 128, 92) : brush(148, 82, 0, 68));
+            label.Foreground(warning_brush(theme));
+            break;
+        case PillTone::Neutral:
+        default:
+            border.Background(brush(128, 128, 128, dark ? 34 : 24));
+            border.BorderBrush(brush(128, 128, 128, dark ? 72 : 56));
+            label.Foreground(subdued_brush(theme));
+            break;
+    }
+}
+
+struct PillRef {
+    Border border{nullptr};
+    TextBlock label{nullptr};
+    PillTone tone = PillTone::Neutral;
+
+    void set(std::wstring const& text, PillTone nextTone, ElementTheme theme) {
+        tone = nextTone;
+        if (label) label.Text(hstring(text));
+        style_pill(border, label, tone, theme);
+    }
+    void apply_theme(ElementTheme theme) const {
+        style_pill(border, label, tone, theme);
+    }
+};
+
+inline PillRef make_pill(std::wstring const& initialText, PillTone tone, ElementTheme theme, wchar_t const* automationId = nullptr, double fontSize = 11.5) {
+    PillRef p;
+    p.tone = tone;
+    p.label = raw_text(hstring(initialText), fontSize, true);
+    p.label.TextWrapping(TextWrapping::NoWrap);
+    p.label.TextTrimming(TextTrimming::CharacterEllipsis);
+    p.label.MaxLines(1);
+    p.border = Border();
+    p.border.CornerRadius({10, 10, 10, 10});
+    p.border.BorderThickness({1, 1, 1, 1});
+    p.border.Padding({9, 3, 9, 3});
+    p.border.Child(p.label);
+    if (automationId && *automationId) {
+        Automation::AutomationProperties::SetAutomationId(p.border, automationId);
+        Automation::AutomationProperties::SetName(p.border, hstring(initialText));
+    }
+    p.apply_theme(theme);
+    return p;
+}
+
+inline Border make_themed_card(UIElement const& body, wchar_t const* automationId = nullptr) {
+    Border b;
+    b.CornerRadius({12, 12, 12, 12});
+    b.Padding({20, 18, 20, 18});
+    b.BorderThickness({1, 1, 1, 1});
+    b.BorderBrush(lookup_theme_brush(L"CardStrokeColorDefaultBrush", brush(128, 128, 128, 45)));
+    b.Background(lookup_theme_brush(L"CardBackgroundFillColorDefaultBrush", brush(128, 128, 128, 14)));
+    b.Child(body);
+    if (automationId && *automationId) {
+        Automation::AutomationProperties::SetAutomationId(b, automationId);
+    }
+    return b;
+}
+
+inline StackPanel make_card_header(wchar_t const* iconGlyph, std::wstring const& title, ElementTheme theme, std::vector<FontIcon>& themedIcons) {
+    StackPanel row;
+    row.Orientation(Orientation::Horizontal);
+    row.Spacing(10);
+    auto ic = glyph(iconGlyph, 18);
+    ic.VerticalAlignment(VerticalAlignment::Center);
+    ic.Foreground(accent_brush(theme));
+    themedIcons.push_back(ic);
+    auto heading = raw_text(hstring(title), 16, true);
+    heading.VerticalAlignment(VerticalAlignment::Center);
+    row.Children().Append(ic);
+    row.Children().Append(heading);
+    return row;
+}
+
+inline StackPanel make_toggle_tile(
+    ToggleSwitch& outToggle,
+    std::wstring const& title,
+    std::wstring const& subtitle,
+    wchar_t const* automationId)
+{
+    StackPanel tile;
+    tile.Spacing(2);
+    tile.HorizontalAlignment(HorizontalAlignment::Stretch);
+
+    outToggle = ToggleSwitch();
+    outToggle.MinWidth(0);
+    outToggle.HorizontalAlignment(HorizontalAlignment::Stretch);
+    auto hdr = raw_text(hstring(title), 13.5, true);
+    hdr.TextWrapping(TextWrapping::Wrap);
+    outToggle.Header(hdr);
+    outToggle.OnContent(box_value(hstring(tr_text(L"On", L"开启"))));
+    outToggle.OffContent(box_value(hstring(tr_text(L"Off", L"关闭"))));
+    Automation::AutomationProperties::SetAutomationId(outToggle, automationId);
+    Automation::AutomationProperties::SetName(outToggle, hstring(title));
+    tile.Children().Append(outToggle);
+
+    auto cap = raw_text(hstring(subtitle), 12);
+    cap.TextWrapping(TextWrapping::Wrap);
+    apply_secondary_foreground(cap);
+    tile.Children().Append(cap);
+    return tile;
+}
+
+struct EditorState : std::enable_shared_from_this<EditorState> {
+    bool embedded = false;
     Surface surface = Surface::OrdinaryWorkspace;
     fs::path workspace;
     fs::path stateDir;
+    std::wstring storageConfig;
+    std::wstring modeLabel;
+    bool isConnected = false;
     std::wstring master;
     HWND ownerHwnd = nullptr;
     std::function<void()> onSavedCallback;
+    std::function<void()> onOpenWorkspacesCallback;
+    std::function<void()> onOpenSetupWizardCallback;
 
     bool busy = false;
     bool closed = false;
     bool qualifiedSnapshot = false;
     bool suppressRuleSelection = false;
+    bool lastDefaultPack = false;
+    bool pendingRefresh = false;
+    std::wstring pendingTarget;
+    uint64_t requestEpoch = 0;
     uint64_t policyRevision = 0;
     uint64_t splitRevision = 0;
     std::vector<RuleItem> currentRules;
+    PolicySnapshot lastSnapshot;
 
+    FrameworkElement themeRoot{nullptr};
     ContentDialog dialog{nullptr};
+    Border emptyStateCard{nullptr};
+    StackPanel configuredHost{nullptr};
+
+    // Header & status card controls
+    PillRef backendBadge;
+    PillRef revisionPill;
+    PillRef keyReadinessPill;
+    PillRef rulesCountPill;
+    InfoBar scopeBar{nullptr};
+    TextBlock scopeText{nullptr};
     ProgressBar progress{nullptr};
     InfoBar statusBar{nullptr};
     Button refreshBtn{nullptr};
@@ -588,31 +1002,66 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
     TextBlock statusText{nullptr};
     TextBlock readonlyDefaultsSummary{nullptr};
 
+    // Card 1: Workspace default preprocessors
     ComboBox defaultCompression{nullptr};
     ToggleSwitch defaultCrypt{nullptr};
+    ToggleSwitch defaultPack{nullptr};
     ToggleSwitch defaultPreview{nullptr};
     ComboBox defaultSplit{nullptr};
+    TextBlock defaultSplitDetail{nullptr};
     Button saveDefaultBtn{nullptr};
 
+    // Card 2: Per-folder & per-file rules
     ComboBox ruleKind{nullptr};
     TextBox rulePath{nullptr};
     Button browseFolderBtn{nullptr};
     Button browseFileBtn{nullptr};
-    Button previewTargetBtn{nullptr};
-
     ComboBox ruleCompression{nullptr};
     ComboBox ruleCrypt{nullptr};
+    ComboBox rulePack{nullptr};
     ComboBox rulePreview{nullptr};
     ComboBox ruleSplit{nullptr};
-    TextBlock resolvedSummary{nullptr};
     Button saveRuleBtn{nullptr};
     Button resetRuleBtn{nullptr};
-
+    TextBlock emptyRulesHint{nullptr};
     ListView ruleList{nullptr};
     Button removeSelectedBtn{nullptr};
 
+    // Card 3: Live effective pipeline preview
+    TextBox previewPathInput{nullptr};
+    Button previewTargetBtn{nullptr};
+    Border previewBox{nullptr};
+    TextBlock previewSubject{nullptr};
+    StackPanel previewPipelineRow{nullptr};
+    TextBlock previewRouteText{nullptr};
+    TextBlock previewGlyphsText{nullptr};
+    TextBlock resolvedSummary{nullptr};
+
+    // Themed accents refreshed on ActualThemeChanged
+    std::vector<FontIcon> accentIcons;
+
+    ElementTheme current_theme() const noexcept {
+        try {
+            if (themeRoot) return themeRoot.ActualTheme();
+        } catch (...) {}
+        return ElementTheme::Default;
+    }
+
+    bool is_configured() const noexcept {
+        return !workspace.empty() && !stateDir.empty();
+    }
+
     void clear_controls() noexcept {
+        themeRoot = nullptr;
         dialog = nullptr;
+        emptyStateCard = nullptr;
+        configuredHost = nullptr;
+        backendBadge = {};
+        revisionPill = {};
+        keyReadinessPill = {};
+        rulesCountPill = {};
+        scopeBar = nullptr;
+        scopeText = nullptr;
         progress = nullptr;
         statusBar = nullptr;
         refreshBtn = nullptr;
@@ -621,24 +1070,37 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
         readonlyDefaultsSummary = nullptr;
         defaultCompression = nullptr;
         defaultCrypt = nullptr;
+        defaultPack = nullptr;
         defaultPreview = nullptr;
         defaultSplit = nullptr;
+        defaultSplitDetail = nullptr;
         saveDefaultBtn = nullptr;
         ruleKind = nullptr;
         rulePath = nullptr;
         browseFolderBtn = nullptr;
         browseFileBtn = nullptr;
-        previewTargetBtn = nullptr;
         ruleCompression = nullptr;
         ruleCrypt = nullptr;
+        rulePack = nullptr;
         rulePreview = nullptr;
         ruleSplit = nullptr;
-        resolvedSummary = nullptr;
         saveRuleBtn = nullptr;
         resetRuleBtn = nullptr;
+        emptyRulesHint = nullptr;
         ruleList = nullptr;
         removeSelectedBtn = nullptr;
+        previewPathInput = nullptr;
+        previewTargetBtn = nullptr;
+        previewBox = nullptr;
+        previewSubject = nullptr;
+        previewPipelineRow = nullptr;
+        previewRouteText = nullptr;
+        previewGlyphsText = nullptr;
+        resolvedSummary = nullptr;
+        accentIcons.clear();
         onSavedCallback = nullptr;
+        onOpenWorkspacesCallback = nullptr;
+        onOpenSetupWizardCallback = nullptr;
     }
 
     void wipe_master() noexcept {
@@ -647,7 +1109,91 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
             master.clear();
         }
     }
-    ~DialogState() { wipe_master(); }
+    ~EditorState() { wipe_master(); }
+
+    void refresh_theme(ElementTheme theme) {
+        if (closed) return;
+        backendBadge.apply_theme(theme);
+        revisionPill.apply_theme(theme);
+        keyReadinessPill.apply_theme(theme);
+        rulesCountPill.apply_theme(theme);
+        auto accent = accent_brush(theme);
+        for (auto const& ic : accentIcons) {
+            if (ic) ic.Foreground(accent);
+        }
+        if (previewBox) {
+            bool dark = (theme == ElementTheme::Dark);
+            previewBox.Background(lookup_theme_brush(L"SubtleFillColorSecondaryBrush", brush(128, 128, 128, dark ? 24 : 16)));
+            previewBox.BorderBrush(lookup_theme_brush(L"CardStrokeColorDefaultBrush", brush(128, 128, 128, dark ? 64 : 44)));
+        }
+        if (removeSelectedBtn) {
+            removeSelectedBtn.Foreground(critical_brush(theme));
+            removeSelectedBtn.BorderBrush(danger_border_brush(theme));
+        }
+        if (lastSnapshot.success) {
+            render_rule_list(lastSnapshot.rules);
+            render_target_preview(lastSnapshot.target);
+        }
+    }
+
+    void update_configured_visibility() {
+        bool configured = is_configured();
+        if (emptyStateCard) emptyStateCard.Visibility(configured ? Visibility::Collapsed : Visibility::Visible);
+        if (configuredHost) configuredHost.Visibility(configured ? Visibility::Visible : Visibility::Collapsed);
+    }
+
+    void update_header_badges(PolicySnapshot const* snap = nullptr) {
+        auto theme = current_theme();
+        std::wstring execScope = snap ? snap->executionScope : std::wstring{};
+        auto badgeText = format_backend_badge(surface, modeLabel, execScope, isConnected);
+        auto bKind = classify_backend(surface, modeLabel, execScope);
+        PillTone badgeTone = (bKind == BackendKind::ManagedLocal || isConnected) ? PillTone::Accent : PillTone::Neutral;
+        backendBadge.set(badgeText, badgeTone, theme);
+        if (backendBadge.border) {
+            Automation::AutomationProperties::SetName(backendBadge.border, hstring(badgeText));
+        }
+
+        if (scopeText) {
+            scopeText.Text(hstring(format_execution_scope_message(surface, modeLabel, storageConfig, execScope)));
+        }
+        if (scopeBar) {
+            InfoBarSeverity sev = (bKind == BackendKind::ManagedLocal || bKind == BackendKind::Wps365 || bKind == BackendKind::DirectS3)
+                ? InfoBarSeverity::Informational
+                : InfoBarSeverity::Informational;
+            scopeBar.Severity(sev);
+            scopeBar.IsOpen(true);
+        }
+
+        if (snap && snap->success) {
+            std::wstring revStr = tr_text(L"Policy v", L"策略 v") + std::to_wstring(snap->policyRevision) +
+                                  tr_text(L" · Split v", L" · 分块 v") + std::to_wstring(snap->splitRevision);
+            revisionPill.set(revStr, PillTone::Neutral, theme);
+            if (revisionPill.border) {
+                Automation::AutomationProperties::SetName(revisionPill.border, hstring(revStr));
+            }
+
+            if (snap->keyReady) {
+                auto keyStr = tr_text(L"Key ready", L"密钥就绪");
+                keyReadinessPill.set(keyStr, PillTone::Success, theme);
+                if (keyReadinessPill.border) Automation::AutomationProperties::SetName(keyReadinessPill.border, hstring(keyStr));
+            } else if (surface == Surface::OrdinaryWorkspace && !storageConfig.empty()) {
+                auto keyStr = tr_text(L"Storage-bound", L"已绑定存储配置");
+                keyReadinessPill.set(keyStr, PillTone::Success, theme);
+                if (keyReadinessPill.border) Automation::AutomationProperties::SetName(keyReadinessPill.border, hstring(keyStr));
+            } else if (surface == Surface::OrdinaryWorkspace) {
+                auto keyStr = tr_text(L"Policy rules active", L"规则预览就绪");
+                keyReadinessPill.set(keyStr, PillTone::Neutral, theme);
+                if (keyReadinessPill.border) Automation::AutomationProperties::SetName(keyReadinessPill.border, hstring(keyStr));
+            } else {
+                auto keyStr = tr_text(L"Key unavailable", L"密钥未就绪");
+                keyReadinessPill.set(keyStr, PillTone::Warning, theme);
+                if (keyReadinessPill.border) Automation::AutomationProperties::SetName(keyReadinessPill.border, hstring(keyStr));
+            }
+        } else {
+            revisionPill.set(tr_text(L"Policy v—", L"策略 v—"), PillTone::Neutral, theme);
+            keyReadinessPill.set(tr_text(L"Checking…", L"检查中…"), PillTone::Neutral, theme);
+        }
+    }
 
     void set_status(std::wstring const& msg, InfoBarSeverity severity = InfoBarSeverity::Informational) {
         if (statusText) statusText.Text(hstring(msg));
@@ -660,26 +1206,30 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
     void set_busy(bool value) {
         busy = value;
         if (progress) progress.Visibility(value ? Visibility::Visible : Visibility::Collapsed);
-        if (refreshBtn) refreshBtn.IsEnabled(!value);
+        bool configured = is_configured();
+        if (refreshBtn) refreshBtn.IsEnabled(!value && configured);
         for (auto const& btn : {browseFolderBtn, browseFileBtn, previewTargetBtn}) {
-            if (btn) btn.IsEnabled(!value);
+            if (btn) btn.IsEnabled(!value && configured);
         }
-        bool canMutate = !value && qualifiedSnapshot && surface == Surface::ManagedLocal;
+        bool canMutate = !value && configured && qualifiedSnapshot;
         for (auto const& btn : {saveDefaultBtn, saveRuleBtn, resetRuleBtn}) {
             if (btn) btn.IsEnabled(canMutate);
         }
         if (removeSelectedBtn) removeSelectedBtn.IsEnabled(canMutate && ruleList && ruleList.SelectedIndex() >= 0);
         if (defaultCompression) defaultCompression.IsEnabled(canMutate);
         if (defaultCrypt) defaultCrypt.IsEnabled(canMutate);
+        if (defaultPack) defaultPack.IsEnabled(canMutate);
         if (defaultPreview) defaultPreview.IsEnabled(canMutate);
         if (defaultSplit) defaultSplit.IsEnabled(canMutate);
-        if (ruleKind) ruleKind.IsEnabled(!value);
-        if (rulePath) rulePath.IsEnabled(!value);
+        if (ruleKind) ruleKind.IsEnabled(!value && configured);
+        if (rulePath) rulePath.IsEnabled(!value && configured);
+        if (previewPathInput) previewPathInput.IsEnabled(!value && configured);
         if (ruleCompression) ruleCompression.IsEnabled(canMutate);
         if (ruleCrypt) ruleCrypt.IsEnabled(canMutate);
+        if (rulePack) rulePack.IsEnabled(canMutate);
         if (rulePreview) rulePreview.IsEnabled(canMutate);
         if (ruleSplit) ruleSplit.IsEnabled(canMutate);
-        if (ruleList) ruleList.IsEnabled(!value);
+        if (ruleList) ruleList.IsEnabled(!value && configured);
     }
 
     void load_rule_into_form(RuleItem const& item) {
@@ -687,80 +1237,203 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
         if (rulePath) rulePath.Text(hstring(item.path));
         if (ruleCompression) ruleCompression.SelectedIndex(compression_rule_index(item.compression));
         if (ruleCrypt) ruleCrypt.SelectedIndex(tri_bool_index(item.contentCrypt));
+        if (rulePack) rulePack.SelectedIndex(tri_bool_index(item.pack));
         if (rulePreview) rulePreview.SelectedIndex(tri_bool_index(item.selfPreview));
         if (ruleSplit) ruleSplit.SelectedIndex(split_rule_index(item.splitMode));
     }
 
+    void render_rule_list(std::vector<RuleItem> const& rules) {
+        if (!ruleList) return;
+        auto theme = current_theme();
+        suppressRuleSelection = true;
+        std::wstring currentTyped = rulePath ? std::wstring(rulePath.Text()) : std::wstring{};
+        int matchIdx = -1;
+        ruleList.Items().Clear();
+
+        if (emptyRulesHint) {
+            emptyRulesHint.Visibility(rules.empty() ? Visibility::Visible : Visibility::Collapsed);
+        }
+        std::wstring countText = std::to_wstring(rules.size()) + tr_text(L" rules", L" 条规则");
+        rulesCountPill.set(countText, rules.empty() ? PillTone::Neutral : PillTone::Accent, theme);
+
+        for (size_t i = 0; i < rules.size(); ++i) {
+            auto const& item = rules[i];
+            auto fullStr = format_rule_row(item);
+
+            Grid rowGrid;
+            rowGrid.ColumnSpacing(10);
+            col_def(rowGrid, GridUnitType::Auto);
+            col_def(rowGrid, GridUnitType::Star);
+
+            auto icon = glyph(item.kind == L"file" ? L"\uE8A5" : L"\uE8B7", 16);
+            icon.Foreground(accent_brush(theme));
+            icon.VerticalAlignment(VerticalAlignment::Top);
+            icon.Margin({0, 3, 0, 0});
+            Grid::SetColumn(icon, 0);
+            rowGrid.Children().Append(icon);
+
+            StackPanel rowBody;
+            rowBody.Spacing(5);
+            TextBlock pathBlock;
+            pathBlock.Text(hstring(item.path));
+            pathBlock.FontSize(13);
+            pathBlock.FontWeight(Microsoft::UI::Text::FontWeights::SemiBold());
+            pathBlock.TextWrapping(TextWrapping::NoWrap);
+            pathBlock.TextTrimming(TextTrimming::CharacterEllipsis);
+            pathBlock.MaxLines(1);
+            rowBody.Children().Append(pathBlock);
+
+            auto badges = rule_badge_tokens(item);
+            StackPanel badgeRows;
+            badgeRows.Spacing(4);
+            StackPanel currentRow;
+            currentRow.Orientation(Orientation::Horizontal);
+            currentRow.Spacing(6);
+            int inRow = 0;
+            for (auto const& [label, tone] : badges) {
+                if (inRow == 3) {
+                    badgeRows.Children().Append(currentRow);
+                    currentRow = StackPanel();
+                    currentRow.Orientation(Orientation::Horizontal);
+                    currentRow.Spacing(6);
+                    inRow = 0;
+                }
+                auto pill = make_pill(label, tone, theme, nullptr, 11.0);
+                pill.border.Padding({7, 2, 7, 2});
+                pill.border.CornerRadius({6, 6, 6, 6});
+                currentRow.Children().Append(pill.border);
+                ++inRow;
+            }
+            if (inRow > 0) badgeRows.Children().Append(currentRow);
+            rowBody.Children().Append(badgeRows);
+
+            Grid::SetColumn(rowBody, 1);
+            rowGrid.Children().Append(rowBody);
+
+            ListViewItem row;
+            row.Content(rowGrid);
+            row.MinHeight(48);
+            row.Padding({10, 7, 10, 7});
+            row.Margin({0, 2, 0, 2});
+            row.CornerRadius({8, 8, 8, 8});
+            row.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+            ToolTipService::SetToolTip(row, box_value(hstring(fullStr)));
+            Automation::AutomationProperties::SetName(row, hstring(fullStr));
+            ruleList.Items().Append(row);
+
+            if (!currentTyped.empty() && _wcsicmp(item.path.c_str(), currentTyped.c_str()) == 0) {
+                matchIdx = static_cast<int>(i);
+            }
+        }
+        if (matchIdx >= 0) ruleList.SelectedIndex(matchIdx);
+        suppressRuleSelection = false;
+        if (removeSelectedBtn) removeSelectedBtn.IsEnabled(!busy && qualifiedSnapshot && ruleList.SelectedIndex() >= 0);
+    }
+
+    void render_target_preview(TargetView const& t) {
+        auto theme = current_theme();
+        if (resolvedSummary) resolvedSummary.Text(hstring(format_effective_summary(t)));
+        if (!previewSubject || !previewPipelineRow || !previewRouteText || !previewGlyphsText) return;
+
+        previewPipelineRow.Children().Clear();
+        if (!t.present) {
+            previewSubject.Text(hstring(tr_text(L"No path checked yet", L"尚未检查目标路径")));
+            auto hintPill = make_pill(tr_text(L"Enter a path above and press Enter", L"输入路径并按回车查看流水线"), PillTone::Neutral, theme);
+            previewPipelineRow.Children().Append(hintPill.border);
+            previewRouteText.Text(hstring(tr_text(L"Thumbnail route: —", L"缩略图路由：—")));
+            previewGlyphsText.Text(hstring(tr_text(L"Expected Explorer badges: —", L"资源管理器预期角标：—")));
+            return;
+        }
+
+        std::wstring subject;
+        if (t.isRoot) {
+            subject = tr_text(L"Workspace root (default pipeline)", L"工作区根目录（默认流水线）");
+        } else {
+            subject = (t.kind == L"file" ? tr_text(L"File: ", L"单文件：") : tr_text(L"Subfolder: ", L"子文件夹：")) + t.relativePath;
+            subject += t.existsLocally
+                ? tr_text(L" · exists locally", L" · 本地已存在")
+                : tr_text(L" · rule pre-configured", L" · 预配置规则");
+        }
+        previewSubject.Text(hstring(subject));
+
+        auto const& e = t.effective;
+        auto add_arrow = [&]() {
+            auto arr = raw_text(L"→", 12, true);
+            arr.VerticalAlignment(VerticalAlignment::Center);
+            apply_secondary_foreground(arr);
+            previewPipelineRow.Children().Append(arr);
+        };
+
+        // Stage 1: Compression
+        std::wstring s1 = (e.compression == L"gzip") ? tr_text(L"Compress: Gzip", L"压缩: Gzip")
+                        : (e.compression == L"zstd") ? tr_text(L"Compress: Zstd", L"压缩: Zstd")
+                        : tr_text(L"Raw bytes", L"原始直传");
+        previewPipelineRow.Children().Append(
+            make_pill(s1, (e.compression == L"gzip" || e.compression == L"zstd") ? PillTone::Accent : PillTone::Neutral, theme).border);
+
+        add_arrow();
+
+        // Stage 2: Encryption
+        std::wstring s2 = e.contentCrypt ? tr_text(L"Encrypt: On", L"加密: 开启") : tr_text(L"Plaintext", L"明文");
+        previewPipelineRow.Children().Append(
+            make_pill(s2, e.contentCrypt ? PillTone::Success : PillTone::Neutral, theme).border);
+
+        add_arrow();
+
+        // Stage 3: Pack / Split
+        std::wstring s3;
+        PillTone s3Tone = PillTone::Neutral;
+        bool hasSplit = (e.splitMode == L"rclone_simple_json" || e.splitMode == L"rclone" ||
+                         e.splitMode == L"open_list_folder" || e.splitMode == L"openlist");
+        if (e.pack && hasSplit) {
+            s3 = tr_text(L"Pack + Split (", L"打包 + 分块 (") + format_split_label(e.splitMode) + L")";
+            s3Tone = PillTone::Warning;
+        } else if (e.pack) {
+            s3 = tr_text(L"Data Pack", L"小文件打包");
+            s3Tone = PillTone::Accent;
+        } else if (hasSplit) {
+            s3 = tr_text(L"Split: ", L"分块: ") + format_split_label(e.splitMode) +
+                 L" (≥" + format_byte_size(e.splitThresholdBytes) + L")";
+            s3Tone = PillTone::Warning;
+        } else {
+            s3 = tr_text(L"Direct object", L"直存对象");
+        }
+        previewPipelineRow.Children().Append(make_pill(s3, s3Tone, theme).border);
+
+        previewRouteText.Text(hstring(
+            tr_text(L"Thumbnail route: ", L"缩略图路由：") + format_preview_route(e.previewRoute)));
+        previewGlyphsText.Text(hstring(
+            tr_text(L"Expected Explorer badges: ", L"资源管理器预期角标：") + format_expected_explorer_glyphs(e)));
+    }
+
     void apply_snapshot(PolicySnapshot const& snap, bool syncFormToTarget) {
+        lastSnapshot = snap;
         policyRevision = snap.policyRevision;
         splitRevision = snap.splitRevision;
-        // Keep the originally bound workspace; a reply never retargets the operation.
+        lastDefaultPack = snap.defaults.pack;
 
-        std::wstring scopeText = surface == Surface::ManagedLocal
-            ? tr_text(L"Managed Local repository (compression and content encryption policy; split and thumbnail settings do not prove execution) · Policy rev ",
-                      L"受管理本地仓库（压缩与内容加密策略；切块与缩略图配置不代表已执行） · 策略版本 ")
-            : tr_text(L"Read-only workspace policy preview (transfer integration not verified) · Policy rev ",
-                      L"工作区只读策略预览（传输集成尚未验证） · 策略版本 ");
-        scopeText += std::to_wstring(snap.policyRevision) +
-                     tr_text(L", Split rev ", L"，切块策略版本 ") + std::to_wstring(snap.splitRevision) +
-                     tr_text(L" · Root: ", L" · 根目录：") + snap.workspaceRoot;
-        if (surfaceSummary) surfaceSummary.Text(hstring(scopeText));
+        update_header_badges(&snap);
+
+        if (surfaceSummary) {
+            auto rootLabel = tr_text(L"Workspace root: ", L"工作区根目录：") + snap.workspaceRoot;
+            surfaceSummary.Text(hstring(rootLabel));
+            ToolTipService::SetToolTip(surfaceSummary, box_value(hstring(snap.workspaceRoot)));
+        }
         if (readonlyDefaultsSummary) readonlyDefaultsSummary.Text(hstring(format_defaults_summary(snap.defaults)));
 
         if (defaultCompression) defaultCompression.SelectedIndex(compression_default_index(snap.defaults.compression));
         if (defaultCrypt) defaultCrypt.IsOn(snap.defaults.contentCrypt);
+        if (defaultPack) defaultPack.IsOn(snap.defaults.pack);
         if (defaultPreview) defaultPreview.IsOn(snap.defaults.selfPreview);
         if (defaultSplit) defaultSplit.SelectedIndex(split_default_index(snap.defaults.splitMode));
+        if (defaultSplitDetail) {
+            std::wstring detail = tr_text(L"Threshold ≥ ", L"触发阈值 ≥ ") + format_byte_size(snap.defaults.splitThresholdBytes) +
+                                  tr_text(L" · Part size ", L" · 分片大小 ") + format_byte_size(snap.defaults.splitPartBytes);
+            defaultSplitDetail.Text(hstring(detail));
+        }
 
         currentRules = snap.rules;
-        if (ruleList) {
-            suppressRuleSelection = true;
-            std::wstring currentTyped = rulePath ? std::wstring(rulePath.Text()) : std::wstring{};
-            int matchIdx = -1;
-            ruleList.Items().Clear();
-            for (size_t i = 0; i < currentRules.size(); ++i) {
-                auto const& item = currentRules[i];
-                auto titleStr = format_rule_title(item);
-                auto detailStr = format_rule_detail(item);
-                auto fullStr = format_rule_row(item);
-
-                StackPanel rowBody;
-                rowBody.Spacing(2);
-                rowBody.Padding({0, 2, 0, 2});
-                TextBlock titleBlock;
-                titleBlock.Text(hstring(titleStr));
-                titleBlock.FontSize(13);
-                titleBlock.FontWeight(Microsoft::UI::Text::FontWeights::SemiBold());
-                titleBlock.TextWrapping(TextWrapping::NoWrap);
-                titleBlock.TextTrimming(TextTrimming::CharacterEllipsis);
-                titleBlock.MaxLines(1);
-                rowBody.Children().Append(titleBlock);
-
-                TextBlock detailBlock;
-                detailBlock.Text(hstring(detailStr));
-                detailBlock.FontSize(12);
-                detailBlock.TextWrapping(TextWrapping::Wrap);
-                apply_secondary_foreground(detailBlock);
-                rowBody.Children().Append(detailBlock);
-
-                ListViewItem row;
-                row.Content(rowBody);
-                row.MinHeight(44);
-                row.Padding({10, 6, 10, 6});
-                row.Margin({0, 2, 0, 2});
-                row.CornerRadius({6, 6, 6, 6});
-                row.HorizontalContentAlignment(HorizontalAlignment::Stretch);
-                ToolTipService::SetToolTip(row, box_value(hstring(fullStr)));
-                Automation::AutomationProperties::SetName(row, hstring(fullStr));
-                ruleList.Items().Append(row);
-                if (!currentTyped.empty() && _wcsicmp(item.path.c_str(), currentTyped.c_str()) == 0) {
-                    matchIdx = static_cast<int>(i);
-                }
-            }
-            if (matchIdx >= 0) ruleList.SelectedIndex(matchIdx);
-            suppressRuleSelection = false;
-            if (removeSelectedBtn) removeSelectedBtn.IsEnabled(!busy && qualifiedSnapshot && surface == Surface::ManagedLocal && ruleList.SelectedIndex() >= 0);
-        }
+        render_rule_list(currentRules);
 
         if (snap.target.present && syncFormToTarget) {
             if (!snap.target.isRoot) {
@@ -783,28 +1456,28 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
                     blank.path = snap.target.relativePath;
                     load_rule_into_form(blank);
                 }
-            } else if (rulePath) {
-                rulePath.Text(L"");
+                if (previewPathInput) previewPathInput.Text(hstring(snap.target.relativePath));
+            } else {
+                if (rulePath) rulePath.Text(L"");
+                if (previewPathInput) previewPathInput.Text(L"");
             }
         }
-        if (resolvedSummary) resolvedSummary.Text(hstring(format_effective_summary(snap.target)));
+        render_target_preview(snap.target);
     }
 
     winrt::fire_and_forget execute_async(CliRequest req, bool syncFormToTarget, std::wstring okMessage) {
         auto self = shared_from_this();
         winrt::apartment_context ui_thread;
-        if (self->busy || self->closed) co_return;
-        if (req.verb != CliVerb::Get && self->surface == Surface::OrdinaryWorkspace) {
-            self->set_status(friendly_error(L"ordinary-preview-only"), InfoBarSeverity::Warning);
-            co_return;
-        }
+        if (self->busy || self->closed || !self->is_configured()) co_return;
         if (req.verb != CliVerb::Get && !self->qualifiedSnapshot) {
-            self->set_status(tr_text(L"Select 'Refresh policy' above before saving.", L"请先点击上方“刷新策略”后再保存。"), InfoBarSeverity::Warning);
+            self->set_status(tr_text(L"Select 'Refresh policy' before saving.", L"请先点击“刷新策略”后再保存。"), InfoBarSeverity::Warning);
             co_return;
         }
+        const uint64_t epoch = self->requestEpoch;
         req.surface = self->surface;
         req.workspace = self->workspace;
         req.state = self->stateDir;
+        req.storageConfig = self->storageConfig;
         req.expectedRevision = self->policyRevision;
         req.expectedSplitRevision = self->splitRevision;
         std::wstring masterCopy = self->master;
@@ -813,8 +1486,8 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
         self->set_busy(true);
         self->set_status(
             req.verb == CliVerb::Get
-                ? tr_text(L"Loading verified preprocessor policy…", L"正在读取经校验的透明预处理策略…")
-                : tr_text(L"Applying verified preprocessor policy operation…", L"正在执行经校验的透明预处理策略操作…"),
+                ? tr_text(L"Loading workspace preprocessor policy…", L"正在读取工作区透明预处理策略…")
+                : tr_text(L"Saving preprocessor policy changes…", L"正在保存透明预处理策略…"),
             InfoBarSeverity::Informational);
         PolicySnapshot snap;
         co_await winrt::resume_background();
@@ -825,6 +1498,23 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
         }
         co_await ui_thread;
         if (self->closed) co_return;
+        if (self->requestEpoch != epoch) {
+            self->set_busy(false);
+            if (self->pendingRefresh && self->is_configured()) {
+                self->pendingRefresh = false;
+                auto nextTarget = std::move(self->pendingTarget);
+                self->pendingTarget.clear();
+                CliRequest nextReq;
+                nextReq.verb = CliVerb::Get;
+                nextReq.target = nextTarget;
+                self->execute_async(
+                    std::move(nextReq),
+                    !nextTarget.empty(),
+                    tr_text(L"Workspace preprocessor policy loaded.", L"已加载工作区透明预处理策略。"));
+            }
+            co_return;
+        }
+
         bool benignTargetError = (req.verb == CliVerb::Get) &&
             (snap.failure == L"outside-workspace" || snap.failure == L"invalid-path-or-rule" ||
              snap.failure == L"kind-mismatch" || snap.failure == L"reparse-point");
@@ -833,7 +1523,7 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
             self->set_busy(false);
             self->set_status(
                 friendly_error(snap.failure),
-                benignTargetError || snap.failure == L"revision-conflict" || snap.failure == L"mutation-uncertain"
+                benignTargetError || snap.failure == L"revision-conflict" || snap.failure == L"mutation-uncertain" || snap.failure == L"ordinary-preview-only"
                     ? InfoBarSeverity::Warning
                     : InfoBarSeverity::Error);
             co_return;
@@ -841,7 +1531,7 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
         if (snap.workspaceRoot.empty() || !setup_ui::path_within(snap.workspaceRoot, self->workspace.wstring()) || !setup_ui::path_within(self->workspace.wstring(), snap.workspaceRoot)) {
             self->qualifiedSnapshot = false;
             self->set_busy(false);
-            self->set_status(tr_text(L"Current root identity did not match. Reopen this workspace.", L"当前工作区根目录不匹配，请重新打开。"), InfoBarSeverity::Error);
+            self->set_status(tr_text(L"Current workspace root identity did not match. Reopen this workspace.", L"当前工作区根目录不匹配，请重新打开工作区。"), InfoBarSeverity::Error);
             co_return;
         }
         self->qualifiedSnapshot = true;
@@ -851,25 +1541,39 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
         if (req.verb != CliVerb::Get && self->onSavedCallback) {
             try { self->onSavedCallback(); } catch (...) {}
         }
+        if (self->pendingRefresh && self->is_configured()) {
+            self->pendingRefresh = false;
+            auto nextTarget = std::move(self->pendingTarget);
+            self->pendingTarget.clear();
+            CliRequest nextReq;
+            nextReq.verb = CliVerb::Get;
+            nextReq.target = nextTarget;
+            self->execute_async(
+                std::move(nextReq),
+                !nextTarget.empty(),
+                tr_text(L"Workspace preprocessor policy refreshed.", L"已刷新工作区透明预处理策略。"));
+        }
     }
 
-    void trigger_preview_target() {
-        if (busy || closed) return;
-        auto typed = rulePath ? std::wstring(rulePath.Text()) : std::wstring{};
+    void trigger_preview_target(std::wstring explicitTarget = L"", bool fromRuleBox = false) {
+        if (busy || closed || !is_configured()) return;
+        std::wstring typed = explicitTarget;
         if (typed.empty()) {
-            set_status(friendly_error(L"invalid-path-or-rule"), InfoBarSeverity::Warning);
-            return;
+            if (fromRuleBox && rulePath) typed = std::wstring(rulePath.Text());
+            else if (previewPathInput) typed = std::wstring(previewPathInput.Text());
         }
+        if (previewPathInput && fromRuleBox) previewPathInput.Text(hstring(typed));
+        // Empty path resolves workspace root effective pipeline (useful for live testing!).
         CliRequest req;
         req.verb = CliVerb::Get;
-        req.target = typed;
+        req.target = typed.empty() ? workspace.wstring() : typed;
         execute_async(std::move(req), false,
                       tr_text(L"Resolved effective preprocessor pipeline for target path.",
                               L"已解析目标路径的最终生效预处理流水线。"));
     }
 
     void browse_workspace_item(bool pickFolder) {
-        if (busy || closed) return;
+        if (busy || closed || !is_configured()) return;
         try {
             auto picker = create_instance<IFileOpenDialog>(CLSID_FileOpenDialog);
             DWORD opts = 0;
@@ -908,6 +1612,7 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
             }
             if (ruleKind) ruleKind.SelectedIndex(pickFolder ? 0 : 1);
             if (rulePath) rulePath.Text(hstring(rel));
+            if (previewPathInput) previewPathInput.Text(hstring(rel));
             CliRequest req;
             req.verb = CliVerb::Get;
             req.target = chosenCanon.wstring();
@@ -920,11 +1625,942 @@ struct DialogState : std::enable_shared_from_this<DialogState> {
     }
 };
 
-inline std::weak_ptr<DialogState> g_active_dialog;
+using DialogState = EditorState;
 
-inline bool retarget_open_dialog(std::wstring const& targetPath,Surface surface,fs::path const& workspace,fs::path const& stateDir,HWND owner) {
+// Builds the responsive 2-column grid (collapses to 1-column below 380 DIP so zero clipping at 700px / 150%-200% DPI).
+inline void bind_responsive_two_column(
+    Grid const& grid,
+    std::vector<FrameworkElement> items,
+    double breakpoint = 380.0)
+{
+    auto stacked = std::make_shared<bool>(false);
+    auto applyLayout = [grid, items = std::move(items)](bool oneCol) {
+        grid.ColumnDefinitions().Clear();
+        grid.RowDefinitions().Clear();
+        if (oneCol) {
+            col_def(grid, GridUnitType::Star);
+            for (size_t i = 0; i < items.size(); ++i) {
+                row_def(grid, GridUnitType::Auto);
+                Grid::SetRow(items[i], static_cast<int32_t>(i));
+                Grid::SetColumn(items[i], 0);
+                Grid::SetColumnSpan(items[i], 1);
+            }
+        } else {
+            col_def(grid, GridUnitType::Star);
+            col_def(grid, GridUnitType::Star);
+            size_t rows = (items.size() + 1) / 2;
+            for (size_t r = 0; r < rows; ++r) row_def(grid, GridUnitType::Auto);
+            for (size_t i = 0; i < items.size(); ++i) {
+                int32_t row = static_cast<int32_t>(i / 2);
+                int32_t col = static_cast<int32_t>(i % 2);
+                Grid::SetRow(items[i], row);
+                Grid::SetColumn(items[i], col);
+                bool spanFull = (col == 0 && i + 1 == items.size());
+                Grid::SetColumnSpan(items[i], spanFull ? 2 : 1);
+            }
+        }
+    };
+    applyLayout(false);
+    grid.SizeChanged([stacked, applyLayout, breakpoint](auto&&, SizeChangedEventArgs const& e) {
+        double w = static_cast<double>(e.NewSize().Width);
+        if (!std::isfinite(w) || w <= 0.0) return;
+        bool wantOneCol = (w < breakpoint);
+        if (wantOneCol != *stacked) {
+            *stacked = wantOneCol;
+            applyLayout(wantOneCol);
+        }
+    });
+}
+
+// Populates the shared sleek WinUI 3 Fluent editor cards (Header/Status, Card 1 Defaults,
+// Card 2 Per-Folder/Per-File Rules + List, Card 3 Live Effective Pipeline Preview).
+inline void populate_editor_cards(
+    std::shared_ptr<EditorState> const& state,
+    StackPanel const& host,
+    ElementTheme theme,
+    bool includeStatusCard)
+{
+    auto weakState = std::weak_ptr<EditorState>(state);
+
+    // 0. Header & Status Card (for Embedded Page; modal dialog pins status controls above ScrollViewer)
+    if (includeStatusCard) {
+        StackPanel statusBody;
+        statusBody.Spacing(10);
+
+        Grid topRow;
+        topRow.ColumnSpacing(10);
+        col_def(topRow, GridUnitType::Star);
+        col_def(topRow, GridUnitType::Auto);
+
+        StackPanel badgesArea;
+        badgesArea.Spacing(6);
+
+        StackPanel primaryPills;
+        primaryPills.Orientation(Orientation::Horizontal);
+        primaryPills.Spacing(6);
+        state->backendBadge = make_pill(
+            format_backend_badge(state->surface, state->modeLabel, L"", state->isConnected),
+            PillTone::Accent, theme, L"PreprocessorBackendBadge");
+        primaryPills.Children().Append(state->backendBadge.border);
+
+        state->revisionPill = make_pill(
+            tr_text(L"Policy v—", L"策略 v—"),
+            PillTone::Neutral, theme, L"PreprocessorPolicyRevisionPill");
+        primaryPills.Children().Append(state->revisionPill.border);
+        badgesArea.Children().Append(primaryPills);
+
+        StackPanel secondaryPills;
+        secondaryPills.Orientation(Orientation::Horizontal);
+        secondaryPills.Spacing(6);
+        state->keyReadinessPill = make_pill(
+            tr_text(L"Checking…", L"检查中…"),
+            PillTone::Neutral, theme, L"PreprocessorKeyReadinessPill");
+        secondaryPills.Children().Append(state->keyReadinessPill.border);
+        badgesArea.Children().Append(secondaryPills);
+
+        Grid::SetColumn(badgesArea, 0);
+        topRow.Children().Append(badgesArea);
+
+        state->refreshBtn = Button();
+        state->refreshBtn.Padding({12, 7, 12, 7});
+        state->refreshBtn.VerticalAlignment(VerticalAlignment::Top);
+        StackPanel refreshContent;
+        refreshContent.Orientation(Orientation::Horizontal);
+        refreshContent.Spacing(6);
+        auto refreshIc = glyph(L"\uE72C", 14);
+        refreshIc.VerticalAlignment(VerticalAlignment::Center);
+        auto refreshLbl = raw_text(hstring(tr_text(L"Refresh policy", L"刷新策略")), 13);
+        refreshLbl.VerticalAlignment(VerticalAlignment::Center);
+        refreshContent.Children().Append(refreshIc);
+        refreshContent.Children().Append(refreshLbl);
+        state->refreshBtn.Content(refreshContent);
+        Automation::AutomationProperties::SetAutomationId(state->refreshBtn, L"RefreshProcessorPolicyButton");
+        Automation::AutomationProperties::SetName(state->refreshBtn, hstring(tr_text(L"Refresh policy", L"刷新策略")));
+        state->refreshBtn.Click([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) {
+                CliRequest req;
+                req.verb = CliVerb::Get;
+                if (live->previewPathInput && !live->previewPathInput.Text().empty())
+                    req.target = std::wstring(live->previewPathInput.Text());
+                else if (live->rulePath && !live->rulePath.Text().empty())
+                    req.target = std::wstring(live->rulePath.Text());
+                live->execute_async(std::move(req), false,
+                                    tr_text(L"Workspace preprocessor policy refreshed.",
+                                            L"已刷新工作区透明预处理策略。"));
+            }
+        });
+        Grid::SetColumn(state->refreshBtn, 1);
+        topRow.Children().Append(state->refreshBtn);
+        statusBody.Children().Append(topRow);
+
+        state->surfaceSummary = raw_text(hstring(tr_text(L"Loading workspace preprocessor policy…", L"正在读取工作区透明预处理策略…")), 12);
+        state->surfaceSummary.TextWrapping(TextWrapping::NoWrap);
+        state->surfaceSummary.TextTrimming(TextTrimming::CharacterEllipsis);
+        state->surfaceSummary.MaxLines(1);
+        state->surfaceSummary.IsTextSelectionEnabled(true);
+        apply_secondary_foreground(state->surfaceSummary);
+        Automation::AutomationProperties::SetAutomationId(state->surfaceSummary, L"PreprocessorPolicySurfaceSummary");
+        statusBody.Children().Append(state->surfaceSummary);
+
+        state->scopeText = raw_text(hstring(format_execution_scope_message(state->surface, state->modeLabel, state->storageConfig, L"")), 12.5);
+        state->scopeText.TextWrapping(TextWrapping::Wrap);
+        state->scopeText.IsTextSelectionEnabled(true);
+        state->scopeBar = InfoBar();
+        state->scopeBar.IsClosable(false);
+        state->scopeBar.IsOpen(true);
+        state->scopeBar.Severity(InfoBarSeverity::Informational);
+        state->scopeBar.Content(state->scopeText);
+        Automation::AutomationProperties::SetAutomationId(state->scopeBar, L"PreprocessorScopeInfoBar");
+        statusBody.Children().Append(state->scopeBar);
+
+        state->progress = ProgressBar();
+        state->progress.IsIndeterminate(true);
+        state->progress.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(state->progress, L"PreprocessorProgressBar");
+        statusBody.Children().Append(state->progress);
+
+        state->statusText = raw_text(L"", 13);
+        state->statusText.TextWrapping(TextWrapping::Wrap);
+        state->statusText.IsTextSelectionEnabled(true);
+        Automation::AutomationProperties::SetAutomationId(state->statusText, L"PreprocessorPolicyStatusText");
+        Automation::AutomationProperties::SetLiveSetting(state->statusText, Automation::Peers::AutomationLiveSetting::Polite);
+
+        state->statusBar = InfoBar();
+        state->statusBar.IsClosable(false);
+        state->statusBar.IsOpen(false);
+        state->statusBar.Severity(InfoBarSeverity::Informational);
+        state->statusBar.Content(state->statusText);
+        Automation::AutomationProperties::SetAutomationId(state->statusBar, L"PreprocessorStatusInfoBar");
+        statusBody.Children().Append(state->statusBar);
+
+        host.Children().Append(make_themed_card(statusBody, L"PreprocessorStatusCard"));
+    }
+
+    // 1. Card 1 — Workspace Default Preprocessors
+    {
+        StackPanel defaultSection;
+        defaultSection.Spacing(12);
+        defaultSection.Children().Append(make_card_header(
+            L"\uE9E9",
+            tr_text(L"1. Workspace default preprocessors", L"1. 工作区默认预处理规则"),
+            theme, state->accentIcons));
+
+        auto defaultHint = raw_text(hstring(tr_text(
+            L"All subfolders and files inherit these defaults unless overridden by a more specific folder or file rule below.",
+            L"未单独配置规则的子文件夹与文件默认继承此处策略；可在下方为特定目录或单文件单独覆写任意阶段。")), 12.5);
+        apply_secondary_foreground(defaultHint);
+        defaultSection.Children().Append(defaultHint);
+
+        Grid defaultsGrid;
+        defaultsGrid.ColumnSpacing(12);
+        defaultsGrid.RowSpacing(10);
+
+        // Tile 1: Compression
+        StackPanel compTile;
+        compTile.Spacing(4);
+        auto defaultCompHeader = tr_text(L"Compression", L"压缩算法");
+        state->defaultCompression = ComboBox();
+        state->defaultCompression.Header(box_value(hstring(defaultCompHeader)));
+        state->defaultCompression.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->defaultCompression, L"DefaultCompression");
+        Automation::AutomationProperties::SetName(state->defaultCompression, hstring(defaultCompHeader));
+        for (auto const& item : {
+                 tr_text(L"Off (raw bytes)", L"关闭 (原始字节)"),
+                 std::wstring(L"Gzip"),
+                 std::wstring(L"Zstd")})
+            state->defaultCompression.Items().Append(box_value(hstring(item)));
+        state->defaultCompression.SelectedIndex(0);
+        compTile.Children().Append(state->defaultCompression);
+
+        // Tile 2: Large-File Split V2
+        StackPanel splitTile;
+        splitTile.Spacing(4);
+        auto defaultSplitHeader = tr_text(L"Large-file split (V2)", L"大文件分块 (V2)");
+        state->defaultSplit = ComboBox();
+        state->defaultSplit.Header(box_value(hstring(defaultSplitHeader)));
+        state->defaultSplit.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->defaultSplit, L"DefaultSplitMode");
+        Automation::AutomationProperties::SetName(state->defaultSplit, hstring(defaultSplitHeader));
+        for (auto const& item : {
+                 tr_text(L"Off", L"关闭"),
+                 tr_text(L"rclone chunker (Simple JSON)", L"rclone chunker (Simple JSON)"),
+                 tr_text(L"OpenList (.folder)", L"OpenList (.folder)")})
+            state->defaultSplit.Items().Append(box_value(hstring(item)));
+        state->defaultSplit.SelectedIndex(0);
+        splitTile.Children().Append(state->defaultSplit);
+
+        state->defaultSplitDetail = raw_text(hstring(tr_text(
+            L"Threshold ≥ 1 GiB · Part size 256 MiB",
+            L"触发阈值 ≥ 1 GiB · 分片大小 256 MiB")), 11.5);
+        apply_secondary_foreground(state->defaultSplitDetail);
+        splitTile.Children().Append(state->defaultSplitDetail);
+
+        // Tile 3: Content Encryption
+        auto cryptTile = make_toggle_tile(
+            state->defaultCrypt,
+            tr_text(L"Content encryption", L"内容加密"),
+            tr_text(L"rclone / OpenList transparent crypt", L"rclone / OpenList 透明加密"),
+            L"DefaultContentCrypt");
+
+        // Tile 4: Small-File Data Pack
+        auto packTile = make_toggle_tile(
+            state->defaultPack,
+            tr_text(L"Small-file data pack", L"小文件打包"),
+            tr_text(L"Enable immutable small-file packing", L"启用不可变小文件打包"),
+            L"DefaultDataPack");
+
+        // Tile 5: Encrypted Self-Hosted Preview
+        auto previewTile = make_toggle_tile(
+            state->defaultPreview,
+            tr_text(L"Self-hosted encrypted preview", L"加密缩略图自托管"),
+            tr_text(L"Generate & host encrypted thumbnails privately", L"加密缩略图自托管，避免明文泄露给网盘服务端"),
+            L"DefaultSelfPreview");
+
+        defaultsGrid.Children().Append(compTile);
+        defaultsGrid.Children().Append(splitTile);
+        defaultsGrid.Children().Append(cryptTile);
+        defaultsGrid.Children().Append(packTile);
+        defaultsGrid.Children().Append(previewTile);
+        bind_responsive_two_column(defaultsGrid, {compTile, splitTile, cryptTile, packTile, previewTile}, 380.0);
+        defaultSection.Children().Append(defaultsGrid);
+
+        auto saveDefaultLabel = tr_text(L"Save workspace defaults", L"保存工作区默认策略");
+        state->saveDefaultBtn = button(hstring(saveDefaultLabel));
+        state->saveDefaultBtn.HorizontalAlignment(HorizontalAlignment::Left);
+        state->saveDefaultBtn.Padding({18, 9, 18, 9});
+        apply_accent_style(state->saveDefaultBtn);
+        Automation::AutomationProperties::SetAutomationId(state->saveDefaultBtn, L"PreprocessorSaveDefaults");
+        Automation::AutomationProperties::SetName(state->saveDefaultBtn, hstring(saveDefaultLabel));
+        state->saveDefaultBtn.Click([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) {
+                CliRequest req;
+                req.verb = CliVerb::SetDefault;
+                req.compression = compression_default_token(live->defaultCompression.SelectedIndex());
+                req.contentCrypt = live->defaultCrypt.IsOn() ? L"on" : L"off";
+                bool packOn = live->defaultPack && live->defaultPack.IsOn();
+                if (live->surface == Surface::OrdinaryWorkspace || packOn || live->lastDefaultPack) {
+                    req.pack = packOn ? L"on" : L"off";
+                } else {
+                    req.pack = L"inherit";
+                }
+                req.selfPreview = live->defaultPreview.IsOn() ? L"on" : L"off";
+                req.splitMode = split_default_token(live->defaultSplit.SelectedIndex());
+                if (live->previewPathInput && !live->previewPathInput.Text().empty())
+                    req.target = std::wstring(live->previewPathInput.Text());
+                else if (live->rulePath && !live->rulePath.Text().empty())
+                    req.target = std::wstring(live->rulePath.Text());
+                live->execute_async(std::move(req), false,
+                                    tr_text(L"Workspace default preprocessor policy saved.",
+                                            L"工作区默认透明预处理策略已保存。"));
+            }
+        });
+        defaultSection.Children().Append(state->saveDefaultBtn);
+
+        host.Children().Append(make_themed_card(defaultSection, L"PreprocessorDefaultsCard"));
+    }
+
+    // 2. Card 2 — Per-Folder & Per-File Rules
+    {
+        StackPanel ruleSection;
+        ruleSection.Spacing(12);
+        ruleSection.Children().Append(make_card_header(
+            L"\uE8B7",
+            tr_text(L"2. Per-folder & per-file rules", L"2. 按子目录 / 单文件独立规则"),
+            theme, state->accentIcons));
+
+        auto ruleHint = raw_text(hstring(tr_text(
+            L"Precedence: Workspace defaults → shallowest folder → deepest folder → exact file. Choose 'Inherit default' to keep parent settings or override any stage independently.",
+            L"生效优先级：工作区默认 → 上级子目录 → 最深子目录 → 精确单文件。选择“继承默认”保留上级设置，或按阶段单独开启 / 关闭。")), 12.5);
+        apply_secondary_foreground(ruleHint);
+        ruleSection.Children().Append(ruleHint);
+
+        // Scope + Path row
+        Grid targetGrid;
+        targetGrid.ColumnSpacing(12);
+        targetGrid.RowSpacing(10);
+
+        auto ruleKindHeader = tr_text(L"Rule scope", L"规则范围");
+        state->ruleKind = ComboBox();
+        state->ruleKind.Header(box_value(hstring(ruleKindHeader)));
+        state->ruleKind.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->ruleKind, L"RuleTargetKind");
+        Automation::AutomationProperties::SetName(state->ruleKind, hstring(ruleKindHeader));
+        state->ruleKind.Items().Append(box_value(hstring(tr_text(L"Subfolder (recursive)", L"子文件夹（递归）"))));
+        state->ruleKind.Items().Append(box_value(hstring(tr_text(L"Single file (exact)", L"单个文件（精确）"))));
+        state->ruleKind.SelectedIndex(0);
+
+        auto rulePathHeader = tr_text(L"Workspace-relative path", L"工作区相对路径");
+        state->rulePath = TextBox();
+        state->rulePath.Header(box_value(hstring(rulePathHeader)));
+        state->rulePath.PlaceholderText(hstring(tr_text(L"e.g. archive/2026 or docs/report.pdf", L"例如 archive/2026 或 docs/report.pdf")));
+        state->rulePath.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->rulePath, L"RuleRelativePath");
+        Automation::AutomationProperties::SetName(state->rulePath, hstring(rulePathHeader));
+        state->rulePath.KeyDown([weak = weakState](auto&&, Input::KeyRoutedEventArgs const& e) {
+            if (e.Key() == Windows::System::VirtualKey::Enter) {
+                if (auto live = weak.lock(); live && !live->closed) live->trigger_preview_target(L"", true);
+                e.Handled(true);
+            }
+        });
+
+        targetGrid.Children().Append(state->ruleKind);
+        targetGrid.Children().Append(state->rulePath);
+        bind_responsive_two_column(targetGrid, {state->ruleKind, state->rulePath}, 420.0);
+        ruleSection.Children().Append(targetGrid);
+
+        // Browse buttons row
+        Grid pickerRow;
+        pickerRow.ColumnSpacing(8);
+        col_def(pickerRow, GridUnitType::Star);
+        col_def(pickerRow, GridUnitType::Star);
+
+        auto browseFolderLabel = tr_text(L"Pick subfolder…", L"选择子文件夹…");
+        state->browseFolderBtn = button(hstring(browseFolderLabel));
+        state->browseFolderBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->browseFolderBtn, L"BrowseSubfolderButton");
+        Automation::AutomationProperties::SetName(state->browseFolderBtn, hstring(browseFolderLabel));
+        state->browseFolderBtn.Click([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) live->browse_workspace_item(true);
+        });
+        Grid::SetColumn(state->browseFolderBtn, 0);
+        pickerRow.Children().Append(state->browseFolderBtn);
+
+        auto browseFileLabel = tr_text(L"Pick file…", L"选择文件…");
+        state->browseFileBtn = button(hstring(browseFileLabel));
+        state->browseFileBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->browseFileBtn, L"BrowseFileButton");
+        Automation::AutomationProperties::SetName(state->browseFileBtn, hstring(browseFileLabel));
+        state->browseFileBtn.Click([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) live->browse_workspace_item(false);
+        });
+        Grid::SetColumn(state->browseFileBtn, 1);
+        pickerRow.Children().Append(state->browseFileBtn);
+        ruleSection.Children().Append(pickerRow);
+
+        // Tri-state override selectors (responsive 2-column grid)
+        Grid stageGrid;
+        stageGrid.ColumnSpacing(12);
+        stageGrid.RowSpacing(10);
+
+        auto ruleCompHeader = tr_text(L"Compression override", L"压缩覆写");
+        state->ruleCompression = ComboBox();
+        state->ruleCompression.Header(box_value(hstring(ruleCompHeader)));
+        state->ruleCompression.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->ruleCompression, L"RuleCompression");
+        Automation::AutomationProperties::SetName(state->ruleCompression, hstring(ruleCompHeader));
+        for (auto const& item : {
+                 tr_text(L"Inherit default", L"继承默认"),
+                 tr_text(L"Off (raw bytes)", L"关闭 (原始字节)"),
+                 std::wstring(L"Gzip"),
+                 std::wstring(L"Zstd")})
+            state->ruleCompression.Items().Append(box_value(hstring(item)));
+        state->ruleCompression.SelectedIndex(0);
+
+        auto ruleCryptHeader = tr_text(L"Encryption override", L"内容加密覆写");
+        state->ruleCrypt = ComboBox();
+        state->ruleCrypt.Header(box_value(hstring(ruleCryptHeader)));
+        state->ruleCrypt.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->ruleCrypt, L"RuleContentCrypt");
+        Automation::AutomationProperties::SetName(state->ruleCrypt, hstring(ruleCryptHeader));
+        for (auto const& item : {
+                 tr_text(L"Inherit default", L"继承默认"),
+                 tr_text(L"On (encrypt)", L"开启加密"),
+                 tr_text(L"Off (plaintext)", L"关闭 (明文)")})
+            state->ruleCrypt.Items().Append(box_value(hstring(item)));
+        state->ruleCrypt.SelectedIndex(0);
+
+        auto rulePackHeader = tr_text(L"Data pack override", L"小文件打包覆写");
+        state->rulePack = ComboBox();
+        state->rulePack.Header(box_value(hstring(rulePackHeader)));
+        state->rulePack.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->rulePack, L"RuleDataPack");
+        Automation::AutomationProperties::SetName(state->rulePack, hstring(rulePackHeader));
+        for (auto const& item : {
+                 tr_text(L"Inherit default", L"继承默认"),
+                 tr_text(L"On (pack)", L"开启打包"),
+                 tr_text(L"Off", L"关闭打包")})
+            state->rulePack.Items().Append(box_value(hstring(item)));
+        state->rulePack.SelectedIndex(0);
+
+        auto rulePreviewHeader = tr_text(L"Self-hosted preview override", L"加密缩略图覆写");
+        state->rulePreview = ComboBox();
+        state->rulePreview.Header(box_value(hstring(rulePreviewHeader)));
+        state->rulePreview.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->rulePreview, L"RuleSelfPreview");
+        Automation::AutomationProperties::SetName(state->rulePreview, hstring(rulePreviewHeader));
+        for (auto const& item : {
+                 tr_text(L"Inherit default", L"继承默认"),
+                 tr_text(L"On", L"开启自托管"),
+                 tr_text(L"Off", L"关闭")})
+            state->rulePreview.Items().Append(box_value(hstring(item)));
+        state->rulePreview.SelectedIndex(0);
+
+        auto ruleSplitHeader = tr_text(L"Large-file split override", L"大文件分块覆写");
+        state->ruleSplit = ComboBox();
+        state->ruleSplit.Header(box_value(hstring(ruleSplitHeader)));
+        state->ruleSplit.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->ruleSplit, L"RuleSplitMode");
+        Automation::AutomationProperties::SetName(state->ruleSplit, hstring(ruleSplitHeader));
+        for (auto const& item : {
+                 tr_text(L"Inherit default", L"继承默认"),
+                 tr_text(L"Off", L"关闭分块"),
+                 tr_text(L"rclone chunker (Simple JSON)", L"rclone (Simple JSON)"),
+                 tr_text(L"OpenList (.folder)", L"OpenList (.folder)")})
+            state->ruleSplit.Items().Append(box_value(hstring(item)));
+        state->ruleSplit.SelectedIndex(0);
+
+        stageGrid.Children().Append(state->ruleCompression);
+        stageGrid.Children().Append(state->ruleCrypt);
+        stageGrid.Children().Append(state->rulePack);
+        stageGrid.Children().Append(state->rulePreview);
+        stageGrid.Children().Append(state->ruleSplit);
+        bind_responsive_two_column(stageGrid, {state->ruleCompression, state->ruleCrypt, state->rulePack, state->rulePreview, state->ruleSplit}, 380.0);
+        ruleSection.Children().Append(stageGrid);
+
+        // Save / Reset rule buttons
+        Grid ruleActions;
+        ruleActions.ColumnSpacing(8);
+        col_def(ruleActions, GridUnitType::Star);
+        col_def(ruleActions, GridUnitType::Star);
+
+        auto saveRuleLabel = tr_text(L"Save path rule", L"保存此路径规则");
+        state->saveRuleBtn = button(hstring(saveRuleLabel));
+        state->saveRuleBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
+        apply_accent_style(state->saveRuleBtn);
+        Automation::AutomationProperties::SetAutomationId(state->saveRuleBtn, L"SavePreprocessorRuleButton");
+        Automation::AutomationProperties::SetName(state->saveRuleBtn, hstring(saveRuleLabel));
+        state->saveRuleBtn.Click([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) {
+                auto typed = std::wstring(live->rulePath.Text());
+                if (typed.empty()) {
+                    live->set_status(friendly_error(L"invalid-path-or-rule"), InfoBarSeverity::Warning);
+                    return;
+                }
+                CliRequest req;
+                req.verb = CliVerb::SetRule;
+                req.kind = live->ruleKind.SelectedIndex() == 1 ? L"file" : L"directory";
+                req.path = typed;
+                req.compression = compression_rule_token(live->ruleCompression.SelectedIndex());
+                req.contentCrypt = tri_bool_token(live->ruleCrypt.SelectedIndex());
+                req.pack = tri_bool_token(live->rulePack.SelectedIndex());
+                req.selfPreview = tri_bool_token(live->rulePreview.SelectedIndex());
+                req.splitMode = split_rule_token(live->ruleSplit.SelectedIndex());
+                req.target = typed;
+                live->execute_async(std::move(req), true,
+                                    tr_text(L"Path preprocessor rule saved.",
+                                            L"此路径的独立预处理规则已保存。"));
+            }
+        });
+        Grid::SetColumn(state->saveRuleBtn, 0);
+        ruleActions.Children().Append(state->saveRuleBtn);
+
+        auto resetRuleLabel = tr_text(L"Reset to inherit", L"恢复继承");
+        state->resetRuleBtn = button(hstring(resetRuleLabel));
+        state->resetRuleBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->resetRuleBtn, L"ResetPathToInheritButton");
+        Automation::AutomationProperties::SetName(state->resetRuleBtn, hstring(resetRuleLabel));
+        state->resetRuleBtn.Click([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) {
+                auto typed = std::wstring(live->rulePath.Text());
+                if (typed.empty()) {
+                    live->set_status(friendly_error(L"invalid-path-or-rule"), InfoBarSeverity::Warning);
+                    return;
+                }
+                CliRequest req;
+                req.verb = CliVerb::RemoveRule;
+                req.kind = live->ruleKind.SelectedIndex() == 1 ? L"file" : L"directory";
+                req.path = typed;
+                req.target = typed;
+                live->execute_async(std::move(req), true,
+                                    tr_text(L"Override removed; path now inherits workspace defaults.",
+                                            L"已移除覆盖规则，该路径已恢复继承上级 / 工作区默认策略。"));
+            }
+        });
+        Grid::SetColumn(state->resetRuleBtn, 1);
+        ruleActions.Children().Append(state->resetRuleBtn);
+        ruleSection.Children().Append(ruleActions);
+
+        ruleSection.Children().Append(separator());
+
+        // Active rules list sub-section
+        Grid listHeader;
+        listHeader.ColumnSpacing(8);
+        col_def(listHeader, GridUnitType::Star);
+        col_def(listHeader, GridUnitType::Auto);
+
+        auto listTitle = raw_text(hstring(tr_text(L"Active path rules", L"已配置的独立规则")), 14, true);
+        listTitle.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(listTitle, 0);
+        listHeader.Children().Append(listTitle);
+
+        state->rulesCountPill = make_pill(tr_text(L"0 rules", L"0 条规则"), PillTone::Neutral, theme, L"PreprocessorRulesCountPill");
+        Grid::SetColumn(state->rulesCountPill.border, 1);
+        listHeader.Children().Append(state->rulesCountPill.border);
+        ruleSection.Children().Append(listHeader);
+
+        state->emptyRulesHint = raw_text(hstring(tr_text(
+            L"No per-folder or per-file overrides yet. All paths inherit workspace defaults.",
+            L"当前尚未配置子目录或单文件独立规则，所有路径均继承工作区默认策略。")), 12);
+        apply_secondary_foreground(state->emptyRulesHint);
+        ruleSection.Children().Append(state->emptyRulesHint);
+
+        state->ruleList = ListView();
+        state->ruleList.SelectionMode(ListViewSelectionMode::Single);
+        state->ruleList.MaxHeight(state->embedded ? 220 : 170);
+        state->ruleList.Padding({0, 2, 0, 2});
+        state->ruleList.CornerRadius({8, 8, 8, 8});
+        state->ruleList.HorizontalAlignment(HorizontalAlignment::Stretch);
+        state->ruleList.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->ruleList, L"ProcessorPolicyRuleList");
+        Automation::AutomationProperties::SetName(state->ruleList, hstring(tr_text(
+            L"Active per-folder and per-file rules",
+            L"已配置的子目录与单文件独立规则列表")));
+        state->ruleList.SelectionChanged([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) {
+                if (live->suppressRuleSelection || live->busy) return;
+                int idx = live->ruleList.SelectedIndex();
+                if (live->removeSelectedBtn) {
+                    live->removeSelectedBtn.IsEnabled(live->qualifiedSnapshot && idx >= 0);
+                }
+                if (idx >= 0 && static_cast<size_t>(idx) < live->currentRules.size()) {
+                    auto const& chosen = live->currentRules[static_cast<size_t>(idx)];
+                    live->load_rule_into_form(chosen);
+                    if (live->previewPathInput) live->previewPathInput.Text(hstring(chosen.path));
+                    live->set_status(
+                        tr_text(L"Selected rule loaded into editor. Select 'Check effective policy' below to preview the resolved pipeline.",
+                                L"已将选中规则载入编辑器；点击下方“检查生效策略”可实时预览合并后的流水线。"),
+                        InfoBarSeverity::Informational);
+                }
+            }
+        });
+        ruleSection.Children().Append(state->ruleList);
+
+        auto removeSelectedLabel = tr_text(L"Delete selected rule", L"删除选中规则");
+        state->removeSelectedBtn = button(hstring(removeSelectedLabel));
+        state->removeSelectedBtn.IsEnabled(false);
+        state->removeSelectedBtn.HorizontalAlignment(HorizontalAlignment::Left);
+        state->removeSelectedBtn.Foreground(critical_brush(theme));
+        state->removeSelectedBtn.BorderBrush(danger_border_brush(theme));
+        Automation::AutomationProperties::SetAutomationId(state->removeSelectedBtn, L"RemoveSelectedProcessorRuleButton");
+        Automation::AutomationProperties::SetName(state->removeSelectedBtn, hstring(removeSelectedLabel));
+        state->removeSelectedBtn.Click([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) {
+                int idx = live->ruleList.SelectedIndex();
+                if (idx < 0 || static_cast<size_t>(idx) >= live->currentRules.size()) return;
+                auto chosen = live->currentRules[static_cast<size_t>(idx)];
+                CliRequest req;
+                req.verb = CliVerb::RemoveRule;
+                req.kind = chosen.kind;
+                req.path = chosen.path;
+                req.target = chosen.path;
+                live->execute_async(std::move(req), true,
+                                    tr_text(L"Selected preprocessor rule deleted.",
+                                            L"已删除选中的独立预处理规则。"));
+            }
+        });
+        ruleSection.Children().Append(state->removeSelectedBtn);
+
+        host.Children().Append(make_themed_card(ruleSection, L"PreprocessorRulesCard"));
+    }
+
+    // 3. Card 3 — Live Effective Pipeline Preview & Tester
+    {
+        StackPanel previewSection;
+        previewSection.Spacing(10);
+        previewSection.Children().Append(make_card_header(
+            L"\uE721",
+            tr_text(L"3. Live effective pipeline preview", L"3. 路径生效策略预览与测试"),
+            theme, state->accentIcons));
+
+        auto previewHint = raw_text(hstring(tr_text(
+            L"Enter any workspace-relative path (or leave blank for workspace root) to preview the resolved compression → encryption → pack / split pipeline and expected File Explorer badges.",
+            L"输入任意工作区相对路径（留空则测试根目录），实时预览继承合并后的“压缩 → 加密 → 打包 / 分块”流水线与资源管理器预期状态角标。")), 12.5);
+        apply_secondary_foreground(previewHint);
+        previewSection.Children().Append(previewHint);
+
+        Grid previewQueryRow;
+        previewQueryRow.ColumnSpacing(8);
+        col_def(previewQueryRow, GridUnitType::Star);
+        col_def(previewQueryRow, GridUnitType::Auto);
+
+        state->previewPathInput = TextBox();
+        state->previewPathInput.PlaceholderText(hstring(tr_text(
+            L"e.g. archive/2026/photo.jpg (blank = root)",
+            L"例如 archive/2026/photo.jpg（留空测试根目录）")));
+        state->previewPathInput.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->previewPathInput, L"PreviewTargetPathInput");
+        Automation::AutomationProperties::SetName(state->previewPathInput, hstring(tr_text(L"Target path to preview", L"要预览生效策略的目标路径")));
+        state->previewPathInput.KeyDown([weak = weakState](auto&&, Input::KeyRoutedEventArgs const& e) {
+            if (e.Key() == Windows::System::VirtualKey::Enter) {
+                if (auto live = weak.lock(); live && !live->closed) live->trigger_preview_target();
+                e.Handled(true);
+            }
+        });
+        Grid::SetColumn(state->previewPathInput, 0);
+        previewQueryRow.Children().Append(state->previewPathInput);
+
+        auto previewTargetLabel = tr_text(L"Check effective policy", L"检查生效策略");
+        state->previewTargetBtn = button(hstring(previewTargetLabel));
+        state->previewTargetBtn.VerticalAlignment(VerticalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->previewTargetBtn, L"PreviewEffectivePolicyButton");
+        Automation::AutomationProperties::SetName(state->previewTargetBtn, hstring(previewTargetLabel));
+        state->previewTargetBtn.Click([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) live->trigger_preview_target();
+        });
+        Grid::SetColumn(state->previewTargetBtn, 1);
+        previewQueryRow.Children().Append(state->previewTargetBtn);
+        previewSection.Children().Append(previewQueryRow);
+
+        // Recessed preview panel
+        StackPanel previewContent;
+        previewContent.Spacing(8);
+
+        state->previewSubject = raw_text(hstring(tr_text(L"No path checked yet", L"尚未检查目标路径")), 13, true);
+        previewContent.Children().Append(state->previewSubject);
+
+        state->previewPipelineRow = StackPanel();
+        state->previewPipelineRow.Orientation(Orientation::Horizontal);
+        state->previewPipelineRow.Spacing(6);
+        Automation::AutomationProperties::SetAutomationId(state->previewPipelineRow, L"ResolvedPipelineChain");
+        previewContent.Children().Append(state->previewPipelineRow);
+
+        state->previewRouteText = raw_text(hstring(tr_text(L"Thumbnail route: —", L"缩略图路由：—")), 12.5);
+        apply_secondary_foreground(state->previewRouteText);
+        Automation::AutomationProperties::SetAutomationId(state->previewRouteText, L"ResolvedPreviewRoute");
+        previewContent.Children().Append(state->previewRouteText);
+
+        state->previewGlyphsText = raw_text(hstring(tr_text(L"Expected Explorer badges: —", L"资源管理器预期角标：—")), 12.5);
+        apply_secondary_foreground(state->previewGlyphsText);
+        Automation::AutomationProperties::SetAutomationId(state->previewGlyphsText, L"ResolvedExplorerGlyphs");
+        previewContent.Children().Append(state->previewGlyphsText);
+
+        state->resolvedSummary = raw_text(hstring(format_effective_summary(TargetView{})), 12);
+        state->resolvedSummary.TextWrapping(TextWrapping::Wrap);
+        state->resolvedSummary.IsTextSelectionEnabled(true);
+        apply_secondary_foreground(state->resolvedSummary);
+        Automation::AutomationProperties::SetAutomationId(state->resolvedSummary, L"ResolvedEffectiveSummary");
+        Automation::AutomationProperties::SetLiveSetting(state->resolvedSummary, Automation::Peers::AutomationLiveSetting::Polite);
+        previewContent.Children().Append(state->resolvedSummary);
+
+        bool dark = (theme == ElementTheme::Dark);
+        state->previewBox = Border();
+        state->previewBox.CornerRadius({8, 8, 8, 8});
+        state->previewBox.BorderThickness({1, 1, 1, 1});
+        state->previewBox.Padding({14, 12, 14, 12});
+        state->previewBox.Background(lookup_theme_brush(L"SubtleFillColorSecondaryBrush", brush(128, 128, 128, dark ? 24 : 16)));
+        state->previewBox.BorderBrush(lookup_theme_brush(L"CardStrokeColorDefaultBrush", brush(128, 128, 128, dark ? 64 : 44)));
+        state->previewBox.Child(previewContent);
+        previewSection.Children().Append(state->previewBox);
+
+        state->render_target_preview(TargetView{});
+        host.Children().Append(make_themed_card(previewSection, L"PreprocessorPreviewCard"));
+    }
+}
+
+// ============================================================================
+// Embeddable Settings Page API (for top-level "Preprocessors" / "前处理器" tab)
+// ============================================================================
+struct EmbeddedPageHost {
+    FrameworkElement root{nullptr};
+    std::shared_ptr<EditorState> state;
+
+    void refresh(
+        fs::path workspace,
+        fs::path stateDir,
+        std::wstring storageConfig = L"",
+        std::wstring modeLabel = L"",
+        bool isConnected = false,
+        std::wstring targetPath = L"")
+    {
+        if (!state || state->closed) return;
+        bool bindingChanged =
+            state->workspace != workspace ||
+            state->stateDir != stateDir ||
+            state->storageConfig != storageConfig;
+
+        state->surface = Surface::OrdinaryWorkspace;
+        state->workspace = std::move(workspace);
+        state->stateDir = std::move(stateDir);
+        state->storageConfig = std::move(storageConfig);
+        state->modeLabel = std::move(modeLabel);
+        state->isConnected = isConnected;
+
+        state->update_configured_visibility();
+        if (!state->is_configured()) {
+            ++state->requestEpoch;
+            state->qualifiedSnapshot = false;
+            state->pendingRefresh = false;
+            state->pendingTarget.clear();
+            state->set_busy(false);
+            return;
+        }
+
+        state->update_header_badges(bindingChanged ? nullptr : (state->lastSnapshot.success ? &state->lastSnapshot : nullptr));
+
+        if (bindingChanged) {
+            ++state->requestEpoch;
+            state->qualifiedSnapshot = false;
+            state->lastSnapshot = {};
+        }
+        if (state->busy) {
+            state->pendingRefresh = true;
+            state->pendingTarget = std::move(targetPath);
+            return;
+        }
+
+        CliRequest req;
+        req.verb = CliVerb::Get;
+        req.target = targetPath;
+        state->execute_async(
+            std::move(req),
+            !targetPath.empty(),
+            targetPath.empty()
+                ? tr_text(L"Workspace preprocessor policy loaded.", L"已加载工作区透明预处理策略。")
+                : tr_text(L"Loaded preprocessor policy for the selected path.", L"已加载所选路径的透明预处理策略。"));
+    }
+
+    void focus_target(std::wstring targetPath) {
+        if (!state || state->closed || !state->is_configured() || targetPath.empty()) return;
+        if (state->busy) {
+            state->pendingRefresh = true;
+            state->pendingTarget = std::move(targetPath);
+            return;
+        }
+        CliRequest req;
+        req.verb = CliVerb::Get;
+        req.target = std::move(targetPath);
+        state->execute_async(
+            std::move(req),
+            true,
+            tr_text(L"Focused path received from File Explorer.",
+                    L"已定位到资源管理器传入的目标路径。"));
+    }
+
+    void set_owner(Window ownerWindow) {
+        if (!state || state->closed) return;
+        state->ownerHwnd = ownerWindow ? hwnd(ownerWindow) : nullptr;
+    }
+
+    void set_master(std::wstring master) {
+        if (!state || state->closed) return;
+        state->wipe_master();
+        state->master = std::move(master);
+    }
+
+    bool is_busy() const noexcept {
+        return state && !state->closed && state->busy;
+    }
+
+    void dispose() noexcept {
+        if (state) {
+            state->closed = true;
+            ++state->requestEpoch;
+            state->wipe_master();
+            state->clear_controls();
+        }
+        root = nullptr;
+    }
+
+    ~EmbeddedPageHost() { dispose(); }
+};
+
+inline std::shared_ptr<EmbeddedPageHost> build_embedded_page(
+    Window ownerWindow,
+    std::function<void()> onSaved = nullptr,
+    std::function<void()> onOpenWorkspaces = nullptr,
+    std::function<void()> onOpenSetupWizard = nullptr)
+{
+    auto host = std::make_shared<EmbeddedPageHost>();
+    auto state = std::make_shared<EditorState>();
+    state->embedded = true;
+    state->surface = Surface::OrdinaryWorkspace;
+    state->ownerHwnd = ownerWindow ? hwnd(ownerWindow) : nullptr;
+    state->onSavedCallback = std::move(onSaved);
+    state->onOpenWorkspacesCallback = std::move(onOpenWorkspaces);
+    state->onOpenSetupWizardCallback = std::move(onOpenSetupWizard);
+    host->state = state;
+
+    ElementTheme initialTheme = ElementTheme::Default;
+    if (ownerWindow && ownerWindow.Content()) {
+        if (auto rootEl = ownerWindow.Content().try_as<FrameworkElement>()) {
+            initialTheme = rootEl.ActualTheme();
+        }
+    }
+
+    StackPanel pageRoot;
+    pageRoot.Spacing(14);
+    pageRoot.Padding({24, 20, 24, 24});
+    pageRoot.HorizontalAlignment(HorizontalAlignment::Stretch);
+    Automation::AutomationProperties::SetAutomationId(pageRoot, L"PreprocessorsSettingsPage");
+    state->themeRoot = pageRoot;
+
+    // Top-level page header matching CloudSyncDesktop Settings tabs
+    auto titleBlock = raw_text(hstring(tr_text(L"Preprocessors", L"前处理器")), 27, true);
+    Automation::AutomationProperties::SetAutomationId(titleBlock, L"PreprocessorPageTitle");
+    pageRoot.Children().Append(titleBlock);
+
+    auto subtitleBlock = raw_text(hstring(tr_text(
+        L"Configure workspace defaults and per-folder / per-file transparent compression, encryption, small-file packing, self-hosted previews, and large-file splitting.",
+        L"统一管理工作区默认及按子文件夹 / 单文件的透明压缩、内容加密、小文件打包、加密缩略图自托管与大文件分块规则。")), 13);
+    apply_secondary_foreground(subtitleBlock);
+    pageRoot.Children().Append(subtitleBlock);
+
+    // Clean Fluent empty-state card shown when no workspace is configured yet
+    auto weakState = std::weak_ptr<EditorState>(state);
+    StackPanel emptyBody;
+    emptyBody.Spacing(12);
+    emptyBody.Padding({4, 6, 4, 6});
+
+    StackPanel emptyHeader;
+    emptyHeader.Orientation(Orientation::Horizontal);
+    emptyHeader.Spacing(12);
+    auto emptyIcon = glyph(L"\uE9E9", 26);
+    emptyIcon.Foreground(accent_brush(initialTheme));
+    emptyIcon.VerticalAlignment(VerticalAlignment::Center);
+    state->accentIcons.push_back(emptyIcon);
+    auto emptyTitle = raw_text(hstring(tr_text(L"No workspace configured yet", L"尚未配置同步工作区")), 17, true);
+    emptyTitle.VerticalAlignment(VerticalAlignment::Center);
+    emptyHeader.Children().Append(emptyIcon);
+    emptyHeader.Children().Append(emptyTitle);
+    emptyBody.Children().Append(emptyHeader);
+
+    auto emptyDesc = raw_text(hstring(tr_text(
+        L"Configure your local sync folder and cloud storage backend in Workspaces or run the Setup Wizard first. Once a workspace is configured, you can edit transparent preprocessor rules and test effective pipelines here.",
+        L"请先在“工作区”页面完成本地同步目录与云端存储配置，或运行设置向导。配置完成后即可在此编辑透明预处理规则并实时预览各路径的生效流水线。")), 13);
+    apply_secondary_foreground(emptyDesc);
+    emptyBody.Children().Append(emptyDesc);
+
+    if (state->onOpenWorkspacesCallback || state->onOpenSetupWizardCallback) {
+        StackPanel emptyActions;
+        emptyActions.Orientation(Orientation::Horizontal);
+        emptyActions.Spacing(10);
+        if (state->onOpenWorkspacesCallback) {
+            auto openWsLabel = tr_text(L"Open Workspaces", L"前往工作区设置");
+            auto openWsBtn = button(hstring(openWsLabel));
+            apply_accent_style(openWsBtn);
+            Automation::AutomationProperties::SetAutomationId(openWsBtn, L"PreprocessorEmptyOpenWorkspaces");
+            Automation::AutomationProperties::SetName(openWsBtn, hstring(openWsLabel));
+            openWsBtn.Click([weak = weakState](auto&&, auto&&) {
+                if (auto live = weak.lock(); live && !live->closed && live->onOpenWorkspacesCallback) {
+                    try { live->onOpenWorkspacesCallback(); } catch (...) {}
+                }
+            });
+            emptyActions.Children().Append(openWsBtn);
+        }
+        if (state->onOpenSetupWizardCallback) {
+            auto openWizLabel = tr_text(L"Run Setup Wizard", L"运行设置向导");
+            auto openWizBtn = button(hstring(openWizLabel));
+            Automation::AutomationProperties::SetAutomationId(openWizBtn, L"PreprocessorEmptyOpenWizard");
+            Automation::AutomationProperties::SetName(openWizBtn, hstring(openWizLabel));
+            openWizBtn.Click([weak = weakState](auto&&, auto&&) {
+                if (auto live = weak.lock(); live && !live->closed && live->onOpenSetupWizardCallback) {
+                    try { live->onOpenSetupWizardCallback(); } catch (...) {}
+                }
+            });
+            emptyActions.Children().Append(openWizBtn);
+        }
+        emptyBody.Children().Append(emptyActions);
+    }
+
+    state->emptyStateCard = make_themed_card(emptyBody, L"PreprocessorEmptyStateCard");
+    pageRoot.Children().Append(state->emptyStateCard);
+
+    // Configured workspace editor stack
+    state->configuredHost = StackPanel();
+    state->configuredHost.Spacing(14);
+    state->configuredHost.HorizontalAlignment(HorizontalAlignment::Stretch);
+    populate_editor_cards(state, state->configuredHost, initialTheme, true);
+    pageRoot.Children().Append(state->configuredHost);
+
+    // Theme-change listener for live Dark/Light adaptation
+    pageRoot.ActualThemeChanged([weak = weakState](FrameworkElement const& sender, auto&&) {
+        if (auto live = weak.lock(); live && !live->closed) {
+            live->refresh_theme(sender.ActualTheme());
+        }
+    });
+
+    state->update_configured_visibility();
+    state->set_busy(false);
+    host->root = pageRoot;
+    return host;
+}
+
+// ============================================================================
+// Modal Dialog API (Managed Local & Explorer shell verb 7a48)
+// ============================================================================
+inline std::weak_ptr<EditorState> g_active_dialog;
+
+inline bool retarget_open_dialog(
+    std::wstring const& targetPath,
+    Surface surface,
+    fs::path const& workspace,
+    fs::path const& stateDir,
+    HWND owner)
+{
     if (auto active = g_active_dialog.lock()) {
-        if (!active->closed && !active->busy && !targetPath.empty() && active->surface==surface && active->workspace==workspace && active->stateDir==stateDir && active->ownerHwnd==owner) {
+        if (!active->closed && !active->busy && !targetPath.empty() &&
+            active->surface == surface && active->workspace == workspace &&
+            active->stateDir == stateDir && active->ownerHwnd == owner) {
             CliRequest req;
             req.verb = CliVerb::Get;
             req.target = targetPath;
@@ -944,64 +2580,107 @@ inline winrt::fire_and_forget show_dialog(
     fs::path stateDir,
     std::wstring initialTarget = L"",
     std::wstring master = L"",
-    std::function<void()> onSaved = nullptr)
+    std::function<void()> onSaved = nullptr,
+    std::wstring storageConfig = L"",
+    std::wstring modeLabel = L"",
+    std::function<void()> onClosed = nullptr)
 {
     managed_master_cache::Wipe inputMasterWipe{master};
+    struct CloseNotifier {
+        std::function<void()> cb;
+        ~CloseNotifier() {
+            if (cb) {
+                try { cb(); } catch (...) {}
+            }
+        }
+    } closeGuard{std::move(onClosed)};
+
     if (!ownerWindow || !ownerWindow.Content()) co_return;
-    if (retarget_open_dialog(initialTarget,surface,workspace,stateDir,hwnd(ownerWindow))) co_return;
+    if (retarget_open_dialog(initialTarget, surface, workspace, stateDir, hwnd(ownerWindow))) co_return;
     if (auto existing = g_active_dialog.lock(); existing && !existing->closed) co_return;
 
-    auto state = std::make_shared<DialogState>();
+    auto state = std::make_shared<EditorState>();
+    state->embedded = false;
     state->surface = surface;
     state->workspace = std::move(workspace);
     state->stateDir = std::move(stateDir);
+    state->storageConfig = std::move(storageConfig);
+    state->modeLabel = std::move(modeLabel);
     state->master = master;
     state->ownerHwnd = hwnd(ownerWindow);
     state->onSavedCallback = std::move(onSaved);
     g_active_dialog = state;
 
     auto rootElement = ownerWindow.Content().as<FrameworkElement>();
+    auto theme = rootElement.ActualTheme();
+    double ownerWidth = rootElement.ActualWidth();
+    double dialogMaxWidth = (std::isfinite(ownerWidth) && ownerWidth > 0.0)
+        ? std::clamp(ownerWidth - 40.0, 360.0, 740.0)
+        : 720.0;
+
     ContentDialog dialog;
     dialog.XamlRoot(rootElement.XamlRoot());
-    dialog.RequestedTheme(rootElement.ActualTheme());
-    dialog.Resources().Insert(box_value(L"ContentDialogMaxWidth"), box_value(720.0));
+    dialog.RequestedTheme(theme);
+    dialog.Resources().Insert(box_value(L"ContentDialogMaxWidth"), box_value(dialogMaxWidth));
     dialog.Title(box_value(hstring(tr_text(
-        L"Transparent preprocessor policy (per-subfolder & per-file)",
+        L"Transparent preprocessor policy",
         L"透明预处理策略（工作区默认 / 子文件夹 / 单文件）"))));
     dialog.CloseButtonText(hstring(tr_text(L"Close", L"关闭")));
     dialog.DefaultButton(ContentDialogButton::None);
     Automation::AutomationProperties::SetAutomationId(dialog, L"PreprocessorPolicyDialog");
     state->dialog = dialog;
-    auto weakState = std::weak_ptr<DialogState>(state);
+    state->themeRoot = dialog;
+    auto weakState = std::weak_ptr<EditorState>(state);
     dialog.Closing([weak = weakState](auto&&, auto const& args) {
         if (auto live = weak.lock(); live && live->busy) args.Cancel(true);
     });
 
-    bool editableSurface = (surface == Surface::ManagedLocal);
-
-    // Pinned top header (outside ScrollViewer) so status, progress, and Refresh stay above the fold.
+    // Pinned top header (outside ScrollViewer) so badges, Refresh, Progress, and InfoBars stay above the fold.
     Grid outer;
     outer.RowSpacing(10);
     outer.HorizontalAlignment(HorizontalAlignment::Stretch);
-    outer.MaxWidth(640);
+    outer.MaxWidth(680);
     row_def(outer, GridUnitType::Auto);
     row_def(outer, GridUnitType::Star);
 
     StackPanel topHeader;
     topHeader.Spacing(8);
 
-    Grid summaryRow;
-    summaryRow.ColumnSpacing(8);
-    col_def(summaryRow, GridUnitType::Star);
-    col_def(summaryRow, GridUnitType::Auto);
+    Grid headerRow;
+    headerRow.ColumnSpacing(8);
+    col_def(headerRow, GridUnitType::Star);
+    col_def(headerRow, GridUnitType::Auto);
+
+    StackPanel badgeStack;
+    badgeStack.Spacing(4);
+    StackPanel pillRow;
+    pillRow.Orientation(Orientation::Horizontal);
+    pillRow.Spacing(6);
+    state->backendBadge = make_pill(
+        format_backend_badge(state->surface, state->modeLabel, L"", state->isConnected),
+        PillTone::Accent, theme, L"PreprocessorBackendBadge");
+    pillRow.Children().Append(state->backendBadge.border);
+    state->revisionPill = make_pill(
+        tr_text(L"Policy v—", L"策略 v—"),
+        PillTone::Neutral, theme, L"PreprocessorPolicyRevisionPill");
+    pillRow.Children().Append(state->revisionPill.border);
+    state->keyReadinessPill = make_pill(
+        tr_text(L"Checking…", L"检查中…"),
+        PillTone::Neutral, theme, L"PreprocessorKeyReadinessPill");
+    pillRow.Children().Append(state->keyReadinessPill.border);
+    badgeStack.Children().Append(pillRow);
 
     state->surfaceSummary = raw_text(hstring(tr_text(L"Loading workspace preprocessor policy…", L"正在读取工作区透明预处理策略…")), 12);
-    state->surfaceSummary.TextWrapping(TextWrapping::Wrap);
+    state->surfaceSummary.TextWrapping(TextWrapping::NoWrap);
+    state->surfaceSummary.TextTrimming(TextTrimming::CharacterEllipsis);
+    state->surfaceSummary.MaxLines(1);
     state->surfaceSummary.IsTextSelectionEnabled(true);
     apply_secondary_foreground(state->surfaceSummary);
     Automation::AutomationProperties::SetAutomationId(state->surfaceSummary, L"PreprocessorPolicySurfaceSummary");
-    Grid::SetColumn(state->surfaceSummary, 0);
-    summaryRow.Children().Append(state->surfaceSummary);
+    badgeStack.Children().Append(state->surfaceSummary);
+
+    Grid::SetColumn(badgeStack, 0);
+    headerRow.Children().Append(badgeStack);
 
     state->refreshBtn = button(hstring(tr_text(L"Refresh policy", L"刷新策略")));
     state->refreshBtn.VerticalAlignment(VerticalAlignment::Top);
@@ -1011,22 +2690,36 @@ inline winrt::fire_and_forget show_dialog(
         if (auto live = weak.lock(); live && !live->closed) {
             CliRequest req;
             req.verb = CliVerb::Get;
-            if (live->rulePath) req.target = std::wstring(live->rulePath.Text());
+            if (live->previewPathInput && !live->previewPathInput.Text().empty())
+                req.target = std::wstring(live->previewPathInput.Text());
+            else if (live->rulePath && !live->rulePath.Text().empty())
+                req.target = std::wstring(live->rulePath.Text());
             live->execute_async(std::move(req), false,
                                 tr_text(L"Workspace preprocessor policy refreshed.",
                                         L"已刷新工作区透明预处理策略。"));
         }
     });
     Grid::SetColumn(state->refreshBtn, 1);
-    summaryRow.Children().Append(state->refreshBtn);
-    topHeader.Children().Append(summaryRow);
+    headerRow.Children().Append(state->refreshBtn);
+    topHeader.Children().Append(headerRow);
+
+    state->scopeText = raw_text(hstring(format_execution_scope_message(state->surface, state->modeLabel, state->storageConfig, L"")), 12);
+    state->scopeText.TextWrapping(TextWrapping::Wrap);
+    state->scopeBar = InfoBar();
+    state->scopeBar.IsClosable(false);
+    state->scopeBar.IsOpen(true);
+    state->scopeBar.Severity(InfoBarSeverity::Informational);
+    state->scopeBar.Content(state->scopeText);
+    Automation::AutomationProperties::SetAutomationId(state->scopeBar, L"PreprocessorScopeInfoBar");
+    topHeader.Children().Append(state->scopeBar);
 
     state->progress = ProgressBar();
     state->progress.IsIndeterminate(true);
     state->progress.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(state->progress, L"PreprocessorProgressBar");
     topHeader.Children().Append(state->progress);
 
-    state->statusText = raw_text(L"", 13);
+    state->statusText = raw_text(L"", 12.5);
     state->statusText.TextWrapping(TextWrapping::Wrap);
     state->statusText.IsTextSelectionEnabled(true);
     Automation::AutomationProperties::SetAutomationId(state->statusText, L"PreprocessorPolicyStatusText");
@@ -1037,6 +2730,7 @@ inline winrt::fire_and_forget show_dialog(
     state->statusBar.IsOpen(false);
     state->statusBar.Severity(InfoBarSeverity::Informational);
     state->statusBar.Content(state->statusText);
+    Automation::AutomationProperties::SetAutomationId(state->statusBar, L"PreprocessorStatusInfoBar");
     topHeader.Children().Append(state->statusBar);
 
     Grid::SetRow(topHeader, 0);
@@ -1046,397 +2740,38 @@ inline winrt::fire_and_forget show_dialog(
     container.Spacing(12);
     container.HorizontalAlignment(HorizontalAlignment::Stretch);
     container.Padding({0, 0, 12, 4});
+    populate_editor_cards(state, container, theme, false);
 
-    // 1. Workspace Default Card (Editable for ManagedLocal; clean read-only summary for OrdinaryWorkspace)
-    if (!editableSurface) {
-        StackPanel roDefaultSection;
-        roDefaultSection.Spacing(6);
-        roDefaultSection.Children().Append(raw_text(hstring(tr_text(L"1. Workspace default preprocessors (read-only)", L"1. 工作区默认预处理器（只读）")), 15, true));
-        state->readonlyDefaultsSummary = raw_text(hstring(tr_text(L"Loading workspace defaults…", L"正在读取工作区默认策略…")), 13);
-        state->readonlyDefaultsSummary.TextWrapping(TextWrapping::Wrap);
-        state->readonlyDefaultsSummary.IsTextSelectionEnabled(true);
-        roDefaultSection.Children().Append(state->readonlyDefaultsSummary);
-        container.Children().Append(card(roDefaultSection));
-    }
-
-    StackPanel defaultSection;
-    defaultSection.Spacing(8);
-    defaultSection.Children().Append(raw_text(hstring(tr_text(L"1. Workspace default preprocessors", L"1. 工作区默认预处理器（全局基线）")), 15, true));
-    auto defaultHint = raw_text(hstring(tr_text(
-        L"Subfolders and files inherit these defaults unless overridden by a more specific directory or file rule below.",
-        L"未单独配置规则的子文件夹与文件默认继承此处设置；下方更具体的子目录或单文件规则可单独开启或关闭任意阶段。")), 12);
-    apply_secondary_foreground(defaultHint);
-    defaultSection.Children().Append(defaultHint);
-
-    auto defaultCompHeader = tr_text(L"Default compression", L"默认透明压缩");
-    state->defaultCompression = ComboBox();
-    state->defaultCompression.Header(box_value(hstring(defaultCompHeader)));
-    state->defaultCompression.HorizontalAlignment(HorizontalAlignment::Stretch);
-    Automation::AutomationProperties::SetAutomationId(state->defaultCompression, L"DefaultCompression");
-    Automation::AutomationProperties::SetName(state->defaultCompression, hstring(defaultCompHeader));
-    for (auto const& item : {tr_text(L"Off (raw)", L"关闭（原始直传）"), std::wstring(L"Gzip"), std::wstring(L"Zstd")})
-        state->defaultCompression.Items().Append(box_value(hstring(item)));
-    state->defaultCompression.SelectedIndex(0);
-    defaultSection.Children().Append(state->defaultCompression);
-
-    auto defaultCryptHeader = tr_text(L"Default content encryption (rclone / OpenList crypt)", L"默认内容透明加密（rclone / OpenList crypt）");
-    state->defaultCrypt = ToggleSwitch();
-    state->defaultCrypt.Header(box_value(hstring(defaultCryptHeader)));
-    Automation::AutomationProperties::SetAutomationId(state->defaultCrypt, L"DefaultContentCrypt");
-    Automation::AutomationProperties::SetName(state->defaultCrypt, hstring(defaultCryptHeader));
-    defaultSection.Children().Append(state->defaultCrypt);
-
-    auto defaultPreviewHeader = tr_text(L"Default encrypted self-hosted thumbnail setting", L"默认自托管加密缩略图配置");
-    state->defaultPreview = ToggleSwitch();
-    state->defaultPreview.Header(box_value(hstring(defaultPreviewHeader)));
-    Automation::AutomationProperties::SetAutomationId(state->defaultPreview, L"DefaultSelfPreview");
-    Automation::AutomationProperties::SetName(state->defaultPreview, hstring(defaultPreviewHeader));
-    defaultSection.Children().Append(state->defaultPreview);
-
-    auto defaultSplitHeader = tr_text(L"Default large-file chunking setting only (≥ 1 GiB, 256 MiB parts)", L"默认大文件切块配置（仅配置，阈值 1 GiB，分片 256 MiB）");
-    state->defaultSplit = ComboBox();
-    state->defaultSplit.Header(box_value(hstring(defaultSplitHeader)));
-    state->defaultSplit.HorizontalAlignment(HorizontalAlignment::Stretch);
-    Automation::AutomationProperties::SetAutomationId(state->defaultSplit, L"DefaultSplitMode");
-    Automation::AutomationProperties::SetName(state->defaultSplit, hstring(defaultSplitHeader));
-    for (auto const& item : {
-             tr_text(L"Off", L"关闭大文件切块"),
-             tr_text(L"rclone chunker (simple JSON)", L"开启 rclone 兼容切块 (simple JSON)"),
-             tr_text(L"OpenList chunker (.folder)", L"开启 OpenList 兼容切块 (.folder)")})
-        state->defaultSplit.Items().Append(box_value(hstring(item)));
-    state->defaultSplit.SelectedIndex(0);
-    defaultSection.Children().Append(state->defaultSplit);
-
-    auto saveDefaultLabel = tr_text(L"Save workspace defaults", L"保存工作区默认策略");
-    state->saveDefaultBtn = button(hstring(saveDefaultLabel));
-    apply_accent_style(state->saveDefaultBtn);
-    Automation::AutomationProperties::SetAutomationId(state->saveDefaultBtn, L"SaveDefaultPreprocessorPolicy");
-    Automation::AutomationProperties::SetName(state->saveDefaultBtn, hstring(saveDefaultLabel));
-    state->saveDefaultBtn.Click([weak = weakState](auto&&, auto&&) {
-        if (auto live = weak.lock(); live && !live->closed) {
-            CliRequest req;
-            req.verb = CliVerb::SetDefault;
-            req.compression = compression_default_token(live->defaultCompression.SelectedIndex());
-            req.contentCrypt = live->defaultCrypt.IsOn() ? L"on" : L"off";
-            req.selfPreview = live->defaultPreview.IsOn() ? L"on" : L"off";
-            req.splitMode = split_default_token(live->defaultSplit.SelectedIndex());
-            req.target = std::wstring(live->rulePath.Text());
-            live->execute_async(std::move(req), false,
-                                tr_text(L"Workspace default preprocessor policy saved.",
-                                        L"工作区默认透明预处理策略已保存。"));
-        }
-    });
-    defaultSection.Children().Append(state->saveDefaultBtn);
-    auto defaultCard = card(defaultSection);
-    if (!editableSurface) defaultCard.Visibility(Visibility::Collapsed);
-    container.Children().Append(defaultCard);
-
-    // 2. Per-Subfolder / Per-File Effective Policy Checker & Override Card
-    StackPanel ruleSection;
-    ruleSection.Spacing(8);
-    ruleSection.Children().Append(raw_text(hstring(editableSurface
-        ? tr_text(L"2. Subfolder or single-file independent switch", L"2. 子文件夹 / 单文件独立开关")
-        : tr_text(L"2. Check effective policy by subfolder or file", L"2. 查询子文件夹 / 单文件生效策略")), 15, true));
-    auto ruleHint = raw_text(hstring(editableSurface
-        ? tr_text(L"Precedence: Workspace default → shallowest subfolder → deepest subfolder → exact file. Choose 'Inherit' to keep parent settings or 'On' / 'Off' to override independently.",
-                  L"优先级：工作区默认 → 上级子目录 → 最深子目录 → 精确单文件。选择“继承”保留上级设置，或单独指定“开启 / 关闭”。")
-        : tr_text(L"Enter or browse a subfolder or file inside this workspace to inspect its inherited preprocessor pipeline.",
-                  L"输入或浏览此工作区内的子文件夹或单文件，即可查询继承合并后的最终生效预处理策略。")), 12);
-    apply_secondary_foreground(ruleHint);
-    ruleSection.Children().Append(ruleHint);
-
-    auto ruleKindHeader = tr_text(L"Rule scope", L"规则作用范围");
-    state->ruleKind = ComboBox();
-    state->ruleKind.Header(box_value(hstring(ruleKindHeader)));
-    state->ruleKind.HorizontalAlignment(HorizontalAlignment::Stretch);
-    Automation::AutomationProperties::SetAutomationId(state->ruleKind, L"RuleTargetKind");
-    Automation::AutomationProperties::SetName(state->ruleKind, hstring(ruleKindHeader));
-    state->ruleKind.Items().Append(box_value(hstring(tr_text(L"Subfolder (applies to directory subtree)", L"子文件夹（对整个子目录树递归生效）"))));
-    state->ruleKind.Items().Append(box_value(hstring(tr_text(L"Single file (exact file override)", L"单文件（仅对该文件精确覆盖）"))));
-    state->ruleKind.SelectedIndex(0);
-    if (!editableSurface) state->ruleKind.Visibility(Visibility::Collapsed);
-    ruleSection.Children().Append(state->ruleKind);
-
-    auto rulePathHeader = tr_text(L"Workspace-relative subfolder or file path", L"工作区相对路径（子文件夹或文件路径）");
-    state->rulePath = TextBox();
-    state->rulePath.Header(box_value(hstring(rulePathHeader)));
-    state->rulePath.PlaceholderText(hstring(tr_text(L"e.g. archive/encrypted or media/public/demo.mp4", L"例如 archive/encrypted 或 media/public/demo.mp4")));
-    Automation::AutomationProperties::SetAutomationId(state->rulePath, L"RuleRelativePath");
-    Automation::AutomationProperties::SetName(state->rulePath, hstring(rulePathHeader));
-    state->rulePath.KeyDown([weak = weakState](auto&&, Input::KeyRoutedEventArgs const& e) {
-        if (e.Key() == Windows::System::VirtualKey::Enter) {
-            if (auto live = weak.lock(); live && !live->closed) live->trigger_preview_target();
-            e.Handled(true);
-        }
-    });
-    ruleSection.Children().Append(state->rulePath);
-
-    Grid pickerRow;
-    pickerRow.ColumnSpacing(8);
-    pickerRow.RowSpacing(8);
-    col_def(pickerRow, GridUnitType::Star);
-    col_def(pickerRow, GridUnitType::Star);
-    row_def(pickerRow, GridUnitType::Auto);
-    row_def(pickerRow, GridUnitType::Auto);
-
-    auto browseFolderLabel = tr_text(L"Pick subfolder…", L"选择子文件夹…");
-    state->browseFolderBtn = button(hstring(browseFolderLabel));
-    state->browseFolderBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
-    Automation::AutomationProperties::SetAutomationId(state->browseFolderBtn, L"BrowseSubfolderButton");
-    Automation::AutomationProperties::SetName(state->browseFolderBtn, hstring(browseFolderLabel));
-    state->browseFolderBtn.Click([weak = weakState](auto&&, auto&&) {
-        if (auto live = weak.lock(); live && !live->closed) live->browse_workspace_item(true);
-    });
-    Grid::SetRow(state->browseFolderBtn, 0);
-    Grid::SetColumn(state->browseFolderBtn, 0);
-    pickerRow.Children().Append(state->browseFolderBtn);
-
-    auto browseFileLabel = tr_text(L"Pick file…", L"选择单文件…");
-    state->browseFileBtn = button(hstring(browseFileLabel));
-    state->browseFileBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
-    Automation::AutomationProperties::SetAutomationId(state->browseFileBtn, L"BrowseFileButton");
-    Automation::AutomationProperties::SetName(state->browseFileBtn, hstring(browseFileLabel));
-    state->browseFileBtn.Click([weak = weakState](auto&&, auto&&) {
-        if (auto live = weak.lock(); live && !live->closed) live->browse_workspace_item(false);
-    });
-    Grid::SetRow(state->browseFileBtn, 0);
-    Grid::SetColumn(state->browseFileBtn, 1);
-    pickerRow.Children().Append(state->browseFileBtn);
-
-    auto previewTargetLabel = tr_text(L"Check effective policy", L"查询当前生效策略");
-    state->previewTargetBtn = button(hstring(previewTargetLabel));
-    state->previewTargetBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
-    Automation::AutomationProperties::SetAutomationId(state->previewTargetBtn, L"PreviewEffectivePolicyButton");
-    Automation::AutomationProperties::SetName(state->previewTargetBtn, hstring(previewTargetLabel));
-    state->previewTargetBtn.Click([weak = weakState](auto&&, auto&&) {
-        if (auto live = weak.lock(); live && !live->closed) live->trigger_preview_target();
-    });
-    Grid::SetRow(state->previewTargetBtn, 1);
-    Grid::SetColumn(state->previewTargetBtn, 0);
-    Grid::SetColumnSpan(state->previewTargetBtn, 2);
-    pickerRow.Children().Append(state->previewTargetBtn);
-    ruleSection.Children().Append(pickerRow);
-
-    Grid stageGrid;
-    stageGrid.ColumnSpacing(8);
-    stageGrid.RowSpacing(8);
-    col_def(stageGrid, GridUnitType::Star);
-    col_def(stageGrid, GridUnitType::Star);
-    row_def(stageGrid, GridUnitType::Auto);
-    row_def(stageGrid, GridUnitType::Auto);
-
-    auto ruleCompHeader = tr_text(L"Compression override", L"透明压缩开关");
-    state->ruleCompression = ComboBox();
-    state->ruleCompression.Header(box_value(hstring(ruleCompHeader)));
-    state->ruleCompression.HorizontalAlignment(HorizontalAlignment::Stretch);
-    Automation::AutomationProperties::SetAutomationId(state->ruleCompression, L"RuleCompression");
-    Automation::AutomationProperties::SetName(state->ruleCompression, hstring(ruleCompHeader));
-    for (auto const& item : {
-             tr_text(L"Inherit parent / workspace", L"继承上级 / 工作区默认"),
-             tr_text(L"Off (raw)", L"单独关闭压缩（原始）"),
-             tr_text(L"On: Gzip", L"单独开启：Gzip"),
-             tr_text(L"On: Zstd", L"单独开启：Zstd")})
-        state->ruleCompression.Items().Append(box_value(hstring(item)));
-    state->ruleCompression.SelectedIndex(0);
-    Grid::SetRow(state->ruleCompression, 0);
-    Grid::SetColumn(state->ruleCompression, 0);
-    stageGrid.Children().Append(state->ruleCompression);
-
-    auto ruleCryptHeader = tr_text(L"Content encryption override", L"内容透明加密开关");
-    state->ruleCrypt = ComboBox();
-    state->ruleCrypt.Header(box_value(hstring(ruleCryptHeader)));
-    state->ruleCrypt.HorizontalAlignment(HorizontalAlignment::Stretch);
-    Automation::AutomationProperties::SetAutomationId(state->ruleCrypt, L"RuleContentCrypt");
-    Automation::AutomationProperties::SetName(state->ruleCrypt, hstring(ruleCryptHeader));
-    for (auto const& item : {
-             tr_text(L"Inherit parent / workspace", L"继承上级 / 工作区默认"),
-             tr_text(L"On (encrypt)", L"单独开启加密"),
-             tr_text(L"Off (plaintext)", L"单独关闭加密（明文）")})
-        state->ruleCrypt.Items().Append(box_value(hstring(item)));
-    state->ruleCrypt.SelectedIndex(0);
-    Grid::SetRow(state->ruleCrypt, 0);
-    Grid::SetColumn(state->ruleCrypt, 1);
-    stageGrid.Children().Append(state->ruleCrypt);
-
-    auto rulePreviewHeader = tr_text(L"Encrypted thumbnail override", L"自托管加密缩略图开关");
-    state->rulePreview = ComboBox();
-    state->rulePreview.Header(box_value(hstring(rulePreviewHeader)));
-    state->rulePreview.HorizontalAlignment(HorizontalAlignment::Stretch);
-    Automation::AutomationProperties::SetAutomationId(state->rulePreview, L"RuleSelfPreview");
-    Automation::AutomationProperties::SetName(state->rulePreview, hstring(rulePreviewHeader));
-    for (auto const& item : {
-             tr_text(L"Inherit parent / workspace", L"继承上级 / 工作区默认"),
-             tr_text(L"On", L"单独开启"),
-             tr_text(L"Off", L"单独关闭")})
-        state->rulePreview.Items().Append(box_value(hstring(item)));
-    state->rulePreview.SelectedIndex(0);
-    Grid::SetRow(state->rulePreview, 1);
-    Grid::SetColumn(state->rulePreview, 0);
-    stageGrid.Children().Append(state->rulePreview);
-
-    auto ruleSplitHeader = tr_text(L"Large-file chunking override", L"大文件透明切块开关");
-    state->ruleSplit = ComboBox();
-    state->ruleSplit.Header(box_value(hstring(ruleSplitHeader)));
-    state->ruleSplit.HorizontalAlignment(HorizontalAlignment::Stretch);
-    Automation::AutomationProperties::SetAutomationId(state->ruleSplit, L"RuleSplitMode");
-    Automation::AutomationProperties::SetName(state->ruleSplit, hstring(ruleSplitHeader));
-    for (auto const& item : {
-             tr_text(L"Inherit parent / workspace", L"继承上级 / 工作区默认"),
-             tr_text(L"Off", L"单独关闭切块"),
-             tr_text(L"On: rclone simple JSON", L"单独开启：rclone 切块"),
-             tr_text(L"On: OpenList .folder", L"单独开启：OpenList 切块")})
-        state->ruleSplit.Items().Append(box_value(hstring(item)));
-    state->ruleSplit.SelectedIndex(0);
-    Grid::SetRow(state->ruleSplit, 1);
-    Grid::SetColumn(state->ruleSplit, 1);
-    stageGrid.Children().Append(state->ruleSplit);
-    if (!editableSurface) stageGrid.Visibility(Visibility::Collapsed);
-    ruleSection.Children().Append(stageGrid);
-
-    state->resolvedSummary = raw_text(hstring(format_effective_summary(TargetView{})), 12);
-    state->resolvedSummary.TextWrapping(TextWrapping::Wrap);
-    state->resolvedSummary.IsTextSelectionEnabled(true);
-    Automation::AutomationProperties::SetAutomationId(state->resolvedSummary, L"ResolvedEffectiveSummary");
-    Automation::AutomationProperties::SetLiveSetting(state->resolvedSummary, Automation::Peers::AutomationLiveSetting::Polite);
-    ruleSection.Children().Append(state->resolvedSummary);
-
-    Grid ruleActions;
-    ruleActions.ColumnSpacing(8);
-    col_def(ruleActions, GridUnitType::Star);
-    col_def(ruleActions, GridUnitType::Star);
-
-    auto saveRuleLabel = tr_text(L"Save subfolder / file rule", L"保存子文件夹 / 单文件规则");
-    state->saveRuleBtn = button(hstring(saveRuleLabel));
-    state->saveRuleBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
-    apply_accent_style(state->saveRuleBtn);
-    Automation::AutomationProperties::SetAutomationId(state->saveRuleBtn, L"SavePreprocessorRuleButton");
-    Automation::AutomationProperties::SetName(state->saveRuleBtn, hstring(saveRuleLabel));
-    state->saveRuleBtn.Click([weak = weakState](auto&&, auto&&) {
-        if (auto live = weak.lock(); live && !live->closed) {
-            auto typed = std::wstring(live->rulePath.Text());
-            if (typed.empty()) {
-                live->set_status(friendly_error(L"invalid-path-or-rule"), InfoBarSeverity::Warning);
-                return;
-            }
-            CliRequest req;
-            req.verb = CliVerb::SetRule;
-            req.kind = live->ruleKind.SelectedIndex() == 1 ? L"file" : L"directory";
-            req.path = typed;
-            req.compression = compression_rule_token(live->ruleCompression.SelectedIndex());
-            req.contentCrypt = tri_bool_token(live->ruleCrypt.SelectedIndex());
-            req.selfPreview = tri_bool_token(live->rulePreview.SelectedIndex());
-            req.splitMode = split_rule_token(live->ruleSplit.SelectedIndex());
-            req.target = typed;
-            live->execute_async(std::move(req), true,
-                                tr_text(L"Subfolder / file preprocessor rule saved.",
-                                        L"子文件夹 / 单文件独立预处理规则已保存。"));
-        }
-    });
-    Grid::SetColumn(state->saveRuleBtn, 0);
-    ruleActions.Children().Append(state->saveRuleBtn);
-
-    auto resetRuleLabel = tr_text(L"Reset path to inherit", L"恢复继承（移除该路径规则）");
-    state->resetRuleBtn = button(hstring(resetRuleLabel));
-    state->resetRuleBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
-    Automation::AutomationProperties::SetAutomationId(state->resetRuleBtn, L"ResetPathToInheritButton");
-    Automation::AutomationProperties::SetName(state->resetRuleBtn, hstring(resetRuleLabel));
-    state->resetRuleBtn.Click([weak = weakState](auto&&, auto&&) {
-        if (auto live = weak.lock(); live && !live->closed) {
-            auto typed = std::wstring(live->rulePath.Text());
-            if (typed.empty()) {
-                live->set_status(friendly_error(L"invalid-path-or-rule"), InfoBarSeverity::Warning);
-                return;
-            }
-            CliRequest req;
-            req.verb = CliVerb::RemoveRule;
-            req.kind = live->ruleKind.SelectedIndex() == 1 ? L"file" : L"directory";
-            req.path = typed;
-            req.target = typed;
-            live->execute_async(std::move(req), true,
-                                tr_text(L"Override removed; path now inherits parent / workspace settings.",
-                                        L"已移除单独覆盖规则，该路径已恢复继承上级 / 工作区设置。"));
-        }
-    });
-    Grid::SetColumn(state->resetRuleBtn, 1);
-    ruleActions.Children().Append(state->resetRuleBtn);
-    if (!editableSurface) ruleActions.Visibility(Visibility::Collapsed);
-    ruleSection.Children().Append(ruleActions);
-    container.Children().Append(card(ruleSection));
-
-    // 3. Configured Rules List Card
-    StackPanel listSection;
-    listSection.Spacing(8);
-    listSection.Children().Append(raw_text(hstring(tr_text(
-        L"3. Configured subfolder and file rules",
-        L"3. 已配置的子文件夹与单文件规则列表")), 15, true));
-    state->ruleList = ListView();
-    state->ruleList.SelectionMode(ListViewSelectionMode::Single);
-    state->ruleList.MaxHeight(190);
-    state->ruleList.Padding({0, 2, 0, 2});
-    state->ruleList.CornerRadius({8, 8, 8, 8});
-    state->ruleList.HorizontalAlignment(HorizontalAlignment::Stretch);
-    state->ruleList.HorizontalContentAlignment(HorizontalAlignment::Stretch);
-    Automation::AutomationProperties::SetAutomationId(state->ruleList, L"ProcessorPolicyRuleList");
-    Automation::AutomationProperties::SetName(state->ruleList, hstring(tr_text(
-        L"Configured subfolder and file rules",
-        L"已配置的子文件夹与单文件规则列表")));
-    state->ruleList.SelectionChanged([weak = weakState](auto&&, auto&&) {
-        if (auto live = weak.lock(); live && !live->closed) {
-            if (live->suppressRuleSelection || live->busy) return;
-            int idx = live->ruleList.SelectedIndex();
-            if (live->removeSelectedBtn) {
-                live->removeSelectedBtn.IsEnabled(live->qualifiedSnapshot && live->surface == Surface::ManagedLocal && idx >= 0);
-            }
-            if (idx >= 0 && static_cast<size_t>(idx) < live->currentRules.size()) {
-                auto const& chosen = live->currentRules[static_cast<size_t>(idx)];
-                live->load_rule_into_form(chosen);
-                live->set_status(
-                    tr_text(L"Selected rule loaded into editor. Select 'Check effective policy' to inspect resolved pipeline.",
-                            L"已将选中规则载入上方路径框；点击“查询当前生效策略”可查看解析后的流水线。"),
-                    InfoBarSeverity::Informational);
-            }
-        }
-    });
-    listSection.Children().Append(state->ruleList);
-
-    auto removeSelectedLabel = tr_text(L"Remove selected rule", L"移除列表中选中的规则");
-    state->removeSelectedBtn = button(hstring(removeSelectedLabel));
-    state->removeSelectedBtn.IsEnabled(false);
-    Automation::AutomationProperties::SetAutomationId(state->removeSelectedBtn, L"RemoveSelectedProcessorRuleButton");
-    Automation::AutomationProperties::SetName(state->removeSelectedBtn, hstring(removeSelectedLabel));
-    state->removeSelectedBtn.Click([weak = weakState](auto&&, auto&&) {
-        if (auto live = weak.lock(); live && !live->closed) {
-            int idx = live->ruleList.SelectedIndex();
-            if (idx < 0 || static_cast<size_t>(idx) >= live->currentRules.size()) return;
-            auto chosen = live->currentRules[static_cast<size_t>(idx)];
-            CliRequest req;
-            req.verb = CliVerb::RemoveRule;
-            req.kind = chosen.kind;
-            req.path = chosen.path;
-            req.target = chosen.path;
-            live->execute_async(std::move(req), true,
-                                tr_text(L"Selected preprocessor rule removed.",
-                                        L"已移除选中的预处理规则。"));
-        }
-    });
-    if (!editableSurface) state->removeSelectedBtn.Visibility(Visibility::Collapsed);
-    listSection.Children().Append(state->removeSelectedBtn);
-    container.Children().Append(card(listSection));
-
-    double ownerHeight = rootElement.ActualHeight();
-    double maxScrollHeight = ownerHeight > 0.0
-        ? std::clamp(ownerHeight * 0.68, 220.0, 560.0)
-        : 460.0;
+    // Fix ContentDialog MaxHeight clipping at 150%-200% DPI: subtract pinned header + dialog chrome.
+    auto computeMaxScrollHeight = [](double ownerH) -> double {
+        return (std::isfinite(ownerH) && ownerH > 0.0)
+            ? std::clamp(ownerH - 280.0, 160.0, 480.0)
+            : 420.0;
+    };
     ScrollViewer scroll;
-    scroll.MaxHeight(maxScrollHeight);
+    scroll.MaxHeight(computeMaxScrollHeight(rootElement.ActualHeight()));
     scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
     scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+    scroll.HorizontalScrollMode(ScrollMode::Disabled);
     scroll.Content(container);
     Grid::SetRow(scroll, 1);
     outer.Children().Append(scroll);
     dialog.Content(outer);
 
-    state->set_busy(false); // No mutation controls before a qualified readback.
+    auto sizeToken = rootElement.SizeChanged([weakScroll = winrt::make_weak(scroll), computeMaxScrollHeight](auto&&, SizeChangedEventArgs const& e) {
+        if (auto sv = weakScroll.get()) {
+            sv.MaxHeight(computeMaxScrollHeight(static_cast<double>(e.NewSize().Height)));
+        }
+    });
+    auto themeToken = rootElement.ActualThemeChanged([weak = weakState](FrameworkElement const& sender, auto&&) {
+        if (auto live = weak.lock(); live && !live->closed) {
+            auto t = sender.ActualTheme();
+            if (live->dialog) live->dialog.RequestedTheme(t);
+            live->refresh_theme(t);
+        }
+    });
+
+    state->set_busy(false);
     CliRequest initialReq;
     initialReq.verb = CliVerb::Get;
     initialReq.target = initialTarget;
@@ -1450,7 +2785,11 @@ inline winrt::fire_and_forget show_dialog(
     try {
         co_await dialog.ShowAsync();
     } catch (...) {}
+
+    try { rootElement.SizeChanged(sizeToken); } catch (...) {}
+    try { rootElement.ActualThemeChanged(themeToken); } catch (...) {}
     state->closed = true;
+    ++state->requestEpoch;
     state->wipe_master();
     state->clear_controls();
 }

@@ -116,7 +116,7 @@ enum Command{
     ShellRefreshExclusions{#[arg(long)]path:PathBuf},
     /// Inspect or modify per-subfolder and per-file transparent preprocessor policy for an ordinary desktop workspace.
     #[cfg(windows)]
-    ProcessorPolicy{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[command(subcommand)]command:WorkspaceProcessorPolicyCommand},
+    ProcessorPolicy{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long,global=true)]storage:Option<PathBuf>,#[command(subcommand)]command:WorkspaceProcessorPolicyCommand},
     /// Discover updates and optionally download a verified installer.
     CheckUpdate{#[arg(long)]desktop:PathBuf,#[arg(long)]download:bool},
     /// Verify that the installed Windows agent is not in use.
@@ -549,6 +549,7 @@ enum ManagedLocalCommand{
         #[arg(long)]path:String,
         #[arg(long,default_value="inherit")]compression:String,
         #[arg(long,default_value="inherit")]content_crypt:String,
+        #[arg(long,default_value="inherit")]pack:String,
         #[arg(long,default_value="inherit")]self_preview:String,
         #[arg(long,default_value="inherit")]split:String,
         #[arg(long)]threshold_bytes:Option<u64>,
@@ -569,6 +570,7 @@ enum ManagedLocalCommand{
         #[arg(long,default_value_t=0)]expected_split_revision:u64,
         #[arg(long)]compression:String,
         #[arg(long)]content_crypt:String,
+        #[arg(long,default_value="inherit")]pack:String,
         #[arg(long,default_value="off")]self_preview:String,
         #[arg(long,default_value="off")]split:String,
         #[arg(long)]threshold_bytes:Option<u64>,
@@ -587,6 +589,7 @@ enum WorkspaceProcessorPolicyCommand{
         #[arg(long)]path:String,
         #[arg(long,default_value="inherit")]compression:String,
         #[arg(long,default_value="inherit")]content_crypt:String,
+        #[arg(long,default_value="inherit")]pack:String,
         #[arg(long,default_value="inherit")]self_preview:String,
         #[arg(long,default_value="inherit")]split:String,
         #[arg(long)]threshold_bytes:Option<u64>,
@@ -605,6 +608,7 @@ enum WorkspaceProcessorPolicyCommand{
         #[arg(long,default_value_t=0)]expected_split_revision:u64,
         #[arg(long)]compression:String,
         #[arg(long)]content_crypt:String,
+        #[arg(long,default_value="inherit")]pack:String,
         #[arg(long,default_value="off")]self_preview:String,
         #[arg(long,default_value="off")]split:String,
         #[arg(long)]threshold_bytes:Option<u64>,
@@ -1141,12 +1145,12 @@ fn run()->Result<()>{
         return Ok(())
     }
     #[cfg(windows)]
-    if let Command::ProcessorPolicy{root,state,command}=&a.command{
+    if let Command::ProcessorPolicy{root,state,storage,command}=&a.command{
         use cloudsync::managed_local_profile::processor_policy_control as ppc;
         let out=match command{
-            WorkspaceProcessorPolicyCommand::Get{target}=>ppc::workspace_explorer_policy_get(root,state,target.as_deref())?,
-            WorkspaceProcessorPolicyCommand::SetRule{expected_revision,expected_split_revision,kind,path,compression,content_crypt,self_preview,split,threshold_bytes,part_bytes,target}=>{
-                ppc::workspace_explorer_policy_set_rule(root,state,ppc::ProcessorRuleEditInput{
+            WorkspaceProcessorPolicyCommand::Get{target}=>ppc::workspace_explorer_policy_get_with_storage(root,state,storage.as_deref(),target.as_deref())?,
+            WorkspaceProcessorPolicyCommand::SetRule{expected_revision,expected_split_revision,kind,path,compression,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,target}=>{
+                ppc::workspace_explorer_policy_set_rule_with_storage(root,state,storage.as_deref(),ppc::ProcessorRuleEditInput{
                     expected_revision:*expected_revision,
                     expected_split_revision:*expected_split_revision,
                     kind:ppc::parse_rule_kind(kind)?,
@@ -1155,24 +1159,24 @@ fn run()->Result<()>{
                     content_crypt:ppc::TriBoolChoice::parse(content_crypt)?,
                     self_preview:ppc::TriBoolChoice::parse(self_preview)?,
                     split:ppc::SplitChoice::parse(split,*threshold_bytes,*part_bytes)?,
-                },target.as_deref())?
+                },ppc::TriBoolChoice::parse(pack)?,target.as_deref())?
             }
             WorkspaceProcessorPolicyCommand::RemoveRule{expected_revision,expected_split_revision,kind,path,target}=>{
-                ppc::workspace_explorer_policy_remove_rule(root,state,*expected_revision,*expected_split_revision,ppc::parse_rule_kind(kind)?,path,target.as_deref())?
+                ppc::workspace_explorer_policy_remove_rule_with_storage(root,state,storage.as_deref(),*expected_revision,*expected_split_revision,ppc::parse_rule_kind(kind)?,path,target.as_deref())?
             }
-            WorkspaceProcessorPolicyCommand::SetDefault{expected_revision,expected_split_revision,compression,content_crypt,self_preview,split,threshold_bytes,part_bytes,target}=>{
+            WorkspaceProcessorPolicyCommand::SetDefault{expected_revision,expected_split_revision,compression,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,target}=>{
                 let comp=match ppc::CompressionChoice::parse(compression)?{ppc::CompressionChoice::Set(c)=>c,ppc::CompressionChoice::Inherit=>anyhow::bail!("default compression cannot be inherit")};
                 let crypt=ppc::TriBoolChoice::parse(content_crypt)?.into_option().ok_or_else(||anyhow::anyhow!("default content_crypt cannot be inherit"))?;
                 let prev=ppc::TriBoolChoice::parse(self_preview)?.into_option().ok_or_else(||anyhow::anyhow!("default self_preview cannot be inherit"))?;
                 let sp=match ppc::SplitChoice::parse(split,*threshold_bytes,*part_bytes)?{ppc::SplitChoice::Set(s)=>s,ppc::SplitChoice::Inherit=>anyhow::bail!("default split cannot be inherit")};
-                ppc::workspace_explorer_policy_set_default(root,state,ppc::ProcessorDefaultEditInput{
+                ppc::workspace_explorer_policy_set_default_with_storage(root,state,storage.as_deref(),ppc::ProcessorDefaultEditInput{
                     expected_revision:*expected_revision,
                     expected_split_revision:*expected_split_revision,
                     compression:comp,
                     content_crypt:crypt,
                     self_preview:prev,
                     split:sp,
-                },target.as_deref())?
+                },ppc::TriBoolChoice::parse(pack)?,target.as_deref())?
             }
         };
         println!("{}",serde_json::to_string(&out)?);
@@ -1267,9 +1271,9 @@ fn run()->Result<()>{
             ManagedLocalCommand::PreviewCapabilities=>cloudsync::managed_local_profile::ManagedSession::open(state)?.packed_preview_capabilities()?,
             ManagedLocalCommand::NativePreviewDeploymentStatus=>cloudsync::managed_local_profile::ManagedSession::open(state)?.native_preview_deployment_status()?,
             ManagedLocalCommand::ProcessorPolicyGet{target}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_get(target.as_deref())?,
-            ManagedLocalCommand::ProcessorPolicySetRule{expected_revision,expected_split_revision,kind,path,compression,content_crypt,self_preview,split,threshold_bytes,part_bytes,target}=>{
+            ManagedLocalCommand::ProcessorPolicySetRule{expected_revision,expected_split_revision,kind,path,compression,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,target}=>{
                 use cloudsync::managed_local_profile::processor_policy_control as ppc;
-                cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_set_rule(ppc::ProcessorRuleEditInput{
+                cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_set_rule_with_pack(ppc::ProcessorRuleEditInput{
                     expected_revision:*expected_revision,
                     expected_split_revision:*expected_split_revision,
                     kind:ppc::parse_rule_kind(kind)?,
@@ -1278,26 +1282,26 @@ fn run()->Result<()>{
                     content_crypt:ppc::TriBoolChoice::parse(content_crypt)?,
                     self_preview:ppc::TriBoolChoice::parse(self_preview)?,
                     split:ppc::SplitChoice::parse(split,*threshold_bytes,*part_bytes)?,
-                },target.as_deref())?
+                },ppc::TriBoolChoice::parse(pack)?,target.as_deref())?
             },
             ManagedLocalCommand::ProcessorPolicyRemoveRule{expected_revision,expected_split_revision,kind,path,target}=>{
                 use cloudsync::managed_local_profile::processor_policy_control as ppc;
                 cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_remove_rule(*expected_revision,*expected_split_revision,ppc::parse_rule_kind(kind)?,path,target.as_deref())?
             },
-            ManagedLocalCommand::ProcessorPolicySetDefault{expected_revision,expected_split_revision,compression,content_crypt,self_preview,split,threshold_bytes,part_bytes,target}=>{
+            ManagedLocalCommand::ProcessorPolicySetDefault{expected_revision,expected_split_revision,compression,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,target}=>{
                 use cloudsync::managed_local_profile::processor_policy_control as ppc;
                 let comp=match ppc::CompressionChoice::parse(compression)?{ppc::CompressionChoice::Set(c)=>c,ppc::CompressionChoice::Inherit=>anyhow::bail!("default compression cannot be inherit")};
                 let crypt=ppc::TriBoolChoice::parse(content_crypt)?.into_option().ok_or_else(||anyhow::anyhow!("default content_crypt cannot be inherit"))?;
                 let prev=ppc::TriBoolChoice::parse(self_preview)?.into_option().ok_or_else(||anyhow::anyhow!("default self_preview cannot be inherit"))?;
                 let sp=match ppc::SplitChoice::parse(split,*threshold_bytes,*part_bytes)?{ppc::SplitChoice::Set(s)=>s,ppc::SplitChoice::Inherit=>anyhow::bail!("default split cannot be inherit")};
-                cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_set_default(ppc::ProcessorDefaultEditInput{
+                cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_set_default_with_pack(ppc::ProcessorDefaultEditInput{
                     expected_revision:*expected_revision,
                     expected_split_revision:*expected_split_revision,
                     compression:comp,
                     content_crypt:crypt,
                     self_preview:prev,
                     split:sp,
-                },target.as_deref())?
+                },ppc::TriBoolChoice::parse(pack)?,target.as_deref())?
             },
             ManagedLocalCommand::FreshRawExport{path,expected,root,journal,part_profile,max_operation_bytes,execute}=>{
                 use cloudsync::managed_local_profile::FreshRawExportPartProfile as P;
@@ -2046,7 +2050,15 @@ fn managed_processor_rule_cli_is_additive_explicit_and_cas_bound(){
  assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","processor-policy-set-rule","--kind","file","--path","Docs/item.bin"]).is_err());
  assert!(Args::try_parse_from(["cloudsync","processor-policy-capabilities","--root","fixture"]).is_err());
  let ordinary=Args::try_parse_from(["cloudsync","processor-policy","--root","fixture-root","--state","fixture-state","get"]).unwrap();
- assert!(matches!(ordinary.command,Command::ProcessorPolicy{command:WorkspaceProcessorPolicyCommand::Get{target:None},..}));
+ assert!(matches!(ordinary.command,Command::ProcessorPolicy{storage:None,command:WorkspaceProcessorPolicyCommand::Get{target:None},..}));
+ let with_storage_before=Args::try_parse_from(["cloudsync","processor-policy","--root","fixture-root","--state","fixture-state","--storage","wps.json","get"]).unwrap();
+ assert!(matches!(with_storage_before.command,Command::ProcessorPolicy{storage:Some(ref p),command:WorkspaceProcessorPolicyCommand::Get{target:None},..} if p==&PathBuf::from("wps.json")));
+ let with_storage_after=Args::try_parse_from(["cloudsync","processor-policy","--root","fixture-root","--state","fixture-state","set-rule","--storage","s3.json","--expected-revision","1","--kind","directory","--path","Docs","--pack","on"]).unwrap();
+ assert!(matches!(with_storage_after.command,Command::ProcessorPolicy{storage:Some(ref p),command:WorkspaceProcessorPolicyCommand::SetRule{ref pack,..},..} if p==&PathBuf::from("s3.json")&&pack=="on"));
+ let with_pack_default=Args::try_parse_from(["cloudsync","processor-policy","--root","fixture-root","--state","fixture-state","set-default","--expected-revision","0","--compression","zstd","--content-crypt","off","--pack","on"]).unwrap();
+ assert!(matches!(with_pack_default.command,Command::ProcessorPolicy{command:WorkspaceProcessorPolicyCommand::SetDefault{ref pack,..},..} if pack=="on"));
+ let usage_state=Args::try_parse_from(["cloudsync","storage-usage","--storage","s3.json","--root","fixture-root","--state","fixture-state","--json"]).unwrap();
+ assert!(matches!(usage_state.command,Command::StorageUsage(ref u) if u.state.as_deref()==Some(Path::new("fixture-state"))));
   }).expect("start processor CLI parser fixture").join().expect("processor CLI parser fixture panicked");
 }
 

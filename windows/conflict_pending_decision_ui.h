@@ -65,6 +65,12 @@ int conflictDecisionLastCloudScanPanelState = -1;
 ULONGLONG conflictDecisionLastCloudScanTick = 0;
 bool conflictDecisionCloudScanTruncated = false;
 bool conflictDecisionCloudArchiveReviewRequested = false;
+std::uint64_t conflictDecisionCloudScanGen = 0;
+bool conflictDecisionCloudScanInFlight = false;
+bool conflictDecisionCloudScanRescanQueued = false;
+fs::path conflictDecisionQueuedScanRoot;
+int conflictDecisionQueuedScanMode = -1;
+bool conflictDecisionQueuedAnnounceRecheck = false;
 std::wstring conflictDecisionLastCloudActionNotice;
 std::uint32_t conflictDecisionBatchCounter = 0;
 
@@ -383,69 +389,180 @@ static std::vector<ConflictDecisionCloudItem> conflict_decision_scan_cloud_items
     return items;
 }
 
+winrt::fire_and_forget conflict_decision_scan_cloud_items_async(
+    fs::path resolvedRoot,
+    int currentMode,
+    int capturedPanelState,
+    std::uint64_t scanGen,
+    bool announceRecheck) {
+    using namespace conflict_pending_decision_route;
+    auto weak = get_weak();
+    winrt::apartment_context uiCtx;
+
+    const auto provider = provider_kind_for_mode(currentMode);
+    if (provider == CloudProviderKind::other || resolvedRoot.empty()) {
+        co_return;
+    }
+
+    conflictDecisionCloudScanInFlight = true;
+    std::vector<ConflictDecisionCloudItem> scannedItems;
+    bool scannedTruncated = false;
+
+    co_await winrt::resume_background();
+    try {
+        scannedItems = conflict_decision_scan_cloud_items(resolvedRoot, provider, scannedTruncated);
+    } catch (...) {
+        scannedItems.clear();
+        scannedTruncated = false;
+    }
+    co_await uiCtx;
+
+    auto self = weak.get();
+    if (!self || self->quitting || self->rebuilding) co_return;
+    self->conflictDecisionCloudScanInFlight = false;
+
+    if (scanGen == self->conflictDecisionCloudScanGen) {
+        std::wstring previouslySelectedRel;
+        if (self->conflictDecisionSelectedCloudIndex >= 0 &&
+            static_cast<std::size_t>(self->conflictDecisionSelectedCloudIndex) < self->conflictDecisionCloudItems.size()) {
+            previouslySelectedRel =
+                self->conflictDecisionCloudItems[static_cast<std::size_t>(self->conflictDecisionSelectedCloudIndex)].relArtifactPath;
+        }
+
+        self->conflictDecisionCloudItems = std::move(scannedItems);
+        self->conflictDecisionCloudScanTruncated = scannedTruncated;
+        self->conflictDecisionLastCloudScanRoot = resolvedRoot;
+        self->conflictDecisionLastCloudScanMode = currentMode;
+        self->conflictDecisionLastCloudScanPanelState = capturedPanelState;
+        self->conflictDecisionLastCloudScanTick = GetTickCount64();
+
+        if (self->conflictDecisionCloudItems.empty()) {
+            self->conflictDecisionSelectedCloudIndex = -1;
+        } else {
+            int restoredIdx = 0;
+            if (!previouslySelectedRel.empty()) {
+                for (std::size_t i = 0; i < self->conflictDecisionCloudItems.size(); ++i) {
+                    if (self->conflictDecisionCloudItems[i].relArtifactPath == previouslySelectedRel) {
+                        restoredIdx = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+            self->conflictDecisionSelectedCloudIndex = restoredIdx;
+        }
+
+        if (announceRecheck) {
+            std::size_t conflictCount = 0;
+            std::size_t archiveCount = 0;
+            for (auto const& item : self->conflictDecisionCloudItems) {
+                if (item.artifact.is_conflict_copy()) ++conflictCount;
+                if (item.artifact.is_work_archive()) ++archiveCount;
+            }
+            self->conflictDecisionLastCloudActionNotice = self->conflict_decision_tr(
+                L"Read-only rescan completed (no files or index modified; not global sync success): " +
+                    std::to_wstring(conflictCount) + L" conflict copy item(s), " +
+                    std::to_wstring(archiveCount) + L" .cloudsync-work archive(s).",
+                L"只读重新扫描已完成（未修改任何文件或索引，不代表全局同步成功）：共发现 " +
+                    std::to_wstring(conflictCount) + L" 个冲突副本、" +
+                    std::to_wstring(archiveCount) + L" 个 .cloudsync-work 归档。");
+            self->add_log(self->conflictDecisionLastCloudActionNotice);
+        }
+
+        auto facts = self->conflict_decision_collect_facts();
+        self->conflictDecisionRoute = conflict_pending_decision_route::classify(facts);
+        const bool isCloudDecision =
+            self->conflictDecisionRoute.situation ==
+                conflict_pending_decision_route::SituationKind::google_drive_conflict_pending ||
+            self->conflictDecisionRoute.situation ==
+                conflict_pending_decision_route::SituationKind::onedrive_conflict_pending;
+        if (isCloudDecision && !self->conflictDecisionBusy) {
+            if (!self->conflictDecisionCloudItems.empty()) {
+                self->conflict_decision_render_cloud_item_rows();
+            } else if (self->conflictDecisionResultList) {
+                self->conflictDecisionUpdatingList = true;
+                self->conflictDecisionResultList.Items().Clear();
+                self->conflictDecisionResultList.Visibility(Visibility::Collapsed);
+                self->conflictDecisionUpdatingList = false;
+                self->conflictDecisionCopyableSummary.clear();
+            }
+        }
+        self->conflict_decision_apply_button_visibility_and_state();
+    }
+
+    if (self->conflictDecisionCloudScanRescanQueued) {
+        self->conflictDecisionCloudScanRescanQueued = false;
+        fs::path queuedRoot = std::move(self->conflictDecisionQueuedScanRoot);
+        const int queuedMode = self->conflictDecisionQueuedScanMode;
+        const bool queuedAnnounce = self->conflictDecisionQueuedAnnounceRecheck;
+        self->conflictDecisionQueuedAnnounceRecheck = false;
+        if (provider_kind_for_mode(queuedMode) != CloudProviderKind::other && !queuedRoot.empty()) {
+            const std::uint64_t nextGen = ++self->conflictDecisionCloudScanGen;
+            self->conflict_decision_scan_cloud_items_async(
+                std::move(queuedRoot), queuedMode, self->panelStatusState, nextGen, queuedAnnounce);
+        }
+    }
+}
+
 void conflict_decision_refresh_cloud_items_if_needed(
     fs::path const& resolvedRoot,
     int currentMode,
-    bool forceScan) {
+    bool forceScan,
+    bool announceRecheck = false) {
     using namespace conflict_pending_decision_route;
     const auto provider = provider_kind_for_mode(currentMode);
     if (provider == CloudProviderKind::other || resolvedRoot.empty()) {
+        ++conflictDecisionCloudScanGen;
+        conflictDecisionCloudScanRescanQueued = false;
+        conflictDecisionQueuedAnnounceRecheck = false;
         conflictDecisionCloudItems.clear();
         conflictDecisionSelectedCloudIndex = -1;
         conflictDecisionLastCloudScanRoot.clear();
         conflictDecisionLastCloudScanMode = -1;
         conflictDecisionLastCloudScanPanelState = -1;
+        conflictDecisionLastCloudScanTick = 0;
         conflictDecisionCloudScanTruncated = false;
         conflictDecisionLastCloudActionNotice.clear();
         return;
     }
 
     const ULONGLONG now = GetTickCount64();
-    const bool contextChanged =
-        resolvedRoot != conflictDecisionLastCloudScanRoot ||
-        currentMode != conflictDecisionLastCloudScanMode ||
-        panelStatusState != conflictDecisionLastCloudScanPanelState;
     const bool workspaceSwitched =
         resolvedRoot != conflictDecisionLastCloudScanRoot ||
         currentMode != conflictDecisionLastCloudScanMode;
+    const bool contextChanged =
+        workspaceSwitched ||
+        panelStatusState != conflictDecisionLastCloudScanPanelState;
     const bool stale =
         conflictDecisionLastCloudScanTick == 0 ||
         (now >= conflictDecisionLastCloudScanTick && (now - conflictDecisionLastCloudScanTick) >= 5000ull);
 
+    if (workspaceSwitched) {
+        ++conflictDecisionCloudScanGen;
+        conflictDecisionCloudItems.clear();
+        conflictDecisionSelectedCloudIndex = -1;
+        conflictDecisionCloudScanTruncated = false;
+        conflictDecisionLastCloudActionNotice.clear();
+        conflictDecisionLastCloudScanRoot = resolvedRoot;
+        conflictDecisionLastCloudScanMode = currentMode;
+        conflictDecisionLastCloudScanTick = 0;
+    }
+
     if (!forceScan && !contextChanged && !stale) {
         return;
     }
-    if (workspaceSwitched) {
-        conflictDecisionLastCloudActionNotice.clear();
+
+    if (conflictDecisionCloudScanInFlight) {
+        conflictDecisionCloudScanRescanQueued = true;
+        conflictDecisionQueuedScanRoot = resolvedRoot;
+        conflictDecisionQueuedScanMode = currentMode;
+        conflictDecisionQueuedAnnounceRecheck =
+            conflictDecisionQueuedAnnounceRecheck || announceRecheck;
+        return;
     }
 
-    std::wstring previouslySelectedRel;
-    if (conflictDecisionSelectedCloudIndex >= 0 &&
-        static_cast<std::size_t>(conflictDecisionSelectedCloudIndex) < conflictDecisionCloudItems.size()) {
-        previouslySelectedRel = conflictDecisionCloudItems[static_cast<std::size_t>(conflictDecisionSelectedCloudIndex)].relArtifactPath;
-    }
-
-    conflictDecisionCloudItems =
-        conflict_decision_scan_cloud_items(resolvedRoot, provider, conflictDecisionCloudScanTruncated);
-    conflictDecisionLastCloudScanRoot = resolvedRoot;
-    conflictDecisionLastCloudScanMode = currentMode;
-    conflictDecisionLastCloudScanPanelState = panelStatusState;
-    conflictDecisionLastCloudScanTick = now;
-
-    if (conflictDecisionCloudItems.empty()) {
-        conflictDecisionSelectedCloudIndex = -1;
-    } else {
-        int restoredIdx = 0;
-        if (!previouslySelectedRel.empty()) {
-            for (std::size_t i = 0; i < conflictDecisionCloudItems.size(); ++i) {
-                if (conflictDecisionCloudItems[i].relArtifactPath == previouslySelectedRel) {
-                    restoredIdx = static_cast<int>(i);
-                    break;
-                }
-            }
-        }
-        conflictDecisionSelectedCloudIndex = restoredIdx;
-    }
+    const std::uint64_t scanGen = ++conflictDecisionCloudScanGen;
+    conflict_decision_scan_cloud_items_async(
+        resolvedRoot, currentMode, panelStatusState, scanGen, announceRecheck);
 }
 
 ConflictDecisionCloudItem const* conflict_decision_selected_cloud_item() const noexcept {
@@ -895,6 +1012,192 @@ void conflict_decision_render_cloud_item_rows() {
     conflict_decision_populate_result_rows(rows, conflictDecisionSelectedCloudIndex);
 }
 
+std::wstring conflict_decision_localize_win32_error(std::wstring_view codeText) const {
+    if (codeText == L"32" || codeText == L"33") {
+        return conflict_decision_tr(L"file is in use by another app", L"文件正被其他程序占用");
+    }
+    if (codeText == L"5") {
+        return conflict_decision_tr(L"access denied", L"拒绝访问");
+    }
+    if (codeText == L"2" || codeText == L"3") {
+        return conflict_decision_tr(L"file or folder not found", L"文件或目录不存在");
+    }
+    if (codeText == L"183" || codeText == L"80") {
+        return conflict_decision_tr(L"destination file already exists", L"目标位置已存在同名文件");
+    }
+    if (codeText == L"112") {
+        return conflict_decision_tr(L"not enough disk space", L"磁盘空间不足");
+    }
+    if (codeText == L"206") {
+        return conflict_decision_tr(L"file path is too long", L"文件路径过长");
+    }
+    return conflict_decision_tr(
+        L"system error " + std::wstring(codeText),
+        L"系统错误 " + std::wstring(codeText));
+}
+
+std::wstring conflict_decision_localize_diag_code(std::wstring_view code) const {
+    // WPS inspect/settle diagnostic codes
+    if (code == L"non_zero_exit") {
+        return conflict_decision_tr(L"companion CLI exited with an error", L"配套命令行程序异常退出");
+    }
+    if (code == L"empty_or_non_json") {
+        return conflict_decision_tr(L"no structured output received", L"未收到结构化结果输出");
+    }
+    if (code == L"malformed_json") {
+        return conflict_decision_tr(L"malformed structured response", L"返回结果格式无效");
+    }
+    if (code == L"missing_status" || code == L"unknown_status" || code == L"unrecognized_status") {
+        return conflict_decision_tr(L"unrecognized status", L"无法识别的状态");
+    }
+    if (code == L"missing_safety_flags" || code == L"unexpected_mutation_flag") {
+        return conflict_decision_tr(L"safety verification failed", L"安全标志核验未通过");
+    }
+    if (code == L"no_pending_replacement") {
+        return conflict_decision_tr(L"no pending replacement", L"无待处理替换项");
+    }
+    if (code == L"pending_settle_eligible") {
+        return conflict_decision_tr(L"eligible for explicit settlement", L"满足显式结算条件");
+    }
+    if (code == L"not_published_candidate" || code == L"missing_proposed_baseline" || code == L"pending_not_settleable") {
+        return conflict_decision_tr(L"retained pending item (not settleable)", L"已保留待处理项（暂不可结算）");
+    }
+    if (code == L"incomplete_pending_schema" || code == L"invalid_pending_field" || code == L"invalid_proposed_digest") {
+        return conflict_decision_tr(L"incomplete or invalid inspection data", L"检查数据不完整或无效");
+    }
+    if (code == L"review_not_eligible") {
+        return conflict_decision_tr(L"reviewed item is not settleable", L"所审阅条目不满足结算条件");
+    }
+    if (code == L"incomplete_or_unexpected_settle_schema" || code == L"settle_receipt_mismatch") {
+        return conflict_decision_tr(L"settlement receipt could not be verified", L"结算回执核验未通过");
+    }
+    if (code == L"settled_existing_publication") {
+        return conflict_decision_tr(L"settled existing publication", L"已完成已发布项结算");
+    }
+    if (code == L"invalid_workspace_paths") {
+        return conflict_decision_tr(L"workspace paths are invalid", L"工作区路径无效");
+    }
+    if (code == L"inspect-exec-exception" || code == L"settle-exec-exception") {
+        return conflict_decision_tr(L"unexpected error while running command", L"执行命令时发生意外错误");
+    }
+    if (code == L"companion-cloudsync-missing") {
+        return conflict_decision_tr(L"cloudsync.exe was not found", L"未找到配套程序 cloudsync.exe");
+    }
+    if (code == L"child-timeout") {
+        return conflict_decision_tr(L"command timed out", L"命令执行超时");
+    }
+    if (code == L"output-too-large") {
+        return conflict_decision_tr(L"command output exceeded size limit", L"命令输出超出大小限制");
+    }
+    if (code == L"pipe-failed" || code == L"pipe-read-failed" || code == L"nul-input-failed" ||
+        code == L"attr-size-failed" || code == L"attr-init-failed" || code == L"attr-update-failed") {
+        return conflict_decision_tr(L"failed to communicate with companion process", L"与配套进程通信失败");
+    }
+    if (code.starts_with(L"child-spawn-")) {
+        auto err = conflict_decision_localize_win32_error(code.substr(12));
+        return conflict_decision_tr(L"failed to start cloudsync.exe: " + err, L"无法启动 cloudsync.exe：" + err);
+    }
+
+    // Cloud resolution plan diagnostic codes
+    if (code == L"invalid_root_dir") {
+        return conflict_decision_tr(L"workspace folder is invalid", L"同步根目录无效");
+    }
+    if (code == L"invalid_artifact_rel_path" || code == L"artifact_outside_root") {
+        return conflict_decision_tr(L"selected file is outside the workspace", L"选中文件不在工作区范围内");
+    }
+    if (code == L"invalid_copy_out_dir") {
+        return conflict_decision_tr(L"destination folder path is invalid", L"目标文件夹路径无效");
+    }
+    if (code == L"copy_out_inside_sync_root" || code == L"copy_out_equals_sync_root") {
+        return conflict_decision_tr(L"destination must be outside the sync folder", L"目标文件夹必须位于同步根目录之外");
+    }
+    if (code == L"invalid_copy_out_filename" || code == L"copy_out_target_escape") {
+        return conflict_decision_tr(L"invalid output file name", L"输出文件名无效");
+    }
+    if (code == L"invalid_archive_batch_id" || code == L"unsafe_archive_destination") {
+        return conflict_decision_tr(L"invalid archive path", L"归档路径无效");
+    }
+    if (code == L"archive_already_in_work_dir") {
+        return conflict_decision_tr(L"file is already archived in .cloudsync-work", L"该文件已在 .cloudsync-work 归档目录中");
+    }
+    if (code == L"missing_cloud_original") {
+        return conflict_decision_tr(L"original cloud file is missing locally", L"本地不存在对应的云端原文件");
+    }
+    if (code == L"missing_or_unsafe_original_path" || code == L"original_outside_root") {
+        return conflict_decision_tr(L"original file path is unknown or invalid", L"原文件路径未知或无效");
+    }
+    if (code == L"source_equals_target") {
+        return conflict_decision_tr(L"source and destination are the same file", L"源文件和目标文件相同");
+    }
+
+    // Safe local resolution execution errors
+    if (code == L"invalid-plan") {
+        return conflict_decision_tr(L"resolution plan is invalid", L"决策方案无效");
+    }
+    if (code == L"root-unavailable") {
+        return conflict_decision_tr(L"workspace folder is unavailable", L"同步根目录不可访问");
+    }
+    if (code == L"source-invalid-or-reparse" || code == L"conflict-copy-invalid-or-reparse" ||
+        code == L"local-copy-invalid-or-reparse" || code == L"original-invalid-or-reparse") {
+        return conflict_decision_tr(L"file is missing or is a symbolic link", L"目标文件不存在或为符号链接");
+    }
+    if (code == L"anchor-dir-invalid" || code == L"dir-reparse-or-non-dir" || code == L"inspect-dir-reparse") {
+        return conflict_decision_tr(L"target folder is invalid or a symbolic link", L"目标目录无效或为符号链接");
+    }
+    if (code == L"inspect-dir-create-failed") {
+        return conflict_decision_tr(L"could not create destination folder", L"无法创建目标文件夹");
+    }
+    if (code == L"inspect-target-already-exists" || code == L"archive-target-exists" || code == L"original-target-occupied") {
+        return conflict_decision_tr(L"a file already exists at the destination", L"目标位置已存在同名文件");
+    }
+    if (code == L"resolution-exception") {
+        return conflict_decision_tr(L"unexpected file operation error", L"文件操作发生意外错误");
+    }
+    if (code.starts_with(L"archive-original-failed-")) {
+        auto err = conflict_decision_localize_win32_error(code.substr(24));
+        return conflict_decision_tr(
+            L"could not archive original file (" + err + L")",
+            L"归档原文件失败（" + err + L"）");
+    }
+    if (code.starts_with(L"archive-move-failed-")) {
+        auto err = conflict_decision_localize_win32_error(code.substr(20));
+        return conflict_decision_tr(
+            L"could not archive conflict copy (" + err + L")",
+            L"归档冲突副本失败（" + err + L"）");
+    }
+    if (code.starts_with(L"promote-failed-rolled-back-")) {
+        auto err = conflict_decision_localize_win32_error(code.substr(27));
+        return conflict_decision_tr(
+            L"could not replace target file; original was safely restored (" + err + L")",
+            L"恢复副本失败，原文件已安全回滚（" + err + L"）");
+    }
+    if (code.starts_with(L"promote-failed-original-archived-")) {
+        auto err = conflict_decision_localize_win32_error(code.substr(33));
+        return conflict_decision_tr(
+            L"could not replace target file; original remains safely archived in .cloudsync-work (" + err + L")",
+            L"恢复副本失败，原文件仍安全保存在 .cloudsync-work（" + err + L"）");
+    }
+    if (code.starts_with(L"promote-failed-")) {
+        auto err = conflict_decision_localize_win32_error(code.substr(15));
+        return conflict_decision_tr(
+            L"could not write target file (" + err + L")",
+            L"写入目标文件失败（" + err + L"）");
+    }
+    if (code.starts_with(L"copy-out-failed-")) {
+        auto err = conflict_decision_localize_win32_error(code.substr(16));
+        return conflict_decision_tr(
+            L"could not copy file out (" + err + L")",
+            L"复制文件失败（" + err + L"）");
+    }
+    if (code.starts_with(L"mkdir-failed-")) {
+        auto err = conflict_decision_localize_win32_error(code.substr(13));
+        return conflict_decision_tr(
+            L"could not create archive folder (" + err + L")",
+            L"创建归档目录失败（" + err + L"）");
+    }
+    return std::wstring(code);
+}
+
 void conflict_decision_render_wps_inspect_rows(
     conflict_pending_decision_route::WpsInspectResult const& res,
     std::wstring const& extraDiag = L"") {
@@ -906,8 +1209,8 @@ void conflict_decision_render_wps_inspect_rows(
     rows.push_back(
         conflict_decision_tr(L"Status: ", L"状态：") +
         (res.raw_status.empty() ? conflict_decision_tr(L"(unavailable)", L"（不可用）") : widen_text(res.raw_status)) +
-        conflict_decision_tr(L" | Diagnostic: ", L" | 诊断码：") +
-        widen_text(res.diagnostic_code));
+        conflict_decision_tr(L" | Detail: ", L" | 说明：") +
+        conflict_decision_localize_diag_code(widen_text(res.diagnostic_code)));
 
     if (res.outcome == WpsInspectOutcome::pending_settle_eligible ||
         res.outcome == WpsInspectOutcome::pending_retained_not_settleable) {
@@ -945,7 +1248,8 @@ void conflict_decision_render_wps_inspect_rows(
                  : widen_text(res.proposed_baseline_digest)));
     }
     if (!extraDiag.empty()) {
-        rows.push_back(conflict_decision_tr(L"CLI detail: ", L"CLI 详情：") + extraDiag);
+        rows.push_back(conflict_decision_tr(L"CLI detail: ", L"执行详情：") +
+                       conflict_decision_localize_diag_code(extraDiag));
     }
     conflict_decision_populate_result_rows(rows);
 }
@@ -961,8 +1265,8 @@ void conflict_decision_render_wps_settle_rows(
     rows.push_back(
         conflict_decision_tr(L"Status: ", L"状态：") +
         (res.raw_status.empty() ? conflict_decision_tr(L"(unconfirmed)", L"（未确认）") : widen_text(res.raw_status)) +
-        conflict_decision_tr(L" | Diagnostic: ", L" | 诊断码：") +
-        widen_text(res.diagnostic_code));
+        conflict_decision_tr(L" | Detail: ", L" | 说明：") +
+        conflict_decision_localize_diag_code(widen_text(res.diagnostic_code)));
     if (res.outcome == WpsSettleOutcome::settled_existing_publication) {
         rows.push_back(
             conflict_decision_tr(L"Operation: ", L"操作编号：") + widen_text(res.operation) +
@@ -981,7 +1285,8 @@ void conflict_decision_render_wps_settle_rows(
             widen_text(res.proposed_baseline_digest));
     }
     if (!extraDiag.empty()) {
-        rows.push_back(conflict_decision_tr(L"CLI detail: ", L"CLI 详情：") + extraDiag);
+        rows.push_back(conflict_decision_tr(L"CLI detail: ", L"执行详情：") +
+                       conflict_decision_localize_diag_code(extraDiag));
     }
     conflict_decision_populate_result_rows(rows);
 }
@@ -1162,23 +1467,12 @@ void conflict_decision_run_ordinary_readonly_recheck() {
     auto [resolvedRoot, resolvedState] = conflict_decision_resolve_workspace_paths();
     const int currentMode = child ? connectedWorkspaceMode : mode();
     if (conflict_pending_decision_route::is_cloud_drive_mode(currentMode)) {
-        conflictDecisionLastCloudActionNotice.clear();
-        conflict_decision_sync_from_app(/*forceCloudRescan=*/true);
-        std::size_t conflictCount = 0;
-        std::size_t archiveCount = 0;
-        for (auto const& item : conflictDecisionCloudItems) {
-            if (item.artifact.is_conflict_copy()) ++conflictCount;
-            if (item.artifact.is_work_archive()) ++archiveCount;
-        }
         conflictDecisionLastCloudActionNotice = conflict_decision_tr(
-            L"Read-only rescan completed (no files or index modified; not global sync success): " +
-                std::to_wstring(conflictCount) + L" conflict copy item(s), " +
-                std::to_wstring(archiveCount) + L" .cloudsync-work archive(s).",
-            L"只读重新扫描已完成（未修改任何文件或索引，不代表全局同步成功）：共发现 " +
-                std::to_wstring(conflictCount) + L" 个冲突副本、" +
-                std::to_wstring(archiveCount) + L" 个 .cloudsync-work 归档。");
+            L"Running read-only rescan of local conflict copies and .cloudsync-work archives…",
+            L"正在后台执行只读重新扫描（冲突副本与 .cloudsync-work 归档）…");
         conflict_decision_apply_button_visibility_and_state();
-        add_log(conflictDecisionLastCloudActionNotice);
+        conflict_decision_refresh_cloud_items_if_needed(
+            resolvedRoot, currentMode, /*forceScan=*/true, /*announceRecheck=*/true);
         return;
     }
     std::vector<std::wstring> rows;
@@ -1527,11 +1821,11 @@ winrt::fire_and_forget conflict_decision_confirm_and_run_cloud_resolution_async(
             selected.artifact.is_work_archive(),
             batchId);
         if (!plan.valid) {
+            const std::wstring reason = conflict_decision_localize_diag_code(widen_text(plan.diagnostic_code));
             settings_message(
                 conflict_decision_tr(
-                    L"Cannot run this local resolution safely (path validation failed): ",
-                    L"无法安全执行此本地决策（路径校验未通过）：") +
-                    widen_text(plan.diagnostic_code),
+                    L"Cannot run this local resolution safely (" + reason + L").",
+                    L"无法安全执行此本地决策（" + reason + L"）。"),
                 2);
             co_return;
         }
@@ -1599,17 +1893,28 @@ winrt::fire_and_forget conflict_decision_confirm_and_run_cloud_resolution_async(
                 L"将选中文件复制到同步工作区之外的独立文件夹，便于安全打开对比，不会修改工作区文件也不会触发同步上传。"));
             addLine(conflict_decision_tr(L"Source file: ", L"源文件：") + selected.fullArtifactPath.wstring());
 
-            StackPanel dirRow;
-            dirRow.Orientation(Orientation::Horizontal);
-            dirRow.Spacing(8);
+            Grid dirRow;
+            dirRow.ColumnSpacing(8);
+            dirRow.HorizontalAlignment(HorizontalAlignment::Stretch);
+            {
+                ColumnDefinition c0;
+                c0.Width({1, GridUnitType::Star});
+                ColumnDefinition c1;
+                c1.Width({0, GridUnitType::Auto});
+                dirRow.ColumnDefinitions().Append(c0);
+                dirRow.ColumnDefinitions().Append(c1);
+            }
             inspectDirBox = TextBox();
             inspectDirBox.Text(hstring(inspectDir.wstring()));
-            inspectDirBox.MinWidth(280);
+            inspectDirBox.HorizontalAlignment(HorizontalAlignment::Stretch);
             Automation::AutomationProperties::SetAutomationId(
                 inspectDirBox, L"ConflictDecisionCopyOutDirBox");
+            Grid::SetColumn(inspectDirBox, 0);
             dirRow.Children().Append(inspectDirBox);
 
             auto browseBtn = button(hstring(conflict_decision_tr(L"Browse…", L"浏览…")));
+            browseBtn.VerticalAlignment(VerticalAlignment::Stretch);
+            Grid::SetColumn(browseBtn, 1);
             browseBtn.Click([weak, inspectDirBox](auto&&, auto&&) {
                 if (auto self = weak.get(); self && !self->quitting && inspectDirBox) {
                     self->safe([self, inspectDirBox] { self->browse(inspectDirBox, true); });
@@ -1647,11 +1952,12 @@ winrt::fire_and_forget conflict_decision_confirm_and_run_cloud_resolution_async(
             chosenDir,
             inspectLeaf);
         if (!plan.valid) {
+            const std::wstring reason = selfAfterDialog->conflict_decision_localize_diag_code(
+                widen_text(plan.diagnostic_code));
             selfAfterDialog->settings_message(
                 selfAfterDialog->conflict_decision_tr(
-                    L"Choose a valid local destination folder OUTSIDE the sync root (",
-                    L"请选择位于同步根目录之外的有效本地文件夹（") +
-                    widen_text(plan.diagnostic_code) + L").",
+                    L"Choose a valid local destination folder outside the sync root (" + reason + L").",
+                    L"请选择位于同步根目录之外的有效本地文件夹（" + reason + L"）。"),
                 2);
             co_return;
         }
@@ -1692,15 +1998,17 @@ winrt::fire_and_forget conflict_decision_confirm_and_run_cloud_resolution_async(
             self->conflictDecisionLastCloudActionNotice = self->conflict_decision_tr(
                 L"Copied file out for independent inspection: ",
                 L"已复制出独立核对副本：") + plan.primary_target_path;
-            const std::wstring selectArg = L"/select,\"" + plan.primary_target_path + L"\"";
+            const std::wstring selectArg = L"/select," +
+                conflict_pending_decision_route::detail::quote_windows_arg(plan.primary_target_path);
             ShellExecuteW(nullptr, L"open", L"explorer.exe", selectArg.c_str(), nullptr, SW_SHOWNORMAL);
         }
         self->add_log(self->conflictDecisionLastCloudActionNotice);
         self->settings_message(self->conflictDecisionLastCloudActionNotice, 0);
     } else {
+        const std::wstring localizedErr = self->conflict_decision_localize_diag_code(execErr);
         const std::wstring failMsg = self->conflict_decision_tr(
-            L"Safe local resolution did not complete (no silent data loss): ",
-            L"安全本地决策未能完成（未发生静默数据丢失）：") + execErr;
+            L"Safe local resolution did not complete (no silent data loss): " + localizedErr,
+            L"安全本地决策未能完成（未发生静默数据丢失）：" + localizedErr);
         self->conflictDecisionLastCloudActionNotice = failMsg;
         self->add_log(failMsg);
         self->settings_message(failMsg, 2);
@@ -2053,7 +2361,10 @@ UIElement conflict_decision_build_card() {
         conflictDecisionDisconnectBtn, L"ConflictDecisionDisconnectBtn");
     conflictDecisionDisconnectBtn.Click([weak = get_weak()](auto&&, auto&&) {
         if (auto self = weak.get(); self && !self->quitting && self->child) {
-            self->safe([self] { self->stop_agent(false); });
+            self->safe([self] {
+                self->hold_automatic_connection();
+                self->stop_agent(false);
+            });
         }
     });
     actionsRow.Children().Append(conflictDecisionDisconnectBtn);

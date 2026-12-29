@@ -462,18 +462,28 @@ PackedM2ExecOutput packed_m2_invoke_cli(
 
     auto deadline = GetTickCount64() + timeoutMs;
     bool timedOut = false, readFailed = false, tooLarge = false;
-    for (;;) {
-        if (GetTickCount64() >= deadline) {
-            timedOut = true;
-            break;
-        }
-        DWORD avail = 0;
-        if (PeekNamedPipe(reader.value, nullptr, 0, nullptr, &avail, nullptr) && avail) {
+    auto drain_available = [&]() {
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(reader.value, nullptr, 0, nullptr, &avail, nullptr)) {
+                if (GetLastError() != ERROR_BROKEN_PIPE) {
+                    readFailed = true;
+                }
+                return;
+            }
+            if (!avail) {
+                return;
+            }
             char chunk[4096]{};
             DWORD n = 0;
             if (!ReadFile(reader.value, chunk, std::min<DWORD>(avail, sizeof(chunk)), &n, nullptr)) {
-                readFailed = true;
-                break;
+                if (GetLastError() != ERROR_BROKEN_PIPE) {
+                    readFailed = true;
+                }
+                return;
+            }
+            if (!n) {
+                return;
             }
             if (out.rawJson.size() + n <= 4u * 1024u * 1024u && !tooLarge) {
                 out.rawJson.append(chunk, n);
@@ -481,9 +491,23 @@ PackedM2ExecOutput packed_m2_invoke_cli(
                 tooLarge = true;
             }
             SecureZeroMemory(chunk, sizeof(chunk));
-            continue;
+        }
+    };
+    for (;;) {
+        if (GetTickCount64() >= deadline) {
+            timedOut = true;
+            break;
+        }
+        drain_available();
+        if (readFailed) {
+            break;
         }
         if (WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0) {
+            drain_available();
+            break;
+        }
+        if (GetTickCount64() >= deadline) {
+            timedOut = true;
             break;
         }
         Sleep(15);
@@ -676,11 +700,11 @@ static LRESULT CALLBACK packed_m2_tray_wndproc(HWND h, UINT msg, WPARAM w, LPARA
         }
         if (msg == packedM2TrayCallbackMsg) {
             auto ev = LOWORD(l);
-            if (ev == WM_CONTEXTMENU || ev == WM_RBUTTONUP) {
+            if (ev == WM_CONTEXTMENU) {
                 self->safe([self] { self->packed_m2_tray_show_menu(); });
                 return 0;
             }
-            if (ev == NIN_SELECT || ev == NIN_KEYSELECT || ev == WM_LBUTTONUP) {
+            if (ev == NIN_SELECT || ev == NIN_KEYSELECT) {
                 self->safe([self] {
                     if (self->settings) {
                         ShowWindow(hwnd(self->settings), SW_RESTORE);
@@ -1415,10 +1439,10 @@ winrt::fire_and_forget packed_m2_submit_setup() {
                 enrolledOk = true;
             }
         }
-    } catch (std::exception const& ex) {
-        errDetail = widen_text(ex.what());
     } catch (...) {
-        errDetail = L"setup-exception";
+        errDetail = packed_m2_tr(
+            L"Could not complete Marker2 setup. Check your paths, permissions and shared key, then try again.",
+            L"无法完成 Marker2 设置，请检查路径、权限和共享密钥后重试。");
     }
 
     co_await ui;
@@ -1437,7 +1461,20 @@ winrt::fire_and_forget packed_m2_submit_setup() {
     }
 }
 
+void packed_m2_bind_window_chrome(FrameworkElement const& content) {
+    if (!settings || !content) return;
+    apply_window_icon(settings);
+    apply_title_theme(settings, content.ActualTheme());
+    auto weak = get_weak();
+    content.ActualThemeChanged([weak](FrameworkElement const& el, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting && self->settings) {
+            apply_title_theme(self->settings, el.ActualTheme());
+        }
+    });
+}
+
 void packed_m2_render_setup() {
+    auto weak = get_weak();
     StackPanel root;
     root.Spacing(12);
     root.Padding({24, 20, 24, 24});
@@ -1472,7 +1509,7 @@ void packed_m2_render_setup() {
     wsGrid.Children().Append(packedM2WorkspaceBox);
     auto wsBrowse = button(hstring(packed_m2_tr(L"Browse…", L"浏览…")));
     wsBrowse.VerticalAlignment(VerticalAlignment::Bottom);
-    wsBrowse.Click([this](auto&&, auto&&) { try { packed_m2_browse_folder(packedM2WorkspaceBox, false); } catch (...) {} });
+    wsBrowse.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) try { self->packed_m2_browse_folder(self->packedM2WorkspaceBox, false); } catch (...) {} });
     Grid::SetColumn(wsBrowse, 1);
     wsGrid.Children().Append(wsBrowse);
     packedM2NewPanel.Children().Append(wsGrid);
@@ -1487,7 +1524,7 @@ void packed_m2_render_setup() {
     repoGrid.Children().Append(packedM2RepoBox);
     auto repoBrowse = button(hstring(packed_m2_tr(L"Browse…", L"浏览…")));
     repoBrowse.VerticalAlignment(VerticalAlignment::Bottom);
-    repoBrowse.Click([this](auto&&, auto&&) { try { packed_m2_browse_folder(packedM2RepoBox, true); } catch (...) {} });
+    repoBrowse.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) try { self->packed_m2_browse_folder(self->packedM2RepoBox, true); } catch (...) {} });
     Grid::SetColumn(repoBrowse, 1);
     repoGrid.Children().Append(repoBrowse);
     packedM2NewPanel.Children().Append(repoGrid);
@@ -1560,11 +1597,13 @@ void packed_m2_render_setup() {
     Automation::AutomationProperties::SetAutomationId(packedM2ConfirmBox, L"Marker2ConfirmBox");
     root.Children().Append(packedM2ConfirmBox);
 
-    packedM2ModeCombo.SelectionChanged([this](auto&&, auto&&) {
-        bool enroll = packedM2ModeCombo.SelectedIndex() == 1;
-        if (packedM2NewPanel) packedM2NewPanel.Visibility(enroll ? Visibility::Collapsed : Visibility::Visible);
-        if (packedM2EnrollPanel) packedM2EnrollPanel.Visibility(enroll ? Visibility::Visible : Visibility::Collapsed);
-        if (packedM2ConfirmBox) packedM2ConfirmBox.Visibility(enroll ? Visibility::Collapsed : Visibility::Visible);
+    packedM2ModeCombo.SelectionChanged([weak](auto&&, auto&&) {
+        auto self = weak.get();
+        if (!self || self->quitting || !self->packedM2ModeCombo) return;
+        bool enroll = self->packedM2ModeCombo.SelectedIndex() == 1;
+        if (self->packedM2NewPanel) self->packedM2NewPanel.Visibility(enroll ? Visibility::Collapsed : Visibility::Visible);
+        if (self->packedM2EnrollPanel) self->packedM2EnrollPanel.Visibility(enroll ? Visibility::Visible : Visibility::Collapsed);
+        if (self->packedM2ConfirmBox) self->packedM2ConfirmBox.Visibility(enroll ? Visibility::Collapsed : Visibility::Visible);
     });
 
     auto btnRow = Grid();
@@ -1575,12 +1614,12 @@ void packed_m2_render_setup() {
     packedM2SubmitBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     apply_accent_button(packedM2SubmitBtn);
     Automation::AutomationProperties::SetAutomationId(packedM2SubmitBtn, L"Marker2SetupSubmit");
-    packedM2SubmitBtn.Click([this](auto&&, auto&&) { packed_m2_submit_setup(); });
+    packedM2SubmitBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_submit_setup(); });
     btnRow.Children().Append(packedM2SubmitBtn);
 
     auto cancelBtn = button(hstring(packed_m2_tr(L"Cancel", L"取消")));
     Automation::AutomationProperties::SetAutomationId(cancelBtn, L"Marker2SetupCancel");
-    cancelBtn.Click([this](auto&&, auto&&) { if (!packedM2Busy) settings.Close(); });
+    cancelBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->packedM2Busy && self->settings) self->settings.Close(); });
     Grid::SetColumn(cancelBtn, 1);
     btnRow.Children().Append(cancelBtn);
     root.Children().Append(btnRow);
@@ -1602,10 +1641,12 @@ void packed_m2_render_setup() {
     sv.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
     sv.Content(root);
     settings.Content(sv);
+    packed_m2_bind_window_chrome(sv);
 }
 
 void packed_m2_render_dashboard() {
     if (!packedM2Record) return;
+    auto weak = get_weak();
     auto const& rec = *packedM2Record;
     packed_m2_ensure_tray();
 
@@ -1662,42 +1703,42 @@ void packed_m2_render_dashboard() {
     packedM2EnableBtn = button(hstring(packed_m2_tr(L"Enable / Start", L"启用守护")));
     packedM2EnableBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(packedM2EnableBtn, L"Marker2EnableBtn");
-    packedM2EnableBtn.Click([this](auto&&, auto&&) { packed_m2_trigger_control(L"enable"); });
+    packedM2EnableBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_trigger_control(L"enable"); });
     ctrlGrid.Children().Append(packedM2EnableBtn);
 
     packedM2WakeBtn = button(hstring(packed_m2_tr(L"Wake / Sync Now", L"立即唤醒")));
     packedM2WakeBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     apply_accent_button(packedM2WakeBtn);
     Automation::AutomationProperties::SetAutomationId(packedM2WakeBtn, L"Marker2WakeBtn");
-    packedM2WakeBtn.Click([this](auto&&, auto&&) { packed_m2_trigger_control(L"wake"); });
+    packedM2WakeBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_trigger_control(L"wake"); });
     Grid::SetColumn(packedM2WakeBtn, 1);
     ctrlGrid.Children().Append(packedM2WakeBtn);
 
     packedM2PauseBtn = button(hstring(packed_m2_tr(L"Pause", L"暂停")));
     packedM2PauseBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(packedM2PauseBtn, L"Marker2PauseBtn");
-    packedM2PauseBtn.Click([this](auto&&, auto&&) { packed_m2_trigger_control(L"pause"); });
+    packedM2PauseBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_trigger_control(L"pause"); });
     Grid::SetColumn(packedM2PauseBtn, 2);
     ctrlGrid.Children().Append(packedM2PauseBtn);
 
     packedM2ResumeBtn = button(hstring(packed_m2_tr(L"Resume", L"恢复")));
     packedM2ResumeBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(packedM2ResumeBtn, L"Marker2ResumeBtn");
-    packedM2ResumeBtn.Click([this](auto&&, auto&&) { packed_m2_trigger_control(L"resume"); });
+    packedM2ResumeBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_trigger_control(L"resume"); });
     Grid::SetColumn(packedM2ResumeBtn, 3);
     ctrlGrid.Children().Append(packedM2ResumeBtn);
 
     packedM2StopBtn = button(hstring(packed_m2_tr(L"Stop (Sticky)", L"停止(粘滞)")));
     packedM2StopBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(packedM2StopBtn, L"Marker2StopBtn");
-    packedM2StopBtn.Click([this](auto&&, auto&&) { packed_m2_trigger_control(L"stop"); });
+    packedM2StopBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_trigger_control(L"stop"); });
     Grid::SetColumn(packedM2StopBtn, 4);
     ctrlGrid.Children().Append(packedM2StopBtn);
 
     packedM2RefreshBtn = button(hstring(packed_m2_tr(L"Refresh", L"刷新状态")));
     packedM2RefreshBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(packedM2RefreshBtn, L"Marker2RefreshBtn");
-    packedM2RefreshBtn.Click([this](auto&&, auto&&) { packed_m2_refresh_status(false); });
+    packedM2RefreshBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_refresh_status(false); });
     Grid::SetColumn(packedM2RefreshBtn, 5);
     ctrlGrid.Children().Append(packedM2RefreshBtn);
     root.Children().Append(ctrlGrid);
@@ -1722,7 +1763,7 @@ void packed_m2_render_dashboard() {
         L"已入包活跃文件列表（同目录 >=2 条记录聚合 Data Pack）");
     liveSec.Children().Append(raw_text(hstring(liveHeading), 15, true));
     packedM2LiveList = packed_m2_make_list_view(155, L"Marker2LiveList", liveHeading);
-    packedM2LiveList.SelectionChanged([this](auto&&, auto&&) { packed_m2_update_button_states(); });
+    packedM2LiveList.SelectionChanged([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_update_button_states(); });
     liveSec.Children().Append(packedM2LiveList);
 
     auto liveBtnRow = Grid();
@@ -1734,13 +1775,13 @@ void packed_m2_render_dashboard() {
         L"独立冷读并双哈希校验选中文件 (BLAKE3 + SHA-256)")));
     packedM2ColdReadBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(packedM2ColdReadBtn, L"Marker2ColdReadBtn");
-    packedM2ColdReadBtn.Click([this](auto&&, auto&&) { packed_m2_trigger_cold_read(); });
+    packedM2ColdReadBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_trigger_cold_read(); });
     liveBtnRow.Children().Append(packedM2ColdReadBtn);
 
     auto openWsBtn = button(hstring(packed_m2_tr(L"Open Workspace Folder", L"打开工作目录")));
     Automation::AutomationProperties::SetAutomationId(openWsBtn, L"Marker2OpenFolderBtn");
-    openWsBtn.Click([this](auto&&, auto&&) {
-        if (packedM2Record) ShellExecuteW(nullptr, L"open", packedM2Record->workspace.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    openWsBtn.Click([weak](auto&&, auto&&) {
+        if (auto self = weak.get(); self && self->packedM2Record) ShellExecuteW(nullptr, L"open", self->packedM2Record->workspace.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     });
     Grid::SetColumn(openWsBtn, 1);
     liveBtnRow.Children().Append(openWsBtn);
@@ -1766,7 +1807,7 @@ void packed_m2_render_dashboard() {
         L"冲突拒绝、未确认缺失可恢复 HOLD 与跨目录/跨规则移动审批");
     issueSec.Children().Append(raw_text(hstring(issueHeading), 15, true));
     packedM2IssueList = packed_m2_make_list_view(145, L"Marker2IssueList", issueHeading);
-    packedM2IssueList.SelectionChanged([this](auto&&, auto&&) { packed_m2_update_button_states(); });
+    packedM2IssueList.SelectionChanged([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_update_button_states(); });
     issueSec.Children().Append(packedM2IssueList);
 
     auto issBtnGrid = Grid();
@@ -1776,27 +1817,27 @@ void packed_m2_render_dashboard() {
     packedM2RecoverMissingBtn = button(hstring(packed_m2_tr(L"Recover Missing File", L"从 Pack 恢复缺失文件")));
     packedM2RecoverMissingBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(packedM2RecoverMissingBtn, L"Marker2RecoverMissingBtn");
-    packedM2RecoverMissingBtn.Click([this](auto&&, auto&&) { packed_m2_trigger_resolve(L"recover-missing", false); });
+    packedM2RecoverMissingBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_trigger_resolve(L"recover-missing", false); });
     issBtnGrid.Children().Append(packedM2RecoverMissingBtn);
 
     packedM2ConfirmDeleteBtn = button(hstring(packed_m2_tr(L"Confirm Logical Delete", L"确认为逻辑删除墓碑")));
     packedM2ConfirmDeleteBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(packedM2ConfirmDeleteBtn, L"Marker2ConfirmDeleteBtn");
-    packedM2ConfirmDeleteBtn.Click([this](auto&&, auto&&) { packed_m2_trigger_resolve(L"confirm-delete", false); });
+    packedM2ConfirmDeleteBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_trigger_resolve(L"confirm-delete", false); });
     Grid::SetColumn(packedM2ConfirmDeleteBtn, 1);
     issBtnGrid.Children().Append(packedM2ConfirmDeleteBtn);
 
     packedM2ApproveMoveBtn = button(hstring(packed_m2_tr(L"Approve Cross-Move", L"批准跨目录/跨规则移动")));
     packedM2ApproveMoveBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(packedM2ApproveMoveBtn, L"Marker2ApproveMoveBtn");
-    packedM2ApproveMoveBtn.Click([this](auto&&, auto&&) { packed_m2_trigger_resolve(L"approve-cross-move", false); });
+    packedM2ApproveMoveBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_trigger_resolve(L"approve-cross-move", false); });
     Grid::SetColumn(packedM2ApproveMoveBtn, 2);
     issBtnGrid.Children().Append(packedM2ApproveMoveBtn);
 
     packedM2ReconcileHeadBtn = button(hstring(packed_m2_tr(L"Reconcile Head", L"对账保留提交头")));
     packedM2ReconcileHeadBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(packedM2ReconcileHeadBtn, L"Marker2ReconcileHeadBtn");
-    packedM2ReconcileHeadBtn.Click([this](auto&&, auto&&) { packed_m2_trigger_resolve(L"reconcile-committed-head", false); });
+    packedM2ReconcileHeadBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_trigger_resolve(L"reconcile-committed-head", false); });
     Grid::SetColumn(packedM2ReconcileHeadBtn, 3);
     issBtnGrid.Children().Append(packedM2ReconcileHeadBtn);
 
@@ -1811,12 +1852,12 @@ void packed_m2_render_dashboard() {
         L"历史逻辑删除墓碑（旧 Data Pack 历史完整保留，可随时恢复）");
     tombSec.Children().Append(raw_text(hstring(tombHeading), 15, true));
     packedM2TombstoneList = packed_m2_make_list_view(115, L"Marker2TombstoneList", tombHeading);
-    packedM2TombstoneList.SelectionChanged([this](auto&&, auto&&) { packed_m2_update_button_states(); });
+    packedM2TombstoneList.SelectionChanged([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_update_button_states(); });
     tombSec.Children().Append(packedM2TombstoneList);
 
     packedM2RestoreTombBtn = button(hstring(packed_m2_tr(L"Restore Selected File from Tombstone History", L"从历史墓碑恢复选中文件至工作区")));
     Automation::AutomationProperties::SetAutomationId(packedM2RestoreTombBtn, L"Marker2RestoreTombstoneBtn");
-    packedM2RestoreTombBtn.Click([this](auto&&, auto&&) { packed_m2_trigger_resolve(L"restore-tombstone", true); });
+    packedM2RestoreTombBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_trigger_resolve(L"restore-tombstone", true); });
     tombSec.Children().Append(packedM2RestoreTombBtn);
     root.Children().Append(card(tombSec));
 
@@ -1825,10 +1866,10 @@ void packed_m2_render_dashboard() {
     sv.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
     sv.Content(root);
     settings.Content(sv);
+    packed_m2_bind_window_chrome(sv);
     packed_m2_update_button_states();
 
     if (!packedM2Timer) {
-        auto weak = get_weak();
         packedM2Timer = settings.DispatcherQueue().CreateTimer();
         packedM2Timer.Interval(std::chrono::milliseconds(2500));
         packedM2Timer.Tick([weak](auto&&, auto&&) {
@@ -1845,19 +1886,22 @@ void open_managed_packed_window() {
     settings.Title(hstring(packed_m2_window_title()));
     settings.SystemBackdrop(MicaBackdrop());
     fit_settings(settings, 1020, 820);
-    settings.AppWindow().Closing([this](auto&&, auto const& args) {
-        if (packedM2Busy) {
+    auto weak = get_weak();
+    settings.AppWindow().Closing([weak](auto&&, auto const& args) {
+        if (auto self = weak.get(); self && self->packedM2Busy) {
             args.Cancel(true);
-            packed_m2_set_status(packed_m2_tr(L"Wait for the active Marker2 operation to finish.", L"请等待当前 Marker2 认证操作完成。"));
+            self->packed_m2_set_status(self->packed_m2_tr(L"Wait for the active Marker2 operation to finish.", L"请等待当前 Marker2 认证操作完成。"));
         }
     });
-    settings.Closed([this](auto&&, auto&&) {
-        quitting = true;
-        if (packedM2Timer) packedM2Timer.Stop();
-        packed_m2_tray_destroy();
-        if (packedM2MasterBox) packedM2MasterBox.Password(L"");
-        if (packedM2ConfirmBox) packedM2ConfirmBox.Password(L"");
-        if (packedM2ReauthBox) packedM2ReauthBox.Password(L"");
+    settings.Closed([weak](auto&&, auto&&) {
+        if (auto self = weak.get()) {
+            self->quitting = true;
+            if (self->packedM2Timer) self->packedM2Timer.Stop();
+            self->packed_m2_tray_destroy();
+            if (self->packedM2MasterBox) self->packedM2MasterBox.Password(L"");
+            if (self->packedM2ConfirmBox) self->packedM2ConfirmBox.Password(L"");
+            if (self->packedM2ReauthBox) self->packedM2ReauthBox.Password(L"");
+        }
         Application::Current().Exit();
     });
 
@@ -1875,6 +1919,7 @@ void open_managed_packed_window() {
             L"This profile conflicts with a V1 ManagedLocal marker or could not be read cleanly. No ordinary or V1 fallback will run.",
             L"此配置与旧版 V1 标记冲突或无法安全读取。已严格拒绝回退至普通同步或 V1 仓库。")), 14));
         settings.Content(err);
+        packed_m2_bind_window_chrome(err);
         settings.Activate();
         return;
     }
@@ -1891,15 +1936,18 @@ void open_managed_packed_window() {
             // Refresh authenticated status ONLY — never implicitly restart a Stopped task!
             packed_m2_refresh_status(false);
             return;
-        } catch (std::exception const& ex) {
+        } catch (...) {
             StackPanel err;
             err.Padding({24, 20, 24, 20});
             err.Spacing(12);
             err.Children().Append(raw_text(hstring(packed_m2_tr(
                 L"Marker2 Profile Held (Owner Verification Failed)",
                 L"Marker2 配置已保护性挂起（Owner 绑定校验未通过）")), 20, true));
-            err.Children().Append(raw_text(hstring(widen_text(ex.what())), 14));
+            err.Children().Append(raw_text(hstring(packed_m2_tr(
+                L"The saved Marker2 configuration or bound directories could not be verified. Existing data has been preserved without opening a connection.",
+                L"无法验证已保存的 Marker2 配置或绑定目录。已保留原有数据，未建立连接。")), 14));
             settings.Content(err);
+            packed_m2_bind_window_chrome(err);
             settings.Activate();
             return;
         }
@@ -1917,6 +1965,7 @@ void open_managed_packed_window() {
         L"Choose an unused lowercase profile name to enroll a new Marker2 workspace.",
         L"请使用全新的小写配置名称创建独立的 Marker2 工作区。")), 15));
     settings.Content(err);
+    packed_m2_bind_window_chrome(err);
     settings.Activate();
 }
 

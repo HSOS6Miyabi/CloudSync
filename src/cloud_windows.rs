@@ -1005,16 +1005,30 @@ fn fresh_machine_root_admission_is_not_retirement_absence(){
     assert!(retirement_cf_unavailable(&e));
     assert_eq!(e.root_cause().to_string(),"Cloud Filter HRESULT 0x80070001");
 }
-fn arm_machine_witness(root:&Path)->Result<Option<MachineWitness>>{
-    let Some((base,sid))=machine_context().context("CF provider stage: machine witness context")?else{return Ok(None)};
+fn arm_machine_witness(root:&Path)->Result<(Option<MachineWitness>,bool)>{
+    let Some((base,sid))=machine_context().context("CF provider stage: machine witness context")?else{return Ok((None,false))};
     let owned=owned_root(root).context("CF provider stage: initial owned-root query")?;
     if !owned{crate::managed_local_security::ordinary(root,true)?;}
-    Ok(Some(MachineWitness::arm(&base,&sid,root,owned,admit_fresh_machine_root)
-        .context("CF provider stage: arm machine witness")?))
+    Ok((Some(MachineWitness::arm_adopting_verified_owned(&base,&sid,root,owned,admit_fresh_machine_root)
+        .context("CF provider stage: arm machine witness")?),owned))
+}
+fn clear_failed_fresh_machine_witness(root:&Path,witness:Option<MachineWitness>,was_owned:bool){
+    if !was_owned{
+        if let Some(witness)=witness{
+            if strict_machine_absence(root).is_ok(){
+                let _=witness.finish_terminal(|_|Ok(()));
+            }
+        }
+    }
 }
 fn begin_machine_terminal(root:&Path,registration_present:bool)->Result<Option<MachineWitness>>{
     let Some((base,sid))=machine_context()?else{return Ok(None)};
-    Ok(Some(MachineWitness::terminal_begin(&base,&sid,root,registration_present)?))
+    let witness=if owned_root(root).unwrap_or(false){
+        MachineWitness::terminal_begin_adopting_verified_owned(&base,&sid,root,registration_present)?
+    }else{
+        MachineWitness::terminal_begin(&base,&sid,root,registration_present)?
+    };
+    Ok(Some(witness))
 }
 pub struct Provider{ptr:*mut c_void,_net:Option<Box<Network>>,_machine_witness:Option<MachineWitness>}
 impl Provider{
@@ -1029,9 +1043,12 @@ impl Provider{
         expose_placeholders().context("CF provider stage: native expose placeholders")?;
         let mut net=Box::new(Network{root:root.to_path_buf(),endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
         let mut ptr=std::ptr::null_mut();
-        let machine_witness=arm_machine_witness(root)?;
+        let (machine_witness,was_owned)=arm_machine_witness(root)?;
         let cap=if joint_schema{2}else{0};
-        hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),i32::from(reject_initial),cap,&mut ptr)}).context("CF provider stage: native connect")?;
+        if let Err(err)=hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),i32::from(reject_initial),cap,&mut ptr)}).context("CF provider stage: native connect"){
+            clear_failed_fresh_machine_witness(root,machine_witness,was_owned);
+            return Err(err);
+        }
         Ok(Self{ptr,_net:Some(net),_machine_witness:machine_witness})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
@@ -1476,8 +1493,11 @@ impl ResticCloud{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut context=Box::new(session);let mut ptr=std::ptr::null_mut();
-        let machine_witness=arm_machine_witness(root)?;
-        hr(unsafe{cs_connect(wide(root).as_ptr(),restic_read_range,(&mut *context as *mut crate::restic::SharedSession).cast(),i32::from(reject_initial),0,&mut ptr)})?;
+        let (machine_witness,was_owned)=arm_machine_witness(root)?;
+        if let Err(err)=hr(unsafe{cs_connect(wide(root).as_ptr(),restic_read_range,(&mut *context as *mut crate::restic::SharedSession).cast(),i32::from(reject_initial),0,&mut ptr)}){
+            clear_failed_fresh_machine_witness(root,machine_witness,was_owned);
+            return Err(err);
+        }
         Ok(Self{ptr,_session:Some(context),_machine_witness:machine_witness})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
@@ -1650,8 +1670,12 @@ impl WpsCloud{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut context=Box::new(WpsReadContext{open:Box::new(open),client:Default::default()});let mut ptr=std::ptr::null_mut();
-        let machine_witness=arm_machine_witness(root)?.map(Arc::new);
-        hr(unsafe{cs_connect(wide(root).as_ptr(),wps_read_range,(&mut *context as *mut WpsReadContext).cast(),i32::from(reject_initial),1,&mut ptr)})?;
+        let (machine_witness,was_owned)=arm_machine_witness(root)?;
+        if let Err(err)=hr(unsafe{cs_connect(wide(root).as_ptr(),wps_read_range,(&mut *context as *mut WpsReadContext).cast(),i32::from(reject_initial),1,&mut ptr)}){
+            clear_failed_fresh_machine_witness(root,machine_witness,was_owned);
+            return Err(err);
+        }
+        let machine_witness=machine_witness.map(Arc::new);
         // The scope publisher may remain inside SetAsync after a bounded
         // close. Keep the same qualified machine admission/marker handles
         // alive in both owners until their actual lifetimes end.

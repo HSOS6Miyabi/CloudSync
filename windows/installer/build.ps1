@@ -494,7 +494,7 @@ try {
         $setup = Join-Path $out "CloudSync-Setup-$version-$Architecture.exe"
         if (-not $IsolatedPackageStage) {
             # Inno Setup 6 keeps level="asInvoker" (with 11 trailing spaces) on the outer SetupLdr manifest.
-            # Patch the 22-byte slot in-place to level="requireAdministrator" (zero file size or overlay shift)
+            # Patch the 28-byte slot in-place to level="requireAdministrator" (zero file size or overlay shift)
             # and refresh the PE OptionalHeader checksum so Windows always requests UAC elevation immediately.
             $oldSlot = [Text.Encoding]::ASCII.GetBytes('level="asInvoker"           ')
             $newSlot = [Text.Encoding]::ASCII.GetBytes('level="requireAdministrator"')
@@ -524,8 +524,7 @@ try {
                 [IO.File]::WriteAllBytes($setup, $exeBytes)
             }
             if ($cert) {
-                Write-Host 'Re-signing installer after requireAdministrator manifest update'
-                & $tool @signingArgs $setup
+                $null = & $tool @signingArgs $setup
                 if ($LASTEXITCODE -ne 0) { throw 'Installer re-signing failed after manifest update' }
             }
         }

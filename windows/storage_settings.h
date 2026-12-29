@@ -135,6 +135,13 @@ struct StorageEditor{
     std::vector<Button> categoryButtons;
     std::vector<StoragePane> panes;
     Style accentTabStyle{nullptr};
+    winrt::weak_ref<FrameworkElement> rootRef;
+    winrt::event_token rootSizeToken{};
+    ~StorageEditor(){
+        try{
+            if(auto r=rootRef.get();r&&rootSizeToken.value)r.SizeChanged(rootSizeToken);
+        }catch(...){}
+    }
     static constexpr wchar_t const* categoryNames[]={L"Connection",L"Credentials",L"Transfer",L"Advanced"};
     static constexpr wchar_t const* categoryKeys[]={L"connection",L"credentials",L"transfer",L"advanced"};
     int activeCategory=0;
@@ -255,7 +262,8 @@ struct StorageEditor{
         for(int i=0;i<4;++i){
             ColumnDefinition column;column.Width({1,GridUnitType::Star});categories.ColumnDefinitions().Append(column);
             auto tabLabel=ui::htr(categoryNames[i]);
-            Button tab;tab.Content(box_value(tabLabel));tab.HorizontalAlignment(HorizontalAlignment::Stretch);tab.Padding({4,6,4,6});
+            TextBlock tabText;tabText.Text(tabLabel);tabText.TextWrapping(TextWrapping::Wrap);tabText.TextAlignment(TextAlignment::Center);
+            Button tab;tab.Content(tabText);tab.HorizontalAlignment(HorizontalAlignment::Stretch);tab.VerticalAlignment(VerticalAlignment::Stretch);tab.HorizontalContentAlignment(HorizontalAlignment::Stretch);tab.Padding({6,6,6,6});
             Automation::AutomationProperties::SetName(tab,tabLabel);
             ToolTipService::SetToolTip(tab,box_value(tabLabel));
             tab.Click([this,i](auto&&,auto&&){select_category(i);});Grid::SetColumn(tab,i);categories.Children().Append(tab);categoryButtons.push_back(tab);
@@ -413,6 +421,15 @@ struct StorageEditor{
         }
         scroll.Content(contents);scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Visible);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
         scroll.MaxHeight(std::max(96.0,std::min(460.0,root.ActualHeight()-320.0)));
+        rootRef=winrt::make_weak(root);
+        auto weakForm=winrt::make_weak(form);
+        auto weakScroll=winrt::make_weak(scroll);
+        rootSizeToken=root.SizeChanged([weakForm,weakScroll](auto&&,SizeChangedEventArgs const& args){
+            auto w=static_cast<double>(args.NewSize().Width);
+            auto h=static_cast<double>(args.NewSize().Height);
+            if(auto f=weakForm.get();f&&w>0)f.MaxWidth(std::max(320.0,std::min(520.0,w-100.0)));
+            if(auto s=weakScroll.get();s&&h>0)s.MaxHeight(std::max(96.0,std::min(460.0,h-320.0)));
+        });
         form.Children().Append(scroll);dialog.Content(form);
         backend.SelectionChanged([this](auto&&,auto&&){select_category(0);});backend.SelectedIndex(originalBackend<0?0:originalBackend);select_category(0);
     }

@@ -60,7 +60,12 @@ pub fn write_verified_explorer_processor_policy(
     };
     fs::create_dir_all(state_dir)?;
     let dest = state_dir.join(EXPLORER_PROCESSOR_POLICY_FILE);
-    fs::write(&dest, serde_json::to_vec_pretty(&cfg)?)?;
+    let bytes = serde_json::to_vec_pretty(&cfg)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(state_dir)?;
+    std::io::Write::write_all(&mut tmp, &bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&dest)
+        .map_err(|e| anyhow::anyhow!("atomic persist {}: {}", dest.display(), e.error))?;
     Ok(dest)
 }
 
