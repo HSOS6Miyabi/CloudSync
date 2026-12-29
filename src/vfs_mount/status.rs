@@ -321,8 +321,11 @@ mod tests {
         assert_eq!(normalize_mountpoint("R:\\").unwrap(), ("R:".into(), true));
         assert_eq!(normalize_mountpoint(" R:/ ").unwrap(), ("R:".into(), true));
         assert_eq!(normalize_mountpoint("\\\\?\\R:").unwrap(), ("R:".into(), true));
-        assert_eq!(normalize_mountpoint(r"C:\mnt\cloud").unwrap(), (r"C:\mnt\cloud".into(), false));
-        assert_eq!(normalize_mountpoint("D:/mnt/cloud").unwrap(), (r"D:\mnt\cloud".into(), false));
+        #[cfg(windows)]
+        {
+            assert_eq!(normalize_mountpoint(r"C:\mnt\cloud").unwrap(), (r"C:\mnt\cloud".into(), false));
+            assert_eq!(normalize_mountpoint("D:/mnt/cloud").unwrap(), (r"D:\mnt\cloud".into(), false));
+        }
         assert!(normalize_mountpoint("").is_err());
         assert!(normalize_mountpoint("\\\\server\\share").is_err());
         assert!(normalize_mountpoint("R:relative").is_err());

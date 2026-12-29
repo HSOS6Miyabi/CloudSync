@@ -6,12 +6,6 @@ use cloudsync::{
     clientdb,
     davfs::WorkspaceFs,
     index::Index,
-    large_file_chunk::{plan_rclone, Limits as ChunkLimits, RcloneFormat, WireHashes},
-    large_file_streaming_chunk::{
-        export_large_streaming_recoverable, import_large_streaming_logical, CombinedTransformSpec,
-        ExportOutcome, ExternalChunkFormat, FaultInjection, LargeScaleLimits, LargeSplitConfig,
-        LargeSplitMode, RcloneHashMode,
-    },
     model::{digest, summaries, Entries, Entry, Workspace},
     range_tree,
     remote_store::{Config, Stat, Store},
@@ -21,6 +15,15 @@ use cloudsync::{
     sync_coordinator::{CatalogAuthority, CatalogPager, Coordinator, ProviderVerifier, ScopeAuthority},
     vfs_mount::bridge,
     OrdinaryLocalOptions,
+};
+#[cfg(windows)]
+use cloudsync::{
+    large_file_chunk::{plan_rclone, Limits as ChunkLimits, RcloneFormat, WireHashes},
+    large_file_streaming_chunk::{
+        export_large_streaming_recoverable, import_large_streaming_logical, CombinedTransformSpec,
+        ExportOutcome, ExternalChunkFormat, FaultInjection, LargeScaleLimits, LargeSplitConfig,
+        LargeSplitMode, RcloneHashMode,
+    },
 };
 use dav_server::{davpath::DavPath, fs::DavFileSystem};
 use rusqlite::{params, Connection};
