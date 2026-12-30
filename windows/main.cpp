@@ -761,6 +761,7 @@ FontIcon glyph(hstring const& symbol,double size=18){
 }
 Button icon_button(hstring const& label,hstring const& symbol){
     Button b;b.Content(glyph(symbol));b.Padding({8,8,8,8});b.Background(brush(0,0,0,0));
+    b.BorderThickness({0,0,0,0});b.BorderBrush(brush(0,0,0,0));
     auto localized=ui::tr(std::wstring(label));Automation::AutomationProperties::SetName(b,hstring(localized));ToolTipService::SetToolTip(b,box_value(hstring(localized)));return b;
 }
 void row_def(Grid const& grid,GridUnitType unit,double value=1){RowDefinition r;r.Height({value,unit});grid.RowDefinitions().Append(r);}
@@ -2027,7 +2028,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     ProgressRing mountProgress{nullptr};
     UIElement mountCard{nullptr};Expander mountAccessExpander{nullptr};
     std::vector<MountInfo> mountList,staleMountList;
-    bool mountStatusAvailable=false,mountBusy=false,mountStatusBusy=false,capacityBusy=false;
+    bool mountStatusAvailable=false,mountBusy=false,mountUnmounting=false,mountStatusBusy=false,capacityBusy=false;
     uint64_t nextMountPoll=0,nextCapacityPoll=0;
     std::wstring mountStatusError;
     CapacityInfo capacity;
@@ -2146,7 +2147,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     Button connect{nullptr},disconnect{nullptr},apply{nullptr},detachButton{nullptr},checkUpdateButton{nullptr},installUpdateButton{nullptr},initRepoButton{nullptr};
     ContentDialog smokeRetireDialog{nullptr};
     bool smokeRetireBusyObserved=false;
-    Button quitInstance{nullptr},workspaceRetireButton{nullptr},workspaceRebuildButton{nullptr},settingsErrorDetails{nullptr},settingsSyncDetailsBtn{nullptr},panelErrorDetailsBtn{nullptr};
+    Button quitInstance{nullptr},workspaceRetireButton{nullptr},workspaceRebuildButton{nullptr},workspaceForceRemoveButton{nullptr},panelErrorDetailsBtn{nullptr};
     Button panelOpenFolderBtn{nullptr},panelViewOnlineBtn{nullptr};
     InfoBar settingsStatusInfoBar{nullptr};
     Expander rebuildRecoveryExpander{nullptr};
@@ -2235,7 +2236,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     // Private smoke-only counters: never display raw agent error content.
     bool smokeResumeDiagnosticArmed=false;
     unsigned smokeResumeErrorMask=0,smokeResumeErrorLines=0;
-    struct Activity{std::wstring path,action;uint64_t size,time;std::shared_ptr<bool> filenameExpanded=std::make_shared<bool>(false);};
+    struct Activity{std::wstring path,action;uint64_t size,time;std::wstring kind;std::shared_ptr<bool> filenameExpanded=std::make_shared<bool>(false);};
     std::deque<Activity> events;
     std::deque<std::shared_ptr<bool>> renderedRecent;
     std::optional<ElementTheme> renderedRecentTheme;
@@ -2266,6 +2267,27 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     static std::pair<std::wstring,std::wstring> split_diagnostic_copy(std::wstring const& raw){
         std::wstring clean,technical;
         std::wistringstream stream(raw);std::wstring line;
+        auto stripBracketCode=[&](std::wstring text){
+            for(;;){
+                auto open=text.find(L'[');
+                if(open==std::wstring::npos)break;
+                auto close=text.find(L']',open+1);
+                if(close==std::wstring::npos)break;
+                auto inner=text.substr(open+1,close-open-1);
+                auto slash=inner.find(L'/');
+                bool isCode=slash!=std::wstring::npos&&slash>0&&slash+1<inner.size();
+                for(wchar_t ch:inner){
+                    if(!(iswalnum(ch)||ch==L'/'||ch==L'-'||ch==L'_'||ch==L'.')){isCode=false;break;}
+                }
+                if(!isCode)break;
+                auto token=text.substr(open,close-open+1);
+                if(!technical.empty())technical+=L"\n";
+                technical+=token;
+                text.erase(open,close-open+1);
+                text=trim_copy(text);
+            }
+            return text;
+        };
         auto stripDiag=[&](std::wstring text){
             for(wchar_t const* marker:{L"诊断代码：",L"诊断代码:",L"Diagnostic code:",L"Diagnostic code："}){
                 auto pos=text.find(marker);
@@ -2273,6 +2295,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     auto tail=trim_copy(text.substr(pos));
                     if(!tail.empty()){if(!technical.empty())technical+=L"\n";technical+=tail;}
                     text=trim_copy(text.substr(0,pos));
+                }
+            }
+            text=stripBracketCode(std::move(text));
+            for(wchar_t const* prefix:{L"WPS 诊断：",L"WPS diagnostic:"}){
+                std::wstring_view pv(prefix);
+                if(text.size()>=pv.size()&&std::wstring_view(text).substr(0,pv.size())==pv){
+                    text=trim_copy(text.substr(pv.size()));
+                    break;
                 }
             }
             return text;
@@ -2340,6 +2370,33 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool has_sync_attention() const noexcept{
         return panelStatusState==state_permanent_error||panelStatusState==state_error||panelStatusState==state_conflict;
     }
+    void update_settings_status_infobar(){
+        if(!settingsStatusInfoBar)return;
+        const bool syncAttn=has_sync_attention();
+        const bool opErr=settingsStatusKind==2&&!settingsOperationMessage.empty();
+        if(syncAttn){
+            auto shownTitle=ui::tr(panelStatusTitle),shownDetail=ui::tr(panelStatusDetail);
+            auto [cleanMessage,techDetail]=split_diagnostic_copy(shownDetail);
+            settingsStatusInfoBar.Severity(panelStatusState==state_conflict?InfoBarSeverity::Warning:InfoBarSeverity::Error);
+            settingsStatusInfoBar.Title(hstring(shownTitle));
+            auto displayMsg=cleanMessage.empty()?(ui::chinese()?L"请查看详情以了解原因与建议操作。":L"View details for the cause and recommended next steps."):capped_text(cleanMessage,320);
+            settingsStatusInfoBar.Message(hstring(displayMsg));
+            settingsStatusInfoBar.IsOpen(true);
+            settingsStatusInfoBar.Visibility(Visibility::Visible);
+        }else if(opErr){
+            auto shownOp=ui::tr(settingsOperationMessage);
+            auto [cleanOp,techOp]=split_diagnostic_copy(shownOp);
+            settingsStatusInfoBar.Severity(InfoBarSeverity::Error);
+            settingsStatusInfoBar.Title(ui::htr(L"Operation failed"));
+            auto displayMsg=cleanOp.empty()?(ui::chinese()?L"请查看详情以了解原因与建议操作。":L"View details for the cause and recommended next steps."):capped_text(cleanOp,320);
+            settingsStatusInfoBar.Message(hstring(displayMsg));
+            settingsStatusInfoBar.IsOpen(true);
+            settingsStatusInfoBar.Visibility(Visibility::Visible);
+        }else{
+            settingsStatusInfoBar.IsOpen(false);
+            settingsStatusInfoBar.Visibility(Visibility::Collapsed);
+        }
+    }
     void render_settings_sync_status(){
         auto shownTitle=ui::tr(panelStatusTitle),shownDetail=ui::tr(panelStatusDetail);
         auto [cleanMessage,techDetail]=split_diagnostic_copy(shownDetail);
@@ -2354,22 +2411,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             else if(panelStatusState==state_conflict||panelStatusState==state_error)settingsSyncStatus.Foreground(warning_brush(settings_theme()));
             else settingsSyncStatus.ClearValue(TextBlock::ForegroundProperty());
         }
-        if(settingsSyncDetailsBtn){
-            settingsSyncDetailsBtn.Visibility(isErrorOrWarning?Visibility::Visible:Visibility::Collapsed);
-        }
-        if(settingsStatusInfoBar){
-            if(isErrorOrWarning){
-                settingsStatusInfoBar.Severity(panelStatusState==state_conflict?InfoBarSeverity::Warning:InfoBarSeverity::Error);
-                settingsStatusInfoBar.Title(hstring(shownTitle));
-                auto displayMsg=cleanMessage.empty()?(ui::chinese()?L"请查看详情以了解原因与建议操作。":L"View details for the cause and recommended next steps."):capped_text(cleanMessage,320);
-                settingsStatusInfoBar.Message(hstring(displayMsg));
-                settingsStatusInfoBar.IsOpen(true);
-                settingsStatusInfoBar.Visibility(Visibility::Visible);
-            }else{
-                settingsStatusInfoBar.IsOpen(false);
-                settingsStatusInfoBar.Visibility(Visibility::Collapsed);
-            }
-        }
+        update_settings_status_infobar();
         if(panelErrorDetailsBtn){
             bool showPanelDetails=isErrorOrWarning||(settingsStatusKind==2&&!settingsOperationMessage.empty());
             panelErrorDetailsBtn.Visibility(showPanelDetails?Visibility::Visible:Visibility::Collapsed);
@@ -2383,14 +2425,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         try{
             auto rootEl=settings.Content().try_as<FrameworkElement>();
             if(!rootEl||!rootEl.XamlRoot())co_return;
-            auto shownTitle=ui::tr(panelStatusTitle);
+            auto shownTitle=has_sync_attention()?ui::tr(panelStatusTitle):(settingsStatusKind==2?ui::tr(L"Operation failed"):ui::tr(panelStatusTitle));
             auto rawSyncDetail=ui::tr(panelStatusDetail);
             auto rawOpDetail=settingsStatusKind==2?ui::tr(settingsOperationMessage):std::wstring{};
             auto [cleanSync,techSync]=split_diagnostic_copy(rawSyncDetail);
             auto [cleanOp,techOp]=split_diagnostic_copy(rawOpDetail);
             std::wstring plainText;
-            if(!cleanSync.empty())plainText=cleanSync;
-            if(!cleanOp.empty()&&cleanOp!=cleanSync){if(!plainText.empty())plainText+=L"\n\n";plainText+=cleanOp;}
+            if(has_sync_attention()&&!cleanSync.empty())plainText=cleanSync;
+            if(!cleanOp.empty()&&cleanOp!=plainText){if(!plainText.empty())plainText+=L"\n\n";plainText+=cleanOp;}
+            if(plainText.empty()&&!cleanSync.empty())plainText=cleanSync;
             if(plainText.empty())plainText=ui::chinese()?L"请检查网络连接、登录状态和同步目录权限后重试。":L"Check your network connection, sign-in status, and sync folder permissions before retrying.";
 
             std::wostringstream diag;
@@ -2406,12 +2449,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             dialog.XamlRoot(rootEl.XamlRoot());
             dialog.RequestedTheme(rootEl.ActualTheme());
             dialog.Title(box_value(hstring(shownTitle.empty()?ui::tr(L"View details"):shownTitle)));
-            const bool canRetry=!child&&!connection_transition()&&!workspaceRetirementUncertain&&!workspaceRetiredConfirmed&&savedWorkspaceConfigured;
-            if(canRetry){
+            const bool canReconnect=!child&&!connection_transition()&&!workspaceRetirementUncertain&&!workspaceRetiredConfirmed&&savedWorkspaceConfigured;
+            const bool canSyncNow=child&&!paused&&pauseTransition==PauseTransition::Idle&&!sync_protectively_held()&&!connection_transition()&&panelStatusTitle!=L"Disconnecting";
+            if(canReconnect){
                 dialog.PrimaryButtonText(hstring(ui::chinese()?L"重试连接":L"Retry connection"));
+            }else if(canSyncNow){
+                dialog.PrimaryButtonText(ui::htr(L"Retry now"));
             }
             dialog.CloseButtonText(ui::htr(L"Close"));
-            dialog.DefaultButton(canRetry?ContentDialogButton::Primary:ContentDialogButton::Close);
+            dialog.DefaultButton((canReconnect||canSyncNow)?ContentDialogButton::Primary:ContentDialogButton::Close);
 
             auto body=StackPanel();body.Spacing(12);
             auto explanation=raw_text(hstring(plainText),14);
@@ -2442,16 +2488,35 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 
             dialog.Content(dialog_scroll(body,rootEl,400.0));
             auto result=co_await dialog.ShowAsync();
-            if(result==ContentDialogResult::Primary&&canRetry&&!quitting&&!rebuilding){
-                safe([this]{launch();},true);
+            if(result==ContentDialogResult::Primary&&!quitting&&!rebuilding){
+                if(canReconnect)safe([this]{launch();},true);
+                else if(canSyncNow)safe([this]{sync_now();});
             }
         }catch(hresult_error const&){}
     }
     void render_operation_message(){
         auto shown=ui::tr(settingsOperationMessage);
-        if(settingsStatus){auto bounded=capped_text(shown);settingsStatus.Text(hstring(settingsStatusKind==2?bounded:shown));settingsStatus.Visibility(shown.empty()?Visibility::Collapsed:Visibility::Visible);Automation::AutomationProperties::SetName(settingsStatus,hstring(bounded));ToolTipService::SetToolTip(settingsStatus,box_value(hstring(bounded)));apply_settings_status_style();}
-        if(settingsErrorDetails)settingsErrorDetails.Visibility(settingsStatusKind==2&&!shown.empty()?Visibility::Visible:Visibility::Collapsed);
-        if(panelOperationStatus){auto visible=settingsStatusKind==2&&!shown.empty();auto label=ui::tr(L"Last operation error: ")+capped_text(shown);panelOperationStatus.Text(hstring(label));panelOperationStatus.Visibility(visible?Visibility::Visible:Visibility::Collapsed);panelOperationStatus.Foreground(critical_brush(panel_theme()));ToolTipService::SetToolTip(panelOperationStatus,box_value(hstring(label)));}
+        auto [cleanShown,techShown]=split_diagnostic_copy(shown);
+        auto displayShown=cleanShown.empty()?shown:cleanShown;
+        if(settingsStatus){
+            // Bottom footer stays a single clean horizontal row: errors surface in the top InfoBar, never as raw red multi-line text in the footer.
+            const bool showInlineNonError=settingsStatusKind!=2&&!displayShown.empty();
+            auto bounded=capped_text(displayShown,160);
+            settingsStatus.Text(showInlineNonError?hstring(L" · "+bounded):hstring(L""));
+            settingsStatus.Visibility(showInlineNonError?Visibility::Visible:Visibility::Collapsed);
+            Automation::AutomationProperties::SetName(settingsStatus,hstring(bounded));
+            ToolTipService::SetToolTip(settingsStatus,showInlineNonError?box_value(hstring(bounded)):nullptr);
+            apply_settings_status_style();
+        }
+        update_settings_status_infobar();
+        if(panelOperationStatus){
+            auto visible=settingsStatusKind==2&&!shown.empty();
+            auto label=capped_text(displayShown,200);
+            panelOperationStatus.Text(hstring(label));
+            panelOperationStatus.Visibility(visible?Visibility::Visible:Visibility::Collapsed);
+            panelOperationStatus.Foreground(critical_brush(panel_theme()));
+            ToolTipService::SetToolTip(panelOperationStatus,visible?box_value(hstring(label)):nullptr);
+        }
         if(panelErrorDetailsBtn){
             bool showPanelDetails=has_sync_attention()||(settingsStatusKind==2&&!shown.empty());
             panelErrorDetailsBtn.Visibility(showPanelDetails?Visibility::Visible:Visibility::Collapsed);
@@ -2874,7 +2939,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(syncOverviewCard)syncOverviewCard.Visibility(configured?Visibility::Visible:Visibility::Collapsed);
         if(syncConfiguredContent)syncConfiguredContent.Visibility(configured?Visibility::Visible:Visibility::Collapsed);
         if(syncPageState)syncPageState.Text(hstring(ui::tr(panelStatusTitle)));
-        if(syncPageDetail)syncPageDetail.Text(hstring(capped_text(ui::tr(panelStatusDetail))));
+        if(syncPageDetail){
+            auto shown=ui::tr(panelStatusDetail);
+            auto [cleanDetail,techDetail]=split_diagnostic_copy(shown);
+            syncPageDetail.Text(hstring(capped_text(cleanDetail.empty()?shown:cleanDetail)));
+        }
         if(syncPageNow){auto label=ui::htr(child?L"Sync now":L"Open connection settings");set_button_label(syncPageNow,label);syncPageNow.IsEnabled(!sync_protectively_held()&&!quitting&&!detaching&&panelStatusTitle!=L"Disconnecting"&&(!child||(!paused&&pauseTransition==PauseTransition::Idle)));}
         if(syncPagePause){auto label=ui::htr(pause_action_key());set_button_label(syncPagePause,label);syncPagePause.Visibility(child?Visibility::Visible:Visibility::Collapsed);syncPagePause.IsEnabled(pause_action_enabled());}
         if(syncPageFolder){syncPageFolder.Visibility(child?Visibility::Visible:Visibility::Collapsed);syncPageFolder.IsEnabled(child&&!activeRoot.empty()&&!quitting);}
@@ -2918,7 +2987,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(state_stops_transfer(icon))clear_connected_setup_success();
         if(!busy||icon!=state_syncing)nativeSyncActivity.clear();
         auto rawTitle=std::wstring(title),shownTitle=ui::tr(rawTitle),shownDescription=ui::tr(std::wstring(description));panelStatusTitle=rawTitle;panelStatusDetail=std::wstring(description);panelStatusState=icon;
-        status.Text(hstring(shownTitle));render_workspace_overview();detail.Text(hstring(capped_text(shownDescription)));ToolTipService::SetToolTip(detail,box_value(hstring(capped_text(shownDescription))));render_settings_sync_status();
+        auto [cleanDesc,techDesc]=split_diagnostic_copy(shownDescription);
+        auto panelDesc=cleanDesc.empty()?shownDescription:cleanDesc;
+        status.Text(hstring(shownTitle));render_workspace_overview();detail.Text(hstring(capped_text(panelDesc)));ToolTipService::SetToolTip(detail,box_value(hstring(capped_text(panelDesc))));render_settings_sync_status();
         Automation::AutomationProperties::SetLiveSetting(detail,icon==state_permanent_error||icon==state_conflict?Automation::Peers::AutomationLiveSetting::Assertive:Automation::Peers::AutomationLiveSetting::Polite);
         progress.IsActive(busy);
         progress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);statusIcon.Visibility(busy?Visibility::Collapsed:Visibility::Visible);
@@ -2984,7 +3055,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void open_folder(){
         auto path=child?activeRoot:fs::path(std::wstring(root.Text()));
-        if(!fs::is_directory(path)){show_settings(1);return;}
+        std::error_code ec;
+        if(path.empty()||!fs::is_directory(path,ec)||ec){
+            settings_message(L"The synchronized folder does not exist or is not configured. Choose an existing local folder.",2);
+            show_settings(1);
+            return;
+        }
         if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)throw std::runtime_error("cannot open synchronized folder");
         hide_panel();
     }
@@ -3167,7 +3243,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             try{check_workspace_disjoint_for_profile(layout->root,layout->index,id,true);}catch(...){fail(ui::chinese()?L"无法证明新目录与保留的旧目录和索引独立。请改选其他空目录；若旧索引路径无法确认，需恢复原登记信息。":L"Cannot prove the new folders are disjoint from retained workspace paths. Choose different empty folders; if the old index path is unknown, recover the original registration metadata.");return;}
             *selected=Choice{id,layout->root,layout->index};
         });
-        auto scroll=make_vertical_scroll(panel);scroll.MaxHeight(480);scroll.MinHeight(0);
+        auto scroll=dialog_scroll(panel,content,400.0);scroll.MinHeight(0);
         // Validation errors must remain outside the scrolling form, adjacent to its top.
         // The form can shrink/scroll at small windows; the error row is reserved only on rejection.
         auto recoveryContent=Grid();row_def(recoveryContent,GridUnitType::Auto);row_def(recoveryContent,GridUnitType::Star);recoveryContent.RowSpacing(6);
@@ -4592,28 +4668,28 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(child||cloudServer){
             if(!child){settings_message(ui::chinese()?L"请等待媒体服务停止，再移除工作区。":L"Wait for the media service to stop before removing this workspace.",2);co_return;}
             step=Step::stop;dialog.Title(box_value(hstring(ui::chinese()?L"先停止当前同步？":L"Stop the current synchronization first?")));
-            dialog.Content(text(hstring(ui::chinese()?L"这只停止同步，不下载或删除文件。停止完成后可再次选择移除工作区。":L"This only stops syncing; it does not download or delete files. Choose Remove workspace again when the connection stops.")));
+            dialog.Content(dialog_scroll(text(hstring(ui::chinese()?L"这只停止同步，不下载或删除文件。停止完成后可再次选择移除工作区。":L"This only stops syncing; it does not download or delete files. Choose Remove workspace again when the connection stops.")),content,360.0));
             dialog.PrimaryButtonText(hstring(ui::chinese()?L"停止连接":L"Stop connection"));
         }else if(missingRoot){
             dialog.Title(box_value(hstring(ui::chinese()?L"仅移除同步任务？":L"Remove sync task only?")));
-            dialog.Content(text(hstring(ui::chinese()?L"原同步目录已不存在。仅停用这项任务，不创建目录、不删除索引或云端文件。按需同步注册如仍存在，将保留为待处理。":L"The original folder is missing. Disable this task without creating folders or deleting the index or cloud files. Any on-demand registration stays pending.")));
+            dialog.Content(dialog_scroll(text(hstring(ui::chinese()?L"原同步目录已不存在。仅停用这项任务，不创建目录、不删除索引或云端文件。按需同步注册如仍存在，将保留为待处理。":L"The original folder is missing. Disable this task without creating folders or deleting the index or cloud files. Any on-demand registration stays pending.")),content,360.0));
             dialog.PrimaryButtonText(hstring(ui::chinese()?L"仅移除任务":L"Remove task only"));
         }else if(!savedRegistration.empty()){
             step=Step::keep;dialog.Title(box_value(hstring(ui::chinese()?L"保留本地文件并断开？":L"Keep local files and disconnect?")));
-            dialog.Content(text(hstring(ui::chinese()?L"当前工作区仍登记为文件按需。只有选择保留文件才会下载在线文件；目前尚无法安全执行仅移除本地的操作。如不希望下载，请取消，当前连接已停止，远端文件不删除。":L"This workspace is still registered for Files On-Demand. Only choosing Keep files downloads online-only files; local-only removal is not yet safely available here. Cancel if you do not want to download; the connection is stopped and remote files are not deleted.")));
+            dialog.Content(dialog_scroll(text(hstring(ui::chinese()?L"当前工作区仍登记为文件按需。只有选择保留文件才会下载在线文件；目前尚无法安全执行仅移除本地的操作。如不希望下载，请取消，当前连接已停止，远端文件不删除。":L"This workspace is still registered for Files On-Demand. Only choosing Keep files downloads online-only files; local-only removal is not yet safely available here. Cancel if you do not want to download; the connection is stopped and remote files are not deleted.")),content,360.0));
             dialog.PrimaryButtonText(hstring(ui::chinese()?L"保留本地文件":L"Keep local files"));
             if(workspaceCloudRecoveryAvailable&&registered_wps_recovery_ready(storedConfig)){
                 dialog.SecondaryButtonText(hstring(ui::chinese()?L"移出已核实普通文件（不下载）":L"Move verified ordinary files (no download)"));
-                dialog.Content(text(hstring(ui::chinese()?L"保留本地文件会下载在线文件；另一选项仅将核实的普通本地文件移至恢复目录，不下载在线文件、不改远端、不释放磁盘空间。在线占位和不能核实的文件保留，工作区停止且显示为待处理，不会重新连接。":L"Keep local files downloads online-only files. The other option only moves verified ordinary local files to recovery, with no download, remote changes or disk space freed. Placeholders and unverified files remain; the workspace stops and stays pending, without reconnecting.")));
+                dialog.Content(dialog_scroll(text(hstring(ui::chinese()?L"保留本地文件会下载在线文件；另一选项仅将核实的普通本地文件移至恢复目录，不下载在线文件、不改远端、不释放磁盘空间。在线占位和不能核实的文件保留，工作区停止且显示为待处理，不会重新连接。":L"Keep local files downloads online-only files. The other option only moves verified ordinary local files to recovery, with no download, remote changes or disk space freed. Placeholders and unverified files remain; the workspace stops and stays pending, without reconnecting.")),content,360.0));
             }
         }else{
             dialog.Title(box_value(hstring(ui::chinese()?L"移除工作区同步任务？":L"Remove workspace synchronization?")));
-            dialog.Content(text(hstring(ui::chinese()?L"移除当前同步任务并停止自动启动。保留本地文件（包括未同步或未跟踪文件）、远端文件和索引，不删除文件或凭据。移除完成后可用原显示名称新建独立工作区，旧配置不会转移。请先卸载该工作区的云盘。":L"Remove this synchronization task and disable its automatic startup. Keep local files, including unsynced or untracked files, remote files and the index. No files or credentials are deleted. After removal you can reuse the display name for a separate workspace. Settings do not transfer. Unmount its cloud drive first.")));
+            dialog.Content(dialog_scroll(text(hstring(ui::chinese()?L"移除当前同步任务并停止自动启动。保留本地文件（包括未同步或未跟踪文件）、远端文件和索引，不删除文件或凭据。移除完成后可用原显示名称新建独立工作区，旧配置不会转移。请先卸载该工作区的云盘。":L"Remove this synchronization task and disable its automatic startup. Keep local files, including unsynced or untracked files, remote files and the index. No files or credentials are deleted. After removal you can reuse the display name for a separate workspace. Settings do not transfer. Unmount its cloud drive first.")),content,360.0));
             dialog.PrimaryButtonText(hstring(ui::chinese()?L"移除工作区":L"Remove workspace"));
             if(ordinary_wps_recovery_ready(storedConfig)){
                 dialog.PrimaryButtonText(hstring(ui::chinese()?L"保留本地文件":L"Keep local files"));
                 dialog.SecondaryButtonText(hstring(ui::chinese()?L"移出同步目录（保留在恢复目录）":L"Move out of sync folder (keep in recovery)"));
-                dialog.Content(text(hstring(ui::chinese()?L"两种方式均停止同步，保留远端文件和原工作区记录。保留本地文件不移动任何文件；移至恢复目录仅移动已核实的本地副本，未同步、未跟踪、已更改或无法核实的文件保留原处。移动前需联网核对远端元数据，不下载文件正文。移动不释放磁盘空间，不是永久删除，也不使用回收站。":L"Both choices stop synchronization, keep remote files and retain the original workspace record. Keep local files moves nothing. Move to recovery relocates only verified local copies; unsynced, untracked, changed or unverified files remain in place. The move requires network access to verify remote metadata, but does not download file contents. Moving does not free disk space, permanently delete files or use the Recycle Bin.")));
+                dialog.Content(dialog_scroll(text(hstring(ui::chinese()?L"两种方式均停止同步，保留远端文件和原工作区记录。保留本地文件不移动任何文件；移至恢复目录仅移动已核实的本地副本，未同步、未跟踪、已更改或无法核实的文件保留原处。移动前需联网核对远端元数据，不下载文件正文。移动不释放磁盘空间，不是永久删除，也不使用回收站。":L"Both choices stop synchronization, keep remote files and retain the original workspace record. Keep local files moves nothing. Move to recovery relocates only verified local copies; unsynced, untracked, changed or unverified files remain in place. The move requires network access to verify remote metadata, but does not download file contents. Moving does not free disk space, permanently delete files or use the Recycle Bin.")),content,360.0));
             }
         }
         if(smoke)smokeRetireDialog=dialog;
@@ -4733,7 +4809,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 settings_message(ui::chinese()?L"本地状态查询仍在运行，未启动移除。等待查询结束后可手动重试。":L"A local status query is still running; removal did not start. Wait for it to finish before trying again.",2);co_return;
             }
         }
-        if(!confirmed){workspaceRetireButton.IsEnabled(true);set_button_label(workspaceRetireButton,hstring(ui::chinese()?L"复核移除状态":L"Recheck removal status"));settings_message(ipcQuiesce!=desktop_ipc::retirement_quiesce_result::ready?(ui::chinese()?L"未启动移除：本地通信尚未确认自然结束。工作区保持停用，请复核状态，不要重试。":L"Removal did not start: desktop IPC is not confirmed naturally stopped. Workspace stays inactive; recheck status without retrying."):(ordinaryFailure==workspace_retirement_failure::Kind::CfRegistrationUnavailable?workspace_retirement_failure::cf_message(ui::chinese()):(ui::chinese()?L"无法确认移除结果；工作区保持停用。请复核状态，不要直接重试。":L"Workspace removal is uncertain; workspace stays inactive. Recheck status rather than retrying.")),2);co_return;}
+        if(!confirmed){workspaceRetireButton.IsEnabled(true);set_button_label(workspaceRetireButton,hstring(ui::chinese()?L"复核移除状态":L"Recheck removal status"));if(rebuildRecoveryExpander)rebuildRecoveryExpander.IsExpanded(true);settings_message(ipcQuiesce!=desktop_ipc::retirement_quiesce_result::ready?(ui::chinese()?L"未启动移除：本地通信尚未确认自然结束。工作区保持停用，请复核状态，不要重试。":L"Removal did not start: desktop IPC is not confirmed naturally stopped. Workspace stays inactive; recheck status without retrying."):(ordinaryFailure==workspace_retirement_failure::Kind::CfRegistrationUnavailable?workspace_retirement_failure::cf_message(ui::chinese()):(ui::chinese()?L"无法确认移除结果；工作区保持停用。请复核状态，不要直接重试。":L"Workspace removal is uncertain; workspace stays inactive. Recheck status rather than retrying.")),2);co_return;}
         if(recover){auto notice=recovery_result_dialog(recoveryMessage.empty()?(ui::chinese()?L"工作区已移除；恢复结果尚未确认，请检查所选父目录及原本地目录。":L"Workspace removed; recovery results unconfirmed. Inspect the selected parent and original local folder."):recoveryMessage);try{co_await notice.ShowAsync();}catch(...){}}
         if(pendingConfirmed)finish_workspace_retire_pending();else finish_workspace_retire_confirmed();
     }
@@ -4822,6 +4898,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         Application::Current().Exit();
     }
     void render_recent(){
+        recent.MinHeight(events.empty()?0:240);
         auto children=recent.Children();
         if(events.empty()){
             renderedRecent.clear();children.Clear();
@@ -4850,11 +4927,59 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         for(size_t i=inserted;i>0;--i){
             auto const& a=events[i-1];
             auto row=Grid();row.Padding({10,6,10,6});row.ColumnSpacing(8);col_def(row,GridUnitType::Auto);col_def(row,GridUnitType::Star);col_def(row,GridUnitType::Auto);
-            auto tile=Border();tile.Width(30);tile.Height(34);tile.CornerRadius({6,6,6,6});tile.Background(subtle_bg_brush(currentTheme));auto file=glyph(L"\uE7C3",20);file.Foreground(accent_brush(currentTheme));tile.Child(file);row.Children().Append(tile);
-            auto labels=StackPanel();labels.Spacing(3);
-            auto p=fs::path(a.path);auto filename=hstring(p.filename().wstring());auto name=raw_text(filename,14,true);
-            auto nameToggle=Primitives::ToggleButton();nameToggle.Content(name);nameToggle.HorizontalAlignment(HorizontalAlignment::Stretch);nameToggle.HorizontalContentAlignment(HorizontalAlignment::Stretch);
-            nameToggle.Padding({0,0,0,0});nameToggle.MinWidth(0);nameToggle.Background(brush(0,0,0,0));nameToggle.IsTabStop(true);
+            auto rawPath=a.path;
+            bool trailingSep=!rawPath.empty()&&(rawPath.back()==L'/'||rawPath.back()==L'\\');
+            while(!rawPath.empty()&&(rawPath.back()==L'/'||rawPath.back()==L'\\'))rawPath.pop_back();
+            auto p=fs::path(rawPath);
+            auto filenameW=p.filename().wstring();
+            bool isFolder=false;
+            if(a.kind==L"dir"){
+                isFolder=true;
+            }else if(a.kind==L"file"){
+                isFolder=false;
+            }else{
+                isFolder=trailingSep;
+                if(!isFolder){
+                    auto baseFolder=active_folder_path();
+                    fs::path fullPath=p.is_absolute()?p:(baseFolder.empty()?fs::path{}:(baseFolder/p));
+                    std::error_code ec;
+                    bool existsDir=!fullPath.empty()&&fs::is_directory(fullPath,ec)&&!ec;
+                    ec.clear();
+                    bool existsFile=!fullPath.empty()&&fs::is_regular_file(fullPath,ec)&&!ec;
+                    if(existsDir){
+                        isFolder=true;
+                    }else if(!existsFile){
+                        if(a.action.find(L"folder")!=std::wstring::npos||a.action.find(L"dir")!=std::wstring::npos||
+                           (a.size==0&&!p.has_extension()&&!filenameW.empty())){
+                            isFolder=true;
+                        }
+                    }
+                }
+            }
+            auto tile=Border();tile.Width(30);tile.Height(30);tile.CornerRadius({6,6,6,6});tile.VerticalAlignment(VerticalAlignment::Center);tile.Background(subtle_bg_brush(currentTheme));
+            auto itemIcon=glyph(isFolder?L"\uE8B7":L"\uE7C3",18);itemIcon.HorizontalAlignment(HorizontalAlignment::Center);itemIcon.VerticalAlignment(VerticalAlignment::Center);
+            itemIcon.Foreground(isFolder?warning_brush(currentTheme):accent_brush(currentTheme));
+            tile.Child(itemIcon);row.Children().Append(tile);
+            auto labels=StackPanel();labels.Spacing(2);labels.VerticalAlignment(VerticalAlignment::Center);
+            auto filename=hstring(filenameW.empty()?a.path:filenameW);auto name=raw_text(filename,13.5,true);
+            auto nameToggle=Primitives::ToggleButton();nameToggle.Content(name);nameToggle.HorizontalAlignment(HorizontalAlignment::Stretch);nameToggle.HorizontalContentAlignment(HorizontalAlignment::Left);nameToggle.VerticalContentAlignment(VerticalAlignment::Center);
+            auto transparent=brush(0,0,0,0);
+            nameToggle.Padding({0,0,0,0});nameToggle.MinWidth(0);nameToggle.MinHeight(0);nameToggle.CornerRadius({0,0,0,0});
+            nameToggle.BorderThickness({0,0,0,0});nameToggle.BorderBrush(transparent);nameToggle.Background(transparent);nameToggle.IsTabStop(true);
+            auto toggleRes=nameToggle.Resources();
+            for(wchar_t const* key:{
+                L"ToggleButtonBackground",L"ToggleButtonBackgroundPointerOver",L"ToggleButtonBackgroundPressed",
+                L"ToggleButtonBackgroundChecked",L"ToggleButtonBackgroundCheckedPointerOver",L"ToggleButtonBackgroundCheckedPressed",
+                L"ToggleButtonBorderBrush",L"ToggleButtonBorderBrushPointerOver",L"ToggleButtonBorderBrushPressed",
+                L"ToggleButtonBorderBrushChecked",L"ToggleButtonBorderBrushCheckedPointerOver",L"ToggleButtonBorderBrushCheckedPressed"}){
+                toggleRes.Insert(box_value(hstring(key)),transparent);
+            }
+            auto primaryFg=primary_text_brush(currentTheme);
+            for(wchar_t const* key:{
+                L"ToggleButtonForeground",L"ToggleButtonForegroundPointerOver",L"ToggleButtonForegroundPressed",
+                L"ToggleButtonForegroundChecked",L"ToggleButtonForegroundCheckedPointerOver",L"ToggleButtonForegroundCheckedPressed"}){
+                toggleRes.Insert(box_value(hstring(key)),primaryFg);
+            }
             Automation::AutomationProperties::SetName(nameToggle,hstring(a.path));ToolTipService::SetToolTip(nameToggle,box_value(hstring(a.path)));
             auto showName=[expanded=a.filenameExpanded,path=a.path](Primitives::ToggleButton const& control){
                 auto label=control.Content().as<TextBlock>();label.MaxLines(*expanded?0:3);label.TextTrimming(*expanded?TextTrimming::None:TextTrimming::CharacterEllipsis);
@@ -4866,10 +4991,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             nameToggle.Checked(changed);nameToggle.Unchecked(changed);
             labels.Children().Append(nameToggle);
             auto action=a.action==L"wps-pending-upload"?std::wstring(ui::chinese()?L"上传待核对":L"Upload unconfirmed"):std::wstring(ui::tr(std::wstring(a.action==L"uploaded"?L"Uploaded":a.action==L"downloaded"?L"Downloaded":a.action==L"removed"?L"Removed":a.action==L"conflict"?L"Conflict copy saved":L"File activity")));
-            auto sub=raw_subdued(hstring(std::wstring(action)+(a.action==L"removed"?L"":L" · "+size_text(a.size))),12);ellipsis(sub);labels.Children().Append(sub);
+            std::wstring metaSuffix;
+            if(isFolder){
+                metaSuffix=L" · "+ui::tr(L"Folder");
+            }else if(a.action!=L"removed"){
+                metaSuffix=L" · "+size_text(a.size);
+            }
+            auto sub=raw_subdued(hstring(action+metaSuffix),12);ellipsis(sub);labels.Children().Append(sub);
             auto location=raw_subdued(hstring(p.parent_path().wstring()),11);ellipsis(location);if(!p.parent_path().empty())labels.Children().Append(location);
             Grid::SetColumn(labels,1);row.Children().Append(labels);
-            auto right=StackPanel();right.Spacing(5);right.HorizontalAlignment(HorizontalAlignment::Right);auto knownSuccess=a.action==L"uploaded"||a.action==L"downloaded";auto mark=glyph(a.action==L"conflict"?L"\uE7BA":a.action==L"removed"?L"\uE74D":knownSuccess?L"\uE73E":L"\uE946",13);mark.Foreground(a.action==L"conflict"?warning_brush(currentTheme):knownSuccess?success_brush(currentTheme):subdued_brush(currentTheme));mark.HorizontalAlignment(HorizontalAlignment::Right);right.Children().Append(mark);
+            auto right=StackPanel();right.Spacing(4);right.HorizontalAlignment(HorizontalAlignment::Right);right.VerticalAlignment(VerticalAlignment::Center);auto knownSuccess=a.action==L"uploaded"||a.action==L"downloaded";auto mark=glyph(a.action==L"conflict"?L"\uE7BA":a.action==L"removed"?L"\uE74D":knownSuccess?L"\uE73E":L"\uE946",13);mark.Foreground(a.action==L"conflict"?warning_brush(currentTheme):knownSuccess?success_brush(currentTheme):subdued_brush(currentTheme));mark.HorizontalAlignment(HorizontalAlignment::Right);right.Children().Append(mark);
             auto stamp=raw_subdued(hstring(time_text(a.time)),10);stamp.HorizontalAlignment(HorizontalAlignment::Right);right.Children().Append(stamp);Grid::SetColumn(right,2);row.Children().Append(right);
             ToolTipService::SetToolTip(row,box_value(hstring(a.path)));children.InsertAt(0,separator());children.InsertAt(0,row);renderedRecent.push_front(a.filenameExpanded);
         }
@@ -5148,7 +5279,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(line.starts_with("ACTIVITY ")){
             auto value=JsonObject::Parse(to_hstring(line.substr(9)));
-            Activity a{std::wstring(value.GetNamedString(L"path")),std::wstring(value.GetNamedString(L"action")),static_cast<uint64_t>(value.GetNamedNumber(L"size")),static_cast<uint64_t>(value.GetNamedNumber(L"time"))};
+            Activity a{std::wstring(value.GetNamedString(L"path")),std::wstring(value.GetNamedString(L"action")),static_cast<uint64_t>(value.GetNamedNumber(L"size")),static_cast<uint64_t>(value.GetNamedNumber(L"time")),json_string(value,L"kind")};
             if(a.action==L"wps-pending-upload"){
                 if(!current_wps_diagnostic_child())return;
                 std::erase_if(events,[&](auto const& old){return old.action==a.action&&old.path==a.path;});
@@ -5791,16 +5922,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         labels.Children().Append(panelErrorDetailsBtn);
         render_operation_message();Grid::SetColumn(labels,1);stateBox.Children().Append(labels);panelBody.Children().Append(stateBox);
         auto capacityPanelView=make_dual_capacity_view(dualCapacityPanel,true,false).as<FrameworkElement>();
-        capacityPanelView.Margin({10,2,10,4});
+        capacityPanelView.Margin({10,0,10,4});
         panelBody.Children().Append(capacityPanelView);
         auto headingBorder=Border();headingBorder.Padding({12,5,12,5});
         bind_themed_border(headingBorder,[](Border const& target,ElementTheme theme){target.Background(subtle_bg_brush(theme));});
         headingBorder.Child(text(L"Recent activity",12,true));panelBody.Children().Append(headingBorder);
-        renderedRecent.clear();renderedRecentTheme.reset();recent=StackPanel();panelBody.Children().Append(recent);render_recent();
+        renderedRecent.clear();renderedRecentTheme.reset();recent=StackPanel();recent.MinHeight(0);panelBody.Children().Append(recent);render_recent();
         auto footer=StackPanel();panelFooterContent=footer;footer.Spacing(4);footer.Padding({0,0,0,6});footer.Children().Append(separator());summary=subdued(L"No workspace connected",12);summary.TextAlignment(TextAlignment::Center);summary.TextWrapping(TextWrapping::Wrap);summary.Visibility(Visibility::Collapsed);footer.Children().Append(summary);
         auto buttons=Grid();panelQuickActions=buttons;panelActionColumns=4;buttons.Padding({6,0,6,0});buttons.ColumnSpacing(4);buttons.RowSpacing(4);for(int i=0;i<4;++i)col_def(buttons,GridUnitType::Star);
         auto action=[&](int col,hstring label,hstring symbol,wchar_t const* aid,std::function<void()> f){
-            auto b=Button();b.HorizontalAlignment(HorizontalAlignment::Stretch);b.Background(brush(0,0,0,0));b.Padding({3,5,3,5});b.MinWidth(0);b.MinHeight(44);
+            auto b=Button();b.HorizontalAlignment(HorizontalAlignment::Stretch);b.Background(brush(0,0,0,0));b.BorderThickness({0,0,0,0});b.BorderBrush(brush(0,0,0,0));b.Padding({3,5,3,5});b.MinWidth(0);b.MinHeight(44);
             auto p=StackPanel();p.Spacing(3);p.HorizontalAlignment(HorizontalAlignment::Stretch);auto icon=glyph(symbol,18);icon.HorizontalAlignment(HorizontalAlignment::Center);p.Children().Append(icon);auto t=text(label,12);t.TextAlignment(TextAlignment::Center);t.TextWrapping(TextWrapping::Wrap);p.Children().Append(t);b.Content(p);Automation::AutomationProperties::SetName(b,hstring(ui::tr(std::wstring(label))));Automation::AutomationProperties::SetAutomationId(b,hstring(aid));
             if(col==0)panelOpenFolderBtn=b;else if(col==1)panelViewOnlineBtn=b;else if(col==2){panelSyncButton=b;panelSyncLabel=t;}else if(col==3){panelPauseButton=b;panelPauseLabel=t;panelPauseIcon=icon;}
             b.Click([weak=get_weak(),f](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->safe(f);});Grid::SetColumn(b,col);buttons.Children().Append(b);
@@ -6758,8 +6889,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!mountStatusText)return;
         auto src=mount_source();auto busy=mountBusy||mountStatusBusy;
         std::wstring status,detail;
-        if(mountBusy){status=ui::tr(L"Mounting the Cloud drive…");detail=ui::tr(L"This can take a moment while the drive is prepared.");}
-        else if(!mountStatusAvailable){
+        if(mountBusy){
+            status=ui::tr(mountUnmounting?L"Unmounting the Cloud drive…":L"Mounting the Cloud drive…");
+            detail=ui::tr(mountUnmounting?L"This can take a moment while the drive is unmounted.":L"This can take a moment while the drive is prepared.");
+        }else if(!mountStatusAvailable){
             if(mountStatusError.empty())status=ui::tr(L"Checking drive status…");
             else{status=ui::tr(L"Cloud drive status unavailable");detail=ui::tr(L"Check that the CloudSync core supports virtual drives, then refresh drive status.")+L" "+capped_text(mountStatusError,300);}
         }else if(mountList.empty()){
@@ -6770,12 +6903,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             status=ui::tr(L"Mounted")+L": ";
             for(size_t i=0;i<mountList.size();++i){if(i)status+=L" · ";status+=mountList[i].mountpoint+L" ("+mounted_drive_type_label(mountList[i])+L")";}
             for(auto const& mount:mountList){
-                if(!detail.empty())detail+=L"\n";
-                detail+=mount.mountpoint+L" · "+ui::tr(L"cache ")+(mount.cacheMode.empty()?L"auto":mount.cacheMode);
-                if(!mount.cacheMaxSize.empty()&&mount.cacheMaxSize!=L"0")detail+=L" / "+mount.cacheMaxSize;
-                if(mount.readOnly)detail+=L" · "+ui::tr(L"read-only");
-                if(!mount.backend.empty())detail+=L" · "+mount.backend;
-                if(!mount.error.empty())detail+=L" · "+capped_text(mount.error,160);
+                if(!mount.error.empty()){
+                    if(!detail.empty())detail+=L"\n";
+                    detail+=mount.mountpoint+L" · "+capped_text(mount.error,160);
+                }
             }
         }
         mountStatusText.Text(hstring(status));
@@ -6884,7 +7015,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             args=build_mount_arguments(point,src,cacheSize,cacheDir);
         }catch(std::exception const& e){error=widen_text(e.what());}
         if(error.empty()){
-            mountBusy=true;mountStatusError.clear();update_mount_controls();
+            mountUnmounting=false;mountBusy=true;mountStatusError.clear();update_mount_controls();
             // Read XAML state on the UI thread; the coroutine resumes on a
             // thread-pool thread after resume_background.
             std::wstring environmentStorage=(mode()==1||mode()==3||is_drive_mode(mode()))?std::wstring(storageConfig.Text()):L"";
@@ -6935,11 +7066,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(!selected){settings_message(L"Enter the exact mounted CloudSync drive shown above, then refresh if needed. No drive was unmounted.",2);co_return;}
         auto point=*selected;
-        mountBusy=true;update_mount_controls();settings_message(ui::tr(L"Unmounting ")+point+L"…",0);trace("unmount: start "+to_string(hstring(point)));
+        mountUnmounting=true;mountBusy=true;update_mount_controls();settings_message(ui::tr(L"Unmounting ")+point+L"…",0);trace("unmount: start "+to_string(hstring(point)));
         std::string output,error;
         co_await winrt::resume_background();
         try{output=run_agent(L"unmount "+quote(point)+L" --json",L"",L"",nullptr,false,true);}catch(std::exception const& e){error=e.what();}
-        co_await ui;mountBusy=false;
+        co_await ui;mountBusy=false;mountUnmounting=false;
         if(quitting||rebuilding)co_return;
         std::wstring detail=widen_text(error);
         if(detail.empty()){
@@ -9131,27 +9262,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
     }
     winrt::fire_and_forget show_settings_error_details(){
-        if(settingsStatusKind!=2||settingsOperationMessage.empty()||quitting||modalDialogOpen||!settings)co_return;
-        ModalDialogGuard modal{modalDialogOpen};
-        if(!modal)co_return;
-        struct DetailsBtnGuard{
-            App* app;
-            explicit DetailsBtnGuard(App* owner) noexcept:app(owner){if(app->settingsErrorDetails)app->settingsErrorDetails.IsEnabled(false);}
-            ~DetailsBtnGuard() noexcept{if(!app->quitting&&!app->rebuilding&&app->settingsErrorDetails){try{app->settingsErrorDetails.IsEnabled(true);}catch(...){}}}
-        } btnGuard{this};
-        auto lifetime=get_strong();
-        try{
-            auto rootEl=settings.Content().try_as<FrameworkElement>();
-            if(!rootEl||!rootEl.XamlRoot())co_return;
-            ContentDialog dialog;dialog.XamlRoot(rootEl.XamlRoot());dialog.RequestedTheme(rootEl.ActualTheme());
-            dialog.Title(box_value(hstring(ui::chinese()?L"操作失败":L"Operation failed")));
-            TextBlock message;message.Text(hstring(capped_text(ui::tr(settingsOperationMessage))));message.TextWrapping(TextWrapping::Wrap);message.IsTextSelectionEnabled(true);
-            Automation::AutomationProperties::SetAutomationId(message,L"SettingsOperationErrorDetailText");
-            Automation::AutomationProperties::SetName(message,message.Text());
-            dialog.Content(dialog_scroll(message,rootEl,320.0));
-            dialog.CloseButtonText(ui::htr(L"Close"));dialog.DefaultButton(ContentDialogButton::Close);
-            co_await dialog.ShowAsync();
-        }catch(hresult_error const&){}
+        show_sync_diagnostics_dialog();
+        co_return;
     }
     winrt::fire_and_forget initialize_repository(){
         if(initRepoBusy||modalDialogOpen||quitting)co_return;
@@ -9280,8 +9392,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     try{run_agent(L"wps-path-history --storage "+quote(config)+L" --profile "+quote(profile)+L" --path "+quote(selected)+L" download-copy --selection "+quote(binding)+L" --version "+quote(id)+L" --output "+quote(output),L"",config);}
                     catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
                     co_await ui;if(!error.empty())throw std::runtime_error(error);if(!quitting)settings_message(L"Historical copy downloaded",1);
-                }else if(!quitting)settings_message(L"File history",0);
-            }else if(!quitting)settings_message(L"File history",0);
+                }else if(!quitting)settings_message(L"",0);
+            }else if(!quitting)settings_message(L"",0);
         }catch(hresult_error const& e){if(!quitting)settings_message(std::wstring(e.message()),2);}
         catch(std::exception const& e){if(!quitting)settings_message(history_error_display(std::wstring(to_hstring(e.what()))),2);}
         end_history();
@@ -9388,8 +9500,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     settings_message(L"Restoring file version…",0);
                     co_await winrt::resume_background();try{run_agent(L"restic --storage "+quote(config)+L" export --snapshot "+quote(id)+L" --path "+quote(relative)+L" --output "+quote(output),password,config);}catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
                     co_await ui;if(!error.empty())throw std::runtime_error(error);if(!quitting)settings_message(L"Historical copy saved as a new file",1);
-                }else if(!quitting)settings_message(L"File history",0);
-            }else if(!quitting)settings_message(L"File history",0);
+                }else if(!quitting)settings_message(L"",0);
+            }else if(!quitting)settings_message(L"",0);
         }catch(hresult_error const& e){if(!quitting)settings_message(std::wstring(e.message()),2);}catch(std::exception const& e){if(!quitting)settings_message(history_error_display(std::wstring(to_hstring(e.what()))),2);}
         SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));end_history();
     }
@@ -9722,7 +9834,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         Automation::AutomationProperties::SetAutomationId(chooserEntry,L"OpenWorkspaceChooser");
         chooserEntry.Click([this](auto&&,auto&&){if(!quitting&&!wizardActive&&!workspaceRetireBusy)safe([this]{open_workspace_chooser_process();});});profiles.Children().Append(chooserEntry);
         refresh_workspace_list();
-        auto switchProfile=button(L"Open selected workspace");switchProfile.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(switchProfile,L"OpenSelectedWorkspace");switchProfile.Click([this](auto&&,auto&&){safe([this]{auto id=selected_workspace_id();if(!id.empty()&&id!=profileId)open_workspace_ui(id,false);});});profiles.Children().Append(switchProfile);auto selectionHint=subdued(L"",12);selectionHint.TextWrapping(TextWrapping::Wrap);profiles.Children().Append(selectionHint);
+        auto triggerOpenWorkspace=[weak=get_weak()]{
+            if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)
+                self->safe([self]{auto id=self->selected_workspace_id();if(!id.empty()&&id!=profileId)self->open_workspace_ui(id,false);});
+        };
+        auto switchProfile=button(L"Open selected workspace");switchProfile.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(switchProfile,L"OpenSelectedWorkspace");switchProfile.Click([triggerOpenWorkspace](auto&&,auto&&){triggerOpenWorkspace();});profiles.Children().Append(switchProfile);auto selectionHint=subdued(L"",12);selectionHint.TextWrapping(TextWrapping::Wrap);profiles.Children().Append(selectionHint);
+        workspaceList.DoubleTapped([triggerOpenWorkspace](auto&&,auto&&){triggerOpenWorkspace();});
+        workspaceList.KeyDown([triggerOpenWorkspace](auto&&,Input::KeyRoutedEventArgs const& e){
+            if(!e.Handled()&&e.Key()==Windows::System::VirtualKey::Enter){e.Handled(true);triggerOpenWorkspace();}
+        });
         workspaceAddExpander=Expander();workspaceAddExpander.Header(box_value(ui::htr(L"Add workspace")));workspaceAddExpander.HorizontalAlignment(HorizontalAlignment::Stretch);workspaceAddExpander.HorizontalContentAlignment(HorizontalAlignment::Stretch);workspaceAddExpander.IsExpanded(false);Automation::AutomationProperties::SetAutomationId(workspaceAddExpander,L"AddWorkspaceEntry");
         auto addBody=StackPanel();addBody.Spacing(8);addBody.Children().Append(subdued(L"A new workspace opens its own setup wizard and does not change the current workspace."));auto newProfile=TextBox();newProfile.Header(box_value(ui::htr(L"Workspace name")));newProfile.PlaceholderText(ui::htr(L"work, photos, backup"));Automation::AutomationProperties::SetAutomationId(newProfile,L"NewWorkspaceName");Automation::AutomationProperties::SetName(newProfile,ui::htr(L"Workspace name"));addBody.Children().Append(newProfile);
         auto addProfile=button(L"Continue setup");Automation::AutomationProperties::SetAutomationId(addProfile,L"ContinueWorkspaceSetup");addProfile.Click([this,newProfile](auto&&,auto&&){safe([this,newProfile]{open_workspace_ui(std::wstring(newProfile.Text()),true);});});addBody.Children().Append(addProfile);
@@ -9774,20 +9894,27 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!self->workspace_layout_missing()){self->settings_message(ui::chinese()?L"目录和索引均存在，未执行重建。":L"Both folders exist. Nothing was rebuilt.",1);return;}
             self->offer_fresh_workspace_recovery(true);
         });});
+        workspaceForceRemoveButton=button(hstring(ui::chinese()?L"强制移除当前工作区（忽略风险）":L"Force remove current workspace (ignore risks)"));
+        workspaceForceRemoveButton.HorizontalAlignment(HorizontalAlignment::Stretch);
+        apply_danger_button(workspaceForceRemoveButton,settings_theme());
+        Automation::AutomationProperties::SetAutomationId(workspaceForceRemoveButton,L"ForceRemoveCurrentWorkspace");
+        workspaceForceRemoveButton.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->confirm_force_remove_current_workspace();});
+        rebuildRecoveryExpander=Expander();
+        rebuildRecoveryExpander.Header(box_value(ui::htr(L"Advanced options")));
+        rebuildRecoveryExpander.HorizontalAlignment(HorizontalAlignment::Stretch);
+        rebuildRecoveryExpander.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+        rebuildRecoveryExpander.IsExpanded(false);
+        auto advDangerBody=StackPanel();advDangerBody.Spacing(8);
         if(workspace_layout_missing()){
             workspaceActions.Children().Append(rebuildButton);
         }else{
-            rebuildRecoveryExpander=Expander();
-            rebuildRecoveryExpander.Header(box_value(ui::htr(L"Advanced options")));
-            rebuildRecoveryExpander.HorizontalAlignment(HorizontalAlignment::Stretch);
-            rebuildRecoveryExpander.HorizontalContentAlignment(HorizontalAlignment::Stretch);
-            rebuildRecoveryExpander.IsExpanded(false);
-            auto advDangerBody=StackPanel();advDangerBody.Spacing(6);
             advDangerBody.Children().Append(subdued(ui::chinese()?L"仅在本地同步目录或索引目录丢失时才需要重建工作区。":L"Only needed if your local sync folder or index directory is missing.",12));
             advDangerBody.Children().Append(rebuildButton);
-            rebuildRecoveryExpander.Content(advDangerBody);
-            workspaceActions.Children().Append(rebuildRecoveryExpander);
         }
+        advDangerBody.Children().Append(subdued(ui::chinese()?L"当工作区配置损坏、状态异常或常规移除无法完成时，可忽略风险强制清除本地配置与状态（不会删除云端文件）。":L"If this workspace is corrupted or normal removal fails, force-remove its local configuration and state while leaving cloud files untouched.",12));
+        advDangerBody.Children().Append(workspaceForceRemoveButton);
+        rebuildRecoveryExpander.Content(advDangerBody);
+        workspaceActions.Children().Append(rebuildRecoveryExpander);
         auto workspaceActionCard=setting_card(L"Current connection",L"These actions affect only the current workspace.",workspaceActions);
         accountPage.Children().Append(workspaceActionCard);
         detailsHost.Children().Append(setting_section(L"Connection details",L"Choose a synchronization mode and enter only its required credentials.",connection));
@@ -10056,22 +10183,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(i>=0&&static_cast<size_t>(i)<self->pageScrollers.size()){self->pageHost.Content(self->pageScrollers[static_cast<size_t>(i)]);}
         });
         auto bottom=Grid();bottom.Padding({18,10,18,10});bottom.ColumnSpacing(10);col_def(bottom,GridUnitType::Star);col_def(bottom,GridUnitType::Auto);col_def(bottom,GridUnitType::Auto);
-        auto statusArea=Grid();statusArea.ColumnSpacing(8);col_def(statusArea,GridUnitType::Auto);col_def(statusArea,GridUnitType::Star);statusArea.VerticalAlignment(VerticalAlignment::Center);
+        auto statusArea=Grid();statusArea.ColumnSpacing(8);col_def(statusArea,GridUnitType::Auto);col_def(statusArea,GridUnitType::Auto);col_def(statusArea,GridUnitType::Star);statusArea.VerticalAlignment(VerticalAlignment::Center);
         storageProgress=ProgressRing();storageProgress.Width(16);storageProgress.Height(16);storageProgress.IsActive(false);storageProgress.Visibility(Visibility::Collapsed);storageProgress.VerticalAlignment(VerticalAlignment::Center);statusArea.Children().Append(storageProgress);
-        settingsSyncStatus=subdued(L"Not connected");settingsSyncStatus.TextWrapping(TextWrapping::Wrap);settingsSyncStatus.VerticalAlignment(VerticalAlignment::Center);Automation::AutomationProperties::SetAutomationId(settingsSyncStatus,L"SettingsSynchronizationStatus");Automation::AutomationProperties::SetName(settingsSyncStatus,ui::htr(L"Synchronization status"));
-        settingsSyncDetailsBtn=button(L"View details");settingsSyncDetailsBtn.Padding({8,3,8,3});settingsSyncDetailsBtn.VerticalAlignment(VerticalAlignment::Center);settingsSyncDetailsBtn.Visibility(Visibility::Collapsed);
-        Automation::AutomationProperties::SetAutomationId(settingsSyncDetailsBtn,L"SettingsSyncErrorDetails");
-        settingsSyncDetailsBtn.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->show_sync_diagnostics_dialog();});
-        auto syncStatusRow=Grid();syncStatusRow.ColumnSpacing(8);col_def(syncStatusRow,GridUnitType::Star);col_def(syncStatusRow,GridUnitType::Auto);
-        syncStatusRow.Children().Append(settingsSyncStatus);Grid::SetColumn(settingsSyncDetailsBtn,1);syncStatusRow.Children().Append(settingsSyncDetailsBtn);
-        settingsStatus=subdued(L"");settingsStatus.VerticalAlignment(VerticalAlignment::Center);settingsStatus.TextWrapping(TextWrapping::Wrap);settingsStatus.TextTrimming(TextTrimming::CharacterEllipsis);settingsStatus.MaxLines(2);settingsStatus.IsTextSelectionEnabled(true);Automation::AutomationProperties::SetAutomationId(settingsStatus,L"SettingsOperationMessage");
-        auto statusText=StackPanel();statusText.Spacing(2);statusText.Children().Append(syncStatusRow);statusText.Children().Append(settingsStatus);
-        settingsErrorDetails=button(hstring(ui::chinese()?L"查看错误详情":L"View error details"));
-        settingsErrorDetails.HorizontalAlignment(HorizontalAlignment::Left);settingsErrorDetails.Visibility(Visibility::Collapsed);
-        Automation::AutomationProperties::SetAutomationId(settingsErrorDetails,L"SettingsOperationErrorDetails");
-        settingsErrorDetails.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->show_settings_error_details();});
-        statusText.Children().Append(settingsErrorDetails);render_settings_sync_status();render_operation_message();
-        Grid::SetColumn(statusText,1);statusArea.Children().Append(statusText);bottom.Children().Append(statusArea);
+        settingsSyncStatus=subdued(L"Not connected");ellipsis(settingsSyncStatus);settingsSyncStatus.VerticalAlignment(VerticalAlignment::Center);Automation::AutomationProperties::SetAutomationId(settingsSyncStatus,L"SettingsSynchronizationStatus");Automation::AutomationProperties::SetName(settingsSyncStatus,ui::htr(L"Synchronization status"));
+        Grid::SetColumn(settingsSyncStatus,1);statusArea.Children().Append(settingsSyncStatus);
+        settingsStatus=subdued(L"");ellipsis(settingsStatus);settingsStatus.VerticalAlignment(VerticalAlignment::Center);settingsStatus.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(settingsStatus,L"SettingsOperationMessage");
+        Grid::SetColumn(settingsStatus,2);statusArea.Children().Append(settingsStatus);
+        render_settings_sync_status();render_operation_message();
+        bottom.Children().Append(statusArea);
         apply=button(child?L"Save and reconnect":L"Save settings");apply_accent_button(apply);apply.VerticalAlignment(VerticalAlignment::Center);Automation::AutomationProperties::SetAutomationId(apply,L"SettingsApplyButton");Grid::SetColumn(apply,1);bottom.Children().Append(apply);
         auto close=button(L"Close");close.VerticalAlignment(VerticalAlignment::Center);Automation::AutomationProperties::SetAutomationId(close,L"SettingsCloseButton");Grid::SetColumn(close,2);bottom.Children().Append(close);
         auto bottomBar=Border();bottomBar.BorderThickness({0,1,0,0});
@@ -10094,6 +10213,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             catch(hresult_error const& e){auto message=std::wstring(e.message());self->add_log(message);self->settings_message(message,2);}
             catch(std::exception const& e){auto message=to_hstring(e.what());self->add_log(message.c_str());self->settings_message(std::wstring(message),2);}
         });close.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&self->settings){self->settings.AppWindow().Hide();self->settingsVisible=false;self->apply_taskbar_progress();}});
+        bind_escape_key(layout,[weak=get_weak()]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->modalDialogOpen&&!self->wizardActive&&!self->freshRecoveryBusy&&self->settings){self->settings.AppWindow().Hide();self->settingsVisible=false;self->apply_taskbar_progress();}});
         auto wizardRoot=Grid();wizardRoot.Background(nullptr);wizardRoot.Children().Append(layout);
         setupWizard=std::make_shared<setup_ui::WizardUi>(wizard_host());setupWizard->build(wizardRoot);
         auto refreshConnect=[weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->refresh_workspace_connect_action();};
@@ -10112,6 +10232,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(self->dangerZoneLabel)self->dangerZoneLabel.Foreground(critical_brush(theme));
             if(self->workspaceRetireButton)apply_danger_button(self->workspaceRetireButton,theme);
             if(self->workspaceRebuildButton)apply_danger_button(self->workspaceRebuildButton,theme);
+            if(self->workspaceForceRemoveButton)apply_danger_button(self->workspaceForceRemoveButton,theme);
             self->render_settings_sync_status();
             self->render_operation_message();
             self->apply_capacity();
@@ -11975,15 +12096,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     dualLocalReport=dual_capacity_from_info(okCap);
                     dualRemoteReport=dual_capacity_from_info(overCap);
                     apply_dual_capacity();
-                    if(dualCapacitySettings.local.bar.Visibility()!=Visibility::Visible||dualCapacityPanel.local.bar.Visibility()!=Visibility::Visible||
-                        std::abs(dualCapacitySettings.local.bar.Value()-12.5)>0.01||std::abs(dualCapacityPanel.local.bar.Value()-12.5)>0.01||
-                        dualCapacitySettings.remote.bar.Visibility()!=Visibility::Visible||dualCapacityPanel.remote.bar.Value()!=100.0||
-                        !dualCapacitySettings.detailsExpander)
-                        throw std::runtime_error("dual capacity settings/panel view did not render remote and local slots");
+                    if(dualCapacitySettings.local.bar.Visibility()!=Visibility::Visible||
+                        std::abs(dualCapacitySettings.local.bar.Value()-12.5)>0.01||
+                        dualCapacitySettings.remote.bar.Visibility()!=Visibility::Visible||
+                        !dualCapacitySettings.detailsExpander||
+                        dualCapacityPanel.local.bar!=nullptr||
+                        dualCapacityPanel.card.Visibility()!=Visibility::Visible)
+                        throw std::runtime_error("dual capacity settings/panel view did not render expected sidebar and tray strip slots");
                     auto usedOnly=parse_capacity(R"({"version":1,"state":"ok","backend":"s3","source":"workspace-usage","total_bytes":null,"used_bytes":150,"free_bytes":null,"percent_used":null,"workspace_bytes":null,"detail":"","error":null,"collected_at":1700000000})");
                     dualCapacityScope.mode=1;dualCapacityScope.remote_backend=L"s3";dualRemoteReport=dual_capacity_from_info(usedOnly);apply_dual_capacity();
-                    if(dualCapacitySettings.remote.bar.Visibility()!=Visibility::Collapsed||dualCapacityPanel.remote.bar.Visibility()!=Visibility::Collapsed)
-                        throw std::runtime_error("dual capacity remote used-only report fabricated a progress bar");
+                    if(dualCapacitySettings.remote.bar.Visibility()!=Visibility::Collapsed||dualCapacityPanel.card.Visibility()!=Visibility::Visible)
+                        throw std::runtime_error("dual capacity remote used-only report fabricated a progress bar or hid tray remote strip");
+                    dualCapacityScope.connected=false;dualRemoteReport=dual_capacity::SlotReport{};dualRemoteReport.state=L"disconnected";apply_dual_capacity();
+                    if(dualCapacityPanel.card.Visibility()!=Visibility::Collapsed)
+                        throw std::runtime_error("tray remote quota strip did not collapse when remote quota unavailable");
                     dualCapacityScope=savedScope;dualRemoteReport=savedRemote;dualLocalReport=savedLocal;dualRemoteBusy=savedRemoteBusy;dualLocalBusy=savedLocalBusy;apply_dual_capacity();
                 }
                 if(capacitySettings.summary&&capacityPanel.summary){
@@ -12101,7 +12227,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 mountPoint.Text(L"R:");update_mount_controls();
                 auto mountedText=std::wstring(mountStatusText.Text());
                 if(mountedText.find(L"R:")==std::wstring::npos||mountedText.find(ui::tr(L"Network drive"))==std::wstring::npos||
-                    std::wstring(mountStatusDetail.Text()).find(ui::tr(L"cache ")+L"auto")==std::wstring::npos||!unmountButton.IsEnabled()||mountStatusDetail.Visibility()!=Visibility::Visible)
+                    !unmountButton.IsEnabled()||mountStatusDetail.Visibility()!=Visibility::Collapsed||
+                    !mountActiveRows||mountActiveRows.Visibility()!=Visibility::Visible||mountActiveRows.Children().Size()!=1)
                     throw std::runtime_error("mounted network-drive status and unmount action are not shown correctly");
                 MountSource localSource;localSource.ok=true;localSource.local=true;localSource.root=L"C:\\Sync Data";
                 auto oldCacheSize=std::wstring(mountCacheSize.Text()),oldCacheDir=std::wstring(mountCacheDir.Text());
@@ -13062,13 +13189,307 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         catch(std::exception const& e){report(std::string("FAIL: ")+e.what());}
         quit();
     }
+    static bool is_safe_force_delete_folder(fs::path const& candidate) noexcept {
+        try{
+            if(candidate.empty()||!candidate.is_absolute())return false;
+            std::error_code ec;
+            auto norm=candidate.lexically_normal();
+            if(norm.empty()||norm==norm.root_path())return false;
+            auto normStr=norm.wstring();
+            while(normStr.size()>3&&(normStr.back()==L'\\'||normStr.back()==L'/'))normStr.pop_back();
+            if(normStr.size()<=3)return false;
+            auto eqPath=[&](std::wstring const& other){
+                if(other.empty())return false;
+                auto o=fs::path(other).lexically_normal().wstring();
+                while(o.size()>3&&(o.back()==L'\\'||o.back()==L'/'))o.pop_back();
+                return _wcsicmp(normStr.c_str(),o.c_str())==0;
+            };
+            wchar_t envBuf[32768]{};
+            for(wchar_t const* var:{L"USERPROFILE",L"LOCALAPPDATA",L"APPDATA",L"SystemRoot",L"WINDIR",L"ProgramFiles",L"ProgramFiles(x86)",L"ProgramData",L"PUBLIC"}){
+                auto n=GetEnvironmentVariableW(var,envBuf,32768);
+                if(n>0&&n<32768&&eqPath(std::wstring(envBuf,n)))return false;
+            }
+            if(eqPath(L"C:\\Users")||eqPath(L"C:\\Windows"))return false;
+            return true;
+        }catch(...){return false;}
+    }
+    static bool is_same_or_ancestor_path(fs::path const& maybeAncestor,fs::path const& target) noexcept {
+        try{
+            auto a=maybeAncestor.lexically_normal().wstring();
+            auto t=target.lexically_normal().wstring();
+            for(auto& c:a)if(c==L'/')c=L'\\';
+            for(auto& c:t)if(c==L'/')c=L'\\';
+            while(a.size()>3&&a.back()==L'\\')a.pop_back();
+            while(t.size()>3&&t.back()==L'\\')t.pop_back();
+            if(a.empty()||t.empty()||t.size()<a.size())return false;
+            if(_wcsnicmp(t.c_str(),a.c_str(),a.size())!=0)return false;
+            return t.size()==a.size()||t[a.size()]==L'\\';
+        }catch(...){return false;}
+    }
+    static std::wstring read_profile_reg_string_best_effort(std::wstring const& keyPath,wchar_t const* valueName) noexcept {
+        try{
+            DWORD bytes=0;
+            if(RegGetValueW(HKEY_CURRENT_USER,keyPath.c_str(),valueName,RRF_RT_REG_SZ,nullptr,nullptr,&bytes)!=ERROR_SUCCESS||bytes==0||bytes>131072)return {};
+            std::vector<wchar_t> buf(bytes/sizeof(wchar_t)+1,0);
+            if(RegGetValueW(HKEY_CURRENT_USER,keyPath.c_str(),valueName,RRF_RT_REG_SZ,nullptr,buf.data(),&bytes)!=ERROR_SUCCESS)return {};
+            return trim_copy(std::wstring(buf.data()));
+        }catch(...){return {};}
+    }
+    static void cf_unregister_sync_root_best_effort(std::wstring const& folderPath) noexcept {
+        if(folderPath.empty())return;
+        try{
+            using CfUnregisterSyncRootFn=HRESULT(WINAPI*)(PCWSTR);
+            HMODULE cld=LoadLibraryExW(L"cldapi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if(!cld)return;
+            if(auto fn=reinterpret_cast<CfUnregisterSyncRootFn>(GetProcAddress(cld,"CfUnregisterSyncRoot"))){
+                (void)fn(folderPath.c_str());
+            }
+            FreeLibrary(cld);
+        }catch(...){}
+    }
+    void force_remove_workspace_ignoring_risks(std::wstring const& targetProfileId,bool alsoDeleteLocalFolder) noexcept {
+        if(targetProfileId.empty()||!workspace_name_ui::valid_syntax(targetProfileId))return;
+        try{
+            // 1. Collect any recorded folder / state paths from registry & backend workspace JSON before deleting metadata.
+            std::vector<std::wstring> rootPaths,statePaths;
+            auto addUnique=[](std::vector<std::wstring>& vec,std::wstring p){
+                p=trim_copy(std::move(p));
+                if(p.empty())return;
+                for(auto const& existing:vec){if(_wcsicmp(existing.c_str(),p.c_str())==0)return;}
+                vec.push_back(std::move(p));
+            };
+            const auto pKey=profile_key(targetProfileId);
+            addUnique(rootPaths,read_profile_reg_string_best_effort(pKey,L"Root"));
+            addUnique(rootPaths,read_profile_reg_string_best_effort(pKey,L"RegisteredRoot"));
+            addUnique(statePaths,read_profile_reg_string_best_effort(pKey,L"State"));
+            addUnique(statePaths,read_profile_reg_string_best_effort(pKey,L"RegisteredState"));
+
+            fs::path localData;
+            try{localData=fs::path(local_app_data());}catch(...){}
+            fs::path wsJsonPath;
+            if(!localData.empty()){
+                wsJsonPath=localData/L"CloudSync"/L"Workspaces"/(targetProfileId+L".json");
+                try{
+                    std::error_code ec;
+                    if(fs::is_regular_file(wsJsonPath,ec)&&!ec){
+                        std::ifstream in(wsJsonPath,std::ios::binary);
+                        std::string raw((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+                        if(!raw.empty()&&raw.size()<=131072){
+                            auto obj=Windows::Data::Json::JsonObject::Parse(to_hstring(raw));
+                            if(obj.HasKey(L"root"))addUnique(rootPaths,std::wstring(obj.GetNamedString(L"root",L"")));
+                            if(obj.HasKey(L"state"))addUnique(statePaths,std::wstring(obj.GetNamedString(L"state",L"")));
+                        }
+                    }
+                }catch(...){}
+            }
+
+            // 2. Stop any running agent or desktop instance for targetProfileId (best-effort, ignoring errors).
+            if(targetProfileId!=profileId){
+                try{
+                    auto otherTitle=targetProfileId==L"default"?std::wstring(L"CloudSync"):(L"CloudSync "+targetProfileId);
+                    if(HWND otherHost=FindWindowW(trayClass,otherTitle.c_str())){
+                        PostMessageW(otherHost,shutdownMessage,0,0);
+                        Sleep(300);
+                    }
+                }catch(...){}
+            }
+
+            // 3. Best-effort unregister CFAPI sync root on all recorded folders (ignore all errors).
+            for(auto const& folder:rootPaths){
+                cf_unregister_sync_root_best_effort(folder);
+            }
+
+            // 4. Remove ALL registry entries & markers for targetProfileId.
+            if(targetProfileId!=L"default"){
+                RegDeleteTreeW(HKEY_CURRENT_USER,pKey.c_str());
+            }else{
+                HKEY key{};
+                if(RegOpenKeyExW(HKEY_CURRENT_USER,baseSettings.c_str(),0,KEY_READ|KEY_SET_VALUE,&key)==ERROR_SUCCESS){
+                    std::vector<std::wstring> valueNames;
+                    for(DWORD idx=0;;++idx){
+                        wchar_t nameBuf[1024]{};DWORD nameLen=1024;
+                        auto r=RegEnumValueW(key,idx,nameBuf,&nameLen,nullptr,nullptr,nullptr,nullptr);
+                        if(r==ERROR_NO_MORE_ITEMS)break;
+                        if(r==ERROR_SUCCESS){
+                            std::wstring vn(nameBuf,nameLen);
+                            if(_wcsicmp(vn.c_str(),L"UiLanguage")!=0)valueNames.push_back(std::move(vn));
+                        }
+                    }
+                    for(auto const& vn:valueNames)RegDeleteValueW(key,vn.c_str());
+                    RegFlushKey(key);
+                    RegCloseKey(key);
+                }
+            }
+            // Best-effort cleanup of any legacy/alternate keys under Software\CloudSync.
+            RegDeleteTreeW(HKEY_CURRENT_USER,(L"Software\\CloudSync\\Profiles\\"+targetProfileId).c_str());
+            RegDeleteTreeW(HKEY_CURRENT_USER,(L"Software\\CloudSync\\PendingRetired\\"+targetProfileId).c_str());
+            RegDeleteTreeW(HKEY_CURRENT_USER,(baseSettings+L"\\PendingRetired\\"+targetProfileId).c_str());
+
+            // Clean any MountOwners entries pointing to targetProfileId.
+            {
+                HKEY mountKey{};
+                auto mountPath=baseSettings+L"\\MountOwners";
+                if(RegOpenKeyExW(HKEY_CURRENT_USER,mountPath.c_str(),0,KEY_READ|KEY_SET_VALUE,&mountKey)==ERROR_SUCCESS){
+                    std::vector<std::wstring> ownedMounts;
+                    for(DWORD idx=0;;++idx){
+                        wchar_t nameBuf[1024]{};DWORD nameLen=1024,type=0;
+                        wchar_t dataBuf[256]{};DWORD dataBytes=sizeof(dataBuf);
+                        auto r=RegEnumValueW(mountKey,idx,nameBuf,&nameLen,nullptr,&type,reinterpret_cast<BYTE*>(dataBuf),&dataBytes);
+                        if(r==ERROR_NO_MORE_ITEMS)break;
+                        if(r==ERROR_SUCCESS&&type==REG_SZ){
+                            dataBuf[255]=0;
+                            if(std::wstring(dataBuf)==targetProfileId)ownedMounts.emplace_back(nameBuf,nameLen);
+                        }
+                    }
+                    for(auto const& m:ownedMounts)RegDeleteValueW(mountKey,m.c_str());
+                    RegCloseKey(mountKey);
+                }
+            }
+
+            // 5. Remove backend workspace registry record & lock files + state directories (never throws!).
+            if(!localData.empty()){
+                std::error_code ec;
+                auto wsDir=localData/L"CloudSync"/L"Workspaces";
+                fs::remove(wsDir/(targetProfileId+L".json"),ec);ec.clear();
+                fs::remove(wsDir/(L"lifecycle-"+targetProfileId+L".lock"),ec);ec.clear();
+                fs::remove(wsDir/(L"auxiliary-"+targetProfileId+L".lock"),ec);ec.clear();
+                auto profDir=localData/L"CloudSync"/L"profiles"/targetProfileId;
+                if(is_safe_force_delete_folder(profDir)){fs::remove_all(profDir,ec);ec.clear();}
+                auto odDir=localData/L"CloudSync"/L"OneDrive"/targetProfileId;
+                if(is_safe_force_delete_folder(odDir)){fs::remove_all(odDir,ec);ec.clear();}
+            }
+            for(auto const& stStr:statePaths){
+                fs::path st(stStr);
+                if(!is_safe_force_delete_folder(st))continue;
+                bool touchesRoot=false;
+                for(auto const& rStr:rootPaths){
+                    if(is_same_or_ancestor_path(st,fs::path(rStr))){touchesRoot=true;break;}
+                }
+                if(!touchesRoot){
+                    std::error_code ec;
+                    fs::remove_all(st,ec);
+                }
+            }
+
+            // 6. Optional best-effort local sync folder deletion (ONLY when explicitly opted in by user).
+            if(alsoDeleteLocalFolder){
+                for(auto const& rStr:rootPaths){
+                    fs::path folder(rStr);
+                    if(is_safe_force_delete_folder(folder)){
+                        std::error_code ec;
+                        fs::remove_all(folder,ec);
+                    }
+                }
+            }
+
+            // 7. Refresh Windows startup registration best-effort.
+            try{startup_setting(false);}catch(...){}
+        }catch(...){}
+    }
+    static ContentDialog build_force_remove_dialog(FrameworkElement const& rootEl,std::wstring const& targetProfileId,CheckBox& confirmCheck,CheckBox& deleteLocalCheck){
+        ContentDialog dialog;
+        dialog.XamlRoot(rootEl.XamlRoot());
+        dialog.RequestedTheme(rootEl.ActualTheme());
+        dialog.Title(box_value(ui::htr(L"Force remove workspace (ignore all risks)")));
+
+        auto body=StackPanel();body.Spacing(12);
+        auto display=targetProfileId==L"default"?(ui::chinese()?L"默认工作区":L"Default workspace"):workspace_label(targetProfileId);
+        auto header=raw_text(hstring(display+(display!=targetProfileId?(L" ("+targetProfileId+L")"):L"")),14,true);
+        header.TextWrapping(TextWrapping::Wrap);
+        body.Children().Append(header);
+
+        auto warn=raw_text(hstring(ui::chinese()?
+            L"此操作将无条件清除该工作区的本地注册信息、待处理/损坏标记、索引与状态目录，并尝试注销云端占位同步根。云端文件不会被删除。若仍有未下载的仅在线占位文件，清除后将无法继续通过此工作区自动下载。":
+            L"This unconditionally deletes this workspace's local profile settings, pending/corrupted markers, index and state files, and attempts to unregister its Cloud Filter sync root. Cloud files are not deleted. Any remaining online-only placeholders will no longer hydrate through this workspace."),13);
+        warn.TextWrapping(TextWrapping::Wrap);
+        body.Children().Append(warn);
+
+        confirmCheck=CheckBox();
+        auto confirmLabel=raw_text(ui::htr(L"I understand the risks; force remove this workspace's configuration and state"),13,true);
+        confirmLabel.TextWrapping(TextWrapping::Wrap);
+        confirmCheck.Content(confirmLabel);
+        confirmCheck.IsChecked(false);
+        Automation::AutomationProperties::SetAutomationId(confirmCheck,L"ForceRemoveConfirmCheck");
+        body.Children().Append(confirmCheck);
+
+        deleteLocalCheck=CheckBox();
+        auto deleteLabel=raw_text(ui::htr(L"Also try to delete the local sync folder (keeps local files by default)"),13);
+        deleteLabel.TextWrapping(TextWrapping::Wrap);
+        deleteLocalCheck.Content(deleteLabel);
+        deleteLocalCheck.IsChecked(false);
+        Automation::AutomationProperties::SetAutomationId(deleteLocalCheck,L"ForceRemoveDeleteLocalCheck");
+        body.Children().Append(deleteLocalCheck);
+
+        dialog.Content(dialog_scroll(body,rootEl,360.0));
+        dialog.PrimaryButtonText(ui::htr(L"Force remove"));
+        dialog.CloseButtonText(ui::htr(L"Cancel"));
+        dialog.DefaultButton(ContentDialogButton::Close);
+        dialog.IsPrimaryButtonEnabled(false);
+
+        auto weakDialog=winrt::make_weak(dialog);
+        auto syncEnable=[weakDialog](auto const& sender,auto&&){
+            if(auto d=weakDialog.get()){
+                auto cb=sender.template as<CheckBox>();
+                auto checked=cb.IsChecked();
+                d.IsPrimaryButtonEnabled(checked&&checked.GetBoolean());
+            }
+        };
+        confirmCheck.Checked(syncEnable);
+        confirmCheck.Unchecked(syncEnable);
+        return dialog;
+    }
+    winrt::fire_and_forget confirm_force_remove_current_workspace(){
+        if(quitting||rebuilding||modalDialogOpen||!settings)co_return;
+        ModalDialogGuard modal{modalDialogOpen};
+        if(!modal)co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        auto rootEl=settings.Content().try_as<FrameworkElement>();
+        if(!rootEl||!rootEl.XamlRoot())co_return;
+
+        CheckBox confirmCheck{nullptr},deleteLocalCheck{nullptr};
+        auto dialog=build_force_remove_dialog(rootEl,profileId,confirmCheck,deleteLocalCheck);
+        bool approved=false,deleteLocal=false;
+        try{
+            approved=co_await dialog.ShowAsync()==ContentDialogResult::Primary;
+            if(approved&&deleteLocalCheck){
+                auto c=deleteLocalCheck.IsChecked();
+                deleteLocal=c&&c.GetBoolean();
+            }
+        }catch(...){}
+        if(!approved||quitting||rebuilding)co_return;
+
+        auto targetId=profileId;
+        // Stop timer, cloud media server, child agent, and open pipes before clearing state/metadata.
+        if(timer)timer.Stop();
+        stop_cloud_media_server_now(true);
+        if(child){
+            try{request(L"stop.request");}catch(...){}
+            if(WaitForSingleObject(child,1500)==WAIT_TIMEOUT){
+                TerminateProcess(child,0);
+                WaitForSingleObject(child,1000);
+            }
+            CloseHandle(child);child=nullptr;currentChildPid=0;
+        }
+        if(pipe){CloseHandle(pipe);pipe=nullptr;}
+        nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;
+        co_await winrt::resume_background();
+        force_remove_workspace_ignoring_risks(targetId,deleteLocal);
+        co_await ui;
+        if(quitting)co_return;
+        try{open_workspace_chooser_process();}catch(...){}
+        quitting=true;
+        if(trayAdded&&trayWindow){NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;Shell_NotifyIconW(NIM_DELETE,&n);trayAdded=false;}
+        if(panel){try{panel.Close();}catch(...){}panel=nullptr;}
+        if(settings){try{settings.Close();}catch(...){}settings=nullptr;}
+        Application::Current().Exit();
+    }
     enum class ChooserAction{open,review,create};
     struct ChooserState{
         std::atomic<bool> closed{false};
         bool busy=false;
         winrt::weak_ref<ListView> list,pending;
         winrt::weak_ref<TextBox> name;
-        winrt::weak_ref<Button> open,review,add,addM2;
+        winrt::weak_ref<Button> open,forceRemoveSaved,review,forceRemovePending,add,addM2;
         winrt::weak_ref<InfoBar> statusBar;
         winrt::weak_ref<TextBlock> nameHint,emptySavedHint;
         winrt::weak_ref<UIElement> pendingCard;
@@ -13115,8 +13536,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     static void refresh_chooser_actions(std::shared_ptr<ChooserState> const& chooserState){
         auto listView=chooserState->list.get();auto pendingView=chooserState->pending.get();auto nameBox=chooserState->name.get();
         auto item=pendingView?pendingView.SelectedItem().try_as<ListViewItem>():ListViewItem{nullptr};
-        if(auto b=chooserState->open.get())b.IsEnabled(!chooserState->busy&&listView&&listView.SelectedItem()!=nullptr);
+        bool hasSavedSelection=listView&&listView.SelectedItem()!=nullptr;
+        if(auto b=chooserState->open.get())b.IsEnabled(!chooserState->busy&&hasSavedSelection);
+        if(auto b=chooserState->forceRemoveSaved.get())b.IsEnabled(!chooserState->busy&&hasSavedSelection);
         if(auto b=chooserState->review.get())b.IsEnabled(!chooserState->busy&&item&&item.Tag()!=nullptr);
+        if(auto b=chooserState->forceRemovePending.get())b.IsEnabled(!chooserState->busy&&item&&item.Tag()!=nullptr);
         auto rawId=nameBox?std::wstring(nameBox.Text()):std::wstring{};
         bool syntaxOk=!rawId.empty()&&rawId!=L"default"&&workspace_name_ui::valid_syntax(rawId);
         bool exists=syntaxOk&&profile_exists(rawId);
@@ -13203,6 +13627,89 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 workspace_reuse::State::retired:workspace_reuse::State::unknown;
         });
     }
+    winrt::fire_and_forget force_remove_chooser_saved(std::wstring id,std::shared_ptr<ChooserState> chooser){
+        if(chooser->busy||chooser->closed.load()||quitting||!workspace_name_ui::valid_syntax(id))co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        chooser->busy=true;refresh_chooser_actions(chooser);
+        bool approved=false,deleteLocal=false;
+        try{
+            auto rootEl=settings.Content().try_as<FrameworkElement>();
+            if(rootEl&&rootEl.XamlRoot()){
+                CheckBox confirmCheck{nullptr},deleteLocalCheck{nullptr};
+                auto dialog=build_force_remove_dialog(rootEl,id,confirmCheck,deleteLocalCheck);
+                approved=co_await dialog.ShowAsync()==ContentDialogResult::Primary;
+                if(approved&&deleteLocalCheck){
+                    auto c=deleteLocalCheck.IsChecked();
+                    deleteLocal=c&&c.GetBoolean();
+                }
+            }
+        }catch(...){}
+        if(approved&&!chooser->closed.load()&&!quitting){
+            co_await winrt::resume_background();
+            force_remove_workspace_ignoring_risks(id,deleteLocal);
+            co_await ui;
+        }
+        chooser->busy=false;
+        if(chooser->closed.load()||quitting)co_return;
+        if(approved){
+            if(auto listView=chooser->list.get()){
+                auto items=listView.Items();
+                for(uint32_t i=0;i<items.Size();++i){
+                    auto item=items.GetAt(i).try_as<ListViewItem>();
+                    if(item&&item.Tag()&&std::wstring(unbox_value<hstring>(item.Tag()))==id){items.RemoveAt(i);break;}
+                }
+                if(items.Size()==0){
+                    listView.Visibility(Visibility::Collapsed);
+                    if(auto emptyHint=chooser->emptySavedHint.get()){
+                        emptyHint.Text(hstring(ui::chinese()?L"暂无已保存的工作区，请在下方新建独立工作区。":L"No saved workspaces yet. Create an independent workspace below."));
+                        emptyHint.Visibility(Visibility::Visible);
+                    }
+                }else if(listView.SelectedIndex()<0){
+                    listView.SelectedIndex(0);
+                }
+            }
+            set_chooser_status(chooser,ui::tr(L"Workspace force-removed."),InfoBarSeverity::Success);
+        }
+        refresh_chooser_actions(chooser);
+    }
+    winrt::fire_and_forget force_remove_chooser_pending(std::wstring id,std::shared_ptr<ChooserState> chooser){
+        if(chooser->busy||chooser->closed.load()||quitting||!workspace_name_ui::valid_syntax(id))co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        chooser->busy=true;refresh_chooser_actions(chooser);
+        bool approved=false,deleteLocal=false;
+        try{
+            auto rootEl=settings.Content().try_as<FrameworkElement>();
+            if(rootEl&&rootEl.XamlRoot()){
+                CheckBox confirmCheck{nullptr},deleteLocalCheck{nullptr};
+                auto dialog=build_force_remove_dialog(rootEl,id,confirmCheck,deleteLocalCheck);
+                approved=co_await dialog.ShowAsync()==ContentDialogResult::Primary;
+                if(approved&&deleteLocalCheck){
+                    auto c=deleteLocalCheck.IsChecked();
+                    deleteLocal=c&&c.GetBoolean();
+                }
+            }
+        }catch(...){}
+        if(approved&&!chooser->closed.load()&&!quitting){
+            co_await winrt::resume_background();
+            force_remove_workspace_ignoring_risks(id,deleteLocal);
+            co_await ui;
+        }
+        chooser->busy=false;
+        if(chooser->closed.load()||quitting)co_return;
+        if(approved){
+            if(auto pendingView=chooser->pending.get()){
+                auto items=pendingView.Items();
+                for(uint32_t i=0;i<items.Size();++i){
+                    auto item=items.GetAt(i).try_as<ListViewItem>();
+                    if(item&&item.Tag()&&std::wstring(unbox_value<hstring>(item.Tag()))==id){items.RemoveAt(i);break;}
+                }
+                if(items.Size()==0){if(auto pc=chooser->pendingCard.get())pc.Visibility(Visibility::Collapsed);}
+                else if(pendingView.SelectedIndex()<0)pendingView.SelectedIndex(0);
+            }
+            set_chooser_status(chooser,ui::tr(L"Workspace force-removed."),InfoBarSeverity::Success);
+        }
+        refresh_chooser_actions(chooser);
+    }
     winrt::fire_and_forget confirm_retired_settings(std::wstring id,Button action,TextBlock feedback,std::shared_ptr<ChooserState> chooser){
         if(chooser->busy||chooser->closed.load()||quitting||!action.IsEnabled())co_return;
         auto lifetime=get_strong();winrt::apartment_context ui;
@@ -13213,9 +13720,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             dialog.XamlRoot(content.XamlRoot());dialog.RequestedTheme(content.ActualTheme());
             dialog.Title(box_value(hstring(ui::chinese()?L"清除已移除工作区的设置？":L"Clear settings for this removed workspace?")));
             auto heading=workspace_label(id)+L"\nID: "+id+L"\n\n";
-            dialog.Content(text(hstring(heading+(ui::chinese()?
+            dialog.Content(dialog_scroll(text(hstring(heading+(ui::chinese()?
                 L"永久清除这份旧配置的连接参数、存储配置路径、向导和通知偏好。保留登录凭据、存储配置文件、本地与云端文件、索引和目录绑定。不会影响同名的新工作区。":
-                L"Permanently clear this old profile’s connection settings, storage configuration path, setup and notification preferences. Credentials, storage configuration files, local and remote files, the index and folder bindings stay intact. New workspaces with the same name are unaffected."))));
+                L"Permanently clear this old profile’s connection settings, storage configuration path, setup and notification preferences. Credentials, storage configuration files, local and remote files, the index and folder bindings stay intact. New workspaces with the same name are unaffected."))),content,360.0));
             dialog.PrimaryButtonText(hstring(ui::chinese()?L"清除设置":L"Clear settings"));
             dialog.CloseButtonText(ui::htr(L"Cancel"));dialog.DefaultButton(ContentDialogButton::Close);
             if(smokeCleanup)smokeRetireDialog=dialog;
@@ -13349,8 +13856,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 pendingView.Items().Append(make_chooser_pending_item(id,workspace_label(id)+(ui::chinese()?L" · 复核未完成的移除（不连接）":L" · recheck interrupted removal without connecting"),true));
                 pendingCard.Visibility(Visibility::Visible);
             }else if(retireState!=WorkspaceRetireStatus::retired){
-                pendingView.Items().Append(make_chooser_pending_item(id,workspace_label(id)+(ui::chinese()?L" · 移除状态待复核，不连接":L" · removal status unconfirmed; inactive"),false));
+                pendingView.Items().Append(make_chooser_pending_item(id,workspace_label(id)+(ui::chinese()?L" · 移除状态待复核，不连接":L" · removal status unconfirmed; inactive"),true));
                 pendingCard.Visibility(Visibility::Visible);
+            }
+            if(pendingView.Items().Size()>0&&pendingView.SelectedIndex()<0){
+                pendingView.SelectedIndex(0);
+                refresh_chooser_actions(chooser);
             }
         }
     }
@@ -13400,13 +13911,39 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!e.Handled()&&e.Key()==Windows::System::VirtualKey::Enter){e.Handled(true);triggerOpenSelected();}
         });
 
+        auto layoutTwoActionButtons=[](Grid const& bar,Button const& leftBtn,Button const& rightBtn,bool stacked){
+            bar.ColumnDefinitions().Clear();bar.RowDefinitions().Clear();
+            if(stacked){
+                col_def(bar,GridUnitType::Star);row_def(bar,GridUnitType::Auto);row_def(bar,GridUnitType::Auto);
+                Grid::SetColumn(leftBtn,0);Grid::SetRow(leftBtn,0);
+                Grid::SetColumn(rightBtn,0);Grid::SetRow(rightBtn,1);
+            }else{
+                col_def(bar,GridUnitType::Star);col_def(bar,GridUnitType::Star);row_def(bar,GridUnitType::Auto);
+                Grid::SetColumn(leftBtn,0);Grid::SetRow(leftBtn,0);
+                Grid::SetColumn(rightBtn,1);Grid::SetRow(rightBtn,0);
+            }
+        };
+
         auto open=button(hstring(ui::chinese()?L"打开选中工作区":L"Open selected workspace"));
-        apply_accent_button(open);open.HorizontalAlignment(HorizontalAlignment::Left);open.Padding({16,8,16,8});
+        apply_accent_button(open);open.HorizontalAlignment(HorizontalAlignment::Stretch);open.Padding({12,8,12,8});
         Automation::AutomationProperties::SetAutomationId(open,L"WorkspaceChooserOpen");open.IsEnabled(false);
-        chooser->list=winrt::make_weak(list);chooser->open=winrt::make_weak(open);
+        auto forceRemoveSaved=button(ui::htr(L"Force remove selected workspace"));
+        forceRemoveSaved.HorizontalAlignment(HorizontalAlignment::Stretch);forceRemoveSaved.Padding({12,8,12,8});
+        apply_danger_button(forceRemoveSaved,ElementTheme::Default);
+        Automation::AutomationProperties::SetAutomationId(forceRemoveSaved,L"ChooserForceRemoveSaved");forceRemoveSaved.IsEnabled(false);
+        chooser->list=winrt::make_weak(list);chooser->open=winrt::make_weak(open);chooser->forceRemoveSaved=winrt::make_weak(forceRemoveSaved);
         list.SelectionChanged([chooser](auto&&,auto&&){refresh_chooser_actions(chooser);});
         open.Click([triggerOpenSelected](auto&&,auto&&){triggerOpenSelected();});
-        savedContent.Children().Append(open);
+        forceRemoveSaved.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto listView=chooser->list.get())if(auto item=listView.SelectedItem().try_as<ListViewItem>();item&&item.Tag())self->force_remove_chooser_saved(std::wstring(unbox_value<hstring>(item.Tag())),chooser);}catch(...){}});
+        auto savedActionBar=Grid();savedActionBar.ColumnSpacing(10);savedActionBar.RowSpacing(8);
+        savedActionBar.Children().Append(open);savedActionBar.Children().Append(forceRemoveSaved);
+        layoutTwoActionButtons(savedActionBar,open,forceRemoveSaved,false);
+        savedActionBar.SizeChanged([layoutTwoActionButtons,weakOpen=winrt::make_weak(open),weakFrSaved=winrt::make_weak(forceRemoveSaved)](auto const& sender,SizeChangedEventArgs const& e){
+            auto leftBtn=weakOpen.get(),rightBtn=weakFrSaved.get();if(!leftBtn||!rightBtn)return;
+            const bool stacked=e.NewSize().Width<440.0;
+            if((Grid::GetRow(rightBtn)==1)!=stacked)layoutTwoActionButtons(sender.template as<Grid>(),leftBtn,rightBtn,stacked);
+        });
+        savedContent.Children().Append(savedActionBar);
         body.Children().Append(setting_card(
             hstring(ui::chinese()?L"已保存的工作区":L"Saved workspaces"),
             hstring(ui::chinese()?L"打开前会自动核对工作区的本地状态，不会静默改动文件。":L"Workspace status is verified before opening; local files are never silently changed."),
@@ -13435,24 +13972,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         addM2.HorizontalAlignment(HorizontalAlignment::Stretch);addM2.Padding({12,8,12,8});
         Automation::AutomationProperties::SetAutomationId(addM2,L"WorkspaceChooserCreateMarker2");addM2.IsEnabled(false);
         ToolTipService::SetToolTip(addM2,box_value(hstring(ui::chinese()?L"创建采用不可变打包对象与认证清单的受管理本地工作区":L"Create a managed workspace using immutable packed objects and an authenticated manifest")));
-        auto layoutCreateButtons=[](Grid const& bar,Button const& leftBtn,Button const& rightBtn,bool stacked){
-            bar.ColumnDefinitions().Clear();bar.RowDefinitions().Clear();
-            if(stacked){
-                col_def(bar,GridUnitType::Star);row_def(bar,GridUnitType::Auto);row_def(bar,GridUnitType::Auto);
-                Grid::SetColumn(leftBtn,0);Grid::SetRow(leftBtn,0);
-                Grid::SetColumn(rightBtn,0);Grid::SetRow(rightBtn,1);
-            }else{
-                col_def(bar,GridUnitType::Star);col_def(bar,GridUnitType::Star);row_def(bar,GridUnitType::Auto);
-                Grid::SetColumn(leftBtn,0);Grid::SetRow(leftBtn,0);
-                Grid::SetColumn(rightBtn,1);Grid::SetRow(rightBtn,0);
-            }
-        };
         createButtons.Children().Append(add);createButtons.Children().Append(addM2);
-        layoutCreateButtons(createButtons,add,addM2,false);
-        createButtons.SizeChanged([layoutCreateButtons,weakAdd=winrt::make_weak(add),weakM2=winrt::make_weak(addM2)](auto const& sender,SizeChangedEventArgs const& e){
+        layoutTwoActionButtons(createButtons,add,addM2,false);
+        createButtons.SizeChanged([layoutTwoActionButtons,weakAdd=winrt::make_weak(add),weakM2=winrt::make_weak(addM2)](auto const& sender,SizeChangedEventArgs const& e){
             auto leftBtn=weakAdd.get(),rightBtn=weakM2.get();if(!leftBtn||!rightBtn)return;
             const bool stacked=e.NewSize().Width<440.0;
-            if((Grid::GetRow(rightBtn)==1)!=stacked)layoutCreateButtons(sender.template as<Grid>(),leftBtn,rightBtn,stacked);
+            if((Grid::GetRow(rightBtn)==1)!=stacked)layoutTwoActionButtons(sender.template as<Grid>(),leftBtn,rightBtn,stacked);
         });
         createContent.Children().Append(createButtons);
 
@@ -13460,7 +13985,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         name.TextChanged([chooser](auto&&,auto&&){refresh_chooser_actions(chooser);});
         bind_enter_key(name,[weakApp,chooser]{try{if(auto self=weakApp.get();self&&!self->quitting&&!chooser->busy)if(auto box=chooser->name.get()){auto id=std::wstring(box.Text());if(id!=L"default"&&workspace_name_ui::valid_syntax(id))self->perform_chooser_action(ChooserAction::create,id,chooser);}}catch(...){}});
         add.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto nameBox=chooser->name.get())self->perform_chooser_action(ChooserAction::create,std::wstring(nameBox.Text()),chooser);}catch(...){}});
-        addM2.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto n=chooser->name.get()){auto id=std::wstring(n.Text());if(id!=L"default"&&managed_master_cache::valid_profile(id)&&!profile_exists(id))open_packed_marker2_profile(id,true);}}catch(...){}});
+        addM2.Click([weakApp,chooser](auto&&,auto&&){
+            try{
+                if(auto self=weakApp.get();self&&!self->quitting&&!chooser->busy)
+                    if(auto n=chooser->name.get()){
+                        auto id=std::wstring(n.Text());
+                        if(id!=L"default"&&managed_master_cache::valid_profile(id)&&!profile_exists(id))
+                            open_packed_marker2_profile(id,true);
+                    }
+            }catch(std::exception const& e){
+                set_chooser_status(chooser,ui::tr(L"Could not start Data Pack workspace setup: ")+widen_text(e.what()),InfoBarSeverity::Error);
+            }catch(...){
+                set_chooser_status(chooser,ui::tr(L"Could not start Data Pack workspace setup. Please try again."),InfoBarSeverity::Error);
+            }
+        });
         body.Children().Append(setting_card(
             hstring(ui::chinese()?L"新建独立工作区":L"Create a new workspace"),
             hstring(ui::chinese()?L"每个工作区拥有独立的目录、连接配置与同步状态。":L"Each workspace has its own folder, connection settings, and sync state."),
@@ -13473,12 +14011,25 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         Automation::AutomationProperties::SetName(pendingView,hstring(ui::chinese()?L"待处理工作区":L"Pending workspaces"));
         pendingContent.Children().Append(pendingView);
         auto review=button(hstring(ui::chinese()?L"复核待处理工作区":L"Recheck pending workspace"));
-        review.HorizontalAlignment(HorizontalAlignment::Left);review.Padding({14,8,14,8});
+        review.HorizontalAlignment(HorizontalAlignment::Stretch);review.Padding({12,8,12,8});
         Automation::AutomationProperties::SetAutomationId(review,L"WorkspaceChooserPendingReview");review.IsEnabled(false);
-        chooser->pending=winrt::make_weak(pendingView);chooser->review=winrt::make_weak(review);
+        auto forceRemovePending=button(ui::htr(L"Force remove selected workspace"));
+        forceRemovePending.HorizontalAlignment(HorizontalAlignment::Stretch);forceRemovePending.Padding({12,8,12,8});
+        apply_danger_button(forceRemovePending,ElementTheme::Default);
+        Automation::AutomationProperties::SetAutomationId(forceRemovePending,L"ChooserForceRemovePending");forceRemovePending.IsEnabled(false);
+        chooser->pending=winrt::make_weak(pendingView);chooser->review=winrt::make_weak(review);chooser->forceRemovePending=winrt::make_weak(forceRemovePending);
         pendingView.SelectionChanged([chooser](auto&&,auto&&){refresh_chooser_actions(chooser);});
         review.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto pendingList=chooser->pending.get())if(auto item=pendingList.SelectedItem().try_as<ListViewItem>();item&&item.Tag())self->perform_chooser_action(ChooserAction::review,std::wstring(unbox_value<hstring>(item.Tag())),chooser);}catch(...){}});
-        pendingContent.Children().Append(review);
+        forceRemovePending.Click([weakApp,chooser](auto&&,auto&&){try{if(auto self=weakApp.get())if(auto pendingList=chooser->pending.get())if(auto item=pendingList.SelectedItem().try_as<ListViewItem>();item&&item.Tag())self->force_remove_chooser_pending(std::wstring(unbox_value<hstring>(item.Tag())),chooser);}catch(...){}});
+        auto pendingActionBar=Grid();pendingActionBar.ColumnSpacing(10);pendingActionBar.RowSpacing(8);
+        pendingActionBar.Children().Append(review);pendingActionBar.Children().Append(forceRemovePending);
+        layoutTwoActionButtons(pendingActionBar,review,forceRemovePending,false);
+        pendingActionBar.SizeChanged([layoutTwoActionButtons,weakRev=winrt::make_weak(review),weakFr=winrt::make_weak(forceRemovePending)](auto const& sender,SizeChangedEventArgs const& e){
+            auto leftBtn=weakRev.get(),rightBtn=weakFr.get();if(!leftBtn||!rightBtn)return;
+            const bool stacked=e.NewSize().Width<440.0;
+            if((Grid::GetRow(rightBtn)==1)!=stacked)layoutTwoActionButtons(sender.template as<Grid>(),leftBtn,rightBtn,stacked);
+        });
+        pendingContent.Children().Append(pendingActionBar);
         auto pendingCard=setting_card(
             hstring(ui::chinese()?L"待处理工作区（不连接）":L"Pending workspaces (not connected)"),
             hstring(ui::chinese()?L"以下工作区有未完成的移除或按需文件清理，不会自动连接。":L"These workspaces have pending removal or on-demand cleanup and will not connect automatically."),
@@ -13499,9 +14050,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto scroll=make_vertical_scroll(body);settings.Content(scroll);
         apply_window_icon(settings);apply_title_theme(settings,scroll.ActualTheme());
         logoIcon.Foreground(accent_brush(scroll.ActualTheme()));
-        scroll.ActualThemeChanged([weakApp,weakLogo=winrt::make_weak(logoIcon),chooser](FrameworkElement const& el,auto&&){
+        apply_danger_button(forceRemoveSaved,scroll.ActualTheme());
+        apply_danger_button(forceRemovePending,scroll.ActualTheme());
+        scroll.ActualThemeChanged([weakApp,weakLogo=winrt::make_weak(logoIcon),weakFrSaved=winrt::make_weak(forceRemoveSaved),weakFr=winrt::make_weak(forceRemovePending),chooser](FrameworkElement const& el,auto&&){
             if(auto self=weakApp.get();self&&!self->quitting&&self->settings)apply_title_theme(self->settings,el.ActualTheme());
             if(auto ic=weakLogo.get())ic.Foreground(accent_brush(el.ActualTheme()));
+            if(auto frs=weakFrSaved.get())apply_danger_button(frs,el.ActualTheme());
+            if(auto fr=weakFr.get())apply_danger_button(fr,el.ActualTheme());
             refresh_chooser_actions(chooser);
         });
         auto closeOnEscape=[weakApp,chooser]{if(auto self=weakApp.get();self&&!self->quitting&&!chooser->busy&&self->settings)self->settings.Close();};
@@ -13519,13 +14074,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(workspaceRetireBusy||workspaceRetireProbeBusy||quitting)co_return;
         auto lifetime=get_strong();winrt::apartment_context ui;
         auto r=load_setting(L"Root"),s=load_setting(L"State"),config=load_setting(L"StorageConfig"),id=profileId;
-        if(!registered_wps_recovery_ready(config)){status.Text(hstring(ui::chinese()?L"无法确认原 WPS 配置或绑定目录。可恢复原配置后再处理，或创建独立的新工作区；旧路径继续保留，不自动连接。":L"Original WPS configuration or bound folders cannot be verified. Recover the original configuration, or create an independent new workspace. Previous paths remain reserved; no automatic connection."));co_return;}
+        if(!registered_wps_recovery_ready(config)){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"无法确认原 WPS 配置或绑定目录。可恢复原配置后再处理，或创建独立的新工作区；旧路径继续保留，不自动连接。":L"Original WPS configuration or bound folders cannot be verified. Recover the original configuration, or create an independent new workspace. Previous paths remain reserved; no automatic connection."));co_return;}
         auto dialog=recovery_result_dialog(ui::chinese()?L"此操作明确要求保留剩余文件，会下载在线文件正文，并需联网及足够磁盘空间；远端文件不删除。取消将继续保持待处理且不下载。":L"This explicitly keeps remaining files and downloads online-only file contents, requiring network access and disk space. No remote files are deleted. Cancel keeps the workspace pending without downloading.");
         dialog.PrimaryButtonText(hstring(ui::chinese()?L"确认下载并保留":L"Confirm download and keep"));dialog.CloseButtonText(ui::htr(L"Cancel"));
         workspaceRetireProbeBusy=true;finish.IsEnabled(false);try{if(co_await dialog.ShowAsync()!=ContentDialogResult::Primary){workspaceRetireProbeBusy=false;finish.IsEnabled(true);co_return;}}catch(...){workspaceRetireProbeBusy=false;finish.IsEnabled(true);co_return;}workspaceRetireProbeBusy=false;
-        if(id!=profileId||r!=load_setting(L"Root")||s!=load_setting(L"State")||config!=load_setting(L"StorageConfig")||!registered_wps_recovery_ready(config)){status.Text(hstring(ui::chinese()?L"原配置或目录发生变化，未开始下载。请返回重新核对。":L"Original configuration or paths changed; no download started. Return and review again."));co_return;}
-        RetirementGuard retirementGuard;if(!retirementGuard.acquire(id)){status.Text(hstring(ui::chinese()?L"工作区正忙。":L"Workspace busy."));co_return;}
-        std::wstring reference;try{auto c=read_storage_json(fs::path(config));auto refs=storage_map(c,L"credentials");if(refs.size()!=1||!refs.contains(L"cookie")||!managed_storage_secret(refs.at(L"cookie")))co_return;reference=refs.at(L"cookie");save_setting(L"Autostart",L"0");save_setting(L"WorkspaceRetirementPendingV1",L"1");if(!flush_direct_setup_settings()){status.Text(hstring(ui::chinese()?L"无法保存待处理记录，未开始下载。":L"Could not persist pending intent; no download started."));co_return;}}catch(...){status.Text(hstring(ui::chinese()?L"原配置或待处理记录无法确认，未开始下载。":L"Original configuration or pending intent could not be verified; no download started."));co_return;}
+        if(id!=profileId||r!=load_setting(L"Root")||s!=load_setting(L"State")||config!=load_setting(L"StorageConfig")||!registered_wps_recovery_ready(config)){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"原配置或目录发生变化，未开始下载。请返回重新核对。":L"Original configuration or paths changed; no download started. Return and review again."));co_return;}
+        RetirementGuard retirementGuard;if(!retirementGuard.acquire(id)){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"工作区正忙。":L"Workspace busy."));co_return;}
+        std::wstring reference;try{auto c=read_storage_json(fs::path(config));auto refs=storage_map(c,L"credentials");if(refs.size()!=1||!refs.contains(L"cookie")||!managed_storage_secret(refs.at(L"cookie"))){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"原配置凭据引用无效，未开始下载。":L"Original configuration credential reference is invalid; no download started."));co_return;}reference=refs.at(L"cookie");save_setting(L"Autostart",L"0");save_setting(L"WorkspaceRetirementPendingV1",L"1");if(!flush_direct_setup_settings()){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"无法保存待处理记录，未开始下载。":L"Could not persist pending intent; no download started."));co_return;}}catch(...){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"原配置或待处理记录无法确认，未开始下载。":L"Original configuration or pending intent could not be verified; no download started."));co_return;}
         workspaceRetireBusy=true;finish.IsEnabled(false);back.IsEnabled(false);status.Text(hstring(ui::chinese()?L"正在处理剩余文件，请等待自然结束。":L"Processing remaining files; wait for natural completion."));
         bool terminal=true,confirmed=false;auto finalState=WorkspaceRetireStatus::unknown;
         co_await winrt::resume_background();
@@ -13534,7 +14089,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(terminal){finalState=query_workspace_retirement(id);try{auto out=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));confirmed=out.Size()==5&&out.GetNamedNumber(L"schema")==1&&std::wstring(out.GetNamedString(L"profile"))==id&&out.GetNamedString(L"status")==L"retired"&&out.GetNamedBoolean(L"local_files_preserved")&&!out.GetNamedBoolean(L"remote_mutations")&&finalState==WorkspaceRetireStatus::retired;}catch(...){}}
         }}catch(...){}
         co_await ui;
-        workspaceRetireBusy=!terminal;back.IsEnabled(terminal);if(ipcQuiesce!=desktop_ipc::retirement_quiesce_result::ready){status.Text(hstring(ui::chinese()?L"未开始下载或完成移除：本地通信未确认停止。工作区保持待处理。":L"No download or finish started: desktop IPC is not confirmed stopped. Workspace remains pending."));co_return;}
+        workspaceRetireBusy=false;workspaceRetirementTerminal=terminal;back.IsEnabled(true);
+        if(quitting)co_return;
+        if(ipcQuiesce!=desktop_ipc::retirement_quiesce_result::ready){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"未开始下载或完成移除：本地通信未确认停止。工作区保持待处理。":L"No download or finish started: desktop IPC is not confirmed stopped. Workspace remains pending."));co_return;}
         if(confirmed||finalState==WorkspaceRetireStatus::retired){
             try{save_setting(L"Autostart",L"0");save_setting(L"WorkspaceRetiredV1",L"1");RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementPendingV1");RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementRecoveryV1");flush_direct_setup_settings();}catch(...){}
             status.Text(hstring(confirmed?(ui::chinese()?L"剩余文件保留并完成移除，远端未修改。":L"Remaining files kept and removal completed; remote unchanged."):(ui::chinese()?L"已确认完成移除，详细结果未确认。请检查本地文件。":L"Removal completed; detailed result unconfirmed. Inspect local files.")));
@@ -13544,8 +14101,43 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto lifetime=get_strong();winrt::apartment_context ui;auto id=profileId;workspaceRetireProbeBusy=true;
         co_await winrt::resume_background();bool available=query_workspace_retirement(id)==WorkspaceRetireStatus::retired_pending&&query_workspace_capability(L"workspace_finish_retired_keep_local_v1");co_await ui;
         workspaceRetireProbeBusy=false;if(id!=profileId||quitting)co_return;
-        if(available&&registered_wps_recovery_ready(load_setting(L"StorageConfig"))){finish.Visibility(Visibility::Visible);finish.IsEnabled(true);}
+        if(available&&registered_wps_recovery_ready(load_setting(L"StorageConfig"))){
+            finish.Visibility(Visibility::Visible);finish.IsEnabled(true);
+            status.Text(hstring(ui::chinese()?L"已核对待处理状态，可保留剩余文件并完成移除。":L"Pending status verified. You can keep remaining files and finish removal."));
+        }
         else status.Text(hstring(ui::chinese()?L"剩余按需文件仍保留。原配置或完成能力无法确认；不会下载或重新连接。":L"Remaining on-demand files are preserved. Original configuration or finish capability is unconfirmed; no download or reconnect."));
+    }
+    winrt::fire_and_forget force_remove_pending_recovery_action(Button finish,Button back,Button forceBtn,TextBlock status){
+        if(workspaceRetireBusy||quitting||!settings)co_return;
+        auto lifetime=get_strong();winrt::apartment_context ui;
+        auto rootEl=settings.Content().try_as<FrameworkElement>();
+        if(!rootEl||!rootEl.XamlRoot())co_return;
+        CheckBox confirmCheck{nullptr},deleteLocalCheck{nullptr};
+        auto dialog=build_force_remove_dialog(rootEl,profileId,confirmCheck,deleteLocalCheck);
+        bool approved=false,deleteLocal=false;
+        workspaceRetireBusy=true;
+        finish.IsEnabled(false);back.IsEnabled(false);forceBtn.IsEnabled(false);
+        try{
+            approved=co_await dialog.ShowAsync()==ContentDialogResult::Primary;
+            if(approved&&deleteLocalCheck){
+                auto c=deleteLocalCheck.IsChecked();
+                deleteLocal=c&&c.GetBoolean();
+            }
+        }catch(...){}
+        if(!approved||quitting){
+            workspaceRetireBusy=false;
+            if(!quitting){back.IsEnabled(true);forceBtn.IsEnabled(true);if(finish.Visibility()==Visibility::Visible)finish.IsEnabled(true);}
+            co_return;
+        }
+        status.Text(hstring(ui::chinese()?L"正在强制清除工作区配置与状态…":L"Force-removing workspace configuration and state…"));
+        auto targetId=profileId;
+        co_await winrt::resume_background();
+        force_remove_workspace_ignoring_risks(targetId,deleteLocal);
+        co_await ui;
+        workspaceRetireBusy=false;
+        if(quitting)co_return;
+        try{open_workspace_chooser_process();}catch(...){}
+        settings.Close();
     }
     void open_pending_recovery_window(){
         settings=Window();settings.Title(hstring(pending_window_title()));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,600,520,true);
@@ -13586,22 +14178,29 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto back=button(hstring(ui::chinese()?L"返回工作区选择器":L"Back to workspace chooser"));
         back.HorizontalAlignment(HorizontalAlignment::Stretch);back.Padding({14,9,14,9});
         Automation::AutomationProperties::SetAutomationId(back,L"PendingWorkspaceBack");
-        auto weakFinish=winrt::make_weak(finish),weakBack=winrt::make_weak(back);auto weakStatus=winrt::make_weak(statusBlock);
+        auto forceRemove=button(ui::htr(L"Force remove workspace (ignore all risks)"));
+        forceRemove.HorizontalAlignment(HorizontalAlignment::Stretch);forceRemove.Padding({14,9,14,9});
+        apply_danger_button(forceRemove,ElementTheme::Default);
+        Automation::AutomationProperties::SetAutomationId(forceRemove,L"ForceRemovePendingWorkspace");
+        auto weakFinish=winrt::make_weak(finish),weakBack=winrt::make_weak(back),weakForce=winrt::make_weak(forceRemove);auto weakStatus=winrt::make_weak(statusBlock);
         finish.Click([weakApp,weakFinish,weakBack,weakStatus](auto&&,auto&&){if(auto self=weakApp.get())if(auto f=weakFinish.get())if(auto b=weakBack.get())if(auto s=weakStatus.get())self->finish_pending_keep_local(f,b,s);});
         back.Click([weakApp,weakStatus](auto&&,auto&&){if(auto self=weakApp.get()){if(self->workspaceRetireBusy||self->workspaceRetireProbeBusy||desktop_ipc::retirement_waiting()){if(auto s=weakStatus.get())s.Text(hstring(ui::chinese()?L"请等待本地通信自然结束，未启动其他操作。":L"Wait for natural desktop IPC exit; no further action started."));return;}try{open_workspace_chooser_process();self->settings.Close();}catch(...){if(auto s=weakStatus.get())s.Text(hstring(ui::chinese()?L"无法打开选择器，请关闭后重试。":L"Cannot open chooser; close and try again."));}}});
-        actionsRow.Children().Append(finish);actionsRow.Children().Append(back);
+        forceRemove.Click([weakApp,weakFinish,weakBack,weakForce,weakStatus](auto&&,auto&&){if(auto self=weakApp.get())if(auto f=weakFinish.get())if(auto b=weakBack.get())if(auto fr=weakForce.get())if(auto s=weakStatus.get())self->force_remove_pending_recovery_action(f,b,fr,s);});
+        actionsRow.Children().Append(finish);actionsRow.Children().Append(back);actionsRow.Children().Append(forceRemove);
         actionContent.Children().Append(actionsRow);
         body.Children().Append(setting_card(
             hstring(ui::chinese()?L"待处理恢复与后续操作":L"Pending recovery & next steps"),
-            hstring(ui::chinese()?L"选择保留剩余文件并完成移除，或返回工作区选择器处理其他工作区。":L"Keep remaining files and finish removal, or return to the workspace chooser."),
+            hstring(ui::chinese()?L"选择保留剩余文件并完成移除、返回工作区选择器，或忽略风险强制移除该工作区。":L"Keep remaining files and finish removal, return to the workspace chooser, or force-remove this workspace ignoring all risks."),
             actionContent));
 
         auto scroll=make_vertical_scroll(body);settings.Content(scroll);
         apply_window_icon(settings);apply_title_theme(settings,scroll.ActualTheme());
         badgeIcon.Foreground(warning_brush(scroll.ActualTheme()));
-        scroll.ActualThemeChanged([weakApp,weakIcon=winrt::make_weak(badgeIcon)](FrameworkElement const& el,auto&&){
+        apply_danger_button(forceRemove,scroll.ActualTheme());
+        scroll.ActualThemeChanged([weakApp,weakIcon=winrt::make_weak(badgeIcon),weakForce](FrameworkElement const& el,auto&&){
             if(auto self=weakApp.get();self&&!self->quitting&&self->settings)apply_title_theme(self->settings,el.ActualTheme());
             if(auto ic=weakIcon.get())ic.Foreground(warning_brush(el.ActualTheme()));
+            if(auto fr=weakForce.get())apply_danger_button(fr,el.ActualTheme());
         });
         auto closeRecoveryOnEscape=[weakApp]{if(auto self=weakApp.get();self&&!self->quitting&&!self->workspaceRetireBusy&&!self->workspaceRetireProbeBusy&&!desktop_ipc::retirement_waiting()&&self->settings)self->settings.Close();};
         bind_escape_key(scroll,closeRecoveryOnEscape);

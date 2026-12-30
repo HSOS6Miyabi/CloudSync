@@ -59,6 +59,8 @@ fn classify(stage:Stage,error:&Error)->Fault{
         if api.status==401||matches!(api.result.as_str(),"TokenInvalid"|"InvalidWpssid"|"PopTokenInvalid"|"userNotLogin"|"SessionIDNotExist"|"InvalidGrant"|"TokenExpired"){
             Code::AuthenticationRequired
         }else if api.status==403{Code::AccessDenied}else{Code::RequestFailed}
+    }else if wps365_sdk::client::upload_ticket_fault_diagnostic(error).is_some(){
+        Code::RequestFailed
     }else if error.downcast_ref::<reqwest::Error>().is_some_and(|e|e.is_timeout()||e.is_connect()){
         Code::NetworkUnavailable
     }else if error.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::PermissionDenied){
@@ -101,6 +103,9 @@ pub fn retry_failure(error:&Error)->Fault{
 /// arbitrary error/source chain (it may contain a provider body or signed URL).
 pub(crate) fn public_watch_failure(stage:Stage,error:&Error)->String{
     let fault=classify(stage,error);
+    if let Some(diag)=wps365_sdk::client::upload_ticket_fault_diagnostic(error){
+        return format!("WPS watch stage {} ({}): {diag}",fault.stage.key(),fault.code.key());
+    }
     format!("WPS watch stage {} ({})",fault.stage.key(),fault.code.key())
 }
 pub fn payload(fault:Fault)->serde_json::Value{

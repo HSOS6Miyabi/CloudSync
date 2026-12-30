@@ -581,6 +581,7 @@ enum ManagedLocalCommand{
 #[cfg(windows)]
 #[derive(Subcommand)]
 enum WorkspaceProcessorPolicyCommand{
+    #[command(alias="inspect")]
     Get{#[arg(long)]target:Option<String>},
     SetRule{
         #[arg(long)]expected_revision:u64,

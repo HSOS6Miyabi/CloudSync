@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -669,7 +670,8 @@ public:
             if(!self||!self->active_)return;
             using Windows::System::VirtualKey;
             if(args.Key()==VirtualKey::Escape){
-                if(wizard_close_gate::cancel_action(self->active_,self->testing_,self->connecting_,self->connected_,self->stopping_connection_,static_cast<bool>(self->host_.stop_connecting))!=wizard_close_gate::CancelAction::Refuse){
+                if(wizard_close_gate::cancel_test_allowed(self->active_,self->testing_,self->connecting_,self->connected_)||
+                   wizard_close_gate::cancel_action(self->active_,self->testing_,self->connecting_,self->connected_,self->stopping_connection_,static_cast<bool>(self->host_.stop_connecting))!=wizard_close_gate::CancelAction::Refuse){
                     args.Handled(true);
                     self->cancel();
                 }
@@ -838,6 +840,7 @@ public:
         conflict_keep_both_=true;delete_propagation_=false;on_demand_=false;mount_after_=false;mount_requested_=false;
         direct_choice_=DirectStartChoice::Unchosen;direct_choice_config_.clear();direct_choice_root_.clear();direct_choice_state_.clear();
         testing_=false;connecting_=false;stopping_connection_=false;connected_=false;test_passed_=false;first_sync_identity_hold_=false;
+        cancel_active_test_handle();
         ++test_generation_;
         error_.clear();status_.clear();test_message_.clear();status_kind_=0;test_status_kind_=0;review_text_.clear();completion_notice_.clear();completion_recording_warning_.clear();
         if(initial.resume_wps){status_=ui::tr(L"Your unfinished WPS 365 setup was restored. Review the remaining steps to finish.");status_kind_=1;}
@@ -848,7 +851,8 @@ public:
     // for a language change or the app is quitting.
     void abandon(){
         if(!active_)return;
-        active_=false;browsing_=false;connecting_=false;stopping_connection_=false;testing_=false;
+        active_=false;browsing_=false;connecting_=false;stopping_connection_=false;testing_=false;first_sync_identity_hold_=false;
+        cancel_active_test_handle();
         ++render_generation_;++test_generation_;
         invalidate_io_caches();
         clear_secrets();
@@ -936,6 +940,17 @@ public:
         close_and_notify(true,false);
     }
     void cancel(){
+        if(wizard_close_gate::cancel_test_allowed(active_,testing_,connecting_,connected_)){
+            cancel_active_test_handle();
+            ++test_generation_;
+            testing_=false;
+            test_passed_=false;
+            test_status_kind_=0;
+            test_message_=ui::chinese()?L"已取消访问测试。":L"Access test canceled.";
+            error_.clear();
+            render();
+            return;
+        }
         const auto action=wizard_close_gate::cancel_action(active_,testing_,connecting_,connected_,stopping_connection_,static_cast<bool>(host_.stop_connecting));
         if(action==wizard_close_gate::CancelAction::Refuse)return;
         if(action==wizard_close_gate::CancelAction::StopConnection){
@@ -981,8 +996,8 @@ public:
         if(active_&&connected_&&step_==Step::Result)completion_recording_warning_=capped_text(warning,500);
     }
     void connection_canceled(bool guarded_incomplete){
-        if(!waiting_for_reconnect()||!stopping_connection_||first_sync_identity_hold_)return;
-        connecting_=false;stopping_connection_=false;error_.clear();test_message_.clear();status_kind_=0;test_status_kind_=0;
+        if(!waiting_for_reconnect()||!stopping_connection_)return;
+        connecting_=false;stopping_connection_=false;first_sync_identity_hold_=false;error_.clear();test_message_.clear();status_kind_=0;test_status_kind_=0;
         status_=ui::tr(mode_==Mode::Restic
             ?L"Connection canceled before the first sync completed. Choose Restore & connect to try again when ready."
             :L"Connection canceled before the first sync completed. Choose Connect & start syncing to try again when ready.");
@@ -991,7 +1006,7 @@ public:
     }
     void connect_failed(std::wstring const& message,bool protective_hold=false){
         if(!active_)return;
-        connecting_=false;stopping_connection_=false;status_.clear();error_=ui::tr(L"Could not connect: ")+capped_text(message,500);if(mode_==Mode::Direct&&!protective_hold)error_+=L"\n"+ui::tr(L"Check the destination setup and index selection. Initialize only a new empty destination and new index; do not remove existing data or indexes.");status_kind_=2;render();
+        connecting_=false;stopping_connection_=false;first_sync_identity_hold_=false;status_.clear();error_=ui::tr(L"Could not connect: ")+capped_text(message,500);if(mode_==Mode::Direct&&!protective_hold)error_+=L"\n"+ui::tr(L"Check the destination setup and index selection. Initialize only a new empty destination and new index; do not remove existing data or indexes.");status_kind_=2;render();
     }
     void first_sync_phase(std::wstring const& detail){
         if(!active_||!connecting_||stopping_connection_||first_sync_identity_hold_||detail.empty())return;
@@ -1051,6 +1066,7 @@ public:
     }
     void mount_now(){
         if(!connected_||mount_requested_)return;
+        error_.clear();
         mount_requested_=true;
         try{
             if(host_.mount)host_.mount();
@@ -1304,6 +1320,7 @@ private:
                     auto const& acct=options.at(L"account_type");
                     if(acct==L"personal")name+=L" · "+ui::tr(L"OneDrive Personal");
                     else if(acct==L"business")name+=L" · "+ui::tr(L"OneDrive for Business");
+                    else if(acct==L"auto")name+=L" · "+std::wstring(ui::chinese()?L"自动":L"Auto");
                     else name+=L" · "+acct;
                 }
                 if(options.contains(L"root")&&!options.at(L"root").empty())name+=L" · "+options.at(L"root");
@@ -1427,7 +1444,8 @@ private:
     }
 
     void close_and_notify(bool skipped,bool connected){
-        active_=false;browsing_=false;connecting_=false;testing_=false;
+        active_=false;browsing_=false;connecting_=false;testing_=false;first_sync_identity_hold_=false;
+        cancel_active_test_handle();
         ++render_generation_;++test_generation_;
         invalidate_io_caches();
         if(root_)root_.Visibility(Visibility::Collapsed);
@@ -1456,6 +1474,7 @@ private:
     }
     // Scope edits clear the previous explicit initialization decision.
     void on_edit(){
+        if(testing_||connecting_||connected_)return;
         invalidate_direct_choice_if_binding_changed();
         error_.clear();test_passed_=false;test_message_.clear();test_status_kind_=0;status_.clear();status_kind_=0;
         if(errorText_){errorText_.Text(L"");errorText_.Visibility(Visibility::Collapsed);}
@@ -1533,7 +1552,7 @@ private:
 
         auto statusRow=Grid();statusRow.ColumnSpacing(8);col_def(statusRow,GridUnitType::Auto);col_def(statusRow,GridUnitType::Star);
         statusSpinner_=ProgressRing();statusSpinner_.Width(16);statusSpinner_.Height(16);statusSpinner_.VerticalAlignment(VerticalAlignment::Center);
-        const bool showConnectSpinner=connecting_&&!status_.empty();
+        const bool showConnectSpinner=connecting_&&!status_.empty()&&!can_resume_first_sync();
         statusSpinner_.IsActive(showConnectSpinner);statusSpinner_.Visibility(showConnectSpinner?Visibility::Visible:Visibility::Collapsed);
         statusRow.Children().Append(statusSpinner_);
         statusText_=TextBlock();statusText_.TextWrapping(TextWrapping::Wrap);statusText_.Text(hstring(status_));
@@ -1636,15 +1655,17 @@ private:
                     noteFocus("wizard WPS focus: after reset");
                 }
             });
-        }else if((!fixed_review_error()&&!error_.empty()&&errorText_)||(!test_message_.empty()&&testStatus_)){
+        }else if((!fixed_review_error()&&!error_.empty()&&errorText_)||(!test_message_.empty()&&testStatus_)||(!status_.empty()&&statusText_)){
             const bool showError=!fixed_review_error()&&!error_.empty()&&errorText_;
+            const bool showTest=!showError&&!test_message_.empty()&&testStatus_;
             auto weak=weak_from_this();
-            bodyScroll_.DispatcherQueue().TryEnqueue([weak,generation,showError]{
+            bodyScroll_.DispatcherQueue().TryEnqueue([weak,generation,showError,showTest]{
                 auto self=weak.lock();
                 if(!self||!self->active_||self->render_generation_!=generation||!self->bodyScroll_)return;
                 self->bodyScroll_.UpdateLayout();
                 if(showError&&self->errorText_&&self->errorText_.Visibility()==Visibility::Visible)self->errorText_.StartBringIntoView();
-                else if(!showError&&self->testStatus_&&self->testStatus_.Visibility()==Visibility::Visible)self->testStatus_.StartBringIntoView();
+                else if(showTest&&self->testStatus_&&self->testStatus_.Visibility()==Visibility::Visible)self->testStatus_.StartBringIntoView();
+                else if(!showError&&!showTest&&self->statusText_&&self->statusText_.Visibility()==Visibility::Visible)self->statusText_.StartBringIntoView();
             });
         }
     }
@@ -1767,6 +1788,7 @@ private:
     }
     void render_configure(){
         auto connectedNote=initial_.connected;
+        const bool editable=!testing_&&!connecting_;
         if(connectedNote)body_.Children().Append(text(L"CloudSync is connected. To create or edit storage or WPS 365 settings, disconnect first. You can still finish and reconnect with the current configuration.",13));
         const auto rendered=render_generation_;
         switch(mode_){
@@ -1774,6 +1796,7 @@ private:
                 body_.Children().Append(subdued(L"Enter the server address and access token you received from the person who runs your CloudSync server. The token is sent to the server as a sign-in header; it is never added to commands, page titles or logs."));
                 auto serverCardBody=StackPanel();serverCardBody.Spacing(10);
                 serverUrlBox_=path_box(server_url_,L"WizardServerUrl",false);
+                serverUrlBox_.IsEnabled(editable);
                 serverUrlBox_.Header(box_value(ui::tr(L"Server URL")));serverUrlBox_.PlaceholderText(L"https://sync.example.com");
                 Automation::AutomationProperties::SetName(serverUrlBox_,ui::htr(L"Server URL"));
                 // WinUI can deliver initialization events after rebuilding the form.
@@ -1788,11 +1811,11 @@ private:
                 serverUrlBox_.TextChanged([serverEdit](auto const&,auto&&){serverEdit(true);});
                 serverCardBody.Children().Append(serverUrlBox_);
                 tokenBox_=PasswordBox();tokenBox_.Header(box_value(ui::tr(L"Access token")));tokenBox_.PlaceholderText(ui::htr(L"Paste the access token (at least 16 characters)"));
-                tokenBox_.PasswordRevealMode(PasswordRevealMode::Peek);tokenBox_.MaxLength(65536);tokenBox_.Password(hstring(token_));
+                tokenBox_.PasswordRevealMode(PasswordRevealMode::Peek);tokenBox_.MaxLength(65536);tokenBox_.Password(hstring(token_));tokenBox_.IsEnabled(editable);
                 Automation::AutomationProperties::SetAutomationId(tokenBox_,hstring(L"WizardServerToken"));Automation::AutomationProperties::SetName(tokenBox_,ui::htr(L"Access token"));
                 tokenBox_.PasswordChanged([serverEdit](auto&&,auto&&){serverEdit(false);});
                 serverCardBody.Children().Append(tokenBox_);
-                rememberToggle_=make_toggle(L"Remember credentials on this device",remember_token_);
+                rememberToggle_=make_toggle(L"Remember credentials on this device",remember_token_);rememberToggle_.IsEnabled(editable);
                 Automation::AutomationProperties::SetAutomationId(rememberToggle_,hstring(L"WizardRememberCredentials"));
                 rememberToggle_.Toggled([weak=weak_from_this(),rendered](auto&&,auto&&){
                     auto self=weak.lock();
@@ -1824,13 +1847,17 @@ private:
                 if(freshDirectConfig)directCardBody.Children().Append(editConfigBtn_);
                 auto summary=text(hstring(describe_storage()),15,true);summary.TextWrapping(TextWrapping::Wrap);directCardBody.Children().Append(summary);
                 storagePathBox_=path_box(storage_config_,L"WizardStorageConfigPath",false);
+                storagePathBox_.IsEnabled(editable);
                 storagePathBox_.Header(box_value(ui::tr(L"Configuration file")));storagePathBox_.PlaceholderText(ui::htr(L"No storage configuration selected"));
                 storagePathBox_.MinHeight(44);
                 Automation::AutomationProperties::SetName(storagePathBox_,ui::htr(L"Configuration file"));
-                storagePathBox_.TextChanged([weak=weak_from_this(),rendered](auto const& sender,auto&&){
+                auto weakDirectSummary=winrt::make_weak(summary);
+                storagePathBox_.TextChanged([weak=weak_from_this(),rendered,weakDirectSummary](auto const& sender,auto&&){
                     auto self=weak.lock();
-                    if(!self||!self->active_||self->render_generation_!=rendered||!self->storagePathBox_||sender!=self->storagePathBox_)return;
+                    if(!self||!self->active_||self->render_generation_!=rendered||!self->storagePathBox_||sender!=self->storagePathBox_||self->testing_||self->connecting_)return;
                     self->storage_config_=trim_copy(std::wstring(self->storagePathBox_.Text()));
+                    self->storageCache_.valid=false;
+                    if(auto sum=weakDirectSummary.get())sum.Text(hstring(self->describe_storage()));
                     self->on_edit();
                 });
                 chooseConfigBtn_=action_button(L"Choose existing configuration…",L"WizardChooseConfig");
@@ -1875,6 +1902,7 @@ private:
 
                 auto existingCardBody=StackPanel();existingCardBody.Spacing(10);
                 storagePathBox_=path_box(storage_config_,L"WizardStorageConfigPath",connectedNote);
+                storagePathBox_.IsEnabled(editable);
                 storagePathBox_.Header(box_value(ui::tr(L"Configuration file")));
                 storagePathBox_.PlaceholderText(ui::htr(L"No storage configuration selected"));
                 storagePathBox_.MinHeight(44);
@@ -1927,13 +1955,17 @@ private:
                 auto storageCardBody=StackPanel();storageCardBody.Spacing(10);
                 auto summary=text(hstring(describe_storage()),15,true);summary.TextWrapping(TextWrapping::Wrap);storageCardBody.Children().Append(summary);
                 storagePathBox_=path_box(storage_config_,L"WizardStorageConfigPath",false);
+                storagePathBox_.IsEnabled(editable);
                 storagePathBox_.Header(box_value(ui::tr(L"Configuration file")));storagePathBox_.PlaceholderText(ui::htr(L"No storage configuration selected"));
                 storagePathBox_.MinHeight(44);
                 Automation::AutomationProperties::SetName(storagePathBox_,ui::htr(L"Configuration file"));
-                storagePathBox_.TextChanged([weak=weak_from_this(),rendered](auto const& sender,auto&&){
+                auto weakResticSummary=winrt::make_weak(summary);
+                storagePathBox_.TextChanged([weak=weak_from_this(),rendered,weakResticSummary](auto const& sender,auto&&){
                     auto self=weak.lock();
-                    if(!self||!self->active_||self->render_generation_!=rendered||!self->storagePathBox_||sender!=self->storagePathBox_)return;
+                    if(!self||!self->active_||self->render_generation_!=rendered||!self->storagePathBox_||sender!=self->storagePathBox_||self->testing_||self->connecting_)return;
                     self->storage_config_=trim_copy(std::wstring(self->storagePathBox_.Text()));
+                    self->storageCache_.valid=false;
+                    if(auto sum=weakResticSummary.get())sum.Text(hstring(self->describe_storage()));
                     self->on_edit();
                 });
                 chooseConfigBtn_=action_button(L"Choose existing configuration…",L"WizardChooseConfig");chooseConfigBtn_.IsEnabled(!testing_&&!connecting_);
@@ -1967,7 +1999,7 @@ private:
                 body_.Children().Append(make_section_card(storageCardBody));
 
                 auto credCardBody=StackPanel();credCardBody.Spacing(10);
-                resticLabelBox_=path_box(restic_label_,L"WizardResticLabel",false);resticLabelBox_.Header(box_value(ui::tr(L"Workspace label")));resticLabelBox_.PlaceholderText(ui::htr(L"Documents"));
+                resticLabelBox_=path_box(restic_label_,L"WizardResticLabel",false);resticLabelBox_.IsEnabled(editable);resticLabelBox_.Header(box_value(ui::tr(L"Workspace label")));resticLabelBox_.PlaceholderText(ui::htr(L"Documents"));
                 Automation::AutomationProperties::SetName(resticLabelBox_,ui::htr(L"Workspace label"));
                 resticLabelBox_.TextChanged([weak=weak_from_this(),rendered](auto const& sender,auto&&){
                     auto self=weak.lock();
@@ -1975,7 +2007,7 @@ private:
                     self->on_edit();
                 });
                 credCardBody.Children().Append(resticLabelBox_);
-                resticPasswordBox_=PasswordBox();resticPasswordBox_.Header(box_value(ui::tr(L"Restic repository password")));
+                resticPasswordBox_=PasswordBox();resticPasswordBox_.IsEnabled(editable);resticPasswordBox_.Header(box_value(ui::tr(L"Restic repository password")));
                 resticPasswordBox_.PasswordRevealMode(PasswordRevealMode::Peek);resticPasswordBox_.MaxLength(4096);resticPasswordBox_.Password(hstring(restic_password_));
                 Automation::AutomationProperties::SetAutomationId(resticPasswordBox_,hstring(L"WizardResticPassword"));Automation::AutomationProperties::SetName(resticPasswordBox_,ui::htr(L"Restic repository password"));
                 resticPasswordBox_.PasswordChanged([weak=weak_from_this(),rendered](auto const& sender,auto&&){
@@ -1984,7 +2016,7 @@ private:
                     self->on_edit();
                 });
                 credCardBody.Children().Append(resticPasswordBox_);
-                rememberToggle_=make_toggle(L"Remember credentials on this device",remember_token_);
+                rememberToggle_=make_toggle(L"Remember credentials on this device",remember_token_);rememberToggle_.IsEnabled(editable);
                 Automation::AutomationProperties::SetAutomationId(rememberToggle_,hstring(L"WizardRememberCredentials"));
                 rememberToggle_.Toggled([weak=weak_from_this(),rendered](auto&&,auto&&){
                     auto self=weak.lock();
@@ -1992,7 +2024,7 @@ private:
                     self->remember_token_=self->rememberToggle_.IsOn();
                 });
                 credCardBody.Children().Append(rememberToggle_);
-                credCardBody.Children().Append(subdued(L"The repository must already exist. To create a new empty repository, finish this wizard and use Workspaces → Initialize Restic repository, or initialize it with the restic command line.",13));
+                credCardBody.Children().Append(raw_subdued(hstring(ui::chinese()?L"该存储库必须已经存在。如需创建新的空存储库，请跳过或取消此向导，然后使用“工作区 → 初始化 Restic 存储库”，或使用 restic 命令行进行初始化。":L"The repository must already exist. To create a new empty repository, skip or cancel this wizard and use Workspaces → Initialize Restic repository, or initialize it with the restic command line."),13));
                 body_.Children().Append(make_section_card(credCardBody));
                 break;
             }
@@ -2043,17 +2075,20 @@ private:
                 cfgCardBody.Children().Append(actionsGrid);
 
                 storagePathBox_=path_box(storage_config_,L"WizardStorageConfigPath",false);
+                storagePathBox_.IsEnabled(editable);
                 storagePathBox_.Header(box_value(ui::tr(L"Configuration file")));
                 storagePathBox_.PlaceholderText(hstring(isOneDrive
                     ?(ui::chinese()?L"例如 C:\\Users\\You\\AppData\\Local\\CloudSync\\configs\\onedrive.json":L"e.g. C:\\Users\\You\\AppData\\Local\\CloudSync\\configs\\onedrive.json")
                     :(ui::chinese()?L"例如 C:\\Users\\You\\AppData\\Local\\CloudSync\\configs\\google-drive.json":L"e.g. C:\\Users\\You\\AppData\\Local\\CloudSync\\configs\\google-drive.json")));
                 storagePathBox_.MinHeight(44);
                 Automation::AutomationProperties::SetName(storagePathBox_,ui::htr(L"Configuration file"));
-                storagePathBox_.TextChanged([weak=weak_from_this(),rendered](auto const& sender,auto&&){
+                auto weakCloudSummary=winrt::make_weak(summary);
+                storagePathBox_.TextChanged([weak=weak_from_this(),rendered,weakCloudSummary](auto const& sender,auto&&){
                     auto self=weak.lock();
-                    if(!self||!self->active_||self->render_generation_!=rendered||!self->storagePathBox_||sender!=self->storagePathBox_)return;
+                    if(!self||!self->active_||self->render_generation_!=rendered||!self->storagePathBox_||sender!=self->storagePathBox_||self->testing_||self->connecting_)return;
                     self->storage_config_=trim_copy(std::wstring(self->storagePathBox_.Text()));
                     self->storageCache_.valid=false;
+                    if(auto sum=weakCloudSummary.get())sum.Text(hstring(self->describe_storage()));
                     self->on_edit();
                     self->refresh_cloud_drive_env_panel();
                 });
@@ -2652,7 +2687,9 @@ private:
             skipBtn_=action_button(step_==Step::Welcome?L"Skip for now":L"Skip setup",L"WizardSkip");skipBtn_.IsEnabled(wizard_close_gate::skip_allowed(active_,testing_,connecting_,connected_));
             skipBtn_.Click([weak=weak_from_this()](auto&&,auto&&){if(auto self=weak.lock())self->skip();});
             left.Children().Append(skipBtn_);
-            cancelBtn_=action_button(connecting_?L"Cancel connection":L"Cancel",L"WizardCancel");cancelBtn_.IsEnabled(wizard_close_gate::cancel_action(active_,testing_,connecting_,connected_,stopping_connection_,static_cast<bool>(host_.stop_connecting))!=wizard_close_gate::CancelAction::Refuse);
+            const bool canCancelTest=wizard_close_gate::cancel_test_allowed(active_,testing_,connecting_,connected_);
+            cancelBtn_=action_button(connecting_?L"Cancel connection":(canCancelTest?(ui::chinese()?L"取消测试":L"Cancel test"):L"Cancel"),L"WizardCancel");
+            cancelBtn_.IsEnabled(canCancelTest||wizard_close_gate::cancel_action(active_,testing_,connecting_,connected_,stopping_connection_,static_cast<bool>(host_.stop_connecting))!=wizard_close_gate::CancelAction::Refuse);
             cancelBtn_.Click([weak=weak_from_this()](auto&&,auto&&){if(auto self=weak.lock())self->cancel();});
             left.Children().Append(cancelBtn_);
             backBtn_=action_button(L"Back",L"WizardBack");backBtn_.IsEnabled(step_!=Step::Welcome&&!connecting_&&!testing_);
@@ -2747,6 +2784,7 @@ private:
     void update_wps_apply_highlight(){
         if(!applyWpsPathBtn_||!storagePathBox_)return;
         const bool dirty=!initial_.connected&&trim_copy(std::wstring(storagePathBox_.Text()))!=storage_config_;
+        applyWpsPathBtn_.IsEnabled(dirty&&!testing_&&!connecting_);
         apply_primary_button_style(applyWpsPathBtn_,dirty);
         if(wpsPathPendingHint_)wpsPathPendingHint_.Visibility(dirty?Visibility::Visible:Visibility::Collapsed);
     }
@@ -2813,49 +2851,160 @@ private:
         if(result==ConnectResult::Connected){trace("wizard: calling mark_connected");mark_connected();trace("wizard: mark_connected done");return;}
         status_=ui::tr(result==ConnectResult::Reconnecting?L"Applying settings and reconnecting…":L"Connecting and completing the first synchronization…");status_kind_=0;render();
     }
+    struct ActiveTestCancel{
+        std::mutex mu;
+        bool canceled=false;
+        HANDLE process=nullptr;
+        void request_cancel() noexcept {
+            std::lock_guard<std::mutex> lock(mu);
+            canceled=true;
+            if(process&&process!=INVALID_HANDLE_VALUE)TerminateProcess(process,ERROR_CANCELLED);
+        }
+        bool is_canceled() noexcept {
+            std::lock_guard<std::mutex> lock(mu);
+            return canceled;
+        }
+        void set_process(HANDLE h) noexcept {
+            std::lock_guard<std::mutex> lock(mu);
+            process=h;
+            if(canceled&&process&&process!=INVALID_HANDLE_VALUE)TerminateProcess(process,ERROR_CANCELLED);
+        }
+        void clear_process() noexcept {
+            std::lock_guard<std::mutex> lock(mu);
+            process=nullptr;
+        }
+    };
+    void cancel_active_test_handle() noexcept {
+        if(active_test_){
+            active_test_->request_cancel();
+            active_test_.reset();
+        }
+    }
+    static std::string run_cancellable_test_agent(
+        std::wstring arguments,
+        std::wstring password,
+        std::wstring const& storage,
+        std::shared_ptr<ActiveTestCancel> const& cancelToken,
+        DWORD timeoutMs=45000){
+        struct PasswordWipe{std::wstring& p;~PasswordWipe(){if(!p.empty())SecureZeroMemory(p.data(),p.size()*sizeof(wchar_t));}} pwWipe{password};
+        if(cancelToken&&cancelToken->is_canceled())throw std::runtime_error("Access test canceled");
+        desktop_ipc::external_command_gate commandAdmission;
+        if(!commandAdmission)throw std::runtime_error("Workspace retirement has paused desktop commands");
+        auto exe=executable_dir()/L"cloudsync.exe";
+        auto cmd=quote(exe.wstring())+L" "+arguments;
+        auto env=child_environment(L"",password,storage);
+        if(!password.empty()){SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));password.clear();}
+        struct EnvWipe{std::vector<wchar_t>& e;~EnvWipe(){if(!e.empty())SecureZeroMemory(e.data(),e.size()*sizeof(wchar_t));}} envWipe{env};
+        SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
+        HANDLE reader=nullptr,writer=nullptr;
+        if(!CreatePipe(&reader,&writer,&sa,0))throw std::runtime_error("Cannot create command output pipe");
+        SetHandleInformation(reader,HANDLE_FLAG_INHERIT,0);
+        STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;
+        PROCESS_INFORMATION pi{};
+        BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),exe.parent_path().c_str(),&si,&pi);
+        CloseHandle(writer);
+        if(!ok){CloseHandle(reader);throw std::runtime_error("Cannot start CloudSync command");}
+        CloseHandle(pi.hThread);
+        if(cancelToken)cancelToken->set_process(pi.hProcess);
+        struct ProcessGuard{
+            HANDLE proc;
+            HANDLE pipe;
+            std::shared_ptr<ActiveTestCancel> token;
+            ~ProcessGuard(){
+                if(token)token->clear_process();
+                if(pipe)CloseHandle(pipe);
+                if(proc)CloseHandle(proc);
+            }
+        } guard{pi.hProcess,reader,cancelToken};
+        std::string out;char b[8192];DWORD n=0;bool truncated=false;
+        const auto deadline=GetTickCount64()+timeoutMs;
+        for(;;){
+            if(cancelToken&&cancelToken->is_canceled()){
+                TerminateProcess(pi.hProcess,ERROR_CANCELLED);
+                WaitForSingleObject(pi.hProcess,3000);
+                throw std::runtime_error("Access test canceled");
+            }
+            if(GetTickCount64()>=deadline){
+                TerminateProcess(pi.hProcess,ERROR_TIMEOUT);
+                WaitForSingleObject(pi.hProcess,3000);
+                throw std::runtime_error("Access test timed out after 45 seconds");
+            }
+            DWORD available=0;
+            if(!PeekNamedPipe(reader,nullptr,0,nullptr,&available,nullptr))break;
+            if(!available){
+                if(WaitForSingleObject(pi.hProcess,40)==WAIT_TIMEOUT)continue;
+                if(!PeekNamedPipe(reader,nullptr,0,nullptr,&available,nullptr)||!available)break;
+            }
+            DWORD amount=std::min<DWORD>(available,sizeof b);
+            if(!ReadFile(reader,b,amount,&n,nullptr)||!n)break;
+            if(out.size()+n<=16*1024*1024)out.append(b,n);else truncated=true;
+        }
+        if(WaitForSingleObject(pi.hProcess,3000)==WAIT_TIMEOUT){
+            TerminateProcess(pi.hProcess,ERROR_TIMEOUT);
+            WaitForSingleObject(pi.hProcess,3000);
+            throw std::runtime_error("Access test timed out after 45 seconds");
+        }
+        if(cancelToken&&cancelToken->is_canceled())throw std::runtime_error("Access test canceled");
+        DWORD code=1;GetExitCodeProcess(pi.hProcess,&code);
+        if(code)throw std::runtime_error(out.empty()?"CloudSync command failed":out);
+        if(truncated)throw std::runtime_error("Command result exceeds the display limit");
+        return out;
+    }
     void test_access_async(){
+        cancel_active_test_handle();
         auto weak=weak_from_this();
         auto testGen=++test_generation_;
+        auto cancelToken=std::make_shared<ActiveTestCancel>();
+        active_test_=cancelToken;
         auto mode=mode_;
         auto serverUrl=server_url_,token=token_,config=storage_config_,password=restic_password_;
         winrt::apartment_context ui;
         struct Runner:std::enable_shared_from_this<Runner>{
-            std::weak_ptr<WizardUi> weak;size_t testGen=0;Mode mode=Mode::Server;std::wstring serverUrl,token,config,password;winrt::apartment_context ui;std::function<void()> admit_profile;
+            std::weak_ptr<WizardUi> weak;size_t testGen=0;Mode mode=Mode::Server;std::wstring serverUrl,token,config,password;winrt::apartment_context ui;std::function<void()> admit_profile;std::shared_ptr<ActiveTestCancel> cancelToken;
             winrt::fire_and_forget run(){
                 auto keep=shared_from_this();
                 std::wstring message;bool ok=false;
                 co_await winrt::resume_background();
                 try{
                     if(!admit_profile)throw std::runtime_error("Missing profile admission guard");admit_profile();
+                    if(cancelToken&&cancelToken->is_canceled())throw std::runtime_error("Access test canceled");
                     if(mode==Mode::Server){
                         auto result=probe_cloudsync_server(serverUrl,token);
                         ok=result.ok;
                         message=ui::tr(result.key);
                         if(!ok&&result.status!=0&&result.status!=401&&result.status!=403&&result.status!=404)message+=L" (HTTP "+std::to_wstring(result.status)+L")";
                     }else if(mode==Mode::Direct){
-                        run_agent(L"storage-test --storage "+quote(config)+L" --write",L"",config);
+                        run_cancellable_test_agent(L"storage-test --storage "+quote(config)+L" --write",L"",config,cancelToken,45000);
                         ok=true;message=ui::tr(L"Storage test passed: connection, listing, write, read-back and deletion verified.");
                     }else if(mode==Mode::Wps){
-                        run_agent(L"storage-test --storage "+quote(config)+L" --saved-card-mode wps",L"",config);
+                        run_cancellable_test_agent(L"storage-test --storage "+quote(config)+L" --saved-card-mode wps",L"",config,cancelToken,45000);
                         ok=true;message=ui::chinese()?L"WPS 登录和空间列表验证通过。未写入任何文件。":L"WPS sign-in and space listing verified. No files were written.";
                     }else if(mode==Mode::OneDrive){
-                        run_agent(L"storage-test --storage "+quote(config)+L" --saved-card-mode onedrive",L"",config);
+                        run_cancellable_test_agent(L"storage-test --storage "+quote(config)+L" --saved-card-mode onedrive",L"",config,cancelToken,45000);
                         ok=true;message=ui::chinese()?L"OneDrive 访问验证通过，未写入文件。":L"OneDrive access verified. No files were written.";
                     }else if(mode==Mode::GoogleDrive){
-                        run_agent(L"storage-test --storage "+quote(config)+L" --saved-card-mode google-drive",L"",config);
+                        run_cancellable_test_agent(L"storage-test --storage "+quote(config)+L" --saved-card-mode google-drive",L"",config,cancelToken,45000);
                         ok=true;message=ui::chinese()?L"Google Drive 访问验证通过，未写入文件。":L"Google Drive access verified. No files were written.";
                     }else{
                         auto pass=password;
-                        run_agent(L"restic --storage "+quote(config)+L" snapshots",pass,config);
+                        run_cancellable_test_agent(L"restic --storage "+quote(config)+L" snapshots",pass,config,cancelToken,45000);
                         ok=true;message=ui::tr(L"Restic repository opened and snapshot list read.");
                     }
                 }catch(hresult_error const& e){message=ui::tr(mode==Mode::Restic?L"Restic repository test failed: ":L"Storage access test failed: ")+capped_text(std::wstring(e.message()),500);}
-                catch(std::exception const& e){message=ui::tr(mode==Mode::Restic?L"Restic repository test failed: ":L"Storage access test failed: ")+capped_text(translate_exception_text(e.what()),500);}
+                catch(std::exception const& e){
+                    std::string_view what=e.what()?e.what():"";
+                    if(what=="Access test timed out after 45 seconds"){
+                        message=ui::chinese()?L"访问测试超时（45 秒）。请检查网络与连接设置后重试。":L"Access test timed out after 45 seconds. Check your network and settings, then try again.";
+                    }else{
+                        message=ui::tr(mode==Mode::Restic?L"Restic repository test failed: ":L"Storage access test failed: ")+capped_text(translate_exception_text(e.what()),500);
+                    }
+                }
                 if(!token.empty()){SecureZeroMemory(token.data(),token.size()*sizeof(wchar_t));token.clear();}
                 if(!password.empty()){SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));password.clear();}
                 co_await ui;
                 auto self=weak.lock();
                 if(!self||!self->active_||!self->testing_||self->test_generation_!=testGen)co_return;
+                if(self->active_test_==cancelToken)self->active_test_.reset();
                 self->testing_=false;self->test_passed_=ok;self->test_status_kind_=ok?1:2;self->test_message_=std::move(message);
                 if(ok)self->status_.clear();
                 self->render();
@@ -2863,7 +3012,7 @@ private:
         };
         auto runner=std::make_shared<Runner>();
         runner->weak=weak;runner->testGen=testGen;runner->mode=mode;runner->serverUrl=serverUrl;runner->token=token;runner->config=config;runner->password=password;
-        runner->ui=ui;runner->admit_profile=host_.admit_profile;
+        runner->ui=ui;runner->admit_profile=host_.admit_profile;runner->cancelToken=cancelToken;
         runner->run();
     }
 
@@ -2907,6 +3056,7 @@ private:
     int status_kind_=0,test_status_kind_=0;
     bool fresh_wps_focus_diagnosed_=false;
     size_t render_generation_=0,test_generation_=0;
+    std::shared_ptr<ActiveTestCancel> active_test_;
     ElementTheme theme_=ElementTheme::Light;
     mutable StorageFileCache storageCache_;
     mutable std::wstring volCachePath_,volCacheFs_;

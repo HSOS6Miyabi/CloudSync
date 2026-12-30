@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <thread>
 
 namespace fs=std::filesystem;
 
@@ -178,6 +179,117 @@ int wmain(int argc,wchar_t** argv){
         auto afterAll=desktop_ipc::stats();
         check(afterAll.shell_lookup==1&&afterAll.storage_usage==1&&afterAll.binary_ok==3&&afterAll.server_starts==1,"all hot read paths used the persistent binary client (one server)");
         check(afterAll.mount_status==1,"single persistent server reused across ops");
+
+        // ---- OP_STORAGE_USAGE_V2 (Channel B concurrent) --------------
+        std::cout<<"OP_STORAGE_USAGE_V2 + OP_PROCESSOR_POLICY + OP_CLI_JSON_RPC + multi-pipe\n";
+        std::string usageV2Json;std::wstring usageV2Err;
+        bool v2LocalOk=desktop_ipc::storage_usage_json(wsRoot.wstring(),L"",L"",usageV2Json,usageV2Err);
+        check(v2LocalOk&&usageV2Err.empty(),"OP_STORAGE_USAGE_V2 local root roundtrip succeeds");
+        check(contains(usageV2Json,"\"state\":\"ok\"")&&contains(usageV2Json,"\"backend\":\"local\"")&&contains(usageV2Json,"\"workspace_bytes\":4096"),"OP_STORAGE_USAGE_V2 local JSON matches expected UsageReport");
+
+        auto storageRemoteDir=temp/L"local-storage-target";
+        fs::create_directories(storageRemoteDir,ec);
+        auto storageCfgPath=temp/L"local-storage.json";
+        {
+            std::ofstream f(storageCfgPath,std::ios::binary);
+            f<<"{\"backend\":\"local\",\"options\":{\"root\":\""<<json_escape(storageRemoteDir.wstring())<<"\"}}";
+        }
+        std::string usageV2StorageJson;std::wstring usageV2StorageErr;
+        bool v2StorageOk=desktop_ipc::storage_usage_json(wsRoot.wstring(),storageCfgPath.wstring(),wsState.wstring(),usageV2StorageJson,usageV2StorageErr);
+        check(v2StorageOk&&usageV2StorageErr.empty(),"OP_STORAGE_USAGE_V2 storage+state roundtrip succeeds");
+        check(contains(usageV2StorageJson,"\"state\":\"ok\"")&&contains(usageV2StorageJson,"\"backend\":\"local\"")&&contains(usageV2StorageJson,"\"workspace_bytes\":4096"),"OP_STORAGE_USAGE_V2 storage JSON matches UsageReport");
+
+        // ---- OP_PROCESSOR_POLICY on <root>\.cloudsync-work\index -----
+        auto policyRoot=temp/L"policy-ws";
+        auto policyState=policyRoot/L".cloudsync-work"/L"index";
+        fs::create_directories(policyRoot/L"Docs",ec);
+        {std::ofstream f(policyRoot/L"Docs"/L"item.txt",std::ios::binary);f<<"policy fixture";}
+        const std::string pRootEsc=json_escape(policyRoot.wstring());
+        const std::string pStateEsc=json_escape(policyState.wstring());
+
+        std::string polResp;std::wstring polErr;
+        bool polGetOk=desktop_ipc::processor_policy_json(
+            "{\"action\":\"get\",\"root\":\""+pRootEsc+"\",\"state\":\""+pStateEsc+"\",\"target\":\"Docs\"}",
+            polResp,polErr);
+        check(polGetOk&&polErr.empty(),"OP_PROCESSOR_POLICY get succeeds on internal index workspace");
+        check(contains(polResp,"\"policy_revision\":0")&&contains(polResp,"\"compression\":\"off\""),"OP_PROCESSOR_POLICY get initial snapshot matches");
+
+        bool polDefOk=desktop_ipc::processor_policy_json(
+            "{\"action\":\"set-default\",\"root\":\""+pRootEsc+"\",\"state\":\""+pStateEsc+
+            "\",\"expected_revision\":0,\"expected_split_revision\":0,\"compression\":\"gzip\",\"content_crypt\":\"off\",\"pack\":\"on\",\"self_preview\":\"off\",\"split_mode\":\"off\"}",
+            polResp,polErr);
+        check(polDefOk&&polErr.empty(),"OP_PROCESSOR_POLICY set-default succeeds");
+        check(contains(polResp,"\"policy_revision\":1")&&contains(polResp,"\"compression\":\"gzip\"")&&contains(polResp,"\"pack\":true"),"OP_PROCESSOR_POLICY set-default updated snapshot");
+
+        bool polRuleOk=desktop_ipc::processor_policy_json(
+            "{\"action\":\"set-rule\",\"root\":\""+pRootEsc+"\",\"state\":\""+pStateEsc+
+            "\",\"expected_revision\":1,\"expected_split_revision\":0,\"kind\":\"directory\",\"path\":\"Docs\",\"compression\":\"zstd\",\"content_crypt\":\"inherit\",\"pack\":\"off\",\"self_preview\":\"inherit\",\"split_mode\":\"rclone_simple_json\",\"target\":\"Docs\"}",
+            polResp,polErr);
+        check(polRuleOk&&polErr.empty(),"OP_PROCESSOR_POLICY set-rule succeeds");
+        check(contains(polResp,"\"policy_revision\":2")&&contains(polResp,"\"split_revision\":1")&&contains(polResp,"\"compression\":\"zstd\"")&&contains(polResp,"\"split_mode\":\"rclone_simple_json\""),"OP_PROCESSOR_POLICY set-rule updated snapshot");
+
+        // Stale CAS error must fail cleanly WITHOUT restarting the server.
+        DWORD pidBeforeErr=desktop_ipc::server_pid();
+        std::string staleResp;std::wstring staleErr;
+        bool staleFailed=!desktop_ipc::processor_policy_json(
+            "{\"action\":\"remove-rule\",\"root\":\""+pRootEsc+"\",\"state\":\""+pStateEsc+
+            "\",\"expected_revision\":0,\"expected_split_revision\":1,\"kind\":\"directory\",\"path\":\"Docs\"}",
+            staleResp,staleErr);
+        check(staleFailed&&!staleErr.empty()&&desktop_ipc::server_pid()==pidBeforeErr,"OP_PROCESSOR_POLICY stale CAS returns error without restarting server");
+
+        bool polRemOk=desktop_ipc::processor_policy_json(
+            "{\"action\":\"remove-rule\",\"root\":\""+pRootEsc+"\",\"state\":\""+pStateEsc+
+            "\",\"expected_revision\":2,\"expected_split_revision\":1,\"kind\":\"directory\",\"path\":\"Docs\",\"target\":\"Docs\"}",
+            polResp,polErr);
+        check(polRemOk&&polErr.empty(),"OP_PROCESSOR_POLICY remove-rule succeeds");
+        check(contains(polResp,"\"policy_revision\":3")&&contains(polResp,"\"rules\":[]")&&contains(polResp,"\"compression\":\"gzip\""),"OP_PROCESSOR_POLICY remove-rule cleared rule cleanly");
+
+        // ---- OP_CLI_JSON_RPC allowlist -------------------------------
+        std::string rpcResp;std::wstring rpcErr;
+        bool pingOk=desktop_ipc::cli_json_rpc("{\"op\":\"ping\"}",rpcResp,rpcErr);
+        check(pingOk&&contains(rpcResp,"\"ok\":true")&&contains(rpcResp,"\"protocol_version\":1"),"OP_CLI_JSON_RPC ping succeeds");
+        bool testStorageOk=desktop_ipc::cli_json_rpc(
+            "{\"op\":\"storage-test\",\"params\":{\"storage\":\""+json_escape(storageCfgPath.wstring())+"\",\"write\":true}}",
+            rpcResp,rpcErr);
+        check(testStorageOk&&contains(rpcResp,"\"ok\":true")&&contains(rpcResp,"\"backend\":\"local\""),"OP_CLI_JSON_RPC storage-test succeeds");
+        std::string badRpcResp;std::wstring badRpcErr;
+        bool badRpcRejected=!desktop_ipc::cli_json_rpc("{\"op\":\"disallowed-shell-op\"}",badRpcResp,badRpcErr);
+        check(badRpcRejected&&!badRpcErr.empty()&&desktop_ipc::server_pid()==pidBeforeErr,"OP_CLI_JSON_RPC rejects non-allowlisted op without killing server");
+
+        // ---- Multi-pipe concurrency (Channel A + Channel B parallel) -
+        auto heavyDir=temp/L"heavy-walk";
+        fs::create_directories(heavyDir,ec);
+        for(int i=0;i<300;++i){
+            std::ofstream f(heavyDir/(L"f_"+std::to_wstring(i)+L".bin"),std::ios::binary);
+            f<<"0123456789abcdef";
+        }
+        std::atomic<bool> workerFailed{false};
+        std::atomic<int> workerDone{0};
+        auto slowWorker=[&](int rounds){
+            for(int i=0;i<rounds;++i){
+                std::string j;std::wstring e;
+                if(!desktop_ipc::storage_usage_json(heavyDir.wstring(),L"",L"",j,e)||!contains(j,"\"state\":\"ok\"")){
+                    workerFailed.store(true);return;
+                }
+                if(!desktop_ipc::processor_policy_json(
+                    "{\"action\":\"get\",\"root\":\""+pRootEsc+"\",\"state\":\""+pStateEsc+"\",\"target\":\"Docs\"}",j,e)||
+                   !contains(j,"\"policy_revision\":3")){
+                    workerFailed.store(true);return;
+                }
+                workerDone.fetch_add(1);
+            }
+        };
+        std::thread t1(slowWorker,6);
+        std::thread t2(slowWorker,6);
+        bool fastOk=true;
+        for(int i=0;i<30;++i){
+            MountSnapshot s;
+            if(!desktop_ipc::mount_status(s)||!s.available){fastOk=false;break;}
+        }
+        t1.join();t2.join();
+        auto afterMulti=desktop_ipc::stats();
+        check(fastOk&&!workerFailed.load()&&workerDone.load()==12,"multi-pipe concurrent Channel A + Channel B burst succeeds");
+        check(afterMulti.server_starts==1&&afterMulti.concurrent_channels_opened>=1&&afterMulti.storage_usage_v2>=14&&afterMulti.processor_policy>=16&&afterMulti.cli_json_rpc>=2,"single persistent multi-pipe server served all ops concurrently");
 
         // ---- semantic parity with CLI JSON (separate spawn path) ----
         std::cout<<"CLI parity (JSON contract unchanged)\n";

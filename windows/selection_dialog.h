@@ -407,6 +407,16 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         display_.clear();
         try{if(decryptPassword_)decryptPassword_.Password(L"");if(decryptSalt_)decryptSalt_.Password(L"");}catch(...){}
     }
+    void refresh_decrypt_status(){
+        if(!decryptStatus_||!display_.active())return;
+        size_t total=0,decrypted=0;
+        for(auto const& [_,n]:cache_.nodes){
+            if(n.relative.empty())continue;
+            ++total;
+            if(display_.label(n)!=n.label)++decrypted;
+        }
+        decryptStatus_.Text(hstring(tr(L"Decryption key active: ")+std::to_wstring(decrypted)+L" / "+std::to_wstring(total)+tr(L" loaded folder(s) decrypted; unmatched folders shown as-is.")));
+    }
     winrt::fire_and_forget apply_decrypt(){
         auto self=shared_from_this();
         winrt::apartment_context ui;
@@ -451,13 +461,7 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         if(ok&&derived){
             self->display_.clear();
             self->display_.cipher=std::move(derived);
-            size_t total=0,decrypted=0;
-            for(auto const& [_,n]:self->cache_.nodes){
-                if(n.relative.empty())continue;
-                ++total;
-                if(self->display_.label(n)!=n.label)++decrypted;
-            }
-            if(self->decryptStatus_)self->decryptStatus_.Text(hstring(self->tr(L"Decryption key active: ")+std::to_wstring(decrypted)+L" / "+std::to_wstring(total)+self->tr(L" loaded folder(s) decrypted; unmatched folders shown as-is.")));
+            self->refresh_decrypt_status();
             if(!self->commit_uncertain_)self->status(L"");
         }else{
             self->display_.clear();
@@ -474,6 +478,7 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         if(self->decryptSalt_)self->decryptSalt_.Password(L"");
         auto gen=++self->generation_;
         self->loading_=true;
+        if(self->decryptStatus_)self->decryptStatus_.Text(self->label(L"Clearing decryption key…"));
         self->refresh_buttons();
 
         bool ok=true;
@@ -681,6 +686,7 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         if(!answer){mark_page_retry(query,search);status(tr(L"Could not load folders. Existing selections were kept. Try again."));refresh_buttons();co_return;}
         try{
             cache_.append(source_.binding,query,*answer,search);
+            refresh_decrypt_status();
             if(search){
                 if(replace){search_rows_.clear();search_membership_.clear();}
                 for(auto const& node:answer->entries)append_unique_cursor(search_rows_,search_membership_,node.cursor);
@@ -719,7 +725,7 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         auto self=shared_from_this();
         if(closed_||loading_||interaction_blocked())co_return;
         winrt::apartment_context ui;auto candidate=proposal();
-        committing_=true;refresh_buttons();
+        committing_=true;status(tr(previewed_?L"Saving folder selection…":L"Reviewing folder selection…"));refresh_buttons();
         if(!previewed_){
             std::optional<Preview> preview;
             try{co_await winrt::resume_background();preview=source_.preview(candidate);}catch(...){}
@@ -872,7 +878,7 @@ public:
         auto_ui::AutomationProperties::SetLiveSetting(decryptStatus_,auto_ui::Peers::AutomationLiveSetting::Polite);
         decryptBody.Children().Append(decryptStatus_);
         controls::ScrollViewer decryptScroll;
-        decryptScroll.MaxHeight(180);
+        decryptScroll.MaxHeight(110);
         decryptScroll.VerticalScrollBarVisibility(controls::ScrollBarVisibility::Auto);
         decryptScroll.HorizontalScrollBarVisibility(controls::ScrollBarVisibility::Disabled);
         decryptScroll.Content(decryptBody);
@@ -904,7 +910,15 @@ public:
         // ListView's default ItemsStackPanel virtualizes within this bounded
         // viewport. Do not wrap it in an unbounded outer ScrollViewer.
         list.SelectionMode(controls::ListViewSelectionMode::Single);
-        list.MinHeight(140);
+        list.MinHeight(96);
+        auto weakDecryptScroll=winrt::make_weak(decryptScroll);
+        auto weakList=winrt::make_weak(list);
+        grid.SizeChanged([weakDecryptScroll,weakList](auto&&,ux::SizeChangedEventArgs const& args){
+            const double h=static_cast<double>(args.NewSize().Height);
+            if(!(h>0.0))return;
+            if(auto ds=weakDecryptScroll.get())ds.MaxHeight(std::clamp(h*0.20,72.0,110.0));
+            if(auto lv=weakList.get())lv.MinHeight(std::clamp(h*0.18,72.0,96.0));
+        });
         list.ItemTemplate(ux::Markup::XamlReader::Load(LR"xaml(
             <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
               <Grid ColumnSpacing="4">

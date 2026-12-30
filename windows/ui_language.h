@@ -1679,6 +1679,22 @@ inline std::wstring const& lookup(std::wstring const& english){
         {L"Could not inspect credential environment variables",L"无法读取凭据环境变量引用"},
         {L"Environment variable references only (no secrets in JSON) · ",L"仅引用环境变量（JSON 不含密钥）· "},
         {L" set in environment",L" 个环境变量已设置"},
+        // P0 force-remove & sync status polish
+        {L"Force remove workspace (ignore all risks)",L"强制移除工作区（忽略风险）"},
+        {L"Force remove selected workspace",L"强制移除选中工作区"},
+        {L"Force remove current workspace (ignore risks)",L"强制移除当前工作区（忽略风险）"},
+        {L"Force remove",L"强制移除"},
+        {L"I understand the risks; force remove this workspace's configuration and state",L"我已了解风险，强制清除该工作区配置与状态"},
+        {L"Also try to delete the local sync folder (keeps local files by default)",L"同时尝试删除本地同步文件夹（默认保留本地文件）"},
+        {L"Workspace force-removed.",L"工作区已强制移除。"},
+        {L"Operation failed",L"操作失败"},
+        {L"Retry now",L"立即重试"},
+        // P1 main settings, mount, folder & chooser polish
+        {L"Unmounting the Cloud drive…",L"正在卸载云盘…"},
+        {L"This can take a moment while the drive is unmounted.",L"卸载驱动器可能需要片刻，请稍候。"},
+        {L"The synchronized folder does not exist or is not configured. Choose an existing local folder.",L"同步文件夹不存在或尚未配置。请选择一个现有的本地文件夹。"},
+        {L"Could not start Data Pack workspace setup: ",L"无法启动打包工作区设置："},
+        {L"Could not start Data Pack workspace setup. Please try again.",L"无法启动打包工作区设置，请重试。"},
     };
     auto found=table.find(english);return found==table.end()?static_empty():found->second;
 }
@@ -1718,6 +1734,7 @@ inline std::wstring tr(std::wstring const& english){
         {L"Refresh token env var: ",L"刷新令牌环境变量："},
         {L"Client secret env var: ",L"客户端密钥环境变量："},
         {L"Client ID env var: ",L"客户端 ID 环境变量："},
+        {L"Could not start Data Pack workspace setup: ",L"无法启动打包工作区设置："},
     };
     for(auto const& [prefix,replacement]:prefixes){
         std::wstring_view view(prefix);

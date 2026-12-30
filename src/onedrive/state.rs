@@ -12,6 +12,7 @@ use std::{
 };
 
 const INDEX: &str = "onedrive-v1.json";
+pub(super) const TOKEN_CACHE: &str = "onedrive-token.json";
 const TEMP: &str = ".onedrive-v1-stage-";
 const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 type Baseline = BTreeMap<String, Entry>;
@@ -135,10 +136,12 @@ fn check_layout(path: &Path, initialize: bool) -> Result<()> {
         let m = ordinary(&child.path(), false)?;
         match name {
             INDEX => present = true,
+            TOKEN_CACHE => (),
             "instance.lock" if m.len() == 0 => (),
             "pause.request"
             | "sync.request"
             | "stop.request"
+            | "detach.request"
             | "exclusions.txt"
             | "exclusions.manual.txt"
             | "exclusions.lock" => (),
@@ -162,10 +165,29 @@ fn check_layout(path: &Path, initialize: bool) -> Result<()> {
 fn validate(root_id: &str, snapshot: &Snapshot, baseline: &Baseline) -> Result<()> {
     ensure!(!snapshot.cursor.is_empty(), "missing OneDrive delta cursor");
     let paths = snapshot.paths(root_id)?;
+    for path in &snapshot.retained_remote_missing {
+        ensure!(
+            valid_path(path) && baseline.contains_key(path) && !paths.contains_key(path),
+            "inconsistent OneDrive retained baseline entry"
+        );
+    }
     // Graph may send only the parent in a future delta. Keep excluded
     // metadata in the tree but never treat it as synchronized content.
     for (path, entry) in baseline {
-        let item = paths.get(path).context("missing OneDrive baseline item")?;
+        let Some(item) = paths.get(path) else {
+            ensure!(
+                snapshot.retained_remote_missing.contains(path)
+                    && valid_path(path)
+                    && !entry.local_id.is_empty()
+                    && if entry.folder {
+                        entry.size == 0 && entry.hash.is_empty()
+                    } else {
+                        valid_hash(&entry.hash)
+                    },
+                "missing OneDrive baseline item"
+            );
+            continue;
+        };
         ensure!(
             valid_path(&path)
                 && !entry.local_id.is_empty()
@@ -326,6 +348,7 @@ mod tests {
             cursor: cursor.to_owned(),
             items: BTreeMap::new(),
             resync_upload: false,
+            retained_remote_missing: std::collections::BTreeSet::new(),
         };
         owner.commit(snap("old"), Baseline::new())?;
         let mut bad = Baseline::new();

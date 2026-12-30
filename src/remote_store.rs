@@ -149,7 +149,12 @@ impl Config{
 
             _=>bail!("unsupported storage backend"),
         };
-        let op=webdav_transport::attach(op,webdav_plan)?;
+        let op=webdav_transport::attach(op,webdav_plan)?
+            .layer(
+                opendal::layers::TimeoutLayer::default()
+                    .with_timeout(Duration::from_secs(60))
+                    .with_io_timeout(Duration::from_secs(120)),
+            );
         Ok(Store::Remote{op,runtime,multipart,webdav_empty,webdav_trust,s3_condition_qualification:Arc::new(std::sync::Mutex::new(S3ConditionQualification::default()))})
     }
 }
@@ -809,6 +814,13 @@ impl Store {
     #[cfg(windows)]
     pub(crate) fn local_peer_replacement_archive_present(&self,op_id:&str)->Result<bool>{
         self.local_peer_archive_present("previous",op_id)
+    }
+    /// Return `true` when this store supports qualified identity-bound remote
+    /// file deletion in Direct one-way mode (currently Local storage; remote
+    /// S3/WebDAV/SFTP/FTP backends retain deleted files rather than stranding
+    /// `client_pending`).
+    pub(crate) fn direct_identity_delete_supported(&self)->bool{
+        matches!(self,Self::Local(_))
     }
     pub(crate) fn direct_prepare_delete(&self,p:&str,expected:&crate::ordinary_file::Identity,
         physical:Option<&str>)->Result<Option<DirectDeleteLease>>{

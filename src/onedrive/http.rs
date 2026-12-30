@@ -10,7 +10,8 @@ use serde::de::DeserializeOwned;
 use std::{
     collections::HashMap,
     io::Read,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    path::PathBuf,
+    time::{Duration, SystemTime},
 };
 use zeroize::Zeroizing;
 
@@ -130,6 +131,10 @@ impl Http {
         })
     }
 
+    pub(super) fn attach_token_cache(&self, path: PathBuf) {
+        self.auth.attach_token_cache(path);
+    }
+
     fn graph_url(&self, value: &str) -> Result<Url> {
         let url = absolute(value)?;
         ensure!(
@@ -235,12 +240,32 @@ impl Http {
             } else {
                 request.headers_mut().remove(AUTHORIZATION);
             }
-            let response = self
-                .client
-                .execute(request)
-                .map_err(reqwest::Error::without_url)
-                .context("OneDrive HTTP request failed")?;
             let idempotent = method == Method::GET || method == Method::HEAD;
+            let response = match self.client.execute(request) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let transient =
+                        err.is_timeout() || err.is_connect() || err.is_request() || err.is_body();
+                    if idempotent && transient && retries < 3 {
+                        #[cfg(test)]
+                        let (base_delay, cap_delay) =
+                            (Duration::from_millis(5), Duration::from_millis(50));
+                        #[cfg(not(test))]
+                        let (base_delay, cap_delay) =
+                            (Duration::from_secs(1), Duration::from_secs(30));
+                        let delay = crate::sync_runtime::jittered_backoff(
+                            base_delay,
+                            retries,
+                            None,
+                            cap_delay,
+                        );
+                        std::thread::sleep(delay);
+                        retries += 1;
+                        continue;
+                    }
+                    return Err(err.without_url()).context("OneDrive HTTP request failed");
+                }
+            };
             match response.status() {
                 StatusCode::UNAUTHORIZED if can_refresh => {
                     can_refresh = false;
@@ -271,61 +296,6 @@ fn drain_for_reuse(response: Response) {
     let _ = std::io::copy(&mut response.take(DRAIN_LIMIT), &mut std::io::sink());
 }
 
-// Parse RFC 9110 IMF-fixdate (e.g. "Wed, 21 Oct 2026 07:28:00 GMT") to Unix seconds.
-fn parse_http_date(value: &str) -> Option<i64> {
-    let parts: Vec<&str> = value.split_ascii_whitespace().collect();
-    if parts.len() != 6 || parts[5] != "GMT" || !parts[0].ends_with(',') {
-        return None;
-    }
-    let day: i64 = parts[1].parse().ok()?;
-    let month: i64 = match parts[2] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year: i64 = parts[3].parse().ok()?;
-    let mut hms = parts[4].split(':');
-    let hour: i64 = hms.next()?.parse().ok()?;
-    let min: i64 = hms.next()?.parse().ok()?;
-    let sec: i64 = hms.next()?.parse().ok()?;
-    if hms.next().is_some()
-        || !(1970..=9999).contains(&year)
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&min)
-        || !(0..=59).contains(&sec)
-    {
-        return None;
-    }
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let max_day = match month {
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => 31,
-    };
-    if day > max_day {
-        return None;
-    }
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    Some(days * 86400 + hour * 3600 + min * 60 + sec)
-}
-
 fn retry_delay(headers: &reqwest::header::HeaderMap, retries: u32) -> Option<Duration> {
     retry_delay_at(headers, retries, SystemTime::now())
 }
@@ -343,21 +313,22 @@ fn retry_delay_at(
     if all.next().is_some() {
         return None;
     }
-    let seconds = match header {
+    let max_delay = Duration::from_secs(30);
+    let delay = match header {
         Some(value) => {
             let text = value.to_str().ok()?.trim();
-            if let Ok(secs) = text.parse::<u64>() {
-                secs
-            } else {
-                let target = parse_http_date(text)?;
-                let now_secs = i64::try_from(now.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()?;
-                u64::try_from(target.saturating_sub(now_secs).max(0)).ok()?
+            // Reject values larger than 30s so control returns to the sync loop
+            // instead of retrying before the server-requested Retry-After.
+            let parsed =
+                crate::sync_runtime::parse_retry_after_at(text, now, Duration::from_secs(31))?;
+            if parsed > max_delay {
+                return None;
             }
+            parsed
         }
-        None => 1 << retries,
+        None => Duration::from_secs(1 << retries),
     };
-    // Return control to the sync loop rather than retrying before Retry-After.
-    (seconds <= 30).then(|| Duration::from_secs(seconds))
+    (delay <= max_delay).then_some(delay)
 }
 
 #[cfg(test)]
@@ -366,6 +337,7 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
+        time::UNIX_EPOCH,
     };
 
     #[test]

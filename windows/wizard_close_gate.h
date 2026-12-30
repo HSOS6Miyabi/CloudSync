@@ -11,6 +11,9 @@ constexpr CancelAction cancel_action(bool active,bool testing,bool connecting,bo
     if(!connecting)return CancelAction::Close;
     return !stopping&&stop_available?CancelAction::StopConnection:CancelAction::Refuse;
 }
+constexpr bool cancel_test_allowed(bool active,bool testing,bool connecting,bool connected) noexcept {
+    return active&&testing&&!connecting&&!connected;
+}
 // Neutral cancellation is justified only by an explicit owned stop,
 // complete natural exit evidence and no observed startup diagnostic.
 constexpr bool confirmed_cancel_stop(bool wizard_requested,bool stop_pending,bool drained,bool exit_zero,bool ordinary_no_restart,bool diagnostics_clear) noexcept {

@@ -2,6 +2,8 @@
 use crate::{
     model::{Entry, Workspace},
     remote_store::Config,
+    sync_protocol,
+    sync_runtime::ControlFiles,
 };
 use anyhow::{ensure, Context, Result};
 use http::Client;
@@ -345,53 +347,72 @@ impl Drive {
             account,
         } = self;
         let w = Workspace::open(root, state)?;
-        let stop = w.state.join("stop.request");
-        let pause = w.state.join("pause.request");
-        let wake = w.state.join("sync.request");
+        let (local_tx, local_rx) = std::sync::mpsc::sync_channel(1);
+        let observer = if once {
+            None
+        } else {
+            match crate::observer::Observer::start(&w.root, move || {
+                let _ = local_tx.try_send(());
+            }) {
+                Ok(o) => Some(o),
+                Err(error) => {
+                    eprintln!("Google Drive local filesystem watcher unavailable ({error:#}); using interval polling");
+                    None
+                }
+            }
+        };
+        let controls = ControlFiles::new(&w.state);
         let mut paused = false;
         let mut token = None;
+        let mut last_error = false;
         loop {
             w.verify()?;
-            if stop.try_exists()? {
-                std::fs::remove_file(&stop)?;
+            if controls.take_stop()? {
                 ensure!(!once, "Google Drive sync stopped before the requested pass");
                 return Ok(());
             }
-            let active = crate::client::pause_active(&pause)?;
+            let active = controls.pause_active()?;
             ensure!(!once || !active, "Google Drive sync is paused");
             if paused != active {
                 paused = active;
-                println!(
-                    "{}",
-                    if active {
-                        "SYNC PAUSED"
-                    } else {
-                        "SYNC RESUMED"
-                    }
-                );
+                sync_protocol::emit_sync_paused(active);
             }
             if !paused {
                 if !once {
-                    crate::client::take_sync_request(&wake, false)?;
+                    controls.take_sync(false)?;
+                    while local_rx.try_recv().is_ok() {}
+                    if let Some(obs) = &observer {
+                        let _ = obs.take(false);
+                    }
                     if interval > 5 && token.is_none() {
                         token = client.start_token(&scope).ok();
                     }
                 }
-                println!("SYNC START");
+                sync_protocol::emit_sync_start();
                 let result = sync_once(&client, &w, &scope, &account, delete_local, delete_remote);
                 match result {
-                    Ok(()) => println!("SYNC OK"),
+                    Ok(()) => {
+                        last_error = false;
+                        sync_protocol::emit_sync_ok();
+                    }
                     Err(e) if once => return Err(e),
-                    Err(e) => eprintln!("SYNC ERROR: {e:#}"),
+                    Err(e) => {
+                        last_error = true;
+                        sync_protocol::emit_sync_error(&format!("{e:#}"));
+                    }
                 }
             }
             if once {
                 return Ok(());
             }
-            let until = Instant::now() + Duration::from_secs(interval);
-            let mut poll = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < until && !stop.try_exists()? && (paused || !wake.try_exists()?) {
-                if crate::client::pause_active(&pause)? != paused {
+            let wait_started = Instant::now();
+            let until = wait_started + Duration::from_secs(interval);
+            let mut poll = wait_started + Duration::from_secs(5);
+            while Instant::now() < until
+                && !controls.stop_pending()?
+                && (paused || !controls.sync_pending()?)
+            {
+                if controls.pause_active()? != paused {
                     break;
                 }
                 if !paused && Instant::now() >= poll {
@@ -410,8 +431,77 @@ impl Drive {
                     }
                     poll = Instant::now() + Duration::from_secs(5);
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                let signaled = local_rx.recv_timeout(Duration::from_millis(250)).is_ok();
+                if signaled
+                    && !paused
+                    && (!last_error || wait_started.elapsed() >= Duration::from_secs(2))
+                {
+                    while local_rx.try_recv().is_ok() {}
+                    crate::observer::debounce_wakeup(
+                        &local_rx,
+                        crate::observer::LOCAL_DEBOUNCE,
+                        crate::observer::LOCAL_DEBOUNCE_MAX,
+                        || {
+                            controls.stop_pending().unwrap_or(true)
+                                || controls.sync_pending().unwrap_or(false)
+                                || controls.pause_active().unwrap_or(true) != paused
+                        },
+                    );
+                    let scan = observer
+                        .as_ref()
+                        .map(|obs| obs.take(false))
+                        .unwrap_or(crate::observer::Scan::Unchanged);
+                    if drive_has_local_change(&w, &scope, &account, scan) {
+                        break;
+                    }
+                }
             }
+        }
+    }
+}
+
+fn drive_has_local_change(
+    w: &Workspace,
+    scope: &Scope,
+    account: &str,
+    scan: crate::observer::Scan,
+) -> bool {
+    use crate::observer::Scan;
+    match scan {
+        Scan::Unchanged => false,
+        Scan::Full(_) => true,
+        Scan::Paths(paths) => {
+            let Ok(rules) = crate::exclusions::Rules::read(&w.state) else { return true; };
+            let Ok(index) = index::Index::open(w, scope, account) else { return true; };
+            let Ok(base) = index.load() else { return true; };
+            for (path, _) in paths {
+                if rules.excludes(&path) {
+                    continue;
+                }
+                let Ok(full) = w.path(&path) else { return true; };
+                match std::fs::symlink_metadata(&full) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if base.contains_key(&path) {
+                            return true;
+                        }
+                    }
+                    Err(_) => return true,
+                    Ok(meta) => {
+                        let Some(record) = base.get(&path) else { return true; };
+                        let is_dir = meta.is_dir();
+                        if is_dir != (record.local.kind == "dir") {
+                            return true;
+                        }
+                        if !is_dir {
+                            match w.inspect(&path, Some(&record.local), false) {
+                                Ok(entry) if record.local.same(&entry) => {}
+                                _ => return true,
+                            }
+                        }
+                    }
+                }
+            }
+            false
         }
     }
 }

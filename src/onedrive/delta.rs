@@ -5,7 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAX_DELTA_PAGES: usize = 10_000;
 
@@ -16,6 +16,10 @@ pub(super) struct Snapshot {
     pub(super) items: BTreeMap<String, Item>,
     #[serde(default)]
     pub(super) resync_upload: bool,
+    /// Baseline paths deleted remotely while `delete_local == false` and
+    /// retained without resurrecting them back to OneDrive.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) retained_remote_missing: BTreeSet<String>,
 }
 
 impl Snapshot {
@@ -294,6 +298,7 @@ impl Drive {
                     cursor,
                     items,
                     resync_upload,
+                    retained_remote_missing: BTreeSet::new(),
                 });
             }
             ensure!(previous.is_some(), "incomplete OneDrive enumeration");
@@ -326,6 +331,7 @@ mod tests {
                 .project(old, "drive", "root", root)?
                 .context("needs full listing")?,
             resync_upload: false,
+            retained_remote_missing: BTreeSet::new(),
         })
     }
 

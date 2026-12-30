@@ -639,6 +639,40 @@ void joint_v3_update_button_states() {
     if (jointV3RejoinBtn) jointV3RejoinBtn.IsEnabled(idle && r.allow_rejoin);
 }
 
+std::wstring joint_v3_localize_diag(std::wstring_view diag) const {
+    if (diag.empty()) return {};
+    if (diag == L"invalid-joint-v3-path") {
+        return joint_v3_tr(L"State or sync root path is invalid.", L"状态目录或同步根路径无效。");
+    }
+    if (diag == L"invalid-credential-nul") {
+        return joint_v3_tr(L"Credential contains invalid characters.", L"凭据包含无效字符。");
+    }
+    if (diag == L"companion-cloudsync-missing") {
+        return joint_v3_tr(L"Companion cloudsync.exe was not found.", L"未找到配套程序 cloudsync.exe。");
+    }
+    if (diag == L"child-timeout") {
+        return joint_v3_tr(L"Joint V3 command timed out.", L"Joint V3 命令执行超时。");
+    }
+    if (diag == L"output-too-large") {
+        return joint_v3_tr(L"Joint V3 command output exceeded the size limit.", L"Joint V3 命令输出超出大小限制。");
+    }
+    if (diag == L"pipe-failed" || diag == L"pipe-read-failed" || diag == L"nul-input-failed" ||
+        diag == L"attr-size-failed" || diag == L"attr-init-failed" || diag == L"attr-update-failed") {
+        return joint_v3_tr(L"Failed to communicate with the companion process.", L"与配套进程通信失败。");
+    }
+    if (diag.starts_with(L"child-spawn-")) {
+        return joint_v3_tr(L"Failed to start cloudsync.exe.", L"无法启动配套程序 cloudsync.exe。");
+    }
+    if (diag == L"empty-or-non-json-status" || diag == L"unexpected-status-schema" ||
+        diag == L"status-json-parse-failed") {
+        return joint_v3_tr(L"Could not parse Joint V3 status response.", L"无法解析 Joint V3 状态响应。");
+    }
+    if (diag == L"status-command-failed") {
+        return joint_v3_tr(L"Joint V3 status check did not complete.", L"Joint V3 状态检查未能完成。");
+    }
+    return std::wstring(diag);
+}
+
 void joint_v3_apply_status_to_ui(JointV3StatusSnapshot const& snap) {
     jointV3LastStatus = snap;
     if (jointV3PhaseText) {
@@ -646,17 +680,28 @@ void joint_v3_apply_status_to_ui(JointV3StatusSnapshot const& snap) {
             explorer_joint_v3_desktop_route::phase_summary(snap.route.phase, ui::chinese())));
     }
     if (jointV3DetailText) {
-        std::wstring detail = joint_v3_tr(L"Phase: ", L"阶段：") + snap.rawLifecyclePhase +
-                              joint_v3_tr(L" | Seq: ", L" | 代际序号：") + std::to_wstring(snap.generationSeq) +
-                              joint_v3_tr(L" | Ack items: ", L" | 已确认条目：") + std::to_wstring(snap.acknowledgedItemCount) +
-                              joint_v3_tr(L" | Bindings: ", L" | 已接入工作区：") + std::to_wstring(snap.workspaceBindings.size());
-        if (!snap.liveFqid.empty()) {
-            detail += joint_v3_tr(L"\nFQID: ", L"\n同步根标识：") + snap.liveFqid;
+        if (!snap.parsed) {
+            jointV3DetailText.Text(L"");
+            jointV3DetailText.Visibility(Visibility::Collapsed);
+        } else {
+            std::wstring detail = joint_v3_tr(L"Generation: ", L"代际序号：") + std::to_wstring(snap.generationSeq) +
+                                  joint_v3_tr(L" | Ack items: ", L" | 已确认条目：") + std::to_wstring(snap.acknowledgedItemCount) +
+                                  joint_v3_tr(L" | Bindings: ", L" | 已接入工作区：") + std::to_wstring(snap.workspaceBindings.size());
+            if (!snap.liveFqid.empty()) {
+                detail += joint_v3_tr(L"\nSync root ID: ", L"\n同步根标识：") + snap.liveFqid;
+            }
+            jointV3DetailText.Text(hstring(detail));
+            jointV3DetailText.Visibility(Visibility::Visible);
         }
-        jointV3DetailText.Text(hstring(detail));
     }
-    if (jointV3ActionStatus && !snap.diag.empty()) {
-        jointV3ActionStatus.Text(hstring(snap.diag));
+    if (jointV3ActionStatus) {
+        if (snap.diag.empty()) {
+            jointV3ActionStatus.Text(L"");
+            jointV3ActionStatus.Visibility(Visibility::Collapsed);
+        } else {
+            jointV3ActionStatus.Text(hstring(joint_v3_localize_diag(snap.diag)));
+            jointV3ActionStatus.Visibility(Visibility::Visible);
+        }
     }
     joint_v3_update_button_states();
 }

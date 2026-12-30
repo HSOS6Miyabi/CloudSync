@@ -47,6 +47,45 @@ struct DirectS3RouteFacts {
     return DirectS3RouteState::Unknown;
 }
 
+[[nodiscard]] inline std::wstring localize_direct_s3_hold_reason(
+    std::wstring_view hold_reason,
+    bool zh) {
+    if (hold_reason.empty()) {
+        return zh ? L"存在未解决的对账或兼容条件约束。" : L"unresolved reconciliation or qualification hold.";
+    }
+    if (hold_reason == L"412_precondition_failed") {
+        return zh
+            ? L"远端前置条件校验未通过（412_precondition_failed）。"
+            : L"remote precondition check failed (412_precondition_failed).";
+    }
+    if (hold_reason == L"etag_mismatch") {
+        return zh
+            ? L"远端对象校验标记不一致（etag_mismatch）。"
+            : L"remote ETag mismatch (etag_mismatch).";
+    }
+    if (hold_reason == L"manifest_conflict") {
+        return zh
+            ? L"清单版本冲突（manifest_conflict）。"
+            : L"manifest version conflict (manifest_conflict).";
+    }
+    if (hold_reason == L"incomplete_multipart") {
+        return zh
+            ? L"分片上传尚未完成（incomplete_multipart）。"
+            : L"incomplete multipart upload (incomplete_multipart).";
+    }
+    if (hold_reason == L"raw_fallback_detected") {
+        return zh
+            ? L"检测到未授权的直传回退（raw_fallback_detected）。"
+            : L"unauthorized raw fallback detected (raw_fallback_detected).";
+    }
+    if (hold_reason == L"qualification_failed") {
+        return zh
+            ? L"远端兼容资质核验未通过（qualification_failed）。"
+            : L"remote qualification check failed (qualification_failed).";
+    }
+    return std::wstring(hold_reason.substr(0, 160));
+}
+
 [[nodiscard]] inline std::wstring direct_s3_route_message(
     DirectS3RouteState state,
     std::uint64_t committed_count,
@@ -55,26 +94,22 @@ struct DirectS3RouteFacts {
     switch (state) {
     case DirectS3RouteState::LegacyNotEnrolled:
         return zh
-            ? L"Direct S3 自动 Pack/Split 路由未启用（保持旧版普通 Direct 同步行为，不自动迁移）。"
+            ? L"S3 直连自动打包/分片路由未启用（继续保持旧版普通直连同步行为，不会自动迁移）。"
             : L"Direct S3 automatic Pack/Split routing is not enrolled (legacy Direct behavior preserved; no automatic migration).";
     case DirectS3RouteState::EnrolledReady:
         return zh
-            ? (L"Direct S3 显式 Pack/Split 路由已启用（已提交对象：" + std::to_wstring(committed_count) + L"，0 Raw 回退）。")
-            : (L"Direct S3 explicit Pack/Split routing is active (committed items: " + std::to_wstring(committed_count) + L", 0 Raw fallback).");
+            ? (L"S3 直连显式打包/分片路由已启用（已提交对象：" + std::to_wstring(committed_count) + L"，0 次直传回退）。")
+            : (L"Direct S3 explicit Pack/Split routing is active (committed items: " + std::to_wstring(committed_count) + L", 0 raw fallback).");
     case DirectS3RouteState::EnrolledHeld: {
         std::wstring base = zh
-            ? L"Direct S3 显式 Pack/Split 路由处于 HOLD 保护状态（不回退 Raw，请先核查）："
-            : L"Direct S3 explicit Pack/Split routing is HELD (no Raw fallback; inspect before continuing): ";
-        if (!hold_reason.empty()) {
-            base.append(hold_reason.substr(0, 160));
-        } else {
-            base.append(zh ? L"未解决的对账或条件约束。" : L"unresolved reconciliation or qualification hold.");
-        }
+            ? L"S3 直连显式打包/分片路由处于 HOLD 保护状态（不回退直传，请先核查）："
+            : L"Direct S3 explicit Pack/Split routing is HELD (no raw fallback; inspect before continuing): ";
+        base.append(localize_direct_s3_hold_reason(hold_reason, zh));
         return base;
     }
     default:
         return zh
-            ? L"无法确认 Direct S3 路由状态；保留现有工作区配置与本地文件，未作任何修改。"
+            ? L"无法确认 S3 直连路由状态；保留现有工作区配置与本地文件，未作任何修改。"
             : L"Direct S3 route status could not be confirmed; existing workspace settings and local files are unchanged.";
     }
 }

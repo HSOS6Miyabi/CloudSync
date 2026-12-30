@@ -1,9 +1,34 @@
 use crate::model::{valid_path,Entries,Workspace,WORK};
 use anyhow::{ensure,Context,Result};
 use notify::{event::ModifyKind,Event,EventKind,RecommendedWatcher,RecursiveMode,Watcher};
-use std::{collections::{BTreeMap,BTreeSet,HashSet},fs,path::{Path,PathBuf},sync::{Arc,Mutex}};
+use std::{collections::{BTreeMap,BTreeSet,HashSet},fs,path::Path,sync::{mpsc::Receiver,Arc,Mutex},time::{Duration,Instant}};
 
 const MAX_PENDING:usize=8192;
+pub const LOCAL_DEBOUNCE:Duration=Duration::from_millis(350);
+pub const LOCAL_DEBOUNCE_MAX:Duration=Duration::from_millis(1500);
+
+/// Coalesce a burst of local filesystem watcher notifications before starting
+/// a synchronization pass. Returns early if `interrupt` becomes true (for
+/// example on stop, detach, pause transition, or explicit manual sync request).
+pub fn debounce_wakeup(rx:&Receiver<()>,debounce:Duration,max_wait:Duration,mut interrupt:impl FnMut()->bool){
+    let start=Instant::now();
+    let max_deadline=start+max_wait;
+    let mut quiet_deadline=(start+debounce).min(max_deadline);
+    loop{
+        if interrupt(){return;}
+        let now=Instant::now();
+        if now>=quiet_deadline||now>=max_deadline{return;}
+        let remaining=quiet_deadline.saturating_duration_since(now).min(Duration::from_millis(50));
+        match rx.recv_timeout(remaining){
+            Ok(())=>{
+                quiet_deadline=(Instant::now()+debounce).min(max_deadline);
+                while rx.try_recv().is_ok(){}
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>return,
+        }
+    }
+}
 #[derive(Debug)]
 pub enum Scan{
     Unchanged,
@@ -37,10 +62,45 @@ impl Observer{
         if p.paths.is_empty(){Scan::Unchanged}else{Scan::Paths(std::mem::take(&mut p.paths))}
     }
 }
+fn strip_root_prefix<'a>(root:&Path,p:&'a Path)->Option<String>{
+    if let Ok(rel)=p.strip_prefix(root){
+        return rel.to_str().map(|s|s.replace('\\',"/"));
+    }
+    #[cfg(windows)]
+    {
+        fn normalize_win(path:&Path)->Option<String>{
+            let raw=path.to_str()?;
+            let stripped=if let Some(rest)=raw.strip_prefix(r"\\?\UNC\"){
+                format!(r"\\{rest}")
+            }else if let Some(rest)=raw.strip_prefix(r"\\?\"){
+                rest.to_owned()
+            }else{
+                raw.to_owned()
+            };
+            let mut normalized=stripped.replace('/',"\\");
+            let bytes=normalized.as_bytes();
+            if bytes.len()>=2&&bytes[1]==b':'&&bytes[0].is_ascii_lowercase(){
+                normalized.replace_range(0..1,&(bytes[0].to_ascii_uppercase() as char).to_string());
+            }
+            Some(normalized.trim_end_matches('\\').to_owned())
+        }
+        let root_n=normalize_win(root)?;
+        let path_n=normalize_win(p)?;
+        if path_n.eq_ignore_ascii_case(&root_n){
+            return Some(String::new());
+        }
+        if path_n.len()>root_n.len()
+            && path_n.as_bytes().get(root_n.len())==Some(&b'\\')
+            && path_n[..root_n.len()].eq_ignore_ascii_case(&root_n)
+        {
+            return Some(path_n[root_n.len()+1..].replace('\\',"/"));
+        }
+    }
+    None
+}
 fn relative(root:&Path,p:&Path)->Result<Option<String>>{
-    let p=p.strip_prefix(root).context("notification outside workspace")?;
-    if p.as_os_str().is_empty(){return Ok(None);}
-    let name=p.to_str().context("non-UTF8 path")?.replace('\\',"/");
+    let name=strip_root_prefix(root,p).context("notification outside workspace")?;
+    if name.is_empty(){return Ok(None);}
     if name.split('/').any(|s|s.eq_ignore_ascii_case(WORK)){return Ok(None);}
     ensure!(valid_path(&name),"invalid notification path");
     Ok(Some(name))
@@ -135,5 +195,47 @@ mod tests{
         assert!(!record(&root,&mut pending,event));
         for i in 0..=MAX_PENDING{let event=Event::new(EventKind::Create(notify::event::CreateKind::File)).add_path(root.join(format!("f{i}")));record(&root,&mut pending,event);}
         assert!(pending.full&&pending.paths.is_empty());
+    }
+
+    #[test]
+    fn live_watcher_detects_file_and_empty_dir_under_one_second_and_ignores_work_dir(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("data");
+        let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();
+        let w=Workspace::open(&root,&state).unwrap();
+        let (tx,rx)=std::sync::mpsc::sync_channel(1);
+        let observer=Observer::start(&w.root,move||{let _=tx.try_send(());}).unwrap();
+        let _=observer.take(false);
+        while rx.try_recv().is_ok(){}
+
+        // Writes inside .cloudsync-work must not wake the watcher even under
+        // Windows canonical \\?\ paths.
+        fs::write(w.work.join("internal-temp.tmp"),b"scratch").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(),".cloudsync-work write must not trigger wakeup");
+
+        // Creating a new empty directory must wake the watcher promptly (<1s).
+        let started=Instant::now();
+        fs::create_dir(w.root.join("新建文件夹")).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok(),"empty dir creation did not wake watcher within 1s");
+        assert!(started.elapsed()<Duration::from_secs(1));
+        match observer.take(false){
+            Scan::Paths(paths)=>assert!(paths.contains_key("新建文件夹"),"missing dir path: {paths:?}"),
+            Scan::Full(_)=>{}
+            Scan::Unchanged=>panic!("expected non-empty scan after dir creation"),
+        }
+        while rx.try_recv().is_ok(){}
+
+        // Creating and editing a file must wake and debounce within <1s.
+        let started=Instant::now();
+        fs::write(w.root.join("新建文件夹").join("note.txt"),b"hello").unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok(),"file creation did not wake watcher within 1s");
+        debounce_wakeup(&rx,Duration::from_millis(120),Duration::from_millis(500),||false);
+        assert!(started.elapsed()<Duration::from_secs(1));
+        match observer.take(false){
+            Scan::Paths(paths)=>assert!(paths.contains_key("新建文件夹/note.txt")||paths.contains_key("新建文件夹"),"unexpected paths: {paths:?}"),
+            Scan::Full(_)=>{}
+            Scan::Unchanged=>panic!("expected non-empty scan after file creation"),
+        }
     }
 }

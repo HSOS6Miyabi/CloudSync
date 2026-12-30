@@ -1980,4 +1980,58 @@ mod pin_reconcile_tests{
         // Portable/non-ProgramFiles test binary must also be rejected for valid hex.
         assert!(machine_uninstall_census_closed_removal(&valid).is_err());
     }
+
+    #[test]
+    fn empty_local_directory_converts_to_in_sync_placeholder_even_when_open_for_delete_share() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        expose_placeholders()?;
+        let fixture = sync_root_tempdir("cs-empty-dir-")?;
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root)?;
+        let mut provider = Provider::start(&root, "http://127.0.0.1:1".into(), "fixture-token-1234".into())?;
+
+        // Simulate Explorer creating a root folder + nested empty folder
+        // ("MoeTeam\\新建文件夹") while holding an Explorer-style handle.
+        let team = root.join("MoeTeam");
+        let empty = team.join("新建文件夹");
+        std::fs::create_dir_all(&empty)?;
+
+        let explorer_handle = std::fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&empty)?;
+
+        let empty_key = file_id(&empty)?;
+        let team_key = file_id(&team)?;
+        mark_synced_directory(&empty, &empty_key)?;
+        mark_synced_directory(&team, &team_key)?;
+        drop(explorer_handle);
+
+        // Both empty folder and parent root folder must now be Cloud Filter
+        // placeholders marked CF_IN_SYNC_STATE_IN_SYNC (state == 1).
+        for dir in [&empty, &team] {
+            assert!(is_placeholder(dir), "directory should be converted to placeholder: {}", dir.display());
+            let info = details(dir)?.expect("directory placeholder details");
+            assert_eq!(info.identity, b"CloudSync.Directory.v1");
+            assert_eq!(info.state, 1, "directory must be CF_IN_SYNC_STATE_IN_SYNC: {}", dir.display());
+        }
+
+        // Calling mark_synced_directory a second time on an already in-sync
+        // directory is an idempotent no-op.
+        mark_synced_directory(&empty, &empty_key)?;
+        assert_eq!(details(&empty)?.unwrap().state, 1);
+
+        // Clean up CFAPI registration before tempdir drop.
+        provider.disconnect()?;
+        drop(provider);
+        revert_tree(&root, false)?;
+        ensure_plain_tree(&root)?;
+        unregister(&root)?;
+        Ok(())
+    }
 }

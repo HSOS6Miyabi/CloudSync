@@ -10,8 +10,8 @@ std::shared_ptr<managed_selection_settings_launch::OwnedProcess> managedSettings
 Microsoft::UI::Dispatching::DispatcherQueueTimer managedSettingsTimer{nullptr};
 Button managedSelectionButton{nullptr};
 TransportCapabilities managedCapabilities{};bool managedProcessorPolicySupported=false;
-TextBlock managedStatus{nullptr},managedGeneration{nullptr};PasswordBox managedReplacementKey{nullptr};Button managedListButton{nullptr},managedSyncButton{nullptr},managedPreviewSyncButton{nullptr},managedNativePreviewStatusButton{nullptr},managedProcessorPolicyButton{nullptr};
-ProgressBar managedProgress{nullptr};bool managedBusy=false,managedFormEvents=false;
+TextBlock managedStatus{nullptr},managedGeneration{nullptr};PasswordBox managedReplacementKey{nullptr};Button managedListButton{nullptr},managedSyncButton{nullptr},managedPreviewSyncButton{nullptr},managedNativePreviewStatusButton{nullptr},managedProcessorPolicyButton{nullptr},managedCloseButton{nullptr};
+ProgressBar managedProgress{nullptr};bool managedBusy=false,managedStartupProbing=false,managedFormEvents=false;
 Button managedAddButton{nullptr};TextBox managedNewProfileName{nullptr};TextBlock managedEntryHint{nullptr};bool managedEntryChecking=false,managedEntryChecked=false;
 HWND managedCopyDataHwnd=nullptr;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
@@ -88,7 +88,12 @@ void managed_destroy_copydata_host(){
     }
 }
 std::wstring managed_text(wchar_t const* en,wchar_t const* zh)const{return ui::chinese()?zh:en;}
-void managed_message(std::wstring const& message){if(managedStatus)managedStatus.Text(hstring(message));}
+void managed_message(std::wstring const& message){
+    if(managedStatus){
+        managedStatus.Text(hstring(message));
+        managedStatus.Visibility(message.empty()?Visibility::Collapsed:Visibility::Visible);
+    }
+}
 std::wstring managed_error(std::wstring const& code){
     if(code==L"workspace-not-empty")return managed_text(L"Choose a new empty workspace folder.",L"请选择全新空的工作目录。");
     if(code==L"master-required")return managed_text(L"Enter the original shared master key.",L"请输入原共享密钥。");
@@ -97,7 +102,7 @@ std::wstring managed_error(std::wstring const& code){
     if(code==L"filesystem-not-supported")return managed_text(L"Use an ordinary local NTFS folder with the required private permissions. Links or unsupported storage are not accepted.",L"请选择普通本地 NTFS 文件夹并满足私有权限要求，不接受链接或不受支持的存储。");
     if(code==L"operation-interrupted")return managed_text(L"The manual operation timed out and was stopped. Existing state is retained; check the repository before retrying.",L"手动操作超时并已停止。既有状态已保留，请核对仓库后重试。");
     if(code==L"result-too-large")return managed_text(L"The operation result exceeds the display limit. Refresh the repository status before another change.",L"操作结果超过显示限制，请先刷新仓库状态再变更。");
-    return managed_text(L"The managed operation did not complete. Check the shared key, local paths and repository, then explicitly retry if appropriate. Diagnostic code: ",L"受管理操作未完成。请核对共享密钥、本地路径和仓库后再明确重试。诊断代码：")+code;
+    return managed_text(L"The managed operation did not complete. Check the shared key, local paths and repository, then explicitly retry if appropriate.",L"受管理操作未完成。请核对共享密钥、本地路径和仓库后再明确重试。");
 }
 fs::path managed_state_parent()const{return fs::path(local_app_data())/L"CloudSync"/L"ManagedLocal"/profileId;}
 fs::path managed_new_state(){
@@ -176,16 +181,19 @@ void managed_release_form(){
     if(managedForm)managedForm->clear_master();managedForm.reset();
 }
 void managed_render_unavailable(std::wstring const& message){
-    managed_release_form();StackPanel body;body.Spacing(12);body.Padding({24,20,24,20});body.Children().Append(raw_text(hstring(managed_text(L"Managed Local repository",L"受管理本地仓库")),20,true));body.Children().Append(raw_text(hstring(message),14));
+    managed_release_form();managedCloseButton=nullptr;managedProgress=nullptr;managedStatus=nullptr;StackPanel body;body.Spacing(12);body.Padding({24,20,24,20});body.Children().Append(raw_text(hstring(managed_text(L"Managed Local repository",L"受管理本地仓库")),20,true));body.Children().Append(raw_text(hstring(message),14));
     auto close=button(hstring(managed_text(L"Close",L"关闭")));auto weak=get_weak();close.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&self->settings)self->settings.Close();});body.Children().Append(close);settings.Content(body);managed_bind_window_chrome(body);
 }
 void managed_render_setup(){
-    managed_release_form();auto weak=get_weak();managedForm=std::make_shared<managed_setup_ui::Form>(ui::chinese(),[weak](TextBox const& box,bool existing){auto self=weak.get();if(!self||self->quitting)return;try{self->managed_browse(box,existing);}catch(...){self->managed_message(self->managed_text(L"Could not choose the local folder.",L"无法选择本地文件夹。"));}});
+    managed_release_form();managedCloseButton=nullptr;auto weak=get_weak();managedForm=std::make_shared<managed_setup_ui::Form>(ui::chinese(),[weak](TextBox const& box,bool existing){auto self=weak.get();if(!self||self->quitting)return;try{self->managed_browse(box,existing);}catch(...){self->managed_message(self->managed_text(L"Could not choose the local folder.",L"无法选择本地文件夹。"));}});
     // The final action stores only a DPAPI-protected local copy in this new
     // profile after successful authenticated initialization/attachment.
     managedForm->body.Children().Append(raw_text(hstring(managed_text(L"After successful setup, the shared key is protected with Windows DPAPI for this device and profile. It is not included in the configuration or command line.",L"设置成功后，共享密钥将通过 Windows DPAPI 保存在本设备的专属配置中，不写入配置文件或命令行。")),13));
-    managedProgress=ProgressBar();managedProgress.IsIndeterminate(true);managedProgress.Visibility(Visibility::Collapsed);managedForm->body.Children().Append(managedProgress);
-    managedStatus=raw_text(L"",13);managedStatus.TextWrapping(TextWrapping::Wrap);managedForm->body.Children().Append(managedStatus);
+    managedProgress=nullptr;
+    managedStatus=raw_text(L"",13);managedStatus.TextWrapping(TextWrapping::Wrap);managedStatus.IsTextSelectionEnabled(true);managedStatus.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetLiveSetting(managedStatus,Automation::Peers::AutomationLiveSetting::Polite);
+    auto footerChildren=managedForm->footerBox.Children();
+    footerChildren.InsertAt(footerChildren.Size()>0?footerChildren.Size()-1:0,managedStatus);
     managedSubmitToken=managedForm->submit.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting)self->managed_submit();});
     managedCancelToken=managedForm->cancel.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->managedBusy){if(self->managedForm)self->managedForm->clear_master();if(self->settings)self->settings.Close();}});managedFormEvents=true;
     settings.Content(managedForm->view);managed_bind_window_chrome(managedForm->view);
@@ -228,8 +236,8 @@ void managed_render_summary(){
         body.Children().Append(managedNativePreviewStatusButton);
     }else {managedPreviewSyncButton=nullptr;managedNativePreviewStatusButton=nullptr;}
     if(!managedCapabilities.managedSyncOnce)body.Children().Append(raw_text(hstring(managed_text(L"This companion has not confirmed manual synchronization support.",L"当前配套程序尚未确认支持手动同步。")),13));
-    managedProgress=ProgressBar();managedProgress.IsIndeterminate(true);managedProgress.Visibility(Visibility::Collapsed);body.Children().Append(managedProgress);managedStatus=raw_text(L"",14);managedStatus.TextWrapping(TextWrapping::Wrap);body.Children().Append(managedStatus);
-    auto close=button(hstring(managed_text(L"Close",L"关闭")));close.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->managedBusy&&self->settings)self->settings.Close();});body.Children().Append(close);ScrollViewer view;view.Content(body);settings.Content(view);managed_bind_window_chrome(view);
+    managedProgress=ProgressBar();managedProgress.IsIndeterminate(true);managedProgress.Visibility(Visibility::Collapsed);body.Children().Append(managedProgress);managedStatus=raw_text(L"",14);managedStatus.TextWrapping(TextWrapping::Wrap);managedStatus.Visibility(Visibility::Collapsed);body.Children().Append(managedStatus);
+    managedCloseButton=button(hstring(managed_text(L"Close",L"关闭")));managedCloseButton.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->managedBusy&&self->settings&&self->managed_close_active_picker_for_quit())self->settings.Close();});body.Children().Append(managedCloseButton);ScrollViewer view;view.Content(body);settings.Content(view);managed_bind_window_chrome(view);
 }
 void managed_busy(bool value){
     managedBusy=value;if(managedProgress)managedProgress.Visibility(value?Visibility::Visible:Visibility::Collapsed);
@@ -241,11 +249,12 @@ void managed_busy(bool value){
     if(managedNativePreviewStatusButton)managedNativePreviewStatusButton.IsEnabled(!value&&managedCapabilities.managedManual&&managedCapabilities.managedPackedPreviews);
     if(managedSelectionButton)managedSelectionButton.IsEnabled(!value&&managed_picker_available());
     if(managedReplacementKey)managedReplacementKey.IsEnabled(!value);
+    if(managedCloseButton)managedCloseButton.IsEnabled(!value);
 }
 winrt::fire_and_forget managed_submit(){
     auto lifetime=get_strong();winrt::apartment_context ui;
     if(managedBusy||!managedCapabilities.managedManual||!managedForm||!managedForm->valid()||profile_exists(profileId))co_return;
-    auto proposal=managedForm->draft();auto master=managedForm->take_master();managed_master_cache::Wipe wipe{master};managed_busy(true);managed_message(managed_text(L"Authenticating the local repository. Do not close this window.",L"正在认证本地仓库，请不要关闭窗口。"));
+    auto proposal=managedForm->draft();std::wstring master(managedForm->master.Password());managed_master_cache::Wipe wipe{master};managed_busy(true);managed_message(managed_text(L"Authenticating the local repository. Do not close this window.",L"正在认证本地仓库，请不要关闭窗口。"));
     auto verb=proposal.mode==managed_setup_ui::Mode::Create?managed_local_manual::Action::Init:managed_local_manual::Action::Attach;
     managed_local_manual::Result result;bool repositoryReady=false,saved=false;
     co_await winrt::resume_background();try{
@@ -253,7 +262,7 @@ winrt::fire_and_forget managed_submit(){
         result=managed_local_manual::run(verb,requested,master);
         if(result.success){repositoryReady=true;result.record.state=fs::canonical(result.record.state);managed_store_new(result.record,master);saved=true;}
     }catch(...){if(!repositoryReady)result=managed_local_manual::failure(L"local-setup-failed");}
-    co_await ui;managedLastResult=result;managed_busy(false);
+    co_await ui;managedLastResult=result;if(result.success&&managedForm)managedForm->clear_master();managed_busy(false);
     if(saved){managedRecord=result.record;managed_render_summary();managed_message(managed_text(L"The managed repository was authenticated and saved on this device. No background synchronization has been started.",L"受管理仓库已认证并保存在本设备，尚未启动后台同步。"));}
     else if(repositoryReady)managed_message(managed_text(L"The repository was authenticated, but local profile persistence failed. Its data was not removed; use Attach with the same key and an unused profile.",L"仓库已认证，但本机配置保存失败。未删除仓库数据；请使用原密钥和未使用的配置名称连接已有仓库。"));
     else managed_message(managed_error(result.failure));
@@ -263,7 +272,7 @@ winrt::fire_and_forget managed_operation(managed_local_manual::Action verb){
     if(managedBusy||!managedCapabilities.managedManual||!managedRecord||(managed_local_manual::is_sync_action(verb)&&!managedCapabilities.managedSyncOnce)||((verb==managed_local_manual::Action::SyncOnceWithPreviews||verb==managed_local_manual::Action::NativePreviewStatus)&&!managedCapabilities.managedPackedPreviews))co_return;
     if(!managed_state_matches(*managedRecord)){managed_message(managed_error(L"binding-mismatch"));co_return;}
     auto record=*managedRecord;std::wstring master;bool entered=false;
-    if(managedReplacementKey&&!managedReplacementKey.Password().empty()){master=std::wstring(managedReplacementKey.Password());managedReplacementKey.Password(L"");entered=true;}
+    if(managedReplacementKey&&!managedReplacementKey.Password().empty()){master=std::wstring(managedReplacementKey.Password());entered=true;}
     else if(auto cached=managed_cached_master(record))master=std::move(*cached);
     managed_master_cache::Wipe wipe{master};if(master.empty()){managed_message(managed_text(L"The local protected key is unavailable. Enter the original shared key and refresh.",L"本机保护的密钥不可用，请输入原共享密钥后刷新。"));co_return;}
     const bool statusOnly=verb==managed_local_manual::Action::NativePreviewStatus;
@@ -281,7 +290,7 @@ winrt::fire_and_forget managed_operation(managed_local_manual::Action verb){
             if(refreshed)try{save_setting(managedRecordName,managed_local_manual::record_json(result.record));}catch(...){cacheSaved=false;}
         }
     }catch(...){result=managed_local_manual::failure(L"local-operation-failed");}
-    co_await ui;if(!statusOnly)managedLastResult=result;managed_busy(false);
+    co_await ui;if(!statusOnly)managedLastResult=result;if(entered&&result.success&&managedReplacementKey)managedReplacementKey.Password(L"");managed_busy(false);
     if(statusOnly){
         using NativeStatus=managed_native_preview_readiness::Status;
         if(!result.success){managed_message(managed_text(L"Could not check this local renderer. Synchronization and existing image previews are unchanged.",L"无法查询本机渲染器，普通同步及已有图片缩略图不受影响。"));co_return;}
@@ -314,7 +323,7 @@ winrt::fire_and_forget managed_operation(managed_local_manual::Action verb){
     if(!cacheSaved)status+=managed_text(L". Local key or status cache could not be saved.",L"。本机密钥或状态记录未能保存。");managed_message(status);
 }
 winrt::fire_and_forget initialize_managed_window(){
-    auto lifetime=get_strong();winrt::apartment_context ui;managedBusy=true;co_await winrt::resume_background();auto capabilities=parse_transport_capabilities(probe_transport_capabilities());bool processorPolicySupported=parse_processor_policy_capability(probe_transport_capabilities(false,false,true));auto picker=managed_selection_settings_installed::read(managed_selection_settings_installed::Role::DesktopParent);co_await ui;managedPickerInstalled=std::move(picker);managedBusy=false;managedCapabilities=capabilities;managedProcessorPolicySupported=processorPolicySupported;
+    auto lifetime=get_strong();winrt::apartment_context ui;managedStartupProbing=true;co_await winrt::resume_background();auto capabilities=parse_transport_capabilities(probe_transport_capabilities());bool processorPolicySupported=parse_processor_policy_capability(probe_transport_capabilities(false,false,true));auto picker=managed_selection_settings_installed::read(managed_selection_settings_installed::Role::DesktopParent);co_await ui;managedStartupProbing=false;if(quitting)co_return;managedPickerInstalled=std::move(picker);managedCapabilities=capabilities;managedProcessorPolicySupported=processorPolicySupported;
     if(!capabilities.confirmed||!capabilities.managedManual){managed_render_unavailable(managed_text(L"This companion has not confirmed managed Local manual setup support. Existing configuration is unchanged.",L"当前配套程序未确认支持受管理本地仓库手动设置，既有配置不变。"));
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
         if(managedProductTestRequested)managed_product_native_test();
@@ -366,7 +375,18 @@ void open_managed_window(){
     settings=Window();settings.Title(hstring(managed_window_title()));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);
     managed_ensure_copydata_host();
     auto weak=get_weak();
-    settings.AppWindow().Closing([weak](auto&&,auto const& args){if(auto self=weak.get();self&&self->managedBusy){args.Cancel(true);self->managed_message(self->managed_text(L"Wait for the manual operation to finish.",L"请等待手动操作完成。"));}});
+    settings.AppWindow().Closing([weak](auto&&,auto const& args){
+        if(auto self=weak.get()){
+            if(!self->managed_close_active_picker_for_quit()){
+                args.Cancel(true);
+                return;
+            }
+            if(self->managedBusy&&!self->managedStartupProbing){
+                args.Cancel(true);
+                self->managed_message(self->managed_text(L"Wait for the manual operation to finish.",L"请等待手动操作完成。"));
+            }
+        }
+    });
     settings.Closed([weak](auto&&,auto&&){if(auto self=weak.get()){self->quitting=true;self->managed_destroy_copydata_host();self->managed_release_form();if(self->managedReplacementKey)self->managedReplacementKey.Password(L"");}Application::Current().Exit();});
     StackPanel waiting;waiting.Padding({24,20,24,20});waiting.Children().Append(raw_text(hstring(managed_text(L"Checking managed Local companion support…",L"正在检查受管理本地仓库配套能力…")),18));settings.Content(waiting);managed_bind_window_chrome(waiting);settings.Activate();initialize_managed_window();
 }

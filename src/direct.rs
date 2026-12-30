@@ -1,8 +1,57 @@
 //! Client-owned, one-way file synchronization with sharded remote SQLite indexes.
-use crate::{clientdb,exclusions::Rules,index::Index,journal,model::{self,Entry,Workspace},observer::Scan,remote_store::{Config,Stat,Store}};
+use crate::{clientdb,exclusions::Rules,index::Index,journal,model::{self,Entry,Workspace},observer::Scan,remote_store::{Config,Stat,Store},sync_protocol::{self,ItemKind},sync_runtime::ControlFiles};
 use anyhow::{ensure,Context,Result};
 use rusqlite::{params,Connection,OptionalExtension};
-use std::{fs::{self,File},io::{Read,Write},path::Path,time::Duration};
+use std::{fs::{self,File},io::{Read,Write},path::Path,sync::atomic::{AtomicBool,Ordering},time::{Duration,SystemTime,UNIX_EPOCH}};
+
+fn now_unix_secs()->u64{
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// Pass-boundary SFTP auto-reconnect state machine.
+///
+/// Treats pre-mutation transport disconnects (`SftpLockParentDisconnected` or
+/// `Direct::sftp_reconnect_transport`) as reconnectable on the next pass
+/// boundary instead of permanently latching `safe = false` for the process
+/// lifetime, while still refusing automatic reconnect after an ambiguous
+/// mid-mutation failure or host identity rejection.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct SftpReconnectState{
+    pending:bool,
+    safe:bool,
+}
+impl Default for SftpReconnectState{
+    fn default()->Self{Self{pending:false,safe:true}}
+}
+impl SftpReconnectState{
+    fn on_pass_result(&mut self,result:&Result<()>,mutated_in_pass:bool){
+        match result{
+            Ok(())=>{
+                self.pending=false;
+                self.safe=true;
+            }
+            Err(e)=>{
+                if Direct::sftp_identity_rejection(e).is_some(){
+                    self.pending=false;
+                    self.safe=false;
+                }else if !mutated_in_pass&&self.safe&&(e.downcast_ref::<crate::remote_store::SftpLockParentDisconnected>().is_some()||Direct::sftp_reconnect_transport(e)){
+                    self.pending=true;
+                }else if mutated_in_pass{
+                    self.pending=false;
+                    self.safe=false;
+                }else{
+                    self.pending=false;
+                }
+            }
+        }
+    }
+    fn on_reconnect_err(&mut self,error:&anyhow::Error){
+        if Direct::sftp_identity_rejection(error).is_some()||!Direct::sftp_reconnect_transport(error){
+            self.pending=false;
+            self.safe=false;
+        }
+    }
+}
 
 #[path="direct_history.rs"] mod direct_history;
 #[path="direct_additions.rs"] mod direct_additions;
@@ -246,7 +295,7 @@ fn verified_ftp_published_stamp(store:&Store,dest:&str,new:&Entry,p:&str)->Resul
     ensure!(after==before,"Direct FTP published target changed during read: {p}");
     Ok(after)
 }
-pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,summary_cache:Option<SummaryReadCache>,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
     pub fn preflight_desktop_index(root:&Path,state:&Path,initialize:bool,profile:&str)->Result<DirectIndexPreflight>{
@@ -379,7 +428,7 @@ impl Direct{
         }else{None};
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
-            let d=Self{w,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            let d=Self{w,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
             writer.verify()?;
             let outcome=d.reconcile_local_update()?;
             writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
@@ -405,7 +454,7 @@ impl Direct{
             ensure!(mode==DirectMode::OneWay,"Direct S3 Pack/Split route requires ordinary Direct OneWay workspace mode");
             crate::direct_s3_processor_route::DirectS3RouteAttachment::load_default_if_enabled(&store,&w.state,None)?
         }else{None};
-        Ok(Self{w,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,summary_cache:None,#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        Ok(Self{w,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     pub fn selection_binding(&self)->&crate::allow_roots::Binding{&self.selection_binding}
@@ -537,6 +586,7 @@ impl Direct{
             }
             if let Some(t)=begin{build+=t.elapsed().as_micros();}
             let begin=timing.then(std::time::Instant::now);
+            self.mutated_in_pass.store(true,Ordering::Relaxed);
             self.publish_owned_index(&format!(".cloudsync-direct/index/{shard:02x}.sqlite"),tmp.path())?;
             if let Some(t)=begin{publish+=t.elapsed().as_micros();}
             let begin=timing.then(std::time::Instant::now);
@@ -712,10 +762,12 @@ impl Direct{
                     at=gap.is_some().then(std::time::Instant::now);
                 }
                 if self.store.is_webdav(){
+                    self.mutated_in_pass.store(true,Ordering::Relaxed);
                     let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
                     let (attempt,published)=self.store.direct_webdav_publish(&dest,src.path(),&expected,!self.mode.discovers(),|w|direct_webdav_move::begin(&self.db.db,p,old,e,w))?;
                     webdav_attempt=Some(attempt);webdav_published=Some(published);
                 }else{
+                    self.mutated_in_pass.store(true,Ordering::Relaxed);
                     if self.store.is_s3(){
                         // Local source verification above is pre-dispatch.
                         // Once armed even a crash before the first write is HOLD.
@@ -751,7 +803,8 @@ impl Direct{
             ensure!(s.file&&s.size==e.size,"uploaded file length mismatch");
             s
         }else if e.kind=="dir"{
-            if type_changed&&old.kind=="file"{self.delete_owned_file(&dest,old)?;}
+            if type_changed&&old.kind=="file"{self.mutated_in_pass.store(true,Ordering::Relaxed);self.delete_owned_file(&dest,old)?;}
+            self.mutated_in_pass.store(true,Ordering::Relaxed);
             self.store.mkdir(&dest)?;
             Stat{file:false,size:0,modified:None}
         }else{
@@ -761,8 +814,24 @@ impl Direct{
                     return Ok(())
                 }
                 match old.kind.as_str(){
-                    "file"=>self.delete_owned_file(&dest,old)?,
-                    "dir"=>{if !self.remove_selected_directory(p,old,rules)?{self.retain_missing_directory(p)?;return Ok(())}},
+                    "file"=>{
+                        if !self.store.direct_identity_delete_supported(){
+                            // S3/WebDAV/SFTP/FTP lack qualified identity-bound
+                            // file deletion in one-way Direct mode: retain the
+                            // remote object safely instead of stranding
+                            // `client_pending` and blocking subsequent files.
+                            self.retain_missing_directory(p)?;
+                            sync_protocol::emit_provider_notice(
+                                "direct",
+                                "remote_delete_retained",
+                                &serde_json::json!({"path":p,"reason":"identity-bound-delete-unavailable"}),
+                            );
+                            return Ok(());
+                        }
+                        self.mutated_in_pass.store(true,Ordering::Relaxed);
+                        self.delete_owned_file(&dest,old)?;
+                    }
+                    "dir"=>{self.mutated_in_pass.store(true,Ordering::Relaxed);if !self.remove_selected_directory(p,old,rules)?{self.retain_missing_directory(p)?;return Ok(())}},
                     _=>anyhow::bail!("invalid direct baseline entry kind: {p}"),
                 }
             }
@@ -809,6 +878,14 @@ impl Direct{
         t.commit()?;
         // Even SQLite commit must run while the verified file is not replaceable.
         drop(publication);
+        if e.kind=="file"{
+            sync_protocol::emit_activity(p,"upload",ItemKind::File,e.size,now_unix_secs());
+        }else if e.kind=="dir"{
+            sync_protocol::emit_activity(p,"create",ItemKind::Dir,0,now_unix_secs());
+        }else if old.exists(){
+            let kind=if old.kind=="dir"{ItemKind::Dir}else{ItemKind::File};
+            sync_protocol::emit_activity(p,"delete",kind,old.size,now_unix_secs());
+        }
         if let Some(gap)=gap.as_deref_mut(){gap.commit_us+=gap_lap(&mut at);gap.commit_calls+=1;}
         Ok(())
     }
@@ -829,12 +906,13 @@ impl Direct{
         result
     }
     fn sync_with_journal_boundary(&mut self,force:bool,verify_boundary:bool)->Result<()>{
+        self.mutated_in_pass.store(false,Ordering::Relaxed);
         // Take the prior cache now: any early error invalidates it.
         let prior_summary=self.summary_cache.take();
         #[cfg(test)] {self.last_summary_reused=false;}
         let summary_start=summary_read_stamp(&self.db.db);
         let mut summary_may_have_applied=false;
-        println!("SYNC START");
+        sync_protocol::emit_sync_start();
         let phase_gap=matches!(&self.store,Store::Local(_))&&direct_gap_timing_requested();
         let mut at=phase_gap.then(std::time::Instant::now);
         self.w.verify()?;
@@ -886,34 +964,41 @@ impl Direct{
                 &pass_inputs,
             )?;
             writer.release().context("Direct S3 Pack/Split route pass committed; writer release not confirmed")?;
-            println!("SYNC SUMMARY {}",serde_json::json!({
-                "mode":"direct_s3_pack_split_route",
-                "packed_files":report.packed_files,
-                "split_files":report.split_files,
-                "already_committed_files":report.already_committed_files,
-                "held_singletons":report.held_singletons,
-                "held_other":report.held_other,
-                "raw_fallback_count":report.raw_fallback_count,
-                "counts_basis":"direct_s3_processor_route"
-            }));
+            sync_protocol::emit_sync_summary(
+                (report.packed_files+report.split_files+report.already_committed_files) as u64,
+                0,
+                Some(&serde_json::json!({
+                    "mode":"direct_s3_pack_split_route",
+                    "packed_files":report.packed_files,
+                    "split_files":report.split_files,
+                    "already_committed_files":report.already_committed_files,
+                    "held_singletons":report.held_singletons,
+                    "held_other":report.held_other,
+                    "raw_fallback_count":report.raw_fallback_count,
+                    "counts_basis":"direct_s3_processor_route"
+                })),
+            );
             return Ok(());
         }
         if self.mode==DirectMode::Bidirectional{
+            self.mutated_in_pass.store(true,Ordering::Relaxed);
             let (applied,conflicts,recovered,sftp_copies)=self.sync_bidirectional_pass(&rules,changed,timing)?;
             let (files,bytes):(u64,u64)=self.db.db.query_row(
                 "SELECT COUNT(*),COALESCE(SUM(size),0) FROM direct_bidirectional_baseline_v1 WHERE kind='file'",
                 [],|r|Ok((r.get(0)?,r.get(1)?)))?;
             writer.release().context("Direct bidirectional pass committed; writer release not confirmed")?;
-            println!("SYNC SUMMARY {}",serde_json::json!({
-                "files":files,
-                "bytes":bytes,
-                "bidirectional_applied":applied,
-                "conflicts":conflicts,
-                "recovered_operations":recovered,
-                "sftp_server_copies":sftp_copies,
-                "counts_basis":"direct_bidirectional_baseline_v1",
-                "remote_verification":"bidirectional_full_content_and_conditional_etag"
-            }));
+            sync_protocol::emit_sync_summary(
+                files,
+                bytes,
+                Some(&serde_json::json!({
+                    "bidirectional_applied":applied,
+                    "conflicts":conflicts,
+                    "recovered_operations":recovered,
+                    "sftp_server_copies":sftp_copies,
+                    "counts_basis":"direct_bidirectional_baseline_v1",
+                    "remote_verification":"bidirectional_full_content_and_conditional_etag"
+                })),
+            );
             return Ok(());
         }
         if self.mode.discovers(){
@@ -1022,7 +1107,16 @@ impl Direct{
             }
         }
         #[cfg(test)] {self.last_summary_reused=cached.is_some()&&final_stamp.is_some()&&final_stamp==summary_before_read;}
-        println!("SYNC SUMMARY {}",serde_json::json!({"files":files,"bytes":bytes,"retained_remote_directories":retained,"protected_missing_selected_entries":protected_selected_missing,"counts_basis":"direct_index","remote_verification":if self.mode==DirectMode::LocalUpdates{"selected_local_updates_full_content"}else if self.mode.discovers(){"selected_additions_full_content"}else if self.check_remote{"selected_baseline_stat_before_pass"}else{"not_checked"}}));
+        sync_protocol::emit_sync_summary(
+            files,
+            bytes,
+            Some(&serde_json::json!({
+                "retained_remote_directories":retained,
+                "protected_missing_selected_entries":protected_selected_missing,
+                "counts_basis":"direct_index",
+                "remote_verification":if self.mode==DirectMode::LocalUpdates{"selected_local_updates_full_content"}else if self.mode.discovers(){"selected_additions_full_content"}else if self.check_remote{"selected_baseline_stat_before_pass"}else{"not_checked"}
+            })),
+        );
         let summary_output_us=gap_lap(&mut at);
         if let Some(apply)=apply_gap{
             gap_line(format_args!("phase=through-pending verify_workspace_us={verify_workspace_us} writer_lock_us={writer_lock_us} owner_read_us={owner_read_us} pre_shards_us={pre_shards_us} observation_setup_us={observation_setup_us} observe_us={observe_us} queue_setup_us={queue_setup_us} pending_loop_us={pending_loop_us} apply_calls={apply_calls} verified_files={} file_verify_us={} file_publish_us={} published_stat_us={} local_commit_calls={} local_commit_us={}",apply.verified_files,apply.verify_us,apply.publish_us,apply.stat_us,apply.commit_calls,apply.commit_us));
@@ -1056,96 +1150,170 @@ impl Direct{
         ensure!(matches!(&self.store,Store::Sftp(_))==(config.backend=="sftp"),"Direct reconnect configuration backend changed");
         self.run_internal(interval,(config.backend=="sftp").then_some(config))
     }
+    fn has_local_change_for_scan(&self,scan:Scan)->bool{
+        match scan{
+            Scan::Unchanged=>false,
+            Scan::Full(_)=>true,
+            Scan::Paths(paths)=>{
+                let Ok(rules)=self.read_rules() else{return true;};
+                for (path,_) in paths{
+                    if rules.excludes(&path){continue;}
+                    let Ok(full)=self.w.path(&path) else{return true;};
+                    let saved:Option<String>=self.db.db.query_row(
+                        "SELECT entry FROM direct_files WHERE path=?1",[&path],|r|r.get(0)
+                    ).optional().ok().flatten();
+                    match fs::symlink_metadata(&full){
+                        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                            if saved.is_some(){return true;}
+                        }
+                        Err(_)=>return true,
+                        Ok(meta)=>{
+                            let Some(saved_json)=saved else{return true;};
+                            let Ok(base)=serde_json::from_str::<Entry>(&saved_json) else{return true;};
+                            let is_dir=meta.is_dir();
+                            if is_dir!=(base.kind=="dir"){return true;}
+                            if !is_dir{
+                                match self.w.inspect(&path,Some(&base),false){
+                                    Ok(cur) if base.same(&cur)=>{}
+                                    _=>return true,
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
     fn run_internal(&mut self,interval:Duration,sftp_config:Option<&Config>)->Result<()>{
         ensure!(!interval.is_zero(),"invalid interval");
-        let mut sftp_reconnect_pending=false;let mut sftp_identity_hold=false;let mut webdav_move_hold=false;let mut s3_publication_hold=false;
-        let mut sftp_reconnect_safe=true;
+        let (local_tx,local_rx)=std::sync::mpsc::sync_channel(1);
+        let observer=match crate::observer::Observer::start(&self.w.root,move ||{
+            let _=local_tx.try_send(());
+        }){
+            Ok(o)=>Some(o),
+            Err(error)=>{
+                eprintln!("Direct local filesystem watcher unavailable ({error:#}); using interval polling");
+                None
+            }
+        };
+        let mut sftp_state=SftpReconnectState::default();
+        let mut sftp_identity_hold=false;let mut webdav_move_hold=false;let mut s3_publication_hold=false;
         let mut last=std::time::Instant::now();
-        let pause=self.w.state.join("pause.request");
-        let sync=self.w.state.join("sync.request");
+        let controls=ControlFiles::new(&self.w.state);
+        let sync=controls.sync_path().to_path_buf();
         let mut paused=false;
         let mut verify_boundary=true;
+        let mut last_error=false;
         loop{
-            let stop=self.w.state.join("stop.request");
-            if stop.exists(){fs::remove_file(&stop)?;return Ok(())}
+            if controls.take_stop()?{return Ok(())}
             // Only the typed host identity rejection below enters this in-process HOLD.
             // Do not poll, reconnect, touch index/remote data, or consume sync requests.
             // The ordinary stop marker above still lets the user disconnect.
             if sftp_identity_hold||webdav_move_hold||s3_publication_hold{std::thread::sleep(Duration::from_millis(250));continue;}
-            let active_pause=crate::client::pause_active(&pause)?;
-            if active_pause!=paused{if !active_pause{verify_boundary=true;}println!("{}",if active_pause{"SYNC PAUSED"}else{"SYNC RESUMED"});paused=active_pause;}
+            if controls.observe_pause(&mut paused)?{
+                if !paused{verify_boundary=true;}
+                sync_protocol::emit_sync_paused(paused);
+            }
             if !paused{
                 // The persistent S3 fence must precede manual request consumption,
                 // even if the current local profile uses another provider.
                 if let Err(e)=direct_s3_publication::gate(&self.db.db){
-                    eprintln!("SYNC STATUS {{\"state\":\"permanent-error\",\"reason\":\"S3_PUBLICATION_UNRESOLVED\"}}\nSYNC ERROR S3_PUBLICATION_UNRESOLVED: {e}");
+                    sync_protocol::emit_sync_status_error("permanent-error",Some("S3_PUBLICATION_UNRESOLVED"),&format!("{e:#}"));
                     s3_publication_hold=true;continue;
                 }
                 // Consume only when entering an admitted pass, never while paused or after a pass.
                 // For WebDAV and S3 defer consuming an already queued request until
                 // this pass is known not to have entered a durable publication HOLD.
                 // A marker created or modified in the meantime remains queued.
-                let guarded_manual=if (self.store.is_webdav()||self.store.is_s3())&&direct_manual_ready(paused,sync.exists()){
+                let guarded_manual=if (self.store.is_webdav()||self.store.is_s3())&&direct_manual_ready(paused,controls.sync_pending()?){
                     fs::symlink_metadata(&sync).ok().filter(|m|m.file_type().is_file()).map(|m|(m.len(),m.modified().ok(),model::file_key(&sync,&m)))
                 }else{None};
-                if !self.store.is_webdav()&&!self.store.is_s3()&&direct_manual_ready(paused,sync.exists()){let _=fs::remove_file(&sync);}
+                if !self.store.is_webdav()&&!self.store.is_s3()&&direct_manual_ready(paused,controls.sync_pending()?){let _=controls.take_sync(false);}
+                while local_rx.try_recv().is_ok(){}
+                if let Some(obs)=&observer{let _=obs.take(false);}
                 let force=last.elapsed()>=Duration::from_secs(900);
                 // Existing lock-parent STAT follows w.verify() before mkdir
                 // or lock claims; no extra healthy round trip. A prior possibly
                 // mutating failure must not trigger this automatic reconnect.
                 let result=if let Some(config)=sftp_config{
-                    if sftp_reconnect_pending{
+                    if sftp_state.pending{
                         match self.reconnect_sftp_at_pass_boundary(config){
                             Ok(())=>{
-                                sftp_reconnect_pending=false;
+                                sftp_state.pending=false;
                                 verify_boundary=true;
                                 let result=self.sync_with_journal_boundary(true,verify_boundary);
-                                sftp_reconnect_safe=result.is_ok();
+                                let mutated=self.mutated_in_pass.load(Ordering::Relaxed);
+                                sftp_state.on_pass_result(&result,mutated);
                                 if result.is_ok(){last=std::time::Instant::now();}
                                 result
                             }
                             Err(e)=>{
-                                if !Self::sftp_reconnect_transport(&e){sftp_reconnect_pending=false;sftp_reconnect_safe=false;}
+                                sftp_state.on_reconnect_err(&e);
                                 Err(e)
                             }
                         }
                     }else{
                         let result=self.sync_with_journal_boundary(force,verify_boundary);
-                        match &result{
-                            Ok(())=>sftp_reconnect_safe=true,
-                            Err(e) if sftp_reconnect_safe&&e.downcast_ref::<crate::remote_store::SftpLockParentDisconnected>().is_some()=>{
-                                sftp_reconnect_pending=true;
-                            }
-                            Err(_)=>sftp_reconnect_safe=false,
-                        }
+                        let mutated=self.mutated_in_pass.load(Ordering::Relaxed);
+                        sftp_state.on_pass_result(&result,mutated);
                         result
                     }
                 }else{self.sync_with_journal_boundary(force,verify_boundary)};
                 let result=self.classify_publication_result(result);
                 if let Err(e)=&result{
                     if e.downcast_ref::<direct_webdav_move::Hold>().is_some(){
-                        eprintln!("SYNC STATUS {{\"state\":\"permanent-error\",\"reason\":\"WEBDAV_MOVE_UNRESOLVED\"}}\nSYNC ERROR WEBDAV_MOVE_UNRESOLVED: {e}");
+                        sync_protocol::emit_sync_status_error("permanent-error",Some("WEBDAV_MOVE_UNRESOLVED"),&format!("{e:#}"));
                         webdav_move_hold=true;continue;
                     }
                     if e.downcast_ref::<direct_s3_publication::Hold>().is_some(){
-                        eprintln!("SYNC STATUS {{\"state\":\"permanent-error\",\"reason\":\"S3_PUBLICATION_UNRESOLVED\"}}\nSYNC ERROR S3_PUBLICATION_UNRESOLVED: {e}");
+                        sync_protocol::emit_sync_status_error("permanent-error",Some("S3_PUBLICATION_UNRESOLVED"),&format!("{e:#}"));
                         s3_publication_hold=true;continue;
                     }
                 }
                 if let Some(before)=guarded_manual{
-                    if fs::symlink_metadata(&sync).ok().filter(|m|m.file_type().is_file()).map(|m|(m.len(),m.modified().ok(),model::file_key(&sync,&m))).as_ref()==Some(&before){let _=fs::remove_file(&sync);}
+                    if fs::symlink_metadata(&sync).ok().filter(|m|m.file_type().is_file()).map(|m|(m.len(),m.modified().ok(),model::file_key(&sync,&m))).as_ref()==Some(&before){let _=ControlFiles::consume_request(&sync);}
                 }
                 match result{
-                    Ok(())=>{verify_boundary=false;if force{last=std::time::Instant::now();}println!("SYNC OK");}
-                    Err(e)=>{if let Some(identity)=Self::sftp_identity_rejection(&e).filter(|_|sftp_config.is_some()){eprintln!("SYNC ERROR SFTP_HOST_IDENTITY_REJECTED: {identity}");sftp_identity_hold=true;continue;}else{eprintln!("SYNC ERROR: {e:#}");}}
+                    Ok(())=>{
+                        last_error=false;
+                        verify_boundary=false;
+                        if force{last=std::time::Instant::now();}
+                        sync_protocol::emit_sync_ok();
+                    }
+                    Err(e)=>{
+                        last_error=true;
+                        if let Some(identity)=Self::sftp_identity_rejection(&e).filter(|_|sftp_config.is_some()){
+                            sync_protocol::emit_sync_status_error("permanent-error",Some("SFTP_HOST_IDENTITY_REJECTED"),&format!("{identity}"));
+                            sftp_identity_hold=true;continue;
+                        }else{
+                            sync_protocol::emit_sync_error(&format!("{e:#}"));
+                        }
+                    }
                 }
             }
-            let deadline=std::time::Instant::now()+interval.min(Duration::from_secs(3600));
+            let wait_started=std::time::Instant::now();
+            let deadline=wait_started+interval.min(Duration::from_secs(3600));
             while std::time::Instant::now()<deadline{
-                let stopping=stop.exists();
-                let observed_pause=if stopping{paused}else{crate::client::pause_active(&pause)?};
-                if direct_wait_wake(paused,observed_pause,stopping,sync.exists()){break;}
-                std::thread::sleep(Duration::from_millis(250));
+                let stopping=controls.stop_pending()?;
+                let observed_pause=if stopping{paused}else{controls.pause_active()?};
+                if direct_wait_wake(paused,observed_pause,stopping,controls.sync_pending()?){break;}
+                let signaled=local_rx.recv_timeout(Duration::from_millis(250)).is_ok();
+                if signaled&&!paused&&(!last_error||wait_started.elapsed()>=Duration::from_secs(2)){
+                    while local_rx.try_recv().is_ok(){}
+                    crate::observer::debounce_wakeup(
+                        &local_rx,
+                        crate::observer::LOCAL_DEBOUNCE,
+                        crate::observer::LOCAL_DEBOUNCE_MAX,
+                        ||{
+                            controls.stop_pending().unwrap_or(true)
+                                ||controls.sync_pending().unwrap_or(false)
+                                ||controls.pause_active().unwrap_or(true)!=paused
+                        },
+                    );
+                    let scan=observer.as_ref().map(|o|o.take(false)).unwrap_or(Scan::Unchanged);
+                    if self.has_local_change_for_scan(scan){break;}
+                }
             }
         }
     }
@@ -2951,5 +3119,61 @@ mod direct_task_f_safety_and_bench_tests{
         println!("DIRECT_REAL_BENCH_SUMMARY runs={RUNS} files={N} shards={} min_wall_us={} median_wall_us={} max_wall_us={} index_bytes={}",
             shard_counts[0],walls[0],walls[RUNS/2],walls[RUNS-1],index_bytes_list[0]);
         Ok(())
+    }
+}
+#[cfg(test)]
+mod sftp_reconnect_state_tests{
+    use super::{Direct,SftpReconnectState};
+    use crate::remote_store::{SftpHostIdentityError,SftpLockParentDisconnected};
+    fn io_err(kind:std::io::ErrorKind)->anyhow::Error{
+        anyhow::Error::new(std::io::Error::new(kind,"transport")).context("Direct SFTP pass failed")
+    }
+    #[test]
+    fn transport_errors_are_classified_reconnectable(){
+        for kind in [std::io::ErrorKind::ConnectionRefused,std::io::ErrorKind::ConnectionReset,std::io::ErrorKind::TimedOut,std::io::ErrorKind::NotConnected,std::io::ErrorKind::BrokenPipe]{
+            assert!(Direct::sftp_reconnect_transport(&io_err(kind)),"{kind:?} must be reconnectable");
+        }
+        assert!(!Direct::sftp_reconnect_transport(&io_err(std::io::ErrorKind::PermissionDenied)));
+        assert!(!Direct::sftp_reconnect_transport(&anyhow::anyhow!("Direct index owner mismatch")));
+    }
+    #[test]
+    fn pre_mutation_transport_error_allows_reconnect_repeatedly_without_latching(){
+        let mut s=SftpReconnectState::default();
+        // An unrelated non-transport failure must not permanently disable reconnect.
+        s.on_pass_result(&Err(anyhow::anyhow!("permission denied on local file")),false);
+        assert_eq!(s,SftpReconnectState{pending:false,safe:true});
+        for _ in 0..3{
+            s.on_pass_result(&Err(io_err(std::io::ErrorKind::ConnectionReset)),false);
+            assert_eq!(s,SftpReconnectState{pending:true,safe:true});
+            // A transient transport failure while reconnecting keeps retrying.
+            s.on_reconnect_err(&io_err(std::io::ErrorKind::ConnectionRefused));
+            assert_eq!(s,SftpReconnectState{pending:true,safe:true});
+            s.pending=false;
+        }
+        s.on_pass_result(&Err(anyhow::Error::new(SftpLockParentDisconnected)),false);
+        assert!(s.pending&&s.safe);
+        s.pending=false;
+        s.on_pass_result(&Ok(()),false);
+        assert_eq!(s,SftpReconnectState{pending:false,safe:true});
+    }
+    #[test]
+    fn mid_mutation_or_identity_failures_refuse_automatic_reconnect(){
+        let mut s=SftpReconnectState::default();
+        s.on_pass_result(&Err(io_err(std::io::ErrorKind::BrokenPipe)),true);
+        assert_eq!(s,SftpReconnectState{pending:false,safe:false});
+        // Once ambiguous, even a later clean transport error does not auto-reconnect.
+        s.on_pass_result(&Err(io_err(std::io::ErrorKind::ConnectionReset)),false);
+        assert_eq!(s,SftpReconnectState{pending:false,safe:false});
+        // A verified successful pass restores reconnect eligibility.
+        s.on_pass_result(&Ok(()),false);
+        assert_eq!(s,SftpReconnectState{pending:false,safe:true});
+        s.on_pass_result(&Err(anyhow::Error::new(SftpHostIdentityError::Changed)),false);
+        assert_eq!(s,SftpReconnectState{pending:false,safe:false});
+        let mut s=SftpReconnectState{pending:true,safe:true};
+        s.on_reconnect_err(&anyhow::Error::new(SftpHostIdentityError::Unverified));
+        assert_eq!(s,SftpReconnectState{pending:false,safe:false});
+        let mut s=SftpReconnectState{pending:true,safe:true};
+        s.on_reconnect_err(&anyhow::anyhow!("authentication failed"));
+        assert_eq!(s,SftpReconnectState{pending:false,safe:false});
     }
 }

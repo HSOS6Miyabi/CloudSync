@@ -169,7 +169,188 @@ fn preview_str(p: Preview) -> &'static str {
     }
 }
 
-fn canonical_relative_rule_path(workspace_root: &Path, raw_input: &str) -> Result<(String, Option<(Kind, bool)>)> {
+#[cfg(windows)]
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0xFFFF_0FFF;
+#[cfg(windows)]
+const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
+
+#[cfg(windows)]
+fn is_cloud_filter_reparse_tag(tag: u32) -> bool {
+    (tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD_BASE
+}
+
+#[cfg(windows)]
+fn inspect_ordinary_path_handle(
+    path: &Path,
+    expect_dir: bool,
+    allow_cloud_reparse: bool,
+) -> Result<String> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .with_context(|| format!("inspect ordinary workspace path {}", path.display()))?;
+
+    let mut tag_info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    let tag_ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileAttributeTagInfo,
+            (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    ensure!(tag_ok != 0, "cannot inspect local file attributes");
+    let is_dir = (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    ensure!(is_dir == expect_dir, "unsafe local file type");
+    if (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        ensure!(
+            allow_cloud_reparse && is_cloud_filter_reparse_tag(tag_info.ReparseTag),
+            "reparse point target is not permitted"
+        );
+    }
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let id_ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    ensure!(id_ok != 0, "cannot verify local file identity");
+    Ok(format!(
+        "{:08x}:{:08x}{:08x}",
+        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+    ))
+}
+
+#[cfg(not(windows))]
+fn inspect_ordinary_path_handle(
+    path: &Path,
+    expect_dir: bool,
+    _allow_cloud_reparse: bool,
+) -> Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_dir() == expect_dir,
+        "unsafe local file type"
+    );
+    Ok(path.canonicalize()?.to_string_lossy().into_owned())
+}
+
+fn display_workspace_root(path: &Path) -> String {
+    crate::workspace_paths::strip_verbatim_prefix(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn validate_ordinary_workspace_root(workspace_root: &Path) -> Result<(PathBuf, String)> {
+    let meta = fs::symlink_metadata(workspace_root)
+        .with_context(|| format!("workspace root unavailable: {}", workspace_root.display()))?;
+    ensure!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "workspace root must be an ordinary directory"
+    );
+    let phys_id = inspect_ordinary_path_handle(workspace_root, true, true)?;
+    let canon = workspace_root
+        .canonicalize()
+        .context("workspace root unavailable")?;
+    let root_id = blake3::hash(phys_id.as_bytes()).to_hex().to_string();
+    Ok((canon, root_id))
+}
+
+fn is_allowed_ordinary_state_layout(root_canon: &Path, state_canon: &Path) -> bool {
+    crate::workspace_paths::validate_ordinary_state_layout(root_canon, state_canon).is_ok()
+}
+
+fn validate_ordinary_state_dir(
+    root_canon: &Path,
+    state_dir: &Path,
+    create_if_missing: bool,
+) -> Result<(PathBuf, String, bool)> {
+    let check_internal_work_parent = |state_path: &Path| -> Result<()> {
+        let work_dir = root_canon.join(crate::model::WORK);
+        if state_path
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&work_dir.join(crate::model::INTERNAL_INDEX).to_string_lossy())
+        {
+            match fs::symlink_metadata(&work_dir) {
+                Ok(m) => {
+                    ensure!(
+                        m.is_dir() && !m.file_type().is_symlink(),
+                        "invalid workspace internal metadata directory"
+                    );
+                    inspect_ordinary_path_handle(&work_dir, true, false)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    };
+
+    match fs::symlink_metadata(state_dir) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "state directory must be an ordinary directory"
+            );
+            let phys_id = inspect_ordinary_path_handle(state_dir, true, false)?;
+            let state_canon = state_dir
+                .canonicalize()
+                .context("state directory unavailable")?;
+            ensure!(
+                is_allowed_ordinary_state_layout(root_canon, &state_canon),
+                "workspace and state must be disjoint or use the reserved internal index directory"
+            );
+            check_internal_work_parent(&state_canon)?;
+            let state_id = blake3::hash(phys_id.as_bytes()).to_hex().to_string();
+            Ok((state_canon, state_id, true))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let proposed = crate::model::proposed_path(state_dir)
+                .with_context(|| format!("state directory unavailable: {}", state_dir.display()))?;
+            ensure!(
+                is_allowed_ordinary_state_layout(root_canon, &proposed),
+                "workspace and state must be disjoint or use the reserved internal index directory"
+            );
+            check_internal_work_parent(&proposed)?;
+            if create_if_missing {
+                fs::create_dir_all(&proposed)?;
+                check_internal_work_parent(&proposed)?;
+                let phys_id = inspect_ordinary_path_handle(&proposed, true, false)?;
+                let state_canon = proposed
+                    .canonicalize()
+                    .context("state directory unavailable after creation")?;
+                let state_id = blake3::hash(phys_id.as_bytes()).to_hex().to_string();
+                Ok((state_canon, state_id, true))
+            } else {
+                let fallback_id = blake3::hash(proposed.to_string_lossy().to_lowercase().as_bytes())
+                    .to_hex()
+                    .to_string();
+                Ok((proposed, fallback_id, false))
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn canonical_relative_rule_path(
+    workspace_root: &Path,
+    raw_input: &str,
+) -> Result<(String, Option<(Kind, bool)>)> {
+    canonical_relative_rule_path_with_options(workspace_root, raw_input, false)
+}
+
+fn canonical_relative_rule_path_with_options(
+    workspace_root: &Path,
+    raw_input: &str,
+    allow_cloud_reparse: bool,
+) -> Result<(String, Option<(Kind, bool)>)> {
     let trimmed = raw_input.trim();
     ensure!(!trimmed.is_empty() && trimmed.len() <= 8192, "invalid processor rule path");
     let candidate = Path::new(trimmed);
@@ -180,7 +361,10 @@ fn canonical_relative_rule_path(workspace_root: &Path, raw_input: &str) -> Resul
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
-            ensure!(meta.file_attributes() & 0x400 == 0, "reparse point target is not permitted");
+            if meta.file_attributes() & 0x400 != 0 {
+                ensure!(allow_cloud_reparse, "reparse point target is not permitted");
+                inspect_ordinary_path_handle(candidate, meta.is_dir(), true)?;
+            }
         }
         let target_canon = candidate.canonicalize().context("cannot canonicalize selected target")?;
         if target_canon == root_canon {
@@ -210,7 +394,10 @@ fn canonical_relative_rule_path(workspace_root: &Path, raw_input: &str) -> Resul
             #[cfg(windows)]
             {
                 use std::os::windows::fs::MetadataExt;
-                ensure!(meta.file_attributes() & 0x400 == 0, "reparse point target is not permitted");
+                if meta.file_attributes() & 0x400 != 0 {
+                    ensure!(allow_cloud_reparse, "reparse point target is not permitted");
+                    inspect_ordinary_path_handle(&full, meta.is_dir(), true)?;
+                }
             }
             let root_canon = workspace_root.canonicalize().context("workspace root unavailable")?;
             let full_canon = full.canonicalize().context("target canonicalize failed")?;
@@ -290,7 +477,8 @@ fn build_snapshot_json(
     let resolve_key_ready = if is_managed { key_ready } else { true };
 
     let target_json = if let Some(raw_target) = target.filter(|s| !s.trim().is_empty()) {
-        let (rel, observed) = canonical_relative_rule_path(workspace_root, raw_target)?;
+        let (rel, observed) =
+            canonical_relative_rule_path_with_options(workspace_root, raw_target, !is_managed)?;
         if rel.is_empty() {
             let preview_route = split.default_setting().preview_route(def, resolve_key_ready)?;
             serde_json::json!({
@@ -366,7 +554,7 @@ fn build_snapshot_json(
         "control_generation": control_generation,
         "split_revision": split.revision(),
         "catalog_generation": catalog_generation,
-        "workspace_root": workspace_root,
+        "workspace_root": display_workspace_root(workspace_root),
         "default": {
             "compression": compression_str(def.compress),
             "content_crypt": def.content_crypt,
@@ -402,10 +590,23 @@ pub(crate) fn upsert_rules_with_pack(
     edit: &ProcessorRuleEditInput,
     pack: TriBoolChoice,
 ) -> Result<(Policy, LargeFileSplitPolicyV2)> {
+    upsert_rules_with_pack_options(binding, current_v1, current_v2, workspace_root, edit, pack, false)
+}
+
+fn upsert_rules_with_pack_options(
+    binding: &Binding,
+    current_v1: &Policy,
+    current_v2: &LargeFileSplitPolicyV2,
+    workspace_root: &Path,
+    edit: &ProcessorRuleEditInput,
+    pack: TriBoolChoice,
+    allow_cloud_reparse: bool,
+) -> Result<(Policy, LargeFileSplitPolicyV2)> {
     ensure!(current_v1.binding() == binding && current_v2.binding() == binding, "processor policy binding conflict");
     ensure!(current_v1.revision() == edit.expected_revision, "processor policy revision conflict");
     ensure!(current_v2.revision() == edit.expected_split_revision, "split policy revision conflict");
-    let (rel, observed) = canonical_relative_rule_path(workspace_root, &edit.path)?;
+    let (rel, observed) =
+        canonical_relative_rule_path_with_options(workspace_root, &edit.path, allow_cloud_reparse)?;
     ensure!(!rel.is_empty(), "use set-default to modify workspace root defaults");
     if let Some((actual_kind, true)) = observed {
         ensure!(actual_kind == edit.kind, "selected path kind differs from on-disk item kind");
@@ -490,9 +691,34 @@ fn remove_rule_pair(
     kind: Kind,
     raw_path: &str,
 ) -> Result<(Policy, LargeFileSplitPolicyV2)> {
+    remove_rule_pair_options(
+        binding,
+        current_v1,
+        current_v2,
+        workspace_root,
+        expected_revision,
+        expected_split_revision,
+        kind,
+        raw_path,
+        false,
+    )
+}
+
+fn remove_rule_pair_options(
+    binding: &Binding,
+    current_v1: &Policy,
+    current_v2: &LargeFileSplitPolicyV2,
+    workspace_root: &Path,
+    expected_revision: u64,
+    expected_split_revision: u64,
+    kind: Kind,
+    raw_path: &str,
+    allow_cloud_reparse: bool,
+) -> Result<(Policy, LargeFileSplitPolicyV2)> {
     ensure!(current_v1.revision() == expected_revision, "processor policy revision conflict");
     ensure!(current_v2.revision() == expected_split_revision, "split policy revision conflict");
-    let (rel, _) = canonical_relative_rule_path(workspace_root, raw_path)?;
+    let (rel, _) =
+        canonical_relative_rule_path_with_options(workspace_root, raw_path, allow_cloud_reparse)?;
     ensure!(!rel.is_empty(), "cannot remove workspace root default");
     let folded = rel.to_lowercase();
     for existing in current_v1.rules() {
@@ -1032,9 +1258,23 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     std::io::Write::write_all(&mut tmp, &bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path)
-        .map_err(|e| anyhow::anyhow!("atomic persist {}: {}", path.display(), e.error))?;
-    Ok(())
+    let mut attempt = 0u32;
+    loop {
+        match tmp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let transient = matches!(e.error.raw_os_error(), Some(5 | 32 | 33))
+                    || e.error.kind() == std::io::ErrorKind::PermissionDenied;
+                if transient && attempt < 5 {
+                    attempt += 1;
+                    tmp = e.file;
+                    std::thread::sleep(std::time::Duration::from_millis(20 * u64::from(attempt)));
+                    continue;
+                }
+                return Err(anyhow::anyhow!("atomic persist {}: {}", path.display(), e.error));
+            }
+        }
+    }
 }
 
 fn policy_with_revision(policy: &Policy, revision: u64) -> Result<Policy> {
@@ -1059,7 +1299,11 @@ fn extract_string_map(val: Option<&serde_json::Value>) -> BTreeMap<String, Strin
     out
 }
 
-fn inspect_storage_binding(state_canon: &Path, storage: Option<&Path>) -> Result<StorageBinding> {
+fn inspect_storage_binding(
+    state_canon: &Path,
+    state_exists: bool,
+    storage: Option<&Path>,
+) -> Result<StorageBinding> {
     let Some(storage_path) = storage else {
         return Ok(StorageBinding::None);
     };
@@ -1072,7 +1316,8 @@ fn inspect_storage_binding(state_canon: &Path, storage: Option<&Path>) -> Result
     );
     let raw = fs::read(storage_path)
         .with_context(|| format!("read storage configuration {}", storage_path.display()))?;
-    let doc: serde_json::Value = serde_json::from_slice(&raw)
+    let json_bytes = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    let doc: serde_json::Value = serde_json::from_slice(json_bytes)
         .with_context(|| format!("parse storage configuration {}", storage_path.display()))?;
     let backend = doc
         .get("backend")
@@ -1101,14 +1346,17 @@ fn inspect_storage_binding(state_canon: &Path, storage: Option<&Path>) -> Result
             })
         }
         "s3" => {
-            if let Some(route) =
-                crate::direct_s3_processor_route::DirectS3RouteConfig::load_if_present(state_canon)?
-            {
-                let key_ready = route.key_params.is_some();
-                Ok(StorageBinding::DirectS3Route { route, key_ready })
-            } else {
-                Ok(StorageBinding::Other)
+            if state_exists {
+                if let Some(route) =
+                    crate::direct_s3_processor_route::DirectS3RouteConfig::load_if_present(
+                        state_canon,
+                    )?
+                {
+                    let key_ready = route.key_params.is_some();
+                    return Ok(StorageBinding::DirectS3Route { route, key_ready });
+                }
             }
+            Ok(StorageBinding::Other)
         }
         _ => Ok(StorageBinding::Other),
     }
@@ -1284,28 +1532,45 @@ fn load_workspace_explorer_state_with_storage(
     workspace_root: &Path,
     state_dir: &Path,
     storage: Option<&Path>,
-) -> Result<(StorageBinding, Binding, Policy, u64, LargeFileSplitPolicyV2, bool)> {
-    let root_canon = security::existing_dir(workspace_root)?;
-    let state_canon = security::existing_dir(state_dir)?;
-    ensure!(disjoint(&root_canon, &state_canon), "workspace and state must be disjoint");
-    let storage_binding = inspect_storage_binding(&state_canon, storage)?;
+    create_state_if_missing: bool,
+) -> Result<(PathBuf, PathBuf, StorageBinding, Binding, Policy, u64, LargeFileSplitPolicyV2, bool)> {
+    let (root_canon, root_id) = validate_ordinary_workspace_root(workspace_root)?;
+    let (state_canon, state_id, state_exists) =
+        validate_ordinary_state_dir(&root_canon, state_dir, create_state_if_missing)?;
+    let storage_binding = inspect_storage_binding(&state_canon, state_exists, storage)?;
 
     if let StorageBinding::DirectS3Route { ref route, .. } = storage_binding {
-        let ctrl_gen = crate::cloud::load_verified_explorer_processor_policy(&state_canon)?
-            .map_or(route.expected_policy_revision.max(1), |cfg| cfg.control_generation);
+        let ctrl_gen = if state_exists {
+            crate::cloud::load_verified_explorer_processor_policy(&state_canon)?
+                .map_or(route.expected_policy_revision.max(1), |cfg| cfg.control_generation)
+        } else {
+            route.expected_policy_revision.max(1)
+        };
         let binding = route.binding.clone();
         let policy = route.policy.clone();
         let split = route.split.clone();
-        return Ok((storage_binding, binding, policy, ctrl_gen, split, true));
+        return Ok((
+            root_canon,
+            state_canon,
+            storage_binding,
+            binding,
+            policy,
+            ctrl_gen,
+            split,
+            true,
+        ));
     }
 
-    let root_id = blake3::hash(security::identity(&root_canon, true)?.as_bytes()).to_hex().to_string();
-    let state_id = blake3::hash(security::identity(&state_canon, true)?.as_bytes()).to_hex().to_string();
     let default_binding = Binding::new("cloudsync-workspace", &state_id, &root_id)
         .map_err(|_| anyhow::anyhow!("invalid workspace policy binding"))?;
 
     let mut wps_seeded_saved = false;
-    let (binding, policy, ctrl_gen) = match crate::cloud::load_verified_explorer_processor_policy(&state_canon)? {
+    let existing_explorer = if state_exists {
+        crate::cloud::load_verified_explorer_processor_policy(&state_canon)?
+    } else {
+        None
+    };
+    let (binding, policy, ctrl_gen) = match existing_explorer {
         Some(cfg) => (cfg.policy.binding().clone(), cfg.policy, cfg.control_generation),
         None => match &storage_binding {
             StorageBinding::Wps { options, .. } => {
@@ -1322,24 +1587,39 @@ fn load_workspace_explorer_state_with_storage(
     };
 
     let split_path = state_canon.join(EXPLORER_SPLIT_POLICY_FILE);
-    let split = match fs::read(&split_path) {
-        Ok(bytes) => {
-            ensure!(bytes.len() <= 1024 * 1024, "explorer split policy too large");
-            let sp: LargeFileSplitPolicyV2 =
-                serde_json::from_slice(&bytes).context("parse explorer-split-policy-v2.json")?;
-            ensure!(sp.binding() == &binding, "explorer split policy binding mismatch");
-            sp
+    let split = if state_exists {
+        match fs::read(&split_path) {
+            Ok(bytes) => {
+                ensure!(bytes.len() <= 1024 * 1024, "explorer split policy too large");
+                let sp: LargeFileSplitPolicyV2 =
+                    serde_json::from_slice(&bytes).context("parse explorer-split-policy-v2.json")?;
+                ensure!(sp.binding() == &binding, "explorer split policy binding mismatch");
+                sp
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                LargeFileSplitPolicyV2::off(binding.clone())
+            }
+            Err(e) => return Err(e.into()),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LargeFileSplitPolicyV2::off(binding.clone()),
-        Err(e) => return Err(e.into()),
+    } else {
+        LargeFileSplitPolicyV2::off(binding.clone())
     };
 
-    Ok((storage_binding, binding, policy, ctrl_gen, split, wps_seeded_saved))
+    Ok((
+        root_canon,
+        state_canon,
+        storage_binding,
+        binding,
+        policy,
+        ctrl_gen,
+        split,
+        wps_seeded_saved,
+    ))
 }
 
 fn save_workspace_explorer_state(
-    workspace_root: &Path,
-    state_dir: &Path,
+    root_canon: &Path,
+    state_canon: &Path,
     storage_binding: StorageBinding,
     cur_v1: &Policy,
     cur_ctrl_gen: u64,
@@ -1350,9 +1630,10 @@ fn save_workspace_explorer_state(
     next_v2: LargeFileSplitPolicyV2,
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let root_canon = security::existing_dir(workspace_root)?;
-    let state_canon = security::existing_dir(state_dir)?;
-    ensure!(disjoint(&root_canon, &state_canon), "workspace and state must be disjoint");
+    ensure!(
+        is_allowed_ordinary_state_layout(root_canon, state_canon),
+        "workspace and state must be disjoint or use the reserved internal index directory"
+    );
     ensure!(cur_v1.revision() == expected_revision, "processor policy revision conflict");
     ensure!(cur_v2.revision() == expected_split_revision, "split policy revision conflict");
     ensure!(
@@ -1387,7 +1668,7 @@ fn save_workspace_explorer_state(
         } => {
             save_wps_storage_transforms(&path, &doc, &options, &credentials, &saved_v1)?;
             crate::cloud::write_verified_explorer_processor_policy(
-                &state_canon,
+                state_canon,
                 saved_v1.binding().clone(),
                 saved_v1.revision(),
                 saved_v1.default_effective(),
@@ -1408,9 +1689,9 @@ fn save_workspace_explorer_state(
             route.expected_policy_revision = saved_v1.revision();
             route.split = next_v2.clone();
             route.expected_split_revision = next_v2.revision();
-            route.save_atomic(&state_canon)?;
+            route.save_atomic(state_canon)?;
             crate::cloud::write_verified_explorer_processor_policy(
-                &state_canon,
+                state_canon,
                 saved_v1.binding().clone(),
                 saved_v1.revision(),
                 saved_v1.default_effective(),
@@ -1423,7 +1704,7 @@ fn save_workspace_explorer_state(
         }
         StorageBinding::None | StorageBinding::Other => {
             crate::cloud::write_verified_explorer_processor_policy(
-                &state_canon,
+                state_canon,
                 saved_v1.binding().clone(),
                 saved_v1.revision(),
                 saved_v1.default_effective(),
@@ -1446,7 +1727,7 @@ fn save_workspace_explorer_state(
         next_ctrl_gen,
         &next_v2,
         0,
-        &root_canon,
+        root_canon,
         target,
     )
 }
@@ -1465,10 +1746,8 @@ pub fn workspace_explorer_policy_get_with_storage(
     storage: Option<&Path>,
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let root_canon = security::existing_dir(workspace_root)?;
-    let state_canon = security::existing_dir(state_dir)?;
-    let (storage_binding, _, policy, ctrl_gen, split, wps_seeded_saved) =
-        load_workspace_explorer_state_with_storage(&root_canon, &state_canon, storage)?;
+    let (root_canon, _, storage_binding, _, policy, ctrl_gen, split, wps_seeded_saved) =
+        load_workspace_explorer_state_with_storage(workspace_root, state_dir, storage, false)?;
     let digest = ManagedWriteRecipe::policy_digest(&policy)
         .map_err(|e| anyhow::anyhow!("compute policy digest: {e}"))?;
     let (execution_scope, saved, key_ready) = match storage_binding {
@@ -1532,14 +1811,20 @@ pub fn workspace_explorer_policy_set_rule_with_storage(
     pack: TriBoolChoice,
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let root_canon = security::existing_dir(workspace_root)?;
-    let (storage_binding, binding, cur_v1, cur_ctrl_gen, cur_v2, _) =
-        load_workspace_explorer_state_with_storage(&root_canon, state_dir, storage)?;
-    let (next_v1, next_v2) =
-        upsert_rules_with_pack(&binding, &cur_v1, &cur_v2, &root_canon, &edit, pack)?;
+    let (root_canon, state_canon, storage_binding, binding, cur_v1, cur_ctrl_gen, cur_v2, _) =
+        load_workspace_explorer_state_with_storage(workspace_root, state_dir, storage, true)?;
+    let (next_v1, next_v2) = upsert_rules_with_pack_options(
+        &binding,
+        &cur_v1,
+        &cur_v2,
+        &root_canon,
+        &edit,
+        pack,
+        true,
+    )?;
     save_workspace_explorer_state(
         &root_canon,
-        state_dir,
+        &state_canon,
         storage_binding,
         &cur_v1,
         cur_ctrl_gen,
@@ -1583,10 +1868,9 @@ pub fn workspace_explorer_policy_remove_rule_with_storage(
     path: &str,
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let root_canon = security::existing_dir(workspace_root)?;
-    let (storage_binding, binding, cur_v1, cur_ctrl_gen, cur_v2, _) =
-        load_workspace_explorer_state_with_storage(&root_canon, state_dir, storage)?;
-    let (next_v1, next_v2) = remove_rule_pair(
+    let (root_canon, state_canon, storage_binding, binding, cur_v1, cur_ctrl_gen, cur_v2, _) =
+        load_workspace_explorer_state_with_storage(workspace_root, state_dir, storage, true)?;
+    let (next_v1, next_v2) = remove_rule_pair_options(
         &binding,
         &cur_v1,
         &cur_v2,
@@ -1595,10 +1879,11 @@ pub fn workspace_explorer_policy_remove_rule_with_storage(
         expected_split_revision,
         kind,
         path,
+        true,
     )?;
     save_workspace_explorer_state(
         &root_canon,
-        state_dir,
+        &state_canon,
         storage_binding,
         &cur_v1,
         cur_ctrl_gen,
@@ -1635,15 +1920,14 @@ pub fn workspace_explorer_policy_set_default_with_storage(
     pack: TriBoolChoice,
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let root_canon = security::existing_dir(workspace_root)?;
-    let (storage_binding, binding, cur_v1, cur_ctrl_gen, cur_v2, _) =
-        load_workspace_explorer_state_with_storage(&root_canon, state_dir, storage)?;
+    let (root_canon, state_canon, storage_binding, binding, cur_v1, cur_ctrl_gen, cur_v2, _) =
+        load_workspace_explorer_state_with_storage(workspace_root, state_dir, storage, true)?;
     let next_pack = pack.into_option().unwrap_or(cur_v1.default_effective().pack);
     let (next_v1, next_v2) =
         default_rules_with_pack(&binding, &cur_v1, &cur_v2, &input, next_pack)?;
     save_workspace_explorer_state(
         &root_canon,
-        state_dir,
+        &state_canon,
         storage_binding,
         &cur_v1,
         cur_ctrl_gen,
@@ -2429,6 +2713,171 @@ mod tests {
         assert_eq!(fs::read(ws_b.join("Docs/secret.txt"))?,p_secret);
         assert_eq!(fs::read(ws_b.join("Docs/Public/open.txt"))?,p_open);
         assert_eq!(fs::read(ws_b.join("plain_root.txt"))?,p_root);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_workspace_allows_default_internal_state_and_all_backends() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+
+        // 1. WPS 365 workspace using Desktop's default internal state (<root>\.cloudsync-work\index)
+        //    with NO pre-existing state dir, NO explorer-processor-policy.json, NO transform_* fields,
+        //    and a UTF-8 BOM-prefixed WPS storage JSON!
+        let wps_root = base.join("wps-work");
+        let wps_internal_state = wps_root.join(crate::model::WORK).join(crate::model::INTERNAL_INDEX);
+        fs::create_dir_all(wps_root.join("Archive"))?;
+        let wps_storage = base.join("wps-bom.json");
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend_from_slice(
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "backend": "wps",
+                "options": {
+                    "folders": "12345:0",
+                    "cloud_files": "true"
+                },
+                "credentials": {
+                    "cookie": "WPS_COOKIE_ENV"
+                }
+            }))?
+            .as_slice(),
+        );
+        fs::write(&wps_storage, &bom_bytes)?;
+
+        // Read-only get succeeds even before .cloudsync-work\index exists and does NOT create it.
+        let initial = workspace_explorer_policy_get_with_storage(
+            &wps_root,
+            &wps_internal_state,
+            Some(&wps_storage),
+            Some("Archive"),
+        )?;
+        assert_eq!(initial["schema"], 1);
+        assert_eq!(initial["execution_scope"], "wps_storage_transforms");
+        assert_eq!(initial["policy_revision"], 0);
+        assert_eq!(initial["default"]["compression"], "off");
+        assert_eq!(initial["default"]["content_crypt"], false);
+        assert!(!initial["workspace_root"].as_str().unwrap_or("").starts_with(r"\\?\"));
+        assert!(!wps_internal_state.exists(), "read-only get must not create missing state dir");
+
+        // Saving defaults creates the internal state dir cleanly and writes WPS storage JSON!
+        let saved = workspace_explorer_policy_set_default_with_storage(
+            &wps_root,
+            &wps_internal_state,
+            Some(&wps_storage),
+            ProcessorDefaultEditInput {
+                expected_revision: 0,
+                expected_split_revision: 0,
+                compression: PCompression::Zstd,
+                content_crypt: false,
+                self_preview: false,
+                split: SplitSettingV2::Off,
+            },
+            TriBoolChoice::Off,
+            Some("Archive"),
+        )?;
+        assert_eq!(saved["policy_revision"], 1);
+        assert_eq!(saved["default"]["compression"], "zstd");
+        assert_eq!(saved["target"]["effective"]["compression"], "zstd");
+        assert!(wps_internal_state.is_dir());
+
+        // Subsequent get & set-rule on existing internal state dir work cleanly.
+        let rule_saved = workspace_explorer_policy_set_rule_with_storage(
+            &wps_root,
+            &wps_internal_state,
+            Some(&wps_storage),
+            ProcessorRuleEditInput {
+                expected_revision: 1,
+                expected_split_revision: 0,
+                kind: Kind::Directory,
+                path: "Archive".into(),
+                compression: CompressionChoice::Set(PCompression::Gzip),
+                content_crypt: TriBoolChoice::Inherit,
+                self_preview: TriBoolChoice::Inherit,
+                split: SplitChoice::Inherit,
+            },
+            TriBoolChoice::Inherit,
+            Some("Archive"),
+        )?;
+        assert_eq!(rule_saved["policy_revision"], 2);
+        assert_eq!(rule_saved["target"]["effective"]["compression"], "gzip");
+
+        // 2. Arbitrary nested state dir (NOT .cloudsync-work\index) and root==state MUST still be rejected!
+        let bad_nested = wps_root.join("arbitrary-subdir");
+        fs::create_dir(&bad_nested)?;
+        assert!(workspace_explorer_policy_get(&wps_root, &bad_nested, None).is_err());
+        assert!(workspace_explorer_policy_get(&wps_root, &wps_root, None).is_err());
+
+        // 3. Every ordinary backend loads and saves cleanly with internal state dir:
+        //    Direct S3 (without route), WebDAV, SFTP, OneDrive, Google Drive, Restic, and Native Server (None).
+        let backends: &[Option<&str>] = &[
+            None,
+            Some("s3"),
+            Some("webdav"),
+            Some("sftp"),
+            Some("onedrive"),
+            Some("google-drive"),
+            Some("restic"),
+        ];
+        for (idx, backend) in backends.iter().enumerate() {
+            let ws = base.join(format!("ws-backend-{idx}"));
+            let st = ws.join(crate::model::WORK).join(crate::model::INTERNAL_INDEX);
+            fs::create_dir_all(&st)?;
+            let storage_path = backend.map(|b| {
+                let p = base.join(format!("storage-{idx}.json"));
+                fs::write(
+                    &p,
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "backend": b,
+                        "options": {}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                p
+            });
+            let got = workspace_explorer_policy_get_with_storage(
+                &ws,
+                &st,
+                storage_path.as_deref(),
+                None,
+            )?;
+            assert_eq!(got["schema"], 1);
+            assert_eq!(got["policy_revision"], 0);
+            let upd = workspace_explorer_policy_set_default_with_storage(
+                &ws,
+                &st,
+                storage_path.as_deref(),
+                ProcessorDefaultEditInput {
+                    expected_revision: 0,
+                    expected_split_revision: 0,
+                    compression: PCompression::Gzip,
+                    content_crypt: false,
+                    self_preview: false,
+                    split: SplitSettingV2::Off,
+                },
+                TriBoolChoice::On,
+                None,
+            )?;
+            assert_eq!(upd["policy_revision"], 1);
+            assert_eq!(upd["default"]["compression"], "gzip");
+            assert_eq!(upd["default"]["pack"], true);
+        }
+
+        // 4. Cloud Filter reparse-tag classifier & verbatim display helper verification.
+        #[cfg(windows)]
+        {
+            assert!(is_cloud_filter_reparse_tag(0x9000_001A)); // IO_REPARSE_TAG_CLOUD
+            assert!(is_cloud_filter_reparse_tag(0x9000_101A)); // IO_REPARSE_TAG_CLOUD_1
+            assert!(is_cloud_filter_reparse_tag(0x9000_F01A)); // IO_REPARSE_TAG_CLOUD_F
+            assert!(!is_cloud_filter_reparse_tag(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
+            assert!(!is_cloud_filter_reparse_tag(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT
+            assert!(!is_cloud_filter_reparse_tag(0x0000_0000));
+            assert_eq!(display_workspace_root(Path::new(r"\\?\D:\work")), r"D:\work");
+            assert_eq!(
+                display_workspace_root(Path::new(r"\\?\UNC\server\share\work")),
+                r"\\server\share\work"
+            );
+        }
         Ok(())
     }
 }

@@ -12,12 +12,22 @@ use crate::{
     model::{self, Apply, Entries, Entry, Workspace},
     moves,
     reconcile::under,
+    sync_protocol::{self, ItemKind},
+    sync_runtime::{classify_missing_side, MissingSideAction, ThreeWayDeletePolicy},
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 type Baseline = BTreeMap<String, Record>;
 
@@ -233,18 +243,49 @@ pub(super) fn sync_once(
         if pass.relocate_one(&base)? {
             continue;
         }
+        let policy = ThreeWayDeletePolicy {
+            delete_remote: pass.delete_remote,
+            delete_local: pass.delete_local,
+            delete_empty_dirs: true,
+        };
         let mut retained = Vec::<String>::new();
         for path in paths {
             if pass.rules.excludes(&path) || retained.iter().any(|p| under(&path, p)) {
                 continue;
             }
             let row = base.get(&path);
-            if row.is_some_and(|r| r.remote.folder())
-                && (!pass.local.contains_key(&path) || !pass.remote.contains_key(&path))
-            {
-                // Never derive recursive deletion from a missing folder.
-                retained.push(path);
-                continue;
+            if let Some(record) = row.filter(|r| r.remote.folder()) {
+                let has_local = pass.local.contains_key(&path);
+                let has_remote = pass.remote.contains_key(&path);
+                if !has_local || !has_remote {
+                    let is_empty_dir = !pass.local.keys().any(|p| p != &path && under(p, &path))
+                        && !pass.remote.keys().any(|p| p != &path && under(p, &path))
+                        && !base.keys().any(|p| p != &path && under(p, &path));
+                    match classify_missing_side(
+                        true,
+                        has_local,
+                        has_remote,
+                        true,
+                        is_empty_dir,
+                        policy,
+                    ) {
+                        Some(MissingSideAction::ClearBothMissingBaseline) => {
+                            pass.index.remove(&path)?;
+                            continue;
+                        }
+                        Some(MissingSideAction::PropagateDelete) => {
+                            pass.remove_empty_folder(&path, record)
+                                .with_context(|| format!("Google Drive folder delete at {path}"))?;
+                            continue;
+                        }
+                        _ => {
+                            // Never derive recursive deletion from a missing non-empty folder,
+                            // and never resurrect when deletion propagation is disabled.
+                            retained.push(path);
+                            continue;
+                        }
+                    }
+                }
             }
             pass.reconcile(&path, row)
                 .with_context(|| format!("Google Drive sync at {path}"))?;
@@ -254,6 +295,14 @@ pub(super) fn sync_once(
             pass.index
                 .save_change_state(&token, next_inc_passes, &pass.remote)?;
         }
+        let (summary_files, summary_bytes) = pass
+            .local
+            .iter()
+            .filter(|(p, e)| !pass.rules.excludes(p) && e.kind == "file")
+            .fold((0u64, 0u64), |(f, b), (_, e)| {
+                (f + 1, b.saturating_add(e.size))
+            });
+        sync_protocol::emit_sync_summary(summary_files, summary_bytes, None);
         return Ok(());
     }
 }
@@ -423,6 +472,62 @@ impl Pass<'_> {
         self.w.inspect(path, None, true)
     }
 
+    fn remove_empty_folder(&mut self, path: &str, b: &Record) -> Result<()> {
+        let local = self.local.get(path).cloned();
+        let remote = self.remote.get(path).cloned();
+        match (local, remote) {
+            (None, Some(item)) if self.delete_remote => {
+                ensure!(
+                    item.folder() && b.remote.same(&item),
+                    "local folder deletion conflicts with remote change"
+                );
+                self.check_child(path, Some(&item))?;
+                ensure!(
+                    !self.w.inspect(path, None, true)?.exists(),
+                    "local folder reappeared"
+                );
+                self.client.trash_empty_folder(self.scope, &item)?;
+                let after = self.client.get(&item.id)?;
+                ensure!(
+                    after.trashed && after.same_content(&item),
+                    "Drive folder trash not confirmed"
+                );
+                self.index.remove(path)?;
+                self.remote.remove(path);
+                sync_protocol::emit_activity(path, "delete", ItemKind::Dir, 0, now_unix_secs());
+            }
+            (Some(local), None) if self.delete_local => {
+                ensure!(
+                    local.kind == "dir"
+                        && local.same(&b.local)
+                        && local.file_key == b.local.file_key,
+                    "remote folder removal conflicts with local change"
+                );
+                let full = self.w.path(path)?;
+                ensure!(
+                    fs::read_dir(&full)?.next().transpose()?.is_none(),
+                    "refusing to delete non-empty local folder"
+                );
+                self.check_child(path, None)?;
+                let current = self.client.get(&b.remote.id)?;
+                ensure!(
+                    current.trashed
+                        && current.folder()
+                        && current.parents == b.remote.parents
+                        && current.name == b.remote.name
+                        && current.drive_id == self.scope.drive_id,
+                    "Drive folder absence is not a confirmed trash event"
+                );
+                self.apply(path, &local, Entry::default(), String::new())?;
+                self.index.remove(path)?;
+                self.local.remove(path);
+                sync_protocol::emit_activity(path, "delete", ItemKind::Dir, 0, now_unix_secs());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn upload(&self, path: &str, local: &Entry, existing: Option<&Item>) -> Result<Item> {
         let snapshot = if local.kind == "file" {
             Some(media::snapshot(self.w, path, local)?)
@@ -464,6 +569,17 @@ impl Pass<'_> {
             self.client.create_folder(&id, &parent, leaf(path))?
         };
         self.check_child(path, Some(&result))?;
+        if local.kind == "file" {
+            sync_protocol::emit_activity(
+                path,
+                "upload",
+                ItemKind::File,
+                local.size,
+                now_unix_secs(),
+            );
+        } else {
+            sync_protocol::emit_activity(path, "create", ItemKind::Dir, 0, now_unix_secs());
+        }
         Ok(result)
     }
 
@@ -485,6 +601,17 @@ impl Pass<'_> {
         }
         let local = self.apply(path, old, new.clone(), stage)?;
         ensure!(local.same(&new), "local destination changed after download");
+        if item.folder() {
+            sync_protocol::emit_activity(path, "create", ItemKind::Dir, 0, now_unix_secs());
+        } else {
+            sync_protocol::emit_activity(
+                path,
+                "download",
+                ItemKind::File,
+                local.size,
+                now_unix_secs(),
+            );
+        }
         Ok(local)
     }
 
@@ -540,6 +667,22 @@ impl Pass<'_> {
                     );
                     self.index.remove(path)?;
                     self.remote.remove(path);
+                    let size = item
+                        .size
+                        .as_deref()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    sync_protocol::emit_activity(
+                        path,
+                        "delete",
+                        if item.folder() {
+                            ItemKind::Dir
+                        } else {
+                            ItemKind::File
+                        },
+                        size,
+                        now_unix_secs(),
+                    );
                 }
                 return Ok(());
             }
@@ -566,6 +709,17 @@ impl Pass<'_> {
                     self.apply(path, &local, Entry::default(), String::new())?;
                     self.index.remove(path)?;
                     self.local.remove(path);
+                    sync_protocol::emit_activity(
+                        path,
+                        "delete",
+                        if local.kind == "dir" {
+                            ItemKind::Dir
+                        } else {
+                            ItemKind::File
+                        },
+                        local.size,
+                        now_unix_secs(),
+                    );
                 }
                 return Ok(());
             }
@@ -734,13 +888,20 @@ impl Pass<'_> {
                 "moved file no longer matches"
             );
             self.index.relocate(old, &new, &moved)?;
+            let kind = if entry.kind == "dir" {
+                ItemKind::Dir
+            } else {
+                ItemKind::File
+            };
+            let size = entry.size;
             if from_local {
                 rekey(&mut self.local, old, &new);
             }
             if from_remote {
                 rekey(&mut self.remote, old, &new);
-                self.remote.insert(new, moved);
+                self.remote.insert(new.clone(), moved);
             }
+            sync_protocol::emit_activity(&new, "move", kind, size, now_unix_secs());
             return Ok(true);
         }
         Ok(false)

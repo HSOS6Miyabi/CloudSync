@@ -1,10 +1,11 @@
-//! Persistent Windows named-pipe IPC for the desktop's hot read-only calls.
+//! Persistent Windows named-pipe IPC for the desktop's resident daemon RPCs.
 //!
-//! The desktop previously spawned `cloudsync.exe` (~35-45 ms) for every
-//! `mount-status --json`, `shell-lookup --path ...` and local
-//! `storage-usage --root ... --json`.  This module keeps one read-only
-//! `ipc-server` process alive for the lifetime of the desktop and serves those
-//! calls over a per-launch named pipe.
+//! The desktop previously spawned `cloudsync.exe` (~35-60 ms) for hot calls
+//! (`mount-status --json`, `shell-lookup --path ...`, `storage-usage`,
+//! `processor-policy`, `wps-inspect`, etc.).  This module keeps one persistent
+//! `ipc-server` process alive for the lifetime of the desktop and serves calls
+//! concurrently over multiple instances of a per-launch named pipe so slow
+//! network/disk RPCs never head-of-line block fast UI queries.
 //!
 //! Protocol (all integers little-endian, all strings UTF-8 with a `u32` byte
 //! length, all booleans are `u8` 0/1):
@@ -17,26 +18,38 @@
 //!   `CSRP` magic, `u8` version (=1), `u8` status, `u8` op (echo),
 //!   `u8` reserved (=0), `u32` payload length, followed by the payload.
 //!
-//! Status `0` means the payload is a binary structured response; any other
-//! status carries a UTF-8 error message.  The CLI's JSON output is NOT used
-//! on this channel; CLI commands keep their existing JSON contract
-//! unchanged.  `tests` below verify semantic parity between the two.
+//! Status `0` means the payload is the operation's structured response; any
+//! other status carries a UTF-8 error message.  CLI commands keep their
+//! existing JSON stdout contract unchanged.  `tests` below verify semantic
+//! parity between the two.
 //!
 //! Operations:
-//!   * `1 mount_status`: empty request -> updated_at, live mounts, stale mounts.
-//!   * `2 shell_lookup`: path -> workspace selection.
-//!   * `3 storage_usage`: local root path -> capacity report (no `--storage`,
-//!     so no storage credentials are ever needed by the server).
-//!   * `4 quit`: empty -> empty, then the server exits.
+//!   * `1 mount_status`: empty request -> binary updated_at, live mounts, stale mounts.
+//!   * `2 shell_lookup`: path -> binary workspace selection.
+//!   * `3 storage_usage`: local root path -> binary capacity report (no `--storage`).
+//!   * `4 quit`: empty -> empty, then the server exits cleanly.
+//!   * `5 storage_usage_v2`: binary request (`root`, `storage`, `state`, plus optional
+//!     extended `kind`, `server_url`, `restic_repo`, transient zeroized `secret`) ->
+//!     UTF-8 JSON `UsageReport`.
+//!   * `6 processor_policy`: UTF-8 JSON ordinary workspace `processor-policy` request
+//!     (`get`, `set-default`, `set-rule`, `remove-rule`) -> UTF-8 JSON policy snapshot.
+//!   * `7 wps_inspect`: UTF-8 JSON WPS folder/space inspect request -> UTF-8 JSON tree.
+//!   * `8 cli_json_rpc`: UTF-8 JSON allowlisted structured RPC dispatch (no arbitrary
+//!     shell execution; transient secrets are zeroized immediately).
 //!
 //! Security: the desktop generates a fresh random pipe name per launch and
-//! the server uses the default same-user DACL plus `first_pipe_instance`.
-//! The server only exposes the read-only operations above and is launched
-//! with token/password environment variables removed by the desktop.
+//! the server uses the default same-user DACL, `reject_remote_clients(true)`,
+//! and `first_pipe_instance(true)` for the initial listener.  Ambient secrets
+//! are stripped from the server environment and never persisted on the server;
+//! any per-request transient secret is wrapped in `Zeroizing` and wiped on drop.
 
 use anyhow::{bail, ensure, Context, Result};
-use std::path::Path;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 use crate::vfs_mount::capacity::{self, UsageReport};
 use crate::vfs_mount::status::{self, MountRecord};
@@ -52,11 +65,22 @@ pub const MAX_STRING_BYTES: usize = 64 * 1024 - 1;
 pub const MAX_PATH_BYTES: usize = 32 * 1024;
 pub const MAX_MOUNTS: usize = 256;
 pub const MAX_FIELD_COUNT: usize = 4;
+pub const MAX_CONCURRENT_CLIENTS: usize = 16;
 
 pub const OP_MOUNT_STATUS: u8 = 1;
 pub const OP_SHELL_LOOKUP: u8 = 2;
 pub const OP_STORAGE_USAGE: u8 = 3;
 pub const OP_QUIT: u8 = 4;
+pub const OP_STORAGE_USAGE_V2: u8 = 5;
+pub const OP_PROCESSOR_POLICY: u8 = 6;
+pub const OP_WPS_INSPECT: u8 = 7;
+pub const OP_CLI_JSON_RPC: u8 = 8;
+
+pub const STORAGE_USAGE_KIND_AUTO: u8 = 0;
+pub const STORAGE_USAGE_KIND_LOCAL_ROOT: u8 = 1;
+pub const STORAGE_USAGE_KIND_STORAGE_CONFIG: u8 = 2;
+pub const STORAGE_USAGE_KIND_SERVER_API: u8 = 3;
+pub const STORAGE_USAGE_KIND_RESTIC_REPO: u8 = 4;
 
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_ERROR: u8 = 1;
@@ -567,8 +591,702 @@ fn error(status: u8, message: impl Into<String>) -> Response {
     Response { status, payload: message.into().into_bytes() }
 }
 
-/// Execute one read-only operation.  This is synchronous and is also called
-/// directly by parity tests (no pipe involved).
+fn validate_opt_str_field(s: &str, max_len: usize, label: &str) -> Result<()> {
+    ensure!(s.len() <= max_len, "IPC {label} is too long");
+    ensure!(!s.contains('\0'), "IPC {label} contains a NUL byte");
+    Ok(())
+}
+
+fn opt_non_empty(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() { None } else { Some(trimmed) }
+}
+
+fn opt_path(s: &str) -> Option<&Path> {
+    opt_non_empty(s).map(Path::new)
+}
+
+/// Encode the compact 3-string `OP_STORAGE_USAGE_V2` payload (`root`, `storage`, `state`).
+pub fn encode_storage_usage_v2_request(root: &str, storage: &str, state: &str) -> Result<Vec<u8>> {
+    validate_opt_str_field(root, MAX_PATH_BYTES, "root path")?;
+    validate_opt_str_field(storage, MAX_PATH_BYTES, "storage path")?;
+    validate_opt_str_field(state, MAX_PATH_BYTES, "state path")?;
+    let mut e = Encoder::new();
+    e.str(root)?;
+    e.str(storage)?;
+    e.str(state)?;
+    ensure!(e.buf.len() <= MAX_REQUEST_PAYLOAD, "IPC request payload is too large");
+    Ok(e.buf)
+}
+
+/// Encode the extended `OP_STORAGE_USAGE_V2` payload covering LocalRoot, StorageConfig,
+/// ServerApi, and ResticRepo, with an optional transient secret wiped on the server.
+pub fn encode_storage_usage_v2_extended_request(
+    kind: u8,
+    root: &str,
+    storage: &str,
+    state: &str,
+    server_url: &str,
+    restic_repo: &str,
+    secret: &str,
+) -> Result<Vec<u8>> {
+    ensure!(kind <= STORAGE_USAGE_KIND_RESTIC_REPO, "invalid storage-usage v2 kind");
+    validate_opt_str_field(root, MAX_PATH_BYTES, "root path")?;
+    validate_opt_str_field(storage, MAX_PATH_BYTES, "storage path")?;
+    validate_opt_str_field(state, MAX_PATH_BYTES, "state path")?;
+    validate_opt_str_field(server_url, MAX_PATH_BYTES, "server URL")?;
+    validate_opt_str_field(restic_repo, MAX_PATH_BYTES, "restic repository")?;
+    validate_opt_str_field(secret, MAX_STRING_BYTES, "transient secret")?;
+    let mut e = Encoder::new();
+    e.str(root)?;
+    e.str(storage)?;
+    e.str(state)?;
+    e.u8(kind);
+    e.str(server_url)?;
+    e.str(restic_repo)?;
+    e.str(secret)?;
+    ensure!(e.buf.len() <= MAX_REQUEST_PAYLOAD, "IPC request payload is too large");
+    Ok(e.buf)
+}
+
+struct StorageUsageV2Request {
+    kind: u8,
+    root: String,
+    storage: String,
+    state: String,
+    server_url: String,
+    restic_repo: String,
+    secret: Zeroizing<String>,
+}
+
+fn decode_storage_usage_v2_request(payload: &[u8]) -> Result<StorageUsageV2Request> {
+    let mut d = Decoder::new(payload);
+    let root = d.str()?;
+    let storage = d.str()?;
+    let state = d.str()?;
+    validate_opt_str_field(&root, MAX_PATH_BYTES, "root path")?;
+    validate_opt_str_field(&storage, MAX_PATH_BYTES, "storage path")?;
+    validate_opt_str_field(&state, MAX_PATH_BYTES, "state path")?;
+    if d.remaining() == 0 {
+        return Ok(StorageUsageV2Request {
+            kind: STORAGE_USAGE_KIND_AUTO,
+            root,
+            storage,
+            state,
+            server_url: String::new(),
+            restic_repo: String::new(),
+            secret: Zeroizing::new(String::new()),
+        });
+    }
+    let kind = d.u8()?;
+    ensure!(kind <= STORAGE_USAGE_KIND_RESTIC_REPO, "invalid storage-usage v2 kind");
+    let server_url = d.str()?;
+    let restic_repo = d.str()?;
+    let secret = Zeroizing::new(d.str()?);
+    d.finish()?;
+    validate_opt_str_field(&server_url, MAX_PATH_BYTES, "server URL")?;
+    validate_opt_str_field(&restic_repo, MAX_PATH_BYTES, "restic repository")?;
+    validate_opt_str_field(&secret, MAX_STRING_BYTES, "transient secret")?;
+    Ok(StorageUsageV2Request {
+        kind,
+        root,
+        storage,
+        state,
+        server_url,
+        restic_repo,
+        secret,
+    })
+}
+
+fn dispatch_storage_usage_v2(payload: &[u8]) -> Response {
+    let req = match decode_storage_usage_v2_request(payload) {
+        Ok(r) => r,
+        Err(e) => return error(STATUS_BAD_REQUEST, format!("{e:#}")),
+    };
+    let root = opt_path(&req.root);
+    let storage = opt_path(&req.storage);
+    let state = opt_path(&req.state);
+    let server_url = opt_non_empty(&req.server_url);
+    let restic_repo = opt_non_empty(&req.restic_repo);
+    let secret = opt_non_empty(&req.secret);
+
+    let report = match req.kind {
+        STORAGE_USAGE_KIND_LOCAL_ROOT => {
+            if root.is_none() {
+                return error(STATUS_BAD_REQUEST, "storage-usage v2 local root is empty");
+            }
+            capacity::report_with_state(root, None, state)
+        }
+        STORAGE_USAGE_KIND_STORAGE_CONFIG => {
+            if storage.is_none() {
+                return error(STATUS_BAD_REQUEST, "storage-usage v2 storage config path is empty");
+            }
+            capacity::report_with_state(root, storage, state)
+        }
+        STORAGE_USAGE_KIND_SERVER_API => {
+            let Some(url) = server_url else {
+                return error(STATUS_BAD_REQUEST, "storage-usage v2 server_url is empty");
+            };
+            capacity::report_server(url, secret, root)
+        }
+        STORAGE_USAGE_KIND_RESTIC_REPO => {
+            if restic_repo.is_none() && storage.is_none() {
+                return error(STATUS_BAD_REQUEST, "storage-usage v2 restic_repo or storage is required");
+            }
+            capacity::report_restic(restic_repo.unwrap_or(""), storage, root)
+        }
+        STORAGE_USAGE_KIND_AUTO => {
+            if let Some(url) = server_url {
+                capacity::report_server(url, secret, root)
+            } else if let Some(repo) = restic_repo {
+                capacity::report_restic(repo, storage, root)
+            } else if root.is_none() && storage.is_none() {
+                return error(
+                    STATUS_BAD_REQUEST,
+                    "storage-usage v2 requires root, storage, server_url, or restic_repo",
+                );
+            } else {
+                capacity::report_with_state(root, storage, state)
+            }
+        }
+        other => return error(STATUS_BAD_REQUEST, format!("invalid storage-usage v2 kind {other}")),
+    };
+
+    match serde_json::to_vec(&report) {
+        Ok(bytes) => ok(bytes),
+        Err(e) => error(STATUS_ERROR, format!("{e:#}")),
+    }
+}
+
+fn deserialize_opt_string_or_bool<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrBool {
+        Str(String),
+        Bool(bool),
+    }
+    let opt = Option::<StringOrBool>::deserialize(deserializer)?;
+    Ok(opt.map(|v| match v {
+        StringOrBool::Str(s) => s,
+        StringOrBool::Bool(true) => "on".to_owned(),
+        StringOrBool::Bool(false) => "off".to_owned(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct ProcessorPolicyRequest {
+    action: String,
+    root: String,
+    state: String,
+    #[serde(default)]
+    storage: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    compression: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_bool")]
+    content_crypt: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_bool")]
+    pack: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_bool")]
+    self_preview: Option<String>,
+    #[serde(default, alias = "split")]
+    split_mode: Option<String>,
+    #[serde(default, alias = "split_threshold_bytes")]
+    threshold_bytes: Option<u64>,
+    #[serde(default, alias = "split_part_bytes")]
+    part_bytes: Option<u64>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    expected_split_revision: Option<u64>,
+}
+
+fn dispatch_processor_policy(payload: &[u8]) -> Response {
+    let req: ProcessorPolicyRequest = match serde_json::from_slice(payload) {
+        Ok(r) => r,
+        Err(e) => return error(STATUS_BAD_REQUEST, format!("invalid processor-policy JSON request: {e}")),
+    };
+    if let Err(e) = (|| -> Result<()> {
+        ensure!(!req.root.trim().is_empty(), "processor-policy root is empty");
+        ensure!(!req.state.trim().is_empty(), "processor-policy state is empty");
+        validate_opt_str_field(&req.root, MAX_PATH_BYTES, "root path")?;
+        validate_opt_str_field(&req.state, MAX_PATH_BYTES, "state path")?;
+        if let Some(ref s) = req.storage {
+            validate_opt_str_field(s, MAX_PATH_BYTES, "storage path")?;
+        }
+        if let Some(ref t) = req.target {
+            validate_opt_str_field(t, MAX_PATH_BYTES, "target path")?;
+        }
+        if let Some(ref p) = req.path {
+            validate_opt_str_field(p, MAX_PATH_BYTES, "rule path")?;
+        }
+        Ok(())
+    })() {
+        return error(STATUS_BAD_REQUEST, format!("{e:#}"));
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = req;
+        error(STATUS_ERROR, "processor-policy IPC is only supported on Windows")
+    }
+    #[cfg(windows)]
+    {
+        use crate::managed_local_profile::processor_policy_control as ppc;
+
+        let root = Path::new(req.root.trim());
+        let state = Path::new(req.state.trim());
+        let storage = req.storage.as_deref().and_then(opt_path);
+        let target = req.target.as_deref().and_then(opt_non_empty);
+        let action = req.action.trim().to_ascii_lowercase();
+
+        let result: Result<serde_json::Value> = match action.as_str() {
+            "get" | "inspect" => ppc::workspace_explorer_policy_get_with_storage(root, state, storage, target),
+            "set-default" => (|| -> Result<serde_json::Value> {
+                let comp_raw = req
+                    .compression
+                    .as_deref()
+                    .and_then(opt_non_empty)
+                    .context("compression is required for set-default")?;
+                let comp = match ppc::CompressionChoice::parse(comp_raw)? {
+                    ppc::CompressionChoice::Set(c) => c,
+                    ppc::CompressionChoice::Inherit => bail!("default compression cannot be inherit"),
+                };
+                let crypt_raw = req
+                    .content_crypt
+                    .as_deref()
+                    .and_then(opt_non_empty)
+                    .context("content_crypt is required for set-default")?;
+                let crypt = ppc::TriBoolChoice::parse(crypt_raw)?
+                    .into_option()
+                    .ok_or_else(|| anyhow::anyhow!("default content_crypt cannot be inherit"))?;
+                let prev_raw = req.self_preview.as_deref().and_then(opt_non_empty).unwrap_or("off");
+                let prev = ppc::TriBoolChoice::parse(prev_raw)?
+                    .into_option()
+                    .ok_or_else(|| anyhow::anyhow!("default self_preview cannot be inherit"))?;
+                let split_raw = req.split_mode.as_deref().and_then(opt_non_empty).unwrap_or("off");
+                let sp = match ppc::SplitChoice::parse(split_raw, req.threshold_bytes, req.part_bytes)? {
+                    ppc::SplitChoice::Set(s) => s,
+                    ppc::SplitChoice::Inherit => bail!("default split cannot be inherit"),
+                };
+                let pack_raw = req.pack.as_deref().and_then(opt_non_empty).unwrap_or("inherit");
+                let pack = ppc::TriBoolChoice::parse(pack_raw)?;
+                ppc::workspace_explorer_policy_set_default_with_storage(
+                    root,
+                    state,
+                    storage,
+                    ppc::ProcessorDefaultEditInput {
+                        expected_revision: req.expected_revision.unwrap_or(0),
+                        expected_split_revision: req.expected_split_revision.unwrap_or(0),
+                        compression: comp,
+                        content_crypt: crypt,
+                        self_preview: prev,
+                        split: sp,
+                    },
+                    pack,
+                    target,
+                )
+            })(),
+            "set-rule" => (|| -> Result<serde_json::Value> {
+                let kind_raw = req
+                    .kind
+                    .as_deref()
+                    .and_then(opt_non_empty)
+                    .context("kind is required for set-rule")?;
+                let path_raw = req
+                    .path
+                    .as_deref()
+                    .and_then(opt_non_empty)
+                    .context("path is required for set-rule")?;
+                let comp_raw = req.compression.as_deref().and_then(opt_non_empty).unwrap_or("inherit");
+                let crypt_raw = req.content_crypt.as_deref().and_then(opt_non_empty).unwrap_or("inherit");
+                let pack_raw = req.pack.as_deref().and_then(opt_non_empty).unwrap_or("inherit");
+                let prev_raw = req.self_preview.as_deref().and_then(opt_non_empty).unwrap_or("inherit");
+                let split_raw = req.split_mode.as_deref().and_then(opt_non_empty).unwrap_or("inherit");
+                ppc::workspace_explorer_policy_set_rule_with_storage(
+                    root,
+                    state,
+                    storage,
+                    ppc::ProcessorRuleEditInput {
+                        expected_revision: req.expected_revision.unwrap_or(0),
+                        expected_split_revision: req.expected_split_revision.unwrap_or(0),
+                        kind: ppc::parse_rule_kind(kind_raw)?,
+                        path: path_raw.to_owned(),
+                        compression: ppc::CompressionChoice::parse(comp_raw)?,
+                        content_crypt: ppc::TriBoolChoice::parse(crypt_raw)?,
+                        self_preview: ppc::TriBoolChoice::parse(prev_raw)?,
+                        split: ppc::SplitChoice::parse(split_raw, req.threshold_bytes, req.part_bytes)?,
+                    },
+                    ppc::TriBoolChoice::parse(pack_raw)?,
+                    target,
+                )
+            })(),
+            "remove-rule" => (|| -> Result<serde_json::Value> {
+                let kind_raw = req
+                    .kind
+                    .as_deref()
+                    .and_then(opt_non_empty)
+                    .context("kind is required for remove-rule")?;
+                let path_raw = req
+                    .path
+                    .as_deref()
+                    .and_then(opt_non_empty)
+                    .context("path is required for remove-rule")?;
+                ppc::workspace_explorer_policy_remove_rule_with_storage(
+                    root,
+                    state,
+                    storage,
+                    req.expected_revision.unwrap_or(0),
+                    req.expected_split_revision.unwrap_or(0),
+                    ppc::parse_rule_kind(kind_raw)?,
+                    path_raw,
+                    target,
+                )
+            })(),
+            other => return error(STATUS_BAD_REQUEST, format!("unsupported processor-policy action '{other}'")),
+        };
+
+        match result.and_then(|v| serde_json::to_vec(&v).context("serialize processor-policy response")) {
+            Ok(bytes) => ok(bytes),
+            Err(e) => error(STATUS_ERROR, format!("{e:#}")),
+        }
+    }
+}
+
+fn default_wps_max_depth() -> usize {
+    8
+}
+fn default_wps_max_nodes() -> usize {
+    2000
+}
+
+#[derive(Deserialize)]
+struct WpsInspectRequest {
+    storage: String,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default = "default_wps_max_depth")]
+    max_depth: usize,
+    #[serde(default = "default_wps_max_nodes")]
+    max_nodes: usize,
+    #[serde(default, alias = "group_id")]
+    parent_group: Option<i64>,
+    #[serde(default)]
+    parent_id: Option<i64>,
+    #[serde(default)]
+    parent_path: Option<String>,
+}
+
+fn dispatch_wps_inspect(payload: &[u8]) -> Response {
+    let req: WpsInspectRequest = match serde_json::from_slice(payload) {
+        Ok(r) => r,
+        Err(e) => return error(STATUS_BAD_REQUEST, format!("invalid wps-inspect JSON request: {e}")),
+    };
+    if let Err(e) = (|| -> Result<()> {
+        ensure!(!req.storage.trim().is_empty(), "wps-inspect storage path is empty");
+        validate_opt_str_field(&req.storage, MAX_PATH_BYTES, "storage path")?;
+        if let Some(ref s) = req.state {
+            validate_opt_str_field(s, MAX_PATH_BYTES, "state path")?;
+        }
+        if let Some(ref p) = req.parent_path {
+            validate_opt_str_field(p, MAX_PATH_BYTES, "parent_path")?;
+        }
+        ensure!(req.max_depth <= 64, "wps-inspect max_depth exceeds bound");
+        ensure!(req.max_nodes <= 20_000, "wps-inspect max_nodes exceeds bound");
+        Ok(())
+    })() {
+        return error(STATUS_BAD_REQUEST, format!("{e:#}"));
+    }
+
+    let result = (|| -> Result<Vec<u8>> {
+        let config = crate::remote_store::Config::read(Path::new(req.storage.trim()))?;
+        let parent_path = req.parent_path.as_deref().unwrap_or("");
+        let wants_children = req
+            .mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("children"))
+            || req.parent_group.is_some()
+            || req.parent_id.is_some()
+            || !parent_path.is_empty();
+        let value = if wants_children {
+            let group = req.parent_group.ok_or_else(|| {
+                anyhow::anyhow!("parent_group is required when parent_id, parent_path, or mode=children is given")
+            })?;
+            let pid = req.parent_id.unwrap_or(0);
+            ensure!(pid >= 0, "parent_id must be zero or a positive WPS file id");
+            crate::wps::ops::inspect_children(&config, group, pid, parent_path, req.max_depth, req.max_nodes)?
+        } else {
+            crate::wps::ops::inspect(&config, req.max_depth, req.max_nodes)?
+        };
+        serde_json::to_vec(&value).context("serialize wps-inspect response")
+    })();
+
+    match result {
+        Ok(bytes) => ok(bytes),
+        Err(e) => error(STATUS_ERROR, format!("{e:#}")),
+    }
+}
+
+fn ipc_saved_card_test_guard(backend: &str, write: bool, mode: Option<&str>) -> Result<bool> {
+    match mode {
+        None => Ok(false),
+        Some("wps") => {
+            ensure!(backend == "wps" && !write, "Saved WPS card requires read-only WPS verification");
+            Ok(true)
+        }
+        Some("onedrive") => {
+            ensure!(backend == "onedrive" && !write, "Saved OneDrive card requires read-only OneDrive verification");
+            Ok(true)
+        }
+        Some("google-drive") => {
+            ensure!(backend == "google-drive" && !write, "Saved Google Drive card requires read-only Google Drive verification");
+            Ok(true)
+        }
+        Some("other") => {
+            ensure!(backend != "onedrive", "Use the OneDrive connection test for this configuration");
+            ensure!(
+                !matches!(backend, "wps" | "google-drive") && write,
+                "Saved storage card does not authorize WPS or Google Drive writes"
+            );
+            Ok(false)
+        }
+        Some(_) => bail!("Unsupported saved-card verification mode"),
+    }
+}
+
+#[derive(Deserialize)]
+struct CliJsonRpcRequest {
+    #[serde(alias = "command")]
+    op: String,
+    #[serde(default)]
+    params: serde_json::Value,
+    #[serde(default)]
+    secret: Option<String>,
+}
+
+fn dispatch_cli_json_rpc(payload: &[u8]) -> Response {
+    let req: CliJsonRpcRequest = match serde_json::from_slice(payload) {
+        Ok(r) => r,
+        Err(e) => return error(STATUS_BAD_REQUEST, format!("invalid cli-json-rpc request: {e}")),
+    };
+    let _transient_secret = req.secret.map(Zeroizing::new);
+    let op = req.op.trim().to_ascii_lowercase();
+    let params = &req.params;
+
+    let req_str = |key: &str| -> Result<String> {
+        let s = params
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .with_context(|| format!("missing required string parameter '{key}'"))?;
+        validate_opt_str_field(s, MAX_PATH_BYTES, key)?;
+        Ok(s.to_owned())
+    };
+    let opt_str = |key: &str| -> Result<Option<String>> {
+        match params.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(v) => {
+                let s = v.as_str().with_context(|| format!("parameter '{key}' must be a string"))?;
+                validate_opt_str_field(s, MAX_PATH_BYTES, key)?;
+                Ok(opt_non_empty(s).map(str::to_owned))
+            }
+        }
+    };
+
+    let result: Result<serde_json::Value> = match op.as_str() {
+        "ping" => Ok(serde_json::json!({
+            "ok": true,
+            "protocol_version": PROTOCOL_VERSION,
+            "max_concurrent_clients": MAX_CONCURRENT_CLIENTS,
+            "ops": [
+                OP_MOUNT_STATUS,
+                OP_SHELL_LOOKUP,
+                OP_STORAGE_USAGE,
+                OP_QUIT,
+                OP_STORAGE_USAGE_V2,
+                OP_PROCESSOR_POLICY,
+                OP_WPS_INSPECT,
+                OP_CLI_JSON_RPC
+            ]
+        })),
+        "mount-unmount" | "unmount" => (|| -> Result<serde_json::Value> {
+            let mountpoint = req_str("mountpoint")?;
+            crate::vfs_mount::run_unmount(crate::vfs_mount::UnmountArgs {
+                mountpoint: mountpoint.clone(),
+                json: true,
+            })?;
+            Ok(serde_json::json!({"ok": true, "mountpoint": mountpoint}))
+        })(),
+        "storage-test" => (|| -> Result<serde_json::Value> {
+            let storage = req_str("storage")?;
+            let write = params.get("write").and_then(|v| v.as_bool()).unwrap_or(false);
+            let saved_card_mode = opt_str("saved_card_mode")?;
+            let config = crate::remote_store::Config::read(Path::new(&storage))?;
+            let saved_readonly = ipc_saved_card_test_guard(&config.backend, write, saved_card_mode.as_deref())?;
+            if config.backend == "onedrive" {
+                crate::onedrive::Drive::open(&config)?.connection_test(write)?;
+            } else if config.backend == "google-drive" {
+                ensure!(!write, "Google Drive storage-test is read-only. Omit --write.");
+                crate::google_drive::test_connection(&config)?;
+            } else if saved_readonly {
+                crate::wps::ops::saved_card_readonly_connection_test(&config)?;
+            } else if config.backend == "wps" {
+                crate::wps::ops::connection_test(&config, write)?;
+            } else {
+                let store = config.open()?;
+                store.list("")?;
+                if write {
+                    let path = format!(".cloudsync-connection-test-{}", crate::model::new_id());
+                    let bytes = b"CloudSync storage connection test";
+                    let check = (|| -> Result<()> {
+                        store.put_bytes(&path, bytes)?;
+                        ensure!(
+                            store.read_all(&path)?.as_slice() == bytes,
+                            "storage connection test read-back differs"
+                        );
+                        Ok(())
+                    })();
+                    let cleanup = store.delete_file(&path);
+                    check?;
+                    cleanup?;
+                }
+            }
+            Ok(serde_json::json!({"ok": true, "backend": config.backend, "write": write}))
+        })(),
+        "wps-test-status" => (|| -> Result<serde_json::Value> {
+            let storage = req_str("storage")?;
+            let name = req_str("name")?;
+            let config = crate::remote_store::Config::read(Path::new(&storage))
+                .map_err(|_| anyhow::anyhow!("WPS test status unknown (configuration unavailable)"))?;
+            let status = crate::wps::ops::connection_test_status(&config, &name)?;
+            Ok(serde_json::json!({"ok": true, "status": status}))
+        })(),
+        "wps-inspect-pending" => {
+            #[cfg(windows)]
+            {
+                (|| -> Result<serde_json::Value> {
+                    let root = req_str("root")?;
+                    let state = req_str("state")?;
+                    let inspect = params.get("inspect").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let max_bytes = params
+                        .get("max_bytes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1073741824);
+                    let out = crate::wps::sync::inspect_local_replace_pending(
+                        Path::new(&root),
+                        Path::new(&state),
+                        inspect,
+                        max_bytes,
+                    )?;
+                    serde_json::to_value(out).context("serialize wps-inspect-pending result")
+                })()
+            }
+            #[cfg(not(windows))]
+            {
+                Err(anyhow::anyhow!("wps-inspect-pending is only supported on Windows"))
+            }
+        }
+        "direct-selection-list" => (|| -> Result<serde_json::Value> {
+            use crate::direct_remote_selection::{DirectFolderQuery, DirectRemoteSelectionSession};
+            let root = PathBuf::from(req_str("root")?);
+            let state = PathBuf::from(req_str("state")?);
+            let storage = opt_str("storage")?;
+            let search = opt_str("search")?.unwrap_or_default();
+            let page_size = params
+                .get("page_size")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(200)
+                .clamp(1, 2000) as usize;
+            let all_pages = params.get("all_pages").and_then(|v| v.as_bool()).unwrap_or(false);
+            let initial_continuation = opt_str("continuation")?.unwrap_or_default();
+            let cfg = storage
+                .as_deref()
+                .map(|p| crate::remote_store::Config::read(Path::new(p)))
+                .transpose()?;
+            let mut session = DirectRemoteSelectionSession::open(&root, &state, cfg.as_ref())?;
+            let binding = session.binding().clone();
+            let parent_cursor = session.root_node().cursor.clone();
+            if !all_pages {
+                let page = session.load(
+                    &binding,
+                    DirectFolderQuery {
+                        parent_cursor,
+                        continuation: initial_continuation,
+                        search,
+                        page_size: Some(page_size),
+                    },
+                )?;
+                serde_json::to_value(page).context("serialize direct-selection page")
+            } else {
+                let mut continuation = initial_continuation;
+                let mut entries = Vec::new();
+                let mut pages_fetched = 0usize;
+                loop {
+                    let page = session.load(
+                        &binding,
+                        DirectFolderQuery {
+                            parent_cursor: parent_cursor.clone(),
+                            continuation,
+                            search: search.clone(),
+                            page_size: Some(page_size),
+                        },
+                    )?;
+                    pages_fetched += 1;
+                    entries.extend(page.entries);
+                    if page.continuation.is_empty() || pages_fetched >= 256 {
+                        break;
+                    }
+                    continuation = page.continuation;
+                }
+                Ok(serde_json::json!({
+                    "binding": binding,
+                    "search": search,
+                    "pages_fetched": pages_fetched,
+                    "total_entries": entries.len(),
+                    "entries": entries
+                }))
+            }
+        })(),
+        "shell-exclude" => (|| -> Result<serde_json::Value> {
+            let path = req_str("path")?;
+            let include = params.get("include").and_then(|v| v.as_bool()).unwrap_or(false);
+            let report_refresh = params.get("report_refresh").and_then(|v| v.as_bool()).unwrap_or(false);
+            let registry = Registry::user()?;
+            if report_refresh {
+                serde_json::to_value(registry.exclude_report(Path::new(&path), !include)?)
+                    .context("serialize shell-exclude report")
+            } else {
+                serde_json::to_value(registry.exclude(Path::new(&path), !include)?)
+                    .context("serialize shell-exclude result")
+            }
+        })(),
+        "check-update" => (|| -> Result<serde_json::Value> {
+            let desktop = req_str("desktop")?;
+            let download = params.get("download").and_then(|v| v.as_bool()).unwrap_or(false);
+            let out = crate::update::check(Path::new(&desktop), download)?;
+            serde_json::to_value(out).context("serialize check-update result")
+        })(),
+        other => return error(STATUS_BAD_REQUEST, format!("unsupported cli-json-rpc operation '{other}'")),
+    };
+
+    match result.and_then(|v| serde_json::to_vec(&v).context("serialize cli-json-rpc response")) {
+        Ok(bytes) => ok(bytes),
+        Err(e) => error(STATUS_ERROR, format!("{e:#}")),
+    }
+}
+
+/// Execute one operation synchronously.  Called on a Tokio blocking worker
+/// thread by the multi-pipe server, and directly by parity tests.
 pub fn dispatch(op: u8, payload: &[u8]) -> Response {
     match op {
         OP_MOUNT_STATUS => {
@@ -595,9 +1313,7 @@ pub fn dispatch(op: u8, payload: &[u8]) -> Response {
         OP_STORAGE_USAGE => match read_single_path(payload) {
             Err(e) => error(STATUS_BAD_REQUEST, format!("{e:#}")),
             Ok(root) => {
-                // Local-volume report only.  No storage config or secrets are
-                // read by this operation; the desktop keeps `--storage` calls
-                // on the existing CLI fallback path.
+                // Local-volume report only (legacy v1 binary schema).
                 let report = capacity::report(Some(Path::new(&root)), None);
                 match encode_storage_usage(&report) {
                     Ok(p) => ok(p),
@@ -605,6 +1321,10 @@ pub fn dispatch(op: u8, payload: &[u8]) -> Response {
                 }
             }
         },
+        OP_STORAGE_USAGE_V2 => dispatch_storage_usage_v2(payload),
+        OP_PROCESSOR_POLICY => dispatch_processor_policy(payload),
+        OP_WPS_INSPECT => dispatch_wps_inspect(payload),
+        OP_CLI_JSON_RPC => dispatch_cli_json_rpc(payload),
         other => error(STATUS_UNKNOWN_OP, format!("unsupported IPC operation {other}")),
     }
 }
@@ -633,43 +1353,109 @@ fn validate_pipe_name(name: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
-async fn serve_pipe(pipe_name: &str, once: bool) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+fn create_pipe_instance(pipe_name: &str, first: bool) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
     use tokio::net::windows::named_pipe::ServerOptions;
+    ServerOptions::new()
+        .first_pipe_instance(first)
+        .reject_remote_clients(true)
+        .max_instances(MAX_CONCURRENT_CLIENTS + 16)
+        .create(pipe_name)
+}
+
+#[cfg(windows)]
+async fn serve_pipe(pipe_name: &str, once: bool) -> Result<()> {
+    use tokio::sync::{Notify, Semaphore};
+    use tokio::task::JoinSet;
 
     validate_pipe_name(pipe_name)?;
     // first_pipe_instance(true): fail instead of attaching to a pre-existing
     // pipe with the same random name.
-    let mut server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .create(pipe_name)
+    let mut server = create_pipe_instance(pipe_name, true)
         .with_context(|| format!("create named pipe {pipe_name}"))?;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_notify = Arc::new(Notify::new());
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
+    let mut tasks = JoinSet::new();
+
     loop {
-        server.connect().await.context("accept IPC client")?;
-        // Create the next instance before serving the current client so a
-        // reconnect after a dropped connection can be accepted immediately.
-        let next = ServerOptions::new().create(pipe_name).context("create next named pipe instance")?;
-        let mut conn = server;
-        server = next;
-        let quit = serve_connection(&mut conn, once).await.unwrap_or(false);
-        if quit || once {
+        if shutdown.load(Ordering::Acquire) {
             break;
         }
+        // Reap finished connection tasks opportunistically.
+        while tasks.try_join_next().is_some() {}
+
+        let permit = tokio::select! {
+            p = permits.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+            _ = shutdown_notify.notified() => break,
+        };
+        if shutdown.load(Ordering::Acquire) {
+            drop(permit);
+            break;
+        }
+
+        let accepted = tokio::select! {
+            res = server.connect() => res,
+            _ = shutdown_notify.notified() => {
+                drop(permit);
+                break;
+            }
+        };
+        accepted.context("accept IPC client")?;
+
+        if once {
+            let _ = serve_connection(&mut server, &shutdown, &shutdown_notify).await;
+            drop(permit);
+            break;
+        }
+
+        // Create the next listening instance BEFORE spawning the accepted
+        // client so concurrent channels can connect with zero gap.
+        let next = create_pipe_instance(pipe_name, false)
+            .context("create next named pipe instance")?;
+        let mut conn = server;
+        server = next;
+
+        let conn_shutdown = Arc::clone(&shutdown);
+        let conn_notify = Arc::clone(&shutdown_notify);
+        tasks.spawn(async move {
+            let _permit = permit;
+            let _ = serve_connection(&mut conn, &conn_shutdown, &conn_notify).await;
+        });
     }
+
+    drop(server);
+    let drain = async {
+        while tasks.join_next().await.is_some() {}
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
     Ok(())
 }
 
 #[cfg(windows)]
 async fn serve_connection(
     conn: &mut tokio::net::windows::named_pipe::NamedPipeServer,
-    once: bool,
+    shutdown: &Arc<AtomicBool>,
+    shutdown_notify: &Arc<tokio::sync::Notify>,
 ) -> Result<bool> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         let mut header = [0u8; HEADER_LEN];
-        if let Err(e) = conn.read_exact(&mut header).await {
+        let read_res = tokio::select! {
+            res = conn.read_exact(&mut header) => res,
+            _ = shutdown_notify.notified() => return Ok(true),
+        };
+        if let Err(e) = read_res {
             return match e.kind() {
-                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset => Ok(false),
+                std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset => Ok(false),
                 _ => Err(e).context("read IPC request header"),
             };
         }
@@ -684,9 +1470,11 @@ async fn serve_connection(
                 return Ok(false);
             }
         };
-        let mut payload = vec![0u8; header.payload_len];
+        let mut payload = Zeroizing::new(vec![0u8; header.payload_len]);
         if header.payload_len > 0 {
-            conn.read_exact(&mut payload).await.context("read IPC request payload")?;
+            conn.read_exact(payload.as_mut_slice())
+                .await
+                .context("read IPC request payload")?;
         }
         if header.op == OP_QUIT {
             if !payload.is_empty() {
@@ -697,16 +1485,20 @@ async fn serve_connection(
                 }
                 return Ok(false);
             }
+            shutdown.store(true, Ordering::Release);
+            shutdown_notify.notify_waiters();
             let frame = encode_response_frame(header.op, &ok(Vec::new()))?;
             conn.write_all(&frame).await.context("write IPC quit response")?;
             let _ = conn.flush().await;
             return Ok(true);
         }
-        let response = dispatch(header.op, &payload);
-        let frame = encode_response_frame(header.op, &response)?;
+        let op = header.op;
+        let response = tokio::task::spawn_blocking(move || dispatch(op, payload.as_slice()))
+            .await
+            .unwrap_or_else(|e| error(STATUS_ERROR, format!("IPC worker task failed: {e}")));
+        let frame = encode_response_frame(op, &response)?;
         conn.write_all(&frame).await.context("write IPC response")?;
         conn.flush().await.context("flush IPC response")?;
-        let _ = once;
     }
 }
 
@@ -740,12 +1532,15 @@ fn advertise_query_role() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Run the read-only IPC server on `pipe_name`.  `once=true` exits after the
-/// first client disconnects (tests); the desktop uses the persistent default.
+/// Run the persistent multi-pipe IPC server on `pipe_name`.  `once=true` exits
+/// after the first client disconnects (tests); the desktop uses the persistent
+/// multi-client default.
 pub fn run_server(pipe_name: &str, once: bool) -> Result<()> {
     #[cfg(windows)]
     {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .max_blocking_threads(MAX_CONCURRENT_CLIENTS)
             .enable_all()
             .build()
             .context("create IPC server runtime")?;
@@ -1055,6 +1850,314 @@ mod tests {
         assert_eq!(response.status, STATUS_OK);
         assert!(response.payload.is_empty());
         drop(second);
+        tokio::time::timeout(Duration::from_secs(5), server).await.expect("server task timed out").unwrap().unwrap();
+    }
+
+    #[test]
+    fn storage_usage_v2_and_cli_json_rpc_dispatch_parity() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("sample.bin"), vec![3u8; 2048]).unwrap();
+
+        // Compact 3-string form (local root)
+        let req = encode_storage_usage_v2_request(&root.to_string_lossy(), "", "").unwrap();
+        let resp = dispatch(OP_STORAGE_USAGE_V2, &req);
+        assert_eq!(resp.status, STATUS_OK);
+        let report: UsageReport = serde_json::from_slice(&resp.payload).unwrap();
+        assert_eq!(report.state, "ok");
+        assert_eq!(report.backend, "local");
+        assert_eq!(report.source, "local-volume");
+        assert_eq!(report.workspace_bytes, Some(2048));
+
+        // Local storage config form
+        let storage_root = temp.path().join("remote-local");
+        std::fs::create_dir_all(&storage_root).unwrap();
+        let storage_cfg = temp.path().join("local-storage.json");
+        std::fs::write(
+            &storage_cfg,
+            serde_json::to_vec(&json!({
+                "backend": "local",
+                "options": { "root": storage_root.to_string_lossy() }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let req2 = encode_storage_usage_v2_request(
+            &root.to_string_lossy(),
+            &storage_cfg.to_string_lossy(),
+            "",
+        )
+        .unwrap();
+        let resp2 = dispatch(OP_STORAGE_USAGE_V2, &req2);
+        assert_eq!(resp2.status, STATUS_OK);
+        let report2: UsageReport = serde_json::from_slice(&resp2.payload).unwrap();
+        assert_eq!(report2.state, "ok");
+        assert_eq!(report2.backend, "local");
+        assert_eq!(report2.workspace_bytes, Some(2048));
+
+        // Empty targets rejected cleanly with STATUS_BAD_REQUEST
+        let empty = encode_storage_usage_v2_request("", "", "").unwrap();
+        assert_eq!(dispatch(OP_STORAGE_USAGE_V2, &empty).status, STATUS_BAD_REQUEST);
+
+        // CLI JSON RPC allowlist: ping + local storage-test + rejection of unknown op
+        let ping_resp = dispatch(OP_CLI_JSON_RPC, br#"{"op":"ping"}"#);
+        assert_eq!(ping_resp.status, STATUS_OK);
+        let ping_val: serde_json::Value = serde_json::from_slice(&ping_resp.payload).unwrap();
+        assert_eq!(ping_val["ok"], true);
+        assert_eq!(ping_val["protocol_version"], PROTOCOL_VERSION);
+
+        let st_req = serde_json::to_vec(&json!({
+            "op": "storage-test",
+            "params": { "storage": storage_cfg.to_string_lossy(), "write": true }
+        }))
+        .unwrap();
+        let st_resp = dispatch(OP_CLI_JSON_RPC, &st_req);
+        assert_eq!(st_resp.status, STATUS_OK, "storage-test failed: {}", String::from_utf8_lossy(&st_resp.payload));
+        let st_val: serde_json::Value = serde_json::from_slice(&st_resp.payload).unwrap();
+        assert_eq!(st_val["ok"], true);
+        assert_eq!(st_val["backend"], "local");
+
+        assert_eq!(
+            dispatch(OP_CLI_JSON_RPC, br#"{"op":"arbitrary-shell-exec"}"#).status,
+            STATUS_BAD_REQUEST
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn processor_policy_ipc_roundtrip_on_internal_index_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ordinary-ws");
+        let state = root.join(crate::model::WORK).join(crate::model::INTERNAL_INDEX);
+        std::fs::create_dir_all(root.join("Docs")).unwrap();
+        std::fs::write(root.join("Docs").join("note.txt"), b"hello").unwrap();
+
+        let call_policy = |req: serde_json::Value| -> (u8, serde_json::Value) {
+            let bytes = serde_json::to_vec(&req).unwrap();
+            let resp = dispatch(OP_PROCESSOR_POLICY, &bytes);
+            let parsed = if resp.status == STATUS_OK {
+                serde_json::from_slice(&resp.payload).unwrap()
+            } else {
+                json!({"error": String::from_utf8_lossy(&resp.payload)})
+            };
+            (resp.status, parsed)
+        };
+
+        // 1. get (before any save, with internal index state dir not yet created)
+        let (st, snap0) = call_policy(json!({
+            "action": "get",
+            "root": root.to_string_lossy(),
+            "state": state.to_string_lossy(),
+            "target": "Docs"
+        }));
+        assert_eq!(st, STATUS_OK, "get failed: {snap0}");
+        assert_eq!(snap0["policy_revision"], 0);
+        assert_eq!(snap0["split_revision"], 0);
+        assert_eq!(snap0["default"]["compression"], "off");
+
+        // 2. set-default
+        let (st, snap1) = call_policy(json!({
+            "action": "set-default",
+            "root": root.to_string_lossy(),
+            "state": state.to_string_lossy(),
+            "expected_revision": 0,
+            "expected_split_revision": 0,
+            "compression": "gzip",
+            "content_crypt": "off",
+            "pack": "on",
+            "self_preview": "off",
+            "split_mode": "off"
+        }));
+        assert_eq!(st, STATUS_OK, "set-default failed: {snap1}");
+        assert_eq!(snap1["policy_revision"], 1);
+        assert_eq!(snap1["default"]["compression"], "gzip");
+        assert_eq!(snap1["default"]["pack"], true);
+
+        // 3. set-rule
+        let (st, snap2) = call_policy(json!({
+            "action": "set-rule",
+            "root": root.to_string_lossy(),
+            "state": state.to_string_lossy(),
+            "expected_revision": 1,
+            "expected_split_revision": 0,
+            "kind": "directory",
+            "path": "Docs",
+            "compression": "zstd",
+            "content_crypt": "inherit",
+            "pack": "off",
+            "self_preview": "inherit",
+            "split_mode": "rclone_simple_json",
+            "target": "Docs"
+        }));
+        assert_eq!(st, STATUS_OK, "set-rule failed: {snap2}");
+        assert_eq!(snap2["policy_revision"], 2);
+        assert_eq!(snap2["split_revision"], 1);
+        assert_eq!(snap2["target"]["effective"]["compression"], "zstd");
+        assert_eq!(snap2["target"]["effective"]["pack"], false);
+        assert_eq!(snap2["target"]["effective"]["split_mode"], "rclone_simple_json");
+
+        // Stale CAS revision fails with STATUS_ERROR
+        let (st, err_body) = call_policy(json!({
+            "action": "remove-rule",
+            "root": root.to_string_lossy(),
+            "state": state.to_string_lossy(),
+            "expected_revision": 0,
+            "expected_split_revision": 1,
+            "kind": "directory",
+            "path": "Docs"
+        }));
+        assert_eq!(st, STATUS_ERROR, "stale CAS should fail: {err_body}");
+
+        // 4. remove-rule
+        let (st, snap3) = call_policy(json!({
+            "action": "remove-rule",
+            "root": root.to_string_lossy(),
+            "state": state.to_string_lossy(),
+            "expected_revision": 2,
+            "expected_split_revision": 1,
+            "kind": "directory",
+            "path": "Docs",
+            "target": "Docs"
+        }));
+        assert_eq!(st, STATUS_OK, "remove-rule failed: {snap3}");
+        assert_eq!(snap3["policy_revision"], 3);
+        assert_eq!(snap3["split_revision"], 2);
+        assert_eq!(snap3["rules"].as_array().unwrap().len(), 0);
+        assert_eq!(snap3["target"]["effective"]["compression"], "gzip");
+        assert_eq!(snap3["target"]["effective"]["split_mode"], "off");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_pipe_concurrent_slow_channel_does_not_block_fast_channel() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let pipe = format!(r"\\.\pipe\cloudsync-ipc-multipipe-test-{}", uuid::Uuid::new_v4());
+        let server_pipe = pipe.clone();
+        let server = tokio::spawn(async move { serve_pipe(&server_pipe, false).await });
+
+        // Local mock CloudSync Server that intentionally holds /v1/storage/usage for 450ms.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_task = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") && req_buf.len() < 8192 {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+            }
+            let req_text = String::from_utf8_lossy(&req_buf);
+            assert!(
+                req_text.to_ascii_lowercase().contains("authorization: bearer transient-test-token"),
+                "unexpected request headers: {req_text}"
+            );
+            std::thread::sleep(Duration::from_millis(450));
+            let body = serde_json::to_string(&json!({
+                "version": 1,
+                "state": "ok",
+                "backend": "cloudsync-server",
+                "source": "remote-volume",
+                "total_bytes": 1000000,
+                "used_bytes": 250000,
+                "free_bytes": 750000,
+                "percent_used": 25.0,
+                "workspace_bytes": 1024,
+                "detail": "mock slow server",
+                "error": null,
+                "collected_at": 1700000000
+            }))
+            .unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        async fn connect(pipe: &str) -> tokio::net::windows::named_pipe::NamedPipeClient {
+            let started = Instant::now();
+            loop {
+                match ClientOptions::new().open(pipe) {
+                    Ok(c) => return c,
+                    Err(_) if started.elapsed() < Duration::from_secs(5) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    Err(e) => panic!("connect failed: {e}"),
+                }
+            }
+        }
+        async fn exchange(client: &mut tokio::net::windows::named_pipe::NamedPipeClient, op: u8, payload: &[u8]) -> Result<Response> {
+            let frame = encode_request(op, payload)?;
+            client.write_all(&frame).await?;
+            client.flush().await?;
+            let mut header = [0u8; HEADER_LEN];
+            client.read_exact(&mut header).await?;
+            let h = decode_response_header(&header)?;
+            assert_eq!(h.op, op);
+            let mut payload = vec![0u8; h.payload_len];
+            if h.payload_len > 0 {
+                client.read_exact(&mut payload).await?;
+            }
+            Ok(Response { status: h.status, payload })
+        }
+
+        let mut chan_a = connect(&pipe).await;
+        let mut chan_b = connect(&pipe).await;
+
+        let slow_payload = encode_storage_usage_v2_extended_request(
+            STORAGE_USAGE_KIND_SERVER_API,
+            "",
+            "",
+            "",
+            &format!("http://{addr}"),
+            "",
+            "transient-test-token",
+        )
+        .unwrap();
+
+        // Start slow network quota RPC on Channel B.
+        let slow_fut = tokio::spawn(async move {
+            let r = exchange(&mut chan_b, OP_STORAGE_USAGE_V2, &slow_payload).await.unwrap();
+            (chan_b, r)
+        });
+
+        // Give Channel B 60ms to enter the blocking HTTP wait, then fire 8 fast
+        // OP_MOUNT_STATUS requests on Channel A and verify they finish well before
+        // Channel B's 450ms HTTP sleep completes!
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let fast_started = Instant::now();
+        for _ in 0..8 {
+            let resp = exchange(&mut chan_a, OP_MOUNT_STATUS, &[]).await.unwrap();
+            assert_eq!(resp.status, STATUS_OK);
+            assert!(decode_mount_status(&resp.payload).is_ok());
+        }
+        let fast_elapsed = fast_started.elapsed();
+        assert!(
+            fast_elapsed < Duration::from_millis(250),
+            "Channel A was blocked by slow Channel B (elapsed={fast_elapsed:?})"
+        );
+
+        let (chan_b, slow_resp) = slow_fut.await.unwrap();
+        assert_eq!(slow_resp.status, STATUS_OK);
+        let report: UsageReport = serde_json::from_slice(&slow_resp.payload).unwrap();
+        assert_eq!(report.state, "ok");
+        assert_eq!(report.backend, "cloudsync-server");
+        assert_eq!(report.total_bytes, Some(1_000_000));
+        assert_eq!(report.used_bytes, Some(250_000));
+
+        // Clean shutdown while chan_b is still open (tests shutdown_notify wakes idle sibling!).
+        let quit_resp = exchange(&mut chan_a, OP_QUIT, &[]).await.unwrap();
+        assert_eq!(quit_resp.status, STATUS_OK);
+        drop(chan_a);
+        drop(chan_b);
+        http_task.join().unwrap();
         tokio::time::timeout(Duration::from_secs(5), server).await.expect("server task timed out").unwrap().unwrap();
     }
 }

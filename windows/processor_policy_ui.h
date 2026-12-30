@@ -116,26 +116,70 @@ inline std::wstring json_str(JsonObj const& obj, wchar_t const* key, std::wstrin
     return std::wstring(val.GetString());
 }
 
+inline std::wstring strip_verbatim_prefix(std::wstring path) {
+    if (path.starts_with(L"\\\\?\\UNC\\") || path.starts_with(L"\\\\?\\unc\\")) {
+        return L"\\\\" + path.substr(8);
+    }
+    if (path.starts_with(L"\\\\?\\")) {
+        return path.substr(4);
+    }
+    return path;
+}
+
+inline bool workspace_roots_match(std::wstring const& returned, fs::path const& expected) {
+    if (returned.empty() || expected.empty()) return false;
+    auto a = strip_verbatim_prefix(returned);
+    auto b = strip_verbatim_prefix(expected.wstring());
+    if (setup_ui::path_within(a, b) && setup_ui::path_within(b, a)) return true;
+    std::error_code ec;
+    if (fs::equivalent(fs::path(returned), expected, ec) && !ec) return true;
+    ec.clear();
+    auto ca = strip_verbatim_prefix(fs::weakly_canonical(fs::path(returned), ec).wstring());
+    if (ec) ca = a;
+    ec.clear();
+    auto cb = strip_verbatim_prefix(fs::weakly_canonical(expected, ec).wstring());
+    if (ec) cb = b;
+    return setup_ui::path_within(ca, cb) && setup_ui::path_within(cb, ca);
+}
+
+inline bool is_native_server_mode_label(std::wstring const& modeLabel) {
+    if (modeLabel.empty()) return false;
+    std::wstring low = modeLabel;
+    std::transform(low.begin(), low.end(), low.begin(), towlower);
+    return low.find(L"cloudsync server") != std::wstring::npos ||
+           low.find(L"cloudsync 服务器") != std::wstring::npos ||
+           low == L"native";
+}
+
 inline std::wstring safe_cli_error(std::string const& raw, DWORD exitCode) {
     if (raw.find("managed profile shared master required") != std::string::npos) return L"master-required";
+    if (raw.find("transform_crypt_password") != std::string::npos) return L"wps-crypt-password-required";
     if (raw.find("configuration-preview only") != std::string::npos) return L"ordinary-preview-only";
     if (raw.find("revision conflict") != std::string::npos || raw.find("generation") != std::string::npos) return L"revision-conflict";
     if (raw.find("outside workspace root") != std::string::npos || raw.find("escaped workspace root") != std::string::npos) return L"outside-workspace";
     if (raw.find("differs from on-disk item kind") != std::string::npos) return L"kind-mismatch";
-    if (raw.find("reparse point") != std::string::npos || raw.find("symlink") != std::string::npos) return L"reparse-point";
+    if (raw.find("reparse point") != std::string::npos || raw.find("symlink") != std::string::npos || raw.find("unsafe local file type") != std::string::npos) return L"reparse-point";
     if (raw.find("set-default") != std::string::npos) return L"root-needs-default";
-    if (raw.find("storage") != std::string::npos && (raw.find("not found") != std::string::npos || raw.find("no such file") != std::string::npos)) return L"storage-unavailable";
+    if (raw.find("must be disjoint") != std::string::npos || raw.find("workspace root unavailable") != std::string::npos || raw.find("state directory unavailable") != std::string::npos) return L"invalid-local-path";
+    if (raw.find("parse storage configuration") != std::string::npos || raw.find("missing backend field") != std::string::npos) return L"storage-invalid";
+    if (raw.find("storage") != std::string::npos && (raw.find("not found") != std::string::npos || raw.find("no such file") != std::string::npos || raw.find("cannot find") != std::string::npos)) return L"storage-unavailable";
     if (raw.find("invalid") != std::string::npos || raw.find("reserved") != std::string::npos) return L"invalid-path-or-rule";
     return L"cli-exit-" + std::to_wstring(exitCode);
 }
 
 inline std::wstring friendly_error(std::wstring const& code) {
+    if (code == L"wps-crypt-password-required")
+        return tr_text(L"Content encryption on WPS 365 requires an encryption password (transform_crypt_password) in the WPS storage configuration first.",
+                       L"在 WPS 365 上开启内容加密前，请先在 WPS 存储配置中设置加密密码（transform_crypt_password）。");
     if (code == L"ordinary-preview-only")
         return tr_text(L"This storage configuration currently supports policy preview only. Bind a supported storage backend or update the companion to save changes.",
                        L"当前存储配置仅支持策略预览。请绑定受支持的存储后端或更新配套程序后再保存修改。");
     if (code == L"storage-unavailable")
         return tr_text(L"The bound storage configuration file was not found. Re-save your workspace settings and refresh.",
                        L"未找到当前工作区绑定的存储配置文件，请在工作区设置中重新保存连接配置后刷新。");
+    if (code == L"storage-invalid")
+        return tr_text(L"The bound storage configuration file could not be parsed. Re-save your storage settings in Workspaces and refresh.",
+                       L"无法解析当前工作区绑定的存储配置文件，请在“工作区”中重新保存存储配置后刷新。");
     if (code == L"master-required")
         return tr_text(L"The protected shared master key is unavailable. Enter the shared master key in the Managed Local window first.",
                        L"未找到本机受保护的共享主密钥，请先在受管理本地仓库窗口输入共享主密钥。");
@@ -309,6 +353,121 @@ inline std::wstring build_cli_command(fs::path const& executable, CliRequest con
     return command;
 }
 
+inline PolicySnapshot parse_policy_receipt(std::string const& rawOut);
+
+// desktop_ipc.h reports every failure as `false` plus a message.  Classify the
+// message so callers only fall back to spawning the CLI when the request never
+// reached (or was never executed by) the resident IPC server.
+enum class IpcFailureKind {
+    Transport,          // never delivered / never executed: CLI fallback is safe
+    TransportAfterSend, // delivered, response lost: a mutation may have applied
+    Server,             // server executed the request and reported an error
+};
+
+inline IpcFailureKind classify_ipc_failure(std::wstring const& error) {
+    if (error.empty()) return IpcFailureKind::Transport;
+    if (error.starts_with(L"IPC response ")) return IpcFailureKind::TransportAfterSend;
+    constexpr wchar_t const* transport[] = {
+        L"IPC request ",
+        L"desktop IPC server ",
+        L"cannot start the desktop IPC server",
+        L"cannot create IPC event",
+        L"cloudsync.exe is not available for desktop IPC",
+        L"Workspace retirement has paused desktop IPC",
+        L"unsupported IPC operation",
+        L"invalid processor_policy request",
+        L"invalid wps_inspect request",
+        L"invalid storage_usage_v2 ",
+        L"invalid cli_json_rpc request",
+    };
+    for (auto prefix : transport) {
+        if (error.starts_with(prefix)) return IpcFailureKind::Transport;
+    }
+    return IpcFailureKind::Server;
+}
+
+// OP_PROCESSOR_POLICY request body (field names match `ProcessorPolicyRequest`
+// in src/desktop_ipc.rs).  Mirrors build_cli_command() for the ordinary surface.
+inline std::string build_ipc_policy_request(CliRequest const& req) {
+    JsonObj obj;
+    auto str = [&](wchar_t const* key, std::wstring const& value) {
+        obj.Insert(key, JsonVal::CreateStringValue(hstring(value)));
+    };
+    switch (req.verb) {
+        case CliVerb::Get: str(L"action", L"get"); break;
+        case CliVerb::SetDefault: str(L"action", L"set-default"); break;
+        case CliVerb::SetRule: str(L"action", L"set-rule"); break;
+        case CliVerb::RemoveRule: str(L"action", L"remove-rule"); break;
+    }
+    str(L"root", req.workspace.wstring());
+    str(L"state", req.state.wstring());
+    if (!req.storageConfig.empty()) str(L"storage", req.storageConfig);
+    if (req.verb != CliVerb::Get) {
+        obj.Insert(L"expected_revision", JsonVal::CreateNumberValue(static_cast<double>(req.expectedRevision)));
+        obj.Insert(L"expected_split_revision", JsonVal::CreateNumberValue(static_cast<double>(req.expectedSplitRevision)));
+    }
+    if (req.verb == CliVerb::SetDefault) {
+        str(L"compression", req.compression);
+        str(L"content_crypt", req.contentCrypt);
+        str(L"self_preview", req.selfPreview);
+        str(L"split_mode", req.splitMode);
+        if (!req.pack.empty() && req.pack != L"inherit") str(L"pack", req.pack);
+    } else if (req.verb == CliVerb::SetRule) {
+        str(L"kind", req.kind);
+        str(L"path", req.path);
+        str(L"compression", req.compression);
+        str(L"content_crypt", req.contentCrypt);
+        str(L"self_preview", req.selfPreview);
+        str(L"split_mode", req.splitMode);
+        if (!req.pack.empty()) str(L"pack", req.pack);
+    } else if (req.verb == CliVerb::RemoveRule) {
+        str(L"kind", req.kind);
+        str(L"path", req.path);
+    }
+    if (!req.target.empty() && req.target.find(L'\0') == std::wstring::npos) str(L"target", req.target);
+    return winrt::to_string(obj.Stringify());
+}
+
+enum class IpcPolicyOutcome { Done, FallbackToCli };
+
+// Ordinary-workspace processor policy over desktop IPC Channel B.  Returns
+// FallbackToCli only when the request was provably not executed by the server.
+inline IpcPolicyOutcome run_ipc(CliRequest const& req, PolicySnapshot& out) {
+    std::string request;
+    try {
+        request = build_ipc_policy_request(req);
+    } catch (...) {
+        return IpcPolicyOutcome::FallbackToCli;
+    }
+    std::string response;
+    std::wstring error;
+    const bool ok = desktop_ipc::processor_policy_json(request, response, error, 60000);
+    if (!request.empty()) SecureZeroMemory(request.data(), request.size());
+    if (ok) {
+        out = parse_policy_receipt(response);
+        return IpcPolicyOutcome::Done;
+    }
+    switch (classify_ipc_failure(error)) {
+        case IpcFailureKind::Transport:
+            desktop_ipc::record_fallback();
+            return IpcPolicyOutcome::FallbackToCli;
+        case IpcFailureKind::TransportAfterSend:
+            if (req.verb == CliVerb::Get) {
+                desktop_ipc::record_fallback();
+                return IpcPolicyOutcome::FallbackToCli;
+            }
+            out = fail_snapshot(L"mutation-uncertain");
+            return IpcPolicyOutcome::Done;
+        case IpcFailureKind::Server:
+        default: {
+            std::string raw;
+            try { raw = winrt::to_string(hstring(error)); } catch (...) {}
+            out = fail_snapshot(safe_cli_error(raw, 1));
+            return IpcPolicyOutcome::Done;
+        }
+    }
+}
+
 inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") {
     managed_master_cache::Wipe masterWipe{master};
     if (!managed_local_manual::valid_path_text(req.state) ||
@@ -335,6 +494,13 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
     } else if (req.verb == CliVerb::RemoveRule) {
         if (!valid_cli_token(req.kind) || req.path.empty() || req.path.find(L'\0') != std::wstring::npos)
             return fail_snapshot(L"invalid-path-or-rule");
+    }
+
+    // Ordinary workspaces: resident desktop IPC first; the CLI is the transport
+    // fallback only.  Managed Local keeps its isolated master-key CLI child.
+    if (req.surface == Surface::OrdinaryWorkspace) {
+        PolicySnapshot viaIpc;
+        if (run_ipc(req, viaIpc) == IpcPolicyOutcome::Done) return viaIpc;
     }
 
     auto executable = executable_dir() / L"cloudsync.exe";
@@ -382,8 +548,10 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
     env.push_back(0);
 
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    managed_local_manual::Handle reader, writer, input;
-    if (!CreatePipe(&reader.value, &writer.value, &sa, 0) || !SetHandleInformation(reader.value, HANDLE_FLAG_INHERIT, 0))
+    managed_local_manual::Handle outReader, outWriter, errReader, errWriter, input;
+    if (!CreatePipe(&outReader.value, &outWriter.value, &sa, 0) || !SetHandleInformation(outReader.value, HANDLE_FLAG_INHERIT, 0))
+        return fail_snapshot(L"child-pipe-failed");
+    if (!CreatePipe(&errReader.value, &errWriter.value, &sa, 0) || !SetHandleInformation(errReader.value, HANDLE_FLAG_INHERIT, 0))
         return fail_snapshot(L"child-pipe-failed");
     input.value = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
     if (input.value == INVALID_HANDLE_VALUE) return fail_snapshot(L"child-input-failed");
@@ -392,8 +560,8 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
     startup.StartupInfo.cb = sizeof(startup);
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = input.value;
-    startup.StartupInfo.hStdOutput = writer.value;
-    startup.StartupInfo.hStdError = writer.value;
+    startup.StartupInfo.hStdOutput = outWriter.value;
+    startup.StartupInfo.hStdError = errWriter.value;
     SIZE_T required = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &required);
     if (!required) return fail_snapshot(L"child-handle-restriction-failed");
@@ -405,7 +573,7 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
         LPPROC_THREAD_ATTRIBUTE_LIST value;
         ~Attributes() { DeleteProcThreadAttributeList(value); }
     } attributes{startup.lpAttributeList};
-    HANDLE inherited[] = {input.value, writer.value};
+    HANDLE inherited[] = {input.value, outWriter.value, errWriter.value};
     if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof(inherited), nullptr, nullptr))
         return fail_snapshot(L"child-handle-restriction-failed");
 
@@ -425,17 +593,19 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
 
     child.value = pi.hProcess;
     thread.value = pi.hThread;
-    CloseHandle(writer.value);
-    writer.value = nullptr;
+    CloseHandle(outWriter.value);
+    outWriter.value = nullptr;
+    CloseHandle(errWriter.value);
+    errWriter.value = nullptr;
 
     auto deadline = GetTickCount64() + 60000ULL;
-    std::string raw;
+    std::string rawOut, rawErr;
     bool readFailed = false, tooLarge = false, timedOut = false;
 
-    auto drain_available = [&]() -> bool {
+    auto drain_pipe = [&](HANDLE pipe, std::string& dest, size_t maxBytes, bool trackTooLarge) -> bool {
         for (;;) {
             DWORD available = 0;
-            if (!PeekNamedPipe(reader.value, nullptr, 0, nullptr, &available, nullptr)) {
+            if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) {
                 DWORD err = GetLastError();
                 if (err != ERROR_BROKEN_PIPE && err != ERROR_PIPE_NOT_CONNECTED) {
                     readFailed = true;
@@ -445,16 +615,27 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
             if (available == 0) return true;
             char chunk[4096]{};
             DWORD n = 0;
-            if (!ReadFile(reader.value, chunk, std::min<DWORD>(available, sizeof(chunk)), &n, nullptr)) {
+            if (!ReadFile(pipe, chunk, std::min<DWORD>(available, sizeof(chunk)), &n, nullptr)) {
                 DWORD err = GetLastError();
                 if (err != ERROR_BROKEN_PIPE) readFailed = true;
                 return false;
             }
             if (n == 0) return true;
-            if (raw.size() + n <= 2u * 1024u * 1024u && !tooLarge) raw.append(chunk, n);
-            else tooLarge = true;
+            if (dest.size() + n <= maxBytes && (!trackTooLarge || !tooLarge)) {
+                dest.append(chunk, n);
+            } else if (trackTooLarge) {
+                tooLarge = true;
+            } else if (dest.size() < maxBytes) {
+                dest.append(chunk, maxBytes - dest.size());
+            }
             SecureZeroMemory(chunk, sizeof(chunk));
         }
+    };
+
+    auto drain_available = [&]() -> bool {
+        bool okOut = drain_pipe(outReader.value, rawOut, 2u * 1024u * 1024u, true);
+        bool okErr = drain_pipe(errReader.value, rawErr, 256u * 1024u, false);
+        return okOut && okErr;
     };
 
     for (;;) {
@@ -464,9 +645,9 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
         }
         if (!drain_available() && readFailed) break;
         if (WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0) {
-            // Fast-exit pipe-drain fix: child may have written and closed its stdout
+            // Fast-exit pipe-drain fix: child may have written and closed its pipes
             // between the previous PeekNamedPipe and WaitForSingleObject. Drain every
-            // remaining readable byte until PeekNamedPipe reports 0 bytes available.
+            // remaining readable byte from both stdout and stderr.
             drain_available();
             break;
         }
@@ -487,16 +668,23 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
     struct RawWipe {
         std::string& value;
         ~RawWipe() { if (!value.empty()) SecureZeroMemory(value.data(), value.size()); }
-    } rawWipe{raw};
+    } rawOutWipe{rawOut}, rawErrWipe{rawErr};
 
     if (mutationUncertain) return fail_snapshot(L"mutation-uncertain");
     if (timedOut) return fail_snapshot(L"operation-interrupted");
     if (readFailed) return fail_snapshot(L"child-read-failed");
     if (tooLarge) return fail_snapshot(L"result-too-large");
-    if (exitCode != 0) return fail_snapshot(safe_cli_error(raw, exitCode));
+    if (exitCode != 0) return fail_snapshot(safe_cli_error(!rawErr.empty() ? rawErr : rawOut, exitCode));
+    return parse_policy_receipt(rawOut);
+}
 
+inline PolicySnapshot parse_policy_receipt(std::string const& rawOut) {
     try {
-        auto json = JsonObj::Parse(winrt::to_hstring(raw));
+        size_t first = rawOut.find_first_not_of(" \t\r\n");
+        size_t last = rawOut.find_last_not_of(" \t\r\n");
+        if (first == std::string::npos || last == std::string::npos) return fail_snapshot(L"invalid-receipt");
+        auto trimmedOut = rawOut.substr(first, last - first + 1);
+        auto json = JsonObj::Parse(winrt::to_hstring(trimmedOut));
         if (json_u64(json, L"schema") != 1) return fail_snapshot(L"invalid-receipt");
         PolicySnapshot snap;
         snap.success = true;
@@ -971,6 +1159,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     std::function<void()> onOpenSetupWizardCallback;
 
     bool busy = false;
+    bool mutating = false;
     bool closed = false;
     bool qualifiedSnapshot = false;
     bool suppressRuleSelection = false;
@@ -1142,7 +1331,21 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         if (configuredHost) configuredHost.Visibility(configured ? Visibility::Visible : Visibility::Collapsed);
     }
 
-    void update_header_badges(PolicySnapshot const* snap = nullptr) {
+    enum class HeaderLoadState { Loading, Loaded, Failed };
+
+    void update_surface_summary_root(std::wstring const& rootPath) {
+        if (!surfaceSummary) return;
+        auto clean = strip_verbatim_prefix(rootPath);
+        if (clean.empty()) {
+            surfaceSummary.Text(hstring(tr_text(L"Workspace root unavailable", L"工作区根目录不可用")));
+            return;
+        }
+        auto rootLabel = tr_text(L"Workspace root: ", L"工作区根目录：") + clean;
+        surfaceSummary.Text(hstring(rootLabel));
+        ToolTipService::SetToolTip(surfaceSummary, box_value(hstring(clean)));
+    }
+
+    void update_header_badges(PolicySnapshot const* snap = nullptr, HeaderLoadState loadState = HeaderLoadState::Loading) {
         auto theme = current_theme();
         std::wstring execScope = snap ? snap->executionScope : std::wstring{};
         auto badgeText = format_backend_badge(surface, modeLabel, execScope, isConnected);
@@ -1157,11 +1360,8 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             scopeText.Text(hstring(format_execution_scope_message(surface, modeLabel, storageConfig, execScope)));
         }
         if (scopeBar) {
-            InfoBarSeverity sev = (bKind == BackendKind::ManagedLocal || bKind == BackendKind::Wps365 || bKind == BackendKind::DirectS3)
-                ? InfoBarSeverity::Informational
-                : InfoBarSeverity::Informational;
-            scopeBar.Severity(sev);
-            scopeBar.IsOpen(true);
+            scopeBar.Severity(InfoBarSeverity::Informational);
+            scopeBar.IsOpen(loadState != HeaderLoadState::Failed);
         }
 
         if (snap && snap->success) {
@@ -1189,9 +1389,16 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
                 keyReadinessPill.set(keyStr, PillTone::Warning, theme);
                 if (keyReadinessPill.border) Automation::AutomationProperties::SetName(keyReadinessPill.border, hstring(keyStr));
             }
+        } else if (loadState == HeaderLoadState::Failed) {
+            revisionPill.set(tr_text(L"Policy v—", L"策略 v—"), PillTone::Neutral, theme);
+            auto failStr = tr_text(L"Load failed", L"读取失败");
+            keyReadinessPill.set(failStr, PillTone::Warning, theme);
+            if (keyReadinessPill.border) Automation::AutomationProperties::SetName(keyReadinessPill.border, hstring(failStr));
         } else {
             revisionPill.set(tr_text(L"Policy v—", L"策略 v—"), PillTone::Neutral, theme);
-            keyReadinessPill.set(tr_text(L"Checking…", L"检查中…"), PillTone::Neutral, theme);
+            auto checkStr = tr_text(L"Checking…", L"检查中…");
+            keyReadinessPill.set(checkStr, PillTone::Neutral, theme);
+            if (keyReadinessPill.border) Automation::AutomationProperties::SetName(keyReadinessPill.border, hstring(checkStr));
         }
     }
 
@@ -1205,6 +1412,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
 
     void set_busy(bool value) {
         busy = value;
+        if (!value) mutating = false;
         if (progress) progress.Visibility(value ? Visibility::Visible : Visibility::Collapsed);
         bool configured = is_configured();
         if (refreshBtn) refreshBtn.IsEnabled(!value && configured);
@@ -1412,13 +1620,8 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         splitRevision = snap.splitRevision;
         lastDefaultPack = snap.defaults.pack;
 
-        update_header_badges(&snap);
-
-        if (surfaceSummary) {
-            auto rootLabel = tr_text(L"Workspace root: ", L"工作区根目录：") + snap.workspaceRoot;
-            surfaceSummary.Text(hstring(rootLabel));
-            ToolTipService::SetToolTip(surfaceSummary, box_value(hstring(snap.workspaceRoot)));
-        }
+        update_header_badges(&snap, HeaderLoadState::Loaded);
+        update_surface_summary_root(snap.workspaceRoot);
         if (readonlyDefaultsSummary) readonlyDefaultsSummary.Text(hstring(format_defaults_summary(snap.defaults)));
 
         if (defaultCompression) defaultCompression.SelectedIndex(compression_default_index(snap.defaults.compression));
@@ -1483,7 +1686,16 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         std::wstring masterCopy = self->master;
         managed_master_cache::Wipe copyWipe{masterCopy};
 
+        self->mutating = (req.verb != CliVerb::Get);
         self->set_busy(true);
+        if (req.verb == CliVerb::Get && !self->lastSnapshot.success) {
+            self->update_header_badges(nullptr, HeaderLoadState::Loading);
+            if (self->surfaceSummary) {
+                self->surfaceSummary.Text(hstring(tr_text(
+                    L"Loading workspace preprocessor policy…",
+                    L"正在读取工作区透明预处理策略…")));
+            }
+        }
         self->set_status(
             req.verb == CliVerb::Get
                 ? tr_text(L"Loading workspace preprocessor policy…", L"正在读取工作区透明预处理策略…")
@@ -1518,18 +1730,32 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         bool benignTargetError = (req.verb == CliVerb::Get) &&
             (snap.failure == L"outside-workspace" || snap.failure == L"invalid-path-or-rule" ||
              snap.failure == L"kind-mismatch" || snap.failure == L"reparse-point");
+        bool keepPriorSnapshot = benignTargetError ||
+            (req.verb != CliVerb::Get && self->lastSnapshot.success &&
+             (snap.failure == L"wps-crypt-password-required" || snap.failure == L"invalid-path-or-rule" ||
+              snap.failure == L"outside-workspace" || snap.failure == L"kind-mismatch" ||
+              snap.failure == L"reparse-point" || snap.failure == L"root-needs-default"));
         if (!snap.success) {
-            if (!benignTargetError) self->qualifiedSnapshot = false;
+            if (!keepPriorSnapshot) {
+                self->qualifiedSnapshot = false;
+                self->update_header_badges(nullptr, HeaderLoadState::Failed);
+                self->update_surface_summary_root(self->workspace.wstring());
+            } else if (self->lastSnapshot.success) {
+                self->update_header_badges(&self->lastSnapshot, HeaderLoadState::Loaded);
+                self->update_surface_summary_root(self->lastSnapshot.workspaceRoot);
+            }
             self->set_busy(false);
             self->set_status(
                 friendly_error(snap.failure),
-                benignTargetError || snap.failure == L"revision-conflict" || snap.failure == L"mutation-uncertain" || snap.failure == L"ordinary-preview-only"
+                keepPriorSnapshot || snap.failure == L"revision-conflict" || snap.failure == L"mutation-uncertain" || snap.failure == L"ordinary-preview-only"
                     ? InfoBarSeverity::Warning
                     : InfoBarSeverity::Error);
             co_return;
         }
-        if (snap.workspaceRoot.empty() || !setup_ui::path_within(snap.workspaceRoot, self->workspace.wstring()) || !setup_ui::path_within(self->workspace.wstring(), snap.workspaceRoot)) {
+        if (!workspace_roots_match(snap.workspaceRoot, self->workspace)) {
             self->qualifiedSnapshot = false;
+            self->update_header_badges(nullptr, HeaderLoadState::Failed);
+            self->update_surface_summary_root(self->workspace.wstring());
             self->set_busy(false);
             self->set_status(tr_text(L"Current workspace root identity did not match. Reopen this workspace.", L"当前工作区根目录不匹配，请重新打开工作区。"), InfoBarSeverity::Error);
             co_return;
@@ -2282,7 +2508,13 @@ inline void populate_editor_cards(
         state->previewPipelineRow.Orientation(Orientation::Horizontal);
         state->previewPipelineRow.Spacing(6);
         Automation::AutomationProperties::SetAutomationId(state->previewPipelineRow, L"ResolvedPipelineChain");
-        previewContent.Children().Append(state->previewPipelineRow);
+        ScrollViewer pipelineScroll;
+        pipelineScroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Auto);
+        pipelineScroll.HorizontalScrollMode(ScrollMode::Auto);
+        pipelineScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Disabled);
+        pipelineScroll.VerticalScrollMode(ScrollMode::Disabled);
+        pipelineScroll.Content(state->previewPipelineRow);
+        previewContent.Children().Append(pipelineScroll);
 
         state->previewRouteText = raw_text(hstring(tr_text(L"Thumbnail route: —", L"缩略图路由：—")), 12.5);
         apply_secondary_foreground(state->previewRouteText);
@@ -2333,6 +2565,13 @@ struct EmbeddedPageHost {
         std::wstring targetPath = L"")
     {
         if (!state || state->closed) return;
+        if (!workspace.empty() && stateDir.empty()) {
+            auto defState = setup_ui::default_index_directory(workspace.wstring());
+            if (!defState.empty()) stateDir = fs::path(defState);
+        }
+        if (is_native_server_mode_label(modeLabel)) {
+            storageConfig.clear();
+        }
         bool bindingChanged =
             state->workspace != workspace ||
             state->stateDir != stateDir ||
@@ -2355,12 +2594,39 @@ struct EmbeddedPageHost {
             return;
         }
 
-        state->update_header_badges(bindingChanged ? nullptr : (state->lastSnapshot.success ? &state->lastSnapshot : nullptr));
+        state->update_header_badges(
+            bindingChanged ? nullptr : (state->lastSnapshot.success ? &state->lastSnapshot : nullptr),
+            (!bindingChanged && state->lastSnapshot.success) ? EditorState::HeaderLoadState::Loaded : EditorState::HeaderLoadState::Loading);
 
         if (bindingChanged) {
             ++state->requestEpoch;
             state->qualifiedSnapshot = false;
             state->lastSnapshot = {};
+            state->policyRevision = 0;
+            state->splitRevision = 0;
+            state->lastDefaultPack = false;
+            state->currentRules.clear();
+            if (state->defaultCompression) state->defaultCompression.SelectedIndex(0);
+            if (state->defaultCrypt) state->defaultCrypt.IsOn(false);
+            if (state->defaultPack) state->defaultPack.IsOn(false);
+            if (state->defaultPreview) state->defaultPreview.IsOn(false);
+            if (state->defaultSplit) state->defaultSplit.SelectedIndex(0);
+            if (state->ruleKind) state->ruleKind.SelectedIndex(0);
+            if (state->rulePath) state->rulePath.Text(L"");
+            if (state->ruleCompression) state->ruleCompression.SelectedIndex(0);
+            if (state->ruleCrypt) state->ruleCrypt.SelectedIndex(0);
+            if (state->rulePack) state->rulePack.SelectedIndex(0);
+            if (state->rulePreview) state->rulePreview.SelectedIndex(0);
+            if (state->ruleSplit) state->ruleSplit.SelectedIndex(0);
+            if (state->previewPathInput) state->previewPathInput.Text(L"");
+            if (state->surfaceSummary) {
+                state->surfaceSummary.Text(hstring(tr_text(
+                    L"Loading workspace preprocessor policy…",
+                    L"正在读取工作区透明预处理策略…")));
+            }
+            state->render_rule_list({});
+            state->render_target_preview({});
+            state->set_busy(state->busy);
         }
         if (state->busy) {
             state->pendingRefresh = true;
@@ -2558,9 +2824,14 @@ inline bool retarget_open_dialog(
     HWND owner)
 {
     if (auto active = g_active_dialog.lock()) {
-        if (!active->closed && !active->busy && !targetPath.empty() &&
+        if (!active->closed && !targetPath.empty() &&
             active->surface == surface && active->workspace == workspace &&
             active->stateDir == stateDir && active->ownerHwnd == owner) {
+            if (active->busy) {
+                active->pendingRefresh = true;
+                active->pendingTarget = targetPath;
+                return true;
+            }
             CliRequest req;
             req.verb = CliVerb::Get;
             req.target = targetPath;
@@ -2583,7 +2854,8 @@ inline winrt::fire_and_forget show_dialog(
     std::function<void()> onSaved = nullptr,
     std::wstring storageConfig = L"",
     std::wstring modeLabel = L"",
-    std::function<void()> onClosed = nullptr)
+    std::function<void()> onClosed = nullptr,
+    bool isConnected = false)
 {
     managed_master_cache::Wipe inputMasterWipe{master};
     struct CloseNotifier {
@@ -2596,6 +2868,15 @@ inline winrt::fire_and_forget show_dialog(
     } closeGuard{std::move(onClosed)};
 
     if (!ownerWindow || !ownerWindow.Content()) co_return;
+    if (surface == Surface::OrdinaryWorkspace) {
+        if (!workspace.empty() && stateDir.empty()) {
+            auto defState = setup_ui::default_index_directory(workspace.wstring());
+            if (!defState.empty()) stateDir = fs::path(defState);
+        }
+        if (is_native_server_mode_label(modeLabel)) {
+            storageConfig.clear();
+        }
+    }
     if (retarget_open_dialog(initialTarget, surface, workspace, stateDir, hwnd(ownerWindow))) co_return;
     if (auto existing = g_active_dialog.lock(); existing && !existing->closed) co_return;
 
@@ -2606,6 +2887,7 @@ inline winrt::fire_and_forget show_dialog(
     state->stateDir = std::move(stateDir);
     state->storageConfig = std::move(storageConfig);
     state->modeLabel = std::move(modeLabel);
+    state->isConnected = isConnected;
     state->master = master;
     state->ownerHwnd = hwnd(ownerWindow);
     state->onSavedCallback = std::move(onSaved);
@@ -2632,7 +2914,14 @@ inline winrt::fire_and_forget show_dialog(
     state->themeRoot = dialog;
     auto weakState = std::weak_ptr<EditorState>(state);
     dialog.Closing([weak = weakState](auto&&, auto const& args) {
-        if (auto live = weak.lock(); live && live->busy) args.Cancel(true);
+        if (auto live = weak.lock()) {
+            if (live->busy && live->mutating) {
+                args.Cancel(true);
+                return;
+            }
+            live->closed = true;
+            ++live->requestEpoch;
+        }
     });
 
     // Pinned top header (outside ScrollViewer) so badges, Refresh, Progress, and InfoBars stay above the fold.
@@ -2658,17 +2947,23 @@ inline winrt::fire_and_forget show_dialog(
     pillRow.Spacing(6);
     state->backendBadge = make_pill(
         format_backend_badge(state->surface, state->modeLabel, L"", state->isConnected),
-        PillTone::Accent, theme, L"PreprocessorBackendBadge");
+        (state->surface == Surface::ManagedLocal || state->isConnected) ? PillTone::Accent : PillTone::Neutral,
+        theme, L"PreprocessorBackendBadge");
     pillRow.Children().Append(state->backendBadge.border);
     state->revisionPill = make_pill(
         tr_text(L"Policy v—", L"策略 v—"),
         PillTone::Neutral, theme, L"PreprocessorPolicyRevisionPill");
     pillRow.Children().Append(state->revisionPill.border);
+    badgeStack.Children().Append(pillRow);
+
+    StackPanel secondaryPillRow;
+    secondaryPillRow.Orientation(Orientation::Horizontal);
+    secondaryPillRow.Spacing(6);
     state->keyReadinessPill = make_pill(
         tr_text(L"Checking…", L"检查中…"),
         PillTone::Neutral, theme, L"PreprocessorKeyReadinessPill");
-    pillRow.Children().Append(state->keyReadinessPill.border);
-    badgeStack.Children().Append(pillRow);
+    secondaryPillRow.Children().Append(state->keyReadinessPill.border);
+    badgeStack.Children().Append(secondaryPillRow);
 
     state->surfaceSummary = raw_text(hstring(tr_text(L"Loading workspace preprocessor policy…", L"正在读取工作区透明预处理策略…")), 12);
     state->surfaceSummary.TextWrapping(TextWrapping::NoWrap);
@@ -2772,15 +3067,21 @@ inline winrt::fire_and_forget show_dialog(
     });
 
     state->set_busy(false);
-    CliRequest initialReq;
-    initialReq.verb = CliVerb::Get;
-    initialReq.target = initialTarget;
-    state->execute_async(
-        std::move(initialReq),
-        !initialTarget.empty(),
-        initialTarget.empty()
-            ? tr_text(L"Workspace preprocessor policy loaded.", L"已加载工作区透明预处理策略。")
-            : tr_text(L"Loaded preprocessor policy for the selected Explorer item.", L"已定位并加载所选路径的透明预处理策略。"));
+    if (!state->is_configured()) {
+        state->update_header_badges(nullptr, EditorState::HeaderLoadState::Failed);
+        state->update_surface_summary_root(state->workspace.wstring());
+        state->set_status(friendly_error(L"invalid-local-path"), InfoBarSeverity::Warning);
+    } else {
+        CliRequest initialReq;
+        initialReq.verb = CliVerb::Get;
+        initialReq.target = initialTarget;
+        state->execute_async(
+            std::move(initialReq),
+            !initialTarget.empty(),
+            initialTarget.empty()
+                ? tr_text(L"Workspace preprocessor policy loaded.", L"已加载工作区透明预处理策略。")
+                : tr_text(L"Loaded preprocessor policy for the selected Explorer item.", L"已定位并加载所选路径的透明预处理策略。"));
+    }
 
     try {
         co_await dialog.ShowAsync();

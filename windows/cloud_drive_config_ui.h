@@ -1349,7 +1349,8 @@ inline std::optional<std::wstring> pick_json_save_path(
         if (SUCCEEDED(dialog->GetOptions(&opts))) {
             dialog->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST);
         }
-        COMDLG_FILTERSPEC filter[] = {{L"JSON Configuration (*.json)", L"*.json"}};
+        wchar_t const* filterLabel = ui::chinese() ? L"JSON 配置文件 (*.json)" : L"JSON Configuration (*.json)";
+        COMDLG_FILTERSPEC filter[] = {{filterLabel, L"*.json"}};
         dialog->SetFileTypes(1, filter);
         dialog->SetDefaultExtension(L"json");
         std::filesystem::path suggested(detail::trim_ws(suggestedPath));
@@ -1557,6 +1558,13 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
             return d;
         }
 
+        void clear_error() const {
+            if (errorBar) {
+                errorBar.IsOpen(false);
+                errorBar.Visibility(Visibility::Collapsed);
+            }
+        }
+
         void update_auth_visibility_and_badges() const {
             const bool useAccess = authAccess && authAccess.IsChecked() && authAccess.IsChecked().Value();
             if (isOneDrive) {
@@ -1599,14 +1607,32 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
     OneDriveConfigDraft odDraft;
     GoogleDriveConfigDraft gdDraft;
     std::wstring initialSavePath = detail::trim_ws(currentPath);
+    std::wstring loadWarningMessage;
     if (!initialSavePath.empty()) {
         std::wstring readErr;
         if (auto raw = read_json_file(std::filesystem::path(initialSavePath), readErr)) {
+            std::wstring parseErr;
             if (state->isOneDrive) {
-                if (auto parsed = parse_onedrive_json(*raw)) odDraft = std::move(*parsed);
+                if (auto parsed = parse_onedrive_json(*raw, &parseErr)) {
+                    odDraft = std::move(*parsed);
+                } else {
+                    loadWarningMessage = parseErr.empty()
+                        ? std::wstring(L"Could not parse the existing OneDrive JSON configuration.")
+                        : parseErr;
+                }
             } else {
-                if (auto parsed = parse_google_drive_json(*raw)) gdDraft = std::move(*parsed);
+                if (auto parsed = parse_google_drive_json(*raw, &parseErr)) {
+                    gdDraft = std::move(*parsed);
+                } else {
+                    loadWarningMessage = parseErr.empty()
+                        ? std::wstring(L"Could not parse the existing Google Drive JSON configuration.")
+                        : parseErr;
+                }
             }
+        } else {
+            loadWarningMessage = readErr.empty()
+                ? std::wstring(L"Could not read the existing JSON configuration file.")
+                : readErr;
         }
     }
     if (initialSavePath.empty()) {
@@ -1829,29 +1855,38 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
     state->errorBar.IsOpen(false);
     state->errorBar.Visibility(Visibility::Collapsed);
     AutomationProperties::SetAutomationId(state->errorBar, L"CloudDriveDialogError");
-    body.Children().Append(state->errorBar);
 
     // Every event lambda captures `state` by value (std::shared_ptr<DialogState>)
     // with ZERO coroutine-frame `[&]` captures to eliminate UAF during teardown.
-    state->authRefresh.Checked([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
-    state->authAccess.Checked([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
+    auto clearOnEdit = [state](auto&&, auto&&) { state->clear_error(); };
+    if (state->odAccountType) state->odAccountType.SelectionChanged(clearOnEdit);
+    if (state->odTenantBox) state->odTenantBox.TextChanged(clearOnEdit);
+    if (state->odClientIdBox) state->odClientIdBox.TextChanged(clearOnEdit);
+    if (state->odRootBox) state->odRootBox.TextChanged(clearOnEdit);
+    if (state->odDriveIdBox) state->odDriveIdBox.TextChanged(clearOnEdit);
+    if (state->gdRootIdBox) state->gdRootIdBox.TextChanged(clearOnEdit);
+    if (state->gdDriveIdBox) state->gdDriveIdBox.TextChanged(clearOnEdit);
+    if (state->savePathBox) state->savePathBox.TextChanged(clearOnEdit);
+    state->authRefresh.Checked([state](auto&&, auto&&) { state->clear_error(); state->update_auth_visibility_and_badges(); });
+    state->authAccess.Checked([state](auto&&, auto&&) { state->clear_error(); state->update_auth_visibility_and_badges(); });
     recheckBtn.Click([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
     if (state->refreshEnvBox) {
-        state->refreshEnvBox.TextChanged([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
+        state->refreshEnvBox.TextChanged([state](auto&&, auto&&) { state->clear_error(); state->update_auth_visibility_and_badges(); });
     }
     if (state->accessEnvBox) {
-        state->accessEnvBox.TextChanged([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
+        state->accessEnvBox.TextChanged([state](auto&&, auto&&) { state->clear_error(); state->update_auth_visibility_and_badges(); });
     }
     if (state->clientIdEnvBox) {
-        state->clientIdEnvBox.TextChanged([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
+        state->clientIdEnvBox.TextChanged([state](auto&&, auto&&) { state->clear_error(); state->update_auth_visibility_and_badges(); });
     }
     if (state->clientSecretEnvBox) {
-        state->clientSecretEnvBox.TextChanged([state](auto&&, auto&&) { state->update_auth_visibility_and_badges(); });
+        state->clientSecretEnvBox.TextChanged([state](auto&&, auto&&) { state->clear_error(); state->update_auth_visibility_and_badges(); });
     }
     browseSaveBtn.Click([state](auto&&, auto&&) {
         if (!state->savePathBox) return;
         if (auto picked = ui_dialog_detail::pick_json_save_path(
                 std::wstring(state->savePathBox.Text()), state->mode, state->ownerHwnd)) {
+            state->clear_error();
             state->savePathBox.Text(hstring(*picked));
         }
     });
@@ -1863,7 +1898,29 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
     state->scroller.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
     const double initialOwnerHeight = ownerRoot ? ownerRoot.ActualHeight() : 0.0;
     state->scroller.MaxHeight(ui_dialog_detail::compute_dialog_scroll_max_height(initialOwnerHeight));
-    dialog.Content(state->scroller);
+
+    StackPanel dialogRoot;
+    dialogRoot.Spacing(8);
+    dialogRoot.HorizontalAlignment(HorizontalAlignment::Stretch);
+    if (!loadWarningMessage.empty()) {
+        InfoBar loadWarningBar;
+        loadWarningBar.Severity(InfoBarSeverity::Warning);
+        loadWarningBar.IsClosable(true);
+        loadWarningBar.IsOpen(true);
+        loadWarningBar.Title(ui_dialog_detail::pick_copy(
+            L"Could not load existing JSON configuration",
+            L"无法加载现有 JSON 配置文件"));
+        loadWarningBar.Message(hstring(
+            ui_dialog_detail::translate_dialog_error(loadWarningMessage) + L" " +
+            (ui_dialog_detail::is_zh()
+                ? L"当前显示默认值；直接保存到同一路径将覆盖原文件。"
+                : L"Default values are shown; saving to the same path will overwrite the existing file.")));
+        AutomationProperties::SetAutomationId(loadWarningBar, L"CloudDriveDialogLoadWarning");
+        dialogRoot.Children().Append(loadWarningBar);
+    }
+    dialogRoot.Children().Append(state->errorBar);
+    dialogRoot.Children().Append(state->scroller);
+    dialog.Content(dialogRoot);
 
     // Dynamically adjust scroller MaxHeight on DPI / window resize using weak_ref.
     struct SizeChangedRevoker {

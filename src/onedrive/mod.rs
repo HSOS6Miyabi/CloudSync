@@ -597,6 +597,10 @@ impl Drive {
         parse_quota(&info, drive_type)
     }
 
+    pub(super) fn attach_token_cache(&self, path: std::path::PathBuf) {
+        self.http.attach_token_cache(path);
+    }
+
     fn item_url(&self, id: &str) -> String {
         format!("/drives/{}/items/{}", segment(&self.drive_id), segment(id))
     }

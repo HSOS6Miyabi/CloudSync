@@ -284,7 +284,11 @@ impl Client {
 
     fn cancel_resumable(&self, session_uri: &str) {
         if let Ok(req) = self.session_request(Method::DELETE, session_uri) {
-            let _ = self.send_raw(req);
+            if let Ok(resp) = self.send_raw(req) {
+                if resp.status() == StatusCode::UNAUTHORIZED {
+                    self.invalidate_cached_token();
+                }
+            }
         }
     }
 
@@ -312,6 +316,9 @@ impl Client {
         }
         if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
             return Ok(ProbeResult::Expired);
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            self.invalidate_cached_token();
         }
         let retry_after = parse_retry_after(response.headers());
         let retryable = match status {
@@ -406,6 +413,9 @@ impl Client {
                 .header(CONTENT_RANGE, "bytes */0")
                 .body(Vec::new());
             let resp = self.send_raw(req)?;
+            if resp.status() == StatusCode::UNAUTHORIZED {
+                self.invalidate_cached_token();
+            }
             ensure!(
                 resp.status() == StatusCode::OK || resp.status() == StatusCode::CREATED,
                 "Google Drive returned HTTP {}",
@@ -431,6 +441,9 @@ impl Client {
                     let status = resp.status();
                     if status == StatusCode::OK || status == StatusCode::CREATED {
                         return json(resp);
+                    }
+                    if status == StatusCode::UNAUTHORIZED {
+                        self.invalidate_cached_token();
                     }
                     if status == StatusCode::PERMANENT_REDIRECT {
                         let next = parse_committed_range(resp.headers(), size)?;
@@ -626,6 +639,31 @@ impl Client {
         })?;
         let trashed: Item = json(response)?;
         ensure!(trashed.trashed, "Google Drive trash not confirmed");
+        verify_metadata_change(&trashed, item)
+    }
+
+    /// Safely trash a verified-empty synchronized folder (never recursive).
+    pub(super) fn trash_empty_folder(&self, scope: &super::Scope, item: &Item) -> Result<()> {
+        ensure!(
+            item.folder() && item.id != scope.root_id,
+            "expected non-root Google Drive folder"
+        );
+        ensure!(
+            self.children(scope, &item.id)?.is_empty(),
+            "refusing to trash non-empty Google Drive folder"
+        );
+        let etag = self.prepare_patch(item)?;
+        let route = format!("/drive/v3/files/{}", item.id);
+        let body = json!({"trashed": true});
+        let response = self.send_with_retry(RetryPolicy::Write, || {
+            let mut request = self.request(Method::PATCH, &route)?.query(&WRITE_QUERY);
+            if let Some(tag) = etag.as_deref() {
+                request = request.header(IF_MATCH, tag);
+            }
+            Ok(request.json(&body))
+        })?;
+        let trashed: Item = json(response)?;
+        ensure!(trashed.trashed, "Google Drive folder trash not confirmed");
         verify_metadata_change(&trashed, item)
     }
 }

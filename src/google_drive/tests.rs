@@ -1531,3 +1531,120 @@ fn retries_429_403_rate_limit_and_503_with_retry_after_but_not_403_forbidden() -
     assert!(!err.contains("secret-details"));
     Ok(())
 }
+
+#[test]
+fn both_deleted_folder_clears_baseline_and_recreates_without_brick() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("dir1", ROOT, "project", None);
+    f.drive()
+        .insert("child1", "dir1", "notes.txt", Some(b"v1"));
+    f.pass(false, false)?;
+    assert_eq!(fs::read(f.root.join("project/notes.txt"))?, b"v1");
+
+    // Delete folder and child on BOTH local and remote.
+    fs::remove_dir_all(f.root.join("project"))?;
+    {
+        let mut d = f.drive();
+        d.bump("child1")["trashed"] = json!(true);
+        d.bump("dir1")["trashed"] = json!(true);
+    }
+    // Sync pass must clear the stale folder and child baseline rows.
+    f.pass(false, false)?;
+
+    // Recreate folder with the same name and a new file locally; must NOT brick
+    // with "synchronized folder was replaced".
+    fs::create_dir(f.root.join("project"))?;
+    fs::write(f.root.join("project/fresh.txt"), b"v2")?;
+    f.pass(false, false)?;
+
+    let d = f.drive();
+    let new_dir_id = d
+        .files
+        .values()
+        .find(|v| v["name"] == "project" && v["trashed"] == false)
+        .expect("recreated folder missing on Drive")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(new_dir_id, "dir1");
+    let fresh_id = d.id("fresh.txt");
+    assert_eq!(d.files[&fresh_id]["parents"][0], new_dir_id);
+    assert_eq!(d.content[&fresh_id], b"v2");
+    Ok(())
+}
+
+#[test]
+fn empty_folder_deletion_propagates_and_allows_recreate() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("empty_a", ROOT, "alpha", None);
+    f.drive().insert("empty_b", ROOT, "beta", None);
+    f.pass(true, true)?;
+    assert!(f.root.join("alpha").is_dir());
+    assert!(f.root.join("beta").is_dir());
+
+    // Delete empty_a locally and trash empty_b remotely with delete flags enabled.
+    fs::remove_dir(f.root.join("alpha"))?;
+    f.drive().bump("empty_b")["trashed"] = json!(true);
+    f.pass(true, true)?;
+    assert_eq!(f.drive().files["empty_a"]["trashed"], true);
+    assert!(!f.root.join("beta").exists());
+
+    // Recreating alpha locally must succeed cleanly with no baseline brick.
+    fs::create_dir(f.root.join("alpha"))?;
+    f.pass(true, true)?;
+    let recreated = f
+        .drive()
+        .files
+        .values()
+        .find(|v| v["name"] == "alpha" && v["trashed"] == false)
+        .expect("recreated empty folder missing on Drive")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(recreated, "empty_a");
+    Ok(())
+}
+
+#[test]
+fn read_401_refreshes_automatically_and_write_401_invalidates_cached_token() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("file1", ROOT, "doc.txt", Some(b"hello"));
+    {
+        let mut d = f.drive();
+        d.expected_token = Some("fresh-token-v2".into());
+        d.refreshed_token = Some("fresh-token-v2".into());
+    }
+    // 1. Read path (send_with_retry Read + send_optional_read) refreshes on 401 automatically.
+    let offline = Client::for_test_offline(&f.base, Some("stale-token-v1"));
+    let item = offline.get("file1")?;
+    assert_eq!(item.name, "doc.txt");
+    assert_eq!(f.drive().token_requests.len(), 1);
+    assert!(offline.exists_id("file1")?);
+
+    // 2. Write path returns HTTP 401 without replaying the mutation, AND
+    //    invalidates the cached token so the very next call immediately refreshes!
+    {
+        let mut d = f.drive();
+        d.expected_token = Some("fresh-token-v3".into());
+        d.refreshed_token = Some("fresh-token-v3".into());
+        d.token_requests.clear();
+    }
+    let write_err = offline
+        .create_folder("generated99", ROOT, "blocked_dir")
+        .unwrap_err();
+    assert!(
+        format!("{write_err:#}").contains("HTTP 401"),
+        "expected HTTP 401, got {write_err:#}"
+    );
+    // Write MUST NOT have replayed or refreshed inline.
+    assert_eq!(f.drive().token_requests.len(), 0);
+    assert_eq!(f.drive().writes, 0);
+
+    // Because 401 invalidated Refresh::cached, the immediate next call
+    // refreshes once to fresh-token-v3 and succeeds instead of failing for 59 minutes!
+    let created = offline.create_folder("generated99", ROOT, "created_after_401")?;
+    assert_eq!(created.name, "created_after_401");
+    assert_eq!(f.drive().token_requests.len(), 1);
+    assert_eq!(f.drive().writes, 1);
+    Ok(())
+}

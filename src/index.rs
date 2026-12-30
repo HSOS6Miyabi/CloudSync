@@ -88,7 +88,14 @@ struct TaggedRestoreReceipt{restore_receipt_v1:RestoreReceiptV1}
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
 pub struct ClientState{pub epoch:String,pub seq:u64,pub base:Entries,pub remote:Entries,pub observed:Entries}
 #[derive(Clone,Debug,Serialize,Deserialize)]
-pub struct Activity{pub path:String,pub action:String,pub size:u64,pub time:u64}
+pub struct Activity{
+    pub path:String,
+    pub action:String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub kind:Option<String>,
+    pub size:u64,
+    pub time:u64,
+}
 pub struct Index{pub db:Connection}
 #[derive(Debug)]
 pub(crate) struct SharedIndexUnavailable;

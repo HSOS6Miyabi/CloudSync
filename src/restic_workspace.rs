@@ -287,6 +287,8 @@ impl Mounted{
     /// never replaced. A conflict leaves the prior head and files recoverable.
     fn apply(&self,head:&Head,adopt:bool)->Result<()>{
         let rules=Rules::read(&self.w.state)?;
+        let emit_activities=adopt||self.head()?.is_some();
+        let activity_now=||std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let mut directories=std::collections::BTreeMap::<String,String>::new();
         // Stage enumeration is parent first. An intentionally deferred local
         // edit must not be hidden by marking its ancestors as synchronized.
@@ -329,10 +331,14 @@ impl Mounted{
                             Some(fs::symlink_metadata(&target)?)
                         }else if !adopt{anyhow::bail!("directory removed locally: {p}")}
                         else{defer(&mut directories,&p);None};
-                        if let Some(m)=observed.filter(|m|m.is_dir()&&!m.file_type().is_symlink()&&!rules.intersects(&p)){
+                        if let Some(m)=observed.filter(|m|m.is_dir()&&!m.file_type().is_symlink()&&!rules.excludes(&p)){
                             directories.insert(p.clone(),model::file_key(&target,&m));
                         }
-                        Self::remember_in(&t,&p,"dir",None)?;return Ok(());
+                        Self::remember_in(&t,&p,"dir",None)?;
+                        if emit_activities&&old.is_none(){
+                            crate::sync_protocol::emit_activity(&p,if adopt{"uploaded"}else{"downloaded"},crate::sync_protocol::ItemKind::Dir,0,activity_now());
+                        }
+                        return Ok(());
                     }
                     let v:FileVersion=serde_json::from_str(&raw)?;
                     let next=Reference::from_version(&self.repository,&v)?;
@@ -360,6 +366,9 @@ impl Mounted{
                             return Err(self.conflict(&target,&key,format!("local and repository versions differ: {p}")))
                         }
                         Self::remember_in(&t,&p,"file",Some(&next))?;
+                        if emit_activities&&previous.as_ref().is_none_or(|r|r.content_id!=next.content_id||r.size!=next.size){
+                            crate::sync_protocol::emit_activity(&p,if adopt{"uploaded"}else{"downloaded"},crate::sync_protocol::ItemKind::File,next.size,activity_now());
+                        }
                     }else if adopt{
                         // The file was removed after the snapshot. Never recreate it
                         // during local publication.
@@ -370,6 +379,9 @@ impl Mounted{
                     }else{
                         self.provider().create(&target,&next,v.modified)?;
                         Self::remember_in(&t,&p,"file",Some(&next))?;
+                        if emit_activities{
+                            crate::sync_protocol::emit_activity(&p,"downloaded",crate::sync_protocol::ItemKind::File,next.size,activity_now());
+                        }
                     }
                     Ok(())
                 })();
@@ -398,6 +410,9 @@ impl Mounted{
                         }
                         return Ok(());
                     }
+                    let removed_size=if kind=="file"{
+                        r.as_deref().and_then(|raw|serde_json::from_str::<Reference>(raw).ok()).map(|v|v.size).unwrap_or(0)
+                    }else{0};
                     let target=self.w.path(&p)?;
                     if target.exists()&&!adopt{
                         if kind=="dir"{
@@ -414,6 +429,10 @@ impl Mounted{
                         }
                     }else if target.exists(){defer(&mut directories,&p);return Ok(());}
                     t.prepare_cached("DELETE FROM restic_files WHERE path=?1")?.execute([&p])?;
+                    if emit_activities{
+                        let item_kind=if kind=="dir"{crate::sync_protocol::ItemKind::Dir}else{crate::sync_protocol::ItemKind::File};
+                        crate::sync_protocol::emit_activity(&p,"removed",item_kind,removed_size,activity_now());
+                    }
                     Ok(())
                 })();
                 if let Err(err)=step{page_err=Some(err);break;}
@@ -571,9 +590,46 @@ impl Mounted{
         acknowledge_restic_availability(&self.db.db)?;
         Ok(checked)
     }
+    #[cfg(windows)]
+    fn reconcile_unchanged_directory_feedback(&self,rules:&Rules,changed_paths:Option<&[String]>){
+        if self.provider.is_none() || self.w.verify().is_err()
+            || !cloud::owned_root(&self.w.root).unwrap_or(false)
+            || !Rules::read(&self.w.state).is_ok_and(|current|serde_json::to_string(&current).ok()==serde_json::to_string(rules).ok()){
+            return;
+        }
+        let mut dirs=std::collections::BTreeSet::<String>::new();
+        if let Some(paths)=changed_paths{
+            for path in paths{
+                if model::valid_path(path){
+                    dirs.insert(path.clone());
+                    for (end,_) in path.match_indices('/') {
+                        dirs.insert(path[..end].to_owned());
+                    }
+                }
+            }
+        }else if let Ok(mut q)=self.db.db.prepare_cached("SELECT path FROM restic_files WHERE kind='dir'"){
+            if let Ok(rows)=q.query_map([],|r|r.get::<_,String>(0)){
+                for name in rows.flatten(){dirs.insert(name);}
+            }
+        }
+        for name in dirs.into_iter().rev(){
+            if !model::valid_path(&name) || rules.excludes(&name){continue}
+            let tracked_dir:bool=self.db.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM restic_files WHERE path=?1 AND kind='dir')")
+                .and_then(|mut q|q.query_row([&name],|r|r.get(0))).unwrap_or(false);
+            if !tracked_dir{continue}
+            if let Ok(path)=self.w.path(&name){
+                if let Ok(m)=fs::symlink_metadata(&path){
+                    if m.is_dir()&&!m.file_type().is_symlink(){
+                        let key=model::file_key(&path,&m);
+                        if !key.is_empty(){let _=cloud::mark_synced_directory(&path,&key);}
+                    }
+                }
+            }
+        }
+    }
     pub fn commit(&self)->Result<()>{self.commit_changes(None)}
     fn commit_changes(&self,paths:Option<std::collections::BTreeMap<String,bool>>)->Result<()>{
-        println!("SYNC START");
+        crate::sync_protocol::emit_sync_start();
         self.w.verify()?;
         self.resume_published()?;
         let pending:bool=refresh_pending(&self.db.db)?;
@@ -582,6 +638,8 @@ impl Mounted{
         let rules=Rules::read(&self.w.state)?;
         self.restore_reincluded(&rules)?;
         let head=self.head()?;
+        #[cfg(windows)]
+        let changed_paths_for_feedback:Option<Vec<String>>=paths.as_ref().map(|m|m.keys().cloned().collect());
         let result=if let (Some(paths),Some(head))=(paths,head.as_ref().filter(|head|head.root=="workspace")){
             restic::backup_changed(&self.w,&self.config,&self.label,self.session.clone(),&head.snapshot,&paths)?
         }else{restic::backup_with_session(&self.w,&self.config,&self.password,&self.label,Some(self.session.clone()),head.as_ref().map(|h|(h.snapshot.as_str(),h.root.as_str())))?};
@@ -590,9 +648,12 @@ impl Mounted{
             self.db.db.execute("INSERT INTO meta VALUES('restic_publish_pending',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(&head)?])?;
             self.resume_published()?;
             println!("SNAPSHOT {}",serde_json::to_string(&s)?);
+        }else{
+            #[cfg(windows)]
+            self.reconcile_unchanged_directory_feedback(&rules,changed_paths_for_feedback.as_deref());
         }
         let (files,bytes):(u64,u64)=self.db.db.query_row("SELECT files,bytes FROM restic_statistics WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        println!("SYNC SUMMARY {}",serde_json::json!({"files":files,"bytes":bytes}));self.provider().status(0);Ok(())
+        crate::sync_protocol::emit_sync_summary(files,bytes,None);self.provider().status(0);Ok(())
     }
     pub fn detach(&mut self)->Result<()>{
         let reject=crate::pause_hydration::Controller::initial(self.pause_hydration,&self.w.state)?;
@@ -610,7 +671,7 @@ impl Mounted{
         self.w.verify()?;
         ensure!(!refresh_pending(&self.db.db)?,
             "Repository refresh is incomplete; resume syncing before detaching");
-        println!("DETACH START");
+        crate::sync_protocol::emit_detach_start();
         self.provider().set_pause_hydration_reject(reject)?;
         self.resume_published()?;
         #[cfg(test)] eprintln!("Hydrate repository placeholders");
@@ -631,11 +692,19 @@ impl Mounted{
         t.execute_batch("DELETE FROM restic_pins;DELETE FROM restic_files;DELETE FROM restic_stage;DELETE FROM restic_excluded;DELETE FROM restic_remove;DELETE FROM backup_ids;DELETE FROM backup_dirty;UPDATE meta SET value='1' WHERE key='backup_full';" )?;
         clear_detached_metadata(&t)?;
         t.commit()?;
-        println!("DETACH OK");Ok(())
+        crate::sync_protocol::emit_detach_ok();Ok(())
     }
     pub fn run(&mut self,policy:Policy,remote_check:Duration)->Result<()>{
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
-        let observer=Observer::start(&self.w.root,move||{let _=tx.try_send(());}).ok();
+        let signal=tx.clone();
+        let mut observer=match Observer::start(&self.w.root,move||{let _=signal.try_send(());}){
+            Ok(o)=>Some(o),
+            Err(error)=>{eprintln!("Restic mounted local filesystem watcher unavailable ({error:#}); falling back to periodic metadata scans");None}
+        };
+        let fallback_poll=policy.quiet.min(Duration::from_secs(30)).max(Duration::from_secs(5));
+        let mut last_observer_retry=Instant::now();
+        let mut last_fallback_scan=Instant::now();
+        let mut fallback_dirty=false;
         let mut pending=Pending::new(policy)?;
         let mut last_verify=Instant::now();let mut last_remote=Instant::now();let mut last_compact=Instant::now();let mut last_pins=Instant::now();
         let mut rules=serde_json::to_string(&Rules::read(&self.w.state)?)?;
@@ -645,48 +714,55 @@ impl Mounted{
         let observation=hydration.refresh(&self.w.state,true,|reject|self.provider().set_pause_hydration_reject(reject))?;
         let mut paused=false;
         if observation.reject_new_fetch { mark_restic_availability_deferred(&self.db.db)?; }
-        crate::pause_hydration::announce(observation,&mut paused);
+        if observation.paused!=paused{crate::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
         if !self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed){
             let scan=crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),true)?;
             if !observation.reject_new_fetch&&!restic_availability_deferred(&self.db.db)?{self.policy(scan)?;}
         }
-        let stop=self.w.state.join("stop.request");let sync=self.w.state.join("sync.request");
-        let detach=self.w.state.join("detach.request");
+        let controls=crate::sync_runtime::ControlFiles::new(&self.w.state);
         loop{
-            if stop.exists(){fs::remove_file(&stop)?;return Ok(())}
+            if controls.take_stop()?{return Ok(())}
             let observation=hydration.refresh(&self.w.state,true,|reject|self.provider().set_pause_hydration_reject(reject))?;
             if observation.reject_new_fetch&&!restic_availability_deferred(&self.db.db)?{
                 mark_restic_availability_deferred(&self.db.db)?;
             }
-            crate::pause_hydration::announce(observation,&mut paused);
+            if observation.paused!=paused{crate::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
             if self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed){
                 // Reject a queued detach before retrying recovery. Otherwise a
                 // failed attach can leave the UI waiting and later detach unexpectedly.
-                if crate::client::take_detach_request(&detach)? {
-                    eprintln!("DETACH ERROR: Repository startup recovery is pending; resume syncing and retry after recovery");
+                if controls.take_detach()? {
+                    crate::sync_protocol::emit_detach_error("Repository startup recovery is pending; resume syncing and retry after recovery");
                 }
                 if observation.paused{
                     let _=rx.recv_timeout(Duration::from_secs(1));continue;
                 }
                 if let Err(error)=self.attach(None,"workspace"){
-                    eprintln!("SYNC ERROR: repository startup recovery deferred: {error:#}");
+                    crate::sync_protocol::emit_sync_error(&format!("repository startup recovery deferred: {error:#}"));
                     let _=rx.recv_timeout(Duration::from_secs(1));continue;
                 }
                 if self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed){let _=rx.recv_timeout(Duration::from_secs(1));continue;}
                 mark_restic_availability_deferred(&self.db.db)?;
                 pending.changed(Instant::now());
             }
-            let detach_requested=crate::client::take_detach_request(&detach)?;
+            let detach_requested=controls.take_detach()?;
             if detach_requested && refresh_pending(&self.db.db)? {
                 // Keep the provider running so the refresh below can recover.
-                eprintln!("DETACH ERROR: Repository refresh is incomplete; resume syncing and retry after recovery");
+                crate::sync_protocol::emit_detach_error("Repository refresh is incomplete; resume syncing and retry after recovery");
             }else if detach_requested{
                 match self.detach_with_pause_hydration(observation.reject_new_fetch){
                     Ok(())=>return Ok(()),
-                    Err(error)=>{if !observation.reject_new_fetch||self.provider.is_none(){return Err(error)}eprintln!("DETACH ERROR: {error:#}");}
+                    Err(error)=>{if !observation.reject_new_fetch||self.provider.is_none(){return Err(error)}crate::sync_protocol::emit_detach_error(&format!("{error:#}"));}
                 }
             }
             let now=Instant::now();
+            if observer.is_none()&&last_observer_retry.elapsed()>=Duration::from_secs(30){
+                last_observer_retry=now;
+                let signal=tx.clone();
+                match Observer::start(&self.w.root,move||{let _=signal.try_send(());}){
+                    Ok(o)=>{let _=o.take(false);observer=Some(o);fallback_dirty=false;eprintln!("Restic mounted local filesystem watcher recovered");}
+                    Err(error)=>{eprintln!("Restic mounted local filesystem watcher retry failed ({error:#}); continuing periodic metadata scans");}
+                }
+            }
             if !observation.reject_new_fetch&&restic_availability_deferred(&self.db.db)?{
                 match self.reconcile_deferred_availability(){
                     Ok(checked)=>{rules=checked;last_verify=now;last_pins=now;pending.changed(now);}
@@ -706,18 +782,25 @@ impl Mounted{
             // release, so an unavailable snapshot never loses the local copy.
             if !observation.reject_new_fetch&&last_pins.elapsed()>=Duration::from_secs(2){
                 last_pins=now;
-                if let Err(e)=self.policy(Scan::Full(false)){eprintln!("SYNC ERROR: repository availability reconciliation: {e:#}");}
+                if let Err(e)=self.policy(Scan::Full(false)){crate::sync_protocol::emit_sync_error(&format!("repository availability reconciliation: {e:#}"));}
             }
-            let requested=observer.as_ref().map(|o|o.take(false)).unwrap_or(Scan::Unchanged);
+            let fallback_due=observer.is_none()&&last_fallback_scan.elapsed()>=fallback_poll;
+            let requested=if let Some(o)=&observer{o.take(false)}
+                else if fallback_due{last_fallback_scan=now;Scan::Full(false)}
+                else{Scan::Unchanged};
             let mode=match crate::backup_changes::observe(&self.w,&self.db,requested,true){
                 Ok(mode)=>mode,
-                Err(error)=>{if let Some(observer)=&observer{observer.invalidate();}eprintln!("SYNC ERROR: {error:#}");let _=rx.recv_timeout(Duration::from_secs(1));continue}
+                Err(error)=>{if let Some(observer)=&observer{observer.invalidate();}crate::sync_protocol::emit_sync_error(&format!("{error:#}"));let _=rx.recv_timeout(Duration::from_secs(1));continue}
             };
             if !matches!(mode,Scan::Unchanged){
-                pending.changed(now);
-                if !observation.reject_new_fetch{if let Err(e)=self.policy(mode){eprintln!("SYNC ERROR: {e:#}");}}
+                if fallback_due{
+                    if !fallback_dirty{pending.changed(now);fallback_dirty=true;}
+                }else{
+                    pending.changed(now);
+                }
+                if !observation.reject_new_fetch{if let Err(e)=self.policy(mode){crate::sync_protocol::emit_sync_error(&format!("{e:#}"));}}
             }
-            if crate::client::take_sync_request(&sync,observation.paused)?{
+            if controls.take_sync(observation.paused)?{
                 let scan=crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;if !observation.reject_new_fetch{self.policy(scan)?;}
                 pending.changed(now);
             }
@@ -735,19 +818,19 @@ impl Mounted{
             if late_observation.reject_new_fetch&&!restic_availability_deferred(&self.db.db)?{
                 mark_restic_availability_deferred(&self.db.db)?;
             }
-            crate::pause_hydration::announce(late_observation,&mut paused);
+            if late_observation.paused!=paused{crate::sync_protocol::emit_sync_paused(late_observation.paused);paused=late_observation.paused;}
             if !late_observation.paused&&!restic_availability_deferred(&self.db.db)?{
                 let refresh_pending:bool=refresh_pending(&self.db.db)?;
                 if refresh_pending||!remote_check.is_zero()&&last_remote.elapsed()>=remote_check{
-                    match self.refresh(){Ok(_)=>{},Err(e)=>{self.provider().status(2);eprintln!("SYNC ERROR: {e:#}");last_remote=now;let _=rx.recv_timeout(Duration::from_secs(1));continue}}
+                    match self.refresh(){Ok(_)=>{},Err(e)=>{self.provider().status(2);crate::sync_protocol::emit_sync_error(&format!("{e:#}"));last_remote=now;let _=rx.recv_timeout(Duration::from_secs(1));continue}}
                     last_remote=now;
                 }
                 if pending.due(now){
-                    if !remote_check.is_zero(){if let Err(e)=self.refresh(){self.provider().status(2);eprintln!("SYNC ERROR: {e:#}");let _=rx.recv_timeout(Duration::from_secs(1));continue}}
+                    if !remote_check.is_zero(){if let Err(e)=self.refresh(){self.provider().status(2);crate::sync_protocol::emit_sync_error(&format!("{e:#}"));let _=rx.recv_timeout(Duration::from_secs(1));continue}}
                     pending.attempted(now);
                     match self.commit_changes(crate::backup_changes::pending(&self.db)?){
-                        Ok(())=>{crate::backup_changes::complete(&self.db)?;pending.completed();println!("SYNC OK");}
-                        Err(e)=>{self.provider().status(2);eprintln!("SYNC ERROR: {e:#}");}
+                        Ok(())=>{crate::backup_changes::complete(&self.db)?;pending.completed();fallback_dirty=false;crate::sync_protocol::emit_sync_ok();}
+                        Err(e)=>{self.provider().status(2);crate::sync_protocol::emit_sync_error(&format!("{e:#}"));}
                     }
                 }
             }

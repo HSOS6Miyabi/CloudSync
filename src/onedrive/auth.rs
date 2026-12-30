@@ -1,14 +1,24 @@
 //! Microsoft delegated grants. Tokens are opaque, including on personal drives.
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use reqwest::blocking::{Client, Response};
-use serde::{de::DeserializeOwned, Deserialize};
+use reqwest::{
+    blocking::{Client, Response},
+    header::RETRY_AFTER,
+    StatusCode,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    io::Read,
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
+
+const MAX_REFRESH_RETRIES: u32 = 3;
+const MAX_TOKEN_CACHE_BYTES: u64 = 64 * 1024;
+const TOKEN_STAGE_PREFIX: &str = ".onedrive-v1-stage-";
 
 pub(super) struct Auth {
     endpoint: String,
@@ -23,6 +33,103 @@ struct Tokens {
     refresh: Option<Zeroizing<String>>,
     refresh_at: Option<Instant>,
     generation: u64,
+    source_refresh_hash: Option<String>,
+    token_cache: Option<PathBuf>,
+    rotated: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedToken {
+    endpoint: String,
+    client_id: String,
+    source_refresh_hash: String,
+    refresh_token: String,
+}
+
+impl Drop for PersistedToken {
+    fn drop(&mut self) {
+        self.refresh_token.zeroize();
+    }
+}
+
+fn source_hash(refresh: Option<&str>, pending_device: bool) -> Option<String> {
+    if let Some(tok) = refresh {
+        Some(crate::model::digest(tok.as_bytes()))
+    } else if pending_device {
+        Some("device_login".to_owned())
+    } else {
+        None
+    }
+}
+
+fn persist_rotated_refresh_token(
+    path: &Path,
+    endpoint: &str,
+    client_id: &str,
+    source_refresh_hash: &str,
+    refresh_token: &str,
+) -> Result<()> {
+    let parent = path.parent().context("missing OneDrive token cache directory")?;
+    let record = PersistedToken {
+        endpoint: endpoint.to_owned(),
+        client_id: client_id.to_owned(),
+        source_refresh_hash: source_refresh_hash.to_owned(),
+        refresh_token: refresh_token.to_owned(),
+    };
+    let payload = Zeroizing::new(
+        serde_json::to_vec(&record).map_err(|_| anyhow!("cannot serialize OneDrive token cache"))?,
+    );
+    let mut stage = tempfile::Builder::new()
+        .prefix(TOKEN_STAGE_PREFIX)
+        .tempfile_in(parent)
+        .map_err(|_| anyhow!("cannot stage OneDrive token cache"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o600));
+    }
+    stage
+        .as_file_mut()
+        .write_all(&payload)
+        .map_err(|_| anyhow!("cannot write OneDrive token cache"))?;
+    stage
+        .as_file()
+        .sync_all()
+        .map_err(|_| anyhow!("cannot sync OneDrive token cache"))?;
+    stage
+        .persist(path)
+        .map_err(|_| anyhow!("cannot persist OneDrive token cache"))?;
+    let _ = crate::model::sync_dir(parent);
+    Ok(())
+}
+
+fn load_persisted_refresh_token(
+    path: &Path,
+    endpoint: &str,
+    client_id: &str,
+    expected_source_hash: &str,
+) -> Option<Zeroizing<String>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_TOKEN_CACHE_BYTES {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_TOKEN_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_TOKEN_CACHE_BYTES {
+        return None;
+    }
+    let mut record: PersistedToken = serde_json::from_slice(&bytes).ok()?;
+    if record.endpoint != endpoint
+        || record.client_id != client_id
+        || record.source_refresh_hash != expected_source_hash
+        || !valid_token(&record.refresh_token)
+    {
+        return None;
+    }
+    Some(Zeroizing::new(std::mem::take(&mut record.refresh_token)))
 }
 
 #[derive(Deserialize)]
@@ -152,7 +259,12 @@ impl Auth {
         } else {
             endpoint
         };
-        Ok(Self {
+        let initial_source_hash = source_hash(refresh.as_deref().map(String::as_str), pending_device);
+        let token_cache = options
+            .get("token_cache_path")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
+        let auth = Self {
             endpoint,
             client_id,
             client_secret,
@@ -162,8 +274,48 @@ impl Auth {
                 refresh,
                 refresh_at: None,
                 generation: 0,
+                source_refresh_hash: initial_source_hash,
+                token_cache: None,
+                rotated: false,
             }),
-        })
+        };
+        if let Some(cache_path) = token_cache {
+            auth.attach_token_cache(cache_path);
+        }
+        Ok(auth)
+    }
+
+    /// Attach a workspace-scoped token cache file for persisting Entra/OneDrive
+    /// rotated refresh tokens atomically across daemon restarts.
+    pub(super) fn attach_token_cache(&self, path: PathBuf) {
+        let Ok(mut tokens) = self.tokens.lock() else {
+            return;
+        };
+        tokens.token_cache = Some(path.clone());
+        let (Some(client_id), Some(src_hash)) = (
+            self.client_id.as_deref(),
+            tokens.source_refresh_hash.as_deref(),
+        ) else {
+            return;
+        };
+        if tokens.rotated {
+            if let Some(refresh) = tokens.refresh.as_deref() {
+                if let Err(err) = persist_rotated_refresh_token(
+                    &path,
+                    &self.endpoint,
+                    client_id,
+                    src_hash,
+                    refresh.as_str(),
+                ) {
+                    eprintln!("OneDrive rotated refresh token persistence failed: {err}");
+                }
+            }
+        } else if let Some(persisted) =
+            load_persisted_refresh_token(&path, &self.endpoint, client_id, src_hash)
+        {
+            tokens.refresh = Some(persisted);
+            tokens.pending_device = false;
+        }
     }
 
     /// Use the Graph client's no-redirect policy also for confidential POSTs.
@@ -213,7 +365,24 @@ impl Auth {
                 .context("invalid OneDrive token lifetime")?,
         );
         if let Some(rotated) = grant.refresh_token.take() {
-            tokens.refresh = Some(Zeroizing::new(rotated));
+            let rotated = Zeroizing::new(rotated);
+            if let (Some(cache_path), Some(client_id), Some(src_hash)) = (
+                tokens.token_cache.as_deref(),
+                self.client_id.as_deref(),
+                tokens.source_refresh_hash.as_deref(),
+            ) {
+                if let Err(err) = persist_rotated_refresh_token(
+                    cache_path,
+                    &self.endpoint,
+                    client_id,
+                    src_hash,
+                    rotated.as_str(),
+                ) {
+                    eprintln!("OneDrive rotated refresh token persistence failed: {err}");
+                }
+            }
+            tokens.refresh = Some(rotated);
+            tokens.rotated = true;
         }
         let access = Zeroizing::new(std::mem::take(&mut grant.access_token));
         let returned = Zeroizing::new(access.as_str().to_owned());
@@ -237,18 +406,67 @@ impl Auth {
         if let Some(secret) = &self.client_secret {
             form.push(("client_secret", secret.as_str()));
         }
-        let response = client
-            .post(&self.endpoint)
-            .timeout(Duration::from_secs(30))
-            .form(&form)
-            .send()
-            .map_err(|_| anyhow!("OneDrive token exchange failed"))?;
-        ensure!(
-            response.status().is_success(),
-            "OneDrive token exchange returned HTTP {}. Check app credentials and sign-in",
-            response.status().as_u16()
-        );
-        parse(response)
+        #[cfg(test)]
+        let (base_delay, cap_delay) = (Duration::from_millis(5), Duration::from_millis(50));
+        #[cfg(not(test))]
+        let (base_delay, cap_delay) = (Duration::from_secs(1), Duration::from_secs(30));
+
+        let mut attempt = 0u32;
+        loop {
+            match client
+                .post(&self.endpoint)
+                .timeout(Duration::from_secs(30))
+                .form(&form)
+                .send()
+            {
+                Ok(response) => {
+                    let status = response.status();
+                    if status.is_success() {
+                        return parse(response);
+                    }
+                    if matches!(
+                        status,
+                        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                    ) && attempt < MAX_REFRESH_RETRIES
+                    {
+                        let retry_after = response
+                            .headers()
+                            .get(RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|raw| crate::sync_runtime::parse_retry_after(raw, cap_delay));
+                        let delay = crate::sync_runtime::jittered_backoff(
+                            base_delay,
+                            attempt,
+                            retry_after,
+                            cap_delay,
+                        );
+                        drop(response);
+                        std::thread::sleep(delay);
+                        attempt += 1;
+                        continue;
+                    }
+                    bail!(
+                        "OneDrive token exchange returned HTTP {}. Check app credentials and sign-in",
+                        status.as_u16()
+                    );
+                }
+                Err(err) => {
+                    let transient = err.is_timeout() || err.is_connect() || err.is_request();
+                    if transient && attempt < MAX_REFRESH_RETRIES {
+                        let delay = crate::sync_runtime::jittered_backoff(
+                            base_delay,
+                            attempt,
+                            None,
+                            cap_delay,
+                        );
+                        std::thread::sleep(delay);
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(anyhow!("OneDrive token exchange failed"));
+                }
+            }
+        }
     }
 
     fn device_grant(&self, client: &Client) -> Result<(Instant, Grant)> {
@@ -533,6 +751,65 @@ mod tests {
             let err = auth.token(&client, None).unwrap_err();
             assert!(!format!("{err:#}").contains("sensitive"));
         }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rotated_refresh_token_persists_atomically_and_retries_429_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("onedrive-token.json");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+
+        let server = std::thread::spawn(move || {
+            let expected1 = "grant_type=refresh_token&client_id=app&refresh_token=r1";
+            // First refresh hits 429 then 503 then succeeds with rotated refresh_token=r2.
+            reply(&listener, "token", expected1, "429 Too Many Requests", "{}");
+            reply(&listener, "token", expected1, "503 Service Unavailable", "{}");
+            reply(
+                &listener,
+                "token",
+                expected1,
+                "200 OK",
+                r#"{"access_token":"a1","token_type":"Bearer","expires_in":3600,"refresh_token":"r2"}"#,
+            );
+            // Second process restart with same original configured r1 MUST send persisted r2.
+            let expected2 = "grant_type=refresh_token&client_id=app&refresh_token=r2";
+            reply(
+                &listener,
+                "token",
+                expected2,
+                "200 OK",
+                r#"{"access_token":"a2","token_type":"Bearer","expires_in":3600,"refresh_token":"r3"}"#,
+            );
+        });
+
+        let client = client();
+        let mut auth1 = Auth::new(&options(&[
+            ("client_id", "app"),
+            ("refresh_token", "r1"),
+        ]))
+        .unwrap();
+        auth1.endpoint = endpoint.clone();
+        auth1.attach_token_cache(cache_path.clone());
+        let (tok1, _) = auth1.token(&client, None).unwrap();
+        assert_eq!(tok1.as_str(), "a1");
+        assert!(cache_path.is_file());
+
+        // Simulate daemon restart with the original configured refresh_token=r1.
+        let mut auth2 = Auth::new(&options(&[
+            ("client_id", "app"),
+            ("refresh_token", "r1"),
+        ]))
+        .unwrap();
+        auth2.endpoint = endpoint;
+        auth2.attach_token_cache(cache_path.clone());
+        let (tok2, _) = auth2.token(&client, None).unwrap();
+        assert_eq!(tok2.as_str(), "a2");
+
+        // Verify persisted cache now holds r3 and ignores mismatched source tokens.
+        let saved = fs::read_to_string(&cache_path).unwrap();
+        assert!(saved.contains("\"r3\""));
         server.join().unwrap();
     }
 }

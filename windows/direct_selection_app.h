@@ -3,6 +3,8 @@
 Button directSelectionButton{nullptr};TextBlock directSelectionHint{nullptr};
 bool directSelectionKnown=false,directSelectionSupported=false,directSelectionProbing=false,directSelectionBusy=false,directSelectionOpening=false,directSelectionProbeFailed=false;
 ULONGLONG directSelectionProbeRetryAt=0;
+int directSelectionProbeFailures=0;
+static constexpr int directSelectionMaxAutoProbeRetries=3;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 std::shared_ptr<selection_ui::Dialog> directSelectionTestDialog;
 #endif
@@ -18,8 +20,8 @@ void refresh_direct_selection_controls(bool force=false){
     if(!directSelectionButton||!directSelectionHint||quitting)return;
     const int selectedMode=mode();
     const bool eligible=selectedMode==1&&direct_selection_saved_profile();
-    if(force&&!directSelectionProbing){directSelectionKnown=false;directSelectionSupported=false;directSelectionProbeFailed=false;directSelectionProbeRetryAt=0;}
-    bool canRetryTransient=directSelectionProbeFailed&&GetTickCount64()>=directSelectionProbeRetryAt;
+    if(force&&!directSelectionProbing){directSelectionKnown=false;directSelectionSupported=false;directSelectionProbeFailed=false;directSelectionProbeRetryAt=0;directSelectionProbeFailures=0;}
+    bool canRetryTransient=directSelectionProbeFailed&&directSelectionProbeFailures<directSelectionMaxAutoProbeRetries&&GetTickCount64()>=directSelectionProbeRetryAt;
     if(eligible&&(!directSelectionKnown&&(force||!directSelectionProbeFailed||canRetryTransient))&&!directSelectionProbing&&!child&&!wizardActive&&!directSelectionBusy&&settingsVisible)probe_direct_selection();
     bool enabled=eligible&&!child&&!wizardActive&&!directSelectionBusy&&directSelectionKnown&&directSelectionSupported;
     directSelectionButton.IsEnabled(enabled);
@@ -35,6 +37,7 @@ void refresh_direct_selection_controls(bool force=false){
     else if(directSelectionOpening)hint=ui::chinese()?L"正在打开文件夹选择器…":L"Opening folder picker…";
     else if(directSelectionBusy)hint=ui::chinese()?L"正在编辑文件夹选择。":L"Editing folder selection.";
     else if(directSelectionProbing||(!directSelectionKnown&&!directSelectionProbeFailed))hint=ui::chinese()?L"正在检查配套程序支持…":L"Checking companion support…";
+    else if(directSelectionProbeFailed&&directSelectionProbeFailures>=directSelectionMaxAutoProbeRetries)hint=ui::chinese()?L"多次未能确认配套程序支持，已暂停自动重试。请重新打开同步页面或检查配套程序。":L"Could not confirm companion support after several attempts; automatic retries paused. Reopen this page or verify the companion.";
     else if(directSelectionProbeFailed)hint=ui::chinese()?L"暂时未能确认配套程序支持，稍后将自动重试。":L"Could not confirm companion support right now; it will be retried automatically.";
     else if(!directSelectionSupported)hint=ui::chinese()?L"当前未能确认配套程序支持该文件夹选择器。":L"The installed companion did not confirm support for this folder picker.";
     else hint=ui::chinese()?L"保存后将在下次正常同步时生效。未选文件和手工排除规则不会被删除。":L"Saved changes take effect on the next normal sync. Unselected files and manual exclusions are not deleted.";
@@ -51,8 +54,13 @@ winrt::fire_and_forget probe_direct_selection(){
         }
     }catch(...){}
     co_await ui;directSelectionProbing=false;if(button!=directSelectionButton||quitting)co_return;
-    if(confirmed){directSelectionKnown=true;directSelectionSupported=supported;directSelectionProbeFailed=false;directSelectionProbeRetryAt=0;}
-    else{directSelectionKnown=false;directSelectionSupported=false;directSelectionProbeFailed=true;directSelectionProbeRetryAt=GetTickCount64()+5000ULL;}
+    if(confirmed){directSelectionKnown=true;directSelectionSupported=supported;directSelectionProbeFailed=false;directSelectionProbeRetryAt=0;directSelectionProbeFailures=0;}
+    else{
+        directSelectionKnown=false;directSelectionSupported=false;directSelectionProbeFailed=true;
+        ++directSelectionProbeFailures;
+        const ULONGLONG backoffMs=5000ULL<<(std::min(directSelectionProbeFailures-1,3));
+        directSelectionProbeRetryAt=GetTickCount64()+backoffMs;
+    }
     refresh_direct_selection_controls();
 }
 winrt::fire_and_forget open_direct_selection(){

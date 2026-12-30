@@ -96,6 +96,9 @@ Button conflictDecisionKeepLocalBtn{nullptr};
 Button conflictDecisionKeepCloudBtn{nullptr};
 Button conflictDecisionCopyOutBtn{nullptr};
 Button conflictDecisionOnlineRecycleBtn{nullptr};
+ScrollViewer conflictDecisionPrimaryScroll{nullptr};
+ScrollViewer conflictDecisionInspectScroll{nullptr};
+ScrollViewer conflictDecisionSecondaryScroll{nullptr};
 ListView conflictDecisionResultList{nullptr};
 
 std::wstring conflict_decision_tr(std::wstring_view en, std::wstring_view zh) const {
@@ -405,6 +408,7 @@ winrt::fire_and_forget conflict_decision_scan_cloud_items_async(
     }
 
     conflictDecisionCloudScanInFlight = true;
+    conflict_decision_apply_button_visibility_and_state();
     std::vector<ConflictDecisionCloudItem> scannedItems;
     bool scannedTruncated = false;
 
@@ -486,6 +490,8 @@ winrt::fire_and_forget conflict_decision_scan_cloud_items_async(
                 self->conflictDecisionCopyableSummary.clear();
             }
         }
+        self->conflict_decision_apply_button_visibility_and_state();
+    } else if (!self->conflictDecisionCloudScanRescanQueued) {
         self->conflict_decision_apply_button_visibility_and_state();
     }
 
@@ -1198,6 +1204,50 @@ std::wstring conflict_decision_localize_diag_code(std::wstring_view code) const 
     return std::wstring(code);
 }
 
+std::wstring conflict_decision_localize_wps_status(std::string_view raw) const {
+    if (raw.empty()) return conflict_decision_tr(L"(unavailable)", L"（不可用）");
+    if (raw == "pending_replacement_retained") {
+        return conflict_decision_tr(L"Pending replacement retained", L"已保留待处理替换项");
+    }
+    if (raw == "no_pending_replacement" || raw == "no_pending") {
+        return conflict_decision_tr(L"No pending replacement", L"无待处理替换项");
+    }
+    if (raw == "settled_existing_publication") {
+        return conflict_decision_tr(L"Settled existing publication", L"已完成已发布项结算");
+    }
+    return widen_text(std::string(raw));
+}
+
+std::wstring conflict_decision_localize_wps_phase(std::string_view raw) const {
+    if (raw == "published") return conflict_decision_tr(L"published", L"已发布");
+    if (raw == "staged") return conflict_decision_tr(L"staged", L"已暂存");
+    if (raw == "quarantined") return conflict_decision_tr(L"quarantined", L"已隔离");
+    if (raw == "downloaded") return conflict_decision_tr(L"downloaded", L"已下载");
+    return widen_text(std::string(raw));
+}
+
+std::wstring conflict_decision_localize_wps_slot_status(std::string_view raw) const {
+    if (raw == "recorded_download") return conflict_decision_tr(L"recorded download", L"已记录的下载文件");
+    if (raw == "recorded_original") return conflict_decision_tr(L"recorded original", L"已记录的原件");
+    if (raw == "absent") return conflict_decision_tr(L"absent", L"不存在");
+    if (raw == "present") return conflict_decision_tr(L"present", L"存在");
+    if (raw == "modified") return conflict_decision_tr(L"modified", L"已修改");
+    if (raw == "missing") return conflict_decision_tr(L"missing", L"缺失");
+    if (raw == "unexpected") return conflict_decision_tr(L"unexpected", L"异常状态");
+    if (raw == "unreadable") return conflict_decision_tr(L"unreadable", L"无法读取");
+    return widen_text(std::string(raw));
+}
+
+std::wstring conflict_decision_localize_wps_provenance(std::string_view raw) const {
+    if (raw == "prior_confirmed_archive") return conflict_decision_tr(L"prior confirmed archive", L"先前已确认归档");
+    if (raw == "current_archive") return conflict_decision_tr(L"current archive", L"当前归档");
+    if (raw == "verified_upload_history") return conflict_decision_tr(L"verified upload history", L"已核验上传历史");
+    if (raw == "none" || raw == "absent") return conflict_decision_tr(L"none", L"无");
+    if (raw == "unverified") return conflict_decision_tr(L"unverified", L"未核验");
+    if (raw == "unknown") return conflict_decision_tr(L"unknown", L"未知");
+    return widen_text(std::string(raw));
+}
+
 void conflict_decision_render_wps_inspect_rows(
     conflict_pending_decision_route::WpsInspectResult const& res,
     std::wstring const& extraDiag = L"") {
@@ -1208,7 +1258,7 @@ void conflict_decision_render_wps_inspect_rows(
         conflict_decision_pick(inspect_outcome_summary(res.outcome)));
     rows.push_back(
         conflict_decision_tr(L"Status: ", L"状态：") +
-        (res.raw_status.empty() ? conflict_decision_tr(L"(unavailable)", L"（不可用）") : widen_text(res.raw_status)) +
+        conflict_decision_localize_wps_status(res.raw_status) +
         conflict_decision_tr(L" | Detail: ", L" | 说明：") +
         conflict_decision_localize_diag_code(widen_text(res.diagnostic_code)));
 
@@ -1218,7 +1268,7 @@ void conflict_decision_render_wps_inspect_rows(
             conflict_decision_tr(L"Target path: ", L"目标相对路径：") + widen_text(res.relative_path));
         rows.push_back(
             conflict_decision_tr(L"Phase / Epoch: ", L"阶段 / 代际：") +
-            widen_text(res.phase) + L" / " + std::to_wstring(res.epoch) +
+            conflict_decision_localize_wps_phase(res.phase) + L" / " + std::to_wstring(res.epoch) +
             conflict_decision_tr(L" | Published candidate: ", L" | 已发布候选：") +
             (res.already_published_candidate ? conflict_decision_tr(L"yes", L"是") : conflict_decision_tr(L"no", L"否")) +
             conflict_decision_tr(L" | Baseline current: ", L" | 基线一致：") +
@@ -1227,16 +1277,16 @@ void conflict_decision_render_wps_inspect_rows(
             conflict_decision_tr(L"Operation: ", L"操作编号：") + widen_text(res.operation));
         rows.push_back(
             conflict_decision_tr(L"Active file: ", L"当前文件：") +
-            widen_text(res.active.status) + L" — " + widen_text(res.active.path));
+            conflict_decision_localize_wps_slot_status(res.active.status) + L" — " + widen_text(res.active.path));
         rows.push_back(
             conflict_decision_tr(L"Download stage: ", L"下载暂存：") +
-            widen_text(res.download_stage.status) + L" — " + widen_text(res.download_stage.path));
+            conflict_decision_localize_wps_slot_status(res.download_stage.status) + L" — " + widen_text(res.download_stage.path));
         rows.push_back(
             conflict_decision_tr(L"Original quarantine: ", L"原件隔离区：") +
-            widen_text(res.original_quarantine.status) + L" — " + widen_text(res.original_quarantine.path));
+            conflict_decision_localize_wps_slot_status(res.original_quarantine.status) + L" — " + widen_text(res.original_quarantine.path));
         rows.push_back(
             conflict_decision_tr(L"Upload history provenance: ", L"上传历史溯源：") +
-            widen_text(res.upload_history_provenance));
+            conflict_decision_localize_wps_provenance(res.upload_history_provenance));
         rows.push_back(
             conflict_decision_tr(L"Pending digest: ", L"待处理摘要：") + widen_text(res.pending_digest));
         rows.push_back(
@@ -1264,13 +1314,13 @@ void conflict_decision_render_wps_settle_rows(
         conflict_decision_pick(settle_outcome_summary(res.outcome)));
     rows.push_back(
         conflict_decision_tr(L"Status: ", L"状态：") +
-        (res.raw_status.empty() ? conflict_decision_tr(L"(unconfirmed)", L"（未确认）") : widen_text(res.raw_status)) +
+        (res.raw_status.empty() ? conflict_decision_tr(L"(unconfirmed)", L"（未确认）") : conflict_decision_localize_wps_status(res.raw_status)) +
         conflict_decision_tr(L" | Detail: ", L" | 说明：") +
         conflict_decision_localize_diag_code(widen_text(res.diagnostic_code)));
     if (res.outcome == WpsSettleOutcome::settled_existing_publication) {
         rows.push_back(
             conflict_decision_tr(L"Operation: ", L"操作编号：") + widen_text(res.operation) +
-            L" | epoch=" + std::to_wstring(res.epoch));
+            conflict_decision_tr(L" | Epoch: ", L" | 代际：") + std::to_wstring(res.epoch));
         rows.push_back(
             conflict_decision_tr(L"Baseline updated: ", L"基线已更新：") +
             conflict_decision_tr(L"yes", L"是") +
@@ -1294,12 +1344,15 @@ void conflict_decision_render_wps_settle_rows(
 void conflict_decision_apply_button_visibility_and_state() {
     if (!conflictDecisionCard) return;
     const auto& r = conflictDecisionRoute;
+    const bool scanningCloud = conflictDecisionCloudScanInFlight;
+    const bool anyBusy = conflictDecisionBusy || scanningCloud;
     const bool idle = !conflictDecisionBusy;
+    const bool cloudIdle = !anyBusy;
 
     conflictDecisionCard.Visibility(r.panel_visible ? Visibility::Visible : Visibility::Collapsed);
     if (conflictDecisionProgress) {
-        conflictDecisionProgress.IsActive(conflictDecisionBusy);
-        conflictDecisionProgress.Visibility(conflictDecisionBusy ? Visibility::Visible : Visibility::Collapsed);
+        conflictDecisionProgress.IsActive(anyBusy);
+        conflictDecisionProgress.Visibility(anyBusy ? Visibility::Visible : Visibility::Collapsed);
     }
     if (!r.panel_visible) return;
 
@@ -1312,10 +1365,18 @@ void conflict_decision_apply_button_visibility_and_state() {
             r.is_protective_hold ? InfoBarSeverity::Error : InfoBarSeverity::Warning);
     }
 
-    auto setBtn = [idle](Button const& btn, bool visible, bool enabled) {
+    auto setBtn = [](Button const& btn, bool visible, bool enabled) {
         if (!btn) return;
         btn.Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
-        btn.IsEnabled(idle && enabled);
+        btn.IsEnabled(enabled);
+    };
+    auto setAccent = [](Button const& btn, bool accent) {
+        if (!btn) return;
+        if (accent) {
+            apply_accent_button(btn);
+        } else {
+            btn.ClearValue(FrameworkElement::StyleProperty());
+        }
     };
 
     const bool isConflict = (r.situation == conflict_pending_decision_route::SituationKind::ordinary_conflict);
@@ -1329,23 +1390,29 @@ void conflict_decision_apply_button_visibility_and_state() {
         r.situation == conflict_pending_decision_route::SituationKind::direct_webdav_move_hold ||
         r.situation == conflict_pending_decision_route::SituationKind::direct_sftp_identity_hold;
 
-    setBtn(conflictDecisionOpenFolderBtn, r.allow_open_local_folder, r.allow_open_local_folder);
-    setBtn(conflictDecisionHistoryBtn, isConflict, r.allow_view_restore_history);
-    setBtn(conflictDecisionRecheckBtn, isConflict || isCloudDecision, r.allow_readonly_recheck);
-    setBtn(conflictDecisionWpsInspectBtn, isWpsReconcile, r.allow_wps_inspect);
-    setBtn(conflictDecisionWpsSettleBtn, isWpsReconcile, r.allow_wps_explicit_settle);
-    setBtn(conflictDecisionDisconnectBtn, r.allow_disconnect_normal, r.allow_disconnect_normal);
-    setBtn(conflictDecisionActivityBtn, isHold || isWpsReconcile || isConflict || isCloudDecision, r.allow_open_activity_details);
-    setBtn(conflictDecisionSettingsBtn, r.allow_open_connection_settings, r.allow_open_connection_settings);
+    setBtn(conflictDecisionOpenFolderBtn, r.allow_open_local_folder, idle && r.allow_open_local_folder);
+    setBtn(conflictDecisionHistoryBtn, isConflict, idle && r.allow_view_restore_history);
+    setBtn(conflictDecisionRecheckBtn, isConflict || isCloudDecision, (isCloudDecision ? cloudIdle : idle) && r.allow_readonly_recheck);
+    setBtn(conflictDecisionWpsInspectBtn, isWpsReconcile, idle && r.allow_wps_inspect);
+    setBtn(conflictDecisionWpsSettleBtn, isWpsReconcile, idle && r.allow_wps_explicit_settle);
+    setBtn(conflictDecisionDisconnectBtn, r.allow_disconnect_normal, idle && r.allow_disconnect_normal);
+    setBtn(conflictDecisionActivityBtn, isHold || isWpsReconcile || isConflict || isCloudDecision, idle && r.allow_open_activity_details);
+    setBtn(conflictDecisionSettingsBtn, r.allow_open_connection_settings, idle && r.allow_open_connection_settings);
 
     // Mode 5 (Google Drive) & Mode 6 (Microsoft OneDrive) direct Explorer & safe resolution buttons.
-    setBtn(conflictDecisionOpenOriginalBtn, isCloudDecision, r.allow_open_original_file);
-    setBtn(conflictDecisionOpenConflictCopyBtn, isCloudDecision, r.allow_open_conflict_copy);
-    setBtn(conflictDecisionOpenWorkArchiveBtn, isCloudDecision, r.allow_open_work_archive_folder);
-    setBtn(conflictDecisionKeepLocalBtn, isCloudDecision, r.allow_safe_keep_local);
-    setBtn(conflictDecisionKeepCloudBtn, isCloudDecision, r.allow_safe_keep_cloud);
-    setBtn(conflictDecisionCopyOutBtn, isCloudDecision, r.allow_copy_out_to_inspect);
-    setBtn(conflictDecisionOnlineRecycleBtn, isCloudDecision && r.allow_open_online_recycle_bin, r.allow_open_online_recycle_bin);
+    setBtn(conflictDecisionOpenOriginalBtn, isCloudDecision, cloudIdle && r.allow_open_original_file);
+    setBtn(conflictDecisionOpenConflictCopyBtn, isCloudDecision, cloudIdle && r.allow_open_conflict_copy);
+    setBtn(conflictDecisionOpenWorkArchiveBtn, isCloudDecision, cloudIdle && r.allow_open_work_archive_folder);
+    setBtn(conflictDecisionKeepLocalBtn, isCloudDecision, cloudIdle && r.allow_safe_keep_local);
+    setBtn(conflictDecisionKeepCloudBtn, isCloudDecision, cloudIdle && r.allow_safe_keep_cloud);
+    setBtn(conflictDecisionCopyOutBtn, isCloudDecision, cloudIdle && r.allow_copy_out_to_inspect);
+    setBtn(conflictDecisionOnlineRecycleBtn, isCloudDecision && r.allow_open_online_recycle_bin, idle && r.allow_open_online_recycle_bin);
+
+    // Single Accent button invariant across all visible situations.
+    setAccent(conflictDecisionKeepLocalBtn, isCloudDecision);
+    setAccent(conflictDecisionWpsInspectBtn, isWpsReconcile);
+    setAccent(conflictDecisionOpenFolderBtn, !isCloudDecision && !isWpsReconcile && r.allow_open_local_folder);
+
     if (conflictDecisionOnlineRecycleBtn && isCloudDecision) {
         const auto label = (r.cloud_provider == conflict_pending_decision_route::CloudProviderKind::onedrive)
             ? conflict_decision_tr(L"Open OneDrive Recycle Bin online", L"在线打开 OneDrive 回收站")
@@ -1369,12 +1436,32 @@ void conflict_decision_apply_button_visibility_and_state() {
         conflictDecisionCopyResultBtn.IsEnabled(idle && hasSummary);
     }
 
+    if (conflictDecisionPrimaryScroll) {
+        const bool anyPrimary =
+            r.allow_open_local_folder || isWpsReconcile || isCloudDecision || r.allow_disconnect_normal;
+        conflictDecisionPrimaryScroll.Visibility(anyPrimary ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (conflictDecisionInspectScroll) {
+        conflictDecisionInspectScroll.Visibility(isCloudDecision ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (conflictDecisionSecondaryScroll) {
+        const bool hasSummary = !conflictDecisionCopyableSummary.empty();
+        const bool anySecondary =
+            isConflict || isCloudDecision || isHold || isWpsReconcile ||
+            r.allow_open_connection_settings || hasSummary;
+        conflictDecisionSecondaryScroll.Visibility(anySecondary ? Visibility::Visible : Visibility::Collapsed);
+    }
+
     if (conflictDecisionStatusText) {
         std::wstring statusMsg;
         if (conflictDecisionBusy) {
             statusMsg = conflict_decision_tr(
                 L"Running isolated read-only check / decision command…",
                 L"正在后台执行隔离检查或显式决策命令…");
+        } else if (scanningCloud) {
+            statusMsg = conflict_decision_tr(
+                L"Scanning local conflict copies and .cloudsync-work recovery archives…",
+                L"正在后台扫描本地冲突副本与 .cloudsync-work 恢复归档…");
         } else if (isCloudDecision) {
             std::size_t conflictCount = 0;
             std::size_t archiveCount = 0;
@@ -1834,6 +1921,7 @@ winrt::fire_and_forget conflict_decision_confirm_and_run_cloud_resolution_async(
     auto weak = get_weak();
     ContentDialogResult choice = ContentDialogResult::None;
     TextBox inspectDirBox{nullptr};
+    auto copyOutValidatedPlan = std::make_shared<SafeLocalResolutionPlan>();
     {
         ModalDialogGuard modal{modalDialogOpen};
         if (!modal) co_return;
@@ -1847,6 +1935,7 @@ winrt::fire_and_forget conflict_decision_confirm_and_run_cloud_resolution_async(
         StackPanel body;
         body.Spacing(8);
 
+        InfoBar copyOutErrorBar{nullptr};
         auto addLine = [&](std::wstring const& line) {
             auto t = raw_text(hstring(line), 12);
             t.TextWrapping(TextWrapping::Wrap);
@@ -1888,6 +1977,15 @@ winrt::fire_and_forget conflict_decision_confirm_and_run_cloud_resolution_async(
                 L"复制副本以便独立核对（只读）"))));
             dialog.PrimaryButtonText(hstring(conflict_decision_tr(
                 L"Copy out", L"确认复制")));
+            copyOutErrorBar = InfoBar();
+            copyOutErrorBar.Severity(InfoBarSeverity::Error);
+            copyOutErrorBar.IsClosable(false);
+            copyOutErrorBar.IsOpen(false);
+            copyOutErrorBar.Visibility(Visibility::Collapsed);
+            Automation::AutomationProperties::SetAutomationId(
+                copyOutErrorBar, L"ConflictDecisionCopyOutError");
+            body.Children().Append(copyOutErrorBar);
+
             addLine(conflict_decision_tr(
                 L"Copies the selected file to a folder OUTSIDE your synchronized workspace so you can open and compare it without modifying the workspace or triggering an upload.",
                 L"将选中文件复制到同步工作区之外的独立文件夹，便于安全打开对比，不会修改工作区文件也不会触发同步上传。"));
@@ -1909,6 +2007,12 @@ winrt::fire_and_forget conflict_decision_confirm_and_run_cloud_resolution_async(
             inspectDirBox.HorizontalAlignment(HorizontalAlignment::Stretch);
             Automation::AutomationProperties::SetAutomationId(
                 inspectDirBox, L"ConflictDecisionCopyOutDirBox");
+            inspectDirBox.TextChanged([copyOutErrorBar](auto&&, auto&&) {
+                if (copyOutErrorBar) {
+                    copyOutErrorBar.IsOpen(false);
+                    copyOutErrorBar.Visibility(Visibility::Collapsed);
+                }
+            });
             Grid::SetColumn(inspectDirBox, 0);
             dirRow.Children().Append(inspectDirBox);
 
@@ -1923,6 +2027,38 @@ winrt::fire_and_forget conflict_decision_confirm_and_run_cloud_resolution_async(
             dirRow.Children().Append(browseBtn);
             body.Children().Append(dirRow);
             addLine(conflict_decision_tr(L"Output filename: ", L"输出文件名：") + inspectLeaf);
+
+            dialog.PrimaryButtonClick([weak, inspectDirBox, copyOutErrorBar, copyOutValidatedPlan,
+                                       resolvedRoot, selected, batchId, inspectDir, inspectLeaf, action](
+                                          ContentDialog const&, ContentDialogButtonClickEventArgs const& args) {
+                const std::wstring chosenDir = inspectDirBox ? std::wstring(inspectDirBox.Text()) : inspectDir.wstring();
+                auto candidate = plan_cloud_local_resolution(
+                    action,
+                    resolvedRoot.wstring(),
+                    selected.relArtifactPath,
+                    selected.resolvedOriginalRelPath,
+                    selected.originalExists,
+                    selected.artifact.is_work_archive(),
+                    batchId,
+                    chosenDir,
+                    inspectLeaf);
+                if (!candidate.valid) {
+                    if (auto self = weak.get(); self && copyOutErrorBar) {
+                        const std::wstring reason = self->conflict_decision_localize_diag_code(
+                            widen_text(candidate.diagnostic_code));
+                        copyOutErrorBar.Title(hstring(self->conflict_decision_tr(
+                            L"Invalid destination folder", L"目标文件夹无效")));
+                        copyOutErrorBar.Message(hstring(self->conflict_decision_tr(
+                            L"Choose a valid local destination folder outside the sync root (" + reason + L").",
+                            L"请选择位于同步根目录之外的有效本地文件夹（" + reason + L"）。")));
+                        copyOutErrorBar.IsOpen(true);
+                        copyOutErrorBar.Visibility(Visibility::Visible);
+                    }
+                    args.Cancel(true);
+                    return;
+                }
+                *copyOutValidatedPlan = std::move(candidate);
+            });
         }
 
         auto note = raw_text(hstring(conflict_decision_pick(
@@ -1940,17 +2076,21 @@ winrt::fire_and_forget conflict_decision_confirm_and_run_cloud_resolution_async(
     if (choice != ContentDialogResult::Primary) co_return;
 
     if (action == LocalResolutionKind::copy_out_to_inspect) {
-        const std::wstring chosenDir = inspectDirBox ? std::wstring(inspectDirBox.Text()) : inspectDir.wstring();
-        plan = plan_cloud_local_resolution(
-            action,
-            resolvedRoot.wstring(),
-            selected.relArtifactPath,
-            selected.resolvedOriginalRelPath,
-            selected.originalExists,
-            selected.artifact.is_work_archive(),
-            batchId,
-            chosenDir,
-            inspectLeaf);
+        if (copyOutValidatedPlan && copyOutValidatedPlan->valid) {
+            plan = *copyOutValidatedPlan;
+        } else {
+            const std::wstring chosenDir = inspectDirBox ? std::wstring(inspectDirBox.Text()) : inspectDir.wstring();
+            plan = plan_cloud_local_resolution(
+                action,
+                resolvedRoot.wstring(),
+                selected.relArtifactPath,
+                selected.resolvedOriginalRelPath,
+                selected.originalExists,
+                selected.artifact.is_work_archive(),
+                batchId,
+                chosenDir,
+                inspectLeaf);
+        }
         if (!plan.valid) {
             const std::wstring reason = selfAfterDialog->conflict_decision_localize_diag_code(
                 widen_text(plan.diagnostic_code));
@@ -2155,14 +2295,15 @@ winrt::fire_and_forget conflict_decision_confirm_and_settle_wps_async() {
             widen_text(reviewedSnapshot.relative_path));
         addDetailLine(
             conflict_decision_tr(L"Operation: ", L"操作编号：") +
-            widen_text(reviewedSnapshot.operation) + L" (epoch 6 / published)");
+            widen_text(reviewedSnapshot.operation) +
+            conflict_decision_tr(L" (epoch 6 / published)", L"（代际 6 / 已发布）"));
         addDetailLine(
             conflict_decision_tr(L"Active / Quarantine: ", L"当前文件 / 隔离区原件：") +
-            widen_text(reviewedSnapshot.active.status) + L" / " +
-            widen_text(reviewedSnapshot.original_quarantine.status));
+            conflict_decision_localize_wps_slot_status(reviewedSnapshot.active.status) + L" / " +
+            conflict_decision_localize_wps_slot_status(reviewedSnapshot.original_quarantine.status));
         addDetailLine(
             conflict_decision_tr(L"Upload history provenance: ", L"上传历史溯源：") +
-            widen_text(reviewedSnapshot.upload_history_provenance));
+            conflict_decision_localize_wps_provenance(reviewedSnapshot.upload_history_provenance));
         addDetailLine(
             conflict_decision_tr(L"Pending digest: ", L"待处理摘要：") +
             widen_text(reviewedSnapshot.pending_digest));
@@ -2175,12 +2316,12 @@ winrt::fire_and_forget conflict_decision_confirm_and_settle_wps_async() {
 
         auto risk = raw_text(hstring(conflict_decision_tr(
             L"Retention & risk notice:\n"
-            L"• Original quarantined copy and workspace data files are preserved (files_mutated = false; no remote API call).\n"
+            L"• Original quarantined copy and workspace data files are preserved (no workspace files modified; no remote API call).\n"
             L"• Do NOT delete the index directory.\n"
             L"• Settling this item does NOT mean global synchronization succeeded.\n"
             L"• If settlement fails or its outcome is uncertain, do NOT retry blindly — run read-only inspection again.",
             L"保留与风险说明：\n"
-            L"• 隔离区原件与工作区数据文件均原样保留（files_mutated = false，不发起远端请求）。\n"
+            L"• 隔离区原件与工作区数据文件均原样保留（不修改任何工作区数据文件，也不发起远端请求）。\n"
             L"• 切勿删除本地索引目录。\n"
             L"• 显式结算该条目仅完成本次已发布替换的索引确认，不代表全局同步成功。\n"
             L"• 若结算失败或提交结果不确定，切勿盲目自动重试，请重新执行只读检查核对。")), 12);
@@ -2262,24 +2403,35 @@ UIElement conflict_decision_build_card() {
         conflictDecisionInfoBar, L"ConflictDecisionInfoBar");
     body.Children().Append(conflictDecisionInfoBar);
 
-    StackPanel statusRow;
-    statusRow.Orientation(Orientation::Horizontal);
-    statusRow.Spacing(8);
+    Grid statusRow;
+    statusRow.ColumnSpacing(8);
+    {
+        ColumnDefinition c0;
+        c0.Width({0, GridUnitType::Auto});
+        ColumnDefinition c1;
+        c1.Width({1, GridUnitType::Star});
+        statusRow.ColumnDefinitions().Append(c0);
+        statusRow.ColumnDefinitions().Append(c1);
+    }
     conflictDecisionProgress = ProgressRing();
     conflictDecisionProgress.Width(18);
     conflictDecisionProgress.Height(18);
+    conflictDecisionProgress.VerticalAlignment(VerticalAlignment::Top);
     conflictDecisionProgress.IsActive(false);
     conflictDecisionProgress.Visibility(Visibility::Collapsed);
     Automation::AutomationProperties::SetAutomationId(
         conflictDecisionProgress, L"ConflictDecisionProgress");
+    Grid::SetColumn(conflictDecisionProgress, 0);
     statusRow.Children().Append(conflictDecisionProgress);
 
     conflictDecisionStatusText = raw_text(L"", 12);
     conflictDecisionStatusText.TextWrapping(TextWrapping::Wrap);
     conflictDecisionStatusText.IsTextSelectionEnabled(true);
+    conflictDecisionStatusText.VerticalAlignment(VerticalAlignment::Center);
     conflictDecisionStatusText.Visibility(Visibility::Collapsed);
     Automation::AutomationProperties::SetAutomationId(
         conflictDecisionStatusText, L"ConflictDecisionStatusText");
+    Grid::SetColumn(conflictDecisionStatusText, 1);
     statusRow.Children().Append(conflictDecisionStatusText);
     body.Children().Append(statusRow);
 
@@ -2291,14 +2443,32 @@ UIElement conflict_decision_build_card() {
         conflictDecisionProviderNoteText, L"ConflictDecisionProviderNoteText");
     body.Children().Append(conflictDecisionProviderNoteText);
 
-    // Primary & secondary decision buttons (WinUI 3 AccentButtonStyle for key actions).
-    StackPanel actionsRow;
-    actionsRow.Orientation(Orientation::Horizontal);
-    actionsRow.Spacing(8);
+    // Split actions into compact primary decision, cloud inspection, and secondary utility rows
+    // (single Accent button visible per state; avoids 1,000px horizontal overflow).
+    auto makeRowScroll = [](StackPanel const& row) {
+        ScrollViewer sv;
+        sv.HorizontalScrollMode(ScrollMode::Auto);
+        sv.HorizontalScrollBarVisibility(ScrollBarVisibility::Auto);
+        sv.VerticalScrollMode(ScrollMode::Disabled);
+        sv.VerticalScrollBarVisibility(ScrollBarVisibility::Disabled);
+        sv.Content(row);
+        return sv;
+    };
+
+    StackPanel primaryActionsRow;
+    primaryActionsRow.Orientation(Orientation::Horizontal);
+    primaryActionsRow.Spacing(8);
+
+    StackPanel inspectActionsRow;
+    inspectActionsRow.Orientation(Orientation::Horizontal);
+    inspectActionsRow.Spacing(8);
+
+    StackPanel secondaryActionsRow;
+    secondaryActionsRow.Orientation(Orientation::Horizontal);
+    secondaryActionsRow.Spacing(8);
 
     conflictDecisionOpenFolderBtn = button(hstring(conflict_decision_tr(
         L"Open local sync folder", L"打开本地同步目录")));
-    apply_accent_button(conflictDecisionOpenFolderBtn);
     Automation::AutomationProperties::SetAutomationId(
         conflictDecisionOpenFolderBtn, L"ConflictDecisionOpenFolderBtn");
     conflictDecisionOpenFolderBtn.Click([weak = get_weak()](auto&&, auto&&) {
@@ -2306,34 +2476,10 @@ UIElement conflict_decision_build_card() {
             self->safe([self] { self->open_folder(); });
         }
     });
-    actionsRow.Children().Append(conflictDecisionOpenFolderBtn);
-
-    conflictDecisionHistoryBtn = button(hstring(conflict_decision_tr(
-        L"View & restore version history", L"查看并恢复历史版本")));
-    Automation::AutomationProperties::SetAutomationId(
-        conflictDecisionHistoryBtn, L"ConflictDecisionHistoryBtn");
-    conflictDecisionHistoryBtn.Click([weak = get_weak()](auto&&, auto&&) {
-        if (auto self = weak.get(); self && !self->quitting) {
-            const int targetMode = self->child ? self->connectedWorkspaceMode : self->mode();
-            self->choose_history_source(targetMode);
-        }
-    });
-    actionsRow.Children().Append(conflictDecisionHistoryBtn);
-
-    conflictDecisionRecheckBtn = button(hstring(conflict_decision_tr(
-        L"Read-only recheck", L"只读重新核查")));
-    Automation::AutomationProperties::SetAutomationId(
-        conflictDecisionRecheckBtn, L"ConflictDecisionRecheckBtn");
-    conflictDecisionRecheckBtn.Click([weak = get_weak()](auto&&, auto&&) {
-        if (auto self = weak.get(); self && !self->quitting) {
-            self->safe([self] { self->conflict_decision_run_ordinary_readonly_recheck(); });
-        }
-    });
-    actionsRow.Children().Append(conflictDecisionRecheckBtn);
+    primaryActionsRow.Children().Append(conflictDecisionOpenFolderBtn);
 
     conflictDecisionWpsInspectBtn = button(hstring(conflict_decision_tr(
         L"Inspect pending item (read-only)", L"只读检查待处理项")));
-    apply_accent_button(conflictDecisionWpsInspectBtn);
     Automation::AutomationProperties::SetAutomationId(
         conflictDecisionWpsInspectBtn, L"ConflictDecisionWpsInspectBtn");
     conflictDecisionWpsInspectBtn.Click([weak = get_weak()](auto&&, auto&&) {
@@ -2341,7 +2487,7 @@ UIElement conflict_decision_build_card() {
             self->conflict_decision_run_wps_inspect_async();
         }
     });
-    actionsRow.Children().Append(conflictDecisionWpsInspectBtn);
+    primaryActionsRow.Children().Append(conflictDecisionWpsInspectBtn);
 
     conflictDecisionWpsSettleBtn = button(hstring(conflict_decision_tr(
         L"Explicit settle…", L"显式结算…")));
@@ -2353,7 +2499,33 @@ UIElement conflict_decision_build_card() {
             self->conflict_decision_confirm_and_settle_wps_async();
         }
     });
-    actionsRow.Children().Append(conflictDecisionWpsSettleBtn);
+    primaryActionsRow.Children().Append(conflictDecisionWpsSettleBtn);
+
+    conflictDecisionKeepLocalBtn = button(hstring(conflict_decision_tr(
+        L"Keep local copy…", L"保留本地副本…")));
+    conflictDecisionKeepLocalBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionKeepLocalBtn, L"ConflictDecisionKeepLocalBtn");
+    conflictDecisionKeepLocalBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->conflict_decision_confirm_and_run_cloud_resolution_async(
+                conflict_pending_decision_route::LocalResolutionKind::keep_local_copy);
+        }
+    });
+    primaryActionsRow.Children().Append(conflictDecisionKeepLocalBtn);
+
+    conflictDecisionKeepCloudBtn = button(hstring(conflict_decision_tr(
+        L"Keep cloud copy…", L"保留云端副本…")));
+    conflictDecisionKeepCloudBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionKeepCloudBtn, L"ConflictDecisionKeepCloudBtn");
+    conflictDecisionKeepCloudBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->conflict_decision_confirm_and_run_cloud_resolution_async(
+                conflict_pending_decision_route::LocalResolutionKind::keep_cloud_copy);
+        }
+    });
+    primaryActionsRow.Children().Append(conflictDecisionKeepCloudBtn);
 
     conflictDecisionDisconnectBtn = button(hstring(conflict_decision_tr(
         L"Disconnect workspace", L"断开同步")));
@@ -2367,7 +2539,103 @@ UIElement conflict_decision_build_card() {
             });
         }
     });
-    actionsRow.Children().Append(conflictDecisionDisconnectBtn);
+    primaryActionsRow.Children().Append(conflictDecisionDisconnectBtn);
+
+    // Cloud file inspection & copy-out row
+    conflictDecisionOpenOriginalBtn = button(hstring(conflict_decision_tr(
+        L"Open original file", L"定位原文件")));
+    conflictDecisionOpenOriginalBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionOpenOriginalBtn, L"ConflictDecisionOpenOriginalBtn");
+    conflictDecisionOpenOriginalBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->safe([self] {
+                auto [r, s] = self->conflict_decision_resolve_workspace_paths();
+                if (auto const* sel = self->conflict_decision_selected_cloud_item(); sel && sel->originalExists) {
+                    self->conflict_decision_reveal_path_in_explorer(r, sel->fullOriginalPath);
+                }
+            });
+        }
+    });
+    inspectActionsRow.Children().Append(conflictDecisionOpenOriginalBtn);
+
+    conflictDecisionOpenConflictCopyBtn = button(hstring(conflict_decision_tr(
+        L"Open conflict / archived copy", L"定位冲突/归档副本")));
+    conflictDecisionOpenConflictCopyBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionOpenConflictCopyBtn, L"ConflictDecisionOpenConflictCopyBtn");
+    conflictDecisionOpenConflictCopyBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->safe([self] {
+                auto [r, s] = self->conflict_decision_resolve_workspace_paths();
+                if (auto const* sel = self->conflict_decision_selected_cloud_item(); sel && sel->artifactExists) {
+                    self->conflict_decision_reveal_path_in_explorer(r, sel->fullArtifactPath);
+                }
+            });
+        }
+    });
+    inspectActionsRow.Children().Append(conflictDecisionOpenConflictCopyBtn);
+
+    conflictDecisionOpenWorkArchiveBtn = button(hstring(conflict_decision_tr(
+        L"Open .cloudsync-work archive folder", L"打开 .cloudsync-work 归档目录")));
+    conflictDecisionOpenWorkArchiveBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionOpenWorkArchiveBtn, L"ConflictDecisionOpenWorkArchiveBtn");
+    conflictDecisionOpenWorkArchiveBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->safe([self] { self->conflict_decision_open_work_archive_in_explorer(); });
+        }
+    });
+    inspectActionsRow.Children().Append(conflictDecisionOpenWorkArchiveBtn);
+
+    conflictDecisionCopyOutBtn = button(hstring(conflict_decision_tr(
+        L"Copy out to inspect…", L"复制出独立核对副本…")));
+    conflictDecisionCopyOutBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionCopyOutBtn, L"ConflictDecisionCopyOutBtn");
+    conflictDecisionCopyOutBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->conflict_decision_confirm_and_run_cloud_resolution_async(
+                conflict_pending_decision_route::LocalResolutionKind::copy_out_to_inspect);
+        }
+    });
+    inspectActionsRow.Children().Append(conflictDecisionCopyOutBtn);
+
+    // Secondary actions row
+    conflictDecisionHistoryBtn = button(hstring(conflict_decision_tr(
+        L"View & restore version history", L"查看并恢复历史版本")));
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionHistoryBtn, L"ConflictDecisionHistoryBtn");
+    conflictDecisionHistoryBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            const int targetMode = self->child ? self->connectedWorkspaceMode : self->mode();
+            self->choose_history_source(targetMode);
+        }
+    });
+    secondaryActionsRow.Children().Append(conflictDecisionHistoryBtn);
+
+    conflictDecisionRecheckBtn = button(hstring(conflict_decision_tr(
+        L"Read-only recheck", L"只读重新核查")));
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionRecheckBtn, L"ConflictDecisionRecheckBtn");
+    conflictDecisionRecheckBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->safe([self] { self->conflict_decision_run_ordinary_readonly_recheck(); });
+        }
+    });
+    secondaryActionsRow.Children().Append(conflictDecisionRecheckBtn);
+
+    conflictDecisionOnlineRecycleBtn = button(hstring(conflict_decision_tr(
+        L"Open online Recycle Bin / Trash", L"在线打开云端回收站")));
+    conflictDecisionOnlineRecycleBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionOnlineRecycleBtn, L"ConflictDecisionOnlineRecycleBtn");
+    conflictDecisionOnlineRecycleBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->safe([self] { self->conflict_decision_open_online_recycle_in_browser(); });
+        }
+    });
+    secondaryActionsRow.Children().Append(conflictDecisionOnlineRecycleBtn);
 
     conflictDecisionActivityBtn = button(hstring(conflict_decision_tr(
         L"Open activity details", L"查看活动详情")));
@@ -2381,7 +2649,7 @@ UIElement conflict_decision_build_card() {
             });
         }
     });
-    actionsRow.Children().Append(conflictDecisionActivityBtn);
+    secondaryActionsRow.Children().Append(conflictDecisionActivityBtn);
 
     conflictDecisionSettingsBtn = button(hstring(conflict_decision_tr(
         L"Connection settings", L"连接设置")));
@@ -2392,7 +2660,7 @@ UIElement conflict_decision_build_card() {
             self->safe([self] { self->show_settings(1); });
         }
     });
-    actionsRow.Children().Append(conflictDecisionSettingsBtn);
+    secondaryActionsRow.Children().Append(conflictDecisionSettingsBtn);
 
     conflictDecisionCopyResultBtn = button(hstring(conflict_decision_tr(
         L"Copy result", L"复制检查结果")));
@@ -2410,114 +2678,14 @@ UIElement conflict_decision_build_card() {
             }
         }
     });
-    actionsRow.Children().Append(conflictDecisionCopyResultBtn);
+    secondaryActionsRow.Children().Append(conflictDecisionCopyResultBtn);
 
-    // Mode 5 (Google Drive) & Mode 6 (Microsoft OneDrive) direct Explorer & safe resolution buttons.
-    conflictDecisionOpenOriginalBtn = button(hstring(conflict_decision_tr(
-        L"Open original file", L"定位原文件")));
-    conflictDecisionOpenOriginalBtn.Visibility(Visibility::Collapsed);
-    Automation::AutomationProperties::SetAutomationId(
-        conflictDecisionOpenOriginalBtn, L"ConflictDecisionOpenOriginalBtn");
-    conflictDecisionOpenOriginalBtn.Click([weak = get_weak()](auto&&, auto&&) {
-        if (auto self = weak.get(); self && !self->quitting) {
-            self->safe([self] {
-                auto [r, s] = self->conflict_decision_resolve_workspace_paths();
-                if (auto const* sel = self->conflict_decision_selected_cloud_item(); sel && sel->originalExists) {
-                    self->conflict_decision_reveal_path_in_explorer(r, sel->fullOriginalPath);
-                }
-            });
-        }
-    });
-    actionsRow.Children().Append(conflictDecisionOpenOriginalBtn);
-
-    conflictDecisionOpenConflictCopyBtn = button(hstring(conflict_decision_tr(
-        L"Open conflict / archived copy", L"定位冲突/归档副本")));
-    conflictDecisionOpenConflictCopyBtn.Visibility(Visibility::Collapsed);
-    Automation::AutomationProperties::SetAutomationId(
-        conflictDecisionOpenConflictCopyBtn, L"ConflictDecisionOpenConflictCopyBtn");
-    conflictDecisionOpenConflictCopyBtn.Click([weak = get_weak()](auto&&, auto&&) {
-        if (auto self = weak.get(); self && !self->quitting) {
-            self->safe([self] {
-                auto [r, s] = self->conflict_decision_resolve_workspace_paths();
-                if (auto const* sel = self->conflict_decision_selected_cloud_item(); sel && sel->artifactExists) {
-                    self->conflict_decision_reveal_path_in_explorer(r, sel->fullArtifactPath);
-                }
-            });
-        }
-    });
-    actionsRow.Children().Append(conflictDecisionOpenConflictCopyBtn);
-
-    conflictDecisionOpenWorkArchiveBtn = button(hstring(conflict_decision_tr(
-        L"Open .cloudsync-work archive folder", L"打开 .cloudsync-work 归档目录")));
-    conflictDecisionOpenWorkArchiveBtn.Visibility(Visibility::Collapsed);
-    Automation::AutomationProperties::SetAutomationId(
-        conflictDecisionOpenWorkArchiveBtn, L"ConflictDecisionOpenWorkArchiveBtn");
-    conflictDecisionOpenWorkArchiveBtn.Click([weak = get_weak()](auto&&, auto&&) {
-        if (auto self = weak.get(); self && !self->quitting) {
-            self->safe([self] { self->conflict_decision_open_work_archive_in_explorer(); });
-        }
-    });
-    actionsRow.Children().Append(conflictDecisionOpenWorkArchiveBtn);
-
-    conflictDecisionKeepLocalBtn = button(hstring(conflict_decision_tr(
-        L"Keep local copy…", L"保留本地副本…")));
-    apply_accent_button(conflictDecisionKeepLocalBtn);
-    conflictDecisionKeepLocalBtn.Visibility(Visibility::Collapsed);
-    Automation::AutomationProperties::SetAutomationId(
-        conflictDecisionKeepLocalBtn, L"ConflictDecisionKeepLocalBtn");
-    conflictDecisionKeepLocalBtn.Click([weak = get_weak()](auto&&, auto&&) {
-        if (auto self = weak.get(); self && !self->quitting) {
-            self->conflict_decision_confirm_and_run_cloud_resolution_async(
-                conflict_pending_decision_route::LocalResolutionKind::keep_local_copy);
-        }
-    });
-    actionsRow.Children().Append(conflictDecisionKeepLocalBtn);
-
-    conflictDecisionKeepCloudBtn = button(hstring(conflict_decision_tr(
-        L"Keep cloud copy…", L"保留云端副本…")));
-    conflictDecisionKeepCloudBtn.Visibility(Visibility::Collapsed);
-    Automation::AutomationProperties::SetAutomationId(
-        conflictDecisionKeepCloudBtn, L"ConflictDecisionKeepCloudBtn");
-    conflictDecisionKeepCloudBtn.Click([weak = get_weak()](auto&&, auto&&) {
-        if (auto self = weak.get(); self && !self->quitting) {
-            self->conflict_decision_confirm_and_run_cloud_resolution_async(
-                conflict_pending_decision_route::LocalResolutionKind::keep_cloud_copy);
-        }
-    });
-    actionsRow.Children().Append(conflictDecisionKeepCloudBtn);
-
-    conflictDecisionCopyOutBtn = button(hstring(conflict_decision_tr(
-        L"Copy out to inspect…", L"复制出独立核对副本…")));
-    conflictDecisionCopyOutBtn.Visibility(Visibility::Collapsed);
-    Automation::AutomationProperties::SetAutomationId(
-        conflictDecisionCopyOutBtn, L"ConflictDecisionCopyOutBtn");
-    conflictDecisionCopyOutBtn.Click([weak = get_weak()](auto&&, auto&&) {
-        if (auto self = weak.get(); self && !self->quitting) {
-            self->conflict_decision_confirm_and_run_cloud_resolution_async(
-                conflict_pending_decision_route::LocalResolutionKind::copy_out_to_inspect);
-        }
-    });
-    actionsRow.Children().Append(conflictDecisionCopyOutBtn);
-
-    conflictDecisionOnlineRecycleBtn = button(hstring(conflict_decision_tr(
-        L"Open online Recycle Bin / Trash", L"在线打开云端回收站")));
-    conflictDecisionOnlineRecycleBtn.Visibility(Visibility::Collapsed);
-    Automation::AutomationProperties::SetAutomationId(
-        conflictDecisionOnlineRecycleBtn, L"ConflictDecisionOnlineRecycleBtn");
-    conflictDecisionOnlineRecycleBtn.Click([weak = get_weak()](auto&&, auto&&) {
-        if (auto self = weak.get(); self && !self->quitting) {
-            self->safe([self] { self->conflict_decision_open_online_recycle_in_browser(); });
-        }
-    });
-    actionsRow.Children().Append(conflictDecisionOnlineRecycleBtn);
-
-    ScrollViewer actionsScroll;
-    actionsScroll.HorizontalScrollMode(ScrollMode::Auto);
-    actionsScroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Auto);
-    actionsScroll.VerticalScrollMode(ScrollMode::Disabled);
-    actionsScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Disabled);
-    actionsScroll.Content(actionsRow);
-    body.Children().Append(actionsScroll);
+    conflictDecisionPrimaryScroll = makeRowScroll(primaryActionsRow);
+    conflictDecisionInspectScroll = makeRowScroll(inspectActionsRow);
+    conflictDecisionSecondaryScroll = makeRowScroll(secondaryActionsRow);
+    body.Children().Append(conflictDecisionPrimaryScroll);
+    body.Children().Append(conflictDecisionInspectScroll);
+    body.Children().Append(conflictDecisionSecondaryScroll);
 
     conflictDecisionResultList = ListView();
     conflictDecisionResultList.SelectionMode(ListViewSelectionMode::Single);

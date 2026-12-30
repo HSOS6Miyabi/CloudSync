@@ -2192,6 +2192,15 @@ pub(crate) fn connection_test_upload_fault(error:&anyhow::Error)->Option<String>
     error.chain().find_map(|e|e.downcast_ref::<StorageTicketHeaderFault>().map(ToString::to_string)
         .or_else(||e.downcast_ref::<DirectResponseSelectorFault>().map(ToString::to_string)))
 }
+/// Safe, closed diagnostic for upload ticket or response selector rejections.
+pub fn upload_ticket_fault_diagnostic(error:&anyhow::Error)->Option<String>{
+    connection_test_upload_fault(error)
+}
+/// True only when direct PUT ticket header validation failed strictly before
+/// any storage PUT request was transmitted.
+pub fn is_pre_upload_ticket_fault(error:&anyhow::Error)->bool{
+    error.chain().any(|e|e.downcast_ref::<StorageTicketHeaderFault>().is_some_and(|f|f.phase==StorageTicketHeaderPhase::DirectPut))
+}
 #[derive(Debug)]
 struct DirectResponseSelectorFault;
 impl std::fmt::Display for DirectResponseSelectorFault{
@@ -2293,17 +2302,22 @@ fn block_ticket_headers_with_store(ticket:&Value,session_store:Option<&str>,size
     let mut seen=BTreeSet::new();let mut result=Vec::new();
     if let Some(headers)=ticket.pointer("/request/headers"){
         let headers=headers.as_object().ok_or_else(||fault(Reason::HeadersShape))?;
-        if headers.len()>8{return Err(fault(Reason::HeaderCount).into());}
+        if headers.len()>12{return Err(fault(Reason::HeaderCount).into());}
         for (name,value) in headers{
             let name=name.to_ascii_lowercase();let value=value.as_str().ok_or_else(||fault(Reason::ValueShape))?;
             if !seen.insert(name.clone()){return Err(fault(Reason::DuplicateName).into());}
             if value.len()>8192||!value.bytes().all(|b|(0x20..=0x7e).contains(&b)){return Err(fault(Reason::ValueBounds).into());}
             let rejected=match name.as_str(){
-                // WPS KS3 direct PUT tickets sign these two exact directives.
+                // WPS KS3 direct PUT tickets sign these exact directives.
                 "x-kss-newfilename-in-body" | "x-kss-server-side-encryption"
                     if phase == StorageTicketHeaderPhase::DirectPut && store == StorageTicketStore::Ks3 &&
                        matches!((name.as_str(), value), ("x-kss-newfilename-in-body", "true") |
                            ("x-kss-server-side-encryption", "AES256")) => None,
+                // Live WPS 365 KS3 upload tickets include a signed cross-region
+                // replication hint (`x-kss-meta-skipcrr: true|false`).
+                "x-kss-meta-skipcrr"
+                    if matches!(store, StorageTicketStore::Ks3 | StorageTicketStore::BigKs3)
+                        && matches!(value, "true" | "false") => None,
                 "authorization"=> (!canonical_kss_authorization(value)).then_some(Reason::AuthorizationSignature),
                 "x-kss-date"=> (!canonical_kss_date(value)).then_some(Reason::KssDate),
                 // Live WPS bigks3 CompleteMultipartUpload tickets sign an empty Content-MD5
@@ -2321,7 +2335,9 @@ fn block_ticket_headers_with_store(ticket:&Value,session_store:Option<&str>,size
             result.push((name,value.to_owned()));
         }
     }
-    if (seen.contains("x-kss-newfilename-in-body") || seen.contains("x-kss-server-side-encryption"))
+    if (seen.contains("x-kss-newfilename-in-body")
+        || seen.contains("x-kss-server-side-encryption")
+        || seen.contains("x-kss-meta-skipcrr"))
         && !seen.contains("authorization") {
         return Err(fault(Reason::SignatureFieldsIncomplete).into());
     }
@@ -4833,6 +4849,16 @@ impl WpsClient {
         Ok(target)
     }
 
+    /// Observe via an unfiltered, terminal listing whether a remote folder has
+    /// zero children (including hidden or excluded items).
+    pub fn observe_folder_empty(&self, group: i64, folder_id: i64) -> Result<bool> {
+        ensure!(group > 0 && folder_id > 0, "invalid WPS folder empty check scope");
+        self.ordinary_control_origin()?;
+        let listing = self.observe_directory_readonly(group, folder_id)?;
+        ensure!(listing.group_id == group && listing.parent_id == folder_id, "WPS folder empty check parent differs");
+        Ok(listing.files.is_empty())
+    }
+
     /// Ordinary host one-attempt acknowledgement only. The caller must
     /// independently persist the exact intended object before calling.
     /// No automatic mutation replay, redirect, or claim of recycle/CAS.
@@ -7320,6 +7346,62 @@ mod tests {
         }
         let unsigned=json!({"store":"ks3","request":{"headers":{"x-kss-newfilename-in-body":"true"}}});
         assert!(block_ticket_headers(&unsigned,3,"",false,false).is_err());
+    }
+    #[test]
+    fn ks3_skipcrr_header_accepted_and_unsigned_or_invalid_rejected() {
+        let md5 = md5_hex_to_b64(&hex(&md5::Md5::digest(b"abc"))).unwrap();
+        // Live WPS 365 KS3 direct PUT ticket with x-kss-meta-skipcrr alongside
+        // existing signed directives (8 headers total).
+        for skipcrr in ["true", "false"] {
+            let ticket = json!({"store":"ks3","request":{"headers":{
+                "Authorization":"KSS fixture:signature",
+                "X-Kss-Date":"fixture",
+                "X-Kss-NewFilename-In-Body":"true",
+                "X-Kss-Server-Side-Encryption":"AES256",
+                "X-Kss-Meta-Skipcrr":skipcrr,
+                "Content-Type":"image/jpeg",
+                "Content-MD5":md5,
+                "Content-Length":"3"
+            }}});
+            let headers = block_ticket_headers(&ticket, 3, &md5, false, false).unwrap();
+            assert_eq!(headers.len(), 8);
+            assert!(headers.iter().any(|(k, v)| k == "x-kss-meta-skipcrr" && v == skipcrr));
+        }
+        // Also accepted on KS3/bigks3 multipart part and merge when signed.
+        let part_ticket = json!({"store":"bigks3","request":{"headers":{
+            "Authorization":"KSS fixture:signature",
+            "X-Kss-Date":"fixture",
+            "X-Kss-Meta-Skipcrr":"true",
+            "Content-Type":"application/octet-stream",
+            "Content-MD5":md5,
+            "Content-Length":"3"
+        }}});
+        assert_eq!(block_ticket_headers(&part_ticket, 3, &md5, false, true).unwrap().len(), 6);
+        let merge_ticket = json!({"store":"bigks3","request":{"headers":{
+            "Authorization":"KSS fixture:signature",
+            "X-Kss-Date":"fixture",
+            "X-Kss-Meta-Skipcrr":"true",
+            "Content-Type":"application/xml"
+        }}});
+        assert_eq!(block_ticket_headers(&merge_ticket, 3, &md5, true, false).unwrap().len(), 4);
+
+        // Invalid values, non-KS3 store, or unsigned header must be rejected.
+        for bad in [
+            json!({"store":"ks3","request":{"headers":{"Authorization":"KSS fixture:sig","X-Kss-Date":"d","X-Kss-Meta-Skipcrr":"yes"}}}),
+            json!({"store":"ks3","request":{"headers":{"Authorization":"KSS fixture:sig","X-Kss-Date":"d","X-Kss-Meta-Skipcrr":"TRUE"}}}),
+            json!({"store":"obscn","request":{"headers":{"Authorization":"KSS fixture:sig","X-Kss-Date":"d","X-Kss-Meta-Skipcrr":"true"}}}),
+            json!({"store":"ks3","request":{"headers":{"X-Kss-Meta-Skipcrr":"true"}}}),
+        ] {
+            let err = block_ticket_headers(&bad, 3, &md5, false, false).unwrap_err();
+            assert!(is_pre_upload_ticket_fault(&err));
+            let diag = upload_ticket_fault_diagnostic(&err).unwrap();
+            assert!(diag.starts_with("WPS upload ticket header rejected: phase=direct-put"));
+        }
+        // Multipart ticket faults must NOT be classified as pre-upload direct-put faults.
+        let bad_merge = json!({"store":"bigks3","request":{"headers":{"Authorization":"KSS fixture:sig","X-Kss-Date":"d","X-Kss-Meta-Skipcrr":"bad"}}});
+        let merge_err = block_ticket_headers(&bad_merge, 3, &md5, true, false).unwrap_err();
+        assert!(!is_pre_upload_ticket_fault(&merge_err));
+        assert!(upload_ticket_fault_diagnostic(&merge_err).is_some());
     }
     #[test]
     fn ordinary_raw_direct_put_preserves_qualified_signed_mime_only(){

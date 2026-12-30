@@ -48,6 +48,7 @@ struct DualCapacityView {
     DualCapacitySlotControls remote{};
     DualCapacitySlotControls local{};
     Expander detailsExpander{nullptr};
+    TextBlock expHeader{nullptr};
     TextBlock status{nullptr};
     bool compact = true;
     bool sidebarView = false;
@@ -143,6 +144,78 @@ static std::string dual_capacity_extract_json_line(std::string const& raw) {
         return raw.substr(lineStart, end - lineStart);
     }
     return raw;
+}
+
+// desktop_ipc.h reports failures as `false` plus a message.  Only messages that
+// prove the request never reached / was never executed by the resident server
+// are transport failures; everything else is an application (server) error.
+static bool desktop_ipc_transport_failure(std::wstring const& error) {
+    if (error.empty()) return true;
+    constexpr wchar_t const* transport[] = {
+        L"IPC request ",
+        L"IPC response ",
+        L"desktop IPC server ",
+        L"cannot start the desktop IPC server",
+        L"cannot create IPC event",
+        L"cloudsync.exe is not available for desktop IPC",
+        L"Workspace retirement has paused desktop IPC",
+        L"unsupported IPC operation",
+        L"invalid processor_policy request",
+        L"invalid wps_inspect request",
+        L"invalid storage_usage_v2 ",
+        L"invalid cli_json_rpc request",
+    };
+    for (auto prefix : transport) {
+        if (error.starts_with(prefix)) return true;
+    }
+    return false;
+}
+
+// The resident IPC server runs with a sanitized environment: desktop-managed
+// storage credentials (CLOUDSYNC_UI_STORAGE_*), RESTIC_PASSWORD, CLOUDSYNC_TOKEN,
+// provider token variables and the FTPS CA override are only ever injected into
+// dedicated CLI children.  A storage config that references any of them must
+// keep using the CLI child; everything else can be answered over IPC.
+static bool storage_config_ipc_safe(std::wstring const& path) {
+    if (path.empty()) return false;
+    try {
+        using winrt::Windows::Data::Json::JsonValueType;
+        auto cfg = read_storage_json(fs::path(path));
+        std::wstring backend;
+        if (cfg.HasKey(L"backend") && cfg.GetNamedValue(L"backend").ValueType() == JsonValueType::String)
+            backend = std::wstring(cfg.GetNamedString(L"backend"));
+        if (backend == L"ftps" && cfg.HasKey(L"options")) {
+            auto optionsValue = cfg.GetNamedValue(L"options");
+            if (optionsValue.ValueType() != JsonValueType::Object) return false;
+            auto options = cfg.GetNamedObject(L"options");
+            if (options.HasKey(L"tls_ca_file")) {
+                auto ca = options.GetNamedValue(L"tls_ca_file");
+                if (ca.ValueType() != JsonValueType::String || !ca.GetString().empty()) return false;
+            }
+        }
+        if (!cfg.HasKey(L"credentials")) return true;
+        auto credentialsValue = cfg.GetNamedValue(L"credentials");
+        if (credentialsValue.ValueType() == JsonValueType::Null) return true;
+        if (credentialsValue.ValueType() != JsonValueType::Object) return false;
+        constexpr wchar_t const* injectedPrefixes[] = {
+            L"CLOUDSYNC_UI_STORAGE_", L"CLOUDSYNC_ONEDRIVE_", L"CLOUDSYNC_DRIVE_",
+            L"CLOUDSYNC_TOKEN", L"RESTIC_PASSWORD", L"CLOUDSYNC_WPS_STORAGE",
+            L"CLOUDSYNC_WPS_THUMBNAIL_POLICY", L"CLOUDSYNC_MANAGED_MASTER",
+            L"CLOUDSYNC_WPS_CANDIDATE_", L"AWS_SECRET_ACCESS_KEY", L"AWS_SESSION_TOKEN",
+        };
+        for (auto const& entry : cfg.GetNamedObject(L"credentials")) {
+            auto value = entry.Value();
+            if (value.ValueType() == JsonValueType::Null) continue;
+            if (value.ValueType() != JsonValueType::String) return false;
+            std::wstring name(value.GetString());
+            for (auto prefix : injectedPrefixes) {
+                if (_wcsnicmp(name.c_str(), prefix, wcslen(prefix)) == 0) return false;
+            }
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 // Runs `cloudsync.exe <arguments>` for storage-usage probes while passing
@@ -379,12 +452,16 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
     view.compact = compact;
     view.sidebarView = sidebarView;
 
-    const ElementTheme initialTheme = (compact && !sidebarView) ? panel_theme() : settings_theme();
+    const bool traySurface = (compact && !sidebarView);
+    const ElementTheme initialTheme = traySurface ? panel_theme() : settings_theme();
     const bool zh = ui::chinese();
 
     auto cardBg = dual_capacity_theme_brush(
         L"CardBackgroundFillColorDefaultBrush", initialTheme,
         {14, 255, 255, 255}, {180, 255, 255, 255});
+    auto subtleBg = dual_capacity_theme_brush(
+        L"SubtleFillColorSecondaryBrush", initialTheme,
+        {15, 255, 255, 255}, {10, 0, 0, 0});
     auto cardStroke = dual_capacity_theme_brush(
         L"CardStrokeColorDefaultBrush", initialTheme,
         {26, 255, 255, 255}, {18, 0, 0, 0});
@@ -398,7 +475,97 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
         L"TextFillColorSecondaryBrush", initialTheme,
         {255, 196, 196, 196}, {255, 96, 96, 96});
 
-    // Single flat Windows 11 WinUI 3 Fluent card surface (theme & system-accent aware).
+    // Tray Sync Popup: ultra-compact 1-line remote cloud quota pill (NO local disk!).
+    // Collapses completely when no remote cloud quota is available so Recent Activity
+    // owns the main vertical body of the popup.
+    if (traySurface) {
+        view.divider = nullptr;
+        view.detailsExpander = nullptr;
+        view.status = nullptr;
+        view.local = DualCapacitySlotControls{};
+        view.remote = DualCapacitySlotControls{};
+
+        auto strip = Border();
+        strip.CornerRadius({6, 6, 6, 6});
+        strip.BorderThickness({0, 0, 0, 0});
+        strip.Background(subtleBg);
+        strip.Padding(Thickness{8, 3, 6, 3});
+        strip.MinHeight(26);
+        strip.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(strip, dual_capacity::automation_ids::card);
+        view.card = strip;
+
+        auto row = Grid();
+        row.ColumnSpacing(6);
+        col_def(row, GridUnitType::Auto);
+        col_def(row, GridUnitType::Star);
+        col_def(row, GridUnitType::Auto);
+        col_def(row, GridUnitType::Auto);
+
+        view.remote.icon = glyph(L"\uE753", 12);
+        view.remote.icon.VerticalAlignment(VerticalAlignment::Center);
+        view.remote.icon.Foreground(accentFill);
+        Automation::AutomationProperties::SetAutomationId(view.remote.icon, dual_capacity::automation_ids::remote_icon);
+        row.Children().Append(view.remote.icon);
+
+        view.remote.summary = raw_text(L"", 11.5, false);
+        view.remote.summary.Foreground(secondaryText);
+        view.remote.summary.VerticalAlignment(VerticalAlignment::Center);
+        ellipsis(view.remote.summary);
+        Grid::SetColumn(view.remote.summary, 1);
+        Automation::AutomationProperties::SetAutomationId(
+            view.remote.summary, dual_capacity::automation_ids::summary_panel);
+        row.Children().Append(view.remote.summary);
+        view.headerTitle = view.remote.summary;
+
+        view.progress = ProgressRing();
+        view.progress.Width(12);
+        view.progress.Height(12);
+        view.progress.IsActive(false);
+        view.progress.Visibility(Visibility::Collapsed);
+        view.progress.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(view.progress, 2);
+        row.Children().Append(view.progress);
+
+        view.refreshIcon = glyph(L"\uE72C", 11);
+        view.refreshIcon.Foreground(secondaryText);
+
+        view.refresh = Button();
+        view.refresh.Content(view.refreshIcon);
+        view.refresh.Width(20);
+        view.refresh.Height(20);
+        view.refresh.MinWidth(20);
+        view.refresh.MinHeight(20);
+        view.refresh.Padding(Thickness{0, 0, 0, 0});
+        view.refresh.BorderThickness(Thickness{0, 0, 0, 0});
+        view.refresh.Background(brush(0, 0, 0, 0));
+        view.refresh.CornerRadius({4, 4, 4, 4});
+        view.refresh.VerticalAlignment(VerticalAlignment::Center);
+        view.refresh.HorizontalContentAlignment(HorizontalAlignment::Center);
+        view.refresh.VerticalContentAlignment(VerticalAlignment::Center);
+        auto refreshLabel = ui::htr(L"Refresh storage usage");
+        Automation::AutomationProperties::SetName(view.refresh, refreshLabel);
+        ToolTipService::SetToolTip(view.refresh, box_value(refreshLabel));
+        Grid::SetColumn(view.refresh, 3);
+        Automation::AutomationProperties::SetAutomationId(
+            view.refresh, dual_capacity::automation_ids::refresh_panel);
+        view.refresh.Click([weak = get_weak()](auto&&, auto&&) {
+            if (auto self = weak.get(); self && !self->quitting) {
+                self->refresh_dual_capacity(true, true, false);
+            }
+        });
+        row.Children().Append(view.refresh);
+
+        strip.Child(row);
+        strip.ActualThemeChanged([weak = get_weak()](FrameworkElement const&, auto&&) {
+            if (auto self = weak.get(); self && !self->quitting) {
+                self->apply_dual_capacity();
+            }
+        });
+        return strip;
+    }
+
+    // Settings sidebar: full Windows 11 WinUI 3 Fluent dual-slot card (Remote + Local Disk).
     auto outer = Border();
     outer.CornerRadius({8, 8, 8, 8});
     outer.BorderThickness({1, 1, 1, 1});
@@ -614,6 +781,7 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
         expHeader.TextWrapping(TextWrapping::Wrap);
         expHeader.TextTrimming(TextTrimming::None);
         more.Header(expHeader);
+        view.expHeader = expHeader;
         more.HorizontalAlignment(HorizontalAlignment::Stretch);
         more.HorizontalContentAlignment(HorizontalAlignment::Stretch);
         more.IsExpanded(false);
@@ -647,12 +815,12 @@ static std::wstring dual_capacity_slot_heading(
 }
 
 void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
-    if (!v.card || !v.remote.title || !v.local.title) return;
-
     const bool zh = ui::chinese();
     const bool traySurface = (v.compact && !v.sidebarView);
-    const bool hasLocalRoot = dual_capacity::valid_cli_arg_chars(dualCapacityScope.workspace_root);
 
+    auto subtleBg = dual_capacity_theme_brush(
+        L"SubtleFillColorSecondaryBrush", theme,
+        {15, 255, 255, 255}, {10, 0, 0, 0});
     auto cardBg = dual_capacity_theme_brush(
         L"CardBackgroundFillColorDefaultBrush", theme,
         {14, 255, 255, 255}, {180, 255, 255, 255});
@@ -675,12 +843,94 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
         L"TextFillColorSecondaryBrush", theme,
         {255, 196, 196, 196}, {255, 96, 96, 96});
 
+    auto remoteDisplay = dual_capacity::format_remote_slot(dualCapacityScope, dualRemoteReport, dualRemoteBusy, zh);
+    const bool canProbeRemote =
+        dualCapacityScope.connected ||
+        (!dualCapacityScope.connecting && dual_capacity::has_saved_remote_config(dualCapacityScope));
+    const bool canRefreshRemote = canProbeRemote && !dualRemoteBusy;
+
+    if (traySurface) {
+        if (!v.card || !v.remote.summary || !v.remote.icon) return;
+        auto isQuotaKind = [](dual_capacity::SlotPresentationKind kind) {
+            return kind == dual_capacity::SlotPresentationKind::QuotaBar ||
+                   kind == dual_capacity::SlotPresentationKind::UsedOnly ||
+                   kind == dual_capacity::SlotPresentationKind::SftpVolume ||
+                   kind == dual_capacity::SlotPresentationKind::TotalOnly;
+        };
+        const bool hasRemoteQuota = isQuotaKind(remoteDisplay.kind);
+        const bool hasRemoteError = remoteDisplay.kind == dual_capacity::SlotPresentationKind::Error;
+
+        if (!dualRemoteBusy && !hasRemoteQuota && !hasRemoteError) {
+            v.card.Visibility(Visibility::Collapsed);
+            if (v.progress) {
+                v.progress.IsActive(false);
+                v.progress.Visibility(Visibility::Collapsed);
+            }
+            if (v.refresh) v.refresh.IsEnabled(!quitting && canRefreshRemote);
+            return;
+        }
+
+        v.card.Visibility(Visibility::Visible);
+        v.card.Background(subtleBg);
+        if (v.refreshIcon) v.refreshIcon.Foreground(secondaryText);
+
+        auto shownDisplay = remoteDisplay;
+        bool showingBusyFallback = false;
+        if (dualRemoteBusy) {
+            auto priorDisplay = dual_capacity::format_remote_slot(dualCapacityScope, dualRemoteReport, false, zh);
+            if (isQuotaKind(priorDisplay.kind)) {
+                shownDisplay = std::move(priorDisplay);
+            } else {
+                showingBusyFallback = true;
+            }
+        }
+
+        std::wstring line;
+        if (showingBusyFallback) {
+            line = shownDisplay.title + L" \u00b7 " + (zh ? L"正在刷新云端空间…" : L"Refreshing cloud space…");
+        } else {
+            line = shownDisplay.title + L" \u00b7 " + shownDisplay.summary;
+            if (shownDisplay.show_bar && !shownDisplay.percent_label.empty() && !shownDisplay.is_over_quota) {
+                line += L" (" + shownDisplay.percent_label + L")";
+            }
+        }
+        v.remote.summary.Text(hstring(line));
+
+        if (!dualRemoteBusy && (shownDisplay.is_over_quota || shownDisplay.is_error)) {
+            v.remote.icon.Foreground(criticalFill);
+            v.remote.summary.Foreground(criticalFill);
+        } else if (!dualRemoteBusy && shownDisplay.is_warning) {
+            v.remote.icon.Foreground(cautionFill);
+            v.remote.summary.Foreground(secondaryText);
+        } else {
+            v.remote.icon.Foreground(accentFill);
+            v.remote.summary.Foreground(secondaryText);
+        }
+
+        auto tip = hstring(showingBusyFallback ? line : shownDisplay.tooltip);
+        Automation::AutomationProperties::SetName(v.remote.summary, hstring(line));
+        Automation::AutomationProperties::SetHelpText(v.remote.summary, tip);
+        ToolTipService::SetToolTip(v.card, box_value(tip));
+        ToolTipService::SetToolTip(v.remote.summary, box_value(tip));
+
+        if (v.progress) {
+            v.progress.IsActive(dualRemoteBusy);
+            v.progress.Visibility(dualRemoteBusy ? Visibility::Visible : Visibility::Collapsed);
+        }
+        if (v.refresh) v.refresh.IsEnabled(!quitting && canRefreshRemote);
+        return;
+    }
+
+    if (!v.card || !v.remote.title || !v.local.title) return;
+
+    const bool hasLocalRoot = dual_capacity::valid_cli_arg_chars(dualCapacityScope.workspace_root);
+
     v.card.Background(cardBg);
     v.card.BorderBrush(cardStroke);
     if (v.divider) v.divider.Background(dividerBrush);
     if (v.refreshIcon) v.refreshIcon.Foreground(secondaryText);
+    if (v.expHeader) v.expHeader.Foreground(secondaryText);
 
-    auto remoteDisplay = dual_capacity::format_remote_slot(dualCapacityScope, dualRemoteReport, dualRemoteBusy, zh);
     auto localDisplay = dual_capacity::format_local_slot(hasLocalRoot, dualLocalReport, dualLocalBusy, zh);
 
     if (v.headerTitle) {
@@ -765,6 +1015,17 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
     v.status.Visibility((!traySurface && !statusText.empty()) ? Visibility::Visible : Visibility::Collapsed);
     v.status.Foreground(secondaryText);
 
+    if (v.detailsExpander) {
+        const bool hasAnyDetail =
+            (v.remote.detail && v.remote.detail.Visibility() == Visibility::Visible) ||
+            (v.remote.source && v.remote.source.Visibility() == Visibility::Visible) ||
+            (v.local.detail && v.local.detail.Visibility() == Visibility::Visible) ||
+            (v.local.source && v.local.source.Visibility() == Visibility::Visible) ||
+            (v.status && v.status.Visibility() == Visibility::Visible);
+        v.detailsExpander.Visibility(hasAnyDetail ? Visibility::Visible : Visibility::Collapsed);
+        if (!hasAnyDetail) v.detailsExpander.IsExpanded(false);
+    }
+
     auto combinedTip = hstring(dual_capacity::build_combined_tooltip(remoteDisplay, localDisplay));
     if (v.headerTitle) {
         Automation::AutomationProperties::SetHelpText(v.headerTitle, combinedTip);
@@ -775,10 +1036,6 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
     v.progress.IsActive(anyLoading);
     v.progress.Visibility(anyLoading ? Visibility::Visible : Visibility::Collapsed);
 
-    const bool canProbeRemote =
-        dualCapacityScope.connected ||
-        (!dualCapacityScope.connecting && dual_capacity::has_saved_remote_config(dualCapacityScope));
-    const bool canRefreshRemote = canProbeRemote && !dualRemoteBusy;
     const bool canRefreshLocal = hasLocalRoot && !dualLocalBusy;
     v.refresh.IsEnabled(!quitting && (canRefreshRemote || canRefreshLocal));
 }
@@ -926,12 +1183,52 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false, bool all
             }
         }
         if (configPinOk) {
-            auto raw = dual_capacity_run_agent(
-                plan.arguments,
-                std::move(tokenSecret),
-                std::move(passwordSecret),
-                plan.config_path);
-            parsed = parse_capacity(dual_capacity_extract_json_line(raw));
+            // Channel B first (OP_STORAGE_USAGE_V2).  Secrets reach the IPC
+            // server only as the transient bearer field (ServerApi); configs or
+            // modes that need env-injected credentials keep the CLI child.
+            bool ipcEligible = false;
+            auto ipcKind = desktop_ipc::StorageUsageKind::Auto;
+            std::wstring ipcStorage, ipcState, ipcServer;
+            if (plan.kind == dual_capacity::RemoteQueryKind::ServerApi) {
+                ipcEligible = true;
+                ipcKind = desktop_ipc::StorageUsageKind::ServerApi;
+                ipcServer = scope.server_url;
+            } else if (plan.kind == dual_capacity::RemoteQueryKind::StorageConfig &&
+                       !plan.pass_restic_password_env &&
+                       storage_config_ipc_safe(plan.config_path)) {
+                ipcEligible = true;
+                ipcKind = desktop_ipc::StorageUsageKind::StorageConfig;
+                ipcStorage = plan.config_path;
+                if (plan.arguments.find(L" --state ") != std::wstring::npos) ipcState = scope.state_dir;
+            }
+            bool needCli = true;
+            if (ipcEligible) {
+                std::string json;
+                std::wstring ipcError;
+                std::wstring ipcSecret =
+                    ipcKind == desktop_ipc::StorageUsageKind::ServerApi ? tokenSecret : std::wstring{};
+                const bool ipcOk = desktop_ipc::storage_usage_v2_json(
+                    ipcKind, {}, ipcStorage, ipcState, ipcServer, {}, std::move(ipcSecret),
+                    json, ipcError, 45000);
+                if (!ipcSecret.empty()) SecureZeroMemory(ipcSecret.data(), ipcSecret.size() * sizeof(wchar_t));
+                if (ipcOk) {
+                    parsed = parse_capacity(json);
+                    needCli = false;
+                } else if (!desktop_ipc_transport_failure(ipcError)) {
+                    failureCode = L"quota-command";
+                    needCli = false;
+                } else {
+                    desktop_ipc::record_fallback();
+                }
+            }
+            if (needCli) {
+                auto raw = dual_capacity_run_agent(
+                    plan.arguments,
+                    std::move(tokenSecret),
+                    std::move(passwordSecret),
+                    plan.config_path);
+                parsed = parse_capacity(dual_capacity_extract_json_line(raw));
+            }
         }
     } catch (std::exception const& ex) {
         std::string_view reason = ex.what();
@@ -1021,8 +1318,23 @@ winrt::fire_and_forget refresh_dual_local_async(bool announce = false) {
 
     co_await winrt::resume_background();
     try {
-        bool ipcOk = plan.allow_ipc && desktop_ipc::storage_usage_root(plan.workspace_root, parsed);
-        if (!ipcOk) {
+        // Channel B first (OP_STORAGE_USAGE_V2 LocalRoot); the CLI child is the
+        // fallback only when the request never reached the IPC server.
+        bool needCli = true;
+        if (plan.allow_ipc) {
+            std::string json;
+            std::wstring ipcError;
+            if (desktop_ipc::storage_usage_v2_json(
+                    desktop_ipc::StorageUsageKind::LocalRoot, plan.workspace_root, {}, {}, {}, {}, {},
+                    json, ipcError, 20000)) {
+                parsed = parse_capacity(json);
+                needCli = false;
+            } else if (!desktop_ipc_transport_failure(ipcError)) {
+                failureDetail = L"quota-command";
+                needCli = false;
+            }
+        }
+        if (needCli) {
             desktop_ipc::record_fallback();
             auto raw = dual_capacity_run_agent(plan.arguments, {}, {}, {});
             parsed = parse_capacity(dual_capacity_extract_json_line(raw));

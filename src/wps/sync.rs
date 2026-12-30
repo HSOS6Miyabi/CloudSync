@@ -3282,7 +3282,7 @@ impl WpsSync {
             settle_remote_rename_baseline(&mut self.db,&mut self.baseline,old,&new_path,&old_raw,refreshed)?;
             local.remove(old);
             local.insert(new_path.clone(), moved_local);
-            Self::activity(&new_path, "downloaded", base.size);
+            Self::activity(&new_path, "downloaded", crate::sync_protocol::ItemKind::File, base.size);
             if self.provider.is_some(){
                 if let (Ok(old_path),Ok(new_path))=(self.w.path(old),self.w.path(&new_path)){
                     super::explorer_progress::refresh_confirmed_move(&self.w.root,&old_path,&new_path);
@@ -3396,7 +3396,7 @@ impl WpsSync {
                 // Keep the old remote entry visible in the map? The old path
                 // no longer exists; planning will see missing old baseline.
                 let _ = old_remote;
-                Self::activity(&new_path, "uploaded", moved_entry.size);
+                Self::activity(&new_path, "uploaded", crate::sync_protocol::ItemKind::File, moved_entry.size);
                 if self.provider.is_some(){
                     if let (Ok(old_path),Ok(new_path))=(self.w.path(&old),self.w.path(&new_path)){
                         super::explorer_progress::refresh_confirmed_move(&self.w.root,&old_path,&new_path);
@@ -3795,18 +3795,18 @@ impl WpsSync {
         }
         actions.sort_by(|a, b| a.phase().cmp(&b.phase()).then_with(|| match a.phase() {
             1 => a.depth().cmp(&b.depth()).then_with(|| a.path().cmp(b.path())),
-            3 if matches!(a, Action::DeleteRemoteDir { .. } | Action::DeleteLocalDir { .. }) => b.depth().cmp(&a.depth()),
+            4 => b.depth().cmp(&a.depth()).then_with(|| b.path().cmp(a.path())),
             0 => b.depth().cmp(&a.depth()),
             _ => a.path().cmp(b.path()),
         }));
         Ok((actions,pending_bookkeeping))
     }
 
-    fn activity(path: &str, action: &str, size: u64) {
+    fn activity(path: &str, action: &str, kind: crate::sync_protocol::ItemKind, size: u64) {
         #[cfg(debug_assertions)]
         if probe_pair::active() { return; }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        println!("ACTIVITY {}", serde_json::json!({"path": path, "action": action, "size": size, "time": now}));
+        crate::sync_protocol::emit_activity(path, action, kind, size, now);
     }
 
     /// Copy a local file to a temporary upload source and return its actual
@@ -3937,6 +3937,15 @@ impl WpsSync {
         #[cfg(windows)] self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.verify()?;
         self.seed_only_upload_archive.as_mut().context("saved-seed held upload archive unavailable")?.verify(&p,&r.hash,r.size)
     }
+    fn discard_untransmitted_upload_revision(&self, r: &UploadRevision) {
+        let _ = self.db.execute(
+            "DELETE FROM wps_upload_revision WHERE id=?1 AND hash=?2 AND size=?3 AND confirmed_id IS NULL AND confirmed_ver IS NULL",
+            params![r.id, r.hash, r.size],
+        );
+        if let Ok(path) = self.upload_archive_path(r) {
+            let _ = fs::remove_file(path);
+        }
+    }
     fn confirm_upload_revision(&self,r:&UploadRevision,group_id:i64,file_id:i64,version:i64)->Result<()>{ensure!(file_id>0&&version>0,"invalid confirmed upload revision");let n=self.db.execute("UPDATE wps_upload_revision SET confirmed_id=?1,confirmed_ver=?2 WHERE id=?3 AND group_id=?4 AND hash=?5 AND size=?6 AND confirmed_id IS NULL",params![file_id,version,r.id,group_id,r.hash,r.size])?;ensure!(n==1,"upload revision confirmation lost");Ok(())}
     // Only reattach genuine confirmed history after a baseline-save interruption.
     // An observed equal-byte remote object is not evidence of the original upload
@@ -3980,7 +3989,7 @@ impl WpsSync {
         if dest.exists(){let current=self.w.inspect(&copy,None,true)?;ensure!(current.kind=="file"&&current.hash==r.hash&&current.size==r.size,"upload conflict destination occupied");return Ok(())}
         ensure!(!remote.contains_key(&copy),"upload conflict destination exists remotely; retain history");let mut t=tempfile::NamedTempFile::new_in(dest.parent().context("retained upload parent")?)?;self.read_upload_revision(r,&mut t)?;t.as_file().sync_all()?;
         #[cfg(windows)] crate::managed_local_security::private_file(t.path())?;
-        t.persist_noclobber(&dest).map_err(|e|anyhow!("publish retained upload conflict: {}",e.error))?;let after=self.w.inspect(&copy,None,true)?;ensure!(after.kind=="file"&&after.hash==r.hash&&after.size==r.size,"retained upload verification failed");Self::activity(&copy,"conflict",r.size);if self.provider.is_some(){super::explorer_progress::terminal_feedback(&dest,cloud::ShellSyncState::Conflict);}Ok(())
+        t.persist_noclobber(&dest).map_err(|e|anyhow!("publish retained upload conflict: {}",e.error))?;let after=self.w.inspect(&copy,None,true)?;ensure!(after.kind=="file"&&after.hash==r.hash&&after.size==r.size,"retained upload verification failed");Self::activity(&copy,"conflict",crate::sync_protocol::ItemKind::File,r.size);if self.provider.is_some(){super::explorer_progress::terminal_feedback(&dest,cloud::ShellSyncState::Conflict);}Ok(())
     }
 
     // Seed-only acceptance cannot adopt an existing same-name object after a
@@ -4195,7 +4204,13 @@ impl WpsSync {
             if node.kind == "dir" {
                 let path = self.w.path(&node.path)?;
                 fs::create_dir_all(&path)?;
-                let base = Baseline::dir(node.group_id, node.id, node.parent_id, &node.remote_name, node.mtime, node.fver);
+                let mut base = Baseline::dir(node.group_id, node.id, node.parent_id, &node.remote_name, node.mtime, node.fver);
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        base.local_mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos().min(u64::MAX as u128) as u64).unwrap_or_default();
+                        base.local_file_key = model::file_key(&path, &meta);
+                    }
+                }
                 self.save_baseline(&node.path, &base)?;
                 self.baseline.insert(node.path.clone(), base);
             } else {
@@ -4284,7 +4299,7 @@ impl WpsSync {
                     }
                     if base.upload_revision.is_none(){base.upload_revision=self.adopt_observed_upload_revision(path,&local,&node)?;}
                     replacement.commit(&self.w,&mut self.db,&mut self.baseline,base,&authority)?;
-                    Self::activity(path,"downloaded",downloaded_size);
+                    Self::activity(path,"downloaded",crate::sync_protocol::ItemKind::File,downloaded_size);
                     Ok(())
                 })();
                 return result.map_err(local_replace::retained_error);
@@ -4339,7 +4354,7 @@ impl WpsSync {
             self.seed_only_download_held=Some(held_download.take().context("saved-seed held download unavailable after baseline")?);
             self.seed_only_download_witness=Some((downloaded_size,expected_hash));
         }
-        Self::activity(path, "downloaded", downloaded_size);
+        Self::activity(path, "downloaded", crate::sync_protocol::ItemKind::File, downloaded_size);
         *created_feedback_id=verified_created;
         Ok(())
     }
@@ -4362,7 +4377,7 @@ impl WpsSync {
                 let mut base = Baseline::from_parts(&identity.entry(), &node.as_file(), node.parent_id);
                 base.local_file_key = model::file_key(&dest, &fs::symlink_metadata(&dest)?);
                 replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,path,base)?;
-                Self::activity(path, "downloaded", node.size);
+                Self::activity(path, "downloaded", crate::sync_protocol::ItemKind::File, node.size);
                 Ok(())
             }
             Err(error) => {
@@ -4398,7 +4413,7 @@ impl WpsSync {
                 updated.local_file_key = le.file_key.clone();
                 if !base.fsha.is_empty()&&!node.fsha.is_empty()&&base.remote_size==node.size&&base.fsha.eq_ignore_ascii_case(&node.fsha){updated.upload_revision=base.upload_revision.clone();}
                 replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,path,updated)?;
-                Self::activity(path, "downloaded", node.size);
+                Self::activity(path, "downloaded", crate::sync_protocol::ItemKind::File, node.size);
                 Ok(())
             }
             Err(error) => Err(error.context("WPS placeholder update unconfirmed; existing object retained for next qualified observation")),
@@ -4446,7 +4461,7 @@ impl WpsSync {
         }
         self.remove_baseline_tree(path)?;
         self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
-        Self::activity(path, "removed", base.size);
+        Self::activity(path, "removed", crate::sync_protocol::ItemKind::File, base.size);
         Ok(())
     }
 
@@ -4497,7 +4512,7 @@ impl WpsSync {
             let original = self.w.path(path)?;
             let target = self.w.path(&conflict)?;
             move_wps_conflict_copy(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
-            Self::activity(&conflict, "conflict", le.size);
+            Self::activity(&conflict, "conflict", crate::sync_protocol::ItemKind::File, le.size);
             if self.provider.is_some(){super::explorer_progress::terminal_feedback(&target,cloud::ShellSyncState::Conflict);}
             let downloaded_size = download.size;
             let expected_hash = download.hash.clone();
@@ -4515,7 +4530,7 @@ impl WpsSync {
             let original = self.w.path(path)?;
             let target = self.w.path(&conflict)?;
             move_wps_conflict_copy(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
-            Self::activity(&conflict, "conflict", le.size);
+            Self::activity(&conflict, "conflict", crate::sync_protocol::ItemKind::File, le.size);
             if self.provider.is_some(){super::explorer_progress::terminal_feedback(&target,cloud::ShellSyncState::Conflict);}
             self.remove_baseline_tree(path)?;
             self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
@@ -4562,6 +4577,7 @@ impl WpsSync {
                 }
                 let created = self.client.create_folder(group_id, parent_id, segment)?;
                 let mut created = created;
+                ensure!(created.id > 0, "WPS create_folder returned invalid folder id for {path}");
                 created.groupid = group_id;
                 created.parentid = parent_id;
                 created.ftype = "folder".into();
@@ -4573,7 +4589,7 @@ impl WpsSync {
                 base.local_file_key = le.file_key.clone();
                 self.save_baseline(&path, &base)?;
                 self.baseline.insert(path, base);
-                Self::activity(&action_path, "uploaded", 0);
+                Self::activity(&action_path, "uploaded", crate::sync_protocol::ItemKind::Dir, 0);
                 Ok(())
             }
             Action::CreateLocalDir { path } => {
@@ -4583,11 +4599,18 @@ impl WpsSync {
                         return Err(super::startup::reconciliation_required("Unconfirmed WPS upload intersects directory creation target"));
                     }
                 }
-                fs::create_dir_all(self.w.path(&path)?)?;
-                let base = Baseline::dir(re.group_id, re.id, re.parent_id, &re.remote_name, re.mtime, re.fver);
+                let dir_path = self.w.path(&path)?;
+                fs::create_dir_all(&dir_path)?;
+                let mut base = Baseline::dir(re.group_id, re.id, re.parent_id, &re.remote_name, re.mtime, re.fver);
+                if let Ok(meta) = fs::symlink_metadata(&dir_path) {
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        base.local_mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos().min(u64::MAX as u128) as u64).unwrap_or_default();
+                        base.local_file_key = model::file_key(&dir_path, &meta);
+                    }
+                }
                 self.save_baseline(&path, &base)?;
                 self.baseline.insert(path.clone(), base);
-                Self::activity(&path, "downloaded", 0);
+                Self::activity(&path, "downloaded", crate::sync_protocol::ItemKind::Dir, 0);
                 Ok(())
             }
             Action::DeleteRemoteDir { path } | Action::DeleteRemoteFile { path } => {
@@ -4595,11 +4618,54 @@ impl WpsSync {
                 if base.remote_id == 0 || base.group_id == 0 {
                     bail!("refusing to delete protected WPS root {path}");
                 }
-                // The selected snapshot is filtered: it cannot prove absence
-                // of excluded/hidden descendants. No raw terminal recursive
-                // proof/atomic provider condition exists in this path.
-                ensure!(!remote_directory_delete&&base.kind!="dir",
-                    "WPS recursive remote directory deletion is not qualified; folder retained");
+                if remote_directory_delete || base.kind == "dir" {
+                    ensure!(self.options.delete_remote, "WPS remote deletion is disabled; item retained");
+                    let has_descendants = self.baseline.keys().any(|k| is_descendant(k, &path))
+                        || remote.keys().any(|k| is_descendant(k, &path));
+                    let remote_empty = !has_descendants
+                        && self.seed_only_scope.is_none()
+                        && self.client.observe_folder_empty(base.group_id, base.remote_id)?;
+                    // Non-empty directory deletion remains unqualified: only a
+                    // provably empty folder (0 unfiltered remote children and 0
+                    // baseline descendants) may be deleted without recursion.
+                    ensure!(
+                        remote_empty,
+                        "WPS recursive remote directory deletion is not qualified; folder retained"
+                    );
+                    ensure_pending_upload_action_clear(
+                        &self.db,
+                        &path,
+                        base.group_id,
+                        base.parent_id,
+                        &base.remote_name,
+                        base.remote_id,
+                        Some((remote, true)),
+                    )?;
+                    let Some(current) = self.client.observe_delete_target(base.group_id, base.parent_id, base.remote_id, &base.remote_name)? else {
+                        self.ensure_local_unchanged(&path, None)?;
+                        self.remove_baseline_tree(&path)?;
+                        self.baseline.remove(&path);
+                        Self::activity(&path, "removed", crate::sync_protocol::ItemKind::Dir, 0);
+                        return Ok(());
+                    };
+                    ensure!(
+                        current.is_folder()
+                            && current.id == base.remote_id
+                            && current.groupid == base.group_id
+                            && current.parentid == base.parent_id
+                            && current.fname == base.remote_name,
+                        "WPS planned delete snapshot target or version differs"
+                    );
+                    self.ensure_local_unchanged(&path, None)?;
+                    self.client
+                        .delete_node_once_acknowledged(base.group_id, base.remote_id)
+                        .with_context(|| format!("delete empty WPS folder {path}"))?;
+                    self.confirm_remote_deleted(&base, &path)?;
+                    self.remove_baseline_tree(&path)?;
+                    self.baseline.remove(&path);
+                    Self::activity(&path, "removed", crate::sync_protocol::ItemKind::Dir, 0);
+                    return Ok(());
+                }
                 let observed=remote.get(&path).context("WPS planned delete snapshot identity unavailable")?;
                 verify_remote_delete(self.options.delete_remote, &base, observed)?;
                 if self.seed_only_scope.is_none(){
@@ -4608,8 +4674,15 @@ impl WpsSync {
                 }
                 // Revalidate the unfiltered parent and the local absence as late
                 // as possible. The provider still has no conditional delete.
-                let current=self.client.observe_delete_target(base.group_id,base.parent_id,base.remote_id,&base.remote_name)?
-                    .context("WPS delete target disappeared before submission")?;
+                let Some(current) = self.client.observe_delete_target(base.group_id,base.parent_id,base.remote_id,&base.remote_name)? else {
+                    ensure!(!self.track_original_recovery && !remote_original_receipt::has_receipts(&self.db)?,
+                        "WPS delete target disappeared before submission");
+                    self.ensure_local_unchanged(&path,None)?;
+                    self.remove_baseline_tree(&path)?;
+                    self.baseline.remove(&path);
+                    Self::activity(&path, "removed", crate::sync_protocol::ItemKind::File, base.size);
+                    return Ok(());
+                };
                 verify_remote_delete(self.options.delete_remote,&base,
                     &RemoteNode::from_file(path.clone(),&current,current.parentid,false))?;
                 self.ensure_local_unchanged(&path,None)?;
@@ -4639,7 +4712,7 @@ impl WpsSync {
                     .with_context(||format!("delete WPS item {path}"))?;
                 self.confirm_remote_deleted(&base,&path)?;
                 intent.settle(self)?;
-                Self::activity(&path, "removed", base.size);
+                Self::activity(&path, "removed", crate::sync_protocol::ItemKind::File, base.size);
                 Ok(())
             }
             Action::DeleteLocalFile { path } | Action::DeleteLocalDir { path } => {
@@ -4659,10 +4732,36 @@ impl WpsSync {
                 if metadata.is_dir() {
                     ensure!(le.kind == "dir", "local path changed type since scan: {path}");
                     ensure!(!metadata.file_type().is_symlink(), "refusing to remove symlinked directory {path}");
-                    self.verify_local_subtree(&path, local)?;
-                    // A read-time tree check cannot prevent a new excluded or
-                    // replaced child before a pathname recursive unlink.
-                    bail!("WPS recursive local directory deletion requires held physical identities; folder retained");
+                    let locally_empty = fs::read_dir(&dest)?.next().is_none();
+                    let has_baseline_descendants = self.baseline.keys().any(|k| is_descendant(k, &path));
+                    if locally_empty && !has_baseline_descendants && base.kind == "dir" {
+                        // Verify remote folder is genuinely absent before removing
+                        // the empty local directory with non-recursive remove_dir.
+                        let found = self
+                            .client
+                            .observe_delete_target(base.group_id, base.parent_id, base.remote_id, &base.remote_name)
+                            .context("WPS remote absence unverified; local folder retained")?;
+                        ensure!(found.is_none(), "WPS remote folder still present; local folder retained");
+                        self.client.check_bound_sync_session()?;
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::fs::MetadataExt;
+                            ensure!(
+                                metadata.file_attributes() & 0x400 == 0 || cloud::is_placeholder(&dest),
+                                "WPS empty local folder deletion refused on foreign reparse point: {path}"
+                            );
+                        }
+                        ensure!(
+                            !le.file_key.is_empty() && model::file_key(&dest, &metadata) == le.file_key,
+                            "WPS empty local folder identity changed; folder retained"
+                        );
+                        fs::remove_dir(&dest).with_context(|| format!("remove empty local WPS folder {path}"))?;
+                    } else {
+                        self.verify_local_subtree(&path, local)?;
+                        // A read-time tree check cannot prevent a new excluded or
+                        // replaced child before a pathname recursive unlink.
+                        bail!("WPS recursive local directory deletion requires held physical identities; folder retained");
+                    }
                 } else {
                     ensure!(!local_directory_delete&&le.kind == "file", "local path changed type since scan: {path}");
                     ensure!(!metadata.file_type().is_symlink(), "refusing to remove symlinked file {path}");
@@ -4683,7 +4782,9 @@ impl WpsSync {
                 }
                 self.remove_baseline_tree(&path)?;
                 self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
-                Self::activity(&path, "removed", base.size);
+                let removed_kind = if local_directory_delete || base.kind == "dir" { crate::sync_protocol::ItemKind::Dir } else { crate::sync_protocol::ItemKind::File };
+                let removed_size = if removed_kind == crate::sync_protocol::ItemKind::Dir { 0 } else { base.size };
+                Self::activity(&path, "removed", removed_kind, removed_size);
                 Ok(())
             }
             Action::UploadNew { path } | Action::UpdateFile { path } => {
@@ -4714,18 +4815,33 @@ impl WpsSync {
                     self.stage_upload_revision(&path,group_id,parent_id,&remote_name,existing.as_ref(),None,Some(temp.as_file_mut()),&actual_hash,actual_size)?
                 }else{self.stage_upload_revision(&path,group_id,parent_id,&remote_name,existing.as_ref(),Some(temp.path()),None,&actual_hash,actual_size)?};
                 if let Some(original)=self.seed_only_upload_original.as_mut(){original.verify(&source_path,&actual_hash,actual_size)?;}
-                let outcome=if self.seed_only_scope.is_some(){
+                let upload_result = if self.seed_only_scope.is_some(){
                     ensure!(existing.is_none(),"saved-seed upload cannot replace an object");
                     self.verify_seed_only_upload_archive(&upload_revision)?;
                     self.seed_only_snapshot()?;
                     self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::UploadRequest;
-                    self.client.upload_seed_only_observed_exact(group_id,parent_id,&remote_name,temp.as_file_mut(),actual_size,&actual_hash,progress)?
+                    self.client.upload_seed_only_observed_exact(group_id,parent_id,&remote_name,temp.as_file_mut(),actual_size,&actual_hash,progress)
                 }else if existing.is_none()&&pathless_ordinary_transfer_shortcut(self.client.transform_active(),self.client.transform_policy().is_some())&&actual_size>=20*1024*1024&&progress.is_some(){
                     self.client.upload_ordinary_new_block_with_transport_progress(group_id,parent_id,&remote_name,temp.as_file(),actual_size,&actual_hash,&actual_sha1,progress)
-                        .with_context(||format!("upload {path} to WPS"))?
+                        .with_context(||format!("upload {path} to WPS"))
                 }else{
                     self.client.upload_ordinary_held_stage_for_path_observed_with_stats_progress(group_id,parent_id,&path,&remote_name,temp.as_file(),actual_size,&actual_hash,&actual_sha1,existing.as_ref().map(|n| n.as_file()).as_ref(),progress)
-                        .with_context(||format!("upload {path} to WPS"))?
+                        .with_context(||format!("upload {path} to WPS"))
+                };
+                let outcome = match upload_result {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        if self.seed_only_scope.is_none()
+                            && wps365_sdk::client::is_pre_upload_ticket_fault(&error)
+                        {
+                            // Direct PUT ticket validation rejected the headers
+                            // strictly before any upload bytes were transmitted.
+                            // Drop the unconfirmed revision row so the workspace
+                            // is not stranded in reconciliation-required.
+                            self.discard_untransmitted_upload_revision(&upload_revision);
+                        }
+                        return Err(error);
+                    }
                 };
                 // WPS listings and the baseline describe the stored bytes
                 // (compressed/encrypted when transforms are on). The local
@@ -4823,7 +4939,7 @@ impl WpsSync {
                 }
                 if let Some(held)=ordinary_commit_hold.as_mut(){held.verify()?;}
                 replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,&path,base)?;
-                Self::activity(&path, "uploaded", actual_size);
+                Self::activity(&path, "uploaded", crate::sync_protocol::ItemKind::File, actual_size);
                 Ok(())
             }
             Action::DownloadFile { path } => {
@@ -4840,11 +4956,11 @@ impl WpsSync {
     /// until a bounded fresh listing shows that the object is really gone.
     fn confirm_remote_deleted(&self, base: &Baseline, path: &str) -> Result<()> {
         let (group_id,parent_id,file_id)=(base.group_id,base.parent_id,base.remote_id);
-        for attempt in 0..6 {
+        for attempt in 0..8 {
             if self.client.observe_delete_target(group_id,parent_id,file_id,&base.remote_name)?.is_none() {
                 return Ok(());
             }
-            if attempt < 5 {
+            if attempt < 7 {
                 std::thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1).min(4)));
             }
         }
@@ -5040,7 +5156,7 @@ impl WpsSync {
             if let Ok(mut stmt)=self.db.prepare("SELECT path,size FROM wps_upload_revision WHERE confirmed_id IS NULL OR confirmed_ver IS NULL ORDER BY rowid DESC LIMIT 20"){
                 if let Ok(rows)=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?))){
                     for (path,size) in rows.flatten(){
-                        if model::valid_path(&path){Self::activity(&path,"wps-pending-upload",size);}
+                        if model::valid_path(&path){Self::activity(&path,"wps-pending-upload",crate::sync_protocol::ItemKind::File,size);}
                     }
                 }
             }
@@ -5056,7 +5172,7 @@ impl WpsSync {
 
     fn sync_pass(&mut self) -> Result<()> {
         super::local_replace_guard::require_sync_clear(&self.db)?;
-        println!("SYNC START");
+        crate::sync_protocol::emit_sync_start();
         self.client.check_bound_sync_session()?;
         self.w.verify()?;
         remote_namespace::require_clear(&self.db)?;
@@ -5141,17 +5257,48 @@ impl WpsSync {
             ensure!(!recycle.retain_baseline(action.path()),"WPS recycle shield rejected stale planned action");
             if self.seed_only_scope.is_some(){self.seed_only_local_admission()?;self.seed_only_snapshot()?;}
             let label = format!("{:?}", action);
-            let target=self.w.path(action.path())?;
-            let planned_local=local.get(action.path());
+            let action_path = action.path().to_owned();
+            let target=self.w.path(&action_path)?;
+            let planned_local=local.get(&action_path);
             let callback=explorer.begin(&target,planned_local.map(|entry|entry.file_key.as_str()),planned_local.is_none());
             let failure_witness=explorer.failure_witness(&target,planned_local.map(|entry|entry.file_key.as_str()));
-            let unchanged_upload_path=matches!(&action,Action::UploadNew{..}|Action::UpdateFile{..}).then(||action.path().to_owned());
+            let planned_file_key=planned_local.filter(|e|e.kind=="file"&&!e.file_key.is_empty()).map(|e|e.file_key.clone());
+            let unchanged_upload_path=matches!(&action,Action::UploadNew{..}|Action::UpdateFile{..}).then(||action_path.clone());
             let namespace_removal=action.namespace_removal();
-            let directory_action=matches!(&action,Action::CreateLocalDir{..}|Action::CreateRemoteDir{..});
-            let absent_download=matches!(&action,Action::DownloadFile{..})&&!local.contains_key(action.path());
+            let created_remote_dir=matches!(&action,Action::CreateRemoteDir{..});
+            let created_local_dir=matches!(&action,Action::CreateLocalDir{..});
+            let directory_action=created_local_dir||created_remote_dir;
+            let absent_download=matches!(&action,Action::DownloadFile{..})&&!local.contains_key(&action_path);
             let mut representation_pending=false;
             let mut created_feedback_id=None;
             let result=self.apply_action(action, &local, &remote, callback.as_ref(),&mut representation_pending,&mut created_feedback_id);
+            if result.is_ok() {
+                if created_remote_dir {
+                    if let Some(base) = self.baseline.get(&action_path).filter(|b| b.kind == "dir") {
+                        remote.insert(action_path.clone(), RemoteNode {
+                            path: action_path.clone(),
+                            group_id: base.group_id,
+                            id: base.remote_id,
+                            parent_id: base.parent_id,
+                            kind: "dir".into(),
+                            remote_name: base.remote_name.clone(),
+                            size: 0,
+                            mtime: base.remote_mtime,
+                            fver: base.fver,
+                            fsha: String::new(),
+                            is_root: false,
+                        });
+                    }
+                } else if created_local_dir {
+                    if let Some(base) = self.baseline.get(&action_path).filter(|b| b.kind == "dir") {
+                        local.insert(action_path.clone(), Entry {
+                            modified: base.local_mtime,
+                            file_key: base.local_file_key.clone(),
+                            ..Entry::directory()
+                        });
+                    }
+                }
+            }
             let verified_new_id=if absent_download&&result.is_ok(){created_feedback_id.as_deref()}else{None};
             explorer.finish(&target,result.is_ok(),verified_new_id);
             // Namespace-only folder changes do not necessarily invoke a
@@ -5181,7 +5328,7 @@ impl WpsSync {
                     // local file whose original key was committed in the
                     // baseline. Never associate it with a later arrival or a
                     // new representation whose physical identity changed.
-                    let prior=planned_local.filter(|e|e.kind=="file"&&!e.file_key.is_empty()).map(|e|e.file_key.as_str());
+                    let prior=planned_file_key.as_deref();
                     let committed=self.baseline.get(path).filter(|e|e.kind=="file").map(|e|e.local_file_key.as_str());
                     let witness=failure_witness.as_ref().filter(|_|result.is_ok()&&unchanged_upload_feedback_key(prior,committed));
                     super::explorer_progress::verified_unchanged_upload_feedback(&target,witness,feedback);
@@ -5247,12 +5394,41 @@ impl WpsSync {
         }else{self.retrofit_in_sync_placeholders(&rules,&remote)?;}
         #[cfg(windows)]
         if self.provider.is_some() && cloud::owned_root(&self.w.root).unwrap_or(false){
+            let mut mark_dir_error_logged = false;
             for (name,base) in self.baseline.iter().rev(){
                 if base.kind!="dir" || base.local_file_key.is_empty() || rules.intersects(name) || !self.is_synced_path(&rules,name)
                     || !remote.get(name).is_some_and(|node|matches_base_remote(base,node))
                     || !local.get(name).is_some_and(|entry|entry.kind=="dir"&&entry.file_key==base.local_file_key){continue;}
                 if let Ok(path)=self.w.path(name){
-                    let _=cloud::mark_synced_directory(&path,&base.local_file_key);
+                    if let Err(error)=cloud::mark_synced_directory(&path,&base.local_file_key){
+                        if !mark_dir_error_logged {
+                            eprintln!("WPS synced directory in-sync state update deferred: {error:#}");
+                            mark_dir_error_logged = true;
+                        }
+                    }
+                }
+            }
+            // Mark selected root folders (e.g. MoeTeam) in-sync after their
+            // descendants settle so Explorer does not leave root or empty
+            // folders stuck in a pending/syncing icon state.
+            for root in &self.roots {
+                if rules.intersects(&root.display) || !self.is_synced_path(&rules, &root.display) {
+                    continue;
+                }
+                if let Ok(path) = self.w.path(&root.display) {
+                    if let Ok(meta) = fs::symlink_metadata(&path) {
+                        if meta.is_dir() && !meta.file_type().is_symlink() {
+                            let key = model::file_key(&path, &meta);
+                            if !key.is_empty() {
+                                if let Err(error) = cloud::mark_synced_directory(&path, &key) {
+                                    if !mark_dir_error_logged {
+                                        eprintln!("WPS root directory in-sync state update deferred: {error:#}");
+                                        mark_dir_error_logged = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -5261,7 +5437,7 @@ impl WpsSync {
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        println!("SYNC SUMMARY {}", serde_json::json!({"files": files, "bytes": bytes}));
+        crate::sync_protocol::emit_sync_summary(files, bytes, None);
         Ok(())
     }
 
@@ -5299,16 +5475,67 @@ impl WpsSync {
         Ok(())
     }
 
+    fn has_local_change_for_scan(&self, scan: crate::observer::Scan) -> bool {
+        use crate::observer::Scan;
+        match scan {
+            Scan::Unchanged => false,
+            Scan::Full(_) => true,
+            Scan::Paths(paths) => {
+                let Ok(rules) = Rules::read(&self.w.state) else { return true; };
+                for (path, _structural) in paths {
+                    if !self.is_synced_path(&rules, &path) {
+                        continue;
+                    }
+                    let Ok(full) = self.w.path(&path) else { return true; };
+                    let is_root_dir = self.roots.iter().any(|r| r.display == path);
+                    match fs::symlink_metadata(&full) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if is_root_dir || self.baseline.contains_key(&path) {
+                                return true;
+                            }
+                        }
+                        Err(_) => return true,
+                        Ok(meta) => {
+                            if meta.is_dir() {
+                                if !is_root_dir && !self.baseline.get(&path).is_some_and(|b| b.kind == "dir") {
+                                    return true;
+                                }
+                            } else {
+                                let Some(base) = self.baseline.get(&path) else { return true; };
+                                if base.kind != "file" {
+                                    return true;
+                                }
+                                match self.w.inspect(&path, Some(&base.local_entry()), false) {
+                                    Ok(entry) if base.local_matches(&entry) => {}
+                                    _ => return true,
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
     pub fn run(&mut self, interval: Duration) -> Result<()> {
         ensure!(self.seed_only_scope.is_none(),"saved-seed test cannot start a continuous watcher");
         ensure!(!interval.is_zero(), "invalid interval");
+        let (local_tx, local_rx) = std::sync::mpsc::sync_channel(1);
+        let observer = match crate::observer::Observer::start(&self.w.root, move || {
+            let _ = local_tx.try_send(());
+        }) {
+            Ok(o) => Some(o),
+            Err(error) => {
+                eprintln!("WPS local filesystem watcher unavailable ({error:#}); using interval polling");
+                None
+            }
+        };
         let mut consecutive_errors = 0u32;
         let mut startup_succeeded=false;
         let mut paused = false;
         let mut hydration=crate::pause_hydration::Controller::new(self.pause_hydration);
-        let detach = self.w.state.join("detach.request");
-        let pause = self.w.state.join("pause.request");
-        let request = self.w.state.join("sync.request");
+        let controls = crate::sync_runtime::ControlFiles::new(&self.w.state);
         let selected_groups: BTreeSet<i64> = self.roots.iter().map(|r| r.group_id).collect();
         // WPS's native change status is only a wake-up hint; the full v5 listing
         // remains authoritative. Poll no faster than every 5s or slower than 15s.
@@ -5317,44 +5544,80 @@ impl WpsSync {
         let mut events_warned = false;
         loop {
             if super::startup::desktop_stop_requested()?{return Ok(())}
-            let stop = self.w.state.join("stop.request");
-            if stop.exists() {
-                fs::remove_file(&stop)?;
+            if controls.take_stop()? {
                 return Ok(());
             }
             let observation=hydration.refresh(&self.w.state,self.provider.is_some(),|reject|match &self.provider{Some(c)=>c.set_pause_hydration_reject(reject),None=>Ok(())})?;
-            crate::pause_hydration::announce(observation,&mut paused);
-            if crate::client::take_detach_request(&detach)? {
-                println!("DETACH START");
+            if observation.paused != paused {
+                crate::sync_protocol::emit_sync_paused(observation.paused);
+                paused = observation.paused;
+            }
+            if controls.take_detach()? {
+                crate::sync_protocol::emit_detach_start();
                 match self.detach_with_pause_hydration(observation.reject_new_fetch) {
                     Ok(()) => {
-                        println!("DETACH OK");
+                        crate::sync_protocol::emit_detach_ok();
                         return Ok(());
                     }
                     Err(error) => {
-                        eprintln!("DETACH ERROR: {}",super::startup::public_watch_failure(super::startup::Stage::CloudProvider,&error));
+                        crate::sync_protocol::emit_detach_error(&super::startup::public_watch_failure(super::startup::Stage::CloudProvider,&error));
                         if !observation.reject_new_fetch||self.provider.is_none(){return Err(error);}
                     }
                 }
             }
             let mut synced = false;
             if !paused {
-                crate::client::take_sync_request(&request,paused)?;
-                match self.sync(false) {
+                controls.take_sync(paused)?;
+                while local_rx.try_recv().is_ok() {}
+                if let Some(obs) = &observer {
+                    let _ = obs.take(false);
+                }
+                let mut outcome = self.sync(false);
+                let mut transient_retries = 0u32;
+                while let Err(ref error) = outcome {
+                    if !is_transient_local_race(error) || transient_retries >= 3 {
+                        break;
+                    }
+                    transient_retries += 1;
+                    if super::startup::desktop_stop_requested()? || controls.stop_path().exists() || controls.detach_path().exists() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(450));
+                    while local_rx.try_recv().is_ok() {}
+                    if let Some(obs) = &observer {
+                        let _ = obs.take(false);
+                    }
+                    outcome = self.sync(false);
+                }
+                match outcome {
                     Ok(()) => {
                         consecutive_errors = 0;
                         synced = true;
                         startup_succeeded=true;
-                        println!("SYNC OK");
+                        crate::sync_protocol::emit_sync_ok();
                     }
                     Err(error) => {
                         consecutive_errors = consecutive_errors.saturating_add(1);
                         event_cursor = None;
+                        if let Some(diag) = wps365_sdk::client::upload_ticket_fault_diagnostic(&error) {
+                            eprintln!(
+                                "WPS sync cycle error (consecutive={}, category=upload-ticket-rejected, detail={diag})",
+                                consecutive_errors
+                            );
+                        } else {
+                            eprintln!(
+                                "WPS sync cycle error (consecutive={}, category={})",
+                                consecutive_errors,
+                                sync_error_category(&error)
+                            );
+                        }
+                        let state = super::explorer_progress::failure_state(&error);
                         if !startup_succeeded{
                             let fault=super::startup::retry_failure(&error);
-                            println!("SYNC STATUS {}\nSYNC ERROR {fault}",serde_json::json!({"state":super::explorer_progress::failure_state(&error)}));
+                            crate::sync_protocol::emit_sync_status_error(state, None, &fault.to_string());
                         }else{
-                            println!("SYNC STATUS {}\nSYNC ERROR {}",serde_json::json!({"state":super::explorer_progress::failure_state(&error)}),super::startup::public_watch_failure(super::startup::Stage::Synchronization,&error));
+                            let msg=super::startup::public_watch_failure(super::startup::Stage::Synchronization,&error);
+                            crate::sync_protocol::emit_sync_status_error(state, None, &msg);
                         }
                     }
                 }
@@ -5381,16 +5644,17 @@ impl WpsSync {
                     }
                 }
             }
-            let retry_factor = 1u64 << consecutive_errors.min(4);
-            let wait = interval.min(Duration::from_secs(3600)).saturating_mul(retry_factor as u32);
-            let deadline = Instant::now() + wait;
+            let wait = wps_retry_wait(interval, consecutive_errors);
+            let wait_started = Instant::now();
+            let deadline = wait_started + wait;
+            let error_local_cooldown = Duration::from_secs(2);
             let mut next_event_poll = Instant::now() + event_poll;
             let mut next_pin_reconcile = Instant::now() + Duration::from_secs(1);
             while Instant::now() < deadline
                 && !super::startup::desktop_stop_requested()?
-                && !self.w.state.join("stop.request").exists()
-                && (paused || !request.exists())
-                && !detach.exists()
+                && !controls.stop_path().exists()
+                && (paused || !controls.sync_path().exists())
+                && !controls.detach_path().exists()
             {
                 // Explorer "Always keep on this device" / "Free up space" only
                 // changes pin state; reconcile while sync is paused only when
@@ -5404,7 +5668,7 @@ impl WpsSync {
                     if !pin_observation.reject_new_fetch { self.reconcile_pin_states(); }
                 }
                 if let Some(cursor) = event_cursor.as_mut() {
-                    if Instant::now() >= next_event_poll && matches!(crate::client::pause_active(&pause), Ok(false)) {
+                    if Instant::now() >= next_event_poll && matches!(controls.pause_active(), Ok(false)) {
                         if super::startup::desktop_stop_requested()?{return Ok(())}
                         next_event_poll = Instant::now() + event_poll;
                         match self.client.latest_group_events() {
@@ -5424,10 +5688,115 @@ impl WpsSync {
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                let local_signaled = local_rx.recv_timeout(Duration::from_millis(250)).is_ok();
+                if local_signaled && !paused {
+                    if consecutive_errors == 0 || wait_started.elapsed() >= error_local_cooldown {
+                        while local_rx.try_recv().is_ok() {}
+                        crate::observer::debounce_wakeup(
+                            &local_rx,
+                            crate::observer::LOCAL_DEBOUNCE,
+                            crate::observer::LOCAL_DEBOUNCE_MAX,
+                            || {
+                                super::startup::desktop_stop_requested().unwrap_or(true)
+                                    || controls.stop_path().exists()
+                                    || controls.detach_path().exists()
+                                    || controls.sync_path().exists()
+                                    || !matches!(controls.pause_active(), Ok(false))
+                            },
+                        );
+                        let scan = observer
+                            .as_ref()
+                            .map(|obs| obs.take(false))
+                            .unwrap_or(crate::observer::Scan::Unchanged);
+                        if self.has_local_change_for_scan(scan) {
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+fn wps_retry_wait(interval: Duration, consecutive_errors: u32) -> Duration {
+    let base = interval.min(Duration::from_secs(3600));
+    match consecutive_errors {
+        0 => base,
+        1 => base.min(Duration::from_secs(10)),
+        2 => base.min(Duration::from_secs(30)),
+        n => {
+            let factor = 1u32 << (n - 2).min(4);
+            base.saturating_mul(factor).min(Duration::from_secs(3600))
+        }
+    }
+}
+
+fn is_transient_local_race(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::WouldBlock
+                || matches!(io.raw_os_error(), Some(32 | 33))
+            {
+                return true;
+            }
+        }
+        let msg = cause.to_string();
+        if msg.contains("file changed while reading")
+            || msg.contains("entry changed during scan")
+            || msg.contains("local file changed since scan")
+            || msg.contains("local path appeared since scan")
+            || msg.contains("local file changed while staging")
+            || msg.contains("placeholder changed while staging")
+            || msg.contains("local path appeared before placeholder creation")
+            || msg.contains("local file changed before marking it in sync")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn sync_error_category(error: &anyhow::Error) -> &'static str {
+    if is_transient_local_race(error) {
+        return "transient-local-race";
+    }
+    if error.downcast_ref::<super::startup::Fault>().is_some_and(|f| f.code == super::startup::Code::ReconciliationRequired) {
+        return "reconciliation-required";
+    }
+    if error.downcast_ref::<wps365_sdk::client::ApiError>().is_some() {
+        return "api-error";
+    }
+    if error.downcast_ref::<reqwest::Error>().is_some() {
+        return "network-transport";
+    }
+    for cause in error.chain() {
+        let msg = cause.to_string();
+        if msg.contains("recursive remote directory deletion is not qualified") {
+            return "remote-directory-delete-hold";
+        }
+        if msg.contains("recursive local directory deletion") || msg.contains("WPS recursive action intersects") {
+            return "local-directory-delete-hold";
+        }
+        if msg.contains("directory conflict relocation") {
+            return "directory-conflict-hold";
+        }
+        if msg.contains("is still listed under parent") {
+            return "delete-confirm-timeout";
+        }
+        if msg.contains("preserve pending revision") || msg.contains("preserve pending") {
+            return "upload-commit-pending";
+        }
+        if msg.contains("sync session account no longer verified") {
+            return "session-unverified";
+        }
+        if msg.contains("renewal") || msg.contains("re-login") {
+            return "session-renewal-failed";
+        }
+    }
+    if error.downcast_ref::<std::io::Error>().is_some() {
+        return "local-io";
+    }
+    "sync-action-failed"
 }
 
 
@@ -7713,4 +8082,51 @@ pub fn recover_retired_wps_local(record:&crate::workspaces::Registration,config:
     json["status"]=serde_json::json!(if record.cleanup_pending(){"retired_pending"}else if complete{"retired_recovered"}else{"retired_partial"});
     json["profile"]=serde_json::json!(&record.profile);
     Ok(json)
+}
+
+#[cfg(test)]
+mod p0_sync_regression_tests {
+    use super::*;
+
+    #[test]
+    fn transient_local_race_retry_wait_and_error_categories_are_well_behaved() {
+        let sharing = anyhow::Error::new(std::io::Error::from_raw_os_error(32));
+        assert!(is_transient_local_race(&sharing));
+        assert_eq!(sync_error_category(&sharing), "transient-local-race");
+
+        let mid_scan = anyhow!("local file changed since scan; retrying next pass: MoeTeam/a.jpg");
+        assert!(is_transient_local_race(&mid_scan));
+
+        let perm = anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"));
+        assert!(!is_transient_local_race(&perm));
+        assert_eq!(sync_error_category(&perm), "local-io");
+
+        let rec_hold = anyhow!("WPS recursive remote directory deletion is not qualified; folder retained");
+        assert!(!is_transient_local_race(&rec_hold));
+        assert_eq!(sync_error_category(&rec_hold), "remote-directory-delete-hold");
+
+        let interval = Duration::from_secs(60);
+        assert_eq!(wps_retry_wait(interval, 0), Duration::from_secs(60));
+        assert_eq!(wps_retry_wait(interval, 1), Duration::from_secs(10));
+        assert_eq!(wps_retry_wait(interval, 2), Duration::from_secs(30));
+        assert_eq!(wps_retry_wait(interval, 3), Duration::from_secs(120));
+        assert_eq!(wps_retry_wait(interval, 20), Duration::from_secs(960));
+    }
+
+    #[test]
+    fn phase_four_directory_deletes_sort_deepest_first() {
+        let mut actions = vec![
+            Action::DeleteRemoteDir { path: "MoeTeam/a".into() },
+            Action::DeleteRemoteDir { path: "MoeTeam/a/b/c".into() },
+            Action::DeleteRemoteDir { path: "MoeTeam/a/b".into() },
+        ];
+        actions.sort_by(|a, b| a.phase().cmp(&b.phase()).then_with(|| match a.phase() {
+            1 => a.depth().cmp(&b.depth()).then_with(|| a.path().cmp(b.path())),
+            4 => b.depth().cmp(&a.depth()).then_with(|| b.path().cmp(a.path())),
+            0 => b.depth().cmp(&a.depth()),
+            _ => a.path().cmp(b.path()),
+        }));
+        let ordered: Vec<&str> = actions.iter().map(Action::path).collect();
+        assert_eq!(ordered, vec!["MoeTeam/a/b/c", "MoeTeam/a/b", "MoeTeam/a"]);
+    }
 }

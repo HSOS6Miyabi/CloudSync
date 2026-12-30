@@ -1003,7 +1003,7 @@ impl Client{
                     ensure!(!remote.exists()||remote.same(&e),"conflict destination occupied: {dest}");
                     if !remote.same(&e){
                         self.push(&state,&dest,&p,&e,&remote,None,None)?;
-                        self.activity(&dest,"conflict",e.size);
+                        self.activity(&dest,"conflict",crate::sync_protocol::ItemKind::File,e.size);
                         if self.cloud.is_some(){
                             if let Ok(mut map)=self.joint_diagnostics.lock(){
                                 insert_joint_diagnostic_bounded(&mut map,p.clone(),JointDiagnostic::at_event(JointDiagKind::Conflict(dest.clone()),&e.file_key,current_joint_file_id(&self.w,&p)),MAX_JOINT_DIAGNOSTICS,|k|current_joint_file_id(&self.w,k));
@@ -1026,10 +1026,20 @@ impl Client{
         let actual=self.w.inspect(p,Some(&result),false)?;
         self.db.save_reconciled(p,&result,Some(&actual))?;
         if actual.exists(){s.observed.insert(p.into(),actual);}else{s.observed.remove(p);}
-        if !action.is_empty()&&(result.kind=="file"||l.kind=="file"||b.kind=="file"){self.activity(p,action,result.size);}
+        if !action.is_empty(){
+            if result.kind=="file"{
+                self.activity(p,action,crate::sync_protocol::ItemKind::File,result.size);
+            }else if result.kind=="dir"{
+                self.activity(p,action,crate::sync_protocol::ItemKind::Dir,0);
+            }else if l.kind=="file"||b.kind=="file"{
+                self.activity(p,action,crate::sync_protocol::ItemKind::File,l.size.max(b.size));
+            }else if l.kind=="dir"||b.kind=="dir"{
+                self.activity(p,action,crate::sync_protocol::ItemKind::Dir,0);
+            }
+        }
         if result.exists(){s.base.insert(p.into(),result);}else{s.base.remove(p);}Ok(())
     }
-    fn reconcile_forced(&mut self,s:&mut ClientState,p:&str,l:Entry,side:crate::reconcile::Side,advisory_pass:Option<&client_native_progress::PassGuard>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<()>{
+    fn reconcile_forced(&mut self,s:&mut ClientState,p:&str,l:Entry,side:crate::reconcile::Side,advisory_pass:Option<&client_native_progress::PassGuard>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<bool>{
         let b=s.base.get(p).cloned().unwrap_or_default();
         let r=s.remote.get(p).cloned().unwrap_or_default();
         use crate::reconcile::Side;
@@ -1037,6 +1047,7 @@ impl Client{
             ||(side==Side::Local&&l.kind=="file"&&r.kind!="dir"&&r.same(&b))){
             return self.reconcile(s,p,l,advisory_pass,interrupt)
         }
+        let mut pushed=false;
         let (result,action)=if l.same(&r){
             if let Some(c)=&self.cloud{if r.kind=="file"{c.mark(&self.w.root,p,&r)?;}}
             (r,"")
@@ -1046,10 +1057,12 @@ impl Client{
             let action=if r.exists(){"downloaded"}else{"removed"};(r,action)
         }else{
             let e=self.push(s,p,p,&l,&r,None,interrupt)?;
+            pushed=true;
             if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,&e)?;}}
             let action=if l.exists(){"uploaded"}else{"removed"};(e,action)
         };
-        self.finish_reconcile(s,p,&l,&b,result,action)
+        self.finish_reconcile(s,p,&l,&b,result,action)?;
+        Ok(pushed)
     }
     fn explorer_shell_sink(&self,target:&Path)->Option<client_native_progress::ShellCallback>{
         #[cfg(windows)]
@@ -1098,9 +1111,9 @@ impl Client{
         let shell=self.explorer_shell_sink(&path);
         Some(client_native_progress::Attempt::new_with(p,direction,advisory_pass,shell))
     }
-    fn reconcile(&mut self,s:&mut ClientState,p:&str,l:Entry,advisory_pass:Option<&client_native_progress::PassGuard>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<()>{
+    fn reconcile(&mut self,s:&mut ClientState,p:&str,l:Entry,advisory_pass:Option<&client_native_progress::PassGuard>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<bool>{
         let b=s.base.get(p).cloned().unwrap_or_default();let r=s.remote.get(p).cloned().unwrap_or_default();
-        let mut action="";let mut progress=None;
+        let mut action="";let mut progress=None;let mut pushed=false;
         let result=if l.same(&r){
             if let Some(c)=&self.cloud{if r.kind=="file"{c.mark(&self.w.root,p,&r)?;}}
             r
@@ -1111,6 +1124,7 @@ impl Client{
             action=if l.exists(){"uploaded"}else{"removed"};
             if r.kind!="dir"{progress=self.ordinary_progress(p,&l,client_native_progress::Direction::Upload,advisory_pass);}
             let e=self.push(s,p,p,&l,&r,progress.as_ref(),interrupt)?;
+            pushed=true;
             if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,&e)?;}}
             e
         }else{
@@ -1128,7 +1142,7 @@ impl Client{
                 {conflict_commit=Some((cp.clone(),committed));}
                 #[cfg(not(windows))]
                 let _=committed;
-                self.activity(&cp,"conflict",l.size);
+                self.activity(&cp,"conflict",crate::sync_protocol::ItemKind::File,l.size);
                 eprintln!("Preserved concurrent version: {cp}");
                 preserved_conflict=Some(cp);
             }
@@ -1175,7 +1189,7 @@ impl Client{
                 if let Ok(tp)=self.w.path(p){let _=crate::cloud::shell_transfer_progress(&tp,0,0,false);}
             }
         }
-        Ok(())
+        Ok(pushed)
     }
     #[cfg(windows)]
     fn pending_directory_feedback(&self)->Result<BTreeSet<String>>{
@@ -1198,16 +1212,35 @@ impl Client{
         Ok(folders)
     }
     #[cfg(windows)]
-    fn settle_directory_feedback(&self,changed:Option<BTreeSet<String>>)->Result<()>{
+    fn pending_only_just_pushed(&self,pushed:&BTreeSet<String>)->Result<bool>{
+        if pushed.is_empty(){return Ok(false);}
+        let mut q=self.db.db.prepare_cached("SELECT c.path,c.lb,EXISTS(SELECT 1 FROM client_cloud_remark r WHERE r.path=c.path) FROM client_comparison c")?;
+        let mut rows=q.query([])?;
+        while let Some(row)=rows.next()?{
+            let path:String=row.get(0)?;
+            let lb:bool=row.get(1)?;
+            let remark:bool=row.get(2)?;
+            if !lb||remark||!pushed.contains(&path){return Ok(false);}
+        }
+        Ok(true)
+    }
+    #[cfg(windows)]
+    fn settle_directory_feedback(&self,changed:Option<BTreeSet<String>>,just_pushed:Option<&BTreeSet<String>>)->Result<()>{
         if self.cloud.is_none() || !crate::cloud::owned_root(&self.w.root)?{return Ok(());}
         self.w.verify()?;
         let mark=|name:&str|->Result<()>{
-            if !valid_path(name)||self.exclusions.intersects(name){return Ok(());}
+            if !valid_path(name)||self.exclusions.excludes(name){return Ok(());}
             let local=crate::clientdb::entry(&self.db.db,2,name)?;
             if local.kind!="dir"||local.file_key.is_empty(){return Ok(());}
             let base=crate::clientdb::entry(&self.db.db,0,name)?;
-            let remote=crate::clientdb::entry(&self.db.db,1,name)?;
-            if !local.same(&base)||!base.same(&remote)||base.revision!=remote.revision||base.object_id!=remote.object_id{return Ok(());}
+            if !local.same(&base){return Ok(());}
+            let pushed_here=just_pushed.is_some_and(|s|s.contains(name));
+            if !pushed_here{
+                let remote=crate::clientdb::entry(&self.db.db,1,name)?;
+                if !base.same(&remote)||base.revision!=remote.revision||base.object_id!=remote.object_id{return Ok(());}
+            }else if base.revision==0{
+                return Ok(());
+            }
             let path=self.w.path(name)?;
             // The native helper checks the indexed NTFS ID on its open
             // handle, including after renames or replacement by another item.
@@ -1302,10 +1335,15 @@ impl Client{
             eprintln!("Explorer joint item observation incomplete; unobserved status retained");
         }
     }
-    fn activity(&self,p:&str,action:&str,size:u64){
-        let a=Activity{path:p.into(),action:action.into(),size,time:unix_seconds()};
+    fn activity(&self,p:&str,action:&str,kind:crate::sync_protocol::ItemKind,size:u64){
+        let time=unix_seconds();
+        let kind_str=match kind{
+            crate::sync_protocol::ItemKind::File=>"file",
+            crate::sync_protocol::ItemKind::Dir=>"dir",
+        };
+        let a=Activity{path:p.into(),action:action.into(),kind:Some(kind_str.into()),size,time};
         if let Err(e)=self.db.record_activity(&a){eprintln!("Activity history: {e:#}");}
-        if let Ok(line)=serde_json::to_string(&a){println!("ACTIVITY {line}");}
+        crate::sync_protocol::emit_activity(&a.path,&a.action,kind,a.size,a.time);
     }
     pub fn sync_once(&mut self,force:bool)->Result<()>{self.sync_scan(Scan::Full(force),None,false)}
     /// Process an explicit batch of filesystem notifications and remote changes.
@@ -1381,7 +1419,7 @@ impl Client{
                     self.recover_joint_readbacks_on_idle(&idle_epoch);
                     #[cfg(not(windows))]
                     let _=idle_epoch;
-                    println!("SYNC SUMMARY {}",serde_json::json!({"files":idle_count,"bytes":idle_bytes}));return Ok(true);
+                    crate::sync_protocol::emit_sync_summary(idle_count,idle_bytes,None);return Ok(true);
                 }
             }
         }
@@ -1427,6 +1465,8 @@ impl Client{
         }
         let _batch_reset=BatchProgressReset{slot:self.cloud_progress.clone()};
         let mut errors=Vec::new();let mut started=false;let mut advisory_pass=None;let mut interrupted=false;
+        #[cfg(windows)]
+        let mut pushed_paths=BTreeSet::<String>::new();
         loop{
             let work=d::work(&self.db)?;
             if work.is_empty(){break;}
@@ -1458,7 +1498,7 @@ impl Client{
                 if interrupt.is_some_and(|f|f()){interrupted=true;break;}
                 let (mut state,local)=d::path_state(&self.db,&epoch,seq,&p)?;
                 if !started{
-                    println!("SYNC START");started=true;
+                    crate::sync_protocol::emit_sync_start();started=true;
                     if let Some(session)=self.advisory.as_mut(){
                         advisory_pass=session.open_pass(&mut std::io::stdout().lock());
                     }
@@ -1468,28 +1508,34 @@ impl Client{
                     Some(side)=>self.reconcile_forced(&mut state,&p,local,side,advisory_pass.as_ref(),interrupt),
                     None=>self.reconcile(&mut state,&p,local,advisory_pass.as_ref(),interrupt),
                 };
-                if let Err(e)=outcome{
-                    if is_watch_interrupted(&e){interrupted=true;break;}
-                    if self.cloud.is_some()&&is_permanent_sync_error(&e){
-                        if let Ok(mut map)=self.joint_diagnostics.lock(){
-                            insert_joint_diagnostic_bounded(&mut map,p.clone(),JointDiagnostic::at_event(JointDiagKind::Failure(format!("{e}")),&observed_file_key,current_joint_file_id(&self.w,&p)),MAX_JOINT_DIAGNOSTICS,|k|current_joint_file_id(&self.w,k));
-                        }
-                        if let Ok(fp)=self.w.path(&p){
-                            if fp.exists(){
-                                crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::PermanentError);
-                                crate::cloud::notify_sync_result(&fp);
+                match outcome{
+                    Err(e)=>{
+                        if is_watch_interrupted(&e){interrupted=true;break;}
+                        if self.cloud.is_some()&&is_permanent_sync_error(&e){
+                            if let Ok(mut map)=self.joint_diagnostics.lock(){
+                                insert_joint_diagnostic_bounded(&mut map,p.clone(),JointDiagnostic::at_event(JointDiagKind::Failure(format!("{e}")),&observed_file_key,current_joint_file_id(&self.w,&p)),MAX_JOINT_DIAGNOSTICS,|k|current_joint_file_id(&self.w,k));
+                            }
+                            if let Ok(fp)=self.w.path(&p){
+                                if fp.exists(){
+                                    crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::PermanentError);
+                                    crate::cloud::notify_sync_result(&fp);
+                                }
                             }
                         }
+                        if let Some(o)=observer{o.invalidate();}errors.push((p.clone(),e));
                     }
-                    if let Some(o)=observer{o.invalidate();}errors.push((p.clone(),e));
-                }
-                else{
-                    d::finish_remark(&self.db,&p)?;
-                    if let Ok(mut map)=self.joint_diagnostics.lock(){
-                        if let Some(record)=map.get(&p){
-                            let current=joint_diagnostic_identity(&observed_file_key,current_joint_file_id(&self.w,&p));
-                            if matches!(&record.kind,JointDiagKind::Failure(_))&&record.matches_id(current.as_deref()){
-                                map.remove(&p);
+                    Ok(pushed)=>{
+                        #[cfg(windows)]
+                        if pushed{pushed_paths.insert(p.clone());}
+                        #[cfg(not(windows))]
+                        let _=pushed;
+                        d::finish_remark(&self.db,&p)?;
+                        if let Ok(mut map)=self.joint_diagnostics.lock(){
+                            if let Some(record)=map.get(&p){
+                                let current=joint_diagnostic_identity(&observed_file_key,current_joint_file_id(&self.w,&p));
+                                if matches!(&record.kind,JointDiagKind::Failure(_))&&record.matches_id(current.as_deref()){
+                                    map.remove(&p);
+                                }
                             }
                         }
                     }
@@ -1517,13 +1563,20 @@ impl Client{
         ensure!(d::protected_count(&self.db)?==0,"Synchronization deferred: a directory change affects excluded files or folders");
         if let Some(c)=&self.cloud{c.release_requests(&self.w,&self.db,&self.exclusions)?;}
         let (count,bytes)=d::summary(&self.db)?;
-        if !d::has_pending(&self.db)?&&!d::cache_pending(&self.db)?{
+        let has_pending=d::has_pending(&self.db)?;
+        let cache_pending=d::cache_pending(&self.db)?;
+        if !has_pending&&!cache_pending{
             #[cfg(windows)]
-            if self.cloud.is_some(){let _=self.settle_directory_feedback(changed_dirs);}
+            if self.cloud.is_some(){let _=self.settle_directory_feedback(changed_dirs,None);}
             self.idle=Some((epoch,seq,count,bytes));
+        }else if !cache_pending{
+            #[cfg(windows)]
+            if self.cloud.is_some()&&self.pending_only_just_pushed(&pushed_paths).unwrap_or(false){
+                let _=self.settle_directory_feedback(changed_dirs,Some(&pushed_paths));
+            }
         }
         if let Some(c)=&self.cloud{c.status(0);}
-        println!("SYNC SUMMARY {}",serde_json::json!({"files":count,"bytes":bytes}));Ok(true)
+        crate::sync_protocol::emit_sync_summary(count,bytes,None);Ok(true)
     }
     pub fn run(&mut self,interval:Duration,mode:&str)->Result<()>{
         let (tx,rx)=mpsc::sync_channel(1);
@@ -1556,46 +1609,52 @@ impl Client{
             });
         }
         let mut last=std::time::Instant::now();let mut first=true;
-        let stop=self.w.state.join("stop.request");let sync=self.w.state.join("sync.request");let pause=self.w.state.join("pause.request");let detach=self.w.state.join("detach.request");
-        for a in self.db.recent_activity()?{println!("ACTIVITY {}",serde_json::to_string(&a)?);}
+        let controls=crate::sync_runtime::ControlFiles::new(&self.w.state);
+        for a in self.db.recent_activity()?{
+            let kind=match a.kind.as_deref(){
+                Some("dir")=>crate::sync_protocol::ItemKind::Dir,
+                _=>crate::sync_protocol::ItemKind::File,
+            };
+            crate::sync_protocol::emit_activity(&a.path,&a.action,kind,a.size,a.time);
+        }
         let mut paused=false;
         let mut hydration=crate::pause_hydration::Controller::new(self.pause_hydration);
         loop{
-            if stop.exists(){fs::remove_file(&stop)?;return Ok(());}
+            if controls.take_stop()?{return Ok(());}
             let observation=hydration.refresh(&self.w.state,self.cloud.is_some(),|reject|match &self.cloud{Some(c)=>c.set_pause_hydration_reject(reject),None=>Ok(())})?;
-            if take_detach_request(&detach)?{
+            if controls.take_detach()?{
                 if self.cloud.is_some(){
-                    println!("DETACH START");
+                    crate::sync_protocol::emit_detach_start();
                     match crate::cloud::hydrate_tree(&self.w.root).map_err(|e|if observation.reject_new_fetch{e.context("Could not download files while pause hydration is rejected; resume syncing before detaching")}else{e}).and_then(|_|self.cloud.as_mut().expect("connected provider").disconnect()){
                         Ok(())=>{
                             drop(self.cloud.take());
                             match crate::cloud::revert_tree(&self.w.root,false).and_then(|_|crate::cloud::ensure_plain_tree(&self.w.root)).and_then(|_|crate::cloud::unregister(&self.w.root)){
-                                Ok(())=>{println!("DETACH OK");return Ok(());}
-                                Err(e)=>{eprintln!("DETACH ERROR: {e:#}");return Err(e);}
+                                Ok(())=>{crate::sync_protocol::emit_detach_ok();return Ok(());}
+                                Err(e)=>{crate::sync_protocol::emit_detach_error(&format!("{e:#}"));return Err(e);}
                             }
                         }
-                        Err(e)=>eprintln!("DETACH ERROR: {e:#}"),
+                        Err(e)=>crate::sync_protocol::emit_detach_error(&format!("{e:#}")),
                     }
-                }else{eprintln!("DETACH ERROR: Cloud Filter is not connected");}
+                }else{crate::sync_protocol::emit_detach_error("Cloud Filter is not connected");}
             }
             if observation.paused{
-                crate::pause_hydration::announce(observation,&mut paused);
+                if observation.paused!=paused{crate::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
                 let _=rx.recv_timeout(Duration::from_millis(250));continue;
             }
-            crate::pause_hydration::announce(observation,&mut paused);
-            let manual=take_sync_request(&sync,observation.paused)?;
+            if observation.paused!=paused{crate::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
+            let manual=controls.take_sync(observation.paused)?;
             let force=manual||last.elapsed()>Duration::from_secs(900);
             let mode=observer.as_ref().map(|o|o.take(force||first)).unwrap_or(Scan::Full(force||first));
             let resume=!force;
             first=false;if force{last=std::time::Instant::now();}
-            let should_interrupt=||stop.exists()||detach.exists()||watch_pause_requires_interrupt(&pause);
+            let should_interrupt=||controls.stop_path().exists()||controls.detach_path().exists()||watch_pause_requires_interrupt(controls.pause_path());
             match self.sync_scan_with_interrupt(mode,observer.as_ref(),resume,Some(&should_interrupt)){
-                Ok(true)=>{println!("SYNC OK");}
+                Ok(true)=>{crate::sync_protocol::emit_sync_ok();}
                 Ok(false)=>{first=true;continue;}
-                Err(e)=>{if let Some(c)=&self.cloud{c.status(2);}eprintln!("SYNC ERROR: {e:#}");},
+                Err(e)=>{if let Some(c)=&self.cloud{c.status(2);}crate::sync_protocol::emit_sync_error(&format!("{e:#}"));},
             }
             let deadline=std::time::Instant::now()+interval;
-            while std::time::Instant::now()<deadline&&!stop.exists()&&!sync.exists()&&matches!(pause_active(&pause),Ok(false))&&!detach.exists(){if rx.recv_timeout(Duration::from_millis(250)).is_ok(){break;}}
+            while std::time::Instant::now()<deadline&&!controls.stop_path().exists()&&!controls.sync_path().exists()&&matches!(pause_active(controls.pause_path()),Ok(false))&&!controls.detach_path().exists(){if rx.recv_timeout(Duration::from_millis(250)).is_ok(){break;}}
             std::thread::sleep(Duration::from_millis(150));while rx.try_recv().is_ok(){}
         }
     }

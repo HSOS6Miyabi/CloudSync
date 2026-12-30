@@ -993,7 +993,7 @@ void cs_end_directory_read(HANDLE raw,int64_t stamp){
 }
 int32_t cs_mark_synced_directory(const wchar_t* path,uint64_t volume,uint64_t file_id){
     ShellRefresh refresh(path);
-    auto h=open(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,FILE_SHARE_READ|FILE_SHARE_WRITE);
+    auto h=open(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,sharing);
     if(!h)return HRESULT_FROM_WIN32(GetLastError());
     BY_HANDLE_FILE_INFORMATION f{};
     if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());

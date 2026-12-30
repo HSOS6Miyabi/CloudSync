@@ -81,6 +81,7 @@ struct StorageField{
     ComboBox choice{nullptr};
     std::vector<std::wstring> values;
     CheckBox check{nullptr};bool checkAvailable=true;Button browse{nullptr};
+    StackPanel ownerPanel{nullptr};
     std::wstring value()const{
         if(input)return std::wstring(input.Text());
         if(check)return check.IsChecked()&&check.IsChecked().Value()?L"true":L"false";
@@ -185,7 +186,7 @@ struct StorageEditor{
         TextBox box;box.Header(box_value(ui::htr(label)));box.PlaceholderText(ui::htr(placeholder));box.Text(fallback);
         Automation::AutomationProperties::SetName(box,ui::htr(label));
         parent.Children().Append(box);
-        pane.fields.push_back({key,fallback,box,nullptr,{}});
+        pane.fields.push_back({key,fallback,box,nullptr,{},nullptr,true,nullptr,parent});
         return pane.fields.back();
     }
     void choice(StoragePane& pane,StackPanel const& parent,wchar_t const* key,wchar_t const* label,
@@ -194,7 +195,7 @@ struct StorageEditor{
         std::vector<std::wstring> values;
         for(auto const& [value,caption]:options){values.emplace_back(value);box.Items().Append(box_value(ui::htr(caption)));}
         box.SelectedIndex(selected);Automation::AutomationProperties::SetName(box,ui::htr(label));parent.Children().Append(box);
-        auto initial=values.at(selected);pane.fields.push_back({key,initial,nullptr,box,std::move(values)});
+        auto initial=values.at(selected);pane.fields.push_back({key,initial,nullptr,box,std::move(values),nullptr,true,nullptr,parent});
     }
     void flag(StoragePane& pane,StackPanel const& parent,wchar_t const* key,wchar_t const* label){
         choice(pane,parent,key,label,{{L"",L"Default"},{L"true",L"Enabled"},{L"false",L"Disabled"}});
@@ -204,7 +205,7 @@ struct StorageEditor{
         Automation::AutomationProperties::SetName(control,ui::htr(label));Automation::AutomationProperties::SetAutomationId(control,hstring(key));
         if(!available)control.Unchecked([](auto const& sender,auto&&){sender.template as<CheckBox>().IsEnabled(false);});
         parent.Children().Append(control);
-        pane.fields.push_back({key,enabled?L"true":L"false",nullptr,nullptr,{},control,available});
+        pane.fields.push_back({key,enabled?L"true":L"false",nullptr,nullptr,{},control,available,nullptr,parent});
     }
     void credential(StoragePane& pane,StackPanel const& parent,StackPanel const& env,wchar_t const* key,wchar_t const* label){
         PasswordBox password;password.Header(box_value(ui::htr(label)));password.PlaceholderText(ui::htr(L"Enter value or use an environment variable"));
@@ -239,7 +240,7 @@ struct StorageEditor{
                     err.IsOpen(true);
                 }
             }
-        });pane.fields.back().browse=select;row.Children().Append(select);parent.Children().Append(row);return box;
+        });pane.fields.back().browse=select;pane.fields.back().ownerPanel=parent;row.Children().Append(select);parent.Children().Append(row);return box;
     }
     explicit StorageEditor(Window const& window,std::wstring const& source,TransportCapabilities capabilities={}):transportCapabilities(capabilities){
         auto owner=hwnd(window);auto root=window.Content().as<FrameworkElement>();
@@ -400,11 +401,12 @@ struct StorageEditor{
                     if(f.choice)f.choice.Visibility(Visibility::Collapsed);
                     if(f.check)f.check.Visibility(Visibility::Collapsed);
                     if(f.browse)f.browse.Visibility(Visibility::Collapsed);
-                    pane.page.Children().Append(raw_subdued(hstring(ui::chinese()
+                    auto targetPanel=f.ownerPanel?f.ownerPanel:pane.page;
+                    targetPanel.Children().Append(raw_subdued(hstring(ui::chinese()
                         ?(L"已原样保留现有的环境变量引用设置："+f.key+L"。如需替换此引用，请直接编辑配置 JSON 文件；此处不显示其值。")
                         :(L"Existing environment-referenced setting retained unchanged: "+f.key+L". Edit the configuration JSON directly to replace this reference; the value is not displayed."))));
                     if(originalBackend==1&&!s3TuningReferenceNotice&&(f.key==L"multipart_part_mib"||f.key==L"multipart_concurrency")){
-                        pane.page.Children().Append(subdued(L"For imported environment-referenced S3 multipart settings, this editor retains the reference name. Changing its resolved numeric value changes transfer tuning; replacing or removing the reference name may change the existing workspace index binding. No automatic rebind is performed."));
+                        targetPanel.Children().Append(subdued(L"For imported environment-referenced S3 multipart settings, this editor retains the reference name. Changing its resolved numeric value changes transfer tuning; replacing or removing the reference name may change the existing workspace index binding. No automatic rebind is performed."));
                         s3TuningReferenceNotice=true;
                     }
                     continue;
@@ -420,7 +422,7 @@ struct StorageEditor{
             }
         }
         scroll.Content(contents);scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Visible);scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
-        scroll.MaxHeight(std::max(96.0,std::min(460.0,root.ActualHeight()-320.0)));
+        scroll.MaxHeight(std::max(180.0,std::min(460.0,root.ActualHeight()-240.0)));
         rootRef=winrt::make_weak(root);
         auto weakForm=winrt::make_weak(form);
         auto weakScroll=winrt::make_weak(scroll);
@@ -428,7 +430,7 @@ struct StorageEditor{
             auto w=static_cast<double>(args.NewSize().Width);
             auto h=static_cast<double>(args.NewSize().Height);
             if(auto f=weakForm.get();f&&w>0)f.MaxWidth(std::max(320.0,std::min(520.0,w-100.0)));
-            if(auto s=weakScroll.get();s&&h>0)s.MaxHeight(std::max(96.0,std::min(460.0,h-320.0)));
+            if(auto s=weakScroll.get();s&&h>0)s.MaxHeight(std::max(180.0,std::min(460.0,h-240.0)));
         });
         form.Children().Append(scroll);dialog.Content(form);
         backend.SelectionChanged([this](auto&&,auto&&){select_category(0);});backend.SelectedIndex(originalBackend<0?0:originalBackend);select_category(0);

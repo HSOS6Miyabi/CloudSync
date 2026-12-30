@@ -834,7 +834,7 @@ pub fn backup(root:&Path,state:&Path,config:&Config,password:&str,label:&str)->R
 pub(crate) fn observe_pause_state(request:&Path,previous:&mut bool)->Result<bool>{
     let active=crate::client::pause_active(request)?;
     if active!=*previous{
-        println!("{}",if active{"SYNC PAUSED"}else{"SYNC RESUMED"});
+        crate::sync_protocol::emit_sync_paused(active);
         *previous=active;
     }
     Ok(active)
@@ -851,29 +851,56 @@ pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,poli
     let session=Arc::new(Mutex::new(authenticated));
     let db=Index::open(&w.state.join("restic-watch.sqlite"),&w.root)?;changes::initialize(&db)?;
     let (tx,rx)=std::sync::mpsc::sync_channel(1);
-    let observer=Observer::start(&w.root,move||{let _=tx.try_send(());}).ok();
+    let signal=tx.clone();
+    let mut observer=match Observer::start(&w.root,move||{let _=signal.try_send(());}){
+        Ok(o)=>Some(o),
+        Err(error)=>{eprintln!("Restic local filesystem watcher unavailable ({error:#}); falling back to periodic metadata scans");None}
+    };
     if let Some(observer)=&observer{let _=observer.take(false);}
     changes::observe(&w,&db,Scan::Full(true),true)?;
+    let fallback_poll=policy.quiet.min(Duration::from_secs(30)).max(Duration::from_secs(5));
+    let mut last_observer_retry=Instant::now();
+    let mut last_fallback_scan=Instant::now();
+    let mut fallback_dirty=false;
     let mut gate=Pending::new(policy)?;gate.changed(Instant::now());
     let mut last_verify=Instant::now();
     let mut rules=serde_json::to_string(&Rules::read(&w.state)?)?;
-    let stop=w.state.join("stop.request");let request=w.state.join("sync.request");let pause=w.state.join("pause.request");
+    let controls=crate::sync_runtime::ControlFiles::new(&w.state);
     let mut paused=false;
     loop{
-        if stop.exists(){fs::remove_file(&stop)?;return Ok(())}
-        observe_pause_state(&pause,&mut paused)?;
+        if controls.take_stop()?{return Ok(())}
+        observe_pause_state(controls.pause_path(),&mut paused)?;
         let now=Instant::now();
+        if observer.is_none()&&last_observer_retry.elapsed()>=Duration::from_secs(30){
+            last_observer_retry=now;
+            let signal=tx.clone();
+            match Observer::start(&w.root,move||{let _=signal.try_send(());}){
+                Ok(o)=>{let _=o.take(false);observer=Some(o);fallback_dirty=false;eprintln!("Restic local filesystem watcher recovered");}
+                Err(error)=>{eprintln!("Restic local filesystem watcher retry failed ({error:#}); continuing periodic metadata scans");}
+            }
+        }
         let new_rules=serde_json::to_string(&Rules::read(&w.state)?)?;
-        let manual=crate::client::take_sync_request(&request,paused)?;
+        let manual=controls.take_sync(paused)?;
         let force=manual||new_rules!=rules||last_verify.elapsed()>=Duration::from_secs(900);
-        let scan=if force{Scan::Full(true)}else{observer.as_ref().map(|observer|observer.take(false)).unwrap_or(Scan::Unchanged)};
+        let fallback_due=!force&&observer.is_none()&&last_fallback_scan.elapsed()>=fallback_poll;
+        let scan=if force{Scan::Full(true)}
+            else if let Some(observer)=&observer{observer.take(false)}
+            else if fallback_due{last_fallback_scan=now;Scan::Full(false)}
+            else{Scan::Unchanged};
         match changes::observe(&w,&db,scan,!force){
             Ok(Scan::Unchanged)=>{},
-            Ok(_)=>{gate.changed(now);if force{last_verify=now;rules=new_rules;}},
-            Err(error)=>{if let Some(observer)=&observer{observer.invalidate();}eprintln!("SYNC ERROR: {error:#}");let _=rx.recv_timeout(Duration::from_secs(1));continue}
+            Ok(_)=>{
+                if fallback_due{
+                    if !fallback_dirty{gate.changed(now);fallback_dirty=true;}
+                }else{
+                    gate.changed(now);
+                }
+                if force{last_verify=now;rules=new_rules;}
+            },
+            Err(error)=>{if let Some(observer)=&observer{observer.invalidate();}crate::sync_protocol::emit_sync_error(&format!("{error:#}"));let _=rx.recv_timeout(Duration::from_secs(1));continue}
         }
-        if !observe_pause_state(&pause,&mut paused)?&&gate.due(now){
-            gate.attempted(now);println!("SYNC START");
+        if !observe_pause_state(controls.pause_path(),&mut paused)?&&gate.due(now){
+            gate.attempted(now);crate::sync_protocol::emit_sync_start();
             let result=(||->Result<()>{
                 if let Some(snapshot)=recover_publication(&w,config,label,&session)?{
                     acknowledge_publication(&w,&snapshot.id)?;
@@ -892,7 +919,7 @@ pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,poli
                 }
                 changes::complete(&db)?;Ok(())
             })();
-            match result{Ok(())=>{println!("SYNC OK");gate.completed();},Err(error)=>eprintln!("SYNC ERROR: {error:#}")}
+            match result{Ok(())=>{crate::sync_protocol::emit_sync_ok();gate.completed();fallback_dirty=false;},Err(error)=>crate::sync_protocol::emit_sync_error(&format!("{error:#}"))}
         }
         let _=rx.recv_timeout(Duration::from_secs(1));
     }

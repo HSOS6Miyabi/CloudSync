@@ -62,13 +62,13 @@ inline Grid path_row(TextBox const& box,Button const& browseBtn){
 }
 struct Form{
     bool zh=false;bool running=false;bool cancelled=false;bool updating=false;Mode previousMode=Mode::Create;
-    Grid view;ScrollViewer scroll;StackPanel body;RadioButton create,attach;
+    Grid view;ScrollViewer scroll;StackPanel body,footerBox;Border procCard{nullptr};RadioButton create,attach;
     TextBox workspace,repository;PasswordBox master,confirmMaster;managed_repository_parent::Draft repositoryParent;
     ComboBox compression;CheckBox contentCrypt;TextBlock explanation,stateNote,cryptPrerequisite,validationHint;
     ProgressBar setupProgress;
     Button chooseWorkspace,chooseRepository,submit,cancel;
     std::function<void(TextBox const&,bool)> browse;
-    event_token createChecked{},createUnchecked{},attachChecked{},attachUnchecked{},workspaceChanged{},repositoryChanged{},masterChanged{},confirmChanged{},compressionChanged{},workspaceBrowse{},repositoryBrowse{},cancelClicked{};
+    event_token createChecked{},createUnchecked{},attachChecked{},attachUnchecked{},workspaceChanged{},repositoryChanged{},masterChanged{},confirmChanged{},compressionChanged{},workspaceBrowse{},repositoryBrowse{},cancelClicked{},viewKeyDown{};
     explicit Form(bool chinese,std::function<void(TextBox const&,bool)> browsePath={}):zh(chinese),browse(std::move(browsePath)){
         {RowDefinition r0;r0.Height({1,GridUnitType::Star});view.RowDefinitions().Append(r0);}
         {RowDefinition r1;r1.Height({1,GridUnitType::Auto});view.RowDefinitions().Append(r1);}
@@ -155,10 +155,11 @@ struct Form{
         procSection.Children().Append(cryptPrerequisite);
         auto procNote=note(localized(zh,L"File-name encryption and self-hosted previews are separate capabilities; this manual setup does not enable unsupported options.",L"文件名加密与自托管预览是独立能力；本手动设置不会启用尚未支持的选项。"),12);
         apply_secondary_foreground(procNote);procSection.Children().Append(procNote);
-        body.Children().Append(section_card(procSection));
+        procCard=section_card(procSection);
+        body.Children().Append(procCard);
 
         // Row 1: Pinned footer with indeterminate progress, live validation hint, and right-aligned buttons
-        StackPanel footerBox;footerBox.Spacing(8);footerBox.Padding({18,10,18,14});
+        footerBox.Spacing(8);footerBox.Padding({18,10,18,14});
         setupProgress.IsIndeterminate(true);setupProgress.Visibility(Visibility::Collapsed);
         id(setupProgress,L"ManagedSetupProgress");
         footerBox.Children().Append(setupProgress);
@@ -213,6 +214,33 @@ struct Form{
             repository.Text(hstring(prefix));update();
         });
         cancelClicked=cancel.Click([this](auto&&,auto&&){if(!running){cancelled=true;clear_master();update();}});
+        viewKeyDown=view.PreviewKeyDown([this](auto&&,Input::KeyRoutedEventArgs const& args){
+            if(running||cancelled)return;
+            using Windows::System::VirtualKey;
+            if(args.Key()==VirtualKey::Escape){
+                args.Handled(true);
+                if(auto peer=Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(cancel)){
+                    if(auto inv=peer.GetPattern(Automation::Peers::PatternInterface::Invoke).try_as<Automation::Provider::IInvokeProvider>()){
+                        inv.Invoke();
+                        return;
+                    }
+                }
+                cancelled=true;clear_master();update();
+                return;
+            }
+            if(args.Key()==VirtualKey::Enter&&valid()){
+                auto xr=view.XamlRoot();
+                auto focused=xr?Input::FocusManager::GetFocusedElement(xr):nullptr;
+                if(focused&&(focused.try_as<TextBox>()||focused.try_as<PasswordBox>())){
+                    args.Handled(true);
+                    if(auto peer=Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(submit)){
+                        if(auto inv=peer.GetPattern(Automation::Peers::PatternInterface::Invoke).try_as<Automation::Provider::IInvokeProvider>()){
+                            inv.Invoke();
+                        }
+                    }
+                }
+            }
+        });
         update();
     }
     ~Form(){
@@ -221,7 +249,7 @@ struct Form{
         updating=true;try{clear_master();}catch(...){}
         try{create.Checked(createChecked);create.Unchecked(createUnchecked);attach.Checked(attachChecked);attach.Unchecked(attachUnchecked);
             workspace.TextChanged(workspaceChanged);repository.TextChanged(repositoryChanged);master.PasswordChanged(masterChanged);confirmMaster.PasswordChanged(confirmChanged);compression.SelectionChanged(compressionChanged);
-            chooseWorkspace.Click(workspaceBrowse);chooseRepository.Click(repositoryBrowse);cancel.Click(cancelClicked);}catch(...){}
+            chooseWorkspace.Click(workspaceBrowse);chooseRepository.Click(repositoryBrowse);cancel.Click(cancelClicked);view.PreviewKeyDown(viewKeyDown);}catch(...){}
     }
     Form(Form const&)=delete;Form& operator=(Form const&)=delete;
     Mode mode()const{return attach.IsChecked()&&attach.IsChecked().Value()?Mode::Attach:Mode::Create;}
@@ -258,6 +286,7 @@ struct Form{
         if(updating)return;updating=true;auto current=mode();bool creating=current==Mode::Create;if(current!=previousMode){previousMode=current;clear_master();contentCrypt.IsChecked(false);repositoryParent.clear();}
         explanation.Text(creating?localized(zh,L"Choose a new repository path that does not yet exist. If you choose its existing parent, type the new folder name afterward; choosing a parent alone creates nothing. The service independently verifies the local workspace is empty and creates private repository/state directories.",L"请选择尚不存在的新仓库路径。若选择已有上级目录，请随后输入新文件夹名；选择上级目录本身不会创建任何目录。后端独立验证工作目录为空，并创建私有仓库及状态目录。"):localized(zh,L"Choose the existing authenticated managed repository. The original shared key is required; its stored processing format is retained.",L"请选择已有的认证受管理仓库。必须输入原共享密钥；保留仓库已有处理格式。"));
         confirmMaster.Visibility(creating?Visibility::Visible:Visibility::Collapsed);compression.Visibility(creating?Visibility::Visible:Visibility::Collapsed);contentCrypt.Visibility(creating?Visibility::Visible:Visibility::Collapsed);
+        if(procCard)procCard.Visibility(creating?Visibility::Visible:Visibility::Collapsed);
         if(!creating&&!confirmMaster.Password().empty())confirmMaster.Password(L"");
         bool interactive=!running&&!cancelled;
         bool keyConfirmed=creating&&!master.Password().empty()&&master.Password()==confirmMaster.Password();

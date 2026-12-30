@@ -320,7 +320,7 @@ mod tree {
  use std::collections::BTreeSet;
  #[derive(Default)]struct Tree{files:BTreeSet<String>,dirs:BTreeSet<String>,guarded:BTreeSet<String>}
  #[derive(Clone,Copy,PartialEq,Eq,Debug)]enum DirState{Directory,File,Missing,Unknown}
- #[derive(Clone,Copy,PartialEq,Eq,Debug,Default)]pub(crate) struct TreeReport{pub files_applied:usize,pub dirs_created:usize,pub dirs_removed:usize,pub conflicts:usize,pub deferred:usize,pub paused:bool}
+ #[derive(Clone,PartialEq,Eq,Debug,Default)]pub(crate) struct TreeReport{pub files_applied:usize,pub dirs_created:usize,pub dirs_removed:usize,pub conflicts:usize,pub deferred:usize,pub paused:bool,pub activities:Vec<(String,&'static str,crate::sync_protocol::ItemKind,u64)>}
  fn covers(parent:&str,path:&str)->bool{parent.is_empty()||parent==path||path.strip_prefix(parent).is_some_and(|s|s.starts_with('/'))}
  fn guarded(keys:&BTreeSet<String>,path:&str)->bool{keys.iter().any(|x|covers(x,path))}
  fn scan(root:&Path,scope:&impl Fn(&str)->Scope)->Tree{
@@ -457,7 +457,7 @@ mod tree {
          let missing=match(ls,rs){(DirState::Directory,DirState::Missing)=>Some(Side::Remote),(DirState::Missing,DirState::Directory)=>Some(Side::Local),_=>None};
          if let Some(side)=missing{
            let dest=self.path(side,dir,true)?;
-           match fs::create_dir(&dest){Ok(())=>{model::sync_dir(dest.parent().unwrap())?;report.dirs_created+=1;},
+           match fs::create_dir(&dest){Ok(())=>{model::sync_dir(dest.parent().unwrap())?;report.dirs_created+=1;let act=if side==Side::Remote{"uploaded"}else{"downloaded"};report.activities.push((dir.clone(),act,crate::sync_protocol::ItemKind::Dir,0));},
               Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{conflict_prefixes.insert(dir.clone());continue},Err(e)=>return Err(e.into())}
          }
        }
@@ -476,7 +476,8 @@ mod tree {
         if scope(&file)!=Scope::Include||guarded(&deferred_prefixes,&file){report.deferred+=1;continue}
         if guarded(&conflict_prefixes,&file){continue}
         match self.sync_path(&file,true,revision,deletes)?{
-           Plan::Copy{..}|Plan::Delete{..}=>report.files_applied+=1,
+           Plan::Copy{from,content,..}=>{report.files_applied+=1;let act=if from==Side::Local{"uploaded"}else{"downloaded"};report.activities.push((file,act,crate::sync_protocol::ItemKind::File,content.size));},
+           Plan::Delete{expected,..}=>{report.files_applied+=1;report.activities.push((file,"removed",crate::sync_protocol::ItemKind::File,expected.size));},
            Plan::Conflict=>{conflict_prefixes.insert(file);},
            Plan::Deferred=>{report.deferred+=1;deferred_prefixes.insert(file);},
            Plan::Adopt(_)=>{}
@@ -494,7 +495,7 @@ mod tree {
        if let Some(side)=remove{
          self.verify_roots()?;let path=self.path(side,&dir,false)?;
          match fs::remove_dir(&path){
-            Ok(())=>{model::sync_dir(path.parent().unwrap())?;report.dirs_removed+=1;},
+            Ok(())=>{model::sync_dir(path.parent().unwrap())?;report.dirs_removed+=1;report.activities.push((dir.clone(),"removed",crate::sync_protocol::ItemKind::Dir,0));},
             Err(e)if e.kind()==io::ErrorKind::DirectoryNotEmpty=>{conflict_prefixes.insert(dir.clone());continue},
             Err(e)if e.kind()==io::ErrorKind::NotFound=>{},
             Err(e)=>return Err(e.into())
@@ -574,13 +575,18 @@ impl LocalPair{
    tx.execute("INSERT INTO meta VALUES('selection_definition',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[encoded])?;tx.commit()?;Ok(())
  }
  fn output_once(&mut self,selection:&crate::allow_roots::Selection,revision:u64,deletes:&DeletePolicy)->Result<()>{
-    println!("SYNC START");
+    crate::sync_protocol::emit_sync_start();
     let scope=|p:&str|selection.classify(p,false).unwrap_or(crate::allow_roots::Scope::Exclude);
     let report=self.sync_tree(&scope,revision,deletes)?;
     let (files,bytes):(u64,u64)=self.db.query_row("SELECT COUNT(*),COALESCE(SUM(size),0) FROM baseline",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    println!("SYNC SUMMARY {}",serde_json::json!({"files":files,"bytes":bytes,"ordinary_mode":"visible-local","files_applied":report.files_applied,"directories_created":report.dirs_created,"directories_removed":report.dirs_removed,"ordinary_conflicts":report.conflicts,"ordinary_deferred":report.deferred}));
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    for (path,action,kind,size) in &report.activities {
+       crate::sync_protocol::emit_activity(path,action,*kind,*size,now);
+    }
+    let extra=serde_json::json!({"ordinary_mode":"visible-local","files_applied":report.files_applied,"directories_created":report.dirs_created,"directories_removed":report.dirs_removed,"ordinary_conflicts":report.conflicts,"ordinary_deferred":report.deferred});
+    crate::sync_protocol::emit_sync_summary(files,bytes,Some(&extra));
     ensure!(report.conflicts==0,"ordinary synchronization has unresolved conflicts; both versions preserved");
-    println!("SYNC OK");Ok(())
+    crate::sync_protocol::emit_sync_ok();Ok(())
  }
 }
 pub fn run_ordinary_local(options:OrdinaryLocalOptions)->Result<()>{
@@ -593,25 +599,64 @@ pub fn run_ordinary_local(options:OrdinaryLocalOptions)->Result<()>{
  let deletes=DeletePolicy{local:options.delete_local,remote:options.delete_remote};
  let mut pair=LocalPair::open(&options.root,&options.peer,&options.state,options.max_file_bytes)?;
  pair.bind_visible_selection(&selection,options.policy_revision)?;
- let state=pair.state.clone();let pause=state.join("pause.request");let stop=state.join("stop.request");let wake=state.join("sync.request");
+ let controls=crate::sync_runtime::ControlFiles::new(&pair.state);
+ let (tx,rx)=std::sync::mpsc::sync_channel::<()>(1);
+ let left_observer=if !options.once{
+    let sig=tx.clone();
+    match crate::observer::Observer::start(&pair.left,move||{let _=sig.try_send(());}){
+       Ok(o)=>Some(o),
+       Err(e)=>{eprintln!("Ordinary local left watcher unavailable ({e:#}); using interval polling");None}
+    }
+ }else{None};
+ let right_observer=if !options.once{
+    let sig=tx.clone();
+    match crate::observer::Observer::start(&pair.right,move||{let _=sig.try_send(());}){
+       Ok(o)=>Some(o),
+       Err(e)=>{eprintln!("Ordinary local right watcher unavailable ({e:#}); using interval polling");None}
+    }
+ }else{None};
  let mut paused=false;
  loop{
     pair.verify_roots()?;
-    if stop.exists(){fs::remove_file(&stop)?;return Ok(())}
-    let active=crate::client::pause_active(&pause)?;
+    if controls.take_stop()?{return Ok(())}
+    let active=controls.pause_active()?;
     if active!=pair.paused()?{pair.set_paused(active)?;}
-    if active!=paused{println!("{}",if active{"SYNC PAUSED"}else{"SYNC RESUMED"});paused=active;}
+    if active!=paused{crate::sync_protocol::emit_sync_paused(active);paused=active;}
     if paused&&options.once{return Ok(())}
     if !paused{
-       if !options.once{crate::client::take_sync_request(&wake,paused)?;}
+       if !options.once{controls.take_sync(paused)?;}
+       while rx.try_recv().is_ok(){}
+       if let Some(o)=&left_observer{let _=o.take(false);}
+       if let Some(o)=&right_observer{let _=o.take(false);}
        let result=pair.output_once(&selection,options.policy_revision,&deletes);
        if options.once{return result}
-       if let Err(e)=result{eprintln!("SYNC ERROR: {e:#}");}
+       if let Err(e)=result{crate::sync_protocol::emit_sync_error(&format!("{e:#}"));}
+       while rx.try_recv().is_ok(){}
+       if let Some(o)=&left_observer{let _=o.take(false);}
+       if let Some(o)=&right_observer{let _=o.take(false);}
     }
     let until=std::time::Instant::now()+std::time::Duration::from_secs(options.interval);
-    while std::time::Instant::now()<until&&!stop.exists()&&(paused||!wake.exists()){
-       if crate::client::pause_active(&pause)?!=paused{break}
-       std::thread::sleep(std::time::Duration::from_millis(250));
+    while std::time::Instant::now()<until&&!controls.stop_pending()?&&(paused||!controls.sync_pending()?){
+       if controls.pause_active()?!=paused{break}
+       match rx.recv_timeout(std::time::Duration::from_millis(250)){
+          Ok(())=>{
+             while rx.try_recv().is_ok(){}
+             if paused{continue}
+             crate::observer::debounce_wakeup(
+                &rx,
+                crate::observer::LOCAL_DEBOUNCE,
+                crate::observer::LOCAL_DEBOUNCE_MAX,
+                || controls.stop_pending().unwrap_or(true)
+                    || controls.pause_active().unwrap_or(true)!=paused
+                    || controls.sync_pending().unwrap_or(false),
+             );
+             break;
+          }
+          Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{}
+          Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>{
+             std::thread::sleep(std::time::Duration::from_millis(250));
+          }
+       }
     }
  }
 }

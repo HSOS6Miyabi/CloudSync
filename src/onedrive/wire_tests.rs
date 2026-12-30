@@ -497,24 +497,49 @@ fn local_rename_preserves_remote_item_id() -> Result<()> {
 }
 
 #[test]
-fn default_policy_restores_missing_copies_in_both_directions() -> Result<()> {
+fn default_policy_retains_baseline_without_resurrecting_deleted_files() -> Result<()> {
     let f = Fixture::new("business")?;
     f.remote().put("saved", "kept.txt", b"important");
+    f.remote().put("other", "other.txt", b"stay");
     let mut sync = f.open(true)?;
     sync.sync_once()?;
     let local = f.root.join("kept.txt");
+    let other_local = f.root.join("other.txt");
+    assert_eq!(fs::read(&local)?, b"important");
+    assert_eq!(fs::read(&other_local)?, b"stay");
+
+    // Local delete with delete_remote=false must NOT resurrect locally or delete remotely.
     fs::remove_file(&local)?;
     sync.sync_once()?;
-    assert_eq!(fs::read(&local)?, b"important");
-    assert_eq!(f.remote().files["saved"].1, b"important");
-    f.remote().remove("saved");
     sync.sync_once()?;
-    assert_eq!(fs::read(&local)?, b"important");
-    let graph = f.remote();
-    assert_eq!(graph.files.len(), 1);
-    let (item, data) = graph.files.values().next().unwrap();
-    assert_eq!(item["name"], "kept.txt");
-    assert_eq!(data.as_slice(), b"important");
+    assert!(!local.exists(), "deleted local file must not be resurrected");
+    assert_eq!(f.remote().files["saved"].1, b"important");
+
+    // Remote delete with delete_local=false must NOT resurrect remotely or delete locally.
+    f.remote().remove("other");
+    sync.sync_once()?;
+    // Also survives reopening durable state from disk.
+    drop(sync);
+    let mut sync = f.open(false)?;
+    sync.sync_once()?;
+    assert_eq!(fs::read(&other_local)?, b"stay");
+    assert!(
+        f.remote().child("root", "other.txt").is_none(),
+        "deleted remote file must not be resurrected"
+    );
+
+    // Deleting the remaining side clears the stale baseline so recreating works cleanly.
+    f.remote().remove("saved");
+    fs::remove_file(&other_local)?;
+    sync.sync_once()?;
+    fs::write(&local, b"brand-new")?;
+    sync.sync_once()?;
+    assert_eq!(fs::read(&local)?, b"brand-new");
+    let created = f.remote().child("root", "kept.txt").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(f.remote().files[&created].1, b"brand-new");
     Ok(())
 }
 

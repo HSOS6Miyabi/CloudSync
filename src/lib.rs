@@ -144,3 +144,7 @@ pub mod direct_s3_catalog_enrollment;
 
 #[cfg(all(test, windows))]
 mod direct_s3_qualification_model;
+
+pub mod workspace_paths;
+pub mod sync_protocol;
+pub mod sync_runtime;

@@ -390,6 +390,14 @@ impl Client {
         send_raw_request(req)
     }
 
+    pub(super) fn invalidate_cached_token(&self) {
+        if let Credentials::Offline(state) = &self.credentials {
+            if let Ok(mut refresh) = state.lock() {
+                refresh.invalidate();
+            }
+        }
+    }
+
     fn send_with_retry_inner(
         &self,
         policy: RetryPolicy,
@@ -419,18 +427,18 @@ impl Client {
             if allow_not_found && status == StatusCode::NOT_FOUND {
                 return Ok(None);
             }
-            if allow_401_refresh
-                && policy == RetryPolicy::Read
-                && status == StatusCode::UNAUTHORIZED
-                && !refreshed_on_401
-            {
-                if let Credentials::Offline(state) = &self.credentials {
-                    let mut refresh = state
-                        .lock()
-                        .map_err(|_| anyhow!("Google Drive credentials unavailable"))?;
-                    refresh.invalidate();
-                    refreshed_on_401 = true;
-                    continue;
+            if status == StatusCode::UNAUTHORIZED {
+                if allow_401_refresh && policy == RetryPolicy::Read && !refreshed_on_401 {
+                    if let Credentials::Offline(state) = &self.credentials {
+                        let mut refresh = state
+                            .lock()
+                            .map_err(|_| anyhow!("Google Drive credentials unavailable"))?;
+                        refresh.invalidate();
+                        refreshed_on_401 = true;
+                        continue;
+                    }
+                } else {
+                    self.invalidate_cached_token();
                 }
             }
             let retry_after = parse_retry_after(response.headers());
@@ -453,17 +461,18 @@ impl Client {
     }
 
     /// Execute a request with unified Google Drive v3 rate-limit & transient
-    /// failure handling (`429`, `403 *RateLimitExceeded`, and `5xx`/IO on
-    /// idempotent reads), honoring `Retry-After` (seconds + HTTP-date) and
-    /// redacting error bodies. Never replays mutations on `502`/`503`/`401`/
-    /// `412`/`409` or non-rate-limit `403`.
+    /// failure handling (`429`, `403 *RateLimitExceeded`, `401` token refresh
+    /// on idempotent reads, and `5xx`/IO on idempotent reads), honoring
+    /// `Retry-After` (seconds + HTTP-date) and redacting error bodies. Never
+    /// replays mutations on `502`/`503`/`401`/`412`/`409` or non-rate-limit
+    /// `403` (but still invalidates cached OAuth tokens on any `401`).
     pub(super) fn send_with_retry(
         &self,
         policy: RetryPolicy,
         build: impl FnMut() -> Result<RequestBuilder>,
     ) -> Result<Response> {
         Ok(self
-            .send_with_retry_inner(policy, false, false, build)?
+            .send_with_retry_inner(policy, false, policy == RetryPolicy::Read, build)?
             .expect("success response"))
     }
 
@@ -473,7 +482,7 @@ impl Client {
         &self,
         build: impl FnMut() -> Result<RequestBuilder>,
     ) -> Result<Option<Response>> {
-        self.send_with_retry_inner(RetryPolicy::Read, true, false, build)
+        self.send_with_retry_inner(RetryPolicy::Read, true, true, build)
     }
 
     /// Execute a safe, idempotent read-only GET request. When offline OAuth
