@@ -82,11 +82,12 @@ static_assert(attention_kind(Operation::watch,L"synchronization",L"network-unava
 static_assert(attention_kind(Operation::watch,L"synchronization",L"access-denied")==Attention::None);
 // Only fixed, known host auxiliary diagnostic categories, not their body.
 // Actual ordinary ACTIVITY path/status fields use the original structured UI.
-struct CycleError { std::wstring consecutive; std::wstring category; };
+struct CycleError { std::wstring consecutive; std::wstring category; std::wstring detail; };
 inline std::optional<CycleError> parse_cycle_error(std::string_view line){
     constexpr std::string_view kPrefix="WPS sync cycle error (consecutive=";
     constexpr std::string_view kMid=", category=";
-    if(line.size()>192||!line.starts_with(kPrefix))return {};
+    constexpr std::string_view kDetail=", detail=";
+    if(line.size()>384||!line.starts_with(kPrefix))return {};
     auto rest=line.substr(kPrefix.size());
     auto mid=rest.find(kMid);
     if(mid==std::string_view::npos||mid==0||mid>12)return {};
@@ -97,7 +98,25 @@ inline std::optional<CycleError> parse_cycle_error(std::string_view line){
     if(close==std::string_view::npos||close==0||close>64)return {};
     auto cat=catRest.substr(0,close);
     for(char c:cat)if(!((c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='-'))return {};
-    return CycleError{std::wstring(count.begin(),count.end()),std::wstring(cat.begin(),cat.end())};
+    std::string_view detail;
+    if(catRest[close]==','){
+        auto dRest=catRest.substr(close);
+        if(!dRest.starts_with(kDetail))return {};
+        dRest.remove_prefix(kDetail.size());
+        auto dClose=dRest.find(')');
+        if(dClose==std::string_view::npos||dClose==0||dClose>160)return {};
+        detail=dRest.substr(0,dClose);
+        if(!detail.starts_with("WPS upload "))return {};
+        for(char c:detail){
+            bool ok=(c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c==' '||c==':'||c=='_'||c=='='||c=='-';
+            if(!ok)return {};
+        }
+    }
+    return CycleError{
+        std::wstring(count.begin(),count.end()),
+        std::wstring(cat.begin(),cat.end()),
+        std::wstring(detail.begin(),detail.end())
+    };
 }
 inline std::optional<Copy> auxiliary(std::string_view line){
     if(line=="WPS transparent transforms are enabled; Files On-Demand is disabled and files are downloaded as ordinary local files")

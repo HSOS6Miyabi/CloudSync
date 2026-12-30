@@ -204,7 +204,7 @@ println!("user {} sees {} items in {}", account.userid, items.len(), space.name)
 
 ### Upload (rapid, direct ticket and block/multipart)
 
-`upload_file` chooses the protocol transparently: small unchanged content may use WPS rapid upload, ordinary files use a direct upload ticket, and large files use the block API (with part ETags cached under `state_dir` for resumption). Passing `existing` makes it a new version of that file and verifies the base revision before commit.
+`upload_file` chooses the protocol transparently: small unchanged content may use WPS rapid upload, ordinary files use a direct upload ticket, and large files use the block API (with part ETags cached under `state_dir` for resumption). Passing `existing` makes it a new version of that file and verifies the base revision before commit. Direct and multipart ticket validation allows the observed live provider headers per store: `x-kss-meta-skipcrr` and `x-kss-auto-compress` (`"true"`/`"false"`) on KSS-signed `ks3`/`bigks3` tickets (requiring `Authorization` + `x-kss-date`), empty `Content-MD5` only on `bigks3` `block-merge`, and `x-obs-meta-skipcrr` (`"true"`/`"false"`) on URL-signed `obscn` tickets (no `Authorization` header).
 
 ```rust
 use std::path::Path;
@@ -239,6 +239,8 @@ client.rename(group_id, file.id, "report-final.pdf")?;
 client.move_node(group_id, file.id, group_id, folder.id)?;
 client.delete_node(group_id, file.id)?;
 ```
+
+`rename_node_once` accepts both `{"result":"ok"}` envelopes and live WPS 365 `PUT /api/v3/groups/{group}/files/{id}` responses that return the updated file/folder object directly without a `result` field, provided `id`/`fileid`, `groupid`, and `fname` match the request exactly and `deleted != true`. `move_node_once` (`batch/move`) continues to require `"result":"ok"`.
 
 ### Recycle-bin scan, pre-flight qualification and single-shot restore
 

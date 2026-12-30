@@ -2313,10 +2313,15 @@ fn block_ticket_headers_with_store(ticket:&Value,session_store:Option<&str>,size
                     if phase == StorageTicketHeaderPhase::DirectPut && store == StorageTicketStore::Ks3 &&
                        matches!((name.as_str(), value), ("x-kss-newfilename-in-body", "true") |
                            ("x-kss-server-side-encryption", "AES256")) => None,
-                // Live WPS 365 KS3 upload tickets include a signed cross-region
-                // replication hint (`x-kss-meta-skipcrr: true|false`).
-                "x-kss-meta-skipcrr"
+                // Live WPS 365 KS3 upload tickets include signed cross-region
+                // replication and auto-compress hints (`true|false`).
+                "x-kss-meta-skipcrr" | "x-kss-auto-compress"
                     if matches!(store, StorageTicketStore::Ks3 | StorageTicketStore::BigKs3)
+                        && matches!(value, "true" | "false") => None,
+                // Live WPS 365 OBS (obscn) URL-signed upload tickets include
+                // `x-obs-meta-skipcrr: true|false` without an Authorization header.
+                "x-obs-meta-skipcrr"
+                    if store == StorageTicketStore::Obscn
                         && matches!(value, "true" | "false") => None,
                 "authorization"=> (!canonical_kss_authorization(value)).then_some(Reason::AuthorizationSignature),
                 "x-kss-date"=> (!canonical_kss_date(value)).then_some(Reason::KssDate),
@@ -2337,7 +2342,8 @@ fn block_ticket_headers_with_store(ticket:&Value,session_store:Option<&str>,size
     }
     if (seen.contains("x-kss-newfilename-in-body")
         || seen.contains("x-kss-server-side-encryption")
-        || seen.contains("x-kss-meta-skipcrr"))
+        || seen.contains("x-kss-meta-skipcrr")
+        || seen.contains("x-kss-auto-compress"))
         && !seen.contains("authorization") {
         return Err(fault(Reason::SignatureFieldsIncomplete).into());
     }
@@ -4767,20 +4773,22 @@ impl WpsClient {
     pub fn rename_node_once(&self, group: i64, id: i64, name: &str) -> Result<()> {
         require_group_file(group,id)?;
         ensure!(!name.is_empty(), "empty WPS rename target");
-        self.namespace_mutation_once(Method::PUT,format!("/api/v3/groups/{group}/files/{id}"),json!({"fname":name}))
+        let bytes=self.namespace_mutation_once_raw(Method::PUT,format!("/api/v3/groups/{group}/files/{id}"),json!({"fname":name}))?;
+        Self::validate_rename_ack(&bytes,group,id,name)
     }
 
     #[doc(hidden)]
     pub fn move_node_once(&self, group: i64, id: i64, target_group: i64, parent: i64) -> Result<()> {
         require_group_file(group,id)?;
         require_group_parent(target_group,parent)?;
-        self.namespace_mutation_once(Method::POST,format!("/api/v3/groups/{group}/files/batch/move"),json!({"fileids":[id],"target_groupid":target_group,"target_parentid":parent}))
+        let bytes=self.namespace_mutation_once_raw(Method::POST,format!("/api/v3/groups/{group}/files/batch/move"),json!({"fileids":[id],"target_groupid":target_group,"target_parentid":parent}))?;
+        Self::validate_namespace_ack(&bytes)
     }
 
     // OpenAPI ApiResult documents result/msg and permits additional fields.
     // Reject ambiguous last-wins top-level objects on this host-only route;
     // legacy generic API response handling is unchanged.
-    fn validate_namespace_ack(bytes:&[u8])->Result<()> {
+    fn parse_unique_namespace_envelope(bytes:&[u8])->Result<serde_json::Map<String,Value>> {
         struct UniqueEnvelope(serde_json::Map<String,Value>);
         impl<'de> Deserialize<'de> for UniqueEnvelope{
             fn deserialize<D:serde::Deserializer<'de>>(deserializer:D)->std::result::Result<Self,D::Error>{
@@ -4800,16 +4808,41 @@ impl WpsClient {
             }
         }
         let UniqueEnvelope(value)=serde_json::from_slice(bytes).map_err(|_|anyhow!("WPS namespace acknowledgement invalid or ambiguous"))?;
-        ensure!(value.get("result").and_then(Value::as_str)==Some("ok"),"WPS namespace acknowledgement unverified");
         if let Some(v)=value.get("msg"){ensure!(v.is_string(),"WPS namespace acknowledgement message malformed");}
         for key in ["failed","failures","failed_files","failed_list","faillist"]{
             if let Some(v)=value.get(key){ensure!(v.as_array().is_some_and(Vec::is_empty),"WPS namespace acknowledgement failure or malformed list");}
         }
         if let Some(v)=value.get("failed_count"){ensure!(json_i64(v)==Some(0),"WPS namespace acknowledgement failure count unverified");}
+        Ok(value)
+    }
+
+    fn validate_namespace_ack(bytes:&[u8])->Result<()> {
+        let value=Self::parse_unique_namespace_envelope(bytes)?;
+        ensure!(value.get("result").and_then(Value::as_str)==Some("ok"),"WPS namespace acknowledgement unverified");
         Ok(())
     }
 
-    fn namespace_mutation_once(&self, method:Method, path:String, body:Value)->Result<()> {
+    // Live WPS 365 PUT /api/v3/groups/{group}/files/{id} returns HTTP 200 with
+    // the updated file/folder object directly and omits `"result": "ok"`.
+    // Accept that shape only when id, groupid, and fname match exactly and
+    // deleted != true; any explicit `result` field must still equal `"ok"`.
+    fn validate_rename_ack(bytes:&[u8], expected_group:i64, expected_id:i64, expected_name:&str)->Result<()> {
+        let value=Self::parse_unique_namespace_envelope(bytes)?;
+        if let Some(res)=value.get("result"){
+            ensure!(res.as_str()==Some("ok"),"WPS namespace acknowledgement unverified");
+            return Ok(());
+        }
+        ensure!(
+            value.get("id").or_else(||value.get("fileid")).and_then(json_i64)==Some(expected_id)
+                && value.get("groupid").and_then(json_i64)==Some(expected_group)
+                && value.get("fname").and_then(Value::as_str)==Some(expected_name)
+                && value.get("deleted").and_then(Value::as_bool)!=Some(true),
+            "WPS rename acknowledgement unverified"
+        );
+        Ok(())
+    }
+
+    fn namespace_mutation_once_raw(&self, method:Method, path:String, body:Value)->Result<Vec<u8>> {
         self.ordinary_control_origin()?;
         self.ensure_fresh()?;
         self.check_bound_sync_session()?;
@@ -4824,8 +4857,7 @@ impl WpsClient {
         let bounds=response.headers().get_all(CONTENT_LENGTH);let mut lens=bounds.iter();
         let size=lens.next().map(|v|v.to_str().ok().and_then(|v|v.parse::<u64>().ok()).context("WPS namespace acknowledgement length invalid")).transpose()?;
         ensure!(lens.next().is_none(),"WPS namespace acknowledgement length ambiguous");
-        let bytes=read_seed_only_metadata_body(response,size)?;
-        Self::validate_namespace_ack(&bytes)
+        read_seed_only_metadata_body(response,size)
     }
 
     pub fn delete_node(&self, group_id: i64, file_id: i64) -> Result<()> {
@@ -6360,6 +6392,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn host_rename_ack_accepts_live_updated_object_and_rejects_mismatch_or_error(){
+        let gid=2438391622i64;
+        let fid=606670291409i64;
+        for body in [
+            r#"{"result":"ok"}"#,
+            r#"{"groupid":2438391622,"parentid":604986225696,"fname":"new.txt","id":606670291409,"deleted":false}"#,
+            r#"{"groupid":2438391622,"fname":"new.txt","fileid":606670291409}"#,
+        ]{
+            assert!(super::WpsClient::validate_rename_ack(body.as_bytes(),gid,fid,"new.txt").is_ok(),"{body}");
+        }
+        for body in [
+            r#"{"groupid":2438391622,"fname":"new.txt","id":999,"deleted":false}"#,
+            r#"{"groupid":999,"fname":"new.txt","id":606670291409,"deleted":false}"#,
+            r#"{"groupid":2438391622,"fname":"other.txt","id":606670291409,"deleted":false}"#,
+            r#"{"groupid":2438391622,"fname":"new.txt","id":606670291409,"deleted":true}"#,
+            r#"{"groupid":2438391622,"fname":"new.txt","fname":"new.txt","id":606670291409}"#,
+            r#"{"result":"fileTaskDuplicated","groupid":2438391622,"fname":"new.txt","id":606670291409}"#,
+            r#"{"groupid":2438391622,"fname":"new.txt","id":606670291409,"failed":[1]}"#,
+            r#"{}"#,
+        ]{
+            assert!(super::WpsClient::validate_rename_ack(body.as_bytes(),gid,fid,"new.txt").is_err(),"{body}");
+        }
+    }
+
     #[cfg(feature="owned-wps-loopback-fixture")]
     #[test]
     fn owned_loopback_fixture_refresh_and_expiry_refuse_before_request(){
@@ -7402,6 +7459,77 @@ mod tests {
         let merge_err = block_ticket_headers(&bad_merge, 3, &md5, true, false).unwrap_err();
         assert!(!is_pre_upload_ticket_fault(&merge_err));
         assert!(upload_ticket_fault_diagnostic(&merge_err).is_some());
+    }
+    #[test]
+    fn ks3_auto_compress_and_obscn_skipcrr_headers_accepted_and_invalid_rejected() {
+        use StorageTicketHeaderReason as Reason;
+        let md5 = md5_hex_to_b64(&hex(&md5::Md5::digest(b"abc"))).unwrap();
+        // Live WPS 365 KS3 direct PUT ticket with x-kss-auto-compress (e.g. .pdf).
+        for auto_compress in ["true", "false"] {
+            let ticket = json!({"store":"ks3","request":{"headers":{
+                "Authorization":"KSS fixture:signature",
+                "X-Kss-Date":"fixture",
+                "X-Kss-NewFilename-In-Body":"true",
+                "X-Kss-Server-Side-Encryption":"AES256",
+                "X-Kss-Auto-Compress":auto_compress,
+                "Content-Type":"application/octet-stream",
+            }}});
+            let headers = block_ticket_headers(&ticket, 3, &md5, false, false).unwrap();
+            assert_eq!(headers.len(), 6);
+            assert!(headers.iter().any(|(k, v)| k == "x-kss-auto-compress" && v == auto_compress));
+        }
+        let both_kss = json!({"store":"ks3","request":{"headers":{
+            "Authorization":"KSS fixture:signature",
+            "X-Kss-Date":"fixture",
+            "X-Kss-NewFilename-In-Body":"true",
+            "X-Kss-Server-Side-Encryption":"AES256",
+            "X-Kss-Auto-Compress":"true",
+            "X-Kss-Meta-Skipcrr":"true",
+            "Content-Type":"application/octet-stream",
+        }}});
+        assert_eq!(block_ticket_headers(&both_kss, 3, &md5, false, false).unwrap().len(), 7);
+        // Invalid value, non-KS3 store, or unsigned x-kss-auto-compress must fail.
+        for (bad, expected_reason) in [
+            (json!({"store":"ks3","request":{"headers":{"Authorization":"KSS fixture:sig","X-Kss-Date":"d","X-Kss-Auto-Compress":"yes"}}}), Reason::UnknownHeader),
+            (json!({"store":"obscn","request":{"headers":{"Authorization":"KSS fixture:sig","X-Kss-Date":"d","X-Kss-Auto-Compress":"true"}}}), Reason::UnknownHeader),
+            (json!({"store":"ks3","request":{"headers":{"X-Kss-Auto-Compress":"true"}}}), Reason::SignatureFieldsIncomplete),
+        ] {
+            let err = block_ticket_headers(&bad, 3, &md5, false, false).unwrap_err();
+            let fault = err.downcast_ref::<StorageTicketHeaderFault>().unwrap();
+            assert_eq!(fault.reason, expected_reason);
+        }
+        // Live WPS 365 obscn URL-signed direct PUT ticket (NO Authorization header).
+        for skipcrr in ["true", "false"] {
+            let obs_direct = json!({"store":"obscn","request":{"headers":{
+                "content-type":"application/octet-stream",
+                "x-obs-meta-skipcrr":skipcrr,
+            }}});
+            let headers = block_ticket_headers(&obs_direct, 3, &md5, false, false).unwrap();
+            assert_eq!(headers.len(), 2);
+            assert!(headers.iter().any(|(k, v)| k == "x-obs-meta-skipcrr" && v == skipcrr));
+        }
+        // Also accepted on obscn multipart part and merge tickets (no Authorization).
+        let obs_part = json!({"store":"obscn","request":{"headers":{
+            "Content-MD5":md5,
+            "Content-Type":"application/octet-stream",
+            "x-obs-meta-skipcrr":"true",
+        }}});
+        assert_eq!(block_ticket_headers(&obs_part, 3, &md5, false, true).unwrap().len(), 3);
+        let obs_merge = json!({"store":"obscn","request":{"headers":{
+            "Content-Type":"application/xml",
+            "x-obs-meta-skipcrr":"true",
+        }}});
+        assert_eq!(block_ticket_headers(&obs_merge, 3, &md5, true, false).unwrap().len(), 2);
+        // Invalid value, non-obscn store, or other x-obs-* headers must be rejected.
+        for bad in [
+            json!({"store":"obscn","request":{"headers":{"content-type":"application/octet-stream","x-obs-meta-skipcrr":"yes"}}}),
+            json!({"store":"ks3","request":{"headers":{"Authorization":"KSS fixture:sig","X-Kss-Date":"d","x-obs-meta-skipcrr":"true"}}}),
+            json!({"store":"obscn","request":{"headers":{"content-type":"application/octet-stream","x-obs-other":"true"}}}),
+        ] {
+            let err = block_ticket_headers(&bad, 3, &md5, false, false).unwrap_err();
+            let fault = err.downcast_ref::<StorageTicketHeaderFault>().unwrap();
+            assert_eq!(fault.reason, Reason::OtherStorageSignatureHeader);
+        }
     }
     #[test]
     fn ordinary_raw_direct_put_preserves_qualified_signed_mime_only(){

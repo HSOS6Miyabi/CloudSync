@@ -5465,9 +5465,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             add_log(ui::chinese()?L"WPS 操作失败；配套程序未提供可核验的错误类别。原始请求细节不显示。":L"WPS operation failed; the companion did not provide a verified category. Raw request detail is not displayed.");return;
         }
         if(auto cycle=wps_watch_ui::parse_cycle_error(line)){
-            add_log(ui::chinese()
-                ?(L"WPS 同步周期出错（第 "+cycle->consecutive+L" 次，类别："+cycle->category+L"）。")
-                :(L"WPS sync cycle failed (attempt "+cycle->consecutive+L", category: "+cycle->category+L")."));
+            std::wstring msg=ui::chinese()
+                ?(L"WPS 同步周期出错（第 "+cycle->consecutive+L" 次，类别："+cycle->category+L"）")
+                :(L"WPS sync cycle failed (attempt "+cycle->consecutive+L", category: "+cycle->category+L")");
+            if(!cycle->detail.empty())msg+=L" ("+cycle->detail+L")";
+            msg+=ui::chinese()?L"。":L".";
+            add_log(msg);
             return;
         }
         if(auto known=wps_watch_ui::auxiliary(line)){add_log(std::wstring(ui::chinese()?known->zh:known->en));return;}

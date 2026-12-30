@@ -98,9 +98,10 @@
    - Cloud Filter 占位符自带 `FILE_ATTRIBUTE_REPARSE_POINT (0x400)`（标签掩码 `0x9000_001A`）；仅允许放行 Cloud Filter 标签，符号链接与 Junction 仍必须严格拒绝。
 4. **各驱动典型踩坑清单**：
    - **WPS 365**：
-     - 实时 KS3 上传票据包含 `"x-kss-meta-skipcrr": "true"`，`sdk/rust/src/client.rs` 白名单仅对已签名的 `Ks3`/`BigKs3` 放行 `"true"|"false"`。预上传票据校验失败必须在 `wps_upload_revision` 未传输任何字节前清理脏行。
+     - 线上 WPS 365 会按请求将直传票据负载均衡到 `ks3` 或 `obscn`；`sdk/rust/src/client.rs` 白名单仅对已签名的 `Ks3`/`BigKs3` 放行 `"x-kss-meta-skipcrr"` 与 `"x-kss-auto-compress"`（取值严格 `"true"|"false"`，缺 `Authorization` 仍报 `SignatureFieldsIncomplete`），并仅对 URL 签名的 `Obscn`（无 `Authorization`）放行 `"x-obs-meta-skipcrr"`（取值 `"true"|"false"`）；`bigks3` 分片合并阶段额外放行空串 `"Content-MD5": ""`。预上传票据校验失败必须在 `wps_upload_revision` 未传输任何字节前清理脏行。
+     - 线上 `PUT /api/v3/groups/{group}/files/{id}`（重命名）直接返回 HTTP 200 及更新后的文件/目录对象，**不包含** `"result": "ok"`；`rename_node_once` 走 `validate_rename_ack`（仅在缺失 `result` 且 `id`/`groupid`/`fname` 精确匹配且 `deleted != true` 时放行，保留 `failed*`/重复键校验），而 `move_node_once`（`batch/move` 返回 `{"result":"ok","fileids":[...]}`）仍严格要求 `"result":"ok"`。
      - 空目录删除/重命名需通过 `observe_folder_empty()` 证明远端为空后执行单次删除；非空目录递归删除必须继续 hold。
-     - `src/wps/startup.rs` 必须保留安全脱敏后的真实错误分类（如 `StorageTicketHeaderFault` → `RequestFailed`），避免被 `synchronization-failed` 吞没。
+     - `src/wps/startup.rs` 必须保留安全脱敏后的真实错误分类（如 `StorageTicketHeaderFault` → `RequestFailed`），避免被 `synchronization-failed` 吞没；`windows/wps_watch_diagnostic.h::parse_cycle_error` 与 `windows/main.cpp` 需保留安全的 `detail=WPS upload ...`（限定 ASCII 白名单与长度上限 160，总长 384）以便在活动记录与 `技术详情` 中直接定位阶段、存储与原因。
    - **OneDrive**：默认禁删模式下禁止“僵尸复活”（走 `classify_missing_side`）；轮换后的 `refresh_token` 必须原子持久化；令牌刷新与幂等 GET/HEAD 需支持 429/503/瞬断退避重试。
    - **Google Drive**：双端均已删除的目录必须清理基线（否则重建同名文件夹永久报 `"synchronized folder was replaced"`）；读请求需启用 `allow_401_refresh=true`，且任何 HTTP 401（含续传分片）必须使缓存 token 失效。
    - **Direct S3 / WebDAV / SFTP**：`Direct::run_internal` 需挂载 `Observer`；SFTP 在轮次边界遇到传输断连错误时应允许重连而非永久锁死 `sftp_reconnect_safe=false`；单向 `--delete-remote` 遇到暂不支持的远端删除时不能卡死 `client_pending` 队列阻塞后续文件。

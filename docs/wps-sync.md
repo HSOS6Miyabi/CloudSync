@@ -162,7 +162,9 @@ Desktop 的 WPS 向导对每个空间/文件夹行提供展开按钮（`WpsFolde
 cargo test --lib wps::sync::live_block_test::live_new_multipart_round_trip -- --ignored --exact
 ```
 
-API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`、`header.x-obs-save-key` 等“位置描述”而不是字面 JSON 字段；客户端按实际响应头/JSON/XML 兼容解析，并以 `store` 与 key 语义提交。文件存储 URL 是独立的签名地址，**不向对象存储发送 WPS Cookie**，只带必要 UA/Referer。未实现 native 的后台分块/秒传/fcsync 补丁与专用策略，普通上传在单个 HTTP 请求中完成，受 WPS 普通票据支持范围内运行。
+API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`、`header.x-obs-save-key` 等“位置描述”而不是字面 JSON 字段；客户端按实际响应头/JSON/XML 兼容解析，并以 `store` 与 key 语义提交。线上直传票据会按请求在 `ks3`、`bigks3` 与 `obscn` 间负载均衡：`sdk/rust/src/client.rs` 严格白名单放行已签名 `ks3`/`bigks3` 的 `x-kss-meta-skipcrr: true|false`、`x-kss-auto-compress: true|false`（`.pdf` 等文档格式实测返回），以及 URL 签名 `obscn`（无 `Authorization`）的 `x-obs-meta-skipcrr: true|false`（`.png`/`.mp4`/`.gif`/`.mov`/`.mkv`/`.xml` 等实测返回）。文件存储 URL 是独立的签名地址，**不向对象存储发送 WPS Cookie**，只带必要 UA/Referer。未实现 native 的后台分块/秒传/fcsync 补丁与专用策略，普通上传在单个 HTTP 请求中完成，受 WPS 普通票据支持范围内运行。
+
+重命名应答说明：线上 `PUT /api/v3/groups/{group}/files/{id}` 返回 HTTP 200 与更新后的对象 JSON，不包含 `"result":"ok"`；SDK `rename_node_once` 通过 `validate_rename_ack` 严格校验 `id`/`groupid`/`fname` 一致且 `deleted != true`（若存在 `result` 仍须为 `"ok"`），而 `move_node_once`（`batch/move` 返回 `{"result":"ok","fileids":[...]}`）仍严格要求 `"result":"ok"`。
 
 ### 删除与冲突恢复
 
@@ -358,3 +360,18 @@ cargo test --test document_indexer                             # 1/1：既有本
 ```
 
 Live 证据（2026-12-22）：`live CloudSync /v1/thumbnail cloud_first ok: 64x48 31083 bytes source=cloud`；`live CloudSync /v1/wps/properties ok: name=IMG_6283.JPG size=2315841 owner_present=true attributes=42 zone_vendor=obscn`。SDK 端另验证 `max_edge=256 → 256x192 40018B image/jpeg`。Live 测试由 `WPS365_LIVE_COOKIE_FILE` 显式启用；普通测试不访问真实 WPS、不需要 Cookie。当前环境（NWAFU 账号）只读可访问的图片样本有限，加密/压缩对象的云端缩略图行为仍属未用真实账号验证的边界。
+
+### 2026-12-30 全格式、全文件操作与透明前处理实盘验收
+
+使用真实 WPS 365 企业空间（`MoeTeam`）与私有空间在隔离临时目录完成端到端实盘验收（均已清空远端与本地临时文件）：
+
+- **票据头与重命名应答修复验证**：`wps365-sdk` 单测 **145 passed, 0 failed, 3 ignored**（覆盖 `x-kss-auto-compress`、`x-obs-meta-skipcrr` 与 `validate_rename_ack`）；`test_wps_diag.exe` 校验 `parse_cycle_error` 保留安全 `detail=WPS upload ...`（`WPS_WATCH_DIAGNOSTIC_TEST_PASS`）。
+- **27 种文档/媒体/二进制格式 + 大文件分片（PrivateSpace，`enable_rapid_upload=false`）**：`.pdf`、`.docx`、`.xlsx`、`.pptx`、`.wps`、`.et`、`.dps`、`.ofd`、`.txt`、`.md`、`.csv`、`.json`、`.xml`、`.html`、0 字节 `zero.txt`、`.png`、`.jpg`、`.webp`、`.gif`、`.mp4`、`.mp3`、`.zip`、`.exe`、无扩展名 `noext`、`sub/nested.docx`、`empty-dir/` 及两个 22 MiB multipart 分片文件（`big-22m.pdf`、`big-22m.mp4`）上传/下载全部 `EXIT=0`（`46,367,194` B，27 文件，零 `upload-ticket-rejected`）。
+- **全套文件操作（PrivateSpace）**：创建、下载 SHA-256 逐字节一致、空目录同步、覆盖（`doc.pdf`、`img.png` `ver=2` 原地更新）、重命名（`note.txt -> note-renamed.txt`）、移动+重命名（`doc.docx -> sub/doc-moved.docx`）、删除文件、删除空目录（`sub/`、`empty-dir/`）全部 `EXIT=0`，远端剩余 `0`。
+- **CSAE v1 12 字节二进制管道（MoeTeam，`enable_rapid_upload=true`）**：`exit=0`，`connected=True`，`frames=27`，`magicOk=True`，`stdout leaks=0`（`kinds=5:20,4:5,3:1,1:1`）。
+- **全部透明前处理组合（MoeTeam）**：
+  - `transform_compress=gzip`（level 6）：`up=0 dl=0 match=3/3`（`rep.pdf=204B`，`rep.txt=265B`）。
+  - `transform_compress=zstd`（level 3）：`up=0 dl=0 match=5/5`（`rep.pdf=113B`，`rep.txt=113B`，`zero.txt=13B`）。
+  - `transform_encrypt=true`：`up=0 dl=0 match=5/5`（`secret.pdf=16432B`，`zero.txt=32B`）。
+  - `transform_compress=zstd` + `transform_encrypt=true`：`up=0 dl=0 match=7/7`（`full.pdf=161B`，`full.txt=161B`，`zero.txt=61B`），并实盘通过覆盖 `full.pdf`、重命名 `full.txt -> full-renamed.txt`、移动+重命名 `full.docx -> sub/full-moved.docx`（3/3 SHA-256 一致）、删除全部文件与空目录 `sub/`（远端剩余 `0`）。
+  - 非空 `transform_rules`：按预期由 provenance 门禁拦截返回 `options-invalid`。
