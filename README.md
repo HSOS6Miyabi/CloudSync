@@ -15,6 +15,8 @@ Native file synchronization for ordinary filesystem directories.
 - NWAFU login with TOTP, distributable pure-Rust/Go/Java slider solvers and an offline YOLO11n image-captcha (captchaSwitch=1) recognizer with native ONNX Runtime (CPU/DirectML/CUDA, session unloaded after each one-shot inference).
 - WPS native account email/password login (plus auto re-login) through the bundled Node/Playwright helper; WPS's GeeTest v4 slider uses a trained SlotNet candidate verifier with CV fallback.
 
+For maintainer context, current handoff requirements, historical evidence and known gaps, see [Maintainer handoff](docs/MAINTAINER-HANDOFF-20261230-ZH.md).
+
 ## Build and run
 
 Install a current stable Rust toolchain. On Windows install the Visual Studio C++ Desktop workload and Windows SDK.
@@ -35,7 +37,7 @@ Deploy behind a TLS reverse proxy with HTTP/1.1 upstream, forwarded Upgrade/Conn
 
 ## Windows desktop
 
-Use `CloudSync-Setup-<version>-x64.exe` from the Windows installer artifact or a release. Setup installs the desktop application and Rust synchronization agent for the current Windows user, includes the Windows App Runtime 1.8 redistributable, and adds a Start menu shortcut. A desktop shortcut and startup on sign-in are optional. Silent installation: `CloudSync-Setup-<version>-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
+Use `CloudSync-Setup-<version>-x64.exe` from the Windows installer artifact or a release. The ordinary machine installer uses the machine-level Program Files installation and requests administrator elevation through the standard installer. The legacy per-user installer script remains a package-only fixture in the current build flow. The package includes runtime prerequisites and creates Start menu shortcuts; see [Windows setup acceptance](docs/WINDOWS-SETUP-ADMIN-AND-COMPACT-LAYOUT-ACCEPTANCE-ZH.md) for version-specific evidence. A desktop shortcut and startup on sign-in are optional. Silent installation: `CloudSync-Setup-<version>-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
 
 Upgrades stop the desktop agent gracefully and retain the workspace, index and settings. Uninstall preserves user files and the index, removes the startup entry and remembered token, and removes the Cloud Filter registration only after all placeholders have been restored to ordinary files. If online-only files remain, use **Account → Keep files locally and disconnect** while connected before retrying uninstall. The equivalent CLI command is `cloudsync detach --root <directory> --server <URL>` with `CLOUDSYNC_TOKEN` set. Without `--server`, detachment only proceeds for locally available files. For WPS Files-On-Demand, the running agent handles `detach.request`; the CLI equivalent is `cloudsync wps-detach --root <directory> --state <state> --storage <config>` (the UI also runs it for a disconnected WPS workspace and during uninstall cleanup).
 

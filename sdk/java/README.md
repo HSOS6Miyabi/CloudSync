@@ -1,5 +1,7 @@
 # WPS 365 Java SDK
 
+Maintainers: see the [current CloudSync/WPS handoff](../../docs/MAINTAINER-HANDOFF-20261230-ZH.md) for compatibility requirements, validation scope and outstanding work. Preserve published API and existing configuration/cache semantics; make new capabilities additive. Update this SDK README, the affected technical documentation, and the root AGENTS.md index with each change.
+
 Standalone, dependency-free Java 17+ library for WPS 365 file operations and
 folder synchronization, alongside CloudSync's Rust implementation. It lives
 entirely under `CloudSync/sdk/java`; no Rust/Go/OpenList files are touched.

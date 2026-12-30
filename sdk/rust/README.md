@@ -1,5 +1,7 @@
 # wps365-sdk
 
+Maintainers: see the [current CloudSync/WPS handoff](../../docs/MAINTAINER-HANDOFF-20261230-ZH.md) for compatibility requirements, validation scope and outstanding work. Preserve published API and existing configuration/cache semantics; make new capabilities additive. Update this SDK README, the affected technical documentation, and the root AGENTS.md index with each change.
+
 Reusable Rust SDK for WPS365 cloud-drive authentication, file operations, cloudpush probing and two-way file sync.
 
 It is the WPS protocol implementation extracted from [CloudSync](../../README.md); CloudSync now depends on this crate instead of carrying its own copy. The SDK has no dependency on CloudSync internals: it exposes a small [`WpsConfig`](src/config.rs) trait (implemented for the SDK's own `Config`) so host applications can pass their existing configuration types.

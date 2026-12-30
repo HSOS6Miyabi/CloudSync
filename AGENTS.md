@@ -62,3 +62,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/windows-machine-st
 ```
 
 更完整的命令、参数、C++ 测试入参与 CI `TEMP` ACL 前置说明见 [docs/MAINTENANCE_AND_GOTCHAS.md §6](docs/MAINTENANCE_AND_GOTCHAS.md#6-安装程序安全红线与构建ci-注意事项)。
+
+## 当前交接速查（2026-12-30）
+
+- [维护者交接与用户需求](docs/MAINTAINER-HANDOFF-20261230-ZH.md)、[综合交接](docs/HANDOFF-ZH.md)、[构建验证](docs/build-verification.md)；详细验收分模块见交接内索引。原有维护规范及红线保持。
+- 已交外包团队，核实在用分支与工作树，保留他人的工作及历史证据；其他人员已验收的同版本、同范围不重复。用户明确 x64 全局安装足够，ARM64 不作验收阻塞。
+- 每次改动持续更新对应详细文档、进度和验收范围，再同步维护本 AGENTS.md 的精简索引；不用长篇实现说明替代专项文档。
