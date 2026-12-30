@@ -777,7 +777,7 @@ impl Direct{
                     if self.mode.discovers()&&self.store.is_s3(){
                         self.store.create_s3_addition(&dest,src.path(),e.size)?;
                     }else{
-                        publication=self.publish_owned_file(&dest,src.path(),old,e)?;
+                        publication=self.publish_owned_file(&dest,src.path(),old,e,&Default::default())?;
                     }
                 }
                 if let Some(gap)=gap.as_deref_mut(){gap.publish_us+=gap_lap(&mut at);gap.verified_files+=1;}
@@ -2760,7 +2760,7 @@ mod tests{
 
 
 // Direct's owned SFTP publication is separate from generic/Restic Store.
-struct SftpDirectTransfer<'a>{store:&'a Store,work:&'a Path}
+struct SftpDirectTransfer<'a>{store:&'a Store,work:&'a Path,dispatch:&'a crate::remote_store::DirectDispatch}
 impl direct_history::OwnedTransfer for SftpDirectTransfer<'_>{
  fn observe(&self,p:&str,limit:u64)->Result<direct_history::Observed>{
     Ok(match self.store.sftp_owned_observe(p,limit)?{Some(v)=>direct_history::Observed::File(v),None=>direct_history::Observed::Missing})
@@ -2770,27 +2770,27 @@ impl direct_history::OwnedTransfer for SftpDirectTransfer<'_>{
     self.store.sftp_owned_stage(p,self.work,source,expected)
  }
  fn publish_new(&self,stage:&str,target:&str,expected:&crate::ordinary_file::Identity)->Result<()>{
-    self.store.sftp_owned_create(stage,target,expected)
+    self.store.sftp_owned_create_tracked(stage,target,expected,self.dispatch)
  }
  fn archive_replace(&self,job:&direct_history::HistoryJob,stage:&str)->Result<()>{
     self.store.mkdir(".cloudsync-direct/history")?;
-    self.store.sftp_owned_replace(stage,&job.target,&job.archive,&job.new,&job.old)
+    self.store.sftp_owned_replace(stage,&job.target,&job.archive,&job.new,&job.old,self.dispatch)
  }
 }
 impl Direct{
- fn publish_owned_file(&self,target:&str,source:&Path,old:&Entry,new:&Entry)->Result<Option<crate::remote_store::DirectPublishedLease>>{
+ fn publish_owned_file(&self,target:&str,source:&Path,old:&Entry,new:&Entry,dispatch:&crate::remote_store::DirectDispatch)->Result<Option<crate::remote_store::DirectPublishedLease>>{
    let new=crate::ordinary_file::Identity{size:new.size,digest:new.hash.clone()};
    if !self.store.is_sftp(){
       if old.kind!="file"{
-         if let Some(pin)=self.store.direct_publish_local_new(target,source,&new)?{return Ok(Some(pin))}
+         if let Some(pin)=self.store.direct_publish_local_new(target,source,&new,dispatch)?{return Ok(Some(pin))}
       }
       // Keep the legacy normal upload route, but its replacement has no
       // verified retained stage token. It cannot authorize a later deletion.
-      self.store.publish(target,source)?;
+      self.store.publish_tracked(target,source,dispatch)?;
       return Ok(None)
    }
    let prior=if old.kind=="file"{Some(crate::ordinary_file::Identity{size:old.size,digest:old.hash.clone()})}else{None};
-   direct_history::reconcile_owned(&self.db.db,&SftpDirectTransfer{store:&self.store,work:&self.w.work},target,source,prior.as_ref(),&new)?;
+   direct_history::reconcile_owned(&self.db.db,&SftpDirectTransfer{store:&self.store,work:&self.w.work,dispatch},target,source,prior.as_ref(),&new)?;
    Ok(None)
  }
  fn publish_owned_index(&self,target:&str,source:&Path)->Result<()>{
@@ -2819,7 +2819,7 @@ impl Direct{
          }
          remote
       };
-   direct_history::reconcile_owned(&self.db.db,&SftpDirectTransfer{store:&self.store,work:&self.w.work},target,source,prior.as_ref(),&new)?;
+   direct_history::reconcile_owned(&self.db.db,&SftpDirectTransfer{store:&self.store,work:&self.w.work,dispatch:&Default::default()},target,source,prior.as_ref(),&new)?;
    self.db.db.execute("INSERT INTO direct_remote_index_identity VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET digest=excluded.digest,size=excluded.size",params![target,new.digest,i64::try_from(new.size)?])?;
    Ok(())
  }

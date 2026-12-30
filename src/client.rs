@@ -22,6 +22,21 @@ fn check_watch_interrupt(interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<()>{
     if interrupt.is_some_and(|f|f()){return Err(WatchInterrupted.into())}
     Ok(())
 }
+#[cfg(not(windows))]
+fn open_download_stage(path:&Path)->Result<File>{
+    let mut opts=OpenOptions::new();opts.read(true).write(true);
+    #[cfg(unix)]{
+        use std::os::unix::fs::{MetadataExt,OpenOptionsExt};
+        let file=opts.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).create(true).truncate(false).open(path)?;
+        let m=file.metadata()?;
+        ensure!(m.nlink()!=0,"download stage unlinked");
+        if m.is_file()&&m.nlink()==1{return Ok(file);}
+        // A crash after hard-link publication can leave this name attached
+        // to a user file. Drop only the stage name, never truncate the inode.
+        fs::remove_file(path)?;
+    }
+    Ok(opts.create_new(true).open(path)?)
+}
 // A local reuse pass can be expensive even when no network chunk is missing.
 // Stop before the next admitted chunk, preserving the stage for normal
 // digest validation on resume. An already running read/write finishes naturally.
@@ -885,7 +900,7 @@ impl Client{
         #[cfg(windows)]
         let mut out=crate::managed_local_security::open_native_download_stage(&self.w,&self.w.work.join(&stage))?;
         #[cfg(not(windows))]
-        let mut out=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.w.work.join(&stage))?;
+        let mut out=open_download_stage(&self.w.work.join(&stage))?;
         let mut reuse=HashMap::new();
         check_watch_interrupt(interrupt)?;
         let mut local=if l.kind=="file"{
@@ -902,7 +917,6 @@ impl Client{
             missing.push(i);Ok(())
         })?;
         out.set_len(e.size)?;drop(local);
-        #[cfg(not(windows))] drop(out);
         check_watch_interrupt(interrupt)?;
         let target_path=self.w.path(p).ok();
         let cloud_batch=if self.cloud.is_some()&&e.size>0&&target_path.as_ref().is_some_and(|tp|tp.exists()){
@@ -924,17 +938,18 @@ impl Client{
             let c=&mf.chunks[missing[n]];
             let response=http.get(&url).bearer_auth(token).header("x-cloudsync-accept-encoding","zstd").query(&[("path",p.to_string()),("hash",e.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
             let b=bounded_chunk(response,c)?;
+            // Keep writes on the checked inode without sharing a seek cursor.
+            #[cfg(unix)] {use std::os::unix::fs::FileExt;out.write_all_at(&b,c.offset)?;}
+            #[cfg(not(unix))]
             write_chunk(&mut OpenOptions::new().write(true).open(&stage_path)?,c,&b)?;
             client_native_progress::acknowledge(progress,&ledger,missing[n]);
             if let (Some(cb),Some(tp))=(&cloud_batch,&target_path){cb.advance_file(tp,c.len as u64);}
             Ok(())
         })?;
-        // Retain the no-delete handle across parallel chunk writes.
-        #[cfg(windows)] {out.sync_all()?;drop(out);}
-        #[cfg(not(windows))]
-        OpenOptions::new().write(true).open(&stage_path)?.sync_all()?;
+        // Retain the checked Unix handle or Windows no-delete handle across all writes.
+        out.sync_all()?;drop(out);
         if !completed||interrupt.is_some_and(|f|f()){return Err(WatchInterrupted.into());}
-        verify_manifest(&self.w.work.join(&stage),&mf)?;crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;sync_dir(&self.w.work)?;
+        verify_manifest(&stage_path,&mf)?;crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;sync_dir(&self.w.work)?;
         check_watch_interrupt(interrupt)?;Ok(stage)
     }
     fn pull(&mut self,p:&str,e:&Entry,l:&Entry,progress:Option<&client_native_progress::Attempt<'_>>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<()>{
@@ -955,6 +970,8 @@ impl Client{
         let stage=if e.kind=="file"{self.download(p,e,l,progress,interrupt)?}else{String::new()};
         check_watch_interrupt(interrupt)?;
         let op=Pending{apply:Apply{path:p.into(),old:l.clone(),new:e.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:None};
+        // A file moved away during download would leave recovery waiting for the missing original.
+        ensure!(self.w.inspect(p,Some(l),false)?.same(l),"local file changed");
         self.db.prepare(&op)?;
         #[cfg(windows)]
         if l.kind=="file"&&e.kind=="file"{self.w.apply_fresh_client_download(&op.apply)?;}

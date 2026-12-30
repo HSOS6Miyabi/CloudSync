@@ -14,8 +14,8 @@ pub const HELPER_VERSION: &str = "1.0.0";
 /// Find the native helper. Search order:
 /// 1. `CLOUDSYNC_MOUNT_HELPER` (explicit path)
 /// 2. beside `cloudsync.exe` (installed layout, where both are shipped together)
-/// 3. `<exe-dir>/mount-helper/` (development/dist layout)
-/// 4. `CARGO_MANIFEST_DIR/mount-helper/` (cargo run from the repository)
+/// 3. `<exe-dir>/mount-helper/`, then `<exe-dir>/../mount-helper/` (development/dist layout)
+/// 4. Debug builds only: `CARGO_MANIFEST_DIR/mount-helper/`, then its `bin/` subdirectory
 /// 5. `PATH`
 pub fn find_helper() -> Result<PathBuf> {
     if let Ok(p) = std::env::var("CLOUDSYNC_MOUNT_HELPER") {
@@ -25,24 +25,10 @@ pub fn find_helper() -> Result<PathBuf> {
         }
         bail!("CLOUDSYNC_MOUNT_HELPER={} does not exist", p.display());
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(HELPER_NAME));
-            candidates.push(dir.join("mount-helper").join(HELPER_NAME));
-            candidates.push(dir.join("..").join("mount-helper").join(HELPER_NAME));
-        }
-    }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("mount-helper").join(HELPER_NAME));
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("mount-helper").join("bin").join(HELPER_NAME));
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            candidates.push(dir.join(HELPER_NAME));
-        }
-    }
-    for c in &candidates {
+    let exe = std::env::current_exe().ok();
+    for c in helper_candidates(exe.as_deref(), std::env::var_os("PATH").as_deref()) {
         if c.is_file() {
-            return Ok(c.clone());
+            return Ok(c);
         }
     }
     bail!(
@@ -50,6 +36,46 @@ pub fn find_helper() -> Result<PathBuf> {
          for a source checkout build it with `cd mount-helper && go build -o cloudsync-mount-helper.exe ./cmd/cloudsync-mount-helper` \
          or set CLOUDSYNC_MOUNT_HELPER to its path"
     );
+}
+
+fn helper_candidates(exe: Option<&Path>, paths: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe.and_then(Path::parent) {
+        candidates.push(dir.join(HELPER_NAME));
+        candidates.push(dir.join("mount-helper").join(HELPER_NAME));
+        candidates.push(dir.join("..").join("mount-helper").join(HELPER_NAME));
+    }
+    #[cfg(debug_assertions)]
+    {
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("mount-helper");
+        candidates.push(checkout.join(HELPER_NAME));
+        candidates.push(checkout.join("bin").join(HELPER_NAME));
+    }
+    if let Some(paths) = paths {
+        for dir in std::env::split_paths(paths) {
+            candidates.push(dir.join(HELPER_NAME));
+        }
+    }
+    candidates
+}
+
+#[test]
+fn helper_candidates_only_search_checkout_in_debug_builds() {
+    let exe = Path::new("installed/cloudsync.exe");
+    let candidates = helper_candidates(Some(exe), Some(std::ffi::OsStr::new("tools")));
+    let mut expected = vec![
+        Path::new("installed").join(HELPER_NAME),
+        Path::new("installed/mount-helper").join(HELPER_NAME),
+        Path::new("installed/../mount-helper").join(HELPER_NAME),
+    ];
+    #[cfg(debug_assertions)]
+    {
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("mount-helper");
+        expected.push(checkout.join(HELPER_NAME));
+        expected.push(checkout.join("bin").join(HELPER_NAME));
+    }
+    expected.push(Path::new("tools").join(HELPER_NAME));
+    assert_eq!(candidates, expected);
 }
 
 /// Configuration handed to the helper over stdin. Field names match

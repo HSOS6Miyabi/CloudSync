@@ -30,6 +30,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
@@ -40,6 +41,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
@@ -152,10 +154,18 @@ public final class AllTests {
         test("nio: legacy delete-on-close exact opened object (loopback)", () -> WpsNioDeleteOnCloseTest.main(new String[0]));
         test("nio: root spaces, wps365 URI, authority form and ServiceLoader installation", AllTests::nioRootSpacesAndServiceLoader);
         test("nio: fixed sub-folder root", AllTests::nioFixedSubfolderRoot);
+        test("nio: read-only create and truncate options", AllTests::nioReadOnlyOptions);
+        test("nio: reject atomic moves before requests", AllTests::nioAtomicMove);
         test("sync: download mirror, idempotence and extraneous deletion", AllTests::syncDownloadMirror);
         test("sync: upload mirror, idempotence and extraneous deletion", AllTests::syncUploadMirror);
         test("sync: two-way changes, deletions, KEEP_BOTH, ERROR and PREFER_REMOTE", AllTests::syncTwoWay);
         test("sync: NEWER_WINS conflict policy", AllTests::syncNewerWins);
+        test("sync: reject foreign or unsupported baselines", AllTests::syncStateIdentity);
+        test("sync: retire only observed double deletions", AllTests::syncDoubleDeletion);
+        test("sync: missing and linked local roots", AllTests::syncLocalRoot);
+        test("sync: symmetric subtree exclusions", AllTests::syncExcludedTrees);
+        test("sync: invalid listing names abort before mutations", AllTests::syncInvalidNames);
+        test("sync: stale local downloads and deletes conflict", AllTests::syncStaleLocal);
         test("nwafu: TOTP RFC vector, CAS AES password encryption and config env", AllTests::nwafuCryptoAndConfig);
         test("nwafu: pure-HTTP auto-login flow through Wps365Client", AllTests::nwafuAutoLoginFlow);
         test("nwafu: rejected TOTP waits for a fresh 30s window and retries", AllTests::nwafuTotpRetry);
@@ -430,6 +440,64 @@ public final class AllTests {
     }
 
     // ------------------------------------------------------------------ NIO
+
+    private static void nioReadOnlyOptions() throws Exception {
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            long id = srv.seedFile(g, 0, "doc", utf8("original"));
+            try (var fs = Wps365FileSystems.installDefault(srv.config().toBuilder().groupId(g).build())) {
+                for (var option : List.of(StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.CREATE_NEW,
+                        StandardOpenOption.CREATE)) {
+                    try (var channel = Files.newByteChannel(fs.getPath("/doc"), StandardOpenOption.READ, option)) {
+                        eq(8L, channel.size(), "read must ignore " + option);
+                    }
+                    eq("original", text(srv.content(id)), "close retains original");
+                    try (var channel = Files.newByteChannel(fs.getPath("/missing"), option)) {
+                        throw new AssertionError(option + " granted write access");
+                    } catch (NoSuchFileException expected) {
+                        // No WRITE or APPEND: default is READ.
+                    }
+                }
+                try (var channel = Files.newByteChannel(fs.getPath("/doc"), StandardOpenOption.APPEND,
+                        StandardOpenOption.TRUNCATE_EXISTING)) {
+                    throw new AssertionError("append must not truncate");
+                } catch (IllegalArgumentException expected) {
+                    // Mutually exclusive options.
+                }
+                eq(1L, Files.readAttributes(fs.getPath("/doc"), Wps365FileAttributes.class).fver(),
+                        "read-only close did not upload a revision");
+            }
+        }
+    }
+
+    private static void nioAtomicMove() throws Exception {
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            long dir = srv.seedFolder(g, 0, "dir");
+            long src = srv.seedFile(g, 0, "source", utf8("original"));
+            long dst = srv.seedFile(g, dir, "target", utf8("keep"));
+            try (var fs = Wps365FileSystems.installDefault(srv.config().toBuilder().groupId(g).build())) {
+                int requests = srv.requestLog().size();
+                Path source = fs.getPath("/source");
+                try {
+                    Files.move(source, fs.getPath("/dir/target"), StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING);
+                    throw new AssertionError("atomic replacement accepted");
+                } catch (AtomicMoveNotSupportedException expected) {
+                    eq(src, srv.fileId(g, 0, "source"), "source not moved");
+                    eq(dst, srv.fileId(g, dir, "target"), "destination not deleted");
+                }
+                for (String path : List.of("/renamed", "/dir/source", "/dir/renamed")) {
+                    try {
+                        Files.move(source, fs.getPath(path), StandardCopyOption.ATOMIC_MOVE);
+                        throw new AssertionError("atomic path move accepted: " + path);
+                    } catch (AtomicMoveNotSupportedException expected) {
+                        eq(requests, srv.requestLog().size(), "atomic move rejected before lookup");
+                    }
+                }
+            }
+        }
+    }
 
     private static void nioFixedGroup() throws Exception {
         try (MockWpsServer srv = new MockWpsServer()) {
@@ -817,6 +885,228 @@ public final class AllTests {
             eq(1L, r2.conflictsResolved(), "second NEWER_WINS conflict reported");
             eq(1L, r2.downloaded(), "remote newer downloaded");
             eq("remote freshest", Files.readString(local.resolve("pick.txt")), "newer remote wins");
+        } finally {
+            deleteTree(local);
+        }
+    }
+
+    private static Wps365Exception expectSyncFailure(WpsFolderSync sync, SyncOptions options, String why) {
+        try {
+            sync.sync(options);
+            throw new AssertionError(why);
+        } catch (Wps365Exception e) {
+            return e;
+        }
+    }
+
+    private static void syncStateIdentity() throws Exception {
+        Path local = Files.createTempDirectory("wps365-sdk-state-");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            srv.seedFile(g, 0, "doc", utf8("original"));
+            Wps365Client client = new Wps365Client(srv.config());
+            WpsFolderSync sync = new WpsFolderSync(client, g, 0, local);
+            sync.sync(null);
+            Path state = local.resolve(".wps365-sync-state.json");
+            String original = Files.readString(state);
+            int requests = srv.requestLog().size();
+            long other = srv.seedFolder(g, 0, "empty");
+            Wps365Exception error = expectSyncFailure(new WpsFolderSync(client, g, other, local), null,
+                    "retargeted sync accepted the old state");
+            check(error.getMessage().contains(state.toString()) && error.getMessage().contains("remove"),
+                    "actionable state error: " + error);
+            eq("original", Files.readString(local.resolve("doc")), "local copy retained");
+            eq(original, Files.readString(state), "foreign state not rewritten");
+            for (String field : List.of("version", "group_id", "remote_root_folder_id")) {
+                Map<String, Object> header = Json.parseObject(original);
+                for (boolean missing : List.of(false, true)) {
+                    if (missing) header.remove(field);
+                    else header.put(field, Json.longValue(header, field) + 1);
+                    String invalid = Json.stringify(header);
+                    Files.writeString(state, invalid);
+                    expectSyncFailure(sync, null, "accepted invalid " + field);
+                    eq(invalid, Files.readString(state), "invalid state left intact");
+                }
+            }
+            eq(requests, srv.requestLog().size(), "state checked before remote requests");
+        } finally {
+            deleteTree(local);
+        }
+    }
+
+    private static Map<String, Object> syncEntries(Path local) throws IOException {
+        return Json.map(Json.parseObject(Files.readString(local.resolve(".wps365-sync-state.json"))).get("entries"));
+    }
+
+    private static void syncDoubleDeletion() throws Exception {
+        Path local = Files.createTempDirectory("wps365-sdk-retire-");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            Wps365Client client = new Wps365Client(srv.config());
+            WpsFolderSync sync = new WpsFolderSync(client, g, 0, local);
+            long doc = srv.seedFile(g, 0, "doc", utf8("restore"));
+            long hidden = srv.seedFolder(g, 0, "hidden");
+            srv.seedFile(g, hidden, "a", utf8("excluded"));
+            long clash = srv.seedFolder(g, 0, "clash");
+            long child = srv.seedFile(g, clash, "b", utf8("blocked"));
+            sync.sync(null);
+            Map<String, Object> before = syncEntries(local);
+            Files.delete(local.resolve("doc"));
+            client.delete(g, doc);
+            deleteTree(local.resolve("hidden"));
+            client.delete(g, hidden);
+            deleteTree(local.resolve("clash"));
+            Files.writeString(local.resolve("clash"), "file vs directory");
+            client.delete(g, child);
+            SyncOptions opts = SyncOptions.builder().exclude("hidden"::equals).build();
+            eq(1L, sync.sync(opts).unresolvedConflicts(), "type conflict reported");
+            Files.writeString(local.resolve("doc"), "restore");
+            SyncReport restored = sync.sync(opts);
+            eq(0L, restored.deletedLocal(), "restored content must not be deleted");
+            eq(1L, restored.uploaded(), "restore is new content");
+            eq("restore", text(srv.content(srv.fileId(g, 0, "doc"))), "restored bytes uploaded");
+            before.remove("doc");
+            Map<String, Object> after = syncEntries(local);
+            after.remove("doc");
+            eq(before, after, "unobserved entries preserved");
+        } finally {
+            deleteTree(local);
+        }
+    }
+
+    private static void syncLocalRoot() throws Exception {
+        Path dir = Files.createTempDirectory("wps365-sdk-root-");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            long doc = srv.seedFile(g, 0, "doc", utf8("original"));
+            Path local = dir.resolve("source");
+            WpsFolderSync sync = new WpsFolderSync(new Wps365Client(srv.config()), g, 0, local);
+            SyncOptions upload = SyncOptions.builder().mode(SyncMode.UPLOAD_MIRROR).build();
+            expectSyncFailure(sync, upload, "missing upload source accepted");
+            check(Files.notExists(local) && srv.hasNode(doc), "no root creation or remote deletion");
+
+            Path state = dir.resolve("state.json");
+            SyncOptions twoWay = SyncOptions.builder().stateFile(state).build();
+            eq(1L, sync.sync(twoWay).downloaded(), "first two-way creates local root");
+            String before = Files.readString(state);
+            Path moved = Files.move(local, dir.resolve("moved"));
+            expectSyncFailure(sync, twoWay, "missing source accepted with external baseline");
+            check(Files.notExists(local) && srv.hasNode(doc), "external baseline did not propagate deletions");
+            eq(before, Files.readString(state), "external baseline retained");
+            eq(1L, sync.sync(SyncOptions.builder().mode(SyncMode.DOWNLOAD_MIRROR).build()).downloaded(),
+                    "download mirror creates local root");
+            deleteTree(local);
+            Files.createSymbolicLink(local, moved);
+            expectSyncFailure(sync, upload, "symbolic link source accepted as empty");
+            check(srv.hasNode(doc), "linked root did not cause remote deletion");
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    private static void syncExcludedTrees() throws Exception {
+        Path local = Files.createTempDirectory("wps365-sdk-exclude-");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            long archive = srv.seedFolder(g, 0, "archive");
+            srv.seedFile(g, archive, "notes.txt", utf8("notes"));
+            WpsFolderSync sync = new WpsFolderSync(new Wps365Client(srv.config()), g, 0, local);
+            sync.sync(null);
+            Map<String, Object> before = syncEntries(local);
+            Files.createDirectory(local.resolve(".private"));
+            Files.writeString(local.resolve(".private/doc"), "mine");
+            long dot = srv.seedFolder(g, 0, ".private");
+            srv.seedFile(g, dot, "doc", utf8("theirs"));
+            SyncReport report = sync.sync(SyncOptions.builder().exclude("archive"::equals).build());
+            eq(0L, report.deletedLocal(), "excluded descendants are not remote deletions");
+            eq("notes", Files.readString(local.resolve("archive/notes.txt")), "excluded bytes retained");
+            eq("mine", Files.readString(local.resolve(".private/doc")), "dot subtree retained");
+            eq(before, syncEntries(local), "excluded baseline unchanged");
+            check(!report.hasChanges() && report.skipped() > 0, "dot directory reported and skipped");
+
+            long extra = srv.seedFolder(g, 0, "extra");
+            long keep = srv.seedFolder(g, extra, "keep");
+            sync.sync(SyncOptions.builder().mode(SyncMode.UPLOAD_MIRROR).exclude("extra/keep"::equals).build());
+            check(srv.hasNode(keep), "deleting an ancestor must not delete an excluded subtree");
+        } finally {
+            deleteTree(local);
+        }
+    }
+
+    private static void syncInvalidNames() throws Exception {
+        Path local = Files.createTempDirectory("wps365-sdk-name-");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            Wps365Client client = new Wps365Client(srv.config());
+            WpsFolderSync sync = new WpsFolderSync(client, g, 0, local);
+            long original = srv.seedFile(g, 0, "doc", utf8("original"));
+            sync.sync(null);
+            Path state = local.resolve(".wps365-sync-state.json");
+            String before = Files.readString(state);
+            client.delete(g, original);
+            Files.createDirectory(local.resolve("pending"));
+            for (String name : List.of("", ".", "..", "a/b", "a\\b", "a\0b")) {
+                long invalid = srv.seedFolder(g, 0, name);
+                eq(name, client.listFiles(g, 0).get(0).name(), "plain listing remains permissive");
+                expectSyncFailure(sync, null, "sync skipped invalid folder '" + name + "'");
+                eq("original", Files.readString(local.resolve("doc")), "local file retained");
+                eq(before, Files.readString(state), "failed scan left baseline intact");
+                eq(0L, srv.fileId(g, 0, "pending"), "no mkdir before scan validation");
+                client.delete(g, invalid);
+            }
+            srv.seedFile(g, 0, "", utf8("nameless"));
+            Path fresh = local.resolve("fresh");
+            expectSyncFailure(new WpsFolderSync(client, g, 0, fresh), null, "nameless file accepted");
+            check(Files.notExists(fresh), "invalid listing did not create local root");
+        } finally {
+            deleteTree(local);
+        }
+    }
+
+    private static void syncStaleLocal() throws Exception {
+        Path local = Files.createTempDirectory("wps365-sdk-stale-");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            Wps365Client client = new Wps365Client(srv.config());
+            WpsFolderSync sync = new WpsFolderSync(client, g, 0, local);
+            long update = srv.seedFile(g, 0, "update", utf8("base"));
+            long remove = srv.seedFile(g, 0, "remove", utf8("base"));
+            long touched = srv.seedFile(g, 0, "touched", utf8("base"));
+            sync.sync(null);
+            Map<String, Object> before = syncEntries(local);
+            srv.mutateFile(update, utf8("remote"));
+            client.delete(g, remove);
+            client.delete(g, touched);
+            srv.seedFile(g, 0, "appeared", utf8("new remote"));
+
+            // This remote-only row is visited after the local scan, before reconciliation.
+            SyncReport report = sync.sync(SyncOptions.builder().exclude(rel -> {
+                if (rel.equals("appeared")) {
+                    try {
+                        Files.writeString(local.resolve(rel), "mine", StandardOpenOption.CREATE_NEW);
+                        for (String name : List.of("update", "remove")) {
+                            Path file = local.resolve(name);
+                            var mtime = Files.getLastModifiedTime(file);
+                            Files.writeString(file, "edit"); // same size and mtime; only the hash differs
+                            Files.setLastModifiedTime(file, mtime);
+                        }
+                        Files.setLastModifiedTime(local.resolve("touched"), java.nio.file.attribute.FileTime.fromMillis(1000));
+                    } catch (IOException e) {
+                        throw new java.io.UncheckedIOException(e);
+                    }
+                }
+                return false;
+            }).build());
+            eq(4L, report.unresolvedConflicts(), "local changes must conflict");
+            eq(0L, report.downloaded() + report.deletedLocal(), "no stale actions reported");
+            eq("mine", Files.readString(local.resolve("appeared")), "new local file retained");
+            eq("edit", Files.readString(local.resolve("update")), "edit not overwritten");
+            eq("edit", Files.readString(local.resolve("remove")), "edit not deleted");
+            eq("base", Files.readString(local.resolve("touched")), "mtime change not ignored");
+            eq(before, syncEntries(local), "conflicted baselines unchanged");
+            check(names(local).stream().noneMatch(n -> n.startsWith(".wps-sync-tmp-")), "no temp files left");
+            sync.sync(SyncOptions.builder().conflictPolicy(ConflictPolicy.PREFER_LOCAL).build());
+            eq("edit", text(srv.content(srv.fileId(g, 0, "remove"))), "fresh pass uploads surviving edit");
         } finally {
             deleteTree(local);
         }

@@ -95,6 +95,8 @@ struct InMemoryS3State {
     head_counter_for_target: usize,
     strict_multipart_conditions: bool,
     complete_fault: Option<(String, CompleteFault)>,
+    // One 503 on the nth matching object request (method, key prefix, n).
+    fail_once: Option<(Method, String, usize)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -299,6 +301,18 @@ fn start_controlled_s3_server(
                         .body(Body::empty())
                         .unwrap();
                 };
+
+                if let Some((verb, prefix, remaining)) = &mut guard.fail_once {
+                    if method == *verb && key.starts_with(prefix.as_str()) {
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            guard.fail_once = None;
+                            record(&mut guard, StatusCode::SERVICE_UNAVAILABLE, None, None, 0);
+                            return Response::builder().status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(Body::empty()).unwrap();
+                        }
+                    }
+                }
 
                 // CreateMultipartUpload: POST ?uploads
                 if method == Method::POST && qmap.contains_key("uploads") {
@@ -680,6 +694,92 @@ fn start_controlled_s3_server(
     })?;
 
     Ok((endpoint, state, rt, tx))
+}
+
+enum JournalFault { Preflight, Archive, FinalCheck, TargetRequest }
+
+fn bidirectional_journal_fault(action: &str, fault: JournalFault) -> Result<()> {
+    ensure_synthetic_env();
+    let bucket = "w29-s3-journal";
+    let (endpoint, state, _rt, shutdown) = start_controlled_s3_server(bucket)?;
+    let cfg = s3_test_config(&endpoint, bucket, "/bidir", &[]);
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("root");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir(&root)?;
+    fs::create_dir(&state_dir)?;
+    let opts = BidirectionalOptions { delete_remote: true, ..Default::default() };
+    let sync = |init| -> Result<()> {
+        let pre = Direct::preflight_index(&root, &state_dir, init)?;
+        Direct::open_bidirectional(&root, &state_dir, &cfg, init, opts, pre)?.sync(true)
+    };
+    let journal = || -> Result<Vec<String>> {
+        let db = rusqlite::Connection::open(state_dir.join("direct.db"))?;
+        let mut q = db.prepare("SELECT state FROM direct_bidirectional_journal_v1
+            WHERE path='item' AND (action=?1 OR state='PENDING') ORDER BY state")?;
+        let rows = q.query_map([action], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    };
+    fs::write(root.join("item"), b"old")?;
+    sync(true)?;
+    let delete = action == "DELETE_REMOTE";
+    if delete { fs::remove_file(root.join("item"))?; } else { fs::write(root.join("item"), b"new")?; }
+    let key = "bidir/files/item";
+    // GET 1 discovers the file, 2 re-observes it, 3 copies it into the archive.
+    // GET 4 verifies the published PUT receipt or rechecks the target BEFORE DELETE.
+    let published = !delete && matches!(fault, JournalFault::FinalCheck);
+    let dispatched = published || matches!(fault, JournalFault::TargetRequest);
+    let archive = if delete { "deleted-" } else { "previous-" };
+    {
+        let mut g = state.lock().unwrap();
+        g.events.clear();
+        g.fail_once = Some(match fault {
+            JournalFault::Preflight => (Method::GET, key.into(), 2),
+            JournalFault::Archive => (Method::PUT, format!("bidir/.cloudsync-direct/bidirectional-archive/{archive}"), 1),
+            JournalFault::FinalCheck => (Method::GET, key.into(), 4),
+            JournalFault::TargetRequest => (if delete { Method::DELETE } else { Method::PUT }, key.into(), 1),
+        });
+    }
+    assert!(sync(false).is_err());
+    {
+        let g = state.lock().unwrap();
+        assert!(g.fail_once.is_none());
+        assert_eq!(g.objects[key].bytes, if published { b"new" } else { b"old" });
+        let target = format!("/{bucket}/{key}");
+        assert_eq!(g.events.iter().filter(|e| e.path == target
+            && matches!(e.method.as_str(), "PUT" | "DELETE")).count(), usize::from(dispatched));
+    }
+    assert_eq!(journal()?, [if dispatched { "PENDING" } else { "ROLLED_BACK" }]);
+    sync(false)?;
+    let g = state.lock().unwrap();
+    if dispatched {
+        assert_eq!(journal()?, ["PENDING"]);
+        assert_eq!(g.objects[key].bytes, if published { b"new" } else { b"old" });
+    } else {
+        assert_eq!(journal()?, ["ROLLED_BACK", "SETTLED"]);
+        assert_eq!(g.objects.get(key).map(|o| o.bytes.as_slice()), (!delete).then_some(&b"new"[..]));
+    }
+    let _ = shutdown.send(());
+    Ok(())
+}
+
+#[test]
+fn w29_s3_journal_update_preflight() -> Result<()> { bidirectional_journal_fault("PUSH_UPDATE", JournalFault::Preflight) }
+#[test]
+fn w29_s3_journal_update_archive() -> Result<()> { bidirectional_journal_fault("PUSH_UPDATE", JournalFault::Archive) }
+#[test]
+fn w29_s3_journal_delete_preflight() -> Result<()> { bidirectional_journal_fault("DELETE_REMOTE", JournalFault::Preflight) }
+#[test]
+fn w29_s3_journal_delete_archive() -> Result<()> { bidirectional_journal_fault("DELETE_REMOTE", JournalFault::Archive) }
+#[test]
+fn w29_s3_journal_delete_final_check() -> Result<()> { bidirectional_journal_fault("DELETE_REMOTE", JournalFault::FinalCheck) }
+#[test]
+fn w29_s3_journal_update_after_put_stays_pending() -> Result<()> { bidirectional_journal_fault("PUSH_UPDATE", JournalFault::FinalCheck) }
+
+#[test]
+fn w29_s3_journal_target_503_stays_pending() -> Result<()> {
+    bidirectional_journal_fault("PUSH_UPDATE", JournalFault::TargetRequest)?;
+    bidirectional_journal_fault("DELETE_REMOTE", JournalFault::TargetRequest)
 }
 
 #[test]

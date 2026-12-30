@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(super) struct Hashes {
@@ -163,10 +163,29 @@ pub(super) fn snapshot(w: &Workspace, path: &str, expected: &Entry) -> Result<(F
     Ok((stage, hashes))
 }
 
+/// Own cleanup between NamedTempFile::keep and the durable apply journal.
+pub(super) struct DownloadStage {
+    pub(super) name: String,
+    path: PathBuf,
+    pub(super) journaled: bool,
+}
+
+impl Drop for DownloadStage {
+    fn drop(&mut self) {
+        if !self.journaled {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Ownership of the stage passes to the caller only after both metadata and
 /// bytes agree. Workspace::apply verifies the BLAKE3 again before publication,
 /// and hard-linking preserves the native remote `modifiedTime` applied below.
-pub(super) fn download(client: &Client, w: &Workspace, item: &Item) -> Result<(String, Entry)> {
+pub(super) fn download(
+    client: &Client,
+    w: &Workspace,
+    item: &Item,
+) -> Result<(DownloadStage, Entry)> {
     super::listing::validate_metadata(item)?;
     ensure!(
         valid_id(&item.id)
@@ -240,8 +259,13 @@ pub(super) fn download(client: &Client, w: &Workspace, item: &Item) -> Result<(S
         .and_then(|s| s.to_str())
         .context("invalid download stage name")?
         .to_owned();
-    stage.keep().map_err(|err| err.error)?;
-    Ok((leaf, hashes.entry))
+    let (_, path) = stage.keep().map_err(|err| err.error)?;
+    let stage = DownloadStage {
+        name: leaf,
+        path,
+        journaled: false,
+    };
+    Ok((stage, hashes.entry))
 }
 
 #[cfg(test)]

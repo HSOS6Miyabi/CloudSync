@@ -350,6 +350,7 @@ impl Workspace {
         let owner=WpsSessionCacheOwner{workspace:self.clone(),root_id,work_id,state_id,leases,work_lock,state_lock};
         owner.verify()?;Ok(owner)
     }
+    pub(crate) fn root_identity(&self)->&str{&self.identity}
     pub(crate) fn require_exclusive_owner(&self)->Result<()>{
         ensure!(self._locks.is_some(),"exclusive workspace owner required; shared reader cannot recover");
         self.verify()

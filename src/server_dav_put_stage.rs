@@ -841,6 +841,9 @@ fn commit_dav_put_stage(
         current_indexed == *old_indexed,
         "indexed baseline changed during DAV PUT"
     );
+    if !current_indexed.exists() {
+        ensure!(!db.has_case_collision(&stage.name)?, "case collision in WebDAV destination");
+    }
     let now_actual = s.w.inspect(&stage.name, None, true)?;
     ensure!(
         now_actual.same(&stage.old)
@@ -987,7 +990,6 @@ pub(super) async fn handle_dav_put(
         let v = s.clone();
         let target_name = name.clone();
         let checked = blocking(move || {
-            v.refresh(false)?;
             let db = v.db.lock().unwrap();
             if let Some(n) = len {
                 crate::storage::check_live(&db, &v.storage, db.entry(&target_name)?.size, n)?;
@@ -1019,6 +1021,10 @@ pub(super) async fn handle_dav_put(
             return Ok(PutPreflight::Directory);
         }
         let old_indexed = db.entry(&target_name)?;
+        // The targeted refresh above can recover an earlier namespace change.
+        if !old_indexed.exists() {
+            ensure!(!db.has_case_collision(&target_name)?, "case collision in WebDAV destination");
+        }
         let epoch = db.epoch()?;
         ensure!(
             old_actual.same(&old_indexed)

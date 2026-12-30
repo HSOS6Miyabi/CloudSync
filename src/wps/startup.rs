@@ -73,6 +73,16 @@ pub fn tag(stage:Stage,error:Error)->Error{
     let fault=classify(stage,&error);error.context(fault)
 }
 pub fn explicit(stage:Stage,code:Code)->Error{Fault{stage,code,metadata_type:None}.into()}
+#[derive(Debug)]
+struct LocalRootMismatch;
+impl std::fmt::Display for LocalRootMismatch{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str("The local folder does not match this WPS index. Nothing was changed. Put the original folder back or use a new index directory.")
+    }
+}
+pub(super) fn local_root_mismatch(detail:String)->Error{
+    explicit(Stage::Binding,Code::BindingInvalid).context(detail).context(LocalRootMismatch)
+}
 // Only callers with an already-observed durable unresolved row may use this.
 // Retain the old private reason for callers/tests, but public output is closed.
 pub(crate) fn reconciliation_required(message:&'static str)->Error{
@@ -92,6 +102,8 @@ pub fn step<T>(phase:Stage,run:impl FnOnce()->Result<T>)->Result<T>{
 pub fn report_failure(error:Error)->Error{
     let fault=classify(Stage::Synchronization,&error);
     eprintln!("STARTUP ERROR {}",payload(fault));
+    // Keep the fixed recovery guidance, never the private index path.
+    if error.is::<LocalRootMismatch>(){return Error::new(fault).context(LocalRootMismatch)}
     fault.into()
 }
 pub fn retry_failure(error:&Error)->Fault{

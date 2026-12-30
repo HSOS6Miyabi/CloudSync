@@ -420,6 +420,48 @@ fn delta_and_resume(){
     put(&s.w.root,"large",&new);s.refresh(true).unwrap();c.sync_once(true).unwrap();assert_eq!(get(&c.w.root,"large"),new);
     let _=stop.send(());
 }
+#[cfg(unix)]
+fn download_stage(c:&Client,p:&str,bytes:&[u8])->std::path::PathBuf{
+    c.w.work.join(format!("download-{}",digest(format!("{p}\0{}",digest(bytes)).as_bytes())))
+}
+#[cfg(unix)]
+#[test]
+fn download_stage_left_linked_after_publish_preserves_renamed_file(){
+    use std::{io::Write,os::unix::fs::MetadataExt};
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"c",&url);
+    put(&s.w.root,"a.txt",b"remote");s.refresh(true).unwrap();c.sync_once(true).unwrap();
+    let live=c.w.root.join("a.txt");let draft=c.w.root.join("draft.tmp");
+    // A crash after finish but before unlink also precedes finish_reconcile:
+    // neither the common nor the observed entry has been saved yet.
+    fs::hard_link(&live,download_stage(&c,"a.txt",b"remote")).unwrap();
+    c.db.save_reconciled("a.txt",&Entry::default(),Some(&Entry::default())).unwrap();
+    fs::rename(&live,&draft).unwrap();
+    fs::OpenOptions::new().append(true).open(&draft).unwrap().write_all(b" edits").unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(fs::read(&draft).unwrap(),b"remote edits");
+    assert_eq!(fs::read(&live).unwrap(),b"remote");
+    assert_ne!(fs::metadata(&draft).unwrap().ino(),fs::metadata(&live).unwrap().ino());
+    let _=stop.send(());
+}
+#[cfg(unix)]
+#[test]
+fn download_stage_rejects_symlink_and_resumes_regular_partial(){
+    use std::os::unix::fs::{symlink,MetadataExt};
+    let(t,s,url,stop)=fixture();let mut c=client(t.path(),"c",&url);
+    let bytes=vec![7;MAX_CHUNK+1];let stage=download_stage(&c,"a.txt",&bytes);
+    put(&s.w.root,"a.txt",&bytes);s.refresh(true).unwrap();
+    let draft=c.w.root.join("draft.tmp");fs::write(&draft,b"private").unwrap();
+    symlink(&draft,&stage).unwrap();
+    let result=c.sync_once(true);
+    assert!(fs::read(&draft).unwrap()==b"private");
+    assert!(result.is_err()&&c.db.pending().unwrap().is_none());
+    fs::remove_file(&stage).unwrap();fs::write(&stage,&bytes[..MAX_CHUNK]).unwrap();
+    let partial=fs::File::open(&stage).unwrap();
+    c.sync_once(true).unwrap();
+    assert_eq!(partial.metadata().unwrap().ino(),fs::metadata(c.w.root.join("a.txt")).unwrap().ino());
+    assert!(get(&c.w.root,"a.txt")==bytes);
+    let _=stop.send(());
+}
 #[test]
 fn dav_http(){
     let(t,s,url,stop)=fixture();
@@ -611,6 +653,77 @@ fn type_replacement_and_remote_child_conflict(){
     let found=fs::read_dir(&s.w.root).unwrap().filter_map(Result::ok).any(|d|d.file_name().to_string_lossy().starts_with("CloudSync-conflict-")&&fs::read(d.path().join("tree")).is_ok_and(|x|x==b"local replacement"));
     assert!(found);
     let _=stop.send(());
+}
+
+#[cfg(target_os="linux")]
+mod case_only_rename{
+    use super::*;
+    use cloudsync::{client::SyncFailures,clientdb};
+
+    fn settle(c:&mut Client){
+        let mut errors=Vec::new();
+        for _ in 0..4{
+            match c.sync_once(true){
+                // Retry only per-path failures, never a failed journal replay.
+                Err(e)=>{assert!(e.is::<SyncFailures>(),"{e:#}");errors.push(e);}
+                Ok(()) if !clientdb::has_pending(&c.db).unwrap()=>return,
+                Ok(())=>{},
+            }
+        }
+        panic!("case rename did not settle: {errors:?} {:?}",c.db.client_state().unwrap());
+    }
+    fn check_idle(c:&mut Client,s:&Server){
+        let snapshot=s.db.lock().unwrap().snapshot().unwrap();
+        let state=c.db.client_state().unwrap();
+        assert_eq!(state.seq,snapshot.seq);assert_eq!(state.remote,snapshot.entries);
+        assert_eq!(state.base,snapshot.entries);assert!(state.observed.keys().eq(snapshot.entries.keys()));
+        assert!(c.db.pending().unwrap().is_none());
+        assert_eq!(c.db.db.query_row("SELECT COUNT(*) FROM client_operations",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let count=c.db.recent_activity().unwrap().len();
+        c.sync_once(true).unwrap();
+        assert!(!clientdb::has_pending(&c.db).unwrap());
+        assert_eq!(c.db.recent_activity().unwrap().len(),count);
+        assert_eq!(s.db.lock().unwrap().seq().unwrap(),snapshot.seq);
+    }
+    fn exercise(from:&str,to:&str,files:&[(&str,&[u8])]){
+        let(t,s,url,stop)=fixture();let mut a=client(t.path(),"a",&url);let mut b=client(t.path(),"b",&url);
+        for &(suffix,bytes) in files{put(&s.w.root,&format!("{from}{suffix}"),bytes);}
+        s.refresh(true).unwrap();a.sync_once(true).unwrap();b.sync_once(true).unwrap();
+        for &(suffix,bytes) in files{
+            let path=format!("{from}{suffix}");
+            assert_eq!(get(&a.w.root,&path),bytes);assert_eq!(get(&b.w.root,&path),bytes);
+        }
+        let before=s.db.lock().unwrap().snapshot().unwrap();
+        fs::rename(a.w.root.join(from),a.w.root.join(to)).unwrap();
+        settle(&mut a);
+        let indexed=s.db.lock().unwrap().local_entries().unwrap();
+        let page=s.db.lock().unwrap().page(&before.epoch,before.seq).unwrap();
+        assert!(!page.reset);assert_eq!(indexed.len(),before.entries.len());
+        for (old,entry) in &before.entries{
+            let new=old.replacen(from,to,1);
+            assert!(indexed[&new].same(entry),"{new}");
+            // The peer must be able to replay every prefix of the journal.
+            let removed=page.changes.iter().find(|ch|ch.path==*old&&!ch.entry.exists()).unwrap();
+            let created=page.changes.iter().find(|ch|ch.path==new&&ch.entry.exists()).unwrap();
+            assert!(removed.seq<created.seq,"{old} -> {new}");
+        }
+        let check=|w:&Workspace|{
+            let disk=w.scan(&Entries::new(),true).unwrap();
+            assert!(disk.keys().eq(indexed.keys()),"{disk:?}");
+            for &(suffix,bytes) in files{assert_eq!(get(&w.root,&format!("{to}{suffix}")),bytes);}
+        };
+        check(&s.w);check(&a.w);check_idle(&mut a,&s);
+        settle(&mut b);check(&b.w);check_idle(&mut b,&s);
+        put(&b.w.root,"from-b",b"peer");b.sync_once(true).unwrap();a.sync_once(true).unwrap();
+        assert_eq!(get(&a.w.root,"from-b"),b"peer");
+        put(&a.w.root,"from-a",b"reply");a.sync_once(true).unwrap();b.sync_once(true).unwrap();
+        assert_eq!(get(&b.w.root,"from-a"),b"reply");
+        let _=stop.send(());
+    }
+    #[test]
+    fn file(){exercise("foo.txt","Foo.txt",&[("",b"original")]);}
+    #[test]
+    fn directory(){exercise("Docs","docs",&[("/one.txt",b"one"),("/two.txt",b"two")]);}
 }
 
 #[test]

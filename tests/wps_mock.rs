@@ -1900,6 +1900,147 @@ fn desktop_first_use_wps_loopback_uploads_real_bytes() {
     assert!(index.is_dir());
 }
 
+fn check_wps_root_replacement(legacy: bool) {
+    let h = Harness::empty();
+    h.server.fixture_add_file(ROOT_ID, "a.txt", b"first");
+    h.server.fixture_add_file(ROOT_ID, "b.txt", b"second");
+    sync_ok(&h, &mut h.open_upload());
+    let original = h.server.remote_tree(ROOT_ID, "Root");
+    assert_eq!(local_files(&h.root), original);
+    let downloads = h.server.blob_downloads();
+    let db = rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    let baseline = || {
+        let mut q = db.prepare("SELECT path,data FROM wps_base ORDER BY path").unwrap();
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    let before = baseline();
+    assert_eq!(before.len(), 2);
+    if legacy {
+        assert_eq!(db.execute("DELETE FROM wps_meta WHERE key='local_root_v1'", []).unwrap(), 1);
+    }
+    let saved = h.temp.path().join("original");
+    fs::rename(&h.root, &saved).unwrap();
+    fs::create_dir(&h.root).unwrap();
+    reset_requests(&h);
+    // The owned listener also permits actual delete submissions to the mock.
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    let reopened = WpsSync::open_owned_loopback_fixture(&h.temp, &h.server.fixture_listener);
+    #[cfg(not(feature="owned-wps-loopback-fixture"))]
+    let reopened = h.try_open(&h.config);
+    let error = match reopened {
+        Err(error) => format!("{error:#}"),
+        Ok(mut wrong) => {
+            let pass = wrong.sync(true);
+            panic!("replacement accepted: {pass:?}, remote deletes: {:?}", h.server.delete_requests());
+        }
+    };
+    assert!(error.contains("local folder") && error.contains("new index directory"), "{error}");
+    assert_eq!(fs::read_dir(&h.root).unwrap().count(), 0);
+    assert_eq!(baseline(), before);
+    assert!(h.server.requests().iter().all(|r| r.method == "GET" || r.path == "/passport/secure/api/grant_token"));
+    assert_eq!(h.server.remote_tree(ROOT_ID, "Root"), original);
+    let bound = || db.query_row("SELECT EXISTS(SELECT 1 FROM wps_meta WHERE key='local_root_v1')", [], |r| r.get::<_, bool>(0)).unwrap();
+    assert_eq!(bound(), !legacy);
+
+    fs::remove_dir(&h.root).unwrap();
+    fs::rename(&saved, &h.root).unwrap();
+    sync_ok(&h, &mut h.open_upload());
+    assert!(bound());
+    assert_eq!(baseline(), before);
+    assert_eq!(local_files(&h.root), original);
+    assert_eq!(h.server.blob_downloads(), downloads);
+    assert!(h.server.delete_requests().is_empty());
+    assert_no_remote_write(&h);
+}
+
+#[test]
+fn wps_host_root_rejects_empty_replacement_and_resumes_original() {
+    check_wps_root_replacement(false);
+}
+
+#[test]
+fn wps_host_root_legacy_requires_tracked_item_before_adoption() {
+    check_wps_root_replacement(true);
+}
+
+#[test]
+fn wps_host_root_legacy_checks_tracked_items_not_just_nonempty_root() {
+    let h = Harness::new();
+    sync_ok(&h, &mut h.open());
+    let db = rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    assert_eq!(db.execute("DELETE FROM wps_meta WHERE key='local_root_v1'", []).unwrap(), 1);
+    fs::rename(h.root.join("Root"), h.temp.path().join("saved")).unwrap();
+    h.write_local("Root/untracked.txt", b"unrelated");
+    let error = h.try_open(&h.config).err().expect("no tracked items remain");
+    assert!(format!("{error:#}").contains("no tracked items"));
+    // A single tracked directory suffices, even without either file.
+    fs::create_dir(h.root.join("Root/docs")).unwrap();
+    drop(h.open());
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_meta WHERE key='local_root_v1'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_no_remote_write(&h);
+}
+
+#[test]
+fn wps_host_root_fresh_index_follows_directory_rename() {
+    let h = Harness::empty();
+    let mut sync = h.open();
+    let db = rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    let binding = || {
+        let raw: String = db.query_row("SELECT value FROM wps_meta WHERE key='local_root_v1'", [], |r| r.get(0)).unwrap();
+        serde_json::from_str::<Value>(&raw).unwrap()
+    };
+    let first = binding();
+    assert!(!first["identity"].as_str().unwrap().is_empty());
+    assert_eq!(first["path"], json!(h.root.canonicalize().unwrap()));
+    assert!(baseline_rows(&h.state).is_empty());
+    sync_ok(&h, &mut sync);
+    drop(sync);
+    // A missing selection under the same root is still recreated normally.
+    fs::remove_dir(h.root.join("Root")).unwrap();
+    let id = h.server.fixture_add_file(ROOT_ID, "a.txt", b"first");
+    sync_ok(&h, &mut h.open());
+    let moved = h.temp.path().join("renamed");
+    fs::rename(&h.root, &moved).unwrap();
+    sync_ok(&h, &mut WpsSync::open(&moved, &h.state, &h.config).unwrap());
+    assert_eq!(binding()["identity"], first["identity"]);
+    assert_eq!(binding()["path"], json!(moved.canonicalize().unwrap()));
+    assert_eq!(fs::read(moved.join("Root/a.txt")).unwrap(), b"first");
+    assert_eq!(h.server.blob_downloads(), vec![id]);
+    assert_no_remote_write(&h);
+}
+
+#[test]
+fn wps_host_root_cli_rejects_replacement_even_with_lock_and_tracked_names() {
+    let h = Harness::new();
+    sync_ok(&h, &mut h.open());
+    fs::rename(&h.root, h.temp.path().join("original")).unwrap();
+    h.write_local(".cloudsync-work/instance.lock", b"");
+    h.write_local("Root/hello.txt", b"hello from remote\n");
+    let storage = h.temp.path().join("storage.json");
+    fs::write(&storage, serde_json::to_vec(&h.config).unwrap()).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .arg("wps").arg("--root").arg(&h.root).arg("--state").arg(&h.state)
+        .arg("--storage").arg(storage).arg("--once").env_remove("CLOUDSYNC_WPS_COOKIE").output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains("binding-invalid") && stderr.contains("Nothing was changed") && stderr.contains("new index directory"), "{stderr}");
+    assert!(!stderr.contains(h.temp.path().file_name().unwrap().to_str().unwrap()));
+    assert_no_remote_write(&h);
+}
+
+#[test]
+fn wps_host_root_write_failure_rolls_back_first_binding() {
+    let h = Harness::empty();
+    let db = rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY CHECK(key!='local_root_v1'),value TEXT NOT NULL)").unwrap();
+    let error = h.try_open(&h.config).err().expect("root binding insert must fail");
+    assert!(format!("{error:#}").contains("CHECK constraint failed"));
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_meta", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert!(!h.root.join("Root").exists());
+    assert_no_remote_write(&h);
+}
+
 /// A desktop-profile CLI registration must remain bound to the original
 /// workspace directory identity across disconnects. Replacing that directory
 /// at the same path must fail at startup before the ordinary WPS sync can

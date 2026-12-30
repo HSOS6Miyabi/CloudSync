@@ -324,6 +324,16 @@ impl Sync {
             .transpose()?
             .unwrap_or_default();
         let mut local = self.local.scan_included(&rules)?;
+        // An unmounted volume can leave an empty directory at the same path.
+        // Check the committed identities before a resync can clear the baseline.
+        for (path, tracked) in self.state.baseline.iter().filter(|(_, e)| e.folder) {
+            if let Some(entry) = local.get(path).filter(|e| e.folder) {
+                ensure!(
+                    entry.local_id == tracked.local_id,
+                    "OneDrive tracked directory was replaced: {path}"
+                );
+            }
+        }
         let mut baseline = self.state.baseline.clone();
         if snapshot.resync_upload {
             // Graph requests that all divergent local copies be preserved,

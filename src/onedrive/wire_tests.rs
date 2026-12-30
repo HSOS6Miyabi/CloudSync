@@ -39,6 +39,7 @@ struct Graph {
     rev: usize,
     polls: Vec<Option<usize>>,
     downloads: usize,
+    delete_requests: usize,
     fail_page: bool,
     expire: bool,
     nested_resync: bool,
@@ -164,6 +165,9 @@ impl Graph {
     }
 
     fn request(&mut self, method: Method, uri: Uri, headers: HeaderMap, data: Bytes) -> Response {
+        if method == Method::DELETE {
+            self.delete_requests += 1;
+        }
         let decoded = percent_encoding::percent_decode_str(uri.path())
             .decode_utf8()
             .unwrap();
@@ -767,6 +771,45 @@ fn pause_stop_and_exclusions_do_not_advance_or_lose_changes() -> Result<()> {
     f.open(false)?.sync_once()?;
     assert_eq!(fs::read(f.root.join("hidden.txt"))?, b"cloud");
     assert_eq!(f.remote().files.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn replaced_tracked_directory_cannot_recycle_children() -> Result<()> {
+    let f = Fixture::new("business")?;
+    f.remote().folder("root", "dir", "reports");
+    f.remote().put_in("dir", "a", "a.txt", b"first");
+    f.remote().put_in("dir", "b", "b.txt", b"second");
+    f.open(true)?.sync_once()?;
+    let index = f.state.join("onedrive-v1.json");
+    let checkpoint = fs::read(&index)?;
+    let dir = f.root.join("reports");
+    let original = f._tmp.path().join("retained");
+    fs::rename(&dir, &original)?;
+    fs::create_dir(&dir)?;
+
+    let mut sync = f.open(false)?;
+    // Neither disabling deletion nor a Graph upload-differences resync can adopt the stand-in.
+    for (delete_remote, expire) in [(true, false), (false, false), (true, true)] {
+        sync.set_deletions(false, delete_remote);
+        f.remote().expire = expire;
+        f.remote().upload_differences = expire;
+        let result = sync.sync_once();
+        assert_eq!(f.remote().delete_requests, 0);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "OneDrive tracked directory was replaced: reports"
+        );
+        assert_eq!(fs::read(&index)?, checkpoint);
+    }
+
+    fs::remove_dir(&dir)?;
+    fs::rename(original, &dir)?;
+    sync.sync_once()?;
+    let graph = f.remote();
+    assert_eq!(graph.delete_requests, 0);
+    assert_eq!(graph.changes.len(), 3);
+    assert_eq!(graph.downloads, 2);
     Ok(())
 }
 

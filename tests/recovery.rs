@@ -58,18 +58,51 @@ async fn partially_uploaded_file_survives_server_restart(){
 }
 
 struct Running{url:String,stop:tokio::sync::oneshot::Sender<()>,join:JoinHandle<()>}
-fn serve(s:Server,addr:String)->Running{
+fn serve(s:Server,addr:String)->Running{serve_router(s.router(),addr)}
+fn serve_router(app:Router,addr:String)->Running{
     let (tx,rx)=mpsc::channel();let (stop,done)=tokio::sync::oneshot::channel();
     let join=std::thread::spawn(move||{
         tokio::runtime::Runtime::new().unwrap().block_on(async{
             let l=tokio::net::TcpListener::bind(&addr).await.unwrap();
             tx.send(format!("http://{}",l.local_addr().unwrap())).unwrap();
-            axum::serve(l,s.router()).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+            axum::serve(l,app).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
         });
     });
     Running{url:rx.recv().unwrap(),stop,join}
 }
 impl Running{fn finish(self){let _=self.stop.send(());self.join.join().unwrap();}}
+
+#[test]
+fn rename_during_replacement_download_leaves_no_pending_apply(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("server");let local=t.path().join("client");
+    let state=t.path().join("client-index");fs::create_dir(&root).unwrap();fs::create_dir(&local).unwrap();
+    let s=Server::open(&root,&t.path().join("server-index"),TOKEN.into()).unwrap();
+    // Seed by upload so the first chunk GET is inside the replacement pull,
+    // after the old file was inspected and before the download can finish.
+    let peer=local.clone();let once=std::sync::Arc::new(std::sync::Once::new());
+    let app=s.router().layer(axum::middleware::from_fn(move|req:axum::extract::Request,next:axum::middleware::Next|{
+        if req.uri().path()=="/v1/chunk"{
+            once.call_once(||fs::rename(peer.join("a.txt"),peer.join("draft.tmp")).unwrap());
+        }
+        next.run(req)
+    }));
+    let running=serve_router(app,"127.0.0.1:0".into());
+    let open=||Client::open(&local,&state,running.url.clone(),TOKEN.into(),false);
+    let mut c=open().unwrap();fs::write(local.join("a.txt"),b"old").unwrap();c.sync_once(true).unwrap();
+    fs::write(root.join("a.txt"),b"replacement").unwrap();s.refresh(true).unwrap();
+    let err=c.sync_once(true).unwrap_err();
+    assert!(err.is::<cloudsync::client::SyncFailures>());
+    assert!(!local.join("a.txt").exists());assert_eq!(fs::read(local.join("draft.tmp")).unwrap(),b"old");
+    let pending=c.db.pending().unwrap();drop(c);
+    let reopened=open();
+    assert!(pending.is_none(),"pending after {err}; reopen error: {:?}",reopened.as_ref().err());
+    assert_eq!(err.to_string(),"a.txt: local file changed");
+    let mut c=reopened.unwrap();fs::write(local.join("other.txt"),b"unrelated").unwrap();c.sync_once(true).unwrap();
+    assert_eq!(fs::read(local.join("draft.tmp")).unwrap(),b"old");
+    assert_eq!(fs::read(local.join("a.txt")).unwrap(),b"replacement");
+    assert_eq!(fs::read(root.join("other.txt")).unwrap(),b"unrelated");
+    drop(c);running.finish();
+}
 
 #[test]
 fn offline_changes_on_both_peers_survive_reopening(){

@@ -1386,7 +1386,44 @@ pub struct RemoteDataPackHeadWire {
     pub pack_etags: BTreeMap<String, String>,
 }
 
+#[derive(Debug)]
+pub struct PackCapacityHold {
+    object: &'static str,
+    bytes: u64,
+    limit: u64,
+}
+
+impl std::fmt::Display for PackCapacityHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Direct S3 {} capacity HOLD: {} bytes exceeds {} byte limit",
+            self.object, self.bytes, self.limit)
+    }
+}
+
+impl std::error::Error for PackCapacityHold {}
+
+impl PackCapacityHold {
+    pub(crate) fn check(object: &'static str, bytes: u64, limit: u64) -> Result<()> {
+        if bytes > limit {
+            return Err(Self { object, bytes, limit }.into());
+        }
+        Ok(())
+    }
+}
+
+// Strong ETags allow printable ASCII including backslashes. Both the quotes
+// and every backslash cost two bytes in JSON, in either serialization mode.
+pub(crate) fn max_json_etag() -> String {
+    format!("\"{}\"", "\\".repeat(super::S3_STRONG_ETAG_MAX_BYTES - 2))
+}
+
 impl RemoteDataPackHeadWire {
+    pub(crate) fn bounded_bytes(&self) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self)?;
+        PackCapacityHold::check("Data pack head", bytes.len() as u64, HEAD_POINTER_MAX_BYTES)?;
+        Ok(bytes)
+    }
+
     fn validate(&self, binding_id: &str, repo_id: &str) -> Result<()> {
         ensure!(
             self.schema == 1
@@ -1458,6 +1495,13 @@ pub struct PackBaselineRecord {
     pub head: Head,
     pub pack_etags: BTreeMap<String, String>,
     pub committed_logical_ids: Vec<String>,
+}
+
+impl PackBaselineRecord {
+    fn check_size(&self) -> Result<()> {
+        PackCapacityHold::check("Data pack baseline", serde_json::to_vec_pretty(self)?.len() as u64,
+            HEAD_POINTER_MAX_BYTES)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2097,6 +2141,7 @@ impl DirectS3DataPackSession {
                 .map(|e| e.identity.logical_id.clone())
                 .collect(),
         };
+        record.check_size()?;
         write_json_atomic_replace(&self.latest_baseline_path(), &record)?;
         self.clear_active_journal_after_verified_baseline()?;
         Ok(record)
@@ -2113,8 +2158,32 @@ impl DirectS3DataPackSession {
         codec: &impl RecordCodec,
         fault: PackFaultBoundary,
     ) -> Result<PackPublishOutcome> {
+        let (outcome, _) = self.publish_directory_batch_with_entries(
+            inputs, desired_format, encrypted, key_version, pack_target_bytes, codec, fault,
+        )?;
+        Ok(outcome)
+    }
+
+    // In-memory handoff only: keep the serialized P6 receipt unchanged and
+    // avoid fetching the manifest again after retiring the active journal.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_directory_batch_with_entries(
+        &self,
+        inputs: &[LogicalPackInput],
+        desired_format: Format,
+        encrypted: bool,
+        key_version: Option<u32>,
+        pack_target_bytes: usize,
+        codec: &impl RecordCodec,
+        fault: PackFaultBoundary,
+    ) -> Result<(PackPublishOutcome, BTreeMap<String, Entry>)> {
         ensure!(!self.v2_only,"v2 Pack requires the typed SQL dispatch path");
-        self.publish_directory_batch_inner(inputs,desired_format,encrypted,key_version,pack_target_bytes,codec,fault,&mut P6Mutation::legacy())
+        let mut entries = BTreeMap::new();
+        let outcome = self.publish_directory_batch_inner(
+            inputs, desired_format, encrypted, key_version, pack_target_bytes, codec, fault,
+            &mut P6Mutation::legacy(), &mut entries,
+        )?;
+        Ok((outcome, entries))
     }
 
     #[cfg(windows)]
@@ -2122,7 +2191,7 @@ impl DirectS3DataPackSession {
         ->Result<(Self,CommittedPackGenerationReceipt,DispatchArmedV2<'a,'w,'s>,P6V2RetainedReceipts)>{
         armed.verify_pack_inputs(inputs)?;let session=Self::open_v2(armed.created_witness())?;
         let mut mutation=P6Mutation::v2(armed);
-        let result=session.publish_directory_batch_inner(inputs,Format::Raw,false,None,8*1024*1024,codec,PackFaultBoundary::None,&mut mutation)?;
+        let result=session.publish_directory_batch_inner(inputs,Format::Raw,false,None,8*1024*1024,codec,PackFaultBoundary::None,&mut mutation,&mut BTreeMap::new())?;
         let PackPublishOutcome::Committed(receipt)=result else{bail!("v2 Pack not committed; HOLD")};
         let(gate,retained)=mutation.finish_v2()?;Ok((session,receipt,gate,retained))
     }
@@ -2138,6 +2207,7 @@ impl DirectS3DataPackSession {
         codec: &impl RecordCodec,
         fault: PackFaultBoundary,
         mutation:&mut P6Mutation<'_,'_,'_>,
+        committed_entries: &mut BTreeMap<String, Entry>,
     ) -> Result<PackPublishOutcome> {
         self.verify_active()?;
         ensure!(
@@ -2315,6 +2385,45 @@ impl DirectS3DataPackSession {
         let proposal_id = random_hex32()?;
         let scope_now = self.build_scope(prior_head.clone())?;
 
+        // Bound both encodings before creating an intent or uploading anything.
+        // All fields except the new ETags and fixed-width head digest are known.
+        let mut head_wire = RemoteDataPackHeadWire {
+            schema: 1,
+            domain: "data-pack-v1".into(),
+            repo_id: self.repo_id.clone(),
+            binding_id: self.binding_id.clone(),
+            generation: manifest.generation,
+            manifest: HistoricalSeal {
+                generation: manifest.generation,
+                digest: sealed_manifest_digest.clone(),
+                bytes: sealed_manifest.len() as u64,
+                etag: max_json_etag(),
+            },
+            predecessor_head_etag: prior_head.as_ref().map(|h| h.etag.clone()),
+            predecessor_manifest_digest: prior_head.as_ref().map(|h| h.manifest.digest.clone()),
+            pack_etags: all_pack_etags.clone(),
+        };
+        for st in &qualified_stages {
+            head_wire.pack_etags.insert(st.info().id.clone(), max_json_etag());
+        }
+        let mut baseline = PackBaselineRecord {
+            schema: 1,
+            proposal_id: proposal_id.clone(),
+            generation: manifest.generation,
+            head: Head {
+                etag: max_json_etag(),
+                pointer_digest: sealed_manifest_digest.clone(), // same fixed-width hex as head digest
+                pointer_bytes: head_wire.bounded_bytes()?.len() as u64,
+                manifest: head_wire.manifest.clone(),
+            },
+            pack_etags: head_wire.pack_etags.clone(),
+            committed_logical_ids: qualified_entries
+                .iter()
+                .map(|e| e.identity.logical_id.clone())
+                .collect(),
+        };
+        baseline.check_size()?;
+
         let intent = PackJournalIntent {
             schema: 1,
             proposal_id: proposal_id.clone(),
@@ -2462,19 +2571,22 @@ impl DirectS3DataPackSession {
             &sealed_manifest,
             codec,
         )?;
-        let head_wire = RemoteDataPackHeadWire {
-            schema: 1,
-            domain: "data-pack-v1".into(),
-            repo_id: self.repo_id.clone(),
-            binding_id: self.binding_id.clone(),
-            generation: manifest.generation,
-            manifest: verified_seal.clone(),
-            predecessor_head_etag: prior_head.as_ref().map(|h| h.etag.clone()),
-            predecessor_manifest_digest: prior_head.as_ref().map(|h| h.manifest.digest.clone()),
-            pack_etags: all_pack_etags.clone(),
-        };
+        head_wire.manifest = verified_seal.clone();
+        head_wire.pack_etags = all_pack_etags.clone();
         head_wire.validate(&self.binding_id, &self.repo_id)?;
-        let head_wire_bytes = serde_json::to_vec(&head_wire)?;
+        let head_wire_bytes = match head_wire.bounded_bytes() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                // No dispatch marker or head PUT yet. Only immutable orphans
+                // can remain remote. Never discard a retained v2 SQL witness.
+                if !mutation.is_v2() {
+                    fs::remove_file(self.active_manifest_receipt_path())?;
+                    fs::remove_file(self.active_body_receipt_path())?;
+                    fs::remove_file(self.active_intent_path())?;
+                }
+                return Err(err);
+            }
+        };
         let head_wire_digest = hash_bytes(&head_wire_bytes);
 
         mutation.write(
@@ -2583,17 +2695,9 @@ impl DirectS3DataPackSession {
             );
         }
 
-        let baseline = PackBaselineRecord {
-            schema: 1,
-            proposal_id: proposal_id.clone(),
-            generation: confirmed_head.manifest.generation,
-            head: confirmed_head.clone(),
-            pack_etags: all_pack_etags.clone(),
-            committed_logical_ids: qualified_entries
-                .iter()
-                .map(|e| e.identity.logical_id.clone())
-                .collect(),
-        };
+        baseline.head = confirmed_head.clone();
+        baseline.pack_etags = all_pack_etags.clone();
+        baseline.check_size()?;
         let baseline_digest = if mutation.is_v2() {
             mutation.write(&self.latest_baseline_path(), &baseline)?
         } else {
@@ -2602,6 +2706,7 @@ impl DirectS3DataPackSession {
             d
         };
 
+        *committed_entries = manifest.entries;
         Ok(PackPublishOutcome::Committed(
             CommittedPackGenerationReceipt {
                 proposal_id,

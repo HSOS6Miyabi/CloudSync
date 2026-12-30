@@ -405,10 +405,10 @@ mod tree {
      let protected=self.baseline_paths("SELECT path FROM ordinary_protected")?;
      let mut deferred_prefixes=left.guarded.union(&right.guarded).chain(protected.iter()).cloned().collect::<BTreeSet<_>>();
      let mut conflict_prefixes=BTreeSet::new();
-     // Windows can resolve differently spelled logical names to the same
+     // On any platform, either root can resolve case variants to the same
      // physical object. Do not turn a case-only move into duplicate baselines
      // or an accidental deletion. Explicit case-renaming is a separate action.
-     #[cfg(windows)]{
+     {
         let mut names=std::collections::BTreeMap::<String,String>::new();
         for path in left.files.iter().chain(left.dirs.iter()).chain(right.files.iter()).chain(right.dirs.iter()).chain(base_files.iter()).chain(base_dirs.iter()){
             let folded=path.to_lowercase();
@@ -515,8 +515,7 @@ mod tree {
  }
  #[cfg(test)]mod tests{
  use super::*;
- #[cfg(windows)]
- #[test]fn case_aliases_across_real_windows_roots_are_conflicts_not_deletions(){
+ #[test]fn case_aliases_across_real_roots_are_conflicts_not_deletions(){
    let t=tempfile::tempdir().unwrap();let l=t.path().join("L");let r=t.path().join("R");let s=t.path().join("state");
    fs::create_dir(&l).unwrap();fs::create_dir(&r).unwrap();
    fs::write(l.join("Case.txt"),b"left distinct content").unwrap();fs::write(r.join("case.txt"),b"right distinct content").unwrap();
@@ -525,6 +524,24 @@ mod tree {
    assert!(report.conflicts>=2);assert_eq!(fs::read(l.join("Case.txt")).unwrap(),b"left distinct content");
    assert_eq!(fs::read(r.join("case.txt")).unwrap(),b"right distinct content");
    assert!(pair.baseline("Case.txt").unwrap().is_none());assert!(pair.baseline("case.txt").unwrap().is_none());
+ }
+ #[test]fn case_only_rename_preserves_both_copies_and_baseline_across_passes(){
+   let t=tempfile::tempdir().unwrap();let l=t.path().join("L");let r=t.path().join("R");let s=t.path().join("state");
+   fs::create_dir(&l).unwrap();fs::create_dir(&r).unwrap();
+   fs::write(l.join("Report.txt"),b"report bytes").unwrap();
+   let both=DeletePolicy{local:true,remote:true};let mut pair=LocalPair::open(&l,&r,&s,1024*1024).unwrap();
+   pair.sync_tree(&|_|Scope::Include,1,&both).unwrap();
+   assert_eq!(fs::read(r.join("Report.txt")).unwrap(),b"report bytes");
+   let base=pair.baseline("Report.txt").unwrap();assert!(base.is_some());drop(pair);
+   fs::rename(l.join("Report.txt"),l.join("report.txt")).unwrap();
+   for _ in 0..2{
+     let mut pair=LocalPair::open(&l,&r,&s,1024*1024).unwrap();
+     let report=pair.sync_tree(&|_|Scope::Include,1,&both).unwrap();
+     assert!(report.conflicts>=2,"{report:?}");assert_eq!(report.files_applied,0);
+     assert_eq!(fs::read(r.join("Report.txt")).unwrap(),b"report bytes");
+     assert_eq!(fs::read(l.join("report.txt")).unwrap(),b"report bytes");
+     assert_eq!(pair.baseline("Report.txt").unwrap(),base);assert!(pair.baseline("report.txt").unwrap().is_none());
+   }
  }
  #[test]fn actual_tree_folder_rename_cross_move_empty_dir_and_unknown_subtree_conflict(){
    let t=tempfile::tempdir().unwrap();let l=t.path().join("L");let r=t.path().join("R");let s=t.path().join("index");

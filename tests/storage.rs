@@ -1983,3 +1983,158 @@ async fn native_restore_replaced_file_refuses_before_quota_and_retries_once() {
     }
     assert_eq!(fs::read(t.path().join("other.bin")).unwrap(), current);
 }
+
+#[cfg(target_os="linux")]
+mod namespace_case_collisions{
+    use super::*;
+    use cloudsync::{clientdb,index::Index,storage};
+
+    fn fixture()->(tempfile::TempDir,Server,Router,String){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");
+        fs::create_dir_all(root.join("Docs")).unwrap();fs::write(root.join("Docs/Report.txt"),b"old").unwrap();
+        let s=Server::open(&root,&t.path().join("state"),TOKEN.into()).unwrap();let app=s.router();
+        let epoch=s.db.lock().unwrap().epoch().unwrap();
+        (t,s,app,epoch)
+    }
+    #[tokio::test]
+    async fn directory_race_preserves_reopen_and_client_snapshot(){
+        let (t,s,app,epoch)=fixture();
+        let create=|path:&str|Mutation{id:digest(path.as_bytes()),epoch:epoch.clone(),path:path.into(),basis:0,entry:Entry::directory()};
+        let first=create("Plans");let second=create("plans");
+        assert_eq!(request(&app,Method::POST,"/v1/commit",serde_json::to_vec(&first).unwrap()).await.0,StatusCode::OK);
+        let seq=s.db.lock().unwrap().seq().unwrap();
+        assert_eq!(request(&app,Method::POST,"/v1/commit",serde_json::to_vec(&second).unwrap()).await.0,StatusCode::CONFLICT);
+        assert!(s.w.root.join("Plans").is_dir()&&!s.w.root.join("plans").exists());
+        {
+            let db=s.db.lock().unwrap();assert_eq!(db.seq().unwrap(),seq);
+            assert!(db.pending().unwrap().is_none()&&db.receipt(&second).unwrap().is_none());
+        }
+        drop(app);drop(s);
+        let s=Server::open(&t.path().join("root"),&t.path().join("state"),TOKEN.into()).unwrap();
+        let snapshot=s.db.lock().unwrap().snapshot().unwrap();assert_eq!(snapshot.seq,seq);
+        let client=Index::open(&t.path().join("client.db"),t.path()).unwrap();
+        clientdb::replace_remote(&client,&snapshot.epoch,snapshot.seq,None,|add|{
+            for (path,entry) in &snapshot.entries{add(path.clone(),entry.clone())?;}
+            Ok(())
+        }).unwrap();
+        assert_eq!(client.client_state().unwrap().remote,snapshot.entries);
+    }
+    #[tokio::test]
+    async fn upload_checks_every_ancestor_before_reserving_space(){
+        let (_t,s,app,epoch)=fixture();
+        for path in ["docs/b.txt","docs/sub/b.txt","Docs/report.txt"]{
+            let manifest=manifest(&b"new"[..]).unwrap();
+            let m=Mutation{id:digest(path.as_bytes()),epoch:epoch.clone(),path:path.into(),basis:0,entry:manifest.entry()};
+            let body=serde_json::to_vec(&Upload{mutation:m.clone(),manifest}).unwrap();
+            assert_eq!(request(&app,Method::POST,"/v1/upload",body).await.0,StatusCode::CONFLICT,"{path}");
+            assert!(!s.w.work.join(format!("upload-{}.json",m.id)).exists());
+            assert_eq!(storage::staging(&s.w).unwrap(),0);assert!(!s.w.root.join(path).exists());
+        }
+    }
+    #[tokio::test]
+    async fn upload_rechecks_at_commit_after_another_client_claims_the_name(){
+        let (_t,s,app,epoch)=fixture();
+        let bytes=b"staged";let manifest=manifest(&bytes[..]).unwrap();
+        let m=Mutation{id:digest(b"prepared"),epoch,path:"Docs/new.txt".into(),basis:0,entry:manifest.entry()};
+        let body=serde_json::to_vec(&Upload{mutation:m.clone(),manifest}).unwrap();
+        assert_eq!(request(&app,Method::POST,"/v1/upload",body).await.0,StatusCode::OK);
+        let chunk=format!("/v1/upload/chunk?id={}&index=0",m.id);
+        assert_eq!(request(&app,Method::PUT,&chunk,bytes.to_vec()).await.0,StatusCode::NO_CONTENT);
+        let winner=Mutation{id:digest(b"winner"),path:"Docs/New.txt".into(),..m.clone()};
+        assert_eq!(upload(&app,winner,bytes).await,StatusCode::OK);
+        let seq=s.db.lock().unwrap().seq().unwrap();
+        assert_eq!(request(&app,Method::POST,"/v1/commit",serde_json::to_vec(&m).unwrap()).await.0,StatusCode::CONFLICT);
+        assert!(s.w.root.join("Docs/New.txt").is_file()&&!s.w.root.join(&m.path).exists());
+        assert!(!s.w.work.join(format!("publish-{}",m.id)).exists());
+        assert_eq!(storage::staging(&s.w).unwrap(),bytes.len() as u64); // Only the original resumable upload.
+        let db=s.db.lock().unwrap();assert_eq!(db.seq().unwrap(),seq);
+        assert!(db.pending().unwrap().is_none()&&db.receipt(&m).unwrap().is_none());
+    }
+    #[tokio::test]
+    async fn restore_rejects_alias_but_exact_update_and_delete_work(){
+        let (_t,s,app,epoch)=fixture();let path="Docs/Report.txt";
+        let basis=s.db.lock().unwrap().entry(path).unwrap().revision;
+        let update=Mutation{id:digest(b"update"),epoch:epoch.clone(),path:path.into(),basis,entry:manifest(&b"new"[..]).unwrap().entry()};
+        assert_eq!(upload(&app,update,b"new").await,StatusCode::OK);
+        let version=storage::list(&s.db.lock().unwrap(),Some(path),None,1).unwrap().remove(0);
+        let body=serde_json::json!({"id":version.id,"operation":digest(b"restore"),"epoch":epoch,"basis":0,"path":"Docs/report.txt"});
+        assert_eq!(request(&app,Method::POST,"/v1/history/restore",serde_json::to_vec(&body).unwrap()).await.0,StatusCode::CONFLICT);
+        assert_eq!(storage::staging(&s.w).unwrap(),0);assert!(!s.w.root.join("Docs/report.txt").exists());
+        assert_eq!(fs::read(s.w.root.join(path)).unwrap(),b"new");
+        let basis=s.db.lock().unwrap().entry(path).unwrap().revision;
+        let delete=Mutation{id:digest(b"delete"),epoch,path:path.into(),basis,entry:Entry::default()};
+        assert_eq!(request(&app,Method::POST,"/v1/commit",serde_json::to_vec(&delete).unwrap()).await.0,StatusCode::OK);
+        assert!(!s.w.root.join(path).exists());
+    }
+    #[tokio::test]
+    async fn dav_exact_name_with_legacy_case_collision(){
+        for workspace_bytes in [0,64]{
+            let t=tempfile::tempdir().unwrap();let root=t.path().join("root");fs::create_dir(&root).unwrap();
+            let policy=Policy{workspace_bytes,..Policy::default()};
+            let s=Server::open_with_policy(&root,&t.path().join("state"),TOKEN.into(),policy).unwrap();let app=s.router();
+            let mut entries=Entries::new();
+            for path in ["File","file"]{
+                fs::write(root.join(path),path).unwrap();
+                entries.insert(path.into(),s.w.inspect(path,None,true).unwrap());
+            }
+            s.db.lock().unwrap().observe_scan(entries).unwrap();
+            let (epoch,basis)={let db=s.db.lock().unwrap();(db.epoch().unwrap(),db.entry("File").unwrap().revision)};
+            let update=Mutation{id:digest(b"exact"),epoch,path:"File".into(),basis,entry:manifest(&b"updated"[..]).unwrap().entry()};
+            assert_eq!(upload(&app,update,b"updated").await,StatusCode::OK);
+            assert_eq!(fs::read(root.join("File")).unwrap(),b"updated");
+            assert_eq!(fs::read(root.join("file")).unwrap(),b"file");
+            let dav=|method:&str,path:&str|Request::builder().method(method).uri(format!("/dav/{path}")).header("authorization",format!("Bearer {TOKEN}"));
+            let lock=|path:&str|dav("LOCK",path).header("depth","0").header("content-type","application/xml")
+                .body(Body::from(r#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#)).unwrap();
+            // Quota refresh cannot scan two live spellings. Leave both indexed,
+            // but remove the alias on disk before the first mandatory scan.
+            if workspace_bytes!=0{fs::remove_file(root.join("file")).unwrap();}
+            let locked=app.clone().oneshot(lock("File")).await.unwrap();
+            assert_eq!(locked.status(),StatusCode::OK);
+            assert_eq!(app.clone().oneshot(lock("FILE")).await.unwrap().status(),StatusCode::CONFLICT);
+            assert!(!root.join("FILE").exists());
+            let unlock=dav("UNLOCK","File").header("lock-token",&locked.headers()["lock-token"]).body(Body::empty()).unwrap();
+            assert!(app.clone().oneshot(unlock).await.unwrap().status().is_success());
+            if workspace_bytes==0{
+                assert_eq!(fs::read(root.join("file")).unwrap(),b"file");
+                fs::remove_file(root.join("file")).unwrap(); // PUT preflight also scans.
+            }
+            let put=dav("PUT","File").header("content-length","3").body(Body::from("new")).unwrap();
+            assert!(app.oneshot(put).await.unwrap().status().is_success());
+            assert_eq!(fs::read(root.join("File")).unwrap(),b"new");
+            assert_eq!(s.db.lock().unwrap().entry("File").unwrap().hash,digest(b"new"));
+        }
+    }
+    #[tokio::test]
+    async fn dav_unicode_collision_precedes_quota_error(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");fs::create_dir(&root).unwrap();
+        fs::write(root.join("É"),b"x").unwrap();
+        let policy=Policy{workspace_bytes:1,..Policy::default()};
+        let s=Server::open_with_policy(&root,&t.path().join("state"),TOKEN.into(),policy).unwrap();
+        let put=Request::builder().method(Method::PUT).uri("/dav/%C3%A9").header("authorization",format!("Bearer {TOKEN}"))
+            .header("content-length","1").body(Body::from("y")).unwrap();
+        assert_eq!(s.router().oneshot(put).await.unwrap().status(),StatusCode::CONFLICT);
+        assert!(!root.join("é").exists());assert_eq!(storage::staging(&s.w).unwrap(),0);
+    }
+    #[tokio::test]
+    async fn dav_rejects_aliases_before_staging_or_history_capture(){
+        let (_t,s,app,_)=fixture();let seq=s.db.lock().unwrap().seq().unwrap();
+        let mut statuses=Vec::new();
+        for (method,path) in [("PUT","Docs/report.txt"),("MKCOL","docs"),("COPY","Docs/Report.txt"),("MOVE","Docs/Report.txt")]{
+            let mut req=Request::builder().method(method).uri(format!("/dav/{path}")).header("authorization",format!("Bearer {TOKEN}"));
+            if matches!(method,"COPY"|"MOVE"){req=req.header("destination","/dav/DoCs");}
+            let body=if method=="PUT"{req=req.header("content-length","3");Body::from("put")}else{Body::empty()};
+            statuses.push(app.clone().oneshot(req.body(body).unwrap()).await.unwrap().status());
+        }
+        let lock=Request::builder().method("LOCK").uri("/dav/Docs/REPORT.txt")
+            .header("authorization",format!("Bearer {TOKEN}")).header("depth","0").header("content-type","application/xml")
+            .body(Body::from(r#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#)).unwrap();
+        statuses.push(app.oneshot(lock).await.unwrap().status());
+        assert_eq!(statuses,[StatusCode::CONFLICT;5]);
+        assert!(!s.w.root.join("Docs/REPORT.txt").exists());
+        assert!(!s.w.root.join("Docs/report.txt").exists()&&!s.w.root.join("docs").exists()&&!s.w.root.join("DoCs").exists());
+        assert_eq!(fs::read(s.w.root.join("Docs/Report.txt")).unwrap(),b"old");
+        let db=s.db.lock().unwrap();assert_eq!(db.seq().unwrap(),seq);assert!(db.pending().unwrap().is_none());
+        let usage=storage::usage(&s.w,&db).unwrap();assert_eq!((usage.live_bytes,usage.history_bytes,usage.staging_bytes),(3,0,0));
+    }
+}
