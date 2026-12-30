@@ -28,22 +28,26 @@ constexpr CLSID ids[]={
     {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x45}},
     {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x46}},
     {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x47}},
-    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x48}}
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x48}},
+    {0xc41ee697,0xc171,0x4b53,{0xbc,0x66,0xd4,0x88,0x30,0x89,0x7a,0x49}}
 };
 const wchar_t* titles[]={
     L"Exclude from synchronization",L"Remove manual sync exclusion",L"File version history",
-    L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access",L"Preprocessor policy…"
+    L"Mount as CloudSync drive",L"Unmount CloudSync drive",L"Open CloudSync",L"Pin CloudSync to Quick Access",L"Preprocessor policy…",
+    L"Resolve sync conflict / pending…"
 };
 const wchar_t* titles_zh[]={
     L"排除同步",L"移除手工同步排除",L"文件版本历史",
-    L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问",L"透明预处理策略…"
+    L"挂载为 CloudSync 驱动器",L"卸载 CloudSync 驱动器",L"打开 CloudSync",L"将 CloudSync 固定到快速访问",L"透明预处理策略…",
+    L"解决同步冲突 / 待处理项…"
 };
 const wchar_t* args[]={
     L"--shell-exclude",L"--shell-include",L"--shell-history",
-    L"--shell-mount",L"--shell-unmount",L"--shell-open",L"--shell-pin",L"--shell-processor-policy"
+    L"--shell-mount",L"--shell-unmount",L"--shell-open",L"--shell-pin",L"--shell-processor-policy",
+    L"--shell-conflict-decision"
 };
-constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6,processorPolicyAction=7,rootMenuAction=8;
-constexpr unsigned subMenuOrder[]={historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,openAction};
+constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6,processorPolicyAction=7,conflictDecisionAction=8,rootMenuAction=9;
+constexpr unsigned subMenuOrder[]={conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,openAction};
 
 // Cache theme foreground polarity briefly so opening a 7-item submenu does not
 // activate WinRT UISettings 7 times in the same millisecond.
@@ -529,10 +533,17 @@ public:
             // A failed module lookup must not yield a successful relative
             // icon location such as ",-201". Do not probe the filesystem here.
             if(exe.empty()||!exe.is_absolute())return E_FAIL;
+            if(action==conflictDecisionAction)return duplicate(exe.wstring()+L",-223",out);
             return duplicate(exe.wstring()+L",-"+std::to_wstring((light_menu_foreground()?211:201)+action),out);
         }catch(...){return E_FAIL;}
     }
-    HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray*,LPWSTR* out) override{if(action!=historyAction){if(out)*out=nullptr;return E_NOTIMPL;}if(!out)return E_POINTER;*out=nullptr;try{return duplicate(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"查看历史版本并另存为副本":L"View previous versions and save a separate copy",out);}catch(...){return E_OUTOFMEMORY;}}
+    HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray*,LPWSTR* out) override{
+        if(action==conflictDecisionAction){
+            if(!out)return E_POINTER;*out=nullptr;
+            try{return duplicate(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"检查并处理该文件或工作区的同步冲突与待确认记录":L"Inspect and resolve sync conflicts or pending items for this file or workspace",out);}catch(...){return E_OUTOFMEMORY;}
+        }
+        if(action!=historyAction){if(out)*out=nullptr;return E_NOTIMPL;}if(!out)return E_POINTER;*out=nullptr;try{return duplicate(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"查看历史版本并另存为副本":L"View previous versions and save a separate copy",out);}catch(...){return E_OUTOFMEMORY;}
+    }
     HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* out) override{if(!out)return E_POINTER;*out=ids[action];return S_OK;}
     HRESULT STDMETHODCALLTYPE GetState(IShellItemArray* items,BOOL fOkToBeSlow,EXPCMDSTATE* out) override{
         if(!out)return E_POINTER;*out=ECS_HIDDEN;
@@ -563,6 +574,9 @@ public:
                 }
                 case processorPolicyAction:
                     if(workspace(p,false,nullptr,true)||managed_workspace(p))*out=ECS_ENABLED;
+                    break;
+                case conflictDecisionAction:
+                    if(workspace(p,false,nullptr,true))*out=ECS_ENABLED;
                     break;
                 case pinAction:
                     if((workspace(p,false,nullptr,true)||mounted_root(p))&&is_directory(p))*out=ECS_ENABLED;

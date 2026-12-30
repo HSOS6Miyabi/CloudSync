@@ -75,7 +75,9 @@
 
 ### 2.4 Explorer Shell 与缩略图命名管道
 
-- **资源管理器状态列**：Windows 内核 `cldflt.sys` 直读 NTFS CFAPI 占位符属性（零 IPC）。
+- **资源管理器状态列与冲突警告图标**：Windows 内核 `cldflt.sys` 直读 NTFS CFAPI 占位符属性（零 IPC）。`native/shell.cpp::cs_shell_sync_status` 在 `state=2/3/4`（错误/冲突/待核对）时同时写入 `PKEY_SyncTransferStatus` 与 `StorageProviderItemProperties`（`Id=2`，`explorer-state-conflict.ico` / `explorer-state-permanent-error.ico` 或 `imageres.dll,-84/-98` 兜底），并在 `state=6`（`ClearWarning` / CLI `cloudsync shell-clear-warning --path <p>`）时清除警告标记（保留排除标记 `Id=9001`）并触发父目录刷新。
+- **Explorer 右键冲突/待处理决策**：`CloudSyncShell.dll` 提供子命令 `解决同步冲突 / 待处理项…`（`--shell-conflict-decision`，`WM_COPYDATA 0x43534836`），在桌面端弹出独立 WinUI 3 窗口（`windows/quick_conflict_decision_window.h`）直接完成保留副本/归档、复制核对与 WPS 待确认记录清理恢复。
+- **安装完成启动 `admission.lock` 竞态**：`windows/installer/CloudSyncMachine.iss` 在 `CurStep = ssDone` 立即调用 `ReleaseAdmission()`（避免 `[Run]` 启动 `CloudSyncDesktop.exe` 时仍被锁住），同时 `windows/machine_install_admission.h::lease::acquire()` 在 `ERROR_SHARING_VIOLATION`/`ERROR_LOCK_VIOLATION` 上执行 25 × 200 ms 有界重试。
 - **`CloudSyncShell.dll::GetState`**：直读 `HKCU\Software\CloudSync\Desktop` 与本地状态文件（~0.2 ms，零 Desktop/Agent 往返）；本地路径使用零 I/O 规范化。
 - **`CloudSyncShell.dll::Invoke`**：仅在用户点击菜单时通过 `CloudSyncDesktop.exe --shell-*` 唤醒现有实例（`WM_COPYDATA`）并中转。
 - **`CloudSyncThumbnail.dll`（`native/shell_thumbnail.cpp`）**：
@@ -101,7 +103,9 @@
      - 线上 WPS 365 会按请求将直传票据负载均衡到 `ks3` 或 `obscn`；`sdk/rust/src/client.rs` 白名单仅对已签名的 `Ks3`/`BigKs3` 放行 `"x-kss-meta-skipcrr"` 与 `"x-kss-auto-compress"`（取值严格 `"true"|"false"`，缺 `Authorization` 仍报 `SignatureFieldsIncomplete`），并仅对 URL 签名的 `Obscn`（无 `Authorization`）放行 `"x-obs-meta-skipcrr"`（取值 `"true"|"false"`）；`bigks3` 分片合并阶段额外放行空串 `"Content-MD5": ""`。预上传票据校验失败必须在 `wps_upload_revision` 未传输任何字节前清理脏行。
      - 线上 `PUT /api/v3/groups/{group}/files/{id}`（重命名）直接返回 HTTP 200 及更新后的文件/目录对象，**不包含** `"result": "ok"`；`rename_node_once` 走 `validate_rename_ack`（仅在缺失 `result` 且 `id`/`groupid`/`fname` 精确匹配且 `deleted != true` 时放行，保留 `failed*`/重复键校验），而 `move_node_once`（`batch/move` 返回 `{"result":"ok","fileids":[...]}`）仍严格要求 `"result":"ok"`。
      - 空目录删除/重命名需通过 `observe_folder_empty()` 证明远端为空后执行单次删除；非空目录递归删除必须继续 hold。
-     - `src/wps/startup.rs` 必须保留安全脱敏后的真实错误分类（如 `StorageTicketHeaderFault` → `RequestFailed`），避免被 `synchronization-failed` 吞没；`windows/wps_watch_diagnostic.h::parse_cycle_error` 与 `windows/main.cpp` 需保留安全的 `detail=WPS upload ...`（限定 ASCII 白名单与长度上限 160，总长 384）以便在活动记录与 `技术详情` 中直接定位阶段、存储与原因。
+     - `src/wps/startup.rs` 必须保留安全脱敏后的真实错误分类（如 `StorageTicketHeaderFault` → `RequestFailed`），避免被 `synchronization-failed` 吞没；`windows/wps_watch_diagnostic.h::parse_cycle_error` 与 `windows/main.cpp` 需保留安全的 `detail=WPS upload ...` 与 `detail=WPS sync ...`（限定 ASCII 白名单与长度上限 160，总长 384）以便在活动记录与 `技术详情` 中直接定位阶段、存储与原因。
+     - **上传提交确认防误报（v8）**：`confirm_ordinary_stable_upload` 对 `observe_commit_metadata_exact` + `current_upload_metadata_matches` 执行最多 8 次有界退避重试（`200ms * attempt.min(4)`），且在 Files On-Demand（`cloud_files=true`）模式下回读比对私有暂存归档（`wps-upload-history-v1/<id>.revision`）而不水化占位符；`sdk/rust/src/client.rs::corroborate_commit_live` 在 `meta.sha1` 缺失/为空时允许采纳父目录列表中合法 40 位 hex `row.fsha`，或双方均为空时放行进入 `needs_readback=true` 逐字节回读核对。
+     - **卡住待确认记录检查与显式清理**：`cloudsync wps-pending-inspect --root ... --state ... --json`（只读，运行时可用）列出 `wps_upload_revision` 未确认行、`remote_namespace_intent_v1` 与 `wps_local_replace_*`；`cloudsync wps-pending-clear --root ... --state ... --kind all-unconfirmed --confirm-user-decision`（需工作区停止并持独占锁）仅清理未确认上传/重命名记录并清除对应资源管理器警告标记，绝不修改 `wps_base` 或用户文件。
    - **OneDrive**：默认禁删模式下禁止“僵尸复活”（走 `classify_missing_side`）；轮换后的 `refresh_token` 必须原子持久化；令牌刷新与幂等 GET/HEAD 需支持 429/503/瞬断退避重试。
    - **Google Drive**：双端均已删除的目录必须清理基线（否则重建同名文件夹永久报 `"synchronized folder was replaced"`）；读请求需启用 `allow_401_refresh=true`，且任何 HTTP 401（含续传分片）必须使缓存 token 失效。
    - **Direct S3 / WebDAV / SFTP**：`Direct::run_internal` 需挂载 `Observer`；SFTP 在轮次边界遇到传输断连错误时应允许重连而非永久锁死 `sftp_reconnect_safe=false`；单向 `--delete-remote` 遇到暂不支持的远端删除时不能卡死 `client_pending` 队列阻塞后续文件。
@@ -159,13 +163,19 @@
 
 ### 6.2 构建与测试环境坑
 - **WebDAV HTTP/3**：`Cargo.toml` 启用 `webdav-http3` 时必须设置 `$env:RUSTFLAGS = '--cfg reqwest_unstable'`。
-- **Release 编译速度**：正式 `Cargo.toml` 使用 `lto = "thin"` + `codegen-units = 1`（单核优化极慢）；本地测试迭代可用环境变量覆盖：
+- **Release 编译速度**：正式 `Cargo.toml` 使用 `lto = "thin"` + `codegen-units = 1`（单核优化极慢），且 Cargo 默认关闭 Release 增量编译。本地快速优化迭代直接使用新增的 `[profile.release-fast]`（`opt-level = 2`、`lto = false`、`codegen-units = 64`、`incremental = true`、`debug = false`，不改动正式 `[profile.release]`）：
+  ```powershell
+  cargo build --profile release-fast --features webdav-http3
+  ```
+  如仍需编 `--release` 目标目录，可同时加 `$env:CARGO_INCREMENTAL = '1'` 与：
   ```powershell
   $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '48'
   $env:CARGO_PROFILE_RELEASE_LTO = 'off'
   $env:CARGO_PROFILE_RELEASE_DEBUG = '0'
   $env:CARGO_BUILD_JOBS = '48'
   ```
+  注：`rustc 1.101.0` 的 `-C linker-features=+lld` 仍属 nightly `-Z unstable-options`，暂不写入仓库 `.cargo/config.toml`。
+- **C++ WinUI 3 PCH 提速**：`windows/pch.h` 仅保留稳定 Windows SDK / STL / WinRT / WinUI 3 头文件（不放易变项目头），`windows/CMakeLists.txt` 默认启用 `CLOUDSYNC_USE_PCH=ON`（覆盖 Debug 与 Release）；实测 `CloudSyncDesktop` Release 增量重编由 **221 s** 降至 **137.3 s**（提速约 38%）。
 - **Rust 全量库测试两大 CI 前置条件**（缺一会误报 52 项失败）：
   1. 51 项 owned fixture 测试要求显式设置 `$env:CLOUDSYNC_USN_ACCESS = 'off'`；
   2. `managed_sync_held_ack_same_bytes_different_file_id_race` 要求 `TEMP`/`TMP` 为仅当前用户独占 ACL 的受保护 NTFS 目录（参见 `tests/hosted-core-temp.ps1`）。

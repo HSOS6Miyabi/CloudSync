@@ -63,6 +63,12 @@ enum Command{
         #[arg(long,required=true)]execute:bool,#[arg(long,default_value_t=1073741824u64)]max_bytes:u64,
         #[arg(long)]operation:String,#[arg(long)]epoch:u64,#[arg(long)]pending_digest:String,
         #[arg(long)]observation_digest:String,#[arg(long)]proposed_baseline_digest:String},
+    /// Read-only inspection of pending WPS upload/rename/local-replace reconciliation records.
+    WpsPendingInspect{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]json:bool},
+    /// Explicitly clear stuck unconfirmed WPS upload-revision or remote-namespace records while stopped.
+    WpsPendingClear{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,
+        #[arg(long,default_value="all-unconfirmed")]kind:String,
+        #[arg(long)]confirm_user_decision:bool},
     /// Explicit opt-in P5 controlled WPS path-policy and remote encrypted preview-pack commands.
     #[cfg(windows)]
     #[command(hide=true)]
@@ -113,6 +119,8 @@ enum Command{
     ShellLookup{#[arg(long)]path:PathBuf},
     /// Exclude or reinclude a file or directory without changing remote data.
     ShellExclude{#[arg(long)]path:PathBuf,#[arg(long)]include:bool,#[arg(long)]report_refresh:bool},
+    /// Best-effort clear of Explorer conflict/warning status badge on a resolved file path.
+    ShellClearWarning{#[arg(long)]path:PathBuf},
     /// Request synchronization after a committed exclusion edit without changing rules.
     ShellRefreshExclusions{#[arg(long)]path:PathBuf},
     /// Inspect or modify per-subfolder and per-file transparent preprocessor policy for an ordinary desktop workspace.
@@ -925,6 +933,25 @@ fn run()->Result<()>{
         println!("{}",serde_json::to_string(&out)?);
         return Ok(());
     }
+    if let Command::WpsPendingInspect{root,state,json}=&a.command{
+        let out=cloudsync::wps::sync::inspect_pending_reconciliation(root,state)?;
+        if *json{println!("{}",serde_json::to_string(&out)?);}
+        else{println!("{}",serde_json::to_string_pretty(&out)?);}
+        return Ok(());
+    }
+    if let Command::WpsPendingClear{root,state,kind,confirm_user_decision}=&a.command{
+        let out=cloudsync::wps::sync::clear_pending_reconciliation(root,state,kind,*confirm_user_decision)?;
+        println!("{}",serde_json::to_string(&out)?);
+        return Ok(());
+    }
+    if let Command::ShellClearWarning{path}=&a.command{
+        if path.exists(){
+            cloudsync::cloud::shell_clear_warning(path);
+            cloudsync::cloud::notify_sync_result(path);
+        }
+        println!("{{\"status\":\"ok\"}}");
+        return Ok(());
+    }
     #[cfg(windows)]
     if let Command::WpsLocalReplaceInspect{root,state,inspect,max_bytes}=&a.command{
         ensure!(*inspect&&a.desktop_profile.is_none()&&a.token.is_none(),
@@ -1385,6 +1412,7 @@ fn run()->Result<()>{
         #[cfg(windows)]
         Command::DirectS3ProcessorV2Inspect{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
+        Command::WpsPendingInspect{..}|Command::WpsPendingClear{..}|Command::ShellClearWarning{..}=>unreachable!("handled before machine/profile initialization"),
         Command::WpsPathPolicyInspect{..}|Command::WpsControlledP5{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
         Command::WpsLocalReplaceInspect{..}=>unreachable!("handled before machine/profile initialization"),

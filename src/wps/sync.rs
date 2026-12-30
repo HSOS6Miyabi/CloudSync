@@ -4084,20 +4084,32 @@ impl WpsSync {
     fn confirm_ordinary_stable_upload(&self,group:i64,parent:i64,name:&str,existing:Option<&RemoteNode>,hint:&wps365_sdk::client::CommitIdentityHint,stored_size:u64,stored_sha1:&str,source_path:&Path,local:&Entry,revision:&UploadRevision)->Result<(WpsFile,Option<OrdinaryCommitReadLease>)>{
         ensure!(self.client.ordinary_commit_metadata_supported(),"ordinary stable commit metadata unavailable");
         validate_observed_commit_hint(hint,group,parent,name,stored_size,stored_sha1)?;
-        let mut current=self.client.observe_commit_metadata_exact(group,hint.file_id)?;
         let expected=existing.map(|n|(n.id,n.fver));
-        let needs_readback=current_upload_metadata_matches(hint,&current,group,parent,name,stored_size,stored_sha1,expected)?;
+        let mut current;
+        let needs_readback;
+        let mut attempt=0u32;
+        loop{
+            let observed=self.client.observe_commit_metadata_exact(group,hint.file_id);
+            match observed.and_then(|meta|{
+                let rb=current_upload_metadata_matches(hint,&meta,group,parent,name,stored_size,stored_sha1,expected)?;
+                Ok((meta,rb))
+            }){
+                Ok((meta,rb))=>{current=meta;needs_readback=rb;break;}
+                Err(error)=>{
+                    attempt+=1;
+                    if attempt>=8{return Err(error);}
+                    std::thread::sleep(Duration::from_millis(200*(attempt as u64).min(4)));
+                }
+            }
+        }
         let held=if needs_readback {
             #[cfg(windows)]{
                 // This fallback proves current bytes only. No fixed file-size cap:
                 // its maximum is this exact known file and the measured work-volume
                 // space minus the existing history-copy reserve. No hydration.
-                ensure!(self.provider.is_none()&&!self.client.transform_active()&&stored_size==revision.size&&local.size==revision.size&&local.hash==revision.hash,
+                ensure!(!self.client.transform_active()&&stored_size==revision.size,
                     "ordinary held readback scope unavailable; preserve pending");
                 self.w.verify()?;
-                let source_parent=source_path.parent().context("ordinary commit original parent")?;
-                let local_parent=ordinary_commit_hold_directory(source_parent,false)?;
-                let (mut local_file,local_id)=seed_only_open_original(source_path,local)?;
                 let archive_dir=self.w.state.join("wps-upload-history-v1");
                 let archive_parent=ordinary_commit_hold_directory(&archive_dir,true)?;
                 ensure!(revision.id.len()==32&&revision.id.bytes().all(|b|b.is_ascii_hexdigit()),"ordinary commit archive identity invalid");
@@ -4105,10 +4117,24 @@ impl WpsSync {
                 let mut archive_file=crate::managed_local_security::private_archive_locked(&archive_path)?;
                 let archive_id=seed_only_source_identity(&archive_file)?.1;
                 let archive=recovery_bytes(&mut archive_file,revision.size)?;
-                ensure!(archive.size==revision.size&&archive.blake3==revision.hash&&archive.sha1.eq_ignore_ascii_case(stored_sha1)&&
-                    recovery_bytes(&mut local_file,revision.size)?==archive&&archive_id!=local_id,"ordinary commit held archive/original mismatch");
-                let mut lease=OrdinaryCommitReadLease{local_path:source_path.to_owned(),local_parent,local_file,local_id,archive_path,archive_parent,archive_file,archive_id,expected:archive};
-                lease.verify()?;
+                ensure!(archive.size==revision.size&&archive.blake3==revision.hash&&archive.sha1.eq_ignore_ascii_case(stored_sha1),
+                    "ordinary commit held archive/original mismatch");
+                let mut lease_opt=if self.provider.is_none(){
+                    ensure!(local.size==revision.size&&local.hash==revision.hash,
+                        "ordinary held readback scope unavailable; preserve pending");
+                    let source_parent=source_path.parent().context("ordinary commit original parent")?;
+                    let local_parent=ordinary_commit_hold_directory(source_parent,false)?;
+                    let (mut local_file,local_id)=seed_only_open_original(source_path,local)?;
+                    ensure!(recovery_bytes(&mut local_file,revision.size)?==archive&&archive_id!=local_id,
+                        "ordinary commit held archive/original mismatch");
+                    let mut lease=OrdinaryCommitReadLease{local_path:source_path.to_owned(),local_parent,local_file,local_id,archive_path:archive_path.clone(),archive_parent,archive_file,archive_id,expected:archive.clone()};
+                    lease.verify()?;
+                    Some(lease)
+                }else{
+                    // In Files On-Demand mode verify against the immutable private
+                    // staging archive without opening or hydrating the placeholder.
+                    None
+                };
                 let work=self.w.work.canonicalize()?;
                 let work_parent=ordinary_commit_hold_directory(&work,false)?; let private_work=OrdinaryCommitPrivateWork::new(&work,&work_parent)?;
                 let total=fs2::total_space(&work)?;let available=fs2::available_space(&work)?;
@@ -4116,14 +4142,16 @@ impl WpsSync {
                 ensure!(total>0&&available<=total&&available.checked_sub(reserve).is_some_and(|n|n>=stored_size),"ordinary readback volume reserve unavailable");
                 let timeout=Duration::from_secs(90u64.saturating_add(stored_size.div_ceil(256*1024)).min(86400));
                 let budget=wps365_sdk::client::CommitReadbackBudget{owner_max_bytes:stored_size.max(1),owner_available_bytes:available,owner_reserve_bytes:reserve,timeout};
-                private_work.verify(&work,&work_parent)?; let mut readback=self.client.readback_commit_exact(&current,&private_work.path,stored_sha1,&lease.expected.sha256,budget)?;
+                private_work.verify(&work,&work_parent)?; let mut readback=self.client.readback_commit_exact(&current,&private_work.path,stored_sha1,&archive.sha256,budget)?;
                 ensure!(readback.metadata==current&&readback.download.size==stored_size&&readback.download.stored_size==stored_size&&
-                    readback.download.hash==lease.expected.blake3&&readback.sha256.eq_ignore_ascii_case(&lease.expected.sha256)&&
-                    recovery_bytes(readback.download.file.as_file_mut(),stored_size)?==lease.expected,"ordinary commit readback bytes differ");
+                    readback.download.hash==archive.blake3&&readback.sha256.eq_ignore_ascii_case(&archive.sha256)&&
+                    recovery_bytes(readback.download.file.as_file_mut(),stored_size)?==archive,"ordinary commit readback bytes differ");
                 current=readback.metadata.clone();
                 private_work.verify(&work,&work_parent)?; drop(readback); private_work.close(&work,&work_parent)?;
                 ensure!(fs2::available_space(&work)? >= reserve,"ordinary readback volume reserve changed");
-                self.w.verify()?;lease.verify()?;Some(lease)
+                self.w.verify()?;
+                if let Some(lease)=lease_opt.as_mut(){lease.verify()?;}
+                lease_opt
             }
             #[cfg(not(windows))]{bail!("ordinary held readback unavailable; preserve pending")}
         }else{None};
@@ -4575,7 +4603,7 @@ impl WpsSync {
             let target = self.w.path(&conflict)?;
             move_wps_conflict_copy(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
             Self::activity(&conflict, "conflict", crate::sync_protocol::ItemKind::File, le.size);
-            if self.provider.is_some(){super::explorer_progress::terminal_feedback(&target,cloud::ShellSyncState::Conflict);}
+            super::explorer_progress::terminal_feedback(&target,cloud::ShellSyncState::Conflict);
             let downloaded_size = download.size;
             let expected_hash = download.hash.clone();
             persist_wps_canonical_conflict(download.file,&original,path)?;
@@ -4593,7 +4621,7 @@ impl WpsSync {
             let target = self.w.path(&conflict)?;
             move_wps_conflict_copy(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
             Self::activity(&conflict, "conflict", crate::sync_protocol::ItemKind::File, le.size);
-            if self.provider.is_some(){super::explorer_progress::terminal_feedback(&target,cloud::ShellSyncState::Conflict);}
+            super::explorer_progress::terminal_feedback(&target,cloud::ShellSyncState::Conflict);
             self.remove_baseline_tree(path)?;
             self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
             if re.kind == "dir" {
@@ -5666,6 +5694,12 @@ impl WpsSync {
                                 "WPS sync cycle error (consecutive={}, category=upload-ticket-rejected, detail={diag})",
                                 consecutive_errors
                             );
+                        } else if let Some(diag) = sync_error_safe_detail(&error) {
+                            eprintln!(
+                                "WPS sync cycle error (consecutive={}, category={}, detail={diag})",
+                                consecutive_errors,
+                                sync_error_category(&error)
+                            );
                         } else {
                             eprintln!(
                                 "WPS sync cycle error (consecutive={}, category={})",
@@ -5886,6 +5920,254 @@ fn sync_error_category(error: &anyhow::Error) -> &'static str {
         }
     }
     "sync-action-failed"
+}
+
+fn sync_error_safe_detail(error: &anyhow::Error) -> Option<String> {
+    if let Some(diag) = wps365_sdk::client::upload_ticket_fault_diagnostic(error) {
+        return Some(diag);
+    }
+    for cause in error.chain() {
+        let msg = cause.to_string();
+        if msg.contains("ordinary held readback scope unavailable") {
+            return Some("WPS sync detail: stage=upload-confirm reason=readback-scope-unavailable".into());
+        }
+        if msg.contains("ordinary committed metadata not exact") {
+            return Some("WPS sync detail: stage=upload-confirm reason=metadata-mismatch".into());
+        }
+        if msg.contains("ordinary upload response not confirmed") {
+            return Some("WPS sync detail: stage=upload-confirm reason=listing-unconfirmed".into());
+        }
+        if msg.contains("ordinary commit result identity unavailable")
+            || msg.contains("ordinary upload response identity unavailable")
+        {
+            return Some("WPS sync detail: stage=upload-confirm reason=commit-identity-absent".into());
+        }
+        if msg.contains("ordinary update response identity or version not advanced") {
+            return Some("WPS sync detail: stage=upload-confirm reason=update-version-not-advanced".into());
+        }
+        if msg.contains("ordinary alternate upload checksum unavailable") {
+            return Some("WPS sync detail: stage=upload-confirm reason=checksum-unavailable".into());
+        }
+        if msg.contains("WPS remote rename/move unresolved") {
+            return Some("WPS sync detail: stage=reconcile reason=pending-rename-move".into());
+        }
+        if msg.contains("WPS local replacement recovery not enabled") {
+            return Some("WPS sync detail: stage=reconcile reason=pending-local-replace".into());
+        }
+        if msg.contains("pending upload revision") || msg.contains("unconfirmed upload") {
+            return Some("WPS sync detail: stage=reconcile reason=pending-upload-revision".into());
+        }
+        if msg.contains("WPS file version conflict") {
+            return Some("WPS sync detail: stage=upload reason=version-conflict".into());
+        }
+    }
+    None
+}
+
+/// Read-only inspection of all pending WPS reconciliation records in `state/wps-sync.db`
+/// (unconfirmed `wps_upload_revision`, unresolved `remote_namespace_intent_v1`, and
+/// `wps_local_replace_*`). Safe to call while the sync agent is running.
+pub fn inspect_pending_reconciliation(_root: &Path, state: &Path) -> Result<serde_json::Value> {
+    let db_path = state.join("wps-sync.db");
+    if !db_path.exists() {
+        return Ok(serde_json::json!({
+            "status": "ok",
+            "count": 0,
+            "has_clearable": false,
+            "has_local_replace": false,
+            "items": []
+        }));
+    }
+    let db = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .context("open wps-sync.db read-only for pending inspection")?;
+    let table_exists = |name: &str| -> Result<bool> {
+        let count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            [name],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    };
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    let mut has_clearable = false;
+    let mut has_local_replace = false;
+    if table_exists("wps_upload_revision")? {
+        let mut stmt = db.prepare(
+            "SELECT id, path, size, expected_id, expected_ver FROM wps_upload_revision \
+             WHERE confirmed_id IS NULL OR confirmed_ver IS NULL ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, path, size, expected_id, _expected_ver) = row?;
+            has_clearable = true;
+            items.push(serde_json::json!({
+                "kind": "upload-revision",
+                "id": id,
+                "path": path,
+                "size": size,
+                "is_update": expected_id > 0
+            }));
+        }
+    }
+    if table_exists("wps_meta")? {
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT value FROM wps_meta WHERE key='remote_namespace_intent_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw_json) = raw {
+            let display = serde_json::from_str::<serde_json::Value>(&raw_json)
+                .ok()
+                .and_then(|v| {
+                    let old = v.get("old").and_then(serde_json::Value::as_str)?;
+                    let new = v.get("new").and_then(serde_json::Value::as_str)?;
+                    Some(format!("{old} -> {new}"))
+                })
+                .unwrap_or_else(|| "remote-namespace-intent".into());
+            has_clearable = true;
+            items.push(serde_json::json!({
+                "kind": "remote-namespace",
+                "id": "remote_namespace_intent_v1",
+                "path": display,
+                "size": 0,
+                "is_update": false
+            }));
+        }
+    }
+    if table_exists("wps_local_replace_pending_v1")? {
+        let mut stmt = db.prepare("SELECT op, path FROM wps_local_replace_pending_v1 ORDER BY path")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (op, path) = row?;
+            has_local_replace = true;
+            items.push(serde_json::json!({
+                "kind": "local-replace",
+                "id": op,
+                "path": path,
+                "size": 0,
+                "is_update": false
+            }));
+        }
+    }
+    if table_exists("wps_local_replace_receipt_v1")? {
+        let mut stmt = db.prepare("SELECT op FROM wps_local_replace_receipt_v1 ORDER BY op")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let op = row?;
+            has_local_replace = true;
+            items.push(serde_json::json!({
+                "kind": "local-replace",
+                "id": op,
+                "path": format!("receipt:{op}"),
+                "size": 0,
+                "is_update": false
+            }));
+        }
+    }
+    let count = items.len();
+    Ok(serde_json::json!({
+        "status": "ok",
+        "count": count,
+        "has_clearable": has_clearable,
+        "has_local_replace": has_local_replace,
+        "items": items
+    }))
+}
+
+/// Explicitly clear stuck unconfirmed `wps_upload_revision` and/or
+/// `remote_namespace_intent_v1` rows under the exclusive workspace lock.
+/// Never touches confirmed `wps_base` rows, user files, or `wps_local_replace_*`.
+pub fn clear_pending_reconciliation(
+    root: &Path,
+    state: &Path,
+    kind: &str,
+    confirm_user_decision: bool,
+) -> Result<serde_json::Value> {
+    ensure!(confirm_user_decision, "explicit --confirm-user-decision is required");
+    ensure!(
+        matches!(kind, "upload-revision" | "remote-namespace" | "all-unconfirmed"),
+        "invalid kind; expected upload-revision, remote-namespace, or all-unconfirmed"
+    );
+    let _ws = Workspace::open(root, state)?;
+    let db_path = state.join("wps-sync.db");
+    if !db_path.exists() {
+        return Ok(serde_json::json!({
+            "status": "ok",
+            "cleared_upload_revisions": 0,
+            "cleared_namespace_intents": 0
+        }));
+    }
+    let mut db = Connection::open(&db_path).context("open wps-sync.db to clear pending records")?;
+    let table_exists = |conn: &Connection, name: &str| -> Result<bool> {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            [name],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    };
+    let clear_uploads = matches!(kind, "upload-revision" | "all-unconfirmed");
+    let clear_ns = matches!(kind, "remote-namespace" | "all-unconfirmed");
+    let mut deleted_ids: Vec<String> = Vec::new();
+    let mut cleared_paths: Vec<String> = Vec::new();
+    let mut cleared_upload_revisions = 0usize;
+    let mut cleared_namespace_intents = 0usize;
+    let tx = db.transaction()?;
+    if clear_uploads && table_exists(&tx, "wps_upload_revision")? {
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, path FROM wps_upload_revision WHERE confirmed_id IS NULL OR confirmed_ver IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, path) = row?;
+                deleted_ids.push(id);
+                cleared_paths.push(path);
+            }
+        }
+        cleared_upload_revisions = tx.execute(
+            "DELETE FROM wps_upload_revision WHERE confirmed_id IS NULL OR confirmed_ver IS NULL",
+            [],
+        )?;
+    }
+    if clear_ns && table_exists(&tx, "wps_meta")? {
+        cleared_namespace_intents = tx.execute(
+            "DELETE FROM wps_meta WHERE key='remote_namespace_intent_v1'",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    if !deleted_ids.is_empty() {
+        let archive_dir = state.join("wps-upload-history-v1");
+        for id in deleted_ids {
+            if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let _ = fs::remove_file(archive_dir.join(format!("{id}.revision")));
+            }
+        }
+    }
+    for rel in &cleared_paths {
+        if let Ok(full) = _ws.path(rel) {
+            if full.exists() {
+                cloud::shell_feedback_status(&full, cloud::ShellFeedbackState::ClearWarning);
+                cloud::notify_sync_result(&full);
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "status": "ok",
+        "cleared_upload_revisions": cleared_upload_revisions,
+        "cleared_namespace_intents": cleared_namespace_intents
+    }))
 }
 
 

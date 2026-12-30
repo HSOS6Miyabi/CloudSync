@@ -166,6 +166,8 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
 
 重命名应答说明：线上 `PUT /api/v3/groups/{group}/files/{id}` 返回 HTTP 200 与更新后的对象 JSON，不包含 `"result":"ok"`；SDK `rename_node_once` 通过 `validate_rename_ack` 严格校验 `id`/`groupid`/`fname` 一致且 `deleted != true`（若存在 `result` 仍须为 `"ok"`），而 `move_node_once`（`batch/move` 返回 `{"result":"ok","fileids":[...]}`）仍严格要求 `"result":"ok"`。
 
+上传提交确认与待处理清理（v8）：`confirm_ordinary_stable_upload` 对提交后元数据查询执行最多 8 次有界重试（缓解 WPS 最终一致性延迟），且在 Files On-Demand 模式下允许针对私有暂存归档执行字节回读核验而不触发占位符水化；`corroborate_commit_live` 在元数据暂缺 `fsha` 时可采纳父列表中的合法 40 位 hex `fsha`，或双方均为空时进入回读校验。若仍出现卡住的未确认记录，可通过只读命令 `cloudsync wps-pending-inspect --root <dir> --state <dir> --json` 列出具体条目，并在停止工作区后经 `cloudsync wps-pending-clear --root <dir> --state <dir> --kind all-unconfirmed --confirm-user-decision`（或在桌面端「待处理项」卡片/Explorer 右键「解决同步冲突 / 待处理项…」中）显式清理并恢复同步；清理过程不触碰 `wps_base` 基线与用户文件。
+
 ### 删除与冲突恢复
 
 - 本地删除→云端：仅在旧版删除方向已开启且核对远端单个文件的身份和版本后，写入持久化待核实记录，再进行一次普通删除。需核实结果后才能结算记录；结果不明时即使重开也不自动重发。这不证明该对象进入 WPS 回收站，也不证明可以恢复原对象或版本。当前拒绝递归删除远端目录。下述一般重试机制不适用于已提交而结果不明的删除。

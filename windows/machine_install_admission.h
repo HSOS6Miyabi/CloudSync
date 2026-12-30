@@ -158,15 +158,30 @@ public:
             known_folder pd(FOLDERID_ProgramData);if(!pd.value||!*pd.value)return outcome::invalid;
             auto parent=fs::path(pd.value)/L"CloudSync",base=parent/L"MachineRegistrationV1";
             if(!qualify_directory(parent,false)||!qualify_directory(base,true))return outcome::invalid;
-            lock_.value=CreateFileW((base/L"admission.lock").c_str(),FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
-            if(lock_.value==INVALID_HANDLE_VALUE)return GetLastError()==ERROR_SHARING_VIOLATION?outcome::maintenance:outcome::invalid;
-            BY_HANDLE_FILE_INFORMATION info{};
-            if(!GetFileInformationByHandle(lock_.value,&info)||(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||info.nNumberOfLinks!=1||info.nFileSizeHigh||info.nFileSizeLow)return outcome::invalid;
-            if(!qualify_acl(lock_.value,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_GENERIC_READ|FILE_GENERIC_WRITE))return outcome::invalid;
-            OVERLAPPED offset{};
-            if(!LockFileEx(lock_.value,LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&offset)){
-                auto e=GetLastError();return e==ERROR_LOCK_VIOLATION||e==ERROR_SHARING_VIOLATION?outcome::maintenance:outcome::invalid;
+            bool locked=false;
+            for(int attempt=0;attempt<25;++attempt){
+                lock_.value=CreateFileW((base/L"admission.lock").c_str(),FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+                if(lock_.value==INVALID_HANDLE_VALUE){
+                    if(GetLastError()==ERROR_SHARING_VIOLATION){
+                        if(attempt+1<25){Sleep(200);continue;}
+                        return outcome::maintenance;
+                    }
+                    return outcome::invalid;
+                }
+                BY_HANDLE_FILE_INFORMATION info{};
+                if(!GetFileInformationByHandle(lock_.value,&info)||(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||info.nNumberOfLinks!=1||info.nFileSizeHigh||info.nFileSizeLow)return outcome::invalid;
+                if(!qualify_acl(lock_.value,FILE_GENERIC_READ|FILE_GENERIC_WRITE,FILE_GENERIC_READ|FILE_GENERIC_WRITE))return outcome::invalid;
+                OVERLAPPED offset{};
+                if(LockFileEx(lock_.value,LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&offset)){locked=true;break;}
+                auto e=GetLastError();
+                release();
+                if(e==ERROR_LOCK_VIOLATION||e==ERROR_SHARING_VIOLATION){
+                    if(attempt+1<25){Sleep(200);continue;}
+                    return outcome::maintenance;
+                }
+                return outcome::invalid;
             }
+            if(!locked)return outcome::maintenance;
             // Requalify protected parents and exact marker under the held shared lease.
             if(!qualify_directory(parent,false)||!qualify_directory(base,true)||!ordinary_directory(fixed)||!marker_matches(fixed))return outcome::invalid;
             installed_=fixed;return outcome::admitted;

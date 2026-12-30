@@ -45,6 +45,22 @@ struct ConflictDecisionCloudItem {
     std::uint64_t originalSize = 0;
 };
 
+struct WpsPendingSummaryItem {
+    std::wstring kind;
+    std::wstring id;
+    std::wstring path;
+    std::uint64_t size = 0;
+    bool isUpdate = false;
+};
+
+bool conflictDecisionWpsPendingChecked = false;
+bool conflictDecisionWpsPendingBusy = false;
+bool conflictDecisionWpsPendingHasClearable = false;
+bool conflictDecisionWpsPendingHasLocalReplace = false;
+std::vector<WpsPendingSummaryItem> conflictDecisionWpsPendingItems;
+fs::path conflictDecisionWpsPendingRoot;
+fs::path conflictDecisionWpsPendingState;
+
 bool conflictDecisionBusy = false;
 bool conflictDecisionUpdatingList = false;
 wps_watch_ui::Attention conflictDecisionWpsAttention = wps_watch_ui::Attention::None;
@@ -84,6 +100,7 @@ Button conflictDecisionOpenFolderBtn{nullptr};
 Button conflictDecisionHistoryBtn{nullptr};
 Button conflictDecisionRecheckBtn{nullptr};
 Button conflictDecisionWpsInspectBtn{nullptr};
+Button conflictDecisionWpsClearPendingBtn{nullptr};
 Button conflictDecisionWpsSettleBtn{nullptr};
 Button conflictDecisionDisconnectBtn{nullptr};
 Button conflictDecisionActivityBtn{nullptr};
@@ -119,6 +136,195 @@ void conflict_decision_reset_wps_inspection_state() {
         conflict_pending_decision_route::WpsSettleOutcome::not_attempted;
     conflictDecisionInspectedRoot.clear();
     conflictDecisionInspectedState.clear();
+    conflictDecisionWpsPendingChecked = false;
+    conflictDecisionWpsPendingHasClearable = false;
+    conflictDecisionWpsPendingHasLocalReplace = false;
+    conflictDecisionWpsPendingItems.clear();
+    conflictDecisionWpsPendingRoot.clear();
+    conflictDecisionWpsPendingState.clear();
+}
+
+static bool conflict_decision_parse_wps_pending_json(
+    std::string const& raw,
+    std::vector<WpsPendingSummaryItem>& outItems,
+    bool& hasClearable,
+    bool& hasLocalReplace) {
+    outItems.clear();
+    hasClearable = false;
+    hasLocalReplace = false;
+    try {
+        auto obj = Windows::Data::Json::JsonObject::Parse(to_hstring(raw));
+        hasClearable = obj.GetNamedBoolean(L"has_clearable", false);
+        hasLocalReplace = obj.GetNamedBoolean(L"has_local_replace", false);
+        auto arr = obj.GetNamedArray(L"items");
+        for (uint32_t i = 0; i < arr.Size(); ++i) {
+            auto item = arr.GetObjectAt(i);
+            WpsPendingSummaryItem row{};
+            row.kind = std::wstring(item.GetNamedString(L"kind", L""));
+            row.id = std::wstring(item.GetNamedString(L"id", L""));
+            row.path = std::wstring(item.GetNamedString(L"path", L""));
+            row.size = static_cast<std::uint64_t>(item.GetNamedNumber(L"size", 0.0));
+            row.isUpdate = item.GetNamedBoolean(L"is_update", false);
+            outItems.push_back(std::move(row));
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void conflict_decision_render_wps_pending_summary_rows() {
+    std::vector<std::wstring> rows;
+    if (conflictDecisionWpsPendingItems.empty()) {
+        rows.push_back(conflict_decision_tr(
+            L"No stuck upload-revision or rename/move records found in wps-sync.db.",
+            L"wps-sync.db 中未发现卡住的未确认上传或重命名/移动记录。"));
+    } else {
+        rows.push_back(conflict_decision_tr(
+            L"Detected " + std::to_wstring(conflictDecisionWpsPendingItems.size()) +
+                L" pending reconciliation record(s):",
+            L"检测到 " + std::to_wstring(conflictDecisionWpsPendingItems.size()) +
+                L" 条卡住的待确认记录："));
+        for (auto const& it : conflictDecisionWpsPendingItems) {
+            std::wstring label = (it.kind == L"upload-revision")
+                ? conflict_decision_tr(L"[Unconfirmed upload] ", L"[未确认上传] ")
+                : (it.kind == L"remote-namespace")
+                    ? conflict_decision_tr(L"[Unconfirmed rename/move] ", L"[未确认重命名/移动] ")
+                    : conflict_decision_tr(L"[Local replacement] ", L"[本地替换待结算] ");
+            std::wstring line = label + it.path;
+            if (it.size > 0) line += L" (" + conflict_decision_format_bytes(it.size) + L")";
+            rows.push_back(std::move(line));
+        }
+    }
+    conflict_decision_populate_result_rows(rows);
+}
+
+winrt::fire_and_forget conflict_decision_refresh_wps_pending_async() {
+    if (conflictDecisionWpsPendingBusy || quitting || rebuilding) co_return;
+    auto [resolvedRoot, resolvedState] = conflict_decision_resolve_workspace_paths();
+    if (resolvedRoot.empty() || resolvedState.empty()) co_return;
+    conflictDecisionWpsPendingBusy = true;
+    auto weak = get_weak();
+    winrt::apartment_context uiCtx;
+    ConflictDecisionExecOutput exec{};
+    co_await winrt::resume_background();
+    try {
+        exec = conflict_decision_invoke_isolated_cli(
+            L"wps-pending-inspect --root " + quote(resolvedRoot.wstring()) +
+            L" --state " + quote(resolvedState.wstring()) + L" --json",
+            30000);
+    } catch (...) {
+        exec.ok = false;
+    }
+    co_await uiCtx;
+    auto self = weak.get();
+    if (!self || self->quitting || self->rebuilding) co_return;
+    self->conflictDecisionWpsPendingBusy = false;
+    self->conflictDecisionWpsPendingChecked = true;
+    self->conflictDecisionWpsPendingRoot = resolvedRoot;
+    self->conflictDecisionWpsPendingState = resolvedState;
+    if (exec.ok) {
+        conflict_decision_parse_wps_pending_json(
+            exec.rawStdout,
+            self->conflictDecisionWpsPendingItems,
+            self->conflictDecisionWpsPendingHasClearable,
+            self->conflictDecisionWpsPendingHasLocalReplace);
+    }
+    if (self->conflictDecisionRoute.situation ==
+            conflict_pending_decision_route::SituationKind::wps_reconcile_pending &&
+        !self->conflictDecisionBusy &&
+        self->conflictDecisionLastInspect.outcome ==
+            conflict_pending_decision_route::WpsInspectOutcome::not_inspected) {
+        self->conflict_decision_render_wps_pending_summary_rows();
+    }
+    self->conflict_decision_apply_button_visibility_and_state();
+}
+
+winrt::fire_and_forget conflict_decision_clear_wps_pending_async() {
+    if (conflictDecisionBusy || modalDialogOpen || quitting || rebuilding) co_return;
+    if (!conflictDecisionWpsPendingHasClearable) co_return;
+    auto [resolvedRoot, resolvedState] = conflict_decision_resolve_workspace_paths();
+    if (resolvedRoot.empty() || resolvedState.empty()) co_return;
+    auto owner = settings;
+    if (!owner || !owner.Content()) co_return;
+    auto contentRoot = owner.Content().try_as<FrameworkElement>();
+    if (!contentRoot || !contentRoot.XamlRoot()) co_return;
+
+    auto weak = get_weak();
+    ContentDialogResult choice = ContentDialogResult::None;
+    {
+        ModalDialogGuard modal{modalDialogOpen};
+        if (!modal) co_return;
+        ContentDialog dialog;
+        dialog.XamlRoot(contentRoot.XamlRoot());
+        dialog.RequestedTheme(contentRoot.ActualTheme());
+        dialog.Title(box_value(hstring(conflict_decision_tr(
+            L"Clear stuck pending records & resume sync?",
+            L"清理卡住的待确认记录并继续同步？"))));
+        dialog.PrimaryButtonText(hstring(conflict_decision_tr(
+            L"Clear & resume sync",
+            L"确认清理并继续同步")));
+        dialog.CloseButtonText(ui::htr(L"Cancel"));
+        dialog.DefaultButton(ContentDialogButton::Close);
+        StackPanel body;
+        body.Spacing(8);
+        auto intro = raw_text(hstring(conflict_decision_tr(
+            L"This clears ONLY unconfirmed WPS upload-revision / rename-move hold records so synchronization can continue.\n• Local files, cloud files, and confirmed wps_base index rows are NOT modified or deleted.",
+            L"此操作仅清理卡住的未确认 WPS 上传记录与未完成重命名/移动意图，使工作区恢复正常同步。\n• 本地文件、云端文件及已确认的 wps_base 索引基线均不会被修改或删除。")), 12);
+        intro.TextWrapping(TextWrapping::Wrap);
+        body.Children().Append(intro);
+        for (auto const& it : conflictDecisionWpsPendingItems) {
+            if (it.kind == L"local-replace") continue;
+            auto row = raw_text(hstring(L"• [" + it.kind + L"] " + it.path), 12);
+            row.TextWrapping(TextWrapping::Wrap);
+            body.Children().Append(row);
+        }
+        dialog.Content(dialog_scroll(body, contentRoot, 360.0));
+        choice = co_await dialog.ShowAsync();
+    }
+    auto selfAfter = weak.get();
+    if (!selfAfter || selfAfter->quitting || selfAfter->rebuilding || choice != ContentDialogResult::Primary) co_return;
+
+    selfAfter->conflictDecisionBusy = true;
+    selfAfter->conflict_decision_apply_button_visibility_and_state();
+    winrt::apartment_context uiCtx;
+    if (selfAfter->child != nullptr) {
+        selfAfter->hold_automatic_connection();
+        selfAfter->stop_agent(false);
+        for (int i = 0; i < 30 && selfAfter->child != nullptr; ++i) {
+            co_await winrt::resume_after(std::chrono::milliseconds(100));
+            co_await uiCtx;
+            if (selfAfter->quitting || selfAfter->rebuilding) co_return;
+        }
+    }
+    ConflictDecisionExecOutput exec{};
+    co_await winrt::resume_background();
+    exec = conflict_decision_invoke_isolated_cli(
+        L"wps-pending-clear --root " + quote(resolvedRoot.wstring()) +
+        L" --state " + quote(resolvedState.wstring()) +
+        L" --kind all-unconfirmed --confirm-user-decision",
+        30000);
+    co_await uiCtx;
+    auto self = weak.get();
+    if (!self || self->quitting || self->rebuilding) co_return;
+    self->conflictDecisionBusy = false;
+    if (exec.ok) {
+        self->conflictDecisionWpsAttention = wps_watch_ui::Attention::None;
+        self->conflict_decision_reset_wps_inspection_state();
+        self->wpsStartup = {};
+        self->add_log(self->conflict_decision_tr(
+            L"Cleared stuck WPS pending records and resumed synchronization.",
+            L"已清理卡住的 WPS 待确认记录并重新启动同步。"));
+        self->settings_message(self->conflict_decision_tr(
+            L"Cleared stuck pending records; resuming synchronization.",
+            L"已清理卡住的待确认记录，正在恢复同步。"), 0);
+        self->safe([self] { self->launch(); }, true);
+    } else {
+        self->settings_message(self->conflict_decision_tr(
+            L"Could not clear pending records. Disconnect sync and try again.",
+            L"未能清理待确认记录，请确认工作区已断开同步后重试。"), 2);
+    }
+    self->conflict_decision_sync_from_app();
 }
 
 void conflict_decision_note_wps_attention(wps_watch_ui::Attention attention) {
@@ -1394,6 +1600,7 @@ void conflict_decision_apply_button_visibility_and_state() {
     setBtn(conflictDecisionHistoryBtn, isConflict, idle && r.allow_view_restore_history);
     setBtn(conflictDecisionRecheckBtn, isConflict || isCloudDecision, (isCloudDecision ? cloudIdle : idle) && r.allow_readonly_recheck);
     setBtn(conflictDecisionWpsInspectBtn, isWpsReconcile, idle && r.allow_wps_inspect);
+    setBtn(conflictDecisionWpsClearPendingBtn, isWpsReconcile && conflictDecisionWpsPendingHasClearable, idle && conflictDecisionWpsPendingHasClearable);
     setBtn(conflictDecisionWpsSettleBtn, isWpsReconcile, idle && r.allow_wps_explicit_settle);
     setBtn(conflictDecisionDisconnectBtn, r.allow_disconnect_normal, idle && r.allow_disconnect_normal);
     setBtn(conflictDecisionActivityBtn, isHold || isWpsReconcile || isConflict || isCloudDecision, idle && r.allow_open_activity_details);
@@ -1410,7 +1617,8 @@ void conflict_decision_apply_button_visibility_and_state() {
 
     // Single Accent button invariant across all visible situations.
     setAccent(conflictDecisionKeepLocalBtn, isCloudDecision);
-    setAccent(conflictDecisionWpsInspectBtn, isWpsReconcile);
+    setAccent(conflictDecisionWpsClearPendingBtn, isWpsReconcile && conflictDecisionWpsPendingHasClearable);
+    setAccent(conflictDecisionWpsInspectBtn, isWpsReconcile && !conflictDecisionWpsPendingHasClearable);
     setAccent(conflictDecisionOpenFolderBtn, !isCloudDecision && !isWpsReconcile && r.allow_open_local_folder);
 
     if (conflictDecisionOnlineRecycleBtn && isCloudDecision) {
@@ -1520,6 +1728,14 @@ void conflict_decision_sync_from_app(bool forceCloudRescan = false) {
 
     auto facts = conflict_decision_collect_facts();
     conflictDecisionRoute = conflict_pending_decision_route::classify(facts);
+
+    if (conflictDecisionRoute.situation ==
+            conflict_pending_decision_route::SituationKind::wps_reconcile_pending &&
+        (!conflictDecisionWpsPendingChecked ||
+         conflictDecisionWpsPendingRoot != resolvedRoot ||
+         conflictDecisionWpsPendingState != resolvedState)) {
+        conflict_decision_refresh_wps_pending_async();
+    }
 
     const bool isCloudDecision =
         conflictDecisionRoute.situation ==
@@ -2488,6 +2704,18 @@ UIElement conflict_decision_build_card() {
         }
     });
     primaryActionsRow.Children().Append(conflictDecisionWpsInspectBtn);
+
+    conflictDecisionWpsClearPendingBtn = button(hstring(conflict_decision_tr(
+        L"Clear stuck pending records & resume sync…", L"清理未确认记录并继续同步…")));
+    conflictDecisionWpsClearPendingBtn.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(
+        conflictDecisionWpsClearPendingBtn, L"ConflictDecisionWpsClearPendingBtn");
+    conflictDecisionWpsClearPendingBtn.Click([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting) {
+            self->conflict_decision_clear_wps_pending_async();
+        }
+    });
+    primaryActionsRow.Children().Append(conflictDecisionWpsClearPendingBtn);
 
     conflictDecisionWpsSettleBtn = button(hstring(conflict_decision_tr(
         L"Explicit settle…", L"显式结算…")));

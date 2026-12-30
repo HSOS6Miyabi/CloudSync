@@ -1457,6 +1457,7 @@ fn decode_commit_metadata_exact(value:&Value,group:i64,file:i64)->Result<CommitM
 // V5 metadata can omit deleted. In that case require an explicit live row
 // from a complete, strictly scoped listing of the same directory and version.
 fn corroborate_commit_live(meta:&mut CommitMetadataObservation, listing:&StrictDirectoryObservation)->Result<()> {
+    let is_sha1=|v:&str|v.len()==40 && v.bytes().all(|b|b.is_ascii_hexdigit());
     let mut rows=listing.files.iter().filter(|r|r.id==meta.file_id || Some(&r.fname)==meta.name.as_ref());
     let row=rows.next().context("WPS committed item missing from live listing")?;
     ensure!(listing.group_id==meta.group_id && Some(listing.parent_id)==meta.parent_id &&
@@ -1464,9 +1465,19 @@ fn corroborate_commit_live(meta:&mut CommitMetadataObservation, listing:&StrictD
         row.id==meta.file_id && row.fver==meta.version && row.groupid==meta.group_id &&
         Some(row.parentid)==meta.parent_id && Some(&row.fname)==meta.name.as_ref() &&
         row.ftype=="file" && meta.kind.as_deref()==Some("file") &&
-        meta.size.is_some() && u64::try_from(row.fsize).ok()==meta.size &&
-        meta.sha1.as_deref().is_some_and(|v|v.len()==40 && v.bytes().all(|b|b.is_ascii_hexdigit()) && row.fsha.eq_ignore_ascii_case(v)),
+        meta.size.is_some() && u64::try_from(row.fsize).ok()==meta.size,
         "WPS committed item live listing differs");
+    let meta_sha=meta.sha1.as_deref().unwrap_or("");
+    let row_sha=row.fsha.as_str();
+    if !meta_sha.is_empty(){
+        ensure!(is_sha1(meta_sha),"WPS committed item live listing differs");
+        if !row_sha.is_empty(){
+            ensure!(is_sha1(row_sha)&&row_sha.eq_ignore_ascii_case(meta_sha),"WPS committed item live listing differs");
+        }
+    }else if !row_sha.is_empty(){
+        ensure!(is_sha1(row_sha),"WPS committed item live listing differs");
+        meta.sha1=Some(row_sha.to_owned());
+    }
     meta.deleted=Some(false);
     Ok(())
 }
@@ -7015,7 +7026,18 @@ mod tests {
         let mut changed=meta.clone();changed.version+=1;
         assert!(corroborate_commit_live(&mut changed,&listing).is_err());
         changed=meta.clone();changed.sha1=None;
-        assert!(corroborate_commit_live(&mut changed,&listing).is_err());
+        corroborate_commit_live(&mut changed,&listing).unwrap();
+        assert_eq!(changed.deleted,Some(false));
+        assert_eq!(changed.sha1.as_deref(),Some("a9993e364706816aba3e25717850c26c9cd0d89d"));
+        let mut mismatch=meta.clone();mismatch.sha1=Some("0".repeat(40));
+        assert!(corroborate_commit_live(&mut mismatch,&listing).is_err());
+        let saved_fsha=listing.files[0].fsha.clone();
+        listing.files[0].fsha.clear();
+        let mut both_empty_meta=meta.clone();both_empty_meta.sha1=None;
+        corroborate_commit_live(&mut both_empty_meta,&listing).unwrap();
+        assert_eq!(both_empty_meta.deleted,Some(false));
+        assert_eq!(both_empty_meta.sha1,None);
+        listing.files[0].fsha=saved_fsha;
         let mut alias=listing.files[0].clone();alias.id+=1;
         listing.files.push(alias);
         assert!(corroborate_commit_live(&mut meta.clone(),&listing).is_err());

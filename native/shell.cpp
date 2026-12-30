@@ -144,6 +144,7 @@ constexpr UINT32 feedback_flags(UINT32 prior,int state){
         case 2:return progress_flags(prior|STS_HASERROR,false);
         case 3:case 4:return progress_flags(prior|STS_HASWARNING,false);
         case 5:return prior&~static_cast<UINT32>(STS_EXCLUDED); // verified reinclusion only
+        case 6:return progress_flags(prior&~static_cast<UINT32>(STS_HASWARNING|STS_HASERROR),false); // conflict/warning cleared
         default:return prior;
     }
 }
@@ -159,6 +160,8 @@ static_assert(feedback_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_TRANSF
               ==static_cast<UINT32>(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
 static_assert(feedback_flags(STS_HASERROR|STS_EXCLUDED,4)==static_cast<UINT32>(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
 static_assert(feedback_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED,5)==static_cast<UINT32>(STS_HASERROR|STS_HASWARNING));
+static_assert(feedback_flags(STS_HASWARNING|STS_HASERROR|STS_TRANSFERRING,6)==0);
+static_assert(feedback_flags(STS_HASWARNING|STS_EXCLUDED,6)==static_cast<UINT32>(STS_EXCLUDED));
 UINT32 existing_sync_flags(IPropertyStore* store){
     PropertyValue prior;
     check_hresult(store->GetValue(PKEY_SyncTransferStatus,&prior.value));
@@ -735,16 +738,29 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
 }
 // Standard Explorer state flags. Only call following verified provider
 // events; display failures must not change synchronization decisions.
+namespace {
+std::wstring conflict_warning_icon_resource(int state){
+    wchar_t module[32768]{};
+    auto n=GetModuleFileNameW(nullptr,module,32768);
+    if(n&&n<32768){
+        auto desktop=std::filesystem::path(module).parent_path()/L"CloudSyncDesktop.exe";
+        if(GetFileAttributesW(desktop.c_str())!=INVALID_FILE_ATTRIBUTES){
+            return desktop.wstring()+(state==2?L",-232":L",-233");
+        }
+    }
+    return state==2?L"imageres.dll,-98":L"imageres.dll,-84";
+}
+}
 extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
     try{
         if(!path||!*path)return E_INVALIDARG;
-        if(state<0||state>5)return E_INVALIDARG;
+        if(state<0||state>6)return E_INVALIDARG;
         PropertyApartment apartment;
         winrt::com_ptr<IShellItem2> item;
         auto store=volatile_properties(path,&item);
         const UINT32 before=existing_sync_flags(store.get());
         const UINT32 after=feedback_flags(before,state);
-        if(state>=1&&state<=4){
+        if((state>=1&&state<=4)||state==6){
             PropertyValue cleared;
             UINT64 zero[]{0,0};
             check_hresult(InitPropVariantFromUInt64Vector(zero,2,&cleared.value));
@@ -754,8 +770,8 @@ extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
         check_hresult(store->Commit());
-        if(state==1||state==5){
-            // Best-effort custom Explorer Status column badge for Excluded / Included.
+        if(state>=1&&state<=6){
+            // Best-effort custom Explorer Status column badge for Excluded / Conflict / Pending / Error / Clear.
             // Never let a WinRT/Shell failure break the primary PKEY_SyncTransferStatus update.
             try{
                 const DWORD attrs=GetFileAttributesW(path);
@@ -768,11 +784,29 @@ extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
                     }
                     if(storageItem){
                         std::vector<winrt::Windows::Storage::Provider::StorageProviderItemProperty> props;
-                        if(state==1){
+                        if(state==1||(state==6&&(after&STS_EXCLUDED)!=0)){
                             winrt::Windows::Storage::Provider::StorageProviderItemProperty prop;
                             prop.Id(9001);
                             prop.Value(L"已排除");
                             prop.IconResource(L"imageres.dll,-5306");
+                            props.push_back(prop);
+                        }else if(state==3){
+                            winrt::Windows::Storage::Provider::StorageProviderItemProperty prop;
+                            prop.Id(2);
+                            prop.Value(L"同步冲突");
+                            prop.IconResource(conflict_warning_icon_resource(3));
+                            props.push_back(prop);
+                        }else if(state==4){
+                            winrt::Windows::Storage::Provider::StorageProviderItemProperty prop;
+                            prop.Id(2);
+                            prop.Value(L"待核对");
+                            prop.IconResource(conflict_warning_icon_resource(4));
+                            props.push_back(prop);
+                        }else if(state==2){
+                            winrt::Windows::Storage::Provider::StorageProviderItemProperty prop;
+                            prop.Id(2);
+                            prop.Value(L"同步错误");
+                            prop.IconResource(conflict_warning_icon_resource(2));
                             props.push_back(prop);
                         }
                         auto view=winrt::single_threaded_vector<winrt::Windows::Storage::Provider::StorageProviderItemProperty>(std::move(props)).GetView();
@@ -781,7 +815,7 @@ extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
                 }
             }catch(...){}
         }
-        return notify_property_update(item.get(),path,parent_refresh_for_status(before,after));
+        return notify_property_update(item.get(),path,parent_refresh_for_status(before,after)||state==3||state==6);
     }catch(...){return winrt::to_hresult();}
 }
 extern "C" int32_t cs_shell_read_sync_flags(const wchar_t* path,uint32_t* value){

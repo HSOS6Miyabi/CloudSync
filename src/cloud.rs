@@ -11,10 +11,10 @@ pub enum ShellSyncState {
 // Keep the public, exhaustively matchable legacy enum unchanged. New feedback
 // semantics are private to the normal provider and use the existing native codes.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum ShellFeedbackState { Legacy(ShellSyncState), RepresentationPending, Included }
+pub(crate) enum ShellFeedbackState { Legacy(ShellSyncState), RepresentationPending, Included, ClearWarning }
 impl ShellFeedbackState {
     pub(crate) fn native_code(self)->i32{
-        match self { Self::Legacy(s)=>s as i32,Self::RepresentationPending=>4,Self::Included=>5 }
+        match self { Self::Legacy(s)=>s as i32,Self::RepresentationPending=>4,Self::Included=>5,Self::ClearWarning=>6 }
     }
     pub(crate) fn after_verified_action(success:bool,representation_pending:bool)->Option<Self>{
         if !success { None }
@@ -26,6 +26,7 @@ impl ShellFeedbackState {
 pub(crate) fn shell_feedback_status(p:&Path,state:ShellFeedbackState){windows::shell_feedback_status(p,state)}
 #[cfg(not(windows))]
 pub(crate) fn shell_feedback_status(_:&Path,_:ShellFeedbackState){}
+pub fn shell_clear_warning(p:&Path){shell_feedback_status(p,ShellFeedbackState::ClearWarning);}
 #[cfg(test)]
 mod shell_feedback_tests {
     use super::{ShellFeedbackState as S,ShellSyncState as Legacy};
@@ -43,6 +44,7 @@ mod shell_feedback_tests {
         }
         assert_eq!(S::RepresentationPending.native_code(),4);
         assert_eq!(S::Included.native_code(),5);
+        assert_eq!(S::ClearWarning.native_code(),6);
     }
 }
 #[cfg(not(windows))]

@@ -106,7 +106,7 @@ inline std::optional<CycleError> parse_cycle_error(std::string_view line){
         auto dClose=dRest.find(')');
         if(dClose==std::string_view::npos||dClose==0||dClose>160)return {};
         detail=dRest.substr(0,dClose);
-        if(!detail.starts_with("WPS upload "))return {};
+        if(!detail.starts_with("WPS upload ")&&!detail.starts_with("WPS sync "))return {};
         for(char c:detail){
             bool ok=(c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c==' '||c==':'||c=='_'||c=='='||c=='-';
             if(!ok)return {};
@@ -137,6 +137,12 @@ inline std::optional<Copy> auxiliary(std::string_view line){
         return Copy{L"WPS 目录同步图标状态刷新已延后（不影响文件同步）。",L"WPS directory sync icon refresh was deferred (file sync unaffected)."};
     if(line=="WPS upload committed; Explorer representation pending.")
         return Copy{L"WPS 上传已提交，资源管理器状态仍待更新。",L"WPS upload committed; Explorer representation pending."};
+    if(line.starts_with("WPS availability reconciliation:"))
+        return Copy{L"WPS 按需文件可用性同步完成。",L"WPS Files On-Demand availability reconciled."};
+    if(line.starts_with("WPS session renewal failed")||line.starts_with("WPS proactive session renewal failed"))
+        return Copy{L"WPS 会话自动续期失败，稍后重试。",L"WPS automatic session renewal failed; will retry."};
+    if(line.starts_with("WPS local filesystem watcher unavailable"))
+        return Copy{L"WPS 本地文件监听暂不可用，继续定时扫描。",L"WPS local filesystem watcher unavailable; periodic scanning continues."};
     if(line.starts_with("WPS sync cycle error ("))
         return Copy{L"WPS 同步周期出错，请查看活动记录中的错误类别。",L"WPS sync cycle failed; review the error category in Activity."};
     return {};

@@ -735,10 +735,13 @@ impl Pass<'_> {
                         } else if same_remote && old.is_some_and(|b| b.remote.same(item)) {
                             remote = Some(self.upload(path, &local, Some(item))?);
                         } else {
-                            ensure!(
-                                media::hashes(self.w, path, &local)?.matches(item),
-                                "content conflict, both versions retained"
-                            );
+                            let same = media::hashes(self.w, path, &local)?.matches(item);
+                            if !same {
+                                let fp = self.w.root.join(path);
+                                crate::cloud::shell_sync_status(&fp, crate::cloud::ShellSyncState::Conflict);
+                                crate::cloud::notify_sync_result(&fp);
+                            }
+                            ensure!(same, "content conflict, both versions retained");
                         }
                     }
                 }

@@ -200,7 +200,7 @@ bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeWpsAttentionOnly=false,s
 std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
-std::wstring shellMountPath,shellPinPath,shellProcessorPolicyPath;
+std::wstring shellMountPath,shellPinPath,shellProcessorPolicyPath,shellConflictDecisionPath;
 bool shellOpenRequested=false,managedLocalSetupRequested=false,managedPackedSetupRequested=false,workspaceChooserRequested=false,workspaceBackgroundRequested=false,workspacePendingRecoveryRequested=false,freshWorkspaceSetupRequested=false,newWorkspaceNameRequested=false;std::wstring freshWorkspaceRoot,freshWorkspaceIndex;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 bool managedProductTestRequested=false,managedLauncherTestRequested=false;
@@ -1991,7 +1991,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     Markup::IXamlType GetXamlType(hstring const& name){return metadata.GetXamlType(name);}
     com_array<Markup::XmlnsDefinition> GetXmlnsDefinitions(){return metadata.GetXmlnsDefinitions();}
 
-    Window settings{nullptr},panel{nullptr},historyWindow{nullptr},quickPreprocWindow{nullptr};
+    Window settings{nullptr},panel{nullptr},historyWindow{nullptr},quickPreprocWindow{nullptr},quickConflictWindow{nullptr};
     uint64_t historyRequestSeq=0;
     TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr},parallelism{nullptr};
     PasswordBox token{nullptr},repositoryPassword{nullptr};
@@ -2361,6 +2361,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto lifetime=get_strong();
         winrt::apartment_context ui;
         if(quickPreprocWindow){try{quickPreprocWindow.Close();}catch(...){}quickPreprocWindow=nullptr;}
+        if(quickConflictWindow){try{quickConflictWindow.Close();}catch(...){}quickConflictWindow=nullptr;}
         using Windows::UI::Color;
 
         bool connected=child!=nullptr;
@@ -2610,6 +2611,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!settingsStatusInfoBar)return;
         const bool syncAttn=has_sync_attention();
         const bool opErr=settingsStatusKind==2&&!settingsOperationMessage.empty();
+        if(conflictDecisionWpsAttention==wps_watch_ui::Attention::Reconcile){
+            auto shownTitle=ui::tr(panelStatusTitle);
+            settingsStatusInfoBar.Severity(InfoBarSeverity::Warning);
+            settingsStatusInfoBar.Title(hstring(shownTitle));
+            settingsStatusInfoBar.Message(hstring(ui::chinese()
+                ?L"此工作区同步已暂停，请在下方「待处理项」卡片中查看受影响文件并一键处理。"
+                :L"Sync is paused. Inspect affected files and resolve them in the Pending items card below."));
+            settingsStatusInfoBar.IsOpen(true);
+            settingsStatusInfoBar.Visibility(Visibility::Visible);
+            return;
+        }
         if(syncAttn){
             auto shownTitle=ui::tr(panelStatusTitle),shownDetail=ui::tr(panelStatusDetail);
             auto [cleanMessage,techDetail]=split_diagnostic_copy(shownDetail);
@@ -5156,6 +5168,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(historyWindow){try{historyWindow.Close();}catch(...){}historyWindow=nullptr;}
         using Windows::UI::Color;
         if(quickPreprocWindow){try{quickPreprocWindow.Close();}catch(...){}quickPreprocWindow=nullptr;}
+        if(quickConflictWindow){try{quickConflictWindow.Close();}catch(...){}quickConflictWindow=nullptr;}
         using Windows::UI::Color;
         if(settings){settings.Close();settings=nullptr;}
         if(panel){panel.Close();panel=nullptr;}
@@ -6207,13 +6220,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(msg==WM_COPYDATA){
                 auto data=reinterpret_cast<COPYDATASTRUCT*>(l);
                 if(data&&data->dwData==0x43534834){self->safe([self]{self->show_settings(0);});return TRUE;}
-                if(data&&(data->dwData==0x43534831||data->dwData==0x43534832||data->dwData==0x43534835)&&data->cbData>=sizeof(wchar_t)&&data->cbData<=65536&&data->cbData%sizeof(wchar_t)==0){
+                if(data&&(data->dwData==0x43534831||data->dwData==0x43534832||data->dwData==0x43534835||data->dwData==0x43534836)&&data->cbData>=sizeof(wchar_t)&&data->cbData<=65536&&data->cbData%sizeof(wchar_t)==0){
                     auto b=static_cast<const wchar_t*>(data->lpData);auto n=data->cbData/sizeof(wchar_t);
                     if(b&&b[n-1]==0){
                         if(data->dwData==0x43534831)self->show_history(std::wstring(b,n-1));
                         else if(data->dwData==0x43534835){
                             std::wstring target(b,n-1);
                             self->safe([self,target]{self->open_quick_preprocessor_window(target);});
+                        }else if(data->dwData==0x43534836){
+                            std::wstring target(b,n-1);
+                            self->safe([self,target]{self->open_quick_conflict_decision_window(target);});
                         }else{
                             auto letter=next_free_drive_letter();
                             if(!letter.empty()&&self->mountPoint)self->mountPoint.Text(hstring(letter));
@@ -10440,7 +10456,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         settingsStatusInfoBar.IsClosable(false);
         settingsStatusInfoBar.IsOpen(false);
         settingsStatusInfoBar.Visibility(Visibility::Collapsed);
-        settingsStatusInfoBar.Margin({16,10,16,0});
+        settingsStatusInfoBar.Margin({16,10,16,8});
         Automation::AutomationProperties::SetAutomationId(settingsStatusInfoBar,L"SettingsStatusInfoBar");
         auto infoBarDetailsBtn=button(L"View details");
         infoBarDetailsBtn.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->show_sync_diagnostics_dialog();});
@@ -11447,6 +11463,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #include "direct_selection_app.h"
 #include "explorer_joint_v3_desktop_app.h"
 #include "conflict_pending_decision_ui.h"
+#include "quick_conflict_decision_window.h"
 #include "dual_capacity_view.h"
 // R2-1 insertion slot: managed_packed_desktop_app.h will be included here on R2-1 handoff.
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
@@ -15033,6 +15050,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             open_quick_preprocessor_window(pendingTarget);
             return;
         }
+        if(!shellConflictDecisionPath.empty()){
+            auto pendingTarget=std::exchange(shellConflictDecisionPath,std::wstring{});
+            trace("shell: conflict decision requested");
+            open_quick_conflict_decision_window(pendingTarget);
+            return;
+        }
         if(shellOpenRequested){show_settings(0);trace("shell: settings requested");return;}
         // An explicitly skipped or still unfinished setup must never silently
         // connect merely because the first attempt persisted its form fields.
@@ -15200,7 +15223,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         newWorkspaceNameRequested=has(L"--fresh-workspace-name");if(newWorkspaceNameRequested&&(args.size()!=3||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-name"))return 1;
         freshWorkspaceSetupRequested=has(L"--fresh-workspace-root")||has(L"--fresh-workspace-index");
         if(freshWorkspaceSetupRequested&&(args.size()!=6||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-root"||args[4]!=L"--fresh-workspace-index"))return 1;
-        shellMountPath=value(L"--shell-mount");shellPinPath=value(L"--shell-pin");shellProcessorPolicyPath=value(L"--shell-processor-policy");shellOpenRequested=has(L"--shell-open");
+        shellMountPath=value(L"--shell-mount");shellPinPath=value(L"--shell-pin");shellProcessorPolicyPath=value(L"--shell-processor-policy");shellConflictDecisionPath=value(L"--shell-conflict-decision");shellOpenRequested=has(L"--shell-open");
         auto shellUnmountPoint=value(L"--shell-unmount");
         if(has(L"--shutdown")){EnumWindows([](HWND h,LPARAM)->BOOL{wchar_t cls[128]{};if(GetClassNameW(h,cls,128)&&wcscmp(cls,L"CloudSync.NotificationHost")==0)PostMessageW(h,WM_APP+44,0,0);return TRUE;},0);return 0;}
         if(has(L"--cleanup-storage-secrets")){
@@ -15260,6 +15283,9 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         else if(!shellProcessorPolicyPath.empty()){
             if(auto managedOwner=find_managed_profile_for_path(shellProcessorPolicyPath);!managedOwner.empty())choose_profile(managedOwner);
             else try{auto sel=lookup_shell_selection(shellProcessorPolicyPath);if(!sel.profile.empty())choose_profile(sel.profile);}catch(...){}
+        }
+        else if(!shellConflictDecisionPath.empty()){
+            try{auto sel=lookup_shell_selection(shellConflictDecisionPath);if(!sel.profile.empty())choose_profile(sel.profile);}catch(...){}
         }
         if(packed_marker2_blocks_ordinary(profileId)&&(probe||statusTest||readonly))return ERROR_NOT_READY;
         if(probe||statusTest||readonly){
@@ -15465,6 +15491,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             if(!historySelection.empty()){COPYDATASTRUCT data{0x43534831,static_cast<DWORD>((historySelection.size()+1)*sizeof(wchar_t)),historySelection.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
             else if(!shellMountPath.empty()){COPYDATASTRUCT data{0x43534832,static_cast<DWORD>((shellMountPath.size()+1)*sizeof(wchar_t)),shellMountPath.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
             else if(!shellProcessorPolicyPath.empty()){COPYDATASTRUCT data{0x43534835,static_cast<DWORD>((shellProcessorPolicyPath.size()+1)*sizeof(wchar_t)),shellProcessorPolicyPath.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
+            else if(!shellConflictDecisionPath.empty()){COPYDATASTRUCT data{0x43534836,static_cast<DWORD>((shellConflictDecisionPath.size()+1)*sizeof(wchar_t)),shellConflictDecisionPath.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
             else if(shellOpenRequested){COPYDATASTRUCT data{0x43534834,0,nullptr};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
             else PostMessageW(h,WM_APP+43,0,0);
         }CloseHandle(instance);if(presence)CloseHandle(presence);return smoke?1:0;

@@ -1403,6 +1403,7 @@ begin
     except
       Log('CS_INSTALL uninstall digest unavailable');
     end;
+    ReleaseAdmission();
   end;
   if CurStep = ssPostInstall then
   begin
