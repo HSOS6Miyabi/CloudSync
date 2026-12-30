@@ -930,7 +930,10 @@ impl Server{
         let w=if shared_workspace{Workspace::open_shared(root,state).context(crate::index::SharedIndexUnavailable)?}else{Workspace::open(root,state)?};
         let path=w.state.join("index.db");
         let (db,shared_index,shared_sidecars,wps_memory,startup_observer)=if wps_memory_mode{
-            let (db,view)=WpsMemoryView::open(&w).context(crate::index::SharedIndexUnavailable)?;
+            let (db,view)=WpsMemoryView::open(&w).map_err(|e|{
+                eprintln!("WPS shared media view unavailable: {e:#}");
+                e
+            }).context(crate::index::SharedIndexUnavailable)?;
             (db,None,Vec::new(),Some(view),None)
         }else if shared_workspace{
             // Another process owns the instance locks and may have a

@@ -109,8 +109,9 @@ fn parent_name(w:&Workspace,p:&Path)->Result<(String,bool)>{
     #[cfg(windows)]
     let allow_reparse={
         use std::os::windows::fs::MetadataExt;
-        let allow=m.file_attributes()&0x400!=0&&p==w.root&&cloud::owned_root(&w.root)?;
-        ensure!((allow||m.file_attributes()&0x400==0)
+        let is_reparse = m.file_attributes() & 0x400 != 0;
+        let allow = is_reparse && cloud::owned_root(&w.root).unwrap_or(false) && (p == w.root || cloud::is_placeholder(p));
+        ensure!((allow||!is_reparse)
             &&m.file_attributes()&(0x1000|0x40000|0x400000)==0,"WPS media parent reparse or recall ambiguous");
         allow
     };
@@ -157,7 +158,10 @@ fn observe_item(w:&Workspace,name:&str,base:&Baseline,total:&mut u64)->Result<En
         ensure!(named.is_dir(),"WPS media directory changed");
         #[cfg(windows)]{
             use std::os::windows::fs::MetadataExt;
-            ensure!(named.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0,"WPS media directory reparse ambiguous");
+            let attrs = named.file_attributes();
+            let valid_cf_dir = attrs & 0x400 != 0 && cloud::owned_root(&w.root).unwrap_or(false) && cloud::is_placeholder(&path);
+            ensure!((valid_cf_dir || attrs & 0x400 == 0) && attrs & (0x1000 | 0x40000 | 0x400000) == 0,
+                "WPS media directory reparse ambiguous");
         }
         verify_parents(w,&path,&parents)?;
         ensure!(model::file_key(&path,&fs::symlink_metadata(&path)?)==id,"WPS media directory changed");

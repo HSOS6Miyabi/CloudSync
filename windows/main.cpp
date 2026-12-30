@@ -1991,7 +1991,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     Markup::IXamlType GetXamlType(hstring const& name){return metadata.GetXamlType(name);}
     com_array<Markup::XmlnsDefinition> GetXmlnsDefinitions(){return metadata.GetXmlnsDefinitions();}
 
-    Window settings{nullptr},panel{nullptr};
+    Window settings{nullptr},panel{nullptr},historyWindow{nullptr},quickPreprocWindow{nullptr};
+    uint64_t historyRequestSeq=0;
     TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr},parallelism{nullptr};
     PasswordBox token{nullptr},repositoryPassword{nullptr};
     ComboBox storageMode{nullptr};TextBox storageConfig{nullptr},repositoryLabel{nullptr},remoteCheck{nullptr};
@@ -2354,6 +2355,245 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             current_mode_label(),
             is_connected_state(),
             std::move(targetPath));
+    }
+    winrt::fire_and_forget open_quick_preprocessor_window(std::wstring targetPath){
+        if(quitting||rebuilding)co_return;
+        auto lifetime=get_strong();
+        winrt::apartment_context ui;
+        if(quickPreprocWindow){try{quickPreprocWindow.Close();}catch(...){}quickPreprocWindow=nullptr;}
+        using Windows::UI::Color;
+
+        bool connected=child!=nullptr;
+        auto savedState=load_setting(L"State");
+        auto typedState=state?std::wstring(state.Text()):std::wstring{};
+        auto boundState=manual_exclusions_ui::bound_index_text(connected,savedState,typedState,activeState.wstring());
+        auto boundRoot=connected?activeRoot.wstring():load_setting(L"Root");
+        auto cfgPath=current_storage_config();
+
+        std::error_code ec;
+        bool isDir=fs::is_directory(fs::path(targetPath),ec)&&!ec;
+        auto itemName=fs::path(targetPath).filename().wstring();
+        if(itemName.empty())itemName=targetPath;
+
+        Window win;
+        win.Title(hstring((ui::chinese()?L"透明预处理 — ":L"Transparent preprocessor — ")+itemName));
+        try{win.SystemBackdrop(MicaBackdrop());}catch(...){}
+        center_standalone_window(win,540,510);
+        apply_window_icon(win);
+        auto rootTheme=settings?settings_theme():ElementTheme::Light;
+
+        auto rootGrid=Grid();rootGrid.Padding({22,18,22,18});rootGrid.RowSpacing(12);
+        rootGrid.RequestedTheme(rootTheme);
+        row_def(rootGrid,GridUnitType::Auto);
+        row_def(rootGrid,GridUnitType::Auto);
+        row_def(rootGrid,GridUnitType::Star);
+        row_def(rootGrid,GridUnitType::Auto);
+
+        auto headerGrid=Grid();headerGrid.ColumnSpacing(12);
+        col_def(headerGrid,GridUnitType::Auto);col_def(headerGrid,GridUnitType::Star);
+        auto iconBox=Border();iconBox.Width(42);iconBox.Height(42);iconBox.CornerRadius({10,10,10,10});
+        iconBox.Background(SolidColorBrush(Color{30,86,105,212}));
+        auto glyph=Controls::FontIcon();glyph.Glyph(isDir?L"\uE8B7":L"\uE8A5");glyph.FontSize(19);
+        glyph.Foreground(SolidColorBrush(Color{255,86,105,212}));
+        glyph.HorizontalAlignment(HorizontalAlignment::Center);glyph.VerticalAlignment(VerticalAlignment::Center);
+        iconBox.Child(glyph);Grid::SetColumn(iconBox,0);headerGrid.Children().Append(iconBox);
+
+        auto meta=StackPanel();meta.Spacing(2);meta.VerticalAlignment(VerticalAlignment::Center);
+        auto titleTxt=raw_text(hstring(itemName),16,true);titleTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+        auto relTxt=raw_subdued(hstring(targetPath),12);relTxt.TextTrimming(TextTrimming::CharacterEllipsis);
+        auto effTxt=raw_subdued(hstring(ui::chinese()?L"正在读取当前生效策略…":L"Loading effective policy…"),12);
+        meta.Children().Append(titleTxt);meta.Children().Append(relTxt);meta.Children().Append(effTxt);
+        Grid::SetColumn(meta,1);headerGrid.Children().Append(meta);
+
+        auto headerCard=Border();headerCard.Padding({14,12,14,12});headerCard.CornerRadius({10,10,10,10});
+        headerCard.Background(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{255,39,39,42}:Color{255,255,255,255}));
+        headerCard.BorderBrush(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{60,255,255,255}:Color{30,0,0,0}));
+        headerCard.BorderThickness({1,1,1,1});headerCard.Child(headerGrid);
+        Grid::SetRow(headerCard,0);rootGrid.Children().Append(headerCard);
+
+        auto noticeBar=InfoBar();noticeBar.IsClosable(true);noticeBar.IsOpen(false);
+        Grid::SetRow(noticeBar,1);rootGrid.Children().Append(noticeBar);
+
+        auto form=StackPanel();form.Spacing(12);
+        auto compBox=ComboBox();compBox.HorizontalAlignment(HorizontalAlignment::Stretch);
+        compBox.Header(box_value(hstring(ui::chinese()?L"透明压缩":L"Compression")));
+        for(auto const* l:{L"inherit",L"off",L"zstd",L"gzip"}){
+            std::wstring label=wcscmp(l,L"inherit")==0?(ui::chinese()?L"继承上级设置":L"Inherit parent"):
+                wcscmp(l,L"off")==0?(ui::chinese()?L"关闭压缩":L"Off"):
+                wcscmp(l,L"zstd")==0?L"Zstd":L"Gzip";
+            compBox.Items().Append(box_value(hstring(label)));
+        }
+        compBox.SelectedIndex(0);
+
+        auto cryptBox=ComboBox();cryptBox.HorizontalAlignment(HorizontalAlignment::Stretch);
+        cryptBox.Header(box_value(hstring(ui::chinese()?L"透明加密 (Rclone Crypt)":L"Encryption (Rclone Crypt)")));
+        for(auto const* l:{ui::chinese()?L"继承上级设置":L"Inherit parent",ui::chinese()?L"关闭加密":L"Off",ui::chinese()?L"开启加密":L"On"})
+            cryptBox.Items().Append(box_value(hstring(l)));
+        cryptBox.SelectedIndex(0);
+
+        auto splitBox=ComboBox();splitBox.HorizontalAlignment(HorizontalAlignment::Stretch);
+        splitBox.Header(box_value(hstring(ui::chinese()?L"大文件分块":L"Large file chunking")));
+        for(auto const* l:{ui::chinese()?L"继承上级设置":L"Inherit parent",ui::chinese()?L"关闭分块":L"Off",ui::chinese()?L"开启分块":L"On"})
+            splitBox.Items().Append(box_value(hstring(l)));
+        splitBox.SelectedIndex(0);
+
+        auto partBox=ComboBox();partBox.HorizontalAlignment(HorizontalAlignment::Stretch);
+        partBox.Header(box_value(hstring(ui::chinese()?L"分块大小（4 MiB 整数倍）":L"Chunk size (4 MiB multiple)")));
+        static constexpr uint64_t kPartChoices[]={4,8,16,32,64,128,256};
+        for(auto m:kPartChoices)partBox.Items().Append(box_value(hstring(std::to_wstring(m)+L" MiB")));
+        partBox.SelectedIndex(6);
+
+        auto clearRuleBtn=Button();clearRuleBtn.Content(box_value(hstring(ui::chinese()?L"清除此路径自定义规则（恢复继承）":L"Clear custom rule (inherit)")));
+        clearRuleBtn.HorizontalAlignment(HorizontalAlignment::Stretch);clearRuleBtn.IsEnabled(false);
+
+        form.Children().Append(compBox);form.Children().Append(cryptBox);
+        form.Children().Append(splitBox);form.Children().Append(partBox);form.Children().Append(clearRuleBtn);
+        auto formCard=Border();formCard.Padding({16,14,16,14});formCard.CornerRadius({10,10,10,10});
+        formCard.Background(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{255,39,39,42}:Color{255,255,255,255}));
+        formCard.BorderBrush(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{60,255,255,255}:Color{30,0,0,0}));
+        formCard.BorderThickness({1,1,1,1});formCard.Child(form);
+        auto formScroll=ScrollViewer();formScroll.Content(formCard);
+        Grid::SetRow(formScroll,2);rootGrid.Children().Append(formScroll);
+
+        auto footer=Grid();footer.ColumnSpacing(8);
+        col_def(footer,GridUnitType::Auto);col_def(footer,GridUnitType::Star);
+        col_def(footer,GridUnitType::Auto);col_def(footer,GridUnitType::Auto);
+        auto fullBtn=Button();fullBtn.Content(box_value(hstring(ui::chinese()?L"打开完整设置…":L"Full settings…")));
+        Grid::SetColumn(fullBtn,0);footer.Children().Append(fullBtn);
+        auto applyBtn=Button();applyBtn.Content(box_value(hstring(ui::chinese()?L"一键应用":L"Apply")));
+        applyBtn.Style(Application::Current().Resources().Lookup(box_value(hstring(L"AccentButtonStyle"))).as<Style>());applyBtn.IsEnabled(false);
+        Grid::SetColumn(applyBtn,2);footer.Children().Append(applyBtn);
+        auto closeBtn=Button();closeBtn.Content(box_value(hstring(ui::chinese()?L"关闭":L"Close")));
+        Grid::SetColumn(closeBtn,3);footer.Children().Append(closeBtn);
+        Grid::SetRow(footer,3);rootGrid.Children().Append(footer);
+
+        win.Content(rootGrid);
+        quickPreprocWindow=win;
+        apply_title_theme(win,rootTheme);
+        win.Closed([weak=get_weak(),win](auto&&,auto&&){if(auto self=weak.get();self&&self->quickPreprocWindow==win)self->quickPreprocWindow=nullptr;});
+        closeBtn.Click([win](auto&&,auto&&){try{win.Close();}catch(...){}});
+        fullBtn.Click([weak=get_weak(),win,targetPath](auto&&,auto&&){
+            if(auto self=weak.get()){try{win.Close();}catch(...){}self->open_preprocessors_tab(targetPath);}
+        });
+        win.Activate();
+        SetForegroundWindow(hwnd(win));
+
+        if(!boundState||boundRoot.empty()||(!connected&&!savedWorkspaceConfigured)){
+            effTxt.Text(hstring(ui::chinese()?L"工作区尚未初始化":L"Workspace not initialized"));
+            noticeBar.Severity(InfoBarSeverity::Warning);
+            noticeBar.Message(hstring(ui::chinese()?L"请先完成并保存工作区设置，再为路径标记预处理规则。":L"Save workspace settings before applying path rules."));
+            noticeBar.IsOpen(true);
+            co_return;
+        }
+
+        auto statePtr=std::make_shared<processor_policy_ui::PolicySnapshot>();
+        auto relKey=std::make_shared<std::wstring>();
+        auto applySnapshot=[compBox,cryptBox,splitBox,partBox,effTxt,relTxt,applyBtn,clearRuleBtn,statePtr,relKey](processor_policy_ui::PolicySnapshot const& snap){
+            *statePtr=snap;
+            auto const& eff=snap.target.present?snap.target.effective:snap.defaults;
+            std::wstring summary=(ui::chinese()?L"生效：压缩 ":L"Effective: comp ")+eff.compression+
+                (ui::chinese()?L" · 加密 ":L" · crypt ")+(eff.contentCrypt?L"on":L"off")+
+                (ui::chinese()?L" · 分块 ":L" · split ")+eff.splitMode;
+            effTxt.Text(hstring(summary));
+            if(snap.target.present&&!snap.target.relativePath.empty()){
+                *relKey=snap.target.relativePath;
+                relTxt.Text(hstring(snap.target.relativePath));
+            }
+            bool hasRule=false;
+            for(auto const& r:snap.rules){
+                if(!relKey->empty()&&r.path==*relKey){
+                    hasRule=true;
+                    compBox.SelectedIndex(r.compression==L"off"?1:r.compression==L"zstd"?2:r.compression==L"gzip"?3:0);
+                    cryptBox.SelectedIndex(r.contentCrypt==L"off"?1:r.contentCrypt==L"on"?2:0);
+                    splitBox.SelectedIndex(r.splitMode==L"off"?1:r.splitMode==L"on"?2:0);
+                    uint64_t mib=r.splitPartBytes/(1024ULL*1024ULL);
+                    for(int i=0;i<7;++i)if(kPartChoices[i]==mib)partBox.SelectedIndex(i);
+                    break;
+                }
+            }
+            bool editable=snap.success&&!snap.target.isRoot&&!relKey->empty();
+            applyBtn.IsEnabled(editable);
+            clearRuleBtn.IsEnabled(editable&&hasRule);
+        };
+
+        auto getReq=processor_policy_ui::CliRequest{};
+        getReq.surface=processor_policy_ui::Surface::OrdinaryWorkspace;
+        getReq.verb=processor_policy_ui::CliVerb::Get;
+        getReq.workspace=fs::path(boundRoot);
+        getReq.state=fs::path(*boundState);
+        getReq.storageConfig=cfgPath;
+        getReq.target=targetPath;
+
+        processor_policy_ui::PolicySnapshot initSnap;
+        co_await winrt::resume_background();
+        initSnap=processor_policy_ui::run_ipc(getReq);
+        co_await ui;
+        if(quitting||quickPreprocWindow!=win)co_return;
+        if(!initSnap.success){
+            effTxt.Text(hstring(ui::chinese()?L"无法读取策略":L"Could not load policy"));
+            noticeBar.Severity(InfoBarSeverity::Warning);
+            noticeBar.Message(hstring(processor_policy_ui::friendly_error(initSnap.failure)));
+            noticeBar.IsOpen(true);
+            co_return;
+        }
+        applySnapshot(initSnap);
+        if(initSnap.target.isRoot){
+            noticeBar.Severity(InfoBarSeverity::Informational);
+            noticeBar.Message(hstring(ui::chinese()?L"当前选中的是工作区根目录，请点击左下角「打开完整设置…」修改默认策略。":L"Selected item is the workspace root. Open full settings to edit workspace defaults."));
+            noticeBar.IsOpen(true);
+        }
+
+        auto runMutation=[lifetime,ui,win,boundRoot,boundState,cfgPath,isDir,relKey,statePtr,applyBtn,clearRuleBtn,noticeBar,applySnapshot]
+                         (processor_policy_ui::CliVerb verb,std::wstring comp,std::wstring crypt,std::wstring split,uint64_t partMiB) mutable -> winrt::fire_and_forget {
+            applyBtn.IsEnabled(false);clearRuleBtn.IsEnabled(false);noticeBar.IsOpen(false);
+            processor_policy_ui::CliRequest req;
+            req.surface=processor_policy_ui::Surface::OrdinaryWorkspace;
+            req.verb=verb;
+            req.workspace=fs::path(boundRoot);
+            req.state=fs::path(*boundState);
+            req.storageConfig=cfgPath;
+            req.expectedRevision=statePtr->policyRevision;
+            req.expectedSplitRevision=statePtr->splitRevision;
+            req.kind=isDir?L"directory":L"file";
+            req.path=*relKey;
+            req.compression=std::move(comp);
+            req.contentCrypt=std::move(crypt);
+            req.splitMode=std::move(split);
+            if(verb==processor_policy_ui::CliVerb::SetRule&&req.splitMode==L"on"){
+                req.hasSplitSizing=true;
+                req.splitPartBytes=partMiB*1024ULL*1024ULL;
+                req.splitThresholdBytes=std::max(req.splitPartBytes,processor_policy_ui::kDefaultSplitThresholdBytes);
+            }
+            processor_policy_ui::PolicySnapshot res;
+            co_await winrt::resume_background();
+            res=processor_policy_ui::run_ipc(req);
+            co_await ui;
+            if(lifetime->quitting||lifetime->quickPreprocWindow!=win)co_return;
+            if(!res.success){
+                noticeBar.Severity(InfoBarSeverity::Error);
+                noticeBar.Message(hstring(processor_policy_ui::friendly_error(res.failure)));
+                noticeBar.IsOpen(true);
+                applyBtn.IsEnabled(true);clearRuleBtn.IsEnabled(true);
+                co_return;
+            }
+            applySnapshot(res);
+            noticeBar.Severity(InfoBarSeverity::Success);
+            noticeBar.Message(hstring(ui::chinese()?L"透明预处理规则已保存并即时生效。":L"Transparent preprocessor rule saved."));
+            noticeBar.IsOpen(true);
+            lifetime->refresh_preprocessors_page();
+        };
+
+        applyBtn.Click([compBox,cryptBox,splitBox,partBox,runMutation](auto&&,auto&&) mutable {
+            int ci=compBox.SelectedIndex(),ri=cryptBox.SelectedIndex(),si=splitBox.SelectedIndex(),pi=partBox.SelectedIndex();
+            std::wstring comp=ci==1?L"off":ci==2?L"zstd":ci==3?L"gzip":L"inherit";
+            std::wstring crypt=ri==1?L"off":ri==2?L"on":L"inherit";
+            std::wstring split=si==1?L"off":si==2?L"on":L"inherit";
+            uint64_t partMiB=(pi>=0&&pi<7)?kPartChoices[pi]:256ULL;
+            runMutation(processor_policy_ui::CliVerb::SetRule,comp,crypt,split,partMiB);
+        });
+        clearRuleBtn.Click([runMutation](auto&&,auto&&) mutable {
+            runMutation(processor_policy_ui::CliVerb::RemoveRule,L"inherit",L"inherit",L"inherit",256ULL);
+        });
     }
     void open_preprocessors_tab(std::wstring targetPath=L""){
         if(quitting||rebuilding)return;
@@ -4913,6 +5153,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         desktop_ipc::shutdown();
         nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;close_event_pipe();
         if(job){CloseHandle(job);job=nullptr;}
+        if(historyWindow){try{historyWindow.Close();}catch(...){}historyWindow=nullptr;}
+        using Windows::UI::Color;
+        if(quickPreprocWindow){try{quickPreprocWindow.Close();}catch(...){}quickPreprocWindow=nullptr;}
+        using Windows::UI::Color;
         if(settings){settings.Close();settings=nullptr;}
         if(panel){panel.Close();panel=nullptr;}
         Application::Current().Exit();
@@ -5219,6 +5463,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(detach||line.starts_with("SYNC ERROR")){
             if(!detach)show_wps_pass_error(ui::chinese()?L"WPS 同步中断。请查看活动记录。":L"WPS sync interrupted. Check activity.");
             add_log(ui::chinese()?L"WPS 操作失败；配套程序未提供可核验的错误类别。原始请求细节不显示。":L"WPS operation failed; the companion did not provide a verified category. Raw request detail is not displayed.");return;
+        }
+        if(auto cycle=wps_watch_ui::parse_cycle_error(line)){
+            add_log(ui::chinese()
+                ?(L"WPS 同步周期出错（第 "+cycle->consecutive+L" 次，类别："+cycle->category+L"）。")
+                :(L"WPS sync cycle failed (attempt "+cycle->consecutive+L", category: "+cycle->category+L")."));
+            return;
         }
         if(auto known=wps_watch_ui::auxiliary(line)){add_log(std::wstring(ui::chinese()?known->zh:known->en));return;}
         // Old companions may emit multiline provider error chains. Never copy
@@ -5960,7 +6210,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         if(data->dwData==0x43534831)self->show_history(std::wstring(b,n-1));
                         else if(data->dwData==0x43534835){
                             std::wstring target(b,n-1);
-                            self->safe([self,target]{self->open_preprocessors_tab(target);});
+                            self->safe([self,target]{self->open_quick_preprocessor_window(target);});
                         }else{
                             auto letter=next_free_drive_letter();
                             if(!letter.empty()&&self->mountPoint)self->mountPoint.Text(hstring(letter));
@@ -9518,42 +9768,370 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(known.find_first_of(L"\r\n")!=std::wstring::npos)return raw;
         auto const& translated=ui::lookup(known);return translated.empty()?raw:translated;
     }
-    winrt::fire_and_forget show_wps_history(std::wstring selected){
-        if(quitting)co_return;if(historyOpen){history_busy_feedback();co_return;}auto lifetime=get_strong();winrt::apartment_context ui;begin_history();
-        show_settings(1);settings_message(L"Loading file history…",0);
-        auto config=std::wstring(storageConfig.Text()),profile=profileId;std::string response,error;
+    static void center_standalone_window(Window const& win,int width,int height){
         try{
-            if(!child||mode()!=3||detaching)throw std::runtime_error("Connect WPS 365 before opening file history.");
-            co_await winrt::resume_background();
-            try{response=run_agent(L"wps-path-history --storage "+quote(config)+L" --profile "+quote(profile)+L" --path "+quote(selected)+L" list",L"",config);}
-            catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
-            co_await ui;if(quitting){end_history();co_return;}if(!error.empty())throw std::runtime_error(error);
-            auto data=Windows::Data::Json::JsonObject::Parse(to_hstring(response));auto binding=std::wstring(data.GetNamedString(L"selection"));
-            auto history=make_wps_history_dialog(selected,data.GetNamedArray(L"versions"));attach_history_busy_notice(history.notice);
-            ContentDialogResult choice=ContentDialogResult::None;
-            {
-                ModalDialogGuard modal{modalDialogOpen};
-                if(!modal){historyBusyNotice=nullptr;settings_message(L"Close the active dialog before opening file history.",0);end_history();co_return;}
-                choice=co_await history.dialog.ShowAsync();
+            auto aw=win.AppWindow();
+            aw.Resize({width,height});
+            auto area=Microsoft::UI::Windowing::DisplayArea::GetFromWindowId(aw.Id(),Microsoft::UI::Windowing::DisplayAreaFallback::Primary).WorkArea();
+            int x=area.X+std::max(0,(area.Width-width)/2);
+            int y=area.Y+std::max(0,(area.Height-height)/2);
+            aw.Move({x,y});
+        }catch(...){}
+    }
+    struct HistoryVersionItem{
+        std::wstring id;
+        std::wstring badge;
+        std::wstring primaryText;
+        std::wstring secondaryText;
+        std::wstring suggestName;
+    };
+    winrt::fire_and_forget run_standalone_history_window(std::wstring selected,bool isWps){
+        if(quitting)co_return;
+        auto lifetime=get_strong();
+        winrt::apartment_context ui;
+        const uint64_t reqSeq=++historyRequestSeq;
+        if(historyWindow){try{historyWindow.Close();}catch(...){}historyWindow=nullptr;}
+        using Windows::UI::Color;
+
+        auto fileName=fs::path(selected).filename().wstring();
+        auto parentDir=fs::path(selected).parent_path().wstring();
+        Window win;
+        win.Title(hstring((ui::chinese()?L"文件历史记录 — ":L"File history — ")+fileName));
+        try{win.SystemBackdrop(MicaBackdrop());}catch(...){}
+        center_standalone_window(win,660,560);
+        apply_window_icon(win);
+        auto rootTheme=settings?settings_theme():ElementTheme::Light;
+
+        auto rootGrid=Grid();
+        rootGrid.Padding({24,20,24,20});
+        rootGrid.RowSpacing(14);
+        rootGrid.RequestedTheme(rootTheme);
+        row_def(rootGrid,GridUnitType::Auto);
+        row_def(rootGrid,GridUnitType::Auto);
+        row_def(rootGrid,GridUnitType::Star);
+        row_def(rootGrid,GridUnitType::Auto);
+
+        auto headerGrid=Grid();
+        headerGrid.ColumnSpacing(12);
+        col_def(headerGrid,GridUnitType::Auto);
+        col_def(headerGrid,GridUnitType::Star);
+        col_def(headerGrid,GridUnitType::Auto);
+        auto iconBox=Border();
+        iconBox.Width(44);iconBox.Height(44);iconBox.CornerRadius({10,10,10,10});
+        iconBox.Background(SolidColorBrush(Color{30,86,105,212}));
+        auto fileIcon=Controls::FontIcon();fileIcon.Glyph(L"\uE8A5");fileIcon.FontSize(20);
+        fileIcon.Foreground(SolidColorBrush(Color{255,86,105,212}));
+        fileIcon.HorizontalAlignment(HorizontalAlignment::Center);fileIcon.VerticalAlignment(VerticalAlignment::Center);
+        iconBox.Child(fileIcon);
+        Grid::SetColumn(iconBox,0);headerGrid.Children().Append(iconBox);
+
+        auto metaStack=StackPanel();metaStack.Spacing(2);metaStack.VerticalAlignment(VerticalAlignment::Center);
+        auto nameText=raw_text(hstring(fileName),18,true);nameText.TextTrimming(TextTrimming::CharacterEllipsis);
+        auto pathText=raw_subdued(hstring(parentDir),12);pathText.TextTrimming(TextTrimming::CharacterEllipsis);
+        metaStack.Children().Append(nameText);metaStack.Children().Append(pathText);
+        Grid::SetColumn(metaStack,1);headerGrid.Children().Append(metaStack);
+
+        auto badgeStack=StackPanel();badgeStack.Orientation(Orientation::Horizontal);badgeStack.Spacing(6);badgeStack.VerticalAlignment(VerticalAlignment::Center);
+        auto makePill=[](std::wstring const& label,Color bg,Color fg){
+            auto b=Border();b.CornerRadius({12,12,12,12});b.Padding({10,4,10,4});b.Background(SolidColorBrush(bg));
+            auto t=TextBlock();t.Text(hstring(label));t.FontSize(11);t.FontWeight(Windows::UI::Text::FontWeights::SemiBold());t.Foreground(SolidColorBrush(fg));
+            b.Child(t);return b;
+        };
+        badgeStack.Children().Append(makePill(isWps?L"WPS 365":L"Restic",Color{28,86,105,212},Color{255,86,105,212}));
+        auto currentBadge=makePill(ui::chinese()?L"读取中…":L"Loading…",Color{24,120,120,120},Color{255,110,110,110});
+        currentBadge.Visibility(Visibility::Collapsed);
+        badgeStack.Children().Append(currentBadge);
+        Grid::SetColumn(badgeStack,2);headerGrid.Children().Append(badgeStack);
+
+        auto headerCard=Border();
+        headerCard.Padding({16,14,16,14});headerCard.CornerRadius({10,10,10,10});
+        headerCard.Background(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{255,39,39,42}:Color{255,255,255,255}));
+        headerCard.BorderBrush(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{60,255,255,255}:Color{30,0,0,0}));
+        headerCard.BorderThickness({1,1,1,1});
+        headerCard.Child(headerGrid);
+        Grid::SetRow(headerCard,0);rootGrid.Children().Append(headerCard);
+
+        auto infoStack=StackPanel();infoStack.Spacing(8);
+        auto noticeBar=InfoBar();noticeBar.IsClosable(true);noticeBar.IsOpen(false);
+        auto retryBtn=Button();retryBtn.Content(box_value(hstring(ui::chinese()?L"重试":L"Retry")));
+        retryBtn.Visibility(Visibility::Collapsed);noticeBar.ActionButton(retryBtn);
+        auto subtitle=raw_subdued(hstring(isWps
+            ?(ui::chinese()?L"将历史副本另存到同步文件夹之外，不会覆盖当前文件。":L"Save a historical copy outside synchronized folders without replacing the current file.")
+            :(ui::chinese()?L"从 Restic 快照另存为独立副本，不会覆盖当前文件。":L"Save a separate copy from Restic snapshots without replacing the current file.")),12);
+        subtitle.TextWrapping(TextWrapping::Wrap);
+        infoStack.Children().Append(noticeBar);infoStack.Children().Append(subtitle);
+        Grid::SetRow(infoStack,1);rootGrid.Children().Append(infoStack);
+
+        auto bodyHost=Grid();
+        auto bodyFrame=Border();
+        bodyFrame.CornerRadius({10,10,10,10});
+        bodyFrame.Background(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{255,32,32,35}:Color{255,250,250,252}));
+        bodyFrame.BorderBrush(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{50,255,255,255}:Color{24,0,0,0}));
+        bodyFrame.BorderThickness({1,1,1,1});
+        bodyFrame.Child(bodyHost);
+        Grid::SetRow(bodyFrame,2);rootGrid.Children().Append(bodyFrame);
+
+        auto loadingPanel=StackPanel();loadingPanel.Spacing(10);loadingPanel.HorizontalAlignment(HorizontalAlignment::Center);loadingPanel.VerticalAlignment(VerticalAlignment::Center);
+        auto ring=ProgressRing();ring.IsActive(true);ring.Width(32);ring.Height(32);
+        auto loadLbl=raw_subdued(hstring(ui::chinese()?L"正在加载历史版本…":L"Loading version history…"),13);
+        loadingPanel.Children().Append(ring);loadingPanel.Children().Append(loadLbl);
+        bodyHost.Children().Append(loadingPanel);
+
+        auto emptyPanel=StackPanel();emptyPanel.Spacing(10);emptyPanel.Padding({32,32,32,32});
+        emptyPanel.HorizontalAlignment(HorizontalAlignment::Center);emptyPanel.VerticalAlignment(VerticalAlignment::Center);
+        emptyPanel.Visibility(Visibility::Collapsed);
+        auto emptyIcon=Controls::FontIcon();emptyIcon.Glyph(L"\uE81C");emptyIcon.FontSize(40);emptyIcon.Opacity(0.45);
+        emptyIcon.HorizontalAlignment(HorizontalAlignment::Center);
+        auto emptyTitle=raw_text(hstring(ui::chinese()?L"暂无可下载的历史版本":L"No historical versions available"),15,true);
+        emptyTitle.HorizontalAlignment(HorizontalAlignment::Center);
+        auto emptySub=raw_subdued(hstring(isWps
+            ?(ui::chinese()?L"WPS 365 未返回此文件的旧版本副本；文件修改并同步后将在此显示。":L"WPS 365 did not return older versions for this file.")
+            :(ui::chinese()?L"Restic 快照中未找到此文件的历史版本。":L"No versions were found in Restic snapshots for this file.")),12);
+        emptySub.TextWrapping(TextWrapping::Wrap);emptySub.TextAlignment(TextAlignment::Center);
+        emptyPanel.Children().Append(emptyIcon);emptyPanel.Children().Append(emptyTitle);emptyPanel.Children().Append(emptySub);
+        bodyHost.Children().Append(emptyPanel);
+
+        auto list=ListView();list.SelectionMode(ListViewSelectionMode::Single);list.Padding({8,8,8,8});
+        list.Visibility(Visibility::Collapsed);
+        bodyHost.Children().Append(list);
+
+        auto footerGrid=Grid();footerGrid.ColumnSpacing(8);
+        col_def(footerGrid,GridUnitType::Star);
+        col_def(footerGrid,GridUnitType::Auto);
+        col_def(footerGrid,GridUnitType::Auto);
+        col_def(footerGrid,GridUnitType::Auto);
+
+        auto statusStack=StackPanel();statusStack.Orientation(Orientation::Horizontal);statusStack.Spacing(8);statusStack.VerticalAlignment(VerticalAlignment::Center);
+        auto footerStatus=raw_subdued(L"",12);footerStatus.TextTrimming(TextTrimming::CharacterEllipsis);footerStatus.VerticalAlignment(VerticalAlignment::Center);
+        auto revealBtn=Button();revealBtn.Content(box_value(hstring(ui::chinese()?L"打开所在文件夹":L"Open folder")));
+        revealBtn.Visibility(Visibility::Collapsed);
+        statusStack.Children().Append(footerStatus);statusStack.Children().Append(revealBtn);
+        Grid::SetColumn(statusStack,0);footerGrid.Children().Append(statusStack);
+
+        auto refreshBtn=Button();refreshBtn.Content(box_value(hstring(ui::chinese()?L"刷新":L"Refresh")));
+        Grid::SetColumn(refreshBtn,1);footerGrid.Children().Append(refreshBtn);
+        auto downloadBtn=Button();downloadBtn.Content(box_value(hstring(ui::chinese()?L"下载所选副本":L"Download copy")));
+        downloadBtn.Style(Application::Current().Resources().Lookup(box_value(hstring(L"AccentButtonStyle"))).as<Style>());downloadBtn.IsEnabled(false);
+        Grid::SetColumn(downloadBtn,2);footerGrid.Children().Append(downloadBtn);
+        auto closeBtn=Button();closeBtn.Content(box_value(hstring(ui::chinese()?L"关闭":L"Close")));
+        Grid::SetColumn(closeBtn,3);footerGrid.Children().Append(closeBtn);
+        Grid::SetRow(footerGrid,3);rootGrid.Children().Append(footerGrid);
+
+        win.Content(rootGrid);
+        historyWindow=win;
+        apply_title_theme(win,rootTheme);
+        win.Closed([weak=get_weak(),win](auto&&,auto&&){
+            if(auto self=weak.get()){
+                if(self->historyWindow==win){self->historyWindow=nullptr;self->end_history();}
             }
-            historyBusyNotice=nullptr;
-            if(choice==ContentDialogResult::Primary&&history.list.SelectedIndex()>=0&&static_cast<size_t>(history.list.SelectedIndex())<history.ids.size()){
-                if(!child||mode()!=3||detaching||std::wstring(storageConfig.Text())!=config)throw std::runtime_error("The selected WPS file or version changed; open its history again");
-                auto id=history.ids[history.list.SelectedIndex()];auto source=fs::path(selected);auto save=create_instance<IFileSaveDialog>(CLSID_FileSaveDialog);
-                auto name=source.stem().wstring()+L" (history "+id.substr(0,8)+L")"+source.extension().wstring();check_hresult(save->SetFileName(name.c_str()));
-                auto hr=save->Show(hwnd(settings));if(hr!=HRESULT_FROM_WIN32(ERROR_CANCELLED)){
-                    check_hresult(hr);com_ptr<IShellItem> item;check_hresult(save->GetResult(item.put()));PWSTR raw=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&raw));std::wstring output(raw);CoTaskMemFree(raw);
-                    if(fs::exists(output))throw std::runtime_error("Choose a new filename to preserve existing data.");
-                    settings_message(L"Downloading historical copy…",0);error.clear();
-                    co_await winrt::resume_background();
-                    try{run_agent(L"wps-path-history --storage "+quote(config)+L" --profile "+quote(profile)+L" --path "+quote(selected)+L" download-copy --selection "+quote(binding)+L" --version "+quote(id)+L" --output "+quote(output),L"",config);}
-                    catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
-                    co_await ui;if(!error.empty())throw std::runtime_error(error);if(!quitting)settings_message(L"Historical copy downloaded",1);
-                }else if(!quitting)settings_message(L"",0);
-            }else if(!quitting)settings_message(L"",0);
-        }catch(hresult_error const& e){if(!quitting)settings_message(std::wstring(e.message()),2);}
-        catch(std::exception const& e){if(!quitting)settings_message(history_error_display(std::wstring(to_hstring(e.what()))),2);}
-        end_history();
+        });
+        closeBtn.Click([win](auto&&,auto&&){try{win.Close();}catch(...){}});
+        win.Activate();
+        SetForegroundWindow(hwnd(win));
+
+        auto savedOutputPath=std::make_shared<std::wstring>();
+        revealBtn.Click([savedOutputPath](auto&&,auto&&){
+            if(!savedOutputPath->empty()){
+                std::wstring arg=L"/select,\""+*savedOutputPath+L"\"";
+                ShellExecuteW(nullptr,L"open",L"explorer.exe",arg.c_str(),nullptr,SW_SHOWNORMAL);
+            }
+        });
+
+        auto config=std::wstring(storageConfig.Text());
+        auto profile=profileId;
+        auto repoPass=isWps?std::wstring{}:std::wstring(repositoryPassword.Password());
+        auto repoLbl=isWps?std::wstring{}:std::wstring(repositoryLabel.Text());
+        auto binding=std::make_shared<std::wstring>();
+        auto relativePath=std::make_shared<std::wstring>();
+        auto items=std::make_shared<std::vector<HistoryVersionItem>>();
+        auto downloading=std::make_shared<bool>(false);
+
+        auto doDownload=[lifetime,ui,win,isWps,selected,config,profile,repoPass,repoLbl,binding,relativePath,
+                         noticeBar,footerStatus,revealBtn,savedOutputPath,downloadBtn,refreshBtn,downloading,reqSeq]
+                         (HistoryVersionItem const& target) mutable -> winrt::fire_and_forget {
+            if(*downloading||lifetime->quitting||lifetime->historyRequestSeq!=reqSeq)co_return;
+            auto source=fs::path(selected);
+            auto save=create_instance<IFileSaveDialog>(CLSID_FileSaveDialog);
+            check_hresult(save->SetFileName(target.suggestName.c_str()));
+            auto hr=save->Show(hwnd(win));
+            if(hr==HRESULT_FROM_WIN32(ERROR_CANCELLED))co_return;
+            try{
+                check_hresult(hr);
+                com_ptr<IShellItem> item;check_hresult(save->GetResult(item.put()));
+                PWSTR raw=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&raw));
+                std::wstring output(raw);CoTaskMemFree(raw);
+                if(fs::exists(output))throw std::runtime_error("Choose a new filename to preserve existing data.");
+                *downloading=true;
+                downloadBtn.IsEnabled(false);refreshBtn.IsEnabled(false);
+                noticeBar.IsOpen(false);revealBtn.Visibility(Visibility::Collapsed);
+                footerStatus.Text(hstring(ui::chinese()?L"正在保存历史副本…":L"Saving historical copy…"));
+                std::string dlErr;
+                auto id=target.id;auto bindVal=*binding;auto relVal=*relativePath;
+                co_await winrt::resume_background();
+                try{
+                    if(isWps){
+                        run_agent(L"wps-path-history --storage "+quote(config)+L" --profile "+quote(profile)+L" --path "+quote(selected)+L" download-copy --selection "+quote(bindVal)+L" --version "+quote(id)+L" --output "+quote(output),L"",config);
+                    }else{
+                        run_agent(L"restic --storage "+quote(config)+L" export --snapshot "+quote(id)+L" --path "+quote(relVal)+L" --output "+quote(output),repoPass,config);
+                    }
+                }catch(hresult_error const& e){dlErr=to_string(e.message());}
+                catch(std::exception const& e){dlErr=e.what();}
+                co_await ui;
+                *downloading=false;
+                if(lifetime->quitting||lifetime->historyRequestSeq!=reqSeq)co_return;
+                downloadBtn.IsEnabled(true);refreshBtn.IsEnabled(true);
+                if(!dlErr.empty()){
+                    footerStatus.Text(L"");
+                    noticeBar.Severity(InfoBarSeverity::Error);
+                    noticeBar.Title(hstring(ui::chinese()?L"下载失败":L"Download failed"));
+                    noticeBar.Message(hstring(history_error_display(std::wstring(to_hstring(dlErr)))));
+                    noticeBar.IsOpen(true);
+                }else{
+                    *savedOutputPath=output;
+                    footerStatus.Text(hstring(ui::chinese()?L"已保存历史副本":L"Historical copy saved"));
+                    revealBtn.Visibility(Visibility::Visible);
+                    noticeBar.Severity(InfoBarSeverity::Success);
+                    noticeBar.Title(hstring(ui::chinese()?L"已保存副本":L"Copy saved"));
+                    noticeBar.Message(hstring(output));
+                    noticeBar.IsOpen(true);
+                }
+            }catch(hresult_error const& e){
+                *downloading=false;downloadBtn.IsEnabled(true);refreshBtn.IsEnabled(true);
+                noticeBar.Severity(InfoBarSeverity::Error);noticeBar.Message(e.message());noticeBar.IsOpen(true);
+            }catch(std::exception const& e){
+                *downloading=false;downloadBtn.IsEnabled(true);refreshBtn.IsEnabled(true);
+                noticeBar.Severity(InfoBarSeverity::Error);noticeBar.Message(hstring(history_error_display(std::wstring(to_hstring(e.what())))));noticeBar.IsOpen(true);
+            }
+        };
+
+        auto loadVersions=std::make_shared<std::function<void()>>();
+        *loadVersions=[lifetime,ui,isWps,selected,config,profile,repoPass,repoLbl,binding,relativePath,items,
+                       loadingPanel,emptyPanel,list,currentBadge,noticeBar,retryBtn,downloadBtn,footerStatus,doDownload,reqSeq]() mutable {
+            loadingPanel.Visibility(Visibility::Visible);
+            emptyPanel.Visibility(Visibility::Collapsed);
+            list.Visibility(Visibility::Collapsed);
+            list.Items().Clear();items->clear();
+            noticeBar.IsOpen(false);retryBtn.Visibility(Visibility::Collapsed);
+            downloadBtn.IsEnabled(false);footerStatus.Text(L"");
+            [lifetime,ui,isWps,selected,config,profile,repoPass,repoLbl,binding,relativePath,items,
+             loadingPanel,emptyPanel,list,currentBadge,noticeBar,retryBtn,downloadBtn,doDownload,reqSeq]() mutable -> winrt::fire_and_forget {
+                std::string response,error;std::wstring relOut;
+                co_await winrt::resume_background();
+                try{
+                    if(isWps){
+                        if(!lifetime->child||lifetime->mode()!=3||lifetime->detaching)
+                            throw std::runtime_error("Connect WPS 365 before opening file history.");
+                        response=run_agent(L"wps-path-history --storage "+quote(config)+L" --profile "+quote(profile)+L" --path "+quote(selected)+L" list",L"",config);
+                    }else{
+                        auto sel=lookup_shell_selection(selected);
+                        if(sel.profile!=profile||sel.mode!=L"restic")throw std::runtime_error("Select a file in this repository workspace");
+                        relOut=sel.repositoryPath;
+                        if(repoPass.empty())throw std::runtime_error("Enter the repository password in Settings");
+                        response=run_agent(L"restic --storage "+quote(config)+L" history --path "+quote(relOut)+L" --label "+quote(repoLbl),repoPass,config);
+                    }
+                }catch(hresult_error const& e){error=to_string(e.message());}
+                catch(std::exception const& e){error=e.what();}
+                co_await ui;
+                if(lifetime->quitting||lifetime->historyRequestSeq!=reqSeq)co_return;
+                loadingPanel.Visibility(Visibility::Collapsed);
+                if(!error.empty()){
+                    noticeBar.Severity(InfoBarSeverity::Error);
+                    noticeBar.Title(hstring(ui::chinese()?L"无法读取历史版本":L"Could not load version history"));
+                    noticeBar.Message(hstring(history_error_display(std::wstring(to_hstring(error)))));
+                    noticeBar.IsOpen(true);retryBtn.Visibility(Visibility::Visible);
+                    emptyPanel.Visibility(Visibility::Visible);
+                    co_return;
+                }
+                try{
+                    std::wstring currentLabel;
+                    Windows::Data::Json::JsonArray arr{nullptr};
+                    if(isWps){
+                        auto obj=Windows::Data::Json::JsonObject::Parse(to_hstring(response));
+                        *binding=std::wstring(obj.GetNamedString(L"selection"));
+                        arr=obj.GetNamedArray(L"versions");
+                    }else{
+                        *relativePath=relOut;
+                        arr=Windows::Data::Json::JsonArray::Parse(to_hstring(response));
+                    }
+                    auto source=fs::path(selected);
+                    for(auto const& value:arr){
+                        auto v=value.GetObject();
+                        HistoryVersionItem item;
+                        if(isWps){
+                            auto id=std::wstring(v.GetNamedString(L"id"));
+                            auto version=static_cast<int64_t>(v.GetNamedNumber(L"version"));
+                            auto stamp=static_cast<uint64_t>(v.GetNamedNumber(L"time"));
+                            auto bytes=static_cast<uint64_t>(v.GetNamedNumber(L"size"));
+                            if(v.GetNamedBoolean(L"current")){currentLabel=(ui::chinese()?L"当前版本 v":L"Current v")+std::to_wstring(version);continue;}
+                            if(id.empty()||id==L"0"||id.find_first_not_of(L"0123456789")!=std::wstring::npos)continue;
+                            item.id=id;
+                            item.badge=L"v"+std::to_wstring(version);
+                            item.primaryText=time_text(stamp);
+                            item.secondaryText=(ui::chinese()?L"版本 ":L"Version ")+std::to_wstring(version)+L" · "+(ui::chinese()?L"存储大小 ":L"Stored size ")+size_text(bytes);
+                            item.suggestName=source.stem().wstring()+L" (v"+std::to_wstring(version)+L")"+source.extension().wstring();
+                        }else{
+                            if(v.GetNamedString(L"kind")!=L"file")continue;
+                            auto id=std::wstring(v.GetNamedString(L"snapshot"));
+                            item.id=id;
+                            item.badge=id.substr(0,6);
+                            item.primaryText=std::wstring(v.GetNamedString(L"time"));
+                            item.secondaryText=size_text(static_cast<uint64_t>(v.GetNamedNumber(L"size")))+L" · "+id.substr(0,12);
+                            item.suggestName=source.stem().wstring()+L" ("+id.substr(0,8)+L")"+source.extension().wstring();
+                        }
+                        items->push_back(item);
+
+                        auto rowGrid=Grid();rowGrid.ColumnSpacing(12);rowGrid.Padding({8,10,8,10});
+                        col_def(rowGrid,GridUnitType::Auto);col_def(rowGrid,GridUnitType::Star);col_def(rowGrid,GridUnitType::Auto);
+                        auto verBadge=Border();verBadge.CornerRadius({8,8,8,8});verBadge.Padding({10,5,10,5});
+                        verBadge.MinWidth(52);verBadge.VerticalAlignment(VerticalAlignment::Center);
+                        verBadge.Background(SolidColorBrush(Color{28,86,105,212}));
+                        auto verTxt=TextBlock();verTxt.Text(hstring(item.badge));verTxt.FontSize(12);verTxt.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                        verTxt.Foreground(SolidColorBrush(Color{255,86,105,212}));verTxt.HorizontalAlignment(HorizontalAlignment::Center);
+                        verBadge.Child(verTxt);
+                        Grid::SetColumn(verBadge,0);rowGrid.Children().Append(verBadge);
+
+                        auto textStack=StackPanel();textStack.Spacing(2);textStack.VerticalAlignment(VerticalAlignment::Center);
+                        textStack.Children().Append(raw_text(hstring(item.primaryText),14,true));
+                        textStack.Children().Append(raw_subdued(hstring(item.secondaryText),12));
+                        Grid::SetColumn(textStack,1);rowGrid.Children().Append(textStack);
+
+                        auto saveRowBtn=Button();saveRowBtn.Content(box_value(hstring(ui::chinese()?L"另存为副本":L"Save copy")));
+                        saveRowBtn.VerticalAlignment(VerticalAlignment::Center);
+                        saveRowBtn.Click([doDownload,item](auto&&,auto&&) mutable {doDownload(item);});
+                        Grid::SetColumn(saveRowBtn,2);rowGrid.Children().Append(saveRowBtn);
+                        list.Items().Append(rowGrid);
+                    }
+                    if(!currentLabel.empty()){
+                        if(auto t=currentBadge.Child().try_as<TextBlock>())t.Text(hstring(currentLabel));
+                        currentBadge.Visibility(Visibility::Visible);
+                    }
+                    if(items->empty()){
+                        emptyPanel.Visibility(Visibility::Visible);
+                    }else{
+                        list.SelectedIndex(0);
+                        list.Visibility(Visibility::Visible);
+                        downloadBtn.IsEnabled(true);
+                    }
+                }catch(std::exception const& e){
+                    noticeBar.Severity(InfoBarSeverity::Error);
+                    noticeBar.Message(hstring(history_error_display(std::wstring(to_hstring(e.what())))));
+                    noticeBar.IsOpen(true);emptyPanel.Visibility(Visibility::Visible);
+                }
+            }();
+        };
+
+        refreshBtn.Click([loadVersions](auto&&,auto&&){(*loadVersions)();});
+        retryBtn.Click([loadVersions](auto&&,auto&&){(*loadVersions)();});
+        downloadBtn.Click([list,items,doDownload](auto&&,auto&&) mutable {
+            int idx=list.SelectedIndex();
+            if(idx>=0&&static_cast<size_t>(idx)<items->size())doDownload((*items)[idx]);
+        });
+        (*loadVersions)();
+    }
+    winrt::fire_and_forget show_wps_history(std::wstring selected){
+        if(quitting)co_return;
+        begin_history();
+        run_standalone_history_window(std::move(selected),true);
     }
 
     winrt::fire_and_forget choose_history_source(int expectedMode){
@@ -9620,7 +10198,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
 
     winrt::fire_and_forget show_history(std::wstring selected,bool fromSettingsPicker=false){
-        if(quitting)co_return;if(historyOpen){history_busy_feedback();co_return;}
+        (void)fromSettingsPicker;
+        if(quitting)co_return;
         if(mode()==3){show_wps_history(std::move(selected));co_return;}
         if(is_drive_mode(mode())){
             show_settings(1);
@@ -9628,39 +10207,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             else settings_message(ui::chinese()?L"请在 Google Drive 中查看文件版本。":L"Open Google Drive to view file versions.",0);
             co_return;
         }
-        auto lifetime=get_strong();winrt::apartment_context ui;begin_history();
-        show_settings(1);settings_message(L"Loading file history…",0);auto config=std::wstring(storageConfig.Text()),password=std::wstring(repositoryPassword.Password()),label=std::wstring(repositoryLabel.Text());std::string result,error;std::wstring relative;
-        try{
-            co_await winrt::resume_background();
-            try{
-                auto selection=lookup_shell_selection(selected);
-                if(selection.profile!=profileId||selection.mode!=L"restic")throw std::runtime_error("Select a file in this repository workspace");
-                if(fromSettingsPicker&&!fs::is_regular_file(fs::path(selected)))
-                    throw std::runtime_error("Select a file in this repository workspace");
-                relative=selection.repositoryPath;if(password.empty())throw std::runtime_error("Enter the repository password in Settings");
-                result=run_agent(L"restic --storage "+quote(config)+L" history --path "+quote(relative)+L" --label "+quote(label),password,config);
-            }catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
-            co_await ui;if(quitting){end_history();co_return;}if(!error.empty())throw std::runtime_error(error);
-            auto history=make_history_dialog(selected,Windows::Data::Json::JsonArray::Parse(to_hstring(result)));
-            auto dialog=history.dialog;auto list=history.list;auto& ids=history.ids;attach_history_busy_notice(history.notice);
-            ContentDialogResult choice=ContentDialogResult::None;
-            {
-                ModalDialogGuard modal{modalDialogOpen};
-                if(!modal){historyBusyNotice=nullptr;settings_message(L"Close the active dialog before opening file history.",0);end_history();co_return;}
-                choice=co_await dialog.ShowAsync();
-            }
-            historyBusyNotice=nullptr;if(choice==ContentDialogResult::Primary&&list.SelectedIndex()>=0&&static_cast<size_t>(list.SelectedIndex())<ids.size()){
-                auto id=ids[list.SelectedIndex()];auto source=fs::path(selected);auto save=create_instance<IFileSaveDialog>(CLSID_FileSaveDialog);auto name=source.stem().wstring()+L" (version "+id.substr(0,8)+L")"+source.extension().wstring();check_hresult(save->SetFileName(name.c_str()));
-                auto hr=save->Show(hwnd(settings));if(hr!=HRESULT_FROM_WIN32(ERROR_CANCELLED)){
-                    check_hresult(hr);com_ptr<IShellItem> item;check_hresult(save->GetResult(item.put()));PWSTR raw=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&raw));std::wstring output(raw);CoTaskMemFree(raw);
-                    if(fs::exists(output))throw std::runtime_error("Choose a new filename to preserve existing data.");
-                    settings_message(L"Restoring file version…",0);
-                    co_await winrt::resume_background();try{run_agent(L"restic --storage "+quote(config)+L" export --snapshot "+quote(id)+L" --path "+quote(relative)+L" --output "+quote(output),password,config);}catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
-                    co_await ui;if(!error.empty())throw std::runtime_error(error);if(!quitting)settings_message(L"Historical copy saved as a new file",1);
-                }else if(!quitting)settings_message(L"",0);
-            }else if(!quitting)settings_message(L"",0);
-        }catch(hresult_error const& e){if(!quitting)settings_message(std::wstring(e.message()),2);}catch(std::exception const& e){if(!quitting)settings_message(history_error_display(std::wstring(to_hstring(e.what()))),2);}
-        SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));end_history();
+        begin_history();
+        run_standalone_history_window(std::move(selected),false);
     }
     void rebuild_ui_for_language(int pageIndex){
         if(rebuilding||quitting)return;
@@ -14479,7 +15027,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!shellProcessorPolicyPath.empty()){
             auto pendingTarget=std::exchange(shellProcessorPolicyPath,std::wstring{});
             trace("shell: processor policy requested");
-            open_preprocessors_tab(pendingTarget);
+            open_quick_preprocessor_window(pendingTarget);
             return;
         }
         if(shellOpenRequested){show_settings(0);trace("shell: settings requested");return;}
@@ -14825,6 +15373,26 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                 packed_marker2_owner_required_message();return ERROR_NOT_READY;
             }
         }
+        auto showShellNotification=[&](std::wstring const& title,std::wstring const& body,DWORD infoFlags){
+            HINSTANCE hInst=GetModuleHandleW(nullptr);
+            WNDCLASSW wc{};wc.lpfnWndProc=DefWindowProcW;wc.hInstance=hInst;wc.lpszClassName=L"CloudSync.ShellNotice";
+            RegisterClassW(&wc);
+            HWND hwnd=CreateWindowExW(0,wc.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,hInst,nullptr);
+            NOTIFYICONDATAW nid{};nid.cbSize=sizeof(nid);nid.hWnd=hwnd;nid.uID=0x4353;
+            nid.uFlags=NIF_ICON|NIF_TIP|NIF_INFO;
+            nid.hIcon=static_cast<HICON>(LoadImageW(hInst,MAKEINTRESOURCEW(101),IMAGE_ICON,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_DEFAULTCOLOR));
+            if(!nid.hIcon)nid.hIcon=LoadIconW(nullptr,IDI_INFORMATION);
+            wcsncpy_s(nid.szTip,L"CloudSync",_TRUNCATE);
+            wcsncpy_s(nid.szInfoTitle,title.c_str(),_TRUNCATE);
+            wcsncpy_s(nid.szInfo,body.c_str(),_TRUNCATE);
+            nid.dwInfoFlags=infoFlags|NIIF_NOSOUND;
+            nid.uTimeout=4000;
+            Shell_NotifyIconW(NIM_ADD,&nid);
+            Shell_NotifyIconW(NIM_MODIFY,&nid);
+            Sleep(350);
+            Shell_NotifyIconW(NIM_DELETE,&nid);
+            if(hwnd)DestroyWindow(hwnd);
+        };
         for(auto const& action:{L"--shell-exclude",L"--shell-include",L"--shell-history"}){
             auto path=value(action);if(path.empty())continue;
             if(wcscmp(action,L"--shell-history")==0){auto selection=lookup_shell_selection(path);if(selection.mode!=L"restic"&&selection.mode!=L"wps")throw std::runtime_error("File history is available in Restic and WPS 365 workspaces");choose_profile(selection.profile);historySelection=path;}
@@ -14843,13 +15411,13 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                     else if(include&&report.GetNamedBoolean(L"effective_excluded"))message+=L" "+ui::tr(L"The file is still excluded by a custom or parent-directory rule.");
                     else if(!include&&!report.GetNamedBoolean(L"effective_excluded"))message+=ui::chinese()?L"当前仍未核实有效排除，请复核。":L" The file is not currently reported excluded; review the effective rule.";
                     if(!report.GetNamedBoolean(L"refresh_requested"))
-                        message+=ui::chinese()?L"更新尚未请求，请在工作区准备好时手动同步，不需重复修改排除规则。":L" Refresh is pending. Request synchronization from the workspace when ready; do not repeat the rule edit.";
-                    else message+=ui::chinese()?L"已请求同步更新，未确认同步完成。":L" Refresh requested; synchronization is not confirmed.";
-                    MessageBoxW(nullptr,message.c_str(),L"CloudSync",MB_ICONINFORMATION);
+                        message+=ui::chinese()?L"更新尚未请求，请在工作区准备好时手动同步。":L" Refresh is pending. Sync from the workspace when ready.";
+                    else message+=ui::chinese()?L"已请求同步更新。":L" Sync refresh requested.";
+                    showShellNotification(ui::chinese()?(include?L"CloudSync · 已取消排除":L"CloudSync · 已加入排除"):L"CloudSync",message,NIIF_INFO);
                 }catch(...){
                     // A report/transport failure can follow a committed rule.
                     // Never retry the modifying CLI command or expose its raw error.
-                    MessageBoxW(nullptr,ui::chinese()?L"无法确认排除规则操作结果，请先复核当前规则；不要直接重复修改。":L" Could not confirm the exclusion edit result. Review the current rules before another edit.",L"CloudSync",MB_ICONWARNING);return 1;
+                    showShellNotification(L"CloudSync",ui::chinese()?L"无法确认排除规则操作结果，请先复核当前规则；不要直接重复修改。":L"Could not confirm the exclusion edit result. Review current rules before another edit.",NIIF_WARNING);return 1;
                 }
                 return 0;
             }

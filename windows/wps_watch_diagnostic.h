@@ -82,6 +82,23 @@ static_assert(attention_kind(Operation::watch,L"synchronization",L"network-unava
 static_assert(attention_kind(Operation::watch,L"synchronization",L"access-denied")==Attention::None);
 // Only fixed, known host auxiliary diagnostic categories, not their body.
 // Actual ordinary ACTIVITY path/status fields use the original structured UI.
+struct CycleError { std::wstring consecutive; std::wstring category; };
+inline std::optional<CycleError> parse_cycle_error(std::string_view line){
+    constexpr std::string_view kPrefix="WPS sync cycle error (consecutive=";
+    constexpr std::string_view kMid=", category=";
+    if(line.size()>192||!line.starts_with(kPrefix))return {};
+    auto rest=line.substr(kPrefix.size());
+    auto mid=rest.find(kMid);
+    if(mid==std::string_view::npos||mid==0||mid>12)return {};
+    auto count=rest.substr(0,mid);
+    for(char c:count)if(c<'0'||c>'9')return {};
+    auto catRest=rest.substr(mid+kMid.size());
+    auto close=catRest.find_first_of(",)");
+    if(close==std::string_view::npos||close==0||close>64)return {};
+    auto cat=catRest.substr(0,close);
+    for(char c:cat)if(!((c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='-'))return {};
+    return CycleError{std::wstring(count.begin(),count.end()),std::wstring(cat.begin(),cat.end())};
+}
 inline std::optional<Copy> auxiliary(std::string_view line){
     if(line=="WPS transparent transforms are enabled; Files On-Demand is disabled and files are downloaded as ordinary local files")
         return Copy{L"WPS 已启用预处理，按需文件关闭，将下载普通文件。",L"WPS preprocessing is enabled; Files On-Demand is disabled and regular files are downloaded."};
@@ -97,6 +114,8 @@ inline std::optional<Copy> auxiliary(std::string_view line){
         return Copy{L"WPS 占位文件创建或更新失败；请检查后续实际下载状态。",L"WPS placeholder creation or update failed; check subsequent download status."};
     if(line.starts_with("WPS placeholder identity update after rename failed")||line.starts_with("WPS placeholder mark after upload failed")||line.starts_with("WPS placeholder could not be restored")||line.starts_with("WPS in-sync retrofit"))
         return Copy{L"WPS 占位文件或同步标记更新未确认。",L"WPS placeholder or in-sync state update was not confirmed."};
+    if(line.starts_with("WPS synced directory in-sync state update deferred")||line.starts_with("WPS root directory in-sync state update deferred"))
+        return Copy{L"WPS 目录同步图标状态刷新已延后（不影响文件同步）。",L"WPS directory sync icon refresh was deferred (file sync unaffected)."};
     if(line=="WPS upload committed; Explorer representation pending.")
         return Copy{L"WPS 上传已提交，资源管理器状态仍待更新。",L"WPS upload committed; Explorer representation pending."};
     if(line.starts_with("WPS sync cycle error ("))

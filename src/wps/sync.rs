@@ -5825,14 +5825,41 @@ fn sync_error_category(error: &anyhow::Error) -> &'static str {
     if error.downcast_ref::<super::startup::Fault>().is_some_and(|f| f.code == super::startup::Code::ReconciliationRequired) {
         return "reconciliation-required";
     }
-    if error.downcast_ref::<wps365_sdk::client::ApiError>().is_some() {
-        return "api-error";
+    for cause in error.chain() {
+        if let Some(api) = cause.downcast_ref::<wps365_sdk::client::ApiError>() {
+            return match api.status {
+                401 => "api-error-401",
+                403 => "api-error-403",
+                404 => "api-error-404",
+                409 => "api-error-409",
+                429 => "api-error-429",
+                500..=599 => "api-error-5xx",
+                _ => "api-error",
+            };
+        }
     }
-    if error.downcast_ref::<reqwest::Error>().is_some() {
+    if error.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some()) {
         return "network-transport";
     }
     for cause in error.chain() {
+        if cause.downcast_ref::<rusqlite::Error>().is_some() {
+            return "sqlite-error";
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return match io.kind() {
+                std::io::ErrorKind::NotFound => "local-io-not-found",
+                std::io::ErrorKind::PermissionDenied => "local-io-permission-denied",
+                _ if matches!(io.raw_os_error(), Some(32 | 33)) => "local-io-sharing-violation",
+                _ => "local-io",
+            };
+        }
         let msg = cause.to_string();
+        if msg.contains("enumerate WPS drive") {
+            return "remote-snapshot-failed";
+        }
+        if msg.contains("scan local WPS workspace") {
+            return "local-scan-failed";
+        }
         if msg.contains("recursive remote directory deletion is not qualified") {
             return "remote-directory-delete-hold";
         }
@@ -5854,9 +5881,9 @@ fn sync_error_category(error: &anyhow::Error) -> &'static str {
         if msg.contains("renewal") || msg.contains("re-login") {
             return "session-renewal-failed";
         }
-    }
-    if error.downcast_ref::<std::io::Error>().is_some() {
-        return "local-io";
+        if msg.contains("placeholder") || msg.contains("Cloud Filter") || msg.contains("0x800701") {
+            return "cfapi-placeholder-error";
+        }
     }
     "sync-action-failed"
 }

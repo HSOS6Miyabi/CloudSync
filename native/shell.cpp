@@ -754,6 +754,33 @@ extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
         check_hresult(store->Commit());
+        if(state==1||state==5){
+            // Best-effort custom Explorer Status column badge for Excluded / Included.
+            // Never let a WinRT/Shell failure break the primary PKEY_SyncTransferStatus update.
+            try{
+                const DWORD attrs=GetFileAttributesW(path);
+                if(attrs!=INVALID_FILE_ATTRIBUTES){
+                    winrt::Windows::Storage::IStorageItem storageItem{nullptr};
+                    if((attrs&FILE_ATTRIBUTE_DIRECTORY)!=0){
+                        storageItem=winrt::Windows::Storage::StorageFolder::GetFolderFromPathAsync(path).get();
+                    }else{
+                        storageItem=winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(path).get();
+                    }
+                    if(storageItem){
+                        std::vector<winrt::Windows::Storage::Provider::StorageProviderItemProperty> props;
+                        if(state==1){
+                            winrt::Windows::Storage::Provider::StorageProviderItemProperty prop;
+                            prop.Id(9001);
+                            prop.Value(L"已排除");
+                            prop.IconResource(L"imageres.dll,-5306");
+                            props.push_back(prop);
+                        }
+                        auto view=winrt::single_threaded_vector<winrt::Windows::Storage::Provider::StorageProviderItemProperty>(std::move(props)).GetView();
+                        winrt::Windows::Storage::Provider::StorageProviderItemProperties::SetAsync(storageItem,view).get();
+                    }
+                }
+            }catch(...){}
+        }
         return notify_property_update(item.get(),path,parent_refresh_for_status(before,after));
     }catch(...){return winrt::to_hresult();}
 }
