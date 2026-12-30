@@ -101,7 +101,7 @@ pub fn step<T>(phase:Stage,run:impl FnOnce()->Result<T>)->Result<T>{
 /// fault without forwarding the arbitrary provider error chain to stdout.
 pub fn report_failure(error:Error)->Error{
     let fault=classify(Stage::Synchronization,&error);
-    eprintln!("STARTUP ERROR {}",payload(fault));
+    crate::sync_protocol::emit_startup_error(&payload(fault));
     // Keep the fixed recovery guidance, never the private index path.
     if error.is::<LocalRootMismatch>(){return Error::new(fault).context(LocalRootMismatch)}
     fault.into()

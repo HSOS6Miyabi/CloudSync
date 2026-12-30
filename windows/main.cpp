@@ -2439,6 +2439,24 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!rawSyncDetail.empty()&&rawSyncDetail!=cleanSync)diag<<L"Detail: "<<rawSyncDetail<<L"\n";
             if(!rawOpDetail.empty())diag<<L"Operation error: "<<rawOpDetail<<L"\n";
             if(!techOp.empty())diag<<techOp<<L"\n";
+            {
+                std::vector<std::wstring> recentLogLines;
+                std::size_t end=log.size();
+                while(end>0&&recentLogLines.size()<5){
+                    auto sep=log.rfind(L'\n',end-1);
+                    std::size_t start=sep==std::wstring::npos?0:sep+1;
+                    std::wstring entry=log.substr(start,end-start);
+                    while(!entry.empty()&&(entry.back()==L'\r'||entry.back()==L'\n'))entry.pop_back();
+                    if(!entry.empty())recentLogLines.push_back(std::move(entry));
+                    if(sep==std::wstring::npos)break;
+                    end=sep;
+                }
+                if(!recentLogLines.empty()){
+                    diag<<L"Recent activity log:\n";
+                    for(auto it=recentLogLines.rbegin();it!=recentLogLines.rend();++it)
+                        diag<<L"  "<<ui::tr(*it)<<L"\n";
+                }
+            }
             auto diagText=diag.str();
 
             ContentDialog dialog;

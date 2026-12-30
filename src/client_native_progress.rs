@@ -180,8 +180,7 @@ impl<'a> Attempt<'a> {
         attempt
     }
     fn emit(&self,phase:&str,s:Snapshot,reused:u64){
-        use std::io::Write;
-        let _=writeln!(std::io::stdout().lock(),"TRANSFER {}",serde_json::json!({"path":self.path,"phase":phase,"direction":self.direction.key(),"completed_bytes":s.completed,"total_bytes":s.total,"reused_bytes":reused}));
+        crate::sync_protocol::emit_transfer(self.path,phase,Some(self.direction.key()),s.completed,Some(s.total),Some(reused));
     }
     fn publish_shell(&self,completed:u64,total:u64,active:bool){
         if let Some(cb)=&self.shell{cb(completed,total,active);}

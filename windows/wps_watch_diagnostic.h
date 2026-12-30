@@ -11,15 +11,22 @@ inline bool token(std::string_view s){
     return true;
 }
 inline std::optional<Fault> parse(std::string_view line){
-    if(line.size()>192)return {};
+    if(line.size()>384)return {};
     Operation op;std::string_view prefix;
     if(line.starts_with("SYNC ERROR WPS watch stage ")){op=Operation::watch;prefix="SYNC ERROR WPS watch stage ";}
+    else if(line.starts_with("SYNC ERROR: WPS watch stage ")){op=Operation::watch;prefix="SYNC ERROR: WPS watch stage ";}
     else if(line.starts_with("SYNC ERROR WPS startup stage ")){op=Operation::startup;prefix="SYNC ERROR WPS startup stage ";}
+    else if(line.starts_with("SYNC ERROR: WPS startup stage ")){op=Operation::startup;prefix="SYNC ERROR: WPS startup stage ";}
     else if(line.starts_with("DETACH ERROR: WPS watch stage ")){op=Operation::detach;prefix="DETACH ERROR: WPS watch stage ";}
+    else if(line.starts_with("DETACH ERROR WPS watch stage ")){op=Operation::detach;prefix="DETACH ERROR WPS watch stage ";}
     else return {};
-    auto tail=line.substr(prefix.size());auto split=tail.find(" (");
-    if(split==std::string_view::npos||tail.size()<split+4||tail.back()!=')')return {};
-    auto stage=tail.substr(0,split),code=tail.substr(split+2,tail.size()-split-3);
+    auto tail=line.substr(prefix.size());
+    auto split=tail.find(" (");
+    if(split==std::string_view::npos)return {};
+    auto close=tail.find(')',split+2);
+    if(close==std::string_view::npos)return {};
+    if(close+1!=tail.size()&&!tail.substr(close+1).starts_with(": "))return {};
+    auto stage=tail.substr(0,split),code=tail.substr(split+2,close-(split+2));
     if(!token(stage)||!token(code))return {};
     std::wstring s(stage.begin(),stage.end()),c(code.begin(),code.end());
     if(!wps_startup_ui::stage_text(s)||!wps_startup_ui::code_text(c))return {};
@@ -92,6 +99,8 @@ inline std::optional<Copy> auxiliary(std::string_view line){
         return Copy{L"WPS 占位文件或同步标记更新未确认。",L"WPS placeholder or in-sync state update was not confirmed."};
     if(line=="WPS upload committed; Explorer representation pending.")
         return Copy{L"WPS 上传已提交，资源管理器状态仍待更新。",L"WPS upload committed; Explorer representation pending."};
+    if(line.starts_with("WPS sync cycle error ("))
+        return Copy{L"WPS 同步周期出错，请查看活动记录中的错误类别。",L"WPS sync cycle failed; review the error category in Activity."};
     return {};
 }
 }

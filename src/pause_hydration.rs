@@ -33,7 +33,7 @@ impl Controller {
     }
 }
 pub fn announce(observation:Observation,previous:&mut bool) {
-    if observation.paused!=*previous { println!("{}",if observation.paused{"SYNC PAUSED"}else{"SYNC RESUMED"}); *previous=observation.paused; }
+    if observation.paused!=*previous { crate::sync_protocol::emit_sync_paused(observation.paused); *previous=observation.paused; }
 }
 
 #[cfg(test)]

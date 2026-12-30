@@ -1502,7 +1502,7 @@ fn run()->Result<()>{
             cloudsync::workspaces::Registry::user()?.prepare_uninstall()?;
             cloudsync::cloud::prepare_uninstall()
         },
-        Command::Detach{root,server}=>{cloudsync::cloud::detach(&root,server,a.token)?;detached()?;println!("DETACH OK");Ok(())},
+        Command::Detach{root,server}=>{cloudsync::cloud::detach(&root,server,a.token)?;detached()?;cloudsync::sync_protocol::emit_detach_ok();Ok(())},
         Command::RecoverHistory{root,state}=>{
             ensure!(state.join("index.db").is_file(),"existing server index is required");
             let workspace=cloudsync::model::Workspace::open(&root,&state)?;
@@ -1710,8 +1710,8 @@ fn run()->Result<()>{
         Command::WpsDetach{root,state,storage}=>{
             let config=cloudsync::remote_store::Config::read(&storage)?;
             match cloudsync::wps::detach(&root,&state,&config){
-                Ok(())=>{detached()?;println!("DETACH OK");Ok(())}
-                Err(error)=>{eprintln!("DETACH ERROR: {error:#}");Err(error)}
+                Ok(())=>{detached()?;cloudsync::sync_protocol::emit_detach_ok();Ok(())}
+                Err(error)=>{cloudsync::sync_protocol::emit_detach_error(&format!("{error:#}"));Err(error)}
             }
         }
   Command::WpsInspect{storage,max_depth,max_nodes,parent_group,parent_id,parent_path}=>{

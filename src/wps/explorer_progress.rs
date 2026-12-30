@@ -130,9 +130,7 @@ fn display(path:&Path,done:u64,total:u64,active:bool){
 fn event(path:&str,phase:&str,direction:Direction,completed:u64,total:Option<u64>){
     // Stable, single-line agent protocol. Only a successful verified action
     // emits complete, even if the transport already consumed all bytes.
-    println!("TRANSFER {}",serde_json::json!({
-        "path":path,"phase":phase,"direction":direction.as_str(),"completed_bytes":completed,"total_bytes":total
-    }));
+    crate::sync_protocol::emit_transfer(path,phase,Some(direction.as_str()),completed,total,None);
 }
 // Classify only typed, explicit permission denials. Authentication renewal,
 // network/temporary failures and unknown errors keep the retry state.
