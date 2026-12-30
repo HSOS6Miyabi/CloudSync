@@ -1156,6 +1156,7 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false, bool all
 
     CapacityInfo parsed{};
     std::wstring failureCode;
+    std::wstring failureError;
     bool configPinOk = true;
     const auto scopeCopy = capacityConnection;
 
@@ -1183,9 +1184,11 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false, bool all
             }
         }
         if (configPinOk) {
-            // Channel B first (OP_STORAGE_USAGE_V2).  Secrets reach the IPC
-            // server only as the transient bearer field (ServerApi); configs or
-            // modes that need env-injected credentials keep the CLI child.
+            // Channel B (OP_STORAGE_USAGE_V2) is strictly fail-closed: NEVER
+            // fall back to spawning cloudsync.exe / reading stdout when IPC fails.
+            // Only backends that explicitly require env-injected credentials not
+            // present in the shared ipc-server (RESTIC_PASSWORD or unsafe
+            // storage credential env refs) use the isolated credential child.
             bool ipcEligible = false;
             auto ipcKind = desktop_ipc::StorageUsageKind::Auto;
             std::wstring ipcStorage, ipcState, ipcServer;
@@ -1201,7 +1204,6 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false, bool all
                 ipcStorage = plan.config_path;
                 if (plan.arguments.find(L" --state ") != std::wstring::npos) ipcState = scope.state_dir;
             }
-            bool needCli = true;
             if (ipcEligible) {
                 std::string json;
                 std::wstring ipcError;
@@ -1213,15 +1215,20 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false, bool all
                 if (!ipcSecret.empty()) SecureZeroMemory(ipcSecret.data(), ipcSecret.size() * sizeof(wchar_t));
                 if (ipcOk) {
                     parsed = parse_capacity(json);
-                    needCli = false;
-                } else if (!desktop_ipc_transport_failure(ipcError)) {
-                    failureCode = L"quota-command";
-                    needCli = false;
                 } else {
-                    desktop_ipc::record_fallback();
+                    failureCode = desktop_ipc_transport_failure(ipcError)
+                        ? L"ipc-unavailable"
+                        : L"quota-command";
+                    failureError = ipcError.empty()
+                        ? (ui::chinese()
+                            ? L"桌面 IPC 通道不可用，无法查询云端空间。"
+                            : L"Desktop IPC is unavailable; cannot query cloud space.")
+                        : std::move(ipcError);
                 }
-            }
-            if (needCli) {
+            } else {
+                // Explicit secret-isolation boundary: env-injected credentials
+                // (RESTIC_PASSWORD / CLOUDSYNC_UI_STORAGE_* / AWS_SECRET_ACCESS_KEY)
+                // must not be persisted in the shared resident ipc-server.
                 auto raw = dual_capacity_run_agent(
                     plan.arguments,
                     std::move(tokenSecret),
@@ -1271,6 +1278,7 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false, bool all
         self->dualRemoteReport.state = L"error";
         self->dualRemoteReport.backend = plan.expected_backend;
         self->dualRemoteReport.detail = failureCode;
+        self->dualRemoteReport.error = failureError;
     } else {
         auto report = dual_capacity_from_info(parsed);
         if (report.backend.empty()) report.backend = plan.expected_backend;
@@ -1315,29 +1323,34 @@ winrt::fire_and_forget refresh_dual_local_async(bool announce = false) {
 
     CapacityInfo parsed{};
     std::wstring failureDetail;
+    std::wstring failureError;
 
     co_await winrt::resume_background();
     try {
-        // Channel B first (OP_STORAGE_USAGE_V2 LocalRoot); the CLI child is the
-        // fallback only when the request never reached the IPC server.
-        bool needCli = true;
-        if (plan.allow_ipc) {
+        // Channel B (OP_STORAGE_USAGE_V2 LocalRoot) is strictly fail-closed:
+        // NEVER fall back to spawning cloudsync.exe / reading stdout on IPC failure.
+        if (!plan.allow_ipc) {
+            failureDetail = L"ipc-unavailable";
+            failureError = ui::chinese()
+                ? L"桌面 IPC 通道不可用，无法查询本地磁盘空间。"
+                : L"Desktop IPC is unavailable; cannot query local disk space.";
+        } else {
             std::string json;
             std::wstring ipcError;
             if (desktop_ipc::storage_usage_v2_json(
                     desktop_ipc::StorageUsageKind::LocalRoot, plan.workspace_root, {}, {}, {}, {}, {},
                     json, ipcError, 20000)) {
                 parsed = parse_capacity(json);
-                needCli = false;
-            } else if (!desktop_ipc_transport_failure(ipcError)) {
-                failureDetail = L"quota-command";
-                needCli = false;
+            } else {
+                failureDetail = desktop_ipc_transport_failure(ipcError)
+                    ? L"ipc-unavailable"
+                    : L"quota-command";
+                failureError = ipcError.empty()
+                    ? (ui::chinese()
+                        ? L"桌面 IPC 通道不可用，无法查询本地磁盘空间。"
+                        : L"Desktop IPC is unavailable; cannot query local disk space.")
+                    : std::move(ipcError);
             }
-        }
-        if (needCli) {
-            desktop_ipc::record_fallback();
-            auto raw = dual_capacity_run_agent(plan.arguments, {}, {}, {});
-            parsed = parse_capacity(dual_capacity_extract_json_line(raw));
         }
     } catch (std::exception const& ex) {
         std::string_view reason = ex.what();
@@ -1357,6 +1370,7 @@ winrt::fire_and_forget refresh_dual_local_async(bool announce = false) {
         self->dualLocalReport.backend = L"local";
         self->dualLocalReport.source = L"local-volume";
         self->dualLocalReport.detail = failureDetail;
+        self->dualLocalReport.error = failureError;
     } else {
         auto report = dual_capacity_from_info(parsed);
         if (!dual_capacity::validate_slot_report(report) ||

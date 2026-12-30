@@ -148,3 +148,4 @@ mod direct_s3_qualification_model;
 pub mod workspace_paths;
 pub mod sync_protocol;
 pub mod sync_runtime;
+pub mod serve;

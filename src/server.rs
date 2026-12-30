@@ -1096,6 +1096,8 @@ impl Server{
         let tcp=if let Some(addr)=&options.tcp{Some(tokio::net::TcpListener::bind(addr).await?)}else{None};
         #[cfg(unix)]
         let unix=if let Some(path)=&options.unix{Some(crate::listener::bind_socket(path,options.unix_mode,&self.w.root)?)}else{None};
+        #[cfg(windows)]
+        let pipe=if let Some(name)=&options.pipe{Some(crate::listener::bind_pipe(name)?)}else{None};
         let (shutdown,_) = watch::channel(false);
         let mut tasks=tokio::task::JoinSet::new();
         let app=self.router();
@@ -1113,6 +1115,14 @@ impl Server{
             }else{println!("CloudSync listening on unix:{}",options.unix.as_ref().unwrap().display());}
             let mut stop=shutdown.subscribe();let app=app.clone();
             tasks.spawn(async move{let _guard=guard;axum::serve(listener,app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
+        }
+        #[cfg(windows)]
+        if let Some(listener)=pipe{
+            if self.document_indexer.as_ref().is_some_and(|indexer|indexer.uses_pipe()){
+                eprintln!("CloudSync listening on pipe:{}",options.pipe.as_ref().unwrap());
+            }else{println!("CloudSync listening on pipe:{}",options.pipe.as_ref().unwrap());}
+            let mut stop=shutdown.subscribe();let app=app.clone();
+            tasks.spawn(async move{axum::serve(listener,app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
         }
         let s=self.clone();
         let startup=self.startup_observer.lock().unwrap().take();

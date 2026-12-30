@@ -799,6 +799,10 @@ struct ProcessorPolicyRequest {
     threshold_bytes: Option<u64>,
     #[serde(default, alias = "split_part_bytes")]
     part_bytes: Option<u64>,
+    #[serde(default, alias = "split_threshold_mib")]
+    threshold_mib: Option<u64>,
+    #[serde(default, alias = "split_part_mib")]
+    part_mib: Option<u64>,
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
@@ -873,7 +877,17 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
                     .into_option()
                     .ok_or_else(|| anyhow::anyhow!("default self_preview cannot be inherit"))?;
                 let split_raw = req.split_mode.as_deref().and_then(opt_non_empty).unwrap_or("off");
-                let sp = match ppc::SplitChoice::parse(split_raw, req.threshold_bytes, req.part_bytes)? {
+                let threshold_bytes = ppc::resolve_split_byte_arg(
+                    req.threshold_bytes,
+                    req.threshold_mib,
+                    "split threshold",
+                )?;
+                let part_bytes = ppc::resolve_split_byte_arg(
+                    req.part_bytes,
+                    req.part_mib,
+                    "split part size",
+                )?;
+                let sp = match ppc::SplitChoice::parse(split_raw, threshold_bytes, part_bytes)? {
                     ppc::SplitChoice::Set(s) => s,
                     ppc::SplitChoice::Inherit => bail!("default split cannot be inherit"),
                 };
@@ -911,6 +925,16 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
                 let pack_raw = req.pack.as_deref().and_then(opt_non_empty).unwrap_or("inherit");
                 let prev_raw = req.self_preview.as_deref().and_then(opt_non_empty).unwrap_or("inherit");
                 let split_raw = req.split_mode.as_deref().and_then(opt_non_empty).unwrap_or("inherit");
+                let threshold_bytes = ppc::resolve_split_byte_arg(
+                    req.threshold_bytes,
+                    req.threshold_mib,
+                    "split threshold",
+                )?;
+                let part_bytes = ppc::resolve_split_byte_arg(
+                    req.part_bytes,
+                    req.part_mib,
+                    "split part size",
+                )?;
                 ppc::workspace_explorer_policy_set_rule_with_storage(
                     root,
                     state,
@@ -923,7 +947,7 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
                         compression: ppc::CompressionChoice::parse(comp_raw)?,
                         content_crypt: ppc::TriBoolChoice::parse(crypt_raw)?,
                         self_preview: ppc::TriBoolChoice::parse(prev_raw)?,
-                        split: ppc::SplitChoice::parse(split_raw, req.threshold_bytes, req.part_bytes)?,
+                        split: ppc::SplitChoice::parse(split_raw, threshold_bytes, part_bytes)?,
                     },
                     ppc::TriBoolChoice::parse(pack_raw)?,
                     target,
@@ -1997,13 +2021,50 @@ mod tests {
         assert_eq!(snap2["target"]["effective"]["pack"], false);
         assert_eq!(snap2["target"]["effective"]["split_mode"], "rclone_simple_json");
 
+        // 3b. set-rule using part_mib / threshold_mib and reject invalid non-4-MiB multiple.
+        let (st, bad_snap) = call_policy(json!({
+            "action": "set-rule",
+            "root": root.to_string_lossy(),
+            "state": state.to_string_lossy(),
+            "expected_revision": 2,
+            "expected_split_revision": 1,
+            "kind": "directory",
+            "path": "Docs",
+            "split_mode": "rclone_simple_json",
+            "threshold_mib": 64,
+            "part_mib": 5
+        }));
+        assert_eq!(st, STATUS_ERROR, "non-4MiB part_mib should fail: {bad_snap}");
+
+        let (st, snap2b) = call_policy(json!({
+            "action": "set-rule",
+            "root": root.to_string_lossy(),
+            "state": state.to_string_lossy(),
+            "expected_revision": 2,
+            "expected_split_revision": 1,
+            "kind": "directory",
+            "path": "Docs",
+            "compression": "zstd",
+            "content_crypt": "inherit",
+            "pack": "off",
+            "self_preview": "inherit",
+            "split_mode": "rclone_simple_json",
+            "threshold_mib": 128,
+            "part_mib": 16,
+            "target": "Docs"
+        }));
+        assert_eq!(st, STATUS_OK, "set-rule with MiB sizing failed: {snap2b}");
+        assert_eq!(snap2b["split_revision"], 2);
+        assert_eq!(snap2b["target"]["effective"]["split_threshold_bytes"], 128 * 1024 * 1024u64);
+        assert_eq!(snap2b["target"]["effective"]["split_part_bytes"], 16 * 1024 * 1024u64);
+
         // Stale CAS revision fails with STATUS_ERROR
         let (st, err_body) = call_policy(json!({
             "action": "remove-rule",
             "root": root.to_string_lossy(),
             "state": state.to_string_lossy(),
             "expected_revision": 0,
-            "expected_split_revision": 1,
+            "expected_split_revision": 2,
             "kind": "directory",
             "path": "Docs"
         }));
@@ -2015,14 +2076,14 @@ mod tests {
             "root": root.to_string_lossy(),
             "state": state.to_string_lossy(),
             "expected_revision": 2,
-            "expected_split_revision": 1,
+            "expected_split_revision": 2,
             "kind": "directory",
             "path": "Docs",
             "target": "Docs"
         }));
         assert_eq!(st, STATUS_OK, "remove-rule failed: {snap3}");
         assert_eq!(snap3["policy_revision"], 3);
-        assert_eq!(snap3["split_revision"], 2);
+        assert_eq!(snap3["split_revision"], 3);
         assert_eq!(snap3["rules"].as_array().unwrap().len(), 0);
         assert_eq!(snap3["target"]["effective"]["compression"], "gzip");
         assert_eq!(snap3["target"]["effective"]["split_mode"], "off");

@@ -1,0 +1,506 @@
+//! Durable multipart journal. Upstream sessions store metadata only. When a
+//! provider lacks multipart support each immutable part is charged before write.
+use super::{backend::Backend, stream::{Pipe, Publication}};
+use anyhow::{ensure, Context, Result};
+use base64::Engine;
+use futures_util::StreamExt;
+use md5::{Digest, Md5};
+use rusqlite::{params, Connection, OptionalExtension};
+use s3s::dto::StreamingBlob;
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::RwLock,
+};
+pub const MAX_PART: u64 = 5 << 30;
+pub struct Journal {
+    root: PathBuf,
+    conn: Mutex<Connection>,
+    _lock: File,
+    gates: Vec<RwLock<()>>,
+    used: AtomicU64,
+    quota: u64,
+    pub memory: u32,
+}
+#[derive(Clone)]
+pub struct Session {
+    pub id: String,
+    pub key: String,
+    pub created: u64,
+    pub remote: Option<String>,
+}
+pub struct Part {
+    pub tag: String,
+    pub len: u64,
+    file: Option<String>,
+}
+fn now() -> u64 {
+    crate::storage::now()
+}
+impl Journal {
+    pub fn open(root: PathBuf, memory: u32, quota: u64) -> Result<Self> {
+        std::fs::create_dir_all(&root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("serve.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock)
+            .context("another serve instance owns the multipart journal")?;
+        let mut db = Connection::open(root.join("uploads.db"))?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
+ CREATE TABLE IF NOT EXISTS pending(key TEXT,remote TEXT,PRIMARY KEY(key,remote));
+ CREATE TABLE IF NOT EXISTS uploads(id TEXT PRIMARY KEY,key TEXT NOT NULL,created INTEGER NOT NULL,touched INTEGER NOT NULL,remote TEXT);
+ CREATE TABLE IF NOT EXISTS parts(id TEXT REFERENCES uploads(id) ON DELETE CASCADE,n INTEGER,tag TEXT,len INTEGER,file TEXT,PRIMARY KEY(id,n));
+ CREATE UNIQUE INDEX IF NOT EXISTS part_file ON parts(file);")?;
+        // Receipts can outlive a missing or truncated staging file. Reconcile
+        // the journal before advertising resumable parts. Quota reservations
+        // and releases must use the same length, including after a crash.
+        let mut used = 0u64;
+        let tx = db.transaction()?;
+        tx.execute_batch("CREATE TEMP TABLE present(file TEXT PRIMARY KEY) WITHOUT ROWID")?;
+        {
+            let mut expected = tx.prepare("SELECT len FROM parts WHERE file=?")?;
+            let mut present = tx.prepare("INSERT INTO present VALUES(?)")?;
+            for entry in std::fs::read_dir(&root)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !name.starts_with("serve-part-") || !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let length = entry.metadata()?.len();
+                let saved = expected.query_row([name], |row| row.get::<_, u64>(0)).optional()?;
+                if saved == Some(length) {
+                    present.execute([name])?;
+                    used = used.checked_add(length).context("staging size overflow")?;
+                } else {
+                    std::fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        tx.execute_batch("DELETE FROM parts WHERE file IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM present WHERE present.file=parts.file);
+            DROP TABLE present;")?;
+        tx.commit()?;
+        Ok(Self {
+            root,
+            conn: Mutex::new(db),
+            _lock: lock,
+            gates: (0..256).map(|_| RwLock::new(())).collect(),
+            used: AtomicU64::new(used),
+            quota,
+            memory,
+        })
+    }
+    // Ordinary PUTs have no client upload ID. Reap their upstream sessions
+    // after a crash, before accepting any new requests.
+    pub fn pending(&self, key: &str, id: &str, add: bool) -> Result<()> {
+        let sql = if add {
+            "INSERT INTO pending VALUES(?,?)"
+        } else {
+            "DELETE FROM pending WHERE key=? AND remote=?"
+        };
+        self.conn.lock().unwrap().execute(sql, params![key, id])?;
+        Ok(())
+    }
+    pub fn unfinished(&self) -> Result<Vec<(String, String)>> {
+        let c = self.conn.lock().unwrap();
+        let mut q = c.prepare("SELECT key,remote FROM pending")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn gate(&self, id: &str) -> &RwLock<()> {
+        &self.gates[blake3::hash(id.as_bytes()).as_bytes()[0] as usize]
+    }
+    pub fn sessions(&self, expired: bool) -> Result<Vec<Session>> {
+        let conn = self.conn.lock().unwrap();
+        let mut q = conn.prepare(
+            "SELECT id,key,created,remote FROM uploads WHERE touched<=? ORDER BY key,id",
+        )?;
+        let rows = q.query_map(
+            [if expired {
+                now().saturating_sub(86400)
+            } else {
+                now()
+            }],
+            |r| {
+                Ok(Session {
+                    id: r.get(0)?,
+                    key: r.get(1)?,
+                    created: r.get(2)?,
+                    remote: r.get(3)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+    pub fn get(&self, id: &str, key: &str) -> Result<Session> {
+        let c = self.conn.lock().unwrap();
+        let (u, touched) = c.query_row(
+            "SELECT created,remote,touched FROM uploads WHERE id=? AND key=?",
+            params![id, key],
+            |r| {
+                Ok((Session {
+                    id: id.into(),
+                    key: key.into(),
+                    created: r.get(0)?,
+                    remote: r.get(1)?,
+                }, r.get::<_,u64>(2)?))
+            },
+        )?;
+        // Timestamps have second precision. Multiple requests within a
+        // second do not need duplicate SQLite writer transactions.
+        let t = now();
+        if t != touched {
+            c.execute("UPDATE uploads SET touched=? WHERE id=?", params![t, id])?;
+        }
+        Ok(u)
+    }
+    pub fn parts(&self, id: &str) -> Result<BTreeMap<i32, Part>> {
+        let c = self.conn.lock().unwrap();
+        let mut q = c.prepare("SELECT n,tag,len,file FROM parts WHERE id=? ORDER BY n")?;
+        let rows = q.query_map([id], |r| {
+            Ok((
+                r.get(0)?,
+                Part {
+                    tag: r.get(1)?,
+                    len: r.get(2)?,
+                    file: r.get(3)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    fn discard(&self, file: &str, len: u64) {
+        if file.starts_with("serve-part-")
+            && !file.contains(['/', '\\'])
+        {
+            match std::fs::remove_file(self.root.join(file)) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return,
+            }
+            self.used.fetch_sub(len, Ordering::AcqRel);
+        }
+    }
+    fn record(&self, id: &str, n: i32, tag: &str, len: u64, file: Option<&str>) -> Result<()> {
+        ensure!(
+            (1..=10000).contains(&n)
+                && len <= MAX_PART
+                && !tag.is_empty()
+                && tag.len() <= 256
+                && !tag.chars().any(char::is_control),
+            "invalid part"
+        );
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let old = tx
+            .query_row(
+                "SELECT file,len FROM parts WHERE id=? AND n=? AND file IS NOT NULL",
+                params![id, n],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)),
+            )
+            .optional()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO parts VALUES(?,?,?,?,?)",
+            params![id, n, tag, len, file],
+        )?;
+        // A long part transfer may finish well after the initial touch.
+        tx.execute("UPDATE uploads SET touched=?1 WHERE id=?2 AND touched<>?1", params![now(), id])?;
+        tx.commit()?;
+        drop(c);
+        if let Some((path, size)) = old {
+            self.discard(&path, size)
+        }
+        Ok(())
+    }
+    pub fn remove(&self, id: &str) -> Result<()> {
+        let parts = self.parts(id)?;
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM uploads WHERE id=?", [id])?;
+        for part in parts.into_values() {
+            if let Some(file) = part.file {
+                self.discard(&file, part.len)
+            }
+        }
+        Ok(())
+    }
+    pub fn receipt(&self, u: &Session, n: i32, tag: &str, len: u64) -> Result<()> {
+        ensure!(u.remote.is_some(), "direct upload unavailable");
+        self.record(&u.id, n, tag, len, None)
+    }
+    pub async fn local(
+        &self,
+        id: &str,
+        n: i32,
+        body: Option<StreamingBlob>,
+        expected: Option<u64>,
+        md5: Option<&str>,
+    ) -> Result<String> {
+        let mut reservation = Reservation(self, 0);
+        let (file, path) = tempfile::Builder::new()
+            .prefix("serve-part-")
+            .tempfile_in(&self.root)?
+            .into_parts();
+        let mut file = tokio::fs::File::from_std(file);
+        let mut hash = Md5::new();
+        if let Some(mut stream) = body {
+            while let Some(data) = stream.next().await {
+                let b = data.map_err(|_| anyhow::anyhow!("incomplete part"))?;
+                let size = b.len() as u64;
+                ensure!(
+                    reservation
+                        .1
+                        .checked_add(size)
+                        .is_some_and(|v| v <= MAX_PART),
+                    "part too large"
+                );
+                self.used
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                        old.checked_add(size).filter(|v| *v <= self.quota)
+                    })
+                    .map_err(|_| anyhow::anyhow!("multipart staging quota exhausted"))?;
+                reservation.1 += size;
+                hash.update(&b);
+                file.write_all(&b).await?;
+            }
+        }
+        let digest = hash.finalize();
+        ensure!(
+            expected.is_none_or(|n| n == reservation.1)
+                && md5
+                    .is_none_or(|m| m == base64::engine::general_purpose::STANDARD.encode(digest)),
+            "invalid upload"
+        );
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+        let tag = format!("{digest:x}");
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let persisted = path.keep()?;
+        if let Err(e) = self.record(id, n, &tag, reservation.1, Some(&name)) {
+            let _ = std::fs::remove_file(persisted);
+            return Err(e);
+        }
+        reservation.1 = 0;
+        Ok(tag)
+    }
+}
+struct Reservation<'a>(&'a Journal, u64);
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.0.used.fetch_sub(self.1, Ordering::AcqRel);
+    }
+}
+impl Backend {
+    pub async fn begin(&self, key: &str) -> Result<String> {
+        let p = self.path(key)?;
+        ensure!(!key.is_empty(), "empty key");
+        let journal = &self.3.parts;
+        let id = uuid::Uuid::new_v4().to_string();
+        let remote = if let Some(native) = &self.3.native {
+            Some(native.begin(&p).await?)
+        } else {
+            None
+        };
+        let result = journal.conn.lock().unwrap().execute(
+            "INSERT INTO uploads SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM uploads)<1024",
+            params![id, key, now(), now(), remote],
+        );
+        if !matches!(result, Ok(1)) {
+            if let (Some(native), Some(up)) = (&self.3.native, &remote) {
+                let _ = native.abort(&p, up).await;
+            }
+            anyhow::bail!("cannot register upload")
+        }
+        Ok(id)
+    }
+    pub async fn abort(&self, u: &Session) -> Result<()> {
+        if let Some(id) = &u.remote {
+            self.3
+                .native
+                .as_ref()
+                .context("missing upstream")?
+                .abort(&self.path(&u.key)?, id)
+                .await?;
+        }
+        self.3.parts.remove(&u.id)
+    }
+    pub async fn sweep(&self) {
+        let j = &self.3.parts;
+        if let Ok(sessions) = j.sessions(true) {
+            for u in sessions {
+                let Ok(_guard) = j.gate(&u.id).try_write() else {
+                    continue;
+                };
+                let expired = j
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT touched<=? FROM uploads WHERE id=?",
+                        params![now().saturating_sub(86400), u.id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false);
+                if expired {
+                    let _ = self.abort(&u).await;
+                }
+            }
+        }
+    }
+    pub async fn part(
+        &self,
+        u: &Session,
+        n: i32,
+        body: Option<StreamingBlob>,
+        len: Option<u64>,
+        md5: Option<&str>,
+    ) -> Result<String> {
+        ensure!(
+            (1..=10000).contains(&n) && len.is_none_or(|n| n <= MAX_PART),
+            "invalid part"
+        );
+        if let Some(id) = &u.remote {
+            ensure!(len.is_some(), "native upstream requires Content-Length");
+            let stream = body.unwrap_or_else(|| StreamingBlob::from_bytes(bytes::Bytes::new()));
+            let body = reqwest013::Body::wrap_stream(stream);
+            let tag = self
+                .3
+                .native
+                .as_ref()
+                .context("missing upstream")?
+                .part(&self.path(&u.key)?, id, n, len, md5, body)
+                .await?;
+            self.3
+                .parts
+                .receipt(u, n, &tag, len.context("missing length")?)?;
+            return Ok(tag);
+        }
+        self.3.parts.local(&u.id, n, body, len, md5).await
+    }
+    pub async fn assemble(
+        &self,
+        u: &Session,
+        selected: &[(i32, String)],
+        rule: Publication,
+    ) -> Result<(String, crate::remote_store::Stat)> {
+        let j = &self.3.parts;
+        let parts = j.parts(&u.id)?;
+        let p = self.path(&u.key)?;
+        let mut total = 0u64;
+        ensure!(
+            !selected.is_empty() && selected.len() <= 10000,
+            "invalid parts"
+        );
+        let mut prev = 0;
+        for (i, (n, tag)) in selected.iter().enumerate() {
+            let part = parts.get(n).context("missing part")?;
+            ensure!(
+                *n > prev && part.tag == *tag && (i + 1 == selected.len() || part.len >= 5 << 20),
+                "invalid part"
+            );
+            prev = *n;
+            total = total
+                .checked_add(part.len)
+                .context("upload size overflow")?;
+        }
+        let tag = if let Some(id) = &u.remote {
+            ensure!(
+                !self.3.preprocess.is_transformed_path(&p),
+                "native upstream multipart upload is disabled for preprocessed paths; use proxied/staged upload"
+            );
+            let native = self.3.native.as_ref().context("missing upstream")?;
+            let new = rule.new_only();
+            self.remote_commit(p.clone(), rule, native.complete(&p, id, selected, new))
+                .await?
+        } else {
+            let mut pipe = Pipe::start(self.clone(), p, Some(total), rule);
+            let mut combined = Md5::new();
+            let mut buf = vec![0; 256 * 1024];
+            for (n, _) in selected {
+                let part = &parts[n];
+                let name = part.file.as_deref().context("missing file")?;
+                ensure!(
+                    Path::new(name).components().count() == 1 && name.starts_with("serve-part-"),
+                    "invalid part path"
+                );
+                let mut file = tokio::fs::File::open(j.root.join(name)).await?;
+                let mut hash = Md5::new();
+                let mut length = 0;
+                loop {
+                    let n = file.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buf[..n]);
+                    length += n as u64;
+                    pipe.push(&buf[..n]).await?;
+                }
+                let digest = hash.finalize();
+                ensure!(
+                    length == part.len && format!("{digest:x}") == part.tag,
+                    "damaged part"
+                );
+                combined.update(digest);
+            }
+            let (rev, _) = pipe.finish(None).await?;
+            (format!("{:x}-{}", combined.finalize(), selected.len()), rev)
+        };
+        j.remove(&u.id)?;
+        Ok(tag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn restart_reconciles_partial_files_and_releases_exact_quota() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_path_buf();
+        let journal = Journal::open(root.clone(), 8, 12)?;
+        journal.conn.lock().unwrap().execute_batch(
+            "INSERT INTO uploads VALUES('local','target',0,0,NULL),('native','other',0,0,'upstream');",
+        )?;
+        journal.record("native", 1, "remote", 4, None)?;
+        for n in 1..=3 {
+            let body = StreamingBlob::from_bytes(bytes::Bytes::from_static(b"data"));
+            journal.local("local", n, Some(body), Some(4), None).await?;
+        }
+        assert_eq!(journal.used.load(Ordering::Acquire), 12);
+        let parts = journal.parts("local")?;
+        drop(journal);
+        std::fs::write(root.join(parts[&1].file.as_ref().unwrap()), b"x")?;
+        std::fs::remove_file(root.join(parts[&2].file.as_ref().unwrap()))?;
+        let journal = Journal::open(root.clone(), 8, 12)?;
+        assert_eq!(journal.parts("local")?.keys().copied().collect::<Vec<_>>(), vec![3]);
+        assert_eq!(journal.parts("native")?[&1].tag, "remote");
+        assert_eq!(journal.used.load(Ordering::Acquire), 4);
+        let body = StreamingBlob::from_bytes(bytes::Bytes::from_static(b"new data"));
+        journal.local("local", 1, Some(body), Some(8), None).await?;
+        assert_eq!(journal.used.load(Ordering::Acquire), 12);
+        std::fs::remove_file(root.join(parts[&3].file.as_ref().unwrap()))?;
+        journal.remove("local")?;
+        assert_eq!(journal.used.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+}

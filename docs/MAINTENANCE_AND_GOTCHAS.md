@@ -1,0 +1,173 @@
+# CloudSync 维护注意事项、核心不变量与踩坑指南
+
+本文记录 CloudSync 跨 **Rust 同步引擎 / 原生 Win32 & CFAPI / 多管道二进制 IPC / WinUI 3 桌面端 / 机器级安装程序 / CI 构建** 的全部硬性不变量与实测踩坑经验。日常入口导航见 [AGENTS.md](../AGENTS.md)，新增存储后端步骤见 [ADDING_A_STORAGE_BACKEND.md](ADDING_A_STORAGE_BACKEND.md)，2026-12-30 关键缺陷审计见 [AUDIT-CRITICAL-FIXES-20261230-ZH.md](AUDIT-CRITICAL-FIXES-20261230-ZH.md)。
+
+---
+
+## 1. 可组合共享层（组合优先于最小公分母 Trait — 零特性损失）
+
+禁止强行将所有后端塞进一个大一统 Storage Trait。WPS 的 Cookie 续期与 KS3/OBS 票据、OneDrive Graph delta、Google Drive Changes API、S3 条件写与分片路由、Restic 加密 pack 锁均需完整保留；跨驱动能力通过正交原语组合复用：
+
+### 1.1 Rust 共享原语
+
+| 模块 | 核心导出符号与职责 |
+|---|---|
+| `src/sync_runtime.rs` | - `ControlFiles`：统一消费 `stop.request` / `sync.request` / `pause.request` / `detach.request`。内置 Windows `ERROR_SHARING_VIOLATION (32)` 重试（10 × 25 ms）、暂停期间保留 `sync.request`、`pause_requires_interrupt()` 读失败 fail-closed 中断。禁止裸调 `fs::remove_file(&stop)`。<br>- `RetryBackoff`：带上限指数退避（`record_ok` / `record_err` / `next_wait`）。<br>- `wait_until_next_pass` + `WaitConfig` + `WaitHooks`（`external_stop` / `poll_remote_hint` / `on_idle_tick` / `confirm_local_change`）：统一本地防抖监听、控制文件检查、远端变更提示与空闲维护。<br>- `classify_missing_side` + `ThreeWayDeletePolicy` + `MissingSideAction`：三向缺失/删除纯函数分类器，防止禁删时“僵尸复活”（`RetainBaselineNoResurrect`），双端缺失时清理陈旧基线（`ClearBothMissingBaseline`）。<br>- `parse_retry_after` / `parse_retry_after_at`（秒数与 RFC 9110 日期）与 `jittered_backoff`。 |
+| `src/sync_protocol.rs` | 守护进程 → 桌面端事件唯一真源：`CSAE` v1 二进制命名事件管道（`CLOUDSYNC_EVENT_PIPE` 启用时 fail-closed，失败严禁回退 `stdout`）；独立终端 CLI（未设 `CLOUDSYNC_EVENT_PIPE`）输出人类可读 `stdout`；含 `EventKind (1..=6)`、`ItemKind::{File, Dir}`、`EventSink`。 |
+| `src/workspace_paths.rs` | 路径规范化与重叠校验唯一真源：`strip_verbatim_prefix`（剥离 `\\?\UNC\` 与 `\\?\`）、`paths_overlap`（双向、组件级、Windows 大小写不敏感）、`is_reserved_internal_index`、`validate_ordinary_state_layout`（仅允许外部独立 `StateLayout::External` 或精确 `<root>/.cloudsync-work/index` 即 `StateLayout::ReservedInternal`）。 |
+
+### 1.2 C++ 共享原语（`windows/`，纯 Win32/C++20 + STL，零 WinUI 依赖）
+
+- `windows/desktop_ipc.h`：常驻多实例命名管道二进制 RPC 客户端（`CSIP`/`CSRP` v1，Channel A + Channel B 池化）。
+- `windows/binary_event_pipe.h`：`CSAE` v1 命名事件管道服务端与流式增量帧解码器 `FrameDecoder`。
+- `windows/process_runner.h`：唯一允许的子进程运行器（`UniqueHandle`、`quote_windows_arg`、`SanitizedEnvBlock`、`StderrMode::SeparatePipe`、并发读取与退出后全量排空）。
+- `windows/provider_registry.h`：唯一规范的 `constexpr` 存储后端能力表（`WorkspaceMode`、`ProviderDescriptor`；注意持久化整数 `4` 为故意保留的空洞）。
+- `windows/ui_guards.h`：`BoolScopeGuard`（RAII 作用域布尔锁）、`GenerationGuard`（单调 `uint64_t` 异步代数取消令牌）、`strip_verbatim_prefix`、诊断与日志密钥脱敏。
+
+---
+
+## 2. 强制多管道二进制 IPC 规范与踩坑
+
+### 2.1 控制/查询类 RPC：常驻 `cloudsync.exe ipc-server`（`CSIP`/`CSRP` v1）
+
+- **协议位置**：`src/desktop_ipc.rs` <-> `windows/desktop_ipc.h`。
+- **帧格式**（全小端，UTF-8 字符串前导 `u32` 长度，布尔 `u8`，请求最大 `64 KiB`，响应最大 `4 MiB`，最多 `MAX_CONCURRENT_CLIENTS = 16`）：
+  - 请求头（12B）：`CSIP` + `version=1` + `op` + `reserved=0 (u16)` + `payload_len (u32)`。
+  - 响应头（12B）：`CSRP` + `version=1` + `status (0=OK,1=ERROR,2=UNKNOWN_OP,3=BAD_REQUEST)` + `op` echo + `reserved=0 (u8)` + `payload_len (u32)`。
+- **Opcode 表**：
+
+| Opcode | 常量 | 说明 |
+|---:|---|---|
+| `1` | `OP_MOUNT_STATUS` | 空请求 → 二进制 `updated_at`、活跃与陈旧挂载列表（Channel A） |
+| `2` | `OP_SHELL_LOOKUP` | 路径 → 二进制 `ShellSelectionWire`（Channel A） |
+| `3` | `OP_STORAGE_USAGE` | 仅本地 `root` → 二进制容量报告（Channel A，兼容旧调用） |
+| `4` | `OP_QUIT` | 广播关闭信号，优雅退出所有空闲实例 |
+| `5` | `OP_STORAGE_USAGE_V2` | `root`/`storage`/`state`/`StorageUsageKind`/`server_url`/`restic_repo`/瞬态 `secret` → UTF-8 JSON `UsageReport`（Channel B） |
+| `6` | `OP_PROCESSOR_POLICY` | 普通工作区 `processor-policy` JSON 请求/响应（Channel B） |
+| `7` | `OP_WPS_INSPECT` | WPS 空间/目录树巡检 JSON 请求/响应（Channel B） |
+| `8` | `OP_CLI_JSON_RPC` | 严格白名单结构化 RPC 派发（禁任意 Shell 执行，Channel B） |
+
+- **并发与锁序（零队头阻塞）**：
+  - **Channel A**（`g_fast_mutex`）：持久化快速通道，专供毫秒级元查询。
+  - **Channel B**（`g_mutex`）：池化并发通道（`g_aux_pool` 上限 `4` + `g_inflight_aux` 计数）；**实际管道读写 I/O 不持有任何互斥锁**，慢速网络 RPC 永不阻塞 Channel A。
+  - **严格锁序**：同时需要两把锁时必须 **先 `g_fast_mutex` 后 `g_mutex`**，严禁反向加锁。
+- **安全与退场踩坑**：
+  - 同用户 DACL、`reject_remote_clients(true)`、`first_pipe_instance(true)`（仅首个监听实例；后续多实例 `false`）。
+  - 服务端进程剥离环境敏感变量；单次请求瞬态密钥在 Rust 端用 `Zeroizing`、C++ 端用 `SecureZeroMemory` 立即擦除。`CLOUDSYNC_MANAGED_MASTER` 绝不进入公共 `ipc-server`。
+  - 工作区退场前必须调用 `desktop_ipc::quiesce_for_retirement()`（返回 `ready` / `busy` / `uncertain`），检查 `g_inflight_aux`。
+  - **OVERLAPPED 栈释放竞争**：`CancelIoEx(pipe, &ov)` 后必须调用 `GetOverlappedResult(pipe, &ov, &ignored, TRUE)` 等待异步 I/O 彻底收敛后才允许函数返回释放栈上的 `OVERLAPPED`！
+
+### 2.2 长驻同步守护进程事件（`CSAE` v1 + `CSAP` v2）
+
+- **`CSAE` v1**（`src/sync_protocol.rs` <-> `windows/binary_event_pipe.h`，环境变量 `CLOUDSYNC_EVENT_PIPE`）：
+  - 12B 小端头：`CSAE` + `version=1` + `kind` (`1=SyncLifecycle`, `2=SyncError`, `3=SyncSummary`, `4=Activity`, `5=Transfer`, `6=ProviderNotice`) + `flags=0 (u16)` + `length (u32, <=4 MiB)` + UTF-8 JSON。
+  - `Activity` **必须**携带显式 `"kind": "file" | "dir"` 以及删除前的真实文件大小（`l.size.max(b.size)`），否则桌面端会把无扩展名已删文件误渲染成文件夹、把带点目录误渲染成文件。
+  - **`stderr` 只做人类可读诊断日志**；**全面禁止回退 `stdout`**——只要设置了 `CLOUDSYNC_EVENT_PIPE`，管道连接或写入失败必须 fail-closed 直接报错（记录诊断日志至 `stderr` 并保持断开失败态），严禁静默降级打印协议行到 `stdout`。仅未设置 `CLOUDSYNC_EVENT_PIPE` 的独立终端 CLI 才打印人类可读 `stdout`。禁止把 `SYNC STATUS` / `SYNC ERROR` 分开写到 `stdout` 和 `stderr`。
+- **`CSAP` v2**：独立传输进度建议管道（`src/transfer_advisory_v2_writer.rs` <-> `windows/transfer_advisory_v2/`），不阻塞 `CSAE` 控制事件。
+
+### 2.3 隔离短生命周期子进程（`windows/process_runner.h`）
+
+- 仅允许用于 `CLOUDSYNC_MANAGED_MASTER` 密钥隔离与 post-quiesce 退场清理（**禁止**作为桌面端常驻二进制管道失败时的 `stdout` 回退）。
+- **严禁手写 `CreateProcessW` + `PeekNamedPipe`**，避免历史上反复出现的 3 个 bug：
+  1. `hStdError` 合并到 `hStdOutput` 导致警告日志污染 JSON（必须用 `StderrMode::SeparatePipe`）；
+  2. 子进程秒退时未继续排空管道导致尾部 JSON 截断（必须在 `WAIT_OBJECT_0` 后继续 `PeekNamedPipe`+`ReadFile` 直至 `ERROR_BROKEN_PIPE`）；
+  3. 命令行尾部反斜杠与双引号转义错误（必须用 `CommandLineToArgvW` 兼容的 `quote_windows_arg`）。
+
+### 2.4 Explorer Shell 与缩略图命名管道
+
+- **资源管理器状态列**：Windows 内核 `cldflt.sys` 直读 NTFS CFAPI 占位符属性（零 IPC）。
+- **`CloudSyncShell.dll::GetState`**：直读 `HKCU\Software\CloudSync\Desktop` 与本地状态文件（~0.2 ms，零 Desktop/Agent 往返）；本地路径使用零 I/O 规范化。
+- **`CloudSyncShell.dll::Invoke`**：仅在用户点击菜单时通过 `CloudSyncDesktop.exe --shell-*` 唤醒现有实例（`WM_COPYDATA`）并中转。
+- **`CloudSyncThumbnail.dll`（`native/shell_thumbnail.cpp`）**：
+  - 优先连接命名管道 `\\.\pipe\cloudsync-media-<32hex>`（`src/listener.rs` / `src/server.rs` `--pipe` 与 `--listen` 可同时运行）：同用户 + `SYSTEM` 受保护 DACL、低完整性标签 `S:(ML;;NW;;;LW)`（允许低权限 COM Surrogate 连接）、`reject_remote_clients(true)`、客户端验证 `GetNamedPipeServerProcessId == endpoint.pid` + DPAPI `CloudMediaToken` Bearer 头。
+  - **Fail-Closed**：只要 `cloud-media.endpoint.json` 含 `"pipe"` 字段，管道连接或 PID 校验失败必须直接报错，严禁静默回退到 WinHTTP `127.0.0.1`（TCP 仅在旧版桌面端完全不含 `"pipe"` 字段时兼容使用）。
+  - 回环 TCP `127.0.0.1` **仅**留给需要 HTTP URL 与 `Range` 的 WebView2 / 媒体预览面板。
+  - 纯云端占位符在远端缩略图失败时**严禁**打开本地文件解码（会意外触发 CFAPI 水化下载）。
+
+---
+
+## 3. Windows CFAPI 与跨驱动同步踩坑
+
+1. **CFAPI 不会为新建普通本地文件/目录派发通用回调**：必须接入 `src/observer.rs::Observer`（`ReadDirectoryChangesW`）+ `debounce_wakeup`（350–1500 ms），并在比较前剥离 `\\?\` / `\\?\UNC\` 驱动器前缀以稳定过滤 `.cloudsync-work`。
+2. **空目录卡蓝圈同步中（`🔄`）**：
+   - `native/cloud.cpp::cs_mark_synced_directory` 必须以 `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` 打开目录（缺失 `FILE_SHARE_DELETE` 会与 Explorer 发生 `ERROR_SHARING_VIOLATION`）。
+   - 新建远端目录、新建本地目录以及**已选定的顶层根文件夹本身**必须在 **Pass-1** 即调用 `mark_synced_directory`（不要依赖创建前的旧 snapshot）。
+   - 判定是否跳过目录标记时必须用 `!rules.excludes(p)`，**严禁**在父目录上使用 `intersects`。
+3. **路径布局与 CFAPI 重解析点**：
+   - 所有普通工作区（WPS / Direct / Native / OD / GD / Restic）默认把状态目录放在 `<root>\.cloudsync-work\index`，必须经 `src/workspace_paths.rs` 放行，禁止另写 `disjoint()` 误拒。
+   - Cloud Filter 占位符自带 `FILE_ATTRIBUTE_REPARSE_POINT (0x400)`（标签掩码 `0x9000_001A`）；仅允许放行 Cloud Filter 标签，符号链接与 Junction 仍必须严格拒绝。
+4. **各驱动典型踩坑清单**：
+   - **WPS 365**：
+     - 实时 KS3 上传票据包含 `"x-kss-meta-skipcrr": "true"`，`sdk/rust/src/client.rs` 白名单仅对已签名的 `Ks3`/`BigKs3` 放行 `"true"|"false"`。预上传票据校验失败必须在 `wps_upload_revision` 未传输任何字节前清理脏行。
+     - 空目录删除/重命名需通过 `observe_folder_empty()` 证明远端为空后执行单次删除；非空目录递归删除必须继续 hold。
+     - `src/wps/startup.rs` 必须保留安全脱敏后的真实错误分类（如 `StorageTicketHeaderFault` → `RequestFailed`），避免被 `synchronization-failed` 吞没。
+   - **OneDrive**：默认禁删模式下禁止“僵尸复活”（走 `classify_missing_side`）；轮换后的 `refresh_token` 必须原子持久化；令牌刷新与幂等 GET/HEAD 需支持 429/503/瞬断退避重试。
+   - **Google Drive**：双端均已删除的目录必须清理基线（否则重建同名文件夹永久报 `"synchronized folder was replaced"`）；读请求需启用 `allow_401_refresh=true`，且任何 HTTP 401（含续传分片）必须使缓存 token 失效。
+   - **Direct S3 / WebDAV / SFTP**：`Direct::run_internal` 需挂载 `Observer`；SFTP 在轮次边界遇到传输断连错误时应允许重连而非永久锁死 `sftp_reconnect_safe=false`；单向 `--delete-remote` 遇到暂不支持的远端删除时不能卡死 `client_pending` 队列阻塞后续文件。
+   - **Restic**：`Observer::start` 失败严禁 `.ok()` 静默退化为 900s `Scan::Unchanged`（必须告警并回退 `Scan::Full(false)`）；`backup_changed` 返回 `Ok(None)` 时仍需对受影响父目录收敛 `mark_synced_directory`。
+   - **Native CloudSync Server**：上传轮次需确保已推送目录不因 `client_pending` 等回声而延迟一轮才标记 `InSync`；SSE/WS 监听应防半开连接永久挂死。
+
+---
+
+## 4. 安装态（`Program Files`）与机器登记见证踩坑
+
+- **`C:\Program Files\CloudSync` 对普通用户只读**：辅助脚本（如 `tools/wps-email-login/wps-email-login.mjs`）和原生 DLL（`native/shell_thumbnail.cpp`）**严禁**默认在自身所在目录写调试截图或日志；调试捕获仅在显式环境变量开启时写入，诊断日志回退 `%TEMP%`。
+- **随包工具自动发现**：`nwafu-captcha-yolo` 在未显式配置环境变量时自动探测 `<exe_dir>\tools\captcha-yolo\bin\`。
+- **根治 `cloud-provider-unavailable` 死锁**：
+  - 安装程序交互式重置 `C:\ProgramData\CloudSync` 时，必须备份并按原 canonical 3-ACE 受保护 ACL（`Owner=<SID>`, `SYSTEM`, `Administrators` `FullControl`）恢复 `MachineRegistrationV1\S-*\*.pending`。
+  - 当已知根仍注册在 CFAPI 且 `verify_root()` 确认归属自身但 `.pending` 丢失时，通过 `MachineWitness::arm_adopting_verified_owned` 安全补写见证，避免四向死锁。
+
+---
+
+## 5. WinUI 3 Fluent 桌面端注意事项
+
+- **主题与深色模式**：只使用 WinUI `ThemeResource` 画刷（禁止硬编码微软蓝与亮色固定色）；`settings.Content(...)` 和 `panel.Content(...)` 挂载后**立即**刷新一次主题并监听 `ActualThemeChanged`；标题栏用 `PreferredTheme` + `DWMWA_USE_IMMERSIVE_DARK_MODE`，托盘原生 `HMENU` 加载 `uxtheme.dll` 序号 `135`/`136` 跟随深色。
+- **DPI 与滚动布局**：窗口按客户区（`AdjustWindowRectExForDpi`）并钳制到 `MONITORINFO::rcWork` 设置尺寸，在 `Activate()` 后与 `XamlRoot.Changed` 时复核；所有纵向滚动容器统一使用 `make_vertical_scroll`（同时禁用 `HorizontalScrollBarVisibility` 与 `HorizontalScrollMode`）。
+- **生命周期与崩溃防护**：
+  - `quit()` 置位后，`timer.Tick` 在 `self->child != nullptr` 时**必须继续执行 `poll()`**，否则 `finish_quit()` 永不触发造成僵尸进程。
+  - `finish_quit()` 销毁 `trayHwnd` 前清零 `GWLP_USERDATA`；`tray_proc` 检查 `quitting`/`rebuilding`/空 `mountPoint`；异步/窗口事件回调一律使用 `get_weak()`。
+  - **每次 `ContentDialog::ShowAsync()` 必须持有 `ModalDialogGuard` 或 `ui_guards::BoolScopeGuard`**（同一 XamlRoot 并发两个弹窗直接抛 `0x80000019`）。
+- **UX 底线**：
+  - 错误反馈收敛到页面顶部单一 `InfoBar`，主文案剔除原始 `[stage/code]` 与 `诊断代码：`（详情收进可折叠的诊断弹窗）；**禁止**在底栏堆叠重复的“查看详情”按钮或悬停白框 `ToolTip`。
+  - **禁止死胡同**：已保存工作区与待处理恢复界面均必须提供带二次确认的**强制移除（忽略风险）**入口；报错时必须清除“检查中…”/进度圈等过期加载态。
+  - 托盘同步面板移除本地磁盘大卡片，主空间留给可滚动的最近活动（按 `Activity.kind` 渲染文件夹/文件图标，空列表不留 240px 空白）。
+  - 后端能力统一查表 `windows/provider_registry.h`（保留整数空洞 `4`）；文案统一进 `windows/ui_language.h`（零重复键）；图标由 `windows/assets/make-assets.ps1` 生成（保留资源 `#101` 与 `#201–245` 及 `Assert-ExplorerBounds`）。
+
+---
+
+## 5.5 `cloudsync serve` 透明前处理器、Web 文件服务器与自定义分块规范
+
+- **复用原则**：`src/serve/` 必须直接复用主程序的 `remote_store::Store`、`wps365_sdk::transform`（`gzip`/`zstd` 与 `RcloneCrypt`）、`TransformPolicyV2`、`large_file_streaming_chunk`、`immutable_pack` 与 `vfs_mount::capacity`，严禁另写第二套存储或加密实现。
+- **双模式配置**：支持 `--profile <id>` 与桌面端共享 `StorageConfig`、DPAPI 凭据（解密进 `Zeroizing`）、状态目录（默认 `<root>\.cloudsync-work\index`）与策略 JSON；也支持独立 `--storage`/`--root` + CLI/环境变量覆盖（`--policy`、`--crypt-password`/`CLOUDSYNC_SERVE_CRYPT_PASSWORD`、`--crypt-salt`/`CLOUDSYNC_SERVE_CRYPT_SALT`、`--compression`、`--split-mode`、`--pack`）。
+- **安全不变量**：
+  - 经过透明前处理转换的路径**必须禁用**原始上游 S3/WebDAV 预签名重定向，确保客户端拿到明文解码结果。
+  - 加密策略或密文存在但无密钥时**必须 fail-closed**，严禁把密文或凭据泄露到日志/`summary_json()`。
+  - 浏览器上传的 `.html`/`.htm`/`.xhtml`/`.svg`/`.svgz`/`.js`/`.mjs`/`.cjs` **强制** `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff`；`src/serve/index.html` 严禁 `innerHTML`/`outerHTML`/`document.write`/`insertAdjacentHTML`。
+  - 公开分享链接（`src/serve/share.rs`）持久化至 `--state/shares.json`，token 与密码均加盐哈希并通过 `subtle::ConstantTimeEq` 恒定时间比对；流式 ZIP（`src/serve/zip_stream.rs`）采用有界分块与 UTF-8 标志位，严禁整包缓冲进内存。
+- **大文件分块（V2 Split）自定义分片大小**：
+  - 全链路（Rust CLI `--split-part-mib`/`--split-threshold-mib`、`OP_PROCESSOR_POLICY` 二进制 IPC、WinUI 3 `前处理器` 页、`cloudsync serve`）统一校验：**分片大小必须是 `4 MiB` 的正整数倍（`4 MiB ..= 4 GiB`），且触发阈值 `>=` 分片大小**。UI 不得写死 `1 GiB / 256 MiB` 提示，须实时显示当前配置值。
+
+---
+
+## 6. 安装程序、安全红线与构建/CI 注意事项
+
+### 6.1 安装程序红线
+- **哈希钉死脚本（防提权篡改 / TOCTOU）**：`windows/installer/Validate-ShellGeneration.ps1`、`register-shell-machine.ps1`、`Initialize-MachineRegistration.ps1` 由 `CloudSyncMachine.iss` 与 `tests/windows-machine-stream-hash.ps1` 按 SHA-256 锁定，原因是在高权（Administrator）安装器执行期间，若无字节级校验，脚本或被替换的 `[Files]` 可能被篡改并导致本地提权或 TOCTOU 竞态。如需修改上述脚本或向 `CloudSyncMachine.iss` 新增 `[Files]` 条目，必须同步更新哈希钉死值并通过 `tests/windows-machine-stream-hash.ps1` 与 `tests/windows-machine-installer-smoke.ps1 -SelfTest`。
+- 管理员安装器**绝对禁止**杀掉/重启 `explorer.exe`；Restart Manager 扫描必须排除 `shell-generations\`；外层 `SetupLdr` 必须保留 `requireAdministrator` manifest 与 PE 校验和；内嵌 PowerShell 辅助脚本必须兼容 **Windows PowerShell 5.1**。
+- **绝不提交**任何个人凭据、Cookie、Token、私钥或个人机器路径。
+
+### 6.2 构建与测试环境坑
+- **WebDAV HTTP/3**：`Cargo.toml` 启用 `webdav-http3` 时必须设置 `$env:RUSTFLAGS = '--cfg reqwest_unstable'`。
+- **Release 编译速度**：正式 `Cargo.toml` 使用 `lto = "thin"` + `codegen-units = 1`（单核优化极慢）；本地测试迭代可用环境变量覆盖：
+  ```powershell
+  $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '48'
+  $env:CARGO_PROFILE_RELEASE_LTO = 'off'
+  $env:CARGO_PROFILE_RELEASE_DEBUG = '0'
+  $env:CARGO_BUILD_JOBS = '48'
+  ```
+- **Rust 全量库测试两大 CI 前置条件**（缺一会误报 52 项失败）：
+  1. 51 项 owned fixture 测试要求显式设置 `$env:CLOUDSYNC_USN_ACCESS = 'off'`；
+  2. `managed_sync_held_ack_same_bytes_different_file_id_race` 要求 `TEMP`/`TMP` 为仅当前用户独占 ACL 的受保护 NTFS 目录（参见 `tests/hosted-core-temp.ps1`）。
+- **C++ / WinUI 3 构建**：必须在 `vcvars64.bat` 初始化的环境中调用 CMake + Ninja（`windows/build-release`）；运行 `CloudSyncIpcTest.exe <cloudsync.exe>`、`CloudSyncShellTest.exe <CloudSyncShell.dll>`、`CloudSyncThumbnailTest.exe <CloudSyncThumbnail.dll> <png>` 时需传入对应产物路径。
+- **图标资源 `app.rc.res` 陈旧陷阱（Ninja）**：`app.rc` 通过 `configure_file` 生成，若未声明 `OBJECT_DEPENDS` 列出 `cloudsync.ico` 与全部 `state-*.ico`，即使 `make-assets.ps1` 重新生成了新图标，Ninja 也不会重编 `app.rc.res`，导致窗口与托盘仍嵌着旧图标。`windows/CMakeLists.txt` 已补齐 `OBJECT_DEPENDS`；若手动替换过资产，确认 `app.rc.res` 时间戳晚于 `cloudsync.ico`。
+- **Go 挂载辅助测试**：`mount-helper/` 使用 `go test ./...`。

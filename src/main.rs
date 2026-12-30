@@ -14,6 +14,7 @@ struct Args{
 }
 #[derive(Subcommand)]
 enum Command{
+    Serve(cloudsync::serve::Args),
     /// Review or explicitly restore one already observed exact WPS recycled original. Never re-upload or retry a submitted restore.
     #[cfg(windows)]
     WpsRestoreObservedOriginal{
@@ -148,7 +149,7 @@ enum Command{
     Detach{#[arg(long)]root:PathBuf,#[arg(long)]server:Option<String>},
     /// Begin a new history after restoring server files; stop the server first.
     RecoverHistory{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf},
-    Server{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]listen:Option<String>,#[arg(long)]unix_socket:Option<PathBuf>,#[arg(long,default_value="0660",value_parser=parse_mode)]socket_mode:u32,#[arg(long,default_value_t=5)]interval:u64,
+    Server{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]listen:Option<String>,#[arg(long)]unix_socket:Option<PathBuf>,#[arg(long)]pipe:Option<String>,#[arg(long,default_value="0660",value_parser=parse_mode)]socket_mode:u32,#[arg(long,default_value_t=5)]interval:u64,
         /// Serve beside an exclusive workspace owner (desktop WPS cloud-media mode).
         #[arg(long)]shared_workspace:bool,
         #[arg(long,default_value_t=30)]history_days:u64,#[arg(long,default_value_t=10*1024*1024*1024u64)]history_bytes:u64,
@@ -595,6 +596,8 @@ enum WorkspaceProcessorPolicyCommand{
         #[arg(long,default_value="inherit")]split:String,
         #[arg(long)]threshold_bytes:Option<u64>,
         #[arg(long)]part_bytes:Option<u64>,
+        #[arg(long)]split_threshold_mib:Option<u64>,
+        #[arg(long)]split_part_mib:Option<u64>,
         #[arg(long)]target:Option<String>,
     },
     RemoveRule{
@@ -614,6 +617,8 @@ enum WorkspaceProcessorPolicyCommand{
         #[arg(long,default_value="off")]split:String,
         #[arg(long)]threshold_bytes:Option<u64>,
         #[arg(long)]part_bytes:Option<u64>,
+        #[arg(long)]split_threshold_mib:Option<u64>,
+        #[arg(long)]split_part_mib:Option<u64>,
         #[arg(long)]target:Option<String>,
     },
 }
@@ -1150,7 +1155,9 @@ fn run()->Result<()>{
         use cloudsync::managed_local_profile::processor_policy_control as ppc;
         let out=match command{
             WorkspaceProcessorPolicyCommand::Get{target}=>ppc::workspace_explorer_policy_get_with_storage(root,state,storage.as_deref(),target.as_deref())?,
-            WorkspaceProcessorPolicyCommand::SetRule{expected_revision,expected_split_revision,kind,path,compression,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,target}=>{
+            WorkspaceProcessorPolicyCommand::SetRule{expected_revision,expected_split_revision,kind,path,compression,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,split_threshold_mib,split_part_mib,target}=>{
+                let resolved_threshold=ppc::resolve_split_byte_arg(*threshold_bytes,*split_threshold_mib,"split threshold")?;
+                let resolved_part=ppc::resolve_split_byte_arg(*part_bytes,*split_part_mib,"split part size")?;
                 ppc::workspace_explorer_policy_set_rule_with_storage(root,state,storage.as_deref(),ppc::ProcessorRuleEditInput{
                     expected_revision:*expected_revision,
                     expected_split_revision:*expected_split_revision,
@@ -1159,17 +1166,19 @@ fn run()->Result<()>{
                     compression:ppc::CompressionChoice::parse(compression)?,
                     content_crypt:ppc::TriBoolChoice::parse(content_crypt)?,
                     self_preview:ppc::TriBoolChoice::parse(self_preview)?,
-                    split:ppc::SplitChoice::parse(split,*threshold_bytes,*part_bytes)?,
+                    split:ppc::SplitChoice::parse(split,resolved_threshold,resolved_part)?,
                 },ppc::TriBoolChoice::parse(pack)?,target.as_deref())?
             }
             WorkspaceProcessorPolicyCommand::RemoveRule{expected_revision,expected_split_revision,kind,path,target}=>{
                 ppc::workspace_explorer_policy_remove_rule_with_storage(root,state,storage.as_deref(),*expected_revision,*expected_split_revision,ppc::parse_rule_kind(kind)?,path,target.as_deref())?
             }
-            WorkspaceProcessorPolicyCommand::SetDefault{expected_revision,expected_split_revision,compression,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,target}=>{
+            WorkspaceProcessorPolicyCommand::SetDefault{expected_revision,expected_split_revision,compression,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,split_threshold_mib,split_part_mib,target}=>{
                 let comp=match ppc::CompressionChoice::parse(compression)?{ppc::CompressionChoice::Set(c)=>c,ppc::CompressionChoice::Inherit=>anyhow::bail!("default compression cannot be inherit")};
                 let crypt=ppc::TriBoolChoice::parse(content_crypt)?.into_option().ok_or_else(||anyhow::anyhow!("default content_crypt cannot be inherit"))?;
                 let prev=ppc::TriBoolChoice::parse(self_preview)?.into_option().ok_or_else(||anyhow::anyhow!("default self_preview cannot be inherit"))?;
-                let sp=match ppc::SplitChoice::parse(split,*threshold_bytes,*part_bytes)?{ppc::SplitChoice::Set(s)=>s,ppc::SplitChoice::Inherit=>anyhow::bail!("default split cannot be inherit")};
+                let resolved_threshold=ppc::resolve_split_byte_arg(*threshold_bytes,*split_threshold_mib,"split threshold")?;
+                let resolved_part=ppc::resolve_split_byte_arg(*part_bytes,*split_part_mib,"split part size")?;
+                let sp=match ppc::SplitChoice::parse(split,resolved_threshold,resolved_part)?{ppc::SplitChoice::Set(s)=>s,ppc::SplitChoice::Inherit=>anyhow::bail!("default split cannot be inherit")};
                 ppc::workspace_explorer_policy_set_default_with_storage(root,state,storage.as_deref(),ppc::ProcessorDefaultEditInput{
                     expected_revision:*expected_revision,
                     expected_split_revision:*expected_split_revision,
@@ -1501,7 +1510,7 @@ fn run()->Result<()>{
             let epoch=index.start_recovery_history(&workspace)?;
             println!("RECOVERY HISTORY {epoch}");Ok(())
         },
-        Command::Server{root,state,listen,unix_socket,socket_mode,interval,shared_workspace,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy_mode(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy,shared_workspace)?.with_document_indexer_from_env()?.with_wps_cloud_media_from_env()?;tokio::runtime::Runtime::new()?.block_on(s.run(options,Duration::from_secs(interval)))},
+        Command::Server{root,state,listen,unix_socket,pipe,socket_mode,interval,shared_workspace,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none()&&pipe.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode,pipe};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy_mode(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy,shared_workspace)?.with_document_indexer_from_env()?.with_wps_cloud_media_from_env()?;tokio::runtime::Runtime::new()?.block_on(s.run(options,Duration::from_secs(interval)))},
         Command::Restic{storage,command}=>{
             use cloudsync::restic as r;
             let config=cloudsync::remote_store::Config::read(&storage)?;
@@ -1790,6 +1799,7 @@ fn run()->Result<()>{
         Command::MountStatus(args)=>cloudsync::vfs_mount::run_status(args),
         Command::StorageUsage(args)=>cloudsync::vfs_mount::run_storage_usage_with_token(args,a.token),
         Command::IpcServer{pipe,once}=>cloudsync::desktop_ipc::run_server(&pipe,once),
+        Command::Serve(args)=>cloudsync::serve::run(args),
   Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism,pause_hydration,..}=>{
             let token=a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?;
             register(&root,&state,"native",cloud_files)?;
@@ -2058,6 +2068,10 @@ fn managed_processor_rule_cli_is_additive_explicit_and_cas_bound(){
  assert!(matches!(with_storage_after.command,Command::ProcessorPolicy{storage:Some(ref p),command:WorkspaceProcessorPolicyCommand::SetRule{ref pack,..},..} if p==&PathBuf::from("s3.json")&&pack=="on"));
  let with_pack_default=Args::try_parse_from(["cloudsync","processor-policy","--root","fixture-root","--state","fixture-state","set-default","--expected-revision","0","--compression","zstd","--content-crypt","off","--pack","on"]).unwrap();
  assert!(matches!(with_pack_default.command,Command::ProcessorPolicy{command:WorkspaceProcessorPolicyCommand::SetDefault{ref pack,..},..} if pack=="on"));
+ let with_mib_default=Args::try_parse_from(["cloudsync","processor-policy","--root","fixture-root","--state","fixture-state","set-default","--expected-revision","0","--compression","off","--content-crypt","off","--split","rclone","--split-threshold-mib","512","--split-part-mib","64"]).unwrap();
+ assert!(matches!(with_mib_default.command,Command::ProcessorPolicy{command:WorkspaceProcessorPolicyCommand::SetDefault{split_threshold_mib:Some(512),split_part_mib:Some(64),..},..}));
+ let with_mib_rule=Args::try_parse_from(["cloudsync","processor-policy","--root","fixture-root","--state","fixture-state","set-rule","--expected-revision","1","--kind","directory","--path","Docs","--split","openlist","--split-threshold-mib","128","--split-part-mib","16"]).unwrap();
+ assert!(matches!(with_mib_rule.command,Command::ProcessorPolicy{command:WorkspaceProcessorPolicyCommand::SetRule{split_threshold_mib:Some(128),split_part_mib:Some(16),..},..}));
  let usage_state=Args::try_parse_from(["cloudsync","storage-usage","--storage","s3.json","--root","fixture-root","--state","fixture-state","--json"]).unwrap();
  assert!(matches!(usage_state.command,Command::StorageUsage(ref u) if u.state.as_deref()==Some(Path::new("fixture-state"))));
   }).expect("start processor CLI parser fixture").join().expect("processor CLI parser fixture panicked");

@@ -159,6 +159,16 @@ struct LocalBlobWipe {
     LocalBlobWipe& operator=(const LocalBlobWipe&) = delete;
 };
 
+struct StringWipe {
+    std::string& value;
+    explicit StringWipe(std::string& s) noexcept : value(s) {}
+    ~StringWipe() {
+        if (!value.empty()) SecureZeroMemory(value.data(), value.size());
+    }
+    StringWipe(const StringWipe&) = delete;
+    StringWipe& operator=(const StringWipe&) = delete;
+};
+
 struct WStringWipe {
     std::wstring& value;
     explicit WStringWipe(std::wstring& s) noexcept : value(s) {}
@@ -617,9 +627,28 @@ bool decrypt_cloud_token(const std::wstring& profile, std::wstring& token) {
     return true;
 }
 
+constexpr std::wstring_view kMediaPipePrefix = L"\\\\.\\pipe\\cloudsync-media-";
+
+bool valid_media_pipe_name(const std::wstring& name) {
+    if (name.size() <= kMediaPipePrefix.size() ||
+        name.compare(0, kMediaPipePrefix.size(), kMediaPipePrefix) != 0) {
+        return false;
+    }
+    const size_t suffix_len = name.size() - kMediaPipePrefix.size();
+    if (suffix_len == 0 || suffix_len > 128) return false;
+    for (size_t i = kMediaPipePrefix.size(); i < name.size(); ++i) {
+        const wchar_t c = name[i];
+        const bool ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                        (c >= L'0' && c <= L'9') || c == L'-' || c == L'_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 struct CloudEndpoint {
     unsigned short port = 0;
     DWORD pid = 0;
+    std::wstring pipe;
     std::wstring root;
     std::wstring profile;
     std::wstring token;
@@ -628,10 +657,12 @@ struct CloudEndpoint {
     CloudEndpoint(const CloudEndpoint&) = delete;
     CloudEndpoint& operator=(const CloudEndpoint&) = delete;
     CloudEndpoint(CloudEndpoint&& other) noexcept
-        : port(other.port), pid(other.pid), root(std::move(other.root)),
-          profile(std::move(other.profile)), token(std::move(other.token)) {
+        : port(other.port), pid(other.pid), pipe(std::move(other.pipe)),
+          root(std::move(other.root)), profile(std::move(other.profile)),
+          token(std::move(other.token)) {
         other.port = 0;
         other.pid = 0;
+        other.pipe.clear();
         other.token.clear();
     }
     CloudEndpoint& operator=(CloudEndpoint&& other) noexcept {
@@ -639,11 +670,13 @@ struct CloudEndpoint {
             wipe_token();
             port = other.port;
             pid = other.pid;
+            pipe = std::move(other.pipe);
             root = std::move(other.root);
             profile = std::move(other.profile);
             token = std::move(other.token);
             other.port = 0;
             other.pid = 0;
+            other.pipe.clear();
             other.token.clear();
         }
         return *this;
@@ -658,7 +691,14 @@ struct CloudEndpoint {
 
 bool parse_endpoint(const std::string& body, CloudEndpoint& endpoint) {
     uint64_t port = 0, pid = 0;
-    if (!json_unsigned_field(body, "port", port) || port < 1 || port > 65535) return false;
+    const bool has_port = json_unsigned_field(body, "port", port);
+    if (has_port && (port < 1 || port > 65535)) return false;
+    std::wstring pipe;
+    if (body.find("\"pipe\"") != std::string::npos) {
+        if (!json_string_field(body, "pipe", pipe) || !valid_media_pipe_name(pipe)) return false;
+        endpoint.pipe = std::move(pipe);
+    }
+    if (endpoint.pipe.empty() && !has_port) return false;
     if (!json_string_field(body, "root", endpoint.root)) return false;
     endpoint.root = normalize_path(endpoint.root);
     if (endpoint.root.empty()) return false;
@@ -666,7 +706,8 @@ bool parse_endpoint(const std::string& body, CloudEndpoint& endpoint) {
     if (endpoint.profile.empty()) endpoint.profile = L"default";
     if (profile_key(endpoint.profile).empty()) return false;
     if (json_unsigned_field(body, "pid", pid)) endpoint.pid = static_cast<DWORD>(pid);
-    endpoint.port = static_cast<unsigned short>(port);
+    if (!endpoint.pipe.empty() && endpoint.pid == 0) return false;
+    endpoint.port = has_port ? static_cast<unsigned short>(port) : 0;
     return true;
 }
 
@@ -802,6 +843,364 @@ HttpResponse http_get(unsigned short port, const std::wstring& path_and_query, c
     if(declared&&out.body.size()!=*declared){out.error=L"content length mismatch";return out;}
     out.complete=true; // WinHTTP clean EOF; chunked/no-length responses remain supported.
     return out;
+}
+
+bool pipe_write_all(HANDLE pipe, HANDLE event, const char* data, size_t len, ULONGLONG deadline) {
+    size_t sent = 0;
+    while (sent < len) {
+        if (!ResetEvent(event)) return false;
+        OVERLAPPED ov{};
+        ov.hEvent = event;
+        const DWORD to_write = static_cast<DWORD>(std::min<size_t>(len - sent, 65536u));
+        DWORD written = 0;
+        if (!WriteFile(pipe, data + sent, to_write, &written, &ov)) {
+            if (GetLastError() != ERROR_IO_PENDING) return false;
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) {
+                CancelIoEx(pipe, &ov);
+                GetOverlappedResult(pipe, &ov, &written, TRUE);
+                return false;
+            }
+            const DWORD wait_ms = static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, 4000u));
+            if (WaitForSingleObject(event, wait_ms) != WAIT_OBJECT_0) {
+                CancelIoEx(pipe, &ov);
+                GetOverlappedResult(pipe, &ov, &written, TRUE);
+                return false;
+            }
+            if (!GetOverlappedResult(pipe, &ov, &written, FALSE)) return false;
+        }
+        if (written == 0) return false;
+        sent += written;
+    }
+    return true;
+}
+
+bool pipe_read_some(HANDLE pipe, HANDLE event, char* buf, DWORD cap, DWORD& out_read, bool& out_eof, ULONGLONG deadline) {
+    out_read = 0;
+    out_eof = false;
+    if (!ResetEvent(event)) return false;
+    OVERLAPPED ov{};
+    ov.hEvent = event;
+    if (!ReadFile(pipe, buf, cap, &out_read, &ov)) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED) {
+            out_eof = true;
+            return true;
+        }
+        if (err != ERROR_IO_PENDING) return false;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            CancelIoEx(pipe, &ov);
+            GetOverlappedResult(pipe, &ov, &out_read, TRUE);
+            return false;
+        }
+        const DWORD wait_ms = static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, 4000u));
+        if (WaitForSingleObject(event, wait_ms) != WAIT_OBJECT_0) {
+            CancelIoEx(pipe, &ov);
+            GetOverlappedResult(pipe, &ov, &out_read, TRUE);
+            return false;
+        }
+        if (!GetOverlappedResult(pipe, &ov, &out_read, FALSE)) {
+            const DWORD ov_err = GetLastError();
+            if (ov_err == ERROR_BROKEN_PIPE || ov_err == ERROR_PIPE_NOT_CONNECTED) {
+                out_eof = true;
+                return true;
+            }
+            return false;
+        }
+    }
+    if (out_read == 0) out_eof = true;
+    return true;
+}
+
+struct PipeStream {
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    HANDLE event = nullptr;
+    ULONGLONG deadline = 0;
+    std::string buf;
+    size_t pos = 0;
+    bool eof = false;
+
+    void compact() {
+        if (pos > 0 && (pos == buf.size() || pos >= 65536u)) {
+            buf.erase(0, pos);
+            pos = 0;
+        }
+    }
+    size_t available() const noexcept { return buf.size() - pos; }
+    bool fill() {
+        if (eof) return true;
+        compact();
+        char tmp[16384];
+        DWORD got = 0;
+        if (!pipe_read_some(pipe, event, tmp, static_cast<DWORD>(sizeof(tmp)), got, eof, deadline)) return false;
+        if (got > 0) buf.append(tmp, got);
+        return true;
+    }
+    bool read_line(std::string& line, size_t max_len) {
+        line.clear();
+        for (;;) {
+            const size_t avail = available();
+            const char* data = buf.data() + pos;
+            for (size_t i = 0; i + 1 < avail; ++i) {
+                if (data[i] == '\r' && data[i + 1] == '\n') {
+                    if (i > max_len) return false;
+                    line.assign(data, i);
+                    pos += i + 2;
+                    return true;
+                }
+            }
+            if (avail > max_len + 1) return false;
+            if (eof) return false;
+            if (!fill()) return false;
+        }
+    }
+    bool read_exact(size_t n, std::string& dst) {
+        while (n > 0) {
+            if (available() == 0) {
+                if (eof || !fill()) return false;
+                if (available() == 0) return false;
+            }
+            const size_t take = std::min(n, available());
+            dst.append(buf.data() + pos, take);
+            pos += take;
+            n -= take;
+        }
+        return true;
+    }
+    bool consume_crlf() {
+        while (available() < 2) {
+            if (eof || !fill()) return false;
+            if (eof && available() < 2) return false;
+        }
+        if (buf[pos] != '\r' || buf[pos + 1] != '\n') return false;
+        pos += 2;
+        return true;
+    }
+};
+
+std::string trim_ows(std::string_view sv) {
+    size_t start = 0;
+    while (start < sv.size() && (sv[start] == ' ' || sv[start] == '\t')) ++start;
+    size_t end = sv.size();
+    while (end > start && (sv[end - 1] == ' ' || sv[end - 1] == '\t')) --end;
+    return std::string(sv.substr(start, end - start));
+}
+
+bool ascii_iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+HttpResponse http_get_pipe(const std::wstring& pipe_name, DWORD expected_pid, const std::wstring& path_and_query, const std::wstring& token, size_t max_bytes) {
+    HttpResponse out;
+    if (!valid_media_pipe_name(pipe_name)) { out.error = L"invalid pipe"; return out; }
+    if (expected_pid == 0 || !process_alive(expected_pid)) { out.error = L"dead pid"; return out; }
+
+    const std::string path_utf8 = wide_to_utf8(path_and_query);
+    if (path_utf8.empty() || path_utf8[0] != '/') { out.error = L"invalid path"; return out; }
+    for (unsigned char c : path_utf8) {
+        if (c <= 0x20 || c == 0x7f) { out.error = L"invalid path"; return out; }
+    }
+    std::string token_utf8 = wide_to_utf8(token);
+    StringWipe token_wipe(token_utf8);
+    if (token_utf8.empty()) { out.error = L"invalid token"; return out; }
+
+    const ULONGLONG deadline = GetTickCount64() + 4000u;
+    WinHandle pipe;
+    for (;;) {
+        pipe.value = CreateFileW(
+            pipe_name.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            nullptr);
+        if (pipe) break;
+        const DWORD err = GetLastError();
+        if (err != ERROR_PIPE_BUSY) {
+            out.error = L"pipe open";
+            return out;
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            out.error = L"pipe busy timeout";
+            return out;
+        }
+        const DWORD wait_ms = static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, 250u));
+        WaitNamedPipeW(pipe_name.c_str(), wait_ms ? wait_ms : 1u);
+    }
+
+    // Fail closed if the pipe server process does not match the authenticated
+    // endpoint PID or is no longer alive.
+    ULONG server_pid = 0;
+    if (!GetNamedPipeServerProcessId(pipe.value, &server_pid) ||
+        server_pid == 0 ||
+        server_pid != expected_pid ||
+        !process_alive(server_pid)) {
+        out.error = L"pipe pid mismatch";
+        return out;
+    }
+
+    WinHandle io_event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!io_event) { out.error = L"pipe event"; return out; }
+
+    std::string request;
+    StringWipe request_wipe(request);
+    request.reserve(256u + path_utf8.size() + token_utf8.size());
+    request += "GET ";
+    request += path_utf8;
+    request += " HTTP/1.1\r\n"
+               "Host: localhost\r\n"
+               "User-Agent: CloudSyncThumbnail/1.0\r\n"
+               "Authorization: Bearer ";
+    request += token_utf8;
+    request += "\r\n"
+               "Accept: application/json, image/*\r\n"
+               "Cache-Control: no-store\r\n"
+               "Connection: close\r\n\r\n";
+
+    if (!pipe_write_all(pipe.value, io_event.value, request.data(), request.size(), deadline)) {
+        out.error = L"pipe send";
+        return out;
+    }
+
+    PipeStream stream{pipe.value, io_event.value, deadline};
+    std::string status_line;
+    if (!stream.read_line(status_line, 4096u)) { out.error = L"status line"; return out; }
+    if (status_line.size() < 12 ||
+        (status_line.compare(0, 9, "HTTP/1.1 ") != 0 && status_line.compare(0, 9, "HTTP/1.0 ") != 0) ||
+        status_line[9] < '0' || status_line[9] > '9' ||
+        status_line[10] < '0' || status_line[10] > '9' ||
+        status_line[11] < '0' || status_line[11] > '9' ||
+        (status_line.size() > 12 && status_line[12] != ' ')) {
+        out.error = L"invalid status";
+        return out;
+    }
+    out.status = static_cast<DWORD>((status_line[9] - '0') * 100 + (status_line[10] - '0') * 10 + (status_line[11] - '0'));
+
+    std::optional<size_t> declared;
+    bool chunked = false;
+    bool saw_content_type = false;
+    size_t total_header_bytes = status_line.size();
+    for (int header_count = 0;; ++header_count) {
+        if (header_count > 128) { out.error = L"too many headers"; return out; }
+        std::string line;
+        if (!stream.read_line(line, 8192u)) { out.error = L"header line"; return out; }
+        if (line.empty()) break;
+        total_header_bytes += line.size();
+        if (total_header_bytes > 65536u) { out.error = L"headers too large"; return out; }
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos || colon == 0) { out.error = L"malformed header"; return out; }
+        const std::string_view name(line.data(), colon);
+        const std::string value = trim_ows(std::string_view(line.data() + colon + 1, line.size() - colon - 1));
+        if (ascii_iequals(name, "Content-Length")) {
+            if (declared.has_value()) { out.error = L"duplicate content length"; return out; }
+            if (value.empty()) { out.error = L"invalid content length"; return out; }
+            size_t n = 0;
+            for (char c : value) {
+                if (c < '0' || c > '9') { out.error = L"invalid content length"; return out; }
+                const size_t digit = static_cast<size_t>(c - '0');
+                if (digit > max_bytes || n > (max_bytes - digit) / 10) {
+                    out.error = L"invalid content length";
+                    return out;
+                }
+                n = n * 10 + digit;
+            }
+            declared = n;
+        } else if (ascii_iequals(name, "Transfer-Encoding")) {
+            if (chunked || !ascii_iequals(value, "chunked")) {
+                out.error = L"unsupported transfer encoding";
+                return out;
+            }
+            chunked = true;
+        } else if (ascii_iequals(name, "Content-Type")) {
+            saw_content_type = true;
+            out.contentType = narrow_to_wide(value);
+        } else if (ascii_iequals(name, "x-cloudsync-thumbnail-source")) {
+            out.source = narrow_to_wide(value);
+        }
+    }
+    if (chunked && declared.has_value()) { out.error = L"conflicting framing"; return out; }
+    out.contentTypeAbsent = !saw_content_type;
+
+    if (chunked) {
+        for (;;) {
+            std::string size_line;
+            if (!stream.read_line(size_line, 256u)) { out.error = L"chunk header"; return out; }
+            const size_t semi = size_line.find(';');
+            std::string_view hex_part(size_line.data(), semi == std::string::npos ? size_line.size() : semi);
+            while (!hex_part.empty() && (hex_part.back() == ' ' || hex_part.back() == '\t')) hex_part.remove_suffix(1);
+            if (hex_part.empty() || hex_part.size() > 16) { out.error = L"invalid chunk size"; return out; }
+            size_t chunk_size = 0;
+            for (char c : hex_part) {
+                size_t digit = 0;
+                if (c >= '0' && c <= '9') digit = static_cast<size_t>(c - '0');
+                else if (c >= 'a' && c <= 'f') digit = static_cast<size_t>(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') digit = static_cast<size_t>(c - 'A' + 10);
+                else { out.error = L"invalid chunk size"; return out; }
+                if (chunk_size > (max_bytes - digit) / 16) { out.error = L"too large"; return out; }
+                chunk_size = chunk_size * 16 + digit;
+            }
+            if (chunk_size == 0) {
+                size_t trailer_bytes = 0;
+                for (int t = 0;; ++t) {
+                    if (t > 64) { out.error = L"too many trailers"; return out; }
+                    std::string trailer;
+                    if (!stream.read_line(trailer, 4096u)) { out.error = L"truncated chunked trailer"; return out; }
+                    if (trailer.empty()) break;
+                    trailer_bytes += trailer.size();
+                    if (trailer_bytes > 16384u) { out.error = L"trailers too large"; return out; }
+                }
+                out.complete = true;
+                return out;
+            }
+            if (chunk_size > max_bytes || out.body.size() > max_bytes - chunk_size) {
+                out.error = L"too large";
+                return out;
+            }
+            if (!stream.read_exact(chunk_size, out.body)) { out.error = L"truncated chunk"; return out; }
+            if (!stream.consume_crlf()) { out.error = L"chunk crlf"; return out; }
+        }
+    }
+
+    if (declared.has_value()) {
+        if (*declared > 0) out.body.reserve(*declared);
+        if (!stream.read_exact(*declared, out.body)) { out.error = L"content length mismatch"; return out; }
+        out.complete = true;
+        return out;
+    }
+
+    for (;;) {
+        const size_t avail = stream.available();
+        if (avail > 0) {
+            if (avail > max_bytes || out.body.size() > max_bytes - avail) {
+                out.error = L"too large";
+                return out;
+            }
+            out.body.append(stream.buf.data() + stream.pos, avail);
+            stream.pos += avail;
+        }
+        if (stream.eof) break;
+        if (!stream.fill()) { out.error = L"pipe read"; return out; }
+    }
+    out.complete = true;
+    return out;
+}
+
+HttpResponse endpoint_http_get(const CloudEndpoint& endpoint, const std::wstring& path_and_query, size_t max_bytes) {
+    if (!endpoint.pipe.empty()) {
+        return http_get_pipe(endpoint.pipe, endpoint.pid, path_and_query, endpoint.token, max_bytes);
+    }
+    return http_get(endpoint.port, path_and_query, endpoint.token, max_bytes);
 }
 
 // ---- WIC decoding ---------------------------------------------------------
@@ -1439,8 +1838,7 @@ bool fetch_cloud_thumbnail(CloudEndpoint& endpoint, const std::wstring& path, UI
     auto relative = relative_to_root(path, endpoint.root);
     if (relative.empty()) return false;
     const auto encoded_path = narrow_to_wide(url_encode(wide_to_utf8(relative)));
-    auto version = http_get(endpoint.port, L"/v1/thumbnail/version?path=" + encoded_path,
-        endpoint.token, 256);
+    auto version = endpoint_http_get(endpoint, L"/v1/thumbnail/version?path=" + encoded_path, 256);
     std::string hash, modified, size;
     if (version.complete && version.status == 200 &&
         version.contentType == L"application/vnd.cloudsync.thumbnail-version.v1") {
@@ -1462,7 +1860,7 @@ bool fetch_cloud_thumbnail(CloudEndpoint& endpoint, const std::wstring& path, UI
         // The old CloudSync router's unmatched route is an empty 404 without
         // a media type. New route results never use this shape. Other errors,
         // including missing rows, deny, and incomplete replies, are terminal.
-        auto snapshot = http_get(endpoint.port, L"/v1/snapshot", endpoint.token, kMaxSnapshotBytes);
+        auto snapshot = endpoint_http_get(endpoint, L"/v1/snapshot", kMaxSnapshotBytes);
         if (!snapshot.complete || snapshot.status != 200 || snapshot.body.empty()) return false;
         std::string entry, kind;
         if (!find_snapshot_entry(snapshot.body, relative, entry) ||
@@ -1482,7 +1880,7 @@ bool fetch_cloud_thumbnail(CloudEndpoint& endpoint, const std::wstring& path, UI
 
     std::wstring query = L"/v1/thumbnail?path=" + encoded_path + L"&modified=" + narrow_to_wide(modified) +
         L"&size=" + narrow_to_wide(size) + L"&hash=" + narrow_to_wide(hash) + L"&max_edge=" + std::to_wstring(std::min<UINT>(cx, 1024));
-    auto response = http_get(endpoint.port, query, endpoint.token, kMaxThumbnailBytes);
+    auto response = endpoint_http_get(endpoint, query, kMaxThumbnailBytes);
     if (!response.complete || response.status != 200 || response.body.empty()) {
         trace(L"cloud: thumbnail unavailable");
         return false;
@@ -1604,7 +2002,8 @@ public:
                 cloud_scoped = find_endpoint(file, endpoint);
             } catch (...) { cloud_scoped = false; }
             if (cloud_scoped) {
-                DIAG_LOG(L"cloud_scoped endpoint port=" + std::to_wstring(endpoint.port));
+                DIAG_LOG(endpoint.pipe.empty() ? (L"cloud_scoped endpoint port=" + std::to_wstring(endpoint.port))
+                                               : (L"cloud_scoped endpoint pipe=" + endpoint.pipe));
                 bool ok = false;
                 try { ok = fetch_cloud_thumbnail(endpoint, file, cx, out_bitmap, out_alpha); } catch (...) { ok = false; }
                 endpoint.wipe_token();

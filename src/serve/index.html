@@ -1,0 +1,2239 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>共享空间 · CloudSync</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    :root {
+      --ink: #183a34;
+      --soft: #526d66;
+      --line: #e6ece9;
+      --teal: #117662;
+      --light: #edf6f2;
+      --warn: #b86a18;
+      --bad: #b93e36;
+      color: var(--ink);
+      background: #f6f8f7;
+      font:
+        14px/1.55 'Segoe UI',
+        'Microsoft YaHei',
+        sans-serif;
+    }
+    body,
+    h1,
+    h2,
+    h3,
+    p {
+      margin: 0;
+    }
+    button,
+    input,
+    textarea,
+    select {
+      font: inherit;
+      color: inherit;
+    }
+    button,
+    a {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      text-decoration: none;
+      color: inherit;
+      cursor: pointer;
+      border: 0;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: none;
+      transition: background-color 0.16s, color 0.16s;
+    }
+    button:hover,
+    a:hover,
+    .active {
+      background: var(--light);
+      color: var(--teal);
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    svg {
+      display: block;
+      flex: none;
+    }
+    i {
+      display: inline-flex;
+    }
+    input,
+    textarea,
+    select {
+      background: white;
+      border: 1px solid #dfe7e4;
+      border-radius: 10px;
+      padding: 9px 12px;
+      min-width: 0;
+    }
+    input[type='checkbox'] {
+      width: 16px;
+      height: 16px;
+      padding: 0;
+      accent-color: var(--teal);
+      cursor: pointer;
+      flex: none;
+    }
+    input:focus,
+    textarea:focus,
+    select:focus {
+      outline: 3px solid #15836720;
+      border-color: #58a491;
+    }
+    header {
+      background: white;
+      border-bottom: 1px solid var(--line);
+    }
+    nav,
+    main,
+    footer {
+      width: min(1140px, 92%);
+      margin: auto;
+    }
+    nav,
+    .flex,
+    .row,
+    .tools,
+    .group,
+    footer {
+      display: flex;
+      align-items: center;
+    }
+    nav,
+    footer,
+    .tools {
+      justify-content: space-between;
+    }
+    nav {
+      height: 68px;
+      gap: 10px;
+    }
+    strong {
+      font-size: 20px;
+      letter-spacing: -0.7px;
+      font-weight: 680;
+      gap: 10px;
+    }
+    main {
+      margin: 26px auto 0;
+    }
+    #hero {
+      position: relative;
+      isolation: isolate;
+      background: linear-gradient(104deg, #deeee7, #e9f2e6 52%, #fcf0d9);
+      border-radius: 21px;
+      overflow: hidden;
+      padding: 30px 36px;
+      margin-bottom: 20px;
+    }
+    #hero > svg {
+      position: absolute;
+      right: 0;
+      top: 0;
+      height: 100%;
+      z-index: -1;
+    }
+    h1 {
+      font-size: 28px;
+      letter-spacing: 0.8px;
+      font-weight: 650;
+    }
+    #sub {
+      color: #486c61;
+      margin-top: 6px;
+      font-size: 13px;
+    }
+    #statusBar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 12px;
+      font-size: 12px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.78);
+      border: 1px solid #cce0d7;
+      color: var(--ink);
+      font-weight: 600;
+    }
+    .badge.warn {
+      border-color: #ecd2b0;
+      color: var(--warn);
+      background: #fff8ee;
+    }
+    .quota {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.82);
+      border: 1px solid #cce0d7;
+      color: #36594f;
+      max-width: 100%;
+    }
+    .quota-bar {
+      width: 72px;
+      height: 6px;
+      border-radius: 999px;
+      background: #dbe8e2;
+      overflow: hidden;
+      flex: none;
+    }
+    .quota-fill {
+      height: 100%;
+      background: var(--teal);
+      border-radius: 999px;
+    }
+    section,
+    dialog {
+      background: white;
+      border-radius: 19px;
+      border: 1px solid var(--line);
+      box-shadow: 0 5px 22px #193e3305;
+    }
+    .tools {
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 18px 22px;
+    }
+    .group {
+      gap: 7px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+    #crumb {
+      flex: 1;
+      gap: 2px;
+      overflow: auto;
+      font-weight: 600;
+      min-width: 120px;
+      white-space: nowrap;
+      flex-wrap: nowrap;
+    }
+    #crumb button {
+      padding: 7px;
+      max-width: 220px;
+      flex: none;
+    }
+    #crumb span,
+    .name span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #crumb svg {
+      color: var(--soft);
+    }
+    #search {
+      padding: 8px 34px 8px 34px;
+      width: 220px;
+      background: #f8faf9;
+      border-color: var(--line);
+    }
+    .search {
+      position: relative;
+      display: flex;
+      align-items: center;
+      min-width: 0;
+    }
+    .search > i {
+      position: absolute;
+      left: 10px;
+      color: var(--soft);
+      pointer-events: none;
+    }
+    .search-go {
+      position: absolute;
+      right: 3px;
+      padding: 5px 6px;
+      border-radius: 7px;
+      color: var(--teal);
+      font-size: 12px;
+    }
+    .icon {
+      padding: 9px;
+      color: var(--soft);
+    }
+    .border {
+      border: 1px solid #dfe7e4;
+      background: white;
+    }
+    .primary {
+      background: var(--teal);
+      color: white;
+    }
+    .primary:hover {
+      background: #095e4e;
+      color: white;
+    }
+    .danger {
+      background: var(--bad);
+      color: white;
+    }
+    .danger:hover {
+      background: #962f28;
+      color: white;
+    }
+    #controls {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 0 22px 14px;
+      align-items: center;
+    }
+    #batchBar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+      padding: 10px 22px;
+      background: #eef7f3;
+      border-top: 1px solid #d5e8df;
+      font-size: 13px;
+    }
+    #batchCount {
+      font-weight: 600;
+      margin-right: 4px;
+    }
+    #searchBanner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 9px 22px;
+      background: #f4f8f6;
+      border-top: 1px solid var(--line);
+      font-size: 13px;
+      color: var(--soft);
+    }
+    .row {
+      gap: 12px;
+      padding: 12px 22px;
+      border-top: 1px solid #eef1f0;
+      min-height: 64px;
+    }
+    .row:focus-within,
+    .row:hover {
+      background: #f9fbfa;
+    }
+    .row.selected {
+      background: #eff8f4;
+    }
+    .pick {
+      display: inline-flex;
+      align-items: center;
+      flex: none;
+    }
+    .name {
+      flex: 1;
+      min-width: 0;
+      justify-content: flex-start;
+      text-align: left;
+      padding: 0;
+      gap: 12px;
+      white-space: nowrap;
+      font-weight: 550;
+    }
+    .name span {
+      white-space: normal;
+      overflow-wrap: anywhere;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+    }
+    .name small {
+      display: block;
+      font-weight: 400;
+      color: var(--soft);
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+    .name:hover {
+      background: none;
+    }
+    .size,
+    .date,
+    .labels {
+      font-size: 13px;
+      color: var(--soft);
+      font-variant-numeric: tabular-nums;
+    }
+    .size {
+      width: 14%;
+    }
+    .date {
+      width: 20%;
+    }
+    .actions {
+      width: 136px;
+      justify-content: flex-end;
+      display: flex;
+      gap: 2px;
+    }
+    .actions a {
+      color: var(--teal);
+    }
+    .labels {
+      min-height: 42px;
+      padding-block: 5px;
+      background: #f7f9f8;
+    }
+    .labels button {
+      padding: 3px 0;
+      justify-content: start;
+    }
+    .labels button:hover,
+    .labels [aria-pressed='true'] {
+      color: var(--teal);
+      font-weight: 600;
+    }
+    .labels.compact {
+      padding: 4px 12px;
+      gap: 4px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .labels.compact .actions {
+      display: none;
+    }
+    .labels.compact button {
+      flex: none;
+      display: inline-flex;
+      padding: 7px;
+      font-size: 13px;
+      width: auto;
+      white-space: nowrap;
+    }
+    .labels.compact [aria-pressed='true'] {
+      background: #e3f1eb;
+    }
+    :focus-visible {
+      outline: 3px solid var(--teal);
+      outline-offset: 2px;
+    }
+    .actions .compact-only {
+      display: none;
+    }
+    #pager {
+      padding: 12px 20px;
+      border-top: 1px solid var(--line);
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    #pager input {
+      padding: 6px;
+      width: 5em;
+      text-align: center;
+    }
+    #pager label {
+      display: flex;
+      align-items: center;
+    }
+    #items {
+      scroll-margin-top: 48px;
+    }
+    #where,
+    #current,
+    #warning,
+    #error {
+      overflow-wrap: anywhere;
+    }
+    #fields > *,
+    #fields label > * {
+      max-width: 100%;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+      gap: 12px;
+      padding: 16px 22px 22px;
+    }
+    .grid .row {
+      position: relative;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      flex-direction: column;
+      padding: 16px 12px 9px;
+      gap: 5px;
+      min-width: 0;
+    }
+    .grid .pick {
+      position: absolute;
+      left: 10px;
+      top: 10px;
+      z-index: 1;
+    }
+    .grid .name {
+      flex-direction: column;
+      max-width: 100%;
+      gap: 8px;
+      text-align: center;
+    }
+    .grid .name svg {
+      width: 52px;
+      height: 52px;
+    }
+    .thumb-wrap {
+      width: 100%;
+      height: 96px;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+      border-radius: 10px;
+      background: #f3f7f5;
+    }
+    .thumb {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .grid span {
+      max-width: 100%;
+    }
+    .grid .date {
+      display: none;
+    }
+    .grid .size,
+    .grid .actions {
+      justify-content: center;
+      text-align: center;
+      width: auto;
+    }
+    footer {
+      font-size: 12px;
+      color: var(--soft);
+      padding: 20px 4px 36px;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    dialog {
+      color: inherit;
+      width: min(460px, 92vw);
+      padding: 24px;
+      border: 0;
+      box-shadow: 0 20px 85px #1d3f3726;
+    }
+    dialog.wide {
+      width: min(920px, 94vw);
+      max-height: 90vh;
+    }
+    dialog::backdrop {
+      background: #102f2a59;
+      backdrop-filter: blur(5px);
+    }
+    dialog[open] {
+      animation: appear 0.16s;
+    }
+    h2 {
+      font-size: 19px;
+      overflow-wrap: anywhere;
+    }
+    form,
+    #fields,
+    label {
+      display: grid;
+      gap: 13px;
+      min-width: 0;
+    }
+    label {
+      gap: 5px;
+      color: #49625d;
+      font-size: 13px;
+    }
+    textarea {
+      resize: vertical;
+    }
+    #buttons {
+      justify-content: flex-end;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    #error {
+      color: var(--bad);
+      font-size: 13px;
+    }
+    #error:empty,
+    [hidden] {
+      display: none !important;
+    }
+    #folders {
+      display: grid;
+      max-height: min(230px, 28vh);
+      overflow: auto;
+    }
+    #folderPages {
+      justify-content: space-between;
+      font-size: 13px;
+      color: var(--soft);
+    }
+    #folderPages button {
+      padding-inline: 6px;
+    }
+    #folders small {
+      text-align: center;
+      color: var(--soft);
+      padding-block: 10px;
+    }
+    #folders button,
+    #fields > button {
+      justify-content: start;
+      overflow-wrap: anywhere;
+    }
+    .preview-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .preview-body {
+      max-height: 68vh;
+      overflow: auto;
+      display: grid;
+      place-items: center;
+      background: #f6f8f7;
+      border-radius: 12px;
+      padding: 12px;
+      border: 1px solid var(--line);
+    }
+    .preview-body img {
+      max-width: 100%;
+      max-height: 62vh;
+      border-radius: 8px;
+    }
+    .preview-body video,
+    .preview-body audio {
+      max-width: 100%;
+      width: 100%;
+    }
+    .preview-body iframe {
+      width: 100%;
+      height: 62vh;
+      border: 0;
+      background: white;
+    }
+    .preview-text {
+      width: 100%;
+      margin: 0;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      max-height: 60vh;
+      overflow: auto;
+      text-align: left;
+    }
+    .preview-editor {
+      width: 100%;
+      min-height: 55vh;
+      font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .share-list {
+      display: grid;
+      gap: 8px;
+      max-height: 45vh;
+      overflow: auto;
+    }
+    .share-item {
+      display: grid;
+      gap: 4px;
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: #fafcfb;
+      font-size: 13px;
+    }
+    .share-item-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .share-meta {
+      color: var(--soft);
+      font-size: 12px;
+    }
+    #toast,
+    #drop {
+      position: fixed;
+      left: 50%;
+      transform: translateX(-50%);
+      bottom: 32px;
+      border-radius: 14px;
+      padding: 12px 20px;
+      background: #153c34;
+      color: white;
+      box-shadow: 0 5px 20px #142e2820;
+      z-index: 3;
+      overflow-wrap: anywhere;
+      max-width: 90%;
+    }
+    #drop {
+      inset: 16px;
+      transform: none;
+      background: #ecf9f3ee;
+      color: var(--teal);
+      border: 2px dashed;
+      display: grid;
+      place-items: center;
+      font-size: 20px;
+      pointer-events: none;
+    }
+    .empty {
+      padding: 60px 12px;
+      text-align: center;
+      color: var(--soft);
+    }
+    progress {
+      width: 100%;
+      accent-color: var(--teal);
+    }
+    @keyframes appear {
+      from {
+        transform: translateY(8px);
+        opacity: 0.3;
+      }
+    }
+    @media (max-width: 760px) {
+      main {
+        margin-top: 16px;
+      }
+      nav {
+        height: 60px;
+      }
+      #hero {
+        padding: 22px;
+        margin-bottom: 14px;
+      }
+      #hero > svg {
+        right: -110px;
+        opacity: 0.65;
+      }
+      h1 {
+        font-size: 24px;
+      }
+      .tools {
+        padding: 14px;
+        gap: 6px;
+      }
+      #crumb {
+        flex-basis: 100%;
+      }
+      .tools > .group:last-child,
+      .search,
+      #search {
+        width: 100%;
+      }
+      .row {
+        padding: 11px 12px;
+        gap: 6px;
+      }
+      .date {
+        display: none;
+      }
+      .size {
+        width: 64px;
+        font-size: 11px;
+        text-align: right;
+      }
+      .actions,
+      .labels .actions {
+        width: 72px;
+        flex-shrink: 0;
+      }
+      .actions .compact-only {
+        display: inline-flex;
+      }
+      #pager {
+        gap: 4px;
+        padding: 12px 4px;
+      }
+      .row:not(.labels) .size {
+        text-align: left;
+      }
+      .actions .icon {
+        padding: 7px;
+      }
+      .name {
+        gap: 8px;
+      }
+      .grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        padding: 12px;
+      }
+      #controls,
+      #batchBar,
+      #searchBanner {
+        padding-inline: 14px;
+      }
+      .row .link {
+        display: none;
+      }
+      #hero:after {
+        content: '';
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(90deg, #dfeee7 18%, transparent 88%);
+        z-index: -1;
+      }
+    }
+    @media (max-width: 390px) {
+      #items:not(.grid) .row {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr) auto;
+        row-gap: 0;
+      }
+      #items:not(.grid) .actions {
+        grid-column: 3;
+        grid-row: 1 / 3;
+      }
+      #items:not(.grid) .size {
+        grid-column: 2;
+        padding-left: 38px;
+        width: auto;
+        font-size: 12px;
+      }
+      #items:not(.grid) .folder .size {
+        display: none;
+      }
+      .labels.compact {
+        gap: 0;
+      }
+      strong {
+        font-size: 18px;
+      }
+      #account {
+        padding-inline: 8px;
+      }
+      dialog {
+        padding: 18px;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *,
+      dialog[open] {
+        animation: none;
+        transition: none;
+      }
+    }
+  </style>
+  <header>
+    <nav>
+      <strong class="flex"
+        ><svg width="34" height="34" viewBox="0 0 36 36">
+          <rect width="36" height="36" rx="11" fill="#117662" />
+          <path fill="white" d="M11 25a6 6 0 0 1-1-12 9 9 0 0 1 17 3 4.6 4.6 0 0 1-1 9Z" />
+          <path
+            d="M12 20h12m-4-4 4 4-4 4"
+            fill="none"
+            stroke="#117662"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          /></svg
+        >CloudSync</strong
+      ><button class="border" id="account"></button>
+    </nav>
+  </header>
+  <main>
+    <div id="hero">
+      <svg viewBox="0 0 680 160" preserveAspectRatio="xMaxYMid slice" aria-hidden="true">
+        <defs>
+          <linearGradient id="lake" x2="0" y2="1">
+            <stop stop-color="#cce4d7" />
+            <stop offset="1" stop-color="#99c9bc" />
+          </linearGradient>
+          <path id="pine" d="M0 0-4 12-2 11-7 21-4 20-10 31-6 30-12 42H12L6 30 10 31 4 20 7 21 2 11 4 12Z" />
+        </defs>
+        <circle cx="461" cy="54" r="32" fill="#ffc279" />
+        <path
+          fill="#fff9e9"
+          d="M340 49q10-8 27-6 17-19 37 0 16-3 29 6M488 28q12-8 21-5 10-11 24 0 11-1 18 5"
+        />
+        <path fill="#c7dfce" d="M75 131 227 61 254 67 337 36 412 80 438 69 495 86 590 35 693 92V131H75" />
+        <path
+          fill="#99c7b3"
+          d="M145 125 222 94 273 71 353 102 398 83 441 95 536 66 564 75 623 44 680 61V125H96"
+        />
+        <path fill="url(#lake)" d="M236 108H680V160H142Z" />
+        <path
+          fill="#73ac9a"
+          d="M0 160Q130 128 197 85L243 74 296 94 375 111 278 118 223 160M680 51 628 65 574 93 478 109 680 121Z"
+        />
+        <path
+          fill="#438979"
+          d="M0 160Q111 143 173 110L240 108 300 126 343 132 205 160M680 78 612 96 578 111 533 121 680 135Z"
+        />
+        <path
+          stroke="#f9f5d8"
+          stroke-width="2"
+          stroke-linecap="round"
+          d="M420 114h51m-38 6h54m-65 7h33m-65 15h42m46-8h23m-168-15h23"
+        />
+        <g fill="#387c6e">
+          <use href="#pine" x="590" y="75" />
+          <use href="#pine" x="614" y="68" />
+          <use href="#pine" x="236" y="83" />
+          <use href="#pine" x="255" y="90" />
+        </g>
+        <g fill="#1e6157">
+          <path d="M680 111 612 119 570 139 468 160H680Z" />
+          <use href="#pine" transform="translate(646 21) scale(2.6)" />
+          <use href="#pine" transform="translate(620 57) scale(1.8)" />
+          <use href="#pine" transform="translate(594 89) scale(1.2)" />
+          <use href="#pine" x="572" y="101" />
+        </g>
+        <path
+          d="M295 26q7 0 10 5 4-7 12-8m15-8q5 0 7 4 3-5 9-6m28 50q5 0 7 4 3-5 9-6"
+          fill="none"
+          stroke="#497267"
+          stroke-width="1.8"
+          stroke-linecap="round"
+        />
+      </svg>
+      <h1>共享空间</h1>
+      <p id="sub" role="status">正在读取目录…</p>
+      <div id="statusBar" hidden></div>
+    </div>
+    <section>
+      <div class="tools">
+        <div id="crumb" class="group" role="navigation" aria-label="目录路径"></div>
+        <div class="group">
+          <div class="search">
+            <i data-i="search"></i
+            ><input
+              id="search"
+              type="search"
+              placeholder="筛选 / 回车全盘搜索"
+              aria-label="搜索当前目录"
+            /><button
+              type="button"
+              id="globalSearch"
+              class="search-go"
+              title="递归搜索"
+              aria-label="递归搜索"
+            >
+              ↵
+            </button>
+          </div>
+          <button
+            class="icon"
+            id="refresh"
+            title="刷新"
+            aria-label="刷新目录"
+            data-i="refresh"
+          ></button
+          ><button class="icon" id="view"></button>
+        </div>
+      </div>
+      <div id="controls" hidden>
+        <button id="upload" class="primary"><i data-i="upload"></i>上传文件</button
+        ><button id="uploadFolder" class="border">上传文件夹</button
+        ><button id="new" class="border"><i data-i="plus"></i>新建</button
+        ><button id="sharesBtn" class="border"><i data-i="link"></i>分享管理</button
+        ><input hidden multiple type="file" id="files" /><input
+          hidden
+          multiple
+          webkitdirectory
+          type="file"
+          id="folderInput"
+        /><label
+          class="group"
+          title="支持直传时自动续传，其他后端勾选后会使用服务器暂存空间"
+          ><input type="checkbox" id="resume" />分片续传</label
+        >
+      </div>
+      <div id="batchBar" hidden>
+        <span id="batchCount">已选 0 项</span>
+        <button type="button" id="batchZip" class="border">打包下载 ZIP</button>
+        <button type="button" id="batchCopy" class="border" hidden>批量复制</button>
+        <button type="button" id="batchMove" class="border" hidden>批量移动</button>
+        <button type="button" id="batchDelete" class="danger" hidden>批量删除</button>
+        <button type="button" id="batchClear">取消选择</button>
+      </div>
+      <div id="searchBanner" hidden>
+        <span id="searchSummary"></span>
+        <button type="button" id="searchExit" class="border">返回目录</button>
+      </div>
+      <div class="row labels" role="group" aria-label="排序方式">
+        <label class="pick" title="全选当前页"><input type="checkbox" id="selectAll" /></label>
+        <button class="name" data-sort="name">名称</button
+        ><button class="size" data-sort="size">大小</button
+        ><button class="date" data-sort="mtime">修改时间</button>
+        <div class="actions">操作</div>
+      </div>
+      <div id="items" tabindex="-1" aria-label="文件列表" role="region"></div>
+      <div id="pager" class="flex" hidden>
+        <button id="prev" class="border">上一页</button>
+        <label
+          >第 <input id="page" type="number" min="1" aria-label="页码" /> /
+          <span id="pages"></span> 页</label
+        >
+        <button id="next" class="border">下一页</button>
+      </div>
+    </section>
+    <footer><span>CloudSync Serve</span><span id="mode"></span></footer>
+  </main>
+  <dialog id="modal" aria-labelledby="dialogTitle">
+    <form id="modalForm">
+      <h2 id="dialogTitle"></h2>
+      <div id="fields"></div>
+      <div id="error" role="alert"></div>
+      <div class="flex" id="buttons">
+        <button type="button" class="border" id="cancel">取消</button
+        ><button class="primary" id="ok">确定</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="previewModal" class="wide" aria-labelledby="previewTitle">
+    <div class="preview-head">
+      <h2 id="previewTitle"></h2>
+      <div class="group">
+        <button type="button" id="previewEdit" class="border" hidden>编辑</button>
+        <button type="button" id="previewSave" class="primary" hidden>保存</button>
+        <a id="previewDownload" class="border" download>下载</a>
+        <button type="button" id="previewClose" class="border">关闭</button>
+      </div>
+    </div>
+    <div id="previewError" role="alert" style="color: #b93e36; font-size: 13px"></div>
+    <div id="previewBody" class="preview-body"></div>
+  </dialog>
+  <div id="toast" hidden role="status"></div>
+  <div id="drop" hidden>松开以上传文件或文件夹到当前目录</div>
+  <script>
+    const $ = (id) => document.getElementById(id),
+      SVG_NS = 'http://www.w3.org/2000/svg',
+      icons = {
+        search: 'M16 16l5 5M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0',
+        user: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21a8 7 0 0 1 16 0',
+        grid: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+        list: 'M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12',
+        refresh: 'M20 4v6h-6M4 20v-6h6M20 10A8 8 0 0 0 5 8m-1 6a8 8 0 0 0 15 2',
+        download: 'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
+        upload: 'M12 16V3M7 8l5-5 5 5M4 15v5h16v-5',
+        home: 'M3 10l9-7 9 7v10h-6v-7H9v7H3Z',
+        prev: 'M15 6l-6 6 6 6',
+        next: 'M9 6l6 6-6 6',
+        plus: 'M12 4v16M4 12h16',
+        more: 'M4 12h.8m6.8 0h.8m6.8 0h.8',
+        link: 'M9 15l6-6M6 11l-2 2a5 5 0 0 0 7 7l2-2m-2-12 2-2a5 5 0 0 1 7 7l-2 2',
+        edit: 'M3 21l5-1L21 7l-4-4L4 16ZM14 6l4 4',
+        copy: 'M9 9h12v12H9zM5 15H3V3h12v2',
+        move: 'M3 6h7l2 3h9v11H3zM8 14h8m-3-3 3 3-3 3',
+        trash: 'M3 6h18M9 3h6M6 6l1 15h10l1-15M10 10v7m4-7v7',
+        eye: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7Zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z',
+        zip: 'M4 4h16v16H4ZM12 4v16M10 7h4M10 11h4M10 15h4',
+      }
+    function el(tag, props = {}, ...children) {
+      const node = document.createElement(tag)
+      for (const [k, v] of Object.entries(props)) {
+        if (v == null || v === false) continue
+        if (k === 'class') node.className = v
+        else if (k === 'dataset') Object.assign(node.dataset, v)
+        else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2), v)
+        else if (k === 'value' || k === 'checked' || k === 'disabled' || k === 'hidden' || k === 'selected' || k === 'readOnly' || k === 'required') node[k] = v
+        else node.setAttribute(k, String(v))
+      }
+      for (const ch of children) {
+        if (ch == null || ch === false) continue
+        node.append(typeof ch === 'string' || typeof ch === 'number' ? document.createTextNode(String(ch)) : ch)
+      }
+      return node
+    }
+    function svgIcon(k) {
+      const s = document.createElementNS(SVG_NS, 'svg')
+      s.setAttribute('width', '18')
+      s.setAttribute('height', '18')
+      s.setAttribute('viewBox', '0 0 24 24')
+      s.setAttribute('stroke', 'currentColor')
+      s.setAttribute('stroke-width', k === 'more' ? '3' : '1.8')
+      s.setAttribute('fill', 'none')
+      s.setAttribute('stroke-linecap', 'round')
+      s.setAttribute('stroke-linejoin', 'round')
+      const p = document.createElementNS(SVG_NS, 'path')
+      p.setAttribute('d', icons[k] || icons.plus)
+      s.append(p)
+      return s
+    }
+    function fileSvg(f) {
+      const ext = (f.name.split('.').pop() || '').toLowerCase()
+      const color = /^(jpg|jpeg|webp|png|gif|bmp|svg)$/.test(ext)
+        ? '#229c84'
+        : /^(pptx?|pdf)$/.test(ext)
+          ? '#e67355'
+          : /^(mp4|webm|mov|mp3|wav|ogg|m4a|flac|mkv)$/.test(ext)
+            ? '#9375ce'
+            : /^(zip|7z|rar|tar|gz|zst)$/.test(ext)
+              ? '#bc8a43'
+              : '#598fce'
+      const s = document.createElementNS(SVG_NS, 'svg')
+      s.setAttribute('width', '34')
+      s.setAttribute('height', '34')
+      s.setAttribute('viewBox', '0 0 36 36')
+      const mk = (tag, attrs) => {
+        const n = document.createElementNS(SVG_NS, tag)
+        for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v)
+        s.append(n)
+      }
+      if (f.dir) {
+        mk('path', { fill: '#e7a439', d: 'M2 9Q2 5 6 5H15L19 9H30Q34 9 34 13V28H2Z' })
+        mk('rect', { x: '5', y: '11', width: '26', height: '14', fill: '#fff2ca', rx: '2' })
+        mk('rect', { x: '2', y: '13', width: '32', height: '18', rx: '4', fill: '#f7c461' })
+      } else {
+        mk('path', { fill: color, d: 'M6 6Q6 2 10 2H22L31 11V30Q31 34 27 34H10Q6 34 6 30Z' })
+        mk('path', { fill: '#ffffff7a', d: 'M22 2v7q0 2 2 2h7Z' })
+        mk('path', { stroke: 'white', 'stroke-width': '2', 'stroke-linecap': 'round', d: 'M12 17h12m-12 5h12m-12 5h7' })
+      }
+      return s
+    }
+    document.querySelectorAll('[data-i]').forEach((node) => node.replaceChildren(svgIcon(node.dataset.i)))
+
+    function storage(kind) {
+      return {
+        get(key) { try { return window[kind].getItem(key) } catch { return null } },
+        set(key, value) { try { window[kind].setItem(key, value); return true } catch { return false } },
+        remove(key) { try { window[kind].removeItem(key) } catch {} },
+      }
+    }
+    const local = storage('localStorage'), tab = storage('sessionStorage')
+    const canPersist = !!crypto.subtle && local.set('serve-storage-check', '1')
+    local.remove('serve-storage-check')
+    if (!canPersist) {
+      $('resume').disabled = true
+      $('resume').parentElement.title = '续传需要 HTTPS 或本机访问，并允许浏览器保存上传记录'
+    }
+    const byName = new Intl.Collator('zh', { numeric: true })
+    const dateFormat = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeStyle: 'short' })
+    const pageSize = 100
+    const narrowScreen = matchMedia('(max-width: 760px)')
+    const labels = document.querySelector('.labels')
+    const showSortOptions = () => labels.classList.toggle('compact', grid || narrowScreen.matches)
+    narrowScreen.addEventListener('change', showSortOptions)
+
+    let page = 1, ordered = null, filtered = null, loaded = false, pendingRead
+    let path = '', entries = [], grid = local.get('view') === 'grid', auth = '', sort = 'name', dir = 1, seq = 0, timer
+    let searchMode = false, searchQuery = '', searchResults = []
+    const selected = new Set()
+
+    const join = (a, b) => (a ? a + '/' + b : b)
+    const url = (p) => '/dav/' + p.split('/').map(encodeURIComponent).join('/')
+    const dlUrl = (p) => url(p) + '?download=1'
+    const extOf = (name) => (name.includes('.') ? name.split('.').pop().toLowerCase() : '')
+    const isImage = (name) => /^(jpg|jpeg|png|webp|gif|bmp)$/.test(extOf(name))
+    const isVideo = (name) => /^(mp4|webm|mov|m4v|ogv)$/.test(extOf(name))
+    const isAudio = (name) => /^(mp3|wav|ogg|m4a|flac|aac|opus)$/.test(extOf(name))
+    const isPdf = (name) => extOf(name) === 'pdf'
+    const isText = (name) => /^(txt|md|markdown|json|yaml|yml|toml|ini|cfg|conf|log|csv|tsv|xml|css|py|rs|go|java|kt|c|cc|cpp|h|hpp|sh|bat|ps1|sql|ts|tsx|jsx|vue|svelte)$/.test(extOf(name))
+    const canPreview = (f) => !f.dir && (isImage(f.name) || isVideo(f.name) || isAudio(f.name) || isPdf(f.name) || isText(f.name))
+    const modal = $('modal'), previewModal = $('previewModal')
+
+    function toast(t) {
+      clearTimeout(timer)
+      $('toast').textContent = t
+      $('toast').hidden = false
+      timer = setTimeout(() => ($('toast').hidden = true), 3200)
+    }
+    function button(title, k, fn, compact = false) {
+      const b = el('button', {
+        type: 'button',
+        title,
+        'aria-label': title,
+        class: compact ? 'icon' : '',
+        onclick: fn,
+      }, svgIcon(k))
+      if (!compact) b.append(document.createTextNode(title))
+      return b
+    }
+    function format(n) {
+      let e = Math.min(4, Math.floor(Math.log(Math.max(1, n)) / Math.log(1024)))
+      return +(n / 1024 ** e).toFixed(1) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][e]
+    }
+    function go(p) {
+      searchMode = false
+      $('searchBanner').hidden = true
+      location.hash = encodeURIComponent(p)
+    }
+    async function read(p, signal) {
+      const r = await fetch('/api/list?path=' + encodeURIComponent(p), { signal })
+      if (!r.ok) throw Error(r.status === 404 ? '目录不存在' : '无法读取目录')
+      return r.json()
+    }
+    async function loadInfo() {
+      try {
+        const headers = auth ? { Authorization: auth } : {}
+        const r = await fetch('/_cloudsync/info', { headers })
+        if (!r.ok) return
+        const info = await r.json()
+        const bar = $('statusBar')
+        bar.replaceChildren()
+        const pp = info.preprocess || {}
+        const badge = (text, warn = false) => el('span', { class: warn ? 'badge warn' : 'badge' }, text)
+        if (info.source) bar.append(badge(String(info.source)))
+        if (pp.compression && pp.compression !== 'off') bar.append(badge(String(pp.compression).toUpperCase()))
+        if (pp.encrypt || pp.crypt || pp.encrypted) bar.append(badge(pp.has_key === false ? 'Crypt (缺少密钥)' : 'Crypt', pp.has_key === false))
+        if (pp.filename_encryption && pp.filename_encryption !== 'off') bar.append(badge('NameCrypt'))
+        if (pp.split_mode && pp.split_mode !== 'off') bar.append(badge('Split:' + pp.split_mode))
+        if (pp.pack) bar.append(badge('Pack'))
+        const q = info.quota
+        if (q && q.total_bytes > 0) {
+          const used = Number(q.used_bytes || 0)
+          const total = Number(q.total_bytes)
+          const pct = Math.min(100, Math.max(0, (used * 100) / total))
+          bar.append(el('span', { class: 'quota' },
+            el('span', { class: 'quota-bar' }, el('span', { class: 'quota-fill', style: 'width:' + pct.toFixed(1) + '%' })),
+            format(used) + ' / ' + format(total)
+          ))
+        } else if (q && q.workspace_bytes != null) {
+          bar.append(badge('已用 ' + format(Number(q.workspace_bytes))))
+        }
+        bar.hidden = !bar.childElementCount
+      } catch {}
+    }
+    function updateBatchBar() {
+      const count = selected.size
+      $('batchBar').hidden = count === 0
+      $('batchCount').textContent = '已选 ' + count + ' 项'
+      $('batchCopy').hidden = !auth
+      $('batchMove').hidden = !auth
+      $('batchDelete').hidden = !auth
+      const boxes = $('items').querySelectorAll('input[data-path]')
+      const allChecked = boxes.length > 0 && Array.from(boxes).every((b) => b.checked)
+      $('selectAll').checked = allChecked
+      $('selectAll').indeterminate = !allChecked && Array.from(boxes).some((b) => b.checked)
+    }
+    async function load() {
+      let id = ++seq
+      pendingRead?.abort()
+      pendingRead = new AbortController()
+      const previous = path
+      try {
+        path = decodeURIComponent(location.hash.slice(1))
+      } catch {
+        path = ''
+      }
+      if (path !== previous || !loaded) {
+        loaded = false
+        entries = []
+        ordered = filtered = null
+        selected.clear()
+        updateBatchBar()
+        $('controls').hidden = $('pager').hidden = $('drop').hidden = true
+        $('items').className = 'empty'
+        $('items').textContent = '正在加载…'
+      }
+      searchMode = false
+      $('searchBanner').hidden = true
+      $('sub').textContent = '正在读取目录…'
+      $('items').setAttribute('aria-busy', 'true')
+      $('crumb').replaceChildren(button('全部文件', 'home', () => go('')))
+      let parent = ''
+      if (path) {
+        for (const name of path.split('/')) {
+          const p = (parent = join(parent, name))
+          const b = button(name, 'next', () => go(p), true)
+          b.className = ''
+          b.append(el('span', {}, name))
+          $('crumb').append(b)
+        }
+      }
+      $('crumb').lastElementChild.setAttribute('aria-current', 'page')
+      $('crumb').scrollLeft = $('crumb').scrollWidth
+      try {
+        const rows = await read(path, pendingRead.signal)
+        if (id === seq) {
+          entries = rows
+          ordered = filtered = null
+          loaded = true
+          $('controls').hidden = !auth
+          render()
+        }
+      } catch (e) {
+        if (id === seq) {
+          loaded = false
+          entries = []
+          ordered = filtered = null
+          $('controls').hidden = $('pager').hidden = $('drop').hidden = true
+          $('sub').textContent = '读取失败'
+          $('items').className = 'empty'
+          $('items').textContent = e.message + '　'
+          $('items').append(button('重新加载', 'refresh', load))
+        }
+      } finally {
+        if (id === seq) $('items').removeAttribute('aria-busy')
+      }
+    }
+    async function runGlobalSearch() {
+      const q = $('search').value.trim()
+      if (!q) {
+        searchMode = false
+        $('searchBanner').hidden = true
+        page = 1
+        render()
+        return
+      }
+      searchMode = true
+      searchQuery = q
+      $('sub').textContent = '正在全盘搜索…'
+      $('searchBanner').hidden = false
+      $('searchSummary').textContent = '正在搜索「' + q + '」…'
+      try {
+        const r = await fetch('/_cloudsync/search?q=' + encodeURIComponent(q) + '&path=' + encodeURIComponent(path))
+        if (!r.ok) throw Error('搜索失败 (' + r.status + ')')
+        const data = await r.json()
+        searchResults = Array.isArray(data.results) ? data.results : (Array.isArray(data) ? data : [])
+        selected.clear()
+        $('searchSummary').textContent = '搜索「' + q + '」找到 ' + searchResults.length + ' 项' + (data.truncated ? '（已达上限）' : '')
+        page = 1
+        render()
+      } catch (e) {
+        $('searchSummary').textContent = e.message
+        toast(e.message)
+      }
+    }
+    function buildRow(f, fullPath, showParent) {
+      const isSelected = selected.has(fullPath)
+      const row = el('div', { class: (f.dir ? 'row folder' : 'row') + (isSelected ? ' selected' : '') })
+      const cb = el('input', {
+        type: 'checkbox',
+        checked: isSelected,
+        'aria-label': '选择 ' + f.name,
+        dataset: { path: fullPath },
+        onchange: () => {
+          if (cb.checked) selected.add(fullPath)
+          else selected.delete(fullPath)
+          row.classList.toggle('selected', cb.checked)
+          updateBatchBar()
+        },
+      })
+      const pick = el('label', { class: 'pick' }, cb)
+
+      let visual
+      if (grid && !f.dir && isImage(f.name)) {
+        const wrap = el('div', { class: 'thumb-wrap' })
+        const img = el('img', {
+          class: 'thumb',
+          loading: 'lazy',
+          alt: f.name,
+          src: '/_cloudsync/thumb?path=' + encodeURIComponent(fullPath),
+          onerror: () => wrap.replaceChildren(fileSvg(f)),
+        })
+        wrap.append(img)
+        visual = wrap
+      } else {
+        visual = fileSvg(f)
+      }
+
+      const nameText = el('span', {}, f.name)
+      const a = el('a', {
+        class: 'name',
+        title: f.name,
+        href: f.dir ? '#' + encodeURIComponent(fullPath) : dlUrl(fullPath),
+      }, visual, nameText)
+      if (showParent) {
+        const parentDir = fullPath.includes('/') ? fullPath.slice(0, fullPath.lastIndexOf('/')) : ''
+        nameText.append(el('small', {}, '/' + parentDir))
+      }
+      if (!f.dir) {
+        a.onclick = (e) => {
+          if (e.metaKey || e.ctrlKey || e.shiftKey) return
+          if (canPreview(f)) {
+            e.preventDefault()
+            openPreview(f, fullPath)
+          }
+        }
+        if (!canPreview(f)) a.download = f.name
+      } else {
+        a.onclick = (e) => {
+          if (searchMode) {
+            e.preventDefault()
+            go(fullPath)
+          }
+        }
+      }
+
+      const size = el('span', { class: 'size' }, f.dir ? '—' : format(f.size || 0))
+      const modified = f.mtime && new Date(f.mtime * 1000)
+      const date = el('span', { class: 'date' }, modified && Number.isFinite(modified.getTime()) ? dateFormat.format(modified) : '—')
+      const actions = el('div', { class: 'actions' })
+      const absHref = location.origin + (f.dir ? '/#' + encodeURIComponent(fullPath) : dlUrl(fullPath))
+      const link = button('复制链接', 'link', () => copyLink(absHref), true)
+      link.classList.add('link')
+      link.setAttribute('aria-label', '复制链接 ' + f.name)
+      actions.append(link)
+      if (!f.dir) {
+        const dl = el('a', {
+          class: 'icon',
+          title: '下载',
+          'aria-label': '下载 ' + f.name,
+          download: f.name,
+          href: dlUrl(fullPath),
+        }, svgIcon('download'))
+        actions.append(dl)
+      }
+      const more = button('更多操作', 'more', () => menu(f, fullPath, absHref), true)
+      more.setAttribute('aria-label', '更多操作 ' + f.name)
+      if (!auth) more.classList.add('compact-only')
+      actions.append(more)
+      row.append(pick, a, size, date, actions)
+      return row
+    }
+    function render() {
+      const items = $('items')
+      const q = $('search').value.toLowerCase()
+      $('view').setAttribute('aria-label', grid ? '切换到列表视图' : '切换到网格视图')
+      $('view').replaceChildren(svgIcon(grid ? 'list' : 'grid'))
+      $('view').title = grid ? '列表视图' : '网格视图'
+      showSortOptions()
+      if (!loaded && !searchMode) return
+      items.className = grid ? 'grid' : ''
+      items.replaceChildren()
+      for (const b of labels.querySelectorAll('[data-sort]')) {
+        const chosen = sort === b.dataset.sort
+        const label = b.textContent.replace(/ [↑↓]$/, '')
+        b.textContent = label + (chosen ? (dir === 1 ? ' ↑' : ' ↓') : '')
+        b.setAttribute('aria-pressed', String(chosen))
+        b.title = '按' + label + (chosen && dir === 1 ? '降序' : '升序') + '排列'
+      }
+
+      let rows
+      if (searchMode) {
+        rows = searchResults.map((x) => ({
+          name: x.name || (x.path ? x.path.split('/').pop() : ''),
+          dir: Boolean(x.dir),
+          size: Number(x.size || 0),
+          mtime: Number(x.mtime || 0),
+          _path: x.path || x.name,
+        }))
+        $('sub').textContent = '搜索结果：' + rows.length + ' 项'
+      } else {
+        ordered ??= entries.slice().sort((a, b) =>
+          b.dir - a.dir || dir * ((sort === 'name' ? 0 : a[sort] - b[sort]) || byName.compare(a.name, b.name))
+        )
+        if (!filtered || filtered.q !== q) {
+          const list = q ? ordered.filter((f) => f.name.toLowerCase().includes(q)) : ordered
+          filtered = { q, rows: list, folders: list.reduce((sum, f) => sum + Number(f.dir), 0) }
+        }
+        rows = filtered.rows
+        $('sub').textContent = filtered.folders + ' 个文件夹　·　' + (rows.length - filtered.folders) + ' 个文件'
+      }
+
+      const pages = Math.max(1, Math.ceil(rows.length / pageSize))
+      page = Math.min(page, pages)
+      $('pager').hidden = pages === 1
+      $('prev').disabled = page === 1
+      $('next').disabled = page === pages
+      $('page').value = page
+      $('page').max = $('pages').textContent = pages
+      if (!rows.length) {
+        items.className = 'empty'
+        items.textContent = searchMode ? '没有找到匹配的文件' : q ? '没有匹配的文件' : auth ? '此目录为空，可以拖放文件或文件夹上传' : '此目录为空'
+        updateBatchBar()
+        return
+      }
+      const fragment = document.createDocumentFragment()
+      for (const f of rows.slice((page - 1) * pageSize, page * pageSize)) {
+        const fullPath = searchMode ? f._path : join(path, f.name)
+        fragment.append(buildRow(f, fullPath, searchMode))
+      }
+      items.append(fragment)
+      updateBatchBar()
+    }
+    function changePage(n) {
+      const upper = Number($('page').max)
+      page = Math.min(upper, Math.max(1, Math.trunc(n) || page))
+      render()
+      $('items').focus({ preventScroll: true })
+      $('items').scrollIntoView({ block: 'start' })
+    }
+    $('prev').onclick = () => changePage(page - 1)
+    $('next').onclick = () => changePage(page + 1)
+    $('page').onkeydown = (event) => {
+      if (event.key === 'Enter') changePage(event.target.valueAsNumber)
+    }
+    $('page').onblur = () => { $('page').value = page }
+
+    let dialogVersion = 0
+    function dialog(title, contentNodes, ok, fn) {
+      const version = ++dialogVersion
+      modal.oncancel = null
+      $('cancel').textContent = ok ? '取消' : '关闭'
+      $('ok').disabled = false
+      const fields = $('fields')
+      fields.replaceChildren()
+      if (Array.isArray(contentNodes)) fields.append(...contentNodes)
+      else if (contentNodes) fields.append(contentNodes)
+      $('dialogTitle').textContent = title
+      $('error').textContent = ''
+      $('ok').textContent = ok || ''
+      $('ok').hidden = !ok
+      $('ok').className = ok === '删除' ? 'danger' : 'primary'
+      $('cancel').onclick = () => modal.close()
+      $('modalForm').onsubmit = async (e) => {
+        e.preventDefault()
+        if (!fn || $('ok').disabled) return
+        $('ok').disabled = true
+        $('ok').textContent = '正在处理…'
+        $('cancel').textContent = '关闭'
+        try {
+          await fn()
+          if (version === dialogVersion) modal.close()
+        } catch (e) {
+          if (version === dialogVersion && modal.open) $('error').textContent = e.message
+          else toast(e.message)
+        } finally {
+          if (version === dialogVersion) {
+            $('ok').disabled = false
+            $('ok').textContent = ok
+            $('cancel').textContent = '取消'
+          }
+        }
+      }
+      if (!modal.open) modal.showModal()
+      fields.querySelector('input,select,textarea')?.focus()
+    }
+    async function copyLink(href) {
+      const version = dialogVersion
+      try {
+        await navigator.clipboard.writeText(href)
+        if (version === dialogVersion && modal.open) modal.close()
+        toast('链接已复制')
+      } catch {
+        if (version !== dialogVersion) return
+        const input = el('input', { id: 'href', 'aria-label': '链接', readOnly: true, value: href })
+        dialog('复制链接', [input])
+        input.select()
+      }
+    }
+    async function openPreview(f, fullPath) {
+      $('previewTitle').textContent = f.name
+      $('previewError').textContent = ''
+      $('previewDownload').href = dlUrl(fullPath)
+      $('previewDownload').download = f.name
+      $('previewEdit').hidden = true
+      $('previewSave').hidden = true
+      const body = $('previewBody')
+      body.replaceChildren()
+      const inlineUrl = url(fullPath)
+      if (isImage(f.name)) {
+        body.append(el('img', { src: inlineUrl, alt: f.name }))
+      } else if (isVideo(f.name)) {
+        body.append(el('video', { src: inlineUrl, controls: true, preload: 'metadata' }))
+      } else if (isAudio(f.name)) {
+        body.append(el('audio', { src: inlineUrl, controls: true, preload: 'metadata' }))
+      } else if (isPdf(f.name)) {
+        body.append(el('iframe', { src: inlineUrl, title: f.name }))
+      } else if (isText(f.name)) {
+        body.textContent = '正在加载文本…'
+        previewModal.showModal()
+        try {
+          const r = await fetch('/_cloudsync/file?path=' + encodeURIComponent(fullPath), {
+            headers: auth ? { Authorization: auth } : {},
+          })
+          if (!r.ok) throw Error(r.status === 413 ? '文件超过 2 MiB 在线预览上限，请下载查看' : '无法预览 (' + r.status + ')')
+          const text = await r.text()
+          const pre = el('pre', { class: 'preview-text' }, text)
+          body.replaceChildren(pre)
+          if (auth) {
+            let editor = null
+            $('previewEdit').hidden = false
+            $('previewEdit').onclick = () => {
+              editor = el('textarea', { class: 'preview-editor', value: text })
+              body.replaceChildren(editor)
+              $('previewEdit').hidden = true
+              $('previewSave').hidden = false
+              editor.focus()
+            }
+            $('previewSave').onclick = async () => {
+              if (!editor) return
+              $('previewSave').disabled = true
+              $('previewError').textContent = ''
+              try {
+                const sr = await fetch('/_cloudsync/file?path=' + encodeURIComponent(fullPath), {
+                  method: 'PUT',
+                  headers: { Authorization: auth, 'Content-Type': 'text/plain; charset=utf-8' },
+                  body: editor.value,
+                })
+                check(sr.status)
+                toast('已保存')
+                previewModal.close()
+                load()
+              } catch (e) {
+                $('previewError').textContent = e.message
+              } finally {
+                $('previewSave').disabled = false
+              }
+            }
+          }
+        } catch (e) {
+          body.textContent = ''
+          $('previewError').textContent = e.message
+        }
+        return
+      }
+      if (!previewModal.open) previewModal.showModal()
+    }
+    $('previewClose').onclick = () => {
+      $('previewBody').replaceChildren()
+      previewModal.close()
+    }
+    previewModal.addEventListener('close', () => $('previewBody').replaceChildren())
+
+    function account() {
+      $('controls').hidden = !auth || !loaded
+      $('mode').textContent = auth ? '管理员 · 可读写' : '访客 · 只读'
+      $('account').replaceChildren(svgIcon('user'), document.createTextNode(auth ? '退出管理' : '管理员登录'))
+      updateBatchBar()
+      $('account').onclick = () => {
+        if (auth) {
+          fetch('/api/logout', { method: 'POST', headers: { Authorization: auth } }).catch(() => {})
+          tab.remove('serve')
+          auth = ''
+          account()
+          render()
+          loadInfo()
+          return
+        }
+        const login = dialogVersion + 1
+        const userInput = el('input', { id: 'user', value: 'admin', autocomplete: 'username', required: true })
+        const passInput = el('input', { type: 'password', id: 'pass', autocomplete: 'current-password', required: true })
+        dialog(
+          '管理员登录',
+          [el('label', {}, '用户名', userInput), el('label', {}, '密码', passInput)],
+          '登录',
+          async () => {
+            const r = await fetch('/api/login', {
+              method: 'POST',
+              headers: {
+                Authorization:
+                  'Basic ' +
+                  btoa(
+                    Array.from(new TextEncoder().encode(userInput.value + ':' + passInput.value), (n) =>
+                      String.fromCharCode(n)
+                    ).join('')
+                  ),
+              },
+            })
+            if (r.status === 401) throw Error('用户名或密码错误')
+            if (r.status === 429) throw Error('登录会话已满，请退出其他会话后重试')
+            if (!r.ok) throw Error('登录失败，请稍后重试')
+            const token = await r.text()
+            if (login !== dialogVersion || !modal.open) {
+              fetch('/api/logout', { method: 'POST', headers: { Authorization: token } }).catch(() => {})
+              return
+            }
+            auth = token
+            tab.set('serve', auth)
+            passInput.value = ''
+            account()
+            render()
+            loadInfo()
+            toast('已进入管理模式')
+          }
+        )
+      }
+    }
+    async function restoreLogin() {
+      const token = tab.get('serve')
+      if (!token) return
+      try {
+        const r = await fetch('/api/session', { headers: { Authorization: token } })
+        if (tab.get('serve') !== token || auth) return
+        if (r.status === 401) {
+          tab.remove('serve')
+          toast('登录已失效，请重新登录')
+        } else if (r.status === 204 && !modal.open) {
+          auth = token
+          account()
+          render()
+          loadInfo()
+        }
+      } catch {
+        toast('暂时无法确认登录状态')
+      }
+    }
+    function check(status) {
+      if (status === 401) {
+        auth = ''
+        tab.remove('serve')
+        account()
+        render()
+        throw Error('登录已失效，请重新登录')
+      }
+      if (status === 409) throw Error('目标或上传分片已更改，请刷新后重试')
+      if (status === 503) throw Error('服务器繁忙，请稍后重试')
+      if (status === 412 || status === 405) throw Error('目标已存在，请换一个名称')
+      if (status === 207) throw Error('部分操作未完成，请刷新检查')
+      if (status < 200 || status >= 300) throw Error('操作失败 (' + status + ')')
+    }
+    async function mutate(method, p, to, data, reload = true) {
+      const headers = { Authorization: auth }
+      if (to) {
+        headers.Destination = location.origin + url(to)
+        headers.Overwrite = 'F'
+      }
+      if (method === 'PUT') headers['If-None-Match'] = '*'
+      const r = await fetch(url(p), { method, headers, body: data })
+      check(r.status)
+      if (reload) {
+        toast('操作成功')
+        await load()
+      }
+    }
+    function filename() {
+      const n = $('filename').value
+      if (
+        !n.trim() ||
+        /[\/\\:\x00-\x1f<>"|?*]|[ .]$/.test(n) ||
+        /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(n) ||
+        /^\.cloudsync/i.test(n)
+      ) {
+        throw Error('名称包含不支持的字符、结尾或保留名称')
+      }
+      return n
+    }
+    function nameField(val = '') {
+      return el('label', {}, '名称', el('input', { id: 'filename', required: true, maxlength: 255, value: val }))
+    }
+    $('new').onclick = () => {
+      const base = path
+      const typeSel = el('select', { id: 'type', 'aria-label': '类型' }, el('option', {}, '文件夹'), el('option', {}, '文本文件'))
+      const area = el('textarea', { hidden: true, id: 'content', 'aria-label': '文件内容', placeholder: '文件内容（可选）', rows: 6 })
+      typeSel.onchange = () => { area.hidden = !typeSel.selectedIndex }
+      dialog('新建', [typeSel, nameField(), area], '创建', () =>
+        typeSel.selectedIndex
+          ? mutate('PUT', join(base, filename()), null, area.value)
+          : mutate('MKCOL', join(base, filename()))
+      )
+    }
+    function openCreateShare(p, isDir) {
+      const ttlSel = el('select', { id: 'shareTtl' },
+        el('option', { value: '3600' }, '1 小时'),
+        el('option', { value: '86400', selected: true }, '24 小时'),
+        el('option', { value: '604800' }, '7 天'),
+        el('option', { value: '0' }, '永久')
+      )
+      const pwInput = el('input', { id: 'sharePwd', type: 'text', placeholder: '可选，留空公开访问' })
+      const maxInput = el('input', { id: 'shareMax', type: 'number', min: '0', placeholder: '可选，0 为不限次' })
+      const zipCb = el('input', { id: 'shareZip', type: 'checkbox', checked: isDir })
+      const nodes = [
+        el('div', { style: 'font-size:13px;color:#526d66;overflow-wrap:anywhere' }, '目标：/' + p),
+        el('label', {}, '有效期', ttlSel),
+        el('label', {}, '提取密码（可选）', pwInput),
+        el('label', {}, '最大下载次数（可选）', maxInput),
+      ]
+      if (isDir) nodes.push(el('label', { class: 'group' }, zipCb, '允许打包下载 ZIP'))
+      dialog('创建分享链接', nodes, '创建', async () => {
+        const r = await fetch('/_cloudsync/share', {
+          method: 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            path: p,
+            ttl_secs: Number(ttlSel.value) || null,
+            password: pwInput.value || null,
+            max_downloads: Number(maxInput.value) || null,
+            allow_zip: isDir && zipCb.checked,
+          }),
+        })
+        check(r.status)
+        const data = await r.json()
+        const shareUrl = location.origin + data.url
+        setTimeout(() => copyLink(shareUrl), 20)
+      })
+    }
+    async function openSharesManager() {
+      dialog('分享链接管理', [el('div', {}, '正在加载…')])
+      try {
+        const r = await fetch('/_cloudsync/shares', { headers: { Authorization: auth } })
+        check(r.status)
+        const shares = await r.json()
+        const list = el('div', { class: 'share-list' })
+        if (!shares.length) {
+          list.append(el('div', { style: 'color:#526d66;padding:12px 0' }, '暂无有效分享'))
+        }
+        for (const s of shares) {
+          const status = s.expired ? '已过期' : s.exhausted ? '已达上限' : '有效'
+          const exp = s.expires_at ? dateFormat.format(new Date(s.expires_at * 1000)) : '永久'
+          const revokeBtn = button('撤销', 'trash', async () => {
+            const dr = await fetch('/_cloudsync/share?id=' + encodeURIComponent(s.id), {
+              method: 'DELETE',
+              headers: { Authorization: auth },
+            })
+            check(dr.status)
+            toast('已撤销分享')
+            openSharesManager()
+          })
+          revokeBtn.className = 'danger'
+          list.append(el('div', { class: 'share-item' },
+            el('div', { class: 'share-item-top' },
+              el('span', { style: 'font-weight:600;overflow-wrap:anywhere' }, (s.is_dir ? '📁 ' : '📄 ') + (s.path || '/')),
+              revokeBtn
+            ),
+            el('div', { class: 'share-meta' },
+              status + ' · 前缀 ' + s.token_prefix + '… · 下载 ' + s.downloads + (s.max_downloads ? '/' + s.max_downloads : '') + ' · 到期 ' + exp + (s.has_password ? ' · 有密码' : '')
+            )
+          ))
+        }
+        $('fields').replaceChildren(list)
+      } catch (e) {
+        $('error').textContent = e.message
+      }
+    }
+    $('sharesBtn').onclick = openSharesManager
+
+    function menu(f, fullPath, href) {
+      const parent = fullPath.includes('/') ? fullPath.slice(0, fullPath.lastIndexOf('/')) : ''
+      const nodes = [button('复制链接', 'link', () => copyLink(href))]
+      if (!f.dir && canPreview(f)) nodes.push(button('预览', 'eye', () => { modal.close(); openPreview(f, fullPath) }))
+      if (f.dir) nodes.push(button('打包下载 ZIP', 'zip', () => downloadZip([fullPath])))
+      if (searchMode) nodes.push(button('打开所在目录', 'move', () => { modal.close(); go(parent) }))
+      if (auth) {
+        nodes.push(
+          button('创建分享链接', 'link', () => openCreateShare(fullPath, f.dir)),
+          button('重命名', 'edit', () => {
+            dialog('重命名', [nameField(f.name)], '保存', () => mutate('MOVE', fullPath, join(parent, filename())))
+            $('filename').select()
+          }),
+          button('复制到…', 'copy', () => picker(fullPath, f, 'COPY')),
+          button('移动到…', 'move', () => picker(fullPath, f, 'MOVE')),
+          button('删除', 'trash', () => {
+            const warn = el('p', { id: 'warning' }, '将永久删除「' + f.name + '」' + (f.dir ? '及其所有内容' : '') + '。此操作无法撤销。')
+            dialog('确认删除？', [warn], '删除', () => mutate('DELETE', fullPath))
+          })
+        )
+      }
+      dialog(f.name, nodes)
+    }
+    function picker(p, f, method) {
+      let dest = p.split('/').slice(0, -1).join('/'), pending
+      const where = el('div', { id: 'where' })
+      const filter = el('input', { id: 'filterFolders', type: 'search', hidden: true, placeholder: '查找子文件夹', 'aria-label': '查找子文件夹' })
+      const foldersEl = el('div', { id: 'folders' })
+      const pagesEl = el('div', { id: 'folderPages', class: 'flex', hidden: true })
+      const nf = nameField(f ? f.name : '')
+      dialog(
+        method === 'COPY' ? '复制到' : '移动到',
+        f ? [where, filter, foldersEl, pagesEl, nf] : [where, filter, foldersEl, pagesEl],
+        '确定',
+        async () => {
+          if (f) {
+            const to = join(dest, filename())
+            if (to === p || to.startsWith(p + '/')) throw Error('请选择其他位置或名称')
+            return mutate(method, p, to)
+          }
+          const paths = Array.from(selected)
+          for (const item of paths) {
+            const leaf = item.split('/').pop()
+            const to = join(dest, leaf)
+            if (to === item || to.startsWith(item + '/')) continue
+            await mutate(method, item, to, null, false)
+          }
+          selected.clear()
+          toast('批量操作完成')
+          await load()
+        }
+      )
+      const version = dialogVersion
+      const limit = 50
+      if (f) $('filename').focus()
+      filter.onkeydown = (e) => { if (e.key === 'Enter') e.preventDefault() }
+      modal.addEventListener('close', () => pending?.abort(), { once: true })
+      async function show(d) {
+        pending?.abort()
+        const readRequest = pending = new AbortController()
+        dest = d
+        $('ok').disabled = true
+        $('error').textContent = ''
+        where.textContent = '目标目录　/' + d
+        filter.value = ''
+        filter.hidden = pagesEl.hidden = true
+        function reset() {
+          foldersEl.replaceChildren()
+          if (d) foldersEl.append(button('上一级', 'prev', () => show(d.split('/').slice(0, -1).join('/'))))
+        }
+        reset()
+        foldersEl.append(document.createTextNode('正在读取目录…'))
+        const active = () => readRequest === pending && version === dialogVersion && modal.open
+        try {
+          const rows = await read(d, readRequest.signal)
+          if (!active()) return
+          const folders = rows.filter((x) => x.dir && join(d, x.name) !== p)
+            .sort((a, b) => byName.compare(a.name, b.name))
+          $('ok').disabled = false
+          filter.hidden = folders.length <= 8
+          function renderFolders(matches, offset) {
+            reset()
+            for (const x of matches.slice(offset, offset + limit)) {
+              foldersEl.append(button(x.name, 'move', () => show(join(d, x.name))))
+            }
+            if (!matches.length) {
+              foldersEl.append(el('small', {}, filter.value ? '没有匹配的文件夹' : '没有可选子文件夹，可以使用当前目录'))
+            }
+            foldersEl.scrollTop = 0
+            pagesEl.hidden = matches.length <= limit
+            if (!pagesEl.hidden) {
+              const prev = button('上一页', 'prev', () => renderFolders(matches, offset - limit))
+              const next = button('下一页', 'next', () => renderFolders(matches, offset + limit))
+              prev.disabled = offset === 0
+              next.disabled = offset + limit >= matches.length
+              pagesEl.replaceChildren(prev, document.createTextNode((1 + offset / limit) + ' / ' + Math.ceil(matches.length / limit)), next)
+            }
+          }
+          filter.oninput = () => {
+            const q = filter.value.toLowerCase()
+            renderFolders(q ? folders.filter((x) => x.name.toLowerCase().includes(q)) : folders, 0)
+          }
+          renderFolders(folders, 0)
+        } catch (e) {
+          if (!active()) return
+          reset()
+          foldersEl.append(button('重新加载', 'refresh', () => show(d)))
+          $('error').textContent = e.message
+        }
+      }
+      show(dest)
+    }
+    async function downloadZip(paths) {
+      if (!paths.length) return
+      try {
+        toast('正在打包 ZIP…')
+        const r = await fetch('/_cloudsync/zip', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}) },
+          body: JSON.stringify({ paths }),
+        })
+        if (!r.ok) throw Error('打包失败 (' + r.status + ')')
+        const blob = await r.blob()
+        const a = el('a', { href: URL.createObjectURL(blob), download: 'cloudsync-archive.zip' })
+        document.body.append(a)
+        a.click()
+        setTimeout(() => { URL.revokeObjectURL(a.href); a.remove() }, 2000)
+      } catch (e) {
+        toast(e.message)
+      }
+    }
+    $('selectAll').onchange = () => {
+      const boxes = $('items').querySelectorAll('input[data-path]')
+      const checkAll = $('selectAll').checked
+      for (const b of boxes) {
+        b.checked = checkAll
+        if (checkAll) selected.add(b.dataset.path)
+        else selected.delete(b.dataset.path)
+        b.closest('.row')?.classList.toggle('selected', checkAll)
+      }
+      updateBatchBar()
+    }
+    $('batchZip').onclick = () => downloadZip(Array.from(selected))
+    $('batchClear').onclick = () => { selected.clear(); render() }
+    $('batchCopy').onclick = () => picker('', null, 'COPY')
+    $('batchMove').onclick = () => picker('', null, 'MOVE')
+    $('batchDelete').onclick = () => {
+      const list = Array.from(selected)
+      dialog('确认批量删除？', [el('p', { id: 'warning' }, '将永久删除选中的 ' + list.length + ' 项。此操作无法撤销。')], '删除', async () => {
+        for (const item of list) await mutate('DELETE', item, null, null, false)
+        selected.clear()
+        toast('批量删除完成')
+        await load()
+      })
+    }
+
+    async function upload(items) {
+      if (!auth || !loaded || !items.length || modal.open) return
+      const target = path
+      const currentEl = el('div', { id: 'current' })
+      const bar = el('progress', { max: 100, value: 0 })
+      const progressText = el('small', { id: 'progressText' })
+      const pauseBtn = el('button', { type: 'button', id: 'pause', hidden: true }, '暂停并保留进度')
+      dialog('上传文件', [currentEl, bar, progressText, pauseBtn])
+      const version = dialogVersion
+      $('cancel').textContent = '取消上传'
+      let xhr, stopped = false, committing = false, session, current, cache
+      const createdDirs = new Set()
+      const control = new AbortController()
+      const endpoint = (op, params = {}) =>
+        '/api/parts?' + new URLSearchParams({ op, path: current, id: session || '', ...params })
+      async function api(op, params = {}, body) {
+        const r = await fetch(endpoint(op, params), {
+          method: 'POST',
+          headers: { Authorization: auth },
+          signal: control.signal,
+          body,
+        })
+        if (op === 'status' && r.status === 404) return null
+        check(r.status)
+        return r.json()
+      }
+      function stop(keep) {
+        if (stopped || committing) return
+        stopped = true
+        control.abort()
+        xhr?.abort()
+        if (!keep && session) {
+          local.remove(cache)
+          fetch(endpoint('abort'), { method: 'POST', headers: { Authorization: auth } }).catch(() => {})
+        }
+        modal.close()
+      }
+      modal.oncancel = $('cancel').onclick = (event) => { event.preventDefault(); stop(false) }
+      pauseBtn.onclick = () => { stop(true); toast('已暂停，重新选择同一文件可续传') }
+      const send = (method, to, data, headers, progress) =>
+        new Promise((resolve, reject) => {
+          if (stopped) return reject(Error('已停止'))
+          xhr = new XMLHttpRequest()
+          xhr.open(method, to)
+          for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v)
+          xhr.upload.onprogress = (e) => { if (!stopped) progress(e.loaded) }
+          xhr.onerror = () => reject(Error('网络错误'))
+          xhr.onabort = () => reject(Error('已取消'))
+          xhr.onload = () => resolve(xhr)
+          xhr.send(data)
+        })
+      async function ensureDir(relDir) {
+        if (!relDir || createdDirs.has(relDir)) return
+        const segs = relDir.split('/')
+        let acc = target
+        for (const seg of segs) {
+          acc = join(acc, seg)
+          if (createdDirs.has(acc)) continue
+          const r = await fetch(url(acc), { method: 'MKCOL', headers: { Authorization: auth }, signal: control.signal })
+          if (r.status === 201 || r.status === 405 || r.status === 412) createdDirs.add(acc)
+        }
+      }
+      async function fingerprint(piece) {
+        if (!canPersist) return null
+        const block = 4 * 1024 * 1024
+        let previous = new Uint8Array(32)
+        for (let off = 0; off < piece.size; off += block) {
+          if (stopped) throw Error('已停止')
+          const bytes = await piece.slice(off, off + block).arrayBuffer()
+          const windowBytes = new Uint8Array(32 + bytes.byteLength)
+          windowBytes.set(previous)
+          windowBytes.set(new Uint8Array(bytes), 32)
+          previous = new Uint8Array(await crypto.subtle.digest('SHA-256', windowBytes))
+        }
+        return btoa(String.fromCharCode(...previous))
+      }
+      try {
+        let index = 0
+        for (const entry of items) {
+          if (stopped) return
+          const f = entry.file || entry
+          const relPath = (entry.relPath || f.webkitRelativePath || f.name).replace(/^\/+/, '')
+          const relDir = relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : ''
+          if (relDir) await ensureDir(relDir)
+          current = join(target, relPath)
+          session = null
+          pauseBtn.hidden = true
+          currentEl.textContent = ++index + ' / ' + items.length + '　' + relPath
+          const show = (n, mode) => {
+            bar.value = f.size ? (100 * n) / f.size : 100
+            progressText.textContent = mode + ' · ' + format(n) + ' / ' + format(f.size)
+          }
+          show(0, '准备中')
+          const step = Math.max(16 * 1024 * 1024, Math.ceil(f.size / 10000))
+          const count = Math.max(1, Math.ceil(f.size / step))
+          cache = 'serve-parts-v2:' + JSON.stringify([current, f.size, f.lastModified, step])
+          let saved
+          try { if (canPersist) saved = JSON.parse(local.get(cache)) } catch { local.remove(cache) }
+          session = typeof saved?.id === 'string' ? saved.id : null
+          const resume = session ? await api('status') : null
+          if (!resume) { session = null; local.remove(cache) }
+          const plan = resume || await api('begin', { size: f.size, resumable: $('resume').checked })
+          if (!resume) session = plan.id
+          if (stopped) return
+          if (plan.requireDirect && (!session || !plan.direct)) throw Error('当前上传无法直传，请重新开始')
+          if (!session) {
+            const result = await send('PUT', url(current), f, { Authorization: auth, 'If-None-Match': '*' }, (n) => show(n, '代理上传'))
+            check(result.status)
+            continue
+          }
+          const hashes = resume && saved.hashes && typeof saved.hashes === 'object' ? saved.hashes : {}
+          const tags = resume && saved.tags && typeof saved.tags === 'object' ? saved.tags : {}
+          const save = () => {
+            if (!canPersist) return
+            const stored = local.set(cache, JSON.stringify({ id: session, hashes, tags }))
+            pauseBtn.hidden = !stored
+          }
+          save()
+          let relay = !plan.direct
+          for (let n = 1; n <= count; n++) {
+            const start = (n - 1) * step
+            const piece = f.slice(start, start + step)
+            const meta = { n, len: piece.size }
+            const digest = await fingerprint(piece)
+            if (stopped) return
+            if (digest && digest === hashes[n] && resume?.parts[n] === piece.size && tags[n] && resume.tags?.[n] === tags[n]) {
+              show(start + piece.size, '已续传')
+              continue
+            }
+            if (!relay) {
+              try {
+                const { url: dest } = await api('sign', meta)
+                const result = await send('PUT', dest, piece, {}, (size) => show(start + size, '直传存储'))
+                const tag = result.getResponseHeader('ETag')
+                if (result.status < 200 || result.status >= 300 || !tag) throw Error('直传不可用')
+                tags[n] = (await api('receipt', { ...meta, tag })).tag
+                hashes[n] = digest
+                save()
+                continue
+              } catch (e) {
+                if (stopped || !auth) throw e
+                if (plan.requireDirect) throw Error('直传失败，请检查存储地址和 CORS 设置。已禁止代理回退')
+                relay = true
+              }
+            }
+            for (let attempt = 0; ; attempt++) {
+              try {
+                const result = await send('POST', endpoint('relay', meta), piece, { Authorization: auth }, (size) => show(start + size, '代理分片上传'))
+                check(result.status)
+                tags[n] = JSON.parse(result.responseText).tag
+                hashes[n] = digest
+                save()
+                break
+              } catch (e) {
+                if (stopped || attempt >= 2 || !auth) throw e
+                await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** attempt))
+              }
+            }
+          }
+          show(f.size, '正在提交')
+          committing = true
+          pauseBtn.hidden = true
+          $('cancel').disabled = true
+          try {
+            const expected = Array.from({ length: count }, (_, i) => tags[i + 1])
+            await api('finish', { n: count, len: f.size, verify_tags: true }, JSON.stringify(expected))
+          } finally {
+            committing = false
+            $('cancel').disabled = false
+          }
+          local.remove(cache)
+          session = null
+          pauseBtn.hidden = true
+        }
+        if (!stopped) {
+          modal.close()
+          toast('上传完成')
+        }
+      } catch (e) {
+        if (!stopped) {
+          const canResume = session && canPersist && local.get(cache)
+          pauseBtn.hidden = !canResume
+          $('cancel').textContent = session ? '放弃上传' : '关闭'
+          $('error').textContent = e.message + (canResume ? '。可暂停并重新选择文件续传' : '')
+        }
+      } finally {
+        if (dialogVersion === version && !modal.open) modal.oncancel = null
+        if (target === path && dialogVersion === version) load()
+      }
+    }
+    async function collectDropped(dataTransfer) {
+      const out = []
+      const entries = []
+      for (const item of dataTransfer.items || []) {
+        const entry = item.webkitGetAsEntry?.()
+        if (entry) entries.push(entry)
+      }
+      if (!entries.length) return Array.from(dataTransfer.files || []).map((file) => ({ file, relPath: file.name }))
+      async function walk(entry, prefix) {
+        if (entry.isFile) {
+          await new Promise((resolve) => entry.file((file) => { out.push({ file, relPath: prefix + file.name }); resolve() }, resolve))
+        } else if (entry.isDirectory) {
+          const reader = entry.createReader()
+          const nextPrefix = prefix + entry.name + '/'
+          while (true) {
+            const batch = await new Promise((resolve) => reader.readEntries(resolve, () => resolve([])))
+            if (!batch.length) break
+            for (const ch of batch) await walk(ch, nextPrefix)
+          }
+        }
+      }
+      for (const entry of entries) await walk(entry, '')
+      return out
+    }
+    $('upload').onclick = () => $('files').click()
+    $('uploadFolder').onclick = () => $('folderInput').click()
+    $('files').onchange = (e) => {
+      upload([...e.target.files].map((file) => ({ file, relPath: file.name })))
+      e.target.value = ''
+    }
+    $('folderInput').onchange = (e) => {
+      upload([...e.target.files].map((file) => ({ file, relPath: file.webkitRelativePath || file.name })))
+      e.target.value = ''
+    }
+    window.ondragover = (e) => {
+      e.preventDefault()
+      $('drop').hidden = !auth || !loaded || modal.open
+    }
+    window.ondragleave = (e) => {
+      if (!e.relatedTarget) $('drop').hidden = true
+    }
+    window.ondrop = async (e) => {
+      e.preventDefault()
+      $('drop').hidden = true
+      if (!auth || !loaded || modal.open) return
+      const collected = await collectDropped(e.dataTransfer)
+      upload(collected)
+    }
+    $('refresh').onclick = () => { if (searchMode) runGlobalSearch(); else load() }
+    $('globalSearch').onclick = runGlobalSearch
+    $('searchExit').onclick = () => {
+      searchMode = false
+      $('searchBanner').hidden = true
+      $('search').value = ''
+      page = 1
+      render()
+    }
+    $('search').oninput = () => {
+      if (!searchMode) { page = 1; render() }
+    }
+    $('search').onkeydown = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); runGlobalSearch() }
+    }
+    $('view').onclick = () => {
+      grid = !grid
+      local.set('view', grid ? 'grid' : 'list')
+      render()
+    }
+    document.querySelectorAll('[data-sort]').forEach(
+      (b) =>
+        (b.onclick = () => {
+          dir = sort === b.dataset.sort ? -dir : 1
+          sort = b.dataset.sort
+          ordered = filtered = null
+          page = 1
+          render()
+        })
+    )
+    window.onhashchange = () => {
+      page = 1
+      $('search').value = ''
+      load()
+    }
+    account()
+    render()
+    load()
+    loadInfo()
+    restoreLogin()
+  </script>
+</html>

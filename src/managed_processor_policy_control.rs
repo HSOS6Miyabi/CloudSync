@@ -19,7 +19,29 @@ use crate::{
 
 pub const DEFAULT_SPLIT_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_SPLIT_PART_BYTES: u64 = 256 * 1024 * 1024;
+pub const SPLIT_PART_GRANULARITY_BYTES: u64 = 4 * 1024 * 1024;
+pub const MIN_SPLIT_PART_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_SPLIT_PART_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 const EXPLORER_SPLIT_POLICY_FILE: &str = "explorer-split-policy-v2.json";
+
+/// Resolve an optional split byte limit supplied either directly in bytes or in MiB.
+pub fn resolve_split_byte_arg(
+    bytes: Option<u64>,
+    mib: Option<u64>,
+    label: &str,
+) -> Result<Option<u64>> {
+    match (bytes, mib) {
+        (Some(_), Some(_)) => anyhow::bail!("cannot specify both {label} in bytes and MiB"),
+        (Some(b), None) => Ok(Some(b)),
+        (None, Some(m)) => {
+            let converted = m
+                .checked_mul(1024 * 1024)
+                .with_context(|| format!("{label} MiB value overflows u64"))?;
+            Ok(Some(converted))
+        }
+        (None, None) => Ok(None),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriBoolChoice {
@@ -85,27 +107,38 @@ pub enum SplitChoice {
 
 impl SplitChoice {
     pub fn parse(raw: &str, threshold_bytes: Option<u64>, part_bytes: Option<u64>) -> Result<Self> {
-        let threshold = threshold_bytes.unwrap_or(DEFAULT_SPLIT_THRESHOLD_BYTES);
-        let part = part_bytes.unwrap_or(DEFAULT_SPLIT_PART_BYTES);
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "inherit" => Ok(Self::Inherit),
-            "off" | "none" => Ok(Self::Set(SplitSettingV2::Off)),
-            "rclone" | "rclone_simple_json" | "rclone-simple-json" => Ok(Self::Set(
-                SplitSettingV2::Configured {
-                    format: SplitFormatV2::RcloneSimpleJson,
-                    threshold_bytes: threshold,
-                    part_bytes: part,
-                },
-            )),
-            "openlist" | "open_list_folder" | "open-list-folder" => Ok(Self::Set(
-                SplitSettingV2::Configured {
-                    format: SplitFormatV2::OpenListFolder,
-                    threshold_bytes: threshold,
-                    part_bytes: part,
-                },
-            )),
+        let format = match raw.trim().to_ascii_lowercase().as_str() {
+            "inherit" => return Ok(Self::Inherit),
+            "off" | "none" => return Ok(Self::Set(SplitSettingV2::Off)),
+            "rclone" | "rclone_simple_json" | "rclone-simple-json" => SplitFormatV2::RcloneSimpleJson,
+            "openlist" | "open_list_folder" | "open-list-folder" => SplitFormatV2::OpenListFolder,
             other => anyhow::bail!("invalid split choice: {other:?}"),
-        }
+        };
+        let part = part_bytes.unwrap_or(DEFAULT_SPLIT_PART_BYTES);
+        ensure!(
+            part >= MIN_SPLIT_PART_BYTES
+                && part <= MAX_SPLIT_PART_BYTES
+                && part % SPLIT_PART_GRANULARITY_BYTES == 0,
+            "split part size must be a positive integer multiple of 4 MiB"
+        );
+        let threshold = threshold_bytes.unwrap_or(if part > DEFAULT_SPLIT_THRESHOLD_BYTES {
+            part
+        } else {
+            DEFAULT_SPLIT_THRESHOLD_BYTES
+        });
+        ensure!(
+            threshold >= part,
+            "split threshold must be greater than or equal to split part size"
+        );
+        ensure!(
+            threshold <= i64::MAX as u64,
+            "split threshold exceeds maximum supported size"
+        );
+        Ok(Self::Set(SplitSettingV2::Configured {
+            format,
+            threshold_bytes: threshold,
+            part_bytes: part,
+        }))
     }
 }
 
@@ -2878,6 +2911,274 @@ mod tests {
                 r"\\server\share\work"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn split_choice_enforces_4_mib_multiple_and_threshold_constraints() -> Result<()> {
+        const MIB: u64 = 1024 * 1024;
+        for part_mib in [4u64, 16, 64, 256, 1024] {
+            let part = part_mib * MIB;
+            let parsed = SplitChoice::parse("rclone", None, Some(part))?;
+            assert_eq!(
+                parsed,
+                SplitChoice::Set(SplitSettingV2::Configured {
+                    format: SplitFormatV2::RcloneSimpleJson,
+                    threshold_bytes: DEFAULT_SPLIT_THRESHOLD_BYTES,
+                    part_bytes: part,
+                })
+            );
+            let parsed_ol = SplitChoice::parse("openlist", Some(part), Some(part))?;
+            assert_eq!(
+                parsed_ol,
+                SplitChoice::Set(SplitSettingV2::Configured {
+                    format: SplitFormatV2::OpenListFolder,
+                    threshold_bytes: part,
+                    part_bytes: part,
+                })
+            );
+        }
+
+        // When threshold is omitted and part > 1 GiB, threshold defaults to part.
+        let large_part = 2048 * MIB;
+        assert_eq!(
+            SplitChoice::parse("rclone", None, Some(large_part))?,
+            SplitChoice::Set(SplitSettingV2::Configured {
+                format: SplitFormatV2::RcloneSimpleJson,
+                threshold_bytes: large_part,
+                part_bytes: large_part,
+            })
+        );
+        // 4 GiB upper boundary passes.
+        assert_eq!(
+            SplitChoice::parse("rclone", None, Some(MAX_SPLIT_PART_BYTES))?,
+            SplitChoice::Set(SplitSettingV2::Configured {
+                format: SplitFormatV2::RcloneSimpleJson,
+                threshold_bytes: MAX_SPLIT_PART_BYTES,
+                part_bytes: MAX_SPLIT_PART_BYTES,
+            })
+        );
+
+        // Reject invalid part sizes (0, 1 MiB, 5 MiB, 6 MiB, > 4 GiB).
+        for bad_part in [0u64, MIB, 5 * MIB, 6 * MIB, MAX_SPLIT_PART_BYTES + 4 * MIB] {
+            let err = SplitChoice::parse("rclone", Some(DEFAULT_SPLIT_THRESHOLD_BYTES), Some(bad_part))
+                .expect_err("expected invalid split part size to fail");
+            assert!(
+                err.to_string().contains("positive integer multiple of 4 MiB"),
+                "unexpected error for part={bad_part}: {err}"
+            );
+        }
+
+        // Reject threshold < part.
+        let err = SplitChoice::parse("openlist", Some(32 * MIB), Some(64 * MIB))
+            .expect_err("expected threshold < part to fail");
+        assert!(
+            err.to_string().contains("greater than or equal to split part size"),
+            "unexpected error for threshold < part: {err}"
+        );
+
+        // Inherit and off remain valid without configuring split sizing.
+        assert_eq!(SplitChoice::parse("inherit", None, None)?, SplitChoice::Inherit);
+        assert_eq!(SplitChoice::parse("off", None, None)?, SplitChoice::Set(SplitSettingV2::Off));
+
+        // MiB / bytes resolver checks.
+        assert_eq!(resolve_split_byte_arg(None, Some(64), "split part size")?, Some(64 * MIB));
+        assert_eq!(resolve_split_byte_arg(Some(16 * MIB), None, "split part size")?, Some(16 * MIB));
+        assert_eq!(resolve_split_byte_arg(None, None, "split part size")?, None);
+        assert!(resolve_split_byte_arg(Some(16 * MIB), Some(16), "split part size").is_err());
+        assert!(resolve_split_byte_arg(None, Some(u64::MAX), "split part size").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn custom_split_chunk_size_persists_across_ordinary_wps_and_direct_s3() -> Result<()> {
+        use crate::direct_s3_processor_route::{DirectS3RouteConfig, RouteLimitsConfig};
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+
+        // 1. Ordinary workspace (explorer-split-policy-v2.json)
+        let ws = base.join("ord-ws");
+        let st = base.join("ord-st");
+        security::create_private(&ws)?;
+        security::create_private(&st)?;
+        fs::create_dir(ws.join("Video"))?;
+
+        let def_setting = match SplitChoice::parse("rclone", Some(512 * MIB), Some(64 * MIB))? {
+            SplitChoice::Set(s) => s,
+            SplitChoice::Inherit => unreachable!(),
+        };
+        let s1 = workspace_explorer_policy_set_default_with_storage(
+            &ws,
+            &st,
+            None,
+            ProcessorDefaultEditInput {
+                expected_revision: 0,
+                expected_split_revision: 0,
+                compression: PCompression::Off,
+                content_crypt: false,
+                self_preview: false,
+                split: def_setting,
+            },
+            TriBoolChoice::Off,
+            None,
+        )?;
+        assert_eq!(s1["default"]["split_mode"], "rclone_simple_json");
+        assert_eq!(s1["default"]["split_threshold_bytes"], 512 * MIB);
+        assert_eq!(s1["default"]["split_part_bytes"], 64 * MIB);
+
+        let s2 = workspace_explorer_policy_set_rule_with_storage(
+            &ws,
+            &st,
+            None,
+            ProcessorRuleEditInput {
+                expected_revision: 1,
+                expected_split_revision: 1,
+                kind: Kind::Directory,
+                path: "Video".into(),
+                compression: CompressionChoice::Inherit,
+                content_crypt: TriBoolChoice::Inherit,
+                self_preview: TriBoolChoice::Inherit,
+                split: SplitChoice::parse("openlist", Some(16 * MIB), Some(4 * MIB))?,
+            },
+            TriBoolChoice::Inherit,
+            Some("Video"),
+        )?;
+        assert_eq!(s2["split_revision"], 2);
+        assert_eq!(s2["rules"][0]["split_threshold_bytes"], 16 * MIB);
+        assert_eq!(s2["rules"][0]["split_part_bytes"], 4 * MIB);
+        assert_eq!(s2["target"]["effective"]["split_threshold_bytes"], 16 * MIB);
+        assert_eq!(s2["target"]["effective"]["split_part_bytes"], 4 * MIB);
+
+        // Changing only chunk size bumps split_revision and persists.
+        let s3 = workspace_explorer_policy_set_rule_with_storage(
+            &ws,
+            &st,
+            None,
+            ProcessorRuleEditInput {
+                expected_revision: 1,
+                expected_split_revision: 2,
+                kind: Kind::Directory,
+                path: "Video".into(),
+                compression: CompressionChoice::Inherit,
+                content_crypt: TriBoolChoice::Inherit,
+                self_preview: TriBoolChoice::Inherit,
+                split: SplitChoice::parse("openlist", Some(64 * MIB), Some(16 * MIB))?,
+            },
+            TriBoolChoice::Inherit,
+            Some("Video"),
+        )?;
+        assert_eq!(s3["split_revision"], 3);
+        let reread = workspace_explorer_policy_get(&ws, &st, Some("Video"))?;
+        assert_eq!(reread["default"]["split_threshold_bytes"], 512 * MIB);
+        assert_eq!(reread["default"]["split_part_bytes"], 64 * MIB);
+        assert_eq!(reread["target"]["effective"]["split_threshold_bytes"], 64 * MIB);
+        assert_eq!(reread["target"]["effective"]["split_part_bytes"], 16 * MIB);
+
+        // 2. WPS storage JSON + explorer-split-policy-v2.json
+        let wps_ws = base.join("wps-ws");
+        let wps_st = base.join("wps-st");
+        security::create_private(&wps_ws)?;
+        security::create_private(&wps_st)?;
+        let wps_cfg = base.join("wps.json");
+        fs::write(
+            &wps_cfg,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "backend": "wps",
+                "options": { "drive_id": "drv-chunk" }
+            }))?,
+        )?;
+        let wps_split = match SplitChoice::parse("rclone", Some(256 * MIB), Some(16 * MIB))? {
+            SplitChoice::Set(s) => s,
+            SplitChoice::Inherit => unreachable!(),
+        };
+        workspace_explorer_policy_set_default_with_storage(
+            &wps_ws,
+            &wps_st,
+            Some(&wps_cfg),
+            ProcessorDefaultEditInput {
+                expected_revision: 0,
+                expected_split_revision: 0,
+                compression: PCompression::Zstd,
+                content_crypt: false,
+                self_preview: false,
+                split: wps_split,
+            },
+            TriBoolChoice::Off,
+            None,
+        )?;
+        let wps_got = workspace_explorer_policy_get_with_storage(&wps_ws, &wps_st, Some(&wps_cfg), None)?;
+        assert_eq!(wps_got["execution_scope"], "wps_storage_transforms");
+        assert_eq!(wps_got["default"]["split_threshold_bytes"], 256 * MIB);
+        assert_eq!(wps_got["default"]["split_part_bytes"], 16 * MIB);
+
+        // 3. Direct S3 route
+        let s3_ws = base.join("s3-ws");
+        let s3_st = base.join("s3-st");
+        security::create_private(&s3_ws)?;
+        security::create_private(&s3_st)?;
+        fs::create_dir(s3_ws.join("Large"))?;
+        let s3_cfg = base.join("s3.json");
+        fs::write(
+            &s3_cfg,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "backend": "s3",
+                "options": { "bucket": "b", "endpoint": "https://s3.example.test" }
+            }))?,
+        )?;
+        let binding = Binding::new("direct-s3", "chunk-inst", "chunk-root")
+            .map_err(|_| anyhow::anyhow!("binding"))?;
+        let route = DirectS3RouteConfig {
+            schema: 1,
+            enabled: true,
+            binding: binding.clone(),
+            destination_digest: "4".repeat(64),
+            repo_id: "1".repeat(64),
+            owner_incarnation: "2".repeat(64),
+            remote_epoch: "3".repeat(64),
+            expected_selection_revision: 0,
+            expected_policy_revision: 1,
+            expected_split_revision: 0,
+            pack_target_bytes: 16 * 1024 * 1024,
+            limits: RouteLimitsConfig::standard_large(),
+            policy: policy_with_revision(
+                &Policy::new(binding.clone(), Effective::default(), vec![])
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+                1,
+            )?,
+            split: LargeFileSplitPolicyV2::off(binding),
+            key_params: None,
+            master_key_env: None,
+        };
+        route.save_atomic(&s3_st)?;
+        let s3_upd = workspace_explorer_policy_set_rule_with_storage(
+            &s3_ws,
+            &s3_st,
+            Some(&s3_cfg),
+            ProcessorRuleEditInput {
+                expected_revision: 1,
+                expected_split_revision: 0,
+                kind: Kind::Directory,
+                path: "Large".into(),
+                compression: CompressionChoice::Inherit,
+                content_crypt: TriBoolChoice::Inherit,
+                self_preview: TriBoolChoice::Inherit,
+                split: SplitChoice::parse("rclone", Some(1024 * MIB), Some(1024 * MIB))?,
+            },
+            TriBoolChoice::Off,
+            Some("Large"),
+        )?;
+        assert_eq!(s3_upd["target"]["effective"]["split_threshold_bytes"], 1024 * MIB);
+        assert_eq!(s3_upd["target"]["effective"]["split_part_bytes"], 1024 * MIB);
+        let s3_reloaded = DirectS3RouteConfig::load_if_present(&s3_st)?.expect("route");
+        assert_eq!(
+            s3_reloaded.split.rules()[0].setting,
+            SplitSettingV2::Configured {
+                format: SplitFormatV2::RcloneSimpleJson,
+                threshold_bytes: 1024 * MIB,
+                part_bytes: 1024 * MIB,
+            }
+        );
         Ok(())
     }
 }

@@ -1,10 +1,14 @@
 //! Single source of truth for Sync-Daemon -> Desktop structured events.
 //!
-//! Supports two transports transparently:
+//! Supports two distinct modes (zero silent fallback when pipe IPC is configured):
 //! 1. **Binary Named Event Pipe (`CSAE` v1)** — atomic 12-byte length-prefixed
 //!    frames written over a Windows named pipe (`\\.\pipe\cloudsync-events-*`),
-//!    completely decoupled from diagnostic `stderr` logs.
-//! 2. **CLI stdout fallback** — exact human-readable single-line protocol
+//!    completely decoupled from diagnostic `stderr` logs. When
+//!    `CLOUDSYNC_EVENT_PIPE` is set, connection or write failures fail closed:
+//!    the error is logged to `stderr`, the sink transitions to `Failed`, and
+//!    protocol events are NEVER downgraded to `stdout`.
+//! 2. **Standalone CLI stdout output** — used only when `CLOUDSYNC_EVENT_PIPE`
+//!    is unset/absent, emitting exact human-readable single-line output
 //!    (`SYNC START`, `SYNC OK`, `SYNC PAUSED`, `SYNC RESUMED`, `SYNC STATUS {...}`,
 //!    `SYNC ERROR ...`, `SYNC SUMMARY {...}`, `ACTIVITY {...}`, `TRANSFER {...}`,
 //!    `DETACH START/OK/ERROR`, `STARTUP ERROR {...}`) serialized under a single
@@ -232,19 +236,23 @@ fn open_event_pipe(pipe_path: &str) -> Result<std::fs::File> {
 enum SinkMode {
     Stdout,
     BinaryPipe(Box<dyn Write + Send>),
+    /// Fail-closed terminal state entered when `CLOUDSYNC_EVENT_PIPE` fails to
+    /// connect or disconnects mid-run. Subsequent protocol writes are dropped
+    /// instead of ever falling back to `stdout`.
+    Failed(String),
     #[cfg(test)]
     TextBuffer(Box<dyn Write + Send>),
 }
 
-/// Thread-safe event sink supporting binary `CSAE` v1 pipe framing and atomic
-/// single-line stdout fallback.
+/// Thread-safe event sink supporting binary `CSAE` v1 pipe framing (fail-closed)
+/// and standalone CLI single-line stdout output.
 pub struct EventSink {
     mode: Mutex<SinkMode>,
     stdout_lock: Mutex<()>,
 }
 
 impl EventSink {
-    /// Create a sink targeting standard output (CLI fallback mode).
+    /// Create a sink targeting standard output (standalone CLI mode only).
     pub fn stdout() -> Self {
         Self {
             mode: Mutex::new(SinkMode::Stdout),
@@ -274,28 +282,58 @@ impl EventSink {
         *guard = SinkMode::BinaryPipe(Box::new(writer));
     }
 
+    fn set_failed(&self, reason: String) {
+        let mut guard = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = SinkMode::Failed(reason);
+    }
+
     /// Return `true` when connected to a binary `CSAE` v1 event pipe sink.
     pub fn is_binary_connected(&self) -> bool {
         let guard = self.mode.lock().unwrap_or_else(|e| e.into_inner());
         matches!(*guard, SinkMode::BinaryPipe(_))
     }
 
+    /// Return `true` when binary pipe IPC failed or disconnected (fail-closed).
+    pub fn is_failed(&self) -> bool {
+        let guard = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(*guard, SinkMode::Failed(_))
+    }
+
+    /// Return the last binary pipe IPC failure reason, if in `Failed` state.
+    pub fn failure_reason(&self) -> Option<String> {
+        let guard = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            SinkMode::Failed(reason) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
     fn emit(&self, kind: EventKind, binary_payload: &Value, text_lines: &[String]) {
         let mut guard = self.mode.lock().unwrap_or_else(|e| e.into_inner());
         match &mut *guard {
             SinkMode::BinaryPipe(writer) => {
-                if let Ok(json_bytes) = serde_json::to_vec(binary_payload) {
-                    if let Ok(frame) = encode_frame(kind, &json_bytes) {
-                        if writer.write_all(&frame).is_ok() && writer.flush().is_ok() {
-                            return;
-                        }
-                    }
+                let write_result = serde_json::to_vec(binary_payload)
+                    .context("serialize CSAE event payload")
+                    .and_then(|json_bytes| encode_frame(kind, &json_bytes))
+                    .and_then(|frame| {
+                        writer
+                            .write_all(&frame)
+                            .and_then(|()| writer.flush())
+                            .context("write CSAE event frame to binary pipe")
+                    });
+                if let Err(err) = write_result {
+                    // Fail closed: NEVER silently downgrade to stdout on pipe write
+                    // failure or disconnect. Log to stderr and drop future events.
+                    let reason = format!("{err:#}");
+                    eprintln!(
+                        "Binary event pipe IPC failed ({reason}); dropping protocol event (stdout fallback forbidden)"
+                    );
+                    *guard = SinkMode::Failed(reason);
                 }
-                // Pipe write failed (e.g. desktop disconnected): downgrade to stdout
-                // so subsequent events remain observable without spinning on broken pipe.
-                *guard = SinkMode::Stdout;
-                drop(guard);
-                self.write_stdout_lines(text_lines);
+            }
+            SinkMode::Failed(_) => {
+                // Fail closed: stdout fallback is strictly forbidden once binary
+                // pipe IPC failed to connect or disconnected mid-run.
             }
             SinkMode::Stdout => {
                 drop(guard);
@@ -535,18 +573,28 @@ static ENV_AUTO_INIT: Once = Once::new();
 fn global_sink() -> &'static EventSink {
     let sink = GLOBAL_SINK.get_or_init(EventSink::stdout);
     ENV_AUTO_INIT.call_once(|| {
-        if !sink.is_binary_connected() {
+        if !sink.is_binary_connected() && !sink.is_failed() {
             if let Ok(pipe_path) = std::env::var(EVENT_PIPE_ENV) {
                 let trimmed = pipe_path.trim();
                 if !trimmed.is_empty() {
-                    if let Err(err) = connect_global_event_pipe(sink, trimmed) {
-                        eprintln!("Binary event pipe unavailable ({err:#}); using stdout fallback");
+                    if let Err(err) = connect_event_pipe_fail_closed(sink, trimmed) {
+                        eprintln!(
+                            "Binary event pipe IPC failed to connect ({err:#}); refusing stdout fallback"
+                        );
                     }
                 }
             }
         }
     });
     sink
+}
+
+fn connect_event_pipe_fail_closed(sink: &EventSink, pipe_path: &str) -> Result<()> {
+    if let Err(err) = connect_global_event_pipe(sink, pipe_path) {
+        sink.set_failed(format!("{err:#}"));
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn connect_global_event_pipe(sink: &EventSink, pipe_path: &str) -> Result<()> {
@@ -567,17 +615,23 @@ fn connect_global_event_pipe(sink: &EventSink, pipe_path: &str) -> Result<()> {
 /// Initialize the process-wide `CSAE` v1 binary event pipe sink.
 ///
 /// Connects to the desktop's named pipe (typically `\\.\pipe\cloudsync-events-*`).
-/// Once connected, all `emit_*` functions write atomic `CSAE` v1 binary frames
-/// instead of stdout lines.
+/// Once connected, all `emit_*` functions write atomic `CSAE` v1 binary frames.
+/// If connection fails, the global sink enters the fail-closed `Failed` state and
+/// NEVER falls back to `stdout`.
 pub fn init_event_pipe(pipe_path: &str) -> Result<()> {
     let sink = GLOBAL_SINK.get_or_init(EventSink::stdout);
-    connect_global_event_pipe(sink, pipe_path)
+    if let Err(err) = connect_event_pipe_fail_closed(sink, pipe_path) {
+        eprintln!("Binary event pipe IPC failed to connect ({err:#}); refusing stdout fallback");
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Initialize the binary event pipe from `CLOUDSYNC_EVENT_PIPE` if set.
 ///
 /// Returns `Ok(true)` if the environment variable was set and the pipe connected,
-/// `Ok(false)` if the variable was unset or empty, or `Err(_)` if connection failed.
+/// `Ok(false)` if the variable was unset or empty, or `Err(_)` if connection failed
+/// (in which case the global sink is marked `Failed` and stdout fallback is refused).
 pub fn init_event_pipe_from_env() -> Result<bool> {
     match std::env::var(EVENT_PIPE_ENV) {
         Ok(value) if !value.trim().is_empty() => {
@@ -592,6 +646,12 @@ pub fn init_event_pipe_from_env() -> Result<bool> {
 /// binary `CSAE` v1 event pipe.
 pub fn is_event_pipe_connected() -> bool {
     global_sink().is_binary_connected()
+}
+
+/// Return `true` if the global emitter failed to connect or disconnected and is
+/// currently in fail-closed mode (dropping events instead of writing to stdout).
+pub fn is_event_pipe_failed() -> bool {
+    global_sink().is_failed()
 }
 
 pub fn emit_sync_start() {
@@ -949,5 +1009,91 @@ mod tests {
         assert_eq!(frames[1].0, EventKind::Activity);
         assert_eq!(frames[1].1["path"], "hello.txt");
         assert_eq!(frames[2], (EventKind::SyncLifecycle, json!({"event": "sync_ok"})));
+    }
+
+    #[test]
+    fn broken_binary_pipe_fails_closed_without_stdout_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BrokenWriter {
+            attempts: Arc<AtomicUsize>,
+            fail_on_flush: bool,
+        }
+
+        impl Write for BrokenWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                if self.fail_on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "simulated broken event pipe",
+                    ))
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_on_flush {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "simulated broken event pipe on flush",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        // Write failure transitions sink to Failed and drops subsequent writes.
+        let write_attempts = Arc::new(AtomicUsize::new(0));
+        let sink = EventSink::binary_writer(BrokenWriter {
+            attempts: write_attempts.clone(),
+            fail_on_flush: false,
+        });
+        assert!(sink.is_binary_connected());
+        assert!(!sink.is_failed());
+        sink.emit_sync_start();
+        assert!(!sink.is_binary_connected());
+        assert!(sink.is_failed());
+        assert!(sink
+            .failure_reason()
+            .unwrap_or_default()
+            .contains("simulated broken event pipe"));
+        assert_eq!(write_attempts.load(Ordering::SeqCst), 1);
+
+        // Subsequent events must NOT touch the broken writer and must stay in Failed (never Stdout).
+        sink.emit_sync_ok();
+        sink.emit_sync_error("must never reach stdout");
+        assert!(!sink.is_binary_connected());
+        assert!(sink.is_failed());
+        assert_eq!(write_attempts.load(Ordering::SeqCst), 1);
+
+        // Flush failure also fails closed.
+        let flush_attempts = Arc::new(AtomicUsize::new(0));
+        let flush_sink = EventSink::binary_writer(BrokenWriter {
+            attempts: flush_attempts.clone(),
+            fail_on_flush: true,
+        });
+        flush_sink.emit_sync_start();
+        assert!(flush_sink.is_failed());
+        assert!(flush_sink
+            .failure_reason()
+            .unwrap_or_default()
+            .contains("on flush"));
+        flush_sink.emit_activity("ignored.txt", "upload", ItemKind::File, 1, 2);
+        assert_eq!(flush_attempts.load(Ordering::SeqCst), 1);
+
+        // Failed initial pipe connect marks the sink Failed (never Stdout) and returns Err.
+        let connect_sink = EventSink::stdout();
+        let missing_pipe = format!(
+            r"\\.\pipe\cloudsync-events-does-not-exist-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        assert!(connect_event_pipe_fail_closed(&connect_sink, &missing_pipe).is_err());
+        assert!(!connect_sink.is_binary_connected());
+        assert!(connect_sink.is_failed());
+        connect_sink.emit_sync_error("must be dropped, never printed to stdout");
+        assert!(connect_sink.is_failed());
     }
 }

@@ -277,6 +277,138 @@ struct MockCloudMedia {
     ~MockCloudMedia() { shutdown(); }
 };
 
+struct MockNamedPipeCloudMedia {
+    std::atomic<bool> stop{false};
+    std::wstring pipe_name;
+    std::thread worker;
+    std::vector<BYTE> png;
+    std::atomic<int> version_hits{0};
+    std::atomic<int> thumbnail_hits{0};
+    std::atomic<int> auth_failures{0};
+    std::atomic<int> body_mode{0};
+
+    bool start(const std::wstring& name, const std::vector<BYTE>& png_bytes) {
+        pipe_name = name;
+        png = png_bytes;
+        if (pipe_name.empty() || png.empty()) return false;
+        worker = std::thread([this] { serve(); });
+        // Wait briefly until first pipe instance is created.
+        for (int i = 0; i < 50; ++i) {
+            if (WaitNamedPipeW(pipe_name.c_str(), 20)) break;
+            Sleep(10);
+        }
+        return true;
+    }
+    static void write_all(HANDLE pipe, const char* data, size_t size) {
+        size_t sent = 0;
+        while (sent < size) {
+            DWORD written = 0;
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(size - sent, 65536u));
+            if (!WriteFile(pipe, data + sent, chunk, &written, nullptr) || written == 0) break;
+            sent += written;
+        }
+    }
+    void respond(HANDLE pipe, int status, const char* reason, const std::string& content_type, const std::string& body, const char* source = nullptr) {
+        std::string head = "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\nContent-Type: " + content_type + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+        if (source) head += std::string("x-cloudsync-thumbnail-source: ") + source + "\r\n";
+        head += "Connection: close\r\n\r\n";
+        write_all(pipe, head.data(), head.size());
+        if (!body.empty()) write_all(pipe, body.data(), body.size());
+    }
+    void respond_framed(HANDLE pipe, const std::string& content_type, const std::string& body, const char* source, int mode) {
+        std::string head = "HTTP/1.1 200 OK\r\nContent-Type: " + content_type + "\r\n";
+        if (source) head += std::string("x-cloudsync-thumbnail-source: ") + source + "\r\n";
+        const bool chunked = mode == 3 || mode == 4 || mode == 9;
+        if (chunked) head += "Transfer-Encoding: chunked\r\n";
+        else if (mode == 6) head += "Content-Length: " + std::to_string(body.size()) + "\r\nContent-Length: " + std::to_string(body.size() + 17) + "\r\n";
+        else if (mode == 7) head += "Content-Length: " + std::to_string(body.size()) + "x\r\n";
+        else if (mode == 8) head += "Content-Length: 0\r\n";
+        else head += "Content-Length: " + std::to_string(mode == 5 ? 8u * 1024u * 1024u + 1 : body.size() + 17) + "\r\n";
+        head += "Connection: close\r\n\r\n";
+        write_all(pipe, head.data(), head.size());
+        if (!chunked) { if (mode != 8) write_all(pipe, body.data(), body.size()); return; }
+        auto send_chunk = [&](const char* data, size_t size) {
+            char length[32]{};
+            sprintf_s(length, "%zx\r\n", size);
+            write_all(pipe, length, strlen(length));
+            write_all(pipe, data, size);
+            write_all(pipe, "\r\n", 2);
+        };
+        const size_t first = body.size() / 2;
+        send_chunk(body.data(), first);
+        send_chunk(body.data() + first, body.size() - first);
+        if (mode == 9) {
+            const std::string padding(64u * 1024u, '\0');
+            for (size_t offered = body.size(); offered <= 8u * 1024u * 1024u; offered += padding.size())
+                send_chunk(padding.data(), padding.size());
+        }
+        if (mode == 3 || mode == 9) write_all(pipe, "0\r\n\r\n", 5);
+    }
+    void handle(HANDLE pipe) {
+        std::string request;
+        char buffer[4096];
+        while (request.find("\r\n\r\n") == std::string::npos && request.size() < 65536) {
+            DWORD n = 0;
+            if (!ReadFile(pipe, buffer, sizeof(buffer), &n, nullptr) || n == 0) break;
+            request.append(buffer, static_cast<size_t>(n));
+        }
+        if (request.empty()) return;
+        auto first_end = request.find("\r\n");
+        auto first = request.substr(0, first_end);
+        auto first_space = first.find(' ');
+        auto last_space = first.rfind(' ');
+        if (first_space == std::string::npos || last_space == std::string::npos || last_space <= first_space) return;
+        auto path = first.substr(first_space + 1, last_space - first_space - 1);
+        auto authorized = request.find("Authorization: Bearer " + utf8(kToken)) != std::string::npos;
+        if (!authorized) {
+            ++auth_failures;
+            respond(pipe, 401, "Unauthorized", "text/plain", "Unauthorized");
+            return;
+        }
+        if (path.rfind("/v1/thumbnail/version?", 0) == 0) {
+            ++version_hits;
+            std::string body = std::string(64, 'a') + "\n1700000000000000000\n123\n";
+            respond(pipe, 200, "OK", "application/vnd.cloudsync.thumbnail-version.v1", body);
+            return;
+        }
+        if (path.rfind("/v1/thumbnail?", 0) == 0) {
+            ++thumbnail_hits;
+            auto image = std::string(reinterpret_cast<const char*>(png.data()), png.size());
+            int mode = body_mode.load();
+            if (mode >= 2 && mode <= 9) respond_framed(pipe, "image/png", image, "cloud", mode);
+            else respond(pipe, 200, "OK", "image/png", image, "cloud");
+            return;
+        }
+        respond(pipe, 404, "Not Found", "text/plain", "not found");
+    }
+    void serve() {
+        HANDLE pipe = CreateNamedPipeW(
+            pipe_name.c_str(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            16, 65536, 65536, 0, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) return;
+        while (!stop.load()) {
+            BOOL connected = ConnectNamedPipe(pipe, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
+            if (connected && !stop.load()) {
+                handle(pipe);
+                FlushFileBuffers(pipe);
+            }
+            DisconnectNamedPipe(pipe);
+        }
+        CloseHandle(pipe);
+    }
+    void shutdown() {
+        stop.store(true);
+        if (!pipe_name.empty()) {
+            HANDLE wake = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (wake != INVALID_HANDLE_VALUE) CloseHandle(wake);
+        }
+        if (worker.joinable()) worker.join();
+    }
+    ~MockNamedPipeCloudMedia() { shutdown(); }
+};
+
 std::vector<BYTE> protect_secret(const std::wstring& secret) {
     DATA_BLOB input{static_cast<DWORD>(secret.size() * sizeof(wchar_t)), reinterpret_cast<BYTE*>(const_cast<wchar_t*>(secret.data()))}, output{};
     if (!CryptProtectData(&input, L"CloudSyncThumbnailTest", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output)) throw std::runtime_error("CryptProtectData failed");
@@ -586,6 +718,79 @@ int wmain(int argc, wchar_t** argv) {
                 require(FAILED(hr) && bmp == nullptr, "default-icon/uniform/fallback/unsupported media was not rejected");
             }
             std::cout << "THUMBNAIL_MEDIA_AUTHENTICITY_PASS authentic_managed_mp4=1 rejected_default_icon=1 rejected_uniform_black=1 rejected_fallback_header=1 rejected_unsupported_txt=1\n";
+        }
+
+        // 4d. Named-pipe transport: when "pipe" is present in cloud-media.endpoint.json,
+        // CloudSyncThumbnail.dll uses the Windows named pipe exclusively (verifying
+        // GetNamedPipeServerProcessId == endpoint.pid), handles Content-Length & chunked
+        // framing, and fails closed without falling back to TCP on invalid pipe or dead PID.
+        {
+            const std::wstring pipe_name = L"\\\\.\\pipe\\cloudsync-media-test-" + std::to_wstring(GetCurrentProcessId());
+            MockNamedPipeCloudMedia pipe_mock;
+            require(pipe_mock.start(pipe_name, mock.png), "mock named-pipe cloud media server could not start");
+            auto write_endpoint = [&](const std::wstring& pipe_val, DWORD pid_val) {
+                std::ofstream endpoint(state / L"cloud-media.endpoint.json", std::ios::binary | std::ios::trunc);
+                endpoint << "{\"version\":1,\"port\":" << mock.port << ",\"pid\":" << pid_val
+                         << ",\"pipe\":\"" << json_escape(pipe_val)
+                         << "\",\"profile\":\"" << utf8(profile)
+                         << "\",\"root\":\"" << json_escape(canonical_root.wstring()) << "\"}\n";
+            };
+            write_endpoint(pipe_name, GetCurrentProcessId());
+            const int tcp_before = mock.thumbnail_hits.load();
+            {
+                auto provider = make_provider(get_class);
+                ComPtr<IShellItem> item;
+                check(SHCreateItemFromParsingName(photo.c_str(), nullptr, IID_PPV_ARGS(&item)));
+                check(provider.initialize(item.Get()));
+                HBITMAP bitmap = nullptr;
+                WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+                check(provider.provider->GetThumbnail(256, &bitmap, &alpha));
+                check_bitmap(bitmap, 64, 32);
+                DeleteObject(bitmap);
+                require(pipe_mock.version_hits.load() == 1, "named pipe path did not request /v1/thumbnail/version");
+                require(pipe_mock.thumbnail_hits.load() == 1, "named pipe path did not request /v1/thumbnail");
+                require(pipe_mock.auth_failures.load() == 0, "named pipe auth failed");
+                require(mock.thumbnail_hits.load() == tcp_before, "named pipe endpoint unexpectedly hit TCP");
+            }
+            for (int mode : {2, 3, 4, 5, 6, 7, 8, 9}) {
+                pipe_mock.body_mode.store(mode);
+                auto provider = make_provider(get_class);
+                ComPtr<IShellItem> item;
+                check(SHCreateItemFromParsingName(photo.c_str(), nullptr, IID_PPV_ARGS(&item)));
+                check(provider.initialize(item.Get()));
+                HBITMAP bitmap = nullptr;
+                WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+                auto hr = provider.provider->GetThumbnail(256, &bitmap, &alpha);
+                pipe_mock.body_mode.store(0);
+                if (mode == 3) { check(hr); check_bitmap(bitmap, 64, 32); DeleteObject(bitmap); }
+                else { require(FAILED(hr) && bitmap == nullptr, "named pipe framing fault returned a bitmap"); }
+            }
+            // Invalid pipe prefix, empty pipe field, and unreachable valid pipe must ALL fail closed
+            // and NEVER silently fall back to TCP.
+            for (const std::wstring& bad_pipe : {
+                     std::wstring(L"\\\\.\\pipe\\untrusted-other-1234"),
+                     std::wstring(L""),
+                     std::wstring(L"\\\\.\\pipe\\cloudsync-media-nonexistent-") + std::to_wstring(GetCurrentProcessId())}) {
+                write_endpoint(bad_pipe, GetCurrentProcessId());
+                auto provider = make_provider(get_class);
+                ComPtr<IShellItem> item;
+                check(SHCreateItemFromParsingName(photo.c_str(), nullptr, IID_PPV_ARGS(&item)));
+                check(provider.initialize(item.Get()));
+                HBITMAP bitmap = nullptr;
+                WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+                auto hr = provider.provider->GetThumbnail(256, &bitmap, &alpha);
+                if (bitmap) DeleteObject(bitmap);
+                require(FAILED(hr) && bitmap == nullptr, "invalid/empty/unreachable pipe did not fail closed");
+                require(mock.thumbnail_hits.load() == tcp_before, "pipe failure fell back to TCP");
+            }
+            pipe_mock.shutdown();
+            // Restore TCP-only endpoint for optional --live test.
+            {
+                std::ofstream endpoint(state / L"cloud-media.endpoint.json", std::ios::binary | std::ios::trunc);
+                endpoint << "{\"version\":1,\"port\":" << mock.port << ",\"pid\":" << GetCurrentProcessId() << ",\"profile\":\"" << utf8(profile)
+                         << "\",\"root\":\"" << json_escape(canonical_root.wstring()) << "\"}\n";
+            }
+            std::cout << "THUMBNAIL_NAMED_PIPE_PASS pipe_version=1 pipe_chunked=1 pipe_framing_denied=7 pipe_fail_closed=3\n";
         }
         std::cout << "PASS: cloud thumbnail fetch (snapshot + version-bound 256px request), bearer auth, offline-placeholder no-hydration failure, local WIC fallback, local-first inside WPS root, anti-default-icon media authenticity\n";
 

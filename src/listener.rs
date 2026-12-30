@@ -1,18 +1,49 @@
 use anyhow::{ensure, Result};
 use std::path::PathBuf;
 
+pub const MEDIA_PIPE_PREFIX: &str = r"\\.\pipe\cloudsync-media-";
+
 #[derive(Clone, Debug)]
 pub struct ListenOptions {
     pub tcp: Option<String>,
     pub unix: Option<PathBuf>,
     pub unix_mode: u32,
+    pub pipe: Option<String>,
 }
+
+pub fn validate_media_pipe_name(name: &str) -> Result<()> {
+    ensure!(
+        name.starts_with(MEDIA_PIPE_PREFIX),
+        "named pipe must start with {MEDIA_PIPE_PREFIX}"
+    );
+    let suffix = &name[MEDIA_PIPE_PREFIX.len()..];
+    ensure!(
+        !suffix.is_empty() && suffix.len() <= 128,
+        "named pipe suffix has invalid length"
+    );
+    ensure!(
+        suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "named pipe suffix must contain only ASCII alphanumeric, '-' or '_'"
+    );
+    Ok(())
+}
+
 impl ListenOptions {
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.tcp.is_some() || self.unix.is_some(), "no listener configured");
+        ensure!(
+            self.tcp.is_some() || self.unix.is_some() || self.pipe.is_some(),
+            "no listener configured"
+        );
         ensure!(self.unix_mode <= 0o777, "invalid socket permissions");
         #[cfg(not(unix))]
         ensure!(self.unix.is_none(), "Unix domain sockets require a Unix-like server");
+        #[cfg(not(windows))]
+        ensure!(self.pipe.is_none(), "Windows named pipes require a Windows server");
+        if let Some(pipe) = &self.pipe {
+            validate_media_pipe_name(pipe)?;
+        }
         Ok(())
     }
 }
@@ -91,6 +122,190 @@ mod unix {
 #[cfg(unix)]
 pub use unix::bind_socket;
 
+#[cfg(windows)]
+mod windows_pipe {
+    use super::validate_media_pipe_name;
+    use anyhow::{ensure, Context, Result};
+    use std::{ffi::c_void, ptr::null_mut, time::Duration};
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, LocalFree, HANDLE},
+        Security::{
+            Authorization::{
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                SDDL_REVISION_1,
+            },
+            GetTokenInformation, IsValidSid, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+            TOKEN_USER,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalGuard(*mut c_void);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn current_user_sid_string() -> Result<String> {
+        unsafe {
+            let mut token: HANDLE = null_mut();
+            ensure!(
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0
+                    && !token.is_null(),
+                "cannot open process token for pipe ACL"
+            );
+            let token = HandleGuard(token);
+            let mut size = 0u32;
+            GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut size);
+            ensure!(size > 0 && size <= 65536, "invalid process token SID size");
+            let words = (size as usize + std::mem::size_of::<usize>() - 1)
+                / std::mem::size_of::<usize>();
+            let mut buf = vec![0usize; words];
+            ensure!(
+                GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), size, &mut size)
+                    != 0,
+                "cannot read process token user SID"
+            );
+            let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
+            ensure!(!sid.is_null() && IsValidSid(sid) != 0, "invalid user SID");
+            let mut ptr = null_mut();
+            ensure!(
+                ConvertSidToStringSidW(sid, &mut ptr) != 0 && !ptr.is_null(),
+                "cannot format user SID"
+            );
+            let _free = LocalGuard(ptr.cast());
+            let mut len = 0usize;
+            while len < 512 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            ensure!(len < 512, "invalid user SID string");
+            let s = String::from_utf16(std::slice::from_raw_parts(ptr, len))?;
+            ensure!(
+                s.starts_with("S-")
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || b == b'S' || b == b'-'),
+                "invalid user SID string"
+            );
+            Ok(s)
+        }
+    }
+
+    fn build_pipe_sddl_wide() -> Result<Vec<u16>> {
+        let user_sid = current_user_sid_string()?;
+        // Protected DACL granting full access ONLY to current user SID and
+        // NT AUTHORITY\SYSTEM, plus Low mandatory label so low-integrity COM
+        // surrogates (dllhost.exe) running as the same user can connect.
+        let sddl = format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)S:(ML;;NW;;;LW)");
+        Ok(sddl.encode_utf16().chain(std::iter::once(0)).collect())
+    }
+
+    fn create_pipe_instance(
+        pipe_name: &str,
+        sddl_wide: &[u16],
+        first: bool,
+    ) -> std::io::Result<NamedPipeServer> {
+        unsafe {
+            let mut sd: *mut c_void = null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            ) == 0
+                || sd.is_null()
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let _sd_guard = LocalGuard(sd);
+            let mut sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            ServerOptions::new()
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .max_instances(32)
+                .create_with_security_attributes_raw(
+                    pipe_name,
+                    (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+                )
+        }
+    }
+
+    pub struct NamedPipeListener {
+        pipe_name: String,
+        sddl_wide: Vec<u16>,
+        next: Option<NamedPipeServer>,
+    }
+
+    pub fn bind_pipe(pipe_name: &str) -> Result<NamedPipeListener> {
+        validate_media_pipe_name(pipe_name)?;
+        let sddl_wide = build_pipe_sddl_wide()?;
+        let first = create_pipe_instance(pipe_name, &sddl_wide, true)
+            .with_context(|| format!("bind Windows named pipe {pipe_name}"))?;
+        Ok(NamedPipeListener {
+            pipe_name: pipe_name.to_owned(),
+            sddl_wide,
+            next: Some(first),
+        })
+    }
+
+    impl axum::serve::Listener for NamedPipeListener {
+        type Io = NamedPipeServer;
+        type Addr = String;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            loop {
+                let server = match self.next.take() {
+                    Some(s) => s,
+                    None => match create_pipe_instance(&self.pipe_name, &self.sddl_wide, false) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    },
+                };
+                match server.connect().await {
+                    Ok(()) => {
+                        self.next =
+                            create_pipe_instance(&self.pipe_name, &self.sddl_wide, false).ok();
+                        return (server, self.pipe_name.clone());
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        }
+
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            Ok(self.pipe_name.clone())
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use windows_pipe::{bind_pipe, NamedPipeListener};
+
 pub async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -100,4 +315,85 @@ pub async fn shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_media_pipe_name_checks_prefix_and_chars() {
+        assert!(validate_media_pipe_name(r"\\.\pipe\cloudsync-media-0123456789abcdef0123456789abcdef").is_ok());
+        assert!(validate_media_pipe_name(r"\\.\pipe\cloudsync-media-test_1-2").is_ok());
+        assert!(validate_media_pipe_name(r"\\.\pipe\cloudsync-media-").is_err());
+        assert!(validate_media_pipe_name(r"\\.\pipe\other-1234").is_err());
+        assert!(validate_media_pipe_name(r"\\.\pipe\cloudsync-media-..\escape").is_err());
+        assert!(validate_media_pipe_name(r"\\.\pipe\cloudsync-media-a\b").is_err());
+        assert!(validate_media_pipe_name(r"\\.\pipe\cloudsync-media-a..b").is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_named_pipe_serves_axum_http_get() -> Result<()> {
+        use axum::{routing::get, Router};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::windows::named_pipe::ClientOptions,
+            sync::watch,
+        };
+
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let pipe_name = format!(r"\\.\pipe\cloudsync-media-{suffix}");
+        let opts = ListenOptions {
+            tcp: None,
+            unix: None,
+            unix_mode: 0o660,
+            pipe: Some(pipe_name.clone()),
+        };
+        opts.validate()?;
+
+        let listener = bind_pipe(&pipe_name)?;
+        // First-instance exclusivity: binding the same pipe name again must fail.
+        assert!(bind_pipe(&pipe_name).is_err());
+
+        let app = Router::new().route("/v1/ping", get(|| async { "pong-over-pipe" }));
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.wait_for(|v| *v).await;
+                })
+                .await
+        });
+
+        let fetch = |pipe: String| async move {
+            let mut client = loop {
+                match ClientOptions::new().open(&pipe) {
+                    Ok(c) => break c,
+                    Err(e) if e.raw_os_error() == Some(231) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            client
+                .write_all(b"GET /v1/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await?;
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await?;
+            Ok::<String, anyhow::Error>(String::from_utf8(response)?)
+        };
+
+        let (r1, r2) = tokio::join!(fetch(pipe_name.clone()), fetch(pipe_name.clone()));
+        let r1 = r1?;
+        let r2 = r2?;
+        assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected r1: {r1:?}");
+        assert!(r1.ends_with("pong-over-pipe"), "unexpected r1 body: {r1:?}");
+        assert!(r2.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected r2: {r2:?}");
+        assert!(r2.ends_with("pong-over-pipe"), "unexpected r2 body: {r2:?}");
+
+        stop_tx.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(5), server_task).await???;
+        Ok(())
+    }
 }

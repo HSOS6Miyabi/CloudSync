@@ -15,6 +15,13 @@ enum class CliVerb { Get, SetDefault, SetRule, RemoveRule };
 enum class BackendKind { ManagedLocal, Wps365, DirectS3, Other };
 enum class PillTone { Neutral, Accent, Success, Warning };
 
+inline constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+inline constexpr uint64_t kDefaultSplitThresholdBytes = 1024ULL * kMiB;
+inline constexpr uint64_t kDefaultSplitPartBytes = 256ULL * kMiB;
+inline constexpr uint64_t kSplitPartGranularityMiB = 4ULL;
+inline constexpr uint64_t kMinSplitPartMiB = 4ULL;
+inline constexpr uint64_t kMaxSplitPartMiB = 4096ULL;
+
 struct EffectiveView {
     std::wstring compression = L"off";
     bool contentCrypt = false;
@@ -22,8 +29,8 @@ struct EffectiveView {
     bool selfPreview = false;
     std::wstring previewRoute = L"provider";
     std::wstring splitMode = L"off";
-    uint64_t splitThresholdBytes = 1073741824ULL;
-    uint64_t splitPartBytes = 268435456ULL;
+    uint64_t splitThresholdBytes = kDefaultSplitThresholdBytes;
+    uint64_t splitPartBytes = kDefaultSplitPartBytes;
 };
 
 struct RuleItem {
@@ -34,8 +41,8 @@ struct RuleItem {
     std::wstring pack = L"inherit";
     std::wstring selfPreview = L"inherit";
     std::wstring splitMode = L"inherit";
-    uint64_t splitThresholdBytes = 1073741824ULL;
-    uint64_t splitPartBytes = 268435456ULL;
+    uint64_t splitThresholdBytes = kDefaultSplitThresholdBytes;
+    uint64_t splitPartBytes = kDefaultSplitPartBytes;
 };
 
 struct TargetView {
@@ -85,6 +92,9 @@ struct CliRequest {
     std::wstring pack = L"inherit";
     std::wstring selfPreview = L"inherit";
     std::wstring splitMode = L"inherit";
+    bool hasSplitSizing = false;
+    uint64_t splitThresholdBytes = kDefaultSplitThresholdBytes;
+    uint64_t splitPartBytes = kDefaultSplitPartBytes;
     std::wstring target;
 };
 
@@ -163,6 +173,8 @@ inline std::wstring safe_cli_error(std::string const& raw, DWORD exitCode) {
     if (raw.find("must be disjoint") != std::string::npos || raw.find("workspace root unavailable") != std::string::npos || raw.find("state directory unavailable") != std::string::npos) return L"invalid-local-path";
     if (raw.find("parse storage configuration") != std::string::npos || raw.find("missing backend field") != std::string::npos) return L"storage-invalid";
     if (raw.find("storage") != std::string::npos && (raw.find("not found") != std::string::npos || raw.find("no such file") != std::string::npos || raw.find("cannot find") != std::string::npos)) return L"storage-unavailable";
+    if (raw.find("multiple of 4 MiB") != std::string::npos) return L"invalid-split-part-size";
+    if (raw.find("threshold must be greater than or equal") != std::string::npos) return L"invalid-split-threshold";
     if (raw.find("invalid") != std::string::npos || raw.find("reserved") != std::string::npos) return L"invalid-path-or-rule";
     return L"cli-exit-" + std::to_wstring(exitCode);
 }
@@ -198,12 +210,24 @@ inline std::wstring friendly_error(std::wstring const& code) {
     if (code == L"root-needs-default")
         return tr_text(L"Use 'Save workspace defaults' above to change the workspace root settings.",
                        L"工作区根目录请使用上方的“保存工作区默认策略”进行修改。");
+    if (code == L"invalid-split-part-size")
+        return tr_text(L"Chunk size must be a positive integer multiple of 4 MiB (e.g., 4, 16, 64, 256 MiB).",
+                       L"分片大小必须为 4 MiB 的正整数倍（例如 4、16、64、256 MiB）。");
+    if (code == L"invalid-split-threshold")
+        return tr_text(L"Split threshold must be greater than or equal to the chunk size.",
+                       L"触发阈值必须大于或等于分片大小。");
+    if (code == L"invalid-split-threshold-value")
+        return tr_text(L"Enter a valid positive integer split threshold in MiB.",
+                       L"请输入有效的正整数触发阈值（MiB）。");
     if (code == L"invalid-path-or-rule")
         return tr_text(L"Enter a valid relative workspace path (for example: archive/2026 or docs/report.pdf).",
                        L"请输入有效的工作区相对路径（例如 archive/2026 或 docs/report.pdf）。");
     if (code == L"invalid-local-path")
         return tr_text(L"The workspace or state directory path is unavailable. Reopen this workspace and try again.",
                        L"工作区或状态目录路径无效，请重新打开此工作区后重试。");
+    if (code == L"ipc-unavailable")
+        return tr_text(L"The desktop IPC channel is unavailable. Restart CloudSync or select 'Refresh policy' to retry.",
+                       L"桌面 IPC 通道不可用，请重启 CloudSync 或点击“刷新策略”重试。");
     if (code == L"companion-unavailable")
         return tr_text(L"Paired cloudsync.exe companion was not found next to CloudSyncDesktop.exe.",
                        L"未在桌面程序同目录找到配套的 cloudsync.exe。");
@@ -334,6 +358,10 @@ inline std::wstring build_cli_command(fs::path const& executable, CliRequest con
         if (!req.pack.empty() && req.pack != L"inherit") {
             command += L" --pack " + req.pack;
         }
+        if (req.hasSplitSizing && (req.splitMode == L"rclone" || req.splitMode == L"openlist")) {
+            command += L" --threshold-bytes " + std::to_wstring(req.splitThresholdBytes) +
+                       L" --part-bytes " + std::to_wstring(req.splitPartBytes);
+        }
     } else if (req.verb == CliVerb::SetRule) {
         command += L" --kind " + req.kind +
                    L" --path " + quote(req.path) +
@@ -343,6 +371,10 @@ inline std::wstring build_cli_command(fs::path const& executable, CliRequest con
                    L" --split " + req.splitMode;
         if (!req.pack.empty() && (req.surface == Surface::OrdinaryWorkspace || req.pack != L"inherit")) {
             command += L" --pack " + req.pack;
+        }
+        if (req.hasSplitSizing && (req.splitMode == L"rclone" || req.splitMode == L"openlist")) {
+            command += L" --threshold-bytes " + std::to_wstring(req.splitThresholdBytes) +
+                       L" --part-bytes " + std::to_wstring(req.splitPartBytes);
         }
     } else if (req.verb == CliVerb::RemoveRule) {
         command += L" --kind " + req.kind + L" --path " + quote(req.path);
@@ -356,10 +388,10 @@ inline std::wstring build_cli_command(fs::path const& executable, CliRequest con
 inline PolicySnapshot parse_policy_receipt(std::string const& rawOut);
 
 // desktop_ipc.h reports every failure as `false` plus a message.  Classify the
-// message so callers only fall back to spawning the CLI when the request never
-// reached (or was never executed by) the resident IPC server.
+// message so callers report transport failures directly (never falling back to
+// spawning the CLI / reading stdout) and flag lost mutation responses safely.
 enum class IpcFailureKind {
-    Transport,          // never delivered / never executed: CLI fallback is safe
+    Transport,          // never delivered / never executed: report ipc-unavailable
     TransportAfterSend, // delivered, response lost: a mutation may have applied
     Server,             // server executed the request and reported an error
 };
@@ -412,6 +444,10 @@ inline std::string build_ipc_policy_request(CliRequest const& req) {
         str(L"self_preview", req.selfPreview);
         str(L"split_mode", req.splitMode);
         if (!req.pack.empty() && req.pack != L"inherit") str(L"pack", req.pack);
+        if (req.hasSplitSizing && (req.splitMode == L"rclone" || req.splitMode == L"openlist")) {
+            obj.Insert(L"threshold_bytes", JsonVal::CreateNumberValue(static_cast<double>(req.splitThresholdBytes)));
+            obj.Insert(L"part_bytes", JsonVal::CreateNumberValue(static_cast<double>(req.splitPartBytes)));
+        }
     } else if (req.verb == CliVerb::SetRule) {
         str(L"kind", req.kind);
         str(L"path", req.path);
@@ -420,6 +456,10 @@ inline std::string build_ipc_policy_request(CliRequest const& req) {
         str(L"self_preview", req.selfPreview);
         str(L"split_mode", req.splitMode);
         if (!req.pack.empty()) str(L"pack", req.pack);
+        if (req.hasSplitSizing && (req.splitMode == L"rclone" || req.splitMode == L"openlist")) {
+            obj.Insert(L"threshold_bytes", JsonVal::CreateNumberValue(static_cast<double>(req.splitThresholdBytes)));
+            obj.Insert(L"part_bytes", JsonVal::CreateNumberValue(static_cast<double>(req.splitPartBytes)));
+        }
     } else if (req.verb == CliVerb::RemoveRule) {
         str(L"kind", req.kind);
         str(L"path", req.path);
@@ -428,42 +468,33 @@ inline std::string build_ipc_policy_request(CliRequest const& req) {
     return winrt::to_string(obj.Stringify());
 }
 
-enum class IpcPolicyOutcome { Done, FallbackToCli };
-
-// Ordinary-workspace processor policy over desktop IPC Channel B.  Returns
-// FallbackToCli only when the request was provably not executed by the server.
-inline IpcPolicyOutcome run_ipc(CliRequest const& req, PolicySnapshot& out) {
+// Ordinary-workspace processor policy strictly uses desktop IPC Channel B.
+// On ANY IPC failure (transport OR server error), fail closed and return the
+// error directly — NEVER fall back to spawning cloudsync.exe / reading stdout.
+inline PolicySnapshot run_ipc(CliRequest const& req) {
     std::string request;
     try {
         request = build_ipc_policy_request(req);
     } catch (...) {
-        return IpcPolicyOutcome::FallbackToCli;
+        return fail_snapshot(L"ipc-unavailable");
     }
     std::string response;
     std::wstring error;
     const bool ok = desktop_ipc::processor_policy_json(request, response, error, 60000);
     if (!request.empty()) SecureZeroMemory(request.data(), request.size());
     if (ok) {
-        out = parse_policy_receipt(response);
-        return IpcPolicyOutcome::Done;
+        return parse_policy_receipt(response);
     }
     switch (classify_ipc_failure(error)) {
         case IpcFailureKind::Transport:
-            desktop_ipc::record_fallback();
-            return IpcPolicyOutcome::FallbackToCli;
+            return fail_snapshot(L"ipc-unavailable");
         case IpcFailureKind::TransportAfterSend:
-            if (req.verb == CliVerb::Get) {
-                desktop_ipc::record_fallback();
-                return IpcPolicyOutcome::FallbackToCli;
-            }
-            out = fail_snapshot(L"mutation-uncertain");
-            return IpcPolicyOutcome::Done;
+            return fail_snapshot(req.verb == CliVerb::Get ? L"ipc-unavailable" : L"mutation-uncertain");
         case IpcFailureKind::Server:
         default: {
             std::string raw;
             try { raw = winrt::to_string(hstring(error)); } catch (...) {}
-            out = fail_snapshot(safe_cli_error(raw, 1));
-            return IpcPolicyOutcome::Done;
+            return fail_snapshot(safe_cli_error(raw, 1));
         }
     }
 }
@@ -496,11 +527,13 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
             return fail_snapshot(L"invalid-path-or-rule");
     }
 
-    // Ordinary workspaces: resident desktop IPC first; the CLI is the transport
-    // fallback only.  Managed Local keeps its isolated master-key CLI child.
+    // Ordinary workspaces strictly use resident desktop IPC (OP_PROCESSOR_POLICY)
+    // and fail closed on error — zero CLI/stdout fallback.
+    // Managed Local keeps its isolated CLOUDSYNC_MANAGED_MASTER process boundary
+    // because the ephemeral shared master key must never live inside the shared
+    // resident ipc-server process.
     if (req.surface == Surface::OrdinaryWorkspace) {
-        PolicySnapshot viaIpc;
-        if (run_ipc(req, viaIpc) == IpcPolicyOutcome::Done) return viaIpc;
+        return run_ipc(req);
     }
 
     auto executable = executable_dir() / L"cloudsync.exe";
@@ -798,6 +831,124 @@ inline std::wstring format_byte_size(uint64_t bytes) {
     return std::to_wstring(bytes) + L" B";
 }
 
+inline bool is_split_configured_mode(std::wstring const& mode) {
+    return mode == L"rclone_simple_json" || mode == L"rclone" ||
+           mode == L"open_list_folder" || mode == L"openlist";
+}
+
+inline std::wstring format_split_sizing_summary(uint64_t thresholdBytes, uint64_t partBytes) {
+    return tr_text(L"Threshold ≥ ", L"触发阈值 ≥ ") + format_byte_size(thresholdBytes) +
+           tr_text(L" · Part size ", L" · 分片大小 ") + format_byte_size(partBytes);
+}
+
+inline uint64_t bytes_to_mib_display(uint64_t bytes, uint64_t fallbackMiB) {
+    if (bytes < kMiB) return fallbackMiB;
+    return bytes / kMiB;
+}
+
+inline bool parse_positive_u64_mib(std::wstring const& raw, uint64_t& outMiB) {
+    size_t first = raw.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos) return false;
+    size_t last = raw.find_last_not_of(L" \t\r\n");
+    uint64_t acc = 0;
+    for (size_t i = first; i <= last; ++i) {
+        wchar_t c = raw[i];
+        if (c < L'0' || c > L'9') return false;
+        uint64_t digit = static_cast<uint64_t>(c - L'0');
+        if (acc > (UINT64_MAX - digit) / 10ULL) return false;
+        acc = acc * 10ULL + digit;
+    }
+    if (acc == 0) return false;
+    outMiB = acc;
+    return true;
+}
+
+inline std::wstring read_editable_combo_text(ComboBox const& combo) {
+    if (!combo) return L"";
+    std::wstring txt = std::wstring(combo.Text());
+    if (txt.find_first_not_of(L" \t\r\n") != std::wstring::npos) return txt;
+    if (auto item = combo.SelectedItem()) {
+        try { return std::wstring(unbox_value<hstring>(item)); } catch (...) {}
+    }
+    return txt;
+}
+
+inline void set_editable_combo_mib(ComboBox const& combo, uint64_t mib) {
+    if (!combo) return;
+    auto text = std::to_wstring(mib);
+    int foundIdx = -1;
+    auto items = combo.Items();
+    for (uint32_t i = 0; i < items.Size(); ++i) {
+        try {
+            if (std::wstring(unbox_value<hstring>(items.GetAt(i))) == text) {
+                foundIdx = static_cast<int>(i);
+                break;
+            }
+        } catch (...) {}
+    }
+    combo.SelectedIndex(foundIdx);
+    combo.Text(hstring(text));
+}
+
+inline ComboBox make_split_part_combobox(wchar_t const* automationId, std::wstring const& headerText) {
+    ComboBox combo;
+    combo.Header(box_value(hstring(headerText)));
+    combo.IsEditable(true);
+    combo.MinWidth(0);
+    combo.HorizontalAlignment(HorizontalAlignment::Stretch);
+    combo.PlaceholderText(L"256");
+    Automation::AutomationProperties::SetAutomationId(combo, automationId);
+    Automation::AutomationProperties::SetName(combo, hstring(headerText));
+    for (wchar_t const* preset : {L"4", L"16", L"32", L"64", L"128", L"256", L"512", L"1024"}) {
+        combo.Items().Append(box_value(hstring(preset)));
+    }
+    set_editable_combo_mib(combo, kDefaultSplitPartBytes / kMiB);
+    return combo;
+}
+
+inline TextBox make_split_threshold_textbox(wchar_t const* automationId, std::wstring const& headerText) {
+    TextBox tb;
+    tb.Header(box_value(hstring(headerText)));
+    tb.MinWidth(0);
+    tb.HorizontalAlignment(HorizontalAlignment::Stretch);
+    tb.PlaceholderText(L"1024");
+    tb.Text(std::to_wstring(kDefaultSplitThresholdBytes / kMiB));
+    Automation::AutomationProperties::SetAutomationId(tb, automationId);
+    Automation::AutomationProperties::SetName(tb, hstring(headerText));
+    return tb;
+}
+
+inline bool validate_split_inputs(
+    ComboBox const& partCombo,
+    TextBox const& thresholdBox,
+    uint64_t& outThresholdBytes,
+    uint64_t& outPartBytes,
+    std::wstring& outErrCode)
+{
+    uint64_t partMiB = 0;
+    if (!parse_positive_u64_mib(read_editable_combo_text(partCombo), partMiB) ||
+        partMiB < kMinSplitPartMiB || partMiB > kMaxSplitPartMiB ||
+        (partMiB % kSplitPartGranularityMiB) != 0) {
+        outErrCode = L"invalid-split-part-size";
+        return false;
+    }
+    uint64_t thresholdMiB = 0;
+    constexpr uint64_t kMaxThresholdMiB = static_cast<uint64_t>(INT64_MAX) / kMiB;
+    if (!thresholdBox ||
+        !parse_positive_u64_mib(std::wstring(thresholdBox.Text()), thresholdMiB) ||
+        thresholdMiB > kMaxThresholdMiB) {
+        outErrCode = L"invalid-split-threshold-value";
+        return false;
+    }
+    if (thresholdMiB < partMiB) {
+        outErrCode = L"invalid-split-threshold";
+        return false;
+    }
+    outThresholdBytes = thresholdMiB * kMiB;
+    outPartBytes = partMiB * kMiB;
+    return true;
+}
+
 inline std::wstring format_split_label(std::wstring const& mode) {
     if (mode == L"rclone_simple_json" || mode == L"rclone") return L"rclone";
     if (mode == L"open_list_folder" || mode == L"openlist") return L"OpenList";
@@ -914,11 +1065,15 @@ inline std::wstring format_expected_explorer_glyphs(EffectiveView const& e) {
 }
 
 inline std::wstring format_defaults_summary(EffectiveView const& e) {
+    std::wstring splitDesc = format_split_label(e.splitMode);
+    if (is_split_configured_mode(e.splitMode)) {
+        splitDesc += L" (" + format_split_sizing_summary(e.splitThresholdBytes, e.splitPartBytes) + L")";
+    }
     return tr_text(L"Compression: ", L"默认压缩：") + format_comp_label(e.compression) +
         tr_text(L" · Encryption: ", L" · 内容加密：") + (e.contentCrypt ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
         tr_text(L" · Data Pack: ", L" · 小文件打包：") + (e.pack ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
         tr_text(L" · Preview: ", L" · 缩略图路由：") + format_preview_route(e.previewRoute) +
-        tr_text(L" · Split: ", L" · 大文件分块：") + format_split_label(e.splitMode);
+        tr_text(L" · Split: ", L" · 大文件分块：") + splitDesc;
 }
 
 inline std::wstring format_effective_summary(TargetView const& t) {
@@ -931,11 +1086,15 @@ inline std::wstring format_effective_summary(TargetView const& t) {
         ? tr_text(L"[Workspace root] ", L"【工作区根目录】")
         : ((t.kind == L"file" ? tr_text(L"[File] ", L"【单文件】") : tr_text(L"[Subfolder] ", L"【子文件夹】")) + t.relativePath + L" — ");
     auto const& e = t.effective;
+    std::wstring splitDesc = format_split_label(e.splitMode);
+    if (is_split_configured_mode(e.splitMode)) {
+        splitDesc += L" (" + format_split_sizing_summary(e.splitThresholdBytes, e.splitPartBytes) + L")";
+    }
     return subject +
         tr_text(L"Compression: ", L"压缩：") + format_comp_label(e.compression) +
         tr_text(L" → Encryption: ", L" → 加密：") + (e.contentCrypt ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
         tr_text(L" → Pack: ", L" → 打包：") + (e.pack ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
-        tr_text(L" · Split: ", L" · 分块：") + format_split_label(e.splitMode) +
+        tr_text(L" · Split: ", L" · 分块：") + splitDesc +
         tr_text(L" · Preview: ", L" · 缩略图：") + format_preview_route(e.previewRoute) +
         tr_text(L" · Explorer badges: ", L" · 资源管理器角标：") + format_expected_explorer_glyphs(e);
 }
@@ -946,11 +1105,15 @@ inline std::wstring format_rule_title(RuleItem const& r) {
 }
 
 inline std::wstring format_rule_detail(RuleItem const& r) {
+    std::wstring splitDesc = format_split_label(r.splitMode);
+    if (is_split_configured_mode(r.splitMode)) {
+        splitDesc += L" (" + format_split_sizing_summary(r.splitThresholdBytes, r.splitPartBytes) + L")";
+    }
     return tr_text(L"Compression: ", L"压缩：") + format_comp_label(r.compression) +
         tr_text(L" · Crypt: ", L" · 加密：") + format_tri_label(r.contentCrypt) +
         tr_text(L" · Pack: ", L" · 打包：") + format_tri_label(r.pack) +
         tr_text(L" · Preview: ", L" · 缩略图：") + format_tri_label(r.selfPreview) +
-        tr_text(L" · Split: ", L" · 分块：") + format_split_label(r.splitMode);
+        tr_text(L" · Split: ", L" · 分块：") + splitDesc;
 }
 
 inline std::wstring format_rule_row(RuleItem const& r) {
@@ -974,9 +1137,9 @@ inline std::vector<std::pair<std::wstring, PillTone>> rule_badge_tokens(RuleItem
     else if (r.selfPreview == L"off") out.emplace_back(tr_text(L"No preview", L"关闭缩略图"), PillTone::Neutral);
 
     if (r.splitMode == L"rclone_simple_json" || r.splitMode == L"rclone")
-        out.emplace_back(L"rclone", PillTone::Warning);
+        out.emplace_back(L"rclone · " + format_byte_size(r.splitPartBytes), PillTone::Warning);
     else if (r.splitMode == L"open_list_folder" || r.splitMode == L"openlist")
-        out.emplace_back(L"OpenList", PillTone::Warning);
+        out.emplace_back(L"OpenList · " + format_byte_size(r.splitPartBytes), PillTone::Warning);
     else if (r.splitMode == L"off")
         out.emplace_back(tr_text(L"No split", L"关闭分块"), PillTone::Neutral);
 
@@ -1197,6 +1360,9 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     ToggleSwitch defaultPack{nullptr};
     ToggleSwitch defaultPreview{nullptr};
     ComboBox defaultSplit{nullptr};
+    Grid defaultSplitSizingRow{nullptr};
+    ComboBox defaultSplitPartMib{nullptr};
+    TextBox defaultSplitThresholdMib{nullptr};
     TextBlock defaultSplitDetail{nullptr};
     Button saveDefaultBtn{nullptr};
 
@@ -1210,6 +1376,9 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     ComboBox rulePack{nullptr};
     ComboBox rulePreview{nullptr};
     ComboBox ruleSplit{nullptr};
+    Grid ruleSplitSizingRow{nullptr};
+    ComboBox ruleSplitPartMib{nullptr};
+    TextBox ruleSplitThresholdMib{nullptr};
     Button saveRuleBtn{nullptr};
     Button resetRuleBtn{nullptr};
     TextBlock emptyRulesHint{nullptr};
@@ -1262,6 +1431,9 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         defaultPack = nullptr;
         defaultPreview = nullptr;
         defaultSplit = nullptr;
+        defaultSplitSizingRow = nullptr;
+        defaultSplitPartMib = nullptr;
+        defaultSplitThresholdMib = nullptr;
         defaultSplitDetail = nullptr;
         saveDefaultBtn = nullptr;
         ruleKind = nullptr;
@@ -1273,6 +1445,9 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         rulePack = nullptr;
         rulePreview = nullptr;
         ruleSplit = nullptr;
+        ruleSplitSizingRow = nullptr;
+        ruleSplitPartMib = nullptr;
+        ruleSplitThresholdMib = nullptr;
         saveRuleBtn = nullptr;
         resetRuleBtn = nullptr;
         emptyRulesHint = nullptr;
@@ -1429,6 +1604,8 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         if (defaultPack) defaultPack.IsEnabled(canMutate);
         if (defaultPreview) defaultPreview.IsEnabled(canMutate);
         if (defaultSplit) defaultSplit.IsEnabled(canMutate);
+        if (defaultSplitPartMib) defaultSplitPartMib.IsEnabled(canMutate);
+        if (defaultSplitThresholdMib) defaultSplitThresholdMib.IsEnabled(canMutate);
         if (ruleKind) ruleKind.IsEnabled(!value && configured);
         if (rulePath) rulePath.IsEnabled(!value && configured);
         if (previewPathInput) previewPathInput.IsEnabled(!value && configured);
@@ -1437,7 +1614,35 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         if (rulePack) rulePack.IsEnabled(canMutate);
         if (rulePreview) rulePreview.IsEnabled(canMutate);
         if (ruleSplit) ruleSplit.IsEnabled(canMutate);
+        if (ruleSplitPartMib) ruleSplitPartMib.IsEnabled(canMutate);
+        if (ruleSplitThresholdMib) ruleSplitThresholdMib.IsEnabled(canMutate);
         if (ruleList) ruleList.IsEnabled(!value && configured);
+    }
+
+    void update_default_split_detail_from_inputs() {
+        if (!defaultSplitDetail) return;
+        uint64_t thresh = 0, part = 0;
+        std::wstring err;
+        if (defaultSplitPartMib && defaultSplitThresholdMib &&
+            validate_split_inputs(defaultSplitPartMib, defaultSplitThresholdMib, thresh, part, err)) {
+            defaultSplitDetail.Text(hstring(format_split_sizing_summary(thresh, part)));
+        } else if (lastSnapshot.success) {
+            defaultSplitDetail.Text(hstring(format_split_sizing_summary(
+                lastSnapshot.defaults.splitThresholdBytes, lastSnapshot.defaults.splitPartBytes)));
+        }
+    }
+
+    void update_split_sizing_visibility() {
+        bool showDef = defaultSplit && defaultSplit.SelectedIndex() >= 1;
+        if (defaultSplitSizingRow)
+            defaultSplitSizingRow.Visibility(showDef ? Visibility::Visible : Visibility::Collapsed);
+        if (defaultSplitDetail) {
+            defaultSplitDetail.Visibility(showDef ? Visibility::Visible : Visibility::Collapsed);
+            if (showDef) update_default_split_detail_from_inputs();
+        }
+        bool showRule = ruleSplit && ruleSplit.SelectedIndex() >= 2;
+        if (ruleSplitSizingRow)
+            ruleSplitSizingRow.Visibility(showRule ? Visibility::Visible : Visibility::Collapsed);
     }
 
     void load_rule_into_form(RuleItem const& item) {
@@ -1448,6 +1653,11 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         if (rulePack) rulePack.SelectedIndex(tri_bool_index(item.pack));
         if (rulePreview) rulePreview.SelectedIndex(tri_bool_index(item.selfPreview));
         if (ruleSplit) ruleSplit.SelectedIndex(split_rule_index(item.splitMode));
+        set_editable_combo_mib(ruleSplitPartMib, bytes_to_mib_display(item.splitPartBytes, kDefaultSplitPartBytes / kMiB));
+        if (ruleSplitThresholdMib) {
+            ruleSplitThresholdMib.Text(std::to_wstring(bytes_to_mib_display(item.splitThresholdBytes, kDefaultSplitThresholdBytes / kMiB)));
+        }
+        update_split_sizing_visibility();
     }
 
     void render_rule_list(std::vector<RuleItem> const& rules) {
@@ -1601,7 +1811,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             s3Tone = PillTone::Accent;
         } else if (hasSplit) {
             s3 = tr_text(L"Split: ", L"分块: ") + format_split_label(e.splitMode) +
-                 L" (≥" + format_byte_size(e.splitThresholdBytes) + L")";
+                 L" (≥" + format_byte_size(e.splitThresholdBytes) + L" · " + format_byte_size(e.splitPartBytes) + L")";
             s3Tone = PillTone::Warning;
         } else {
             s3 = tr_text(L"Direct object", L"直存对象");
@@ -1629,11 +1839,15 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         if (defaultPack) defaultPack.IsOn(snap.defaults.pack);
         if (defaultPreview) defaultPreview.IsOn(snap.defaults.selfPreview);
         if (defaultSplit) defaultSplit.SelectedIndex(split_default_index(snap.defaults.splitMode));
-        if (defaultSplitDetail) {
-            std::wstring detail = tr_text(L"Threshold ≥ ", L"触发阈值 ≥ ") + format_byte_size(snap.defaults.splitThresholdBytes) +
-                                  tr_text(L" · Part size ", L" · 分片大小 ") + format_byte_size(snap.defaults.splitPartBytes);
-            defaultSplitDetail.Text(hstring(detail));
+        set_editable_combo_mib(defaultSplitPartMib, bytes_to_mib_display(snap.defaults.splitPartBytes, kDefaultSplitPartBytes / kMiB));
+        if (defaultSplitThresholdMib) {
+            defaultSplitThresholdMib.Text(std::to_wstring(bytes_to_mib_display(snap.defaults.splitThresholdBytes, kDefaultSplitThresholdBytes / kMiB)));
         }
+        if (defaultSplitDetail) {
+            defaultSplitDetail.Text(hstring(format_split_sizing_summary(
+                snap.defaults.splitThresholdBytes, snap.defaults.splitPartBytes)));
+        }
+        update_split_sizing_visibility();
 
         currentRules = snap.rules;
         render_rule_list(currentRules);
@@ -2073,13 +2287,44 @@ inline void populate_editor_cards(
                  tr_text(L"OpenList (.folder)", L"OpenList (.folder)")})
             state->defaultSplit.Items().Append(box_value(hstring(item)));
         state->defaultSplit.SelectedIndex(0);
+        state->defaultSplit.SelectionChanged([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) live->update_split_sizing_visibility();
+        });
         splitTile.Children().Append(state->defaultSplit);
 
-        state->defaultSplitDetail = raw_text(hstring(tr_text(
-            L"Threshold ≥ 1 GiB · Part size 256 MiB",
-            L"触发阈值 ≥ 1 GiB · 分片大小 256 MiB")), 11.5);
+        state->defaultSplitSizingRow = Grid();
+        state->defaultSplitSizingRow.ColumnSpacing(8);
+        state->defaultSplitSizingRow.Margin({0, 4, 0, 0});
+        col_def(state->defaultSplitSizingRow, GridUnitType::Star);
+        col_def(state->defaultSplitSizingRow, GridUnitType::Star);
+
+        state->defaultSplitPartMib = make_split_part_combobox(
+            L"DefaultSplitPartMib",
+            tr_text(L"Chunk size (MiB, ×4)", L"分片大小（MiB，4 的整数倍）"));
+        state->defaultSplitPartMib.SelectionChanged([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) live->update_default_split_detail_from_inputs();
+        });
+        state->defaultSplitPartMib.LostFocus([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) live->update_default_split_detail_from_inputs();
+        });
+        Grid::SetColumn(state->defaultSplitPartMib, 0);
+        state->defaultSplitSizingRow.Children().Append(state->defaultSplitPartMib);
+
+        state->defaultSplitThresholdMib = make_split_threshold_textbox(
+            L"DefaultSplitThresholdMib",
+            tr_text(L"Split threshold (MiB)", L"触发阈值（MiB）"));
+        state->defaultSplitThresholdMib.TextChanged([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) live->update_default_split_detail_from_inputs();
+        });
+        Grid::SetColumn(state->defaultSplitThresholdMib, 1);
+        state->defaultSplitSizingRow.Children().Append(state->defaultSplitThresholdMib);
+        splitTile.Children().Append(state->defaultSplitSizingRow);
+
+        state->defaultSplitDetail = raw_text(hstring(format_split_sizing_summary(
+            kDefaultSplitThresholdBytes, kDefaultSplitPartBytes)), 11.5);
         apply_secondary_foreground(state->defaultSplitDetail);
         splitTile.Children().Append(state->defaultSplitDetail);
+        state->update_split_sizing_visibility();
 
         // Tile 3: Content Encryption
         auto cryptTile = make_toggle_tile(
@@ -2131,6 +2376,18 @@ inline void populate_editor_cards(
                 }
                 req.selfPreview = live->defaultPreview.IsOn() ? L"on" : L"off";
                 req.splitMode = split_default_token(live->defaultSplit.SelectedIndex());
+                if (is_split_configured_mode(req.splitMode)) {
+                    uint64_t threshBytes = 0, partBytes = 0;
+                    std::wstring errCode;
+                    if (!validate_split_inputs(live->defaultSplitPartMib, live->defaultSplitThresholdMib,
+                                               threshBytes, partBytes, errCode)) {
+                        live->set_status(friendly_error(errCode), InfoBarSeverity::Warning);
+                        return;
+                    }
+                    req.hasSplitSizing = true;
+                    req.splitThresholdBytes = threshBytes;
+                    req.splitPartBytes = partBytes;
+                }
                 if (live->previewPathInput && !live->previewPathInput.Text().empty())
                     req.target = std::wstring(live->previewPathInput.Text());
                 else if (live->rulePath && !live->rulePath.Text().empty())
@@ -2281,6 +2538,8 @@ inline void populate_editor_cards(
             state->rulePreview.Items().Append(box_value(hstring(item)));
         state->rulePreview.SelectedIndex(0);
 
+        StackPanel ruleSplitTile;
+        ruleSplitTile.Spacing(4);
         auto ruleSplitHeader = tr_text(L"Large-file split override", L"大文件分块覆写");
         state->ruleSplit = ComboBox();
         state->ruleSplit.Header(box_value(hstring(ruleSplitHeader)));
@@ -2294,13 +2553,37 @@ inline void populate_editor_cards(
                  tr_text(L"OpenList (.folder)", L"OpenList (.folder)")})
             state->ruleSplit.Items().Append(box_value(hstring(item)));
         state->ruleSplit.SelectedIndex(0);
+        state->ruleSplit.SelectionChanged([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed) live->update_split_sizing_visibility();
+        });
+        ruleSplitTile.Children().Append(state->ruleSplit);
+
+        state->ruleSplitSizingRow = Grid();
+        state->ruleSplitSizingRow.ColumnSpacing(8);
+        state->ruleSplitSizingRow.Margin({0, 4, 0, 0});
+        col_def(state->ruleSplitSizingRow, GridUnitType::Star);
+        col_def(state->ruleSplitSizingRow, GridUnitType::Star);
+
+        state->ruleSplitPartMib = make_split_part_combobox(
+            L"RuleSplitPartMib",
+            tr_text(L"Chunk size (MiB, ×4)", L"分片大小（MiB，4 的整数倍）"));
+        Grid::SetColumn(state->ruleSplitPartMib, 0);
+        state->ruleSplitSizingRow.Children().Append(state->ruleSplitPartMib);
+
+        state->ruleSplitThresholdMib = make_split_threshold_textbox(
+            L"RuleSplitThresholdMib",
+            tr_text(L"Split threshold (MiB)", L"触发阈值（MiB）"));
+        Grid::SetColumn(state->ruleSplitThresholdMib, 1);
+        state->ruleSplitSizingRow.Children().Append(state->ruleSplitThresholdMib);
+        ruleSplitTile.Children().Append(state->ruleSplitSizingRow);
+        state->update_split_sizing_visibility();
 
         stageGrid.Children().Append(state->ruleCompression);
         stageGrid.Children().Append(state->ruleCrypt);
         stageGrid.Children().Append(state->rulePack);
         stageGrid.Children().Append(state->rulePreview);
-        stageGrid.Children().Append(state->ruleSplit);
-        bind_responsive_two_column(stageGrid, {state->ruleCompression, state->ruleCrypt, state->rulePack, state->rulePreview, state->ruleSplit}, 380.0);
+        stageGrid.Children().Append(ruleSplitTile);
+        bind_responsive_two_column(stageGrid, {state->ruleCompression, state->ruleCrypt, state->rulePack, state->rulePreview, ruleSplitTile}, 380.0);
         ruleSection.Children().Append(stageGrid);
 
         // Save / Reset rule buttons
@@ -2331,6 +2614,18 @@ inline void populate_editor_cards(
                 req.pack = tri_bool_token(live->rulePack.SelectedIndex());
                 req.selfPreview = tri_bool_token(live->rulePreview.SelectedIndex());
                 req.splitMode = split_rule_token(live->ruleSplit.SelectedIndex());
+                if (is_split_configured_mode(req.splitMode)) {
+                    uint64_t threshBytes = 0, partBytes = 0;
+                    std::wstring errCode;
+                    if (!validate_split_inputs(live->ruleSplitPartMib, live->ruleSplitThresholdMib,
+                                               threshBytes, partBytes, errCode)) {
+                        live->set_status(friendly_error(errCode), InfoBarSeverity::Warning);
+                        return;
+                    }
+                    req.hasSplitSizing = true;
+                    req.splitThresholdBytes = threshBytes;
+                    req.splitPartBytes = partBytes;
+                }
                 req.target = typed;
                 live->execute_async(std::move(req), true,
                                     tr_text(L"Path preprocessor rule saved.",
@@ -2611,6 +2906,8 @@ struct EmbeddedPageHost {
             if (state->defaultPack) state->defaultPack.IsOn(false);
             if (state->defaultPreview) state->defaultPreview.IsOn(false);
             if (state->defaultSplit) state->defaultSplit.SelectedIndex(0);
+            set_editable_combo_mib(state->defaultSplitPartMib, kDefaultSplitPartBytes / kMiB);
+            if (state->defaultSplitThresholdMib) state->defaultSplitThresholdMib.Text(std::to_wstring(kDefaultSplitThresholdBytes / kMiB));
             if (state->ruleKind) state->ruleKind.SelectedIndex(0);
             if (state->rulePath) state->rulePath.Text(L"");
             if (state->ruleCompression) state->ruleCompression.SelectedIndex(0);
@@ -2618,6 +2915,9 @@ struct EmbeddedPageHost {
             if (state->rulePack) state->rulePack.SelectedIndex(0);
             if (state->rulePreview) state->rulePreview.SelectedIndex(0);
             if (state->ruleSplit) state->ruleSplit.SelectedIndex(0);
+            set_editable_combo_mib(state->ruleSplitPartMib, kDefaultSplitPartBytes / kMiB);
+            if (state->ruleSplitThresholdMib) state->ruleSplitThresholdMib.Text(std::to_wstring(kDefaultSplitThresholdBytes / kMiB));
+            state->update_split_sizing_visibility();
             if (state->previewPathInput) state->previewPathInput.Text(L"");
             if (state->surfaceSummary) {
                 state->surfaceSummary.Text(hstring(tr_text(

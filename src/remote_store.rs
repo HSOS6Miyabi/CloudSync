@@ -974,7 +974,7 @@ fn checked_relative(p:&str)->Result<()>{
     Ok(())
 }
 const MAX_DELETE_DEPTH:usize=128;
-fn local_path(root:&Path,p:&str)->Result<PathBuf>{
+pub(crate) fn local_path(root:&Path,p:&str)->Result<PathBuf>{
     if p.is_empty(){return Ok(root.to_owned())}
     checked_relative(p)?;
     let mut dest=root.to_owned();
@@ -1913,6 +1913,46 @@ impl Store{
         })
     }
     pub(crate) fn is_s3(&self)->bool{matches!(self,Self::Remote{op,..} if op.info().scheme()=="s3")}
+    pub(crate) fn serve_write_stream(&self,path:&str,mut input:impl Read)->Result<()>{
+        checked_relative(path)?;
+        match self {
+            Self::Sftp(s)=>{
+                s.direct_path(path,true)?;
+                let mut file=s.session.create(&s.path(path))?;
+                std::io::copy(&mut input,&mut file)?;
+                file.flush()?;
+                file.close()?;
+            }
+            Self::Ftp(ftp)=>{
+                let mut c=ftp.connect()?;
+                let mut output=c.put_with_stream(path)?;
+                std::io::copy(&mut input,&mut output)?;
+                c.finalize_put_stream(output)?;
+            }
+            _=>bail!("unsupported stream destination"),
+        }
+        Ok(())
+    }
+    pub(crate) fn check_serve_path(&self,p:&str)->Result<()>{
+        if let Self::Sftp(s)=self { s.direct_path(p,true)?; }
+        Ok(())
+    }
+    pub(crate) fn serve_native_move(&self,from:&str,to:&str)->Result<bool>{
+        checked_relative(from)?;
+        checked_relative(to)?;
+        match self {
+            Self::Local(root)=>fs::rename(local_path(root,from)?,local_path(root,to)?)?,
+            Self::Ftp(ftp)=>ftp.rename(from,to)?,
+            Self::Sftp(s)=>{
+                s.direct_path(from,false)?;
+                s.direct_path(to,true)?;
+                s.session.rename(&s.path(from),&s.path(to),None)?;
+            }
+            Self::Remote{op,runtime,..} if op.info().capability().rename=>runtime.block_on(op.rename(from,to))?,
+            _=>return Ok(false),
+        }
+        Ok(true)
+    }
     /// Direct data-file acknowledgement only. A successful PUT or multipart
     /// completion and equal length are not evidence of the current body.
     /// This full read verifies observed bytes, not a write CAS or protection

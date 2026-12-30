@@ -114,6 +114,7 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "wps_startup_stop_guard.h"
 #include "wps_watch_diagnostic.h"
 #include "desktop_ipc.h"
+#include "binary_event_pipe.h"
 #include "sftp_capability_status.h"
 #include "sftp_identity_notice.h"
 #include "webdav_move_notice.h"
@@ -362,11 +363,11 @@ void append_wps_candidate_environment(std::vector<std::wstring>& entries,WpsCand
     std::erase_if(entries,[&](auto const& item){return _wcsnicmp(item.c_str(),key.c_str(),key.size())==0;});
     entries.push_back(key+secret.value);
 }
-std::vector<wchar_t> child_environment(std::wstring const& token,std::wstring const& password={},std::wstring const& storage={},std::wstring const& wpsStorage={},WpsCandidateSecret const* candidate=nullptr){
+std::vector<wchar_t> child_environment(std::wstring const& token,std::wstring const& password={},std::wstring const& storage={},std::wstring const& wpsStorage={},WpsCandidateSecret const* candidate=nullptr,std::wstring const& eventPipeName={}){
     auto credentials=storage_environment(storage);
     LPWCH block=GetEnvironmentStringsW();if(!block)throw std::runtime_error("cannot read environment");
     std::vector<std::wstring> entries;
-    for(auto p=block;*p;p+=wcslen(p)+1){std::wstring s(p);if(!s.starts_with(L"=")&&(_wcsnicmp(s.c_str(),L"CLOUDSYNC_TOKEN=",16)==0||_wcsnicmp(s.c_str(),L"RESTIC_PASSWORD=",16)==0||_wcsnicmp(s.c_str(),L"CLOUDSYNC_DESKTOP_PROFILE=",26)==0||_wcsnicmp(s.c_str(),L"CLOUDSYNC_WPS_STORAGE=",23)==0||_wcsnicmp(s.c_str(),L"CLOUDSYNC_MANAGED_MASTER=",wcslen(L"CLOUDSYNC_MANAGED_MASTER="))==0))continue;entries.push_back(std::move(s));}
+    for(auto p=block;*p;p+=wcslen(p)+1){std::wstring s(p);if(!s.starts_with(L"=")&&(_wcsnicmp(s.c_str(),L"CLOUDSYNC_TOKEN=",16)==0||_wcsnicmp(s.c_str(),L"RESTIC_PASSWORD=",16)==0||_wcsnicmp(s.c_str(),L"CLOUDSYNC_DESKTOP_PROFILE=",26)==0||_wcsnicmp(s.c_str(),L"CLOUDSYNC_WPS_STORAGE=",23)==0||_wcsnicmp(s.c_str(),L"CLOUDSYNC_MANAGED_MASTER=",wcslen(L"CLOUDSYNC_MANAGED_MASTER="))==0||_wcsnicmp(s.c_str(),L"CLOUDSYNC_EVENT_PIPE=",wcslen(L"CLOUDSYNC_EVENT_PIPE="))==0))continue;entries.push_back(std::move(s));}
     FreeEnvironmentStringsW(block);
     for(auto& [name,value]:credentials){
         auto prefix=name+L"=";
@@ -375,6 +376,7 @@ std::vector<wchar_t> child_environment(std::wstring const& token,std::wstring co
     }
     if(candidate)append_wps_candidate_environment(entries,*candidate);
     entries.push_back(L"CLOUDSYNC_TOKEN="+token);entries.push_back(L"RESTIC_PASSWORD="+password);entries.push_back(L"CLOUDSYNC_DESKTOP_PROFILE="+profileId);
+    if(!eventPipeName.empty())entries.push_back(L"CLOUDSYNC_EVENT_PIPE="+eventPipeName);
     if(!wpsStorage.empty()){entries.push_back(L"CLOUDSYNC_WPS_STORAGE="+wpsStorage);entries.push_back(L"CLOUDSYNC_WPS_THUMBNAIL_POLICY="+std::wstring(::cloudsync_desktop_thumbnail_policy::desktop_default));}
     std::sort(entries.begin(),entries.end(),[](auto const& a,auto const& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
     std::vector<wchar_t> out;for(auto const& s:entries){out.insert(out.end(),s.begin(),s.end());out.push_back(0);}out.push_back(0);
@@ -1692,19 +1694,11 @@ CapacityConnection capture_capacity_connection(int mode,std::wstring const& work
         return c;
     }catch(...){return CapacityConnection{};}
 }
-// Binary IPC first (no JSON), then the unchanged CLI JSON fallback.  Both
-// paths populate the same ShellSelection struct.
+// Strict binary IPC only: never fall back to spawning cloudsync.exe / stdout.
 ShellSelection lookup_shell_selection(std::wstring const& path){
     ShellSelection selection;
     if(desktop_ipc::shell_lookup(path,selection))return selection;
-    desktop_ipc::record_fallback();
-    auto result=Windows::Data::Json::JsonObject::Parse(to_hstring(run_agent(L"shell-lookup --path "+quote(path))));
-    auto workspace=result.GetNamedObject(L"workspace");
-    selection.valid=true;
-    selection.profile=json_string(workspace,L"profile");selection.root=json_string(workspace,L"root");selection.state=json_string(workspace,L"state");selection.mode=json_string(workspace,L"mode");
-    selection.cloud=json_bool(workspace,L"cloud",false);selection.rootId=json_string(workspace,L"root_id");selection.stateId=json_string(workspace,L"state_id");
-    selection.relative=json_string(result,L"relative");selection.excluded=json_bool(result,L"excluded",false);selection.repositoryPath=json_string(result,L"repository_path");
-    return selection;
+    throw std::runtime_error(selection.error.empty()?"Desktop IPC is unavailable; cannot look up shell selection.":narrow_text(selection.error));
 }
 // ---- WPS cloud media preview helpers (loopback HTTP, no file content) -----
 using ::cloudsync_desktop_cloud_http::cloud_http_get;
@@ -2061,7 +2055,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool cloudPreviewBusy=false,cloudPreviewAuto=false;
     HANDLE cloudServer=nullptr,cloudServerPipe=nullptr;
     std::string cloudServerPending;
-    std::wstring cloudServerEndpoint,cloudServerError,cloudServerPolicy,cloudMediaToken,activeConfig;
+    std::wstring cloudServerEndpoint,cloudServerPipeName,cloudServerError,cloudServerPolicy,cloudMediaToken,activeConfig;
     unsigned short cloudServerPort=0;
     bool cloudServerReady=false,cloudServerStopping=false,cloudMediaAutoAttempted=false;
     uint64_t cloudServerStartedAt=0,cloudServerStopAt=0;
@@ -2177,6 +2171,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     std::vector<UIElement> pages;
     Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr};
     HANDLE child=nullptr,pipe=nullptr,advisoryPipe=nullptr,job=nullptr,sftpIdentityHoldChild=nullptr,webdavMoveHoldChild=nullptr,wpsDiagnosticChild=nullptr;DWORD currentChildPid=0;bool wpsUnstructuredNotice=false;
+    std::unique_ptr<binary_event_pipe::BinaryEventPipeServer> eventPipe;
+    void close_event_pipe() noexcept{if(eventPipe){eventPipe->close();eventPipe.reset();}}
     HWND trayWindow=nullptr;
     HICON trayIcon=nullptr;
     com_ptr<ITaskbarList3> taskbarList;
@@ -3640,7 +3636,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret,std::wstring password={},std::wstring const& storage={},HANDLE startupStopChild=nullptr,HANDLE advisoryChildWriter=nullptr){
         nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;
-        auto env=child_environment(secret,password,storage);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
+        close_event_pipe();
+        auto localEventPipe=std::make_unique<binary_event_pipe::BinaryEventPipeServer>();
+        if(!localEventPipe->open())throw std::runtime_error("cannot create binary event pipe for synchronization agent");
+        std::wstring eventPipeName=localEventPipe->pipe_name();
+        auto env=child_environment(secret,password,storage,L"",nullptr,eventPipeName);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE writer=nullptr;
         if(!CreatePipe(&pipe,&writer,&sa,0))throw std::runtime_error("cannot create activity pipe");
         const bool pipePrivate=SetHandleInformation(pipe,HANDLE_FLAG_INHERIT,0)!=FALSE;
@@ -3669,6 +3669,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }else ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&si,&pi);
         SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));CloseHandle(writer);
         if(!ok){CloseHandle(pipe);pipe=nullptr;throw std::runtime_error("cannot start synchronization agent");}
+        eventPipe=std::move(localEventPipe);
         clear_wps_pass_message();nativeSyncActivity.clear();pending.reset();child=pi.hProcess;currentChildPid=pi.dwProcessId;sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
         if(job)AssignProcessToJobObject(job,child);
     }
@@ -4844,8 +4845,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             return;
         }
         if(connection_transition())throw std::runtime_error("Wait for the current connection change to finish.");
-        if(!child){if(reconnect)safe([this]{launch();},true);else settings_message(L"",0);return;}
+        if(!child){close_event_pipe();if(reconnect)safe([this]{launch();},true);else settings_message(L"",0);return;}
         signal_agent_stop();
+        close_event_pipe();
         agentStopPending=true;restart=reconnect;
         refresh_connected_actions();
         reset_capacity_connection({});
@@ -4891,7 +4893,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         notices.stop();
         if(trayWindow){SetWindowLongPtrW(trayWindow,GWLP_USERDATA,0);DestroyWindow(trayWindow);trayWindow=nullptr;}
         desktop_ipc::shutdown();
-        nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;
+        nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;close_event_pipe();
         if(job){CloseHandle(job);job=nullptr;}
         if(settings){settings.Close();settings=nullptr;}
         if(panel){panel.Close();panel=nullptr;}
@@ -5204,6 +5206,80 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // Old companions may emit multiline provider error chains. Never copy
         // arbitrary continuation text, headers, URLs or response bodies.
         if(!wpsUnstructuredNotice){wpsUnstructuredNotice=true;add_log(ui::chinese()?L"WPS 提供了未分类诊断，原始细节不显示。":L"WPS supplied an unclassified diagnostic; raw details are not displayed.");}
+    }
+    static bool is_csae_protocol_line(std::string const& line) noexcept{
+        return line=="SYNC START"||line=="SYNC OK"||line=="SYNC PAUSED"||line=="SYNC RESUMED"||
+               line.starts_with("SYNC STATUS ")||line.starts_with("SYNC ERROR")||
+               line.starts_with("SYNC SUMMARY ")||line.starts_with("ACTIVITY ")||
+               line.starts_with("TRANSFER ")||line.starts_with("STARTUP ERROR ")||
+               line=="DETACH START"||line=="DETACH OK"||line.starts_with("DETACH ERROR")||
+               line.starts_with("PROVIDER NOTICE ");
+    }
+    void handle_event_frame(binary_event_pipe::EventFrame const& frame,std::optional<transfer_advisory_v2_receiver::AuthorityStamp> const& advisoryAuthority={}){
+        using Windows::Data::Json::JsonObject;
+        using binary_event_pipe::EventKind;
+        try{
+            switch(frame.kind){
+                case EventKind::SyncLifecycle:{
+                    auto obj=JsonObject::Parse(to_hstring(frame.payload_utf8));
+                    auto ev=std::wstring(obj.GetNamedString(L"event",L""));
+                    if(ev==L"sync_start")handle_line("SYNC START",advisoryAuthority);
+                    else if(ev==L"sync_ok")handle_line("SYNC OK",advisoryAuthority);
+                    else if(ev==L"sync_paused")handle_line("SYNC PAUSED",advisoryAuthority);
+                    else if(ev==L"sync_resumed")handle_line("SYNC RESUMED",advisoryAuthority);
+                    else if(ev==L"detach_start")handle_line("DETACH START",advisoryAuthority);
+                    else if(ev==L"detach_ok")handle_line("DETACH OK",advisoryAuthority);
+                    break;
+                }
+                case EventKind::SyncError:{
+                    auto obj=JsonObject::Parse(to_hstring(frame.payload_utf8));
+                    auto ev=std::wstring(obj.GetNamedString(L"event",L""));
+                    if(ev==L"sync_error"){
+                        auto msg=to_string(obj.GetNamedString(L"message",L""));
+                        handle_line("SYNC ERROR: "+msg,advisoryAuthority);
+                    }else if(ev==L"sync_status_error"){
+                        auto stateStr=std::wstring(obj.GetNamedString(L"state",L"error"));
+                        auto reasonStr=std::wstring(obj.GetNamedString(L"reason",L""));
+                        auto msg=to_string(obj.GetNamedString(L"message",L""));
+                        std::string statusJson="{\"state\":\""+json_escape_utf8(stateStr)+"\"";
+                        if(!reasonStr.empty())statusJson+=",\"reason\":\""+json_escape_utf8(reasonStr)+"\"";
+                        statusJson.push_back('}');
+                        handle_line("SYNC STATUS "+statusJson,advisoryAuthority);
+                        std::string reasonUtf8=to_string(hstring(reasonStr));
+                        if(!reasonUtf8.empty()&&!msg.starts_with(reasonUtf8))
+                            handle_line("SYNC ERROR "+reasonUtf8+": "+msg,advisoryAuthority);
+                        else
+                            handle_line("SYNC ERROR: "+msg,advisoryAuthority);
+                    }else if(ev==L"detach_error"){
+                        auto msg=to_string(obj.GetNamedString(L"message",L""));
+                        handle_line("DETACH ERROR: "+msg,advisoryAuthority);
+                    }else if(ev==L"startup_error"){
+                        handle_line("STARTUP ERROR "+frame.payload_utf8,advisoryAuthority);
+                    }
+                    break;
+                }
+                case EventKind::SyncSummary:
+                    handle_line("SYNC SUMMARY "+frame.payload_utf8,advisoryAuthority);
+                    break;
+                case EventKind::Activity:
+                    handle_line("ACTIVITY "+frame.payload_utf8,advisoryAuthority);
+                    break;
+                case EventKind::Transfer:
+                    handle_line("TRANSFER "+frame.payload_utf8,advisoryAuthority);
+                    break;
+                case EventKind::ProviderNotice:{
+                    auto obj=JsonObject::Parse(to_hstring(frame.payload_utf8));
+                    auto provider=capped_text(std::wstring(obj.GetNamedString(L"provider",L"")),64);
+                    auto code=capped_text(std::wstring(obj.GetNamedString(L"code",L"")),128);
+                    if(!provider.empty()||!code.empty()){
+                        add_log(L"Provider notice ("+(provider.empty()?L"unknown":provider)+L"): "+(code.empty()?L"notice":code));
+                    }
+                    break;
+                }
+            }
+        }catch(...){
+            try{add_log(L"Unable to read a binary event message.");}catch(...){}
+        }
     }
     void handle_line(std::string const& line,std::optional<transfer_advisory_v2_receiver::AuthorityStamp> const& advisoryAuthority={}){
         // An internal SFTP reconnect does not re-emit statvfs. Do not keep
@@ -5567,7 +5643,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             // Bounded fallback timeout: never leave a zombie process on Quit if a child hangs.
             TerminateProcess(child,1);
             WaitForSingleObject(child,500);
-            nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;
+            nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;close_event_pipe();
             wpsStartupStop.reset();CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;currentChildPid=0;
             finish_quit();
             return;
@@ -5598,11 +5674,36 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             while(total<131072&&PeekNamedPipe(pipe,nullptr,0,nullptr,&avail,nullptr)&&avail){
                 char data[4096];DWORD n=0;if(!ReadFile(pipe,data,std::min<DWORD>(avail,sizeof data),&n,nullptr)||!n)break;total+=n;
                 bool callbacksOk=pending.feed(std::string_view(data,n),[this,advisorySource](std::string const& line){
+                    if(is_csae_protocol_line(line)){
+                        try{add_log(L"Rejected legacy stdout protocol event; CSAE binary event pipe is mandatory.");}catch(...){}
+                        return;
+                    }
                     handle_line(line,advisorySource?nativeAdvisoryV2.stamp_line(*advisorySource):std::nullopt);
                 },[this]{add_log(L"Unable to read an activity message.");});
                 if(!callbacksOk){try{add_log(L"Unable to read an activity message.");}catch(...){/* diagnostic failure must not mutate stream state */}}
             }
             drain_advisory_v2_pipe();
+            if(eventPipe){
+                (void)eventPipe->poll_connect();
+                const auto eventStatus=eventPipe->drain_frames([this,advisorySource](binary_event_pipe::EventFrame&& frame){
+                    handle_event_frame(frame,advisorySource?nativeAdvisoryV2.stamp_line(*advisorySource):std::nullopt);
+                },256);
+                if(eventStatus==binary_event_pipe::ReadStatus::EndOfStream||
+                   eventStatus==binary_event_pipe::ReadStatus::ProtocolError||
+                   eventStatus==binary_event_pipe::ReadStatus::IoError){
+                    if(eventStatus==binary_event_pipe::ReadStatus::ProtocolError){
+                        try{add_log(L"Binary event pipe IPC protocol error; stdout fallback is forbidden.");}catch(...){}
+                        wasError=true;
+                        update_status(L"CloudSync needs attention",L"Binary event pipe IPC protocol error. Restart synchronization.",false,state_error);
+                    }else if(eventStatus==binary_event_pipe::ReadStatus::IoError&&
+                             WaitForSingleObject(child,0)!=WAIT_OBJECT_0){
+                        try{add_log(L"Binary event pipe IPC I/O error; stdout fallback is forbidden.");}catch(...){}
+                        wasError=true;
+                        update_status(L"CloudSync needs attention",L"Binary event pipe IPC disconnected unexpectedly. Restart synchronization.",false,state_error);
+                    }
+                    close_event_pipe();
+                }
+            }
         }
         if(recentDirty){recentDirty=false;render_recent();}
         if(WaitForSingleObject(child,0)==WAIT_OBJECT_0){
@@ -5627,7 +5728,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if((detaching||detachOnly)&&!detachSucceeded)code=1;
             const bool guardedWizardExit=firstWizardRetryHoldChild==child;
             const DWORD exitedPid=currentChildPid;
-            nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;
+            nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;close_event_pipe();
             wpsStartupStop.reset();CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;currentChildPid=0;pending.reset();sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
             clear_protected_missing_pass();
             directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
@@ -6306,10 +6407,26 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     // never written here: it stays DPAPI-protected under CloudMediaToken in
     // the profile's registry key. The file lives in the profile state folder
     // and is removed as soon as the server stops.
+    static std::wstring make_cloud_media_pipe_name(){
+        unsigned char bytes[16]{};
+        NTSTATUS status=BCryptGenRandom(nullptr,bytes,static_cast<ULONG>(sizeof(bytes)),BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        if(status<0){
+            LARGE_INTEGER counter{};QueryPerformanceCounter(&counter);
+            uint64_t state=GetTickCount64()^(static_cast<uint64_t>(GetCurrentProcessId())*0x9e3779b97f4a7c15ull)^static_cast<uint64_t>(counter.QuadPart);
+            for(size_t i=0;i<sizeof(bytes);++i){state^=state>>12;state^=state<<25;state^=state>>27;bytes[i]=static_cast<unsigned char>((state>>((i%8)*8))&0xFFu);}
+        }
+        static constexpr wchar_t hex[]=L"0123456789abcdef";
+        std::wstring name=L"\\\\.\\pipe\\cloudsync-media-";
+        name.reserve(name.size()+sizeof(bytes)*2);
+        for(unsigned char b:bytes){name.push_back(hex[b>>4]);name.push_back(hex[b&15]);}
+        return name;
+    }
     void publish_cloud_media_endpoint(unsigned short port){
         try{
             if(activeState.empty()||port==0)return;
-            std::string json="{\"version\":1,\"port\":"+std::to_string(port)+",\"pid\":"+std::to_string(GetCurrentProcessId())+",\"profile\":\""+json_escape_utf8(profileId)+"\",\"root\":\""+json_escape_utf8(activeRoot.wstring())+"\"}\n";
+            std::string json="{\"version\":1,\"port\":"+std::to_string(port);
+            if(!cloudServerPipeName.empty())json+=",\"pipe\":\""+json_escape_utf8(cloudServerPipeName)+"\"";
+            json+=",\"pid\":"+std::to_string(GetCurrentProcessId())+",\"profile\":\""+json_escape_utf8(profileId)+"\",\"root\":\""+json_escape_utf8(activeRoot.wstring())+"\"}\n";
             auto target=activeState/L"cloud-media.endpoint.json",temp=activeState/L"cloud-media.endpoint.tmp";
             {std::ofstream out(temp,std::ios::binary|std::ios::trunc);out.write(json.data(),static_cast<std::streamsize>(json.size()));out.flush();if(!out)return;}
             MoveFileExW(temp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
@@ -6326,7 +6443,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe,ec)||ec)throw std::runtime_error("cloudsync.exe must be beside CloudSyncDesktop.exe");
         if(cloudMediaToken.empty())cloudMediaToken=load_or_create_cloud_media_token();
         fs::remove(activeState/L"cloud-media.stop.request",ec);withdraw_cloud_media_endpoint();
-        auto cmd=quote(exe.wstring())+L" server --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring())+L" --listen 127.0.0.1:0 --shared-workspace";
+        auto pipeName=make_cloud_media_pipe_name();
+        auto cmd=quote(exe.wstring())+L" server --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring())+L" --listen 127.0.0.1:0 --pipe "+quote(pipeName)+L" --shared-workspace";
         auto env=child_environment(cloudMediaToken,L"",config,config);
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE writer=nullptr;
         if(!CreatePipe(&cloudServerPipe,&writer,&sa,0))throw std::runtime_error("Cannot create the cloud media server pipe.");
@@ -6337,13 +6455,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));CloseHandle(writer);
         if(!ok){CloseHandle(cloudServerPipe);cloudServerPipe=nullptr;throw std::runtime_error("Cannot start the local cloud media server.");}
         cloudServer=pi.hProcess;CloseHandle(pi.hThread);if(job)AssignProcessToJobObject(job,cloudServer);
-        cloudServerPending.clear();cloudServerEndpoint.clear();cloudServerPort=0;cloudServerError.clear();cloudServerPolicy.clear();cloudServerReady=false;cloudServerStopping=false;cloudServerStartedAt=unix_time();cloudServerStopAt=0;
+        cloudServerPending.clear();cloudServerEndpoint.clear();cloudServerPipeName=std::move(pipeName);cloudServerPort=0;cloudServerError.clear();cloudServerPolicy.clear();cloudServerReady=false;cloudServerStopping=false;cloudServerStartedAt=unix_time();cloudServerStopAt=0;
         add_log(L"Starting the local WPS cloud media server.");
         update_cloud_preview_controls();
     }
     void request_cloud_media_stop(){
-        if(!cloudServer){cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPolicy.clear();cloudServerPort=0;return;}
-        cloudServerStopping=true;cloudServerStopAt=unix_time();cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPolicy.clear();cloudServerPort=0;withdraw_cloud_media_endpoint();
+        if(!cloudServer){cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPipeName.clear();cloudServerPolicy.clear();cloudServerPort=0;return;}
+        cloudServerStopping=true;cloudServerStopAt=unix_time();cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPipeName.clear();cloudServerPolicy.clear();cloudServerPort=0;withdraw_cloud_media_endpoint();
         try{std::ofstream out(activeState/L"cloud-media.stop.request",std::ios::trunc);out<<"stop\n";}catch(...){}
         update_cloud_preview_controls();
     }
@@ -6382,7 +6500,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 release_cloud_media_handles_async(proc,pipeH,std::move(stopMarker));
             }
         }else if(!stopMarker.empty()){std::error_code ec;fs::remove(stopMarker,ec);}
-        cloudServerReady=false;cloudServerStopping=false;cloudServerEndpoint.clear();cloudServerPolicy.clear();cloudServerPort=0;cloudServerPending.clear();cloudServerStopAt=0;withdraw_cloud_media_endpoint();
+        cloudServerReady=false;cloudServerStopping=false;cloudServerEndpoint.clear();cloudServerPipeName.clear();cloudServerPolicy.clear();cloudServerPort=0;cloudServerPending.clear();cloudServerStopAt=0;withdraw_cloud_media_endpoint();
         update_cloud_preview_controls();
     }
     void poll_cloud_server(){
@@ -6414,7 +6532,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(WaitForSingleObject(cloudServer,0)==WAIT_OBJECT_0){
             DWORD code=0;GetExitCodeProcess(cloudServer,&code);
             CloseHandle(cloudServer);CloseHandle(cloudServerPipe);cloudServer=nullptr;cloudServerPipe=nullptr;
-            cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPolicy.clear();cloudServerPort=0;withdraw_cloud_media_endpoint();
+            cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPipeName.clear();cloudServerPolicy.clear();cloudServerPort=0;withdraw_cloud_media_endpoint();
             bool expected=cloudServerStopping;cloudServerStopping=false;cloudServerStopAt=0;
             auto detail=cloudServerError;cloudServerError.clear();cloudServerPending.clear();
             if(!expected&&!quitting){
@@ -6776,8 +6894,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     auto response=run_agent(L"storage-usage --storage "+quote(scope.config)+L" --json",L"",scope.kind==Kind::DriveQuota?L"":scope.config,nullptr,true);
                     next=parse_capacity(response);
                 }else{
-                bool ipc=desktop_ipc::storage_usage_root(scope.root,next);
-                if(!ipc){desktop_ipc::record_fallback();next=parse_capacity(run_agent(L"storage-usage --root "+quote(scope.root)+L" --json"));}
+                    // Strict binary IPC only: never fall back to CLI stdout.
+                    if(!desktop_ipc::storage_usage_root(scope.root,next)){
+                        auto ipcError=next.error;
+                        next=CapacityInfo{};next.state=L"error";next.backend=L"local";next.source=L"local-volume";
+                        next.detail=L"ipc-unavailable";
+                        next.error=ipcError.empty()?(ui::chinese()?L"桌面 IPC 通道不可用，无法查询本地卷容量。":L"Desktop IPC is unavailable; cannot query local volume capacity."):ipcError;
+                    }
                 }
                 stableAfter=scope.stable();
             }
@@ -6963,23 +7086,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(freshRecoveryBusy||mountStatusBusy||quitting)co_return;
         auto lifetime=get_strong();winrt::apartment_context ui;
         mountStatusBusy=true;update_mount_controls();
-        MountSnapshot snapshot;std::string output;std::wstring error;
+        MountSnapshot snapshot;
         co_await winrt::resume_background();
         bool ipc=desktop_ipc::mount_status(snapshot);
-        if(!ipc){
-            desktop_ipc::record_fallback();
-            try{output=run_agent(L"mount-status --json",L"",L"",nullptr,false,true);}catch(std::exception const& e){error=widen_text(e.what());}
-        }
         co_await ui;mountStatusBusy=false;
         if(quitting||rebuilding)co_return;
         if(!ipc){
-            if(error.empty()){
-                snapshot=parse_mount_status(output);
-            }else{
-                snapshot=MountSnapshot{};std::wstring parsedError=error;
-                try{auto parsed=Windows::Data::Json::JsonObject::Parse(hstring(error));auto field=json_string(parsed,L"error");if(!field.empty())parsedError=field;}catch(...){}
-                snapshot.error=capped_text(parsedError,400);
-            }
+            // Strict binary IPC only: report IPC failure directly (never fall back to CLI stdout).
+            snapshot.available=false;
+            if(snapshot.error.empty())snapshot.error=ui::tr(L"Desktop IPC is unavailable; cannot query drive status.");
         }
         if(snapshot.available){mountStatusAvailable=true;mountStatusError.clear();mountList=std::move(snapshot.mounts);staleMountList=std::move(snapshot.stale);}
         else{mountStatusAvailable=false;mountList.clear();staleMountList.clear();mountStatusError=snapshot.error.empty()?ui::tr(L"The drive status response was not recognized."):capped_text(snapshot.error,400);}
@@ -8078,7 +8193,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             // Shallow root (spaces + first-level folders) so the wizard paints
             // quickly; deeper folders are fetched on demand when expanded.
             auto depth=std::to_wstring(1),limit=std::to_wstring(wps_ui::max_inspect_nodes);
-            if(useSaved)output=run_agent(L"wps-inspect --storage "+quote(s->existingConfigPath)+L" --max-depth "+depth+L" --max-nodes "+limit,L"",s->existingConfigPath);
+            if(useSaved){
+                if(storage_config_ipc_safe(s->existingConfigPath)){
+                    // Strict binary IPC only: never fall back to CLI stdout on IPC failure.
+                    std::wstring ipcError;
+                    if(!desktop_ipc::wps_inspect(s->existingConfigPath,L"",output,ipcError,-1,-1,L"",1,static_cast<uint32_t>(wps_ui::max_inspect_nodes),45000)){
+                        throw std::runtime_error(ipcError.empty()?"Desktop IPC is unavailable; cannot inspect WPS 365 folders.":to_string(hstring(ipcError)));
+                    }
+                }else{
+                    // Explicit secret-isolation boundary: env-injected credential refs
+                    // are not present in the shared resident ipc-server.
+                    output=run_agent(L"wps-inspect --storage "+quote(s->existingConfigPath)+L" --max-depth "+depth+L" --max-nodes "+limit,L"",s->existingConfigPath);
+                }
+            }
             else{
                 wps_ui::TemporaryFile candidate;
                 auto name=std::wstring(L"CLOUDSYNC_WPS_CANDIDATE_")+storage_id();
@@ -8174,7 +8301,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             // Scoped listing: only this parent is listed (max-depth 1 = direct
             // child folders), so deep trees cost one request per expansion.
             auto scope=L" --parent-group "+std::to_wstring(parent.group_id)+L" --parent-id "+std::to_wstring(parent.file_id)+L" --parent-path "+quote(parent.path)+L" --max-depth 1 --max-nodes "+std::to_wstring(wps_ui::max_inspect_nodes);
-            if(useSaved)output=run_agent(L"wps-inspect --storage "+quote(s->existingConfigPath)+scope,L"",s->existingConfigPath);
+            if(useSaved){
+                if(storage_config_ipc_safe(s->existingConfigPath)){
+                    // Strict binary IPC only: never fall back to CLI stdout on IPC failure.
+                    std::wstring ipcError;
+                    if(!desktop_ipc::wps_inspect(s->existingConfigPath,L"",output,ipcError,parent.group_id,parent.file_id,parent.path,1,static_cast<uint32_t>(wps_ui::max_inspect_nodes),45000)){
+                        throw std::runtime_error(ipcError.empty()?"Desktop IPC is unavailable; cannot inspect WPS 365 subfolders.":to_string(hstring(ipcError)));
+                    }
+                }else{
+                    // Explicit secret-isolation boundary: env-injected credential refs
+                    // are not present in the shared resident ipc-server.
+                    output=run_agent(L"wps-inspect --storage "+quote(s->existingConfigPath)+scope,L"",s->existingConfigPath);
+                }
+            }
             else{
                 wps_ui::TemporaryFile candidate;
                 auto name=std::wstring(L"CLOUDSYNC_WPS_CANDIDATE_")+storage_id();
@@ -13471,7 +13610,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             CloseHandle(child);child=nullptr;currentChildPid=0;
         }
         if(pipe){CloseHandle(pipe);pipe=nullptr;}
-        nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;
+        nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;close_event_pipe();
         co_await winrt::resume_background();
         force_remove_workspace_ignoring_risks(targetId,deleteLocal);
         co_await ui;

@@ -520,7 +520,7 @@ impl Pass<'_> {
                         && current.drive_id == self.scope.drive_id,
                     "Drive folder absence is not a confirmed trash event"
                 );
-                self.apply(path, &local, Entry::default(), String::new())?;
+                self.apply(path, &local, Entry::default(), None)?;
                 self.index.remove(path)?;
                 self.local.remove(path);
                 sync_protocol::emit_activity(path, "delete", ItemKind::Dir, 0, now_unix_secs());

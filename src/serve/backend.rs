@@ -1,0 +1,277 @@
+use crate::remote_store::{Stat, Store};
+use anyhow::{ensure, Context, Result};
+use std::{
+    io::Write,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone)]
+pub(super) struct Backend(
+    pub Arc<Store>,
+    pub String,
+    pub bool,
+    pub Arc<super::stream::Transfers>,
+);
+// Direct's connection check and WebDAV publication use random temporary names.
+// Only authenticated clients can address them, never directory listings.
+pub(super) fn temporary(p: &str) -> bool {
+    let name = p.rsplit('/').next().unwrap_or_default();
+    name.strip_prefix(".cloudsync-connection-test-")
+        .or_else(|| name.strip_prefix(".cloudsync-upload-"))
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+pub(super) fn valid(p: &str) -> bool {
+    crate::model::valid_path(p)
+        && p.split('/').count() <= 128
+        && p.split('/').enumerate().all(|(i, s)| {
+            (!s.to_ascii_lowercase().starts_with(".cloudsync")
+                || (temporary(s) && i + 1 == p.split('/').count()))
+                && (!cfg!(windows) || !s.contains('~'))
+        })
+}
+pub(super) fn time(st: &Stat) -> SystemTime {
+    let m = st.modified.as_deref().unwrap_or("");
+    if let Ok(n) = m.parse::<u64>() {
+        return UNIX_EPOCH
+            .checked_add(if n > 10_000_000_000 {
+                Duration::from_nanos(n)
+            } else {
+                Duration::from_secs(n)
+            })
+            .unwrap_or(UNIX_EPOCH);
+    }
+    time::OffsetDateTime::parse(m, &time::format_description::well_known::Rfc3339)
+        .map(Into::into)
+        .unwrap_or(UNIX_EPOCH)
+}
+pub(super) fn stat(s: &Store, p: &str) -> Result<Option<Stat>> {
+    if p.is_empty() {
+        return Ok(Some(Stat {
+            file: false,
+            size: 0,
+            modified: None,
+        }));
+    }
+    s.check_serve_path(p)?;
+    s.stat_dir_or_file(p)
+}
+pub(super) fn children(s: &Store, p: &str) -> Result<Vec<(String, Stat)>> {
+    let mut out = vec![];
+    if let Store::Local(root) = s {
+        // Validate the parent once. DirEntry::metadata never follows the leaf
+        // and uses the directory enumeration data on Windows.
+        let dir = crate::remote_store::local_path(root, p)?;
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let child = if p.is_empty() {
+                name
+            } else {
+                format!("{p}/{name}")
+            };
+            if !valid(&child) || temporary(&child) {
+                continue;
+            }
+            let metadata = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if !metadata.is_file() && !metadata.is_dir() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & 0x400 != 0 {
+                    continue;
+                }
+            }
+            let modified = metadata.modified().ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|t| t.as_nanos().to_string());
+            out.push((child, Stat { file: metadata.is_file(), size: metadata.len(), modified }));
+        }
+        return Ok(out);
+    }
+    for child in s.list(p)? {
+        if !valid(&child) || temporary(&child) || child.rsplit_once('/').map_or("", |x| x.0) != p {
+            continue;
+        }
+        if let Some(st) = stat(s, &child)? {
+            out.push((child, st))
+        }
+    }
+    Ok(out)
+}
+impl Backend {
+    pub(super) fn pp(&self) -> &super::preprocess::Preprocessor {
+        &self.3.preprocess
+    }
+    pub fn path(&self, p: &str) -> Result<String> {
+        ensure!(p.is_empty() || valid(p), "invalid path");
+        Ok(if self.1.is_empty() {
+            p.into()
+        } else if p.is_empty() {
+            self.1.clone()
+        } else {
+            format!("{}/{p}", self.1)
+        })
+    }
+    pub async fn call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let s = self.0.clone();
+        tokio::task::spawn_blocking(move || f(&s)).await?
+    }
+    pub async fn write<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let direct = self.2;
+        let store = self.0.clone();
+        // Wait asynchronously for other publications. Keep the guard in the
+        // blocking job even if its HTTP client disconnects mid-operation.
+        let writer = self.3.writer.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _writer = writer;
+            let s = store.as_ref();
+            let lease = direct
+                .then(|| s.lock(".cloudsync-direct/write.lock"))
+                .transpose()?;
+            let result = f(s)?;
+            if let Some(lock) = lease {
+                lock.release()?
+            }
+            Ok(result)
+        })
+        .await?
+    }
+    pub async fn read(&self, p: String, pos: u64, len: u64) -> Result<bytes::Bytes> {
+        let pp = self.3.preprocess.clone();
+        self.call(move |s| {
+            if pp.active() {
+                let b = pp.read_logical_range(s, &p, pos, len)?;
+                ensure!(b.len() as u64 == len, "short read");
+                return Ok(b);
+            }
+            s.check_serve_path(&p)?;
+            let b = s.read(&p, pos, len)?;
+            ensure!(b.len() as u64 == len, "short read");
+            Ok(b.into())
+        })
+        .await
+    }
+}
+
+pub(super) fn transfer_logical(
+    s: &Store,
+    pp: &super::preprocess::Preprocessor,
+    a: &str,
+    b: &str,
+    moving: bool,
+) -> Result<()> {
+    if !pp.active() {
+        return transfer(s, a, b, moving);
+    }
+    ensure!(
+        valid(a)
+            && valid(b)
+            && !format!("{}/", b.to_lowercase()).starts_with(&format!("{}/", a.to_lowercase())),
+        "invalid destination"
+    );
+    pp.rename_or_move_logical(s, a, b, moving)
+}
+
+// Only use native operations advertised by the underlying storage driver.
+// An error after starting a native operation is never retried as a delete.
+pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> {
+    ensure!(
+        valid(a)
+            && valid(b)
+            && !format!("{}/", b.to_lowercase()).starts_with(&format!("{}/", a.to_lowercase())),
+        "invalid destination"
+    );
+    let src = stat(s, a)?.context("missing source")?;
+    if let Some(dest) = stat(s, b)? {
+        ensure!(dest.file && src.file, "directory exists")
+    }
+    if let Some((parent, _)) = b.rsplit_once('/') {
+        s.mkdir(parent)?
+    }
+    if moving && s.serve_native_move(a, b)? {
+        return Ok(());
+    }
+    if !src.file {
+        s.mkdir(b)?;
+        for (child, _) in children(s, a)? {
+            let name = child.rsplit('/').next().unwrap();
+            transfer(s, &child, &format!("{b}/{name}"), moving)?;
+        }
+        if moving {
+            s.direct_remove_empty_dir(a)?
+        }
+        return Ok(());
+    }
+    // Copy once directly to an unpublished sibling. Going through a second
+    // temporary file would require twice the disk space and two full writes.
+    if let Store::Local(root) = s {
+        let source = crate::remote_store::local_path(root, a)?;
+        let target = crate::remote_store::local_path(root, b)?;
+        let parent = target.parent().context("missing parent")?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".cloudsync-serve-")
+            .tempfile_in(parent)?;
+        let mut input = std::fs::File::open(source)?;
+        let bytes = std::io::copy(&mut input, tmp.as_file_mut())?;
+        tmp.as_file().sync_all()?;
+        ensure!(bytes == src.size && stat(s, a)?.as_ref() == Some(&src), "source changed");
+        tmp.persist(&target)?;
+        crate::model::sync_dir(parent)?;
+        if moving {
+            ensure!(
+                s.stat(b)?.is_some_and(|st| st.file && st.size == src.size)
+                    && s.stat(a)?.as_ref() == Some(&src),
+                "source or target changed"
+            );
+            s.delete_file(a)?;
+        }
+        return Ok(());
+    }
+    let mut copied = false;
+    if let Store::Remote { op, runtime, .. } = s {
+        let cap = op.info().capability();
+
+        if cap.copy {
+            runtime.block_on(op.copy(a, b))?;
+            copied = true
+        }
+    }
+    if !copied {
+        let mut tmp = tempfile::NamedTempFile::new()?;
+        let mut pos = 0;
+        while pos < src.size {
+            let n = (src.size - pos).min(4 << 20);
+            let bytes = s.read(a, pos, n)?;
+            ensure!(bytes.len() as u64 == n, "short read");
+            tmp.write_all(&bytes)?;
+            pos += n;
+        }
+        tmp.flush()?;
+        ensure!(s.stat(a)?.as_ref() == Some(&src), "source changed");
+        s.publish(b, tmp.path())?;
+    }
+    if moving {
+        ensure!(
+            s.stat(b)?.is_some_and(|st| st.file && st.size == src.size)
+                && s.stat(a)?.as_ref() == Some(&src),
+            "source or target changed"
+        );
+        s.delete_file(a)?;
+    }
+    Ok(())
+}

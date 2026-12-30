@@ -37,6 +37,31 @@ impl EmptyCollection{
         let request=self.plan.isolated_request(method,url).await?.timeout(Duration::from_secs(15));
         Ok(match &self.auth{Auth::None=>request,Auth::Basic(u,p)=>request.basic_auth(u,Some(p)),Auth::Bearer(t)=>request.bearer_auth(t)})
     }
+    async fn file_request(&self,method:reqwest013::Method,path:&str)->Result<reqwest013::RequestBuilder>{
+        checked_relative(path)?;
+        let mut url=self.base.clone();
+        url.path_segments_mut().map_err(|_|anyhow::anyhow!("invalid WebDAV base"))?
+            .pop_if_empty().extend(path.split('/'));
+        let req=self.plan.isolated_request(method,url).await?;
+        Ok(match &self.auth{Auth::None=>req,Auth::Basic(u,p)=>req.basic_auth(u,Some(p)),Auth::Bearer(t)=>req.bearer_auth(t)})
+    }
+    pub(crate) async fn stream_put(&self,path:&str,body:reqwest013::Body,len:Option<u64>)->Result<()>{
+        let mut req=self.file_request(reqwest013::Method::PUT,path).await?;
+        if let Some(n)=len{req=req.header("Content-Length",n);}
+        let reply=req.body(body).send().await.context("stream WebDAV upload")?;
+        self.plan.observe(reply.version());
+        ensure!(reply.status().is_success(),"WebDAV PUT refused ({})",reply.status());
+        Ok(())
+    }
+    pub(crate) async fn download_location(&self,path:&str)->Result<Option<String>>{
+        let reply=self.file_request(reqwest013::Method::HEAD,path).await?
+            .timeout(Duration::from_secs(8)).send().await?;
+        if !matches!(reply.status().as_u16(),302|303|307){return Ok(None)}
+        let Some(loc)=reply.headers().get("location") else{return Ok(None)};
+        let url=reply.url().join(loc.to_str()?)?;
+        ensure!(url.username().is_empty()&&url.password().is_none()&&url.scheme()=="https"&&url.query().is_some(),"no temporary HTTPS download");
+        Ok(Some(url.into()))
+    }
     // Prepare every local/fallible request component before the caller
     // commits its durable intent. No MOVE is sent by this method.
     pub(super) async fn prepare_direct_move(&self,stage:&str,target:&str,overwrite:bool)->Result<PreparedDirectMove>{

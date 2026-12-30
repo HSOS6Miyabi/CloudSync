@@ -48,6 +48,8 @@ execute_process(COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File
     COMMAND_ERROR_IS_FATAL ANY)
 set(CLOUDSYNC_ICON "${ASSET_DIR}/cloudsync.ico")
 configure_file(assets/app.rc.in "${CMAKE_CURRENT_BINARY_DIR}/app.rc" @ONLY)
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/app.rc" PROPERTIES OBJECT_DEPENDS
+    "${CLOUDSYNC_ICON};${ASSET_DIR}/state-synced.ico;${ASSET_DIR}/state-syncing.ico;${ASSET_DIR}/state-paused.ico;${ASSET_DIR}/state-conflict.ico;${ASSET_DIR}/state-retry.ico;${ASSET_DIR}/state-permanent-error.ico;${ASSET_DIR}/state-excluded.ico;${ASSET_DIR}/state-offline.ico")
 add_executable(CloudSyncDesktop WIN32 main.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
 target_compile_definitions(CloudSyncDesktop PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN CLOUDSYNC_VERSION=L\"${CLOUDSYNC_VERSION}\")
 if(NOT "${CLOUDSYNC_LOCAL_BUILD_ID}" STREQUAL "")
