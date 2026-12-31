@@ -76,18 +76,60 @@ impl DocumentIndexer {
     }
 }
 
+enum PipeEnv {
+    None,
+    Pipe { iocp: bool },
+}
+
+fn select_pipe_env(
+    mode: Option<&std::ffi::OsStr>,
+    iocp_endpoint: Option<&std::ffi::OsStr>,
+    url: Option<&std::ffi::OsStr>,
+) -> Result<PipeEnv> {
+    match mode {
+        Some(v) if v == std::ffi::OsStr::new("2") => {
+            ensure!(url.is_none(), "choose either pipes or a DocumentIndexer URL");
+            Ok(PipeEnv::Pipe { iocp: true })
+        }
+        Some(v) if v == std::ffi::OsStr::new("1") => {
+            ensure!(url.is_none(), "choose either pipes or a DocumentIndexer URL");
+            ensure!(
+                iocp_endpoint.is_none(),
+                "DocumentIndexer IOCP endpoint requires PIPE=2"
+            );
+            Ok(PipeEnv::Pipe { iocp: false })
+        }
+        Some(_) => anyhow::bail!("invalid CLOUDSYNC_DOCUMENT_INDEXER_PIPE mode; expected 1 or 2"),
+        None => {
+            ensure!(
+                iocp_endpoint.is_none(),
+                "DocumentIndexer IOCP endpoint requires PIPE=2"
+            );
+            Ok(PipeEnv::None)
+        }
+    }
+}
+
 impl Server {
     /// Attach a local DocumentIndexer process indexing this server's workspace.
     pub fn with_document_indexer(mut self, url: &str, token: String) -> Result<Self> {
         self.document_indexer = Some(Arc::new(DocumentIndexer::new(url, token)?));
         Ok(self)
     }
+    /// Attach a Windows `PIPE=2` overlapped named-pipe DocumentIndexer endpoint
+    /// (`<pid>/<32 hex digits>`).
+    #[cfg(windows)]
+    pub fn with_document_indexer_iocp(mut self, endpoint: &str) -> Result<Self> {
+        self.document_indexer = Some(Arc::new(DocumentIndexer::Pipe(Pipe::new_iocp(endpoint)?)));
+        Ok(self)
+    }
     pub fn with_document_indexer_from_env(mut self) -> Result<Self> {
         let mode = std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_PIPE");
-        let iocp = mode.as_deref() == Some(std::ffi::OsStr::new("2"));
-        if iocp || mode.as_deref() == Some(std::ffi::OsStr::new("1")) {
-            ensure!(std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_URL").is_none(),
-                "choose either pipes or a DocumentIndexer URL");
+        let iocp_endpoint = std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_IOCP_V1");
+        let url = std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_URL");
+        if let PipeEnv::Pipe { iocp } =
+            select_pipe_env(mode.as_deref(), iocp_endpoint.as_deref(), url.as_deref())?
+        {
             self.document_indexer = Some(Arc::new(DocumentIndexer::Pipe(Pipe::new(iocp)?)));
             return Ok(self);
         }
@@ -518,8 +560,8 @@ pub(crate) async fn local_thumbnail(server: &Server, v: &Version, before: &Entry
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn thumbnail_version_loopback_uses_exact_indexed_path_without_snapshot()->Result<()>{
+    #[test]
+    fn thumbnail_version_loopback_uses_exact_indexed_path_without_snapshot()->Result<()>{
         let dir=tempfile::tempdir()?;
         let root=dir.path().join("files");
         let state=dir.path().join("state");
@@ -528,47 +570,51 @@ mod tests {
         std::fs::write(root.join("nested").join("item space.jpg"),b"synthetic indexed bytes")?;
         std::fs::write(root.join("neighbor.jpg"),b"unrelated fixture")?;
         let token="synthetic-thumbnail-version-token";
+        // Server::open reads files via cloudsync_transfer_io::file::Reader,
+        // which must run on the synchronous owner boundary (matching main.rs).
         let server=Server::open(&root,&state,token.into())?;
         let expected=server.db.lock().unwrap().entry("nested/item space.jpg")?;
         assert_eq!(expected.hash,crate::model::digest(b"synthetic indexed bytes"));
         let app=server.router();
-        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let origin=format!("http://{}",listener.local_addr()?);
-        let (stop,stopped)=tokio::sync::oneshot::channel::<()>();
-        let task=tokio::spawn(async move{
-            axum::serve(listener,app).with_graceful_shutdown(async {let _=stopped.await;}).await
-        });
-        let result=async {
-            let http=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?;
-            let url=format!("{origin}/v1/thumbnail/version");
-            let hit=http.get(&url).bearer_auth(token).query(&[("path","nested/item space.jpg")]).send().await?;
-            assert_eq!(hit.status(),StatusCode::OK);
-            assert_eq!(hit.headers()[header::CONTENT_TYPE],"application/vnd.cloudsync.thumbnail-version.v1");
-            assert_eq!(hit.headers()[header::CACHE_CONTROL],"private, no-store");
-            assert_eq!(hit.text().await?,format!("{}\n{}\n{}\n",expected.hash,expected.modified,expected.size));
-            for path in ["nested/missing.jpg","nested","nested/ITEM SPACE.JPG"] {
-                let miss=http.get(&url).bearer_auth(token).query(&[("path",path)]).send().await?;
-                assert_eq!(miss.status(),StatusCode::CONFLICT);
-            }
-            let invalid=http.get(&url).bearer_auth(token).query(&[("path","../neighbor.jpg")]).send().await?;
-            assert_eq!(invalid.status(),StatusCode::BAD_REQUEST);
-            let denied=http.get(&url).query(&[("path","nested/item space.jpg")]).send().await?;
-            assert_eq!(denied.status(),StatusCode::UNAUTHORIZED);
-            let absent=http.get(format!("{origin}/v1/thumbnail/version-unimplemented")).bearer_auth(token).send().await?;
-            assert_eq!(absent.status(),StatusCode::NOT_FOUND);
-            assert!(absent.headers().get(header::CONTENT_TYPE).is_none());
-            assert!(absent.bytes().await?.is_empty());
-            // An index lookup alone does not open original bytes. It remains
-            // an indexed version, not a current-file or preview grant.
-            std::fs::remove_file(root.join("nested").join("item space.jpg"))?;
-            let still_indexed=http.get(&url).bearer_auth(token).query(&[("path","nested/item space.jpg")]).send().await?;
-            assert_eq!(still_indexed.status(),StatusCode::OK);
-            assert_eq!(still_indexed.text().await?,format!("{}\n{}\n{}\n",expected.hash,expected.modified,expected.size));
-            Ok::<(),anyhow::Error>(())
-        }.await;
-        let _=stop.send(());
-        task.await??;
-        result
+        cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?, async move {
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let origin=format!("http://{}",listener.local_addr()?);
+            let (stop,stopped)=tokio::sync::oneshot::channel::<()>();
+            let task=tokio::spawn(async move{
+                axum::serve(listener,app).with_graceful_shutdown(async {let _=stopped.await;}).await
+            });
+            let result=async {
+                let http=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?;
+                let url=format!("{origin}/v1/thumbnail/version");
+                let hit=http.get(&url).bearer_auth(token).query(&[("path","nested/item space.jpg")]).send().await?;
+                assert_eq!(hit.status(),StatusCode::OK);
+                assert_eq!(hit.headers()[header::CONTENT_TYPE],"application/vnd.cloudsync.thumbnail-version.v1");
+                assert_eq!(hit.headers()[header::CACHE_CONTROL],"private, no-store");
+                assert_eq!(hit.text().await?,format!("{}\n{}\n{}\n",expected.hash,expected.modified,expected.size));
+                for path in ["nested/missing.jpg","nested","nested/ITEM SPACE.JPG"] {
+                    let miss=http.get(&url).bearer_auth(token).query(&[("path",path)]).send().await?;
+                    assert_eq!(miss.status(),StatusCode::CONFLICT);
+                }
+                let invalid=http.get(&url).bearer_auth(token).query(&[("path","../neighbor.jpg")]).send().await?;
+                assert_eq!(invalid.status(),StatusCode::BAD_REQUEST);
+                let denied=http.get(&url).query(&[("path","nested/item space.jpg")]).send().await?;
+                assert_eq!(denied.status(),StatusCode::UNAUTHORIZED);
+                let absent=http.get(format!("{origin}/v1/thumbnail/version-unimplemented")).bearer_auth(token).send().await?;
+                assert_eq!(absent.status(),StatusCode::NOT_FOUND);
+                assert!(absent.headers().get(header::CONTENT_TYPE).is_none());
+                assert!(absent.bytes().await?.is_empty());
+                // An index lookup alone does not open original bytes. It remains
+                // an indexed version, not a current-file or preview grant.
+                std::fs::remove_file(root.join("nested").join("item space.jpg"))?;
+                let still_indexed=http.get(&url).bearer_auth(token).query(&[("path","nested/item space.jpg")]).send().await?;
+                assert_eq!(still_indexed.status(),StatusCode::OK);
+                assert_eq!(still_indexed.text().await?,format!("{}\n{}\n{}\n",expected.hash,expected.modified,expected.size));
+                Ok::<(),anyhow::Error>(())
+            }.await;
+            let _=stop.send(());
+            task.await??;
+            result
+        })
     }
     #[tokio::test]
     async fn thumbnail_blocking_cancellation_retains_admission_until_work_exits(){
@@ -705,6 +751,23 @@ mod tests {
         assert_eq!(local_version_metadata(&w,&v,&old,false),LocalPreviewMetadata::Changed);
         let next_v=Version{path:"document.txt".into(),modified:next.modified.to_string(),size:next.size};
         assert_eq!(local_version_metadata(&w,&next_v,&next,false),LocalPreviewMetadata::Current);
+    }
+    #[test]
+    fn pipe_env_selection_fails_closed() {
+        use std::ffi::OsStr;
+        assert!(matches!(select_pipe_env(None, None, None).unwrap(), PipeEnv::None));
+        assert!(matches!(
+            select_pipe_env(Some(OsStr::new("2")), Some(OsStr::new("1/abc")), None).unwrap(),
+            PipeEnv::Pipe { iocp: true }
+        ));
+        assert!(matches!(
+            select_pipe_env(Some(OsStr::new("1")), None, None).unwrap(),
+            PipeEnv::Pipe { iocp: false }
+        ));
+        assert!(select_pipe_env(Some(OsStr::new("1")), Some(OsStr::new("1/abc")), None).is_err());
+        assert!(select_pipe_env(None, Some(OsStr::new("1/abc")), None).is_err());
+        assert!(select_pipe_env(Some(OsStr::new("3")), None, None).is_err());
+        assert!(select_pipe_env(Some(OsStr::new("2")), Some(OsStr::new("1/abc")), Some(OsStr::new("http://127.0.0.1:9"))).is_err());
     }
     #[test]
     fn version_and_directory_scope() {
