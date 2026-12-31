@@ -4,14 +4,15 @@ use serde_json::json;
 use tower::ServiceExt;
 use std::sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}};
 
-#[tokio::test]
-async fn document_routes_require_authentication_and_current_version() {
+#[test]
+fn document_routes_require_authentication_and_current_version() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("files");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("report.txt"), b"report").unwrap();
     let token = "cloudsync-integration-token";
     let server = Server::open(&root, &directory.path().join("state"), token.into()).unwrap();
+    cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime().unwrap(), async move {
     let e = server.db.lock().unwrap().entry("report.txt").unwrap();
     let hash = e.hash.clone();
     let modified = e.modified.to_string();
@@ -107,6 +108,7 @@ async fn document_routes_require_authentication_and_current_version() {
     let value:serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["hits"].as_array().unwrap().len(),1);
     task.abort();
+    });
 }
 
 // Explicitly opt-in: the four known synthetic reference files are provided by
@@ -194,4 +196,205 @@ async fn resident_pdf_mp4_reference_thumbnail_route_denies_physical_replacement(
     }
     assert_eq!(calls.load(Ordering::SeqCst),6);task.abort();
     println!("OWNED_REFERENCE_ROUTE_PASS pdf_mp4=2 local_positive=4 physical_replacement_denied=4 sidecar_calls=6 real_renderer=0");
+}
+
+#[cfg(windows)]
+mod iocp_pipe_v2_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+
+    fn create_pipe(seed: u64, max_instances: usize) -> (String, String, NamedPipeServer) {
+        let nonce = format!("{:016x}{:016x}", std::process::id() as u64, seed);
+        let pipe_name = format!(r"\\.\pipe\di-cloudsync-{nonce}");
+        let endpoint = format!("{}/{}", std::process::id(), nonce);
+        let server = ServerOptions::new()
+            .pipe_mode(PipeMode::Byte)
+            .first_pipe_instance(true)
+            .max_instances(max_instances)
+            .reject_remote_clients(true)
+            .create(&pipe_name)
+            .unwrap();
+        (endpoint, pipe_name, server)
+    }
+
+    async fn read_req(pipe: &mut NamedPipeServer) -> (u64, serde_json::Value) {
+        let mut size = [0u8; 4];
+        pipe.read_exact(&mut size).await.unwrap();
+        let mut buf = vec![0u8; u32::from_le_bytes(size) as usize];
+        pipe.read_exact(&mut buf).await.unwrap();
+        let id = u64::from_le_bytes(buf[..8].try_into().unwrap());
+        let json: serde_json::Value = serde_json::from_slice(&buf[8..]).unwrap();
+        (id, json)
+    }
+
+    async fn write_resp(pipe: &mut NamedPipeServer, id: u64, status: u16, mime: u8, body: &[u8]) {
+        let mut frame = Vec::with_capacity(11 + body.len());
+        frame.extend_from_slice(&id.to_le_bytes());
+        frame.extend_from_slice(&status.to_le_bytes());
+        frame.push(mime);
+        frame.extend_from_slice(body);
+        pipe.write_all(&u32::try_from(frame.len()).unwrap().to_le_bytes())
+            .await
+            .unwrap();
+        pipe.write_all(&frame).await.unwrap();
+        pipe.flush().await.unwrap();
+    }
+
+    fn test_workspace() -> (tempfile::TempDir, Server, String, String, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("report.txt"), b"report").unwrap();
+        let token = "cloudsync-iocp-v2-test-token";
+        let server = Server::open(&root, &dir.path().join("state"), token.into()).unwrap();
+        let e = server.db.lock().unwrap().entry("report.txt").unwrap();
+        (dir, server, token.to_owned(), e.hash, e.size)
+    }
+
+    #[test]
+    fn pipe_v2_rejects_bad_endpoint_wrong_pid_and_multi_instance() {
+        let (_dir1, server1, _token1, _hash1, _size1) = test_workspace();
+        let (_dir2, server2, _token2, _hash2, _size2) = test_workspace();
+        let (_dir3, server3, _token3, _hash3, _size3) = test_workspace();
+        cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime().unwrap(), async move {
+            assert!(server1.with_document_indexer_iocp("0/0123456789abcdef0123456789abcdef").is_err());
+
+            let (_endpoint, _name, mut pipe) = create_pipe(0x101, 2);
+            let nonce = format!("{:016x}{:016x}", std::process::id() as u64, 0x101u64);
+            let bad_instance = format!("{}/{}", std::process::id(), nonce);
+            let accept = tokio::spawn(async move {
+                let _ = pipe.connect().await;
+                pipe
+            });
+            assert!(server2.with_document_indexer_iocp(&bad_instance).is_err());
+            drop(accept);
+
+            let (_endpoint, _name, mut pipe) = create_pipe(0x102, 1);
+            let nonce = format!("{:016x}{:016x}", std::process::id() as u64, 0x102u64);
+            let wrong_pid = format!("{}/{}", std::process::id().wrapping_add(1).max(1), nonce);
+            let accept = tokio::spawn(async move {
+                let _ = pipe.connect().await;
+                pipe
+            });
+            assert!(server3.with_document_indexer_iocp(&wrong_pid).is_err());
+            drop(accept);
+        });
+    }
+
+    #[test]
+    fn pipe_v2_roundtrip_and_exit_drain_deliver_last_response() {
+        let (_dir, server, token, hash, size) = test_workspace();
+        let modified = server.db.lock().unwrap().entry("report.txt").unwrap().modified.to_string();
+        cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime().unwrap(), async move {
+            let (endpoint, _name, mut pipe) = create_pipe(0x201, 1);
+            let parent = tokio::spawn(async move {
+                pipe.connect().await.unwrap();
+                let (id, req) = read_req(&mut pipe).await;
+                assert_eq!(req["operation"], "document");
+                let payload = serde_json::to_vec(&json!({"hash": hash, "page": {"content": "report", "offset": 0}})).unwrap();
+                write_resp(&mut pipe, id, 200, 1, &payload).await;
+                // Closing the server handle (unlike DisconnectNamedPipe) lets the
+                // client drain the already-written final reply before seeing EOF.
+                drop(pipe);
+            });
+            let app = server.with_document_indexer_iocp(&endpoint).unwrap().router();
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                app.oneshot(
+                    Request::builder()
+                        .uri(format!("/v1/index/document?path=report.txt&modified={modified}&size={size}&offset=0&limit=20"))
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(page["content"], "report");
+            parent.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn pipe_v2_broken_pipe_fails_promptly_without_hanging() {
+        let (_dir, server, token, _hash, size) = test_workspace();
+        let modified = server.db.lock().unwrap().entry("report.txt").unwrap().modified.to_string();
+        cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime().unwrap(), async move {
+            let (endpoint, _name, mut pipe) = create_pipe(0x301, 1);
+            let parent = tokio::spawn(async move {
+                pipe.connect().await.unwrap();
+                let (_id, req) = read_req(&mut pipe).await;
+                assert_eq!(req["operation"], "document");
+                drop(pipe);
+            });
+            let app = server.with_document_indexer_iocp(&endpoint).unwrap().router();
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                app.oneshot(
+                    Request::builder()
+                        .uri(format!("/v1/index/document?path=report.txt&modified={modified}&size={size}&offset=0&limit=20"))
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            parent.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn pipe_v2_cancelled_inflight_request_drains_late_reply_and_keeps_session_usable() {
+        let (_dir, server, token, hash, size) = test_workspace();
+        let modified = server.db.lock().unwrap().entry("report.txt").unwrap().modified.to_string();
+        cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime().unwrap(), async move {
+            let (endpoint, _name, mut pipe) = create_pipe(0x401, 1);
+            let (got_first_tx, got_first_rx) = tokio::sync::oneshot::channel();
+            let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel();
+            let parent = tokio::spawn(async move {
+                pipe.connect().await.unwrap();
+                let (first_id, req1) = read_req(&mut pipe).await;
+                assert_eq!(req1["operation"], "document");
+                got_first_tx.send(()).unwrap();
+                release_first_rx.await.unwrap();
+                let payload = serde_json::to_vec(&json!({"hash": hash, "page": {"content": "late", "offset": 0}})).unwrap();
+                write_resp(&mut pipe, first_id, 200, 1, &payload).await;
+                let (second_id, req2) = read_req(&mut pipe).await;
+                assert_eq!(req2["operation"], "document");
+                let payload2 = serde_json::to_vec(&json!({"hash": hash, "page": {"content": "after-cancel", "offset": 0}})).unwrap();
+                write_resp(&mut pipe, second_id, 200, 1, &payload2).await;
+            });
+            let app = server.with_document_indexer_iocp(&endpoint).unwrap().router();
+            let make_req = || {
+                Request::builder()
+                    .uri(format!("/v1/index/document?path=report.txt&modified={modified}&size={size}&offset=0&limit=20"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let first = tokio::spawn(app.clone().oneshot(make_req()));
+            tokio::time::timeout(Duration::from_secs(5), got_first_rx).await.unwrap().unwrap();
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            release_first_tx.send(()).unwrap();
+            let second = tokio::time::timeout(Duration::from_secs(5), app.oneshot(make_req()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(second.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(second.into_body(), 1024 * 1024).await.unwrap();
+            let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(page["content"], "after-cancel");
+            parent.await.unwrap();
+        });
+    }
 }

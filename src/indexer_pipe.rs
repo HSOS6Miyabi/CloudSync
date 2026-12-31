@@ -209,11 +209,15 @@ struct Client(tokio::net::windows::named_pipe::NamedPipeClient);
 #[cfg(windows)]
 impl Client {
     fn connect() -> Result<Self> {
+        let endpoint = std::env::var("CLOUDSYNC_DOCUMENT_INDEXER_IOCP_V1")
+            .context("missing DocumentIndexer IOCP endpoint")?;
+        Self::connect_endpoint(&endpoint)
+    }
+
+    fn connect_endpoint(endpoint: &str) -> Result<Self> {
         use std::os::windows::io::AsRawHandle;
         use tokio::net::windows::named_pipe::{ClientOptions, PipeMode};
         use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
-        let endpoint = std::env::var("CLOUDSYNC_DOCUMENT_INDEXER_IOCP_V1")
-            .context("missing DocumentIndexer IOCP endpoint")?;
         let (pid, nonce) = endpoint.split_once('/').context("invalid DocumentIndexer endpoint")?;
         let pid = pid.parse::<u32>().context("invalid DocumentIndexer PID")?;
         ensure!(pid != 0 && nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -468,6 +472,19 @@ impl Pipe {
         let output = Sender::from_owned_fd(std::io::stdout().as_fd().try_clone_to_owned()?)?;
         let (pipe, session) = Self::session(Reader::from_env());
         runtime.spawn(session.pump(input, output));
+        Ok(pipe)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn new_iocp(endpoint: &str) -> Result<Self> {
+        let runtime = cloudsync_transfer_io::runtime()?;
+        let _entered = runtime.enter();
+        let mut client = Client::connect_endpoint(endpoint)?;
+        let (pipe, session) = Self::session(Reader::from_env());
+        runtime.spawn(async move {
+            let (input, output) = tokio::io::split(&mut client.0);
+            session.pump(input, output).await;
+        });
         Ok(pipe)
     }
 
