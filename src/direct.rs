@@ -297,7 +297,7 @@ fn verified_ftp_published_stamp(store:&Store,dest:&str,new:&Entry,p:&str)->Resul
     ensure!(after==before,"Direct FTP published target changed during read: {p}");
     Ok(after)
 }
-pub struct Direct{review:crate::sync_decision::Review,w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{review:crate::sync_decision::Review,w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
     pub fn preflight_desktop_index(root:&Path,state:&Path,initialize:bool,profile:&str)->Result<DirectIndexPreflight>{
@@ -431,7 +431,8 @@ impl Direct{
         }else{None};
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
-            let d=Self{review:Default::default(),w,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
+            let d=Self{review:Default::default(),w,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
             writer.verify()?;
             let outcome=d.reconcile_local_update()?;
             writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
@@ -460,9 +461,154 @@ impl Direct{
         let transforms=if s3_processor_route.is_none(){
             crate::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?
         }else{None};
-        Ok(Self{review:Default::default(),w,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
+        Ok(Self{review:Default::default(),w,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
+    pub fn set_storage_config_path(&mut self, path: std::path::PathBuf) {
+        self.reloader.set_storage_path(path);
+    }
+
+    pub fn load_transforms_from_storage(&mut self, storage: &Path, config: &Config) -> Result<()> {
+        self.set_storage_config_path(storage.to_path_buf());
+        if self.s3_processor_route.is_some() {
+            return Ok(());
+        }
+        self.transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+            Some(storage),
+            &config.backend,
+            &config.options,
+            &config.credentials,
+        )?;
+        self.badges.clear();
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn publish_preprocessor_badges(&mut self) {
+        if !crate::cloud::owned_root(&self.w.root).unwrap_or(false) {
+            return;
+        }
+        let Ok(rules) = self.read_rules() else {
+            return;
+        };
+        let is_bidir = self.mode == DirectMode::Bidirectional;
+        let sql = if is_bidir {
+            "SELECT d.path,d.kind,t.codec FROM direct_bidirectional_baseline_v1 d LEFT JOIN direct_bidirectional_transform_v1 t ON t.path=d.path"
+        } else {
+            "SELECT d.path,json_extract(d.entry,'$.kind'),t.codec FROM direct_files d LEFT JOIN direct_oneway_transform_v1 t ON t.path=d.path"
+        };
+        let Ok(mut stmt) = self.db.db.prepare(sql) else {
+            return;
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        }) else {
+            return;
+        };
+        let rows: Vec<_> = rows.flatten().collect();
+        drop(stmt);
+        for (rel, kind, codec) in rows {
+            if rules.excludes(&rel) {
+                continue;
+            }
+            let Ok(full) = self.w.path(&rel) else {
+                continue;
+            };
+            let mask = if kind.as_deref() == Some("dir") {
+                self.transforms
+                    .as_ref()
+                    .and_then(|t| t.policy().resolve_directory(&rel).ok())
+                    .map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false))
+                    .unwrap_or(0)
+            } else {
+                crate::storage_transforms::mask_from_codec(codec.as_deref(), false, false, false)
+            };
+            self.badges.update(&full, mask);
+        }
+    }
+
+    fn reload_transforms_if_changed(&mut self) -> Result<()> {
+        if self.s3_processor_route.is_some() {
+            return Ok(());
+        }
+        let Some(cfg) = self.reloader.reload_if_changed()? else {
+            return Ok(());
+        };
+        let storage_path = self.reloader.storage_path().map(Path::to_path_buf);
+        let next = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+            storage_path.as_deref(),
+            &cfg.backend,
+            &cfg.options,
+            &cfg.credentials,
+        )?;
+        let old_fp = self.transforms.as_ref().and_then(|t| t.crypt_key_fingerprint());
+        let new_fp = next.as_ref().and_then(|t| t.crypt_key_fingerprint());
+        let has_encrypted: bool = self
+            .db
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM direct_oneway_transform_v1 WHERE codec LIKE '%crypt%')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_encrypted && old_fp.is_some() && new_fp != old_fp {
+            anyhow::bail!("cannot change encryption key while encrypted files exist in this Direct workspace");
+        }
+        self.transforms = next;
+        self.badges.clear();
+        eprintln!("Direct transparent preprocessor policy hot-reloaded.");
+        Ok(())
+    }
+
+    fn reconcile_due_oneway_transforms(&self) -> Result<()> {
+        if self.mode != DirectMode::OneWay || self.s3_processor_route.is_some() {
+            return Ok(());
+        }
+        let jobs = crate::storage_transforms::PreprocessorReconcileQueue::due_jobs(&self.w.state)?;
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let rules = self.read_rules()?;
+        let mut q = self.db.db.prepare(
+            "SELECT d.path,d.entry,t.codec FROM direct_files d LEFT JOIN direct_oneway_transform_v1 t ON t.path=d.path WHERE json_extract(d.entry,'$.kind')='file'",
+        )?;
+        let rows = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(q);
+        for (p, entry_json, recorded_codec) in rows {
+            if rules.excludes(&p) {
+                continue;
+            }
+            if !jobs.iter().any(|j| crate::storage_transforms::job_matches_file(j, &p)) {
+                continue;
+            }
+            let desired = self
+                .transforms
+                .as_ref()
+                .and_then(|t| t.codec_tag_for_path(&p).ok())
+                .unwrap_or("plain");
+            if !crate::storage_transforms::codec_mismatch(recorded_codec.as_deref(), desired) {
+                continue;
+            }
+            let old: Entry = serde_json::from_str(&entry_json)?;
+            if !old.exists() {
+                continue;
+            }
+            let Ok(cur) = self.w.inspect(&p, None, true) else { continue };
+            if cur.kind == "file" {
+                self.apply_measured_inner(&p, &cur, &old, &rules, None, true)?;
+            }
+        }
+        crate::storage_transforms::PreprocessorReconcileQueue::complete_jobs(&self.w.state, &jobs)?;
+        Ok(())
+    }
     pub fn selection_binding(&self)->&crate::allow_roots::Binding{&self.selection_binding}
     pub fn epoch(&self)->Result<String>{self.db.epoch()}
     pub fn destination_fingerprint(&self)->Result<String>{
@@ -560,6 +706,16 @@ impl Direct{
         Ok(rules)
     }
     fn remote_path(p:&str)->String{format!("files/{p}")}
+    fn remote_file_path(p:&str)->Result<String>{
+        let (parent,leaf)=match p.rsplit_once('/'){Some((d,f))=>(d,f),None=>("",p)};
+        let stored=crate::extension_rules::plain_file(leaf)?;
+        Ok(if parent.is_empty(){format!("files/{stored}")}else{format!("files/{parent}/{stored}")})
+    }
+    fn logical_file_from_remote(raw:&str)->Result<String>{
+        let (parent,leaf)=match raw.rsplit_once('/'){Some((d,f))=>(d,f),None=>("",raw)};
+        let logical=crate::extension_rules::project_leaf(leaf,false,None)?;
+        Ok(if parent.is_empty(){logical.to_owned()}else{format!("{parent}/{logical}")})
+    }
     fn direct_publish_timing(phase:&str,done:usize,planned:usize,started:std::time::Instant,build:u128,publish:u128,ack:u128){
         // Opt-in bounded diagnostics; diagnostic I/O failure does not change publication or acknowledgement.
         use std::io::Write;
@@ -615,7 +771,7 @@ impl Direct{
                 old.size=u64::try_from(wire_size).context("invalid stored wire_size")?;
             }
             ensure!(old.modified.is_some(),"remote backend does not expose file mtime");
-            ensure!(self.store.stat(&Self::remote_path(&p))?.as_ref()==Some(&old),"remote file changed externally: {p}");
+            ensure!(self.store.stat(&Self::remote_file_path(&p)?)?.as_ref()==Some(&old),"remote file changed externally: {p}");
         }
         Ok(())
     }
@@ -684,7 +840,9 @@ impl Direct{
             let dest=Self::remote_path(&dir);
             if self.store.stat(&dest)?.is_some_and(|s|s.file){return Ok(false)}
             for (child,is_dir) in self.store.direct_list_children(&dest)?{
-                let logical=child.strip_prefix("files/").context("remote directory listing outside direct namespace")?;
+                let raw_logical=child.strip_prefix("files/").context("remote directory listing outside direct namespace")?;
+                let logical_owned=if is_dir{raw_logical.to_owned()}else{Self::logical_file_from_remote(raw_logical)?};
+                let logical=logical_owned.as_str();
                 let Some(entry)=known.get(logical)else{return Ok(false)}; // unowned external object
                 if rules.excludes(logical)||self.protected_missing(logical)?||is_dir!=(entry.kind=="dir"){return Ok(false)}
                 if is_dir{todo.push(logical.to_owned());}
@@ -698,7 +856,7 @@ impl Direct{
         let mut prepared=Vec::new();let mut handles=0usize;
         for (path,entry) in &ordered {
             if entry.kind=="file" {
-                if let Some(lease)=self.prepare_delete_owned_file(&Self::remote_path(path),entry)?{
+                if let Some(lease)=self.prepare_delete_owned_file(&Self::remote_file_path(path)?,entry)?{
                     handles=handles.checked_add(lease.held_handles()).context("Direct delete handle limit")?;
                     ensure!(handles<=4096,"Direct directory delete exceeds safe identity preflight handle limit");
                     prepared.push(lease);
@@ -724,8 +882,11 @@ impl Direct{
     }
     #[cfg(test)]
     fn apply(&self,p:&str,e:&Entry,old:&Entry,rules:&Rules)->Result<()>{self.apply_measured(p,e,old,rules,None)}
-    fn apply_measured(&self,p:&str,e:&Entry,old:&Entry,rules:&Rules,mut gap:Option<&mut ApplyGap>)->Result<()>{
-        let dest=Self::remote_path(p);
+    fn apply_measured(&self,p:&str,e:&Entry,old:&Entry,rules:&Rules,gap:Option<&mut ApplyGap>)->Result<()>{
+        self.apply_measured_inner(p,e,old,rules,gap,false)
+    }
+    fn apply_measured_inner(&self,p:&str,e:&Entry,old:&Entry,rules:&Rules,mut gap:Option<&mut ApplyGap>,force_reupload:bool)->Result<()>{
+        let dest=if e.kind=="file"{Self::remote_file_path(p)?}else{Self::remote_path(p)};
         if self.mode.discovers(){
             ensure!(!p.split('/').any(|part|part.to_ascii_lowercase().starts_with(".cloudsync-upload-")),"reserved Direct stage name");
             ensure!(!old.exists()&&e.exists(),"Direct additions conflict (edit or deletion): {p}");
@@ -751,7 +912,7 @@ impl Direct{
         let prior_wire=self.load_oneway_transform(p)?;
         let stamp=if e.kind=="file"{
             if type_changed&&old.kind=="file"{self.delete_owned_file(&dest,old)?;}
-            if !old.same(e){
+            if !old.same(e) || force_reupload{
                 // Reject an unsupported authenticated Direct route before
                 // any type-replacement directory mutation.
                 ensure!(!self.store.is_webdav()||self.store.direct_webdav_supported(),"Direct WebDAV MOVE scope unavailable; preserve remote versions");
@@ -1340,6 +1501,7 @@ impl Direct{
                 if self.mode==DirectMode::Bidirectional||(self.mode==DirectMode::OneWay&&self.delete_remote&&self.s3_processor_route.is_none()){
                     self.review.begin(&self.w.root,&self.w.state,observer.as_ref());
                 }
+                if let Err(e)=self.reload_transforms_if_changed(){eprintln!("Direct transform reload skipped: {e:#}");}
                 let force=last.elapsed()>=Duration::from_secs(900);
                 // Existing lock-parent STAT follows w.verify() before mkdir
                 // or lock claims; no extra healthy round trip. A prior possibly
@@ -1387,6 +1549,9 @@ impl Direct{
                         last_error=false;
                         verify_boundary=false;
                         if force{last=std::time::Instant::now();}
+                        if let Err(e)=self.reconcile_due_oneway_transforms(){eprintln!("Direct reconcile skipped: {e:#}");}
+                        #[cfg(windows)]
+                        self.publish_preprocessor_badges();
                         sync_protocol::emit_sync_ok();
                     }
                     Err(e)=>{
@@ -1401,11 +1566,13 @@ impl Direct{
                 }
             }
             let wait_started=std::time::Instant::now();
-            let deadline=wait_started+interval.min(Duration::from_secs(3600));
+            let mut wait_dur=interval.min(Duration::from_secs(3600));
+            if !paused{if let Some(due)=crate::storage_transforms::PreprocessorReconcileQueue::next_due_delay(&self.w.state){wait_dur=wait_dur.min(due.max(Duration::from_millis(250)));}}
+            let deadline=wait_started+wait_dur;
             while std::time::Instant::now()<deadline{
                 let stopping=controls.stop_pending()?;
                 let observed_pause=if stopping{paused}else{controls.pause_active()?};
-                if direct_wait_wake(paused,observed_pause,stopping,controls.sync_pending()?||self.review.requested()){break;}
+                if direct_wait_wake(paused,observed_pause,stopping,controls.sync_pending()?||self.review.requested()||crate::storage_transforms::policy_reload_pending(&self.w.state)){break;}
                 let signaled=local_rx.wait(Duration::from_millis(250));
                 if signaled&&!paused&&(!last_error||wait_started.elapsed()>=Duration::from_secs(2)){
                     local_rx.clear();

@@ -49,6 +49,7 @@ extern "C"{
     fn cs_shell_transfer_progress(p:*const u16,completed:u64,total:u64,active:i32)->i32;
     fn cs_report_hydration_progress(request:*const c_void,completed:u64,total_hint:u64);
     fn cs_shell_sync_status(p:*const u16,state:i32)->i32;
+    fn cs_shell_processor_badges(p:*const u16,mask:u32)->i32;
     fn cs_shell_outside_badge(p:*const u16)->i32;
     fn cs_shell_read_sync_flags(p:*const u16,value:*mut u32)->i32;
     fn cs_shell_read_transfer_progress(p:*const u16,completed:*mut u64,total:*mut u64,active:*mut i32)->i32;
@@ -245,6 +246,13 @@ pub(crate) fn shell_display_transfer(p:&Path,completed:u64,total:u64,active:bool
 }
 pub fn shell_sync_status(p:&Path,state:crate::cloud::ShellSyncState){
     shell_feedback_status(p,crate::cloud::ShellFeedbackState::Legacy(state));
+}
+/// Publish provider-owned preprocessor icons (`#241..#245`) on a file or directory
+/// inside an owned CloudSync sync root without clobbering exclusion/error/meter badges.
+/// Bits: 1=crypt, 2=compress, 4=pack, 8=preview, 16=split.
+pub fn shell_processor_badges(p:&Path,mask:u32)->Result<()>{
+    let _=hr(unsafe{cs_shell_processor_badges(wide(p).as_ptr(),mask & 31)})?;
+    Ok(())
 }
 pub(super) fn shell_feedback_status(p:&Path,state:crate::cloud::ShellFeedbackState){
     let result=unsafe{cs_shell_sync_status(wide(p).as_ptr(),state.native_code())};

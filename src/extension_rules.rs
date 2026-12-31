@@ -5,6 +5,17 @@ use anyhow::{ensure, Context, Result};
 use std::{borrow::Cow, collections::BTreeMap, sync::OnceLock};
 
 pub const DEFAULT_SUFFIX: &str = "clsy";
+pub const DOTFILE_COMPAT_PREFIX: &str = "_csdot_";
+
+/// Leading-dot regular filenames (e.g. `.config`, `.jpg`, `.gitignore`) are
+/// rejected by some storage backends (WPS returns HTTP 403) and hidden/denied
+/// on Apache WebDAV/FTP. Escape them by default with a reversible prefix, and
+/// escape literal names that already start with `DOTFILE_COMPAT_PREFIX` so the
+/// mapping is injective and collision-free.
+pub fn needs_dotfile_compat(leaf: &str) -> bool {
+    (leaf.starts_with('.') && leaf.len() > 1 && leaf != "..")
+        || leaf.starts_with(DOTFILE_COMPAT_PREFIX)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SuffixRules {
@@ -99,24 +110,38 @@ impl SuffixRules {
     }
 
     /// Call only for files. Content-only encryption leaves the name visible.
+    /// Leading-dot / extension-only filenames are always escaped by default
+    /// (even when no custom extension suffix rule is configured) so backends
+    /// like WPS, WebDAV, and FTP accept them transparently.
     pub fn stored<'a>(&self, leaf: &'a str, naming: NameMode) -> Result<Cow<'a, str>> {
         if naming != NameMode::Plain {
             return Ok(Cow::Borrowed(leaf));
         }
-        let Some(tag) = self.suffix(leaf) else {
-            return Ok(Cow::Borrowed(leaf));
+        let dot_escaped = needs_dotfile_compat(leaf);
+        let base: Cow<'a, str> = if dot_escaped {
+            ensure!(safe_leaf(leaf), "invalid logical file name");
+            Cow::Owned(format!("{DOTFILE_COMPAT_PREFIX}{leaf}"))
+        } else {
+            Cow::Borrowed(leaf)
         };
-        ensure!(safe_leaf(leaf), "invalid logical file name");
-        let stored = format!("{leaf}.{tag}");
-        ensure!(
-            stored.encode_utf16().count() <= 255 && stored.len() <= 255,
-            "extension suffix would make the stored name too long"
-        );
-        Ok(Cow::Owned(stored))
+        let stored: Cow<'a, str> = if let Some(tag) = self.suffix(&base) {
+            ensure!(safe_leaf(leaf), "invalid logical file name");
+            Cow::Owned(format!("{base}.{tag}"))
+        } else {
+            base
+        };
+        if matches!(stored, Cow::Owned(_)) {
+            ensure!(
+                stored.encode_utf16().count() <= 255 && stored.len() <= 255,
+                "extension suffix would make the stored name too long"
+            );
+        }
+        Ok(stored)
     }
 
     /// Keep names from an exact prior binding across configuration changes.
-    /// Only accept a literal or one extra suffix, never arbitrary aliases.
+    /// Only accept a literal, one dotfile compat prefix, or one extra suffix,
+    /// never arbitrary aliases.
     pub fn logical<'a>(
         &self,
         stored: &'a str,
@@ -126,21 +151,31 @@ impl SuffixRules {
         if naming != NameMode::Plain || prior == Some(stored) {
             return Ok(stored);
         }
-        let Some((base, tag)) = stored.rsplit_once('.') else {
-            return Ok(stored);
-        };
-        if (prior == Some(base) && token(tag).is_ok_and(|canonical| canonical == tag))
-            || self
+        let mut candidate = stored;
+        if let Some((base, tag)) = stored.rsplit_once('.') {
+            let unescaped_base = base
+                .strip_prefix(DOTFILE_COMPAT_PREFIX)
+                .filter(|rest| needs_dotfile_compat(rest));
+            let prior_matches = (prior == Some(base) || (unescaped_base.is_some() && prior == unescaped_base))
+                && token(tag).is_ok_and(|canonical| canonical == tag);
+            let rule_matches = self
                 .suffix(base)
-                .is_some_and(|s| s.eq_ignore_ascii_case(tag))
-        {
-            ensure!(
-                safe_leaf(base),
-                "unsafe file name after removing extension suffix"
-            );
-            return Ok(base);
+                .is_some_and(|s| s.eq_ignore_ascii_case(tag));
+            if prior_matches || rule_matches {
+                let logical_check = unescaped_base.unwrap_or(base);
+                ensure!(
+                    safe_leaf(logical_check),
+                    "unsafe file name after removing extension suffix"
+                );
+                candidate = base;
+            }
         }
-        Ok(stored)
+        if let Some(rest) = candidate.strip_prefix(DOTFILE_COMPAT_PREFIX) {
+            if needs_dotfile_compat(rest) && safe_leaf(rest) {
+                return Ok(rest);
+            }
+        }
+        Ok(candidate)
     }
 }
 
@@ -157,13 +192,30 @@ pub(crate) fn plain_file(leaf: &str) -> Result<Cow<'_, str>> {
 /// Validate a pair recorded by an ID-based drive. Directories are literal.
 /// A changed rule never authorizes moving or deleting a sibling of this item.
 pub(crate) fn bound_leaf(logical: &str, physical: &str, directory: bool) -> bool {
-    logical == physical
-        || (!directory
-            && physical
-                .strip_prefix(logical)
+    if logical == physical {
+        return true;
+    }
+    if directory || !safe_leaf(logical) {
+        return false;
+    }
+    let suffix_match = |base: &str, cand: &str| {
+        cand == base
+            || cand
+                .strip_prefix(base)
                 .and_then(|s| s.strip_prefix('.'))
                 .is_some_and(|s| token(s).is_ok_and(|t| t == s))
-            && safe_leaf(logical))
+    };
+    if suffix_match(logical, physical) {
+        return true;
+    }
+    if needs_dotfile_compat(logical) {
+        if let Some(after_prefix) = physical.strip_prefix(DOTFILE_COMPAT_PREFIX) {
+            if suffix_match(logical, after_prefix) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn project_leaf<'a>(
@@ -190,7 +242,12 @@ mod tests {
             ("abc.exe.bin", "abc.exe.bin.bin"),
             ("a.exe.bin.bin", "a.exe.bin.bin.bin"),
             ("版本.最终.docx", "版本.最终.docx.bin"),
-            (".exe", ".exe"),
+            (".exe", "_csdot_.exe.bin"),
+            (".config", "_csdot_.config"),
+            (".jpg", "_csdot_.jpg"),
+            (".gitignore", "_csdot_.gitignore"),
+            (".env.local", "_csdot_.env.local"),
+            ("_csdot_.jpg", "_csdot__csdot_.jpg"),
             ("a.bin", "a.bin"),
         ] {
             assert_eq!(rules.stored(plain, NameMode::Plain).unwrap(), wire);
@@ -200,6 +257,26 @@ mod tests {
                 assert_eq!(rules.logical(wire, crypt, None).unwrap(), wire);
             }
         }
+        // Default (empty) rules still apply reversible dotfile compat.
+        let default_rules = SuffixRules::default();
+        for (plain, wire) in [
+            (".config", "_csdot_.config"),
+            (".jpg", "_csdot_.jpg"),
+            ("_csdot_.config", "_csdot__csdot_.config"),
+            ("normal.txt", "normal.txt"),
+        ] {
+            assert_eq!(default_rules.stored(plain, NameMode::Plain).unwrap(), wire);
+            assert_eq!(default_rules.logical(wire, NameMode::Plain, None).unwrap(), plain);
+            if plain != wire {
+                assert!(bound_leaf(plain, wire, false));
+                assert!(!bound_leaf(plain, wire, true));
+            }
+        }
+        // Existing remote dotfiles without prefix pass through untouched.
+        assert_eq!(default_rules.logical(".gitignore", NameMode::Plain, None).unwrap(), ".gitignore");
+        assert_eq!(default_rules.logical("_csdot_.config.clsy", NameMode::Plain, Some(".config")).unwrap(), ".config");
+        assert!(bound_leaf(".config", "_csdot_.config.clsy", false));
+        assert!(!bound_leaf(".config", "_csdot_.config.clsy", true));
         assert_eq!(
             rules
                 .logical("x.exe.bin", NameMode::Plain, Some("x.exe.bin"))

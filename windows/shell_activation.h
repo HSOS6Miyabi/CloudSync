@@ -10,7 +10,7 @@
 
 namespace cloudsync::shell_activation {
 inline constexpr ULONG_PTR history=0x43534831, mount=0x43534832, open=0x43534834,
-                           policy=0x43534835, resolve=0x43534836, toggle=0x43534a00;
+                           policy=0x43534835, resolve=0x43534836, reconcile=0x43534837, toggle=0x43534a00;
 inline constexpr UINT drain=WM_APP+91;
 inline constexpr wchar_t host_class[]=L"CloudSync.NotificationHost";
 constexpr bool valid_switch(unsigned code){
@@ -25,7 +25,7 @@ struct Request {
     std::wstring path;
     bool valid() const {
         if(op==open)return path.empty();
-        if(op!=history&&op!=mount&&op!=policy&&op!=resolve&&!is_toggle(op))return false;
+        if(op!=history&&op!=mount&&op!=policy&&op!=resolve&&op!=reconcile&&!is_toggle(op))return false;
         return !path.empty()&&path.size()<32768&&path.find(L'\0')==std::wstring::npos&&
                std::filesystem::path(path).is_absolute();
     }

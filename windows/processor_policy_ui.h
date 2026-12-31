@@ -11,7 +11,7 @@ using JsonVal = winrt::Windows::Data::Json::JsonValue;
 using JsonType = winrt::Windows::Data::Json::JsonValueType;
 
 enum class Surface { ManagedLocal, OrdinaryWorkspace };
-enum class CliVerb { Get, SetDefault, SetRule, RemoveRule };
+enum class CliVerb { Get, SetDefault, SetRule, RemoveRule, ReconcileDirectory };
 enum class BackendKind { ManagedLocal, Wps365, DirectS3, Other };
 enum class PillTone { Neutral, Accent, Success, Warning };
 
@@ -198,8 +198,8 @@ inline std::wstring friendly_error(std::wstring const& code) {
         return tr_text(L"Include this item in your sync selection before applying a preprocessor.",
                        L"请先将该项目加入同步范围，再设置前处理器。");
     if (code == L"wps-crypt-password-required")
-        return tr_text(L"Content encryption on WPS 365 requires an encryption password (transform_crypt_password) in the WPS storage configuration first.",
-                       L"在 WPS 365 上开启内容加密前，请先在 WPS 存储配置中设置加密密码（transform_crypt_password）。");
+        return tr_text(L"Content encryption requires an encryption key in the storage configuration first.",
+                       L"开启内容加密前，请先在存储配置中设置加密密钥。");
     if (code == L"ordinary-preview-only")
         return tr_text(L"This storage configuration currently supports policy preview only. Bind a supported storage backend or update the companion to save changes.",
                        L"当前存储配置仅支持策略预览。请绑定受支持的存储后端或更新配套程序后再保存修改。");
@@ -367,6 +367,7 @@ inline std::wstring build_cli_arguments(CliRequest const& req) {
             case CliVerb::SetDefault: command += L" processor-policy-set-default"; break;
             case CliVerb::SetRule: command += L" processor-policy-set-rule"; break;
             case CliVerb::RemoveRule: command += L" processor-policy-remove-rule"; break;
+            case CliVerb::ReconcileDirectory: command += L" processor-policy-reconcile-directory"; break;
         }
     } else {
         command += L"processor-policy --root " + quote(req.workspace.wstring()) + L" --state " + quote(req.state.wstring());
@@ -378,6 +379,7 @@ inline std::wstring build_cli_arguments(CliRequest const& req) {
             case CliVerb::SetDefault: command += L" set-default"; break;
             case CliVerb::SetRule: command += L" set-rule"; break;
             case CliVerb::RemoveRule: command += L" remove-rule"; break;
+            case CliVerb::ReconcileDirectory: command += L" reconcile-directory"; break;
         }
     }
 
@@ -468,6 +470,7 @@ inline std::string build_ipc_policy_request(CliRequest const& req, std::optional
         case CliVerb::SetDefault: str(L"action", L"set-default"); break;
         case CliVerb::SetRule: str(L"action", L"set-rule"); break;
         case CliVerb::RemoveRule: str(L"action", L"remove-rule"); break;
+        case CliVerb::ReconcileDirectory: str(L"action", L"reconcile-directory"); break;
     }
     str(L"root", req.workspace.wstring());
     str(L"state", req.state.wstring());
@@ -2155,7 +2158,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         } catch (...) {
             snap = fail_snapshot(L"unexpected-ui-failure");
         }
-        if (wps && snap.executionScope != L"wps_storage_transforms" && snap.executionScope != L"storage_transforms" && !req.storageConfig.empty())
+        if (snap.keyState == processor_keys::State::Unsupported && !req.storageConfig.empty())
             snap.keyState = processor_keys::query(req.storageConfig);
         // Preparing a local key does not grant permission to edit a bound
         // sync format. The storage writer independently rechecks eligibility.
@@ -2187,6 +2190,8 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             if (keyState == processor_keys::State::Unsupported && req.storageConfig.empty() &&
                 classify_backend(self->surface,self->modeLabel,snap.executionScope)==BackendKind::Wps365)
                 keyState = processor_keys::State::Error;
+            else if (keyState == processor_keys::State::Unsupported && !req.storageConfig.empty())
+                keyState = processor_keys::query(req.storageConfig);
             self->keyPanel->update(keyState, !snap.success || snap.formatBound, localOnly);
         }
         bool benignTargetError = (req.verb == CliVerb::Get) &&

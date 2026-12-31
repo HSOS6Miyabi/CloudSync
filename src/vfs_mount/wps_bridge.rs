@@ -517,11 +517,9 @@ fn find_child_ext(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i6
     if let Some(hit) = find_child(ops, state, group, parent_id, name, fresh)? {
         return Ok(Some(hit));
     }
-    if ext_rules.active() {
-        if let Ok(mapped) = ext_rules.stored(name, crate::processor_policy::NameMode::Plain) {
-            if mapped.as_ref() != name {
-                return find_child(ops, state, group, parent_id, mapped.as_ref(), fresh);
-            }
+    if let Ok(mapped) = ext_rules.stored(name, crate::processor_policy::NameMode::Plain) {
+        if mapped.as_ref() != name {
+            return find_child(ops, state, group, parent_id, mapped.as_ref(), fresh);
         }
     }
     Ok(None)
@@ -702,7 +700,7 @@ fn node_json(ops: &Arc<dyn WpsMountOps>, loc: &Located, ext_rules: &crate::exten
     let is_dir = loc.file.is_folder();
     let name = if loc.file.fname.is_empty() {
         String::new()
-    } else if !is_dir && ext_rules.active() {
+    } else if !is_dir {
         ext_rules.logical(&loc.file.fname, crate::processor_policy::NameMode::Plain, None)
             .map(|c| c.to_owned())
             .unwrap_or_else(|_| loc.file.fname.clone())
@@ -731,7 +729,7 @@ fn list_dir_entries(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: 
         let actual = if file.groupid != 0 { file.groupid } else { group };
         let is_dir = file.is_folder();
         let size = logical_size(ops, actual, file)?;
-        let display_name = if !is_dir && ext_rules.active() {
+        let display_name = if !is_dir {
             ext_rules.logical(&file.fname, crate::processor_policy::NameMode::Plain, None)
                 .map(|c| c.to_owned())
                 .unwrap_or_else(|_| file.fname.clone())
@@ -939,10 +937,9 @@ impl WpsBridgeCore {
             }
             let upload_name = match &existing {
                 Some(file) => file.fname.clone(),
-                None if self.ext_rules.active() => self.ext_rules.stored(&name, crate::processor_policy::NameMode::Plain)
+                None => self.ext_rules.stored(&name, crate::processor_policy::NameMode::Plain)
                     .map(|c| c.into_owned())
                     .unwrap_or_else(|_| name.clone()),
-                None => name.clone(),
             };
             match self.ops.upload_file(group, parent_id, &upload_name, tmp, existing.as_ref()) {
                 Ok(_) => {
@@ -1447,7 +1444,24 @@ fn build_router(core: Arc<WpsBridgeCore>) -> Router {
 pub fn start(config_path: &Path, remote_path: &str, state_dir: Option<&Path>, read_only: bool) -> Result<WpsBridgeHandle> {
     let config = Config::read(config_path).with_context(|| format!("read WPS storage configuration {} for remote mount", config_path.display()))?;
     ensure!(config.backend == "wps", "direct WPS tree mounting requires a storage configuration with backend 'wps'");
-    let client = WpsClient::from_config(&config, state_dir).context("initialize WPS session for remote mount (configured cookie, saved state, or NWAFU auto-login)")?;
+    let mut client_config = config.clone();
+    for key in ["transform_crypt_password", "transform_crypt_password2"] {
+        if let Some(env_name) = config.credentials.get(key).map(|s| s.trim()).filter(|s| s.starts_with("CLOUDSYNC_UI_STORAGE_")) {
+            if std::env::var_os(env_name).is_none() {
+                if let Some(secret) = crate::storage_transforms::resolve_storage_secret(
+                    Some(config_path),
+                    &config.backend,
+                    &config.credentials,
+                    key,
+                    env_name,
+                )? {
+                    client_config.options.insert(key.to_owned(), secret);
+                    client_config.credentials.remove(key);
+                }
+            }
+        }
+    }
+    let client = WpsClient::from_config(&client_config, state_dir).context("initialize WPS session for remote mount (configured cookie, saved state, or NWAFU auto-login)")?;
     let ops: Arc<dyn WpsMountOps> = Arc::new(SdkOps::new(client));
     let core = Arc::new(WpsBridgeCore::new(ops, &config, remote_path, read_only).context("resolve WPS mount root")?);
     spawn_bridge(core)

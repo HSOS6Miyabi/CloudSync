@@ -995,6 +995,7 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
                     desktop,
                 )
             })(),
+            "reconcile-directory" => ppc::desktop_reconcile_directory(root, state, storage, target),
             other => return error(STATUS_BAD_REQUEST, format!("unsupported processor-policy action '{other}'")),
         };
 

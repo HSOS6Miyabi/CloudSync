@@ -84,7 +84,7 @@ fn open(password: &[u8], file: &[u8]) -> Option<PrivateBytes> {
 fn process(payload: &[u8]) -> Option<PrivateBytes> {
     let (&action, mut rest) = payload.split_first()?;
     let password = field(&mut rest, 1024)?;
-    if password.len() < 12 || !text(password) { return None; }
+    if password.is_empty() || !text(password) { return None; }
     let fields = rest;
     let first = field(&mut rest, MAX_SECRET)?;
     let second = field(&mut rest, MAX_SECRET)?;
@@ -197,7 +197,10 @@ mod tests {
         assert!(process(&request(1, BACKUP, &[b'a'; MAX_SECRET + 1], &[], &[])).is_none());
         assert!(process(&request(1, BACKUP, &[], b"second", &[])).is_none());
         assert!(process(&request(1, BACKUP, b"a\0b", &[], &[])).is_none());
-        assert!(process(&request(1, b"too short", b"synthetic", &[], &[])).is_none());
+        assert!(process(&request(1, b"", b"synthetic", &[], &[])).is_none());
+        let short = process(&request(1, b"1234", b"synthetic", &[], &[])).expect("short non-empty passphrase allowed");
+        let recovered_short = process(&request(2, b"1234", &[], &[], &short)).expect("short passphrase recovers");
+        assert_eq!(pair(&recovered_short), Some((b"synthetic".as_slice(), &[][..])));
         assert!(process(&request(2, BACKUP, b"unused", &[], &future)).is_none());
         let mut wire = request(1, BACKUP, CONTENT.as_bytes(), &[], &[]);
         for len in 0..wire.len() { assert!(process(&wire[..len]).is_none()); }

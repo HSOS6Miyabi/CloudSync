@@ -2764,8 +2764,7 @@ pub struct WpsClient {
     /// Native WPS email/password login (browser helper). Preferred over NWAFU
     /// credentials when both are configured; an explicit cookie still wins.
     wps_email: Option<WpsEmailLoginRequest>,
-    transform: Option<TransformV2>,
-    transform_policy: Option<TransformPolicyV2>,
+    transforms: std::sync::RwLock<(Option<TransformV2>, Option<TransformPolicyV2>)>,
     /// True when a fresh credential login (NWAFU or email/password) was just
     /// performed, so callers do not immediately spend another login on a
     /// proactive grant refresh.
@@ -2863,7 +2862,7 @@ impl WpsClient {
             seed_only_ephemeral:false,enable_rapid_upload,seed_only_storage_hosts:Vec::new(),seed_only_provider_signed_storage:false,
             next_refresh:Mutex::new(SystemTime::now()+ttl_or_default(cookie)),
             retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock: tokio::sync::Mutex::new(()),failures:AtomicU32::new(0),
-            nwafu:None,wps_email:None,transform:None,transform_policy:None,just_logged_in:AtomicBool::new(false),
+            nwafu:None,wps_email:None,transforms:std::sync::RwLock::new((None,None)),just_logged_in:AtomicBool::new(false),
             last_refresh_failed:AtomicBool::new(false),refresh_serial:AtomicU64::new(0),
             sync_account:Mutex::new(None),sync_account_unverified:AtomicBool::new(false),
         })
@@ -2871,8 +2870,8 @@ impl WpsClient {
     #[cfg(feature="owned-wps-loopback-fixture")]
     #[doc(hidden)]
     pub fn from_owned_transformed_fixture<C: WpsConfig + ?Sized>(listener:&std::net::TcpListener,config:&C)->Result<Self>{
-        let mut client=Self::from_owned_loopback_fixture(listener)?;
-        (client.transform, client.transform_policy) = resolve_transform_and_policy(config)?;
+        let client=Self::from_owned_loopback_fixture(listener)?;
+        *client.transforms.write().unwrap_or_else(|e|e.into_inner()) = resolve_transform_and_policy(config)?;
         Ok(client)
     }
     pub(crate) fn is_owned_loopback_fixture(&self)->bool{
@@ -3098,8 +3097,7 @@ impl WpsClient {
             failures: AtomicU32::new(0),
             nwafu,
             wps_email,
-            transform,
-            transform_policy,
+            transforms: std::sync::RwLock::new((transform, transform_policy)),
             just_logged_in: AtomicBool::new(fresh_login),
             last_refresh_failed: AtomicBool::new(false),
             refresh_serial: AtomicU64::new(0),
@@ -3114,24 +3112,61 @@ impl WpsClient {
         Ok(client)
     }
 
+    fn snapshot_transforms(&self) -> (Option<TransformV2>, Option<TransformPolicyV2>) {
+        let guard = self.transforms.read().unwrap_or_else(|e| e.into_inner());
+        (guard.0.clone(), guard.1.clone())
+    }
+
+    /// Hot-reload transparent transform options/rules from `config` without
+    /// rebuilding the HTTP client or dropping active CFAPI callbacks.
+    /// Returns `Ok(true)` if the effective policy changed.
+    pub fn reload_transform_policy<C: WpsConfig + ?Sized>(&self, config: &C) -> Result<bool> {
+        self.reload_transform_policy_with_resolver(config, |key, name| {
+            let value = std::env::var(name)
+                .with_context(|| format!("missing WPS credential environment variable {name} ({key})"))?;
+            Ok(Some(value))
+        })
+    }
+
+    /// Hot-reload transparent transform options/rules using a custom secret resolver.
+    pub fn reload_transform_policy_with_resolver<C: WpsConfig + ?Sized>(
+        &self,
+        config: &C,
+        resolve_secret: impl Fn(&str, &str) -> Result<Option<String>>,
+    ) -> Result<bool> {
+        ensure!(!self.seed_only_ephemeral, "saved-seed client cannot reload transforms");
+        let next = resolve_transform_and_policy_with_resolver(config, resolve_secret)?;
+        let mut guard = self.transforms.write().unwrap_or_else(|e| e.into_inner());
+        let old_fp = guard.1.as_ref().and_then(TransformPolicyV2::fingerprint)
+            .or_else(|| guard.0.as_ref().map(|t| t.config().fingerprint()));
+        let new_fp = next.1.as_ref().and_then(TransformPolicyV2::fingerprint)
+            .or_else(|| next.0.as_ref().map(|t| t.config().fingerprint()));
+        let changed = old_fp != new_fp || guard.1 != next.1 || guard.0.as_ref().map(TransformV2::config) != next.0.as_ref().map(TransformV2::config);
+        *guard = next;
+        Ok(changed)
+    }
+
     /// Whether transparent compression and/or encryption is active for this
     /// client (configured through `transform_*` options or `transform_rules`).
     pub fn transform_active(&self) -> bool {
-        self.transform.is_some() || self.transform_policy.as_ref().is_some_and(TransformPolicyV2::any_active)
+        let guard = self.transforms.read().unwrap_or_else(|e| e.into_inner());
+        guard.0.is_some() || guard.1.as_ref().is_some_and(TransformPolicyV2::any_active)
     }
 
     /// Non-secret fingerprint of the active transparent transform settings.
     pub fn transform_fingerprint(&self) -> Option<String> {
-        if let Some(policy) = &self.transform_policy {
+        let guard = self.transforms.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(policy) = &guard.1 {
             return policy.fingerprint();
         }
-        self.transform.as_ref().map(|transform| transform.config().fingerprint())
+        guard.0.as_ref().map(|transform| transform.config().fingerprint())
     }
     pub fn crypt_key_fingerprint(&self) -> Option<String> {
-        if let Some(policy) = &self.transform_policy {
+        let guard = self.transforms.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(policy) = &guard.1 {
             return policy.crypt_key_fingerprint();
         }
-        self.transform.as_ref().and_then(|t| {
+        guard.0.as_ref().and_then(|t| {
             let cfg = t.config();
             if cfg.crypt_password.is_empty() {
                 return None;
@@ -3144,10 +3179,11 @@ impl WpsClient {
         })
     }
     pub fn codec_tag_for_path(&self, relative_path: &str) -> Result<&'static str> {
-        if let Some(policy) = &self.transform_policy {
+        let guard = self.transforms.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(policy) = &guard.1 {
             return Ok(policy.resolve(relative_path)?.codec_tag());
         }
-        if let Some(legacy) = &self.transform {
+        if let Some(legacy) = &guard.0 {
             let cfg = legacy.config();
             let eff = TransformEffectiveV2 { encrypt: cfg.encrypt, compress: cfg.compress };
             return Ok(eff.codec_tag());
@@ -3156,16 +3192,17 @@ impl WpsClient {
     }
 
     /// Active per-subfolder / per-file transform policy, if configured.
-    pub fn transform_policy(&self) -> Option<&TransformPolicyV2> {
-        self.transform_policy.as_ref()
+    pub fn transform_policy(&self) -> Option<TransformPolicyV2> {
+        self.transforms.read().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 
     /// Resolve effective transparent transform stages for a workspace-relative path.
     pub fn resolve_transform_for_path(&self, relative_path: &str) -> Result<TransformEffectiveV2> {
-        if let Some(policy) = &self.transform_policy {
+        let guard = self.transforms.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(policy) = &guard.1 {
             return policy.resolve(relative_path);
         }
-        Ok(match &self.transform {
+        Ok(match &guard.0 {
             Some(t) => TransformEffectiveV2 { encrypt: t.config().encrypt, compress: t.config().compress },
             None => TransformEffectiveV2::default(),
         })
@@ -3176,8 +3213,9 @@ impl WpsClient {
         self.resolve_transform_for_path(relative_path).map(|e| e.active()).unwrap_or_else(|_| self.transform_active())
     }
 
-    fn select_transform_for_path(&self, relative_path: Option<&str>) -> Result<Option<&TransformV2>> {
-        select_path_transform(self.transform.as_ref(), self.transform_policy.as_ref(), relative_path)
+    fn select_transform_for_path(&self, relative_path: Option<&str>) -> Result<Option<TransformV2>> {
+        let guard = self.transforms.read().unwrap_or_else(|e| e.into_inner());
+        Ok(select_path_transform(guard.0.as_ref(), guard.1.as_ref(), relative_path)?.cloned())
     }
 
     /// Configured WPS drive API base, used by `cloud_media` endpoints.
@@ -4061,39 +4099,44 @@ impl WpsClient {
         self.download_to_for_path_with_progress(group_id, file_id, relative_path, work, None)
     }
     pub fn download_to_with_progress(&self, group_id:i64,file_id:i64,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
-        self.download_to_inner(group_id, file_id, None, None, work, progress)
+        Ok(self.download_to_inner(group_id, file_id, None, None, work, progress)?.0)
     }
     pub fn download_to_for_path_with_progress(&self, group_id:i64,file_id:i64,relative_path:&str,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
-        self.download_to_inner(group_id, file_id, Some(relative_path), None, work, progress)
+        Ok(self.download_to_inner(group_id, file_id, Some(relative_path), None, work, progress)?.0)
     }
     pub fn download_to_for_path_with_codec(&self, group_id:i64,file_id:i64,relative_path:&str,recorded_codec:Option<&str>,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
+        Ok(self.download_to_inner(group_id, file_id, Some(relative_path), recorded_codec, work, progress)?.0)
+    }
+    pub fn download_to_for_path_with_codec_report(&self, group_id:i64,file_id:i64,relative_path:&str,recorded_codec:Option<&str>,work:&Path,progress:Option<&TransferProgress>)->Result<(Download, &'static str)>{
         self.download_to_inner(group_id, file_id, Some(relative_path), recorded_codec, work, progress)
     }
-    fn download_to_inner(&self, group_id:i64,file_id:i64,relative_path:Option<&str>,recorded_codec:Option<&str>,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
-        let legacy_transform = self.select_transform_for_path(relative_path)?;
+    fn download_to_inner(&self, group_id:i64,file_id:i64,relative_path:Option<&str>,recorded_codec:Option<&str>,work:&Path,progress:Option<&TransferProgress>)->Result<(Download, &'static str)>{
+        let (legacy_opt, policy_opt) = self.snapshot_transforms();
+        let legacy_transform = select_path_transform(legacy_opt.as_ref(), policy_opt.as_ref(), relative_path)?.cloned();
         let stored = self.download_stored(group_id, file_id, work, progress,None,None)?;
-        if let Some(policy) = &self.transform_policy {
+        if let Some(policy) = &policy_opt {
             let mut plain = tempfile::NamedTempFile::new_in(work).context("create decoded download staging file")?;
             let (_, actual_codec) = policy
                 .decode_auto_file(relative_path, recorded_codec, stored.file.path(), plain.path())
                 .with_context(|| format!("decode WPS file {group_id}/{file_id}"))?;
             if actual_codec == "plain" {
-                return Ok(stored);
+                return Ok((stored, "plain"));
             }
             plain.flush().context("flush decoded download")?;
             plain.as_file().sync_all().context("sync decoded download")?;
             let (size, hash, sha1) = hash_file_blake3(plain.as_file()).context("verify decoded download")?;
-            return Ok(Download { file: plain, size, hash, sha1, stored_size: stored.size, stored_sha1: stored.sha1 });
+            return Ok((Download { file: plain, size, hash, sha1, stored_size: stored.size, stored_sha1: stored.sha1 }, actual_codec));
         }
         if recorded_codec == Some("plain") {
-            return Ok(stored);
+            return Ok((stored, "plain"));
         }
         let Some(transform) = legacy_transform else {
             if let Some(codec) = recorded_codec.filter(|c| *c != "plain" && *c != "auto") {
                 bail!("WPS file {group_id}/{file_id} requires transform codec {codec:?}, which is not configured");
             }
-            return Ok(stored);
+            return Ok((stored, "plain"));
         };
+        let eff = TransformEffectiveV2 { encrypt: transform.config().encrypt, compress: transform.config().compress };
         let mut plain = tempfile::NamedTempFile::new_in(work).context("create decoded download staging file")?;
         {
             let input = payload::input(stored.file.as_file()).context("open stored download for decoding")?;
@@ -4104,7 +4147,7 @@ impl WpsClient {
         plain.flush().context("flush decoded download")?;
         plain.as_file().sync_all().context("sync decoded download")?;
         let (size, hash, sha1) = hash_file_blake3(plain.as_file()).context("verify decoded download")?;
-        Ok(Download { file: plain, size, hash, sha1, stored_size: stored.size, stored_sha1: stored.sha1 })
+        Ok((Download { file: plain, size, hash, sha1, stored_size: stored.size, stored_sha1: stored.sha1 }, eff.codec_tag()))
     }
 
     /// Host-only display denominator for a known ordinary remote listing.
@@ -4316,7 +4359,7 @@ impl WpsClient {
             return Ok(Vec::new());
         }
         require_group_file(group_id,file_id)?;
-        if self.transform.is_some() {
+        if self.transform_active() {
             // The stored object is a single compressed/encrypted stream, so
             // seek-based range reads are not possible without decoding it.
             // Decode the whole object and serve the requested plaintext slice.
@@ -5127,7 +5170,7 @@ impl WpsClient {
         let response=self.history_download_response(group_id,file_id,history_id)?;
         let declared_cl=Self::parse_single_content_length(response.headers(),"WPS historical revision download")?;
         ensure!(declared_cl.is_none_or(|n|n==length),"WPS historical revision response length mismatch");
-        publish_history_copy_from_declared_stream_v2(response,entry.fsize,&entry.fsha,transform,output,budget,stage)?;
+        publish_history_copy_from_declared_stream_v2(response,entry.fsize,&entry.fsha,transform.as_ref(),output,budget,stage)?;
         Ok(entry)
     }
 
@@ -6105,7 +6148,7 @@ impl WpsClient {
         require_upload_identity(group_id,parent_id,existing)?;
         ordinary_expected_plain_identity(expected_hash,expected_sha1)?;
         let transform = self.select_transform_for_path(relative_path)?;
-        if let Some(transform)=transform{
+        if let Some(transform)=transform.as_ref(){
             let work=self.state_path.as_ref().and_then(|path|path.parent().map(Path::to_path_buf)).unwrap_or_else(std::env::temp_dir);
             let (stage,stored_size)=stage_qualified_held_transform(transform,source,expected_size,expected_hash,expected_sha1,&work)?;
             let (file,hint,stored_sha1)=self.upload_held_data_with_hint(group_id,parent_id,name,stage.as_file(),stored_size,existing,progress)?;
@@ -6122,7 +6165,7 @@ impl WpsClient {
         ensure!(!name.starts_with('.')&&!name.is_empty(),"WPS upload test name is invalid");
         require_group_parent(group_id,parent_id)?;
         ensure!(!self.seed_only_ephemeral,"WPS ordinary connection test unavailable");
-        let transformed=self.select_transform_for_path(None)?.map(|t|t.encode_bytes(bytes)).transpose().context("transform WPS connection-test content")?;
+        let transformed=self.select_transform_for_path(None)?.as_ref().map(|t|t.encode_bytes(bytes)).transpose().context("transform WPS connection-test content")?;
         let stored=transformed.as_deref().unwrap_or(bytes);
         let stored_size=stored.len() as u64;
         ensure!(stored_size>0&&stored_size<20*1024*1024,"WPS connection test content outside ordinary upload scope");
@@ -6310,10 +6353,21 @@ fn resolve_auth_sources<C: WpsConfig + ?Sized>(config: &C) -> Result<AuthSources
 /// Both stages default to off; an enabled encrypt stage without a password is
 /// rejected instead of silently storing plaintext.
 fn resolve_transform_and_policy<C: WpsConfig + ?Sized>(config: &C) -> Result<(Option<TransformV2>, Option<TransformPolicyV2>)> {
+    resolve_transform_and_policy_with_resolver(config, |key, name| {
+        let value = std::env::var(name)
+            .with_context(|| format!("missing WPS credential environment variable {name} ({key})"))?;
+        Ok(Some(value))
+    })
+}
+fn resolve_transform_and_policy_with_resolver<C: WpsConfig + ?Sized>(
+    config: &C,
+    resolve_secret: impl Fn(&str, &str) -> Result<Option<String>>,
+) -> Result<(Option<TransformV2>, Option<TransformPolicyV2>)> {
     let rules = TransformPolicyV2::parse_rules_json(config.option("transform_rules"))?;
-    let base = TransformConfigV2::from_sources(
+    let base = TransformConfigV2::from_sources_with_resolver(
         |key| config.option(key).map(str::to_owned),
         |key| config.credential(key).map(str::to_owned),
+        resolve_secret,
     )?;
     if let Some(raw) = config.option("transform_write_levels") {
         let levels = crate::transform::WriteLevels::from_json(raw)?;
@@ -6484,7 +6538,7 @@ mod tests {
             next_refresh:std::sync::Mutex::new(std::time::SystemTime::now()+std::time::Duration::from_secs(120)),
             retry_delay:std::sync::Mutex::new(super::DEFAULT_RETRY),
             refresh_lock: tokio::sync::Mutex::new(()), failures:std::sync::atomic::AtomicU32::new(0),
-            nwafu:None, wps_email:None, transform, transform_policy,
+            nwafu:None, wps_email:None, transforms: std::sync::RwLock::new((transform, transform_policy)),
             just_logged_in:std::sync::atomic::AtomicBool::new(false),
             last_refresh_failed:std::sync::atomic::AtomicBool::new(false),
             refresh_serial:std::sync::atomic::AtomicU64::new(0),
@@ -6553,7 +6607,7 @@ mod tests {
             next_refresh:std::sync::Mutex::new(std::time::SystemTime::now()+std::time::Duration::from_secs(120)),
             retry_delay:std::sync::Mutex::new(super::DEFAULT_RETRY),
             refresh_lock: tokio::sync::Mutex::new(()), failures:std::sync::atomic::AtomicU32::new(0),
-            nwafu:None, wps_email:None, transform, transform_policy,
+            nwafu:None, wps_email:None, transforms: std::sync::RwLock::new((transform, transform_policy)),
             just_logged_in:std::sync::atomic::AtomicBool::new(false),
             last_refresh_failed:std::sync::atomic::AtomicBool::new(false),
             refresh_serial:std::sync::atomic::AtomicU64::new(0),
@@ -6628,7 +6682,7 @@ mod tests {
             seed_only_provider_signed_storage:false,
             next_refresh:Mutex::new(SystemTime::now()-Duration::from_secs(1)),
             retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock: tokio::sync::Mutex::new(()),failures:AtomicU32::new(0),
-            nwafu:None,wps_email:None,transform:None,transform_policy:None,just_logged_in:AtomicBool::new(false),
+            nwafu:None,wps_email:None,transforms:std::sync::RwLock::new((None,None)),just_logged_in:AtomicBool::new(false),
             last_refresh_failed:AtomicBool::new(false),refresh_serial:AtomicU64::new(0),
             sync_account:Mutex::new(None),sync_account_unverified:AtomicBool::new(false),
         };
@@ -6735,7 +6789,7 @@ mod tests {
                 seed_only_provider_signed_storage:false,
                 next_refresh:Mutex::new(SystemTime::now()+Duration::from_secs(120)),
                 retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock: tokio::sync::Mutex::new(()),failures:AtomicU32::new(0),
-                nwafu:None,wps_email:None,transform:None,transform_policy:None,just_logged_in:AtomicBool::new(false),
+                nwafu:None,wps_email:None,transforms:std::sync::RwLock::new((None,None)),just_logged_in:AtomicBool::new(false),
                 last_refresh_failed:AtomicBool::new(false),refresh_serial:AtomicU64::new(0),
                 sync_account:Mutex::new(None),sync_account_unverified:AtomicBool::new(false),
             };

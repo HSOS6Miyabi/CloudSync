@@ -166,7 +166,7 @@ impl BridgeCore {
         Ok(resolved.unwrap_or_else(|| rel.to_owned()))
     }
     fn map_stored_rel(&self, rel: &str) -> Result<String, ApiError> {
-        if !self.ext_rules.active() || rel.is_empty() {
+        if rel.is_empty() {
             return Ok(rel.to_owned());
         }
         let (parent, leaf) = parent_and_name(rel);
@@ -174,9 +174,6 @@ impl BridgeCore {
         Ok(if parent.is_empty() { mapped.into_owned() } else { format!("{parent}/{}", mapped) })
     }
     fn map_logical_leaf(&self, leaf: &str) -> String {
-        if !self.ext_rules.active() {
-            return leaf.to_owned();
-        }
         self.ext_rules
             .logical(leaf, crate::processor_policy::NameMode::Plain, None)
             .map(|c| c.to_owned())
@@ -827,7 +824,12 @@ pub fn start(config_path: &Path, remote_path: &str, _driver: &str, read_only: bo
             store.mkdir(&prefix).with_context(|| format!("create remote path {prefix}"))?;
         }
     }
-    let transforms = crate::storage_transforms::WorkspaceTransforms::from_config(&config.options, &config.credentials)
+    let transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+        Some(config_path),
+        &config.backend,
+        &config.options,
+        &config.credentials,
+    )
         .context("load transparent preprocessor policy for mount bridge")?
         .map(Arc::new);
     let ext_rules = match config.options.get("extension_rules").map(|s| s.trim()).filter(|s| !s.is_empty()) {

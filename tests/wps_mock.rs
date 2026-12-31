@@ -507,6 +507,7 @@ struct MockState {
     block_part_409_rejections: Vec<(String, u64)>,
     block_max_parts: u64,
     range_not_supported: bool,
+    reject_dotfile_names: bool,
     userid: i64,
     companyid: i64,
     userid_after_grant: Option<i64>,
@@ -631,6 +632,7 @@ impl MockState {
             block_part_409_rejections: Vec::new(),
             block_max_parts: BLOCK_TEST_MAX_PARTS,
             range_not_supported: false,
+            reject_dotfile_names: false,
             userid: USER_ID,
             companyid: COMPANY_ID,
             userid_after_grant: None,
@@ -1667,6 +1669,9 @@ fn handle_create_update(st: &mut MockState, req: &HttpRequest) -> Result<HttpRes
     let body = json_object(req)?;
     st.create_update_bodies.push(body.clone());
     let ticket = validate_create_update(st, &body)?;
+    if st.reject_dotfile_names && ticket.name.starts_with('.') {
+        return Ok(HttpResponse::json(403, json!({"result":"permissionDenied","msg":"leading-dot name rejected"})));
+    }
     st.next_token += 1;
     let token = format!("tok{}", st.next_token);
     let rapid=st.rapid_fixture_enabled&&st.rapid_fixture_lookup_accepted;
@@ -4844,10 +4849,10 @@ fn owned_loopback_directory_retention_keeps_hidden_children_but_allows_verified_
     let h = Harness::new();
     add_mock_folder(&h.server.state, 270, ROOT_ID, "z-hidden");
     add_mock_folder(&h.server.state, 271, ROOT_ID, "a-empty");
-    let hidden = h.server.fixture_add_file(270, ".hidden", b"keep these bytes");
+    let hidden = h.server.fixture_add_file(270, ".cloudsync-hidden", b"keep these bytes");
     let mut sync = h.open_upload();
     sync_ok(&h, &mut sync);
-    assert!(!baseline_rows(&h.state).contains_key("Root/z-hidden/.hidden"));
+    assert!(!baseline_rows(&h.state).contains_key("Root/z-hidden/.cloudsync-hidden"));
     for name in ["docs", "z-hidden", "a-empty"] {
         fs::rename(h.root.join("Root").join(name), h.temp.path().join(name)).unwrap();
     }
@@ -5035,7 +5040,7 @@ fn owned_loopback_missing_intent_changed_folder_is_not_deleted() {
                     assert_eq!(offer["items"][0]["blocked"], "outside-scope");
                     return true;
                 }
-                add_mock_folder(&state, 270, 202, ".hidden");
+                add_mock_folder(&state, 270, 202, ".cloudsync-hidden");
                 wps_repair_pipe::apply(&offer, &[2]);
                 clicked = true;
             }
@@ -5154,7 +5159,7 @@ fn run_one_click_fixture(test: &str, folder: bool, upload: bool, changed: bool) 
     let h = Harness::new();
     add_mock_folder(&h.server.state, 270, 202, "more");
     let nested = h.server.fixture_add_file(270, "二.txt", b"more bytes");
-    let hidden = h.server.fixture_add_file(202, ".hidden", b"unselected");
+    let hidden = h.server.fixture_add_file(202, ".cloudsync-hidden", b"unselected");
     let mut watcher = h.open_upload();
     sync_ok(&h, &mut watcher);
     let path = "Root/receipt-interrupted.txt";
@@ -5232,7 +5237,7 @@ fn run_one_click_fixture(test: &str, folder: bool, upload: bool, changed: bool) 
     }
     assert_eq!(h.read_local("Root/docs/more/二.txt"), h.server.node(nested).unwrap().content);
     assert_eq!(h.server.node(hidden).unwrap().content, b"unselected");
-    assert!(!h.root.join("Root/docs/.hidden").exists());
+    assert!(!h.root.join("Root/docs/.cloudsync-hidden").exists());
     assert!(!h.server.requests()[start..].iter().any(|req| req.method != "GET"));
     assert!(h.server.delete_requests().is_empty() && h.server.protocol_errors().is_empty());
     assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_meta WHERE key='restore_missing_directories_v1'",
@@ -5397,7 +5402,7 @@ fn owned_loopback_recursive_local_directory_delete_retains_hidden_and_visible_fi
     sync_ok(&h,&mut sync);
     let docs=h.server.child(200,"docs").expect("own docs fixture");
     let before=fs::read(h.root.join("Root/docs/nested.txt")).unwrap();
-    h.write_local("Root/docs/.owned-hidden-sentinel",b"own hidden retained bytes");
+    h.write_local("Root/docs/.cloudsync-owned-sentinel",b"own hidden retained bytes");
     let deletes=h.server.delete_requests().len();
     h.server.fixture_delete(docs.id); // in-memory mock only
     let err=sync.sync(false).expect_err("recursive local deletion must HOLD");
@@ -5406,7 +5411,7 @@ fn owned_loopback_recursive_local_directory_delete_retains_hidden_and_visible_fi
     assert_eq!(h.server.delete_requests().len(),deletes);
     assert!(h.root.join("Root/docs").is_dir());
     assert_eq!(fs::read(h.root.join("Root/docs/nested.txt")).unwrap(),before);
-    assert_eq!(fs::read(h.root.join("Root/docs/.owned-hidden-sentinel")).unwrap(),b"own hidden retained bytes");
+    assert_eq!(fs::read(h.root.join("Root/docs/.cloudsync-owned-sentinel")).unwrap(),b"own hidden retained bytes");
     assert_eq!(fs::read(h.root.join("Root/hello.txt")).unwrap(),b"hello from remote\n");
     let rows=baseline_rows(&h.state);
     assert!(rows.contains_key("Root/docs")&&rows.contains_key("Root/docs/nested.txt"));
@@ -8007,8 +8012,10 @@ fn wps_shorthand_clsy_extension_rules_and_extension_only_dotfiles_sync() {
     let mut sync = h.open_parallel_no_rapid();
     sync.set_extension_rules(cloudsync::extension_rules::SuffixRules::parse("exe").unwrap()).unwrap();
     sync.sync(false).expect("sync shorthand clsy and extension-only dotfiles");
-    assert_eq!(h.server.child(ROOT_ID, ".config").unwrap().content, b"dot config bytes");
-    assert_eq!(h.server.child(ROOT_ID, ".jpg").unwrap().content, b"dot jpg bytes");
+    assert_eq!(h.server.child(ROOT_ID, "_csdot_.config").unwrap().content, b"dot config bytes");
+    assert_eq!(h.server.child(ROOT_ID, "_csdot_.jpg").unwrap().content, b"dot jpg bytes");
+    assert!(h.server.child(ROOT_ID, ".config").is_none());
+    assert!(h.server.child(ROOT_ID, ".jpg").is_none());
     assert!(h.server.child(ROOT_ID, ".cloudsync-tmp").is_none(), "reserved .cloudsync-* must stay excluded");
     assert_eq!(h.server.child(ROOT_ID, "tool.EXE.clsy").unwrap().content, b"shorthand clsy payload");
     assert!(h.server.child(ROOT_ID, "tool.EXE").is_none());
@@ -8018,8 +8025,8 @@ fn wps_shorthand_clsy_extension_rules_and_extension_only_dotfiles_sync() {
     // Rename an extension-only dotfile and confirm it settles cleanly.
     std::fs::rename(h.root.join("Root/.config"), h.root.join("Root/.env")).unwrap();
     sync.sync(false).expect("rename dotfile");
-    assert!(h.server.child(ROOT_ID, ".config").is_none());
-    assert_eq!(h.server.child(ROOT_ID, ".env").unwrap().content, b"dot config bytes");
+    assert!(h.server.child(ROOT_ID, "_csdot_.config").is_none());
+    assert_eq!(h.server.child(ROOT_ID, "_csdot_.env").unwrap().content, b"dot config bytes");
     let creates_before = state_lock(&h.server.state).create_update_bodies.len();
     drop(sync);
     let mut reopened = h.open_parallel_no_rapid();
@@ -8047,7 +8054,7 @@ fn wps_dynamic_preprocessor_toggle_preserves_existing_files() {
         s.sync(false).expect("phase 1 plaintext sync");
     }
     assert_eq!(h.server.child(ROOT_ID, "a.txt").unwrap().content, plain_a);
-    assert_eq!(h.server.child(ROOT_ID, ".config").unwrap().content, plain_dot);
+    assert_eq!(h.server.child(ROOT_ID, "_csdot_.config").unwrap().content, plain_dot);
 
     // Phase 2: enable zstd + crypt on the SAME workspace & existing wps-sync.db.
     let mut on_cfg = h.config.clone();
@@ -8113,4 +8120,246 @@ fn wps_dynamic_preprocessor_toggle_preserves_existing_files() {
         );
         assert!(res.is_err(), "changing active encryption key with existing encrypted rows must fail closed");
     }
+}
+
+#[cfg(feature = "owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_dotfile_compat_escapes_and_bypasses_403() {
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    {
+        let mut st = state_lock(&h.server.state);
+        st.current_kso = Some("fixture-fixed".into());
+        st.reject_dotfile_names = true;
+    }
+    h.write_local("Root/.config", b"dot config 403 bypass");
+    h.write_local("Root/.jpg", b"dot jpg 403 bypass");
+    h.write_local("Root/_csdot_.jpg", b"literal prefixed dotfile");
+
+    let mut sync = h.open_parallel_no_rapid();
+    sync.sync(false).expect("dotfiles must upload cleanly under _csdot_ prefix even when server returns 403 for leading dots");
+
+    assert!(h.server.child(ROOT_ID, ".config").is_none());
+    assert!(h.server.child(ROOT_ID, ".jpg").is_none());
+    assert_eq!(h.server.child(ROOT_ID, "_csdot_.config").unwrap().content, b"dot config 403 bypass");
+    assert_eq!(h.server.child(ROOT_ID, "_csdot_.jpg").unwrap().content, b"dot jpg 403 bypass");
+    assert_eq!(h.server.child(ROOT_ID, "_csdot__csdot_.jpg").unwrap().content, b"literal prefixed dotfile");
+
+    // Reopen and confirm zero duplicate uploads and exact logical restoration.
+    let creates_before = state_lock(&h.server.state).create_update_bodies.len();
+    drop(sync);
+    let mut reopened = h.open_parallel_no_rapid();
+    reopened.sync(false).expect("reopen dotfile compat workspace");
+    assert_eq!(state_lock(&h.server.state).create_update_bodies.len(), creates_before);
+
+    // Deleting local file and re-downloading from server restores exact logical names.
+    std::fs::remove_file(h.root.join("Root/.config")).unwrap();
+    let h2 = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    {
+        let mut st = state_lock(&h2.server.state);
+        st.current_kso = Some("fixture-fixed".into());
+        st.reject_dotfile_names = true;
+    }
+    h2.server.fixture_add_file(ROOT_ID, "_csdot_.config", b"remote dot config");
+    h2.server.fixture_add_file(ROOT_ID, "_csdot__csdot_.jpg", b"remote literal prefixed");
+    let mut dl = h2.open_parallel_no_rapid();
+    dl.sync(false).expect("download escaped dotfiles");
+    assert_eq!(std::fs::read(h2.root.join("Root/.config")).unwrap(), b"remote dot config");
+    assert_eq!(std::fs::read(h2.root.join("Root/_csdot_.jpg")).unwrap(), b"remote literal prefixed");
+}
+
+#[cfg(feature = "owned-wps-loopback-fixture")]
+fn write_storage_json(path: &Path, cfg: &Config) {
+    let json = serde_json::json!({
+        "backend": cfg.backend,
+        "options": cfg.options,
+        "credentials": cfg.credentials,
+    });
+    std::fs::write(path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+}
+
+#[cfg(feature = "owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_live_hot_reload_folder_rule_existing_and_empty() {
+    use wps365_sdk::transform::zstd_decompress;
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+
+    let cfg_path = h.temp.path().join("wps-storage.json");
+    let mut cfg = h.config.clone();
+    write_storage_json(&cfg_path, &cfg);
+
+    let legacy_plain = b"existing plaintext before rule ".repeat(40);
+    h.write_local("Root/Existing/old.txt", &legacy_plain);
+    std::fs::create_dir_all(h.root.join("Root/Empty")).unwrap();
+
+    let mut sync = h.open_parallel_no_rapid();
+    sync.set_storage_config_path(cfg_path.clone());
+    sync.sync(false).expect("initial plaintext sync");
+    let existing_dir = h.server.child(ROOT_ID, "Existing").expect("Existing dir");
+    let empty_dir = h.server.child(ROOT_ID, "Empty").expect("Empty dir");
+    assert_eq!(h.server.child(existing_dir.id, "old.txt").unwrap().content, legacy_plain);
+    let creates_before = state_lock(&h.server.state).create_update_bodies.len();
+
+    // Hot-reload zstd folder rules on BOTH existing non-empty and initially empty folders WITHOUT reopening.
+    let rules = serde_json::json!([
+        {"kind":"directory","path":"Root/Existing","patch":{"compress":"zstd"}},
+        {"kind":"directory","path":"Root/Empty","patch":{"compress":"zstd"}}
+    ]);
+    cfg.options.insert("transform_rules".into(), rules.to_string());
+    write_storage_json(&cfg_path, &cfg);
+    std::fs::write(h.state.join("policy.reload"), b"1").unwrap();
+
+    let new_existing = b"new file in existing folder after hot-reload; ".repeat(60);
+    let new_empty = b"new file in empty folder after hot-reload; ".repeat(60);
+    h.write_local("Root/Existing/new.txt", &new_existing);
+    h.write_local("Root/Empty/first.txt", &new_empty);
+
+    sync.sync(false).expect("hot-reloaded sync without reconnect");
+
+    // Pre-existing file MUST NOT be automatically re-uploaded.
+    assert_eq!(h.server.child(existing_dir.id, "old.txt").unwrap().content, legacy_plain);
+    assert_eq!(
+        state_lock(&h.server.state).create_update_bodies.len(),
+        creates_before + 2,
+        "only the 2 new files should upload; old.txt must stay untouched"
+    );
+
+    let uploaded_existing = h.server.child(existing_dir.id, "new.txt").unwrap().content;
+    let uploaded_empty = h.server.child(empty_dir.id, "first.txt").unwrap().content;
+    assert!(uploaded_existing.starts_with(&ZSTD_MAGIC), "new file in existing folder must be zstd-compressed");
+    assert!(uploaded_empty.starts_with(&ZSTD_MAGIC), "new file in empty folder must be zstd-compressed");
+
+    let mut dec1 = Vec::new();
+    zstd_decompress(&uploaded_existing[..], &mut dec1).unwrap();
+    assert_eq!(dec1, new_existing);
+    let mut dec2 = Vec::new();
+    zstd_decompress(&uploaded_empty[..], &mut dec2).unwrap();
+    assert_eq!(dec2, new_empty);
+}
+
+#[cfg(feature = "owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_file_reconcile_debounce_and_undo_cancel() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use wps365_sdk::transform::zstd_decompress;
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    let cfg_path = h.temp.path().join("wps-storage.json");
+    let mut cfg = h.config.clone();
+    write_storage_json(&cfg_path, &cfg);
+
+    let payload = b"single file debounced preprocessor payload; ".repeat(60);
+    h.write_local("Root/target.txt", &payload);
+
+    let mut sync = h.open_parallel_no_rapid();
+    sync.set_storage_config_path(cfg_path.clone());
+    sync.sync(false).expect("initial plaintext sync");
+    assert_eq!(h.server.child(ROOT_ID, "target.txt").unwrap().content, payload);
+    let creates_after_init = state_lock(&h.server.state).create_update_bodies.len();
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    // Step 1: enable zstd on Root/target.txt with a future deadline (+30s) -> MUST NOT re-upload yet.
+    cfg.options.insert(
+        "transform_rules".into(),
+        serde_json::json!([{"kind":"file","path":"Root/target.txt","patch":{"compress":"zstd"}}]).to_string(),
+    );
+    write_storage_json(&cfg_path, &cfg);
+    std::fs::write(h.state.join("policy.reload"), b"1").unwrap();
+    std::fs::write(
+        h.state.join("preprocessor-reconcile.json"),
+        serde_json::json!([{"path":"Root/target.txt","kind":"file","not_before_unix":now + 30,"requested_at_unix":1}]).to_string(),
+    ).unwrap();
+    sync.sync(false).expect("sync before debounce deadline");
+    assert_eq!(state_lock(&h.server.state).create_update_bodies.len(), creates_after_init,
+        "must not re-upload before 30s debounce deadline");
+
+    // Step 2: undo rule back to off and mark job due -> MUST NOT re-upload (no codec mismatch).
+    cfg.options.remove("transform_rules");
+    write_storage_json(&cfg_path, &cfg);
+    std::fs::write(h.state.join("policy.reload"), b"2").unwrap();
+    std::fs::write(
+        h.state.join("preprocessor-reconcile.json"),
+        serde_json::json!([{"path":"Root/target.txt","kind":"file","not_before_unix":0,"requested_at_unix":2}]).to_string(),
+    ).unwrap();
+    sync.sync(false).expect("sync after undo");
+    assert_eq!(state_lock(&h.server.state).create_update_bodies.len(), creates_after_init,
+        "reverting rule before deadline must cancel re-upload");
+    assert_eq!(h.server.child(ROOT_ID, "target.txt").unwrap().content, payload);
+
+    // Step 3: re-enable zstd and let job expire -> MUST re-upload with zstd magic.
+    cfg.options.insert(
+        "transform_rules".into(),
+        serde_json::json!([{"kind":"file","path":"Root/target.txt","patch":{"compress":"zstd"}}]).to_string(),
+    );
+    write_storage_json(&cfg_path, &cfg);
+    std::fs::write(h.state.join("policy.reload"), b"3").unwrap();
+    std::fs::write(
+        h.state.join("preprocessor-reconcile.json"),
+        serde_json::json!([{"path":"Root/target.txt","kind":"file","not_before_unix":0,"requested_at_unix":3}]).to_string(),
+    ).unwrap();
+    sync.sync(false).expect("sync when debounced file job is due");
+    assert_eq!(state_lock(&h.server.state).create_update_bodies.len(), creates_after_init + 1,
+        "due mismatched file job must trigger exactly one re-upload");
+    let compressed = h.server.child(ROOT_ID, "target.txt").unwrap().content;
+    assert!(compressed.starts_with(&ZSTD_MAGIC), "re-uploaded blob must start with zstd magic");
+    let mut dec = Vec::new();
+    zstd_decompress(&compressed[..], &mut dec).unwrap();
+    assert_eq!(dec, payload);
+}
+
+#[cfg(feature = "owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_directory_reconcile_now_only_mismatched() {
+    use wps365_sdk::transform::zstd_decompress;
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    let cfg_path = h.temp.path().join("wps-storage.json");
+    let mut cfg = h.config.clone();
+    write_storage_json(&cfg_path, &cfg);
+
+    let legacy_bytes = b"legacy uncompressed doc inside folder; ".repeat(60);
+    let fresh_bytes = b"fresh already compressed doc inside folder; ".repeat(60);
+    h.write_local("Root/Docs/old.txt", &legacy_bytes);
+
+    let mut sync = h.open_parallel_no_rapid();
+    sync.set_storage_config_path(cfg_path.clone());
+    sync.sync(false).expect("initial sync of legacy file");
+    let docs_dir = h.server.child(ROOT_ID, "Docs").expect("Docs folder");
+    assert_eq!(h.server.child(docs_dir.id, "old.txt").unwrap().content, legacy_bytes);
+
+    // Enable zstd on Root/Docs and add fresh.txt (old.txt stays plaintext).
+    cfg.options.insert(
+        "transform_rules".into(),
+        serde_json::json!([{"kind":"directory","path":"Root/Docs","patch":{"compress":"zstd"}}]).to_string(),
+    );
+    write_storage_json(&cfg_path, &cfg);
+    std::fs::write(h.state.join("policy.reload"), b"1").unwrap();
+    h.write_local("Root/Docs/fresh.txt", &fresh_bytes);
+    sync.sync(false).expect("sync fresh file under zstd rule");
+    assert!(h.server.child(docs_dir.id, "fresh.txt").unwrap().content.starts_with(&ZSTD_MAGIC));
+    assert_eq!(h.server.child(docs_dir.id, "old.txt").unwrap().content, legacy_bytes);
+
+    // Enqueue immediate directory reconcile-now -> ONLY old.txt must re-upload.
+    let creates_before = state_lock(&h.server.state).create_update_bodies.len();
+    std::fs::write(
+        h.state.join("preprocessor-reconcile.json"),
+        serde_json::json!([{"path":"Root/Docs","kind":"directory","not_before_unix":0,"requested_at_unix":10}]).to_string(),
+    ).unwrap();
+    sync.sync(false).expect("directory reconcile-now pass");
+    assert_eq!(
+        state_lock(&h.server.state).create_update_bodies.len(),
+        creates_before + 1,
+        "reconcile-now must re-upload ONLY mismatched old.txt, never fresh.txt"
+    );
+    let old_after = h.server.child(docs_dir.id, "old.txt").unwrap().content;
+    assert!(old_after.starts_with(&ZSTD_MAGIC), "reconciled old.txt must start with zstd magic");
+    let mut dec = Vec::new();
+    zstd_decompress(&old_after[..], &mut dec).unwrap();
+    assert_eq!(dec, legacy_bytes);
 }

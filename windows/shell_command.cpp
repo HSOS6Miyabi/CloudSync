@@ -48,12 +48,12 @@ const wchar_t* args[]={
     L"--shell-mount",L"--shell-unmount",L"--shell-open",L"--shell-pin",L"--shell-processor-policy",
     L"--shell-conflict-decision"
 };
-constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6,processorPolicyAction=7,conflictDecisionAction=8,firstToggleAction=9,separatorAction=14,createEntityLinkAction=15,createSymlinkAction=16,rootMenuAction=17;
+constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6,processorPolicyAction=7,conflictDecisionAction=8,firstToggleAction=9,separatorAction=14,createEntityLinkAction=15,createSymlinkAction=16,reconcileProcessorAction=17,rootMenuAction=18;
 constexpr const wchar_t* processorsZh[]={L"压缩",L"内容加密",L"分块",L"打包",L"预览"};
 constexpr const wchar_t* processorsEn[]={L"compression",L"content encryption",L"splitting",L"packing",L"previews"};
 constexpr unsigned processorIcons[]={242,241,245,243,244};
 static_assert(firstToggleAction==std::size(ids)&&separatorAction==firstToggleAction+std::size(processorIcons));
-constexpr unsigned subMenuOrder[]={conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,9,10,11,12,13,openAction,separatorAction,createEntityLinkAction,createSymlinkAction};
+constexpr unsigned subMenuOrder[]={conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,9,10,11,12,13,reconcileProcessorAction,openAction,separatorAction,createEntityLinkAction,createSymlinkAction};
 std::wstring lower_copy(std::wstring value);
 inline bool eligible_link_target(std::wstring const& p) noexcept {
     if(p.size()<=3||!iswalpha(p[0])||p[1]!=L':'||p[2]!=L'\\')return false;
@@ -649,6 +649,7 @@ public:
                 return duplicate(zh?(isDir?L"创建目录链接":L"创建硬链接"):(isDir?L"Create directory junction":L"Create hard link"),out);
             }
             if(action==createSymlinkAction)return duplicate(zh?L"创建软链接":L"Create symbolic link",out);
+            if(action==reconcileProcessorAction)return duplicate(zh?L"立即一致化目录前处理状态":L"Reconcile folder preprocessor state now",out);
             if(action<firstToggleAction)return duplicate((zh?titles_zh:titles)[action],out);
             const auto index=action-firstToggleAction,bit=1u<<index;
             std::wstring path;
@@ -669,12 +670,17 @@ public:
             if(exe.empty()||!exe.is_absolute())return E_FAIL;
             if(action==separatorAction)return E_NOTIMPL;
             if(action==createEntityLinkAction||action==createSymlinkAction)return duplicate(exe.wstring()+L",-101",out);
+            if(action==reconcileProcessorAction)return duplicate(exe.wstring()+L",-242",out);
             if(action>=firstToggleAction)return duplicate(exe.wstring()+L",-"+std::to_wstring(processorIcons[action-firstToggleAction]),out);
             if(action==conflictDecisionAction)return duplicate(exe.wstring()+L",-233",out);
             return duplicate(exe.wstring()+L",-"+std::to_wstring((light_menu_foreground()?211:201)+action),out);
         }catch(...){return E_FAIL;}
     }
     HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray*,LPWSTR* out) override{
+        if(action==reconcileProcessorAction){
+            if(!out)return E_POINTER;*out=nullptr;
+            try{return duplicate(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"重新处理并上传此目录下与当前前处理规则不一致的已有文件":L"Re-process and re-upload existing files in this folder that do not match the current preprocessor rules",out);}catch(...){return E_OUTOFMEMORY;}
+        }
         if(action==conflictDecisionAction){
             if(!out)return E_POINTER;*out=nullptr;
             try{return duplicate(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"检查并处理该文件或工作区的同步冲突与待确认记录":L"Inspect and resolve sync conflicts or pending items for this file or workspace",out);}catch(...){return E_OUTOFMEMORY;}
@@ -735,6 +741,12 @@ public:
                 case createSymlinkAction:
                     if(eligible_link_target(p))*out=ECS_ENABLED;
                     break;
+                case reconcileProcessorAction:
+                    if(directory_selection(items,p,true)){
+                        auto state=decision_for(p,nullptr,reader.get());
+                        if(state.present&&(state.included||state.rootSelected)&&state.available!=0)*out=ECS_ENABLED;
+                    }
+                    break;
                 default:
                     if(action>=firstToggleAction&&observe(p,false))*out=ECS_ENABLED;
                     break;
@@ -772,6 +784,12 @@ private:
                 cmd+=L" --shell-create-entity-link "+quote(p);
             }else if(action==createSymlinkAction){
                 cmd+=L" --shell-create-symlink "+quote(p);
+            }else if(action==reconcileProcessorAction){
+                profile.clear();
+                auto path=normal(p);
+                auto current=decision_for(path,&profile,nullptr,true);
+                if(profile.empty()||!current.present||!(current.included||current.rootSelected))return E_ACCESSDENIED;
+                cmd+=L" --profile "+quote(profile)+L" --shell-reconcile-processors "+quote(p);
             }else if(action>=firstToggleAction){
                 profile.clear();
                 auto path=normal(p);

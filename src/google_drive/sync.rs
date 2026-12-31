@@ -285,6 +285,9 @@ pub(super) fn sync_with_review_and_transforms(
     index.recover_apply(w)?;
     let (remote, next_token, next_inc_passes) = load_remote_tree(client, scope, &index)?;
     let remote=project_tree(remote,&index.load()?)?;
+    let due_reconcile_jobs =
+        crate::storage_transforms::PreprocessorReconcileQueue::due_jobs(&w.state)
+            .unwrap_or_default();
     let mut pass = Pass {
         review,
         w,
@@ -298,6 +301,7 @@ pub(super) fn sync_with_review_and_transforms(
         remote,
         local: scan(w)?,
         pending: BTreeMap::new(),
+        due_reconcile_jobs,
     };
     // Folder moves change all descendant paths. Re-read the durable baseline
     // after each move, so a crash on either side is also an ordinary restart.
@@ -417,6 +421,12 @@ pub(super) fn sync_with_review_and_transforms(
             .fold((0u64, 0u64), |(f, b), (_, e)| {
                 (f + 1, b.saturating_add(e.size))
             });
+        if !pass.due_reconcile_jobs.is_empty() {
+            let _ = crate::storage_transforms::PreprocessorReconcileQueue::complete_jobs(
+                &pass.w.state,
+                &pass.due_reconcile_jobs,
+            );
+        }
         pass.review.summary(summary_files, summary_bytes, None);
         return Ok(());
     }
@@ -635,6 +645,7 @@ struct Pass<'a> {
     local: Entries,
     remote: Tree,
     pending: BTreeMap<String, String>,
+    due_reconcile_jobs: Vec<crate::storage_transforms::ReconcileJob>,
 }
 
 impl Pass<'_> {
@@ -1103,8 +1114,25 @@ impl Pass<'_> {
                 if !item.folder() {
                     let unchanged = old.is_some_and(|b| b.local.same(&local));
                     let same_remote = old.is_some_and(|b| b.remote.same_content(item));
-                    if !unchanged || !same_remote {
-                        if unchanged {
+                    let reconcile_now = !self.due_reconcile_jobs.is_empty() && {
+                        let desired = self
+                            .transforms
+                            .and_then(|t| t.codec_tag_for_path(path).ok())
+                            .unwrap_or("plain");
+                        self.due_reconcile_jobs
+                            .iter()
+                            .any(|j| crate::storage_transforms::job_matches_file(j, path))
+                            && crate::storage_transforms::codec_mismatch(
+                                stored_codec.as_deref(),
+                                desired,
+                            )
+                    };
+                    if !unchanged || !same_remote || reconcile_now {
+                        if reconcile_now && unchanged && same_remote && old.is_some_and(|b| b.remote.same(item)) {
+                            let (uploaded, codec) = self.upload(path, &local, Some(item))?;
+                            remote = Some(uploaded);
+                            stored_codec = codec;
+                        } else if unchanged {
                             let (entry, codec) = self.pull(path, &local, item, stored_codec.as_deref())?;
                             local = entry;
                             stored_codec = codec;

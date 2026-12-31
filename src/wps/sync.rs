@@ -1421,6 +1421,10 @@ pub struct WpsSync {
     w: Workspace,
     file_parallelism: usize,
     extension_rules: crate::extension_rules::SuffixRules,
+    reloader: crate::storage_transforms::TransformReloader,
+    badges: crate::storage_transforms::ExplorerBadgeCache,
+    active_reconcile_paths: BTreeSet<String>,
+    active_reconcile_jobs: Vec<crate::storage_transforms::ReconcileJob>,
     // Physical names include excluded children. Zero marks ambiguity or a
     // reservation for this pass. Never release a name after an uncertain write.
     wire_names: std::collections::HashMap<(i64, i64, String), i64>,
@@ -3121,8 +3125,13 @@ impl WpsSync {
             Capabilities{files:true,upload:Method::NewParts,
                 download:if client.transform_active(){Method::Stream}else{Method::VerifiedRanges}}.publish();
         }
+        let reloader = crate::storage_transforms::TransformReloader::new(w.state.clone(), None);
         let mut out=Self { w, db, client, options, explicit_local_recycle_requested, track_original_recovery, restore_returned_original,
             extension_rules: crate::extension_rules::worker().clone(),
+            reloader,
+            badges: crate::storage_transforms::ExplorerBadgeCache::default(),
+            active_reconcile_paths: BTreeSet::new(),
+            active_reconcile_jobs: Vec::new(),
             wire_names: Default::default(),
             file_parallelism: crate::transfer::limits().files,
             announced_serial_parts: false,
@@ -3366,6 +3375,201 @@ impl WpsSync {
         ensure!(self.seed_only_scope.is_none(), "extension rules are unavailable for a saved-seed transfer");
         self.extension_rules = rules;
         Ok(())
+    }
+
+    pub fn set_storage_config_path(&mut self, path: PathBuf) {
+        self.reloader.set_storage_path(path);
+    }
+
+    pub fn reload_transforms_if_changed(&mut self) -> Result<bool> {
+        if self.seed_only_scope.is_some() {
+            return Ok(false);
+        }
+        let Some(cfg) = self.reloader.reload_if_changed()? else {
+            return Ok(false);
+        };
+        let storage_path = self.reloader.storage_path().map(Path::to_path_buf);
+        let credentials = cfg.credentials.clone();
+        let backend = cfg.backend.clone();
+        // Safety guard: refuse replacing the encryption key while encrypted
+        // files already exist in the workspace baseline.
+        let new_key_fp = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+            storage_path.as_deref(),
+            &backend,
+            &cfg.options,
+            &credentials,
+        )?
+        .and_then(|tx| tx.crypt_key_fingerprint());
+        let saved_key_fp: Option<String> = self
+            .db
+            .query_row("SELECT value FROM wps_meta WHERE key='crypt_key_fingerprint'", [], |r| r.get(0))
+            .optional()?;
+        if let Some(old_fp) = saved_key_fp.as_deref().filter(|s| !s.is_empty()) {
+            let has_encrypted = self.baseline.values().any(|b| {
+                b.kind == "file" && b.stored_codec.as_deref().is_some_and(|c| c.contains("crypt"))
+            });
+            if has_encrypted && new_key_fp.as_deref() != Some(old_fp) {
+                bail!("cannot change encryption key while encrypted files exist in this workspace");
+            }
+        }
+        let changed = self.client.reload_transform_policy_with_resolver(&cfg, |cred_key, env_name| {
+            crate::storage_transforms::resolve_storage_secret(
+                storage_path.as_deref(),
+                &backend,
+                &credentials,
+                cred_key,
+                env_name,
+            )
+        })?;
+        if changed {
+            self.badges.clear();
+            if let Some(fp) = new_key_fp.as_deref() {
+                let _ = self.db.execute(
+                    "INSERT INTO wps_meta(key,value) VALUES('crypt_key_fingerprint',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [fp],
+                );
+            }
+            use crate::transfer::{Capabilities, Method};
+            Capabilities {
+                files: true,
+                upload: if self.announced_serial_parts { Method::PartContention } else { Method::NewParts },
+                download: if self.client.transform_active() { Method::Stream } else { Method::VerifiedRanges },
+            }
+            .publish();
+            eprintln!("WPS transparent preprocessor policy hot-reloaded.");
+        }
+        Ok(changed)
+    }
+
+    fn load_due_reconcile_paths(&mut self, rules: &Rules) {
+        self.active_reconcile_paths.clear();
+        self.active_reconcile_jobs.clear();
+        if self.seed_only_scope.is_some() {
+            return;
+        }
+        let Ok(jobs) = crate::storage_transforms::PreprocessorReconcileQueue::due_jobs(&self.w.state) else {
+            return;
+        };
+        if jobs.is_empty() {
+            return;
+        }
+        for (path, base) in &self.baseline {
+            if base.kind != "file" || !self.is_synced_path(rules, path) {
+                continue;
+            }
+            if !jobs.iter().any(|j| crate::storage_transforms::job_matches_file(j, path)) {
+                continue;
+            }
+            let Ok(desired) = self.client.codec_tag_for_path(path) else {
+                continue;
+            };
+            if crate::storage_transforms::codec_mismatch(base.stored_codec.as_deref(), desired) {
+                self.active_reconcile_paths.insert(path.clone());
+            }
+        }
+        self.active_reconcile_jobs = jobs;
+    }
+
+    #[cfg(windows)]
+    fn publish_preprocessor_badges(&mut self, rules: &Rules, local: &Entries) {
+        if !cloud::owned_root(&self.w.root).unwrap_or(false) {
+            return;
+        }
+        let policy = self.client.transform_policy();
+        let dir_mask = |rel: &str| -> u32 {
+            if let Some(p) = &policy {
+                p.resolve_directory(rel)
+                    .map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false))
+                    .unwrap_or(0)
+            } else {
+                self.client
+                    .resolve_transform_for_path(rel)
+                    .map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false))
+                    .unwrap_or(0)
+            }
+        };
+        for root in &self.roots {
+            if !self.is_synced_path(rules, &root.display) {
+                continue;
+            }
+            if let Ok(path) = self.w.path(&root.display) {
+                if path.is_dir() {
+                    self.badges.update(&path, dir_mask(&root.display));
+                }
+            }
+        }
+        for (name, base) in &self.baseline {
+            if !self.is_synced_path(rules, name) || !local.contains_key(name) {
+                continue;
+            }
+            if let Ok(path) = self.w.path(name) {
+                let mask = if base.kind == "dir" {
+                    dir_mask(name)
+                } else {
+                    crate::storage_transforms::mask_from_codec(base.stored_codec.as_deref(), false, false, false)
+                };
+                self.badges.update(&path, mask);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn settle_verified_directories(
+        &self,
+        rules: &Rules,
+        local: &Entries,
+        remote: &BTreeMap<String, RemoteNode>,
+        report: &mut PassReport,
+    ) {
+        let Some(provider) = self.provider.as_ref().filter(|_| cloud::owned_root(&self.w.root).unwrap_or(false)) else {
+            return;
+        };
+        for path in report.conflicts.keys().cloned().collect::<Vec<_>>() {
+            report.protect_ancestors(&path);
+        }
+        for path in report.blocking_paths.iter().chain(report.retry_paths.iter()).cloned().collect::<Vec<_>>() {
+            report.protect_ancestors(&path);
+        }
+        let mut mark_dir_error_logged = false;
+        for (name, base) in self.baseline.iter().rev() {
+            if base.kind != "dir"
+                || base.local_file_key.is_empty()
+                || !self.is_synced_path(rules, name)
+                || report.unsettled_ancestors.contains(name)
+                || !remote.get(name).is_some_and(|node| matches_base_remote(base, node))
+                || !local.get(name).is_some_and(|entry| entry.kind == "dir" && entry.file_key == base.local_file_key)
+            {
+                continue;
+            }
+            if let Ok(path) = self.w.path(name) {
+                if let Err(error) = provider.directories.settle(name, &path, &base.local_file_key) {
+                    if !mark_dir_error_logged {
+                        eprintln!("WPS synced directory in-sync state update deferred: {error:#}");
+                        mark_dir_error_logged = true;
+                    }
+                }
+            }
+        }
+        for root in &self.roots {
+            if report.unsettled_ancestors.contains(&root.display) || !self.is_synced_path(rules, &root.display) {
+                continue;
+            }
+            if let Ok(path) = self.w.path(&root.display) {
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        let key = model::file_key(&path, &meta);
+                        if !key.is_empty() {
+                            if let Err(error) = provider.directories.settle(&root.display, &path, &key) {
+                                if !mark_dir_error_logged {
+                                    eprintln!("WPS root directory in-sync state update deferred: {error:#}");
+                                    mark_dir_error_logged = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn stored_file_name(&self, leaf:&str) -> Result<String> {
@@ -4160,6 +4364,8 @@ impl WpsSync {
                             } else {
                                 actions.push(Action::DownloadFile { path: path.clone() });
                             }
+                        } else if self.active_reconcile_paths.contains(&path) {
+                            actions.push(Action::UpdateFile { path: path.clone() });
                         } else {
                             // Content and remote revision are unchanged. Update
                             // cached local metadata only when it actually changed.
@@ -4781,12 +4987,12 @@ impl WpsSync {
             let parent=dest.parent().context("saved-seed download parent unavailable")?;
             Some(self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.hold_seed_only_child_directory(parent)?)
         }else{None};
-        let download=if let Some(committed)=prefetched{
+        let (download, decoded_codec)=if let Some(committed)=prefetched{
             ensure!(!seed_only && !reviewed,"invalid prefetched WPS transfer");
-            committed
+            (committed, "plain")
         }else if seed_only{
             self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadRequest;self.seed_only_diag_revision=SeedOnlyRevisionObservation::ExistingConfirmed;
-            self.client.download_seed_only_exact(node.group_id,node.id,&self.w.work,node.size,progress)?
+            (self.client.download_seed_only_exact(node.group_id,node.id,&self.w.work,node.size,progress)?, "plain")
         }else{
             let recorded_codec = self.baseline.get(path).and_then(|b| b.stored_codec.as_deref());
             transfers::fetch_with_codec(&self.client,&node,path,recorded_codec,&self.w.work,progress)?
@@ -4831,6 +5037,7 @@ impl WpsSync {
                 let result=(||->Result<()>{
                     let local=replacement.entry(&self.w,&authority)?;
                     let mut base=Baseline::from_parts(&local,&node.as_file(),node.parent_id);
+                    base.stored_codec=Some(decoded_codec.to_owned());
                     if let Some(old)=self.baseline.get(path){
                         if old.remote_id==node.id&&old.group_id==node.group_id&&old.upload_revision.as_ref().is_some_and(|r|r.hash==local.hash&&r.size==local.size){
                             base.upload_revision=old.upload_revision.clone();
@@ -4890,6 +5097,7 @@ impl WpsSync {
             ensure!(created_stage_id.as_ref()==Some(&local.file_key),"WPS conflict publication changed");
         }
         let mut base = Baseline::from_parts(&local, &node.as_file(), node.parent_id);
+        base.stored_codec = Some(decoded_codec.to_owned());
         if let Some(old)=self.baseline.get(path){if old.remote_id==node.id&&old.group_id==node.group_id&&old.upload_revision.as_ref().is_some_and(|r|r.hash==local.hash&&r.size==local.size){base.upload_revision=old.upload_revision.clone();}}
         if seed_only{
             ensure!(base.upload_revision.is_some(),"saved-seed download cannot adopt an unconfirmed upload revision");
@@ -5206,7 +5414,7 @@ impl WpsSync {
         self.ensure_local_unchanged(path, Some(&le))?;
         if le.kind == "file" && re.kind == "file" {
             let recorded_codec = self.baseline.get(path).and_then(|b| b.stored_codec.as_deref());
-            let download = self.client.download_to_for_path_with_codec(re.group_id, re.id, path, recorded_codec, &self.w.work, None)?;
+            let (download, decoded_codec) = self.client.download_to_for_path_with_codec_report(re.group_id, re.id, path, recorded_codec, &self.w.work, None)?;
             Self::verify_listed_download(path, &re, &download)?;
             if reviewed {self.check_conflict_version(path,&le,&re)?;}
             // Preserve edits made while the remote version was downloading.
@@ -5237,7 +5445,8 @@ impl WpsSync {
                 ensure!(published.as_ref()==Some(&local_remote.file_key),"WPS conflict publication changed");
                 *created_feedback_id=published;
             }
-            let base = Baseline::from_parts(&local_remote, &re.as_file(), re.parent_id);
+            let mut base = Baseline::from_parts(&local_remote, &re.as_file(), re.parent_id);
+            base.stored_codec = Some(decoded_codec.to_owned());
             settle_resolved_conflict_baseline(&mut self.db,&mut self.baseline,path,&prior,base)?;
             if reviewed && self.provider.is_some() {
                 self.mark_observed_file(path,&local_remote,&re,representation_pending)?;
@@ -5775,6 +5984,9 @@ impl WpsSync {
         // A failed desktop pipe must never re-enable unattended CLI deletion.
         let ask_missing = cfg!(windows) && control.is_some()
             && (crate::sync_protocol::is_event_pipe_connected() || crate::sync_protocol::is_event_pipe_failed());
+        if let Err(error) = self.reload_transforms_if_changed() {
+            eprintln!("WPS transform reload skipped: {error:#}");
+        }
         let mut report = PassReport { ask_missing, ..PassReport::default() };
         let mut result = self.sync_pass(&mut report, &requested, &decision, live);
         if result.is_ok() && report.refresh_after_repair {
@@ -5949,6 +6161,7 @@ impl WpsSync {
         } else if !recovering.is_empty() {
             (self.missing_folder_actions(&recovering, &local, &remote)?, false)
         } else {
+            self.load_due_reconcile_paths(&rules);
             self.plan(&local,&remote,&recycle,report).context("plan WPS actions")?
         };
         if report.ask_missing && recovering.is_empty() && self.seed_only_scope.is_none() {
@@ -6185,6 +6398,15 @@ impl WpsSync {
             }
         }
         if let Some(error) = failed {
+            #[cfg(windows)]
+            {
+                for remaining in queue {
+                    report.protect_ancestors(remaining.path());
+                }
+                drop(explorer);
+                self.settle_verified_directories(&rules, &local, &remote, report);
+                self.publish_preprocessor_badges(&rules, &local);
+            }
             bail!(error);
         }
         if !recovering.is_empty() {
@@ -6243,53 +6465,15 @@ impl WpsSync {
                 "operation":if scope.remote.is_some(){"download"}else{"upload"},"local_bytes":baseline.size,"local_blake3":baseline.hash,"download":download}));
         }else{self.retrofit_in_sync_placeholders(&rules,&remote,None)?;}
         #[cfg(windows)]
-        if let Some(provider)=self.provider.as_ref().filter(|_|cloud::owned_root(&self.w.root).unwrap_or(false)){
-            // Finish the plan before touching a directory's volatile progress.
-            // An excluded child is settled by policy. Check the folder's own
-            // scope here, keeping intersects() for destructive operations.
+        {
             drop(explorer);
-            for path in report.conflicts.keys().cloned().collect::<Vec<_>>() {
-                report.protect_ancestors(&path);
-            }
-            let mut mark_dir_error_logged = false;
-            for (name,base) in self.baseline.iter().rev(){
-                if base.kind!="dir" || base.local_file_key.is_empty() || !self.is_synced_path(&rules,name)
-                    || report.unsettled_ancestors.contains(name)
-                    || !remote.get(name).is_some_and(|node|matches_base_remote(base,node))
-                    || !local.get(name).is_some_and(|entry|entry.kind=="dir"&&entry.file_key==base.local_file_key){continue;}
-                if let Ok(path)=self.w.path(name){
-                    if let Err(error)=provider.directories.settle(name,&path,&base.local_file_key){
-                        if !mark_dir_error_logged {
-                            eprintln!("WPS synced directory in-sync state update deferred: {error:#}");
-                            mark_dir_error_logged = true;
-                        }
-                    }
-                }
-            }
-            // Mark selected root folders (e.g. MoeTeam) in-sync after their
-            // descendants settle so Explorer does not leave root or empty
-            // folders stuck in a pending/syncing icon state.
-            for root in &self.roots {
-                if report.unsettled_ancestors.contains(&root.display)
-                    || !self.is_synced_path(&rules, &root.display) {
-                    continue;
-                }
-                if let Ok(path) = self.w.path(&root.display) {
-                    if let Ok(meta) = fs::symlink_metadata(&path) {
-                        if meta.is_dir() && !meta.file_type().is_symlink() {
-                            let key = model::file_key(&path, &meta);
-                            if !key.is_empty() {
-                                if let Err(error) = provider.directories.settle(&root.display, &path, &key) {
-                                    if !mark_dir_error_logged {
-                                        eprintln!("WPS root directory in-sync state update deferred: {error:#}");
-                                        mark_dir_error_logged = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            self.settle_verified_directories(&rules, &local, &remote, report);
+            self.publish_preprocessor_badges(&rules, &local);
+        }
+        if !self.active_reconcile_jobs.is_empty() {
+            let done = std::mem::take(&mut self.active_reconcile_jobs);
+            self.active_reconcile_paths.clear();
+            let _ = crate::storage_transforms::PreprocessorReconcileQueue::complete_jobs(&self.w.state, &done);
         }
         let (files, bytes): (u64, u64) = self.db.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CAST(json_extract(data,'$.size') AS INTEGER)),0) FROM wps_base WHERE json_extract(data,'$.kind')='file'",
@@ -6531,7 +6715,12 @@ impl WpsSync {
                     }
                 }
             }
-            let wait = wps_retry_wait(interval, consecutive_errors);
+            let mut wait = wps_retry_wait(interval, consecutive_errors);
+            if !paused {
+                if let Some(due) = crate::storage_transforms::PreprocessorReconcileQueue::next_due_delay(&self.w.state) {
+                    wait = wait.min(due.max(Duration::from_millis(250)));
+                }
+            }
             let wait_started = Instant::now();
             let deadline = wait_started + wait;
             let error_local_cooldown = Duration::from_secs(2);
@@ -6540,7 +6729,7 @@ impl WpsSync {
             while Instant::now() < deadline
                 && !super::startup::desktop_stop_requested()?
                 && !controls.stop_path().exists()
-                && (paused || (!controls.sync_path().exists() && !repair.requested()))
+                && (paused || (!controls.sync_path().exists() && !repair.requested() && !crate::storage_transforms::policy_reload_pending(&self.w.state)))
                 && !controls.detach_path().exists()
             {
                 // Explorer "Always keep on this device" / "Free up space" only

@@ -128,7 +128,8 @@ pub(super) fn load_profile(id: &str) -> Result<DesktopProfile> {
         matches!(mode.as_str(), "1" | "2" | "3" | "5" | "6"),
         "unsupported Desktop profile mode"
     );
-    let mut cfg = Config::read(Path::new(&setting("StorageConfig")?))?;
+    let storage_path = setting("StorageConfig")?;
+    let mut cfg = Config::read(Path::new(&storage_path))?;
     let root_dir = setting_opt("Root")?.map(PathBuf::from);
     let state_dir = setting_opt("State")?.map(PathBuf::from).or_else(|| {
         root_dir
@@ -159,7 +160,24 @@ pub(super) fn load_profile(id: &str) -> Result<DesktopProfile> {
             suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid Desktop credential reference"
         );
-        let plain = dpapi_decrypt_string(read(&name, RRF_RT_REG_BINARY)?)?;
+        let is_transform_key = matches!(
+            field.as_str(),
+            "transform_crypt_password" | "transform_crypt_salt" | "transform_crypt_password2"
+        ) || name.starts_with("CLOUDSYNC_UI_STORAGE_C5A1D0A1");
+        let plain = if is_transform_key {
+            match crate::storage_transforms::resolve_storage_secret(
+                Some(Path::new(&storage_path)),
+                &cfg.backend,
+                &cfg.credentials,
+                &field,
+                &name,
+            )? {
+                Some(v) => Zeroizing::new(v),
+                None => dpapi_decrypt_string(read(&name, RRF_RT_REG_BINARY)?)?,
+            }
+        } else {
+            dpapi_decrypt_string(read(&name, RRF_RT_REG_BINARY)?)?
+        };
         match field.as_str() {
             "transform_crypt_password" => {
                 preprocess.crypt_password = Some(plain);

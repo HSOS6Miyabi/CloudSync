@@ -179,10 +179,26 @@ impl TransformConfig {
         option: impl Fn(&str) -> Option<String>,
         credential: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
+        Self::from_sources_with_resolver(option, credential, |key, name| {
+            let value = std::env::var(name).with_context(|| format!("missing WPS credential environment variable {name} ({key})"))?;
+            Ok(Some(value))
+        })
+    }
+
+    /// Build a configuration using a caller-supplied secret resolver
+    /// `(credential_key, env_var_name) -> Result<Option<String>>`.
+    /// Lets running daemons resolve newly saved OS secrets without mutating
+    /// process-wide environment variables.
+    pub fn from_sources_with_resolver(
+        option: impl Fn(&str) -> Option<String>,
+        credential: impl Fn(&str) -> Option<String>,
+        resolve_secret: impl Fn(&str, &str) -> Result<Option<String>>,
+    ) -> Result<Self> {
         let raw = |key: &str| option(key);
         let secret = |key: &str| -> Result<Option<String>> {
             if let Some(name) = credential(key).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
-                let value = std::env::var(&name).with_context(|| format!("missing WPS credential environment variable {name} ({key})"))?;
+                let value = resolve_secret(key, &name)?
+                    .with_context(|| format!("missing WPS credential environment variable {name} ({key})"))?;
                 ensure!(!value.is_empty(), "WPS credential environment variable {name} ({key}) is empty");
                 return Ok(Some(value));
             }
@@ -348,10 +364,26 @@ impl TransformConfigV2 {
         option: impl Fn(&str) -> Option<String>,
         credential: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
+        Self::from_sources_with_resolver(option, credential, |key, name| {
+            let value = std::env::var(name).with_context(|| format!("missing WPS credential environment variable {name} ({key})"))?;
+            Ok(Some(value))
+        })
+    }
+
+    /// Build a configuration using a caller-supplied secret resolver
+    /// `(credential_key, env_var_name) -> Result<Option<String>>`.
+    /// Lets running daemons resolve newly saved OS secrets without mutating
+    /// process-wide environment variables.
+    pub fn from_sources_with_resolver(
+        option: impl Fn(&str) -> Option<String>,
+        credential: impl Fn(&str) -> Option<String>,
+        resolve_secret: impl Fn(&str, &str) -> Result<Option<String>>,
+    ) -> Result<Self> {
         let raw = |key: &str| option(key);
         let secret = |key: &str| -> Result<Option<String>> {
             if let Some(name) = credential(key).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
-                let value = std::env::var(&name).with_context(|| format!("missing WPS credential environment variable {name} ({key})"))?;
+                let value = resolve_secret(key, &name)?
+                    .with_context(|| format!("missing WPS credential environment variable {name} ({key})"))?;
                 ensure!(!value.is_empty(), "WPS credential environment variable {name} ({key}) is empty");
                 return Ok(Some(value));
             }
@@ -1055,6 +1087,7 @@ fn rclone_gzip_name_matches_size(data_name:&str,expected:u64)->bool{
 /// original methods. The shared engine contains only mode, level and derived
 /// crypt state; it does not clone the password-bearing configuration.
 pub struct Transform { config:TransformConfig, engine:TransformEngine }
+#[derive(Clone)]
 pub struct TransformV2 { config:TransformConfigV2, engine:TransformEngine }
 
 macro_rules! transform_forward_methods {
@@ -1092,6 +1125,7 @@ impl TransformV2 {
 impl From<CompressMode> for CompressModeV2 {
     fn from(value:CompressMode)->Self{match value{CompressMode::Off=>Self::Off,CompressMode::Gzip=>Self::Gzip}}
 }
+#[derive(Clone)]
 pub(crate) struct TransformEngine{compress:CompressModeV2,level:u32,crypt:Option<RcloneCrypt>}
 impl TransformEngine{
     fn new(compress:CompressModeV2,level:u32,encrypt:bool,password:&str,salt:Option<&str>)->Result<Self>{

@@ -628,7 +628,7 @@ impl Preprocessor {
             || any_rule_encrypt
             || any_rule_compress
             || name_mode != NameEncryptionMode::Off
-            || (name_mode == NameEncryptionMode::Off && ext_rules.active())
+            || name_mode == NameEncryptionMode::Off
             || split_mode != SplitMode::Off
             || pack_enabled
             || catalog_db_present
@@ -1232,7 +1232,7 @@ impl Preprocessor {
                     }
                 }
             }
-            if st.file && self.0.name_mode == NameEncryptionMode::Off && self.0.ext_rules.active() {
+            if st.file && self.0.name_mode == NameEncryptionMode::Off {
                 if let Ok(mapped) = self.0.ext_rules.logical(&logical_leaf, crate::processor_policy::NameMode::Plain, None) {
                     logical_leaf = mapped.to_owned();
                 }
@@ -1488,20 +1488,19 @@ impl Preprocessor {
                     }
                 }
             }
-            // Check extension-mapped stored filename (e.g. `app.exe` -> `app.exe.clsy`)
+            // Check extension-mapped / dotfile-compat stored filename
+            // (e.g. `app.exe` -> `app.exe.clsy`, `.config` -> `_csdot_.config`)
             // before falling back to the literal path so pre-rule files remain readable.
-            if self.0.ext_rules.active() {
-                if let Ok(mapped) = self.0.ext_rules.stored(&logical_leaf, crate::processor_policy::NameMode::Plain) {
-                    if mapped.as_ref() != logical_leaf.as_str() {
-                        let mapped_full = join_child(&phys_parent, mapped.as_ref());
-                        if let Some(st) = raw_stat(store, &mapped_full)? {
-                            if st.file {
-                                return Ok(Some(PhysicalMatch::Single {
-                                    phys_path: mapped_full,
-                                    stat: st,
-                                    is_rclone_crypt_bin: false,
-                                }));
-                            }
+            if let Ok(mapped) = self.0.ext_rules.stored(&logical_leaf, crate::processor_policy::NameMode::Plain) {
+                if mapped.as_ref() != logical_leaf.as_str() {
+                    let mapped_full = join_child(&phys_parent, mapped.as_ref());
+                    if let Some(st) = raw_stat(store, &mapped_full)? {
+                        if st.file {
+                            return Ok(Some(PhysicalMatch::Single {
+                                phys_path: mapped_full,
+                                stat: st,
+                                is_rclone_crypt_bin: false,
+                            }));
                         }
                     }
                 }
@@ -1981,10 +1980,8 @@ impl Preprocessor {
             self.encrypt_leaf(&logical_leaf)?
         } else if eff.encrypt {
             format!("{logical_leaf}.bin")
-        } else if self.0.ext_rules.active() {
-            self.0.ext_rules.stored(&logical_leaf, crate::processor_policy::NameMode::Plain)?.into_owned()
         } else {
-            logical_leaf.clone()
+            self.0.ext_rules.stored(&logical_leaf, crate::processor_policy::NameMode::Plain)?.into_owned()
         };
         let target_full = join_child(&phys_parent, &target_leaf);
 

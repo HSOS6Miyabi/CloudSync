@@ -85,6 +85,8 @@ struct BaselineRow {
     local_file_key: String,
     #[serde(default)]
     local_mtime: u64,
+    #[serde(default)]
+    stored_codec: Option<String>,
 }
 
 impl BaselineRow {
@@ -161,16 +163,14 @@ impl WpsMediaService {
         let options = CloudMediaOptions::from_config(&config).context("resolve WPS cloud thumbnail media options")?;
         let client = wps365_sdk::WpsClient::from_config(&config, Some(state))
             .context("initialize WPS client for cloud thumbnails and properties")?;
-        // Provider thumbnails cannot represent the locally decoded source when
-        // a transparent transform is active. Until authenticated self-hosted
-        // preview routing exists, permit only the resident-local path; the
-        // handler already excludes unavailable/partial data before decoding.
-        let policy = if client.transform_active() {
-            eprintln!("WPS transparent transforms are enabled; provider thumbnails disabled. Only resident local previews are available.");
-            ThumbnailPolicy::Local
-        } else {
-            policy
-        };
+        // Per-file untransformed verification happens in `lookup_baseline` using
+        // each row's persisted `stored_codec` (with legacy `transform_fingerprint`
+        // fallback for older rows). When workspace transforms are active, plain
+        // files can still use WPS cloud thumbnails while transformed files stay
+        // strictly local-only.
+        if client.transform_active() {
+            eprintln!("WPS transparent transforms are enabled; cloud thumbnails remain restricted to rows proven stored as plain.");
+        }
         Ok(Self { client, options, policy, baseline_db: state.join("wps-sync.db"),
             vendor_thumbnail_workers:Arc::new(tokio::sync::Semaphore::new(media_revision::VENDOR_THUMBNAIL_WORKERS)) })
     }
@@ -209,16 +209,30 @@ impl WpsMediaService {
         )
         .ok()?;
         let _ = connection.busy_timeout(std::time::Duration::from_millis(1000));
-        let sql=if require_off{
-            "SELECT b.data FROM wps_base b WHERE b.path=?1 AND
-             (SELECT COUNT(*) FROM wps_meta WHERE key COLLATE BINARY='transform_fingerprint')=1 AND
-             EXISTS(SELECT 1 FROM wps_meta WHERE key COLLATE BINARY='transform_fingerprint' AND typeof(value)='text' AND value COLLATE BINARY='off')"
-        }else{"SELECT data FROM wps_base WHERE path=?1"};
         let data: Option<String> = connection
-            .query_row(sql, [path], |row| row.get(0))
+            .query_row("SELECT data FROM wps_base WHERE path=?1", [path], |row| row.get(0))
             .optional()
             .ok()?;
         let row: BaselineRow = serde_json::from_str(&data?).ok()?;
+        if require_off {
+            match row.stored_codec.as_deref() {
+                Some("plain") => {}
+                Some(_) => return None,
+                None => {
+                    let meta_off: bool = connection
+                        .query_row(
+                            "SELECT (SELECT COUNT(*) FROM wps_meta WHERE key COLLATE BINARY='transform_fingerprint')=1 AND \
+                             EXISTS(SELECT 1 FROM wps_meta WHERE key COLLATE BINARY='transform_fingerprint' AND typeof(value)='text' AND value COLLATE BINARY='off')",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    if !meta_off {
+                        return None;
+                    }
+                }
+            }
+        }
         row.mapping_for(entry)
     }
 
@@ -614,12 +628,29 @@ mod tests {
         assert_eq!(cloud.policy(), ThumbnailPolicy::CloudFirst);
         assert_eq!(cloud.policy().sources(true), &[ThumbnailSource::Cloud, ThumbnailSource::Local]);
 
-        // An enabled transform in the current media client remains local-only
-        // regardless of its requested vendor preference.
+        // An enabled transform in the current media client keeps the configured
+        // policy so rows proven `stored_codec: "plain"` can still serve vendor
+        // thumbnails while transformed or unverified rows are rejected per file.
         std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test","thumbnail_policy":"cloud_first","transform_compress":"gzip"},"credentials":{}}"#).unwrap();
         let transformed=WpsMediaService::open(&storage,&state).unwrap();
-        assert_eq!(transformed.policy(),ThumbnailPolicy::Local);
-        assert_eq!(transformed.policy().sources(true),&[ThumbnailSource::Local]);
+        assert_eq!(transformed.policy(),ThumbnailPolicy::CloudFirst);
+        {
+            let db=Connection::open(state.join("wps-sync.db")).unwrap();
+            db.execute_batch("CREATE TABLE IF NOT EXISTS wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); DELETE FROM wps_base; DELETE FROM wps_meta; INSERT INTO wps_meta VALUES('transform_fingerprint','zstd');").unwrap();
+            let plain_e=entry(&"d".repeat(64),100);
+            let gzip_e=entry(&"e".repeat(64),100);
+            let legacy_e=entry(&"f".repeat(64),100);
+            baseline(&db,"plain.jpg",&serde_json::json!({"kind":"file","hash":plain_e.hash,"size":100,"group_id":1,"remote_id":10,"fver":1,"remote_size":100,"fsha":"s1","stored_codec":"plain"}));
+            baseline(&db,"gzip.jpg",&serde_json::json!({"kind":"file","hash":gzip_e.hash,"size":100,"group_id":1,"remote_id":11,"fver":1,"remote_size":80,"fsha":"s2","stored_codec":"gzip"}));
+            baseline(&db,"enc.jpg",&serde_json::json!({"kind":"file","hash":gzip_e.hash,"size":100,"group_id":1,"remote_id":12,"fver":1,"remote_size":120,"fsha":"s3","stored_codec":"zstd+crypt"}));
+            baseline(&db,"legacy.jpg",&serde_json::json!({"kind":"file","hash":legacy_e.hash,"size":100,"group_id":1,"remote_id":13,"fver":1,"remote_size":100,"fsha":"s4"}));
+            assert!(transformed.lookup_untransformed_thumbnail("plain.jpg",&plain_e).is_some(),"plain row allowed under active transforms");
+            assert!(transformed.lookup_untransformed_thumbnail("gzip.jpg",&gzip_e).is_none(),"gzip row must not use vendor thumbnail");
+            assert!(transformed.lookup_untransformed_thumbnail("enc.jpg",&gzip_e).is_none(),"encrypted row must not use vendor thumbnail");
+            assert!(transformed.lookup_untransformed_thumbnail("legacy.jpg",&legacy_e).is_none(),"legacy row without stored_codec denied when transform_fingerprint != off");
+            db.execute("UPDATE wps_meta SET value='off' WHERE key='transform_fingerprint'",[]).unwrap();
+            assert!(transformed.lookup_untransformed_thumbnail("legacy.jpg",&legacy_e).is_some(),"legacy row allowed when transform_fingerprint == off");
+        }
 
         std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test","cloud_thumbnail_preferred":"true"},"credentials":{}}"#).unwrap();
         let preferred = WpsMediaService::open(&storage, &state).unwrap();

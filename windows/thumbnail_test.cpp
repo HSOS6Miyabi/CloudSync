@@ -783,6 +783,44 @@ int wmain(int argc, wchar_t** argv) {
                 require(FAILED(hr) && bitmap == nullptr, "invalid/empty/unreachable pipe did not fail closed");
                 require(mock.thumbnail_hits.load() == tcp_before, "pipe failure fell back to TCP");
             }
+            // A mismatched live PID (e.g. parent GUI PID instead of the pipe server child PID)
+            // and pid=0 must fail closed via GetNamedPipeServerProcessId verification.
+            {
+                write_endpoint(pipe_name, 0);
+                auto provider = make_provider(get_class);
+                ComPtr<IShellItem> item;
+                check(SHCreateItemFromParsingName(photo.c_str(), nullptr, IID_PPV_ARGS(&item)));
+                check(provider.initialize(item.Get()));
+                HBITMAP bitmap = nullptr;
+                WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+                auto hr = provider.provider->GetThumbnail(256, &bitmap, &alpha);
+                if (bitmap) DeleteObject(bitmap);
+                require(FAILED(hr) && bitmap == nullptr, "pipe with pid=0 did not fail closed");
+            }
+            {
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                si.dwFlags = STARTF_FORCEOFFFEEDBACK;
+                PROCESS_INFORMATION pi{};
+                wchar_t cmd[] = L"cmd.exe /d /c pause";
+                if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                    write_endpoint(pipe_name, pi.dwProcessId);
+                    auto provider = make_provider(get_class);
+                    ComPtr<IShellItem> item;
+                    check(SHCreateItemFromParsingName(photo.c_str(), nullptr, IID_PPV_ARGS(&item)));
+                    check(provider.initialize(item.Get()));
+                    HBITMAP bitmap = nullptr;
+                    WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+                    auto hr = provider.provider->GetThumbnail(256, &bitmap, &alpha);
+                    TerminateProcess(pi.hProcess, 0);
+                    WaitForSingleObject(pi.hProcess, 5000);
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    if (bitmap) DeleteObject(bitmap);
+                    require(FAILED(hr) && bitmap == nullptr, "pipe with mismatched live PID did not fail closed");
+                    require(mock.thumbnail_hits.load() == tcp_before, "mismatched PID pipe fell back to TCP");
+                }
+            }
             pipe_mock.shutdown();
             // Restore TCP-only endpoint for optional --live test.
             {

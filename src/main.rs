@@ -1587,6 +1587,7 @@ fn run()->Result<()>{
                 cloudsync::workspaces::Registry::user()?.open_onedrive(profile,&root,&state,drive)?
             }else{cloudsync::onedrive::Sync::with_drive(&root,&state,drive,initialize)?};
             sync.set_deletions(delete_local,delete_remote);
+            sync.load_transforms_from_storage(&storage,&config)?;
             sync.run(once,interval)
         }
         Command::StorageTest{storage,write,saved_card_mode}=>{
@@ -1700,6 +1701,7 @@ fn run()->Result<()>{
             }else{None};
             let mut d=StartupIssue::report(if sync_bidirectional{Direct::open_bidirectional(&root,&state,&config,initialize,BidirectionalOptions{delete_local,delete_remote,conflict_copy},preflight)}else if sync_local_updates{Direct::open_local_updates(&root,&state,&config,initialize,preflight)}else if sync_additions{Direct::open_additions(&root,&state,&config,initialize,preflight)}else{Direct::open_preflight(&root,&state,&config,initialize,check_remote_mtime,delete_remote,preflight)},
                 StartupIssue::DestinationUnverified,desktop)?;
+            d.load_transforms_from_storage(&storage,&config)?;
             if let Some(pending)=pending{StartupIssue::report(pending.commit(&d),StartupIssue::RegistrationRejected,desktop)?;}
             if let Some(env_name)=s3_route_master_key_env{
                 let key=std::env::var(&env_name).map_err(|e|anyhow::anyhow!("master key env '{env_name}' unavailable: {e}"))?;
@@ -1769,7 +1771,7 @@ fn run()->Result<()>{
             ensure!(config.backend=="google-drive","google-drive requires a Google Drive storage configuration");
             let drive=cloudsync::google_drive::Drive::open(&config)?;
             register(&root,&state,"google-drive",false)?;
-            drive.run(&root,&state,once,interval,delete_local,delete_remote)
+            drive.run_with_storage(&root,&state,Some(&storage),once,interval,delete_local,delete_remote)
         }
         #[cfg(windows)]
         Command::WpsRestoreObservedOriginal{root,state,storage,path,nonce,receipt_digest,execute}=>{
@@ -1807,7 +1809,9 @@ fn run()->Result<()>{
                     cloudsync::wps::WpsSync::open_reported_seed_only_ephemeral(&root,&state,&config,scope)?
                 }else{
                     startup::step(Stage::Registration,||register(&root,&state,"wps",cloud))?;
-                    cloudsync::wps::WpsSync::open_reported_with_pause_hydration(&root,&state,&config,pause_hydration)?
+                    let mut s=cloudsync::wps::WpsSync::open_reported_with_pause_hydration(&root,&state,&config,pause_hydration)?;
+                    s.set_storage_config_path(storage.clone());
+                    s
                 };
                 startup::desktop_stop_checkpoint()?;
                 cloudsync::sync_protocol::connection_checkpoint("watch");

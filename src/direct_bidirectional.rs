@@ -874,7 +874,7 @@ impl Direct {
                 let result=if pull_receipt(&self.db.db,&row)?.is_none(){"HOLD_PENDING"}else{
                     let remote_path=if row.action=="CONFLICT_COPY_PULL"{row.aux_path.as_deref().context("missing conflict copy source")?}else{&row.path};
                     ensure!(model::valid_path(remote_path),"invalid pull recovery source");
-                    let remote=self.store.observe_direct_verified(&Self::remote_path(remote_path),MAX_BIDIR_FILE_BYTES)?;
+                    let remote=self.store.observe_direct_verified(&Self::remote_file_path(remote_path)?,MAX_BIDIR_FILE_BYTES)?;
                     self.recover_windows_pull(&row,remote.as_ref())?
                 };
                 if result=="HOLD_PENDING"{held_conflicts.insert(row.path.clone());}else{recovered+=1;}
@@ -890,7 +890,7 @@ impl Direct {
                 .zip(row.target_digest.clone())
                 .map(|(size, digest)| Identity { size, digest });
             let local_path = self.w.path(&row.path)?;
-            let remote_key = Self::remote_path(&row.path);
+            let remote_key = Self::remote_file_path(&row.path)?;
             let local_obs = inspect_local_file_exact(&local_path)?;
             let remote_obs = self
                 .store
@@ -1309,9 +1309,15 @@ impl Direct {
                 continue;
             };
             for (child, is_dir) in children {
-                let p = child
+                let raw_p = child
                     .strip_prefix("files/")
                     .context("remote listing outside Direct files namespace")?;
+                let p_owned = if is_dir {
+                    raw_p.to_owned()
+                } else {
+                    Self::logical_file_from_remote(raw_p)?
+                };
+                let p = p_owned.as_str();
                 if p.split('/')
                     .any(|seg| seg.to_ascii_lowercase().starts_with(".cloudsync-upload-"))
                 {
@@ -1431,7 +1437,7 @@ impl Direct {
         let recorded_codec = recorded_transform.as_ref().map(|(c, _)| c.as_str());
         let needs_decode = self.transforms.is_some()
             || recorded_codec.is_some_and(|c| !c.is_empty() && c != "plain");
-        let remote_key = Self::remote_path(remote_source_path);
+        let remote_key = Self::remote_file_path(remote_source_path)?;
 
         let (decoded_stage_tmp, decoded_wire_meta, target_identity) = if needs_decode {
             let tx = self.transforms.as_ref().with_context(|| {
@@ -1830,7 +1836,7 @@ impl Direct {
         let dispatch = DirectDispatch::default();
         let failed = |e| self.remote_mutation_error(&op_id, &dispatch, e);
         let conflict = || self.mark_journal_state(&op_id, "CONFLICT_HELD").map_err(failed);
-        let remote_key = Self::remote_path(path);
+        let remote_key = Self::remote_file_path(path)?;
         let live_remote = self
             .store
             .observe_direct_verified(&remote_key, MAX_BIDIR_FILE_BYTES).map_err(failed)?;
@@ -1886,7 +1892,7 @@ impl Direct {
         let mut s3_receipt=None;
         if expected_remote.is_none() {
             if let Some(src_logical) = sftp_copy_source {
-                let src_key = Self::remote_path(src_logical);
+                let src_key = Self::remote_file_path(src_logical)?;
                 if self.store.sftp_server_side_copy_verified(
                     &src_key,
                     &remote_key,
@@ -2039,7 +2045,7 @@ impl Direct {
         let dispatch = DirectDispatch::default();
         let failed = |e| self.remote_mutation_error(&op_id, &dispatch, e);
         let conflict = || self.mark_journal_state(&op_id, "CONFLICT_HELD").map_err(failed);
-        let remote_key = Self::remote_path(path);
+        let remote_key = Self::remote_file_path(path)?;
         let current = self
             .store
             .observe_direct_verified(&remote_key, MAX_BIDIR_FILE_BYTES).map_err(failed)?;
@@ -2766,7 +2772,38 @@ impl Direct {
             }
         }
 
+        if let Ok(jobs) = crate::storage_transforms::PreprocessorReconcileQueue::due_jobs(&self.w.state) {
+            if !jobs.is_empty() {
+                for (p, l_obs) in &local_scan.files {
+                    if conflict_paths.contains(p) || rules.excludes(p) {
+                        continue;
+                    }
+                    if !jobs.iter().any(|j| crate::storage_transforms::job_matches_file(j, p)) {
+                        continue;
+                    }
+                    let Some(r_obs) = remote_scan.files.get(p) else {
+                        continue;
+                    };
+                    let recorded_codec = transform_map.get(p).map(|(c, _)| c.as_str());
+                    let desired = self
+                        .transforms
+                        .as_ref()
+                        .and_then(|t| t.codec_tag_for_path(p).ok())
+                        .unwrap_or("plain");
+                    if !crate::storage_transforms::codec_mismatch(recorded_codec, desired) {
+                        continue;
+                    }
+                    if let Ok((true, _)) = self.push_local_to_remote(p, l_obs, Some(r_obs), None, None) {
+                        applied += 1;
+                    }
+                }
+                let _ = crate::storage_transforms::PreprocessorReconcileQueue::complete_jobs(&self.w.state, &jobs);
+            }
+        }
+
         self.publish_indexes("post-shards", timing)?;
+        #[cfg(windows)]
+        self.publish_preprocessor_badges();
         Ok((
             applied,
             conflict_paths.len(),

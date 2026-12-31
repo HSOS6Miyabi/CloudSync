@@ -43,7 +43,6 @@ struct ContentKeyPanel : std::enable_shared_from_this<ContentKeyPanel> {
         box.MinWidth(0);
         box.HorizontalAlignment(HorizontalAlignment::Stretch);
         box.PasswordRevealMode(PasswordRevealMode::Hidden);
-        box.Paste([](auto&&, auto const& e){ e.Handled(true); });
         Automation::AutomationProperties::SetAutomationId(box, id);
     }
     static void heading(PasswordBox const& box, std::wstring const& text) {
@@ -207,8 +206,8 @@ struct ContentKeyPanel : std::enable_shared_from_this<ContentKeyPanel> {
             : saving ? tr_text(L"Export key backup", L"导出密钥备份")
             : (localOnly ? tr_text(L"Import key backup", L"导入密钥备份") : tr_text(L"Restore key from backup", L"从备份恢复密钥"));
         auto help = creating
-            ? tr_text(L"Use at least 12 characters. Back up the key before encrypting files.",
-                      L"建议使用至少 12 个字符的口令。请在加密文件前备份密钥。")
+            ? tr_text(L"Set an encryption passphrase and back up your key before encrypting files.",
+                      L"请设置加密口令，并在加密文件前备份密钥。")
             : saving ? tr_text(L"Use a different password from either encryption password. Save a new file outside the sync folder and keep the password separately.",
                                L"备份密码不能与加密口令或第二密码相同。请选择同步目录外的新文件，并将密码分开保管。")
             : tr_text(L"Enter the backup password, then choose your key backup. An existing key cannot be replaced.",
@@ -254,11 +253,11 @@ struct ContentKeyPanel : std::enable_shared_from_this<ContentKeyPanel> {
         auto input = std::make_shared<KeyInput>();
         input->password = password.Password();
         int length = byte_count(input->password);
-        if (length < (action == KeyAction::Restore ? 1 : 12) ||
+        if (length < 1 ||
             length > (action == KeyAction::Setup ? 4096 : 1024)) {
             reject(action == KeyAction::Restore
                 ? tr_text(L"Enter the password used for this backup.", L"请输入创建此备份时使用的密码。")
-                : tr_text(L"Check the password length. Try 12 or more characters.", L"请检查口令长度，建议使用至少 12 个字符。"), password);
+                : tr_text(L"Enter a non-empty passphrase within the maximum length.", L"请输入加密口令（不能为空且不超过长度上限）。"), password);
             return;
         }
         if (action != KeyAction::Restore) {

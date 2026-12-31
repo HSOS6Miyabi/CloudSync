@@ -319,6 +319,17 @@ impl TransformPolicyV2 {
         Self::with_levels(base, rules, levels)
     }
 
+    pub fn from_sources_with_resolver(
+        option: impl Fn(&str) -> Option<String>,
+        credential: impl Fn(&str) -> Option<String>,
+        resolve_secret: impl Fn(&str, &str) -> Result<Option<String>>,
+    ) -> Result<Self> {
+        let rules = Self::parse_rules_json(option("transform_rules").as_deref())?;
+        let levels = option("transform_write_levels").as_deref().map(WriteLevels::from_json).transpose()?;
+        let base = TransformConfigV2::from_sources_with_resolver(option, credential, resolve_secret)?;
+        Self::with_levels(base, rules, levels)
+    }
+
     pub fn from_options(options: &BTreeMap<String, String>, credentials: &BTreeMap<String, String>) -> Result<Self> {
         Self::from_sources(|k| options.get(k).cloned(), |k| credentials.get(k).cloned())
     }
@@ -851,5 +862,30 @@ mod transform_policy_tests {
         assert!(policy.resolve("Docs/./a.txt").is_err());
         assert!(policy.resolve("Docs\\.gitignore").is_err());
         assert!(policy.resolve("Docs/\0.env").is_err());
+    }
+
+    #[test]
+    fn unicode_folder_rules_and_case_folding_match_new_files() {
+        let rules = TransformPolicyV2::parse_rules_json(Some(
+            r#"[{"kind":"directory","path":"MoeTeam/新建文件夹 (2)","patch":{"compress":"zstd"}}]"#,
+        ))
+        .unwrap();
+        let policy = TransformPolicyV2::new(TransformConfigV2::default(), rules).unwrap();
+        assert_eq!(
+            policy.resolve_directory("MoeTeam/新建文件夹 (2)").unwrap(),
+            TransformEffectiveV2 { encrypt: false, compress: CompressModeV2::Zstd }
+        );
+        assert_eq!(
+            policy.resolve("MoeTeam/新建文件夹 (2)/重置集显.bat").unwrap(),
+            TransformEffectiveV2 { encrypt: false, compress: CompressModeV2::Zstd }
+        );
+        assert_eq!(
+            policy.resolve("moeteam/新建文件夹 (2)/重置集显.BAT").unwrap(),
+            TransformEffectiveV2 { encrypt: false, compress: CompressModeV2::Zstd }
+        );
+        assert_eq!(
+            policy.resolve("MoeTeam/other.bat").unwrap(),
+            TransformEffectiveV2 { encrypt: false, compress: CompressModeV2::Off }
+        );
     }
 }

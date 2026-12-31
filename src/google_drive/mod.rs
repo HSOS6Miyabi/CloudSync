@@ -340,6 +340,18 @@ impl Drive {
         delete_local: bool,
         delete_remote: bool,
     ) -> Result<()> {
+        self.run_with_storage(root, state, None, once, interval, delete_local, delete_remote)
+    }
+    pub fn run_with_storage(
+        self,
+        root: &Path,
+        state: &Path,
+        storage: Option<&Path>,
+        once: bool,
+        interval: u64,
+        delete_local: bool,
+        delete_remote: bool,
+    ) -> Result<()> {
         ensure!(
             (1..=86400).contains(&interval),
             "Google Drive interval must be 1..86400 seconds"
@@ -348,9 +360,23 @@ impl Drive {
             client,
             scope,
             account,
-            transforms,
+            mut transforms,
         } = self;
         let w = Workspace::open(root, state)?;
+        if transforms.is_none() {
+            if let Some(storage_path) = storage {
+                let cfg = Config::read(storage_path)?;
+                transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+                    Some(storage_path),
+                    &cfg.backend,
+                    &cfg.options,
+                    &cfg.credentials,
+                )?
+                .map(std::sync::Arc::new);
+            }
+        }
+        let mut reloader = crate::storage_transforms::TransformReloader::new(w.state.clone(), storage.map(Path::to_path_buf));
+        let mut badges = crate::storage_transforms::ExplorerBadgeCache::default();
         let (local_tx, mut local_rx) = crate::observer::wake_channel();
         let observer = if once {
             None
@@ -395,10 +421,45 @@ impl Drive {
                 }
                 sync_protocol::emit_sync_start();
                 if !once { review.begin(&w.root,&w.state,observer.as_ref()); }
+                if let Ok(Some(cfg)) = reloader.reload_if_changed() {
+                    match crate::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
+                        Ok(next) => {
+                            let ok = (|| -> bool {
+                                let Ok(idx) = index::Index::open(&w, &scope, &account) else { return true; };
+                                let Ok(base) = idx.load() else { return true; };
+                                let has_enc = base.values().any(|r| r.local.kind == "file" && r.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")));
+                                if !has_enc { return true; }
+                                let old_fp = transforms.as_ref().and_then(|t| t.crypt_key_fingerprint());
+                                let new_fp = next.as_ref().and_then(|t| t.crypt_key_fingerprint());
+                                old_fp.is_none() || new_fp == old_fp
+                            })();
+                            if ok { transforms = next.map(std::sync::Arc::new); badges.clear(); eprintln!("Google Drive transparent preprocessor policy hot-reloaded."); }
+                            else { eprintln!("Google Drive transform reload skipped: cannot change encryption key while encrypted files exist."); }
+                        }
+                        Err(e) => eprintln!("Google Drive transform reload skipped: {e:#}"),
+                    }
+                }
                 let result = sync::sync_with_review_and_transforms(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review);
                 match result {
                     Ok(()) => {
                         last_error = false;
+                        if cfg!(windows) && crate::cloud::owned_root(&w.root).unwrap_or(false) {
+                            if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open(&w, &scope, &account)) {
+                                if let Ok(base) = idx.load() {
+                                    for (p, rec) in &base {
+                                        if rules.excludes(p) { continue; }
+                                        if let Ok(full) = w.path(p) {
+                                            let mask = if rec.local.kind == "dir" {
+                                                transforms.as_deref().and_then(|t| t.policy().resolve_directory(p).ok()).map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0)
+                                            } else {
+                                                crate::storage_transforms::mask_from_codec(rec.stored_codec.as_deref(), false, false, false)
+                                            };
+                                            badges.update(&full, mask);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         sync_protocol::emit_sync_ok();
                     }
                     Err(e) if once => return Err(e),
@@ -412,11 +473,17 @@ impl Drive {
                 return Ok(());
             }
             let wait_started = Instant::now();
-            let until = wait_started + Duration::from_secs(interval);
+            let mut wait_dur = Duration::from_secs(interval);
+            if !paused {
+                if let Some(due) = crate::storage_transforms::PreprocessorReconcileQueue::next_due_delay(&w.state) {
+                    wait_dur = wait_dur.min(due.max(Duration::from_millis(250)));
+                }
+            }
+            let until = wait_started + wait_dur;
             let mut poll = wait_started + Duration::from_secs(5);
             while Instant::now() < until
                 && !controls.stop_pending()?
-                && (paused || (!review.requested() && !controls.sync_pending()?))
+                && (paused || (!review.requested() && !controls.sync_pending()? && !crate::storage_transforms::policy_reload_pending(&w.state)))
             {
                 if controls.pause_active()? != paused {
                     break;

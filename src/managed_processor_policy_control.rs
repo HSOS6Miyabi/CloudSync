@@ -1873,6 +1873,7 @@ fn save_workspace_explorer_state(
     expected_split_revision: u64,
     next_v2: LargeFileSplitPolicyV2,
     target: Option<&str>,
+    badge_target: Option<&str>,
 ) -> Result<serde_json::Value> {
     ensure!(
         is_allowed_ordinary_state_layout(root_canon, state_canon),
@@ -1976,6 +1977,32 @@ fn save_workspace_explorer_state(
             ("workspace_policy_saved", false)
         }
     };
+
+    crate::storage_transforms::touch_policy_reload(state_canon);
+    #[cfg(windows)]
+    if crate::cloud::owned_root(root_canon).unwrap_or(false) {
+        if let Some(raw) = badge_target.or(target).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok((rel, _)) = canonical_relative_rule_path_with_options(root_canon, raw, true) {
+                if !rel.is_empty() {
+                    if let Ok(full) = model_join_checked(root_canon, &rel) {
+                        if let Ok(eff) = saved_v1.resolve(saved_v1.binding(), &rel, true, true) {
+                            let split_on = next_v2
+                                .resolve(next_v2.binding(), &rel)
+                                .map(|s| !matches!(s, crate::large_file_chunk_policy::SplitSettingV2::Off))
+                                .unwrap_or(false);
+                            let mut mask = 0u32;
+                            if eff.content_crypt { mask |= crate::storage_transforms::BADGE_CRYPT; }
+                            if eff.compress != crate::processor_policy::Compression::Off { mask |= crate::storage_transforms::BADGE_COMPRESS; }
+                            if eff.pack { mask |= crate::storage_transforms::BADGE_PACK; }
+                            if eff.self_preview { mask |= crate::storage_transforms::BADGE_PREVIEW; }
+                            if split_on { mask |= crate::storage_transforms::BADGE_SPLIT; }
+                            let _ = crate::cloud::shell_processor_badges(&full, mask);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let snapshot = build_snapshot_json(
         "workspace_explorer",
@@ -2104,7 +2131,7 @@ pub(crate) fn desktop_set_rule(
         pack,
         true,
     )?;
-    save_workspace_explorer_state(
+    let saved = save_workspace_explorer_state(
         desktop,
         &root_canon,
         &state_canon,
@@ -2117,7 +2144,16 @@ pub(crate) fn desktop_set_rule(
         edit.expected_split_revision,
         next_v2,
         target,
-    )
+        Some(relative.as_str()),
+    )?;
+    if edit.kind == Kind::File {
+        crate::storage_transforms::PreprocessorReconcileQueue::enqueue_file_debounced(
+            &state_canon,
+            &relative,
+            crate::storage_transforms::FILE_REUPLOAD_DEBOUNCE_SECS,
+        )?;
+    }
+    Ok(saved)
 }
 
 pub fn workspace_explorer_policy_remove_rule(
@@ -2178,7 +2214,7 @@ pub(crate) fn desktop_remove_rule(
         path,
         true,
     )?;
-    save_workspace_explorer_state(
+    let saved = save_workspace_explorer_state(
         desktop,
         &root_canon,
         &state_canon,
@@ -2191,7 +2227,73 @@ pub(crate) fn desktop_remove_rule(
         expected_split_revision,
         next_v2,
         target,
-    )
+        Some(path),
+    )?;
+    if kind == Kind::File {
+        let rel = canonical_relative_rule_path_with_options(&root_canon, path, true)
+            .map(|(r, _)| r)
+            .unwrap_or_else(|_| path.replace('\\', "/"));
+        crate::storage_transforms::PreprocessorReconcileQueue::enqueue_file_debounced(
+            &state_canon,
+            &rel,
+            crate::storage_transforms::FILE_REUPLOAD_DEBOUNCE_SECS,
+        )?;
+    }
+    Ok(saved)
+}
+
+#[cfg(windows)]
+fn model_join_checked(root: &Path, rel: &str) -> Result<std::path::PathBuf> {
+    ensure!(crate::model::valid_path(rel), "invalid workspace-relative path");
+    Ok(root.join(rel.replace('/', "\\")))
+}
+
+pub(crate) fn desktop_reconcile_directory(
+    workspace_root: &Path,
+    state_dir: &Path,
+    storage: Option<&Path>,
+    target: Option<&str>,
+) -> Result<serde_json::Value> {
+    let (root_canon, state_canon, ..) =
+        load_workspace_explorer_state_with_storage(workspace_root, state_dir, storage, false)?;
+    let relative = match target.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some(".") => String::new(),
+        Some(raw) => {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                let target_canon = p.canonicalize().context("target directory does not exist")?;
+                if target_canon == root_canon {
+                    String::new()
+                } else {
+                    target_canon
+                        .strip_prefix(&root_canon)
+                        .context("target directory is outside the workspace")?
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                }
+            } else {
+                raw.replace('\\', "/").trim_matches('/').to_owned()
+            }
+        }
+    };
+    if !relative.is_empty() {
+        ensure!(crate::model::valid_path(&relative), "invalid target directory path");
+        ensure!(
+            !crate::exclusions::Rules::read(&state_canon)?.excludes(&relative),
+            "target directory is excluded from synchronization"
+        );
+        let full = root_canon.join(relative.replace('/', "\\"));
+        ensure!(full.is_dir(), "target is not an existing directory");
+    }
+    crate::storage_transforms::PreprocessorReconcileQueue::enqueue_directory_now(
+        &state_canon,
+        &relative,
+    )?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": relative,
+        "queued": true,
+    }))
 }
 
 pub fn workspace_explorer_policy_set_default(
@@ -2247,6 +2349,7 @@ pub(crate) fn desktop_set_default(
         next_v1,
         input.expected_split_revision,
         next_v2,
+        target,
         target,
     )
 }

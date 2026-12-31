@@ -36,6 +36,10 @@ pub struct Sync {
     drive: Drive,
     local: Local,
     transforms: Option<crate::storage_transforms::WorkspaceTransforms>,
+    reloader: crate::storage_transforms::TransformReloader,
+    badges: crate::storage_transforms::ExplorerBadgeCache,
+    active_reconcile_paths: BTreeSet<String>,
+    active_reconcile_jobs: Vec<crate::storage_transforms::ReconcileJob>,
     delete_local: bool,
     delete_remote: bool,
 }
@@ -314,16 +318,121 @@ impl Sync {
         let state = State::open(root, state, &drive, initialize)?;
         drive.attach_token_cache(state.workspace.state.join(TOKEN_CACHE));
         let local = Local::open(&state.workspace.root)?;
+        let reloader = crate::storage_transforms::TransformReloader::new(state.workspace.state.clone(), None);
         Ok(Self {
             state,
             drive,
             local,
+            reloader,
+            badges: crate::storage_transforms::ExplorerBadgeCache::default(),
+            active_reconcile_paths: BTreeSet::new(),
+            active_reconcile_jobs: Vec::new(),
             transforms,
             delete_local: false,
             delete_remote: false,
         })
     }
 
+    pub fn set_storage_config_path(&mut self, path: std::path::PathBuf) {
+        self.reloader.set_storage_path(path);
+    }
+
+    pub fn load_transforms_from_storage(&mut self, storage: &Path, config: &Config) -> Result<()> {
+        self.set_storage_config_path(storage.to_path_buf());
+        self.transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+            Some(storage),
+            &config.backend,
+            &config.options,
+            &config.credentials,
+        )?;
+        self.badges.clear();
+        Ok(())
+    }
+
+    pub fn set_transforms(&mut self, transforms: Option<crate::storage_transforms::WorkspaceTransforms>) {
+        self.transforms = transforms;
+        self.badges.clear();
+    }
+
+    fn reload_transforms_if_changed(&mut self) -> Result<()> {
+        let Some(cfg) = self.reloader.reload_if_changed()? else {
+            return Ok(());
+        };
+        let storage_path = self.reloader.storage_path().map(Path::to_path_buf);
+        let next = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+            storage_path.as_deref(),
+            &cfg.backend,
+            &cfg.options,
+            &cfg.credentials,
+        )?;
+        let old_fp = self.transforms.as_ref().and_then(|t| t.crypt_key_fingerprint());
+        let new_fp = next.as_ref().and_then(|t| t.crypt_key_fingerprint());
+        let has_encrypted = self.state.baseline.values().any(|b| {
+            !b.folder && b.stored_codec.as_deref().is_some_and(|c| c.contains("crypt"))
+        });
+        if has_encrypted && old_fp.is_some() && new_fp != old_fp {
+            anyhow::bail!("cannot change encryption key while encrypted files exist in this OneDrive workspace");
+        }
+        self.transforms = next;
+        self.badges.clear();
+        eprintln!("OneDrive transparent preprocessor policy hot-reloaded.");
+        Ok(())
+    }
+
+    fn load_due_reconcile_paths(&mut self, rules: &crate::exclusions::Rules) {
+        self.active_reconcile_paths.clear();
+        self.active_reconcile_jobs.clear();
+        let Ok(jobs) = crate::storage_transforms::PreprocessorReconcileQueue::due_jobs(&self.state.workspace.state) else {
+            return;
+        };
+        if jobs.is_empty() {
+            return;
+        }
+        for (path, entry) in &self.state.baseline {
+            if entry.folder || rules.excludes(path) {
+                continue;
+            }
+            if !jobs.iter().any(|j| crate::storage_transforms::job_matches_file(j, path)) {
+                continue;
+            }
+            let desired = self
+                .transforms
+                .as_ref()
+                .and_then(|t| t.codec_tag_for_path(path).ok())
+                .unwrap_or("plain");
+            if crate::storage_transforms::codec_mismatch(entry.stored_codec.as_deref(), desired) {
+                self.active_reconcile_paths.insert(path.clone());
+            }
+        }
+        self.active_reconcile_jobs = jobs;
+    }
+
+    fn publish_preprocessor_badges(&mut self, rules: &crate::exclusions::Rules, baseline: &Files) {
+        #[cfg(windows)]
+        if !crate::cloud::owned_root(&self.state.workspace.root).unwrap_or(false) {
+            return;
+        }
+        #[cfg(not(windows))]
+        { let _ = (rules, baseline); return; }
+        #[cfg(windows)]
+        for (path, entry) in baseline {
+            if rules.excludes(path) {
+                continue;
+            }
+            if let Ok(full) = self.state.workspace.path(path) {
+                let mask = if entry.folder {
+                    self.transforms
+                        .as_ref()
+                        .and_then(|t| t.policy().resolve_directory(path).ok())
+                        .map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false))
+                        .unwrap_or(0)
+                } else {
+                    crate::storage_transforms::mask_from_codec(entry.stored_codec.as_deref(), false, false, false)
+                };
+                self.badges.update(&full, mask);
+            }
+        }
+    }
     pub fn set_deletions(&mut self, local: bool, remote: bool) {
         self.delete_local = local;
         self.delete_remote = remote;
@@ -436,15 +545,20 @@ impl Sync {
             if once {
                 return Ok(());
             }
-            let wait_budget = if paused {
+            let mut wait_budget = if paused {
                 Duration::from_secs(interval)
             } else {
                 backoff.next_wait(Duration::from_secs(interval))
             };
+            if !paused {
+                if let Some(due) = crate::storage_transforms::PreprocessorReconcileQueue::next_due_delay(&self.state.workspace.state) {
+                    wait_budget = wait_budget.min(due.max(Duration::from_millis(250)));
+                }
+            }
             let start = Instant::now();
             while start.elapsed() < wait_budget
                 && !controls.stop_pending()?
-                && (paused || (!review.requested() && !controls.sync_pending()?))
+                && (paused || (!review.requested() && !controls.sync_pending()? && !crate::storage_transforms::policy_reload_pending(&self.state.workspace.state)))
                 && controls.pause_active()? == paused
             {
                 let signaled = local_rx.wait(Duration::from_millis(250));
@@ -488,7 +602,9 @@ impl Sync {
 
     fn sync_review(&mut self, review: &mut Review) -> Result<()> {
         self.state.workspace.verify()?;
+        if let Err(e) = self.reload_transforms_if_changed() { eprintln!("OneDrive transform reload skipped: {e:#}"); }
         let rules = crate::exclusions::Rules::read(&self.state.workspace.state)?;
+        self.load_due_reconcile_paths(&rules);
         use crate::transfer::{Capabilities,Method};
         Capabilities{files:true,upload:Method::OrderedSession,download:Method::VerifiedRanges}.publish();
         let _shell_results=rules.publish_shell_scope(&self.state.workspace.state,None);
@@ -932,7 +1048,7 @@ impl Sync {
                 }
             }
             let entry = match (l, r) {
-                (Some(entry), Some(_)) if unchanged && Some(entry) == previous => {
+                (Some(entry), Some(_)) if unchanged && Some(entry) == previous && !self.active_reconcile_paths.contains(path) => {
                     previous.cloned().unwrap_or_else(|| entry.clone())
                 }
                 (Some(entry), _) if r.is_none() || unchanged || choice==Some(Choice::Local) => {
@@ -1068,7 +1184,13 @@ impl Sync {
             .values()
             .filter(|e| !e.folder)
             .fold((0u64, 0u64), |(f, b), e| (f + 1, b.saturating_add(e.size)));
-        self.state.commit(snapshot, next)?;
+        self.state.commit(snapshot, next.clone())?;
+        self.publish_preprocessor_badges(&rules, &next);
+        if !self.active_reconcile_jobs.is_empty() {
+            let done = std::mem::take(&mut self.active_reconcile_jobs);
+            self.active_reconcile_paths.clear();
+            let _ = crate::storage_transforms::PreprocessorReconcileQueue::complete_jobs(&self.state.workspace.state, &done);
+        }
         review.summary(summary_files,summary_bytes,None);
         Ok(())
     }

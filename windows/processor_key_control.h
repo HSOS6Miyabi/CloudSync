@@ -241,7 +241,7 @@ inline bool envelope(Bytes const& b){
 }
 inline void exchange_key(Text const& passphrase,Keys const& input,Bytes const& encrypted,Bytes& result){
     auto size=byte_count(passphrase);
-    require(size>=12&&size<=1024);
+    require(size>=1&&size<=1024);
     bool exporting=encrypted.empty();
     require(exporting?!input.password.empty():envelope(encrypted));
     Bytes request;Wipe<Bytes> wipe{request};
@@ -297,7 +297,7 @@ inline void verify_binding(Text const& workspace,Text const& state,Text const& s
 }
 inline void store(Text const& storage,Text const& password,Text const& salt,Text const& state,
                   Text const& workspace,Bytes const* recovery){
-    require(byte_count(password)>=(recovery?1:12));byte_count(salt);
+    require(byte_count(password)>=1);byte_count(salt);
     static std::mutex writes;
     std::lock_guard<std::mutex> guard(writes);
     Bytes bytes;Wipe<Bytes> wipe{bytes};Keys old;
@@ -306,10 +306,11 @@ inline void store(Text const& storage,Text const& password,Text const& salt,Text
     auto status=inspect_config(storage,json,old);
     require(status==State::Empty||(status==State::Missing&&recovery));
     require((old.password.empty()||old.password==password)&&(old.salt.empty()||old.salt==salt));
+    const bool isWps=json.GetNamedString(L"backend")==L"wps";
     const bool inactive=neutral(json);
-    const bool linked=bound(state);
+    const bool linked=isWps&&bound(state);
     Handle index;
-    if(linked && !inactive && status==State::Missing && recovery){
+    if(isWps&&linked&&!inactive&&status==State::Missing&&recovery){
         // Hold the same index entry only when restoring a lost active key on a
         // bound encrypted WPS workspace. Setting a new key on an existing plain
         // workspace is now allowed anytime across all storage backends.
@@ -317,9 +318,12 @@ inline void store(Text const& storage,Text const& password,Text const& salt,Text
             FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
         inspect(index.get());
         verify_binding(workspace,state,storage,password,salt,inactive);
-    }else if(!linked){
-        // Never restore lost active credentials without a trusted binding.
+    }else if(isWps&&!linked){
+        // Never restore lost active WPS credentials without a trusted binding.
         require(inactive||status!=State::Missing);
+    }else if(!isWps&&status==State::Missing&&recovery){
+        // Non-WPS transform backends verify state path presence without wps-sync.db.
+        require(!state.empty()&&fs::path(state).is_absolute());
     }
     auto references=storage_map(json,L"credentials");
     // Keep unrelated references, notably the sign-in cookie, byte-for-byte.
@@ -341,7 +345,7 @@ inline void store(Text const& storage,Text const& password,Text const& salt,Text
         if(!salt.empty()){save_secret(salt,second.c_str(),purpose(storage,references,secondary).c_str());savedSecond=true;}
         Keys check;
         require(profile==settingsKey&&inspect_config(storage,json,check)==State::Ready&&check.password==password&&check.salt==salt);
-        require(bound(state)==linked);
+        require(!isWps||bound(state)==linked);
         publish(storage,encoded.data(),encoded.size(),&bytes);
     }catch(...){
         if(savedFirst)RegDeleteKeyValueW(HKEY_CURRENT_USER,profile.c_str(),first.c_str());

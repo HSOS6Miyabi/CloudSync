@@ -6,15 +6,19 @@
 
 **模型代称消歧**　若当前运行环境为 Gemini / Antigravity，`ASTRA` 指代 `Neon`，`LUNA` 指代 `Helium`。若当前运行环境为 Codex，`Neon` 指代 `ASTRA`，`Helium` 指代 `LUNA`。
 
+**并行测试与编译发版**　编译发版与自动化测试并行执行，禁止串行等待测试跑完才开始编译打包、拖慢人工测试交付；若后续测试检出问题，修复后再重新编译发版即可。
+
 **I/O 硬性要求**　所有后端的文件并发、单文件分块并发均指有界异步任务，网络使用共享 Tokio，Windows 文件数据使用重叠 I/O 与 IOCP。禁止用阻塞 I/O 配合每文件/每块线程、Rayon、`spawn_blocking` 或包装它们的线程池模拟并发。审查第三方库和 `tokio::fs` 的实际实现。计算密集型线程池仅用于内存计算。新增路径必须检查实际 I/O 调用链、错误回退、在途任务收尾和线程数。改动后运行 [传输静态检查](tests/transfer-io-policy.ps1)。不允许只在外层加 `async`，也不允许为了通过检查取消文件独占或落盘确认。
 
 ## 文档导航（按任务查阅）
 
 | 你要做什么 | 必读文档 |
 |---|---|
-| **普通权限崩溃、转储、右键无响应、密钥备份、范围外快捷方式和系统下载进度** | [0.1.4 Windows 故障与验收](docs/WINDOWS-CLOUD-RECOVERY-V14-ZH.md) · [安装后普通权限启动](docs/WINDOWS-INSTALLER-USER-LAUNCH-ZH.md) |
+| **普通权限崩溃、转储、右键无响应、密钥备份、范围外快捷方式、系统下载进度和同步根检查** | [0.1.4 Windows 故障与验收](docs/WINDOWS-CLOUD-RECOVERY-V14-ZH.md) · [安装后普通权限启动](docs/WINDOWS-INSTALLER-USER-LAUNCH-ZH.md) · [外层安装清单验收（待验证）](docs/WINDOWS-INSTALLER-MANIFEST-VERIFICATION-ZH.md) |
 | **目录链接、硬链接、OpenList `.strm` 软链接与同步区外右键菜单** | [目录链接与 `.strm` 软链接](docs/LINKS-AND-STRM-ZH.md) |
 | **目录蓝箭头、版本历史、压缩等级、挂载菜单和媒体服务启动** | [0.1.3–0.1.4 桌面修复与复测](docs/DESKTOP-RECOVERY-V13-ZH.md) |
+| **代码维护、模块职责与渐进重构** | [代码维护优先级](docs/CODE-MAINTENANCE-PRIORITIES-ZH.md) |
+| **预处理策略、编码布局与受管同步事务** | [存储策略维护指南](docs/STORAGE-POLICY-MAINTAINER-ZH.md) |
 | **传输 I/O、协程调度、降并发、扩展名映射、旧文件启动恢复** | [共享传输与启动修复](docs/TRANSFER-RECOVERY-AND-NAMES-V12-ZH.md) |
 | **大文件或 EXE 报错、分块 409、上传进度、旧文件蓝箭头** | [故障阶段、复测与公共接口](docs/WPS-EXE-AND-SHARED-PROGRESS-V11-ZH.md) |
 | **接手项目、选择构建和验收范围** | [综合交接](docs/HANDOFF-ZH.md) · [构建验证](docs/build-verification.md) · [维护注意事项](docs/MAINTENANCE_AND_GOTCHAS.md) |
@@ -88,6 +92,8 @@
 - `tests/` — 集成测试、安装器冒烟与哈希校验脚本。
 
 ## 核心架构原则（一句话版）
+
+**代码可维护性与注释**　优先清晰的小型共享实现；消除重复判定和不必要的间接层，但不得为重构改变现有协议、存储格式、错误语义或公开接口。对容易误改的不变量，在实现处说明为什么如此、依赖的系统/协议契约、所有权与锁顺序、失败及恢复边界；不要用注释复述显然的代码。详细设计可链接 `docs/`，同步维护文档与本索引。
 
 1. **组合优先，不丢特性**：用正交共享模块（`sync_runtime`、`sync_protocol`、`sync_decision`、`workspace_paths`、`process_runner.h`、`provider_registry.h`、`ui_guards.h`）消除重复bug，禁止强行抽象“最小公分母”大 Trait。
 2. **全面走多管道二进制 IPC**：

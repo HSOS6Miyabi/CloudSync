@@ -250,3 +250,69 @@ R8 针对自动索引维护新增代码的 Rust 优化分组构建（WPS、Nativ
 重试仅修正测试工具时限（sink 110→210 秒，观察上限 220 秒、外部夹具安全预算 240 秒），未改产品水合数据路径，也未把失败重新标成通过。使用 Direct Rust 测试重新链接 55 个精确 R8 依赖；保留原 R8 core rlib（393,649,342 B，SHA-256 E2CFBFA512F0CA747636A86613AEC5C43232D9DB15456C8156ED82EF67D48647），重试 EXE 30,801,920 B，SHA-256 086BC32994D1AB40A636CEF7190E9A08444978CF98D5A43CDDD42CE7FF5F360F，唯一测试时限文件 SHA-256 1C8D72576FE8A47E7E86238DF6E68ECC4FD74C164551DB04C72E24B83C48A4F3。依赖映射 repair-r8-partial-direct-dependency-map.json SHA-256 C6137C001497291680E28016B15AF8A3BA941A0C77DDE8B720AEE82A2567F7F6，以及 repair-r8-partial-timeout-retry-artifact.json、原失败/重试日志均在 `dot-cs-cfapi-progress-20261231-r1/evidence` 保留。
 
 全冷与重试部分水合均证明准确索引范围初始缺失→注册后的默认准确规则及所有权存在→注销后恢复缺失，邻接范围不变、完整实际字节核对、无上传、专用 TEMP 清理为 0。最终五个指定 R8 路径验收通过（首次部分水合测试期限失败保留，后续仅测试期限修正重试通过）。此处是特定 Windows Server 2025 / WPS 回环与指定 Native、Restic 路径的实据，不代表全提供商或所有 Windows/第三方通知视觉验收。服务停用时的策略与受限重试已通过纯原生决策测试，未在实际系统修改服务配置进行额外实机故障注入；GUI 的合成 advisory 断言与真实 R8 scope_included 事件仍分层记录。
+
+## 设置页紧凑同步根检查入口（2027-01-01）
+
+旧版合成测试中的独立 InfoBar 仅是前一版 UI 的记录。当前同步与备份页改为不嵌套卡片的三列紧凑行（信息图标、可换行的简短标题和解释、右侧单行操作）。同步根未核实并不等于 Windows Search 服务故障：单独显示“同步根注册未确认”，右侧“重新连接并检查”直接使用现有受控停止→按当前配置重新启动流程，重新进入原生注册检查，已知可修复的 ACL 问题仍由既有明确确认流程处理。不是断开并删除工作区，也不将任意 Access Denied、身份冲突或者注册不明宣称为已修复。当前真实同步错误栏和进度状态独立保留。
+
+Windows Search 延后、禁用、缺失、查询失败等继续显示具体原因和明确“服务设置”入口；用户/策略排除等显示“索引选项”。不会静默启动服务或更改索引规则，原有限流自动复查和所有权边界不变。没有活动子进程的晚到状态不得改变当前提示，范围包含时折叠整行。验收须分别核对文本、实际操作接线与窄屏布局；合成 GUI 测试不代替真实 ACL 故障修复测试。
+
+最终 R3 CMake Release x64 增量编译 exit 0，Desktop SHA-256 4E5A7E0BFEAE03E5EE3749AE8726F5C9E5CFE17D3A129836EF75FC3D32E0B7A7，与冻结 R7 CLI SHA-256 8E70F0ECC96088B5CC1D1F4FB3FBB16EF367C748EED028D99E61E4E598ADE0DA 配对。完整中英文 --smoke-test 均 exit 0，分别 16.824s、16.865s；实际设置窗口以 940/680 DIP 两档重排，WinUI 控件读回：
+
+| 语言 | 普通窗口行宽×高 DIP | 窄窗口行宽×高 DIP | 按钮宽 DIP | 状态 |
+| --- | --- | --- | --- | --- |
+| zh-CN | 635.43×46.29 | 417.71×46.29 | 120.57 | 右侧垂直居中、无重叠、单行 |
+| en-US | 635.43×46.29 | 417.71×62.29 | 141.14 | 右侧垂直居中、无重叠、单行 |
+
+实际页面测量通过。实际产品按钮调用的共同 reconnect 分派函数使用无副作用测试回调核对：有效工作子进程且无连接切换时调用一次；无当前子进程或连接切换中不调用；其他系统设置动作不误入重连。真实用户工作区及系统服务未被触碰。R1 首轮夹具在折叠祖先中直接测量导致断言失败；R2 正确显示实际窗口后两语几何均通过，但夹具提前显示设置隐藏托盘，影响后续旧测试的独立操作反馈断言。R3 调整夹具顺序，保留原断言且全套通过。原失败与最终两语完整回执保存在 D:\Users\azusa\dot-cs-search-inline-20270101-r{1,2,3}，最终 zh-CN receipt.json SHA-256 F5173301C4889FAF9E3A54BA34E52DB03B739E1D354DC8A4394D4F6B4261D839，en-US BB5C72EB9857042F6F27B4EF2D6B8814E3902AD22A51F060C5AE2764245DD6BE。测量回执不冒充截图；未生成用户工作区截图。
+
+## v14-fix5：扩展名/点文件兼容、原生错误图标、前处理器热重载、Explorer 缩略图 P0 与全驱动对齐（2027-01-01）
+
+### 安装包与符号产物（未签名）
+
+- 安装包：`target/p0-20261231/win-package-dist-shared-v14-fix5/CloudSync-Setup-0.1.4-x64.exe`（260,928,425 B）
+- 安装包 SHA-256：`36C97408A2F439070A3B9DC33A0A53AD368F5A20D749E1444AAD1EDAA8EF5B01`
+- 独立归档 PDB：`target/p0-20261231/v14-fix5-symbols/cloudsync.pdb`（SHA-256 `6558A0CFC99B3B5F02672F38B94DDBA63D9E1097689A5ED0C98E42057CA576C7`，**未打入安装包**；暂存目录 PDB 数 = 0、测试 EXE 数 = 0）
+- 关键组件 SHA-256（与暂存目录逐一比对 `match=True`）：
+  - `cloudsync.exe`：`2EE3BAD7F53FCD7FD58CEB2C77DDBF05B558C827A5EAA90C0C57EE06B16F0E03`
+  - `CloudSyncDesktop.exe`：`99C53DC5DC2E42B67248185B3CAB50F1F6F6DE1D4505506334597D5DBCB266A8`
+  - `CloudSyncShell.dll`：`C2F9EE3FCED26A60D081E9C4023AAB2A840F8D54AC73B6CC605B2CDBF6027982`
+  - `CloudSyncThumbnail.dll`：`AD289432797A1F51A0240665B25C3A3B36E167D942F7541FE627464A7860BD43`
+
+### 6 项核心修复与功能变更
+
+1. **全局默认开启点开头/仅扩展名文件兼容（P0）**：`src/extension_rules.rs` 新增可逆、无碰撞的 `DOTFILE_COMPAT_PREFIX = "_csdot_"`（`.config` → `_csdot_.config`、`.jpg` → `_csdot_.jpg`、`_csdot_.jpg` → `_csdot__csdot_.jpg`），无需用户配置，在 WPS、Direct（WebDAV/S3/FTP/FTPS/SFTP）、Serve 及 Mount 中默认生效，避免后端因前导点返回 HTTP 403。
+2. **原生 Explorer 不可恢复错误属性与健康同级目录结算**：`native/shell.cpp` 同步写入/清理 `PKEY_StorageProviderError`（`{FCEFF153-E839-4CF3-A9E7-EA22832094B8}, 109`）与 `PKEY_LastSyncError`（pid 107），并对尚未成为占位符的新文件回退到同步根父目录归属检查；`src/wps/sync.rs` 抽取 `settle_verified_directories`，在存在无关失败文件时仍结算健康的同级目录。
+3. **移除加密口令长度/复杂度限制并修复粘贴**：`windows/processor_key_ui.h` 删除拦截 `Paste` 的处理器，口令最小长度由 12 改为 1；`windows/processor_key_control.h` 与 `src/key_backup.rs` 同步允许任意非空口令并拒绝空口令。
+4. **Explorer 前处理器状态徽标（`#241–#245`）**：`native/shell.cpp` 新增 `cs_shell_processor_badges`，维护自有自定义状态 ID `9011..=9015`（在错误/进度更新时保留，排除时清除）；`src/managed_processor_policy_control.rs` 保存策略时立即刷新徽标（右键传入绝对路径与设置页传入相对路径均正确归一化，按 `saved_v1.resolve(..., true, true)` 与 `next_v2.resolve` 计算）。
+5. **前处理器策略运行中热重载与 DPAPI 密钥解析（P0）**：`sdk/rust/src/client.rs`、`sdk/rust/src/transform.rs`、`sdk/rust/src/transform_policy.rs` 与 `src/storage_transforms.rs` 新增 `from_sources_with_resolver`、`TransformReloader`（监视配置 JSON 与 `policy.reload`）、`resolve_storage_secret`（Windows HKCU DPAPI，不写入进程环境变量）与 `RwLock` 热更新，无需重连即对新写入文件生效，同时保留「已有加密文件禁止更换加密密钥」保护。
+6. **单文件 30s 防抖重传与目录右键「立即一致化」**：`src/storage_transforms.rs` 实现 `PreprocessorReconcileQueue`（`preprocessor-reconcile.json`）；单文件规则变更默认 30s 防抖（撤销/调整自动取消或顺延），目录规则变更仅对新文件立即生效，并新增右键菜单项「立即一致化目录前处理状态 / Reconcile folder preprocessor state now」（`windows/shell_command.cpp`、`windows/shell_actions_ui.h`、`windows/shell_activation.h`、`src/desktop_ipc.rs`、`src/managed_processor_policy_control.rs`）仅重传 `stored_codec` 与当前策略不一致的已有文件。
+
+### Explorer 缩略图自查与 2 项 P0 修复
+
+- **T1（P0 — `pipe pid mismatch` 导致 100% 失败）**：`windows/main.cpp` 的 `publish_cloud_media_endpoint` 此前误写 `GetCurrentProcessId()`（桌面进程 PID），而实际监听命名管道 `\\.\pipe\cloudsync-media-<hex>` 的是子进程 `cloudServer->pid`，导致 `native/shell_thumbnail.cpp` 校验 `GetNamedPipeServerProcessId` 时 100% fail-closed 拒绝。已改为写入 `cloudServer->pid`（缺失时不发布端点）。
+- **T2（P0 — 局部前处理器误禁普通文件云缩略图）**：`src/wps/media.rs` 此前在 `client.transform_active()` 为真时整库强制退回 `ThumbnailPolicy::Local`。已改为保留配置策略，并在 `lookup_baseline(..., require_off = true)` 中按行校验 `stored_codec`：`Some("plain")` 允许使用 WPS 云缩略图；非 `plain` 一律拒绝；缺少 `stored_codec` 的旧行继续要求 `wps_meta.transform_fingerprint == 'off'`。
+- **补充测试**：`windows/thumbnail_test.cpp` 新增 `pid=0` 与错误存活子进程 PID 的 fail-closed 验证；`src/wps/media.rs` 新增混合 `plain` / `gzip` / `zstd+crypt` / 旧行单测。
+
+### 全驱动自查与 6 项跨驱动补齐
+
+1. **OneDrive**（`src/onedrive/sync.rs`、`src/main.rs`）：新增公开方法 `load_transforms_from_storage` 并修复 `main.rs` 调用 `pub(crate)` 导致的编译错误与静默吞错。
+2. **Google Drive**（`src/google_drive/mod.rs`、`src/google_drive/sync.rs`）：`run_with_storage` 启动时即按 `storage` 上下文加载 DPAPI 密钥与策略；`due_reconcile_jobs` 改为每轮 `Pass` 快照一次并在结束时统一结算，避免逐文件重复读盘。
+3. **Direct（WebDAV/S3/FTP/FTPS/SFTP）**（`src/direct.rs`、`src/direct_bidirectional.rs`、`src/main.rs`）：新增 `load_transforms_from_storage` 与 `publish_preprocessor_badges`（覆盖 OneWay 与 Bidirectional），并在 `main.rs` 接入。
+4. **Serve**（`src/serve/desktop.rs`）：复用 `storage_transforms::resolve_storage_secret` 解密桌面端保存的带熵/作用域标签 `CLOUDSYNC_UI_STORAGE_C5A1D0A1*` 加密密钥。
+5. **Mount**（`src/vfs_mount/bridge.rs`、`src/vfs_mount/wps_bridge.rs`）：`bridge.rs` 改用 `from_config_with_context`；`wps_bridge.rs` 在构造临时 `Config` 副本时通过 `resolve_storage_secret` 解析 DPAPI 密钥，不污染磁盘与进程环境。
+6. **桌面端密钥与策略 UI**（`windows/processor_key_control.h`、`windows/processor_policy_ui.h`）：允许非 WPS 后端在 `status == Missing && recovery` 时恢复 `.cskey` 备份；将 `wps-crypt-password-required` 提示语去后端硬编码，并在 `!req.storageConfig.empty()` 时为全部受支持后端查询密钥状态。
+
+### 验证结果与待实测边界
+
+- `sdk/rust`：`transform` 单测 **22/22** 通过，兼容性测试 **1/1** 通过。
+- Rust 单元测试（`--features webdav-http3`）：**447 passed; 0 failed; 21 ignored**（含 `extension_rules`、`storage_transforms`、`key_backup`、`key_recovery`、`desktop_ipc`、`managed_processor_policy_control`、`wps::media`、`listener`、`onedrive`、`google_drive`、`direct`、`serve::preprocess`、`serve::desktop`、`vfs_mount`）。
+- `tests/wps_mock.rs`（`--features owned-wps-loopback-fixture,webdav-http3`）：
+  - `owned_loopback_` 全量：**74 passed; 0 failed**（含新增的 `_csdot_` 403 绕过、运行中热重载覆盖已有非空/空目录并核验 zstd 魔数 `28 B5 2F FD`、30s 单文件防抖与撤销取消、目录立即一致化仅重传不一致旧文件）。同时将 4 处旧 `.hidden`/`.owned-hidden-sentinel` 夹具对齐至 `9c79e58` 的真实保留名 `.cloudsync-*`。
+  - `wps_shorthand_clsy_extension_rules_and_extension_only_dotfiles_sync` 与 `wps_dynamic_preprocessor_toggle_preserves_existing_files`：**2/2** 通过。
+- C++/WinUI Release 构建（VS 2026）：`CloudSyncDesktop`、`CloudSyncShell`、`CloudSyncThumbnail`、`CloudSyncThumbnailTest`、`CloudSyncRecoveryUiTest` 全部成功。
+- `CloudSyncThumbnailTest.exe`：ExitCode `0`（含 `THUMBNAIL_HTTP_COMPLETION_PASS`、`THUMBNAIL_MEDIA_AUTHENTICITY_PASS`、`THUMBNAIL_NAMED_PIPE_PASS` 与 `pid=0`/错误存活 PID fail-closed）。
+- `CloudSyncRecoveryUiTest.exe --smoke-processor-key-only`（配对最新 `release-fast` `cloudsync.exe`）：ExitCode `0`。
+- 静态与安装器自测：`transfer-io-policy.ps1`、`no-classic-messageboxes.ps1`、`no-classic-notifications.ps1`、`windows-modern-menu-manifest.ps1`（51 项断言）、`windows-machine-installer-smoke.ps1 -SelfTest`（91 项）全部通过。
+- **工作流程规则**：已将「并行测试与编译发版」写入 `AGENTS.md`。
+- **尚未验证 / 待办**：未在本机安装覆盖或触碰 `F:` 同步盘；WPS 真实账号线上端到端、OneDrive / Google Drive / Direct 真实账号实盘、以及非 WPS 后端的云占位符缩略图媒体服务（当前本地落盘文件走系统 WIC/Shell 缩略图，云端媒体服务仅覆盖 WPS）仍列入待办。

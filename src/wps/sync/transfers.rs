@@ -144,7 +144,7 @@ pub(super) fn fetch(
     work: &Path,
     progress: Option<&TransferProgress>,
 ) -> Result<wps365_sdk::Download> {
-    fetch_with_codec(client, node, path, None, work, progress)
+    Ok(fetch_with_codec(client, node, path, None, work, progress)?.0)
 }
 
 pub(super) fn fetch_with_codec(
@@ -154,7 +154,7 @@ pub(super) fn fetch_with_codec(
     recorded_codec: Option<&str>,
     work: &Path,
     progress: Option<&TransferProgress>,
-) -> Result<wps365_sdk::Download> {
+) -> Result<(wps365_sdk::Download, &'static str)> {
     if pathless_ordinary_transfer_shortcut(
         client.transform_active(),
         client.transform_policy().is_some(),
@@ -166,18 +166,27 @@ pub(super) fn fetch_with_codec(
         {
             match fetch_verified_ranges(client, node, work, workers, progress) {
                 Err(error) if error.is::<wps365_sdk::client::RangeIgnored>() => {}
-                outcome => return outcome,
+                outcome => return outcome.map(|d| (d, "plain")),
             }
         }
-        client.download_ordinary_with_listing_progress(
+        return client
+            .download_ordinary_with_listing_progress(
+                node.group_id,
+                node.id,
+                work,
+                node.size,
+                progress,
+            )
+            .map(|d| (d, "plain"));
+    } else {
+        client.download_to_for_path_with_codec_report(
             node.group_id,
             node.id,
+            path,
+            recorded_codec,
             work,
-            node.size,
             progress,
         )
-    } else {
-        client.download_to_for_path_with_codec(node.group_id, node.id, path, recorded_codec, work, progress)
     }
 }
 

@@ -59,6 +59,8 @@ mod shell_feedback_tests {
 }
 #[cfg(not(windows))]
 pub fn shell_sync_status(_:&Path,_:ShellSyncState){}
+#[cfg(not(windows))]
+pub fn shell_processor_badges(_:&Path,_:u32)->Result<()>{Ok(())}
 #[derive(Clone,Debug)]
 pub struct ResticInfo{
     pub reference:crate::restic::Reference,pub clean:bool,pub pinned:i32,pub on_disk:u64,

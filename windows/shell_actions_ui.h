@@ -259,10 +259,43 @@ winrt::fire_and_forget quick_processor_toggle(std::wstring path,unsigned code){
         }
         ++policySequence;
         publish_shell_policy(saved);
-        processor_result(zh?L"前处理规则已保存。重新连接同步后用于新写入的内容，已有文件不会自动重传。":
-            L"Rule saved. Reconnect sync to apply it to new writes. Existing files won't be uploaded again automatically.",true);
+        if(saved.target.kind==L"file"){
+            processor_result(zh?L"前处理规则已保存，将在约 30 秒后自动重新处理并上传该文件（期间可继续调整或撤销）。":
+                L"Rule saved. This file will be re-processed and uploaded in about 30 seconds unless you change it again.",true);
+        }else{
+            processor_result(zh?L"前处理规则已保存，已立即对新写入文件生效。如需重传已有文件，请右键目录选择「立即一致化目录前处理状态」。":
+                L"Rule saved and active immediately for new files. Right-click the folder and choose 'Reconcile folder preprocessor state now' to re-upload existing files.",true);
+        }
         refresh_preprocessors_page();
         co_return;
     }catch(...){}
     try{co_await ui;if(!quitting)processor_prompt(uncertain);}catch(...){}
+}
+winrt::fire_and_forget reconcile_directory_processors(std::wstring path){
+    auto lifetime=get_strong();
+    winrt::apartment_context ui;
+    const bool zh=ui::chinese();
+    auto failed=zh?L"无法启动目录前处理一致化。请检查工作区连接状态后重试。":
+        L"Couldn't start folder preprocessor reconciliation. Check workspace connection and try again.";
+    try{
+        if(quitting||rebuilding||!child||WaitForSingleObject(child,0)!=WAIT_TIMEOUT){
+            processor_prompt(failed);co_return;
+        }
+        auto req=shell_policy_request(path);
+        req.verb=processor_policy_ui::CliVerb::ReconcileDirectory;
+        co_await winrt::resume_background();
+        std::string response;
+        std::wstring error;
+        auto json=processor_policy_ui::build_ipc_policy_request(req);
+        bool ok=desktop_ipc::processor_policy_json(json,response,error,60000);
+        co_await ui;
+        if(quitting)co_return;
+        if(!ok){
+            processor_prompt(failed);co_return;
+        }
+        processor_result(zh?L"已开始一致化目录前处理状态，将仅重新处理并上传状态不一致的已有文件。":
+            L"Started reconciling folder preprocessor state. Only existing files that differ from current rules will be re-processed and uploaded.",true);
+        co_return;
+    }catch(...){}
+    try{co_await ui;if(!quitting)processor_prompt(failed);}catch(...){}
 }

@@ -236,7 +236,7 @@ bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeWpsAttentionOnly=false,s
 std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
-std::wstring shellMountPath,shellPinPath,shellProcessorPolicyPath,shellConflictDecisionPath;
+std::wstring shellMountPath,shellPinPath,shellProcessorPolicyPath,shellReconcileProcessorsPath,shellConflictDecisionPath;
 unsigned shellProcessorToggle=0;
 constexpr bool valid_processor_switch(unsigned code){return activation::valid_switch(code);}
 ULONG_PTR processor_message(){
@@ -249,6 +249,7 @@ bool managedProductTestRequested=false,managedLauncherTestRequested=false;
 std::optional<activation::Request> requested_shell_action(){
     if(!historySelection.empty())return activation::Request{activation::history,historySelection};
     if(!shellProcessorPolicyPath.empty())return activation::Request{processor_message(),shellProcessorPolicyPath};
+    if(!shellReconcileProcessorsPath.empty())return activation::Request{activation::reconcile,shellReconcileProcessorsPath};
     if(!shellConflictDecisionPath.empty())return activation::Request{activation::resolve,shellConflictDecisionPath};
     if(!shellMountPath.empty())return activation::Request{activation::mount,shellMountPath};
     if(shellOpenRequested)return activation::Request{activation::open,{}};
@@ -2201,7 +2202,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     Button quitInstance{nullptr},workspaceRetireButton{nullptr},workspaceRebuildButton{nullptr},workspaceForceRemoveButton{nullptr},panelErrorDetailsBtn{nullptr};
     Button panelOpenFolderBtn{nullptr},panelViewOnlineBtn{nullptr};
     InfoBar settingsStatusInfoBar{nullptr};
-    InfoBar settingsSearchInfoBar{nullptr};
+    Grid settingsSearchRow{nullptr};
+    StackPanel settingsSearchText{nullptr};
+    TextBlock settingsSearchTitle{nullptr},settingsSearchBody{nullptr};
     Button settingsSearchAction{nullptr};
     std::optional<search_readiness_ui::Issue> searchReadiness;
     Button settingsDetailsButton{nullptr},settingsRepairButton{nullptr},settingsMissingButton{nullptr},settingsFileConflictButton{nullptr};
@@ -7193,6 +7196,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(request.op==activation::policy){
                 open_quick_preprocessor_window(std::move(request.path));return;
             }
+            if(request.op==activation::reconcile){
+                reconcile_directory_processors(std::move(request.path));return;
+            }
             if(request.op==activation::resolve){
                 open_quick_conflict_decision_window(std::move(request.path));return;
             }
@@ -7331,19 +7337,21 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }else{self->menuOpen=false;self->request_panel_fit();}
         });
         gear.Click([gear,menu,this](auto&&,auto&&){refresh_pause_actions();menu.ShowAt(gear);});
-        auto stateBox=Grid();stateBox.Padding({14,5,14,5});stateBox.ColumnSpacing(8);col_def(stateBox,GridUnitType::Auto);col_def(stateBox,GridUnitType::Star);
-        auto symbol=Grid();symbol.Width(28);symbol.Height(28);statusIcon=glyph(L"\uE753",24);statusIcon.Foreground(subdued_brush(panel_theme()));symbol.Children().Append(statusIcon);
+        auto stateBox=Grid();stateBox.Padding({14,5,14,5});col_def(stateBox,GridUnitType::Auto);col_def(stateBox,GridUnitType::Star);col_def(stateBox,GridUnitType::Auto);
+        auto symbol=Grid();symbol.Width(28);symbol.Height(28);symbol.Margin({0,0,8,0});statusIcon=glyph(L"\uE753",24);statusIcon.Foreground(subdued_brush(panel_theme()));symbol.Children().Append(statusIcon);
         progress=ProgressRing();progress.Width(25);progress.Height(25);progress.IsActive(false);progress.Visibility(Visibility::Collapsed);symbol.Children().Append(progress);stateBox.Children().Append(symbol);
         auto labels=StackPanel();labels.Spacing(2);status=text(L"Not connected",15,true);detail=subdued(L"Connect to start syncing your files.",12);detail.TextWrapping(TextWrapping::Wrap);detail.TextTrimming(TextTrimming::CharacterEllipsis);detail.MaxLines(2);labels.Children().Append(status);labels.Children().Append(detail);panelWebdavProtocol=subdued(L"",12);panelWebdavProtocol.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(panelWebdavProtocol,L"PanelWebdavActualProtocol");labels.Children().Append(panelWebdavProtocol);render_webdav_protocol();panelSftpCapabilities=subdued(L"",12);panelSftpCapabilities.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(panelSftpCapabilities,L"PanelSftpCapabilities");labels.Children().Append(panelSftpCapabilities);render_sftp_capabilities();panelTransferBar=ProgressBar();panelTransferBar.Minimum(0);panelTransferBar.Maximum(100);panelTransferBar.Height(6);panelTransferBar.Margin({0,6,0,4});panelTransferBar.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelTransferBar,L"PanelTransferProgress");Automation::AutomationProperties::SetName(panelTransferBar,ui::htr(L"Active transfer progress"));labels.Children().Append(panelTransferBar);panelTransferDetail=subdued(L"",12);panelTransferDetail.TextWrapping(TextWrapping::Wrap);panelTransferDetail.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelTransferDetail,L"PanelTransferDetail");labels.Children().Append(panelTransferDetail);panelHydrationState=subdued(L"",12);panelHydrationState.TextWrapping(TextWrapping::Wrap);panelHydrationState.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelHydrationState,L"PanelPauseHydrationState");labels.Children().Append(panelHydrationState);render_pause_hydration();panelOperationStatus=subdued(L"",12);panelOperationStatus.TextWrapping(TextWrapping::Wrap);panelOperationStatus.TextTrimming(TextTrimming::CharacterEllipsis);panelOperationStatus.MaxLines(2);panelOperationStatus.IsTextSelectionEnabled(true);Automation::AutomationProperties::SetAutomationId(panelOperationStatus,L"PanelOperationError");labels.Children().Append(panelOperationStatus);
-        panelErrorDetailsBtn=button(L"View details");panelErrorDetailsBtn.HorizontalAlignment(HorizontalAlignment::Left);panelErrorDetailsBtn.Padding({10,4,10,4});panelErrorDetailsBtn.Visibility(Visibility::Collapsed);
+        panelErrorDetailsBtn=button(L"View details");panelErrorDetailsBtn.HorizontalAlignment(HorizontalAlignment::Right);panelErrorDetailsBtn.VerticalAlignment(VerticalAlignment::Center);panelErrorDetailsBtn.Padding({10,4,10,4});panelErrorDetailsBtn.Margin({8,0,0,0});panelErrorDetailsBtn.MinWidth(0);panelErrorDetailsBtn.MaxWidth(120);panelErrorDetailsBtn.MinHeight(32);panelErrorDetailsBtn.Visibility(Visibility::Collapsed);
+        if(auto actionLabel=panelErrorDetailsBtn.Content().try_as<TextBlock>())ellipsis(actionLabel);
+        ToolTipService::SetToolTip(panelErrorDetailsBtn,box_value(ui::htr(L"View details")));
         Automation::AutomationProperties::SetAutomationId(panelErrorDetailsBtn,L"PanelViewDetails");
         panelErrorDetailsBtn.Click([weak=get_weak()](auto&&,auto&&){
             if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding){
                 self->hide_panel();self->show_settings(0);self->show_sync_diagnostics_dialog();
             }
         });
-        labels.Children().Append(panelErrorDetailsBtn);
-        render_operation_message();Grid::SetColumn(labels,1);stateBox.Children().Append(labels);panelBody.Children().Append(stateBox);
+        Grid::SetColumn(panelErrorDetailsBtn,2);
+        render_operation_message();Grid::SetColumn(labels,1);stateBox.Children().Append(labels);stateBox.Children().Append(panelErrorDetailsBtn);panelBody.Children().Append(stateBox);
         auto headingBorder=Border();headingBorder.Padding({12,5,12,5});
         bind_themed_border(headingBorder,[](Border const& target,ElementTheme theme){target.Background(subtle_bg_brush(theme));});
         auto heading=Grid();heading.ColumnSpacing(6);col_def(heading,GridUnitType::Star);col_def(heading,GridUnitType::Auto);col_def(heading,GridUnitType::Auto);
@@ -7756,10 +7764,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void publish_cloud_media_endpoint(unsigned short port){
         try{
-            if(activeState.empty()||port==0)return;
+            const DWORD mediaPid=(cloudServer&&cloudServer->pid)?cloudServer->pid:0;
+            if(activeState.empty()||port==0||!mediaPid)return;
             std::string json="{\"version\":1,\"port\":"+std::to_string(port);
             if(!cloudServerPipeName.empty())json+=",\"pipe\":\""+json_escape_utf8(cloudServerPipeName)+"\"";
-            json+=",\"pid\":"+std::to_string(GetCurrentProcessId())+",\"profile\":\""+json_escape_utf8(profileId)+"\",\"root\":\""+json_escape_utf8(activeRoot.wstring())+"\"}\n";
+            json+=",\"pid\":"+std::to_string(mediaPid)+",\"profile\":\""+json_escape_utf8(profileId)+"\",\"root\":\""+json_escape_utf8(activeRoot.wstring())+"\"}\n";
             auto target=activeState/L"cloud-media.endpoint.json",temp=activeState/L"cloud-media.endpoint.tmp";
             {std::ofstream out(temp,std::ios::binary|std::ios::trunc);out.write(json.data(),static_cast<std::streamsize>(json.size()));out.flush();if(!out)return;}
             MoveFileExW(temp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
@@ -11619,54 +11628,69 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // A late buffered event from an exited child is not a workspace status.
         if(!child||!eventPipe||!currentChildPid||GetProcessId(child)!=currentChildPid||
            WaitForSingleObject(child,0)!=WAIT_TIMEOUT)return;
-        const auto state=search_readiness_ui::parse(std::wstring(payload.GetNamedString(L"state",L"")));
-        if(!state)return; // malformed/unknown advisory cannot clear a known one
-        searchReadiness=*state;
+        const auto parsedIssue=search_readiness_ui::parse(std::wstring(payload.GetNamedString(L"state",L"")));
+        if(!parsedIssue)return; // malformed/unknown advisory cannot clear a known one
+        searchReadiness=*parsedIssue;
         render_search_readiness();
     }
     void render_search_readiness(){
-        if(!settingsSearchInfoBar||!settingsSearchAction)return;
+        if(!settingsSearchRow||!settingsSearchAction)return;
         const bool visible=searchReadiness&&*searchReadiness!=search_readiness_ui::Issue::included;
-        settingsSearchInfoBar.IsOpen(visible);
-        settingsSearchInfoBar.Visibility(visible?Visibility::Visible:Visibility::Collapsed);
+        settingsSearchRow.Visibility(visible?Visibility::Visible:Visibility::Collapsed);
         if(!visible)return; // scope inclusion is not proof of a visible progress bar
         const auto a=search_readiness_ui::advice(*searchReadiness,ui::chinese());
-        settingsSearchInfoBar.Title(hstring(a.title));settingsSearchInfoBar.Message(hstring(a.body));
+        settingsSearchTitle.Text(hstring(a.title));settingsSearchBody.Text(hstring(a.body));
         using Action=search_readiness_ui::SystemAction;
         const auto zh=ui::chinese();
-        auto label=a.system==Action::services?(zh?L"打开 Windows 服务":L"Open Windows Services"):
-            a.system==Action::indexing_options?(zh?L"打开 Windows 索引选项":L"Open Windows Indexing Options"):
-            a.system==Action::connection_settings?(zh?L"检查连接设置":L"Check connection settings"):L"";
+        auto label=a.system==Action::services?(zh?L"服务设置":L"Service settings"):
+            a.system==Action::indexing_options?(zh?L"索引选项":L"Indexing options"):
+            a.system==Action::reconnect?(zh?L"重新连接并检查":L"Reconnect & check"):L"";
         set_button_label(settingsSearchAction,hstring(label));
+        if(auto actionLabel=settingsSearchAction.Content().try_as<TextBlock>())ellipsis(actionLabel);
+        ToolTipService::SetToolTip(settingsSearchAction,box_value(hstring(
+            a.system==Action::reconnect?(zh?L"重新连接当前工作区并检查同步根注册":L"Reconnect this workspace and check sync-root registration"):label)));
         settingsSearchAction.Visibility(a.system==Action::none?Visibility::Collapsed:Visibility::Visible);
+        settingsSearchAction.IsEnabled(a.system!=Action::reconnect||(!connection_transition()&&child));
     }
     void open_search_readiness_action(){
         if(!searchReadiness||quitting||rebuilding)return;
         using Action=search_readiness_ui::SystemAction;
         const auto action=search_readiness_ui::advice(*searchReadiness,ui::chinese()).system;
         if(action==Action::none)return;
-        if(action==Action::connection_settings){open_current_connection_settings();return;}
+        // Gracefully stop the checked current child, then relaunch its existing
+        // configuration. Native registration preflight rechecks and may repair
+        // supported ACL failures with consent. No detach or data deletion.
+        if(search_readiness_ui::handle_reconnect(action,child!=nullptr,connection_transition(),
+            [this]{stop_agent(true);}))return;
         wchar_t system[32768]{};
         const UINT count=GetSystemDirectoryW(system,static_cast<UINT>(std::size(system)));
         if(!count||count>=std::size(system))throw std::runtime_error("Cannot locate Windows system settings");
         auto path=fs::path(system)/(action==Action::services?L"services.msc":L"control.exe");
-        // User clicked a system settings action. No runas, service configuration,
-        // service-start call, global indexing rebuild, or automatic elevation.
+        // Explicit navigation only. No runas, service configuration, service-start,
+        // global indexing rebuild, or automatic elevation.
         auto args=action==Action::indexing_options?L"/name Microsoft.IndexingOptions":nullptr;
         if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",path.c_str(),args,nullptr,SW_SHOWNORMAL))<=32)
             throw std::runtime_error("Cannot open Windows Search settings");
     }
     void build_search_readiness_bar(){
-        settingsSearchInfoBar=InfoBar();settingsSearchInfoBar.IsClosable(false);
-        settingsSearchInfoBar.IsOpen(false);settingsSearchInfoBar.Severity(InfoBarSeverity::Informational);
-        settingsSearchInfoBar.Visibility(Visibility::Collapsed);
-        Automation::AutomationProperties::SetAutomationId(settingsSearchInfoBar,L"SearchReadinessInfoBar");
+        settingsSearchRow=Grid();settingsSearchRow.ColumnSpacing(10);settingsSearchRow.Padding({0,5,0,5});
+        col_def(settingsSearchRow,GridUnitType::Auto);col_def(settingsSearchRow,GridUnitType::Star);col_def(settingsSearchRow,GridUnitType::Auto);
+        settingsSearchRow.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(settingsSearchRow,L"SearchReadinessInfoBar");
+        auto icon=glyph(L"\uE946",18);icon.VerticalAlignment(VerticalAlignment::Center);
+        settingsSearchRow.Children().Append(icon);
+        settingsSearchText=StackPanel();settingsSearchText.Spacing(2);settingsSearchText.VerticalAlignment(VerticalAlignment::Center);
+        settingsSearchTitle=raw_text(L"",13,true);settingsSearchTitle.TextWrapping(TextWrapping::Wrap);
+        settingsSearchBody=raw_subdued(L"",12);settingsSearchBody.TextWrapping(TextWrapping::Wrap);
+        settingsSearchText.Children().Append(settingsSearchTitle);settingsSearchText.Children().Append(settingsSearchBody);
+        Grid::SetColumn(settingsSearchText,1);settingsSearchRow.Children().Append(settingsSearchText);
         settingsSearchAction=button(L"Open Windows Search settings");
-        settingsSearchAction.HorizontalAlignment(HorizontalAlignment::Left);
+        settingsSearchAction.HorizontalAlignment(HorizontalAlignment::Right);settingsSearchAction.VerticalAlignment(VerticalAlignment::Center);
+        settingsSearchAction.Padding({10,5,10,5});settingsSearchAction.MinHeight(32);
         settingsSearchAction.Visibility(Visibility::Collapsed);
         Automation::AutomationProperties::SetAutomationId(settingsSearchAction,L"SearchReadinessSystemAction");
         settingsSearchAction.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->safe([self]{self->open_search_readiness_action();});});
-        settingsSearchInfoBar.Content(settingsSearchAction);
+        Grid::SetColumn(settingsSearchAction,2);settingsSearchRow.Children().Append(settingsSearchAction);
         render_search_readiness();
     }
     void build_sync_status_bar(){
@@ -11781,7 +11805,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         Grid::SetRow(contentPane,1);Grid::SetColumn(contentPane,1);layout.Children().Append(contentPane);
         trace("settings: sync page");auto syncPage=page(L"Sync and backup",L"Check the current workspace and choose what CloudSync keeps synchronized.");
         auto syncOverview=StackPanel();syncOverview.Spacing(8);syncPageState=raw_text(L"",15,true);syncPageState.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(syncPageState,L"SyncPageCurrentStatus");syncOverview.Children().Append(syncPageState);syncPageDetail=subdued(L"",12);syncPageDetail.TextWrapping(TextWrapping::Wrap);syncOverview.Children().Append(syncPageDetail);
-        build_search_readiness_bar();syncOverview.Children().Append(settingsSearchInfoBar);
+        build_search_readiness_bar();syncOverview.Children().Append(settingsSearchRow);
         settingsTransferBar=ProgressBar();settingsTransferBar.Minimum(0);settingsTransferBar.Maximum(100);settingsTransferBar.Height(6);settingsTransferBar.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(settingsTransferBar,L"SettingsTransferProgress");Automation::AutomationProperties::SetName(settingsTransferBar,ui::htr(L"Active transfer progress"));syncOverview.Children().Append(settingsTransferBar);
         settingsTransferDetail=subdued(L"",12);settingsTransferDetail.TextWrapping(TextWrapping::Wrap);settingsTransferDetail.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(settingsTransferDetail,L"SettingsTransferDetail");syncOverview.Children().Append(settingsTransferDetail);render_settings_transfer();
         syncPageNow=button(L"Open connection settings");Automation::AutomationProperties::SetAutomationId(syncPageNow,L"SyncPageSyncNow");apply_accent_button(syncPageNow);syncPageNow.Click([this](auto&&,auto&&){safe([this]{if(child)sync_now();else open_current_connection_settings();});});
@@ -13504,6 +13528,41 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
                 if(status.FontSize()>15.1||detail.FontSize()<11.9||detail.MaxLines()!=2||detail.TextWrapping()!=TextWrapping::Wrap)
                     throw std::runtime_error("tray panel status block is not compact");
+                {
+                    // Actual visible tray layout: warning text remains in the
+                    // flexible middle column, while its action sits at right.
+                    const auto oldTitle=panelStatusTitle,oldDetail=panelStatusDetail;const int oldState=panelStatusState;
+                    const auto oldIssue=currentSyncIssue;const bool oldBusy=wasBusy;
+                    const bool cn=ui::chinese();
+                    update_status(hstring(cn?L"同步需要关注":L"Synchronization needs attention"),
+                        hstring(cn?L"文件同步遇到需要处理的较长提示信息，请查看详细内容以了解原因及建议操作。":L"Synchronization encountered a longer warning message. View details for the cause and recommended next steps."),false,state_error,sync_recovery::Issue::Reconcile);
+                    co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
+                    auto warningRow=panelColumn.Children().GetAt(0).as<Grid>();
+                    auto warningText=warningRow.Children().GetAt(1).as<StackPanel>();
+                    auto warningIcon=warningRow.Children().GetAt(0).as<Grid>();
+                    auto buttonPos=panelErrorDetailsBtn.TransformToVisual(warningRow).TransformPoint({0,0});
+                    auto textPos=warningText.TransformToVisual(warningRow).TransformPoint({0,0});
+                    auto iconPos=warningIcon.TransformToVisual(warningRow).TransformPoint({0,0});
+                    auto actionLabel=panelErrorDetailsBtn.Content().as<TextBlock>();
+                    auto natural=raw_text(get_button_label(panelErrorDetailsBtn),actionLabel.FontSize());ellipsis(natural);natural.Measure({10000.0f,10000.0f});
+                    const auto pad=panelErrorDetailsBtn.Padding();
+                    if(warningRow.ColumnDefinitions().Size()!=3||Grid::GetColumn(panelErrorDetailsBtn)!=2||
+                       panelErrorDetailsBtn.Visibility()!=Visibility::Visible||panelErrorDetailsBtn.VerticalAlignment()!=VerticalAlignment::Center||
+                       buttonPos.X+1<textPos.X+warningText.ActualWidth()||iconPos.X+warningIcon.ActualWidth()>textPos.X+1||
+                       buttonPos.X+panelErrorDetailsBtn.ActualWidth()>warningRow.ActualWidth()+1||
+                       warningText.ActualWidth()<=0||panelErrorDetailsBtn.ActualHeight()<=0||
+                       std::abs(buttonPos.Y+panelErrorDetailsBtn.ActualHeight()/2-warningRow.ActualHeight()/2)>2||
+                       actionLabel.TextWrapping()!=TextWrapping::NoWrap||actionLabel.MaxLines()!=1||
+                       natural.DesiredSize().Width>panelErrorDetailsBtn.ActualWidth()-pad.Left-pad.Right+1||
+                       get_button_label(panelErrorDetailsBtn)!=ui::htr(L"View details")||detail.TextWrapping()!=TextWrapping::Wrap)
+                        throw std::runtime_error("tray warning details action is not a centered right-column single-line action");
+                    trace("smoke: tray warning action right aligned x="+std::to_string(buttonPos.X)+" width="+std::to_string(panelErrorDetailsBtn.ActualWidth())+
+                        " text-width="+std::to_string(warningText.ActualWidth())+" row-height="+std::to_string(warningRow.ActualHeight()));
+                    update_status(hstring(oldTitle),hstring(oldDetail),oldBusy,oldState,oldIssue);
+                    co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
+                    if(panelErrorDetailsBtn.Visibility()==Visibility::Collapsed&&warningRow.ColumnDefinitions().GetAt(2).ActualWidth()>1)
+                        throw std::runtime_error("collapsed tray warning action reserves unnecessary horizontal space");
+                }
                 auto statusTip=ToolTipService::GetToolTip(detail);
                 {
                     hold_automatic_connection();
@@ -14443,6 +14502,47 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             handle_line("SYNC START");handle_line(R"(TRANSFER {"path":"synthetic.bin","phase":"progress","completed_bytes":25,"total_bytes":100})");
             safe([]{throw std::runtime_error("Synthetic local operation error");});
             if(panelStatusState!=state_syncing||current_transfer_progress().done!=25||panelTransferBar.Value()!=25||settingsStatusKind!=2||std::wstring(settingsSyncStatus.Text())!=ui::tr(L"Syncing files")||panelOperationStatus.Visibility()!=Visibility::Visible)throw std::runtime_error("local operation failure changed real synchronization status");
+            // Real settings inline row, synthetic advisory only. Never
+            // click a system action or change Search/real workspace settings.
+            {
+                using Issue=search_readiness_ui::Issue;
+                const auto savedSearch=searchReadiness;
+                if(!settingsSearchRow||!settingsSearchAction)throw std::runtime_error("Search readiness row missing");
+                auto verifySearch=[&](Issue issue,wchar_t const* expectedAction){
+                    searchReadiness=issue;render_search_readiness();
+                    const auto expected=search_readiness_ui::advice(issue,ui::chinese());
+                    if(settingsSearchRow.Visibility()!=Visibility::Visible||
+                       settingsSearchTitle.Text()!=hstring(expected.title)||settingsSearchBody.Text()!=hstring(expected.body)||
+                       settingsSearchRow.ColumnDefinitions().Size()!=3||Grid::GetColumn(settingsSearchAction)!=2||
+                       settingsSearchAction.VerticalAlignment()!=VerticalAlignment::Center||
+                       settingsSearchAction.Visibility()!=Visibility::Visible||
+                       get_button_label(settingsSearchAction)!=hstring(expectedAction)||panelStatusState!=state_syncing||
+                       current_transfer_progress().done!=25||settingsStatusKind!=2)
+                        throw std::runtime_error("Search readiness advisory altered UI or synchronization status");
+                };
+                const bool cn=ui::chinese();
+                verifySearch(Issue::deferred,cn?L"服务设置":L"Service settings");
+                verifySearch(Issue::disabled,cn?L"服务设置":L"Service settings");
+                verifySearch(Issue::excluded,cn?L"索引选项":L"Indexing options");
+                verifySearch(Issue::root_unqualified,cn?L"重新连接并检查":L"Reconnect & check");
+                using Action=search_readiness_ui::SystemAction;
+                const auto route=search_readiness_ui::advice(Issue::root_unqualified,cn).system;
+                int restarts=0;auto fakeRestart=[&]{++restarts;};
+                if(!search_readiness_ui::handle_reconnect(route,true,false,fakeRestart)||restarts!=1||
+                   !search_readiness_ui::handle_reconnect(route,false,false,fakeRestart)||restarts!=1||
+                   !search_readiness_ui::handle_reconnect(route,true,true,fakeRestart)||restarts!=1||
+                   search_readiness_ui::handle_reconnect(Action::services,true,false,fakeRestart)||restarts!=1)
+                    throw std::runtime_error("Search readiness reconnect route is not checked");
+                trace("smoke: Search readiness checked reconnect dispatch passed");
+                if(!child){receive_search_readiness(Windows::Data::Json::JsonObject::Parse(L"{\"state\":\"scope_included\"}"));
+                    if(searchReadiness!=Issue::root_unqualified)throw std::runtime_error("Search readiness accepted notice from inactive child");}
+                searchReadiness=Issue::included;render_search_readiness();
+                if(settingsSearchRow.Visibility()!=Visibility::Collapsed||
+                   panelStatusState!=state_syncing||current_transfer_progress().done!=25)
+                    throw std::runtime_error("Search scope inclusion changed sync or falsely displayed a progress guarantee");
+                searchReadiness=savedSearch;render_search_readiness();
+                trace("smoke: Search readiness compact inline advisory, right action, collapse, stale child and sync independence passed");
+            }
             handle_line("SYNC OK");if(panelStatusState!=state_synced||settingsStatusKind!=2||panelOperationStatus.Visibility()!=Visibility::Visible)throw std::runtime_error("agent event discarded independent operation failure");
             settings_message(L"Synthetic operation success",1);if(panelStatusState!=state_synced||panelOperationStatus.Visibility()!=Visibility::Collapsed)throw std::runtime_error("operation success changed synchronization state");
             handle_line("SYNC ERROR temporary");if(panelStatusState!=state_error)throw std::runtime_error("genuine synchronization error not reported");
@@ -14455,6 +14555,42 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             apply_taskbar_overlay(state_paused);
             if(!taskbarList||overlayIconState!=state_paused)throw std::runtime_error("taskbar overlay helper is unavailable");
             apply_taskbar_overlay(state_offline);
+            {
+                using Issue=search_readiness_ui::Issue;
+                const bool cn=ui::chinese();const auto savedSearch=searchReadiness;
+                searchReadiness=Issue::root_unqualified;render_search_readiness();
+                // Show the actual settings page and its configured-workspace card
+                // for this synthetic notice; do not measure a collapsed ancestor.
+                const bool wasSettingsVisible=settingsVisible;const int previousPage=navigation.SelectedIndex();
+                const auto priorOverview=syncOverviewCard.Visibility(),priorWelcome=syncWelcomeCard.Visibility();
+                show_settings(0);
+                syncOverviewCard.Visibility(Visibility::Visible);syncWelcomeCard.Visibility(Visibility::Collapsed);
+                for(int viewport:{940,680}){
+                    fit_settings(settings,viewport,viewport==940?740:540);
+                    co_await winrt::resume_after(std::chrono::milliseconds(250));co_await ui;
+                    settings.Content().as<FrameworkElement>().UpdateLayout();
+                    const auto height=settingsSearchRow.ActualHeight(),width=settingsSearchRow.ActualWidth();
+                    auto buttonAt=settingsSearchAction.TransformToVisual(settingsSearchRow).TransformPoint({0,0});
+                    auto textAt=settingsSearchText.TransformToVisual(settingsSearchRow).TransformPoint({0,0});
+                    const auto label=settingsSearchAction.Content().as<TextBlock>();
+                    trace("smoke: Search readiness inline geometry width="+std::to_string(width)+
+                        " height="+std::to_string(height)+" action-x="+std::to_string(buttonAt.X)+
+                        " action-width="+std::to_string(settingsSearchAction.ActualWidth())+
+                        " text-width="+std::to_string(settingsSearchText.ActualWidth())+
+                        " action-y="+std::to_string(buttonAt.Y));
+                    if(height<=0||height>110||settingsSearchText.ActualWidth()<=0||settingsSearchAction.ActualWidth()<=0||
+                       buttonAt.X+1<textAt.X+settingsSearchText.ActualWidth()||
+                       buttonAt.X+settingsSearchAction.ActualWidth()>width+1||
+                       std::abs(buttonAt.Y+settingsSearchAction.ActualHeight()/2-height/2)>2||
+                       label.TextWrapping()!=TextWrapping::NoWrap||label.MaxLines()!=1||
+                       search_readiness_ui::advice(Issue::root_unqualified,cn).system!=search_readiness_ui::SystemAction::reconnect)
+                        throw std::runtime_error("Search readiness row geometry or reconnect action invalid");
+                }
+                syncOverviewCard.Visibility(priorOverview);syncWelcomeCard.Visibility(priorWelcome);
+                fit_settings(settings,940,740);navigation.SelectedIndex(previousPage);
+                if(!wasSettingsVisible){settings.AppWindow().Hide();settingsVisible=false;}
+                searchReadiness=savedSearch;render_search_readiness();
+            }
             // ---- General Setup Wizard: first-run, validation, review, cancel/skip and a real connect ----
             {
                 struct RegistrySnapshot{
@@ -16609,7 +16745,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                 " win32 "+std::to_string(result.error));
             const bool zh=ui::chinese();
             const std::wstring title=op==activation::history?ui::tr(L"File version history"):
-                op==activation::policy||activation::is_toggle(op)?(zh?L"前处理器":L"Preprocessors"):
+                op==activation::policy||op==activation::reconcile||activation::is_toggle(op)?(zh?L"前处理器":L"Preprocessors"):
                 op==activation::resolve?(zh?L"处理同步问题":L"Resolve sync issues"):
                 op==activation::mount?(zh?L"挂载驱动器":L"Mount drive"):L"CloudSync";
             const wchar_t* message=nullptr;
@@ -16805,7 +16941,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         newWorkspaceNameRequested=has(L"--fresh-workspace-name");if(newWorkspaceNameRequested&&(args.size()!=3||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-name"))return 1;
         freshWorkspaceSetupRequested=has(L"--fresh-workspace-root")||has(L"--fresh-workspace-index");
         if(freshWorkspaceSetupRequested&&(args.size()!=6||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-root"||args[4]!=L"--fresh-workspace-index"))return 1;
-        shellMountPath=value(L"--shell-mount");shellPinPath=value(L"--shell-pin");shellProcessorPolicyPath=value(L"--shell-processor-policy");shellConflictDecisionPath=value(L"--shell-conflict-decision");shellOpenRequested=has(L"--shell-open");
+        shellMountPath=value(L"--shell-mount");shellPinPath=value(L"--shell-pin");shellProcessorPolicyPath=value(L"--shell-processor-policy");shellReconcileProcessorsPath=value(L"--shell-reconcile-processors");shellConflictDecisionPath=value(L"--shell-conflict-decision");shellOpenRequested=has(L"--shell-open");
         if(has(L"--shell-toggle-processor")){
             auto toggle=value(L"--shell-toggle-processor");
             if(toggle.empty()||toggle.size()>3||toggle.find_first_not_of(L"0123456789")!=std::wstring::npos||
@@ -16872,6 +17008,9 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         else if(!shellProcessorPolicyPath.empty()){
             if(auto managedOwner=find_managed_profile_for_path(shellProcessorPolicyPath);!managedOwner.empty())choose_profile(managedOwner);
             else try{auto sel=lookup_shell_selection(shellProcessorPolicyPath);if(!sel.profile.empty())choose_profile(sel.profile);}catch(...){}
+        }
+        else if(!shellReconcileProcessorsPath.empty()){
+            try{auto sel=lookup_shell_selection(shellReconcileProcessorsPath);if(!sel.profile.empty())choose_profile(sel.profile);}catch(...){}
         }
         else if(!shellConflictDecisionPath.empty()){
             try{auto sel=lookup_shell_selection(shellConflictDecisionPath);if(!sel.profile.empty())choose_profile(sel.profile);}catch(...){}
