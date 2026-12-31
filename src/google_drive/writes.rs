@@ -100,13 +100,85 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+#[derive(Clone)]
+pub(super) enum UploadSource {
+    File(std::sync::Arc<File>),
+    #[cfg(windows)]
+    Exclusive(std::sync::Arc<cloudsync_transfer_io::file::Exclusive>),
+}
+
+impl UploadSource {
+    pub(super) fn create_temp(dir: &std::path::Path) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!(".google-drive-stage-{}", crate::model::new_id()));
+            Ok(Self::Exclusive(std::sync::Arc::new(
+                cloudsync_transfer_io::file::Exclusive::create_temp(&path)?,
+            )))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self::File(std::sync::Arc::new(tempfile::tempfile_in(dir)?)))
+        }
+    }
+
+    pub(super) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        match self {
+            Self::File(f) => f.metadata(),
+            #[cfg(windows)]
+            Self::Exclusive(e) => e.metadata(),
+        }
+    }
+
+    pub(super) fn writer(&self) -> io::Result<Box<dyn io::Write + '_>> {
+        match self {
+            Self::File(f) => Ok(Box::new(cloudsync_transfer_io::file::Writer::new(f, 0)?)),
+            #[cfg(windows)]
+            Self::Exclusive(e) => Ok(Box::new(e.writer())),
+        }
+    }
+
+    pub(super) fn reader_at(&self, at: u64) -> io::Result<cloudsync_transfer_io::file::Reader> {
+        match self {
+            Self::File(f) => cloudsync_transfer_io::file::Reader::new(f, at),
+            #[cfg(windows)]
+            Self::Exclusive(e) => Ok(e.reader().at_offset(at)),
+        }
+    }
+
+    pub(super) fn stream_from_zero(
+        self,
+        length: u64,
+    ) -> io::Result<futures_util::stream::BoxStream<'static, io::Result<bytes::Bytes>>> {
+        use futures_util::{stream, StreamExt};
+        let reader = self.reader_at(0)?;
+        let s = stream::try_unfold((self, reader, 0u64), move |(held, reader, pos)| async move {
+            if pos >= length {
+                return Ok(None);
+            }
+            let want = (length - pos).min(64 * 1024) as usize;
+            let chunk = bytes::Bytes::from(reader.read_at(pos, want).await?);
+            if chunk.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short upload source",
+                ));
+            }
+            let end = pos + chunk.len() as u64;
+            Ok(Some((chunk, (held, reader, end))))
+        })
+        .boxed();
+        Ok(s)
+    }
+}
+
 /// Streams through `source` with O(1) memory and an overlap window so a
 /// boundary straddling a read chunk edge cannot escape detection.
-fn file_contains_bytes(source: &mut File, size: u64, needle: &[u8]) -> Result<bool> {
+fn file_contains_bytes(source: &UploadSource, size: u64, needle: &[u8]) -> Result<bool> {
     if needle.is_empty() || size < needle.len() as u64 {
         return Ok(false);
     }
-    let mut source=cloudsync_transfer_io::file::Reader::new(source,0)?;
+    let mut source = source.reader_at(0)?;
     let overlap = needle.len() - 1;
     let mut buf = vec![0u8; overlap + BOUNDARY_SCAN_CHUNK];
     let mut carried = 0usize;
@@ -135,7 +207,7 @@ fn file_contains_bytes(source: &mut File, size: u64, needle: &[u8]) -> Result<bo
 }
 
 fn choose_boundary(
-    source: &mut File,
+    source: &UploadSource,
     size: u64,
     metadata_bytes: &[u8],
     mut next_boundary: impl FnMut() -> Result<String>,
@@ -202,7 +274,7 @@ impl Body {
 }
 
 fn multipart_with(
-    mut source: File,
+    source: UploadSource,
     size: u64,
     metadata: &Value,
     mime: &str,
@@ -214,7 +286,7 @@ fn multipart_with(
         "upload source size changed"
     );
     let metadata_json = serde_json::to_string(metadata)?;
-    let boundary = choose_boundary(&mut source, size, metadata_json.as_bytes(), next_boundary)?;
+    let boundary = choose_boundary(&source, size, metadata_json.as_bytes(), next_boundary)?;
     let prefix = format!(
         "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata_json}\r\n\
          --{boundary}\r\nContent-Type: {mime}\r\n\r\n"
@@ -224,17 +296,18 @@ fn multipart_with(
         .checked_add((prefix.len() + suffix.len()) as u64)
         .context("Google Drive upload too large")?;
     use futures_util::{stream, StreamExt};
-    let file=cloudsync_transfer_io::file::Source::file(source,0)?;
-    let stream=stream::once(async move { Ok(bytes::Bytes::from(prefix)) })
-        .chain(file.stream(size,|_,_|Ok(())))
-        .chain(stream::once(async move { Ok(bytes::Bytes::from(suffix)) })).boxed();
+    let file_stream = source.stream_from_zero(size)?;
+    let stream = stream::once(async move { Ok(bytes::Bytes::from(prefix)) })
+        .chain(file_stream)
+        .chain(stream::once(async move { Ok(bytes::Bytes::from(suffix)) }))
+        .boxed();
     Ok((
         format!("multipart/related; boundary={boundary}"),
-        Body {length,stream},
+        Body { length, stream },
     ))
 }
 
-fn multipart(source: File, size: u64, metadata: &Value, mime: &str) -> Result<(String, Body)> {
+fn multipart(source: UploadSource, size: u64, metadata: &Value, mime: &str) -> Result<(String, Body)> {
     multipart_with(source, size, metadata, mime, generate_boundary)
 }
 
@@ -359,7 +432,7 @@ impl Client {
         etag: Option<&str>,
         metadata: &Value,
         mime: &str,
-        mut source: File,
+        source: UploadSource,
         size: u64,
         progress: &mut dyn FnMut(u64),
     ) -> Result<Item> {
@@ -402,7 +475,7 @@ impl Client {
             .to_owned();
         self.validate_session_uri(&session_uri)?;
 
-        let result = self.stream_resumable_chunks(&session_uri, mime, &mut source, size, progress);
+        let result = self.stream_resumable_chunks(&session_uri, mime, &source, size, progress);
         if result.is_err() {
             self.cancel_resumable(&session_uri);
         }
@@ -413,7 +486,7 @@ impl Client {
         &self,
         session_uri: &str,
         mime: &str,
-        source: &mut File,
+        source: &UploadSource,
         size: u64,
         progress: &mut dyn FnMut(u64),
     ) -> Result<Item> {
@@ -449,7 +522,7 @@ impl Client {
             progress(offset);
             let len = (chunk_size as u64).min(size - offset) as usize;
             let end = offset + len as u64 - 1;
-            cloudsync_transfer_io::file::Reader::new(source,offset)?.read_exact(&mut buf[..len])?;
+            source.reader_at(offset)?.read_exact(&mut buf[..len])?;
             let req = self
                 .session_request(Method::PUT, session_uri)?
                 .header(CONTENT_TYPE, mime)
@@ -549,7 +622,7 @@ impl Client {
         parent: &str,
         name: &str,
         existing: Option<&Item>,
-        source: File,
+        source: UploadSource,
         size: u64,
         modified_time: Option<&str>,
     ) -> Result<Item> {
@@ -562,7 +635,7 @@ impl Client {
         parent: &str,
         name: &str,
         existing: Option<&Item>,
-        source: File,
+        source: UploadSource,
         size: u64,
         modified_time: Option<&str>,
         progress: &mut dyn FnMut(u64),
@@ -607,7 +680,7 @@ impl Client {
                 Method::POST
             };
             let response = self.send_with_retry(RetryPolicy::Write, || {
-                let handle = source.try_clone()?;
+                let handle = source.clone();
                 let (content_type, body) = multipart(handle, size, &metadata, mime)?;
                 let mut req = self
                     .request(method.clone(), &route)?
@@ -712,8 +785,8 @@ mod tests {
     #[test]
     fn related_body_streams_exact_bytes_from_start() -> Result<()> {
         for data in [b"".as_slice(), b"\0\xff\r\n"] {
-            let mut file = tempfile::tempfile()?;
-            file.write_all(data)?;
+            let file = UploadSource::create_temp(&std::env::temp_dir())?;
+            file.writer()?.write_all(data)?;
             let metadata = json!({"name":"文.txt"});
             let (content_type, mut body) =
                 multipart(file, data.len() as u64, &metadata, "text/plain")?;
@@ -733,8 +806,8 @@ mod tests {
 
     #[test]
     fn refuses_changed_size_and_malformed_media_header() -> Result<()> {
-        assert!(multipart(tempfile::tempfile()?, 1, &json!({}), "image/png").is_err());
-        assert!(multipart(tempfile::tempfile()?, 0, &json!({}), "image/png\r\nX: y").is_err());
+        assert!(multipart(UploadSource::create_temp(&std::env::temp_dir())?, 1, &json!({}), "image/png").is_err());
+        assert!(multipart(UploadSource::create_temp(&std::env::temp_dir())?, 0, &json!({}), "image/png\r\nX: y").is_err());
         Ok(())
     }
 
@@ -762,8 +835,8 @@ mod tests {
         let mut payload = vec![b'A'; BOUNDARY_SCAN_CHUNK - 4];
         payload.extend_from_slice(b"--collide1");
         payload.extend_from_slice(b"tail");
-        let mut file = tempfile::tempfile()?;
-        file.write_all(&payload)?;
+        let file = UploadSource::create_temp(&std::env::temp_dir())?;
+        file.writer()?.write_all(&payload)?;
         let metadata = json!({"name": "contains--collide2"});
         let mut candidates = ["collide1", "collide2", "safeboundary3"].into_iter();
         let (content_type, mut body) = multipart_with(

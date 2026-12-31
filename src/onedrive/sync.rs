@@ -348,6 +348,16 @@ impl Sync {
         self.sync_review(&mut Review::default())
     }
 
+    #[cfg(test)]
+    pub(super) fn sync_with_review(&mut self, review: &mut Review) -> Result<()> {
+        self.sync_review(review)
+    }
+
+    #[cfg(test)]
+    pub(super) fn workspace_paths(&self) -> (&Path, &Path) {
+        (&self.state.workspace.root, &self.state.workspace.state)
+    }
+
     fn sync_review(&mut self, review: &mut Review) -> Result<()> {
         self.state.workspace.verify()?;
         let rules = crate::exclusions::Rules::read(&self.state.workspace.state)?;

@@ -334,19 +334,20 @@ impl Local {
         Ok(())
     }
 
-    pub(super) fn stage(&self, path: &str, expected: &Entry) -> Result<File> {
+    pub(super) fn stage(&self, path: &str, expected: &Entry) -> Result<super::upload::UploadSource> {
         let source = self.target(path)?;
         let mut file = read_file(&source.path)?;
         let modified = file.metadata()?.modified().ok();
-        let mut stage = tempfile::tempfile_in(&self.work.path)?;
+        let mut stage = super::upload::UploadSource::create_temp(&self.work.path)?;
+        let mut out = stage.writer()?;
         ensure!(
-            Entry::read(&mut file, &mut stage)? == *expected,
+            Entry::read(&mut file, &mut out)? == *expected,
             "upload source changed: {path}"
         );
+        drop(out);
         if let Some(mtime) = modified {
             let _ = stage.set_modified(mtime);
         }
-        stage.rewind()?;
         Ok(stage)
     }
 
@@ -560,7 +561,7 @@ mod tests {
             Some(mtime)
         );
         assert_eq!(first.hash, blake3::hash(b"first").to_hex().to_string());
-        let mut staged = local.stage("docs/文档", &first)?;
+        let staged = local.stage("docs/文档", &first)?;
         assert_eq!(
             super::super::system_time_to_unix(staged.metadata()?.modified()?),
             Some(mtime)
@@ -569,7 +570,7 @@ mod tests {
             Ok(f.write_all(b"next")?)
         })?;
         let mut bytes = Vec::new();
-        staged.read_to_end(&mut bytes)?;
+        staged.reader_at(0)?.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"first");
         assert!(local.stage("docs/文档", &first).is_err());
         assert!(local.retire("docs", &local.directory("docs")?).is_err());

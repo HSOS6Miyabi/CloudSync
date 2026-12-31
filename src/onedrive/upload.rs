@@ -21,15 +21,119 @@ const SIMPLE_UPLOAD_LIMIT: u64 = 4 * 1024 * 1024;
 // All non-final fragments must be multiples of 320 KiB and under 60 MiB.
 const CHUNK: u64 = 32 * 320 * 1024;
 
-fn read_block(file: &mut File, size: u64) -> Result<Bytes> {
+pub(super) enum UploadSource {
+    File(File),
+    #[cfg(windows)]
+    Exclusive(cloudsync_transfer_io::file::Exclusive),
+}
+
+impl UploadSource {
+    pub(super) fn create_temp(dir: &std::path::Path) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!(".onedrive-stage-{}", crate::model::new_id()));
+            Ok(Self::Exclusive(
+                cloudsync_transfer_io::file::Exclusive::create_temp(&path)?,
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self::File(tempfile::tempfile_in(dir)?))
+        }
+    }
+
+    pub(super) fn from_file(file: File) -> Self {
+        Self::File(file)
+    }
+
+    pub(super) fn metadata(&self) -> std::io::Result<Metadata> {
+        match self {
+            Self::File(f) => f.metadata(),
+            #[cfg(windows)]
+            Self::Exclusive(e) => e.metadata(),
+        }
+    }
+
+    pub(super) fn set_modified(&self, time: std::time::SystemTime) -> std::io::Result<()> {
+        match self {
+            Self::File(f) => f.set_modified(time),
+            #[cfg(windows)]
+            Self::Exclusive(e) => e.set_modified(time),
+        }
+    }
+
+    pub(super) fn writer(&mut self) -> std::io::Result<Box<dyn std::io::Write + '_>> {
+        match self {
+            Self::File(f) => Ok(Box::new(f)),
+            #[cfg(windows)]
+            Self::Exclusive(e) => Ok(Box::new(e.writer())),
+        }
+    }
+
+    pub(super) fn reader_at(&self, at: u64) -> std::io::Result<cloudsync_transfer_io::file::Reader> {
+        match self {
+            Self::File(f) => cloudsync_transfer_io::file::Reader::new(f, at),
+            #[cfg(windows)]
+            Self::Exclusive(e) => Ok(e.reader().at_offset(at)),
+        }
+    }
+
+    fn input(&self) -> std::io::Result<std::io::BufReader<cloudsync_transfer_io::file::Reader>> {
+        Ok(std::io::BufReader::with_capacity(
+            128 * 1024,
+            self.reader_at(0)?,
+        ))
+    }
+
+    #[cfg(test)]
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        match self {
+            Self::File(f) => f.set_len(len),
+            #[cfg(windows)]
+            Self::Exclusive(e) => e.set_len(len),
+        }
+    }
+
+    #[cfg(test)]
+    fn write_all_at(&mut self, at: u64, data: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        match self {
+            Self::File(f) => {
+                let mut w = cloudsync_transfer_io::file::Writer::new(f, at)?;
+                let mut left = data;
+                let mut off = at;
+                while !left.is_empty() {
+                    let chunk = &left[..left.len().min(128 * 1024)];
+                    let n = cloudsync_transfer_io::wait(w.write_at(off, chunk.to_vec()))?;
+                    off += n as u64;
+                    left = &left[n..];
+                }
+                Ok(())
+            }
+            #[cfg(windows)]
+            Self::Exclusive(e) => {
+                let w = e.writer();
+                let mut left = data;
+                let mut off = at;
+                while !left.is_empty() {
+                    let chunk = &left[..left.len().min(128 * 1024)];
+                    let n = cloudsync_transfer_io::wait(w.write_at(off, chunk.to_vec()))?;
+                    off += n as u64;
+                    left = &left[n..];
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn read_block(file: &UploadSource, offset: u64, size: u64) -> Result<Bytes> {
     let mut data = vec![0; size.min(CHUNK) as usize];
-    let at=file.stream_position()?;
-    cloudsync_transfer_io::file::Reader::new(file,at)?.read_exact(&mut data)?;
-    file.seek(std::io::SeekFrom::Start(at+data.len() as u64))?;
+    file.reader_at(offset)?.read_exact(&mut data)?;
     Ok(data.into())
 }
 
-fn check_source(file: &File, before: &Metadata) -> Result<()> {
+fn check_source(file: &UploadSource, before: &Metadata) -> Result<()> {
     let after = file.metadata()?;
     ensure!(
         after.len() == before.len() && after.modified()? == before.modified()?,
@@ -85,7 +189,7 @@ impl Drive {
         parent_id: &str,
         name: &str,
         existing: Option<&Item>,
-        file: &mut File,
+        file: &mut UploadSource,
     ) -> Result<Item> {
         self.upload_observed(parent_id, name, existing, file, &mut |_| {})
     }
@@ -95,7 +199,7 @@ impl Drive {
         parent_id: &str,
         name: &str,
         existing: Option<&Item>,
-        file: &mut File,
+        file: &mut UploadSource,
         progress: &mut dyn FnMut(u64),
     ) -> Result<Item> {
         validate_name(name)?;
@@ -107,7 +211,6 @@ impl Drive {
             .ok()
             .and_then(system_time_to_unix)
             .and_then(|secs| format_rfc3339(secs).ok().map(|rfc| (secs, rfc)));
-        file.rewind()?;
         let target = match existing {
             Some(old) => {
                 ensure!(
@@ -125,7 +228,7 @@ impl Drive {
         };
         let simple = before.len() <= SIMPLE_UPLOAD_LIMIT;
         let response = if simple {
-            let bytes = read_block(file, before.len())?;
+            let bytes = read_block(file, 0, before.len())?;
             self.check_upload_target(existing)?;
             check_source(file, &before)?;
             // Content PUT defaults to replacing a namesake. Opt out explicitly,
@@ -224,13 +327,13 @@ impl Drive {
             }
         }
         if item.hashes.any() {
-            Verifier::verify_reader(&item.hashes, cloudsync_transfer_io::file::input(file)?)?;
+            Verifier::verify_reader(&item.hashes, file.input()?)?;
         }
         if verify {
             let mut remote = blake3::Hasher::new();
             self.download(&item, 0, item.size, &mut remote)?;
             let mut source = blake3::Hasher::new();
-            std::io::copy(&mut cloudsync_transfer_io::file::input(file)?, &mut source)?;
+            std::io::copy(&mut file.input()?, &mut source)?;
             ensure!(
                 source.finalize() == remote.finalize(),
                 "OneDrive upload readback differs"
@@ -243,7 +346,7 @@ impl Drive {
     fn upload_fragments(
         &self,
         signed: &str,
-        file: &mut File,
+        file: &mut UploadSource,
         before: &Metadata,
         existing: Option<&Item>,
         progress: &mut dyn FnMut(u64),
@@ -251,7 +354,7 @@ impl Drive {
         let total = before.len();
         let mut offset = 0;
         while offset < total {
-            let data = read_block(file, total - offset)?;
+            let data = read_block(file, offset, total - offset)?;
             let next = offset + data.len() as u64;
             let range = format!("bytes {offset}-{}/{total}", next - 1);
             let mut retries = 0;
@@ -452,9 +555,9 @@ mod tests {
             .layer(DefaultBodyLimit::max(CHUNK as usize));
         runtime.spawn(async move { axum::serve(socket, router).await.unwrap() });
 
-        let mut source = tempfile::tempfile()?;
-        source.seek(SeekFrom::Start(CHUNK))?;
-        source.write_all(b"!")?;
+        let mut source = UploadSource::create_temp(&std::env::temp_dir())?;
+        source.set_len(CHUNK)?;
+        source.write_all_at(CHUNK, b"!")?;
         source.set_modified(
             super::super::unix_to_system_time(
                 super::super::parse_rfc3339("2024-06-15T12:30:45Z")?,
@@ -476,14 +579,14 @@ mod tests {
 
     #[test]
     fn fragment_source_is_bounded_and_detects_changes() -> Result<()> {
-        let mut f = tempfile::tempfile()?;
+        let mut f = UploadSource::create_temp(&std::env::temp_dir())?;
         f.set_len(CHUNK + 1)?;
         let before = f.metadata()?;
-        assert_eq!(read_block(&mut f, before.len())?.len() as u64, CHUNK);
-        assert_eq!(read_block(&mut f, 1)?.len(), 1);
-        assert!(read_block(&mut f, 1).is_err());
+        assert_eq!(read_block(&f, 0, before.len())?.len() as u64, CHUNK);
+        assert_eq!(read_block(&f, CHUNK, 1)?.len(), 1);
+        assert!(read_block(&f, CHUNK + 1, 1).is_err());
         check_source(&f, &before)?;
-        f.write_all(&[1])?;
+        f.write_all_at(CHUNK + 1, &[1])?;
         assert!(check_source(&f, &before).is_err());
         Ok(())
     }
@@ -538,7 +641,7 @@ mod tests {
             root_id: "root".into(),
             drive_root_id: "root".into(),
         };
-        let mut source = tempfile::tempfile()?;
+        let mut source = UploadSource::create_temp(&std::env::temp_dir())?;
         source.set_len(SIMPLE_UPLOAD_LIMIT + 1)?;
         let err = drive
             .upload("root", "large.bin", None, &mut source)
@@ -626,9 +729,9 @@ mod tests {
             .layer(DefaultBodyLimit::max(CHUNK as usize));
         runtime.spawn(async move { axum::serve(socket, router).await.unwrap() });
 
-        let mut source = tempfile::tempfile()?;
-        source.seek(SeekFrom::Start(SIMPLE_UPLOAD_LIMIT))?;
-        source.write_all(b"X")?;
+        let mut source = UploadSource::create_temp(&std::env::temp_dir())?;
+        source.set_len(SIMPLE_UPLOAD_LIMIT)?;
+        source.write_all_at(SIMPLE_UPLOAD_LIMIT, b"X")?;
         let item = drive.upload("root", "five.bin", None, &mut source)?;
         assert_eq!(item.id, "five");
         assert!(item.hashes.quick_xor.is_some());
@@ -727,9 +830,9 @@ mod tests {
             .layer(DefaultBodyLimit::max(CHUNK as usize));
         runtime.spawn(async move { axum::serve(socket, router).await.unwrap() });
 
-        let mut source = tempfile::tempfile()?;
-        source.seek(SeekFrom::Start(CHUNK))?;
-        source.write_all(b"Z")?;
+        let mut source = UploadSource::create_temp(&std::env::temp_dir())?;
+        source.set_len(CHUNK)?;
+        source.write_all_at(CHUNK, b"Z")?;
         let item = drive.upload("root", "data.bin", None, &mut source)?;
         assert_eq!(item.etag, "\"resumed-v1\"");
         assert_eq!(*step.lock().unwrap(), 4);

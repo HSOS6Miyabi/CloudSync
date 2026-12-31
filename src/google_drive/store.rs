@@ -268,8 +268,10 @@ impl Drive {
         let metadata = file.metadata()?;
         ensure!(metadata.is_file(), "expected a regular upload source");
         let modified_time = metadata.modified().ok().and_then(format_system_time_rfc3339);
-        let mut stage = tempfile::tempfile()?;
-        let hashes = transfer(file, &mut stage, metadata.len())?;
+        let stage = super::writes::UploadSource::create_temp(&std::env::temp_dir())?;
+        let mut out = stage.writer()?;
+        let hashes = transfer(file, &mut out, metadata.len())?;
+        drop(out);
         self.verify_path(parent, &dir)?;
         ensure!(
             self.client.child(&self.scope, &dir.id, name)? == prior,

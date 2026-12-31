@@ -65,7 +65,7 @@ fn check_apply(a: &Apply) -> Result<()> {
             .stage
             .strip_prefix("google-drive-download-")
             .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_alphanumeric())),
-        ("file", "") | ("", "dir") => a.stage.is_empty(),
+        ("file" | "dir", "") | ("", "dir") => a.stage.is_empty(),
         _ => false,
     };
     ensure!(
@@ -441,7 +441,10 @@ impl Index {
         for parent in dest.ancestors().skip(1).take_while(|p| *p != w.root) {
             ensure!(ordinary(parent, true)?, "missing Drive destination parent");
         }
-        ordinary(&dest, a.new.kind == "dir")?;
+        ordinary(
+            &dest,
+            a.new.kind == "dir" || (a.old.kind == "dir" && a.new.kind.is_empty()),
+        )?;
         let backup = w.work.join(&a.backup);
         if ordinary(&backup, false)? {
             ensure!(a.old.kind == "file", "unexpected Drive backup");
